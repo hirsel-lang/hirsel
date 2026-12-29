@@ -17,20 +17,53 @@
 //     near a halfway point): a big decimal of at most 768 significant digits, shifted by
 //     powers of two, held in a local `Inline[u8, 768]` as Rust holds it on the stack.
 //     No step allocates, so parsing returns only ParseError.
-fn digit_marks(w: u64) -> u64 noalloc {
-    (int.wrapping_add(w, 0x4646464646464646) | int.wrapping_sub(w, 0x3030303030303030))
-        & 0x8080808080808080
+// Pre-XORed digit bytes (each ASCII byte ^ 0x30): non-zero in bit 7 of any byte
+// that was not in '0'..'9', with no carry across valid digit bytes.
+fn digit_marks_xor(d: u64) -> u64 noalloc {
+    int.wrapping_add(d, 0x7676767676767676) | d
 }
 
-// Eight ASCII digits in little-endian order, with optional leading zero bytes.
-fn decimal_word(w: u64) -> u64 noalloc {
-    let v = w & 0x0F0F0F0F0F0F0F0F
-    let pairs = int.wrapping_mul(v, 2561) >> 8
+// Eight decimal digits (each byte in 0..=9) in little-endian order, with optional
+// leading zero bytes.
+fn decimal_digits(d: u64) -> u64 noalloc {
+    let pairs = int.wrapping_mul(d, 2561) >> 8
     let mask = 0x000000FF000000FFu64
     let low = int.wrapping_mul(pairs & mask, 0x000F424000000064)
     let high = int.wrapping_mul((pairs >> 16) & mask, 0x0000271000000001)
     int.wrapping_add(low, high) >> 32
 }
+
+// Four decimal digits (bytes 0..4 in 0..=9, bytes 4..8 zero) in little-endian order.
+fn decimal_quad(d: u64) -> u64 noalloc {
+    let pairs = int.wrapping_mul(d, 2561) >> 8
+    int.wrapping_add(int.wrapping_mul(pairs & 0xff, 100), (pairs >> 16) & 0xff)
+}
+
+const ASCII_ZERO_WORD: u64 = 0x3030303030303030
+
+const SIGN_BIT_MASK: u64 = 0x8080808080808080
+
+const POW10_SCALE_1_16: Inline[
+    u64,
+    16,
+] = [
+    10,
+    100,
+    1000,
+    10000,
+    100000,
+    1000000,
+    10000000,
+    100000000,
+    1000000000,
+    10000000000,
+    100000000000,
+    1000000000000,
+    10000000000000,
+    100000000000000,
+    1000000000000000,
+    10000000000000000,
+]
 
 /// Parses the whole of s as a decimal f64: an optional '-', digits with an optional
 /// fraction, an optional exponent (the JSON number grammar plus a leading '+' in the
@@ -43,11 +76,7 @@ fn decimal_word(w: u64) -> u64 noalloc {
 /// Ex: `let x = float.parse64(token)?`
 pub fn parse64(s: String) -> Result[f64, ParseError] noalloc {
     let b = string.as_bytes(s)
-    let mut end = 0u64
-    if let Some(value) = short_decimal(b, mut end) {
-        if end != list.len(b) {
-            return Error(Invalid(end))
-        }
+    if let Some(value) = short_decimal_whole(b) {
         return Ok(value)
     }
     let n = scan(b)?
@@ -63,6 +92,10 @@ pkg fn parse_prefix64(b: Bytes, mut i: u64) -> Result[f64, ParseError] noalloc {
 }
 
 const SIGNED_POW10_64: Inline[f64, 32] = signed_powers10_64()
+
+const SIGNED_ONE_64: Inline[f64, 2] = [1.0, -1.0]
+
+const SIGNED_ONE_32: Inline[f32, 2] = [1.0, -1.0]
 
 fn signed_powers10_64() -> Inline[f64, 32] noalloc {
     let mut powers: Inline[f64, 32] = [1.0; 32]
@@ -87,7 +120,250 @@ const NORMAL_FRAC_FACTORS: Inline[
     (0xe69594bec44de15b, 0x4c2ebe687989a9b4, 1031),
 ]
 
-fn short_tail(b: Bytes, n: u64, mut i: u64) -> Option[f64] noalloc {
+fn short_tail_whole(b: Bytes) -> Option[f64] noalloc {
+    let n = list.len(b)
+    if n == 0 {
+        return None
+    }
+    let neg: u64 = if b[0] == b'-' {
+        1
+    } else {
+        0
+    }
+    if neg >= n {
+        return None
+    }
+    let d0 = int.wrapping_sub(b[neg], b'0')
+    if d0 >= 10 {
+        return None
+    }
+    let mut k = int.wrapping_add(neg, 1)
+    let mut whole: u64 = int.widen(d0)
+    if whole != 0 {
+        while k < n {
+            let d = int.wrapping_sub(b[k], b'0')
+            if d >= 10 {
+                break
+            }
+            whole = int.wrapping_add(int.wrapping_mul(whole, 10), int.widen(d))
+            k = int.wrapping_add(k, 1)
+        }
+    }
+    if k >= n {
+        let signed_w: i64 = int.truncate(whole)
+        let v: f64 = float.from_int(signed_w)
+        return Some(v * SIGNED_ONE_64[neg & 1])
+    }
+    if b[k] != b'.' {
+        return None
+    }
+    let first = int.wrapping_add(k, 1)
+    if first >= n {
+        return None
+    }
+    let mut m = whole
+    k = first
+    while k < n {
+        let d = int.wrapping_sub(b[k], b'0')
+        if d >= 10 {
+            return None
+        }
+        m = int.wrapping_add(int.wrapping_mul(m, 10), int.widen(d))
+        k = int.wrapping_add(k, 1)
+    }
+    let places = int.wrapping_sub(n, first)
+    let idx = (int.wrapping_sub(places, 1) | (neg << 4)) & 31
+    let signed_m: i64 = int.truncate(m)
+    Some(float.from_int(signed_m) / SIGNED_POW10_64[idx])
+}
+
+fn short_wide_whole(b: Bytes, neg: u64, u0: u64) -> Option[f64] noalloc {
+    let n = list.len(b)
+    let marks0 = digit_marks_xor(u0) & SIGN_BIT_MASK
+    if marks0 == 0 {
+        let rem = int.wrapping_sub(n, neg)
+        if rem > 16 {
+            return None
+        }
+        if rem == 8 {
+            let signed_v: i64 = int.truncate(decimal_digits(u0))
+            let f: f64 = float.from_int(signed_v)
+            return Some(f * SIGNED_ONE_64[neg & 1])
+        }
+        let d1 = list.word_le(b, int.wrapping_sub(n, 8)) ^ ASCII_ZERO_WORD
+        if (digit_marks_xor(d1) & SIGN_BIT_MASK) != 0 {
+            return None
+        }
+        let tail = int.wrapping_sub(rem, 8)
+        let k = int.wrapping_mul(int.wrapping_sub(16, rem), 8) & 63
+        let v0 = decimal_digits(u0)
+        let v1 = decimal_digits((d1 >> k) << k)
+        let v = int.wrapping_add(
+            int.wrapping_mul(v0, POW10_SCALE_1_16[int.wrapping_sub(tail, 1) & 15]),
+            v1,
+        )
+        if v > 9007199254740992 {
+            return None
+        }
+        let signed_v: i64 = int.truncate(v)
+        let f: f64 = float.from_int(signed_v)
+        return Some(f * SIGNED_ONE_64[neg & 1])
+    }
+    let dot_pos: u64 = int.widen(int.trailing_zeros(marks0) >> 3)
+    let bit = dot_pos << 3
+    if dot_pos < 4 || ((u0 >> (bit & 63)) & 0xff) != 30 {
+        return None
+    }
+    let first = int.wrapping_add(int.wrapping_add(neg, dot_pos), 1)
+    let places = int.wrapping_sub(n, first)
+    let total = int.wrapping_sub(int.wrapping_sub(n, neg), 1)
+    if places == 0 || total > 15 {
+        return None
+    }
+    let n8 = int.wrapping_sub(n, 8)
+    let lo_mask = int.wrapping_sub(1u64 << (bit & 63), 1)
+    let mantissa = if places >= 8 {
+        let packed = (u0 & lo_mask) | ((u0 >> 8) & ~lo_mask)
+        let lead_word = packed << (int.wrapping_mul(int.wrapping_sub(16, total), 8) & 63)
+        let d2 = list.word_le(b, n8) ^ ASCII_ZERO_WORD
+        if ((digit_marks_xor(lead_word) | digit_marks_xor(d2)) & SIGN_BIT_MASK) != 0 {
+            return None
+        }
+        int.wrapping_add(int.wrapping_mul(decimal_digits(lead_word), 100000000), decimal_digits(d2))
+    } else {
+        let k = int.wrapping_mul(int.wrapping_sub(8, places), 8) & 63
+        let d_frac = ((list.word_le(b, n8) ^ ASCII_ZERO_WORD) >> k) << k
+        if (digit_marks_xor(d_frac) & SIGN_BIT_MASK) != 0 {
+            return None
+        }
+        let whole_word = (u0 & lo_mask) << (int.wrapping_sub(64, bit) & 63)
+        int.wrapping_add(
+            int.wrapping_mul(
+                decimal_digits(whole_word),
+                POW10_SCALE_1_16[int.wrapping_sub(places, 1) & 15],
+            ),
+            decimal_digits(d_frac),
+        )
+    }
+    let idx = (int.wrapping_sub(places, 1) | (neg << 4)) & 31
+    let signed_m: i64 = int.truncate(mantissa)
+    Some(float.from_int(signed_m) / SIGNED_POW10_64[idx])
+}
+
+fn short_decimal_long_frac(
+    b: Bytes,
+    whole: u64,
+    first: u64,
+    places: u64,
+    neg: u64,
+) -> Option[f64] noalloc {
+    let n = list.len(b)
+    let n8 = int.wrapping_sub(n, 8)
+    let d1 = list.word_le(b, first) ^ ASCII_ZERO_WORD
+    let d2 = list.word_le(b, n8) ^ ASCII_ZERO_WORD
+    if ((digit_marks_xor(d1) | digit_marks_xor(d2)) & SIGN_BIT_MASK) != 0 {
+        return None
+    }
+    let rem2 = int.wrapping_sub(places, 8)
+    let k = int.wrapping_mul(int.wrapping_sub(16, places), 8) & 63
+    let v1 = decimal_digits(d1)
+    let v2 = decimal_digits((d2 >> k) << k)
+    let hi_part = int.wrapping_mul(
+        int.wrapping_add(int.wrapping_mul(whole, 100000000), v1),
+        POW10_SCALE_1_16[int.wrapping_sub(rem2, 1) & 15],
+    )
+    let mantissa = int.wrapping_add(hi_part, v2)
+    if mantissa <= 9007199254740992 {
+        let idx = (int.wrapping_sub(places, 1) | (neg << 4)) & 31
+        let signed_m: i64 = int.truncate(mantissa)
+        return Some(float.from_int(signed_m) / SIGNED_POW10_64[idx])
+    }
+    Some(normal_fraction(mantissa, places, neg))
+}
+
+fn short_decimal_whole(b: Bytes) -> Option[f64] noalloc {
+    let n = list.len(b)
+    if n < 9 {
+        return short_tail_whole(b)
+    }
+    let neg: u64 = if b[0] == b'-' {
+        1
+    } else {
+        0
+    }
+    let u0 = list.word_le(b, neg) ^ ASCII_ZERO_WORD
+    let d0 = u0 & 0xff
+    if d0 >= 10 {
+        return None
+    }
+    let mut whole = d0
+    let mut f_off: u64 = 2
+    let mut sep = (u0 >> 8) & 0xff
+    if whole != 0 {
+        if sep < 10 {
+            whole = int.wrapping_add(int.wrapping_mul(whole, 10), sep)
+            f_off = 3
+            sep = (u0 >> 16) & 0xff
+            if sep < 10 {
+                whole = int.wrapping_add(int.wrapping_mul(whole, 10), sep)
+                f_off = 4
+                sep = (u0 >> 24) & 0xff
+            }
+        }
+    }
+    if sep != 30 {
+        if whole == 0 {
+            return None
+        }
+        return short_wide_whole(b, neg, u0)
+    }
+    let first = int.wrapping_add(neg, f_off)
+    let places = int.wrapping_sub(n, first)
+    if places > 12 {
+        if places > 16 {
+            return None
+        }
+        return short_decimal_long_frac(b, whole, first, places, neg)
+    }
+    let n8 = int.wrapping_sub(n, 8)
+    let mantissa = if places <= 8 {
+        let k = int.wrapping_mul(int.wrapping_sub(8, places), 8) & 63
+        let d = ((list.word_le(b, n8) ^ ASCII_ZERO_WORD) >> k) << k
+        if (digit_marks_xor(d) & SIGN_BIT_MASK) != 0 {
+            return None
+        }
+        int.wrapping_add(
+            int.wrapping_mul(whole, POW10_SCALE_1_16[int.wrapping_sub(places, 1) & 15]),
+            decimal_digits(d),
+        )
+    } else {
+        // u0 holds bytes [neg .. neg + 8], which includes at least 4 fractional digits
+        // starting at f_off; reuse the leading 1..=4 fractional digits from u0 and load
+        // only the trailing 8 fractional digits from n - 8.
+        let rem2 = int.wrapping_sub(places, 8)
+        let w0_frac = u0 >> (int.wrapping_mul(f_off, 8) & 63)
+        let lead_shift = int.wrapping_mul(int.wrapping_sub(4, rem2), 8) & 63
+        let w0_prefix = (w0_frac << lead_shift) & 0xffffffff
+        let d2 = list.word_le(b, n8) ^ ASCII_ZERO_WORD
+        if ((digit_marks_xor(w0_prefix) | digit_marks_xor(d2)) & SIGN_BIT_MASK) != 0 {
+            return None
+        }
+        let hi_digits = int.wrapping_add(
+            int.wrapping_mul(whole, POW10_SCALE_1_16[int.wrapping_sub(rem2, 1) & 15]),
+            decimal_quad(w0_prefix),
+        )
+        int.wrapping_add(int.wrapping_mul(hi_digits, 100000000), decimal_digits(d2))
+    }
+    let idx = (int.wrapping_sub(places, 1) | (neg << 4)) & 31
+    let signed_m: i64 = int.truncate(mantissa)
+    Some(float.from_int(signed_m) / SIGNED_POW10_64[idx])
+}
+
+fn short_tail(b: Bytes, mut i: u64) -> Option[f64] noalloc {
+    let n = list.len(b)
+    if i >= n {
+        return None
+    }
     let negative = b[i] == b'-'
     let start = if negative {
         int.wrapping_add(i, 1)
@@ -113,16 +389,16 @@ fn short_tail(b: Bytes, n: u64, mut i: u64) -> Option[f64] noalloc {
             k = int.wrapping_add(k, 1)
         }
     }
-    if k == n {
+    if k >= n {
         i = n
-        let v: f64 = float.from_int(whole)
-        return Some(
-            if negative {
-                -v
-            } else {
-                v
-            },
-        )
+        let signed_w: i64 = int.truncate(whole)
+        let v: f64 = float.from_int(signed_w)
+        let sign: u64 = if negative {
+            1
+        } else {
+            0
+        }
+        return Some(v * SIGNED_ONE_64[sign])
     }
     let sep = b[k]
     if sep == b'.' {
@@ -151,20 +427,21 @@ fn short_tail(b: Bytes, n: u64, mut i: u64) -> Option[f64] noalloc {
         }
         let idx = (int.wrapping_sub(places, 1) | sign_off) & 31
         i = k
-        return Some(float.from_int(m) / SIGNED_POW10_64[idx])
+        let signed_m: i64 = int.truncate(m)
+        return Some(float.from_int(signed_m) / SIGNED_POW10_64[idx])
     }
     if int.wrapping_sub(sep, b'0') < 10 || (sep | 32) == b'e' {
         return None
     }
     i = k
-    let v: f64 = float.from_int(whole)
-    Some(
-        if negative {
-            -v
-        } else {
-            v
-        },
-    )
+    let signed_w: i64 = int.truncate(whole)
+    let v: f64 = float.from_int(signed_w)
+    let sign: u64 = if negative {
+        1
+    } else {
+        0
+    }
+    Some(v * SIGNED_ONE_64[sign])
 }
 
 fn short_decimal(b: Bytes, mut i: u64) -> Option[f64] noalloc {
@@ -173,7 +450,7 @@ fn short_decimal(b: Bytes, mut i: u64) -> Option[f64] noalloc {
         return None
     }
     if n < 9 || i > n - 9 {
-        return short_tail(b, n, mut i)
+        return short_tail(b, mut i)
     }
     let neg: u64 = if b[i] == b'-' {
         1
@@ -209,14 +486,9 @@ fn short_decimal(b: Bytes, mut i: u64) -> Option[f64] noalloc {
             return None
         }
         i = point
-        let v: f64 = float.from_int(whole)
-        return Some(
-            if neg != 0 {
-                -v
-            } else {
-                v
-            },
-        )
+        let signed_w: i64 = int.truncate(whole)
+        let v: f64 = float.from_int(signed_w)
+        return Some(v * SIGNED_ONE_64[neg & 1])
     }
     let first = int.wrapping_add(point, 1)
     let word1: u64 = if first <= n8 {
@@ -225,7 +497,8 @@ fn short_decimal(b: Bytes, mut i: u64) -> Option[f64] noalloc {
         let frac_rem = int.wrapping_sub(n, first)
         list.word_le(b, n8) >> (int.wrapping_mul(int.wrapping_sub(8, frac_rem), 8) & 63)
     }
-    let marks1 = digit_marks(word1)
+    let digits1 = word1 ^ ASCII_ZERO_WORD
+    let marks1 = digit_marks_xor(digits1) & SIGN_BIT_MASK
     let mut mantissa = whole
     let mut places: u64 = 0
     if marks1 != 0 {
@@ -237,17 +510,23 @@ fn short_decimal(b: Bytes, mut i: u64) -> Option[f64] noalloc {
         if (stop | 32) == 101 {
             return None
         }
-        let digits = decimal_word(word1 << (int.wrapping_mul(int.wrapping_sub(8, count), 8) & 63))
-        mantissa = int.wrapping_add(int.wrapping_mul(whole, DIGIT_SCALE[count & 7]), digits)
+        let digits = decimal_digits(
+            digits1 << (int.wrapping_mul(int.wrapping_sub(8, count), 8) & 63),
+        )
+        mantissa = int.wrapping_add(
+            int.wrapping_mul(whole, POW10_SCALE_1_16[int.wrapping_sub(count, 1) & 15]),
+            digits,
+        )
         places = count
     } else {
-        mantissa = int.wrapping_add(int.wrapping_mul(whole, 100000000), decimal_word(word1))
+        mantissa = int.wrapping_add(int.wrapping_mul(whole, 100000000), decimal_digits(digits1))
         places = 8
         let at = int.wrapping_add(first, 8)
         if at < n {
             if at <= n8 {
                 let word2: u64 = list.word_le(b, at)
-                let marks2 = digit_marks(word2)
+                let digits2 = word2 ^ ASCII_ZERO_WORD
+                let marks2 = digit_marks_xor(digits2) & SIGN_BIT_MASK
                 if marks2 == 0 {
                     let end2 = int.wrapping_add(at, 8)
                     if end2 < n {
@@ -258,7 +537,7 @@ fn short_decimal(b: Bytes, mut i: u64) -> Option[f64] noalloc {
                     }
                     mantissa = int.wrapping_add(
                         int.wrapping_mul(mantissa, 100000000),
-                        decimal_word(word2),
+                        decimal_digits(digits2),
                     )
                     places = 16
                 } else {
@@ -268,27 +547,30 @@ fn short_decimal(b: Bytes, mut i: u64) -> Option[f64] noalloc {
                         return None
                     }
                     if count != 0 {
-                        let digits2 = decimal_word(
-                            word2 << (int.wrapping_mul(int.wrapping_sub(8, count), 8) & 63),
+                        let tail = decimal_digits(
+                            digits2 << (int.wrapping_mul(int.wrapping_sub(8, count), 8) & 63),
                         )
                         mantissa = int.wrapping_add(
-                            int.wrapping_mul(mantissa, DIGIT_SCALE[count & 7]),
-                            digits2,
+                            int.wrapping_mul(
+                                mantissa,
+                                POW10_SCALE_1_16[int.wrapping_sub(count, 1) & 15],
+                            ),
+                            tail,
                         )
                         places = int.wrapping_add(8, count)
                     }
                 }
             } else {
-                let last: u64 = list.word_le(b, n8)
-                if digit_marks(last) != 0 {
+                let last_digits = list.word_le(b, n8) ^ ASCII_ZERO_WORD
+                if (digit_marks_xor(last_digits) & SIGN_BIT_MASK) != 0 {
                     return None
                 }
                 let rem2 = int.wrapping_sub(n, at)
                 let shift = int.wrapping_mul(int.wrapping_sub(8, rem2), 8) & 63
-                let digits2 = decimal_word(last & (ALL_ONES << shift))
+                let tail = decimal_digits((last_digits >> shift) << shift)
                 mantissa = int.wrapping_add(
-                    int.wrapping_mul(mantissa, DIGIT_SCALE[rem2 & 7]),
-                    digits2,
+                    int.wrapping_mul(mantissa, POW10_SCALE_1_16[int.wrapping_sub(rem2, 1) & 15]),
+                    tail,
                 )
                 places = int.wrapping_add(8, rem2)
             }
@@ -297,7 +579,8 @@ fn short_decimal(b: Bytes, mut i: u64) -> Option[f64] noalloc {
     i = int.wrapping_add(first, places)
     if mantissa <= 9007199254740992 {
         let idx = (int.wrapping_sub(places, 1) | (neg << 4)) & 31
-        return Some(float.from_int(mantissa) / SIGNED_POW10_64[idx])
+        let signed_m: i64 = int.truncate(mantissa)
+        return Some(float.from_int(signed_m) / SIGNED_POW10_64[idx])
     }
     Some(normal_fraction(mantissa, places, neg))
 }
@@ -329,11 +612,10 @@ fn normal_fraction(w: u64, places: u64, neg: u64) -> f64 noalloc {
     )
 }
 
-const DIGIT_SCALE: Inline[u64, 8] = [1, 10, 100, 1000, 10000, 100000, 1000000, 10000000]
-
 fn rounded64(b: Bytes, n: Scanned) -> Result[f64, ParseError] noalloc {
     if !n.many && n.exponent >= -22 && n.exponent <= 22 && n.mantissa <= 9007199254740992 {
-        let mut v: f64 = float.from_int(n.mantissa)
+        let signed_m: i64 = int.truncate(n.mantissa)
+        let mut v: f64 = float.from_int(signed_m)
         if n.exponent < 0 {
             let k: u64 = int.narrow(-n.exponent)
             v = v / POW10_64[k]
@@ -341,13 +623,12 @@ fn rounded64(b: Bytes, n: Scanned) -> Result[f64, ParseError] noalloc {
             let k: u64 = int.narrow(n.exponent)
             v = v * POW10_64[k]
         }
-        return Ok(
-            if n.negative {
-                -v
-            } else {
-                v
-            },
-        )
+        let sign: u64 = if n.negative {
+            1
+        } else {
+            0
+        }
+        return Ok(v * SIGNED_ONE_64[sign])
     }
     let fmt = format64()
     let (m, e) = decide(fmt, b, n)
@@ -368,7 +649,8 @@ pub fn parse32(s: String) -> Result[f32, ParseError] noalloc {
     let b = string.as_bytes(s)
     let n = scan(b)?
     if !n.many && n.exponent >= -10 && n.exponent <= 10 && n.mantissa <= 16777216 {
-        let mut v: f32 = float.from_int(n.mantissa)
+        let signed_m: i64 = int.truncate(n.mantissa)
+        let mut v: f32 = float.from_int(signed_m)
         if n.exponent < 0 {
             let k: u64 = int.narrow(-n.exponent)
             v = v / POW10_32[k]
@@ -376,13 +658,12 @@ pub fn parse32(s: String) -> Result[f32, ParseError] noalloc {
             let k: u64 = int.narrow(n.exponent)
             v = v * POW10_32[k]
         }
-        return Ok(
-            if n.negative {
-                -v
-            } else {
-                v
-            },
-        )
+        let sign: u64 = if n.negative {
+            1
+        } else {
+            0
+        }
+        return Ok(v * SIGNED_ONE_32[sign])
     }
     let fmt = format32()
     let (m, e) = decide(fmt, b, n)
@@ -593,12 +874,12 @@ fn accumulate(b: Bytes, i: u64, from: u64) -> (u64, u64) noalloc {
     let mut x = from
     let mut k = i
     while k + 8 <= n {
-        let w: u64 = list.word_le(b, k)
-        if digit_marks(w) != 0 {
+        let d = list.word_le(b, k) ^ ASCII_ZERO_WORD
+        if (digit_marks_xor(d) & SIGN_BIT_MASK) != 0 {
             break
         }
-        x = int.wrapping_add(int.wrapping_mul(x, 100000000), decimal_word(w))
-        k += 8
+        x = int.wrapping_add(int.wrapping_mul(x, 100000000), decimal_digits(d))
+        k = int.wrapping_add(k, 8)
     }
     while k < n {
         let d = int.wrapping_sub(b[k], b'0')
