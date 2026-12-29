@@ -1193,7 +1193,16 @@ fn linked_pair() -> layout.Link {
 
 @test
 fn direct_aarch64_calls_loops_and_steps_run_linked() -> Result[(), ()] {
-    let l = linked_pair()
+    check_arm_loop(linked_pair())
+    let b = rv_finish(load(caller()))
+    let m = result.unwrap(native.compile_target(b, 0, member.Aarch64Linux))
+    let members: List[member.Member] = [arm_member(callee(), 1), take m, arm_drop(0)]
+    assert(relocations_hold(members))
+    check_arm_loop(clean(take members))
+    Ok(())
+}
+
+fn check_arm_loop(l: layout.Link) {
     // f0(1, 14): f1 doubles 1, 2 and 4 while 14 falls to 12, 8 and 0, so b1 runs three
     // times, takes three steps and returns its last v2, 4.
     let x = returned(execute(l.image, l.starts[1], [1u64, 14], 3))
@@ -1204,7 +1213,176 @@ fn direct_aarch64_calls_loops_and_steps_run_linked() -> Result[(), ()] {
     // f1 overflows doubling 2^62 and its failure propagates through f0's cleanup.
     let z = returned(execute(l.image, l.starts[1], [1u64 << 62, 5], 10))
     assert(z[0] == 0 && z[1] == 1)
-    Ok(())
+}
+
+fn arm_latches() -> String {
+    #|graph v1
+    #|values 11
+    #|addr a0 = s0
+    #|b0(v0, v1):
+    #|  address a0
+    #|  store a0, v0
+    #|  v2 = const 1
+    #|  branch v1, b2, b1
+    #|b1:
+    #|  step fail b3
+    #|  v3 = read a0
+    #|  v4 = add v3, v2
+    #|  store a0, v4
+    #|  v5 = eq v4, v2
+    #|  branch v5, b4, b1
+    #|b2:
+    #|  step fail b3
+    #|  v6 = read a0
+    #|  v7 = sub v6, v2
+    #|  store a0, v7
+    #|  v8 = eq v7, v2
+    #|  branch v8, b4, b2
+    #|b3:
+    #|  propagate
+    #|b4:
+    #|  v9 = read a0
+    #|  v10 = add v9, v1
+    #|  return v10
+    #|
+}
+
+@test
+fn direct_aarch64_native_loops_branch_straight_back_and_charge_every_step() {
+    let m = arm_integer_member(arm_latches())
+    let code = code_of(m)
+    let mut back = false
+    for i in 1u64 .. list.len(code) / 4 {
+        if word_at(code, i - 1) & 0xFF80001F == 0x54800001
+            && word_at(code, i) & 0xFC000000 == 0x14000000 {
+            back = true
+        }
+    }
+    assert(back)
+    let l = clean([take m])
+    for (x, direction, want) in [(4u64, 1u64, 2u64), (minus(2), 0u64, 1u64)] {
+        let r = returned(execute(l.image, l.starts[0], [x, direction], 3))
+        assert(r[0] == want && r[1] == 0 && r[28] == 0)
+        let short = returned(execute(l.image, l.starts[0], [x, direction], 2))
+        assert(short[0] == 0 && short[1] == 2)
+    }
+}
+
+fn arm_goto(way: aarch64.Toward, to: u64) -> direct_aarch64.Op {
+    direct_aarch64.Goto(toward: way, to: to)
+}
+
+fn arm_latch_tail(
+    take ops: List[direct_aarch64.Op],
+    order: List[u64],
+    runs: List[u64],
+    exit: machine.Kind,
+) -> List[direct_aarch64.Op] {
+    let mut p = direct_aarch64.Plan(
+        blocks: [
+            direct_aarch64.Block(kind: machine.Entry, ops: []),
+            direct_aarch64.Block(kind: machine.Body(block: 0), ops: []),
+            direct_aarch64.Block(kind: machine.Body(block: 1), ops: take ops),
+            direct_aarch64.Block(kind: machine.Body(block: 2), ops: []),
+            direct_aarch64.Block(kind: exit, ops: []),
+        ],
+        body: [1, 2, 3],
+        params: [],
+        homes: [],
+        pool: [],
+        sites: [],
+        frame: 0,
+        status: 0,
+    )
+    let at = direct_aarch64.place_blocks(order, runs, mut p)
+    assert(order[at[2]] == 2 && p.body[1] == at[2])
+    clone(p.blocks[at[2]].ops)
+}
+
+@test
+fn direct_aarch64_latches_keep_fallthrough_and_reverse_only_reversible_backedges() {
+    let placed: List[u64] = [0, 1, 2, 3, 4]
+    let runs: List[u64] = [4, 4, 32, 2, 1]
+    let body = machine.Body(block: 3)
+    let eq = aarch64.IfCond(aarch64.Eq)
+    let ne = aarch64.IfCond(aarch64.Ne)
+    let again = arm_goto(aarch64.Jump, 2)
+    let leave = arm_goto(aarch64.Jump, 4)
+    for (
+        way,
+        inverse,
+    ) in [
+        (eq, ne),
+        (ne, eq),
+        (
+            aarch64.IfZero(nonzero: false, width: aarch64.W32, rt: 13),
+            aarch64.IfZero(nonzero: true, width: aarch64.W32, rt: 13),
+        ),
+        (
+            aarch64.IfBit(nonzero: true, rt: 8, bit: 63),
+            aarch64.IfBit(nonzero: false, rt: 8, bit: 63),
+        ),
+    ] {
+        let ops = arm_latch_tail([arm_goto(way, 4), again], placed, runs, body)
+        assert(ops == [arm_goto(inverse, 2), leave])
+    }
+    let test = arm_goto(eq, 4)
+    assert(arm_latch_tail([test, again], [0, 1, 2, 4, 3], runs, body) == [arm_goto(ne, 2)])
+    assert(arm_latch_tail([test, arm_goto(aarch64.Jump, 3)], placed, runs, body) == [test])
+    let forward = arm_latch_tail(
+        [test, arm_goto(aarch64.Jump, 1)],
+        [0, 2, 3, 1, 4],
+        [4, 2, 4, 2, 2],
+        body,
+    )
+    assert(forward == [test, arm_goto(aarch64.Jump, 3)])
+    let both: List[u64] = [0, 4, 1, 2, 3]
+    assert(
+        arm_latch_tail([test, again], both, runs, body)
+            == [arm_goto(ne, 3), arm_goto(aarch64.Jump, 1)],
+    )
+    assert(
+        arm_latch_tail([test, again], both, [4, 4, 1, 2, 1], body)
+            == [arm_goto(eq, 1), arm_goto(aarch64.Jump, 3)],
+    )
+    assert(
+        arm_latch_tail([arm_goto(ne, 4), again], both, runs, body)
+            == [arm_goto(ne, 1), arm_goto(aarch64.Jump, 3)],
+    )
+}
+
+@test
+fn direct_aarch64_latches_leave_cold_and_special_exits_alone() {
+    let placed: List[u64] = [0, 1, 2, 3, 4]
+    let runs: List[u64] = [4, 4, 32, 2, 1]
+    let body = machine.Body(block: 3)
+    let test = arm_goto(aarch64.IfCond(aarch64.Eq), 4)
+    let again = arm_goto(aarch64.Jump, 2)
+    for exit in [machine.Fail(inst: 7), machine.Search(block: 0), machine.Exit] {
+        let ops = arm_latch_tail([test, again], [0, 2, 1, 4, 3], runs, exit)
+        assert(ops == [arm_goto(aarch64.IfCond(aarch64.Eq), 3), arm_goto(aarch64.Jump, 1)])
+    }
+    assert(arm_latch_tail([test, again], placed, [4, 4, 32, 2, 0], body) == [test, again])
+    let jump = arm_goto(aarch64.Jump, 1)
+    assert(arm_latch_tail([test, jump], placed, [4, 0, 32, 2, 1], body) == [test, jump])
+    assert(arm_latch_tail([test, jump], placed, [4, 4, 0, 2, 1], body) == [test, jump])
+    let guard = direct_aarch64.TaskGuard(
+        tick: true,
+        sym: member.Runtime(0),
+        site: machine.Reg(1),
+        site_bits: None,
+        to: 4,
+        keep: 0,
+    )
+    for op in [
+        arm_goto(aarch64.IfCond(aarch64.Al), 4),
+        arm_goto(aarch64.Link, 4),
+        arm_goto(aarch64.Jump, 4),
+        guard,
+        direct_aarch64.Do(aarch64.BranchReg(rn: 11)),
+    ] {
+        assert(arm_latch_tail([op, again], placed, runs, body) == [op, again])
+    }
 }
 
 // A plan of one block: the prologue of `frame` bytes, the probe, then the epilogue.

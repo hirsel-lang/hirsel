@@ -61,7 +61,7 @@ fn plan_scratch_resets_the_calling_convention_and_float_bank() {
         assert(direct.uses_float_bank(direct.ArmOrdinary, packed))
         assert(direct.uses_float_bank(direct.ArmNative, packed))
         assert(direct.uses_float_bank(direct.Contained, packed) == packed)
-        assert(direct.uses_float_bank(direct.ContainedArm, packed) == packed)
+        assert(direct.uses_float_bank(direct.ContainedArm, packed))
         assert(!direct.uses_float_bank(direct.Ordinary, packed))
     }
     let scalar = load(
@@ -746,6 +746,91 @@ fn arm_words(m: member.Member, mask: u32, op: u32) -> u64 {
         }
     }
     count
+}
+
+fn recursive_guard(limit: u64) -> String {
+    "graph v1\nvalues 6\nb0(v0):\n  v1 = const \(limit)\n  v2 = lt u64 v0, v1\n  branch v2, b1, b2\nb1:\n  return v0\nb2:\n  step fail b3\n  v3 = const 1\n  v4 = sub v0, v3\n  v5 = call f0 (v4) fail b3\n  return v5\nb3:\n  propagate\n"
+}
+
+fn run_arm_guard(l: layout.Link, args: List[u64], steps: u64, framed: bool) -> (u64, u64) {
+    let mut c = cpu(l.image, [], [], l.starts[0], args, steps, STACK_WORDS)
+    let r = returned(execute_cpu(mut c))
+    assert((c.low < STACK_TOP) == framed)
+    (r[0], r[1])
+}
+
+@test
+fn arm_entry_guards_bypass_the_frame_for_both_compare_immediate_forms() {
+    for (
+        limit,
+        cmp,
+    ) in [(4095u64, 0xF13FFC1Fu32), (4096u64, 0xF140041Fu32), (0xFFF000u64, 0xF17FFC1Fu32)] {
+        let m = arm_integer_member(recursive_guard(limit))
+        assert(m.exec.frame != 0 && list.len(m.exec.calls) == 1)
+        let code = code_of(m)
+        assert(word_at(code, 0) == cmp)
+        assert(word_at(code, 1) == 0x54000062)
+        assert(word_at(code, 2) == 0xAA1F03E1 && word_at(code, 3) == 0xD65F03C0)
+        assert(word_at(code, 4) == 0xA9BF7BFD)
+        let l = clean([take m])
+        assert(run_arm_guard(l, [limit - 1], 0, false) == (limit - 1, 0))
+        assert(run_arm_guard(l, [limit], 1, true) == (limit - 1, 0))
+        assert(run_arm_guard(l, [limit + 1], 2, true) == (limit - 1, 0))
+        assert(run_arm_guard(l, [limit + 1], 1, true) == (0, 2))
+        assert(run_arm_guard(l, [ALL], 0, true) == (0, 2))
+    }
+    let signed = arm_integer_member(
+        "graph v1\nvalues 4\nb0(v0, v1):\n  v2 = const 4096\n  v3 = ge v0, v2\n  branch v3, b2, b1\nb1:\n  return v1\nb2:\n  step fail b3\n  return v0\nb3:\n  propagate\n",
+    )
+    let l = clean([take signed])
+    assert(run_arm_guard(l, [ALL, 17], 0, false) == (17, 0))
+    assert(run_arm_guard(l, [4096, 17], 0, true) == (0, 2))
+}
+
+@test
+fn arm_entry_guards_keep_unencodable_limits_live_definitions_and_reentry_framed() {
+    for limit in [4097u64, 0x1000000u64, 0x1001000u64] {
+        let m = arm_integer_member(recursive_guard(limit))
+        assert(word_at(code_of(m), 0) == 0xA9BF7BFD)
+        let l = clean([take m])
+        assert(run_arm_guard(l, [limit - 1], 0, true) == (limit - 1, 0))
+        assert(run_arm_guard(l, [limit], 1, true) == (limit - 1, 0))
+    }
+    let src = recursive_guard(4096)
+    for (
+        graph,
+        want,
+    ) in [
+        (swap(src, "sub v0, v3", "sub v0, v1"), 0u64),
+        (swap(src, "sub v0, v3", "sub v1, v0"), 0u64),
+        (swap(src, "sub v0, v3", "add v2, v3"), 1u64),
+        (swap(src, "return v5", "jump b1"), 4096u64),
+    ] {
+        let b = rv_finish(load(graph))
+        let (take p, info) = result.unwrap(direct_aarch64.selection(b))
+        assert(direct_check.arm_plan(b, p) == Ok(()))
+        let m = result.unwrap(direct_aarch64.encode_native(b, info, take p, 0, member.Aarch64Linux))
+        assert(word_at(code_of(m), 0) == 0xA9BF7BFD, graph)
+        let l = clean([take m])
+        assert(run_arm_guard(l, [4095], 0, true) == (4095, 0))
+        assert(run_arm_guard(l, [4096], 1, true) == (want, 0))
+    }
+}
+
+@test
+fn arm_entry_guard_leaves_a_frameless_leaf_frameless() {
+    let b = rv_finish(load(
+        "graph v1\nvalues 5\nb0(v0):\n  v1 = const 4096\n  v2 = lt u64 v0, v1\n  branch v2, b1, b2\nb1:\n  return v0\nb2:\n  v3 = const 1\n  v4 = sub v0, v3\n  return v4\n",
+    ))
+    let (take mut p, info) = result.unwrap(direct_aarch64.selection(b))
+    assert(direct_aarch64.is_leaf(p))
+    direct_aarch64.omit_frame(mut p)
+    assert(direct_check.arm_plan(b, p) == Ok(()))
+    let m = result.unwrap(direct_aarch64.encode_native(b, info, take p, 0, member.Aarch64Linux))
+    assert(m.exec.frame == 0 && arm_words(m, 0xFFFFFFFF, 0xA9BF7BFD) == 0)
+    let l = clean([take m])
+    assert(run_arm_guard(l, [4095], 0, false) == (4095, 0))
+    assert(run_arm_guard(l, [4098], 0, false) == (4097, 0))
 }
 
 @test
