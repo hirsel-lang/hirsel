@@ -992,7 +992,19 @@ Outcome: success.
   open file once, so a later `host.sync` can succeed over the loss. A host without the call
   (macOS, Windows, a Linux kernel that lacks it) does nothing after those checks, and
   `host.sync` then reports every error. Cancelled before the host starts it, it has no effect;
-  after that its result is returned. `host.sync(mut f)` and `host.sync_dir(d)` are the two sync barriers. `host.sync(f)` returns `Ok(())` once every byte of `f`'s file written
+  after that its result is returned. `host.map_file(mut f, at, len)` maps `[at, at + len)` of a
+  file open for reading, read-only, until the file is closed. A file has at most one map: a second
+  gives `Exists`. `len` 0 or an end past 2^63 - 1 gives `Other(22)`, and more than 1 TiB
+  `Other(12)`. `host.mapped_read(mut f, at, len, mut out)` appends exactly `len` bytes at file offset
+  `at` by copy, and gives `NoSpace` when `out` has less spare capacity. No value ever refers to the
+  mapped file. When the file no longer reaches the page of a read, it gives
+  `Other(host.MAP_TRUNCATED)`; the rest of its last page reads as zero. A page that is not in memory
+  stops the thread until the disk answers. `host.advise_map(mut f, at, len, advice)` hints the use of a
+  range and changes no answer. A range outside the map gives `Other(22)`, and any error leaves `out`
+  unchanged. Served and simulated files, recorded runs, embedded runtimes and file systems
+  without maps give `Other(host.MAP_UNAVAILABLE)`, and a Windows build of a program that reaches these
+  operations is refused.
+  `host.sync(mut f)` and `host.sync_dir(d)` are the two sync barriers. `host.sync(f)` returns `Ok(())` once every byte of `f`'s file written
   before its issue, through any handle, survives a host crash, with the file's length and
   whatever else reading those bytes back needs; it makes no name durable. `host.sync_dir(d)`
   returns `Ok(())` once every name in the directory `d` is rooted at that was created,

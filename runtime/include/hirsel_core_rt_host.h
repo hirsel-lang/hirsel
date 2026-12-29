@@ -94,7 +94,11 @@ HirselCoreHostOutcome hirsel_core_host_op(HirselCoreContext *, uint8_t op, uint6
    97 MkdirMode takes a relative path and the exact mode through 03777 in place of
    data. Requires SetMode. Existing names return Exists without a mode change.
    100 HostName takes an append buffer in name. 101 ProcessRuns takes a scalar process
-   ID in name. Both require ReadHostProcesses (1024) and take NULL data. */
+   ID in name. Both require ReadHostProcesses (1024) and take NULL data.
+   102 MapFile, 103 MappedRead and 104 AdviseMap take a file, its absolute offset in place
+   of name, and [length, third]. Third is 0, the append buffer, or 0 normal, 1 random,
+   2 sequential, 3 will need. Other(0x40000005) means no map is possible for this file and
+   Other(0x40000006) that the file no longer reaches the end of the read. */
 HirselCoreHostOutcome hirsel_core_host_dir_entry(HirselCoreContext *, uint8_t op, uint64_t handle, const HirselCoreBuffer *name, HirselCoreBuffer *data, uint64_t site);
 HirselCoreHostOutcome hirsel_core_host_dir_restrict(HirselCoreContext *, uint64_t dir, uint64_t subset, uint64_t site);
 /* Live only. The physical working directory relative to dir, as raw components
