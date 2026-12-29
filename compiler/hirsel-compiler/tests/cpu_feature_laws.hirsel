@@ -1150,6 +1150,36 @@ fn same_bytes_and_utf8_valid_avx2_and_sse2_decode_and_match_scalar() -> Result[(
         let equal_m = result.unwrap(native.equal_bytes_member(direct.FIRST_RUNTIME + 74, closed))
         let utf8_m = result.unwrap(native.utf8_valid_member(closed))
         assert(x86_needs(same_m) == 0 && x86_needs(equal_m) == 0 && x86_needs(utf8_m) == 0)
+        let Ok(utf8_insns) = direct_check.decode(utf8_m.bytes) else {
+            fail("undecodable utf8_valid member")
+        }
+        let mut vpshufb_count = 0u64
+        let mut has_vptest = false
+        let mut has_vperm2i128 = false
+        let mut has_vpalignr = false
+        for insn in utf8_insns {
+            let at = insn.at
+            if utf8_m.bytes[at] == 0xC4 {
+                let mm = utf8_m.bytes[at + 1] & 31
+                let pp = utf8_m.bytes[at + 2] & 3
+                let l = (utf8_m.bytes[at + 2] >> 2) & 1
+                let vop = utf8_m.bytes[at + 3]
+                if mm == 2 && pp == 1 && l == 1 && vop == 0x00 {
+                    vpshufb_count += 1
+                } else if mm == 2 && pp == 1 && l == 1 && vop == 0x17 {
+                    has_vptest = true
+                } else if mm == 3 && pp == 1 && l == 1 && vop == 0x46 {
+                    has_vperm2i128 = true
+                } else if mm == 3 && pp == 1 && l == 1 && vop == 0x0F {
+                    has_vpalignr = true
+                }
+            }
+        }
+        if closed {
+            assert(vpshufb_count == 0 && !has_vptest && !has_vperm2i128 && !has_vpalignr)
+        } else {
+            assert(vpshufb_count == 3 && has_vptest && has_vperm2i128 && has_vpalignr)
+        }
         for mem in [same_m, equal_m, utf8_m] {
             let Ok(insns) = direct_check.decode(mem.bytes) else {
                 fail("undecodable runtime member")
@@ -1338,6 +1368,723 @@ fn same_bytes_and_utf8_valid_avx2_and_sse2_decode_and_match_scalar() -> Result[(
         }
     }
     assert(eq_wide)
+    Ok(())
+}
+
+fn utf8_ref_valid(data: Bytes) -> bool {
+    let n = list.len(data)
+    let mut i = 0u64
+    while i < n {
+        let b0 = data[i]
+        if b0 < 0x80 {
+            i += 1
+        } else if b0 >= 0xC2 && b0 <= 0xDF {
+            if i + 1 >= n || (data[i + 1] & 0xC0) != 0x80 {
+                return false
+            }
+            i += 2
+        } else if b0 == 0xE0 {
+            if i + 2 >= n
+                || data[i + 1] < 0xA0
+                || data[i + 1] > 0xBF
+                || (data[i + 2] & 0xC0) != 0x80 {
+                return false
+            }
+            i += 3
+        } else if b0 >= 0xE1 && b0 <= 0xEC || b0 >= 0xEE && b0 <= 0xEF {
+            if i + 2 >= n || (data[i + 1] & 0xC0) != 0x80 || (data[i + 2] & 0xC0) != 0x80 {
+                return false
+            }
+            i += 3
+        } else if b0 == 0xED {
+            if i + 2 >= n
+                || data[i + 1] < 0x80
+                || data[i + 1] > 0x9F
+                || (data[i + 2] & 0xC0) != 0x80 {
+                return false
+            }
+            i += 3
+        } else if b0 == 0xF0 {
+            if i + 3 >= n
+                || data[i + 1] < 0x90
+                || data[i + 1] > 0xBF
+                || (data[i + 2] & 0xC0) != 0x80
+                || (data[i + 3] & 0xC0) != 0x80 {
+                return false
+            }
+            i += 4
+        } else if b0 >= 0xF1 && b0 <= 0xF3 {
+            if i + 3 >= n
+                || (data[i + 1] & 0xC0) != 0x80
+                || (data[i + 2] & 0xC0) != 0x80
+                || (data[i + 3] & 0xC0) != 0x80 {
+                return false
+            }
+            i += 4
+        } else if b0 == 0xF4 {
+            if i + 3 >= n
+                || data[i + 1] < 0x80
+                || data[i + 1] > 0x8F
+                || (data[i + 2] & 0xC0) != 0x80
+                || (data[i + 3] & 0xC0) != 0x80 {
+                return false
+            }
+            i += 4
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+fn utf8_read(mem: Bytes, off: u64, n: u64, probe: u64, addr: u64, width: u64) -> u64 {
+    if addr == native.AVX2_PROBE {
+        assert(width == 4 && probe != 0)
+        return probe
+    }
+    if addr == MOVE_BASE {
+        return MOVE_BASE + 0x1000 + off
+    }
+    if addr == MOVE_BASE + 8 {
+        return n
+    }
+    let mut v = 0u64
+    for k in 0u64 .. width {
+        let at = addr - (MOVE_BASE + 0x1000) + k
+        assert(at >= off && at < off + n, "utf8_valid out-of-bounds read")
+        v = v | (int.widen(mem[at]) << (8 * k))
+    }
+    v
+}
+
+fn utf8_exec(code: Bytes, base_entry: u64, data: Bytes, probe: u64) -> (bool, bool) {
+    let n = list.len(data)
+    let mut mem: Bytes = [0xA5, 0x5A, 0x3C]
+    let off = list.len(mem)
+    for b in view data {
+        list.push(mut mem, b)
+    }
+    list.push(mut mem, 0xEE)
+    list.push(mut mem, 0xDD)
+    list.push(mut mem, 0xCC)
+    let mut regs: List[u64] = list.new()
+    for r in 0u64 .. 16 {
+        list.push(mut regs, copy_reg_start(r))
+    }
+    let kept = clone(regs)
+    regs[int.widen(machine.RDI)] = MOVE_BASE
+    let mut vecs: List[u8] = [0u8; 512]
+    let mut dirty = false
+    let mut saw_mixed = false
+    let mut zero = false
+    let mut below = false
+    let mut pc = 0u64
+    for _ in 0u64 .. 100000 {
+        if pc == base_entry {
+            assert(!dirty)
+            let start = MOVE_BASE + 0x1000 + off
+            let end = start + n
+            let cur = regs[int.widen(machine.RSI)]
+            let rem = regs[int.widen(machine.RCX)]
+            assert(regs[int.widen(machine.RDI)] == end)
+            assert(cur >= start && cur <= end && rem == end - cur)
+            let done = cur - start
+            assert(
+                utf8_ref_valid(clone(list.slice(data, 0, done))),
+                "avx2 handoff skipped invalid prefix or split character",
+            )
+            for r in [3u64, 4u64, 5u64, 12u64, 13u64, 14u64, 15u64] {
+                assert(regs[r] == kept[r])
+            }
+            return (utf8_ref_valid(clone(list.slice(data, done, n))), saw_mixed)
+        }
+        if code[pc] == 0xC5 {
+            let b1 = code[pc + 1]
+            let op = code[pc + 2]
+            if b1 == 0xF8 && op == 0x77 {
+                dirty = false
+                pc += 3
+                continue
+            }
+            assert(probe == 3)
+            let r_hi: u64 = int.widen(((~b1) >> 7) & 1) << 3
+            let vvvv: u64 = int.widen((~(b1 >> 3)) & 15)
+            let l = (b1 >> 2) & 1
+            if l != 0 {
+                dirty = true
+            }
+            let m = code[pc + 3]
+            let dst: u64 = int.widen((m >> 3) & 7) | r_hi
+            let rm: u64 = int.widen(m & 7)
+            if op == 0x6F && m >> 6 != 3 {
+                let (reg, addr, len) = copy_operand(code, pc + 3, 0, regs)
+                let d = reg | r_hi
+                for k in 0u64 .. 32 {
+                    vecs[32 * d + k] = int.truncate(utf8_read(mem, off, n, probe, addr + k, 1))
+                }
+                pc += 3 + len
+            } else if op == 0x6F {
+                for k in 0u64 .. 32 {
+                    vecs[32 * dst + k] = vecs[32 * rm + k]
+                }
+                pc += 4
+            } else if op == 0xEB && m >> 6 != 3 {
+                let (reg, addr, len) = copy_operand(code, pc + 3, 0, regs)
+                let d = reg | r_hi
+                for k in 0u64 .. 32 {
+                    let rhs: u8 = int.truncate(utf8_read(mem, off, n, probe, addr + k, 1))
+                    vecs[32 * d + k] = vecs[32 * vvvv + k] | rhs
+                }
+                pc += 3 + len
+            } else if op == 0xEB {
+                for k in 0u64 .. 32 {
+                    vecs[32 * dst + k] = vecs[32 * vvvv + k] | vecs[32 * rm + k]
+                }
+                pc += 4
+            } else if op == 0xDB {
+                for k in 0u64 .. 32 {
+                    vecs[32 * dst + k] = vecs[32 * vvvv + k] & vecs[32 * rm + k]
+                }
+                pc += 4
+            } else if op == 0xEF {
+                for k in 0u64 .. 32 {
+                    vecs[32 * dst + k] = vecs[32 * vvvv + k] ^ vecs[32 * rm + k]
+                }
+                pc += 4
+            } else if op == 0xD8 {
+                for k in 0u64 .. 32 {
+                    let a = vecs[32 * vvvv + k]
+                    let b = vecs[32 * rm + k]
+                    vecs[32 * dst + k] = if a > b {
+                        a - b
+                    } else {
+                        0
+                    }
+                }
+                pc += 4
+            } else if op == 0xD7 {
+                let mut bits = 0u64
+                for k in 0u64 .. 32 {
+                    if (vecs[32 * rm + k] & 0x80) != 0 {
+                        bits = bits | (1u64 << k)
+                    }
+                }
+                regs[dst] = bits
+                pc += 4
+            } else if op == 0x6E {
+                let val = regs[rm] & 0xFFFFFFFF
+                for k in 0u64 .. 32 {
+                    vecs[32 * dst + k] = if k < 4 {
+                        int.truncate(val >> (8 * k))
+                    } else {
+                        0
+                    }
+                }
+                pc += 4
+            } else if op == 0x6C {
+                let mut tmp: List[u8] = [0u8; 32]
+                for k in 0u64 .. 8 {
+                    tmp[k] = vecs[32 * vvvv + k]
+                    tmp[8 + k] = vecs[32 * rm + k]
+                }
+                for k in 0u64 .. 32 {
+                    vecs[32 * dst + k] = tmp[k]
+                }
+                pc += 4
+            } else if op == 0x71 {
+                assert(((m >> 3) & 7) == 2)
+                let sh: u64 = int.widen(code[pc + 4])
+                for w in 0u64 .. 16 {
+                    let lo: u64 = int.widen(vecs[32 * rm + 2 * w])
+                    let hi: u64 = int.widen(vecs[32 * rm + 2 * w + 1])
+                    let res = (lo | (hi << 8)) >> sh
+                    vecs[32 * vvvv + 2 * w] = int.truncate(res & 0xFF)
+                    vecs[32 * vvvv + 2 * w + 1] = int.truncate((res >> 8) & 0xFF)
+                }
+                pc += 5
+            } else {
+                fail("unexpected 2-byte VEX op \(op)")
+            }
+            continue
+        }
+        if code[pc] == 0xC4 {
+            assert(probe == 3)
+            let b1 = code[pc + 1]
+            let b2 = code[pc + 2]
+            let op = code[pc + 3]
+            let m = code[pc + 4]
+            assert(m >> 6 == 3)
+            let r_hi: u64 = int.widen(((~b1) >> 7) & 1) << 3
+            let b_hi: u64 = int.widen(((~b1) >> 5) & 1) << 3
+            let mm = b1 & 31
+            let w_bit = (b2 >> 7) & 1
+            let vvvv: u64 = int.widen((~(b2 >> 3)) & 15)
+            let l = (b2 >> 2) & 1
+            if l != 0 {
+                dirty = true
+            }
+            let dst: u64 = int.widen((m >> 3) & 7) | r_hi
+            let rm: u64 = int.widen(m & 7) | b_hi
+            if mm == 1 && op == 0x6E {
+                let nbytes = if w_bit != 0 {
+                    8u64
+                } else {
+                    4u64
+                }
+                let val = regs[rm]
+                for k in 0u64 .. 32 {
+                    vecs[32 * dst + k] = if k < nbytes {
+                        int.truncate(val >> (8 * k))
+                    } else {
+                        0
+                    }
+                }
+                pc += 5
+            } else if mm == 1 && op == 0xDB {
+                for k in 0u64 .. 32 {
+                    vecs[32 * dst + k] = vecs[32 * vvvv + k] & vecs[32 * rm + k]
+                }
+                pc += 5
+            } else if mm == 1 && op == 0xD8 {
+                for k in 0u64 .. 32 {
+                    let a = vecs[32 * vvvv + k]
+                    let b = vecs[32 * rm + k]
+                    vecs[32 * dst + k] = if a > b {
+                        a - b
+                    } else {
+                        0
+                    }
+                }
+                pc += 5
+            } else if mm == 1 && op == 0x64 {
+                for k in 0u64 .. 32 {
+                    let a: i8 = int.truncate(vecs[32 * vvvv + k])
+                    let b: i8 = int.truncate(vecs[32 * rm + k])
+                    vecs[32 * dst + k] = if a > b {
+                        0xFF
+                    } else {
+                        0
+                    }
+                }
+                pc += 5
+            } else if mm == 1 && op == 0xEF {
+                for k in 0u64 .. 32 {
+                    vecs[32 * dst + k] = vecs[32 * vvvv + k] ^ vecs[32 * rm + k]
+                }
+                pc += 5
+            } else if mm == 2 && op == 0x00 {
+                saw_mixed = true
+                let mut tmp: List[u8] = [0u8; 32]
+                for lane in [0u64, 16u64] {
+                    for k in 0u64 .. 16 {
+                        let idx = vecs[32 * rm + lane + k]
+                        tmp[lane + k] = if (idx & 0x80) != 0 {
+                            0
+                        } else {
+                            vecs[32 * vvvv + lane + int.widen(idx & 15)]
+                        }
+                    }
+                }
+                for k in 0u64 .. 32 {
+                    vecs[32 * dst + k] = tmp[k]
+                }
+                pc += 5
+            } else if mm == 2 && op == 0x78 {
+                let b = vecs[32 * rm]
+                for k in 0u64 .. 32 {
+                    vecs[32 * dst + k] = b
+                }
+                pc += 5
+            } else if mm == 2 && op == 0x17 {
+                let mut any = false
+                for k in 0u64 .. 32 {
+                    if (vecs[32 * dst + k] & vecs[32 * rm + k]) != 0 {
+                        any = true
+                    }
+                }
+                zero = !any
+                pc += 5
+            } else if mm == 3 && op == 0x38 {
+                let imm = code[pc + 5]
+                assert(imm == 1)
+                let mut tmp: List[u8] = [0u8; 32]
+                for k in 0u64 .. 16 {
+                    tmp[k] = vecs[32 * vvvv + k]
+                    tmp[16 + k] = vecs[32 * rm + k]
+                }
+                for k in 0u64 .. 32 {
+                    vecs[32 * dst + k] = tmp[k]
+                }
+                pc += 6
+            } else if mm == 3 && op == 0x46 {
+                let imm = code[pc + 5]
+                assert(imm == 0x21)
+                let mut tmp: List[u8] = [0u8; 32]
+                for k in 0u64 .. 16 {
+                    tmp[k] = vecs[32 * vvvv + 16 + k]
+                    tmp[16 + k] = vecs[32 * rm + k]
+                }
+                for k in 0u64 .. 32 {
+                    vecs[32 * dst + k] = tmp[k]
+                }
+                pc += 6
+            } else if mm == 3 && op == 0x0F {
+                let imm: u64 = int.widen(code[pc + 5])
+                let mut tmp: List[u8] = [0u8; 32]
+                for lane in [0u64, 16u64] {
+                    for k in 0u64 .. 16 {
+                        let pos = imm + k
+                        tmp[lane + k] = if pos < 16 {
+                            vecs[32 * rm + lane + pos]
+                        } else if pos < 32 {
+                            vecs[32 * vvvv + lane + (pos - 16)]
+                        } else {
+                            0
+                        }
+                    }
+                }
+                for k in 0u64 .. 32 {
+                    vecs[32 * dst + k] = tmp[k]
+                }
+                pc += 6
+            } else {
+                fail("unexpected 3-byte VEX mm=\(mm) op=\(op)")
+            }
+            continue
+        }
+        let mut rex = 0u8
+        if code[pc] >> 4 == 4 {
+            rex = code[pc]
+            pc += 1
+        }
+        let (width, mask) = if rex & 8 != 0 {
+            (8u64, 0xFFFFFFFFFFFFFFFFu64)
+        } else {
+            (4, 0xFFFFFFFF)
+        }
+        let op = code[pc]
+        pc += 1
+        let long = op == 0x0F && code[pc] >> 4 == 8
+        if op == 0xC3 {
+            assert(!dirty && regs[2] == 0 && (regs[0] == 0 || regs[0] == 1))
+            for r in [3u64, 4u64, 5u64, 12u64, 13u64, 14u64, 15u64] {
+                assert(regs[r] == kept[r])
+            }
+            return (regs[0] == 1, saw_mixed)
+        } else if op == 0xE9 || op == 0xEB || long || op >> 4 == 7 {
+            let which = if long {
+                pc += 1
+                code[pc - 1] & 15
+            } else {
+                op & 15
+            }
+            let taken = op == 0xE9
+                || op == 0xEB
+                || (
+                    match which {
+                        2 => below,
+                        3 => !below,
+                        4 => zero,
+                        5 => !zero,
+                        6 => below || zero,
+                        7 => !below && !zero,
+                        _ => fail("unexpected branch \(which)")
+                    }
+                )
+            let (d, len) = if op == 0xE9 || long {
+                (int.widen::[i32, i64](list.word_le(code, pc)), 4u64)
+            } else {
+                (int.widen::[i8, i64](int.truncate(code[pc])), 1)
+            }
+            pc += len
+            if taken {
+                pc = int.narrow(int.narrow::[u64, i64](pc) + d)
+            }
+        } else if op >> 3 == 0xB8 >> 3 {
+            let dst: u64 = int.widen(op & 7 | (rex & 1) << 3)
+            if width == 8 {
+                regs[dst] = list.word_le::[u64](code, pc)
+                pc += 8
+            } else {
+                regs[dst] = int.widen(list.word_le::[u32](code, pc))
+                pc += 4
+            }
+        } else if op == 0x0F && code[pc] == 0x94 {
+            assert(code[pc + 1] == 0xC0)
+            regs[0] = (regs[0] & ~255u64)
+                | if zero {
+                    1u64
+                } else {
+                    0u64
+                }
+            pc += 2
+        } else if op == 0x0F && code[pc] == 0xB6 && code[pc + 1] == 0xC0 {
+            regs[0] = regs[0] & 255
+            pc += 2
+        } else if op == 0x0F && code[pc] == 0xB6 {
+            pc += 1
+            let (reg, addr, len) = copy_operand(code, pc, rex, regs)
+            pc += len
+            regs[reg] = utf8_read(mem, off, n, probe, addr, 1)
+        } else if op == 0x8D || op == 0x8B && code[pc] >> 6 != 3 {
+            let (reg, addr, len) = copy_operand(code, pc, rex, regs)
+            pc += len
+            if op == 0x8D {
+                regs[reg] = addr & mask
+            } else {
+                regs[reg] = utf8_read(mem, off, n, probe, addr, width)
+            }
+        } else {
+            let m = code[pc]
+            assert(m >> 6 == 3)
+            pc += 1
+            let r: u64 = int.widen(m & 7 | (rex & 1) << 3)
+            let s: u64 = int.widen((m >> 3) & 7 | ((rex >> 2) & 1) << 3)
+            let a = regs[r] & mask
+            let mut b = regs[s] & mask
+            let mut what = op
+            if op == 0x83 || op == 0x81 {
+                what = 8 * (m >> 3 & 7) + 1
+                if op == 0x83 {
+                    b = int.truncate(int.widen::[i8, i64](int.truncate(code[pc]))) & mask
+                    pc += 1
+                } else {
+                    b = int.widen(list.word_le::[u32](code, pc)) & mask
+                    pc += 4
+                }
+            }
+            let (v, keep) = match what {
+                0x01 => (int.wrapping_add(a, b) & mask, true),
+                0x21 => (a & b, true),
+                0x29 => (int.wrapping_sub(a, b) & mask, true),
+                0x39 => (int.wrapping_sub(a, b) & mask, false),
+                0x31 => (a ^ b, true),
+                0x85 => (a & b, false),
+                0x89 => (b, true),
+                _ => fail("unexpected utf8 scalar op \(op) what=\(what) at \(pc)")
+            }
+            if keep {
+                regs[r] = v
+            }
+            if what != 0x89 {
+                zero = v == 0
+                below = (what == 0x29 || what == 0x39) && a < b
+            }
+        }
+    }
+    fail("utf8_valid did not terminate")
+}
+
+fn push_bytes_slice(mut out: Bytes, src: Bytes) {
+    for b in view src {
+        list.push(mut out, b)
+    }
+}
+
+@test
+fn utf8_valid_avx2_keiser_lemire_matches_reference_at_all_boundaries() -> Result[(), ()] {
+    let m = result.unwrap(native.utf8_valid_member(false))
+    // Prologue: 11 bytes + cmp rcx, 0x3f; ja rel32 (10 bytes) => base_entry at 21.
+    assert(m.bytes[15] == 0x0F && m.bytes[16] == 0x87)
+    let base_entry = 21u64
+    let mut saw_mixed = false
+
+    // 1. Pure ASCII across short, threshold (64), multiple-of-32/64, and tail lengths.
+    let ascii_lens: List[u64] = [0, 1, 7, 31, 32, 63, 64, 65, 95, 96, 97, 127, 128, 129, 192, 256]
+    for n in ascii_lens {
+        let mut buf: Bytes = list.new()
+        for k in 0u64 .. n {
+            list.push(mut buf, int.truncate(32 + (k % 95)))
+        }
+        let (got, _) = utf8_exec(m.bytes, base_entry, buf, 3)
+        assert(got)
+    }
+
+    // 2. Valid boundary codepoints (U+0000, U+007F, U+0080, U+07FF, U+0800, U+D7FF,
+    //    U+E000, U+FFFF, U+10000, U+10FFFF) shifted across every alignment modulo 32 and
+    //    every split across internal 32B boundaries AND the final AVX2-to-tail boundary.
+    let valid_atoms: List[
+        Bytes,
+    ] = [
+        b"\x00",
+        b"\x7f",
+        b"\xc2\x80",
+        b"\xdf\xbf",
+        b"\xe0\xa0\x80",
+        b"\xed\x9f\xbf",
+        b"\xee\x80\x80",
+        b"\xef\xbf\xbf",
+        b"\xf0\x90\x80\x80",
+        b"\xf4\x8f\xbf\xbf",
+    ]
+    let mixed_totals: List[u64] = [64, 65, 66, 67, 95, 96, 97, 98, 99, 127, 128, 129, 130, 131]
+    for pad in 0u64 .. 8 {
+        let mut mixed: Bytes = list.new()
+        for _ in 0u64 .. pad {
+            list.push(mut mixed, 97)
+        }
+        for rep in 0u64 .. 8 {
+            for atom in view valid_atoms {
+                push_bytes_slice(mut mixed, clone(atom))
+            }
+            if rep == 3 {
+                list.push(mut mixed, 32)
+            }
+        }
+        for total in view mixed_totals {
+            let prefix = clone(list.slice(mixed, 0, total))
+            let want = utf8_ref_valid(prefix)
+            let (got, used_mixed) = utf8_exec(m.bytes, base_entry, prefix, 3)
+            assert(got == want, "valid/truncated prefix mismatch pad=\(pad) total=\(total)")
+            saw_mixed = saw_mixed || used_mixed
+        }
+    }
+
+    // 3. Pure-ASCII 64-byte prefix transitioning into mixed Keiser-Lemire loop.
+    let tail_lens: List[u64] = [0, 1, 2, 3, 15, 31]
+    for tail_len in tail_lens {
+        let mut buf: Bytes = list.new()
+        for _ in 0u64 .. 64 {
+            list.push(mut buf, 65)
+        }
+        for _ in 0u64 .. 16 {
+            push_bytes_slice(mut buf, b"\xc3\xa9\xe4\xb8\xad\xf0\x9f\x98\x80")
+        }
+        for _ in 0u64 .. tail_len {
+            list.push(mut buf, 97)
+        }
+        let want = utf8_ref_valid(buf)
+        assert(want)
+        let (got, used_mixed) = utf8_exec(m.bytes, base_entry, buf, 3)
+        assert(got && used_mixed)
+    }
+
+    // 4. Split valid 2/3/4-byte characters straddling byte 96 (final AVX2 chunk -> tail)
+    //    and byte 32 / 64 (internal chunk boundaries).
+    let split_totals: List[u64] = [96, 97, 98, 99, 100, 112]
+    for (
+        seq,
+        split_at,
+    ) in [
+        (b"\xc2\x80", 95u64),
+        (b"\xe0\xa0\x80", 94u64),
+        (b"\xe0\xa0\x80", 95u64),
+        (b"\xf0\x90\x80\x80", 93u64),
+        (b"\xf0\x90\x80\x80", 94u64),
+        (b"\xf0\x90\x80\x80", 95u64),
+        (b"\xf4\x8f\xbf\xbf", 30u64),
+        (b"\xf4\x8f\xbf\xbf", 31u64),
+        (b"\xf4\x8f\xbf\xbf", 63u64),
+    ] {
+        for total in view split_totals {
+            let mut buf: Bytes = [97u8; 112]
+            buf[0] = 0xC3
+            buf[1] = 0xA9
+            for k in 0u64 .. list.len(seq) {
+                if split_at + k < total {
+                    buf[split_at + k] = seq[k]
+                }
+            }
+            let sample = clone(list.slice(buf, 0, total))
+            let want = utf8_ref_valid(sample)
+            let (got, used_mixed) = utf8_exec(m.bytes, base_entry, sample, 3)
+            assert(got == want, "split boundary mismatch at \(split_at) total=\(total)")
+            saw_mixed = saw_mixed || used_mixed
+        }
+    }
+
+    // 5. Exhaustive invalid UTF-8 sequences placed at start, internal 32B boundaries,
+    //    final 32B boundary, and EOF of both exact-32B and non-32B buffers.
+    let invalid_seqs: List[Bytes] = [
+        // Stray continuation bytes
+        b"\x80",
+        b"\x9f",
+        b"\xa0",
+        b"\xbf",
+        // Invalid lead bytes
+        b"\xc0",
+        b"\xc1",
+        b"\xf5",
+        b"\xf8",
+        b"\xfe",
+        b"\xff",
+        // Overlong 2-byte
+        b"\xc0\x80",
+        b"\xc0\xaf",
+        b"\xc1\x80",
+        b"\xc1\xbf",
+        // Overlong 3-byte
+        b"\xe0\x80\x80",
+        b"\xe0\x80\xbf",
+        b"\xe0\x9f\x80",
+        b"\xe0\x9f\xbf",
+        // Overlong 4-byte
+        b"\xf0\x80\x80\x80",
+        b"\xf0\x80\x80\xbf",
+        b"\xf0\x8f\xbf\xbf",
+        // UTF-16 surrogates (U+D800..U+DFFF)
+        b"\xed\xa0\x80",
+        b"\xed\xad\xbf",
+        b"\xed\xb0\x80",
+        b"\xed\xbf\xbf",
+        // Out of Unicode range (> U+10FFFF)
+        b"\xf4\x90\x80\x80",
+        b"\xf4\xbf\xbf\xbf",
+        b"\xf5\x80\x80\x80",
+        // Truncated before ASCII / non-continuation in body
+        b"\xc2\x41",
+        b"\xc2\xc2",
+        b"\xe2\x41\x80",
+        b"\xe2\x82\x41",
+        b"\xe2\x82\xc2",
+        b"\xf0\x41\x80\x80",
+        b"\xf0\x90\x41\x80",
+        b"\xf0\x90\x80\x41",
+        b"\xf0\x90\x80\xc2",
+        // Extra trailing continuation byte
+        b"\xc2\x80\x80",
+        b"\xe2\x82\xac\x80",
+        b"\xf0\x9f\x98\x80\x80",
+    ]
+    let invalid_totals: List[u64] = [96, 97, 100, 128]
+    for total in invalid_totals {
+        let positions: List[
+            u64,
+        ] = [0, 29, 30, 31, 32, 62, 63, 64, total - 4, total - 3, total - 2, total - 1]
+        for pos in positions {
+            for bad in view invalid_seqs {
+                let mut buf: Bytes = list.new()
+                for _ in 0u64 .. total {
+                    list.push(mut buf, 97)
+                }
+                // Force entry into mixed AVX2 path unless pos == 0 already puts non-ASCII at 0.
+                if pos > 4 {
+                    buf[0] = 0xC3
+                    buf[1] = 0xA9
+                }
+                for k in 0u64 .. list.len(bad) {
+                    if pos + k < total {
+                        buf[pos + k] = bad[k]
+                    }
+                }
+                let want = utf8_ref_valid(buf)
+                if pos + list.len(bad) <= total {
+                    assert(!want)
+                }
+                let (got, _) = utf8_exec(m.bytes, base_entry, buf, 3)
+                assert(got == want, "utf8 mismatch at pos=\(pos) total=\(total)")
+            }
+        }
+    }
+
+    // 6. Probe fallback (probe == 1) hands straight off to base_entry cleanly.
+    let mut mixed64: Bytes = list.new()
+    for _ in 0u64 .. 32 {
+        push_bytes_slice(mut mixed64, b"\xc3\xa9")
+    }
+    let (got_fallback, used_mixed_fallback) = utf8_exec(m.bytes, base_entry, mixed64, 1)
+    assert(got_fallback && !used_mixed_fallback)
+    assert(saw_mixed)
     Ok(())
 }
 
