@@ -4897,13 +4897,15 @@ fn shift_slot_groups(mut groups: List[(u32, u32)], elim_ranges: List[(u64, u64)]
     groups = take kept
 }
 
-// A list push of an element that a call builds. `block` calls it and checks for room, `fits`
+// A list push of an element that a call builds or a copy fills. The words a copy needs start at
+// `start`, and a call starts at itself. `block` calls it and checks for room, `fits`
 // takes the element past the last one, `grows` reserves one, and `join` starts by storing the
 // `stores` words of the element at `element`. For a list that may still have the shared header,
 // `grows` branches to `first` or `again`, which meet in `met`: otherwise all are `grows`. The call returns through the `words` slots from
 // `low`, and word `k` of its result is word `offset + k` of the element.
 type PushPlan: plain {
     block: u64,
+    start: u64,
     call: u64,
     fits: u64,
     grows: u64,
@@ -5017,7 +5019,57 @@ fn growth_arms(b: ir.Body, grows: u64) -> Option[(u64, u64, u64)] {
     Some((first, again, int.widen(met.id)))
 }
 
-fn push_at(b: ir.Body, widths: List[u64], t: u64) -> Option[PushPlan] {
+// What fills the `words` slots up to `top` that a push reads, from instruction `start`.
+type PushSource: plain {
+    start: u64,
+    top: u64,
+    words: u64
+}
+
+fn push_source(
+    b: ir.Body,
+    widths: List[u64],
+    defs: List[u64],
+    counts: List[u64],
+    lo: u64,
+    k: u64,
+) -> Option[PushSource] {
+    let ir.Call(call: id) = b.insts[k] else {
+        return None
+    }
+    let row = b.calls[int.widen(id.id)]
+    if let ir.Direct(_) = row.callee {
+        let words = widths[int.widen(id.id)]
+        if words < 3 || row.results.len != 0 || row.args.len == 0 {
+            return None
+        }
+        let ir.ByAddress(home) = b.args[int.widen(row.args.start)] else {
+            return None
+        }
+        return Some(PushSource(start: k, top: int.widen(addr_slot(b, home)?), words: words))
+    }
+    let (to, from, words) = moved_words(b, defs, k)?
+    let dst = located(b, defs, to)?
+    if words < 3
+        || k < lo + 5
+        || row.fail != None
+        || b.insts[k - 5] != ir.Place(address: dst, fail: None)
+        || defs[ir.value_name(to)] != k - 3
+        || defs[ir.value_name(from)] != k - 2
+        || counts[ir.value_name(to)] != 1
+        || counts[int.widen::[u32, u64](b.values) + int.widen(dst.id)] != 1 {
+        return None
+    }
+    Some(PushSource(start: k - 5, top: int.widen(addr_slot(b, dst)?), words: words))
+}
+
+fn push_at(
+    b: ir.Body,
+    widths: List[u64],
+    defs: List[u64],
+    counts: List[u64],
+    t: u64,
+) -> Option[PushPlan] {
     let ir.Branch(yes: y, no: n, ..) = b.blocks[t].term else {
         return None
     }
@@ -5038,21 +5090,11 @@ fn push_at(b: ir.Body, widths: List[u64], t: u64) -> Option[PushPlan] {
         return None
     }
     k -= 1
-    let ir.Call(call: id) = b.insts[k] else {
-        return None
-    }
-    let words = widths[int.widen(id.id)]
-    let row = b.calls[int.widen(id.id)]
-    let ir.Direct(_) = row.callee else {
-        return None
-    }
-    if words < 3 || row.results.len != 0 || row.args.len == 0 {
-        return None
-    }
-    let ir.ByAddress(home) = b.args[int.widen(row.args.start)] else {
-        return None
-    }
-    let top: u64 = int.widen(addr_slot(b, home)?)
+    let PushSource(
+        start: start,
+        top: top,
+        words: words,
+    ) = push_source(b, widths, defs, counts, lo, k)?
     if top + 1 < words {
         return None
     }
@@ -5203,6 +5245,7 @@ fn push_at(b: ir.Body, widths: List[u64], t: u64) -> Option[PushPlan] {
     }
     Some(PushPlan(
         block: t,
+        start: start,
         call: k,
         fits: fits,
         grows: grows,
@@ -5333,6 +5376,10 @@ fn leaves_list(
 ) -> bool {
     let ir.Call(call: id) = b.insts[plan.call] else {
         return false
+    }
+    // A copy writes only the slots it fills.
+    if plan.start != plan.call {
+        return true
     }
     let ir.Direct(f) = b.calls[int.widen(id.id)].callee else {
         return false
@@ -5475,6 +5522,11 @@ fn push_plans_private(b: ir.Body, plans: List[PushPlan], preds: List[List[u64]])
             home[s] = q
         }
         ir.clear(mut defs)
+        if plan.start != plan.call {
+            for k in [plan.start, plan.start + 2] {
+                ir.operands(b, b.insts[k], mut uses, mut defs)
+            }
+        }
         for k in plan.call + 1 .. ir.end(b.blocks[plan.block].insts) {
             ir.operands(b, b.insts[k], mut uses, mut defs)
         }
@@ -5519,7 +5571,7 @@ fn push_plans_private(b: ir.Body, plans: List[PushPlan], preds: List[List[u64]])
                         || t == plan.first
                         || t == plan.again
                         || t == plan.met
-                        || t == plan.block && k > plan.call
+                        || t == plan.block && k > plan.start
                         || t == plan.join && k < start + 2 * plan.stores
                     if !inside {
                         kept[q] = false
@@ -5528,7 +5580,9 @@ fn push_plans_private(b: ir.Body, plans: List[PushPlan], preds: List[List[u64]])
                 if u >= nv && slots[u - nv] != NO_INDEX {
                     let q = slots[u - nv]
                     let plan = plans[q]
-                    let inside = t == plan.block && k >= plan.call && !last
+                    let inside = t == plan.block
+                        && (k >= plan.call || k == plan.start || k == plan.start + 2)
+                        && !last
                     if !inside && !only_fails_from(preds, t, plan.grows, plan.join) {
                         kept[q] = false
                     }
@@ -5653,6 +5707,9 @@ fn no_parts() -> PushParts {
 // returns into the element past the last one and the push only counts it: until then no one
 // can see that element, so a failure in `f` leaves the list as it was. A full list still
 // calls `f` first and grows after it, so the order of the two and every step stay the same.
+//
+// A wide field copied from elsewhere goes the same way. A full list still takes the copy
+// before it grows, since growing may free the elements the field is copied from.
 fn build_pushed_in_place(
     m: source.syntax.Module,
     c: check.Checked,
@@ -5660,7 +5717,7 @@ fn build_pushed_in_place(
     mut b: ir.Body,
     mut results: List[(u32, u64)],
 ) -> Result[(), ir.Invalid] {
-    if list.is_empty(results)
+    if list.is_empty(results) && !string.contains(b.spelling, "move_bytes")
         || !list.is_empty(b.slot_words)
         || !string.contains(b.spelling, "list_reserve") {
         return Ok(())
@@ -5672,9 +5729,11 @@ fn build_pushed_in_place(
             widths[int.widen(id)] = n
         }
     }
+    let defs = move_defs(b)
+    let counts = use_counts(b)
     let mut found: List[PushPlan] = []
     for t in 0u64 .. list.len(b.blocks) {
-        if let Some(plan) = push_at(b, widths, t) {
+        if let Some(plan) = push_at(b, widths, defs, counts, t) {
             if leaves_list(m, c, mut p, b, plan) {
                 ir.push(mut found, plan)
             }
@@ -5728,7 +5787,17 @@ fn build_pushed_in_place(
             continue
         }
 
+        let copies = plan.start != plan.call
         let mut grown = no_parts()
+        let mut room = no_parts()
+        // Both ways copy from the same place. Only a full list names the slots.
+        for k in plan.start .. plan.call {
+            if k == plan.start || k == plan.start + 2 {
+                push_part(mut grown, b, b.insts[k], k)
+            } else {
+                push_part(mut room, b, b.insts[k], k)
+            }
+        }
         for k in plan.call .. end {
             push_part(mut grown, b, b.insts[k], k)
         }
@@ -5737,7 +5806,6 @@ fn build_pushed_in_place(
         }
 
         let mut landed = no_parts()
-        let mut room = no_parts()
         for k in plan.call + 1 .. end {
             if early[k - plan.call] {
                 let inst = copy_push_inst(mut b, mut names, b.insts[k])
@@ -5769,7 +5837,14 @@ fn build_pushed_in_place(
         push_part(mut fast, b, ir.Place(address: into, fail: None), plan.call)
         let row = b.calls[int.widen(id.id)]
         let args = ir.Range(start: ir.narrow(list.len(b.args)), len: row.args.len)
-        ir.push(mut b.args, ir.ByAddress(into))
+        if copies {
+            let to = ir.ValueId(id: b.values)
+            b.values += 1
+            push_part(mut fast, b, ir.Locate(result: to, address: into), plan.call)
+            ir.push(mut b.args, ir.ByValue(to))
+        } else {
+            ir.push(mut b.args, ir.ByAddress(into))
+        }
         for i in int.widen(row.args.start) + 1 .. ir.end(row.args) {
             let arg = b.args[i]
             ir.push(mut b.args, arg)
@@ -5779,7 +5854,9 @@ fn build_pushed_in_place(
             mut b.calls,
             ir.CallRow(callee: row.callee, args: args, results: row.results, fail: row.fail),
         )
-        ir.push(mut results, (again.id, plan.words))
+        if !copies {
+            ir.push(mut results, (again.id, plan.words))
+        }
         push_part(mut fast, b, ir.Call(call: again), plan.call)
         for k in plan.call + 1 .. end {
             let slot = match b.insts[k] {
@@ -5839,7 +5916,7 @@ fn build_pushed_in_place(
         }
         b.blocks[plan.join].params = ir.Range(start: 0, len: 0)
         skip[plan.join] = 2 * plan.stores
-        cut[plan.block] = plan.call
+        cut[plan.block] = plan.start
         cut[plan.fits] = int.widen(fit.start)
         cut[plan.grows] = int.widen(grow.start)
         parts[plan.block] = Some(take room)
