@@ -10,7 +10,7 @@ type ObjectJournalCore: send {
     op_ms: u64,
     sweep: manifest.SweepCursor,
     issued_generation: u64,
-    next_pack: u64,
+    next_pack: page_layout.PackSeq,
     export_lease: Option[ObjectExportLease],
     reclaim: ReclaimWork,
     weak: Option[WeakPublisher],
@@ -106,14 +106,14 @@ pkg fn object_journal_pause(take active: ObjectJournalSession) -> ObjectJournalS
 
 fn object_journal_advance(
     mut lane: ObjectJournalSession,
-    sequence: u64,
+    sequence: store.FrameSeq,
 ) -> Result[(), store.Error] waits {
     let due = paused_deadline(lane)
     let mut candidate = history.register_head(lane.core.register)
-    let next_position = history.history_next_id(candidate.entry.seq)?
+    let next_position = pages.next_entry_seq(pages.entry_seq(candidate.entry))?
     candidate
         .entry = history.history_new_ref(
-        next_position,
+        format.FileSeq(n: next_position.n),
         numbers.claim_epoch(candidate.pair),
         lane.core.buffers.packet,
     )
@@ -125,7 +125,7 @@ fn object_journal_advance(
         lane.core.authority,
         mut lane.core.buffers,
         due,
-        scoped fn(created: u64) {
+        scoped fn(created: pages.EntrySeq) {
             if let Some(publisher) = weak_barrier {
                 weak_publish(publisher, candidate, created, sequence)
             }
@@ -175,7 +175,7 @@ fn stream_enqueue(
     mut queued: StreamQueue,
     take frame: Box[host_stream.SlotFrameNode],
     take raw: Bytes,
-    sequence: u64,
+    sequence: store.FrameSeq,
 ) {
     let mut node = take frame
     node.raw = take raw
@@ -189,10 +189,10 @@ fn object_journal_stream_send(
     input: ObjectJournalTask,
     mut queued: StreamQueue,
     mut deferred: Option[JournalMsg],
-) -> Result[(u64, u64), store.Error] {
+) -> Result[(store.FrameSeq, u64), store.Error] {
     let mut group: host_stream.SlotGroup = None
     let mut group_size = 0u64
-    let mut last_sequence = 0u64
+    let mut last_sequence = store.FrameSeq(n: 0)
     for at in 0u64 .. input.group_commits {
         if let None = queued.front {
             if let None = queued.back {
@@ -237,7 +237,7 @@ fn object_journal_stream_send(
 
 fn object_journal_stream_advance_batch(
     mut lane: ObjectJournalSession,
-    batch_seq: u64,
+    batch_seq: format.BatchSeq,
     record_commit: bool,
 ) -> Result[(), store.Error] {
     if let Some(mut link) = lane.core.stream {
@@ -246,7 +246,10 @@ fn object_journal_stream_advance_batch(
     Ok(())
 }
 
-pkg fn object_journal_stream_trim_batches(mut lane: ObjectJournalSession, from_seq: u64) {
+pkg fn object_journal_stream_trim_batches(
+    mut lane: ObjectJournalSession,
+    from_seq: format.BatchSeq,
+) {
     if let Some(mut link) = lane.core.stream {
         host_stream.slot_trim_batches(mut link, from_seq)
     }
@@ -272,8 +275,8 @@ const SKIP_FENCE_COALESCE_MAX: u64 = 64
 type JournalTurns {
     written: u64,
     deferred: Option[JournalMsg],
-    idle_position: Option[u64],
-    stream_in_flight: Option[(u64, u64)],
+    idle_position: Option[pages.EntrySeq],
+    stream_in_flight: Option[(store.FrameSeq, u64)],
     is_stalled: bool,
     stream_awaiting_fence: bool,
     stream_queued: StreamQueue,
@@ -284,9 +287,9 @@ type JournalTurns {
 // A fence can decide a prefix of a group split across stream batches.
 // Only the whole group has a known byte count.
 fn stream_ack(
-    mut flight: Option[(u64, u64)],
+    mut flight: Option[(store.FrameSeq, u64)],
     mut written: u64,
-    through: u64,
+    through: store.FrameSeq,
     fenced: bool,
     entries: u64,
 ) -> Option[ObjectAck] {
@@ -298,7 +301,7 @@ fn stream_ack(
         written += size
         return Some(ObjectJournaled(last, written, entries))
     }
-    if fenced && through != 0 {
+    if fenced && through.n != 0 {
         return Some(ObjectJournaled(through, written, entries))
     }
     None
@@ -433,7 +436,7 @@ fn journal_dispatch(
         StreamAnswer(take ack) => {
             match take ack {
                 SlotAcked(through, batch_seq) => {
-                    object_journal_stream_advance_batch(mut lane, batch_seq, through > 0)?
+                    object_journal_stream_advance_batch(mut lane, batch_seq, through.n > 0)?
                     state.is_stalled = false
                     let head = history.register_head(lane.core.register)
                     if let Some(
@@ -509,9 +512,9 @@ fn journal_dispatch(
                                 ) = match history.register_attach(lane.core.register) {
                                     Some(a) => match a.live {
                                         Some(r) => (r.from_seq, r.from_frame),
-                                        None => (0u64, 0u32),
+                                        None => (format.BatchSeq(n: 0u64), 0u32),
                                     },
-                                    None => (0u64, 0u32),
+                                    None => (format.BatchSeq(n: 0u64), 0u32),
                                 }
                                 object_journal_stream_trim_batches(mut lane, fseq)
                                 paused_report_head(mut lane, through_seq)
@@ -553,7 +556,7 @@ fn journal_dispatch(
                                         settle_id,
                                         false,
                                         0,
-                                        0,
+                                        format.BatchSeq(n: 0),
                                         0,
                                     )
                                     host_stream.slot_report(mut link, take report)
@@ -601,7 +604,7 @@ fn journal_dispatch(
         },
         IdleCheck => {
             let armed_at = replace(mut state.idle_position, None)
-            if armed_at != None && armed_at != Some(state.written) {
+            if armed_at != None && armed_at != Some(pages.EntrySeq(n: state.written)) {
                 return Ok(Some(take lane))
             }
             let due = paused_deadline(lane)
@@ -939,7 +942,7 @@ fn object_journal_loop(
                 if state.idle_position == None {
                     if let Some(timer) = input.idle {
                         if let Ok(()) = channel.try_send(timer, ()) {
-                            state.idle_position = Some(state.written)
+                            state.idle_position = Some(pages.EntrySeq(n: state.written))
                         }
                     }
                 }
@@ -1115,7 +1118,7 @@ fn report_last_batch(mut lane: ObjectJournalSession) {
 }
 
 // The head a paused lane's settle applied, reported on its slot.
-pkg fn paused_report_head(mut lane: ObjectJournalSession, obs_seq: u64) {
+pkg fn paused_report_head(mut lane: ObjectJournalSession, obs_seq: format.BatchSeq) {
     if let Some(mut link) = lane.core.stream {
         host_stream.slot_report_head(
             mut link,
@@ -1130,7 +1133,7 @@ pkg fn paused_report_head(mut lane: ObjectJournalSession, obs_seq: u64) {
 pkg fn paused_report_fenced(
     mut lane: ObjectJournalSession,
     moved_epoch: store.ClaimEpoch,
-    cutoff: Option[u64],
+    cutoff: Option[format.BatchSeq],
 ) {
     if let Some(mut link) = lane.core.stream {
         let report: host_stream.SlotReport = ReportFenced(

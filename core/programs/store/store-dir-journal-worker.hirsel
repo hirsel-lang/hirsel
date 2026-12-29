@@ -13,7 +13,7 @@ pkg type LogUnitStart: cross {
     d: Dir,
     clock: Clock,
     store: store.StoreId,
-    seq: u64,
+    seq: format.SegmentSeq,
     prev_end: u64,
     poll_ns: u64,
     group_bytes: u32,
@@ -51,11 +51,16 @@ pkg fn journal_buffers() -> Result[JournalBuffers, Capacity] {
 }
 
 // The part of a segment's END file that no later write changes.
-pkg fn journal_end_header(id: store.StoreId, seq: u64, mut raw: Bytes, mut schema_binding: Bytes) {
+pkg fn journal_end_header(
+    id: store.StoreId,
+    seq: format.SegmentSeq,
+    mut raw: Bytes,
+    mut schema_binding: Bytes,
+) {
     list.set_word_le(mut schema_binding, 0, id.hi)
     list.set_word_le(mut schema_binding, 8, id.lo)
     schema_binding[16] = 4u8
-    list.set_word_le(mut schema_binding, 17, seq)
+    list.set_word_le(mut schema_binding, 17, seq.n)
     list.set_word_le(mut schema_binding, 25, 0u64)
     list.set_word_le(mut raw, 0, 1u16)
     list.set_word_le(mut raw, 2, 1u16)
@@ -67,7 +72,7 @@ pkg fn journal_end_header(id: store.StoreId, seq: u64, mut raw: Bytes, mut schem
     raw[28] = 4u8
     list.set_word_le(mut raw, 32, id.hi)
     list.set_word_le(mut raw, 40, id.lo)
-    list.set_word_le(mut raw, 56, seq)
+    list.set_word_le(mut raw, 56, seq.n)
     let header_check = journal_fixed_check(schema_binding, raw, 0, 56)
     list.set_word_le(mut raw, 8, header_check)
     list.set_word_le(mut raw, 72, 0x0012u16)
@@ -82,7 +87,7 @@ pkg fn journal_end_header(id: store.StoreId, seq: u64, mut raw: Bytes, mut schem
 // After the initial write only the checksum and the durable offset change.
 pkg fn journal_write_end(
     id: store.StoreId,
-    seq: u64,
+    seq: format.SegmentSeq,
     end: u64,
     mut end_file: HostFile,
     mut raw: Bytes,
@@ -92,7 +97,7 @@ pkg fn journal_write_end(
     list.set_word_le(mut schema_binding, 0, id.hi)
     list.set_word_le(mut schema_binding, 8, id.lo)
     schema_binding[16] = 4u8
-    list.set_word_le(mut schema_binding, 17, seq)
+    list.set_word_le(mut schema_binding, 17, seq.n)
     list.set_word_le(mut schema_binding, 25, 72u64)
     let end_check = journal_fixed_check(schema_binding, raw, 72, 8)
     list.set_word_le(mut raw, 80, end_check)
@@ -178,13 +183,13 @@ fn journal_zero_step(
     }
 }
 
-fn sync_end(seq: u64, mut end_file: HostFile) -> Result[(), store.Error] waits {
+fn sync_end(seq: format.SegmentSeq, mut end_file: HostFile) -> Result[(), store.Error] waits {
     if prof.enabled() {
         prof.mark(
             prof.STAGE_LOG_SYNC,
             prof.EDGE_BEGIN,
             prof.ENTITY_SYNC,
-            seq,
+            seq.n,
             1u64,
             0u64,
             prof.REASON_NONE,
@@ -196,7 +201,7 @@ fn sync_end(seq: u64, mut end_file: HostFile) -> Result[(), store.Error] waits {
             prof.STAGE_LOG_SYNC,
             prof.EDGE_END,
             prof.ENTITY_SYNC,
-            seq,
+            seq.n,
             1u64,
             0u64,
             if result.is_ok(synced) {
@@ -205,7 +210,7 @@ fn sync_end(seq: u64, mut end_file: HostFile) -> Result[(), store.Error] waits {
                 prof.REASON_ABANDONED
             },
         )
-        prof.count(types.PROF_COUNTER_EXPLICIT_SYNCS, prof.ENTITY_SYNC, seq, 1u64)
+        prof.count(types.PROF_COUNTER_EXPLICIT_SYNCS, prof.ENTITY_SYNC, seq.n, 1u64)
     }
     synced
 }
@@ -217,7 +222,7 @@ type EndRequest: send + cross =
     SyncEnd
     | SyncAndStage
     | SyncAndZero(u64)
-    | Settle(u64, core.Client[DirAck], core.Client[()])
+    | Settle(format.SegmentSeq, core.Client[DirAck], core.Client[()])
 
 // Whether the flusher's next request also stages the segment after this one.
 // `Staged` holds the end of its durable zeros.
@@ -247,7 +252,7 @@ type EndSettler {
 // file. A HEADER of zeros or of no bytes with no END reads as an unfinished
 // creation, so a crash loses nothing. A refused creation leaves the work to the
 // rotation; a failed directory sync is never retried.
-fn stage_segment(d: Dir, seq: u64) -> Result[Option[HostFile], store.Error] waits {
+fn stage_segment(d: Dir, seq: format.SegmentSeq) -> Result[Option[HostFile], store.Error] waits {
     let end_path = manifest.journal_path(seq, ".end")?
     let Ok(take end_file) = host.open(d, end_path, Write) else {
         return Ok(None)
@@ -262,7 +267,7 @@ fn stage_segment(d: Dir, seq: u64) -> Result[Option[HostFile], store.Error] wait
 // never retried.
 fn zero_successor(
     d: Dir,
-    seq: u64,
+    seq: format.SegmentSeq,
     mut file: Option[HostFile],
     from: u64,
     to: u64,
@@ -283,7 +288,7 @@ fn zero_successor(
 
 fn flush_end_worker(
     d: Dir,
-    seq: u64,
+    seq: format.SegmentSeq,
     take ready: core.Client[core.Client[EndRequest]],
     take completed: core.Client[Result[(), store.Error]],
     take staged: core.Client[Result[Option[u64], store.Error]],
@@ -337,7 +342,10 @@ fn flush_end_worker(
                 break
             }
             if stage && option.is_none(failed) {
-                let answer: Result[Option[u64], store.Error] = match stage_segment(d, seq + 1) {
+                let answer: Result[
+                    Option[u64],
+                    store.Error,
+                ] = match stage_segment(d, option.unwrap(format.next_segment_seq(seq))) {
                     Ok(take made) => {
                         successor = take made
                         Ok(
@@ -359,7 +367,13 @@ fn flush_end_worker(
                 let answer: Result[
                     Option[u64],
                     store.Error,
-                ] = match zero_successor(d, seq + 1, mut next_file, zeroed, zero_to) {
+                ] = match zero_successor(
+                    d,
+                    option.unwrap(format.next_segment_seq(seq)),
+                    mut next_file,
+                    zeroed,
+                    zero_to,
+                ) {
                     Ok(reached) => {
                         zeroed = reached
                         Ok(Some(zeroed))
@@ -393,7 +407,11 @@ fn join_end_worker(take worker: Task[Result[(), store.Error]]) -> Result[(), sto
     }
 }
 
-fn start_end_flusher(tasks: Tasks, d: Dir, seq: u64) -> Result[EndFlusher, store.Error] waits {
+fn start_end_flusher(
+    tasks: Tasks,
+    d: Dir,
+    seq: format.SegmentSeq,
+) -> Result[EndFlusher, store.Error] waits {
     let (
         ready,
         waiting,
@@ -493,10 +511,14 @@ fn staged_progress(mut f: EndFlusher, wait: bool) -> Result[(), store.Error] wai
 
 // The flusher's next request. A segment file that cannot be created leaves the
 // work to the rotation.
-fn next_end_request(d: Dir, seq: u64, mut f: EndFlusher) -> Result[EndRequest, store.Error] waits {
+fn next_end_request(
+    d: Dir,
+    seq: format.SegmentSeq,
+    mut f: EndFlusher,
+) -> Result[EndRequest, store.Error] waits {
     match f.successor {
         StageDue => {
-            let path = manifest.journal_path(seq + 1, "")?
+            let path = manifest.journal_path(option.unwrap(format.next_segment_seq(seq)), "")?
             match host.open(d, path, Durable) {
                 Ok(take file) => {
                     f.next_file = Some(take file)
@@ -524,7 +546,7 @@ fn next_end_request(d: Dir, seq: u64, mut f: EndFlusher) -> Result[EndRequest, s
 
 fn request_end_sync(
     d: Dir,
-    seq: u64,
+    seq: format.SegmentSeq,
     mut end_handle: Option[HostFile],
     mut flusher: Option[EndFlusher],
     count: u64,
@@ -569,7 +591,7 @@ fn segment_staged(mut f: EndFlusher) -> Result[Option[(HostFile, u64)], store.Er
 
 fn settle_end_flusher(
     take flusher: EndFlusher,
-    next_seq: u64,
+    next_seq: format.SegmentSeq,
     acks: core.Client[DirAck],
     synced: core.Client[()],
 ) -> Result[EndSettler, store.Error] waits {
@@ -607,7 +629,11 @@ fn finish_end_settler(take settler: EndSettler) -> Result[(), store.Error] waits
     join_end_worker(take worker)
 }
 
-fn finish_end_flusher(d: Dir, seq: u64, take flusher: EndFlusher) -> Result[(), store.Error] waits {
+fn finish_end_flusher(
+    d: Dir,
+    seq: format.SegmentSeq,
+    take flusher: EndFlusher,
+) -> Result[(), store.Error] waits {
     let mut f = take flusher
     end_progress(mut f, true)?
     let EndFlusher(
@@ -622,7 +648,13 @@ fn finish_end_flusher(d: Dir, seq: u64, take flusher: EndFlusher) -> Result[(), 
         manifest.disk_io(host.close(take file))?
         // An unused successor holds no frame. A leftover reads as an unfinished creation.
         let mut name = string.new()
-        let _ = manifest.remove_numbered(d, "j-", seq + 1, true, mut name)
+        let _ = manifest.remove_numbered(
+            d,
+            "j-",
+            format.FileSeq(n: option.unwrap(format.next_segment_seq(seq)).n),
+            true,
+            mut name,
+        )
     }
     Ok(())
 }
@@ -772,11 +804,11 @@ fn seal_group_frames(
     mut active: Bytes,
     size: u64,
     id: store.StoreId,
-    seq: u64,
+    seq: format.SegmentSeq,
     file_end: u64,
     mut schema_binding: Bytes,
 ) noalloc {
-    let ctx = format.DiskContext(store: id, role: 2, seq: seq)
+    let ctx = format.DiskContext(store: id, role: 2, seq: format.FileSeq(n: seq.n))
     let mut pos = 0u64
     while pos < size limit size {
         let payload_len: u32 = list.word_le(active, pos + 4)
@@ -827,7 +859,7 @@ fn start_log_unit(tasks: Option[Tasks], take input: LogUnitStart) -> Result[(), 
         take end_file,
         needs_o1,
         deferred_sync_seq,
-    ): (Option[HostFile], Option[HostFile], bool, Option[u64]) = match input.mode {
+    ): (Option[HostFile], Option[HostFile], bool, Option[format.SegmentSeq]) = match input.mode {
         GenesisNoDirSync => match disk_new_segment_with_sync(
             input.d,
             input.clock,
@@ -991,17 +1023,17 @@ fn return_credit(returned: core.Client[()]) {
     }
 }
 
-fn log_issue(number: u64, frames: u64, size: u64, sync: u64) {
+fn log_issue(number: store.FrameSeq, frames: u64, size: u64, sync: store.FrameSeq) {
     prof.mark(
         prof.STAGE_LOG_ISSUE,
         prof.EDGE_END,
         prof.ENTITY_GROUP,
-        number,
+        number.n,
         frames,
         size,
         prof.REASON_NONE,
     )
-    prof.link(prof.ENTITY_GROUP, number, prof.ENTITY_SYNC, sync)
+    prof.link(prof.ENTITY_GROUP, number.n, prof.ENTITY_SYNC, sync.n)
 }
 
 pkg fn release_wait(ack: DirAck, edge: u64, width: u64, reason: u64) {
@@ -1010,7 +1042,7 @@ pkg fn release_wait(ack: DirAck, edge: u64, width: u64, reason: u64) {
         DirCoalesced(seq, _) => (prof.ENTITY_DURABLE_PREFIX, seq),
         DirRotated(_) | DirBroken(_) => return,
     }
-    prof.mark(prof.STAGE_RELEASE_WAIT, edge, kind, seq, width, 0u64, reason)
+    prof.mark(prof.STAGE_RELEASE_WAIT, edge, kind, seq.n, width, 0u64, reason)
 }
 
 fn send_ack(send: core.Client[DirAck], ack: DirAck) -> bool waits {
@@ -1026,10 +1058,10 @@ fn send_ack(send: core.Client[DirAck], ack: DirAck) -> bool waits {
     true
 }
 
-fn sync_deferred_segment(d: Dir, seq: u64) -> Result[(), store.Error] waits {
+fn sync_deferred_segment(d: Dir, seq: format.SegmentSeq) -> Result[(), store.Error] waits {
     let path = manifest.disk_allocation(
         scoped fn() -> Result[String, store.Error] {
-            types.capacity(manifest.disk_path("j-", seq, ""))
+            types.capacity(manifest.disk_path("j-", format.FileSeq(n: seq.n), ""))
         },
     )?
     let mut file = manifest.disk_io(host.open(d, path, Read))?
@@ -1042,7 +1074,7 @@ fn sync_deferred_segment(d: Dir, seq: u64) -> Result[(), store.Error] waits {
 fn prepare_lazy_open(
     d: Dir,
     mut needs_o1: bool,
-    mut deferred_sync_seq: Option[u64],
+    mut deferred_sync_seq: Option[format.SegmentSeq],
 ) -> Result[(), store.Error] waits {
     if let Some(deferred_seq) = replace(mut deferred_sync_seq, None) {
         sync_deferred_segment(d, deferred_seq)?
@@ -1058,11 +1090,11 @@ fn ensure_segment_open(
     d: Dir,
     clock: Clock,
     id: store.StoreId,
-    seq: u64,
+    seq: format.SegmentSeq,
     prev_end: u64,
     poll_ns: u64,
     mut needs_o1: bool,
-    mut deferred_sync_seq: Option[u64],
+    mut deferred_sync_seq: Option[format.SegmentSeq],
     mut segment_file: Option[HostFile],
     mut end_handle: Option[HostFile],
 ) -> Result[(), store.Error] waits {
@@ -1093,13 +1125,13 @@ fn log_unit_run(
     d: Dir,
     clock: Clock,
     id: store.StoreId,
-    initial_seq: u64,
+    initial_seq: format.SegmentSeq,
     initial_prev_end: u64,
     poll_ns: u64,
     take segment: Option[HostFile],
     take end_file: Option[HostFile],
     initial_needs_o1: bool,
-    initial_deferred_sync: Option[u64],
+    initial_deferred_sync: Option[format.SegmentSeq],
     group_room: u64,
     receive: Inbox[DirJournalMsg],
     send: core.Client[DirAck],
@@ -1210,9 +1242,9 @@ fn log_unit_run(
         } else {
             0u64
         }
-        let mut rotate_target: Option[(u64, u64)] = None
+        let mut rotate_target: Option[(format.SegmentSeq, u64)] = None
         let mut group_bytes = 0u64
-        let mut last_frame = 0u64
+        let mut last_frame = store.FrameSeq(n: 0u64)
         let mut frames: u64 = match next_message {
             Some(Group(_, _, _, count)) => int.widen(count),
             Some(OversizedEnd(..)) => 1u64,
@@ -1228,15 +1260,15 @@ fn log_unit_run(
                         | journal.Barrier,
                 ) => 0u64,
         }
-        let mut first_ack: Option[(u64, u64)] = None
+        let mut first_ack: Option[(store.FrameSeq, u64)] = None
         if option.is_some(trace_writer) && option.is_none(timing) {
             if let Some(Group(..))
                 | Some(GroupPart(..))
                 | Some(OversizedPart(..))
                 | Some(OversizedEnd(..)) = next_message {
                 timing = Some(WaitBatch(
-                    first: 0,
-                    last: 0,
+                    first: store.FrameSeq(n: 0),
+                    last: store.FrameSeq(n: 0),
                     bytes: 0,
                     started: host.mono_ns(clock),
                     completed: 0,
@@ -1257,7 +1289,7 @@ fn log_unit_run(
                 continue
             },
             Some(EncodeLarge(take raw, offset, compress, take reply)) => {
-                let ctx = format.DiskContext(store: id, role: 2, seq)
+                let ctx = format.DiskContext(store: id, role: 2, seq: format.FileSeq(n: seq.n))
                 if compress && compress_commit(mut zstd, raw) {
                     let mut part: Bytes = list.with_capacity(COMMIT_PART)
                     list.put_word_le(mut part, compressed_header(list.len(zstd.out)))
@@ -1347,7 +1379,7 @@ fn log_unit_run(
                         types.PROF_STAGE_LOG_DSYNC,
                         prof.EDGE_BEGIN,
                         prof.ENTITY_SYNC,
-                        last_frame,
+                        last_frame.n,
                         frames,
                         group_bytes,
                         prof.REASON_NONE,
@@ -1379,7 +1411,7 @@ fn log_unit_run(
                 if prof.enabled() {
                     types.prof_journal_seal(
                         prof.ENTITY_SYNC,
-                        last_frame,
+                        last_frame.n,
                         frames,
                         group_bytes + frames * (format.BINDING_BYTES - 8),
                     )
@@ -1387,16 +1419,21 @@ fn log_unit_run(
                         types.PROF_STAGE_LOG_DSYNC,
                         prof.EDGE_END,
                         prof.ENTITY_SYNC,
-                        last_frame,
+                        last_frame.n,
                         frames,
                         group_bytes,
                         prof.REASON_COMMIT,
                     )
-                    prof.count(types.PROF_COUNTER_DSYNC_WRITES, prof.ENTITY_SYNC, last_frame, 1u64)
+                    prof.count(
+                        types.PROF_COUNTER_DSYNC_WRITES,
+                        prof.ENTITY_SYNC,
+                        last_frame.n,
+                        1u64,
+                    )
                     prof.count(
                         types.PROF_COUNTER_IO_WORKER_JOURNAL_BYTES,
                         prof.ENTITY_SYNC,
-                        last_frame,
+                        last_frame.n,
                         group_bytes,
                     )
                 }
@@ -1447,7 +1484,7 @@ fn log_unit_run(
                         types.PROF_STAGE_LOG_DSYNC,
                         prof.EDGE_BEGIN,
                         prof.ENTITY_SYNC,
-                        number,
+                        number.n,
                         frames,
                         total_size,
                         prof.REASON_NONE,
@@ -1476,16 +1513,16 @@ fn log_unit_run(
                         types.PROF_STAGE_LOG_DSYNC,
                         prof.EDGE_END,
                         prof.ENTITY_SYNC,
-                        number,
+                        number.n,
                         frames,
                         total_size,
                         prof.REASON_COMMIT,
                     )
-                    prof.count(types.PROF_COUNTER_DSYNC_WRITES, prof.ENTITY_SYNC, number, 1u64)
+                    prof.count(types.PROF_COUNTER_DSYNC_WRITES, prof.ENTITY_SYNC, number.n, 1u64)
                     prof.count(
                         types.PROF_COUNTER_IO_WORKER_JOURNAL_BYTES,
                         prof.ENTITY_SYNC,
-                        number,
+                        number.n,
                         total_size,
                     )
                 }
@@ -1506,7 +1543,7 @@ fn log_unit_run(
         if group_bytes != 0 {
             if let Some(mut writer) = trace_writer {
                 let mut batch = option.unwrap(replace(mut timing, None))
-                batch.first = last_frame - frames + 1
+                batch.first = store.FrameSeq(n: last_frame.n - frames + 1)
                 batch.last = last_frame
                 batch.bytes = group_bytes
                 record_wait_event(writer.output, mut writer.totals, Synced(batch))
@@ -1521,13 +1558,23 @@ fn log_unit_run(
             if prof.enabled() {
                 // A shared sync belongs to both groups, but each releases its own prefix.
                 if let Some((number, _)) = first_ack {
-                    prof.link(prof.ENTITY_GROUP, number, prof.ENTITY_DURABLE_PREFIX, number)
-                    prof.link(prof.ENTITY_GROUP, last_frame, prof.ENTITY_DURABLE_PREFIX, last_frame)
+                    prof.link(prof.ENTITY_GROUP, number.n, prof.ENTITY_DURABLE_PREFIX, number.n)
+                    prof.link(
+                        prof.ENTITY_GROUP,
+                        last_frame.n,
+                        prof.ENTITY_DURABLE_PREFIX,
+                        last_frame.n,
+                    )
                 } else {
-                    prof.link(prof.ENTITY_SYNC, last_frame, prof.ENTITY_DURABLE_PREFIX, last_frame)
+                    prof.link(
+                        prof.ENTITY_SYNC,
+                        last_frame.n,
+                        prof.ENTITY_DURABLE_PREFIX,
+                        last_frame.n,
+                    )
                 }
-                prof.count(prof.COUNTER_SYNCS, prof.ENTITY_SYNC, last_frame, 1u64)
-                prof.count(prof.COUNTER_BYTES, prof.ENTITY_SYNC, last_frame, group_bytes)
+                prof.count(prof.COUNTER_SYNCS, prof.ENTITY_SYNC, last_frame.n, 1u64)
+                prof.count(prof.COUNTER_BYTES, prof.ENTITY_SYNC, last_frame.n, group_bytes)
             }
             // The group is durable. Name it before any ack, so that recovery after
             // a process death refuses damage in every acknowledged frame.
@@ -1728,7 +1775,7 @@ pkg fn disk_new_segment(
     d: Dir,
     c: Clock,
     id: store.StoreId,
-    seq: u64,
+    seq: format.SegmentSeq,
     prev_end: u64,
     poll_ns: u64,
 ) -> Result[(HostFile, HostFile), store.Error] waits {
@@ -1739,7 +1786,7 @@ pkg fn disk_new_segment_with_sync(
     d: Dir,
     c: Clock,
     id: store.StoreId,
-    seq: u64,
+    seq: format.SegmentSeq,
     prev_end: u64,
     poll_ns: u64,
     sync_dir: bool,
@@ -1753,7 +1800,7 @@ pkg fn disk_new_segment_with_sync(
                 prof.STAGE_LOG_SYNC,
                 prof.EDGE_BEGIN,
                 prof.ENTITY_SYNC,
-                seq,
+                seq.n,
                 1u64,
                 0u64,
                 prof.REASON_NONE,
@@ -1765,7 +1812,7 @@ pkg fn disk_new_segment_with_sync(
                 prof.STAGE_LOG_SYNC,
                 prof.EDGE_END,
                 prof.ENTITY_SYNC,
-                seq,
+                seq.n,
                 1u64,
                 0u64,
                 if result.is_ok(dir_synced) {
@@ -1774,7 +1821,7 @@ pkg fn disk_new_segment_with_sync(
                     prof.REASON_ABANDONED
                 },
             )
-            prof.count(types.PROF_COUNTER_EXPLICIT_SYNCS, prof.ENTITY_SYNC, seq, 1u64)
+            prof.count(types.PROF_COUNTER_EXPLICIT_SYNCS, prof.ENTITY_SYNC, seq.n, 1u64)
         }
         dir_synced?
     }
@@ -1788,7 +1835,7 @@ fn start_segment(
     d: Dir,
     c: Clock,
     id: store.StoreId,
-    seq: u64,
+    seq: format.SegmentSeq,
     prev_end: u64,
     poll_ns: u64,
     take staged: Option[HostFile],
@@ -1800,11 +1847,12 @@ fn start_segment(
         take end_bytes,
     ) = manifest.disk_allocation(
         scoped fn() -> Result[(String, String, Bytes, Bytes), store.Error] {
-            let path = types.capacity(manifest.disk_path("j-", seq, ""))?
-            let end_path = types.capacity(manifest.disk_path("j-", seq, ".end"))?
+            let path = types.capacity(manifest.disk_path("j-", format.FileSeq(n: seq.n), ""))?
+            let end_path = types
+                .capacity(manifest.disk_path("j-", format.FileSeq(n: seq.n), ".end"))?
             let header = types
                 .capacity(format.disk_header_bytes(
-                format.DiskContext(store: id, role: 2, seq: seq),
+                format.DiskContext(store: id, role: 2, seq: format.FileSeq(n: seq.n)),
                 prev_end,
                 0,
                 0,

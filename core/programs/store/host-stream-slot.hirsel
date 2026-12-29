@@ -7,7 +7,7 @@ pub type SlotMsg: cross =
     SlotAttach(u64, u64, store.ClaimEpoch, String, Client[journal.SlotAck])
     | SlotLease(SlotLeaseAsk, Client[journal.SlotAck], Client[SlotLeaseReply])
     | SlotAdmit(bool, Client[SlotLeaseReply])
-    | SlotFrame(u64, u64, Bytes)
+    | SlotFrame(u64, store.FrameSeq, Bytes)
     | SlotMore(Bytes)
     | SlotServe(Client[s3.LinkReply], Client[LinkAnswer])
     | SlotSign(SignAsk, Client[SignAnswer])
@@ -86,7 +86,7 @@ pub type SlotLeaseAsk: cross {
 // entry's epoch on this slot. `NoPark` and `LeaseLatched` hand the answer
 // client back, and the open goes on as a claim (§12.11.5).
 pub type SlotLeaseReply: cross =
-    Leased(u64, u64, s3.ETag)
+    Leased(u64, format.BatchSeq, s3.ETag)
     | NoPark(Client[journal.SlotAck])
     | LeaseLatched(store.StreamLatch, Client[journal.SlotAck])
     | Admitted
@@ -148,11 +148,11 @@ pub fn parked_head_etag(parked: ParkedHead) -> Option[s3.ETag] noalloc {
 // the slot's two report lanes (SlotReporter) so queued frames on a stalled slot
 // never block settle, cut or fence replies.
 pub type SlotReport: codec + shareable + cross =
-    ReportSettled(u32, store.StoreId, store.ClaimEpoch, u64, bool, u64, u64, u32)
-    | ReportFenced(u32, store.StoreId, store.ClaimEpoch, store.ClaimEpoch, Option[u64])
+    ReportSettled(u32, store.StoreId, store.ClaimEpoch, u64, bool, u64, format.BatchSeq, u32)
+    | ReportFenced(u32, store.StoreId, store.ClaimEpoch, store.ClaimEpoch, Option[format.BatchSeq])
     | ReportDetached(u32, store.StoreId, store.ClaimEpoch)
     | ReportParked(u32, store.StoreId, ParkedHead)
-    | ReportHead(u32, u64, u64, u64, u64, HeadRanges)
+    | ReportHead(u32, u64, u64, u64, format.BatchSeq, HeadRanges)
 
 // The doorbell item that wakes the service for its control channel.
 const STREAM_CONTROL_RING: u32 = 0xFFFFFFFF
@@ -314,8 +314,8 @@ pkg opaque type SlotLink: send {
     answers: Option[Inbox[journal.SlotAck]],
     answer_client: Option[Client[journal.SlotAck]],
     inc: u64,
-    last_batch_seq: u64,
-    last_frame_seq: u64,
+    last_batch_seq: format.BatchSeq,
+    last_frame_seq: format.BatchSeq,
     commit_batches: List[BatchSpan],
     root: String,
     max_rows: u64,
@@ -553,7 +553,7 @@ pkg fn slot_report_head(
     mut link: SlotLink,
     store: store.StoreId,
     attach: Option[format.Attach],
-    obs_seq: u64,
+    obs_seq: format.BatchSeq,
 ) {
     let ranges = stream_attach_head_ranges(attach, link.sid)
     let head = ReportHead(link.slot, store.hi, store.lo, link.inc, obs_seq, ranges)
@@ -568,7 +568,7 @@ pkg fn slot_attach(
     epoch: store.ClaimEpoch,
     place_prefix: String,
     limits: store.StoreLimits,
-) -> Result[(u64, u64), store.Error] waits {
+) -> Result[(u64, format.BatchSeq), store.Error] waits {
     check_slot_place(link.restriction, place_prefix, store)?
     if limits.frame + format.stream_batch_overhead(1) > link.max_batch_bytes {
         return Error(Stream(Bound(MaxBatchBytes)))
@@ -593,8 +593,9 @@ pkg fn slot_attach(
     match conn.receive(answers) {
         Ok(SlotGranted(inc, next_seq)) => {
             link.inc = inc
-            if next_seq > 0 && link.last_batch_seq + 1 < next_seq {
-                link.last_batch_seq = next_seq - 1
+            if next_seq.n > 0
+                && option.unwrap(format.next_batch_seq(link.last_batch_seq)) < next_seq {
+                link.last_batch_seq = format.BatchSeq(n: next_seq.n - 1)
             }
             Ok((inc, next_seq))
         },
@@ -652,8 +653,9 @@ pkg fn slot_lease(
     match conn.receive(replies) {
         Ok(Leased(inc, next_seq, tag)) => {
             link.inc = inc
-            if next_seq > 0 && link.last_batch_seq + 1 < next_seq {
-                link.last_batch_seq = next_seq - 1
+            if next_seq.n > 0
+                && option.unwrap(format.next_batch_seq(link.last_batch_seq)) < next_seq {
+                link.last_batch_seq = format.BatchSeq(n: next_seq.n - 1)
             }
             Ok(Some(tag))
         },
@@ -730,7 +732,11 @@ fn slot_sender(link: SlotLink) -> SlotSender {
 
 // Writes one unsealed frame in chunks of at most half the slot's room, and
 // rings before it waits on a full slot.
-fn slot_sender_write(s: SlotSender, raw: Bytes, sequence: u64) -> Result[(), store.Error] waits {
+fn slot_sender_write(
+    s: SlotSender,
+    raw: Bytes,
+    sequence: store.FrameSeq,
+) -> Result[(), store.Error] waits {
     let total = list.len(raw)
     let mut at = 0u64
     loop forever {
@@ -768,7 +774,11 @@ fn slot_sender_write(s: SlotSender, raw: Bytes, sequence: u64) -> Result[(), sto
 // Writes one frame and may wait on a full slot. Only open, claim and hold
 // write this way, and each then waits for the service's answer anyway; a
 // journal worker's frames go through its slot pump (`slot_send`).
-pkg fn slot_write(link: SlotLink, raw: Bytes, sequence: u64) -> Result[(), store.Error] waits {
+pkg fn slot_write(
+    link: SlotLink,
+    raw: Bytes,
+    sequence: store.FrameSeq,
+) -> Result[(), store.Error] waits {
     slot_sender_write(slot_sender(link), raw, sequence)
 }
 
@@ -789,7 +799,7 @@ pkg fn slot_pump_limit() -> u64 {
 // FIFO and the group crossing to the pump reuse it without allocating.
 pkg type SlotFrameNode: send {
     raw: Bytes,
-    sequence: u64,
+    sequence: store.FrameSeq,
     next: Option[Box[SlotFrameNode]]
 }
 
@@ -899,7 +909,7 @@ pkg fn slot_send(mut link: SlotLink, take group: SlotGroup) -> Result[(), store.
 
 // Waits for the service's decision on the frames sent through `sequence`
 // (used during open before the relay task takes `link.answers`).
-pkg fn slot_wait(mut link: SlotLink, sequence: u64) -> Result[(), store.Error] waits {
+pkg fn slot_wait(mut link: SlotLink, sequence: store.FrameSeq) -> Result[(), store.Error] waits {
     slot_ring(link)
     let Some(answers) = view link.answers else {
         return Error(format.disk_fault("slot", 0, Malformed))
@@ -1446,8 +1456,8 @@ pkg fn slot_link(slot: ServiceSlotHandle) -> Result[SlotLink, store.Error] {
         answers: Some(take answers),
         answer_client: Some(take answer_client),
         inc: 0,
-        last_batch_seq: 0,
-        last_frame_seq: 0,
+        last_batch_seq: format.BatchSeq(n: 0),
+        last_frame_seq: format.BatchSeq(n: 0),
         commit_batches: list.new(),
         root: string.from(slot.root),
         max_rows: slot.max_rows,
@@ -1655,7 +1665,7 @@ pkg fn slot_commit_batches(link: SlotLink) -> View[List[BatchSpan]] in link {
     view link.commit_batches
 }
 
-pkg fn slot_last_batch(link: SlotLink) -> u64 {
+pkg fn slot_last_batch(link: SlotLink) -> format.BatchSeq {
     link.last_batch_seq
 }
 
@@ -1666,7 +1676,7 @@ pkg fn slot_take_answers(mut link: SlotLink) -> Option[Inbox[journal.SlotAck]] {
 // Inclusive runs of acknowledged batch numbers. At 16 bytes per run,
 // 128 runs plus their previous allocation cost at most 3 KiB on growth.
 // This bounds the skip index, never the number of commits it covers.
-pkg type BatchSpan = (u64, u64)
+pkg type BatchSpan = (format.BatchSeq, format.BatchSeq)
 
 const BATCH_SPANS: u64 = 128
 
@@ -1677,24 +1687,24 @@ fn reserve_batch_span(mut spans: List[BatchSpan]) -> Result[(), store.Error] {
     Ok(())
 }
 
-fn record_batch(mut spans: List[BatchSpan], seq: u64) -> Result[(), store.Error] {
+fn record_batch(mut spans: List[BatchSpan], seq: format.BatchSeq) -> Result[(), store.Error] {
     let n = list.len(spans)
     if n > 0 {
         let (first, last) = spans[n - 1]
         if seq <= last {
             return Ok(())
         }
-        if seq == last + 1 {
+        if seq.n == last.n + 1 {
             spans[n - 1] = (first, seq)
             return Ok(())
         }
         if n == BATCH_SPANS {
             // The first live batch pins every later batch (§12.11.8).
             // Bridge the smallest gap and check its INDEX rows when read.
-            let mut gap = seq - last
+            let mut gap = seq.n - last.n
             let mut at = n
             for i in 1u64 .. n {
-                let width = spans[i].0 - spans[i - 1].1
+                let width = spans[i].0.n - spans[i - 1].1.n
                 if width < gap {
                     gap = width
                     at = i
@@ -1715,10 +1725,10 @@ fn record_batch(mut spans: List[BatchSpan], seq: u64) -> Result[(), store.Error]
 
 pkg fn slot_advance_batch(
     mut link: SlotLink,
-    batch_seq: u64,
+    batch_seq: format.BatchSeq,
     record_commit: bool,
 ) -> Result[(), store.Error] {
-    if record_commit && batch_seq != 0 {
+    if record_commit && batch_seq.n != 0 {
         record_batch(mut link.commit_batches, batch_seq)?
     }
     link.last_batch_seq = order.max(link.last_batch_seq, batch_seq)
@@ -1730,7 +1740,7 @@ pkg fn slot_checkpointed(mut link: SlotLink) {
     list.clear(mut link.commit_batches)
 }
 
-pkg fn slot_trim_batches(mut link: SlotLink, from_seq: u64) {
+pkg fn slot_trim_batches(mut link: SlotLink, from_seq: format.BatchSeq) {
     while list.len(link.commit_batches) > 0 limit list.len(link.commit_batches) {
         let (first, last) = link.commit_batches[0]
         if last >= from_seq {
@@ -1741,11 +1751,11 @@ pkg fn slot_trim_batches(mut link: SlotLink, from_seq: u64) {
     }
 }
 
-pkg fn slot_has_frames(link: SlotLink, from_seq: u64) -> bool {
+pkg fn slot_has_frames(link: SlotLink, from_seq: format.BatchSeq) -> bool {
     link.last_frame_seq >= from_seq
 }
 
-pkg fn slot_has_commits(link: SlotLink, from_seq: u64) -> bool {
+pkg fn slot_has_commits(link: SlotLink, from_seq: format.BatchSeq) -> bool {
     let n = list.len(link.commit_batches)
     n > 0 && link.commit_batches[n - 1].1 >= from_seq
 }

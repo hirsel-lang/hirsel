@@ -22,7 +22,9 @@ pub type Exported: send {
 
 type ExportCopySource: send =
     CopyLog(Dir, Bytes)
-    | CopyObject(own[send] fn(Dir, StoreId, u64, u64) -> Result[(), DeployError] waits)
+    | CopyObject(
+        own[send] fn(Dir, StoreId, format.SegmentSeq, u64) -> Result[(), DeployError] waits,
+    )
 
 pub opaque type ExportCopy: send {
     source: ExportCopySource,
@@ -37,7 +39,11 @@ fn export_stamp_store(stamp: ExportStamp) -> StoreId noalloc {
 
 fn export_bytes(stamp: ExportStamp) -> Result[Bytes, Error] {
     let codec: std.codec.Codec[ExportStamp] = std.codec.of()
-    let ctx = format.DiskContext(store: export_stamp_store(stamp), role: 5, seq: stamp.opened)
+    let ctx = format.DiskContext(
+        store: export_stamp_store(stamp),
+        role: 5,
+        seq: format.FileSeq(n: stamp.opened),
+    )
     let mut raw = types.capacity(format.disk_header_bytes(ctx, 0, 0, 0))?
     let mut body: Bytes = list.new()
     std.codec.encode(codec, mut body, stamp) ?=> |_| Limit(Value)
@@ -74,14 +80,15 @@ fn admit_directory_export(job: ExportCopy, allowance: u64) -> Result[(), DeployE
     restore_spend(mut room, list.len(raw))?
     restore_spend(mut room, format.round8(list.len(raw)))? // lease still holds source bytes
     let id = export_stamp_store(job.stamp)
-    let terminal = job.stamp.terminal
+    let terminal = format.SegmentSeq(n: job.stamp.terminal)
     let end = job.stamp.end
     for pack in job.lease.packs {
         let path = transfer.deploy_result(manifest.paged_pack_path(pack))?
         let size = transfer.scratch_result(manifest.disk_io(host.stat(from, path)))?.size
         restore_spend(mut room, size)?
     }
-    for seq in job.lease.first .. terminal {
+    for unit in job.lease.first.n .. terminal.n {
+        let seq = format.SegmentSeq(n: unit)
         let size = transfer.deploy_result(transfer.segment_boundary(from, id, seq, terminal, end))?
         restore_spend(mut room, size)?
     }
@@ -107,12 +114,12 @@ pub fn export_copy(take job: ExportCopy) -> Result[Exported, DeployError] waits 
             to,
             job.lease,
             StoreId(hi: job.stamp.store_hi, lo: job.stamp.store_lo),
-            job.stamp.terminal,
+            format.SegmentSeq(n: job.stamp.terminal),
             job.stamp.end,
         )?,
         CopyObject(run_copy) => {
             let id = StoreId(hi: job.stamp.store_hi, lo: job.stamp.store_lo)
-            run_copy(to, id, job.stamp.terminal, job.stamp.end)?
+            run_copy(to, id, format.SegmentSeq(n: job.stamp.terminal), job.stamp.end)?
         },
     }
     transfer.scratch_result(manifest.disk_write_synced(to, "EXPORT", raw_stamp))?
@@ -245,13 +252,13 @@ fn begin_copy(
         binding: list.filled(32u64, 0u8),
         generation: Some([0; 32]),
         recipe: list.filled(32u64, 0u8),
-        terminal: active_disk_seq(db),
+        terminal: active_disk_seq(db).n,
         end: active_disk_end(db),
     )
     let first_live = journal.first_live(disk_state(db).retention)
     let packs = transfer
         .deploy_result(manifest.disk_allocation(
-        scoped fn() -> Result[List[u64], Error] {
+        scoped fn() -> Result[List[page_layout.PackSeq], Error] {
             let state = disk_state(db).packs
             let known = manifest.pack_locations(state)
             let mut retained = export_lease_pack_sequences(known)
@@ -276,7 +283,7 @@ fn begin_copy(
         packs: take packs,
         collections: pages.share_page_tree(pages.holder_heads(db.holders)[0].roots.collections),
         first: first_live,
-        terminal: stamp.terminal,
+        terminal: format.SegmentSeq(n: stamp.terminal),
         end: stamp.end,
         head: stamp.head,
         next_table: stamp.next_table,
@@ -319,11 +326,18 @@ pub fn release_export(mut db: Db, attempt: Bytes) {
 type ExportTailRunner: send =
     TailDir(Dir)
     | TailObjectRun(
-        own[send] fn(Dir, StoreId, u64, u64, u64, u64) -> Result[u64, DeployError] waits,
+        own[send] fn(
+            Dir,
+            StoreId,
+            format.SegmentSeq,
+            u64,
+            format.SegmentSeq,
+            u64,
+        ) -> Result[u64, DeployError] waits,
     )
 
 type ExportCursor: key + send {
-    terminal: u64,
+    terminal: format.SegmentSeq,
     end: u64
 }
 
@@ -422,10 +436,10 @@ pub fn advance_export(
         binding: list.filled(32u64, 0u8),
         generation: Some([0; 32]),
         recipe: list.filled(32u64, 0u8),
-        terminal: active_disk_seq(db),
+        terminal: active_disk_seq(db).n,
         end: active_disk_end(db),
     )
-    let packs: List[u64] = clone(lease.packs)
+    let packs: List[page_layout.PackSeq] = clone(lease.packs)
     let membership = sequence_membership(db, lease)?
     if transfer.has_import(disk_state(db).transfer) {
         db
@@ -441,7 +455,7 @@ pub fn advance_export(
         packs: take packs,
         collections: pages.share_page_tree(pages.holder_heads(db.holders)[0].roots.collections),
         first: lease.first,
-        terminal: stamp.terminal,
+        terminal: format.SegmentSeq(n: stamp.terminal),
         end: stamp.end,
         head: stamp.head,
         next_table: stamp.next_table,
@@ -486,19 +500,26 @@ pub fn copy_export_tail(take tail: ExportTail, to: Dir) -> Result[u64, DeployErr
             id,
             start_cursor.terminal,
             start_cursor.end,
-            stamp.terminal,
+            format.SegmentSeq(n: stamp.terminal),
             stamp.end,
         )?,
         TailObjectRun(
             run_tail,
-        ) => run_tail(to, id, start_cursor.terminal, start_cursor.end, stamp.terminal, stamp.end)?,
+        ) => run_tail(
+            to,
+            id,
+            start_cursor.terminal,
+            start_cursor.end,
+            format.SegmentSeq(n: stamp.terminal),
+            stamp.end,
+        )?,
     }
     transfer
         .scratch_result(transfer.write_steps(
         to,
         frame_batch,
         id,
-        stamp.head,
+        format.FileSeq(n: stamp.head),
         stamp.terminal,
         stamp.end,
         steps,
@@ -516,7 +537,7 @@ pub opaque type Preparation {
     // Set once PREPARED is written: every later round ships a ROUND delta.
     shipped: Option[transfer.ShippedImport],
     dir: Dir,
-    next_pack: core.Cell[u64],
+    next_pack: core.Cell[page_layout.PackSeq],
     pack_bytes: u64,
     dirty_bytes: u64,
     deferred_frees: List[manifest.DeferredFree]
@@ -651,7 +672,7 @@ fn open_copy_at(
     let (id, take page_record) = transfer.deploy_result(read_page_manifest_file(d))?
     if id.hi != stamp.store_hi
         || id.lo != stamp.store_lo
-        || page_record.first_live > stamp.terminal
+        || page_record.first_live > format.SegmentSeq(n: stamp.terminal)
         || page_record.next_table > stamp.next_table {
         return Error(ExportMismatch)
     }
@@ -682,14 +703,14 @@ fn open_copy_at(
         d,
         id,
         selected.first_live,
-        stamp.terminal,
+        format.SegmentSeq(n: stamp.terminal),
         stamp.end,
         replay.limits,
     ))?
     replay.next_node = order.max(replay.next_node, stamp_high)
     let next_pack = order.max(
         selected.next_pack,
-        transfer.deploy_result(history.history_next_id(pack_high))?,
+        page_layout.PackSeq(n: transfer.deploy_result(history.history_next_id(pack_high.n))?),
     )
     let replayed = transfer
         .deploy_result(replay_export(
@@ -697,7 +718,7 @@ fn open_copy_at(
         id,
         selected.first_live,
         72,
-        stamp.terminal,
+        format.SegmentSeq(n: stamp.terminal),
         stamp.end,
         list.new(),
         take replay,
@@ -771,7 +792,7 @@ fn read_export_stamp(d: Dir) -> Result[ExportStamp, DeployError] waits {
         || list.len(stamp.recipe) != 32
         || stamp.store_hi != head.context.store.hi
         || stamp.store_lo != head.context.store.lo
-        || stamp.opened != head.context.seq
+        || stamp.opened != head.context.seq.n
         || stamp.branch != 0
         || stamp.terminal == 0
         || stamp.end < 72
@@ -786,9 +807,9 @@ fn read_export_stamp(d: Dir) -> Result[ExportStamp, DeployError] waits {
 fn replay_export(
     d: Dir,
     id: StoreId,
-    first: u64,
+    first: format.SegmentSeq,
     from: u64,
-    terminal: u64,
+    terminal: format.SegmentSeq,
     limit: u64,
     steps: List[transfer.ReplayStep],
     take initial: pager.JournalReplay,
@@ -809,9 +830,9 @@ fn replay_export(
 fn replay_export_with_rows(
     d: Dir,
     id: StoreId,
-    first: u64,
+    first: format.SegmentSeq,
     from: u64,
-    terminal: u64,
+    terminal: format.SegmentSeq,
     limit: u64,
     steps: List[transfer.ReplayStep],
     take initial: pager.JournalReplay,
@@ -821,12 +842,17 @@ fn replay_export_with_rows(
     let mut seq = first
     let mut start = from
     let mut stepped = 0u64
-    loop limit int.saturating_sub(terminal, seq) + 1 {
-        let path = types.capacity(manifest.disk_path("j-", seq, ""))?
+    loop limit int.saturating_sub(terminal.n, seq.n) + 1 {
+        let path = types.capacity(manifest.disk_path("j-", format.FileSeq(n: seq.n), ""))?
         let boundary = if seq == terminal {
             limit
         } else {
-            let following = manifest.journal_header(d, id, seq + 1u64, None)?
+            let following = manifest.journal_header(
+                d,
+                id,
+                option.unwrap(format.next_segment_seq(seq)),
+                None,
+            )?
             match following {
                 Some(head) => head.prev_end,
                 None => return Error(format.disk_fault(path, 0u64, Header))
@@ -881,7 +907,7 @@ fn replay_export_with_rows(
             transfer.apply_steps(path, mut replay, steps, mut stepped, 18446744073709551615u64)?
             return Ok(take replay)
         }
-        seq += 1
+        seq = option.unwrap(format.next_segment_seq(seq))
         start = 72
     }
 }
@@ -914,7 +940,7 @@ fn prepared_base(take stamp: ExportStamp) -> transfer.PreparedBase {
         activation,
         binding: take schema_binding,
         recipe: take recipe,
-        terminal,
+        terminal: format.SegmentSeq(n: terminal),
         end,
     )
 }

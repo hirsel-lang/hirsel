@@ -87,7 +87,7 @@ type HeadPorts: send {
     stage_dests: List[u64],
     cross_queues: Map[u64, SessionQueue],
     cross_queue_fast: List[Option[(u64, SessionQueue)]],
-    cross_issues: Map[(u64, u64), store.QueueIssue],
+    cross_issues: Map[(u64, CallSeq), store.QueueIssue],
     settle_for_fork: Option[SettleForkFn],
     forgotten: List[store.QueueOwner],
 }
@@ -480,7 +480,7 @@ type QueueStaged: send {
     fence: Option[Latest[bool]]
 }
 
-type QueueWriting: send = QueueValue(QueueStaged) | QueueRevoked(u64, CreditPart)
+type QueueWriting: send = QueueValue(QueueStaged) | QueueRevoked(CallSeq, CreditPart)
 
 // The head part frees when its answer reaches the session task (RUNNER-SPEC §2 "When credit
 // returns"); an answer dropped unread returns it through the relay.
@@ -1045,7 +1045,7 @@ fn stage_queue_row_at(
                 },
                 CheckIssue(issue) => {
                     let prev_count = batch.plan.checks[n - 1u64].count
-                    if meta.send_id == prev_route.send_id + prev_count
+                    if meta.send_id.n == prev_route.send_id.n + prev_count
                         && meta.position == prev_route.position + prev_count {
                         if let CheckIssue(prev_issue) = view batch.plan.checks[n - 1u64].fence {
                             if store.queue_issue_extends(prev_issue, prev_count, issue) {
@@ -1505,7 +1505,7 @@ fn confirm_route(
                             } else if step_status == NotYetIssued {
                                 map.insert(
                                     mut ports.cross_issues,
-                                    (meta.row_id, meta.send_id + k),
+                                    (meta.row_id, CallSeq(n: meta.send_id.n + k)),
                                     take step,
                                 )
                                 list.push(mut exceptions, (i + k, CrossPreAwaitPrefix))
@@ -1873,7 +1873,7 @@ fn reclaim_cross_row_queues(mut ports: HeadPorts, row_id: u64) {
     for qid in stale_queues {
         remove_cross_queue(mut ports, qid)
     }
-    let mut stale_issues: List[(u64, u64)] = list.new()
+    let mut stale_issues: List[(u64, CallSeq)] = list.new()
     for (k, _) in ports.cross_issues {
         if k.0 == row_id {
             list.push(mut stale_issues, k)
@@ -2278,7 +2278,7 @@ type QueueIdentity: key + shareable + send {
 const QUEUE_RING_INITIAL: u64 = 16u64
 
 type OutstandingSend: send {
-    id: u64,
+    id: CallSeq,
     handle: u64,
     owner_tag: u64,
     owner_epoch: store.QueueEpoch,
@@ -2300,6 +2300,16 @@ const OWNER_TABLE_INITIAL: u64 = 8u64
 
 const OWNER_SLOT_MASK: u64 = 0xFFFFFFFFu64
 
+type IdleSeq: plain + codec + key + ordered + shareable + send {
+    n: u64,
+}
+
+const NEVER_IDLE: IdleSeq = IdleSeq(n: 0u64)
+
+fn next_idle_seq(last: IdleSeq) -> IdleSeq noalloc {
+    IdleSeq(n: last.n + 1u64)
+}
+
 type OwnerRing: send {
     tag: u64,
     owner: store.QueueOwner,
@@ -2308,7 +2318,7 @@ type OwnerRing: send {
     local_id: Option[u64],
     slots: List[Option[PositionSlot]],
     active: u64,
-    idle_seq: u64,
+    idle_seq: IdleSeq,
 }
 
 type OwnerIndex: send {
@@ -2316,10 +2326,10 @@ type OwnerIndex: send {
     owners: List[Option[OwnerRing]],
     table: List[u32],
     free: List[u32],
-    idle_queue: Deque[(u32, u64)],
+    idle_queue: Deque[(u32, IdleSeq)],
     live: u64,
     idle_count: u64,
-    idle_seq: u64,
+    idle_seq: IdleSeq,
 }
 
 // Dense power-of-two rings; owner slots are lazily boxed and hashed by QueueOwner with
@@ -2358,17 +2368,17 @@ fn position_home(position: u64, local: bool, mask: u64) -> u64 noalloc {
 }
 
 // Rotate within the ring so a run of consecutive send IDs leaves gaps for backshift deletion.
-fn outstanding_home(id: u64, mask: u64) -> u64 noalloc {
+fn outstanding_home(id: CallSeq, mask: u64) -> u64 noalloc {
     let top = (mask >> 1u64) + 1u64
-    let bit = if (id & top) == 0u64 {
+    let bit = if (id.n & top) == 0u64 {
         0u64
     } else {
         1u64
     }
-    (((id & mask) << 1u64) & mask) | bit
+    (((id.n & mask) << 1u64) & mask) | bit
 }
 
-fn outstanding_find(slots: List[Option[OutstandingSend]], id: u64) -> Option[u64] noalloc {
+fn outstanding_find(slots: List[Option[OutstandingSend]], id: CallSeq) -> Option[u64] noalloc {
     let cap = list.len(slots)
     let mask = cap - 1u64
     let mut idx = outstanding_home(id, mask)
@@ -2414,7 +2424,7 @@ fn outstanding_insert(mut port: QueueSendPort, take item: OutstandingSend) {
     port.outstanding_count += 1u64
 }
 
-fn outstanding_remove(mut port: QueueSendPort, id: u64) -> Option[OutstandingSend] {
+fn outstanding_remove(mut port: QueueSendPort, id: CallSeq) -> Option[OutstandingSend] {
     let found = outstanding_find(port.outstanding_slots, id)?
     let removed = option.unwrap(replace(mut port.outstanding_slots[found], None))
     port.outstanding_count -= 1u64
@@ -2569,7 +2579,7 @@ fn empty_owner_index() -> OwnerIndex {
         idle_queue: deque.new(),
         live: 0u64,
         idle_count: 0u64,
-        idle_seq: 0u64,
+        idle_seq: NEVER_IDLE,
     )
 }
 
@@ -2688,7 +2698,7 @@ fn owner_table_remove(mut index: Box[OwnerIndex], slot_index: u64, hash: u64) {
 
 fn owner_evict_slot(mut index: Box[OwnerIndex], slot_index: u64) {
     let removed = option.unwrap(replace(mut index.owners[slot_index], None))
-    if removed.idle_seq != 0u64 {
+    if removed.idle_seq != NEVER_IDLE {
         index.idle_count -= 1u64
     }
     owner_table_remove(mut index, slot_index, removed.owner_hash)
@@ -2712,7 +2722,7 @@ fn owner_evict_one_idle(mut index: Box[OwnerIndex]) {
 
 fn owner_compact_idle_queue(mut index: Box[OwnerIndex]) {
     let count = deque.len(index.idle_queue)
-    let mut kept: Deque[(u32, u64)] = deque.with_capacity(index.idle_count + 1u64)
+    let mut kept: Deque[(u32, IdleSeq)] = deque.with_capacity(index.idle_count + 1u64)
     for _ in 0u64 .. count {
         if let Some((slot_u32, seq)) = deque.pop_front(mut index.idle_queue) {
             let slot_index: u64 = int.widen(slot_u32)
@@ -2776,8 +2786,8 @@ fn owner_ring_acquire_at(
             if let Some((slot_idx, probe)) = found {
                 let mut tag = 0u64
                 if let Some(mut ring) = index.owners[slot_idx] {
-                    if ring.idle_seq != 0u64 {
-                        ring.idle_seq = 0u64
+                    if ring.idle_seq != NEVER_IDLE {
+                        ring.idle_seq = NEVER_IDLE
                         index.idle_count -= 1u64
                     }
                     position_insert(mut ring, probe, position, local, digest)
@@ -2809,7 +2819,7 @@ fn owner_ring_acquire_at(
                 local_id: None,
                 slots: list.new(),
                 active: 0u64,
-                idle_seq: 0u64,
+                idle_seq: NEVER_IDLE,
             )
             position_insert(mut ring, EmptyRing, position, local, digest)
             index.owners[slot_index] = Some(take ring)
@@ -2840,8 +2850,8 @@ fn owner_ring_release(mut port: QueueSendPort, owner_tag: u64, local: bool, posi
             }
             if became_idle {
                 if index.idle_count < OWNER_IDLE_CAP {
-                    index.idle_seq += 1u64
-                    let seq = index.idle_seq
+                    let seq = next_idle_seq(index.idle_seq)
+                    index.idle_seq = seq
                     if let Some(mut ring) = index.owners[idx] {
                         ring.idle_seq = seq
                     }
@@ -2872,11 +2882,14 @@ fn queue_port_len(port: QueueSendPort) -> u64 noalloc {
     port.outstanding_count
 }
 
-fn queue_port_contains(port: QueueSendPort, id: u64) -> bool noalloc {
+fn queue_port_contains(port: QueueSendPort, id: CallSeq) -> bool noalloc {
     option.is_some(outstanding_find(port.outstanding_slots, id))
 }
 
-fn queue_port_get(port: QueueSendPort, id: u64) -> Option[(u64, store.QueueEpoch, u64)] noalloc {
+fn queue_port_get(
+    port: QueueSendPort,
+    id: CallSeq,
+) -> Option[(u64, store.QueueEpoch, u64)] noalloc {
     let idx = outstanding_find(port.outstanding_slots, id)?
     let Some(entry) = view port.outstanding_slots[idx] else {
         return None
@@ -2888,7 +2901,7 @@ fn queue_port_register_unverified(
     mut port: QueueSendPort,
     handle: u64,
     epoch: ConnectionEpoch,
-    id: u64,
+    id: CallSeq,
     identity: QueueIdentity,
 ) -> Result[(), u16] {
     if port.epoch != epoch || queue_port_contains(port, id) {
@@ -2912,7 +2925,7 @@ fn queue_port_register_unverified(
 fn queue_port_register_verified(
     mut port: QueueSendPort,
     handle: u64,
-    id: u64,
+    id: CallSeq,
     authority: store.QueueOwner,
     local: bool,
     position: u64,

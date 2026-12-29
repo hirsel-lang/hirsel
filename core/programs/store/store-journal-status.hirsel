@@ -1,6 +1,6 @@
 type JournalAck: send =
-    Journaled(u64, u64)
-    | Rotated(u64)
+    Journaled(FrameSeq, u64)
+    | Rotated(format.SegmentSeq)
     | Broken(IoError)
     | ObjectAck(object_writer.ObjectAck)
 
@@ -31,7 +31,7 @@ type RepairHooks {
 }
 
 type ObjectBackendOps {
-    segment_seq: fn(object_writer.ObjectWriterState) -> u64,
+    segment_seq: fn(object_writer.ObjectWriterState) -> format.SegmentSeq,
     segment_end: fn(object_writer.ObjectWriterState) -> u64,
     advance_offset: fn(mut object_writer.ObjectWriterState, u64),
     read_accounting: fn(object_writer.ObjectWriterState) -> journal.QueueAccounting,
@@ -55,10 +55,10 @@ type ObjectBackendOps {
     send_frame: fn(
         object_writer.ObjectWriterState,
         take Bytes,
-        u64,
+        FrameSeq,
         take Option[object_writer.EntryRoom],
     ) -> bool waits,
-    note_ack: fn(mut object_writer.ObjectWriterState, u64, u64, u64),
+    note_ack: fn(mut object_writer.ObjectWriterState, FrameSeq, u64, u64),
     latch_failure: fn(mut object_writer.ObjectWriterState, take Error),
     healthy: fn(object_writer.ObjectWriterState) -> Result[(), Error],
     health: fn(object_writer.ObjectWriterState) -> Health,
@@ -75,7 +75,7 @@ type ObjectBackendOps {
     sender_clone: fn(object_writer.ObjectWriterState) -> Sender[object_writer.JournalMsg],
     break_handoff: fn(mut object_writer.ObjectWriterState),
     set_export_lifetime: fn(mut object_writer.ObjectWriterState, take Option[Sender[()]]),
-    locator_pack: fn(object_writer.ObjectWriterState, u64) -> Option[pages.PackRef],
+    locator_pack: fn(object_writer.ObjectWriterState, page_layout.PackSeq) -> Option[pages.PackRef],
     recovered_tiered_inventory: fn(
         object_writer.ObjectWriterState,
         manifest.PageLocations,
@@ -225,7 +225,7 @@ fn object_cut_due(db: Db) -> bool {
     object_cut_due_of(state)
 }
 
-fn locator_pack_for(db: Db, seq: u64) -> Option[pages.PackRef] {
+fn locator_pack_for(db: Db, seq: page_layout.PackSeq) -> Option[pages.PackRef] {
     let DiskDb(state) = view db.mode else {
         fail("store: a disk store is required")
     }
@@ -257,14 +257,14 @@ fn disk_directory(state: DiskState) -> Option[Dir] {
     }
 }
 
-fn file_seq(db: Db) -> u64 {
+fn file_seq(db: Db) -> format.SegmentSeq {
     if let DiskDb(state) = view db.mode {
         match view state.backend {
             DirJournal(directory) => journal.segment_seq(directory),
             ObjectJournal(obj) => (obj.ops.segment_seq)(obj.state),
         }
     } else {
-        1
+        format.SegmentSeq(n: 1)
     }
 }
 
@@ -319,11 +319,11 @@ fn rotation_pending(db: Db) -> bool {
 
 // The newest segment known to be on disk. The successor of an unfinished
 // rotation may have no file yet.
-fn active_disk_seq(db: Db) -> u64 {
+fn active_disk_seq(db: Db) -> format.SegmentSeq {
     if segment_created(db) && !rotation_pending(db) {
         file_seq(db)
     } else {
-        int.saturating_sub(file_seq(db), 1u64)
+        format.SegmentSeq(n: int.saturating_sub(file_seq(db).n, 1))
     }
 }
 
@@ -586,7 +586,7 @@ pub fn submit_journal_group(mut db: Db, wait: bool) -> Result[bool, Error] waits
 
 /// The newest frame this Directory journal has handed to its Log Unit. Store hands
 /// frames over by itself when a group fills, as well as on `submit_journal_group`.
-pub fn submitted_journal_frame(db: Db) -> u64 {
+pub fn submitted_journal_frame(db: Db) -> FrameSeq {
     let DiskDb(state) = view db.mode else {
         return db.frame_seq
     }
@@ -594,7 +594,7 @@ pub fn submitted_journal_frame(db: Db) -> u64 {
         return db.frame_seq
     }
     let group = journal.draft_group(directory)
-    db.frame_seq - journal.group_pending_frames(group)
+    FrameSeq(n: db.frame_seq.n - journal.group_pending_frames(group))
 }
 
 /// The unsealed commit count and encoded payload bytes currently staged in a
@@ -633,7 +633,7 @@ fn seal_dir_group(mut db: Db, wait: bool, keep: u64) -> Result[bool, Error] wait
                 prof.STAGE_SEAL,
                 prof.EDGE_BEGIN,
                 prof.ENTITY_GROUP,
-                sequence,
+                sequence.n,
                 0u64,
                 sealed_bytes,
                 prof.REASON_NONE,
@@ -647,7 +647,7 @@ fn seal_dir_group(mut db: Db, wait: bool, keep: u64) -> Result[bool, Error] wait
                         prof.STAGE_SEAL,
                         prof.EDGE_END,
                         prof.ENTITY_GROUP,
-                        sequence,
+                        sequence.n,
                         0u64,
                         sealed_bytes,
                         prof.REASON_ABANDONED,
@@ -664,7 +664,7 @@ fn seal_dir_group(mut db: Db, wait: bool, keep: u64) -> Result[bool, Error] wait
                     prof.STAGE_SEAL,
                     prof.EDGE_END,
                     prof.ENTITY_GROUP,
-                    sequence,
+                    sequence.n,
                     1u64,
                     sealed_bytes,
                     if sealed {
@@ -676,11 +676,11 @@ fn seal_dir_group(mut db: Db, wait: bool, keep: u64) -> Result[bool, Error] wait
             }
             if sealed {
                 if prof.enabled() {
-                    prof.count(prof.COUNTER_JOURNAL_GROUPS, prof.ENTITY_GROUP, sequence, 1u64)
+                    prof.count(prof.COUNTER_JOURNAL_GROUPS, prof.ENTITY_GROUP, sequence.n, 1u64)
                     // Every batch flushed since the last seal staged into this group.
                     for serial in prof.value(db.writer_scratch.linked_serial) + 1u64
                         .. prof.value(db.writer_scratch.serial) + 1u64 {
-                        prof.link(prof.ENTITY_BATCH, serial, prof.ENTITY_GROUP, sequence)
+                        prof.link(prof.ENTITY_BATCH, serial, prof.ENTITY_GROUP, sequence.n)
                         prof.mark(
                             prof.STAGE_SEAL_WAIT,
                             prof.EDGE_END,
@@ -821,14 +821,14 @@ fn settle_rotation(mut db: Db) -> Result[(), Error] waits {
 
 // AP16 step 4: a MANIFEST may name the pinned prefix and the segment after it
 // only once both are durable.
-fn settle_pin(mut db: Db, frame: u64) -> Result[(), Error] waits {
+fn settle_pin(mut db: Db, frame: FrameSeq) -> Result[(), Error] waits {
     let pinned = Ticket(store: db.store, open: open_token(db), mark: Journal(frame, 0, 0))
     let _ = durable_groups(mut db, pinned)?
     settle_rotation(mut db)?
     healthy(db)
 }
 
-fn pin_settled(db: Db, frame: u64) -> bool {
+fn pin_settled(db: Db, frame: FrameSeq) -> bool {
     covered(db, Journal(frame, 0, 0)) && !rotation_pending(db)
 }
 
@@ -1322,7 +1322,7 @@ pub fn ticket_acknowledged(db: Db, t: Ticket) -> Result[bool, Error] {
     }
     if !is_disk(db) {
         if let Journal(n, _, _) = t.mark {
-            return Ok(n <= db.accounting.changes)
+            return Ok(n <= FrameSeq(n: db.accounting.changes))
         }
     }
     Ok(covered(db, t.mark))

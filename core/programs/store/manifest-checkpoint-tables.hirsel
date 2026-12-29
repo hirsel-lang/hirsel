@@ -43,7 +43,7 @@ pkg type IndexTable: key {
 
 // `tables` counts the table bytes the file was written with.
 pkg type IndexFile: key {
-    seq: u64,
+    seq: page_layout.PackSeq,
     size: u64,
     tables: u64
 }
@@ -69,14 +69,14 @@ fn checkpoint_digest(raw: Bytes, at: u64) -> Inline[u8, 32] noalloc {
 
 fn no_checkpoint_root() -> page_layout.CheckpointRoot noalloc {
     page_layout.CheckpointRoot(
-        pack: 0,
+        pack: page_layout.PackSeq(n: 0),
         node: page_layout.CheckpointExtent(offset: 0, width: 0, digest: [0; 32]),
     )
 }
 
 fn checkpoint_ref(raw: Bytes, at: u64) -> page_layout.CheckpointRoot noalloc {
     page_layout.CheckpointRoot(
-        pack: list.word_le(raw, at),
+        pack: page_layout.PackSeq(n: list.word_le(raw, at)),
         node: page_layout.CheckpointExtent(
             offset: list.word_le(raw, at + 8),
             width: list.word_le(raw, at + 16),
@@ -87,7 +87,7 @@ fn checkpoint_ref(raw: Bytes, at: u64) -> page_layout.CheckpointRoot noalloc {
 
 fn put_checkpoint_ref(mut raw: Bytes, node: page_layout.CheckpointRoot) -> Result[(), store.Error] {
     types.capacity(list.try_reserve(mut raw, 52))?
-    list.put_word_le(mut raw, node.pack)
+    list.put_word_le(mut raw, node.pack.n)
     list.put_word_le(mut raw, node.node.offset)
     list.put_word_le(mut raw, node.node.width)
     list.append(mut raw, inline.as_list(node.node.digest))
@@ -119,7 +119,12 @@ fn index_table_bytes(table: IndexTable) -> u64 noalloc {
     checkpoint_end(table.root) - table.start
 }
 
-fn table_frame(raw: Bytes, at: u64, pack: u64, class: u8) -> CheckpointFrame noalloc {
+fn table_frame(
+    raw: Bytes,
+    at: u64,
+    pack: page_layout.PackSeq,
+    class: u8,
+) -> CheckpointFrame noalloc {
     CheckpointFrame(
         place: page_layout.LocatedFrame(
             pack,
@@ -151,7 +156,7 @@ fn checked_table(path: String, table: IndexTable) -> Result[(), store.Error] {
 
 fn index_file(raw: Bytes, at: u64) -> IndexFile noalloc {
     IndexFile(
-        seq: list.word_le(raw, at),
+        seq: page_layout.PackSeq(n: list.word_le(raw, at)),
         size: list.word_le(raw, at + 8),
         tables: list.word_le(raw, at + 16),
     )
@@ -250,7 +255,7 @@ fn parse_checkpoint_head(
     for tree in [head.packs, head.files] {
         if tree.pack > root.pack
             || (tree.pack == root.pack && checkpoint_end(tree) > root.node.offset)
-            || (tree.pack == 0 && tree != no_checkpoint_root()) {
+            || (tree.pack.n == 0 && tree != no_checkpoint_root()) {
             return Error(format.disk_fault(path, root.node.offset, Malformed))
         }
     }
@@ -263,7 +268,7 @@ type IndexInput: send {
     d: Dir,
     id: store.StoreId,
     io: (u64, u64),
-    held: Option[(u64, CachedCheckpointPack)]
+    held: Option[(page_layout.PackSeq, CachedCheckpointPack)]
 }
 
 fn index_input(d: Dir, id: store.StoreId) -> IndexInput {
@@ -279,7 +284,7 @@ fn close_index_input(mut input: IndexInput) -> Result[(), store.Error] waits {
 
 fn open_index_file(
     mut input: IndexInput,
-    seq: u64,
+    seq: page_layout.PackSeq,
     head: Option[page_layout.CheckpointRoot],
 ) -> Result[u64, store.Error] waits {
     if let Some((open, pack)) = view input.held {
@@ -319,7 +324,13 @@ fn open_index_file(
     } else {
         input.held = Some((seq, OpenPack(file: take file, size, reads: 0)))
     }
-    let header = disk_read_header(path, list.slice(start, 0, 72), 3, Some(seq), Some(input.id))?
+    let header = disk_read_header(
+        path,
+        list.slice(start, 0, 72),
+        3,
+        Some(format.FileSeq(n: seq.n)),
+        Some(input.id),
+    )?
     if header.class != Some(ListPack) {
         return Error(format.disk_fault(path, 0, Header))
     }
@@ -331,7 +342,7 @@ fn open_index_file(
 
 fn index_bytes(
     mut input: IndexInput,
-    seq: u64,
+    seq: page_layout.PackSeq,
     offset: u64,
     width: u64,
 ) -> Result[Bytes, store.Error] waits {
@@ -446,7 +457,7 @@ fn read_tree_levels(
 ) -> Result[IndexTree, store.Error] waits {
     let mut levels: List[Bytes] = list.new()
     let mut rows: Bytes = list.new()
-    if root.pack != 0 {
+    if root.pack.n != 0 {
         let top = read(root, 0, None)?
         let mut only: Bytes = list.new()
         types.capacity(list.try_reserve(mut only, BRANCH_SHAPE.width))?
@@ -528,7 +539,7 @@ fn check_index_rows(
     let rows = view directory.packs.levels[0u64]
     for i in 0 .. list.len(rows) / DIRECTORY_SHAPE.width {
         let table = directory_table(rows, DIRECTORY_SHAPE.width * i)
-        if table.root.pack != 0 {
+        if table.root.pack.n != 0 {
             checked_table(path, table)?
             check_index_file(path, files, root, table.root)?
         }
@@ -562,7 +573,7 @@ fn check_index_file(
         root.node.offset
     } else {
         let Some(row) = index_leaf_row(files, FILES_SHAPE, at.pack) else {
-            return Error(format.disk_fault(path, root.node.offset, Dangling(at.pack)))
+            return Error(format.disk_fault(path, root.node.offset, Dangling(at.pack.n)))
         }
         index_file(files, row).size
     }
@@ -626,16 +637,16 @@ fn loaded_index_files(
 }
 
 // Where the row of `key` begins in the rows of a tree's leaves.
-fn index_leaf_row(rows: Bytes, shape: IndexShape, key: u64) -> Option[u64] noalloc {
+fn index_leaf_row(rows: Bytes, shape: IndexShape, key: page_layout.PackSeq) -> Option[u64] noalloc {
     let mut low = 0u64
     let mut high = list.len(rows) / shape.width
     while low < high limit 64 {
         let middle = (low + high) / 2
         let found: u64 = list.word_le(rows, shape.width * middle)
-        if found == key {
+        if found == key.n {
             return Some(shape.width * middle)
         }
-        if found < key {
+        if found < key.n {
             low = middle + 1
         } else {
             high = middle
@@ -678,7 +689,7 @@ fn table_children(raw: Bytes, row: TableRow) -> Result[List[u64], store.Error] {
 
 fn read_table(
     mut input: IndexInput,
-    pack: u64,
+    pack: page_layout.PackSeq,
     class: u8,
     table: IndexTable,
 ) -> Result[(Bytes, List[TableRow]), store.Error] waits {
@@ -689,7 +700,7 @@ fn read_table(
 
 fn parse_table(
     raw: Bytes,
-    pack: u64,
+    pack: page_layout.PackSeq,
     class: u8,
     table: IndexTable,
 ) -> Result[List[TableRow], store.Error] {
@@ -706,7 +717,7 @@ fn parse_table(
 
 fn project_table[T](
     raw: Bytes,
-    pack: u64,
+    pack: page_layout.PackSeq,
     class: u8,
     table: IndexTable,
     project: scoped fn(u64, TableRow) -> T,
@@ -778,7 +789,7 @@ fn table_node[T](
     path: String,
     table: IndexTable,
     visit: TableVisit,
-    pack: u64,
+    pack: page_layout.PackSeq,
     class: u8,
     mut end: u64,
     mut rows: List[T],
@@ -904,7 +915,7 @@ fn table_node[T](
 type IndexOutput: send {
     d: Dir,
     funded: bool,
-    seq: u64,
+    seq: page_layout.PackSeq,
     temporary: String,
     raw: Bytes,
     base: u64,
@@ -914,11 +925,11 @@ type IndexOutput: send {
 fn index_output(
     d: Dir,
     id: store.StoreId,
-    seq: u64,
+    seq: page_layout.PackSeq,
     funded: bool,
 ) -> Result[IndexOutput, store.Error] {
-    let temporary = types.capacity(disk_path("p-", seq, ".tmp"))?
-    let context = format.DiskContext(store: id, role: 3, seq)
+    let temporary = types.capacity(disk_path("p-", format.FileSeq(n: seq.n), ".tmp"))?
+    let context = format.DiskContext(store: id, role: 3, seq: format.FileSeq(n: seq.n))
     let raw = types.capacity(format.disk_header_bytes(context, 0, 0, 2))?
     Ok(IndexOutput(d, funded, seq, temporary: take temporary, raw: take raw, base: 0, file: None))
 }
@@ -1114,7 +1125,7 @@ fn write_index_tree(
     shape: IndexShape,
     before: Option[View[IndexTree]],
     take rows: Bytes,
-    reclaimed: Map[u64, ()],
+    reclaimed: Map[page_layout.PackSeq, ()],
 ) -> Result[IndexTree, store.Error] waits {
     let mut levels: List[Bytes] = list.new()
     let mut items = take rows
@@ -1153,11 +1164,11 @@ fn write_index_tree(
     Ok(IndexTree(levels: take levels))
 }
 
-fn rows_through(rows: Bytes, width: u64, from: u64, last: u64) -> u64 noalloc {
+fn rows_through(rows: Bytes, width: u64, from: u64, last: page_layout.PackSeq) -> u64 noalloc {
     let mut at = from
     while at < list.len(rows) / width limit list.len(rows) {
         let key: u64 = list.word_le(rows, width * at)
-        if key > last {
+        if key > last.n {
             break
         }
         at += 1
@@ -1172,7 +1183,7 @@ fn write_index_level(
     old_rows: Bytes,
     old_nodes: Bytes,
     rows: Bytes,
-    reclaimed: Map[u64, ()],
+    reclaimed: Map[page_layout.PackSeq, ()],
     mut above: Bytes,
 ) -> Result[(), store.Error] waits {
     let width = shape.width
@@ -1184,7 +1195,7 @@ fn write_index_level(
     let mut at = 0u64
     for i in 0 .. list.len(old_nodes) / BRANCH_SHAPE.width {
         let row = BRANCH_SHAPE.width * i
-        let last: u64 = list.word_le(old_nodes, row)
+        let last: page_layout.PackSeq = page_layout.PackSeq(n: list.word_le(old_nodes, row))
         let old_from = old_at
         let from = at
         old_at = rows_through(old_rows, width, old_from, last)
@@ -1237,7 +1248,10 @@ fn write_index_run(
     )
 }
 
-fn add_tree_files(tree: IndexTree, mut bytes_in: Map[u64, u64]) -> Result[(), store.Error] {
+fn add_tree_files(
+    tree: IndexTree,
+    mut bytes_in: Map[page_layout.PackSeq, u64],
+) -> Result[(), store.Error] {
     for level in 1 .. list.len(tree.levels) {
         let rows = view tree.levels[level]
         for i in 0 .. list.len(rows) / BRANCH_SHAPE.width {
@@ -1248,7 +1262,11 @@ fn add_tree_files(tree: IndexTree, mut bytes_in: Map[u64, u64]) -> Result[(), st
     Ok(())
 }
 
-fn add_index_bytes(mut bytes_in: Map[u64, u64], seq: u64, more: u64) -> Result[(), store.Error] {
+fn add_index_bytes(
+    mut bytes_in: Map[page_layout.PackSeq, u64],
+    seq: page_layout.PackSeq,
+    more: u64,
+) -> Result[(), store.Error] {
     types.capacity(map.try_reserve(mut bytes_in, 1))?
     let held = map.get_or(bytes_in, seq, 0)
     map.insert(mut bytes_in, seq, held + more)
@@ -1257,12 +1275,12 @@ fn add_index_bytes(mut bytes_in: Map[u64, u64], seq: u64, more: u64) -> Result[(
 
 fn put_directory_row(
     mut rows: Bytes,
-    seq: u64,
+    seq: page_layout.PackSeq,
     pack: Bytes,
     table: IndexTable,
 ) -> Result[(), store.Error] {
     types.capacity(list.try_reserve(mut rows, DIRECTORY_SHAPE.width))?
-    list.put_word_le(mut rows, seq)
+    list.put_word_le(mut rows, seq.n)
     list.append(mut rows, pack)
     list.put_word_le(mut rows, table.start)
     put_checkpoint_ref(mut rows, table.root)
@@ -1278,7 +1296,10 @@ fn directory_pack_row(pack: pages.PagePack) -> Bytes {
     encode_pack_row(row)
 }
 
-fn directory_rows(locations: PageLocations, removals: List[u64]) -> Result[Bytes, store.Error] {
+fn directory_rows(
+    locations: PageLocations,
+    removals: List[page_layout.PackSeq],
+) -> Result[Bytes, store.Error] {
     let mut rows: Bytes = list.new()
     let none: Bytes = list.new()
     let old = match view locations.directory {
@@ -1297,7 +1318,7 @@ fn directory_rows(locations: PageLocations, removals: List[u64]) -> Result[Bytes
         if end != at {
             let row = DIRECTORY_SHAPE.width * (end - 1)
             let held: u64 = list.word_le(old, row)
-            if held == seq {
+            if held == seq.n {
                 table = directory_table(old, row)
             }
         }
@@ -1336,12 +1357,12 @@ fn plan_table_moves(
     if cleaning == KeepTables {
         return Ok(TableMoves(reclaimed: map.new(), moves: list.new(), budget: 0))
     }
-    let mut tables: Map[u64, u64] = map.new()
-    let mut nodes: Map[u64, u64] = map.new()
+    let mut tables: Map[page_layout.PackSeq, u64] = map.new()
+    let mut nodes: Map[page_layout.PackSeq, u64] = map.new()
     let count = list.len(rows) / DIRECTORY_SHAPE.width
     for i in 0 .. count {
         let table = directory_table(rows, DIRECTORY_SHAPE.width * i)
-        if table.root.pack != 0 {
+        if table.root.pack.n != 0 {
             add_index_bytes(mut tables, table.root.pack, index_table_bytes(table))?
         }
     }
@@ -1349,8 +1370,8 @@ fn plan_table_moves(
         add_tree_files(held.packs, mut nodes)?
         add_tree_files(held.files, mut nodes)?
     }
-    let mut reclaimed: Map[u64, ()] = map.new()
-    let mut ranks: Map[u64, u64] = map.new()
+    let mut reclaimed: Map[page_layout.PackSeq, ()] = map.new()
+    let mut ranks: Map[page_layout.PackSeq, u64] = map.new()
     if let Some(listed) = listed_index_files(locations) {
         for file in listed {
             let kept = map.get_or(tables, file.seq, 0)
@@ -1363,7 +1384,7 @@ fn plan_table_moves(
             }
         }
     }
-    let mut moves: List[(u64, u64, u64)] = list.new()
+    let mut moves: List[(u64, page_layout.PackSeq, u64)] = list.new()
     for i in 0 .. count {
         let seq = directory_table(rows, DIRECTORY_SHAPE.width * i).root.pack
         if let Some(rank) = map.get(ranks, seq) {
@@ -1396,7 +1417,7 @@ fn write_layout_index(
     mut spilled: Option[FrameSpill],
 ) -> Result[(), store.Error] waits {
     let seq = layout.lists.run_packs.next_pack
-    let Some(frontier) = int.checked_add(seq, 1) else {
+    let Some(frontier) = page_layout.next_pack_seq(seq) else {
         return Error(Limit(Ids))
     }
     let retired = write_index_pack(
@@ -1414,8 +1435,8 @@ fn write_layout_index(
 
 fn retire_index_files(
     mut layout: PagedCutLayout,
-    retired: List[u64],
-    frontier: u64,
+    retired: List[page_layout.PackSeq],
+    frontier: page_layout.PackSeq,
 ) -> Result[(), store.Error] {
     types.capacity(list.try_reserve(mut layout.lists.removals, list.len(retired)))?
     for old in retired {
@@ -1429,11 +1450,11 @@ fn retire_index_files(
 pkg fn write_location_index(
     d: Dir,
     id: store.StoreId,
-    seq: u64,
+    seq: page_layout.PackSeq,
     mut locations: PageLocations,
-    removals: List[u64],
+    removals: List[page_layout.PackSeq],
     cleaning: IndexCleaning,
-) -> Result[List[u64], store.Error] waits {
+) -> Result[List[page_layout.PackSeq], store.Error] waits {
     let mut spilled: Option[FrameSpill] = None
     write_index_pack(d, id, seq, mut locations, removals, cleaning, false, mut spilled)
 }
@@ -1441,13 +1462,13 @@ pkg fn write_location_index(
 fn write_index_pack(
     d: Dir,
     id: store.StoreId,
-    seq: u64,
+    seq: page_layout.PackSeq,
     mut locations: PageLocations,
-    removals: List[u64],
+    removals: List[page_layout.PackSeq],
     cleaning: IndexCleaning,
     funded: bool,
     mut spilled: Option[FrameSpill],
-) -> Result[List[u64], store.Error] waits {
+) -> Result[List[page_layout.PackSeq], store.Error] waits {
     let mut writer = index_writer(d, id, seq, locations, removals, cleaning, funded)?
     while !table_units(mut writer, mut locations, mut spilled, 512)? forever {}
     finish_index_pack(take writer, mut locations)
@@ -1456,7 +1477,7 @@ fn write_index_pack(
 fn finish_index_pack(
     take writer: IndexWriter,
     mut locations: PageLocations,
-) -> Result[List[u64], store.Error] waits {
+) -> Result[List[page_layout.PackSeq], store.Error] waits {
     let IndexWriter(
         output: take output,
         rows: take rows,
@@ -1481,7 +1502,7 @@ fn finish_index_pack(
         selected.reclaimed,
         fresh + moved,
     )?
-    let mut retired: List[u64] = list.new()
+    let mut retired: List[page_layout.PackSeq] = list.new()
     let mut at = 0u64
     if let Some(listed) = listed_index_files(locations) {
         for file in listed {
@@ -1500,11 +1521,11 @@ fn finish_index_pack(
     Ok(take retired)
 }
 
-fn needed_table_files(rows: Bytes) -> Result[Map[u64, u64], store.Error] {
-    let mut needed: Map[u64, u64] = map.new()
+fn needed_table_files(rows: Bytes) -> Result[Map[page_layout.PackSeq, u64], store.Error] {
+    let mut needed: Map[page_layout.PackSeq, u64] = map.new()
     for i in 0 .. list.len(rows) / DIRECTORY_SHAPE.width {
         let table = directory_table(rows, DIRECTORY_SHAPE.width * i)
-        if table.root.pack == 0 {
+        if table.root.pack.n == 0 {
             continue
         }
         add_index_bytes(mut needed, table.root.pack, 0)?
@@ -1517,7 +1538,7 @@ fn write_index_directory(
     before: Option[Arc[CheckpointDirectory]],
     old_files: Option[Arc[List[IndexFile]]],
     take rows: Bytes,
-    reclaimed: Map[u64, ()],
+    reclaimed: Map[page_layout.PackSeq, ()],
     tables: u64,
 ) -> Result[(page_layout.CheckpointRoot, CheckpointDirectory, List[IndexFile]), store.Error] waits {
     let mut output = take started
@@ -1543,7 +1564,7 @@ fn write_index_directory(
             let file = listed[i]
             if map.contains(needed, file.seq) && !map.contains(reclaimed, file.seq) {
                 types.capacity(list.try_reserve(mut names, FILES_SHAPE.width))?
-                list.put_word_le(mut names, file.seq)
+                list.put_word_le(mut names, file.seq.n)
                 list.put_word_le(mut names, file.size)
                 list.put_word_le(mut names, file.tables)
             }
@@ -1607,10 +1628,10 @@ fn reseal_tables(
     for i in 0 .. list.len(rows) / DIRECTORY_SHAPE.width {
         let at = DIRECTORY_SHAPE.width * i
         let old = directory_table(rows, at)
-        if old.root.pack == 0 {
+        if old.root.pack.n == 0 {
             continue
         }
-        let seq: u64 = list.word_le(rows, at)
+        let seq: page_layout.PackSeq = page_layout.PackSeq(n: list.word_le(rows, at))
         let class = directory_pack(paged_pack_path(root.pack)?, rows, at)?.class
         let (take raw, take frames) = read_table(mut input, seq, class, old)?
         let mut draft = table_draft(output)
@@ -1639,7 +1660,7 @@ pkg fn scrub_checkpoint_index(
     d: Dir,
     id: store.StoreId,
     root: page_layout.CheckpointRoot,
-    settled_below: u64,
+    settled_below: page_layout.PackSeq,
 ) -> Result[(), store.Error] waits {
     let tables = open_checkpoint_index_tables(d, id, root)?
     verify_index_tables(d, take tables, settled_below)
@@ -1648,7 +1669,7 @@ pkg fn scrub_checkpoint_index(
 fn verify_index_tables(
     d: Dir,
     take tables: CheckpointIndexTables,
-    settled_below: u64,
+    settled_below: page_layout.PackSeq,
 ) -> Result[(), store.Error] waits {
     let mut owned = take tables
     let verified = verify_unchecked_tables(d, mut owned, settled_below)
@@ -1660,19 +1681,19 @@ fn verify_index_tables(
 fn verify_unchecked_tables(
     d: Dir,
     mut tables: CheckpointIndexTables,
-    settled_below: u64,
+    settled_below: page_layout.PackSeq,
 ) -> Result[(), store.Error] waits {
     let rows = view tables.directory.packs.levels[0u64]
     let root_path = paged_pack_path(tables.root.pack)?
     for i in 0 .. list.len(rows) / DIRECTORY_SHAPE.width {
         let at = DIRECTORY_SHAPE.width * i
-        let seq: u64 = list.word_le(rows, at)
+        let seq: page_layout.PackSeq = page_layout.PackSeq(n: list.word_le(rows, at))
         if map.contains(tables.checked, seq) {
             continue
         }
         let pack = directory_pack(root_path, rows, at)?
         let table = directory_table(rows, at)
-        if table.root.pack == 0 {
+        if table.root.pack.n == 0 {
             continue
         }
         let (_, frames) = read_table(mut tables.input, seq, pack.class, table)?
@@ -1703,7 +1724,7 @@ pkg opaque type CheckpointIndexTables {
     input: IndexInput,
     directory: CheckpointDirectory,
     root: page_layout.CheckpointRoot,
-    checked: Map[u64, ()]
+    checked: Map[page_layout.PackSeq, ()]
 }
 
 pkg fn open_checkpoint_index_tables(
@@ -1746,7 +1767,7 @@ pkg fn close_checkpoint_index_tables(
 
 pkg fn checkpoint_index_pack_frames(
     mut tables: CheckpointIndexTables,
-    seq: u64,
+    seq: page_layout.PackSeq,
 ) -> Result[Option[List[CheckpointFrame]], store.Error] waits {
     let rows = view tables.directory.packs.levels[0u64]
     let count = list.len(rows) / DIRECTORY_SHAPE.width
@@ -1755,7 +1776,7 @@ pkg fn checkpoint_index_pack_frames(
     while lo < hi limit int.saturating_sub(hi, lo) {
         let mid = lo + (hi - lo) / 2
         let key: u64 = list.word_le(rows, DIRECTORY_SHAPE.width * mid)
-        if key < seq {
+        if key < seq.n {
             lo = mid + 1
         } else {
             hi = mid
@@ -1765,14 +1786,14 @@ pkg fn checkpoint_index_pack_frames(
         return Ok(None)
     }
     let at = DIRECTORY_SHAPE.width * lo
-    if list.word_le(rows, at) != seq {
+    if list.word_le(rows, at) != seq.n {
         return Ok(None)
     }
     types.capacity(map.try_reserve(mut tables.checked, 1))?
     map.insert(mut tables.checked, seq, ())
     let pack = directory_pack(paged_pack_path(tables.root.pack)?, rows, at)?
     let table = directory_table(rows, at)
-    if table.root.pack == 0 {
+    if table.root.pack.n == 0 {
         return Ok(None)
     }
     let (_, frames) = read_table(mut tables.input, seq, pack.class, table)?
@@ -1791,15 +1812,15 @@ pkg fn finish_checkpoint_index_tables(
     d: Dir,
     take tables: CheckpointIndexTables,
 ) -> Result[(), store.Error] waits {
-    verify_index_tables(d, take tables, 0)
+    verify_index_tables(d, take tables, page_layout.PackSeq(n: 0))
 }
 
 // One range of an index file that a scrub reads and checks by itself: a node,
 // or the whole table of a pack.
-type IndexCheck: key = NodeCheck(Inline[u8, 32]) | TableCheck(u64, u8, IndexTable)
+type IndexCheck: key = NodeCheck(Inline[u8, 32]) | TableCheck(page_layout.PackSeq, u8, IndexTable)
 
 pkg type IndexUnit: key {
-    seq: u64,
+    seq: page_layout.PackSeq,
     start: u64,
     width: u64,
     check: IndexCheck
@@ -1844,7 +1865,7 @@ pkg fn checkpoint_index_units(
     for i in 0 .. list.len(rows) / DIRECTORY_SHAPE.width {
         let at = DIRECTORY_SHAPE.width * i
         let table = directory_table(rows, at)
-        if table.root.pack == 0 {
+        if table.root.pack.n == 0 {
             continue
         }
         types.capacity(list.try_reserve(mut units, 1))?
@@ -1855,14 +1876,14 @@ pkg fn checkpoint_index_units(
                 start: table.start,
                 width: index_table_bytes(table),
                 check: TableCheck(
-                    list.word_le(rows, at),
+                    page_layout.PackSeq(n: list.word_le(rows, at)),
                     directory_pack(path, rows, at)?.class,
                     table,
                 ),
             ),
         )
     }
-    let mut order_of: List[(u64, u64, u64)] = list.new()
+    let mut order_of: List[(page_layout.PackSeq, u64, u64)] = list.new()
     types.capacity(list.try_reserve(mut order_of, list.len(units)))?
     for i in 0 .. list.len(units) {
         list.push(mut order_of, (units[i].seq, units[i].start, i))
@@ -1896,7 +1917,7 @@ pkg fn checkpoint_pack_pointers(
     d: Dir,
     id: store.StoreId,
     root: page_layout.CheckpointRoot,
-    seq: u64,
+    seq: page_layout.PackSeq,
 ) -> Result[List[page_layout.LocatedFrame], store.Error] waits {
     let mut input = index_input(d, id)
     let loaded = read_pack_pointers(mut input, root, seq)
@@ -1910,7 +1931,7 @@ pkg fn checkpoint_pack_pointers(
 fn read_pack_pointers(
     mut input: IndexInput,
     root: page_layout.CheckpointRoot,
-    seq: u64,
+    seq: page_layout.PackSeq,
 ) -> Result[List[page_layout.LocatedFrame], store.Error] waits {
     let path = paged_pack_path(root.pack)?
     let head = read_checkpoint_head(mut input, root)?
@@ -1928,11 +1949,11 @@ fn read_pack_pointers(
             Ok(arc.new(index_node(mut input, DIRECTORY_SHAPE, at, lower, expected)?))
         },
     )? else {
-        return Error(format.disk_fault(path, root.node.offset, Dangling(seq)))
+        return Error(format.disk_fault(path, root.node.offset, Dangling(seq.n)))
     }
     let pack = directory_pack(path, node.raw, at)?
     let table = directory_table(node.raw, at)
-    if table.root.pack != 0 {
+    if table.root.pack.n != 0 {
         checked_table(path, table)?
         let (_, frames) = read_table(mut input, seq, pack.class, table)?
         types.capacity(list.try_reserve(mut places, list.len(frames)))?
@@ -1945,10 +1966,10 @@ fn read_pack_pointers(
 
 fn find_index_row(
     root: page_layout.CheckpointRoot,
-    key: u64,
+    key: page_layout.PackSeq,
     read: ReadIndexNode,
 ) -> Result[Option[(Arc[pages.CheckpointCacheNode], u64)], store.Error] waits {
-    if root.pack == 0 {
+    if root.pack.n == 0 {
         return Ok(None)
     }
     let mut at = root
@@ -1956,13 +1977,13 @@ fn find_index_row(
     let mut expected: Option[(u8, u64)] = None
     loop limit 17 {
         let node = read(at, lower, expected)?
-        let Some(row) = index_row_at(node, key, mut lower) else {
+        let Some(row) = index_row_at(node, key.n, mut lower) else {
             return Ok(None)
         }
         let upper: u64 = list.word_le(node.raw, row)
         if node.level == 0 {
             return Ok(
-                if upper == key {
+                if upper == key.n {
                     Some((take node, row))
                 } else {
                     None
@@ -2017,10 +2038,10 @@ pkg fn checkpoint_index_files(
 
 // The bytes of tables in index files whose packs are no longer listed.
 fn dead_table_bytes(rows: Bytes, files: List[IndexFile]) -> Result[u64, store.Error] {
-    let mut tables: Map[u64, u64] = map.new()
+    let mut tables: Map[page_layout.PackSeq, u64] = map.new()
     for i in 0 .. list.len(rows) / DIRECTORY_SHAPE.width {
         let table = directory_table(rows, DIRECTORY_SHAPE.width * i)
-        if table.root.pack != 0 {
+        if table.root.pack.n != 0 {
             add_index_bytes(mut tables, table.root.pack, index_table_bytes(table))?
         }
     }

@@ -27,7 +27,7 @@ pkg fn stream_key(dir: String, name: String) -> String {
 
 // One Place's frames in a created batch whose ack is not yet decided.
 type PendingSlice: send {
-    seq: u64,
+    seq: format.BatchSeq,
     store: store.StoreId,
     epoch: store.ClaimEpoch
 }
@@ -35,7 +35,7 @@ type PendingSlice: send {
 // The ack rule's verdict on one pending slice. A stalled slice stays
 // outstanding (§12.11.4).
 type SliceDecision: send {
-    seq: u64,
+    seq: format.BatchSeq,
     store: store.StoreId,
     epoch: store.ClaimEpoch,
     acked: bool
@@ -53,7 +53,7 @@ pkg type StreamLane {
     max_rows: u64,
     inc: u64,
     holder: store.HolderId,
-    seq: u64,
+    seq: format.BatchSeq,
     reg: format.StreamRegister,
     tag: s3.ETag,
     body: Bytes,
@@ -69,9 +69,9 @@ pkg type StreamLane {
 // with the lane until TERM lands, so a retried election resumes it.
 pkg type FenceProbe: send {
     old_inc: u64,
-    start: u64,
-    present: u64,
-    absent: Option[u64]
+    start: format.BatchSeq,
+    present: format.BatchSeq,
+    absent: Option[format.BatchSeq]
 }
 
 /// A lane that reads batches and takes no hold in the register.
@@ -114,7 +114,7 @@ fn stream_lane_init(
         holder: store.HolderId(hi: 0, lo: 0),
         collecting: false,
         low_inc: 0,
-        low_seq: 0,
+        low_seq: format.BatchSeq(n: 0),
         index: None,
         rows: list.new(),
     )
@@ -130,7 +130,7 @@ fn stream_lane_init(
         max_rows,
         inc: 0,
         holder,
-        seq: 1,
+        seq: format.BatchSeq(n: 1),
         reg: take empty,
         tag: s3.ETag(octets: [0; 64], len: 0),
         body: take body,
@@ -264,7 +264,7 @@ pkg type RegIntent: send =
     | Unhold(TokenSet)
     | ClearEpoch(store.StoreId, store.ClaimEpoch)
     | ClearDetached(store.StoreId, store.ClaimEpoch)
-    | Checkpoint(u64, u64, format.RegIndex, Option[store.StoreId])
+    | Checkpoint(u64, format.BatchSeq, format.RegIndex, Option[store.StoreId])
 
 // `Moved`: the register's incarnation rose past the one a hold was taken
 // against, so no row was written and the claim takes the no-hold rule.
@@ -588,24 +588,24 @@ fn stream_fence_incarnation(
     mut body: Bytes,
     mut compare: Bytes,
     deadline: u64,
-) -> Result[u64, store.Error] waits {
+) -> Result[format.BatchSeq, store.Error] waits {
     let old_inc = probe.old_inc
     let mut name = string.with_capacity(48)
-    let mut term = 0u64
+    let mut term = format.BatchSeq(n: 0)
     loop forever {
         let at = match probe.absent {
-            Some(gone) if gone == probe.present + 1 => {
+            Some(gone) if gone.n == probe.present.n + 1 => {
                 term = gone
                 break
             },
-            Some(gone) => probe.present + (gone - probe.present) / 2,
+            Some(gone) => format.BatchSeq(n: probe.present.n + (gone.n - probe.present.n) / 2),
             None if probe.present < probe.start => probe.start,
             None => {
-                let at = int.saturating_add(probe.present, probe.present - probe.start + 1)
-                if at == probe.present {
+                let at = int.saturating_add(probe.present.n, probe.present.n - probe.start.n + 1)
+                if at == probe.present.n {
                     return Error(format.disk_fault("reg", 0, Malformed))
                 }
-                at
+                format.BatchSeq(n: at)
             },
         }
         format.stream_batch_key(mut name, old_inc, at)
@@ -656,7 +656,7 @@ fn stream_fence_incarnation(
                 match manifest.stream_batch_head(key, compare, sid, old_inc, term)? {
                     Term(_, _) => return Ok(term),
                     Rows(_) => {
-                        let Some(next) = int.checked_add(term, 1u64) else {
+                        let Some(next) = format.next_batch_seq(term) else {
                             return Error(format.disk_fault(key, 0, Malformed))
                         }
                         term = next
@@ -686,7 +686,7 @@ fn stream_trigger_holds(trigger: Option[CollectingTrigger], reg: format.StreamRe
     }
 }
 
-type StreamElection = ElectionSkipped | Elected(Option[u64])
+type StreamElection = ElectionSkipped | Elected(Option[format.BatchSeq])
 
 // Validate the fence against the register we are about to replace. A
 // concurrent checkpoint can change its starting point between CAS attempts.
@@ -697,18 +697,18 @@ fn stream_election_probe(reg: format.StreamRegister) -> Result[Option[FenceProbe
     }
     let start = match reg.index {
         Some(x) if x.covers_inc == old_inc => {
-            let Some(next) = int.checked_add(x.covers_seq, 1u64) else {
+            let Some(next) = format.next_batch_seq(x.covers_seq) else {
                 return Error(format.disk_fault("reg", 0, Malformed))
             }
             next
         },
-        None | Some(..) if reg.low_inc == old_inc => order.max(reg.low_seq, 1),
-        None | Some(..) => 1u64,
+        None | Some(..) if reg.low_inc == old_inc => order.max(reg.low_seq, format.BatchSeq(n: 1)),
+        None | Some(..) => format.BatchSeq(n: 1u64),
     }
-    let Some(present) = int.checked_sub(start, 1u64) else {
+    let Some(present) = int.checked_sub(start.n, 1u64) else {
         return Error(format.disk_fault("reg", 0, Malformed))
     }
-    Ok(Some(FenceProbe(old_inc, start, present, absent: None)))
+    Ok(Some(FenceProbe(old_inc, start, present: format.BatchSeq(n: present), absent: None)))
 }
 
 // Election (§12.11.3 rule 7, §12.11.7 steps 1–4): reads `reg` (creating
@@ -740,7 +740,7 @@ fn stream_elect_with_check(
                     mut lane.body,
                     lane.sid,
                     ROLE_PROBE,
-                    0,
+                    format.BatchSeq(n: 0),
                     0,
                     lane.authority_kind,
                 )?
@@ -758,7 +758,7 @@ fn stream_elect_with_check(
                     holder: store.HolderId(hi: 0, lo: 0),
                     collecting: false,
                     low_inc: 0,
-                    low_seq: 0,
+                    low_seq: format.BatchSeq(n: 0),
                     index: None,
                     rows: list.new(),
                 )
@@ -792,7 +792,14 @@ fn stream_elect_with_check(
     if !stream_trigger_holds(trigger, lane.reg) {
         return Ok(ElectionSkipped)
     }
-    let _ = format.stream_header(mut lane.body, lane.sid, ROLE_PROBE, 0, 0, lane.authority_kind)?
+    let _ = format.stream_header(
+        mut lane.body,
+        lane.sid,
+        ROLE_PROBE,
+        format.BatchSeq(n: 0),
+        0,
+        lane.authority_kind,
+    )?
     history.history_check_conditions(mut client, probe, mut lane.body, deadline)?
     let old_inc = lane.reg.inc
     let mut won = false
@@ -861,7 +868,7 @@ fn stream_elect_with_check(
         return Error(Remote(Retriable(Deadline)))
     }
     lane.inc = lane.reg.inc
-    lane.seq = 1
+    lane.seq = format.BatchSeq(n: 1)
     lane.fence = fence
     stream_elect_fence(mut lane, mut client, deadline)
 }
@@ -912,18 +919,21 @@ fn stream_elect_resume(
 }
 
 // The pending probe's bracket, with an unseen absent seq as `u64::MAX`.
-fn stream_fence_bracket(lane: StreamLane) -> Option[(u64, u64)] {
+fn stream_fence_bracket(lane: StreamLane) -> Option[(format.BatchSeq, format.BatchSeq)] {
     let Some(p) = lane.fence else {
         return None
     }
     match p.absent {
         Some(gone) => Some((p.present, gone)),
-        None => Some((p.present, 18446744073709551615u64)),
+        None => Some((p.present, format.BatchSeq(n: 18446744073709551615u64))),
     }
 }
 
 // Whether an election attempt narrowed its fence probe's bracket, or started it.
-fn stream_fence_progressed(before: Option[(u64, u64)], after: Option[(u64, u64)]) -> bool {
+fn stream_fence_progressed(
+    before: Option[(format.BatchSeq, format.BatchSeq)],
+    after: Option[(format.BatchSeq, format.BatchSeq)],
+) -> bool {
     match (before, after) {
         (_, None) => false,
         (None, Some(_)) => true,
@@ -937,7 +947,7 @@ pkg fn stream_start_elect(
     mut lane: StreamLane,
     mut client: s3.Client,
     op_ms: u64,
-) -> Result[Option[u64], store.Error] waits {
+) -> Result[Option[format.BatchSeq], store.Error] waits {
     loop forever {
         let before = stream_fence_bracket(lane)
         let outcome = stream_elect(mut lane, mut client, false, s3.deadline_after_ms(client, op_ms))
@@ -955,7 +965,7 @@ fn stream_elect(
     mut client: s3.Client,
     collecting: bool,
     deadline: u64,
-) -> Result[Option[u64], store.Error] waits {
+) -> Result[Option[format.BatchSeq], store.Error] waits {
     match stream_elect_with_check(mut lane, mut client, collecting, None, deadline)? {
         Elected(term) => Ok(term),
         ElectionSkipped => Ok(None),
@@ -1122,7 +1132,7 @@ pkg fn stream_cycle(
     for s in slices {
         list.push(mut lane.pending, PendingSlice(seq: lane.seq, store: s.store, epoch: s.epoch))
     }
-    lane.seq += 1
+    lane.seq = option.unwrap(format.next_batch_seq(lane.seq))
     let mut decided: List[SliceDecision] = list.new()
     stream_decide(mut lane, mut client, mut decided, deadline)?
     Ok(take decided)

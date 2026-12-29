@@ -1,7 +1,7 @@
 type ScrubKind: key + send = Pack | Segment
 
 type ScrubFile: key + send {
-    seq: u64,
+    seq: format.FileSeq,
     identity: u64,
     width: u64
 }
@@ -24,8 +24,8 @@ fn scrub_file(mark: ScrubMark) -> ScrubFile {
 
 type ScrubBlock: key + send {
     kind: ScrubKind,
-    first: u64,
-    last: u64,
+    first: format.FileSeq,
+    last: format.FileSeq,
     files: u64,
     ends: u64,
     checked: u64
@@ -38,7 +38,7 @@ type ScrubCursor: key + send =
 
 type ScrubProgress: key + send {
     directory: u64,
-    through: Option[(u64, u64)],
+    through: Option[(format.SegmentSeq, u64)],
     round: ScrubRound,
     blocks: List[ScrubBlock],
     cursor: Option[ScrubCursor]
@@ -82,11 +82,24 @@ fn scrub_identity(file: (u64, i64, u64), shape: u64) -> u64 {
 
 fn scrub_pack_mark(pack: manifest.ScrubPack, file: (u64, i64, u64)) -> ScrubMark {
     let shape = scrub_digest(int.widen(pack.class), pack.frames, pack.payload_bytes, pack.index)
-    PackMark(ScrubFile(seq: pack.seq, identity: scrub_identity(file, shape), width: file.2))
+    PackMark(ScrubFile(
+        seq: format.FileSeq(n: pack.seq.n),
+        identity: scrub_identity(file, shape),
+        width: file.2,
+    ))
 }
 
-fn scrub_segment_mark(seq: u64, floor: u64, end: u64, file: (u64, i64, u64)) -> ScrubMark {
-    SegmentMark(ScrubFile(seq, identity: scrub_identity(file, floor), width: end))
+fn scrub_segment_mark(
+    seq: format.SegmentSeq,
+    floor: u64,
+    end: u64,
+    file: (u64, i64, u64),
+) -> ScrubMark {
+    SegmentMark(ScrubFile(
+        seq: format.FileSeq(n: seq.n),
+        identity: scrub_identity(file, floor),
+        width: end,
+    ))
 }
 
 fn scrub_io(tour: Scrub) -> (u64, u64) {
@@ -143,8 +156,8 @@ fn scrub_block(file: ScrubMark) -> ScrubBlock {
 fn scrub_extend(mut block: ScrubBlock, mark: ScrubMark) {
     let file = scrub_file(mark)
     block.last = file.seq
-    block.files = scrub_digest(block.files, file.seq, file.identity, block.first)
-    block.ends = scrub_digest(block.ends, file.seq, file.width, block.first)
+    block.files = scrub_digest(block.files, file.seq.n, file.identity, block.first.n)
+    block.ends = scrub_digest(block.ends, file.seq.n, file.width, block.first.n)
     block.checked = int.saturating_add(block.checked, file.width)
 }
 
@@ -182,7 +195,7 @@ fn scrub_blocks(
         }
         // The last segment can grow. Bind its original inode separately from size and mtime.
         if complete && scrub_kind(first) == Segment && i == list.len(covered) && tail_inode != 0 {
-            block.ends = scrub_digest(tail_inode, block.first, block.checked, block.files)
+            block.ends = scrub_digest(tail_inode, block.first.n, block.checked, block.files)
         }
         list.push(mut blocks, block)
         if list.len(blocks) == SCRUB_BLOCKS {
@@ -245,9 +258,10 @@ fn scrub_matches_history(
     if n > 0 && history.rounds[n - 1] != row {
         return false
     }
-    let Some((through, floor)) = progress.through else {
+    let Some((terminal, floor)) = progress.through else {
         return false
     }
+    let through = format.FileSeq(n: terminal.n)
     if floor < 72 {
         return false
     }
@@ -255,7 +269,7 @@ fn scrub_matches_history(
         return false
     }
     let mut examined = 0u64
-    let mut previous: Option[(bool, u64)] = None
+    let mut previous: Option[(bool, format.FileSeq)] = None
     for block in progress.blocks {
         if block.first > block.last
             || block.checked < 72
@@ -271,7 +285,12 @@ fn scrub_matches_history(
         if let Some((segment, last)) = previous {
             if (segment && block.kind == Pack)
                 || (segment == (block.kind == Segment) && block.first <= last)
-                || (row.complete && segment && (block.kind == Segment) && block.first - last != 1) {
+                || (
+                    row.complete
+                        && segment
+                        && (block.kind == Segment)
+                        && block.first.n - last.n != 1
+                ) {
                 return false
             }
         }
@@ -301,7 +320,7 @@ fn scrub_matches_history(
         || (!row.complete && list.len(progress.blocks) == SCRUB_BLOCKS && examined < row.examined)
 }
 
-fn scrub_through(tour: Scrub) -> Option[(u64, u64)] {
+fn scrub_through(tour: Scrub) -> Option[(format.SegmentSeq, u64)] {
     let n = list.len(tour.segments)
     if n == 0 {
         None
@@ -312,16 +331,21 @@ fn scrub_through(tour: Scrub) -> Option[(u64, u64)] {
 
 // Reopen itself rotates the journal. Chasing those successors would leave
 // one new header per one-header open, so the captured tour could never end.
-fn scrub_bound_segments(mut segments: List[(u64, u64)], proof: ScrubProgress) -> bool {
+fn scrub_bound_segments(
+    mut segments: List[(format.SegmentSeq, u64)],
+    proof: ScrubProgress,
+) -> bool {
     let Some((last, floor)) = proof.through else {
         return false
     }
     if floor < 72 {
         return false
     }
-    let Ok(i) = list.binary_search_by(
+    let Ok(
+        i,
+    ) = list.binary_search_by(
         segments,
-        scoped fn(segment: (u64, u64)) -> Order {
+        scoped fn(segment: (format.SegmentSeq, u64)) -> Order {
             order.compare(segment.0, last)
         },
     ) else {
@@ -339,7 +363,7 @@ fn scrub_validate_files(
     d: Dir,
     id: StoreId,
     packs: List[manifest.ScrubPack],
-    segments: List[(u64, u64)],
+    segments: List[(format.SegmentSeq, u64)],
     proof: ScrubProgress,
     successor: bool,
 ) -> Result[(u64, List[Option[ScrubMark]], List[u64]), Error] waits {
@@ -373,9 +397,9 @@ fn scrub_validate_files(
         while i < total limit total {
             let segment = i >= n
             let seq = if segment {
-                segments[i - n].0
+                format.FileSeq(n: segments[i - n].0.n)
             } else {
-                packs[i].seq
+                format.FileSeq(n: packs[i].seq.n)
             }
             if (segment && block.kind == Pack)
                 || (segment == (block.kind == Segment) && seq > block.last) {
@@ -388,9 +412,9 @@ fn scrub_validate_files(
             }
             present = true
             let name = if segment {
-                manifest.journal_path(seq, "")?
+                manifest.journal_path(format.SegmentSeq(n: seq.n), "")?
             } else {
-                manifest.paged_pack_path(seq)?
+                manifest.paged_pack_path(page_layout.PackSeq(n: seq.n))?
             }
             let Ok(st) = host.stat(d, name) else {
                 valid = false
@@ -401,15 +425,21 @@ fn scrub_validate_files(
                 let floor = segments[slot - n].1
                 let end = if proof.round.complete {
                     grew = block.first == block.last
-                        && proof.through == Some((seq, floor))
+                        && proof.through == Some((format.SegmentSeq(n: seq.n), floor))
                         && st.size > block.checked
                         && st.inode != 0
-                        && block.ends == scrub_digest(st.inode, seq, block.checked, block.files)
+                        && block.ends == scrub_digest(st.inode, seq.n, block.checked, block.files)
                     floor
                 } else {
-                    scrub_segment_end(d, id, seq, floor, successor || i < total)?
+                    scrub_segment_end(
+                        d,
+                        id,
+                        format.SegmentSeq(n: seq.n),
+                        floor,
+                        successor || i < total,
+                    )?
                 }
-                scrub_segment_mark(seq, floor, end, file)
+                scrub_segment_mark(format.SegmentSeq(n: seq.n), floor, end, file)
             } else {
                 scrub_pack_mark(packs[slot], file)
             }
@@ -496,7 +526,7 @@ fn scrub_resume(mut tour: Scrub, proof: ScrubProgress) -> Result[(), Error] wait
         }
         if let Some(file) = pack {
             for i in 0 .. list.len(tour.packs) {
-                if tour.packs[i].seq == file.seq {
+                if tour.packs[i].seq.n == file.seq.n {
                     tour.position = i
                     break
                 }
@@ -511,7 +541,7 @@ fn scrub_resume(mut tour: Scrub, proof: ScrubProgress) -> Result[(), Error] wait
 // Check just the surviving members before allowing that range to rest again.
 fn scrub_select_ranges(mut tour: Scrub, check: ScrubRecheck) {
     let mut packs: List[manifest.ScrubPack] = list.new()
-    let mut segments: List[(u64, u64)] = list.new()
+    let mut segments: List[(format.SegmentSeq, u64)] = list.new()
     let mut i = 0u64
     let mut j = 0u64
     for b in check.ranges {
@@ -519,10 +549,10 @@ fn scrub_select_ranges(mut tour: Scrub, check: ScrubRecheck) {
         if (block.kind == Segment) {
             while j < list.len(tour.segments) limit list.len(tour.segments) {
                 let item = tour.segments[j]
-                if item.0 > block.last {
+                if item.0.n > block.last.n {
                     break
                 }
-                if item.0 >= block.first {
+                if item.0.n >= block.first.n {
                     list.push(mut segments, item)
                 }
                 j += 1
@@ -530,10 +560,10 @@ fn scrub_select_ranges(mut tour: Scrub, check: ScrubRecheck) {
         } else {
             while i < list.len(tour.packs) limit list.len(tour.packs) {
                 let item = tour.packs[i]
-                if item.seq > block.last {
+                if item.seq > page_layout.PackSeq(n: block.last.n) {
                     break
                 }
-                if item.seq >= block.first {
+                if item.seq >= page_layout.PackSeq(n: block.first.n) {
                     list.push(mut packs, clone(item))
                 }
                 i += 1
@@ -634,7 +664,7 @@ type StoredCursor: codec + key + send {
 
 type StoredProgress: codec + key + send {
     directory: u64,
-    through: Option[(u64, u64)],
+    through: Option[(format.SegmentSeq, u64)],
     round: ScrubRound,
     blocks: List[StoredBlock],
     cursor: Option[StoredCursor]
@@ -673,7 +703,7 @@ fn stored_cursor(cursor: ScrubCursor) -> StoredCursor {
             } else {
                 false
             },
-            seq: file.seq,
+            seq: file.seq.n,
             identity: file.identity,
             width: file.width,
         ),
@@ -692,8 +722,8 @@ fn stored_scrub(record: ScrubRecord) -> StoredScrub {
                     mut blocks,
                     StoredBlock(
                         segment: b.kind == Segment,
-                        first: b.first,
-                        last: b.last,
+                        first: b.first.n,
+                        last: b.last.n,
                         files: b.files,
                         ends: b.ends,
                         checked: b.checked,
@@ -759,8 +789,8 @@ fn decode_scrub(take record: StoredScrub) -> Result[ScrubRecord, Error] {
                     mut blocks,
                     ScrubBlock(
                         kind,
-                        first: b.first,
-                        last: b.last,
+                        first: format.FileSeq(n: b.first),
+                        last: format.FileSeq(n: b.last),
                         files: b.files,
                         ends: b.ends,
                         checked: b.checked,
@@ -770,7 +800,7 @@ fn decode_scrub(take record: StoredScrub) -> Result[ScrubRecord, Error] {
             let cursor = match view p.cursor {
                 Some(c) => {
                     let file = ScrubFile(
-                        seq: c.file.seq,
+                        seq: format.FileSeq(n: c.file.seq),
                         identity: c.file.identity,
                         width: c.file.width,
                     )

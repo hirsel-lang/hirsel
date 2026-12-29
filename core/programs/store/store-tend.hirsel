@@ -45,7 +45,7 @@ pub fn idle(d: Debt) -> bool {
 }
 
 // One name a published cut's removal plan owes (AP16 step 6).
-type RemovalName = RemovePack(seq: u64) | RemoveSegment(seq: u64)
+type RemovalName = RemovePack(seq: page_layout.PackSeq) | RemoveSegment(seq: format.SegmentSeq)
 
 // TEND-9's maintenance rotation classes.
 type TendClass = TendCut | TendRemoval | TendProjector
@@ -163,7 +163,7 @@ fn cut_install_emitted(
             types.PROF_STAGE_CHECKPOINT,
             prof.EDGE_BEGIN,
             types.PROF_ENTITY_CHECKPOINT,
-            cut_id,
+            cut_id.n,
             0u64,
             0u64,
             prof.REASON_NONE,
@@ -175,7 +175,7 @@ fn cut_install_emitted(
             types.PROF_STAGE_CHECKPOINT,
             prof.EDGE_END,
             types.PROF_ENTITY_CHECKPOINT,
-            cut_id,
+            cut_id.n,
             1u64,
             0u64,
             if result.is_ok(cut_res) {
@@ -226,8 +226,8 @@ type CutBasis: send {
     base: manifest.PageRetryBase,
     lineage_rows: manifest.Lineage,
     manifest_bytes: u64,
-    prev_first: u64,
-    damaged: Map[u64, ()],
+    prev_first: format.SegmentSeq,
+    damaged: Map[page_layout.PackSeq, ()],
     next_stamp: u64
 }
 
@@ -302,7 +302,7 @@ type PackCheckJob: send {
     id: StoreId,
     raw: Bytes,
     target: Option[manifest.TargetLimits],
-    below: u64,
+    below: page_layout.PackSeq,
     locations: manifest.PageLocations,
 }
 
@@ -421,7 +421,7 @@ type CutFlight {
     pack_bytes: u64,
     limit: u64,
     generation: u64,
-    seq: u64,
+    seq: format.SegmentSeq,
     pinned: pages.PinnedHolders,
     slots: Option[pages.HeadSlots],
     // U at the pin: the prefix the install covers (AP15).
@@ -430,7 +430,7 @@ type CutFlight {
     // the generation.
     changes: u64,
     // The last frame handed over before the rotation. Publish waits for it.
-    frame: u64,
+    frame: FrameSeq,
     started: u64,
     remaining: u64,
     steps: u64,
@@ -1158,7 +1158,7 @@ fn plan_quantum(
             // is empty unless a tour found damage. Out of memory, the cut
             // selects no damage and the set stays (U13).
             let copied = manifest.disk_allocation(
-                scoped fn() -> Result[Map[u64, ()], Error] {
+                scoped fn() -> Result[Map[page_layout.PackSeq, ()], Error] {
                     let installed = disk_state(db).packs
                     let mut relocate = manifest.repair_selection(
                         based.locations,
@@ -1174,7 +1174,7 @@ fn plan_quantum(
                     Ok(take relocate)
                 },
             )
-            let damaged: Map[u64, ()] = match take copied {
+            let damaged: Map[page_layout.PackSeq, ()] = match take copied {
                 Ok(take set) => take set,
                 Error(take problem) => {
                     if let Full(Allocation(_)) = view problem {
@@ -1447,7 +1447,9 @@ fn plan_quantum(
                     take problem,
                 ) => return attempt_refused(mut db, take basis, take tried, take problem),
             }
-            let Some(frontier) = int.checked_add(cut_plan.lists.run_packs.next_pack, 1) else {
+            let Some(
+                frontier,
+            ) = page_layout.next_pack_seq(cut_plan.lists.run_packs.next_pack) else {
                 return Error(Limit(Ids))
             }
             edit_disk(
@@ -2065,7 +2067,7 @@ fn cut_move_floor(db: Db, cap: u64) -> Option[u64] {
 
 fn start_layout(
     take emission: manifest.CutFrames,
-    first: u64,
+    first: page_layout.PackSeq,
     cap: u64,
     separate_levels: bool,
 ) -> LayoutWork {
@@ -2192,7 +2194,7 @@ fn layout_quantum(
 fn plan_cut_layout(
     base: manifest.PageRetryBase,
     take emission: manifest.CutFrames,
-    first_pack: u64,
+    first_pack: page_layout.PackSeq,
     cap: u64,
     separate_levels: bool,
 ) -> Result[(manifest.PageLocations, manifest.PackRun, manifest.PackRun), Error] {
@@ -2238,22 +2240,32 @@ fn emit_quantum(
 
 // The direct journal packs of the retired segments an export or scrub lease
 // still covers stay on disk until that lease ends.
-fn leased_segment_packs(d: Dir, db: Db, first_live: u64) -> Result[Map[u64, ()], Error] waits {
+fn leased_segment_packs(
+    d: Dir,
+    db: Db,
+    first_live: format.SegmentSeq,
+) -> Result[Map[page_layout.PackSeq, ()], Error] waits {
     let state = disk_state(db)
-    let mut protected: Map[u64, ()] = map.new()
-    let mut spans: List[(u64, u64)] = list.new()
+    let mut protected: Map[page_layout.PackSeq, ()] = map.new()
+    let mut spans: List[(format.SegmentSeq, format.SegmentSeq)] = list.new()
     if let Some(held) = transfer.active_lease(state.transfer) {
         list.push(mut spans, (held.first, first_live))
     }
     for tour in manifest.pack_scrubs(state.packs) {
         if let Some((from, through)) = tour.segments {
-            list.push(mut spans, (from, order.min(first_live, int.saturating_add(through, 1))))
+            list.push(
+                mut spans,
+                (
+                    from,
+                    order.min(first_live, format.SegmentSeq(n: int.saturating_add(through.n, 1))),
+                ),
+            )
         }
     }
     // Tours can be separated by already reclaimed journal segments.
     // Read each leased segment once, without crossing gaps between tours.
     list.sort_ordered(mut spans)
-    let mut scanned = 0u64
+    let mut scanned = format.SegmentSeq(n: 0)
     for (from, end) in spans {
         let start = order.max(scanned, from)
         if start < end {
@@ -2431,13 +2443,13 @@ fn queue_removals(mut db: Db, take plan: journal.DiskRemovals) {
         db.tend.removed = 0
     }
     for seq in packs {
-        list.push(mut db.tend.removals, RemovePack(seq: seq))
+        list.push(mut db.tend.removals, RemovePack(seq))
     }
-    for seq in before.first .. before.end {
-        list.push(mut db.tend.removals, RemoveSegment(seq: seq))
+    for unit in before.first.n .. before.end.n {
+        list.push(mut db.tend.removals, RemoveSegment(seq: format.SegmentSeq(n: unit)))
     }
-    for seq in after.first .. after.end {
-        list.push(mut db.tend.removals, RemoveSegment(seq: seq))
+    for unit in after.first.n .. after.end.n {
+        list.push(mut db.tend.removals, RemoveSegment(seq: format.SegmentSeq(n: unit)))
     }
     list.append(mut db.tend.removals, replace(mut db.tend.held, list.new()))
 }
@@ -2501,7 +2513,7 @@ fn removal_leased(db: Db, name: RemovalName) -> bool {
             }
             for tour in scrubs {
                 if let Some((from, through)) = tour.segments {
-                    if seq >= from && seq <= int.saturating_add(through, 1) {
+                    if seq >= from && seq.n <= int.saturating_add(through.n, 1) {
                         return true
                     }
                 }
@@ -2551,8 +2563,12 @@ fn remove_quantum(mut db: Db, rows: u64) -> Result[u64, Error] waits {
             continue
         }
         let removed = match owed {
-            RemovePack(seq) => manifest.remove_numbered(d, "p-", seq, false, mut name),
-            RemoveSegment(seq) => manifest.remove_numbered(d, "j-", seq, true, mut name),
+            RemovePack(
+                seq,
+            ) => manifest.remove_numbered(d, "p-", format.FileSeq(n: seq.n), false, mut name),
+            RemoveSegment(
+                seq,
+            ) => manifest.remove_numbered(d, "j-", format.FileSeq(n: seq.n), true, mut name),
         }
         if let Error(take problem) = take removed {
             return Error(cut_io_error(mut db, take problem))
