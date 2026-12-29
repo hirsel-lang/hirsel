@@ -1,0 +1,233 @@
+fn snapshot_pairs(mut d: Declare) -> Result[(), Error] {
+    let _ = law_bind_seq(mut d, "a")?
+    let _ = law_bind_seq(mut d, "b")?
+    Ok(())
+}
+
+@test
+fn snapshot_collection_ids_include_sequence_counters(c: Clock) -> Result[(), Error] waits {
+    let mut db = test_db(c, 1073741824)
+    let mut d = declare(db, Migrate)?
+    snapshot_pairs(mut d)?
+    let _ = seal(mut db, take d)?
+    let good = catalog_snapshot(db, EV_DESCRIBE)?
+    let (_, counts) = load_snapshot(scratch_plan(scratch()), good)?
+    if good.next_table != 5
+        || map.len(counts) != 2
+        || !map.contains(counts, 1)
+        || !map.contains(counts, 3) {
+        fail("private counters must not acquire user row counts")
+    }
+    for (
+        slot,
+        counter,
+    ) in [(0u64, 3u32), (1u64, 1u32), (1u64, 2u32), (0u64, 5u32), (1u64, 0xFFFFFFFFu32)] {
+        let mut bad = clone(good)
+        let mut row = decode_catalog(bad.entries[slot].record)?
+        row.record = CatalogSeqTable(counter)
+        bad.entries[slot].record = encode_catalog(row)?
+        if let Error(
+            Corrupt(Fault(why: Malformed, ..)),
+        ) = describe_snapshot(bad, EV_DESCRIBE, snapshot_pairs) {} else {
+            fail("snapshot accepted an aliased or unissued counter")
+        }
+    }
+    let _ = describe_snapshot(good, EV_DESCRIBE, snapshot_pairs)?
+    Ok(())
+}
+
+@test
+fn sequence_fence_refuses_a_named_table_with_the_same_name(c: Clock) -> Result[(), Error] {
+    let db = test_db(c, 1073741824)
+    let mut plan = law_seq_both(db)?
+    let roots = pages.share_roots(plan.schema.roots)
+    let _ = sequence_fence(roots)?
+    let Some(ordinary) = pages.get_page_row(roots.catalog, catalog.table_key("ordinary")?) else {
+        fail("ordinary table missing")
+    }
+    let collision = catalog.catalog_insert(
+        mut plan.schema.next_node,
+        roots,
+        catalog.table_key("events")?,
+        ordinary,
+    )?
+    if let Error(Exists(name)) = sequence_fence(collision) {
+        assert(name == "events")
+    } else {
+        fail("sequence fence lost the conflicting name")
+    }
+    Ok(())
+}
+
+@test
+fn refused_import_pin_releases_reservation(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), DeployError] waits {
+    let directory = disk_test_directory(d)
+    transfer.deploy_result(crash_install_init(directory, c, r, tasks))?
+    let mut db = transfer
+        .deploy_result(open_funded(tasks, directory, c, r, disk_crash_options("install")))?
+    let attempt = install_fixture_bytes(16, 7)
+    let (exported, base) = crash_install_prepared(mut db, d, c, tasks, attempt)?
+    let next = pages.holder_next_pin(db.holders)
+    pages.set_next_pin(mut db.holders, int.U64_MAX)
+    if let Error(
+        Store(Limit(Ids)),
+    ) = crash_import(mut db, exported, c, tasks, attempt, 66u8, 16781392u64) {} else {
+        fail("pin id exhaustion must refuse the import")
+    }
+    if transfer.leased(disk_state(db).transfer)
+        || transfer.has_import(disk_state(db).transfer)
+        || db.accounting.ceiling != disk_state(db).options.resident_limit
+        || version(snapshot(db)) != base {
+        fail("failed pin retained the lease or changed the serving head")
+    }
+    pages.set_next_pin(mut db.holders, next)
+    let fresh = install_fixture_bytes(16, 8)
+    let (retry, _) = crash_install_prepared(mut db, d, c, tasks, fresh)?
+    let digest = crash_import(mut db, retry, c, tasks, fresh, 66u8, 16781392u64)?
+    if crash_apply(mut db, fresh, digest)? != base + 1 {
+        fail("the replacement attempt did not install from the original head")
+    }
+    transfer.deploy_result(close(take db))
+}
+
+@test
+fn collection_range_successors_never_wrap(c: Clock) -> Result[(), Error] waits {
+    let db = test_db(c, 1073741824)
+    let tree = pages.holder_heads(db.holders)[0].roots.catalog
+    let last = 0xFFFFFFFFu32
+    if let Error(
+        Corrupt(Fault(why: Malformed, ..)),
+    ) = indexes.find_index_name(tree, last, 1) {} else {
+        fail("index name lookup wrapped its table id")
+    }
+    if let Error(Corrupt(Fault(why: Malformed, ..))) = indexes.index_rows_in(tree, last) {} else {
+        fail("index enumeration wrapped its table id")
+    }
+    if let Error(Limit(Ids)) = open_verify_entries(db, last, None, 1, false, None, None) {} else {
+        fail("verification wrapped its collection id")
+    }
+    if let Error(ImportMalformed) = sequence_end(last) {} else {
+        fail("sequence range wrapped its collection id")
+    }
+    let _ = indexes.index_rows_in(tree, last - 1)?
+    let _ = open_verify_entries(db, last - 1, None, 1, false, None, None)?
+    Ok(())
+}
+
+@test
+fn journal_refill_checks_extent_and_discards_buffer_contents(d: Dir) -> Result[(), Error] waits {
+    let directory = disk_test_directory(d)
+    let path = "journal"
+    manifest.disk_write_synced(directory, path, b"known")?
+    let mut file = host.open(directory, path, Read) ?=> Io
+    let mut borrowed = format.open_borrowed_journal_input(5, None)
+    let _ = format.refill_journal_chunk_borrowed(
+        mut borrowed,
+        mut file,
+        path,
+        0,
+        scoped fn(width: u64) -> Result[Bytes, Error] {
+            Ok(install_fixture_bytes(width, 0))
+        },
+    )?
+    if format.journal_input_chunk(borrowed) != b"known" {
+        fail("borrowed refill used stale bytes from its allocator")
+    }
+    let mut input = format.open_journal_input_sized(
+        take file,
+        false,
+        None,
+        scoped fn(width: u64) -> Result[Bytes, Error] {
+            Ok(list.with_capacity(width))
+        },
+    )?
+    if let Error(
+        Corrupt(Fault(why: Truncated, ..)),
+    ) = format.refill_journal_chunk(mut input, path, int.U64_MAX) {} else {
+        fail("an offset beyond the input reached the file")
+    }
+    format.close_scrub_input(take input)
+}
+
+@test
+fn format_rounding_saturates_at_the_last_aligned_size() -> Result[(), Error] {
+    let last = int.U64_MAX - 7u64
+    for (
+        n,
+        expected,
+    ) in [
+        (0u64, 0u64),
+        (1u64, 8u64),
+        (8u64, 8u64),
+        (9u64, 16u64),
+        (last - 1, last),
+        (last, last),
+        (last + 1, int.U64_MAX),
+        (int.U64_MAX, int.U64_MAX),
+    ] {
+        assert(format.round8(n) == expected)
+    }
+    Ok(())
+}
+
+fn check_index_resume_readability(source: ReadOnly, handles: OvHandles) -> Result[(), Error] waits {
+    let snap = read_only_snapshot(source)
+    let rd = read_only_reader(source, 0)?
+    let app = app_reader(read_only_reader(source, 0)?)
+    let limits = Limits(rows: 1, byte_limit: 4096, postings: 4096)
+    let ix = view handles.by_reserved
+    let token = page_token(find_page(rd, snap, ix, Unbounded, Unbounded, limits)?)
+    let Paged(rows) = find_next(rd, snap, ix, take token, limits)? else {
+        fail("index continuation moved on its own snapshot")
+    }
+    assert(rows.rows == [(2u64, 22u64)])
+    let forbidden = page_token(find_page(rd, snap, ix, Unbounded, Unbounded, limits)?)
+    let Error(Undeclared(name)) = find_next(app, snap, ix, take forbidden, limits) else {
+        fail("application read crossed a reserved index")
+    }
+    assert(name == "by_reserved")
+    let mut stale = clone(ix)
+    stale.id = handles.by_mod.id
+    for use_app in [false, true] {
+        let token = page_token(find_page(rd, snap, handles.by_mod, Unbounded, Unbounded, limits)?)
+        let active = if use_app {
+            view app
+        } else {
+            view rd
+        }
+        let Error(Stale(id)) = find_next(active, snap, stale, take token, limits) else {
+            fail("a mismatched catalog record must be stale before any application refusal")
+        }
+        assert(id == stale.id)
+    }
+    Ok(())
+}
+
+@test
+fn index_resume_preserves_plain_and_shared_refusals(
+    d: Dir,
+    c: Clock,
+    rng: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let dir = disk_test_directory(d)
+    let mut db = open_funded(tasks, dir, c, rng, lookahead_plan())?
+    let handles = ov_declare(mut db, Migrate, false)?
+    for i in [1u64, 2u64] {
+        assert(typed_put(mut db, handles.rows, i, i * 11))
+        assert(typed_put(mut db, handles.reserved, i, i * 11))
+    }
+    let cut = checkpoint(mut db)?
+    durable(mut db, cut)?
+    close(take db)?
+    let opening = read_only_opening(dir)?
+    let plain = open_read_only(dir, c, clone(opening))?
+    check_index_resume_readability(plain, handles)?
+    let shared = open_shared(dir, c, opening)?
+    check_index_resume_readability(shared_read_only(share_capture(shared))?, handles)
+}
