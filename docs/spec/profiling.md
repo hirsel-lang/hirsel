@@ -784,7 +784,7 @@ allocations are always included and leave the byte interval unchanged. This
 metric version 1 stream uses the file position and has no process totals or
 residency observations.
 
-The Direct runtime publishes a complete allocation and its callers together after
+The runtime publishes a complete allocation and its callers together after
 writing them to shared memory. A live cut records the published offset and
 reads only that prefix, even as the file grows. A signal can interrupt an
 unpublished record. Earlier publications survive termination without a

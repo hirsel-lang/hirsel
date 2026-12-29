@@ -550,7 +550,7 @@ The callbacks work like the other socket operations:
 designation, the socket key, the extension fields above and the `Until` triple, and
 returns a `HirselCoreHostOutcome`.
 
-Direct host operation 220 mode 2 takes the read designation in the socket word,
+Host operation 220 mode 2 takes the read designation in the socket word,
 a zero profile and the write designation after the four peer words. It returns
 a single stream key for the ordinary split. A served `provide.net` receives
 another `Handshake` on the same socket id with the inner name, trust kind and

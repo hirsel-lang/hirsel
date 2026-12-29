@@ -525,7 +525,7 @@ functions.
     ([LANG-8](language.md#lang-8-signatures)).
     The host refusing it is the run stop `HostMemory`. A failure inside the walk, such as
     its depth step under a bound (MEM-30), leaves the worklist as it was before the walk.
-  - In Direct builds, generated codec encoding and `encoded_len` use the same engine
+  - In native builds, generated codec encoding and `encoded_len` use the same engine
     bookkeeping. Each unfinished node on the current path needs at most one borrowed
     view and three position words. Every exit restores the worklist to its entry state.
     Host refusal stops the run with `HostMemory`. Decoding and authored codecs keep their
