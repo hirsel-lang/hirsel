@@ -68,7 +68,9 @@ type FnCompiler: send {
     field_initializer: bool,
     derived_constructor: bool,
     private_template: Option[u32],
-    derived_fields: List[(ast.PropKey, Option[u32])]
+    derived_fields: List[(ast.PropKey, Option[u32])],
+    leaf: bool, // no other function is written inside this one, so none shares its locals
+    captures: u32 // locals that closures compiled so far have captured
 }
 
 scoped type Compiler {
@@ -119,6 +121,8 @@ fn new_fn_comp(
         derived_constructor,
         private_template: None,
         derived_fields: list.new(),
+        leaf: false,
+        captures: 0u32,
     )
 }
 
@@ -476,6 +480,7 @@ fn resolve_upval_in(mut c: Compiler, fn_idx: u64, name: String) -> Option[(u32, 
     let parent = fn_idx - 1u64
     if let Some((lidx, reg, is_const, tdz)) = resolve_local_in(c.stack[parent], name) {
         c.stack[parent].locals[lidx].is_captured = true
+        c.stack[parent].captures += 1u32
         use_arguments(mut c, parent, name, reg)
         let (uv, check) = add_upval_in(mut c, fn_idx, true, reg, name, tdz)
         return Some((uv, is_const, check))
@@ -1149,6 +1154,23 @@ fn prepare_parameters(
     Ok(())
 }
 
+/// Whether no function or class is written inside function `fidx`. The parser lists a function when
+/// it ends, so one inside another comes just before it.
+fn is_leaf(tree: ast.Ast, fidx: u32) -> bool {
+    let at: u64 = int.widen(fidx)
+    let start = tree.fns[at].text.start
+    let end = tree.fns[at].text.end
+    if at > 0 && tree.fns[at - 1].text.start >= start {
+        return false
+    }
+    for class in tree.classes {
+        if class.text.start >= start && class.text.end <= end {
+            return false
+        }
+    }
+    true
+}
+
 fn compile_fn_def(mut c: Compiler, fidx: u32, expression: bool) -> Result[u32, val.Diagnostic] {
     let fdef: ast.FnDef = clone(c.tree.fns[int.widen(fidx)])
     validate_parameters(mut c, fdef)?
@@ -1196,6 +1218,7 @@ fn compile_fn_def(mut c: Compiler, fidx: u32, expression: bool) -> Result[u32, v
     // Neither yield nor await is an expression in a parameter initializer.
     c.stack[cur_idx(c)].is_generator = false
     c.stack[cur_idx(c)].is_async = false
+    c.stack[cur_idx(c)].leaf = is_leaf(c.tree, fidx)
     let mut fixed_params: u32 = 0u32
     let mut param_regs: List[u32] = list.new()
     for pm in fdef.params {
@@ -1255,8 +1278,7 @@ fn compile_fn_def(mut c: Compiler, fidx: u32, expression: bool) -> Result[u32, v
     }
     match fdef.body {
         BExpr(eid) => {
-            let r = alloc_reg(mut c, fdef.span)?
-            compile_expr_into(mut c, eid, r)?
+            let r = operand(mut c, eid, fdef.span)?
             let _ = emit(mut c, bc.enc_abc(bc.OP_RET, r, 0u32, 0u32), fdef.span)
         },
         BBlock(stmts) => {
@@ -1290,11 +1312,7 @@ fn compile_stmt(mut c: Compiler, sid: u32) -> Result[(), val.Diagnostic] {
         SEmpty => Ok(()),
         SFn(_) => Ok(()), // Already hoisted & initialized!
         SExpr(eid) => {
-            let base = c.stack[cur_idx(c)].next_reg
-            let r = alloc_reg(mut c, sp)?
-            compile_expr_into(mut c, eid, r)?
-            free_to(mut c, base)
-            Ok(())
+            compile_effect(mut c, eid, sp)
         },
         SBlock(stmts) => {
             begin_scope(mut c)
@@ -1317,6 +1335,17 @@ fn compile_stmt(mut c: Compiler, sid: u32) -> Result[(), val.Diagnostic] {
             for it in items {
                 // A `var` without an initializer keeps the value its name already has.
                 if !is_decl && it.init == None {
+                    continue
+                }
+                if let Some(reg) = initialized_local(c, it.pat, is_decl, it.init) {
+                    if let Some(init_e) = it.init {
+                        compile_initializer(mut c, it.pat, init_e, reg)?
+                    } else {
+                        let _ = emit(mut c, bc.enc_abx(bc.OP_LOAD_SPEC, reg, 0u32), sp)
+                    }
+                    if is_decl {
+                        settle_local(mut c, reg)
+                    }
                     continue
                 }
                 let base = c.stack[cur_idx(c)].next_reg
@@ -1346,8 +1375,7 @@ fn compile_stmt(mut c: Compiler, sid: u32) -> Result[(), val.Diagnostic] {
         },
         SIf(test, cons, alt) => {
             let base = c.stack[cur_idx(c)].next_reg
-            let tr = alloc_reg(mut c, sp)?
-            compile_expr_into(mut c, test, tr)?
+            let tr = operand(mut c, test, sp)?
             let j_else = emit_jmp(mut c, bc.OP_JMP_FALSE, tr, sp)
             free_to(mut c, base)
             compile_stmt(mut c, cons)?
@@ -1450,18 +1478,24 @@ fn compile_stmt(mut c: Compiler, sid: u32) -> Result[(), val.Diagnostic] {
             Ok(())
         },
         SReturn(maybe_e) => {
-            let r = alloc_reg(mut c, sp)?
-            if let Some(eid) = maybe_e {
-                compile_expr_into(mut c, eid, r)?
+            let r = if let Some(eid) = maybe_e {
+                if closes_iterator(c.stack[cur_idx(c)]) {
+                    let r = alloc_reg(mut c, sp)?
+                    compile_expr_into(mut c, eid, r)?
+                    r
+                } else {
+                    operand(mut c, eid, sp)?
+                }
             } else {
+                let r = alloc_reg(mut c, sp)?
                 let _ = emit(mut c, bc.enc_abx(bc.OP_LOAD_SPEC, r, 0u32), sp)
+                r
             }
             emit_transfer(mut c, ReturnValue, r, sp)?
             Ok(())
         },
         SThrow(eid) => {
-            let r = alloc_reg(mut c, sp)?
-            compile_expr_into(mut c, eid, r)?
+            let r = operand(mut c, eid, sp)?
             let _ = emit(mut c, bc.enc_abc(bc.OP_THROW, r, 0u32, 0u32), sp)
             Ok(())
         },
@@ -1752,8 +1786,7 @@ fn compile_while_labeled(
     let start_pc = cur_pc(c)
     push_loop(mut c, take labels, Some(start_pc), LoopTarget)
     let base = c.stack[cur_idx(c)].next_reg
-    let tr = alloc_reg(mut c, sp)?
-    compile_expr_into(mut c, test, tr)?
+    let tr = operand(mut c, test, sp)?
     let j_exit = emit_jmp(mut c, bc.OP_JMP_FALSE, tr, sp)
     free_to(mut c, base)
     compile_stmt(mut c, body)?
@@ -1778,13 +1811,66 @@ fn compile_do_while_labeled(
     let lidx = list.len(c.stack[cur_idx(c)].loops) - 1u64
     c.stack[cur_idx(c)].loops[lidx].continue_pc = Some(test_pc)
     let base = c.stack[cur_idx(c)].next_reg
-    let tr = alloc_reg(mut c, sp)?
-    compile_expr_into(mut c, test, tr)?
+    let tr = operand(mut c, test, sp)?
     let j_back = emit_jmp(mut c, bc.OP_JMP_TRUE, tr, sp)
     patch_jmp_to(mut c, j_back, start_pc)
     free_to(mut c, base)
     pop_loop_patch_breaks(mut c)
     Ok(())
+}
+
+/// Whether a loop's update is just `i++` or its like, which creates no closure.
+fn plain_update(tree: ast.Ast, eid: u32) -> bool {
+    let EUpdate(_, _, target) = tree.exprs[int.widen(eid)].kind else {
+        return false
+    }
+    if let EIdent(_) = tree.exprs[int.widen(target)].kind {
+        return true
+    }
+    false
+}
+
+/// Whether leaving this function here closes an iterator, whose return() can assign locals.
+fn closes_iterator(fc: FnCompiler) -> bool {
+    if list.len(fc.binding_iters) > 0 {
+        return true
+    }
+    for active in fc.loops {
+        if active.iterator != None {
+            return true
+        }
+    }
+    false
+}
+
+/// The local that a declaration of one name can compute its value into.
+fn initialized_local(c: Compiler, pattern: u32, is_decl: bool, init: Option[u32]) -> Option[u32] {
+    let PIdent(name) = view c.tree.pats[int.widen(pattern)].kind else {
+        return None
+    }
+    if name == "eval" || name == "arguments" {
+        return None
+    }
+    let fc = view c.stack[cur_idx(c)]
+    let reg = if is_decl {
+        local_in_scope(fc, name)?
+    } else {
+        let (_, reg, is_const, tdz) = resolve_local_in(fc, name)?
+        if is_const || tdz {
+            return None
+        }
+        reg
+    }
+    let Some(eid) = init else {
+        return Some(reg)
+    }
+    // Nothing else sees a leaf's binding before its initializer ends, not even a handler.
+    let mut fuel = 24u32
+    if writes_once(c, eid)
+        || (is_decl && fc.leaf && leaves_alone(c.tree, eid, name, true, true, mut fuel)) {
+        return Some(reg)
+    }
+    None
 }
 
 fn compile_for_labeled(
@@ -1798,12 +1884,11 @@ fn compile_for_labeled(
 ) -> Result[(), val.Diagnostic] {
     begin_scope(mut c)
     let init_base = c.stack[cur_idx(c)].next_reg
+    let captures = c.stack[cur_idx(c)].captures
     match take init {
         FNone => (),
         FExpr(e) => {
-            let r = alloc_reg(mut c, sp)?
-            compile_expr_into(mut c, e, r)?
-            free_to(mut c, init_base)
+            compile_effect(mut c, e, sp)?
         },
         FVar(vk, items) => {
             let is_const = vk == VConst
@@ -1840,8 +1925,7 @@ fn compile_for_labeled(
     push_loop(mut c, take labels, None, LoopTarget)
     let j_exit: Option[u32] = if let Some(te) = test {
         let tb = c.stack[cur_idx(c)].next_reg
-        let tr = alloc_reg(mut c, sp)?
-        compile_expr_into(mut c, te, tr)?
+        let tr = operand(mut c, te, sp)?
         let j = emit_jmp(mut c, bc.OP_JMP_FALSE, tr, sp)
         free_to(mut c, tb)
         Some(j)
@@ -1852,13 +1936,17 @@ fn compile_for_labeled(
     let upd_pc = cur_pc(c)
     let lidx = list.len(c.stack[cur_idx(c)].loops) - 1u64
     c.stack[cur_idx(c)].loops[lidx].continue_pc = Some(upd_pc)
-    // Close any captured loop-init `let` bindings per iteration before update!
-    let _ = emit(mut c, bc.enc_abc(bc.OP_CLOSE_UPVALS, init_base, 0u32, 0u32), sp)
+    // A closure keeps the bindings of its own iteration. The update may hold the only closure.
+    let updates = if let Some(ue) = upd {
+        !plain_update(c.tree, ue)
+    } else {
+        false
+    }
+    if c.stack[idx].captures != captures || (updates && !c.stack[idx].leaf) {
+        let _ = emit(mut c, bc.enc_abc(bc.OP_CLOSE_UPVALS, init_base, 0u32, 0u32), sp)
+    }
     if let Some(ue) = upd {
-        let ub = c.stack[cur_idx(c)].next_reg
-        let ur = alloc_reg(mut c, sp)?
-        compile_expr_into(mut c, ue, ur)?
-        free_to(mut c, ub)
+        compile_effect(mut c, ue, sp)?
     }
     let j_back = emit_jmp(mut c, bc.OP_JMP, 0u32, sp)
     patch_jmp_to(mut c, j_back, test_pc)
@@ -2186,7 +2274,7 @@ fn pattern_ref(
     sp: val.Span,
 ) -> Result[Option[AssignmentRef], val.Diagnostic] {
     if let PExpr(expr) = c.tree.pats[int.widen(pid)].kind {
-        return Ok(Some(assignment_ref(mut c, expr, None, sp)?))
+        return Ok(Some(assignment_ref(mut c, expr, None, None, sp)?))
     }
     Ok(None)
 }
@@ -2499,10 +2587,13 @@ type AssignmentRef =
     | IndexedRef(u32, u32)
     | SuperRef(u32, u32) // the parent is in the register after the receiver
 
+/// Compiles the parts of an assignment target and reads its value into `read` if it has one. Only
+/// the expressions `rest` run before the store, or with None anything might.
 fn assignment_ref(
     mut c: Compiler,
     lhs: u32,
     read: Option[u32],
+    rest: Option[List[u32]],
     sp: val.Span,
 ) -> Result[AssignmentRef, val.Diagnostic] {
     let lkind: ast.ExprKind = clone(c.tree.exprs[int.widen(lhs)].kind)
@@ -2514,8 +2605,8 @@ fn assignment_ref(
             Ok(BindingRef(take name))
         },
         EMember(obj_e, prop, false) => {
-            let or = alloc_reg(mut c, sp)?
             if let ESuper = c.tree.exprs[int.widen(obj_e)].kind {
+                let or = alloc_reg(mut c, sp)?
                 let _ = emit(mut c, bc.enc_abc(bc.OP_LOAD_THIS, or, 0, 0), sp)
                 let parent = alloc_reg(mut c, sp)?
                 let _ = emit(mut c, bc.enc_abc(bc.OP_LOAD_SUPER_PROTO, parent, 1u32, 0u32), sp)
@@ -2525,11 +2616,10 @@ fn assignment_ref(
                 }
                 let key = compile_prop_key_reg(mut c, KIdent(take prop), sp)?
                 return Ok(SuperRef(or, key))
-            } else {
-                compile_expr_into(mut c, obj_e, or)?
-                if let Some(dst) = read {
-                    emit_get_prop_name(mut c, dst, or, prop, sp)?
-                }
+            }
+            let or = held_part(mut c, obj_e, [], rest, read != None, sp)?
+            if let Some(dst) = read {
+                emit_get_prop_name(mut c, dst, or, prop, sp)?
             }
             Ok(NamedRef(or, take prop))
         },
@@ -2543,8 +2633,8 @@ fn assignment_ref(
             Ok(PrivateRef(or, key))
         },
         EIndex(obj_e, idx_e, false) => {
-            let or = alloc_reg(mut c, sp)?
             if let ESuper = c.tree.exprs[int.widen(obj_e)].kind {
+                let or = alloc_reg(mut c, sp)?
                 let parent = alloc_reg(mut c, sp)?
                 let key = alloc_reg(mut c, sp)?
                 let _ = emit(mut c, bc.enc_abc(bc.OP_LOAD_THIS, or, 0u32, 0u32), sp)
@@ -2556,15 +2646,16 @@ fn assignment_ref(
                 }
                 return Ok(SuperRef(or, key))
             }
-            let ir = alloc_reg(mut c, sp)?
-            compile_expr_into(mut c, obj_e, or)?
-            compile_expr_into(mut c, idx_e, ir)?
-            if let Some(dst) = read {
-                let _ = emit(mut c, bc.enc_abc(bc.OP_REQUIRE_OBJECT, or, 0, 0), sp)
-                let _ = emit(mut c, bc.enc_abc(bc.OP_TO_KEY, ir, ir, 0), sp)
-                let _ = emit(mut c, bc.enc_abc(bc.OP_GET_ELEM, dst, or, ir), sp)
+            let or = held_part(mut c, obj_e, [idx_e], rest, read != None, sp)?
+            let Some(dst) = read else {
+                return Ok(IndexedRef(or, held_part(mut c, idx_e, [], rest, false, sp)?))
             }
-            Ok(IndexedRef(or, ir))
+            let key = alloc_reg(mut c, sp)?
+            let index = unary_operand(mut c, idx_e, key, sp)?
+            let _ = emit(mut c, bc.enc_abc(bc.OP_REQUIRE_OBJECT, or, 0, 0), sp)
+            let _ = emit(mut c, bc.enc_abc(bc.OP_TO_KEY, key, index, 0), sp)
+            let _ = emit(mut c, bc.enc_abc(bc.OP_GET_ELEM, dst, or, key), sp)
+            Ok(IndexedRef(or, key))
         },
         ast.ENull
             | ast.EBool(..)
@@ -2597,6 +2688,24 @@ fn assignment_ref(
             | ast.EYield(..)
             | ast.ESeq(..) => Error(comp_err(c, sp, string.from("invalid assignment target"))),
     }
+}
+
+/// A part of an assignment target, held while `next` and `rest` run.
+fn held_part(
+    mut c: Compiler,
+    eid: u32,
+    take next: List[u32],
+    rest: Option[List[u32]],
+    called: bool,
+    sp: val.Span,
+) -> Result[u32, val.Diagnostic] {
+    if let Some(later) = rest {
+        list.append(mut next, clone(later))
+        return held_operand(mut c, eid, next, called, sp)
+    }
+    let r = alloc_reg(mut c, sp)?
+    compile_expr_into(mut c, eid, r)?
+    Ok(r)
 }
 
 fn emit_super_index(
@@ -2726,7 +2835,7 @@ fn emit_store_lhs_expr(
     sp: val.Span,
 ) -> Result[(), val.Diagnostic] {
     let base = c.stack[cur_idx(c)].next_reg
-    let reference = assignment_ref(mut c, lhs, None, sp)?
+    let reference = assignment_ref(mut c, lhs, None, Some([]), sp)?
     store_ref(mut c, reference, src, sp)?
     free_to(mut c, base)
     Ok(())
@@ -3236,6 +3345,480 @@ fn parse_js_num_lit(s: String) -> Result[f64, String] {
     }
 }
 
+/// The register of the local that expression `eid` names, checked for initialization.
+fn local_reg(mut c: Compiler, eid: u32, sp: val.Span) -> Option[u32] {
+    let (reg, unready) = {
+        let EIdent(name) = view c.tree.exprs[int.widen(eid)].kind else {
+            return None
+        }
+        if name == "arguments" {
+            return None
+        }
+        let Some((_, reg, _, tdz)) = resolve_local_in(c.stack[cur_idx(c)], name) else {
+            return None
+        }
+        let unready = if tdz {
+            Some(clone(name))
+        } else {
+            None
+        }
+        (reg, unready)
+    }
+    if let Some(name) = unready {
+        emit_tdz_check(mut c, reg, name, sp)
+    }
+    Some(reg)
+}
+
+/// Compiles an operand that the next instruction reads. A local is read where it is.
+fn operand(mut c: Compiler, eid: u32, sp: val.Span) -> Result[u32, val.Diagnostic] {
+    if let Some(reg) = local_reg(mut c, eid, sp) {
+        return Ok(reg)
+    }
+    let r = alloc_reg(mut c, sp)?
+    compile_expr_into(mut c, eid, r)?
+    Ok(r)
+}
+
+/// Compiles the operand of a unary operator whose result goes to `dst`.
+fn unary_operand(mut c: Compiler, eid: u32, dst: u32, sp: val.Span) -> Result[u32, val.Diagnostic] {
+    if let Some(reg) = local_reg(mut c, eid, sp) {
+        return Ok(reg)
+    }
+    compile_expr_into(mut c, eid, dst)?
+    Ok(dst)
+}
+
+/// Compiles an operand that is read only after the expressions `rest` have run, and with
+/// `called` after a getter or a conversion too. A local that these can assign is copied first.
+fn held_operand(
+    mut c: Compiler,
+    eid: u32,
+    rest: List[u32],
+    called: bool,
+    sp: val.Span,
+) -> Result[u32, val.Diagnostic] {
+    if keeps_local(c, eid, rest, called) {
+        return operand(mut c, eid, sp)
+    }
+    let r = alloc_reg(mut c, sp)?
+    compile_expr_into(mut c, eid, r)?
+    Ok(r)
+}
+
+fn keeps_local(c: Compiler, eid: u32, rest: List[u32], called: bool) -> bool {
+    let EIdent(name) = view c.tree.exprs[int.widen(eid)].kind else {
+        return false
+    }
+    let fc = view c.stack[cur_idx(c)]
+    let Some((_, _, is_const, _)) = resolve_local_in(fc, name) else {
+        return false
+    }
+    if is_const {
+        return true
+    }
+    if called && !fc.leaf {
+        return false
+    }
+    let mut fuel = 24u32
+    for e in rest {
+        if !leaves_alone(c.tree, e, name, fc.leaf, false, mut fuel) {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether evaluating `eid` cannot assign the local `name`, or with `reads` cannot read it either.
+/// Anything but a plain value can run other functions, which only the locals of a leaf are safe
+/// from. Looks at `fuel` nodes at most.
+fn leaves_alone(
+    tree: ast.Ast,
+    eid: u32,
+    name: String,
+    leaf: bool,
+    reads: bool,
+    mut fuel: u32,
+) -> bool {
+    match tree.exprs[int.widen(eid)].kind {
+        ENull
+            | EBool(..)
+            | ENum(..)
+            | EBigInt(..)
+            | EStr(..)
+            | ERegex(..)
+            | EThis
+            | EFn(..) => return true,
+        EIdent(other) => return !reads || other != name,
+        ast.ESuper
+            | ast.EArray(..)
+            | ast.EObject(..)
+            | ast.ETemplate(..)
+            | ast.ETemplateObject(..)
+            | ast.EClass(..)
+            | ast.EUnary(..)
+            | ast.EUpdate(..)
+            | ast.EBinary(..)
+            | ast.ECond(..)
+            | ast.EAssign(..)
+            | ast.EAssignPat(..)
+            | ast.EMember(..)
+            | ast.EPrivMember(..)
+            | ast.EPrivateIn(..)
+            | ast.EIndex(..)
+            | ast.ECall(..)
+            | ast.EChain(..)
+            | ast.ENew(..)
+            | ast.EAwait(..)
+            | ast.EYield(..)
+            | ast.ESeq(..) => (),
+    }
+    if !leaf || fuel == 0 {
+        return false
+    }
+    fuel -= 1
+    match tree.exprs[int.widen(eid)].kind {
+        EUnary(_, sub) => leaves_alone(tree, sub, name, leaf, reads, mut fuel),
+        EMember(sub, _, _) => leaves_alone(tree, sub, name, leaf, reads, mut fuel),
+        EBinary(
+            _,
+            x,
+            y,
+        ) => leaves_alone(tree, x, name, leaf, reads, mut fuel)
+            && leaves_alone(tree, y, name, leaf, reads, mut fuel),
+        EIndex(
+            x,
+            y,
+            _,
+        ) => leaves_alone(tree, x, name, leaf, reads, mut fuel)
+            && leaves_alone(tree, y, name, leaf, reads, mut fuel),
+        ECond(
+            x,
+            y,
+            z,
+        ) => leaves_alone(tree, x, name, leaf, reads, mut fuel)
+            && leaves_alone(tree, y, name, leaf, reads, mut fuel)
+            && leaves_alone(tree, z, name, leaf, reads, mut fuel),
+        ECall(callee, args, _) => {
+            if !leaves_alone(tree, callee, name, leaf, reads, mut fuel) {
+                return false
+            }
+            for a in args {
+                let e = match a {
+                    ArgExpr(e) => e,
+                    ArgSpread(e) => e,
+                }
+                if !leaves_alone(tree, e, name, leaf, reads, mut fuel) {
+                    return false
+                }
+            }
+            true
+        },
+        ast.ENull
+            | ast.EBool(..)
+            | ast.ENum(..)
+            | ast.EBigInt(..)
+            | ast.EStr(..)
+            | ast.ERegex(..)
+            | ast.EThis
+            | ast.EIdent(..)
+            | ast.EFn(..)
+            | ast.ESuper
+            | ast.EArray(..)
+            | ast.EObject(..)
+            | ast.ETemplate(..)
+            | ast.ETemplateObject(..)
+            | ast.EClass(..)
+            | ast.EUpdate(..)
+            | ast.EAssign(..)
+            | ast.EAssignPat(..)
+            | ast.EPrivMember(..)
+            | ast.EPrivateIn(..)
+            | ast.EChain(..)
+            | ast.ENew(..)
+            | ast.EAwait(..)
+            | ast.EYield(..)
+            | ast.ESeq(..) => false,
+    }
+}
+
+/// The local that an assignment to `eid` writes, unless the write needs a check.
+fn assigned_local(c: Compiler, eid: u32) -> Option[u32] {
+    let EIdent(name) = view c.tree.exprs[int.widen(eid)].kind else {
+        return None
+    }
+    if name == "arguments" || name == "eval" {
+        return None
+    }
+    match resolve_local_in(c.stack[cur_idx(c)], name) {
+        Some((_, reg, false, false)) => Some(reg),
+        Some(_) | None => None,
+    }
+}
+
+/// Whether the code of `eid` writes its result once, with its last instruction, and nothing else
+/// there. Such a value can be computed into a local, whose old value stays until then even if the
+/// expression throws.
+fn writes_once(c: Compiler, eid: u32) -> bool {
+    match c.tree.exprs[int.widen(eid)].kind {
+        ENull
+            | EBool(..)
+            | ENum(..)
+            | EBigInt(..)
+            | EStr(..)
+            | ERegex(..)
+            | EThis
+            | EFn(..) => true,
+        EIdent(
+            name,
+        ) => name != "arguments" && option.is_some(resolve_local_in(c.stack[cur_idx(c)], name)),
+        EUnary(op, sub) => op != UDelete
+            && {
+                let EIdent(name) = view c.tree.exprs[int.widen(sub)].kind else {
+                    return false
+                }
+                name != "arguments" && option.is_some(resolve_local_in(c.stack[cur_idx(c)], name))
+            },
+        // `super(..)` initializes fields after its result is there.
+        ECall(sub, _, optional) => !optional && !is_super(c, sub),
+        EMember(sub, _, optional) => !optional && !is_super(c, sub),
+        ENew(..) => true,
+        EBinary(op, _, _) => match op {
+            BAnd | BOr | BNullish | BIn | BInstanceof => false,
+            ast.BAdd
+                | ast.BSub
+                | ast.BMul
+                | ast.BDiv
+                | ast.BMod
+                | ast.BPow
+                | ast.BEq
+                | ast.BNeq
+                | ast.BStrictEq
+                | ast.BStrictNeq
+                | ast.BLt
+                | ast.BLe
+                | ast.BGt
+                | ast.BGe
+                | ast.BBitAnd
+                | ast.BBitOr
+                | ast.BBitXor
+                | ast.BShl
+                | ast.BShr
+                | ast.BUshr => true,
+        },
+        ast.ESuper
+            | ast.EArray(..)
+            | ast.EObject(..)
+            | ast.ETemplate(..)
+            | ast.ETemplateObject(..)
+            | ast.EClass(..)
+            | ast.EUpdate(..)
+            | ast.ECond(..)
+            | ast.EAssign(..)
+            | ast.EAssignPat(..)
+            | ast.EPrivMember(..)
+            | ast.EPrivateIn(..)
+            | ast.EIndex(..)
+            | ast.EChain(..)
+            | ast.EAwait(..)
+            | ast.EYield(..)
+            | ast.ESeq(..) => false,
+    }
+}
+
+fn is_super(c: Compiler, eid: u32) -> bool {
+    if let ESuper = c.tree.exprs[int.widen(eid)].kind {
+        return true
+    }
+    false
+}
+
+/// Compiles an expression whose value nothing reads.
+fn compile_effect(mut c: Compiler, eid: u32, sp: val.Span) -> Result[(), val.Diagnostic] {
+    let at: u64 = int.widen(eid)
+    let own = match c.tree.exprs[at].kind {
+        EUpdate(..) | EAssign(..) => true,
+        ast.ENull
+            | ast.EBool(..)
+            | ast.ENum(..)
+            | ast.EBigInt(..)
+            | ast.EStr(..)
+            | ast.ERegex(..)
+            | ast.EThis
+            | ast.EIdent(..)
+            | ast.EFn(..)
+            | ast.ESuper
+            | ast.EArray(..)
+            | ast.EObject(..)
+            | ast.ETemplate(..)
+            | ast.ETemplateObject(..)
+            | ast.EClass(..)
+            | ast.EUnary(..)
+            | ast.EBinary(..)
+            | ast.ECond(..)
+            | ast.EAssignPat(..)
+            | ast.EMember(..)
+            | ast.EPrivMember(..)
+            | ast.EPrivateIn(..)
+            | ast.EIndex(..)
+            | ast.ECall(..)
+            | ast.EChain(..)
+            | ast.ENew(..)
+            | ast.EAwait(..)
+            | ast.EYield(..)
+            | ast.ESeq(..) => false,
+    }
+    let base = c.stack[cur_idx(c)].next_reg
+    if !own {
+        let r = alloc_reg(mut c, sp)?
+        compile_expr_into(mut c, eid, r)?
+        free_to(mut c, base)
+        return Ok(())
+    }
+    refused_check(c)?
+    let span = c.tree.exprs[at].span
+    let kind = replace(mut c.tree.exprs[at].kind, ENull)
+    let mut done: Result[(), val.Diagnostic] = Ok(())
+    if let EUpdate(is_inc, is_prefix, target) = kind {
+        done = compile_update(mut c, is_inc, is_prefix, target, None, span)
+    } else if let EAssign(op, lhs, rhs) = kind {
+        done = compile_assign(mut c, op, lhs, rhs, None, span)
+    }
+    c.tree.exprs[at].kind = take kind
+    free_to(mut c, base)
+    done
+}
+
+fn compile_update(
+    mut c: Compiler,
+    is_inc: bool,
+    is_prefix: bool,
+    target: u32,
+    result: Option[u32],
+    sp: val.Span,
+) -> Result[(), val.Diagnostic] {
+    let step = if is_inc {
+        1u32
+    } else {
+        255u32
+    }
+    if let Some(reg) = assigned_local(c, target) {
+        match result {
+            Some(dst) if !is_prefix => {
+                let _ = emit(mut c, bc.enc_abc(bc.OP_TO_NUMERIC, dst, reg, 0u32), sp)
+                let _ = emit(mut c, bc.enc_abc(bc.OP_ADD_I8, reg, dst, step), sp)
+            },
+            Some(_) | None => {
+                let _ = emit(mut c, bc.enc_abc(bc.OP_ADD_I8, reg, reg, step), sp)
+                if let Some(dst) = result {
+                    let _ = emit(mut c, bc.enc_abc(bc.OP_MOV, dst, reg, 0u32), sp)
+                }
+            },
+        }
+        return Ok(())
+    }
+    let cur_r = alloc_reg(mut c, sp)?
+    let reference = assignment_ref(mut c, target, Some(cur_r), Some([]), sp)?
+    let mut old = cur_r
+    if let Some(dst) = result {
+        if !is_prefix {
+            let _ = emit(mut c, bc.enc_abc(bc.OP_TO_NUMERIC, dst, cur_r, 0u32), sp)
+            old = dst
+        }
+    }
+    let _ = emit(mut c, bc.enc_abc(bc.OP_ADD_I8, cur_r, old, step), sp)
+    store_ref(mut c, reference, cur_r, sp)?
+    if let Some(dst) = result {
+        if is_prefix {
+            let _ = emit(mut c, bc.enc_abc(bc.OP_MOV, dst, cur_r, 0u32), sp)
+        }
+    }
+    Ok(())
+}
+
+fn compile_assign(
+    mut c: Compiler,
+    op: ast.AssignOp,
+    lhs: u32,
+    rhs: u32,
+    result: Option[u32],
+    sp: val.Span,
+) -> Result[(), val.Diagnostic] {
+    let bc_op = match op {
+        AEq => bc.OP_MOV,
+        ALogAnd => bc.OP_JMP_FALSE,
+        ALogOr => bc.OP_JMP_TRUE,
+        ANullish => bc.OP_JMP_NOT_NULLISH,
+        AAdd => bc.OP_ADD,
+        ASub => bc.OP_SUB,
+        AMul => bc.OP_MUL,
+        ADiv => bc.OP_DIV,
+        AMod => bc.OP_MOD,
+        APow => bc.OP_POW,
+        AShl => bc.OP_SHL,
+        AShr => bc.OP_SHR,
+        AUshr => bc.OP_USHR,
+        AAnd => bc.OP_BIT_AND,
+        AOr => bc.OP_BIT_OR,
+        AXor => bc.OP_BIT_XOR,
+    }
+    if op == AEq {
+        if result == None {
+            if let Some(reg) = assigned_local(c, lhs) {
+                if writes_once(c, rhs) {
+                    return compile_named_value(mut c, lhs, false, rhs, reg)
+                }
+            }
+        }
+        let reference = assignment_ref(mut c, lhs, None, Some([rhs]), sp)?
+        let mut held: Option[u32] = None
+        if result == None {
+            held = local_reg(mut c, rhs, sp)
+        }
+        let src = if let Some(reg) = held {
+            reg
+        } else {
+            let r = if let Some(dst) = result {
+                dst
+            } else {
+                alloc_reg(mut c, sp)?
+            }
+            compile_named_value(mut c, lhs, false, rhs, r)?
+            r
+        }
+        return store_ref(mut c, reference, src, sp)
+    }
+    if op == ALogAnd || op == ALogOr || op == ANullish {
+        let dst = if let Some(dst) = result {
+            dst
+        } else {
+            alloc_reg(mut c, sp)?
+        }
+        let reference = assignment_ref(mut c, lhs, Some(dst), Some([rhs]), sp)?
+        let j = emit_jmp(mut c, bc_op, dst, sp)
+        compile_named_value(mut c, lhs, false, rhs, dst)?
+        store_ref(mut c, reference, dst, sp)?
+        patch_jmp(mut c, j)
+        return Ok(())
+    }
+    if let Some(reg) = assigned_local(c, lhs) {
+        let lr = held_operand(mut c, lhs, [rhs], false, sp)?
+        let rr = operand(mut c, rhs, sp)?
+        let dst = option.unwrap_or(result, reg)
+        let _ = emit(mut c, bc.enc_abc(bc_op, dst, lr, rr), sp)
+        if dst != reg {
+            let _ = emit(mut c, bc.enc_abc(bc.OP_MOV, reg, dst, 0u32), sp)
+        }
+        return Ok(())
+    }
+    let lr = alloc_reg(mut c, sp)?
+    let reference = assignment_ref(mut c, lhs, Some(lr), Some([rhs]), sp)?
+    let rr = operand(mut c, rhs, sp)?
+    let dst = option.unwrap_or(result, lr)
+    let _ = emit(mut c, bc.enc_abc(bc_op, dst, lr, rr), sp)
+    store_ref(mut c, reference, dst, sp)
+}
+
 /// The node leaves the tree while the nodes below it compile, none of which reads it, so its parts
 /// are not copied.
 fn compile_expr_into(mut c: Compiler, eid: u32, dst: u32) -> Result[(), val.Diagnostic] {
@@ -3339,8 +3922,8 @@ fn compile_expr_kind(
                         let _ = emit(mut c, bc.enc_abc(bc.OP_ARR_PUSH, dst, tr, 0u32), sp)
                     },
                     ElemExpr(e) => {
-                        compile_expr_into(mut c, e, tr)?
-                        let _ = emit(mut c, bc.enc_abc(bc.OP_ARR_PUSH, dst, tr, 0u32), sp)
+                        let item = unary_operand(mut c, e, tr, sp)?
+                        let _ = emit(mut c, bc.enc_abc(bc.OP_ARR_PUSH, dst, item, 0u32), sp)
                     },
                     ElemSpread(e, _) => {
                         compile_expr_into(mut c, e, tr)?
@@ -3531,13 +4114,13 @@ fn compile_expr_kind(
                         if let KComputed(_) = key {
                             let _ = emit(mut c, bc.enc_abc(bc.OP_TO_KEY, kr, kr, 0), sp)
                         }
-                        compile_expr_into(mut c, val_e, vr)?
+                        let value = unary_operand(mut c, val_e, vr, sp)?
                         let op = if infer {
                             bc.OP_NAMED_VALUE
                         } else {
                             bc.OP_DEFINE_FIELD
                         }
-                        let _ = emit(mut c, bc.enc_abc(op, dst, kr, vr), sp)
+                        let _ = emit(mut c, bc.enc_abc(op, dst, kr, value), sp)
                         free_to(mut c, kr)
                     },
                 }
@@ -3579,8 +4162,8 @@ fn compile_expr_kind(
             let tr = alloc_reg(mut c, sp)?
             let mut i: u64 = 0u64
             while i < list.len(exprs) {
-                compile_expr_into(mut c, exprs[i], tr)?
-                let _ = emit(mut c, bc.enc_abc(bc.OP_TO_KEY, tr, tr, 0), sp)
+                let part = unary_operand(mut c, exprs[i], tr, sp)?
+                let _ = emit(mut c, bc.enc_abc(bc.OP_TO_KEY, tr, part, 0), sp)
                 let _ = emit(mut c, bc.enc_abc(bc.OP_ADD, dst, dst, tr), sp)
                 if list.len(quasis[i + 1u64]) > 0u64 {
                     let cid = add_str_const(mut c, quasis[i + 1u64])
@@ -3609,8 +4192,8 @@ fn compile_expr_kind(
                             return Ok(())
                         }
                     }
-                    compile_expr_into(mut c, sub, dst)?
-                    let _ = emit(mut c, bc.enc_abc(bc.OP_TYPEOF, dst, dst, 0u32), sp)
+                    let src = unary_operand(mut c, sub, dst, sp)?
+                    let _ = emit(mut c, bc.enc_abc(bc.OP_TYPEOF, dst, src, 0u32), sp)
                 },
                 UDelete => {
                     let mark = list.len(c.chain_exits)
@@ -3669,7 +4252,7 @@ fn compile_expr_kind(
                     }
                 },
                 UPlus | UMinus | UNot | UBitNot | UVoid => {
-                    compile_expr_into(mut c, sub, dst)?
+                    let src = unary_operand(mut c, sub, dst, sp)?
                     let bc_op = match op {
                         UMinus => bc.OP_NEG,
                         UPlus => bc.OP_POS,
@@ -3678,37 +4261,12 @@ fn compile_expr_kind(
                         UVoid => bc.OP_VOID,
                         UTypeof | UDelete => bc.OP_NOP,
                     }
-                    let _ = emit(mut c, bc.enc_abc(bc_op, dst, dst, 0u32), sp)
+                    let _ = emit(mut c, bc.enc_abc(bc_op, dst, src, 0u32), sp)
                 },
             }
         },
         EUpdate(is_inc, is_prefix, target) => {
-            let cur_r = alloc_reg(mut c, sp)?
-            let one_r = alloc_reg(mut c, sp)?
-            let reference = assignment_ref(mut c, target, Some(cur_r), sp)?
-            let _ = emit(mut c, bc.enc_abc(bc.OP_TO_NUMERIC, cur_r, cur_r, 0u32), sp)
-            if !is_prefix {
-                let _ = emit(mut c, bc.enc_abc(bc.OP_MOV, dst, cur_r, 0u32), sp)
-            }
-            let _ = emit(mut c, bc.enc_abc(bc.OP_UNIT, one_r, cur_r, 0u32), sp)
-            let _ = emit(
-                mut c,
-                bc.enc_abc(
-                    if is_inc {
-                        bc.OP_ADD
-                    } else {
-                        bc.OP_SUB
-                    },
-                    cur_r,
-                    cur_r,
-                    one_r,
-                ),
-                sp,
-            )
-            store_ref(mut c, reference, cur_r, sp)?
-            if is_prefix {
-                let _ = emit(mut c, bc.enc_abc(bc.OP_MOV, dst, cur_r, 0u32), sp)
-            }
+            compile_update(mut c, is_inc, is_prefix, target, Some(dst), sp)?
             free_to(mut c, base)
         },
         EBinary(op, lhs, rhs) => {
@@ -3753,10 +4311,8 @@ fn compile_expr_kind(
                     | BUshr
                     | BIn
                     | BInstanceof => {
-                    let lr = alloc_reg(mut c, sp)?
-                    let rr = alloc_reg(mut c, sp)?
-                    compile_expr_into(mut c, lhs, lr)?
-                    compile_expr_into(mut c, rhs, rr)?
+                    let lr = held_operand(mut c, lhs, [rhs], false, sp)?
+                    let rr = operand(mut c, rhs, sp)?
                     let bc_op = match op {
                         BAdd => bc.OP_ADD,
                         BSub => bc.OP_SUB,
@@ -3788,8 +4344,7 @@ fn compile_expr_kind(
             }
         },
         ECond(test, cons, alt) => {
-            let tr = alloc_reg(mut c, sp)?
-            compile_expr_into(mut c, test, tr)?
+            let tr = operand(mut c, test, sp)?
             let j_alt = emit_jmp(mut c, bc.OP_JMP_FALSE, tr, sp)
             free_to(mut c, base)
             compile_expr_into(mut c, cons, dst)?
@@ -3803,93 +4358,7 @@ fn compile_expr_kind(
             bind_pattern(mut c, pat, dst, false, false)?
         },
         EAssign(op, lhs, rhs) => {
-            let is_eq = match op {
-                AEq => true,
-                AAdd
-                    | ASub
-                    | AMul
-                    | ADiv
-                    | AMod
-                    | APow
-                    | AShl
-                    | AShr
-                    | AUshr
-                    | AAnd
-                    | AOr
-                    | AXor
-                    | ALogAnd
-                    | ALogOr
-                    | ANullish => false
-            }
-            let is_short = match op {
-                ALogAnd => true,
-                ALogOr => true,
-                ANullish => true,
-                AEq
-                    | AAdd
-                    | ASub
-                    | AMul
-                    | ADiv
-                    | AMod
-                    | APow
-                    | AShl
-                    | AShr
-                    | AUshr
-                    | AAnd
-                    | AOr
-                    | AXor => false
-            }
-            if is_eq {
-                let reference = assignment_ref(mut c, lhs, None, sp)?
-                compile_named_value(mut c, lhs, false, rhs, dst)?
-                store_ref(mut c, reference, dst, sp)?
-            } else if is_short {
-                let reference = assignment_ref(mut c, lhs, Some(dst), sp)?
-                let jop = match op {
-                    ALogAnd => bc.OP_JMP_FALSE,
-                    ALogOr => bc.OP_JMP_TRUE,
-                    ANullish => bc.OP_JMP_NOT_NULLISH,
-                    AEq
-                        | AAdd
-                        | ASub
-                        | AMul
-                        | ADiv
-                        | AMod
-                        | APow
-                        | AShl
-                        | AShr
-                        | AUshr
-                        | AAnd
-                        | AOr
-                        | AXor => bc.OP_JMP_NOT_NULLISH
-                }
-                let j = emit_jmp(mut c, jop, dst, sp)
-                compile_named_value(mut c, lhs, false, rhs, dst)?
-                store_ref(mut c, reference, dst, sp)?
-                patch_jmp(mut c, j)
-            } else {
-                let lr = alloc_reg(mut c, sp)?
-                let rr = alloc_reg(mut c, sp)?
-                let reference = assignment_ref(mut c, lhs, Some(lr), sp)?
-                compile_expr_into(mut c, rhs, rr)?
-                let bc_op = match op {
-                    AAdd => bc.OP_ADD,
-                    ASub => bc.OP_SUB,
-                    AMul => bc.OP_MUL,
-                    ADiv => bc.OP_DIV,
-                    AMod => bc.OP_MOD,
-                    APow => bc.OP_POW,
-                    AShl => bc.OP_SHL,
-                    AShr => bc.OP_SHR,
-                    AUshr => bc.OP_USHR,
-                    AAnd => bc.OP_BIT_AND,
-                    AOr => bc.OP_BIT_OR,
-                    AXor => bc.OP_BIT_XOR,
-                    AEq | ALogAnd | ALogOr | ANullish => bc.OP_NOP,
-                }
-                let _ = emit(mut c, bc.enc_abc(bc_op, dst, lr, rr), sp)
-                store_ref(mut c, reference, dst, sp)?
-            }
+            compile_assign(mut c, op, lhs, rhs, Some(dst), sp)?
             free_to(mut c, base)
         },
         EMember(obj_e, prop, optional) => {
@@ -3898,8 +4367,7 @@ fn compile_expr_kind(
                 let _ = emit(mut c, bc.enc_abx(bc.OP_SUPER_GET, dst, cid), sp)
                 return Ok(())
             }
-            let or = alloc_reg(mut c, sp)?
-            compile_expr_into(mut c, obj_e, or)?
+            let or = operand(mut c, obj_e, sp)?
             if optional {
                 leave_chain(mut c, or, sp)
             }
@@ -3923,19 +4391,18 @@ fn compile_expr_kind(
             free_to(mut c, base)
         },
         EIndex(obj_e, idx_e, optional) => {
-            let or = alloc_reg(mut c, sp)?
             if let ESuper = c.tree.exprs[int.widen(obj_e)].kind {
+                let or = alloc_reg(mut c, sp)?
                 let key = alloc_reg(mut c, sp)?
                 emit_super_index(mut c, or, key, idx_e, dst, sp)?
                 free_to(mut c, base)
                 return Ok(())
             }
-            compile_expr_into(mut c, obj_e, or)?
+            let or = held_operand(mut c, obj_e, [idx_e], false, sp)?
             if optional {
                 leave_chain(mut c, or, sp)
             }
-            let ir = alloc_reg(mut c, sp)?
-            compile_expr_into(mut c, idx_e, ir)?
+            let ir = operand(mut c, idx_e, sp)?
             let _ = emit(mut c, bc.enc_abc(bc.OP_GET_ELEM, dst, or, ir), sp)
             free_to(mut c, base)
         },
@@ -4044,8 +4511,12 @@ fn compile_expr_kind(
             }
         },
         ESeq(items) => {
-            for e in items {
-                compile_expr_into(mut c, e, dst)?
+            for at in 0 .. list.len(items) {
+                if at + 1 < list.len(items) {
+                    compile_effect(mut c, items[at], sp)?
+                } else {
+                    compile_expr_into(mut c, items[at], dst)?
+                }
             }
         },
     }
@@ -4321,8 +4792,8 @@ fn compile_call(
         for a in args {
             match a {
                 ArgExpr(e) => {
-                    compile_expr_into(mut c, e, tr)?
-                    let _ = emit(mut c, bc.enc_abc(bc.OP_ARR_PUSH, arr_r, tr, 0u32), sp)
+                    let item = unary_operand(mut c, e, tr, sp)?
+                    let _ = emit(mut c, bc.enc_abc(bc.OP_ARR_PUSH, arr_r, item, 0u32), sp)
                 },
                 ArgSpread(e) => {
                     compile_expr_into(mut c, e, tr)?

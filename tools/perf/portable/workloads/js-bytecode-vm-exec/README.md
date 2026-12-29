@@ -2,11 +2,22 @@
 
 This workload freezes 48 pure ES2023 scripts and 32 rejection cases from SplitMix64 seed `0x4a53564d`. Every source is at most 8 KiB. The valid corpus covers recursive tree walks, closure-heavy array pipelines, dense object and prototype lookup, `Map` and `Set` churn, JSON transforms, BigInt arithmetic, and string/regular-expression tokenization. The negative half contains 16 syntax errors and 16 deterministic step-budget rejections.
 
-Hirsel uses the pinned `hirsel-lang/js` package at commit `f87064115649c983d6a8e94341d556d54ece8fb4`. The C peer uses `quickjs-ng/quickjs` v0.19.0 at commit `1be9d97be830a174ac53ff64fa3d819d264c62df` and is compiled with `cc -std=c11 -O3 -DNDEBUG -march=x86-64-v3`.
+Hirsel uses the pinned `hirsel-lang/js` package at commit `c0f113f0f08b17c78273f2d3fa908b81b0d4b7ac`. The C peer uses `quickjs-ng/quickjs` v0.19.0 at commit `1be9d97be830a174ac53ff64fa3d819d264c62df` and is compiled, engine and driver, with `-O3 -DNDEBUG -march=x86-64-v3 -flto`. The peer reuses one context for every script, while Hirsel starts a new cell for each.
 
 `make check` verifies source digests, exact canonical JSON completion values, and rejection tags for all 80 scripts. The `e2e` row times compile plus execution. The `vm` row compiles an immutable batch before the perf window and times only precompiled VM execution. Both rows exclude corpus construction, oracle hashing, process startup, and host I/O from the measured window.
 
 ## Receipts
+
+Moving the pin from `f87064115649` to `c0f113f0f08b` lets an expression read a local from its own register instead of a copy, keeps small integer operands in the instruction, remembers where a property or method was found on a prototype, steps the built-in iterators without a call, and joins a number to a string without interning its digits first. Twelve interleaved runs of each program, pinned to an i9-13900 P-core, gave these medians per script ([measurements.tsv](measurements.tsv)):
+
+| Row | Pin | Instructions | Against the old pin | Against quickjs-ng | Cycles against the old pin | Cycles against quickjs-ng |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `e2e` | old | 1,086,960 | | 2.06× | | 2.14× |
+| `e2e` | new | 988,645 | 0.910× | 1.87× | 0.93× | 1.98× |
+| `vm` | old | 593,744 | | 3.12× | | 3.75× |
+| `vm` | new | 495,067 | 0.834× | 2.60× | 0.86× | 3.22× |
+
+All three programs gave the same digests. The box was shared with other work, so the cycle ratios are rougher than the instruction ratios. Until this pin only the driver of the peer was compiled for x86-64-v3, and nothing with link-time optimization; compiling the engine that way changed its counts by at most 1%. About 11,500 instructions of every cell start go to packing constant tables again, which the [const-packed-table-append](../../../mine/veins/const-packed-table-append/main.hirsel) repro isolates.
 
 Moving the pin from `eb814b453284` to `f87064115649` calls the callback of an array method again in the frame it just left, takes short joins, keyed reads and iterator steps without a round through the driver, finds what closes each `(` in one pass instead of one scan per possible arrow function, and compiles the syntax tree without copying its nodes. Twelve interleaved runs of each program, pinned to an i9-13900 P-core, gave these medians per script:
 
@@ -50,4 +61,4 @@ Moving the pin from `11d0fb438471` to `b6205b8b33e2` lends tokens to the parser 
 | `vm` | old | 1,625,130 | | 9.04× |
 | `vm` | new | 1,032,581 | 0.635× | 5.74× |
 
-The box was busy, and the other thread of the core with it, so the cycle ratios are rougher: 0.44× and 0.66× against the old pin, 4.0× and 6.5× against quickjs-ng. All three programs gave the same digests. The peer reuses one context for every script, while Hirsel starts a new cell for each.
+The box was busy, and the other thread of the core with it, so the cycle ratios are rougher: 0.44× and 0.66× against the old pin, 4.0× and 6.5× against quickjs-ng. All three programs gave the same digests.

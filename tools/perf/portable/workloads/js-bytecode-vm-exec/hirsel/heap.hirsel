@@ -77,10 +77,85 @@ pkg type Shape: send {
     read: bool // equal to the heap's `gc_bit` once a cycle has read every key
 }
 
+/// Where a read or a write found a data property. Objects of `shape` hold it in `slot` when `kind`
+/// is `PROP_DATA`. For `IC_PARENT` their prototype holds it, and for `IC_GRANDPARENT` the
+/// prototype of that one, which has the shape `via`. The object that holds it has the shape
+/// `holder`. The shapes below the holder are shared, so they can never gain the property.
 pkg type IcSlot: send {
     shape: u32,
+    via: u32,
+    holder: u32,
     slot: u32,
     kind: u8
+}
+
+pkg const NO_IC: IcSlot = IcSlot(
+    shape: NO_HANDLE,
+    via: NO_HANDLE,
+    holder: NO_HANDLE,
+    slot: 0,
+    kind: PROP_DATA,
+)
+
+const IC_PARENT: u8 = 8u8
+
+const IC_GRANDPARENT: u8 = 9u8
+
+/// A cache of an object's own data property.
+pkg fn own_ic(shape: u32, slot: u32) -> IcSlot {
+    IcSlot(shape: shape, via: NO_HANDLE, holder: NO_HANDLE, slot: slot, kind: PROP_DATA)
+}
+
+/// The cache for `slot` of `owner`, which a walk from `start` found first to hold a data property,
+/// or None where a later walk could find another object first without a shape on the way changing.
+pkg fn chain_ic(h: JsHeap, start: u32, owner: u32, slot: u32) -> Option[IcSlot] {
+    let first = view h.objs[int.widen(start)]
+    if start == owner {
+        return Some(own_ic(first.shape, slot))
+    }
+    if h.shapes[int.widen(first.shape)].own {
+        return None
+    }
+    let holder = h.objs[int.widen(owner)].shape
+    let parent = first.proto
+    if parent == owner {
+        return Some(IcSlot(shape: first.shape, via: NO_HANDLE, holder, slot, kind: IC_PARENT))
+    }
+    let second = view h.objs[int.widen(parent)]
+    if second.proto != owner || h.shapes[int.widen(second.shape)].own {
+        return None
+    }
+    Some(IcSlot(shape: first.shape, via: second.shape, holder, slot, kind: IC_GRANDPARENT))
+}
+
+/// What the property of `cache` is for a read that starts at object `start`, or None if the cache
+/// is not for objects like it.
+pkg fn cached(h: JsHeap, start: u32, cache: IcSlot) -> Option[u64] {
+    let first = view h.objs[int.widen(start)]
+    if first.shape != cache.shape {
+        return None
+    }
+    if cache.kind == PROP_DATA {
+        return Some(first.slots[int.widen(cache.slot)])
+    }
+    let mut holder = first.proto
+    if holder != NO_HANDLE && cache.kind == IC_GRANDPARENT {
+        if h.objs[int.widen(holder)].shape != cache.via {
+            return None
+        }
+        holder = h.objs[int.widen(holder)].proto
+    }
+    if holder == NO_HANDLE || h.objs[int.widen(holder)].shape != cache.holder {
+        return None
+    }
+    Some(h.objs[int.widen(holder)].slots[int.widen(cache.slot)])
+}
+
+/// Whether the collector is about to free a shape that `cache` names.
+pkg fn gc_ic_unmarked(h: JsHeap, cache: IcSlot) -> bool {
+    gc_shape_unmarked(h, cache.shape)
+        || gc_shape_unmarked(h, cache.via)
+        || gc_shape_unmarked(h, cache.holder)
 }
 
 pkg const SUB_PLAIN: u8 = 0u8
@@ -1366,6 +1441,33 @@ pkg fn charge_strs(mut h: JsHeap, before: u64) -> Result[(), String] {
     Ok(())
 }
 
+/// The object where a read of an ordinary property of `target` starts, for the kinds whose methods
+/// a program calls most; `NO_HANDLE` for every other value.
+pkg fn method_start(h: JsHeap, target: u64) -> u32 {
+    if val.is_str(target) {
+        return h.proto_string
+    }
+    if !val.is_obj(target) {
+        return NO_HANDLE
+    }
+    let kind = val.obj_kind(target)
+    let id: u64 = int.widen(val.unbox_handle(target))
+    let (own, parent) = if kind == val.KIND_ARR {
+        (h.arrs[id].props, h.arrs[int.widen(h.proto_array)].props)
+    } else if kind == val.KIND_MAP {
+        (h.maps[id].props, h.proto_map)
+    } else if kind == val.KIND_SET {
+        (h.sets[id].props, h.proto_set)
+    } else {
+        return NO_HANDLE
+    }
+    if own == NO_HANDLE {
+        parent
+    } else {
+        own
+    }
+}
+
 pkg fn shape_lookup(h: JsHeap, shape_id: u32, key: u32) -> Option[ShapeProp] {
     let sh = view h.shapes[int.widen(shape_id)]
     let Some(at) = prop_place(sh.props, sh.index, key) else {
@@ -1480,16 +1582,13 @@ fn owe_shift(mut h: JsHeap, count: u64) {
     }
 }
 
-fn insert_prop(mut props: List[ShapeProp], mut index: Map[u32, u32], at: u64, prop: ShapeProp) {
-    list.push(mut props, prop)
-    let mut from = list.len(props) - 1
-    while from > at {
-        let moved = props[from - 1]
-        props[from] = moved
-        from -= 1
-    }
-    props[at] = prop
-    index_props(props, mut index, at)
+/// `props` with `prop` at place `at`.
+fn with_prop(props: List[ShapeProp], at: u64, prop: ShapeProp) -> List[ShapeProp] {
+    let mut out: List[ShapeProp] = list.with_capacity(list.len(props) + 1)
+    list.append(mut out, list.slice(props, 0, at))
+    list.push(mut out, prop)
+    list.append(mut out, list.slice(props, at, list.len(props)))
+    out
 }
 
 fn index_shape(mut shape: Shape, from: u64) {
@@ -1582,15 +1681,12 @@ fn shape_add_data(
         return grow_own(mut h, shape_id, prop, 1)
     }
     charge(mut h, shape_storage(count) + TRANSITION_BYTES)?
-    let mut props: List[ShapeProp] = clone(h.shapes[int.widen(shape_id)].props)
-    let mut index: Map[u32, u32] = clone(h.shapes[int.widen(shape_id)].index)
     let slot = h.shapes[int.widen(shape_id)].slot_count
-    let at = own_key_position(h, props, key)
+    let at = own_key_position(h, h.shapes[int.widen(shape_id)].props, key)
     owe_copy(mut h, count)
     owe_shift(mut h, count - at)
-    insert_prop(
-        mut props,
-        mut index,
+    let props = with_prop(
+        h.shapes[int.widen(shape_id)].props,
         at,
         ShapeProp(
             key: key,
@@ -1601,6 +1697,8 @@ fn shape_add_data(
             configurable: configurable,
         ),
     )
+    let mut index: Map[u32, u32] = clone(h.shapes[int.widen(shape_id)].index)
+    index_props(props, mut index, at)
     let next_id = new_shape(mut h, take props, take index, slot + 1u32, shape_id, edge)
     h.shapes[int.widen(next_id)].dead = h.shapes[int.widen(shape_id)].dead
     map.insert(mut h.shapes[int.widen(shape_id)].transitions, edge, next_id)
@@ -2159,22 +2257,20 @@ pkg fn materialize_function_key(
     let oid: u64 = int.widen(id)
     let sh: u64 = int.widen(ordered_shape(mut h, id))
     charge(mut h, bytes[u64] + shape_storage(list.len(h.shapes[sh].props) + 1))?
-    let mut props = clone(h.shapes[sh].props)
-    let mut index = clone(h.shapes[sh].index)
     let slot = h.shapes[sh].slot_count
-    owe_copy(mut h, list.len(props))
+    let count = list.len(h.shapes[sh].props)
+    owe_copy(mut h, count)
     let mut at = 0u64
-    while at < list.len(props) && option.is_some(key_array_index(h, props[at].key)) {
+    while at < count && option.is_some(key_array_index(h, h.shapes[sh].props[at].key)) {
         at += 1
     }
     if let Some(first) = preceding {
-        if at < list.len(props) && props[at].key == first {
+        if at < count && h.shapes[sh].props[at].key == first {
             at += 1
         }
     }
-    insert_prop(
-        mut props,
-        mut index,
+    let props = with_prop(
+        h.shapes[sh].props,
         at,
         ShapeProp(
             key: key,
@@ -2185,6 +2281,8 @@ pkg fn materialize_function_key(
             configurable: true,
         ),
     )
+    let mut index = clone(h.shapes[sh].index)
+    index_props(props, mut index, at)
     let next = new_shape(mut h, take props, take index, slot + 1u32, NO_HANDLE, 0)
     h.shapes[int.widen(next)].dead = h.shapes[sh].dead
     set_shape(mut h, id, next)
@@ -2839,7 +2937,7 @@ pkg fn gc_shade_frame(mut h: JsHeap, frame: SavedFrame) {
 
 /// Whether shape `id` is one the sweep of the running cycle will free. Asked while the program
 /// is held, for the inline caches, which name shapes without keeping them.
-pkg fn gc_shape_unmarked(h: JsHeap, id: u32) -> bool {
+fn gc_shape_unmarked(h: JsHeap, id: u32) -> bool {
     let at: u64 = int.widen(id)
     at != 0 && at < list.len(h.shapes) && h.shapes[at].mark != h.gc_bit
 }

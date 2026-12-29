@@ -325,7 +325,7 @@ pkg fn start(
     for pr in prog.protos {
         let n = list.len(pr.ics)
         let mut row: List[heap.IcSlot] = list.with_capacity(n)
-        list.fill(mut row, n, heap.IcSlot(shape: 0xffffffffu32, slot: 0u32, kind: 0u8))
+        list.fill(mut row, n, heap.NO_IC)
         list.push(mut ics, take row)
     }
     let mut regs: List[u64] = list.with_capacity(main_registers)
@@ -1961,8 +1961,8 @@ fn gc_roots_step(mut vm: Vm, room: u64) -> u64 {
         let end = order.min(count, from + room)
         let mut i = from
         while i < end {
-            if heap.gc_shape_unmarked(vm.h, vm.ics[at][i].shape) {
-                vm.ics[at][i] = heap.IcSlot(shape: 0xffffffffu32, slot: 0u32, kind: 0u8)
+            if heap.gc_ic_unmarked(vm.h, vm.ics[at][i]) {
+                vm.ics[at][i] = heap.NO_IC
             }
             i += 1
         }
@@ -2090,18 +2090,23 @@ fn run_plain(mut vm: Vm) {
         let (
             pc,
             steps,
-        ) = plain.run(
-            vm.prog.protos[p_idx].code,
-            vm.prog.protos[p_idx].consts,
-            vm.ics[p_idx],
-            mut vm.regs,
-            mut vm.h,
-            base,
-            closure,
-            this_val,
-            start,
-            left,
-        )
+        ) = if start < list.len(vm.prog.protos[p_idx].code)
+            && !plain.takes(vm.prog.protos[p_idx].code[start]) {
+            (start, 0u64)
+        } else {
+            plain.run(
+                vm.prog.protos[p_idx].code,
+                vm.prog.protos[p_idx].consts,
+                vm.ics[p_idx],
+                mut vm.regs,
+                mut vm.h,
+                base,
+                closure,
+                this_val,
+                start,
+                left,
+            )
+        }
         if steps != 0 {
             vm.frames[fidx].pc = pc
             left -= steps
@@ -2343,6 +2348,10 @@ fn prim_op(mut vm: Vm, op: u32, destination: u64, vb: u64, vc: u64) -> Result[Op
                         string.from("Cannot convert a Symbol value to a string"),
                     )
                 }
+                if let Some(sid) = join_number(mut vm, vb, vc)? {
+                    vm.regs[destination] = val.box_str(sid)
+                    return Ok(None)
+                }
                 let sb = to_str_val(mut vm, vb)?
                 let sc = to_str_val(mut vm, vc)?
                 let sid = str_concat(mut vm, val.unbox_str(sb), val.unbox_str(sc))?
@@ -2380,6 +2389,15 @@ fn prim_op(mut vm: Vm, op: u32, destination: u64, vb: u64, vc: u64) -> Result[Op
             let nb = to_number(mut vm, vb)?
             let nc = to_number(mut vm, vc)?
             vm.regs[destination] = val.box_num(number_pow(nb, nc))
+            Ok(None)
+        },
+        19u32 => {
+            if val.is_kind(vb, val.KIND_BIGINT) {
+                let unit = alloc_big(mut vm, bigint_js.from_i64(int.widen(val.unbox_i32(vc))))?
+                return big_binary(mut vm, bc.OP_ADD, destination, vb, unit)
+            }
+            let nb = to_number(mut vm, vb)?
+            vm.regs[destination] = val.arithmetic(bc.OP_ADD, val.box_num(nb), vc)
             Ok(None)
         },
         20u32 => exec_bitwise(mut vm, op, destination, vb, vc),
@@ -2461,7 +2479,7 @@ fn exec_op(
     a: u64,
     target_depth: u64,
 ) -> Result[Option[u64], u64] {
-    if (op >= bc.OP_ADD && op <= bc.OP_POS && op != bc.OP_ADD_I8)
+    if (op >= bc.OP_ADD && op <= bc.OP_POS)
         || op == bc.OP_TO_NUMERIC
         || op == bc.OP_BIT_NOT
         || (op >= bc.OP_LT && op <= bc.OP_IN) {
@@ -2470,7 +2488,9 @@ fn exec_op(
             || op == bc.OP_NEG
             || op == bc.OP_BIT_NOT
             || op == bc.OP_TO_NUMERIC
-        let right = if unary {
+        let right = if op == bc.OP_ADD_I8 {
+            val.box_i32(bc.dec_ci8(ins))
+        } else if unary {
             val.UNDEFINED
         } else {
             vm.regs[base + bc.dec_c(ins)]
@@ -2480,8 +2500,10 @@ fn exec_op(
         }
         if converts_on_driver(vm, left)
             || (!unary && op != bc.OP_IN && converts_on_driver(vm, right)) {
+            // r[a] can be a local, which a conversion's own results must not show up in.
+            let scratch = base + int.widen(vm.prog.protos[p_idx].max_regs)
             let work = start_primitive_op(op, base + a, left, right)
-            queue_callback_op(mut vm, OpCoercion(work), base + a)?
+            queue_callback_op(mut vm, OpCoercion(work), scratch)?
             return Ok(None)
         }
         return prim_op(mut vm, op, base + a, left, right)
@@ -2749,8 +2771,9 @@ fn exec_op(
                 && right != val.NULL
                 && right != val.UNDEFINED
                 && (converts_on_driver(vm, left) || converts_on_driver(vm, right)) {
+                let scratch = base + int.widen(vm.prog.protos[p_idx].max_regs)
                 let work = start_primitive_op(op, base + a, left, right)
-                queue_callback_op(mut vm, OpCoercion(work), base + a)?
+                queue_callback_op(mut vm, OpCoercion(work), scratch)?
                 return Ok(None)
             }
             prim_op(mut vm, op, base + a, left, right)
@@ -3030,30 +3053,24 @@ fn exec_op(
         54u32 | 108u32 => {
             let target = vm.regs[base + bc.dec_b(ins)]
             let ic_idx = bc.dec_c(ins)
-            // Inline-cache fast path for plain objects!
-            if val.is_kind(target, val.KIND_OBJ) {
-                let oid: u64 = int.widen(val.unbox_handle(target))
-                let sh = vm.h.objs[oid].shape
-                let ic = vm.ics[p_idx][ic_idx]
-                if ic.shape == sh && ic.kind == heap.PROP_DATA {
-                    vm.regs[base + a] = vm.h.objs[oid].slots[int.widen(ic.slot)]
+            let start = read_start(vm, target)
+            if start != heap.NO_HANDLE {
+                if let Some(v) = heap.cached(vm.h, start, vm.ics[p_idx][ic_idx]) {
+                    vm.regs[base + a] = v
                     return Ok(None)
                 }
-                let key = heap.key_from_str(cache_name(mut vm, p_idx, ic_idx)?)
-                if let Some(sp) = heap.shape_lookup(vm.h, sh, key) {
-                    if sp.kind == heap.PROP_DATA {
-                        vm.ics[p_idx][
-                            ic_idx
-                        ] = heap.IcSlot(shape: sh, slot: sp.slot, kind: heap.PROP_DATA)
-                        vm.regs[base + a] = vm.h.objs[oid].slots[int.widen(sp.slot)]
+            }
+            let key = heap.key_from_str(cache_name(mut vm, p_idx, ic_idx)?)
+            if start != heap.NO_HANDLE {
+                if let Held(owner, prop) = heap.obj_find(vm.h, start, key, CHAIN_FREE) {
+                    let own = owner == start && val.is_kind(target, val.KIND_OBJ)
+                    if prop.kind == heap.PROP_DATA && (own || !virtual_key(vm, key)) {
+                        remember(mut vm, p_idx, ic_idx, start, owner, prop.slot)
+                        vm.regs[base + a] = vm.h.objs[int.widen(owner)].slots[int.widen(prop.slot)]
                         return Ok(None)
                     }
                 }
-                let read = read_prop(mut vm, target, key)?
-                property_result(mut vm, target, read, base + a)?
-                return Ok(None)
             }
-            let key = heap.key_from_str(cache_name(mut vm, p_idx, ic_idx)?)
             let read = read_prop(mut vm, target, key)?
             property_result(mut vm, target, read, base + a)?
             Ok(None)
@@ -3092,9 +3109,7 @@ fn exec_op(
                 let sh = vm.h.objs[oid].shape
                 if let Some(sp) = heap.shape_lookup(vm.h, sh, key) {
                     if sp.kind == heap.PROP_DATA && sp.writable {
-                        vm.ics[p_idx][
-                            ic_idx
-                        ] = heap.IcSlot(shape: sh, slot: sp.slot, kind: heap.PROP_DATA)
+                        vm.ics[p_idx][ic_idx] = heap.own_ic(sh, sp.slot)
                     }
                 }
             }
@@ -3134,16 +3149,6 @@ fn exec_op(
                 return Ok(None)
             }
             write_elem(mut vm, target, index, value, Some(scratch))?
-            Ok(None)
-        },
-        102u32 => {
-            let v = vm.regs[base + bc.dec_b(ins)]
-            let unit = if val.is_kind(v, val.KIND_BIGINT) {
-                alloc_big(mut vm, bigint_js.from_i64(1))?
-            } else {
-                val.box_i32(1)
-            }
-            vm.regs[base + a] = unit
             Ok(None)
         },
         100u32 => Err_ref(mut vm, "cannot delete a super property"),
