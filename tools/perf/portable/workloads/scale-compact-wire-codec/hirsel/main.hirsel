@@ -1,0 +1,382 @@
+fn perf_ctl(d: Dir, dir: Option[String], command: String) -> Result[(), String] waits {
+    let Some(at) = dir else {
+        return Ok(())
+    }
+    let mut ctl = std.file.open(d, "\(at)/perf.ctl", Write) ?=> |_| "cannot open perf.ctl"
+    std.file.write_all(mut ctl, string.as_bytes(command)) ?=> |_| "cannot write perf.ctl"
+    std.file.close(take ctl) ?=> |_| "cannot close perf.ctl"
+    let mut ack = std.file.open(d, "\(at)/perf.ack", Read) ?=> |_| "cannot open perf.ack"
+    let mut got: Bytes = list.with_capacity(5)
+    while list.len(got) < 5 limit 5 {
+        let n = std.file.read_into(mut ack, mut got) ?=> |_| "cannot read perf.ack"
+        if n == 0 {
+            return Error("perf.ack closed")
+        }
+    }
+    std.file.close(take ack) ?=> |_| "cannot close perf.ack"
+    if got != b"ack\n\x00" {
+        return Error("perf did not acknowledge")
+    }
+    Ok(())
+}
+
+fn counted(d: Dir, argv: Args, at: u64) -> Option[String] waits {
+    let Some(dir) = args.get(argv, at) else {
+        return None
+    }
+    if result.is_ok(std.dir.stat(d, "\(dir)/perf.ctl")) {
+        Some(clone(dir))
+    } else {
+        None
+    }
+}
+
+fn word_at(argv: Args, at: u64) -> String {
+    match args.get(argv, at) {
+        Some(text) => clone(text),
+        None => "",
+    }
+}
+
+const COUNT: u64 = 256
+
+fn frames(data: Bytes) -> Result[List[Bytes], String] {
+    let mut rows: List[Bytes] = list.with_capacity(COUNT)
+    let mut at = 0u64
+    while at < list.len(data) {
+        if list.len(data) - at < 4 {
+            return Error("short frame header")
+        }
+        let size: u32 = list.word_le(data, at)
+        at += 4
+        let end = at + int.widen(size)
+        if end > list.len(data) {
+            return Error("short frame body")
+        }
+        list.push(mut rows, clone(list.slice(data, at, end)))
+        at = end
+    }
+    Ok(take rows)
+}
+
+fn load(d: Dir, path: String) -> Result[List[Bytes], String] waits {
+    let mut data: Bytes = []
+    std.file.read(d, mut data, path) ?=> |_| "cannot read \(path)"
+    let rows = frames(data)?
+    if list.len(rows) != COUNT {
+        return Error("wrong frame count in \(path)")
+    }
+    Ok(take rows)
+}
+
+fn count(mut out: Bytes, n: u64) {
+    list.put_word_le(mut out, (int.truncate(n) : u32))
+}
+
+fn frame(mut out: Bytes, data: Bytes) {
+    count(mut out, list.len(data))
+    list.append(mut out, data)
+}
+
+type Amount {
+    nonce: u64,
+    magnitude: Bytes,
+}
+
+type Entry {
+    amount: Amount,
+    credit: scale.U128,
+    debit: scale.I128,
+    valid: bool,
+    flag: Option[bool],
+}
+
+type Node = Leaf(u64) | Fork(Box[Node], Box[Node])
+
+type Batch {
+    entries: List[Entry],
+    label: String,
+    payload: Bytes,
+    bits: scale.Bits,
+    tree: Node,
+}
+
+fn caps() -> scale.Limits {
+    scale.Limits(bytes_max: 1048576, items: 1048576, depth: 49)
+}
+
+fn amount(mut r: scale.Reader) -> Result[Amount, scale.Error] {
+    Ok(Amount(nonce: scale.compact(mut r)?, magnitude: scale.compact_bytes(mut r, 16)?))
+}
+
+fn put_amount(mut w: scale.Writer, x: Amount) -> Result[(), scale.Error] {
+    scale.put_compact(mut w, x.nonce)?
+    scale.put_compact_bytes(mut w, x.magnitude, 16)
+}
+
+fn amounts(mut r: scale.Reader) -> Result[List[Amount], scale.Error] {
+    scale.sequence(mut r, amount)
+}
+
+fn put_amounts(mut w: scale.Writer, xs: List[Amount]) -> Result[(), scale.Error] {
+    scale.put_sequence(mut w, xs, put_amount)
+}
+
+fn entry(mut r: scale.Reader) -> Result[Entry, scale.Error] {
+    Ok(Entry(
+        amount: amount(mut r)?,
+        credit: scale.read_u128(mut r)?,
+        debit: scale.read_i128(mut r)?,
+        valid: scale.boolean(mut r)?,
+        flag: scale.option_bool(mut r)?,
+    ))
+}
+
+fn put_entry(mut w: scale.Writer, x: Entry) -> Result[(), scale.Error] {
+    put_amount(mut w, x.amount)?
+    scale.put_u128(mut w, x.credit)?
+    scale.put_i128(mut w, x.debit)?
+    scale.put_boolean(mut w, x.valid)?
+    scale.put_option_bool(mut w, x.flag)
+}
+
+fn node(mut r: scale.Reader) -> Result[Node, scale.Error] {
+    match scale.tag(mut r)? {
+        0 => Ok(Leaf(scale.integer(mut r)?)),
+        1 => Ok(Fork(box.new(scale.read(mut r, node)?), box.new(scale.read(mut r, node)?))),
+        _ => Error(Invalid),
+    }
+}
+
+fn put_node(mut w: scale.Writer, x: Node) -> Result[(), scale.Error] {
+    match x {
+        Leaf(v) => {
+            scale.put_tag(mut w, 0)?
+            scale.put_integer(mut w, v)
+        },
+        Fork(a, b) => {
+            scale.put_tag(mut w, 1)?
+            scale.write_box(mut w, a, put_node)?
+            scale.write_box(mut w, b, put_node)
+        },
+    }
+}
+
+fn batch(mut r: scale.Reader) -> Result[Batch, scale.Error] {
+    Ok(Batch(
+        entries: scale.sequence(mut r, entry)?,
+        label: scale.text(mut r)?,
+        payload: scale.blob(mut r)?,
+        bits: scale.bits(mut r, 1)?,
+        tree: node(mut r)?,
+    ))
+}
+
+fn put_batch(mut w: scale.Writer, x: Batch) -> Result[(), scale.Error] {
+    scale.put_sequence(mut w, x.entries, put_entry)?
+    scale.put_text(mut w, x.label)?
+    scale.put_blob(mut w, x.payload)?
+    scale.put_bits(mut w, x.bits, 1)?
+    put_node(mut w, x.tree)
+}
+
+fn tree_fields(mut out: Bytes, x: Node) {
+    match x {
+        Leaf(v) => {
+            list.push(mut out, 0)
+            list.put_word_le(mut out, v)
+        },
+        Fork(a, b) => {
+            list.push(mut out, 1)
+            tree_fields(mut out, a)
+            tree_fields(mut out, b)
+        },
+    }
+}
+
+fn fields(mut out: Bytes, xs: List[Batch]) {
+    for x in xs {
+        count(mut out, list.len(x.entries))
+        for e in x.entries {
+            list.put_word_le(mut out, e.amount.nonce)
+            list.append(mut out, e.amount.magnitude)
+            list.append(mut out, inline.as_list(e.credit.le))
+            list.append(mut out, inline.as_list(e.debit.le))
+            list.push(
+                mut out,
+                if e.valid {
+                    1
+                } else {
+                    0
+                },
+            )
+            list.push(
+                mut out,
+                match e.flag {
+                    None => 0,
+                    Some(true) => 1,
+                    Some(false) => 2
+                },
+            )
+        }
+        frame(mut out, string.as_bytes(x.label))
+        frame(mut out, x.payload)
+        count(mut out, x.bits.count)
+        list.append(mut out, x.bits.words)
+        tree_fields(mut out, x.tree)
+    }
+}
+
+fn output(inputs: List[Bytes]) -> Bytes {
+    let mut n = 0u64
+    for data in inputs {
+        n += 4 + list.len(data)
+    }
+    list.with_capacity(n)
+}
+
+fn decode_all(inputs: List[Bytes], mut xs: List[Batch]) -> Result[(), String] {
+    for data in inputs {
+        list.push(mut xs, scale.decode(data, caps(), batch) ?=> |_| "valid batch rejected")
+    }
+    Ok(())
+}
+
+fn encode_all(xs: List[Batch], mut out: Bytes) -> Result[(), String] {
+    for x in xs {
+        let n = scale.size(x, caps(), put_batch) ?=> |_| "size failed"
+        let data = scale.encode(x, caps(), put_batch) ?=> |_| "encode failed"
+        if n != list.len(data) {
+            return Error("encoded length disagrees with size")
+        }
+        frame(mut out, data)
+    }
+    Ok(())
+}
+
+fn compact_all(inputs: List[Bytes], mut out: Bytes) -> Result[(), String] {
+    for data in inputs {
+        let xs = scale.decode(data, caps(), amounts) ?=> |_| "compact decode failed"
+        let bytes_out = scale.encode(xs, caps(), put_amounts) ?=> |_| "compact encode failed"
+        frame(mut out, bytes_out)
+    }
+    Ok(())
+}
+
+fn reject_all(inputs: List[Bytes], passes: u64, mut out: Bytes) {
+    for _ in 0u64 .. passes {
+        for data in inputs {
+            list.push(
+                mut out,
+                if result.is_err(scale.decode(data, caps(), batch)) {
+                    1
+                } else {
+                    0
+                },
+            )
+        }
+    }
+}
+
+fn verify(d: Dir) -> Result[(), String] waits {
+    let inputs = load(d, "canonical.bin")?
+    let mut xs: List[Batch] = list.with_capacity(COUNT)
+    decode_all(inputs, mut xs)?
+    let mut expected: Bytes = []
+    std.file.read(d, mut expected, "values.bin") ?=> |_| "missing native values"
+    let mut values: Bytes = list.with_capacity(list.len(expected))
+    fields(mut values, xs)
+    if values != expected {
+        return Error("decoded fields differ")
+    }
+    let mut encoded = output(inputs)
+    encode_all(xs, mut encoded)?
+    std.file.write(d, "hirsel.bin", encoded) ?=> |_| "write encoded batches"
+    let compact = load(d, "compact.bin")?
+    for i in 0u64 .. COUNT {
+        let pairs = scale.decode(compact[i], caps(), amounts) ?=> |_| "compact batch rejected"
+        let rows = view xs[i].entries
+        if list.len(pairs) != list.len(rows) || list.len(rows) != 1536 {
+            return Error("wrong entry count")
+        }
+        for j in 0u64 .. list.len(rows) {
+            if pairs[j].nonce != rows[j].amount.nonce
+                || pairs[j].magnitude != rows[j].amount.magnitude {
+                return Error("compact pair differs")
+            }
+        }
+    }
+    let mut coded = output(compact)
+    compact_all(compact, mut coded)?
+    std.file.write(d, "hirsel-compact.bin", coded) ?=> |_| "write compact pairs"
+    let mut rejected: Bytes = list.with_capacity(COUNT)
+    reject_all(load(d, "malformed.bin")?, 1, mut rejected)
+    for v in rejected {
+        if v != 1 {
+            return Error("accepted malformed batch")
+        }
+    }
+    std.file.write(d, "hirsel-rejected.bin", rejected) ?=> |_| "write rejection vector"
+    Ok(())
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let op = word_at(argv, 0)
+    if op == "verify" {
+        return verify(d)
+    }
+    let dir = counted(d, argv, 1)
+    let mut answer: Bytes = []
+    let mut units = COUNT
+    let mut ns = 0u64
+    let mut xs: List[Batch] = list.with_capacity(COUNT)
+    if op == "decode" {
+        let inputs = load(d, "canonical.bin")?
+        perf_ctl(d, dir, "enable\n")?
+        let begin = host.mono_ns(clock)
+        decode_all(inputs, mut xs)?
+        ns = host.mono_ns(clock) - begin
+        perf_ctl(d, dir, "disable\n")?
+        fields(mut answer, xs)
+    } else if op == "encode" {
+        let inputs = load(d, "canonical.bin")?
+        decode_all(inputs, mut xs)?
+        answer = output(inputs)
+        perf_ctl(d, dir, "enable\n")?
+        let begin = host.mono_ns(clock)
+        encode_all(xs, mut answer)?
+        ns = host.mono_ns(clock) - begin
+        perf_ctl(d, dir, "disable\n")?
+    } else if op == "compact" {
+        let inputs = load(d, "compact.bin")?
+        units = COUNT * 1536
+        answer = output(inputs)
+        perf_ctl(d, dir, "enable\n")?
+        let begin = host.mono_ns(clock)
+        compact_all(inputs, mut answer)?
+        ns = host.mono_ns(clock) - begin
+        perf_ctl(d, dir, "disable\n")?
+    } else if op == "reject" {
+        let inputs = load(d, "malformed.bin")?
+        units = COUNT * 128
+        list.reserve(mut answer, units)
+        perf_ctl(d, dir, "enable\n")?
+        let begin = host.mono_ns(clock)
+        reject_all(inputs, 128, mut answer)
+        ns = host.mono_ns(clock) - begin
+        perf_ctl(d, dir, "disable\n")?
+        for v in answer {
+            if v != 1 {
+                return Error("accepted malformed input")
+            }
+        }
+    } else {
+        return Error("unknown row")
+    }
+    let digest = std.sha256.hex(answer)
+    stdout.write(
+        out, "{\"op\":\"\(op)\",\"units\":\(units),\"digest\":\"\(digest)\",\"kernel_ns\":\(ns)}\n",
+    )
+        ?=> |_| "stdout"
+    Ok(())
+}
