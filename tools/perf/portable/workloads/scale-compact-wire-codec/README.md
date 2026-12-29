@@ -6,12 +6,12 @@ compact integer pairs and reject malformed batches.
 
 ## Sources and reproduction
 
-[Hirsel SCALE 1.0.1](https://github.com/hirsel-lang/scale/blob/8043aa7c8338ab2f774eaa56b212b330d05f5d0e/src/scale.hirsel)
+[Hirsel SCALE 1.1.0](https://github.com/hirsel-lang/scale/blob/996300c810237fc71a490be8ee8eb08de904afe0/src/scale.hirsel)
 supplies the scoped reader, writer, compact codes, wide integers and vector
 codecs. At that revision run `hirsel pack . --frozen -o /tmp/scale.hpkg`
 in the upstream checkout to reproduce [the archive](package/scale.hpkg).
 The [lock](hirsel.lock) pins its package root and [package.sha256](package.sha256)
-pins the archive to `8ba59e26dcee8028ec63fd7949307a5e90086c4db49347befd707b3811c630d5`.
+pins the archive to `e578a8433330d65b3755efe566bd80aed4320a3ea45e60e606f6701690354779`.
 
 The [Rust driver](peer.rs) uses
 [parity-scale-codec 3.8.0](https://github.com/paritytech/parity-scale-codec/tree/0972cd7582288e38f6070ff4564f2d050f0dd1ad)
@@ -81,7 +81,7 @@ field dumps and hashes are outside the measured windows.
 * Decode retains all the results. Hirsel counts the outer read in its
   depth budget of 49. Parity counts 48 boxed descents.
 * Encode starts from decoded values. The pinned library's opaque
-  [Writer](https://github.com/hirsel-lang/scale/blob/8043aa7c8338ab2f774eaa56b212b330d05f5d0e/src/scale.hirsel#L162)
+  [Writer](https://github.com/hirsel-lang/scale/blob/996300c810237fc71a490be8ee8eb08de904afe0/src/scale.hirsel#L179)
   creates its own byte list. Both drivers therefore preallocate the final
   framed output and time the size pass, owned per-batch encoding, length
   check and copy into that output. Per-batch allocations are included.
@@ -90,78 +90,62 @@ field dumps and hashes are outside the measured windows.
 * Reject appends one outcome byte per input over 128 passes. Both drivers
   check all 32,768 outcomes after disabling counters.
 
-[Raw readings](measurements.tsv) were collected on bazelbox-03 on 2026-12-29,
-Linux 7.0.0-22-generic, perf 7.0.14, Intel Core i9-13900, CPU 4 in
-`hirsel_perf.slice`. CPU 4 and its sibling 5 were idle before measurement.
-The governor was `performance` and an exit trap restored `powersave`.
-All four user events ran at 100% on cpu_core with cpu_atom reporting
-`<not counted>`. Each row ran six interleaved pairs in Hirsel then parity
+[Raw readings](measurements.tsv) were collected on bazelbox-05 on 2026-12-29,
+Linux 7.0.0-22-generic, perf 7.0.14, Intel Core i9-13900, CPU 2. It and
+its sibling 3 were idle before measurement, and the sibling was 2% busy
+during it. The governor was `performance`. All four user events ran at 100%
+on cpu_core with cpu_atom reporting `<not counted>`. Each row ran six interleaved pairs in Hirsel then parity
 order. Pair 0 warmed up. The tables give independent medians over pairs
 1 through 5, with Hirsel divided by parity.
 
 | Row | H cycles | Parity cycles | Ratio | H instructions | Parity instructions | Ratio |
 |---|---:|---:|---:|---:|---:|---:|
-| Decode | 226,039,658 | 33,900,356 | 6.668 | 697,917,550 | 88,034,099 | 7.928 |
-| Size and encode | 115,409,363 | 43,971,369 | 2.625 | 421,917,174 | 94,221,155 | 4.478 |
-| Compact | 153,550,069 | 20,510,922 | 7.486 | 604,949,676 | 97,705,808 | 6.192 |
-| Reject | 57,268,259 | 32,024,150 | 1.788 | 167,720,215 | 128,117,577 | 1.309 |
+| Decode | 90,726,549 | 31,542,351 | 2.876 | 245,391,441 | 88,034,098 | 2.787 |
+| Size and encode | 62,192,790 | 43,358,285 | 1.434 | 236,504,318 | 94,221,155 | 2.510 |
+| Compact | 45,648,808 | 20,081,128 | 2.273 | 187,155,579 | 97,705,809 | 1.916 |
+| Reject | 34,897,361 | 31,715,742 | 1.100 | 122,025,228 | 128,117,581 | 0.952 |
 
 | Row | H branches | Parity branches | Ratio | H misses | Parity misses | Ratio |
 |---|---:|---:|---:|---:|---:|---:|
-| Decode | 122,710,151 | 11,750,400 | 10.443 | 339,998 | 30,244 | 11.242 |
-| Size and encode | 86,209,435 | 16,824,746 | 5.124 | 283,137 | 11,167 | 25.355 |
-| Compact | 124,784,553 | 14,809,345 | 8.426 | 166,534 | 3,604 | 46.208 |
-| Reject | 27,161,488 | 26,548,589 | 1.023 | 164,654 | 160,299 | 1.027 |
+| Decode | 35,501,466 | 11,750,399 | 3.021 | 237,370 | 30,820 | 7.702 |
+| Size and encode | 43,771,819 | 16,824,746 | 2.602 | 70,603 | 10,578 | 6.675 |
+| Compact | 31,126,486 | 14,809,346 | 2.102 | 61,033 | 3,939 | 15.495 |
+| Reject | 19,440,522 | 26,548,593 | 0.732 | 141,994 | 167,194 | 0.849 |
 
 Both releases targeted x86-64-v3. The shared Hirsel kit was
-`6ceb70bdeb91ae8cd796d9d9a77a6328f0fe34a1`. The release and its
-`--prof-markers --emit-evidence --json` twin compared byte for byte,
-SHA-256 `27817f532a53c08a2ae0a490b79fc13c6fa928bc293b981d53d66e0aca26a076`.
+`243a7f4e4a1d802670a5996f8b933bb875595ead`. The release and its
+`--prof-markers` twin compared byte for byte, SHA-256
+`c611d1228c5e14d6f00a46030ef5f849320acb9b7eb1d00d0a4aefbcf7873152`.
 Rustc 1.99.0 (`b940084d7eb6a299eb4bfeb8e34901bc051e7ac4`, LLVM 23.1.1)
 produced peer SHA-256
-`67389586e26c2dd9a318ce12f51e52063076ab8761731b485bca2349ee9c8195`.
+`8d4b4aedbfb777a84cac596a3326c4328883780d7de065bde6db3a95885f718d`.
 
-## Profiles and x86-64-v3 assembly
+## Where the instructions go
 
-The 199 Hz `hirsel prof exec` captures resolved full DWARF but throttled
-after just 23, 25, 11 and 6 samples in row order. For a closer look, each
-row ran 144 more times for Hirsel and 24 for parity on CPU 4 with the same
-governor and FIFO window, using `perf record -D -1 -e cpu_core/cycles/u -c 100003`.
-All invocations matched the scored digests. Resolve the file offsets from
-`perf script -F ip,sym,dso,dsoff` with the twin's DWARF and inspect
-`objdump -d --no-show-raw-insn` on each release. Sample skid and throttling
-limit precision. The counts below are sampled addresses.
+SCALE 1.1.0 reads a compact by loading words and masking them. Like parity
+it holds a 128-bit magnitude in place, where 1.0.1 built a 16-byte list for
+each one. Shares below are user-mode instruction samples of this binary,
+attributed through its DWARF.
 
-* **Decode** mapped 8,570 of 8,820 samples to Hirsel. Of those, 1,360
-  were in `span`, 1,056 in `tag`, 842 in `compact_bytes` and 824 in
-  `entry`. The scoped sequence calls `entry` directly at `0x1673b`.
-  Calls at `0x18141` and `0x181fd` read the fixed-width integers through
-  16-byte spans. At `0x16d8b` and `0x17c94` the reader copies three
-  unchanged view words back, matching [the existing view
-  reduction](../../../mine/veins/unchanged-view-copied-back/). Parity
-  had 130 of 346 samples in the batch decoder and 80 in the compact pair
-  decoder. Its fixed integers use four word loads at `0x26cf1..0x26d15`.
-* **Encode** had 1,244 of 3,382 samples in `put_compact_bytes` and 240 in
-  `put_compact`. The first trims high zero bytes and reconstructs short
-  values in a byte loop at `0x18740`. Parity had 139 of 340 samples in
-  the pair encoder. It holds a native u128 in two halves and uses
-  `lzcnt` at `0x16a2b` and `0x16a33` to determine width.
-* **Compact** mapped 4,821 of 4,824 samples to Hirsel, including 931 in
-  `compact_bytes`, 651 in `list_reserve` and 220 in `free_list`.
-  At `0x193c0..0x19403` even a short value becomes a 16-byte owned list
-  with a capacity test on each push. Parity had 61 of 143 samples in
-  pair encoding and 57 in decoding. Its decoder dispatches on the low
-  two bits at `0x16cd0..0x16ce2` and returns native scalar values.
-  Per-magnitude allocation follows from the chosen library representation.
-* **Reject** mapped 1,909 of 1,910 samples to Hirsel, including 454 in
-  `tag`, 292 in `node` and 269 in the scoped read helper. The node frame
-  reserves `0x250` bytes and the helper recurses at `0x170ab`. Parity had
-  42 of 187 samples in boxed decode and 36 in node decode. Both reserve
-  `0x30` bytes plus saved registers. The box helper checks depth at
-  `0x17de4` before allocating and descending. Representation, allocation
-  order and error cleanup differ across the two implementations.
+* **Decode** spends 32% in `entry`, 11% pushing entries in `array`, 9% in
+  `compact`, 8% in `option_bool` and 6% in each of `compact_u128` and
+  `boolean`. This kit does not inline a function that takes a
+  `mut Reader`, so each of the six fields is a call that also [copies the
+  unchanged view back](../../../mine/veins/unchanged-view-copied-back/).
+* **Size and encode** spends 17% in `put_compact`, 16% in `put_integer` and
+  13% in `put_words`. Every put checks the byte budget and the list's
+  capacity. Parity's encoder checks only the capacity.
+* **Compact** spends 16% in `compact`, 14% in `compact_u128`, 11% in
+  `put_integer` and 10% in `put_compact`. Neither side allocates per
+  magnitude.
+* **Reject** spends 28% in `node` and 21% in the scoped `read` that charges
+  each level of the tree. Hirsel executes fewer instructions than parity
+  here.
 
-### Three compiler reductions
+## Three compiler reductions
+
+SCALE 1.0.1 and the kit of that time led to three reductions. The addresses
+are from that binary.
 
 * [Shift and tag](../../../mine/veins/x64-shift-or-tag/) isolates
   `(x << 2) | 1`. Hirsel shifts, copies and ORs at `0x13cd1`. Parity
@@ -175,9 +159,9 @@ limit precision. The counts below are sampled addresses.
   register and branches. GCC uses `cmpb` on memory and also unrolls the
   bounded scan. Its ratio includes both effects.
 
-[Raw reductions](reductions.tsv) use the same host, P-core, governor and
-kit with GCC 15.2.0 `-O3 -march=x86-64-v3 -ffp-contract=off`. Each
-reduction uses a loop-carried rotate and add. Seven pairs alternated the
+[Raw reductions](reductions.tsv) were taken on bazelbox-03, CPU 4, governor
+`performance`, with kit `6ceb70bdeb91ae8cd796d9d9a77a6328f0fe34a1` and
+GCC 15.2.0 `-O3 -march=x86-64-v3 -ffp-contract=off`. Each reduction uses a loop-carried rotate and add. Seven pairs alternated the
 starting arm at 10,003, 16,010,003 and 32,010,003 iterations. All 63
 pairs printed identical final words. Whole-process counters include the
 pinning wrapper. The miner's `veins.evaluate` verified ordered output,
