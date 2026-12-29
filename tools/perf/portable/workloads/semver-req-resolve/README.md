@@ -1,6 +1,6 @@
 # SemVer parsing, sorting and package resolution
 
-This workload compares [hirsel-lang/semver](https://github.com/hirsel-lang/semver/tree/f6db49b8f87c2f044772c610e9991cb1eb0b1217)
+This workload compares [hirsel-lang/semver](https://github.com/hirsel-lang/semver/tree/3cda8bb05aab86e353b669b0edcee0d9e1bbdf23)
 with [dtolnay/semver 1.0.28](https://github.com/dtolnay/semver/tree/7625c7aa3f0e8ba21e099d1765bcebcb72aa8816).
 The three library sources in `hirsel/` are verbatim copies of `semver.hirsel`,
 `version.hirsel` and `req.hirsel` at the pinned revision. The Makefile checks the

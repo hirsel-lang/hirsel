@@ -23,6 +23,8 @@ samples: croaring
 	./croaring prepare arrays arrays.1 arrays.2
 	$(call draw,16,bitmaps)
 	./croaring prepare bitmaps bitmaps.1 bitmaps.2
+	for i in 1 2; do awk '{ c = int($$1 / 65536) } c % 5 != 1 && c % 7 != 3' bitmaps.$$i > gaps.$$i; done
+	./croaring prepare gaps gaps.1 gaps.2
 	awk 'BEGIN { x = 1; for (v = 0; v < 1048576; ++v) { x = x * 16807 % 2147483647; on = x % 128 ? on : !on; \
 		if (on) { print v > "spans.1"; print v + 64 > "spans.2" } } }'
 	./croaring prepare spans spans.1 spans.2
