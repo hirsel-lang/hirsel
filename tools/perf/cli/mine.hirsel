@@ -1896,6 +1896,8 @@ pub fn data_root(path: String) -> String {
 
 const STAGE: String = "portable-stage-"
 
+const ARCHIVE: String = "portable-at-"
+
 // A killed sweep leaves its stage behind. One this old belongs to no running sweep.
 const STAGE_MAX_AGE_S: u64 = 7200
 
@@ -1916,11 +1918,41 @@ fn clear_stage(env: RuntimeEnv, stage: String) -> Result[(), Fail] waits {
     }
 }
 
+// The portable runner and workloads as they are at one kit's revision. Later sources may need a
+// later kit.
+type PortableStage {
+    archive: String,
+    // Why the benchmark suites are not in it.
+    unstaged: Option[String],
+    digests: Map[String, (String, String)]
+}
+
+// A stage is made when the first row needs it: a refresh can give a box another kit in mid-sweep.
+fn stage_at(
+    env: RuntimeEnv,
+    path: String,
+    mut stages: Map[String, Result[PortableStage, String]],
+    kit_sha: String,
+    workloads: List[mine.manifest.Workload],
+) waits {
+    if !map.contains(stages, kit_sha) {
+        let made = match portable_archive(env, path, kit_sha, workloads) {
+            Ok(take stage) => Ok(take stage),
+            Error(e) => Error(fail_text(e)),
+        }
+        map.put(mut stages, clone(kit_sha), take made)
+    }
+}
+
 fn portable_archive(
     env: RuntimeEnv,
     path: String,
+    rev: String,
     workloads: List[mine.manifest.Workload],
-) -> Result[(String, Option[String], Map[String, (String, String)]), Fail] waits {
+) -> Result[PortableStage, Fail] waits {
+    if !is_hex_revision(rev) {
+        return Error(Unavailable("the kit names no source revision"))
+    }
     let rel = data_path(env.data, path)?
     let stage = "\(rel)/\(STAGE)\(env.now)"
     let root = data_root(path)
@@ -1931,7 +1963,7 @@ fn portable_archive(
             clear_stage(env, "\(rel)/\(e.name)")?
         }
     }
-    let made = stage_archive(env, rel, root, stage, workloads)
+    let made = stage_archive(env, rel, root, stage, rev, workloads)
     clear_stage(env, stage)?
     made
 }
@@ -1984,15 +2016,30 @@ pub fn archive_extract_parent(root: String, stage: String) -> String {
     archive_absolute_path(root, parent)
 }
 
+// Another sweep's archives are of no use to this one.
+fn clear_archives(env: RuntimeEnv, path: String) -> Result[(), Fail] waits {
+    let rel = data_path(env.data, path)?
+    let mut held: List[std.dir.Entry] = list.new()
+    let _ = std.dir.list(env.data, mut held, Some(clone(rel)))
+    for e in held {
+        if string.starts_with(e.name, ARCHIVE) {
+            std.file.remove(env.data, "\(rel)/\(e.name)")
+                ?=> |e| Unavailable("cannot remove a portable archive: \(host.durable.io_text(e))")
+        }
+    }
+    Ok(())
+}
+
 fn stage_archive(
     env: RuntimeEnv,
     rel: String,
     root_prefix: String,
     stage: String,
+    rev: String,
     workloads: List[mine.manifest.Workload],
-) -> Result[(String, Option[String], Map[String, (String, String)]), Fail] waits {
+) -> Result[PortableStage, Fail] waits {
     let source = "\(rel)/portable-source.tar.gz"
-    let archive = "\(rel)/portable.tar.gz"
+    let archive = "\(rel)/\(ARCHIVE)\(rev).tar.gz"
     let abs_stage = archive_absolute_path(root_prefix, stage)
     let abs_parent = archive_extract_parent(root_prefix, stage)
     let abs_source = archive_absolute_path(root_prefix, source)
@@ -2008,7 +2055,7 @@ fn stage_archive(
         staged_source_archive(
             mirror,
             abs_source,
-            "origin/main",
+            clone(rev),
             archive_leaf(stage),
             portable_sources(),
         ),
@@ -2046,17 +2093,19 @@ fn stage_archive(
         Ok(_) => None,
         Error(e) => Some("benchmark suites not staged: \(fail_text(e))"),
     }
-    let keys = match host.bundle.scan(subdir(env.data, stage)?) {
-        Ok(files) => portable_digests(files, workloads),
-        Error(_) => map.new(),
-    }
-    let commit = option.unwrap_or(clone(env.head), "0000000000000000000000000000000000000000")
+    let files = host.bundle.scan(subdir(env.data, stage)?)
+        ?=> |_| Unavailable("cannot read the portable stage")
+    let commit = option.unwrap_or(clone(env.head), clone(rev))
     put(
         subdir(env.data, stage)?,
         "bundle.json", "{\"commit\":\"\(commit)\",\"landed_at\":\(env.now),\"toolchain\":\"shared-kit\"}\n",
     )?
     let _ = exec(env, TAR, ["-czf", clone(abs_archive), "-C", clone(abs_stage), "."], "", 1200u64)?
-    Ok((archive, unstaged, take keys))
+    Ok(PortableStage(
+        archive: archive,
+        unstaged: unstaged,
+        digests: portable_digests(files, workloads),
+    ))
 }
 
 /// The `git archive` that lays the sibling suites of these workloads below `workloads/`.
@@ -5062,7 +5111,10 @@ fn time_classic(
             env,
             j,
             "peer",
-            "origin/main",
+            match view j.key {
+                Some(key) => clone(key.kit_sha),
+                None => "origin/main",
+            },
             portable_sources(),
             own_slice(compile_peer_cmd(j, f)),
             120,
@@ -5914,23 +5966,19 @@ fn sweep(
             list.push(mut portable_selected, clone(w))
         }
     }
-    let (
-        portable_archive_path,
-        unstaged,
-        digests,
-    ): (
-        String,
-        Option[String],
-        Map[String, (String, String)],
-    ) = if list.is_empty(portable_selected) {
-        ("", None, map.new())
-    } else {
-        portable_archive(env, path, portable_selected)?
-    }
     let mut revisions: List[String] = []
     for (_, m) in machines {
         if revision(m.kit_sha) {
             list.push(mut revisions, clone(m.kit_sha))
+        }
+    }
+    clear_archives(env, path)?
+    let mut stages: Map[String, Result[PortableStage, String]] = map.new()
+    let mut digests: Map[String, (String, String)] = map.new()
+    if let (false, Some(kit_sha)) = (list.is_empty(portable_selected), shared_revision(revisions)) {
+        stage_at(env, path, mut stages, kit_sha, portable_selected)
+        if let Some(Ok(stage)) = map.get(stages, kit_sha) {
+            digests = clone(stage.digests)
         }
     }
     let mut waiting: List[mine.fanout.QueuedRow] = []
@@ -6185,7 +6233,30 @@ fn sweep(
                 return Error(Unavailable("no topology for \(next.host)"))
             }
             let w = work_case(planned, next.row.id)?
-            let key = portable_key([clone(m.kit_sha)], digests, w.id)
+            stage_at(env, path, mut stages, m.kit_sha, portable_selected)
+            let staged = match map.get(stages, m.kit_sha) {
+                Some(Ok(stage)) => match portable_key([clone(m.kit_sha)], stage.digests, w.id) {
+                    Some(take key) => Ok((clone(stage.archive), take key)),
+                    None => Error(option.unwrap_or(
+                        clone(
+                            stage.unstaged,
+                        ), "revision \(m.kit_sha) of the kit does not have this workload",
+                    )),
+                },
+                Some(Error(why)) => Error("portable sources not staged: \(why)"),
+                None => Error("portable sources not staged"),
+            }
+            let (portable_archive_path, input_key) = match take staged {
+                Ok(take found) => take found,
+                Error(take why) => {
+                    let _ = mine.fanout.end_row(mut queue, w.id)
+                    let mut row = empty_receipt(w.id, next.host, env.now)
+                    list.push(mut row.diagnostics, take why)
+                    save_row(d, mut rows, take row)?
+                    continue
+                },
+            }
+            let key = Some(take input_key)
             if let Some(take old) = reuse(d, w.id, key, env.now, force) {
                 if !list.contains(pmu_hosts, next.host) || !worth_a_quiet_run(old) {
                     let _ = mine.fanout.end_row(mut queue, w.id)
@@ -6217,7 +6288,7 @@ fn sweep(
                 rounds: MIN_INTERLEAVED_ROUNDS,
                 mirror: false,
                 portable: true,
-                portable_archive: clone(portable_archive_path),
+                portable_archive: take portable_archive_path,
                 fleet_peer: if next.row.id == "fleet-deploy-full" {
                     mine.driver.companion(next.host, fresh)
                 } else {
@@ -6296,10 +6367,7 @@ fn sweep(
                     let _ = mine.fanout.end_row(mut queue, run.job.id)
                 }
                 let w = work_case(planned, run.job.id)?
-                let mut row = finish_mine(env, d, run, w)
-                if let (Some(_), Some(why)) = (mine.manifest.sibling_suite(w), clone(unstaged)) {
-                    list.push(mut row.diagnostics, take why)
-                }
+                let row = finish_mine(env, d, run, w)
                 save_row(d, mut rows, take row)?
             },
             Done(_, Error(Failed(causes))) => return Error(Producer(std.task.causes_text(causes))),

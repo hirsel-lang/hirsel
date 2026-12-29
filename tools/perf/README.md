@@ -68,6 +68,10 @@ The miner creates `notes/…` under that grant and passes the absolute path to
 `tar`. A deeper grant puts the stage in the wrong directory. `--plan` skips staging.
 Copy `tools/perf/mine` to `$WORKSPACE/tools/perf/mine` when the portfolio changes.
 
+The portable runner and its workloads are staged at the revision of the kit on the measuring box, so
+the `git` profile has to admit any revision for those paths. A workload that landed after that
+revision is unavailable until the box gets a later kit.
+
 An `entry` of `hirsel-public-benchmarks/<suite>/workload.json` names a portable workload kept in
 the `hirsel-public-benchmarks` repository beside this one. The miner stages those suites from
 their committed `main` with one `git archive`, which the `git` profile of `exec.policy`
