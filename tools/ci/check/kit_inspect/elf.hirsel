@@ -70,6 +70,16 @@ pub fn is_static(e: Elf) -> bool {
     e.kind == EXEC && e.interp == None && !e.dynamic
 }
 
+fn entry_offset(base: u64, index: u64, size: u64, what: String) -> Result[u64, String] {
+    let Some(span) = int.checked_mul(index, size) else {
+        return Error("\(what) offset overflows")
+    }
+    let Some(at) = int.checked_add(base, span) else {
+        return Error("\(what) offset overflows")
+    }
+    Ok(at)
+}
+
 fn dynamic_section(raw: Bytes, mut e: Elf, offset: u64, size: u64) -> Result[(), String] {
     let mut strtab = 0u64
     let mut strsz = 0u64
@@ -98,33 +108,74 @@ fn dynamic_section(raw: Bytes, mut e: Elf, offset: u64, size: u64) -> Result[(),
             e.textrel = true
         }
     }
-    if list.len(needed) == 0 {
+    if list.len(needed) == 0 && libraries == 0 {
         return Ok(())
     }
-    let Some(table) = bin.file_offset(e.segments, strtab) else {
+    let Some(table) = bin.file_offset(raw, e.segments, strtab) else {
         return Error(
             "DT_STRTAB 0x\(std.hex.encode_u64_padded(strtab, 1)) is outside the loaded segments",
         )
     }
+    if !bin.within(raw, table, strsz) {
+        return Error("DT_STRTAB runs past the image")
+    }
+    let Some(table_end) = int.checked_add(table, strsz) else {
+        return Error("DT_STRTAB overflows")
+    }
     for n in needed {
-        list.push(mut e.needed, bin.name(raw, table + n, table + strsz, "DT_NEEDED")?)
+        let Some(name_at) = int.checked_add(table, n) else {
+            return Error("DT_NEEDED name offset overflows")
+        }
+        list.push(mut e.needed, bin.name(raw, name_at, table_end, "DT_NEEDED")?)
     }
     if libraries == 0 {
         return Ok(())
     }
-    let Some(first) = bin.file_offset(e.segments, verneed) else {
+    let Some(first) = bin.file_offset(raw, e.segments, verneed) else {
         return Error("DT_VERNEED is outside the loaded segments")
     }
     let mut entry = first
-    for _ in 0u64 .. libraries {
-        let count = bin.field(raw, entry + 2, 2, "version need")?
-        let mut row = entry + bin.field(raw, entry + 8, 4, "version need")?
-        for _ in 0u64 .. count {
-            let name = bin.field(raw, row + 8, 4, "needed version")?
-            list.push(mut e.versions, bin.name(raw, table + name, table + strsz, "needed version")?)
-            row = row + bin.field(raw, row + 12, 4, "needed version")?
+    for lib in 0u64 .. libraries {
+        if !bin.within(raw, entry, 16) {
+            return Error("version need runs past the image")
         }
-        entry = entry + bin.field(raw, entry + 12, 4, "version need")?
+        let count = bin.field(raw, entry + 2, 2, "version need")?
+        let aux = bin.field(raw, entry + 8, 4, "version need")?
+        let next_lib = bin.field(raw, entry + 12, 4, "version need")?
+        if count > 0 {
+            let Some(mut row) = int.checked_add(entry, aux) else {
+                return Error("version need aux offset overflows")
+            }
+            for j in 0u64 .. count {
+                if !bin.within(raw, row, 16) {
+                    return Error("needed version runs past the image")
+                }
+                let name = bin.field(raw, row + 8, 4, "needed version")?
+                let Some(name_at) = int.checked_add(table, name) else {
+                    return Error("needed version name offset overflows")
+                }
+                list.push(mut e.versions, bin.name(raw, name_at, table_end, "needed version")?)
+                let next_aux = bin.field(raw, row + 12, 4, "needed version")?
+                if j + 1 < count {
+                    if next_aux == 0 {
+                        return Error("needed version list ended early")
+                    }
+                    let Some(next_row) = int.checked_add(row, next_aux) else {
+                        return Error("needed version offset overflows")
+                    }
+                    row = next_row
+                }
+            }
+        }
+        if lib + 1 < libraries {
+            if next_lib == 0 {
+                return Error("version need list ended early")
+            }
+            let Some(next_entry) = int.checked_add(entry, next_lib) else {
+                return Error("version need offset overflows")
+            }
+            entry = next_entry
+        }
     }
     Ok(())
 }
@@ -134,13 +185,26 @@ fn symbol_table(
     mut e: Elf,
     sections: u64,
     entry: u64,
+    shnum: u64,
     index: u64,
 ) -> Result[(), String] {
-    let at = sections + index * entry
+    if index >= shnum {
+        return Error("symbol table section \(index) is out of range")
+    }
+    let at = entry_offset(sections, index, entry, "symbol table header")?
+    if !bin.within(raw, at, 64) {
+        return Error("symbol table header \(index) runs past the image")
+    }
     let offset = bin.field(raw, at + 24, 8, "symbol table header")?
     let size = bin.field(raw, at + 32, 8, "symbol table header")?
     let link = bin.field(raw, at + 40, 4, "symbol table header")?
-    let strings = sections + link * entry
+    if link >= shnum {
+        return Error("symbol table section \(index) links out-of-range section \(link)")
+    }
+    let strings = entry_offset(sections, link, entry, "string table header")?
+    if !bin.within(raw, strings, 64) {
+        return Error("string table header \(link) runs past the image")
+    }
     let str_offset = bin.field(raw, strings + 24, 8, "string table header")?
     let str_size = bin.field(raw, strings + 32, 8, "string table header")?
     if !bin.within(raw, offset, size) || !bin.within(raw, str_offset, str_size) {
@@ -156,7 +220,10 @@ fn symbol_table(
         if name == 0 {
             continue
         }
-        let text = bin.name(raw, str_offset + name, str_offset + str_size, "symbol")?
+        let Some(name_at) = int.checked_add(str_offset, name) else {
+            return Error("symbol name offset overflows")
+        }
+        let text = bin.name(raw, name_at, str_offset + str_size, "symbol")?
         list.push(
             mut e.symbols,
             bin.Symbol(
@@ -201,14 +268,26 @@ pub fn read(raw: Bytes) -> Result[Elf, String] {
     if shoff != 0 && shnum == 0 {
         return Error("extended ELF section numbering is not supported")
     }
+    if phnum > 0 && !bin.within(raw, phoff, phnum * phentsize) {
+        return Error("program headers run past the image")
+    }
+    if shnum > 0 && !bin.within(raw, shoff, shnum * shentsize) {
+        return Error("section headers run past the image")
+    }
     let mut dynamic: Option[(u64, u64)] = None
     for i in 0u64 .. phnum {
-        let at = phoff + i * phentsize
+        let at = entry_offset(phoff, i, phentsize, "program header")?
         let kind = bin.field(raw, at, 4, "program header")?
         let offset = bin.field(raw, at + 8, 8, "program header")?
         let address = bin.field(raw, at + 16, 8, "program header")?
         let size = bin.field(raw, at + 32, 8, "program header")?
         if kind == PT_LOAD {
+            if !bin.within(raw, offset, size) {
+                return Error("PT_LOAD runs past the image")
+            }
+            if option.is_none(int.checked_add(address, size)) {
+                return Error("PT_LOAD address overflows")
+            }
             list.push(mut e.segments, bin.Segment(offset: offset, address: address, size: size))
         } else if kind == PT_INTERP {
             if !bin.within(raw, offset, size) {
@@ -227,9 +306,10 @@ pub fn read(raw: Bytes) -> Result[Elf, String] {
         dynamic_section(raw, mut e, offset, size)?
     }
     for i in 0u64 .. shnum {
-        let kind = bin.field(raw, shoff + i * shentsize + 4, 4, "section header")?
+        let at = entry_offset(shoff, i, shentsize, "section header")?
+        let kind = bin.field(raw, at + 4, 4, "section header")?
         if kind == SHT_SYMTAB || kind == SHT_DYNSYM {
-            symbol_table(raw, mut e, shoff, shentsize, i)?
+            symbol_table(raw, mut e, shoff, shentsize, shnum, i)?
         }
     }
     Ok(e)
