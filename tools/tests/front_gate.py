@@ -4,7 +4,7 @@
 The signal path is driven through the installed `hirsel`. `direct` builds a stand-in `hirsel.ai/front@1/main/main` that reserves SIGHUP as
 its `reload_wake` input and checks coalescing, the queued marker, listener and
 executable identity, and that `--check-config` and an unreserved entry keep
-ordinary SIGHUP delivery. `hup` reloads the unmodified Front with
+ordinary SIGHUP delivery. `hup` reloads the same Front as the package laws with
 `kill -HUP <MainPID>` only. Every reload attempt opens `state/reload.json` once;
 the law makes that path a FIFO and holds its write end, so an attempt that has
 opened it stays in progress until the manifest is written and the end is closed.
@@ -30,6 +30,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 ARCHIVE = Path(__file__).with_name("fixtures") / "front.tar.gz"
+RUNTIME_PATCH = ARCHIVE.with_name("front-runtime.patch")
 REVISION = "305a725e3ce11032b3fb71f4f109cb7f8691bb2f"
 SHA256 = "a99704cb3f7f6eb3260c62c272e364d1d369aea32c773263414c969bd40069da"
 
@@ -48,6 +49,7 @@ def front_source(parent=None):
             if archive.pax_headers.get("comment") != REVISION:
                 raise ValueError(f"{ARCHIVE} is not a git archive of hirsel-lang/front@{REVISION}")
             archive.extractall(directory, filter="data")
+        subprocess.run(["git", "apply", "--no-index", RUNTIME_PATCH], cwd=directory, check=True)
         yield Path(directory)
 
 
@@ -746,7 +748,7 @@ def main():
     laws(hirsel)
     native(hirsel)
     signal_path(hirsel)
-    print(f"hirsel-lang/front@{REVISION} gate passed")
+    print(f"hirsel-lang/front@{REVISION} with {RUNTIME_PATCH.name} passed")
 
 
 if __name__ == "__main__":
