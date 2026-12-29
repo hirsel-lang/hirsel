@@ -19,8 +19,8 @@ type RouteBinding {
 pub opaque type RouteBook {
     nonce: Bytes,
     renewal: fleet_kernel.health.Renewal,
-    current: Map[RouteScope, (u64, Inline[u8, 32])],
-    floors: Map[RouteScope, u64],
+    current: Map[RouteScope, (platform.operator.RouteEpoch, Inline[u8, 32])],
+    floors: Map[RouteScope, platform.operator.RouteEpoch],
     installed: Map[RouteSlot, RouteBinding],
     refused_log: Map[String, String],
     refusal_lines: List[String],
@@ -108,8 +108,9 @@ fn confirmed_digest(
     digest: Inline[u8, 32],
 ) -> Option[u64] {
     let scope = route_scope(grant)
-    if grant.route_epoch <= map.get_or(book.floors, scope, 0u64)
-        || option.copied(map.get(book.current, scope)) != Some((grant.route_epoch, digest)) {
+    let epoch = platform.operator.route_epoch(grant)
+    if epoch <= route_floor(book, scope)
+        || option.copied(map.get(book.current, scope)) != Some((epoch, digest)) {
         return None
     }
     let deadline = fleet_kernel.health.confirmed_until(book.renewal, host_links.boot_now(h))?
@@ -120,11 +121,12 @@ fn confirmed_digest(
     Some(deadline)
 }
 
-fn held_epoch(book: RouteBook, slot: RouteSlot) -> u64 {
-    match map.get(book.installed, slot) {
-        Some(bound) => bound.grant.route_epoch,
-        None => 0,
-    }
+fn route_floor(book: RouteBook, scope: RouteScope) -> platform.operator.RouteEpoch {
+    map.get_or(book.floors, scope, platform.operator.RouteEpoch(n: 0))
+}
+
+fn held_epoch(book: RouteBook, slot: RouteSlot) -> Option[platform.operator.RouteEpoch] {
+    Some(map.get(book.installed, slot)?.auth.route_epoch)
 }
 
 fn reader_grant(
@@ -191,7 +193,11 @@ fn serve_route(
         return RouteStale
     }
     forget_moved(mut book, grant.key, grant.tenure)
-    if held_epoch(book, slot) < grant.route_epoch {
+    let older = match held_epoch(book, slot) {
+        Some(held) => held < binding.auth.route_epoch,
+        None => false,
+    }
+    if older {
         uninstall_route(mut book, mut h, mut bridge, slot)
     }
     match host_links.place_data_authorize_route(
@@ -215,7 +221,8 @@ fn withdraw_route(
     let held = match map.get(book.installed, slot) {
         Some(
             bound,
-        ) => bound.grant.place == grant.place && bound.grant.route_epoch <= grant.route_epoch,
+        ) => bound.grant.place == grant.place
+            && bound.auth.route_epoch <= platform.operator.route_epoch(grant),
         None => false,
     }
     if held {
@@ -223,8 +230,8 @@ fn withdraw_route(
     }
 }
 
-fn raise_floor(mut book: RouteBook, pair: RouteScope, floor: u64) {
-    if floor > map.get_or(book.floors, pair, 0u64) {
+fn raise_floor(mut book: RouteBook, pair: RouteScope, floor: platform.operator.RouteEpoch) {
+    if floor > route_floor(book, pair) {
         map.insert(mut book.floors, clone(pair), floor)
     }
 }
@@ -244,7 +251,7 @@ fn learn_routes(
     }
     let mut previous: Option[(u64, u64)] = None
     for mark in roster.marks {
-        if mark.route_epoch == 0 || mark.purpose != ReaderRoute {
+        if mark.route_epoch.n == 0 || mark.purpose != ReaderRoute {
             return RouteRefused
         }
         if let Some(key) = previous {
@@ -262,8 +269,8 @@ fn learn_routes(
         let pair = (mark.peer_node, mark.place, clone(mark.purpose))
         if mark.revoked {
             raise_floor(mut book, pair, mark.route_epoch)
-        } else if mark.route_epoch > map.get_or(book.floors, pair, 0u64) {
-            raise_floor(mut book, pair, mark.route_epoch - 1)
+        } else if mark.route_epoch > route_floor(book, pair) {
+            raise_floor(mut book, pair, platform.operator.RouteEpoch(n: mark.route_epoch.n - 1))
             map.insert(mut book.current, take pair, (mark.route_epoch, mark.digest))
         }
     }
@@ -271,18 +278,11 @@ fn learn_routes(
     RouteApplied
 }
 
-fn current_epoch(book: RouteBook, pair: RouteScope) -> u64 {
-    match map.get(book.current, pair) {
-        Some(held) => held.0,
-        None => 0,
-    }
-}
-
 fn withdraw_obsolete(mut book: RouteBook, mut h: host_links.HostLinks, mut bridge: IngressBridge) {
     let mut gone: List[RouteSlot] = list.new()
     for (slot, bound) in book.installed {
         if option.copied(map.get(book.current, route_scope(bound.grant)))
-            != Some((bound.grant.route_epoch, bound.digest)) {
+            != Some((bound.auth.route_epoch, bound.digest)) {
             list.push(mut gone, clone(slot))
         }
     }
@@ -340,15 +340,18 @@ pub fn apply_route_order(
         return RouteRefused
     }
     let pair = route_scope(grant)
+    let epoch = platform.operator.route_epoch(grant)
     if revoking {
-        raise_floor(mut book, pair, grant.route_epoch)
-        if current_epoch(book, pair) <= grant.route_epoch {
-            let _ = map.remove(mut book.current, pair)
+        raise_floor(mut book, pair, epoch)
+        if let Some(held) = option.copied(map.get(book.current, pair)) {
+            if held.0 <= epoch {
+                let _ = map.remove(mut book.current, pair)
+            }
         }
         withdraw_route(mut book, mut h, mut bridge, grant)
         return RouteApplied
     }
-    if grant.route_epoch <= map.get_or(book.floors, pair, 0u64) {
+    if epoch <= route_floor(book, pair) {
         return RouteStale
     }
     let digest = platform.operator.route_digest(grant)
@@ -357,14 +360,16 @@ pub fn apply_route_order(
         return RouteUnconfirmed
     }
     let slot = (clone(grant.key), grant.peer_node)
-    if held_epoch(book, slot) > grant.route_epoch {
-        return RouteStale
+    if let Some(held) = held_epoch(book, slot) {
+        if held > epoch {
+            return RouteStale
+        }
     }
     let binding = RouteBinding(
         grant: clone(grant),
         digest,
         auth: host_links.PlaceDataRouteAuth(
-            route_epoch: grant.route_epoch,
+            route_epoch: epoch,
             issuer_node: controller,
             token: clone(signature),
         ),
