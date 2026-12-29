@@ -261,6 +261,180 @@ fn choice_exit(mut w: ir.Body, edge: ir.Edge) -> ir.Edge {
     ir.Edge(target: edge.target, args: pr_append(mut w, edge.args, None))
 }
 
+type TagWord: plain + key = NoInput | OneTag(u64) | AnyTag
+
+fn tag_subject(term: ir.Terminator) -> Option[ir.ValueId] {
+    match term {
+        ir.Branch(condition: v, ..) | ir.Switch(value: v, ..) => Some(v),
+        ir.Jump(..) | ir.Return(..) | ir.Raise(..) | ir.Propagate | ir.Unreachable => None,
+    }
+}
+
+fn tag_inputs(b: ir.Body, f: PrFlow) -> List[TagWord] {
+    let mut words: List[TagWord] = []
+    ir.fill(mut words, int.widen(b.values), AnyTag)
+    for inst in view b.insts {
+        if let ir.Const(result: v, bits: bits) = inst {
+            words[ir.value_name(v)] = OneTag(bits)
+        }
+    }
+    for t in f.order {
+        if t != 0 && !f.exc[t] {
+            let ps = b.blocks[t].params
+            for i in int.widen(ps.start) .. ir.end(ps) {
+                words[ir.value_name(b.pool[i])] = NoInput
+            }
+        }
+    }
+    take words
+}
+
+// Only executable edges contribute to a join. An unseen back edge is no
+// evidence for a tag until the whole walk has stopped changing.
+fn tag_decisions(b: ir.Body, f: PrFlow, take initial: List[TagWord]) -> List[(u64, ir.EdgeId)] {
+    let mut words = take initial
+    let mut live = clone(f.exc)
+    live[0] = true
+    let mut edges: List[u64] = []
+    let mut chosen: List[(u64, ir.EdgeId)] = []
+    for _ in 0u64 .. 8 {
+        let mut changed = false
+        let mut pending = false
+        ir.clear(mut chosen)
+        for t in f.order {
+            if !live[t] {
+                continue
+            }
+            ir.clear(mut edges)
+            let term = b.blocks[t].term
+            if let Some(v) = tag_subject(term) {
+                match words[ir.value_name(v)] {
+                    NoInput => {
+                        pending = true
+                        continue
+                    }
+                    OneTag(bits) => {
+                        let e = option.unwrap(pr_chosen(b, term, bits))
+                        ir.push(mut chosen, (t, e))
+                        ir.push(mut edges, int.widen(e.id))
+                    }
+                    AnyTag => rw_term_edges(b, t, mut edges),
+                }
+            } else {
+                rw_term_edges(b, t, mut edges)
+            }
+            for e in edges {
+                let edge = b.edges[e]
+                let s: u64 = int.widen(edge.target.id)
+                if !live[s] {
+                    live[s] = true
+                    changed = true
+                }
+                for i in 0u64 .. int.widen(edge.args.len) {
+                    let p = ir.value_name(ir.param(b, s, i))
+                    let arg = words[ir.value_name(b.pool[int.widen(edge.args.start) + i])]
+                    if arg == NoInput {
+                        pending = true
+                        continue
+                    }
+                    if words[p] == AnyTag || words[p] == arg {
+                        continue
+                    }
+                    words[p] = if words[p] == NoInput {
+                        arg
+                    } else {
+                        AnyTag
+                    }
+                    changed = true
+                }
+            }
+        }
+        if !changed {
+            if pending {
+                return []
+            }
+            return take chosen
+        }
+    }
+    []
+}
+
+fn fold_tags(b: ir.Body, f: PrFlow) -> Option[ir.Body] {
+    let mut words: List[TagWord] = []
+    let mut candidate = false
+    for t in f.order {
+        if let Some(v) = tag_subject(b.blocks[t].term) {
+            if list.is_empty(words) {
+                words = tag_inputs(b, f)
+            }
+            if words[ir.value_name(v)] != AnyTag {
+                candidate = true
+                break
+            }
+        }
+    }
+    if !candidate || !single_words(b) {
+        return None
+    }
+    let mut thread = false
+    for e in 0u64 .. list.len(f.src) {
+        let edge = b.edges[e]
+        let t: u64 = int.widen(edge.target.id)
+        if f.src[e] == PR_NONE
+            || t == 0
+            || f.exc[t]
+            || b.blocks[t].insts.len != 0
+            || edge.args.len == 0
+            || edge.args.len > 16
+            || !list.is_empty(f.headers) && f.headers[t] {
+            continue
+        }
+        if let Some(v) = tag_subject(b.blocks[t].term) {
+            let i = pr_param_index(b, t, v)
+            if i >= int.widen(edge.args.len) {
+                continue
+            }
+            if let OneTag(..) = words[ir.value_name(b.pool[int.widen(edge.args.start) + i])] {
+                thread = true
+                break
+            }
+        }
+    }
+    let mut changed: Option[ir.Body] = None
+    if thread {
+        let mut w = ir.dup(b)
+        let mut uses = pr_uses(w)
+        pr_hand_on(mut w, f, mut uses)
+        if pr_thread(mut w, f, mut uses) {
+            changed = Some(keep_reached(w, reached_blocks(w)))
+        }
+    }
+    let decisions = match view changed {
+        Some(w) => {
+            let flow = pr_flow(pr_exits(w))?
+            tag_decisions(w, flow, tag_inputs(w, flow))
+        }
+        None => tag_decisions(b, f, take words),
+    }
+    if list.is_empty(decisions) && option.is_none(view changed) {
+        return None
+    }
+    let mut w = match take changed {
+        Some(take body) => take body,
+        None => ir.dup(b),
+    }
+    if !list.is_empty(decisions) {
+        for (t, e) in decisions {
+            w.blocks[t].term = ir.Jump(e)
+        }
+        w = keep_reached(w, reached_blocks(w))
+    }
+    let exits = pr_exits(w)
+    let mut uses: List[u64] = []
+    let _ = pr_trim_into(mut w, mut uses, false, exits)
+    Some(take w)
+}
+
 fn thread_choices(b: ir.Body, f: PrFlow) -> Option[ir.Body] {
     let mut uses: List[u64] = ir.empty_list()
     let mut constants: Map[u32, u64] = map.new()
@@ -270,7 +444,28 @@ fn thread_choices(b: ir.Body, f: PrFlow) -> Option[ir.Body] {
         let p = f.src[e]
         let edge = b.edges[e]
         let t: u64 = int.widen(edge.target.id)
-        if p == PR_NONE || t == 0 || f.exc[t] || b.blocks[t].insts.len != 0 {
+        if p == PR_NONE
+            || t == 0
+            || f.exc[t]
+            || b.blocks[t].insts.len != 0
+            || !list.is_empty(f.headers) && f.headers[t] {
+            continue
+        }
+        if let ir.Switch(
+            value: key,
+            arms: arms,
+            ..,
+        ) = b.blocks[p]
+            .term && arms.len <= 16
+            && b.blocks[t].params.len == 0
+            && tag_subject(b.blocks[t].term) == Some(key) {
+            for i in int.widen(arms.start) .. ir.end(arms) {
+                if int.widen::[u32, u64](b.arms[i].edge.id) == e {
+                    let out = option.unwrap(pr_chosen(b, b.blocks[t].term, b.arms[i].key))
+                    ir.push(mut redirects, (e, out))
+                    break
+                }
+            }
             continue
         }
         let ir.Branch(condition: v, yes: y, no: n) = b.blocks[t].term else {
@@ -478,8 +673,28 @@ pkg fn choices(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     if b.packed.len != 0 || !know_flow(b, mut known) {
         return None
     }
+    let folded = match view known.flow {
+        Some(f) => fold_tags(b, f),
+        None => None,
+    }
+    if let Some(take w) = take folded {
+        if know_flow(w, mut known) {
+            if let Some(take picked) = after_tags(w, mut known) {
+                return Some(take picked)
+            }
+        }
+        return Some(take w)
+    }
+    after_tags(b, mut known)
+}
+
+fn after_tags(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     if !list.is_empty(b.arms) {
-        if let Some(take w) = match_results(b) {
+        let tables = match view known.flow {
+            Some(f) => match_results(b, f),
+            None => None,
+        }
+        if let Some(take w) = take tables {
             if know_flow(w, mut known) {
                 if let Some(take picked) = branch_choices(w, mut known) {
                     return Some(take picked)
