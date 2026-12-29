@@ -1,0 +1,221 @@
+const CORPUS_MAGIC: u32 = 0x51524344
+
+const NEGATIVE_MAGIC: u32 = 0x51524e47
+
+const API_TEXT: u8 = 0
+
+const API_BINARY: u8 = 1
+
+const ERR_TOO_LONG: u8 = 1
+
+const ERR_BAD_VERSIONS: u8 = 2
+
+const ERR_BAD_MASK: u8 = 3
+
+type Case {
+    api: u8,
+    level: qr.Level,
+    min_version: u32,
+    max_version: u32,
+    fixed_mask: u32,
+    raise_level: bool,
+    text: String,
+    raw: Bytes,
+}
+
+fn level_from_u8(v: u8) -> Result[qr.Level, String] {
+    match v {
+        0 => Ok(L),
+        1 => Ok(M),
+        2 => Ok(Q),
+        3 => Ok(H),
+        _ => Error("invalid level \(v)"),
+    }
+}
+
+fn level_to_u8(level: qr.Level) -> u8 noalloc {
+    match level {
+        L => 0,
+        M => 1,
+        Q => 2,
+        H => 3,
+    }
+}
+
+fn read_u16_le(raw: Bytes, at: u64) -> u64 noalloc {
+    let lo: u64 = int.widen(raw[at])
+    let hi: u64 = int.widen(raw[at + 1])
+    lo | (hi << 8)
+}
+
+fn parse_records(raw: Bytes, start: u64, count: u64) -> Result[List[Case], String] {
+    let total = list.len(raw)
+    let mut pos = start
+    let mut out: List[Case] = list.with_capacity(count)
+    for i in 0u64 .. count {
+        if pos + 8 > total {
+            return Error("truncated header at record \(i)")
+        }
+        let api = raw[pos]
+        let level = level_from_u8(raw[pos + 1])?
+        let min_version: u32 = int.widen(raw[pos + 2])
+        let max_version: u32 = int.widen(raw[pos + 3])
+        let fixed_mask: u32 = int.widen(raw[pos + 4])
+        let raise_level = raw[pos + 5] != 0
+        let len = read_u16_le(raw, pos + 6)
+        pos += 8
+        if pos + len > total {
+            return Error("truncated payload at record \(i)")
+        }
+        let mut payload: Bytes = list.with_capacity(len)
+        list.append(mut payload, list.slice(raw, pos, pos + len))
+        pos += len
+        if api == API_TEXT {
+            let text = string.from_utf8(clone(payload)) ?=> |_| "invalid utf-8 at record \(i)"
+            list.push(
+                mut out,
+                Case(
+                    api: api,
+                    level: level,
+                    min_version: min_version,
+                    max_version: max_version,
+                    fixed_mask: fixed_mask,
+                    raise_level: raise_level,
+                    text: take text,
+                    raw: take payload,
+                ),
+            )
+        } else if api == API_BINARY {
+            list.push(
+                mut out,
+                Case(
+                    api: api,
+                    level: level,
+                    min_version: min_version,
+                    max_version: max_version,
+                    fixed_mask: fixed_mask,
+                    raise_level: raise_level,
+                    text: "",
+                    raw: take payload,
+                ),
+            )
+        } else {
+            return Error("unknown api \(api) at record \(i)")
+        }
+    }
+    if pos != total {
+        return Error("trailing bytes in corpus: \(pos) != \(total)")
+    }
+    Ok(take out)
+}
+
+fn parse_corpus(raw: Bytes) -> Result[(u64, u64, u64, List[Case]), String] {
+    if list.len(raw) < 16 {
+        return Error("corpus.bin too small")
+    }
+    let magic: u32 = list.word_le(raw, 0)
+    if magic != CORPUS_MAGIC {
+        return Error("bad corpus.bin magic")
+    }
+    let n_small: u64 = int.widen((list.word_le(raw, 4) : u32))
+    let n_medium: u64 = int.widen((list.word_le(raw, 8) : u32))
+    let n_large: u64 = int.widen((list.word_le(raw, 12) : u32))
+    let cases = parse_records(raw, 16, n_small + n_medium + n_large)?
+    Ok((n_small, n_medium, n_large, take cases))
+}
+
+fn parse_negative(raw: Bytes) -> Result[List[Case], String] {
+    if list.len(raw) < 8 {
+        return Error("negative.bin too small")
+    }
+    let magic: u32 = list.word_le(raw, 0)
+    if magic != NEGATIVE_MAGIC {
+        return Error("bad negative.bin magic")
+    }
+    let count: u64 = int.widen((list.word_le(raw, 4) : u32))
+    parse_records(raw, 8, count)
+}
+
+fn append_qr_record(mut out: Bytes, code: qr.Code) {
+    let version = qr.version(code)
+    let level = qr.level(code)
+    let mask = qr.mask(code)
+    let side = qr.side(code)
+    let n: u64 = int.widen(side)
+    let bits = n * n
+    let packed = (bits + 7) / 8
+    list.push(mut out, int.narrow(version))
+    list.push(mut out, level_to_u8(level))
+    list.push(mut out, int.narrow(mask))
+    list.push(mut out, int.narrow(side))
+    let base = list.len(out)
+    list.fill(mut out, packed, 0)
+    let mut idx = 0u64
+    for y in 0u32 .. side {
+        for x in 0u32 .. side {
+            if qr.dark(code, x, y) {
+                out[base + (idx >> 3)] |= 1u8 << int.narrow(idx & 7)
+            }
+            idx += 1
+        }
+    }
+}
+
+fn encode_case(c: Case, mask: Option[u32]) -> Result[qr.Code, qr.Error] {
+    let opts = qr.Options(
+        level: c.level,
+        min_version: c.min_version,
+        max_version: c.max_version,
+        mask: mask,
+        raise_level: c.raise_level,
+    )
+    if c.api == API_TEXT {
+        qr.encode_text(c.text, opts)
+    } else {
+        qr.encode_bytes(c.raw, opts)
+    }
+}
+
+fn verify_roundtrip(code: qr.Code, expected_payload: Bytes) -> Result[(), String] {
+    let side = qr.side(code)
+    let n: u64 = int.widen(side)
+    let mut modules: Bytes = list.with_capacity(n * n)
+    for y in 0u32 .. side {
+        for x in 0u32 .. side {
+            list.push(
+                mut modules,
+                if qr.dark(code, x, y) {
+                    1
+                } else {
+                    0
+                },
+            )
+        }
+    }
+    let reading = qr.read_modules(modules) ?=> |_| "read_modules failed"
+    if reading.payload != expected_payload {
+        return Error("roundtrip payload mismatch")
+    }
+    if reading.version != qr.version(code)
+        || reading.level != qr.level(code)
+        || reading.mask != qr.mask(code)
+        || reading.corrected != 0
+        || reading.mirrored {
+        return Error("roundtrip metadata mismatch")
+    }
+    Ok(())
+}
+
+fn run_negative_case(c: Case) -> Result[u8, String] {
+    let mask = if c.fixed_mask == 255 {
+        None
+    } else {
+        Some(c.fixed_mask)
+    }
+    match encode_case(c, mask) {
+        Ok(_) => Error("negative case unexpectedly succeeded"),
+        Error(TooLong) => Ok(ERR_TOO_LONG),
+        Error(BadVersions) => Ok(ERR_BAD_VERSIONS),
+        Error(BadMask) => Ok(ERR_BAD_MASK),
+    }
+}
