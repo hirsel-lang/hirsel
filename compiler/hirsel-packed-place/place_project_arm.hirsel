@@ -757,6 +757,7 @@ fn arm_arith(
     op: hcompiler.machine.ArithOp,
     rd: u8,
     rm: u8,
+    checked: bool,
 ) -> Result[ArmFlags, hcompiler.aarch64.Placed] {
     match op {
         hcompiler.machine.Add | hcompiler.machine.Sub => {
@@ -782,21 +783,16 @@ fn arm_arith(
             }
         },
         hcompiler.machine.Mul => {
+            let product = hcompiler.direct_aarch64.mul(rd, rd, rm)
+            if !checked {
+                hcompiler.aarch64.emit(mut a, product)?
+                return Ok(Compare)
+            }
             hcompiler.aarch64.emit(
                 mut a,
                 hcompiler.aarch64.MulHigh(signed: true, rd: 16, rn: rd, rm: rm),
             )?
-            hcompiler.aarch64.emit(
-                mut a,
-                hcompiler.aarch64.MulAdd(
-                    sub: false,
-                    width: hcompiler.aarch64.X64,
-                    rd: rd,
-                    rn: rd,
-                    rm: rm,
-                    ra: 31,
-                ),
-            )?
+            hcompiler.aarch64.emit(mut a, product)?
             hcompiler.aarch64.emit(
                 mut a,
                 hcompiler.aarch64.ArithReg(
@@ -812,30 +808,214 @@ fn arm_arith(
             return Ok(Product)
         },
         hcompiler.machine.And | hcompiler.machine.Or | hcompiler.machine.Xor => {
-            let logic = match op {
-                hcompiler.machine.And => hcompiler.aarch64.And,
-                hcompiler.machine.Or => hcompiler.aarch64.Orr,
-                hcompiler.machine.Add
-                    | hcompiler.machine.Sub
-                    | hcompiler.machine.Mul
-                    | hcompiler.machine.Xor => hcompiler.aarch64.Eor
-            }
+            let logic = option.unwrap(arm_logic(op))
             hcompiler.aarch64.emit(
                 mut a,
-                hcompiler.aarch64.LogicReg(
-                    op: logic,
-                    invert: false,
-                    width: hcompiler.aarch64.X64,
-                    rd: rd,
-                    rn: rd,
-                    rm: rm,
-                    shift: hcompiler.aarch64.Lsl,
-                    amount: 0,
-                ),
+                hcompiler.direct_aarch64.logic_shift(logic, rd, rd, rm, hcompiler.aarch64.Lsl, 0),
             )?
         },
     }
     Ok(Compare)
+}
+
+fn arm_shift_imm(x: hcompiler.machine.ShiftOp, rd: u8, by: u64) -> hcompiler.aarch64.Insn {
+    hcompiler.aarch64.Bitfield(
+        op: if x == hcompiler.machine.ShiftArith {
+            hcompiler.aarch64.Sbfm
+        } else {
+            hcompiler.aarch64.Ubfm
+        },
+        width: hcompiler.aarch64.X64,
+        rd: rd,
+        rn: rd,
+        immr: if x == hcompiler.machine.ShiftLeft {
+            (64 - by) % 64
+        } else {
+            by
+        },
+        imms: if x == hcompiler.machine.ShiftLeft {
+            63 - by
+        } else {
+            63
+        },
+    )
+}
+
+fn arm_logic(op: hcompiler.machine.ArithOp) -> Option[hcompiler.aarch64.LogicOp] {
+    match op {
+        hcompiler.machine.And => Some(hcompiler.aarch64.And),
+        hcompiler.machine.Or => Some(hcompiler.aarch64.Orr),
+        hcompiler.machine.Xor => Some(hcompiler.aarch64.Eor),
+        hcompiler.machine.Add | hcompiler.machine.Sub | hcompiler.machine.Mul => None,
+    }
+}
+
+fn arm_shift(op: hcompiler.machine.ShiftOp) -> hcompiler.aarch64.Shift {
+    match op {
+        hcompiler.machine.ShiftLeft => hcompiler.aarch64.Lsl,
+        hcompiler.machine.ShiftRight => hcompiler.aarch64.Lsr,
+        hcompiler.machine.ShiftArith => hcompiler.aarch64.Asr,
+    }
+}
+
+// Use the original input as a shifted operand. Both the copy and the
+// destructive shift disappear, so nothing else may read their destination.
+fn arm_shifted(
+    p: hcompiler.machine.Plan,
+    mut uses: hcompiler.x86_64.LastUses,
+    i: u64,
+    j: u64,
+    tmp: u8,
+    from: u8,
+) -> Option[(u64, hcompiler.aarch64.Insn)] {
+    let ops = view p.blocks[i].ops
+    let mut next = j + 1
+    let k = hcompiler.x86_64.next_op(ops, mut next)?
+    let hcompiler.machine.ShiftImm(op: shift, dst: d, count: n) = ops[k] else {
+        return None
+    }
+    let end = hcompiler.x86_64.next_op(ops, mut next)?
+    let hcompiler.machine.Arith(op: op, dst: left, src: right) = ops[end] else {
+        return None
+    }
+    let logic = arm_logic(op)?
+    if d != tmp
+        || right != tmp
+        || left == tmp
+        || from >= 16
+        || n >= 64
+        || !hcompiler.x86_64.dead_after(p, mut uses, i, end, tmp) {
+        return None
+    }
+    let rd = arm_reg(left)
+    Some((
+        end,
+        hcompiler.direct_aarch64.logic_shift(
+            logic,
+            rd,
+            rd,
+            arm_reg(from),
+            arm_shift(shift),
+            int.widen(n),
+        ),
+    ))
+}
+
+fn arm_immediate(
+    ops: List[hcompiler.machine.Op],
+    k: u64,
+    tmp: u8,
+    bits: u64,
+) -> Option[(hcompiler.aarch64.Insn, ArmFlags)] {
+    if let hcompiler.machine.Cmp(
+        left: l,
+        right: r,
+    ) = ops[k] && r == tmp && l != tmp && hcompiler.direct_aarch64.valid_add_imm(bits) {
+        return Some((hcompiler.direct_aarch64.cmp_imm(arm_reg(l), bits), Compare))
+    }
+    let hcompiler.machine.Arith(op: op, dst: d, src: s) = ops[k] else {
+        return None
+    }
+    if d == tmp || s != tmp {
+        return None
+    }
+    let rd = arm_reg(d)
+    if let hcompiler.machine.Add
+        | hcompiler.machine.Sub = op && hcompiler.direct_aarch64.valid_add_imm(bits) {
+        let add = op == hcompiler.machine.Add
+        let insn = hcompiler.aarch64.ArithImm(
+            op: if add {
+                hcompiler.aarch64.Adds
+            } else {
+                hcompiler.aarch64.Subs
+            },
+            width: hcompiler.aarch64.X64,
+            rd: rd,
+            rn: rd,
+            imm: bits,
+        )
+        return Some((
+            take insn,
+            if add {
+                Sum
+            } else {
+                Compare
+            },
+        ))
+    }
+    if op == hcompiler.machine.Mul
+        && bits != 0
+        && bits & (bits - 1) == 0
+        && hcompiler.x86_64.flags_dead(ops, k) {
+        return Some((
+            arm_shift_imm(hcompiler.machine.ShiftLeft, rd, int.widen(int.trailing_zeros(bits))),
+            Compare,
+        ))
+    }
+    let logic = arm_logic(op)?
+    if result.is_err(hcompiler.aarch64.bitmask(bits, hcompiler.aarch64.X64)) {
+        return None
+    }
+    Some((
+        hcompiler.aarch64.LogicImm(
+            op: logic,
+            width: hcompiler.aarch64.X64,
+            rd: rd,
+            rn: rd,
+            mask: bits,
+        ),
+        Compare,
+    ))
+}
+
+// A compare produces a boolean by selecting between zero and one. When
+// the only reader is a terminal test, let the branch use the flags directly.
+fn arm_answer(
+    p: hcompiler.machine.Plan,
+    mut uses: hcompiler.x86_64.LastUses,
+    i: u64,
+    k: u64,
+    d: u8,
+    flags: ArmFlags,
+) -> Option[(u64, hcompiler.aarch64.Cond, Option[u64])] {
+    let ops = view p.blocks[i].ops
+    let hcompiler.machine.Imm(dst: tmp, bits: 1) = ops[k] else {
+        return None
+    }
+    let mut next = k + 1
+    let at = hcompiler.x86_64.next_op(ops, mut next)?
+    let hcompiler.machine.Select(cond: c, dst: out, src: s) = ops[at] else {
+        return None
+    }
+    if d != out || s != tmp || d == tmp || !hcompiler.x86_64.dead_after(p, mut uses, i, at, tmp) {
+        return None
+    }
+    let cond = arm_condition(c, flags)
+    let value: Option[(u64, hcompiler.aarch64.Cond, Option[u64])] = Some((at, cond, None))
+    let Some(t) = hcompiler.x86_64.next_op(ops, mut next) else {
+        return value
+    }
+    let hcompiler.machine.Test(r) = ops[t] else {
+        return value
+    }
+    let Some(b) = hcompiler.x86_64.next_op(ops, mut next) else {
+        return value
+    }
+    let hcompiler.machine.Branch(cond: test, to: dest) = ops[b] else {
+        return value
+    }
+    if r != d
+        || (test != hcompiler.machine.NonZero && test != hcompiler.machine.Equal)
+        || !hcompiler.x86_64.flags_dead(ops, b)
+        || !hcompiler.x86_64.dead_after(p, mut uses, i, t, d) {
+        return value
+    }
+    let branch = if test == hcompiler.machine.Equal {
+        hcompiler.direct_aarch64.invert(cond)
+    } else {
+        cond
+    }
+    Some((b, branch, Some(dest)))
 }
 
 fn arm_block(
@@ -845,6 +1025,7 @@ fn arm_block(
     p: hcompiler.machine.Plan,
     i: u64,
     darwin: bool,
+    mut uses: hcompiler.x86_64.LastUses,
 ) -> Result[(), hcompiler.aarch64.Placed] {
     let mut next = i + 1
     while next < list.len(p.blocks) && list.is_empty(p.blocks[next].ops) {
@@ -853,7 +1034,49 @@ fn arm_block(
     let mut origin = 0u64
     let mut flags = Compare
     let status = hcompiler.direct_aarch64.sp_offset(p.frame, p.status)
-    for op in p.blocks[i].ops {
+    let ops = view p.blocks[i].ops
+    let mut pos = 0u64
+    while pos < list.len(ops) {
+        let j = pos
+        pos += 1
+        let op = view ops[j]
+        if let hcompiler.machine.Move(
+            dst: hcompiler.machine.Reg(d),
+            src: hcompiler.machine.Reg(s),
+        ) = op {
+            if let Some((end, insn)) = arm_shifted(p, mut uses, i, j, d, s) {
+                hcompiler.aarch64.emit(mut a, insn)?
+                pos = end + 1
+                continue
+            }
+        }
+        if let hcompiler.machine.Imm(dst: d, bits: bits) = op {
+            let mut cursor = pos
+            if let Some(k) = hcompiler.x86_64.next_op(ops, mut cursor) {
+                if bits == 0 {
+                    if let Some((end, cond, target)) = arm_answer(p, mut uses, i, k, d, flags) {
+                        if let Some(to) = target {
+                            hcompiler.aarch64.branch(mut a, hcompiler.aarch64.IfCond(cond), to)?
+                        } else {
+                            hcompiler.aarch64.emit(
+                                mut a,
+                                hcompiler.direct_aarch64.cset(arm_reg(d), cond),
+                            )?
+                        }
+                        pos = end + 1
+                        continue
+                    }
+                }
+                if let Some((insn, kind)) = arm_immediate(ops, k, d, bits) {
+                    if hcompiler.x86_64.dead_after(p, mut uses, i, k, d) {
+                        hcompiler.aarch64.emit(mut a, insn)?
+                        flags = kind
+                        pos = k + 1
+                        continue
+                    }
+                }
+            }
+        }
         match op {
             hcompiler.machine.Origin(inst: k) => {
                 origin = k
@@ -887,6 +1110,9 @@ fn arm_block(
                 dst: d,
                 slot: s,
             ) => arm_offset(mut a, arm_reg(d), 31, hcompiler.direct_aarch64.sp_offset(p.frame, s))?,
+            hcompiler.machine.Field(base: b, offset: off) if off < 1u32 << 24 => {
+                arm_offset(mut a, 10, arm_reg(b), int.widen(off))?
+            },
             hcompiler.machine.Field(base: b, offset: off) => {
                 arm_const(mut a, 16, int.widen(off))?
                 hcompiler.aarch64.emit(
@@ -903,28 +1129,20 @@ fn arm_block(
                 )?
             },
             hcompiler.machine.Arith(op: x, dst: d, src: s) => {
-                flags = arm_arith(mut a, x, arm_reg(d), arm_reg(s))?
+                let checked = x == hcompiler.machine.Mul && !hcompiler.x86_64.flags_dead(ops, j)
+                flags = arm_arith(mut a, x, arm_reg(d), arm_reg(s), checked)?
             },
             hcompiler.machine.ArithImm(op: x, dst: d, imm: k) => {
                 arm_const(mut a, 16, int.truncate(int.widen::[i32, i64](k)))?
-                flags = arm_arith(mut a, x, arm_reg(d), 16)?
+                let checked = x == hcompiler.machine.Mul && !hcompiler.x86_64.flags_dead(ops, j)
+                flags = arm_arith(mut a, x, arm_reg(d), 16, checked)?
             },
             hcompiler.machine.Wide(op: hcompiler.machine.UMul) => {
                 hcompiler.aarch64.emit(
                     mut a,
                     hcompiler.aarch64.MulHigh(signed: false, rd: 2, rn: 6, rm: 10),
                 )?
-                hcompiler.aarch64.emit(
-                    mut a,
-                    hcompiler.aarch64.MulAdd(
-                        sub: false,
-                        width: hcompiler.aarch64.X64,
-                        rd: 6,
-                        rn: 6,
-                        rm: 10,
-                        ra: 31,
-                    ),
-                )?
+                hcompiler.aarch64.emit(mut a, hcompiler.direct_aarch64.mul(6, 6, 10))?
                 hcompiler.aarch64.emit(mut a, arm_cmp(2, 31))?
                 flags = Product
             },
@@ -960,11 +1178,7 @@ fn arm_block(
                 hcompiler.aarch64.emit(mut a, hcompiler.aarch64.mov(6, 16))?
             },
             hcompiler.machine.Shift(op: x, dst: d) => {
-                let shift = match x {
-                    hcompiler.machine.ShiftLeft => hcompiler.aarch64.Lsl,
-                    hcompiler.machine.ShiftRight => hcompiler.aarch64.Lsr,
-                    hcompiler.machine.ShiftArith => hcompiler.aarch64.Asr
-                }
+                let shift = arm_shift(x)
                 hcompiler.aarch64.emit(
                     mut a,
                     hcompiler.aarch64.ShiftReg(
@@ -977,30 +1191,7 @@ fn arm_block(
                 )?
             },
             hcompiler.machine.ShiftImm(op: x, dst: d, count: n) => {
-                let by: u64 = int.widen(n)
-                hcompiler.aarch64.emit(
-                    mut a,
-                    hcompiler.aarch64.Bitfield(
-                        op: if x == hcompiler.machine.ShiftArith {
-                            hcompiler.aarch64.Sbfm
-                        } else {
-                            hcompiler.aarch64.Ubfm
-                        },
-                        width: hcompiler.aarch64.X64,
-                        rd: arm_reg(d),
-                        rn: arm_reg(d),
-                        immr: if x == hcompiler.machine.ShiftLeft {
-                            (64 - by) % 64
-                        } else {
-                            by
-                        },
-                        imms: if x == hcompiler.machine.ShiftLeft {
-                            63 - by
-                        } else {
-                            63
-                        },
-                    ),
-                )?
+                hcompiler.aarch64.emit(mut a, arm_shift_imm(x, arm_reg(d), int.widen(n)))?
             },
             hcompiler.machine.BitCount(op: op, dst: d, src: s) => {
                 let dst = arm_reg(d)
@@ -1341,9 +1532,10 @@ fn arm_body(
         hcompiler.aarch64.branch(mut a, hcompiler.aarch64.Link, 0) ?=> |_| "ARM callback entry"
         arm_words(mut a, [0xa8c47bfc, 0xd65f03c0]) ?=> |_| "ARM callback return"
     }
+    let mut uses = hcompiler.x86_64.contained_arm_uses()
     for i in 0u64 .. list.len(p.blocks) {
         hcompiler.aarch64.bind(mut a, i) ?=> |_| "ARM block label"
-        arm_block(mut a, mut refs, g, p, i, darwin)
+        arm_block(mut a, mut refs, g, p, i, darwin, mut uses)
             ?=> |f| "ARM encoding at block \(i), word \(f.at)"
     }
     let (
