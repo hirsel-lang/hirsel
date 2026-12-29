@@ -170,9 +170,8 @@ fn start_write_pause(
         return Ok(())
     }
     let deadline = work.request.deadline
-    if host.mono_ns(control.clock) >= deadline {
-        return Error(Expired)
-    }
+    // Even an already expired request must reach the head's expiry path:
+    // only the head can release the matching Store lease.
     let timer = std.clock.alarm(
         control.tasks,
         control.clock,
@@ -205,7 +204,9 @@ fn end_write_pause(
             ..,
         ) = take active
         let _ = task.cancel_join(take timer)
-        store.release_export(mut db, id)
+        if store.export_leased(db) {
+            store.release_export(mut db, id)
+        }
         if let Some(CutoverWork(result_to: host_result, ..)) = take work {
             // try_send-drop-ok: requester-owned reply; a bounced value runs cleanup
             let _ = channel.try_send(host_result, Error(take why))
@@ -224,10 +225,14 @@ fn pause_progress[G: send, H: shareable + inert + send](
         Some(active) if option.is_some(active.work) => active.deadline,
         None | Some(..) => return Ok(false),
     }
+    if host.mono_ns(control.clock) >= deadline {
+        end_write_pause(mut head.db, mut pause, control, Expired)
+        return Ok(false)
+    }
     let settled = match store.cutover_settled(mut head.db) {
         Ok(done) => done,
         Error(take why) => {
-            end_write_pause(mut head.db, mut pause, control, AttemptBusy)
+            end_write_pause(mut head.db, mut pause, control, Store(clone(why)))
             return Error(take why)
         },
     }
@@ -241,7 +246,7 @@ fn pause_progress[G: send, H: shareable + inert + send](
     }
     if unreleased(head) {
         if let Error(take why) = gate(mut head) {
-            end_write_pause(mut head.db, mut pause, control, AttemptBusy)
+            end_write_pause(mut head.db, mut pause, control, Store(clone(why)))
             return Error(take why)
         }
     }
@@ -280,28 +285,28 @@ fn pause_progress[G: send, H: shareable + inert + send](
         },
         Error(take why) => {
             latest.publish(control.cut.root, arc.share(control.cut.stopped))
-            if let Drift = view why {
-                let row_build = active.rows
+            // The Store has consumed the lease. A non-row drift keeps just
+            // the original pause window for the fresh export attempt.
+            let keep = if let Drift = view why {
+                !active.rows
+            } else {
+                false
+            }
+            if keep {
                 pause = Some(take active)
-                if row_build {
-                    end_write_pause(mut head.db, mut pause, control, Drift)
-                }
-                // try_send-drop-ok: requester-owned reply; failure means it gave up
-                let _ = channel.try_send(host_result, Error(Drift))
-                Ok(false)
-            } else if let Store(Poisoned(e)) = view why {
-                pause = Some(take active)
-                end_write_pause(mut head.db, mut pause, control, AttemptBusy)
-                // try_send-drop-ok: requester-owned reply; failure means it gave up
-                let _ = channel.try_send(host_result, Error(Store(Poisoned(e))))
+            } else {
+                let WritePause(deadline_task: take timer, ..) = take active
+                let _ = task.cancel_join(take timer)
+                let _ = channel.send(control.events, WritesResumed)
+            }
+            let progress: Result[bool, store.Error] = if let Store(Poisoned(e)) = view why {
                 Error(Poisoned(e))
             } else {
-                pause = Some(take active)
-                // try_send-drop-ok: requester-owned reply; a bounced value runs cleanup
-                let _ = channel.try_send(host_result, Error(take why))
-                end_write_pause(mut head.db, mut pause, control, AttemptBusy)
                 Ok(false)
             }
+            // try_send-drop-ok: requester-owned reply
+            let _ = channel.try_send(host_result, Error(take why))
+            take progress
         },
     }
 }
@@ -355,6 +360,10 @@ fn cutover_bound_store(
                 let mut identity: Bytes = list.with_capacity(32)
                 for b in schema_binding {
                     list.push(mut identity, b)
+                }
+                if list.len(delivered.policies) != 0 && option.is_none(delivered.recipe) {
+                    store.release_export(mut db, request.attempt)
+                    return Error(Store(Missing("activation recipe")))
                 }
                 match cutover_retention(delivered, number, identity) {
                     Ok(take delivered) => take delivered,
@@ -414,7 +423,6 @@ type ControlStaging =
     StagingIdle
     | StagingExported(store.Exported)
     | StagingImported(store.Exported, (Bytes, Settlement), (Bytes, Inline[u8, 32]))
-    | StagingCutting(Bytes, Inline[u8, 32])
 
 type ControlHead {
     db: store.Db,
@@ -486,34 +494,65 @@ fn control_ready(
     )))
 }
 
+fn control_reset(mut head: ControlHead) {
+    head.pause = None
+    match replace(mut head.staging, StagingIdle) {
+        StagingExported(held) | StagingImported(held, _, _) => {
+            if store.export_leased(head.db) {
+                store.release_export(mut head.db, held.stamp.attempt)
+            }
+        },
+        StagingIdle => (),
+    }
+}
+
+fn control_expire(mut head: ControlHead, now: u64) -> bool {
+    let expired = match view head.pause {
+        Some(CutPause(_, until)) | Some(RowPause(_, until)) => now >= until,
+        None => false,
+    }
+    if expired {
+        control_reset(mut head)
+    }
+    expired
+}
+
 fn control_export(
     mut head: ControlHead,
     scratch: Dir,
     attempt: Bytes,
     retry: bool,
-    now: u64,
-) -> Result[store.Exported, store.DeployError] waits {
-    if retry {
-        let deadline: u64 = match view head.pause {
-            Some(RowPause(_, _)) => return Error(AttemptBusy),
-            Some(CutPause(_, until)) => until,
-            None => return Error(Expired),
-        }
-        if now >= deadline {
-            return Error(Expired)
-        }
-        head.pause = Some(CutPause(clone(attempt), deadline))
-    } else if option.is_some(head.pause) {
+    clock: Clock,
+) -> Result[(u64, String), store.DeployError] waits {
+    let _ = control_expire(mut head, host.mono_ns(clock))
+    let StagingIdle = view head.staging else {
         return Error(AttemptBusy)
     }
+    let window = match view head.pause {
+        Some(CutPause(_, until)) if retry => Some(until),
+        None if !retry => None,
+        None => return Error(Expired),
+        Some(CutPause(..) | RowPause(..)) => return Error(AttemptBusy),
+    }
+    head.pause = None
     let copying = store.begin_export_copy(mut head.db, scratch, clone(attempt), head.activation)?
-    match store.export_copy(take copying) {
-        Ok(take exported) => Ok(take exported),
+    let found = match store.export_copy(take copying) {
+        Ok(take exported) => take exported,
         Error(take why) => {
             store.release_export(mut head.db, attempt)
-            Error(take why)
+            return Error(take why)
         },
     }
+    if let Some(until) = window {
+        if host.mono_ns(clock) >= until {
+            store.release_export(mut head.db, attempt)
+            return Error(Expired)
+        }
+        head.pause = Some(CutPause(clone(attempt), until))
+    }
+    let answer = (found.stamp.head, clone(found.name))
+    head.staging = StagingExported(take found)
+    Ok(take answer)
 }
 
 fn control_import(
@@ -530,7 +569,7 @@ fn control_import(
                 _,
                 _,
             ) => checked_host_import(exported, description, release, digest, fates)?,
-        StagingIdle | StagingCutting(_, _) => return Error(ExportMismatch),
+        StagingIdle => return Error(ExportMismatch),
     }
     let target_binding = target_binding_of(description)?
     let reserved = reserve_host_import(mut head.db, take checked, image, approved)?
@@ -539,7 +578,7 @@ fn control_import(
     let wire_hash = import_hash(hash)
     let kept_exported = match replace(mut head.staging, StagingIdle) {
         StagingExported(take e) | StagingImported(take e, _, _) => take e,
-        StagingIdle | StagingCutting(_, _) => return Error(ExportMismatch),
+        StagingIdle => return Error(ExportMismatch),
     }
     head
         .staging = StagingImported(
@@ -556,87 +595,102 @@ fn control_rows(
     clock: Clock,
     body: Bytes,
 ) -> Result[HostReply, store.DeployError] waits {
-    let command = decode_row_command(body)
-    match head.staging {
-        StagingExported(mut found) => match take command {
-            Some(AdvanceRows(ms)) if option.is_none(head.pause) => {
-                let advanced = store.advance_export(mut head.db, scratch, found.stamp.attempt)?
-                if let Some(limit_ms) = ms {
-                    if let Tail(_) = advanced {
-                        head
-                            .pause = Some(RowPause(
-                            clone(found.stamp.attempt),
-                            std.clock.deadline_after_ms(host.mono_ns(clock), limit_ms),
-                        ))
-                    }
-                }
-                copy_row_advance(mut found, take advanced)
-            },
-            Some(ApplyRows) => Error(ExportMismatch),
-            Some(ResumeRows) if control_row_paused(head.pause) => {
-                head.pause = None
-                Ok(row_reply(RowsResumed))
-            },
-            Some(ResetRows) => {
-                store.release_export(mut head.db, found.stamp.attempt)
-                head.pause = None
-                Ok(row_reply(RowsReset))
-            },
-            None
-                | Some(
-                    runner.AdvanceRows(..)
-                        | runner.EvaluateRows(..)
-                        | runner.ApplyRows
-                        | runner.ResumeRows
-                        | runner.ResetRows
-                        | runner.EndRows,
-                ) => Error(ImportMalformed),
+    if control_expire(mut head, host.mono_ns(clock)) {
+        return Error(Expired)
+    }
+    let Some(command) = decode_row_command(body) else {
+        return Error(ImportMalformed)
+    }
+    if let StagingIdle = view head.staging {
+        // The driver sends ResetRows after RoundDrift, even when the
+        // failing advance or application has already released its lease.
+        if let ResetRows = command && option.is_none(head.pause) {
+            return Ok(row_reply(RowsReset))
+        }
+        return Error(ExportMismatch)
+    }
+    match command {
+        ResetRows => {
+            control_reset(mut head)
+            Ok(row_reply(RowsReset))
         },
-        StagingImported(mut found, (image, approved), _) => match take command {
-            Some(AdvanceRows(ms)) if option.is_none(head.pause) => {
-                let advanced = store.advance_export(mut head.db, scratch, found.stamp.attempt)?
-                if let Some(limit_ms) = ms {
-                    if let Tail(_) = advanced {
-                        head
-                            .pause = Some(RowPause(
-                            clone(found.stamp.attempt),
-                            std.clock.deadline_after_ms(host.mono_ns(clock), limit_ms),
-                        ))
-                    }
-                }
-                copy_row_advance(mut found, take advanced)
-            },
-            Some(ApplyRows) => {
-                apply_row_round(
+        ResumeRows if control_row_paused(head.pause) => {
+            head.pause = None
+            Ok(row_reply(RowsResumed))
+        },
+        AdvanceRows(ms) if option.is_none(head.pause) => {
+            let advanced = control_advance(mut head, scratch, clock, ms)
+            if let Error(_) = view advanced {
+                control_reset(mut head)
+            }
+            take advanced
+        },
+        ApplyRows => {
+            let StagingImported(found, (image, approved), _) = view head.staging else {
+                return Error(ExportMismatch)
+            }
+            let applied = match store.validate_round(found.dir) {
+                Ok(
+                    take checked,
+                ) => apply_row_round(
                     mut head.db,
                     found.stamp.attempt,
-                    store.validate_round(found.dir)?,
+                    take checked,
                     image,
                     approved,
-                )?
-                Ok(row_reply(RowsApplied))
-            },
-            Some(ResumeRows) if control_row_paused(head.pause) => {
-                head.pause = None
-                Ok(row_reply(RowsResumed))
-            },
-            Some(ResetRows) => {
-                store.release_export(mut head.db, found.stamp.attempt)
-                head.pause = None
-                Ok(row_reply(RowsReset))
-            },
-            None
-                | Some(
-                    runner.AdvanceRows(..)
-                        | runner.EvaluateRows(..)
-                        | runner.ApplyRows
-                        | runner.ResumeRows
-                        | runner.ResetRows
-                        | runner.EndRows,
-                ) => Error(ImportMalformed),
+                ),
+                Error(take why) => Error(take why),
+            }
+            if let Error(_) = view applied {
+                control_reset(mut head)
+            }
+            applied?
+            Ok(row_reply(RowsApplied))
         },
-        StagingIdle | StagingCutting(_, _) => Error(ExportMismatch),
+        AdvanceRows(..) | EvaluateRows(..) | ResumeRows | EndRows => Error(ImportMalformed),
     }
+}
+
+fn control_advance(
+    mut head: ControlHead,
+    scratch: Dir,
+    clock: Clock,
+    ms: Option[u64],
+) -> Result[HostReply, store.DeployError] waits {
+    let (renewed, take reply) = match head.staging {
+        StagingExported(mut found) | StagingImported(mut found, _, _) => {
+            let advanced = store.advance_export(mut head.db, scratch, found.stamp.attempt)?
+            let renewed = if let Full(_) = view advanced {
+                true
+            } else {
+                false
+            }
+            let pause_ms = if renewed {
+                None
+            } else {
+                ms
+            }
+            let started = host.mono_ns(clock)
+            let reply = copy_row_advance(mut found, take advanced)?
+            if let Some(limit) = pause_ms {
+                let deadline = std.clock.deadline_after_ms(started, limit)
+                if host.mono_ns(clock) >= deadline {
+                    return Error(Expired)
+                }
+                head.pause = Some(RowPause(clone(found.stamp.attempt), deadline))
+            }
+            (renewed, take reply)
+        },
+        StagingIdle => return Error(ExportMismatch),
+    }
+    if renewed {
+        let exported = match replace(mut head.staging, StagingIdle) {
+            StagingImported(take held, _, _) | StagingExported(take held) => take held,
+            StagingIdle => return Error(ExportMismatch),
+        }
+        head.staging = StagingExported(take exported)
+    }
+    Ok(take reply)
 }
 
 fn control_cut(
@@ -646,36 +700,31 @@ fn control_cut(
     deadline: u64,
     retry: bool,
     retention: Option[RetentionDelivery],
+    now: u64,
 ) -> Result[(u64, bool), store.DeployError] waits {
+    if control_expire(mut head, now) {
+        return Error(Expired)
+    }
     let (until, was_row_pause) = match view head.pause {
         Some(RowPause(active, original)) if retry && active == attempt => (original, true),
         Some(CutPause(active, original)) if retry && active == attempt => (original, false),
         None if !retry => (deadline, false),
-        None | Some(runner.CutPause(..) | runner.RowPause(..)) => return Error(ExportMismatch),
+        None if retry => return Error(Expired),
+        None | Some(CutPause(..) | RowPause(..)) => return Error(ExportMismatch),
+    }
+    let StagingImported(held, _, (kept_hash, binding)) = view head.staging else {
+        return Error(ExportMismatch)
+    }
+    if held.stamp.attempt != attempt || kept_hash != digest {
+        return Error(ExportMismatch)
     }
     let Some(take request) = host_cut_request(attempt, digest, until) else {
         return Error(ExportMismatch)
     }
-    let target_binding = match replace(mut head.staging, StagingIdle) {
-        StagingImported(_, _, (take kept_hash, binding))
-            | StagingCutting(take kept_hash, binding) => {
-            let matched = if kept_hash == digest {
-                Some(binding)
-            } else {
-                None
-            }
-            head.staging = StagingCutting(take kept_hash, binding)
-            matched
-        },
-        StagingIdle | StagingExported(_) => None,
+    if now >= until {
+        control_reset(mut head)
+        return Error(Expired)
     }
-    head.pause = Some(
-        if was_row_pause {
-            RowPause(clone(attempt), until)
-        } else {
-            CutPause(clone(attempt), until)
-        },
-    )
     let effective_retention = match retention {
         Some(delivered) => Some(clone(delivered)),
         None => clone(head.retention),
@@ -684,19 +733,19 @@ fn control_cut(
         mut head.db,
         request,
         head.binding,
-        target_binding,
+        Some(binding),
         effective_retention,
         scoped fn() -> bool {
             true
         },
     )
+    head.staging = StagingIdle
+    head.pause = None
     match take committed {
         Ok(installed) => Ok((installed, false)),
         Error(take why) => {
-            head.pause = None
-            head.staging = StagingIdle
-            if was_row_pause {
-                store.release_export(mut head.db, attempt)
+            if let Drift = view why && !was_row_pause {
+                head.pause = Some(CutPause(clone(attempt), until))
             }
             Error(take why)
         },
@@ -869,9 +918,9 @@ pub fn serve_store_control(
         },
     }
     if let PlaceOpened(_) = opened {} else {
-        store.close(take db)?
+        let closed = store.close(take db)
         let _ = send(opened)
-        return Ok(())
+        return take closed
     }
     let mut head = ControlHead(
         db: take db,
@@ -897,13 +946,8 @@ pub fn serve_store_control(
                 HostExport(
                     attempt,
                     retry,
-                ) => match control_export(mut head, scratch, attempt, retry, host.mono_ns(clock)) {
-                    Ok(take found) => {
-                        let stamp = found.stamp.head
-                        let name = string.from(found.name)
-                        head.staging = StagingExported(take found)
-                        PlaceExported(stamp, take name)
-                    },
+                ) => match control_export(mut head, scratch, attempt, retry, clock) {
+                    Ok((stamp, take name)) => PlaceExported(stamp, take name),
                     Error(why) => PlaceRefused(host_refusal(why)),
                 },
                 HostImport(
@@ -911,7 +955,13 @@ pub fn serve_store_control(
                     release,
                     digest,
                     fates,
-                ) => match control_import(mut head, description, release, digest, fates) {
+                ) => match (
+                    if control_expire(mut head, host.mono_ns(clock)) {
+                        Error(Expired)
+                    } else {
+                        control_import(mut head, description, release, digest, fates)
+                    }
+                ) {
                     Ok((take hash, take migration)) => PlaceImported(take hash, take migration),
                     Error(why) => PlaceRefused(host_refusal(why)),
                 },
@@ -931,15 +981,22 @@ pub fn serve_store_control(
                         digest,
                         std.clock.deadline_after_ms(host.mono_ns(clock), max_pause_ms),
                         retry,
-                        if option.is_some(recipe) || generation != [0u8; 32] {
+                        if option.is_some(recipe)
+                            || generation != [0u8; 32]
+                            || list.len(horizon) != 0 {
                             Some(RetentionDelivery(
+                                recipe: if option.is_none(recipe) && list.len(horizon) != 0 {
+                                    clone(selected.recipe)
+                                } else {
+                                    take recipe
+                                },
                                 policies: take horizon,
-                                recipe: take recipe,
                                 generation,
                             ))
                         } else {
                             None
                         },
+                        host.mono_ns(clock),
                     )),
                 ),
                 HostAbort(attempt, prior) => {
@@ -950,7 +1007,7 @@ pub fn serve_store_control(
                                 _,
                                 _,
                             ) => abort_matches(held.stamp.attempt, attempt, prior),
-                        StagingIdle | StagingCutting(_, _) => match view head.pause {
+                        StagingIdle => match view head.pause {
                             Some(CutPause(active, _))
                                 | Some(
                                     RowPause(active, _),
@@ -991,23 +1048,12 @@ pub fn serve_store_control(
                     | runner.HostFrontOpen(..) => PlaceRefused("Store control command required"),
             }
             match reply {
-                PlaceCutover(_, CutInstalled(_, _)) => {
+                PlaceCutover(_, CutInstalled(_, _) | CutUncertain) | PlaceAborted => {
+                    control_reset(mut head)
                     let ControlHead(db: take owned, ..) = take head
                     let closed = store.close(take owned)
                     let _ = send(reply)
                     return take closed
-                },
-                PlaceAborted => {
-                    let ControlHead(db: take owned, ..) = take head
-                    store.close(take owned)?
-                    let _ = send(reply)
-                    return Ok(())
-                },
-                PlaceCutover(_, CutUncertain) => {
-                    let ControlHead(db: take owned, ..) = take head
-                    let _ = store.close(take owned)
-                    let _ = send(reply)
-                    return Ok(())
                 },
                 runner.PlaceOpened(..)
                     | runner.PlaceCurrent(..)
@@ -1060,6 +1106,7 @@ pub fn serve_store_control(
             }
         }
     }
+    control_reset(mut head)
     let ControlHead(db: take owned, ..) = take head
     store.close(take owned)
 }

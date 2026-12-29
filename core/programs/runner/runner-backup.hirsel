@@ -55,13 +55,12 @@ fn host_settle_for_fork(
     }
 }
 
-// A retry of the same round at this serving process certifies the original
-// observation. SettleAgain advances the round and requires a fresh Store probe.
+// Only a newer round of this same attempt supersedes an observation.
+// Never evict another attempt and recertify its retry at a different head.
+const FORK_SETTLEMENT_LIMIT: u64 = 1024
+
 type ForkSettlement {
-    store: store.StoreId,
-    attempt: Bytes,
-    round: u64,
-    observation: Bytes
+    observed: Map[(store.StoreId, Bytes), (u64, Bytes)]
 }
 
 fn fork_settlement_reply(
@@ -71,31 +70,109 @@ fn fork_settlement_reply(
     attempt: Bytes,
     round: u64,
 ) -> Result[Bytes, Bytes] waits {
-    if let Some(saved) = view last {
-        if saved.store == expected && saved.attempt == attempt && saved.round == round {
-            return Ok(clone(saved.observation))
-        }
-    }
-    let observed = host_settle_for_fork(head, expected) ?=> |why| fork_holder_reason(take why)
-    let codec: std.codec.Codec[store.ForkObservation] = std.codec.of()
-    let mut raw: Bytes = list.with_capacity(152)
-    std.codec.encode(codec, mut raw, observed) ?=> |_| fork_refused_reply(Unavailable)
-    last = Some(ForkSettlement(
-        store: expected,
-        attempt: clone(attempt),
-        round: round,
-        observation: clone(raw),
-    ))
-    Ok(take raw)
+    settle_round(
+        mut last,
+        expected,
+        attempt,
+        round,
+        scoped fn() -> Result[Bytes, Bytes] waits {
+            let observed = host_settle_for_fork(head, expected)
+                ?=> |why| fork_holder_reason(take why)
+            let codec: std.codec.Codec[store.ForkObservation] = std.codec.of()
+            let mut raw: Bytes = list.with_capacity(152)
+            std.codec.encode(codec, mut raw, observed) ?=> |_| fork_refused_reply(Unavailable)
+            Ok(take raw)
+        },
+    )
 }
 
-fn release_backup_lease(head: Sender[HeadInput], attempt: Bytes) waits {
-    let _ = host_head(
+fn settle_round(
+    mut cache: Option[ForkSettlement],
+    expected: store.StoreId,
+    attempt: Bytes,
+    round: u64,
+    probe: scoped fn() -> Result[Bytes, Bytes] waits,
+) -> Result[Bytes, Bytes] waits {
+    if option.is_none(cache) {
+        cache = Some(ForkSettlement(observed: map.new()))
+    }
+    if let Some(mut saved) = cache {
+        let key = (expected, clone(attempt))
+        if let Some((previous, raw)) = map.get(saved.observed, key) {
+            if previous == round {
+                return Ok(clone(raw))
+            }
+            if previous > round {
+                return Error(fork_refused_reply(Busy))
+            }
+        } else if map.len(saved.observed) >= FORK_SETTLEMENT_LIMIT {
+            return Error(fork_refused_reply(Busy))
+        }
+        let observation = probe()?
+        map.insert(mut saved.observed, take key, (round, clone(observation)))
+        Ok(take observation)
+    } else {
+        Error(fork_refused_reply(Unavailable))
+    }
+}
+
+fn release_backup_lease(head: Sender[HeadInput], attempt: Bytes) -> bool waits {
+    let released = host_head(
         head,
         scoped fn(take done: Sender[()]) -> Result[HeadInput, Capacity] {
             Ok(ReleaseExport(clone(attempt), take done))
         },
     )
+    option.is_some(released)
+}
+
+fn request_backup(
+    head: Sender[HeadInput],
+    target: Dir,
+    attempt: Bytes,
+    fork: Option[(store.StoreId, u64)],
+    existing: bool,
+) -> Result[BackupWork, store.DeployError] waits {
+    let response = host_head(
+        head,
+        scoped fn(
+            take answer: Sender[Result[BackupWork, store.DeployError]],
+        ) -> Result[HeadInput, Capacity] {
+            let payload = BackupCommand(
+                target,
+                attempt: clone(attempt),
+                fork,
+                existing,
+                answer: take answer,
+            )
+            Ok(BackupCommand(box.new(take payload)))
+        },
+    )
+    match take response {
+        Some(take started) => take started,
+        None => Error(AttemptBusy),
+    }
+}
+
+fn copy_backup(
+    head: Sender[HeadInput],
+    target: Dir,
+    attempt: Bytes,
+    fork: Option[(store.StoreId, u64)],
+) -> Result[store.ExportStamp, store.DeployError] waits {
+    let CopyBackup(take job) = request_backup(head, target, attempt, fork, false)? else {
+        return Error(ExportMismatch)
+    }
+    let copied = match fork {
+        Some((_, allowance)) => store.export_fork_directory(take job, allowance),
+        None => store.export_copy(take job),
+    }
+    let released = release_backup_lease(head, attempt)
+    let store.Exported(stamp: take stamp, ..) = copied?
+    if !released {
+        return Error(AttemptBusy)
+    }
+    Ok(take stamp)
 }
 
 fn host_backup(
@@ -108,73 +185,54 @@ fn host_backup(
         return Error(ExportMismatch)
     }
     let mut name = string.with_capacity(64u64)
-    let mut existing = false
-    let opened = if option.is_some(fork) {
-        string.push(mut name, "backup-fork-")
-        string.push(mut name, "\(attempt:x)")
-        match host.mkdir(scratch, name) {
-            Ok(()) => host.open_dir(scratch, name),
-            Error(e) => {
-                if let Exists = e {
-                    existing = true
-                    host.open_dir(scratch, name)
-                } else {
-                    Error(e)
-                }
+    let target = if option.is_some(fork) {
+        let published = "backup-fork-\(attempt:x)"
+        match host.open_dir(scratch, published) {
+            Ok(saved) => match request_backup(head, saved, attempt, fork, true) {
+                Ok(SavedCapture(take stamp)) => {
+                    host.sync_dir(scratch) ?=> |e| Scratch(Io(e))
+                    return Ok((take stamp, take published))
+                },
+                Ok(CopyBackup(_)) => return Error(ExportMismatch),
+                Error(take why) => {
+                    if let Scratch(Io(NotFound)) = view why {
+                        // Older writers created the final name before writing EXPORT.
+                        std.dir.remove_all(scratch, published) ?=> |e| Scratch(Io(e))
+                    } else {
+                        return Error(take why)
+                    }
+                },
+            },
+            Error(e) => if let NotFound = e {} else {
+                return Error(Scratch(Io(e)))
             },
         }
+        string.push(mut name, "\(published).partial")
+        if let Error(e) = std.dir.remove_all(scratch, name) {
+            if let NotFound = e {} else {
+                return Error(Scratch(Io(e)))
+            }
+        }
+        host.mkdir(scratch, name) ?=> |e| Scratch(Io(e))
+        host.open_dir(scratch, name) ?=> |e| Scratch(Io(e))
     } else {
         string.push(mut name, "backup-")
-        host.mkdtemp(scratch, mut name)
+        host.mkdtemp(scratch, mut name) ?=> |e| Scratch(Io(e))
     }
-    let target = match opened {
-        Ok(d) => d,
-        Error(e) => return Error(Scratch(Io(e))),
-    }
-    let response = host_head(
-        head,
-        scoped fn(
-            take answer: Sender[Result[BackupWork, store.DeployError]],
-        ) -> Result[HeadInput, Capacity] {
-            let payload = BackupCommand(
-                target: target,
-                attempt: clone(attempt),
-                fork,
-                existing,
-                answer: take answer,
-            )
-            let command = box.new(take payload)
-            Ok(BackupCommand(take command))
-        },
-    )
-    let Some(take started) = take response else {
-        if !existing {
+    let stamp = match copy_backup(head, target, attempt, fork) {
+        Ok(take stamp) => take stamp,
+        Error(take why) => {
             let _ = std.dir.remove_all(scratch, name)
-        }
-        return Error(AttemptBusy)
-    }
-    let job = match take started {
-        Ok(CopyBackup(take job_copy)) => take job_copy,
-        Ok(SavedCapture(take stamp)) => return Ok((take stamp, take name)),
-        Error(why) => {
-            if !existing {
-                let _ = std.dir.remove_all(scratch, name)
-            }
             return Error(take why)
         },
     }
-    let copied = match fork {
-        Some((_, allowance)) => store.export_fork_directory(take job, allowance),
-        None => store.export_copy(take job),
+    if option.is_some(fork) {
+        let published = "backup-fork-\(attempt:x)"
+        host.rename_dir(scratch, name, published) ?=> |e| Scratch(Io(e))
+        host.sync_dir(scratch) ?=> |e| Scratch(Io(e))
+        return Ok((take stamp, take published))
     }
-    release_backup_lease(head, attempt)
-    match take copied {
-        Ok(store.Exported(stamp: take stamp, ..)) => Ok((take stamp, take name)),
-        Error(why) => {
-            let _ = std.dir.remove_all(scratch, name)
-            Error(take why)
-        },
-    }
+    Ok((take stamp, take name))
 }
 
 fn host_snapshot(head: Sender[HeadInput]) -> HostReply waits {
@@ -218,19 +276,13 @@ fn directory_capture_reply(
     allowance: u64,
 ) -> HostReply waits {
     match host_backup(head, scratch, attempt, Some((expected, allowance))) {
-        Ok((stamp, _)) => match host.sync_dir(scratch) {
-            Ok(()) => PlaceForkCaptured(clone(attempt), stamp.store_hi, stamp.store_lo, stamp.head),
-            Error(why) => PlaceForkRefused(clone(attempt), fork_holder_reason(Scratch(Io(why)))),
-        },
+        Ok(
+            (stamp, _),
+        ) => PlaceForkCaptured(clone(attempt), stamp.store_hi, stamp.store_lo, stamp.head),
         Error(take why) => PlaceForkRefused(clone(attempt), fork_holder_reason(take why)),
     }
 }
 
 fn fork_holder_reason(take why: store.DeployError) -> Bytes {
-    let refusal: places.ForkRefused = if let Unsettled = view why {
-        Busy
-    } else {
-        directory_fork_refusal(take why)
-    }
-    fork_refused_reply(refusal)
+    fork_refused_reply(directory_fork_refusal(take why))
 }

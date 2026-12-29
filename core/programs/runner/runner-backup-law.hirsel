@@ -254,6 +254,11 @@ fn runner_online_backup_copies_without_stopping_head(
     let mut scratch_name = string.with_capacity(64u64)
     string.push(mut scratch_name, "runner-backup-scratch-")
     let scratch_dir = result.unwrap(host.mkdtemp(d, mut scratch_name))
+    let interrupted = "backup-fork-02020202020202020202020202020202"
+    result.unwrap(host.mkdir(scratch_dir, interrupted))
+    result.unwrap(host.mkdir(scratch_dir, "\(interrupted).partial"))
+    result.unwrap(host.mkdir(result.unwrap(host.open_dir(scratch_dir, interrupted)), "unfinished"))
+    result.unwrap(host.sync_dir(scratch_dir))
     let mut restored1_name = string.with_capacity(64u64)
     string.push(mut restored1_name, "runner-backup-restored1-")
     let restored1_dir = result.unwrap(host.mkdtemp(d, mut restored1_name))
@@ -776,6 +781,255 @@ fn offline_replay_answers_at_the_selected_cut_and_refuses_without_output(
     backup_law_host_replay(mounted)
     if backup_law_files(backup) != saved {
         fail("offline replay changed its backup")
+    }
+    Ok(())
+}
+
+@test
+fn directory_fork_settlement_never_recertifies_a_retry() -> Result[(), ()] waits {
+    let a = store.StoreId(hi: 1, lo: 2)
+    let b = store.StoreId(hi: 1, lo: 3)
+    let mut cache: Option[ForkSettlement] = None
+    let mut visits = 0u64
+    let attempt = backup_law_attempt(1)
+    for (
+        id,
+        tag,
+        round,
+        expected,
+    ) in [
+        (a, 1u8, 1u64, 1u64),
+        (a, 2u8, 1u64, 2u64),
+        (b, 1u8, 1u64, 3u64),
+        (a, 1u8, 1u64, 1u64),
+        (a, 1u8, 2u64, 4u64),
+        (a, 2u8, 1u64, 2u64),
+        (b, 1u8, 1u64, 3u64),
+        (a, 1u8, 2u64, 4u64),
+    ] {
+        let reply = result
+            .unwrap(settle_round(
+            mut cache,
+            id,
+            backup_law_attempt(tag),
+            round,
+            scoped fn() -> Result[Bytes, Bytes] waits {
+                visits += 1
+                Ok(cut_law_encode_amount(visits))
+            },
+        ))
+        assert(cut_law_decode_amount(reply) == expected)
+    }
+    let Error(
+        stale,
+    ) = settle_round(
+        mut cache,
+        a,
+        attempt,
+        1,
+        scoped fn() -> Result[Bytes, Bytes] waits {
+            fail("old round re-probed")
+        },
+    ) else {
+        fail("superseded round returned a new certificate")
+    }
+    assert(stale == b"\x0a")
+    let Error(
+        failed,
+    ) = settle_round(
+        mut cache,
+        a,
+        attempt,
+        3,
+        scoped fn() -> Result[Bytes, Bytes] waits {
+            Error(b"offline")
+        },
+    ) else {
+        fail("failed observation was certified")
+    }
+    assert(failed == b"offline")
+    for slot in 3u64 .. FORK_SETTLEMENT_LIMIT {
+        let id = store.StoreId(hi: 2, lo: slot)
+        let _ = result
+            .unwrap(settle_round(
+            mut cache,
+            id,
+            attempt,
+            1,
+            scoped fn() -> Result[Bytes, Bytes] waits {
+                Ok(b"other")
+            },
+        ))
+    }
+    let Error(
+        full,
+    ) = settle_round(
+        mut cache,
+        b,
+        backup_law_attempt(3),
+        1,
+        scoped fn() -> Result[Bytes, Bytes] waits {
+            fail("probed without room")
+        },
+    ) else {
+        fail("admission evicted an existing attempt")
+    }
+    assert(full == b"\x0a")
+    let original = result
+        .unwrap(settle_round(
+        mut cache,
+        a,
+        attempt,
+        2,
+        scoped fn() -> Result[Bytes, Bytes] waits {
+            fail("lost certified observation")
+        },
+    ))
+    assert(cut_law_decode_amount(original) == 4 && visits == 4)
+    Ok(())
+}
+
+@test
+fn directory_fork_refusals_preserve_recovery_and_identity() -> Result[(), ()] {
+    let cap: Capacity = Capacity(requested: 32, available: 9)
+    let cases: List[
+        (store.DeployError, Bytes),
+    ] = [
+        (AttemptBusy, b"\x0a"),
+        (Store(Held), b"\x0a"),
+        (Scratch(Full(Pins(cap))), b"\x0a"),
+        (Store(Full(Resident(cap))), place_full_reply(7, 9)),
+        (Scratch(Full(Workspace(cap))), place_full_reply(7, 9)),
+        (Store(Limit(Manifest)), b"\x12"),
+        (Scratch(Unsupported(99)), b"\x12"),
+        (Scratch(Foreign), b"\x04"),
+        (Store(NotFound), b"\x0d"),
+        (Store(Undecided), b"\x19"),
+        (Store(Fenced(1)), b"\x19"),
+        (Store(Missing("restored activation")), b"\x0e"),
+        (Store(Changed("restore binding")), b"\x18"),
+        (Store(Changed("restore generation")), b"\x17"),
+        (Store(Changed("other")), b"\x11"),
+        (Store(MigrationFault), b"\x11"),
+        (Scratch(Corrupt(store.Fault(file: "EXPORT", offset: 0, why: Truncated))), b"\x11"),
+        (Store(Poisoned(Closed)), b"\x05"),
+        (ForkPhysicalBytes, b"\x13"),
+    ]
+    for take (take reason, take wire) in take cases {
+        assert(fork_refused_reply(directory_fork_refusal(take reason)) == wire)
+    }
+    Ok(())
+}
+
+@test
+fn directory_fork_select_recover_found_preserve_one_plan(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), store.Error] waits {
+    let budget = 268435456u64
+    let capture = triggers.law_directory(d)
+    let target = triggers.law_directory(d)
+    let empty = triggers.law_directory(d)
+    let mut db = store.open(tasks, triggers.law_directory(d), c, r, triggers.law_options())?
+    let _ = result
+        .unwrap(head_prepare(
+        mut db,
+        Install(fate.none()),
+        false,
+        fate_law_r1,
+        trigger_law_schema,
+        1048576,
+        tasks,
+    ))
+    let parent = store.identity(db)
+    let expected = option.unwrap(current_description(db)?)
+    let nonce = backup_law_attempt(7)
+    let job = result
+        .unwrap(store.begin_fork_directory_capture(mut db, capture, clone(nonce), parent, budget))
+    let _ = result.unwrap(store.export_fork_directory(take job, budget))
+    store.release_export(mut db, nonce)
+    store.close(take db)?
+    let mut request = DirectoryForkJob(
+        generation: 17,
+        resident: budget,
+        capture: budget,
+        reseal: budget,
+        step: SelectFork(parent, Latest, [7u8; 16]),
+    )
+    let ForkRefusal(
+        SourceMissing,
+    ) = run_directory_fork(empty, target, c, r, tasks, request).outcome else {
+        fail("missing capture was not identified")
+    }
+    let selected = run_directory_fork(capture, target, c, r, tasks, request)
+    assert(selected.generation == 17)
+    let ForkSelected(plan) = selected.outcome else {
+        fail("stamped capture was not selected")
+    }
+    let identity = store.fork_plan_digest(plan)
+    for defect in 0u64 .. 4 {
+        let mut bad = clone(plan)
+        if defect == 0 {
+            bad.point.branch = 1
+        } else if defect == 1 {
+            bad.attempt = [8; 16]
+        } else if defect == 2 {
+            bad.point.token.boundary.source_kind = store.place_manifest.RESTORE_SOURCE_PLACE
+        } else {
+            bad.point.activation = 0
+        }
+        for recovering in [true, false] {
+            request.step = if recovering {
+                RecoverFork(clone(bad))
+            } else {
+                FoundFork(clone(bad))
+            }
+            let answer = run_directory_fork(capture, target, c, r, tasks, request)
+            let PinnedForkRefusal(pinned, why) = answer.outcome else {
+                fail("invalid plan admitted")
+            }
+            assert(store.fork_plan_digest(pinned) == store.fork_plan_digest(bad))
+            assert(
+                fork_refused_reply(why)
+                    == (
+                        if defect == 3 {
+                            b"\x0e"
+                        } else {
+                            b"\x04"
+                        }
+                    ),
+            )
+        }
+    }
+    request.step = RecoverFork(clone(plan))
+    let ForkNeedsCapture = run_directory_fork(empty, target, c, r, tasks, request).outcome else {
+        fail("absent foundation was terminal")
+    }
+    let ForkNeedsCapture = directory_outcome(request.step, Error(Damaged)) else {
+        fail("inspection damage was terminal without a capture")
+    }
+    let ForkRefusal(Busy) = directory_outcome(request.step, Error(Busy)) else {
+        fail("transient contention became terminal")
+    }
+    request.step = FoundFork(clone(plan))
+    let PinnedForkRefusal(pinned, Damaged) = directory_outcome(request.step, Error(Damaged)) else {
+        fail("verified damage lost its plan")
+    }
+    assert(store.fork_plan_digest(pinned) == identity)
+    for recovering in [false, true] {
+        let source = if recovering {
+            empty
+        } else {
+            capture
+        }
+        let answer = run_directory_fork(source, target, c, r, tasks, request)
+        let ForkVerified(verified, raw) = answer.outcome else {
+            fail("failed to verify foundation")
+        }
+        assert(store.fork_plan_digest(verified) == identity && raw == expected)
+        request.step = RecoverFork(clone(plan))
     }
     Ok(())
 }

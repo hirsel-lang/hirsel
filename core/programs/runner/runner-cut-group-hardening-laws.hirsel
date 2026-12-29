@@ -1037,15 +1037,16 @@ fn cut_group_c1_recovery_cas_and_member_deadline(r: Random) -> Result[(), store.
     let mut o4 = cut_law_owner_db(c, r)?
     let own4 = cut_owner_id(o4)
     let e3 = option.unwrap(active_cut_epoch(own4, 3u64))
-    hl_forge_owner(mut o4, own4, 4u64, Some(e3), list.new())?
+    hl_forge_owner(mut o4, own4, 3u64, None, list.new())?
     let tables = cut_owner_tables(mut o4)?
-    let multi = MultiCut(
-        epoch: e3,
-        roster_digest: [0u8; 32],
-        owner: cut_law_stub_cut_id(b"o4", 1u64),
-        members: list.new(),
-        nested: list.new(),
-    )
+    let roster = hl_roster(b"N")
+    let digest = cut_roster_digest(roster)
+    let CutOpened(opened, at) = cut_owner_open(mut o4, tables, None, roster, digest)? else {
+        fail("valid wave refused")
+    }
+    assert(opened == e3)
+    let shards: List[ShardCut] = [hl_shard_with(b"N", at, b"payload")]
+    let multi = hl_record(e3, shards)
     let wrong = option.unwrap(active_cut_epoch(own4, 2u64))
     assert(
         match cut_owner_cas(mut o4, tables, wrong, CasClear)? {
@@ -1061,17 +1062,33 @@ fn cut_group_c1_recovery_cas_and_member_deadline(r: Random) -> Result[(), store.
     )
     assert(option.is_none(cut_owner_installed(mut o4, e3)?))
     assert(
-        match cut_owner_cas(mut o4, tables, e3, CasSeal(list.new(), list.new()))? {
+        match cut_owner_cas(mut o4, tables, e3, CasSeal(clone(shards), list.new()))? {
             CasApplied => true,
             CasMismatch => false,
         },
     )
     assert(
-        match cut_owner_cas(mut o4, tables, e3, CasSeal(list.new(), list.new()))? {
+        match cut_owner_cas(mut o4, tables, e3, CasSeal(clone(shards), list.new()))? {
             CasMismatch => true,
             CasApplied => false,
         },
     )
+    for defect in 0u64 .. 4 {
+        let mut bad = clone(multi)
+        if defect == 0 {
+            bad.epoch = wrong
+        } else if defect == 1 {
+            bad.roster_digest = [0; 32]
+        } else if defect == 2 {
+            bad.members[0].key = b"other"
+        } else {
+            bad.members[0].inflight.channels = list.new()
+        }
+        let CasMismatch = cut_owner_cas(mut o4, tables, e3, CasInstall(take bad))? else {
+            fail("installation changed the sealed record")
+        }
+        assert(option.is_none(cut_owner_installed(mut o4, e3)?))
+    }
     assert(
         match cut_owner_cas(mut o4, tables, e3, CasInstall(clone(multi)))? {
             CasApplied => true,
@@ -1531,4 +1548,249 @@ fn cut_group_resolve_busy_zero_retry_cap_abandons_and_promotable_unsupported_fai
     )
     assert(unsupported_calls == 1u64)
     Ok(())
+}
+
+fn hl_record(epoch: ActiveCutEpoch, shards: List[ShardCut]) -> MultiCut {
+    let mut keys: List[Bytes] = list.new()
+    let mut members: List[MemberCut] = list.new()
+    for shard in shards {
+        list.push(mut keys, clone(shard.key))
+        list.push(
+            mut members,
+            MemberCut(
+                key: clone(shard.key),
+                cut: cut_law_stub_cut_id(shard.key, shard.at.version),
+                inflight: clone(shard.inflight),
+            ),
+        )
+    }
+    MultiCut(
+        epoch,
+        roster_digest: cut_roster_digest(keys),
+        owner: cut_law_stub_cut_id(b"owner", 1),
+        members: take members,
+        nested: list.new(),
+    )
+}
+
+fn hl_marked(
+    db: store.Db,
+    tables: CutOwnerTables,
+    epoch: ActiveCutEpoch,
+) -> Result[bool, store.Error] waits {
+    Ok(option.is_some(store.get(store.reader(db)?, store.snapshot(db), tables.positions, epoch)?))
+}
+
+@test
+fn cut_group_restart_replays_abandon_until_every_member_acks(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), store.Error] waits {
+    let opts = store.writer_opening(Directory, 268435456, store.default_settings())
+    let dir = triggers.law_directory(d)
+    let mut db = store.open(tasks, dir, c, r, opts)?
+    let _ = store.bind_declaration(mut db, Migrate, declare_cut_owner_tables)?
+    let roster: List[Bytes] = [b"A", b"B", b"C"]
+    let digest = cut_roster_digest(roster)
+    for step in 0u64 .. 4 {
+        let tables = cut_owner_tables(mut db)?
+        let CutOpened(epoch, at) = cut_owner_open(mut db, tables, None, roster, digest)? else {
+            fail("recovered roster blocked the next wave")
+        }
+        assert(active_cut_counter(epoch) == step + 1)
+        let shards: List[
+            ShardCut,
+        ] = [
+            hl_shard_with(b"A", at, b"one"),
+            hl_shard_with(b"B", at, b"two"),
+            hl_shard_with(b"C", at, b"three"),
+        ]
+        let record = hl_record(epoch, shards)
+        assert(hl_marked(db, tables, epoch)?)
+        if step > 0 {
+            let CasApplied = cut_owner_cas(
+                mut db,
+                tables,
+                epoch,
+                CasSeal(clone(shards), list.new()),
+            )? else {
+                fail("seal failed")
+            }
+        }
+        let CasMismatch = cut_owner_cas(mut db, tables, epoch, CasClear)? else {
+            fail("clear bypassed abandonment")
+        }
+        if step == 2 {
+            let CasApplied = cut_owner_edit(mut db, tables, epoch, BeginAbandon)? else {
+                fail("could not record intent")
+            }
+        } else if step == 3 {
+            let CasApplied = cut_owner_cas(mut db, tables, epoch, CasInstall(clone(record)))? else {
+                fail("install failed")
+            }
+        }
+        store.close(take db)?
+        db = store.open(tasks, dir, c, r, opts)?
+        if step < 3 {
+            for missed in 0u64 .. list.len(roster) {
+                let mut sent: List[Bytes] = list.new()
+                let Error(
+                    Undecided,
+                ) = cut_owner_recover(
+                    mut db,
+                    scoped fn(op: CutMemberOp) -> Result[CutSlotAnswer, places.CallError] waits {
+                        let CutMemberAbandon(key, requested) = view op else {
+                            fail("recovery requested a new cut")
+                        }
+                        assert(requested == epoch)
+                        list.push(mut sent, clone(key))
+                        if key == roster[missed] {
+                            if missed == 0 {
+                                return Error(Failed)
+                            }
+                            if missed == 1 {
+                                return Ok(SlotRefused(RefuseBusy))
+                            }
+                            return Ok(SlotPending)
+                        }
+                        Ok(SlotAbandonAck)
+                    },
+                ) else {
+                    fail("missing acknowledgement lost the roster")
+                }
+                assert(sent == roster)
+                store.close(take db)?
+                db = store.open(tasks, dir, c, r, opts)?
+                let current = cut_owner_tables(mut db)?
+                assert(!hl_marked(db, current, epoch)?)
+                let pending = option.unwrap(cut_owner_row(mut db)?)
+                let Some(held) = view pending.open else {
+                    fail("restart lost a partial abandonment")
+                }
+                assert(held.roster == roster && held.epoch == epoch)
+                let CasMismatch = cut_owner_cas(
+                    mut db,
+                    current,
+                    epoch,
+                    CasInstall(clone(record)),
+                )? else {
+                    fail("an abandoning wave was installed")
+                }
+                let CutOpenBusy = cut_owner_open(mut db, current, None, roster, digest)? else {
+                    fail("new wave overtook recovery")
+                }
+            }
+            let mut replay: List[Bytes] = list.new()
+            let done = cut_owner_recover(
+                mut db,
+                scoped fn(op: CutMemberOp) -> Result[CutSlotAnswer, places.CallError] waits {
+                    let CutMemberAbandon(key, requested) = view op else {
+                        fail("unexpected call")
+                    }
+                    assert(requested == epoch)
+                    list.push(mut replay, clone(key))
+                    Ok(SlotAbandonAck)
+                },
+            )?
+            assert(done == Some(epoch) && replay == roster)
+            store.close(take db)?
+            db = store.open(tasks, dir, c, r, opts)?
+        }
+        let idle = cut_owner_recover(
+            mut db,
+            scoped fn(_op: CutMemberOp) -> Result[CutSlotAnswer, places.CallError] waits {
+                fail("abandoned an installed or already cleared wave")
+            },
+        )?
+        assert(option.is_none(idle))
+        let row = option.unwrap(cut_owner_row(mut db)?)
+        assert(row.next_counter == step + 2 && option.is_none(row.open))
+        let current = cut_owner_tables(mut db)?
+        assert(hl_marked(db, current, epoch)? == (step == 3))
+        assert(option.is_some(cut_owner_installed(mut db, epoch)?) == (step == 3))
+    }
+    store.close(take db)
+}
+
+@test
+fn cut_group_rejects_malformed_subtrees_and_exhausted_counters(
+    c: Clock,
+    r: Random,
+) -> Result[(), store.Error] waits {
+    let mut db = cut_law_owner_db(c, r)?
+    let at = store.Position(store: store.identity(db), branch: 0, version: 1)
+    let roster = hl_roster(b"hub")
+    for defect in 0u64 .. 5 {
+        let mut config = hl_config()
+        if defect == 4 {
+            config.answer_reserve_bytes = 1
+        }
+        let mut abandoned = false
+        let expected = cut_law_epoch(db, defect + 1)
+        let got = cut_group_with(
+            mut db,
+            c,
+            config,
+            roster,
+            5000,
+            scoped fn(op: CutMemberOp) -> Result[CutSlotAnswer, places.CallError] waits {
+                if let CutMemberAbandon(key, ep) = view op {
+                    assert(key == b"hub" && ep == expected)
+                    abandoned = true
+                    return Ok(SlotAbandonAck)
+                }
+                let leaf = hl_shard_with(b"leaf", at, b"item")
+                let mut sub = hl_record(expected, [clone(leaf)])
+                if defect == 0 {
+                    sub.epoch = option.unwrap(active_cut_epoch(hl_owner(9), 1))
+                } else if defect == 1 {
+                    sub.roster_digest = [0; 32]
+                } else if defect == 2 {
+                    sub = hl_record(expected, [clone(leaf), clone(leaf)])
+                } else if defect == 3 {
+                    let child = clone(sub)
+                    sub.nested = [clone(child), take child]
+                }
+                Ok(SlotSubHub(hl_shard_with(b"hub", at, b"data"), take sub))
+            },
+            scoped fn(
+                mut _db: store.Db,
+                _at: places.ForkAt,
+                _mode: places.CutMode,
+            ) -> Result[places.CutId, places.ForkRefused] waits {
+                fail("invalid wave reached resolution")
+            },
+            cut_law_resolve_member,
+        )
+        if defect == 4 {
+            let Error(InflightFull) = got else {
+                fail("accepted oversize answer")
+            }
+        } else {
+            let Error(Abandoned(ep)) = got else {
+                fail("invalid subtree accepted")
+            }
+            assert(ep == expected)
+        }
+        let tables = cut_owner_tables(mut db)?
+        assert(abandoned && !hl_marked(db, tables, expected)?)
+        assert(option.is_none(option.unwrap(cut_owner_row(mut db)?).open))
+    }
+    let own = cut_owner_id(db)
+    hl_forge_owner(mut db, own, int.U64_MAX, None, list.new())?
+    let tables = cut_owner_tables(mut db)?
+    let CutOpenMalformed = cut_owner_open(
+        mut db,
+        tables,
+        None,
+        roster,
+        cut_roster_digest(roster),
+    )? else {
+        fail("owner counter wrapped")
+    }
+    let row = option.unwrap(cut_owner_row(mut db)?)
+    assert(row.next_counter == int.U64_MAX && option.is_none(row.open))
+    store.close(take db)
 }

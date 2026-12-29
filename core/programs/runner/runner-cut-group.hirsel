@@ -354,35 +354,40 @@ pub fn cut_owner_installed(
     store.get(reader, snap, tables.installed, epoch)
 }
 
-fn cut_multicut_depth(cut: MultiCut) -> u64 {
-    let mut deepest = 0u64
-    for sub in cut.nested {
-        let d = 1u64 + cut_multicut_depth(sub)
-        if d > deepest {
-            deepest = d
+fn cut_shape(
+    epoch: ActiveCutEpoch,
+    roster: List[Bytes],
+    digest: Inline[u8, 32],
+    nested: List[MultiCut],
+    depth: u64,
+) -> Result[u64, CutGroupRefused] {
+    let count = list.len(roster)
+    if depth > CUT_GROUP_MAX_DEPTH || count == 0 || count > CUT_GROUP_MAX_LEAVES {
+        return Error(TooMany)
+    }
+    if list.len(nested) > count
+        || cut_has_duplicate_keys(roster)
+        || cut_roster_digest(roster) != digest {
+        return Error(Abandoned(epoch))
+    }
+    let mut leaves = count - list.len(nested)
+    for sub in nested {
+        if sub.epoch != epoch {
+            return Error(Abandoned(epoch))
+        }
+        if list.len(sub.members) > CUT_GROUP_MAX_LEAVES {
+            return Error(TooMany)
+        }
+        let mut keys: List[Bytes] = list.with_capacity(list.len(sub.members))
+        for member in sub.members {
+            list.push(mut keys, clone(member.key))
+        }
+        leaves += cut_shape(epoch, keys, sub.roster_digest, sub.nested, depth + 1)?
+        if leaves > CUT_GROUP_MAX_LEAVES {
+            return Error(TooMany)
         }
     }
-    deepest
-}
-
-fn cut_multicut_leaves(cut: MultiCut) -> u64 {
-    let mut leaves = list.len(cut.members) - list.len(cut.nested)
-    for sub in cut.nested {
-        leaves += cut_multicut_leaves(sub)
-    }
-    leaves
-}
-
-fn cut_multicut_one_epoch(cut: MultiCut, epoch: ActiveCutEpoch) -> bool {
-    if !cut_epoch_same(cut.epoch, epoch) {
-        return false
-    }
-    for sub in cut.nested {
-        if !cut_multicut_one_epoch(sub, epoch) {
-            return false
-        }
-    }
-    true
+    Ok(leaves)
 }
 
 fn cut_has_duplicate_keys(roster: List[Bytes]) -> bool noalloc {
@@ -417,6 +422,87 @@ fn cut_multicut_fits(cut: MultiCut, bound: u64) -> bool {
     }
 }
 
+// Zero-valued cut identifiers give a lower bound before the resolvers run.
+fn cut_preflight(
+    epoch: ActiveCutEpoch,
+    roster: List[Bytes],
+    digest: Inline[u8, 32],
+    shards: List[ShardCut],
+    nested: List[MultiCut],
+    depth: u64,
+    bound: u64,
+) -> Result[(), CutGroupRefused] {
+    let _ = cut_shape(epoch, roster, digest, nested, depth)?
+    if list.len(shards) != list.len(roster) {
+        return Error(Abandoned(epoch))
+    }
+    let minimum = places.CutId(
+        store_hi: 0,
+        store_lo: 0,
+        branch: 0,
+        boundary: places.CutBoundary(
+            source_kind: 0,
+            base_ordinal: 0,
+            base_digest: 0,
+            unit: 0,
+            epoch: 0,
+            unit_digest: 0,
+            frame_end: 0,
+        ),
+        root: [0; 32],
+    )
+    let mut members: List[MemberCut] = list.with_capacity(list.len(roster))
+    for i in 0u64 .. list.len(shards) {
+        let shard = view shards[i]
+        if shard.key != roster[i] {
+            return Error(Abandoned(epoch))
+        }
+        list.push(
+            mut members,
+            MemberCut(key: clone(shard.key), cut: minimum, inflight: clone(shard.inflight)),
+        )
+    }
+    if !cut_multicut_fits(
+        MultiCut(
+            epoch,
+            roster_digest: digest,
+            owner: minimum,
+            members: take members,
+            nested: clone(nested),
+        ),
+        bound,
+    ) {
+        return Error(InflightFull)
+    }
+    Ok(())
+}
+
+fn cut_same_record[T](codec: std.codec.Codec[T], a: T, b: T) -> bool {
+    let mut left: Bytes = list.new()
+    let mut right: Bytes = list.new()
+    result.is_ok(std.codec.encode(codec, mut left, a))
+        && result.is_ok(std.codec.encode(codec, mut right, b))
+        && left == right
+}
+
+fn cut_matches_seal(st: CutOwnerOpen, multi: MultiCut) -> bool {
+    if multi.epoch != st.epoch
+        || multi.roster_digest != st.roster_digest
+        || list.len(multi.members) != list.len(st.shards)
+        || list.len(st.shards) != list.len(st.roster)
+        || result.is_err(cut_shape(st.epoch, st.roster, st.roster_digest, multi.nested, 0))
+        || !cut_multicut_fits(multi, cut_answer_bound()) {
+        return false
+    }
+    for i in 0u64 .. list.len(st.shards) {
+        if multi.members[i].key != st.roster[i]
+            || !cut_same_record(std.codec.of(), multi.members[i].inflight, st.shards[i].inflight) {
+            return false
+        }
+    }
+    cut_same_record(std.codec.of(), multi.nested, st.nested)
+}
+
 type CutOpenResult: send =
     CutOpened(ActiveCutEpoch, store.Position)
     | CutOpenBusy
@@ -434,12 +520,15 @@ pub type CutOwnerCas: send =
 
 pub type CutCasOutcome: send = CasApplied | CasMismatch
 
+type CutOwnerEdit = ApplyCas(CutOwnerCas) | BeginAbandon
+
 type CutCasEnv {
+    positions_table: store.Table[ActiveCutEpoch, store.Position],
     state_table: store.Table[u8, CutOwnerRow],
     installed_table: store.Table[ActiveCutEpoch, MultiCut],
     own: Inline[u8, 16],
     expected: ActiveCutEpoch,
-    op: CutOwnerCas,
+    op: CutOwnerEdit,
 }
 
 pub fn cut_owner_cas(
@@ -448,7 +537,17 @@ pub fn cut_owner_cas(
     expected: ActiveCutEpoch,
     take op: CutOwnerCas,
 ) -> Result[CutCasOutcome, store.Error] waits {
+    cut_owner_edit(mut owner_db, tables, expected, ApplyCas(take op))
+}
+
+fn cut_owner_edit(
+    mut owner_db: store.Db,
+    tables: CutOwnerTables,
+    expected: ActiveCutEpoch,
+    take op: CutOwnerEdit,
+) -> Result[CutCasOutcome, store.Error] waits {
     let env = CutCasEnv(
+        positions_table: store.copy_env(tables.positions),
         state_table: store.copy_env(tables.state),
         installed_table: store.copy_env(tables.installed),
         own: cut_owner_id(owner_db),
@@ -473,8 +572,37 @@ pub fn cut_owner_cas(
             if !cut_epoch_same(st.epoch, env.expected) {
                 return Ok(CasMismatch)
             }
+            if option.is_some(store.fetch(tx, env.installed_table, env.expected)?) {
+                return Ok(CasMismatch)
+            }
+            // An open roster without its position is durable abandon intent.
+            let mark = store.fetch(tx, env.positions_table, env.expected)?
+            let marked = match mark {
+                Some(
+                    at,
+                ) => at.store == st.owner_at.store
+                    && at.version == st.owner_at.version
+                    && at.branch == st.owner_at.branch,
+                None => false,
+            }
             match view env.op {
-                CasSeal(shards, nested) => {
+                BeginAbandon => {
+                    let _ = store.delete(mut tx, env.positions_table, env.expected)?
+                },
+                ApplyCas(CasSeal(shards, nested)) => {
+                    if !marked
+                        || result
+                            .is_err(cut_preflight(
+                            st.epoch,
+                            st.roster,
+                            st.roster_digest,
+                            shards,
+                            nested,
+                            0,
+                            cut_answer_bound(),
+                        )) {
+                        return Ok(CasMismatch)
+                    }
                     let Phase1Collecting = st.phase else {
                         return Ok(CasMismatch)
                     }
@@ -501,7 +629,10 @@ pub fn cut_owner_cas(
                         CutOwnerRow(owner_id: tenure, next_counter: next, open: Some(take sealed)),
                     )?
                 },
-                CasInstall(multi) => {
+                ApplyCas(CasInstall(multi)) => {
+                    if !marked || !cut_matches_seal(st, multi) {
+                        return Ok(CasMismatch)
+                    }
                     let Phase2Sealing = st.phase else {
                         return Ok(CasMismatch)
                     }
@@ -513,12 +644,17 @@ pub fn cut_owner_cas(
                         CutOwnerRow(owner_id: tenure, next_counter: next, open: None),
                     )?
                 },
-                CasClear => store.put(
-                    mut tx,
-                    env.state_table,
-                    0u8,
-                    CutOwnerRow(owner_id: tenure, next_counter: next, open: None),
-                )?,
+                ApplyCas(CasClear) => {
+                    if option.is_some(mark) {
+                        return Ok(CasMismatch)
+                    }
+                    store.put(
+                        mut tx,
+                        env.state_table,
+                        0u8,
+                        CutOwnerRow(owner_id: tenure, next_counter: next, open: None),
+                    )?
+                },
             }
             Ok(CasApplied)
         },
@@ -536,14 +672,28 @@ fn cut_abandon_all(
     roster: List[Bytes],
     epoch: ActiveCutEpoch,
     member_op: scoped fn(CutMemberOp) -> Result[CutSlotAnswer, places.CallError] waits,
-) waits {
-    for member in roster {
-        let _ = member_op(CutMemberAbandon(clone(member), epoch))
+) -> Result[(), store.Error] waits {
+    let CasApplied = cut_owner_edit(mut owner_db, tables, epoch, BeginAbandon)? else {
+        return Error(Undecided)
     }
-    let _ = cut_owner_cas(mut owner_db, tables, epoch, CasClear)
+    // Abandon is idempotent. Replay the whole roster after a crash or a lost ack.
+    let mut complete = true
+    for member in roster {
+        if let Ok(SlotAbandonAck) = member_op(CutMemberAbandon(clone(member), epoch)) {
+            continue
+        }
+        complete = false
+    }
+    if !complete {
+        return Error(Undecided)
+    }
+    let CasApplied = cut_owner_cas(mut owner_db, tables, epoch, CasClear)? else {
+        return Error(Undecided)
+    }
+    Ok(())
 }
 
-// Restart abandons any unsealed open wave while keeping `next_counter` so wave counters are never reused.
+// The seal precedes resolution. Only installation commits the cut.
 pub fn cut_owner_recover(
     mut owner_db: store.Db,
     member_op: scoped fn(CutMemberOp) -> Result[CutSlotAnswer, places.CallError] waits,
@@ -559,12 +709,7 @@ pub fn cut_owner_recover(
         return Ok(None)
     }
     let epoch = st.epoch
-    let CasApplied = cut_owner_cas(mut owner_db, tables, epoch, CasClear)? else {
-        return Ok(None)
-    }
-    for member in st.roster {
-        let _ = member_op(CutMemberAbandon(clone(member), epoch))
-    }
+    cut_abandon_all(mut owner_db, tables, st.roster, epoch, member_op)?
     Ok(Some(epoch))
 }
 
@@ -663,6 +808,7 @@ fn cut_resolve_position(
 }
 
 type CutOpenEnv {
+    installed_table: store.Table[ActiveCutEpoch, MultiCut],
     state_table: store.Table[u8, CutOwnerRow],
     positions_table: store.Table[ActiveCutEpoch, store.Position],
     own: Inline[u8, 16],
@@ -679,6 +825,7 @@ fn cut_owner_open(
     roster_digest: Inline[u8, 32],
 ) -> Result[CutOpenResult, store.Error] waits {
     let env = CutOpenEnv(
+        installed_table: store.copy_env(tables.installed),
         state_table: store.copy_env(tables.state),
         positions_table: store.copy_env(tables.positions),
         own: cut_owner_id(owner_db),
@@ -705,7 +852,10 @@ fn cut_owner_open(
             }
             let (epoch, next_counter) = match env.parent {
                 Some(p) => {
-                    if p.owner_id == env.own {
+                    if p.owner_id == env.own
+                        || p.counter == 0
+                        || cut_owner_is_zero(p.owner_id)
+                        || option.is_some(store.fetch(tx, env.installed_table, p)?) {
                         return Ok(CutOpenMalformed)
                     }
                     (p, cur.next_counter)
@@ -714,7 +864,10 @@ fn cut_owner_open(
                     let Some(fresh_epoch) = active_cut_epoch(env.own, cur.next_counter) else {
                         return Ok(CutOpenMalformed)
                     }
-                    (fresh_epoch, cur.next_counter + 1u64)
+                    let Some(next) = int.checked_add(cur.next_counter, 1u64) else {
+                        return Ok(CutOpenMalformed)
+                    }
+                    (fresh_epoch, next)
                 },
             }
             store.mark_version(mut tx, env.positions_table, epoch)?
@@ -858,7 +1011,7 @@ pub fn cut_group_with(
             let member = view roster[i]
             let now = host.mono_ns(c)
             if now >= marker_end_ns {
-                cut_abandon_all(mut owner_db, tables, roster, epoch, member_op)
+                cut_abandon_all(mut owner_db, tables, roster, epoch, member_op) ?=> |_| Unavailable
                 return Error(Abandoned(epoch))
             }
             let rem_ns = marker_end_ns - now
@@ -874,6 +1027,7 @@ pub fn cut_group_with(
                 }
                 if shard.key != member {
                     cut_abandon_all(mut owner_db, tables, roster, epoch, member_op)
+                        ?=> |_| Unavailable
                     return Error(Abandoned(epoch))
                 }
                 got[i] = Some(take shard)
@@ -882,13 +1036,10 @@ pub fn cut_group_with(
                 let Ok(SlotSubHub(take shard, take sub)) = take call_res else {
                     fail("unreachable")
                 }
-                if shard.key != member || !cut_multicut_one_epoch(sub, epoch) {
+                if shard.key != member {
                     cut_abandon_all(mut owner_db, tables, roster, epoch, member_op)
+                        ?=> |_| Unavailable
                     return Error(Abandoned(epoch))
-                }
-                if config.depth + 1u64 + cut_multicut_depth(sub) > CUT_GROUP_MAX_DEPTH {
-                    cut_abandon_all(mut owner_db, tables, roster, epoch, member_op)
-                    return Error(TooMany)
                 }
                 got[i] = Some(take shard)
                 subs[i] = Some(take sub)
@@ -897,7 +1048,7 @@ pub fn cut_group_with(
                 {}
             } else {
                 let refused = cut_member_refused(member, epoch, call_res)
-                cut_abandon_all(mut owner_db, tables, roster, epoch, member_op)
+                cut_abandon_all(mut owner_db, tables, roster, epoch, member_op) ?=> |_| Unavailable
                 return Error(take refused)
             }
         }
@@ -906,7 +1057,7 @@ pub fn cut_group_with(
         }
         let now = host.mono_ns(c)
         if now >= marker_end_ns {
-            cut_abandon_all(mut owner_db, tables, roster, epoch, member_op)
+            cut_abandon_all(mut owner_db, tables, roster, epoch, member_op) ?=> |_| Unavailable
             return Error(Abandoned(epoch))
         }
         if config.poll_retry_ms > 0u64 {
@@ -918,7 +1069,7 @@ pub fn cut_group_with(
         } else {
             polls += 1u64
             if polls >= CUT_GROUP_ZERO_RETRY_CAP {
-                cut_abandon_all(mut owner_db, tables, roster, epoch, member_op)
+                cut_abandon_all(mut owner_db, tables, roster, epoch, member_op) ?=> |_| Unavailable
                 return Error(Abandoned(epoch))
             }
         }
@@ -926,43 +1077,40 @@ pub fn cut_group_with(
 
     let mut shards: List[ShardCut] = list.with_capacity(k)
     let mut nested: List[MultiCut] = list.new()
-    let mut total_leaves = 0u64
     for i in 0u64 .. k {
         let Some(take shard) = replace(mut got[i], None) else {
-            cut_abandon_all(mut owner_db, tables, roster, epoch, member_op)
+            cut_abandon_all(mut owner_db, tables, roster, epoch, member_op) ?=> |_| Unavailable
             return Error(Abandoned(epoch))
         }
         match replace(mut subs[i], None) {
             Some(take sub) => {
-                total_leaves += cut_multicut_leaves(sub)
                 list.push(mut nested, take sub)
             },
-            None => {
-                total_leaves += 1u64
-            },
+            None => (),
         }
         list.push(mut shards, take shard)
     }
-    if total_leaves > CUT_GROUP_MAX_LEAVES {
-        cut_abandon_all(mut owner_db, tables, roster, epoch, member_op)
-        return Error(TooMany)
+    if let Error(
+        take why,
+    ) = cut_preflight(epoch, roster, roster_digest, shards, nested, config.depth, answer_bound) {
+        cut_abandon_all(mut owner_db, tables, roster, epoch, member_op) ?=> |_| Unavailable
+        return Error(take why)
     }
 
     // A Directory checkpoint advances the restore floor. Keep the opening
     // version as the base and let the durable seal follow it in the journal.
     let Ok(checkpoint) = store.checkpoint(mut owner_db) else {
-        cut_abandon_all(mut owner_db, tables, roster, epoch, member_op)
+        cut_abandon_all(mut owner_db, tables, roster, epoch, member_op) ?=> |_| Unavailable
         return Error(Unavailable)
     }
     if let Error(_) = store.durable(mut owner_db, checkpoint) {
-        cut_abandon_all(mut owner_db, tables, roster, epoch, member_op)
+        cut_abandon_all(mut owner_db, tables, roster, epoch, member_op) ?=> |_| Unavailable
         return Error(Unavailable)
     }
     match cut_owner_cas(mut owner_db, tables, epoch, CasSeal(clone(shards), clone(nested))) {
         Ok(CasApplied) => {},
-        Ok(CasMismatch) => return Error(Abandoned(epoch)),
-        Error(_) => {
-            cut_abandon_all(mut owner_db, tables, roster, epoch, member_op)
+        Ok(CasMismatch) | Error(_) => {
+            cut_abandon_all(mut owner_db, tables, roster, epoch, member_op) ?=> |_| Unavailable
             return Error(Unavailable)
         },
     }
@@ -978,11 +1126,11 @@ pub fn cut_group_with(
     ) {
         CutResolved(take id) => take id,
         CutResolveTimedOut => {
-            cut_abandon_all(mut owner_db, tables, roster, epoch, member_op)
+            cut_abandon_all(mut owner_db, tables, roster, epoch, member_op) ?=> |_| Unavailable
             return Error(Abandoned(epoch))
         },
         CutResolveRefused(take refusal) => {
-            cut_abandon_all(mut owner_db, tables, roster, epoch, member_op)
+            cut_abandon_all(mut owner_db, tables, roster, epoch, member_op) ?=> |_| Unavailable
             return Error(Member(clone(config.owner_key), take refusal))
         },
     }
@@ -1000,11 +1148,11 @@ pub fn cut_group_with(
         ) {
             CutResolved(take id) => take id,
             CutResolveTimedOut => {
-                cut_abandon_all(mut owner_db, tables, roster, epoch, member_op)
+                cut_abandon_all(mut owner_db, tables, roster, epoch, member_op) ?=> |_| Unavailable
                 return Error(Abandoned(epoch))
             },
             CutResolveRefused(take refusal) => {
-                cut_abandon_all(mut owner_db, tables, roster, epoch, member_op)
+                cut_abandon_all(mut owner_db, tables, roster, epoch, member_op) ?=> |_| Unavailable
                 return Error(Member(take key, take refusal))
             },
         }
@@ -1022,16 +1170,18 @@ pub fn cut_group_with(
         nested: take nested,
     )
     if !cut_multicut_fits(multi, answer_bound) {
-        cut_abandon_all(mut owner_db, tables, roster, epoch, member_op)
+        cut_abandon_all(mut owner_db, tables, roster, epoch, member_op) ?=> |_| Unavailable
         return Error(InflightFull)
     }
 
     match cut_owner_cas(mut owner_db, tables, epoch, CasInstall(clone(multi))) {
         Ok(CasApplied) => Ok(take multi),
-        Ok(CasMismatch) => Error(Abandoned(epoch)),
-        Error(_) => {
-            cut_abandon_all(mut owner_db, tables, roster, epoch, member_op)
-            Error(Unavailable)
+        Ok(CasMismatch) => {
+            cut_abandon_all(mut owner_db, tables, roster, epoch, member_op) ?=> |_| Unavailable
+            Error(Abandoned(epoch))
         },
+        // A failed durability acknowledgement is not proof of rollback. Reopen
+        // before deciding whether the durable row still needs abandonment.
+        Error(_) => Error(Unavailable),
     }
 }

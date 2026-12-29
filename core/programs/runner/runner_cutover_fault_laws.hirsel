@@ -467,3 +467,249 @@ fn test_cutover_pause_progress_poisoned_and_recovery(
     let _ = cutover_sim_unmount(take rec_root, take rec_srv, take rec_gates)
     Ok(())
 }
+
+@test
+fn cutover_control_lease_survives_only_its_matching_stage(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    trace_sink: Telemetry,
+) -> Result[(), store.Error] waits {
+    let dir = triggers.law_directory(d)
+    let scratch = triggers.law_directory(d)
+    let mut db = store.open(tasks, dir, c, r, triggers.law_options())?
+    let (
+        take reg,
+        take handle,
+        _,
+    ) = result
+        .unwrap(head_prepare(
+        mut db,
+        Install(fate.none()),
+        false,
+        fate_law_r1,
+        trigger_law_schema,
+        1048576,
+        tasks,
+    ))
+    let at = activation_version(db)?
+    let release = option.unwrap(release_record(db, at)?)
+    let selected = StoreControl(
+        activation: at,
+        store_id: store.identity_words(db),
+        binding: clone(release.binding),
+        n_place: 1048576,
+        witness: None,
+        claim: list.new(),
+        horizon: list.new(),
+        recipe: None,
+        opening_recipe: None,
+        opening_generation: [0; 32],
+    )
+    let mut control = ControlHead(
+        db: take db,
+        activation: at,
+        binding: clone(release.binding),
+        retention: None,
+        staging: StagingIdle,
+        pause: None,
+    )
+    let first = trigger_scan_law_bytes(16, 6)
+    let second = trigger_scan_law_bytes(16, 7)
+    let hash = trigger_scan_law_bytes(32, 4)
+    let _ = result.unwrap(control_export(mut control, scratch, first, false, c))
+    let Error(AttemptBusy) = control_export(mut control, scratch, second, false, c) else {
+        fail("overwrote a live export")
+    }
+    let StagingExported(take held) = replace(mut control.staging, StagingIdle) else {
+        fail("lost export")
+    }
+    control
+        .staging = StagingImported(
+        take held,
+        (b"image", Settlement(choices: fate.none(), rows: list.new())),
+        (clone(hash), [1; 32]),
+    )
+    let now = host.mono_ns(c)
+    let until = std.clock.deadline_after_ms(now, 60000)
+    for (
+        attempt,
+        digest,
+    ) in [(clone(first), trigger_scan_law_bytes(32, 5)), (clone(second), clone(hash))] {
+        let Error(
+            ExportMismatch,
+        ) = control_cut(mut control, attempt, digest, until, false, None, now) else {
+            fail("unrelated cut consumed import")
+        }
+        let StagingImported(saved, _, (kept, _)) = view control.staging else {
+            fail("lost import")
+        }
+        assert(saved.stamp.attempt == first && kept == hash && store.export_leased(control.db))
+    }
+    let HostRows(reset) = row_command(ResetRows) else {
+        fail("reset frame")
+    }
+    for _ in 0u64 .. 2 {
+        let PlaceRows(body) = result.unwrap(control_rows(mut control, scratch, c, reset)) else {
+            fail("reset drift reply missing")
+        }
+        let Some(RowsReset) = decode_row_reply(body) else {
+            fail("reset drift reply malformed")
+        }
+    }
+    let StagingIdle = view control.staging else {
+        fail("reset kept a released export")
+    }
+    assert(!store.export_leased(control.db) && option.is_none(control.pause))
+    control.pause = Some(CutPause(clone(first), until))
+    let Error(ExportMismatch) = control_export(mut control, scratch, b"wrong", true, c) else {
+        fail("malformed retry accepted")
+    }
+    assert(option.is_none(control.pause) && !store.export_leased(control.db))
+    for row in [true, false] {
+        if row {
+            let _ = result.unwrap(control_export(mut control, scratch, second, false, c))
+            control.pause = Some(RowPause(clone(second), until))
+        } else {
+            control.pause = Some(CutPause(clone(first), until))
+            let _ = result.unwrap(control_export(mut control, scratch, second, true, c))
+            let Some(CutPause(active, limit)) = view control.pause else {
+                fail("lost drift window")
+            }
+            assert(active == second && limit == until)
+        }
+        let Error(
+            Expired,
+        ) = control_cut(mut control, second, hash, until + 1, true, None, until) else {
+            fail("retry extended the original deadline")
+        }
+        assert(option.is_none(control.pause) && !store.export_leased(control.db))
+        let StagingIdle = view control.staging else {
+            fail("expired stage survived")
+        }
+    }
+    let _ = result.unwrap(control_export(mut control, scratch, first, false, c))
+    let ControlHead(db: take owned, ..) = take control
+    let (pub_tx, _pub_rx) = publisher_channel(16, RowsOnly)
+    let mut head = law_head(
+        take owned,
+        take reg,
+        arc.new(take handle),
+        take pub_tx,
+        head_telemetry(trace_sink, r, 1000000),
+    )
+    let (head_tx, _head_rx): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(4)
+    let mut drain = option
+        .unwrap(call_law_drain(c, tasks, head_tx, standalone_fields(launch_env())))
+    let (events, rx): (Sender[LifeEvent], Receiver[LifeEvent]) = channel.new(4)
+    drain.events = take events
+    let (
+        answer,
+        replies,
+    ): (
+        Sender[Result[(u64, bool), store.DeployError]],
+        Receiver[Result[(u64, bool), store.DeployError]],
+    ) = channel.new(1)
+    let mut pause: Option[WritePause] = None
+    result
+        .unwrap(start_write_pause(
+        mut pause,
+        CutoverWork(
+            request: store.Cutover(
+                attempt: clone(first),
+                digest: [0; 32],
+                deadline: host.mono_ns(c),
+            ),
+            target_binding: None,
+            retention: None,
+            result_to: take answer,
+        ),
+        drain,
+    ))
+    assert(!pause_progress(mut head, mut pause, drain, false)?)
+    let Ok(Error(Expired)) = channel.try_receive(replies) else {
+        fail("deadline refusal lost")
+    }
+    let Ok(WritesPaused) = channel.try_receive(rx) else {
+        fail("no pause")
+    }
+    let Ok(WritesResumed) = channel.try_receive(rx) else {
+        fail("no resume")
+    }
+    assert(channel.depth(rx) == 0 && option.is_none(pause) && !store.export_leased(head.db))
+    let Head(db: take final_db, ..) = take head
+    store.close(take final_db)?
+    for exit in 0u64 .. 3 {
+        let mut reads = 0u64
+        let mut writes = 0u64
+        serve_store_control(
+            tasks,
+            disk_backing(dir),
+            scratch,
+            c,
+            r,
+            selected,
+            scoped fn() -> Option[HostCommand] waits {
+                reads += 1
+                if reads == 1 {
+                    return Some(HostExport(clone(first), false))
+                }
+                if exit == 2 && reads == 2 {
+                    return Some(HostAbort(clone(second), None))
+                }
+                if exit == 2 && reads == 3 {
+                    return Some(HostAbort(clone(first), None))
+                }
+                None
+            },
+            scoped fn(reply: HostReply) -> bool waits {
+                writes += 1
+                if writes == 1 {
+                    let PlaceOpened(_) = reply else {
+                        fail("control failed to reopen")
+                    }
+                } else if writes == 2 {
+                    let PlaceExported(..) = reply else {
+                        fail("export blocked by interrupted owner")
+                    }
+                    return exit != 1
+                } else if writes == 3 {
+                    let PlaceRefused("ExportMismatch") = reply else {
+                        fail("foreign abort accepted")
+                    }
+                } else {
+                    let PlaceAborted = reply else {
+                        fail("terminal abort lost")
+                    }
+                }
+                true
+            },
+        )?
+        assert(
+            writes
+                == (
+                    if exit == 2 {
+                        4u64
+                    } else {
+                        2u64
+                    }
+                ),
+        )
+        assert(
+            reads
+                == (
+                    if exit == 0 {
+                        2u64
+                    } else if exit == 1 {
+                        1u64
+                    } else {
+                        3u64
+                    }
+                ),
+        )
+    }
+    let reopened = store.open(tasks, dir, c, r, triggers.law_options())?
+    assert(activation_version(reopened)? == at)
+    store.close(take reopened)
+}
