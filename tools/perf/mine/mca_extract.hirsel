@@ -28,6 +28,10 @@ pub type StaticCounts: codec + key + send {
     div_ops: u64,
     moves_addressing: u64,
     prologue_epilogue: u64,
+    mem_loads: u64,
+    mem_stores: u64,
+    mem_libcalls: u64,
+    scalable_simd_ops: u64,
 }
 
 pub type ExtractedKernel: key {
@@ -51,6 +55,10 @@ pub fn empty_counts() -> StaticCounts {
         div_ops: 0u64,
         moves_addressing: 0u64,
         prologue_epilogue: 0u64,
+        mem_loads: 0u64,
+        mem_stores: 0u64,
+        mem_libcalls: 0u64,
+        scalable_simd_ops: 0u64,
     )
 }
 
@@ -541,14 +549,48 @@ fn slice_insns(insns: List[Insn], lo: u64, hi: u64) -> List[Insn] {
     out
 }
 
+fn parse_arm64_cmp_imm(ops: String) -> Option[u64] {
+    let Some((_, after)) = string.split_once(ops, "#") else {
+        return None
+    }
+    let Some(base) = parse_hex_prefix(string.from(after)) else {
+        return None
+    }
+    if string.contains(after, "lsl #12") || string.contains(after, "lsl #0xc") {
+        Some(base * 4096u64)
+    } else {
+        Some(base)
+    }
+}
+
 /// Checks if a compact top-level loop's exit/latch compares a 64-bit counter against a small
 /// fixed init constant (e.g. 16, 24, 256, 1024, 4096), verifying the paired branch actually
 /// exits or latches the loop so in-body byte/32-bit value comparisons (e.g. `cmpl $0x80` for
-/// LEB128 continuation bit checks) are never misclassified as init loops.
+/// LEB128 continuation bit checks) and countdown stride checks (`sub x, x, #0x20; cmp x, #0x20`)
+/// are never misclassified as init loops.
 fn looks_like_small_const_init_loop(insns: List[Insn], arch: Arch, span_lo: u64, span_hi: u64) -> bool {
     let n = list.len(insns)
     if n < 2u64 || n > 28u64 {
         return false
+    }
+    // Countdown stride loops (`sub x, x, #stride; cmp x, #stride; b.cs`) and SIMD vector fill
+    // loops are hot compute/fill kernels, not scalar setup init loops.
+    let mut has_countdown_sub = false
+    for ins in insns {
+        let m = view ins.mnemonic
+        let ops = strip_comment(ins.operands, arch)
+        match arch {
+            X86_64 => {
+                if (m == "subq" || m == "subl") && string.contains(ops, "$") {
+                    has_countdown_sub = true
+                }
+            },
+            Aarch64 => {
+                if (m == "sub" || m == "subs") && string.contains(ops, "#") {
+                    has_countdown_sub = true
+                }
+            },
+        }
     }
     for i in 0u64 .. n {
         let m = view insns[i].mnemonic
@@ -565,15 +607,15 @@ fn looks_like_small_const_init_loop(insns: List[Insn], arch: Arch, span_lo: u64,
                 Some((_, after)) => parse_hex_prefix(string.from(after)),
                 None => None,
             },
-            Aarch64 => match string.split_once(ops, "#") {
-                Some((_, after)) => parse_hex_prefix(string.from(after)),
-                None => None,
-            },
+            Aarch64 => parse_arm64_cmp_imm(ops),
         }
         let Some(v) = imm else {
             continue
         }
         if v < 8u64 || v > 4096u64 {
+            continue
+        }
+        if has_countdown_sub && v <= 64u64 {
             continue
         }
         // Check whether an immediately following conditional branch exits or latches this loop
@@ -591,40 +633,274 @@ fn looks_like_small_const_init_loop(insns: List[Insn], arch: Arch, span_lo: u64,
     false
 }
 
+fn is_mem_libcall_name(s: String) -> bool {
+    string.contains(s, "memset")
+        || string.contains(s, "memcpy")
+        || string.contains(s, "memmove")
+}
+
+fn is_mem_libcall_insn(ins: Insn, arch: Arch) -> bool {
+    if !is_call(ins.mnemonic, arch) {
+        return false
+    }
+    let sym = match ins.reloc {
+        Some(r) => clone(r),
+        None => clone(ins.operands),
+    }
+    is_mem_libcall_name(sym)
+}
+
+fn arm64_imm_is_ascii_zero(ops: String) -> bool {
+    let Some((_, after)) = string.split_once(ops, "#") else {
+        return false
+    }
+    let trimmed = string.trim(after)
+    if string.starts_with(trimmed, "0x30") || string.starts_with(trimmed, "0X30") {
+        let rest = string.slice(trimmed, 4u64, string.byte_len(trimmed))
+        return string.is_empty(rest) || string.starts_with(rest, ",") || string.starts_with(rest, " ")
+    }
+    if string.starts_with(trimmed, "48") {
+        let rest = string.slice(trimmed, 2u64, string.byte_len(trimmed))
+        return string.is_empty(rest) || string.starts_with(rest, ",") || string.starts_with(rest, " ")
+    }
+    false
+}
+
+fn arm64_reg_pair_matches(ops: String, reg: String) -> bool {
+    if string.contains(ops, reg) {
+        return true
+    }
+    if let Some(num) = string.strip_prefix(reg, "x") {
+        if string.contains(ops, "w\(num)") {
+            return true
+        }
+    } else if let Some(num) = string.strip_prefix(reg, "w") {
+        if string.contains(ops, "x\(num)") {
+            return true
+        }
+    }
+    false
+}
+
 /// Detects Hirsel's inlined `int.parse_uint(..., 10)` CLI argument-parsing loop in `main`,
-/// characterized by subtracting ASCII `'0'` (`0x30`) plus checked multiply-by-10 accumulation.
+/// characterized by subtracting ASCII `'0'` (`0x30`, immediate or register-materialized via
+/// `mov`/`movz`) plus widening/checked multiply-by-10 accumulation.
 fn looks_like_cli_parse_uint_loop(insns: List[Insn], arch: Arch) -> bool {
     let mut has_ascii_zero_sub = false
-    let mut has_mul_or_checked_flag = false
+    let mut has_mul_accum = false
+    let mut zero_regs: List[String] = list.new()
     for ins in insns {
         let m = view ins.mnemonic
         let ops = strip_comment(ins.operands, arch)
         match arch {
             X86_64 => {
-                if (m == "subq" || m == "subl" || m == "subb") && string.contains(ops, "$0x30") {
+                if string.starts_with(m, "mov")
+                    && (string.contains(ops, "$0x30,") || string.contains(ops, "$48,")) {
+                    if let Some((_, dst)) = string.split_once(ops, ",") {
+                        let reg = string.from(string.trim(dst))
+                        if !string.is_empty(reg) && !list.contains(zero_regs, reg) {
+                            list.push(mut zero_regs, take reg)
+                        }
+                    }
+                }
+                if (m == "subq" || m == "subl" || m == "subb")
+                    && (string.contains(ops, "$0x30") || string.contains(ops, "$48")) {
                     has_ascii_zero_sub = true
                 }
-                if m == "mulxq" || m == "mulq" || m == "sete" || m == "setae" {
-                    has_mul_or_checked_flag = true
+                if (m == "addq" || m == "addl" || m == "addb" || m == "leal" || m == "leaq")
+                    && (string.contains(ops, "$-0x30")
+                        || string.contains(ops, "$-48")
+                        || string.contains(ops, "-0x30(")
+                        || string.contains(ops, "-48(")) {
+                    has_ascii_zero_sub = true
+                }
+                if m == "subq" || m == "subl" || m == "subb" {
+                    for r in zero_regs {
+                        if string.contains(ops, r) {
+                            has_ascii_zero_sub = true
+                            break
+                        }
+                    }
+                }
+                if m == "mulxq" || m == "mulq" || m == "imulq" || m == "imull" {
+                    has_mul_accum = true
                 }
             },
             Aarch64 => {
-                if (m == "sub" || m == "subs") && string.contains(ops, "#0x30") {
+                if (m == "mov" || m == "movz") && arm64_imm_is_ascii_zero(ops) {
+                    if let Some((dst, _)) = string.split_once(ops, ",") {
+                        let reg = string.from(string.trim(dst))
+                        if !string.is_empty(reg) && !list.contains(zero_regs, reg) {
+                            list.push(mut zero_regs, take reg)
+                        }
+                    }
+                }
+                if (m == "sub" || m == "subs") && arm64_imm_is_ascii_zero(ops) {
                     has_ascii_zero_sub = true
                 }
-                if m == "umulh" || m == "mul" || m == "cset" {
-                    has_mul_or_checked_flag = true
+                if (m == "add" || m == "adds")
+                    && (string.contains(ops, "#-0x30") || string.contains(ops, "#-48")) {
+                    has_ascii_zero_sub = true
+                }
+                if m == "sub" || m == "subs" {
+                    for r in zero_regs {
+                        if arm64_reg_pair_matches(ops, r) {
+                            has_ascii_zero_sub = true
+                            break
+                        }
+                    }
+                }
+                if m == "umulh" || m == "smulh" || m == "mul" || m == "madd" {
+                    has_mul_accum = true
                 }
             },
         }
     }
-    has_ascii_zero_sub && has_mul_or_checked_flag
+    has_ascii_zero_sub && has_mul_accum
 }
 
 fn count_calls_in(insns: List[Insn], arch: Arch) -> u64 {
     let mut n = 0u64
     for ins in insns {
         if is_call(ins.mnemonic, arch) {
+            n += 1u64
+        }
+    }
+    n
+}
+
+fn count_mem_libcalls_in(insns: List[Insn], arch: Arch) -> u64 {
+    let mut n = 0u64
+    for ins in insns {
+        if is_mem_libcall_insn(ins, arch) {
+            n += 1u64
+        }
+    }
+    n
+}
+
+fn span_has_cond_exit(insns: List[Insn], arch: Arch, span_lo: u64, span_hi: u64) -> bool {
+    for ins in insns {
+        if is_cond_branch(ins.mnemonic, arch) {
+            if let Some(t) = branch_target(ins, arch) {
+                if t < span_lo || t > span_hi {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_valid_strict_outer_loop(
+    func_insns: List[Insn],
+    arch: Arch,
+    span_lo: u64,
+    span_hi: u64,
+    outer_lo: u64,
+    outer_hi: u64,
+    outer_cond_backedge: bool,
+) -> bool {
+    // A real strictly-enclosing outer loop around `span` must actually loop around `span`:
+    // either `(span_hi, outer_hi]` has a conditional exit or conditional backedge (bottom-tested
+    // outer loop), or `[outer_lo, span_lo)` has a conditional exit without an intervening
+    // unconditional jump escaping `[outer_lo, outer_hi]` (which catches unrelated shared-exit
+    // trampolines like a fast-init loop jumping back across a `list_grow` jmp).
+    if outer_cond_backedge && outer_hi > span_hi {
+        return true
+    }
+    let mut tail_cond_exit = false
+    let mut head_cond_exit = false
+    let mut head_uncond_escape = false
+    for ins in func_insns {
+        if ins.addr < outer_lo {
+            continue
+        }
+        if ins.addr > outer_hi {
+            break
+        }
+        if ins.addr < span_lo {
+            if is_uncond_branch(ins.mnemonic, arch) {
+                if let Some(t) = branch_target(ins, arch) {
+                    if t < outer_lo || t > outer_hi {
+                        head_uncond_escape = true
+                    }
+                }
+            }
+            if is_cond_branch(ins.mnemonic, arch) {
+                if let Some(t) = branch_target(ins, arch) {
+                    if t < outer_lo || t > outer_hi {
+                        head_cond_exit = true
+                    }
+                }
+            }
+        } else if ins.addr > span_hi && ins.addr < outer_hi {
+            if is_cond_branch(ins.mnemonic, arch) {
+                if let Some(t) = branch_target(ins, arch) {
+                    if t < outer_lo || t > outer_hi {
+                        tail_cond_exit = true
+                    }
+                }
+            }
+        }
+    }
+    tail_cond_exit || (head_cond_exit && !head_uncond_escape)
+}
+
+fn is_valid_bottom_tested_outer_tail(
+    func_insns: List[Insn],
+    arch: Arch,
+    span_lo: u64,
+    span_hi: u64,
+    outer_hi: u64,
+) -> bool {
+    // Control must fall through from `span_hi` into `(span_hi, outer_hi]`, evaluate an outer
+    // loop exit condition, and only then branch back at `outer_hi` — reject cold entry blocks
+    // separated from `span_hi` by an unconditional jump away (e.g. `list.push` grow trampoline).
+    let mut has_tail_cond_exit = false
+    let mut tail_insns = 0u64
+    for ins in func_insns {
+        if ins.addr <= span_hi {
+            continue
+        }
+        if ins.addr >= outer_hi {
+            break
+        }
+        tail_insns += 1u64
+        if tail_insns > 64u64 {
+            return false
+        }
+        if is_ret_insn(ins.mnemonic) {
+            return false
+        }
+        if is_uncond_branch(ins.mnemonic, arch) {
+            if let Some(t) = branch_target(ins, arch) {
+                if t < span_lo || t > outer_hi {
+                    return false
+                }
+            }
+        }
+        if is_cond_branch(ins.mnemonic, arch) {
+            if let Some(t) = branch_target(ins, arch) {
+                if t < span_lo || t > outer_hi {
+                    has_tail_cond_exit = true
+                }
+            }
+        }
+    }
+    has_tail_cond_exit
+}
+
+fn count_simd_in(insns: List[Insn], arch: Arch) -> u64 {
+    let mut n = 0u64
+    for ins in insns {
+        let m = view ins.mnemonic
+        let ops = strip_comment(ins.operands, arch)
+        let is_s = match arch {
+            X86_64 => is_x86_simd(m, ops),
+            Aarch64 => is_arm64_simd(m, ops),
+        }
+        if is_s {
             n += 1u64
         }
     }
@@ -654,6 +930,9 @@ fn extract_hot_region(func: FuncBlock, arch: Arch, is_main_fn: bool) -> Extracte
     let mut is_inits: List[bool] = list.new()
     let mut is_cli_parses: List[bool] = list.new()
     let mut call_counts: List[u64] = list.new()
+    let mut mem_libcall_counts: List[u64] = list.new()
+    let mut simd_counts: List[u64] = list.new()
+    let mut has_cond_latch: List[bool] = list.new()
     let mut enclosed_by_outer: List[bool] = list.new()
     for i in 0u64 .. m {
         let span = loops[i]
@@ -664,6 +943,9 @@ fn extract_hot_region(func: FuncBlock, arch: Arch, is_main_fn: bool) -> Extracte
         let parse_flag = is_main_fn && looks_like_cli_parse_uint_loop(kept, arch)
         list.push(mut is_cli_parses, parse_flag)
         list.push(mut call_counts, count_calls_in(kept, arch))
+        list.push(mut mem_libcall_counts, count_mem_libcalls_in(kept, arch))
+        list.push(mut simd_counts, count_simd_in(kept, arch))
+        list.push(mut has_cond_latch, span.cond_backedge || span_has_cond_exit(kept, arch, span.lo, span.hi))
         list.push(mut is_inits, false)
         list.push(mut enclosed_by_outer, false)
     }
@@ -673,11 +955,34 @@ fn extract_hot_region(func: FuncBlock, arch: Arch, is_main_fn: bool) -> Extracte
             if i == j || has_rets[j] {
                 continue
             }
+            // A real timed repeat harness (`for _ in 0..n { ... }`) is call-free (or a mem libcall);
+            // ignore outer `list.push` capacity-grow wrappers that call the allocator so top-level
+            // `for i in 0..4096 { list.push(...) }` init loops are still recognized as init loops.
+            let outer_is_clean_harness = call_counts[j] == 0u64
+                || call_counts[j] == mem_libcall_counts[j]
+            if !outer_is_clean_harness {
+                continue
+            }
             let outer = loops[j]
+            // Standard strict enclosure (`outer` wraps `span`) OR bottom-tested nested loop
+            // where `outer`'s backedge jumps into `span`'s bottom test (`span.lo < outer.lo <= span.hi < outer.hi`).
             let strictly_enclosed = outer.lo <= span.lo
                 && outer.hi >= span.hi
                 && !(outer.lo == span.lo && outer.hi == span.hi)
-            if strictly_enclosed {
+                && is_valid_strict_outer_loop(
+                    func.insns,
+                    arch,
+                    span.lo,
+                    span.hi,
+                    outer.lo,
+                    outer.hi,
+                    outer.cond_backedge,
+                )
+            let bottom_tested_enclosed = span.lo < outer.lo
+                && outer.lo <= span.hi
+                && outer.hi > span.hi
+                && is_valid_bottom_tested_outer_tail(func.insns, arch, span.lo, span.hi, outer.hi)
+            if strictly_enclosed || bottom_tested_enclosed {
                 enclosed_by_outer[i] = true
                 break
             }
@@ -690,11 +995,13 @@ fn extract_hot_region(func: FuncBlock, arch: Arch, is_main_fn: bool) -> Extracte
     }
     // Score candidate loops:
     // 1. Exclude spans crossing a `ret` (out-of-line cold return jumps).
-    // 2. Strongly prefer innermost loops (do not enclose another valid non-init compute loop).
+    // 2. Strongly prefer innermost loops (do not enclose or overlap as bottom-tested outer latch
+    //    of another valid non-init compute loop).
     // 3. Strongly prefer compute loops over inlined CLI `int.parse_uint` loops in `main`.
     // 4. Strongly prefer nested timed loops (`for _ in 0..n { ... }`) over top-level setup/IO loops in `main`.
     // 5. Strongly prefer dynamic-bound compute loops over small constant init loops in `main`.
-    // 6. Prefer conditional back-edges and call-free/low-call tight loops over wide IO wrappers.
+    // 6. Prefer conditional back-edges / rotated-header conditional exits and call-free/mem-libcall
+    //    loops over wide IO wrappers.
     let mut best_idx = 0u64
     let mut best_score = 0u64
     for i in 0u64 .. m {
@@ -708,7 +1015,18 @@ fn extract_hot_region(func: FuncBlock, arch: Arch, is_main_fn: bool) -> Extracte
             let strictly_inside = other.lo >= span.lo
                 && other.hi <= span.hi
                 && !(other.lo == span.lo && other.hi == span.hi)
-            if strictly_inside && !has_rets[j] && kept_lens[j] >= 3u64 && !is_inits[j] && !is_cli_parses[j] {
+            // If `span`'s header lands strictly inside `other` (`other.lo < span.lo <= other.hi < span.hi`),
+            // then `span` is a bottom-tested outer-loop latch or BCE-guard bailout around `other`,
+            // NOT an innermost compute loop.
+            let is_outer_latch_of_other = other.lo < span.lo
+                && span.lo <= other.hi
+                && span.hi > other.hi
+                && is_valid_bottom_tested_outer_tail(func.insns, arch, other.lo, other.hi, span.hi)
+            if (strictly_inside || is_outer_latch_of_other)
+                && !has_rets[j]
+                && kept_lens[j] >= 3u64
+                && !is_inits[j]
+                && !is_cli_parses[j] {
                 encloses_valid_inner = true
                 break
             }
@@ -729,19 +1047,27 @@ fn extract_hot_region(func: FuncBlock, arch: Arch, is_main_fn: bool) -> Extracte
         if !is_inits[i] {
             score += 10000u64
         }
-        if span.cond_backedge {
+        if has_cond_latch[i] {
             score += 3000u64
         }
         if call_counts[i] == 0u64 {
             score += 2500u64
+        } else if call_counts[i] == mem_libcall_counts[i] {
+            // Timed loops lowered to `memset`/`memcpy`/`memmove` are real timed work; do not let
+            // an unrelated post-timing load-only checksum loop mask them.
+            score += 2600u64
         } else if call_counts[i] <= 2u64 {
             score += 1000u64
         }
         if kept_lens[i] >= 4u64 {
             score += 1000u64
         }
-        // Slight preference for later loops in main if scores are close (init comes before compute)
-        if is_main_fn && !is_inits[i] && !is_cli_parses[i] && !encloses_valid_inner {
+        // Prefer vectorized SIMD inner loops over scalar outer-shortcut loops when both are nested
+        if simd_counts[i] > 0u64 && !is_inits[i] && !is_cli_parses[i] && !encloses_valid_inner {
+            score += 200u64
+        }
+        // Slight preference for later loops (init/checked-fallback comes before BCE-hoisted fast loop)
+        if !is_inits[i] && !is_cli_parses[i] && !encloses_valid_inner {
             score += i * 5u64
         }
         if score >= best_score {
@@ -814,11 +1140,13 @@ pub fn select_c_kernel(blocks: List[FuncBlock], arch: Arch) -> Result[(Extracted
     Ok((extract_hot_region(blocks[0u64], arch, true), false))
 }
 
-/// Selects the hot kernel function/loop from Hirsel x86-64 disassembly using DWARF subprogram ranges.
-pub fn select_hirsel_x64_kernel(
+/// Selects the hot kernel function/loop from a native Hirsel ELF disassembly (x86-64 or AArch64)
+/// using DWARF subprogram ranges (`local/vein@1/`).
+pub fn select_hirsel_native_kernel(
     blocks: List[FuncBlock],
     dwarf_funcs: List[(String, u64, u64)],
     prefer_helper: bool,
+    arch: Arch,
 ) -> Result[ExtractedKernel, String] {
     // Flatten all disassembled instructions
     let mut all_insns: List[Insn] = list.new()
@@ -828,7 +1156,7 @@ pub fn select_hirsel_x64_kernel(
         }
     }
     if list.is_empty(all_insns) {
-        return Error(string.from("Hirsel x86-64 disassembly is empty"))
+        return Error("Hirsel \(arch_label(arch)) disassembly is empty")
     }
     // Build FuncBlocks for every `local/vein@1/` DWARF function
     let mut user_funcs: List[FuncBlock] = list.new()
@@ -848,12 +1176,12 @@ pub fn select_hirsel_x64_kernel(
         }
     }
     if list.is_empty(user_funcs) {
-        return Error(string.from("no local/vein@1/ DWARF functions found in Hirsel x86-64 binary"))
+        return Error("no local/vein@1/ DWARF functions found in Hirsel \(arch_label(arch)) binary")
     }
     // Priority 1: `local/vein@1/main/kernel` if it actually emitted code (was not inlined)
     for f in user_funcs {
         if string.ends_with(f.name, "/kernel") {
-            return Ok(extract_hot_region(f, X86_64, false))
+            return Ok(extract_hot_region(f, arch, false))
         }
     }
     // Priority 2: if C used a non-main helper, look for a non-main user helper with a loop
@@ -864,7 +1192,7 @@ pub fn select_hirsel_x64_kernel(
             if string.ends_with(f.name, "/main") {
                 continue
             }
-            let has_loop = !list.is_empty(find_loops(f.insns, X86_64))
+            let has_loop = !list.is_empty(find_loops(f.insns, arch))
             let sc = list.len(f.insns) + (if has_loop { 1000u64 } else { 0u64 })
             if sc > best_score {
                 best_score = sc
@@ -873,17 +1201,26 @@ pub fn select_hirsel_x64_kernel(
         }
         if let Some(h) = best_h {
             if best_score >= 1000u64 {
-                return Ok(extract_hot_region(h, X86_64, false))
+                return Ok(extract_hot_region(h, arch, false))
             }
         }
     }
     // Priority 3: `local/vein@1/main/main` (extracts its dynamic-bound hot compute loop!)
     for f in user_funcs {
         if string.ends_with(f.name, "/main") {
-            return Ok(extract_hot_region(f, X86_64, true))
+            return Ok(extract_hot_region(f, arch, true))
         }
     }
-    Ok(extract_hot_region(user_funcs[0u64], X86_64, true))
+    Ok(extract_hot_region(user_funcs[0u64], arch, true))
+}
+
+/// Selects the hot kernel function/loop from Hirsel x86-64 disassembly using DWARF subprogram ranges.
+pub fn select_hirsel_x64_kernel(
+    blocks: List[FuncBlock],
+    dwarf_funcs: List[(String, u64, u64)],
+    prefer_helper: bool,
+) -> Result[ExtractedKernel, String] {
+    select_hirsel_native_kernel(blocks, dwarf_funcs, prefer_helper, X86_64)
 }
 
 // ---- Hirsel AArch64 .o Function Discovery -------------------------------------------------
@@ -1112,6 +1449,10 @@ fn is_nop_or_marker(m: String) -> bool {
         || m == "paciasp"
         || m == "autiasp"
         || m == "hint"
+        || m == "udf"
+        || m == "ud2"
+        || m == "brk"
+        || m == "hlt"
 }
 
 fn is_x86_prologue_epilogue(m: String, ops: String) -> bool {
@@ -1165,21 +1506,70 @@ fn is_x86_simd(m: String, ops: String) -> bool {
     false
 }
 
+fn is_arm64_scalable_simd(m: String, ops: String) -> bool {
+    // SVE scalable vector registers (`z0.s`..`z31.d`), predicates (`p0/z`..`p15/m`), or SVE loop ops
+    if string.contains(ops, "z0.")
+        || string.contains(ops, "z1.")
+        || string.contains(ops, "z2.")
+        || string.contains(ops, "z3.")
+        || string.contains(ops, "z4.")
+        || string.contains(ops, "z5.")
+        || string.contains(ops, "z6.")
+        || string.contains(ops, "z7.")
+        || string.contains(ops, "z8.")
+        || string.contains(ops, "z16.")
+        || string.contains(ops, "z17.")
+        || string.contains(ops, "z18.")
+        || string.contains(ops, "z19.")
+        || string.contains(ops, "z20.")
+        || string.contains(ops, "z24.")
+        || string.contains(ops, "z31.")
+        || string.contains(ops, "{ z")
+        || string.contains(ops, "{z")
+        || string.contains(ops, "p0/")
+        || string.contains(ops, "p1/")
+        || string.contains(ops, "p2/")
+        || string.contains(ops, "p3/") {
+        return true
+    }
+    m == "incb"
+        || m == "inch"
+        || m == "incw"
+        || m == "incd"
+        || m == "cntb"
+        || m == "cnth"
+        || m == "cntw"
+        || m == "cntd"
+        || m == "whilelo"
+        || m == "whilelt"
+        || m == "whilels"
+        || m == "whilele"
+        || m == "ptrue"
+        || m == "rdvl"
+        || string.starts_with(m, "ld1b")
+        || string.starts_with(m, "ld1h")
+        || string.starts_with(m, "ld1w")
+        || string.starts_with(m, "ld1d")
+        || string.starts_with(m, "st1b")
+        || string.starts_with(m, "st1h")
+        || string.starts_with(m, "st1w")
+        || string.starts_with(m, "st1d")
+}
+
 fn is_arm64_simd(m: String, ops: String) -> bool {
-    string.contains(ops, ".16b")
+    if is_arm64_scalable_simd(m, ops) {
+        return true
+    }
+    let is_q_vec_mem = (m == "ldr" || m == "str" || m == "ldp" || m == "stp" || m == "ldur" || m == "stur")
+        && (string.starts_with(ops, "q") || string.contains(ops, ", q"))
+    is_q_vec_mem
+        || string.contains(ops, ".16b")
         || string.contains(ops, ".8b")
         || string.contains(ops, ".8h")
         || string.contains(ops, ".4h")
         || string.contains(ops, ".4s")
         || string.contains(ops, ".2s")
         || string.contains(ops, ".2d")
-        || string.contains(ops, "z0.")
-        || string.contains(ops, "z1.")
-        || string.contains(ops, "z2.")
-        || string.contains(ops, "z3.")
-        || string.contains(ops, "z4.")
-        || string.contains(ops, "p0/")
-        || string.contains(ops, "p1/")
         || string.starts_with(m, "ld1")
         || string.starts_with(m, "st1")
         || m == "addv"
@@ -1197,6 +1587,83 @@ fn is_arm64_simd(m: String, ops: String) -> bool {
         || m == "sqxtun2"
         || m == "xtn"
         || m == "xtn2"
+}
+
+fn split_last_top_level_comma(ops: String) -> Option[(String, String)] {
+    let raw = string.as_bytes(ops)
+    let mut depth = 0u64
+    let mut last_comma: Option[u64] = None
+    for i in 0u64 .. list.len(raw) {
+        let b = raw[i]
+        if b == 40u8 {
+            depth += 1u64
+        } else if b == 41u8 && depth > 0u64 {
+            depth -= 1u64
+        } else if b == 44u8 && depth == 0u64 {
+            last_comma = Some(i)
+        }
+    }
+    let Some(pos) = last_comma else {
+        return None
+    }
+    let head = string.from(string.trim(string.slice(ops, 0u64, pos)))
+    let tail = string.from(string.trim(string.slice(ops, pos + 1u64, list.len(raw))))
+    Some((head, tail))
+}
+
+fn is_x86_nonstack_mem(m: String, ops: String) -> (bool, bool) {
+    if is_x86_prologue_epilogue(m, ops)
+        || is_x86_spill_reload(m, ops)
+        || string.starts_with(m, "lea")
+        || string.starts_with(m, "prefetch")
+        || string.contains(ops, "(%rip)")
+        || !string.contains(ops, "(") {
+        return (false, false)
+    }
+    if let Some((src, dst)) = split_last_top_level_comma(ops) {
+        let src_mem = string.contains(src, "(")
+        let dst_mem = string.contains(dst, "(")
+        if dst_mem {
+            let is_pure_store = string.starts_with(m, "mov")
+                || string.starts_with(m, "vmov")
+                || string.starts_with(m, "set")
+                || string.starts_with(m, "stos")
+            return (!is_pure_store, true)
+        }
+        if src_mem {
+            return (true, false)
+        }
+    }
+    // Single-operand memory op (e.g. `incq (%rax)`, `decq (%rax)`, `notq (%rax)`)
+    let is_rmw = string.starts_with(m, "inc")
+        || string.starts_with(m, "dec")
+        || string.starts_with(m, "neg")
+        || string.starts_with(m, "not")
+    (true, is_rmw)
+}
+
+fn is_arm64_nonstack_mem(m: String, ops: String) -> (bool, bool) {
+    if is_arm64_prologue_epilogue(m, ops)
+        || is_arm64_spill_reload(m, ops)
+        || m == "prfm"
+        || !string.contains(ops, "[") {
+        return (false, false)
+    }
+    if string.starts_with(m, "ldadd")
+        || string.starts_with(m, "ldclr")
+        || string.starts_with(m, "ldset")
+        || string.starts_with(m, "ldeor")
+        || string.starts_with(m, "swp")
+        || string.starts_with(m, "cas") {
+        return (true, true)
+    }
+    if string.starts_with(m, "ld") {
+        return (true, false)
+    }
+    if string.starts_with(m, "st") {
+        return (false, true)
+    }
+    (false, false)
 }
 
 fn is_x86_isel_special(m: String) -> bool {
@@ -1439,6 +1906,13 @@ pub fn sanitize_and_count(insns: List[Insn], arch: Arch) -> (String, StaticCount
                 if is_x86_isel_special(m) {
                     c.isel_special_ops += 1u64
                 }
+                let (is_ld, is_st) = is_x86_nonstack_mem(m, ops)
+                if is_ld {
+                    c.mem_loads += 1u64
+                }
+                if is_st {
+                    c.mem_stores += 1u64
+                }
             },
             Aarch64 => {
                 if is_arm64_spill_reload(m, ops) {
@@ -1447,8 +1921,18 @@ pub fn sanitize_and_count(insns: List[Insn], arch: Arch) -> (String, StaticCount
                 if is_arm64_simd(m, ops) {
                     c.simd_ops += 1u64
                 }
+                if is_arm64_scalable_simd(m, ops) {
+                    c.scalable_simd_ops += 1u64
+                }
                 if is_arm64_isel_special(m) {
                     c.isel_special_ops += 1u64
+                }
+                let (is_ld, is_st) = is_arm64_nonstack_mem(m, ops)
+                if is_ld {
+                    c.mem_loads += 1u64
+                }
+                if is_st {
+                    c.mem_stores += 1u64
                 }
             },
         }
@@ -1460,6 +1944,9 @@ pub fn sanitize_and_count(insns: List[Insn], arch: Arch) -> (String, StaticCount
             let sym = match ins.reloc {
                 Some(r) => clone(r),
                 None => clone(ins.operands),
+            }
+            if is_mem_libcall_name(sym) {
+                c.mem_libcalls += 1u64
             }
             if is_runtime_symbol_name(sym)
                 || m == "blr"
