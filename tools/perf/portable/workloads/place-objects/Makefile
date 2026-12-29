@@ -53,7 +53,7 @@ stage small full:
 	    -p RuntimeMaxSec=1700 -p TimeoutStopSec=15 --setenv=HOME="$$HOME" \
 	    --setenv=HIRSEL_CACHE_DIR="$$HOME/.cache/hirsel" \
 	    -- bwrap --ro-bind /usr /usr --symlink usr/bin /bin --symlink usr/lib /lib --symlink usr/lib64 /lib64 --ro-bind /etc /etc \
-	    --ro-bind "$$(dirname "$(HIRSEL)")" /kit --ro-bind "$(BUILD)" /build \
+	    --ro-bind "$$(dirname "$$(readlink -f "$(HIRSEL)")")" /kit --ro-bind "$(BUILD)" /build \
 	    --ro-bind "$(SOURCE)Makefile" /Makefile --bind "$$HOME/.cache/hirsel" "$$HOME/.cache/hirsel" \
 	    --ro-bind /sys /sys --bind /sys/fs/cgroup /sys/fs/cgroup --dev /dev --tmpfs /tmp --chdir /job --unshare-user --uid 0 --gid 0 --cap-drop ALL --unshare-net \
 	    --bind "$$job" /job --unshare-pid --proc /proc --die-with-parent -- \
@@ -165,7 +165,10 @@ inside:
 	                [[ -r "$$proc/cmdline" ]] || continue
 	                grep -azqF -- "$$birth" "$$proc/cmdline" || continue
 	                pid="$${proc##*/}"
-	                [[ "/sys/fs/cgroup$$(cut -d: -f3 "/proc/$$pid/cgroup")" == "$$p/host-"* ]] || continue
+	                [[ "/sys/fs/cgroup$$(cut -d: -f3 "/proc/$$pid/cgroup")" == "$$host_group/"* ]] || continue
+	                name=$$(ps -o comm= -p "$$pid") || continue
+	                [[ -n $$name && $$name != host-run && $$name != platform_main ]] || continue
+	                [[ $$(basename "$$(readlink "$$proc/cwd")") == "$$birth" ]] || continue
 	                target="$$pid"
 	                break
 	            done
@@ -173,6 +176,7 @@ inside:
 	            /usr/bin/kill -KILL "$$target"
 	            echo ok >&4 ;;
 	        restart)
+	            [[ $$(ps -o comm= -p "$$launcher") == host-run ]]
 	            /usr/bin/kill -TERM "$$launcher" || true
 	            wait "$$launcher" || true
 	            start

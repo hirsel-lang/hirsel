@@ -30,10 +30,14 @@ answer on the other host, calls that cannot be opened count as
 `unopened_after_host_loss` and as nothing else. Every other call that cannot be
 opened counts as unsent. When the App answers that it is changing versions and
 that the call was not applied, the caller sends the same request ID again until
-the call is one second old. `retries` counts those attempts, and the answer time
-covers all of them. An answer must carry the requested number and an allowed version.
-Each case reads back every acknowledged ID for that installation in blocks of
-128. A second execution appends the value again and is visible in the readback.
+the call is one second old. If the CLI reports an uncertain outcome and explicitly
+offers to read it, the caller repeats the exact command on the same host with
+the same request ID, within that same deadline. `retries` counts both kinds
+of attempts, and the answer time covers all of them. An answer must carry the requested number and an allowed version.
+Each case reads back the installation in blocks of 128. It checks every
+acknowledged ID and records whether each opened write that lacked an answer
+is present in `unacknowledged_readback`. Presence never counts as an answer.
+A second execution appends the value again and is visible in the readback.
 A failed readback invalidates the case even when both mismatch counts are zero.
 
 Every new installation and update is one `hirsel deploy FILE.hpkg --as NAME`

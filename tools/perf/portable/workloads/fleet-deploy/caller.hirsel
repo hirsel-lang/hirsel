@@ -4,6 +4,7 @@ type Caller {
     version: u64,
     next: u64,
     ack: List[u64],
+    unanswered: List[u64],
 }
 
 pub type Call {
@@ -20,11 +21,12 @@ pub type Call {
 pub type Audit {
     missing: List[u64],
     doubled: List[u64],
+    outcomes: List[(u64, bool)],
     error: String,
 }
 
 fn caller(app: String, node: u64) -> Caller {
-    Caller(app: clone(app), node, version: 0, next: 1, ack: list.new())
+    Caller(app: clone(app), node, version: 0, next: 1, ack: list.new(), unanswered: list.new())
 }
 
 fn answer(body: String, id: u64) -> Option[u64] {
@@ -80,6 +82,15 @@ fn changing(reply: Reply) -> bool {
         )
 }
 
+// Only the saved, recovered call permits an outcome lookup with this ID on this operator.
+fn outcome_available(reply: Reply, id: u64) -> bool {
+    let request = request_id(1000000 + id)
+    reply.status == 75
+        && string.contains(
+            reply.problem, "run the same command with --request-id \(request) to read the outcome",
+        )
+}
+
 fn send(rt: Runtime, mut client: Caller) -> Call waits {
     let start = host.mono_ns(rt.c)
     let node = client.node
@@ -87,7 +98,13 @@ fn send(rt: Runtime, mut client: Caller) -> Call waits {
     client.next += 1
     let mut retries = 0u64
     let mut reply = write_row(rt, client.app, node, id)
-    while changing(reply) && host.mono_ns(rt.c) - start < CALL_LIMIT_NS {
+    let mut recovering = false
+    while reply.status != 0 && host.mono_ns(rt.c) - start < CALL_LIMIT_NS {
+        if outcome_available(reply, id) {
+            recovering = true
+        } else if !changing(reply) {
+            break
+        }
         retries += 1
         reply = write_row(rt, client.app, node, id)
     }
@@ -99,12 +116,16 @@ fn send(rt: Runtime, mut client: Caller) -> Call waits {
         }
     }
     let wrong = reply.status == 0
+    let sent = wrong || recovering || string.starts_with(reply.problem, "operation ")
+    if sent {
+        list.push(mut client.unanswered, id)
+    }
     Call(
         start,
         end,
         node,
         version: 0,
-        sent: wrong || string.starts_with(reply.problem, "operation "),
+        sent,
         wrong,
         retries,
         error: if wrong {
@@ -115,7 +136,7 @@ fn send(rt: Runtime, mut client: Caller) -> Call waits {
     )
 }
 
-fn verify_block(body: String, start: u64, ack: List[u64], mut audit: Audit) -> Result[(), String] {
+fn verify_block(body: String, start: u64, client: Caller, mut audit: Audit) -> Result[(), String] {
     region r {
         let doc = std.json.parse(r, body) ?=> |_| "invalid readback JSON"
         if field(body, "/tag") != "Cut"
@@ -150,17 +171,21 @@ fn verify_block(body: String, start: u64, ack: List[u64], mut audit: Audit) -> R
             }
             map.insert(mut stored, id, string.from(text))
         }
-        for id in ack {
+        for id in client.ack {
+            if id >= start && id < start + 128 && !map.contains(stored, id) {
+                list.push(mut audit.missing, id)
+            }
+        }
+        for id in client.unanswered {
             if id >= start && id < start + 128 {
-                if let Some(text) = map.get(stored, id) {
-                    if text == "r\(id);r\(id);" {
-                        list.push(mut audit.doubled, id)
-                    } else if text != "r\(id);" {
-                        return Error("corrupt value for write \(id): \(text)")
-                    }
-                } else {
-                    list.push(mut audit.missing, id)
-                }
+                list.push(mut audit.outcomes, (id, map.contains(stored, id)))
+            }
+        }
+        for (id, text) in stored {
+            if text == "r\(id);r\(id);" {
+                list.push(mut audit.doubled, id)
+            } else if text != "r\(id);" {
+                return Error("corrupt value for write \(id): \(text)")
             }
         }
     }
@@ -188,7 +213,7 @@ fn readback(rt: Runtime, client: Caller, mut audit: Audit) -> Result[(), String]
             8,
         )
         check(reply)?
-        verify_block(reply.body, start, client.ack, mut audit)?
+        verify_block(reply.body, start, client, mut audit)?
         start += 128
     }
     Ok(())
