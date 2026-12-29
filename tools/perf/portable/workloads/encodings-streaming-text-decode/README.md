@@ -1,9 +1,9 @@
 # Streaming text decoding
 
 The driver calls the unmodified [Hirsel decoder](hirsel/text.hirsel) from
-[hirsel-lang/encodings at 20f2f5f4](https://github.com/hirsel-lang/encodings/blob/20f2f5f42fd341a2932ebc0bfa9726d80bd2049e/text.hirsel)
+[hirsel-lang/encodings at 2ebe4b6d](https://github.com/hirsel-lang/encodings/blob/2ebe4b6dd783e4b5de270d8eafe5f74c5796c2b8/text.hirsel)
 under its [MIT license](LICENSE). Its SHA-256 is
-`117307072bfa936c6921ccde9be3fde0d11f44ed4daafecf2bbe6076be3982b0`.
+`b52145df53b345638bafb08e40a33659adc38ba6ac2d4113c1f15ea50f79b5fb`.
 The [peer](peer.rs) uses [encoding_rs 0.8.44](https://github.com/hsivonen/encoding_rs/tree/8e8556af3cf976392b993a9dbe07456a5ef58469).
 The [Makefile](Makefile) fetches that commit and checks the five dependency archives
 against [crates.sha256](crates.sha256). It compiles the library with its default
@@ -67,22 +67,25 @@ bytes and accumulated guard across engines.
 ## Admission run
 
 [Raw samples](measurements.tsv) were collected on an Intel Core i9-13900,
-logical CPU 10, with Hirsel `243a7f4e4a1d802670a5996f8b933bb875595ead`
+logical CPU 14, with Hirsel `243a7f4e4a1d802670a5996f8b933bb875595ead`
 and rustc 1.93.1. After warming each executable once per row, the order was
 Hirsel, encoding_rs, Hirsel, encoding_rs. Each cell gives the two-run mean
 per raw byte, Hirsel first and encoding_rs second. These are short paired
 measurements. The UTF-8 one-shot result includes Rust's borrowed return path.
+Before the decoder read UTF-16 in blocks of eight units and single bytes from a
+table, the UTF-16 rows took 1.74 to 2.11 times the peer's cycles and the
+Windows-1252 rows 1.78 to 1.85 times.
 
 | Row | ns/B | Instructions/B | Cycles/B |
 | --- | ---: | ---: | ---: |
-| utf8-once | 1.0825 / 0.0418 | 4.1804 / 0.5105 | 5.7041 / 0.2297 |
-| utf8-stream | 1.7022 / 2.7964 | 13.7602 / 16.4763 | 9.3395 / 15.5596 |
-| utf16le-once | 4.1149 / 1.9500 | 32.1956 / 12.9337 | 22.9412 / 10.8599 |
-| utf16le-stream | 5.4382 / 3.1270 | 46.8464 / 23.1671 | 30.3314 / 17.4145 |
-| utf16be-once | 4.4082 / 2.1450 | 33.3770 / 12.9274 | 23.8787 / 11.5123 |
-| utf16be-stream | 5.6917 / 3.1835 | 47.9604 / 23.1579 | 31.2917 / 17.6694 |
-| windows1252-once | 7.2796 / 3.9513 | 55.3870 / 34.7675 | 40.4796 / 21.9203 |
-| windows1252-stream | 8.4838 / 4.7708 | 68.3824 / 41.4303 | 47.1158 / 26.4075 |
+| utf8-once | 1.3737 / 0.0800 | 4.1803 / 0.5105 | 5.8280 / 0.3075 |
+| utf8-stream | 2.9999 / 4.9839 | 13.7602 / 16.4740 | 9.4003 / 15.5439 |
+| utf16le-once | 3.6734 / 3.3117 | 16.0939 / 12.9335 | 11.7763 / 10.7172 |
+| utf16le-stream | 4.7591 / 4.2363 | 33.5661 / 23.1671 | 18.3066 / 17.0338 |
+| utf16be-once | 2.9436 / 2.8695 | 16.2698 / 12.9273 | 12.0095 / 11.4560 |
+| utf16be-stream | 5.2954 / 5.4001 | 33.8288 / 23.1578 | 18.5957 / 17.5153 |
+| windows1252-once | 5.4878 / 7.0784 | 32.6482 / 34.7674 | 17.0627 / 21.8223 |
+| windows1252-stream | 6.1928 / 7.6818 | 41.4723 / 41.4302 | 21.6507 / 26.4361 |
 
 For an individual sample, run the following in the setup directory after
 `make check`. Use a new sample name for each invocation and select a free
@@ -91,7 +94,7 @@ P-core. The two FIFOs delimit the counted section. All 32 samples had
 both `cpu_atom` events. Every row matched on units, passes and guard.
 
 ```bash
-cpu=10 engine=hirsel row=utf16le-stream sample=one
+cpu=14 engine=hirsel row=utf16le-stream sample=one
 mkdir "$sample" && mkfifo "$sample/perf.ctl" "$sample/perf.ack"
 taskset -c "$cpu" perf stat -D -1 --control="fifo:$sample/perf.ctl,$sample/perf.ack" \
   --no-big-num -x ';' -o "$sample/counts" -e cycles:u,instructions:u \
@@ -99,6 +102,9 @@ taskset -c "$cpu" perf stat -D -1 --control="fifo:$sample/perf.ctl,$sample/perf.
 ```
 
 ## Sampled compiler issue
+
+These samples are from the earlier decoder at `20f2f5f4`, which stored one byte
+at a time into a 2,048-byte stage. The current decoder stores whole blocks.
 
 Two separate `perf record -e cpu_core/cycles/u -c 200003` captures of
 `hirsel utf16le-stream 64` retained 3,319 and 3,446 samples and lost none.
@@ -109,7 +115,7 @@ The compiler placed `decode_utf16_span` at file offset `0x161a0` with 4,531
 code bytes and a 2,544-byte frame. Its range contained 1,762 and 1,856 samples.
 Compiler remarks included `spill_hoist_no_saving` and `sel_place_unfolded_offset`.
 The duplicate range check is visible in the instructions for the ASCII store
-at [text.hirsel line 469](hirsel/text.hirsel#L469).
+at [text.hirsel line 469](https://github.com/hirsel-lang/encodings/blob/20f2f5f42fd341a2932ebc0bfa9726d80bd2049e/text.hirsel#L469).
 
 ```asm
 167a2  mov -0x928(%rbp),%r8
