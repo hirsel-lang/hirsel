@@ -57,19 +57,32 @@ fn window_want_eq(a: WindowWant, b: WindowWant) -> bool noalloc {
     a.calls == b.calls && a.byte_count == b.byte_count && a.head_bytes == b.head_bytes
 }
 
+pub type ConnectionEpoch: plain + codec + key + ordered + shareable + send + cross {
+    n: u64,
+}
+
+const NO_CONNECTION: ConnectionEpoch = ConnectionEpoch(n: 0u64)
+
+pub fn next_connection_epoch(last: ConnectionEpoch) -> ConnectionEpoch noalloc {
+    ConnectionEpoch(n: last.n + 1u64)
+}
+
 type ReleasedCall: send {
-    epoch: u64,
+    epoch: ConnectionEpoch,
     sequence: u64,
     byte_count: u32,
     reply_max: u32,
     whole: bool,
 }
 
-type CreditRelease: send = CallReleased(ReleasedCall) | ScratchReleased(u64, u64) | CreditLeft(u64)
+type CreditRelease: send =
+    CallReleased(ReleasedCall)
+    | ScratchReleased(ConnectionEpoch, u64)
+    | CreditLeft(ConnectionEpoch)
 
 resource type WireScratch: send {
     to: Sender[CreditRelease],
-    epoch: u64,
+    epoch: ConnectionEpoch,
     byte_count: u64,
 } drop(scratch) {
     // try_send-drop-ok: capacity is reserved for every outstanding return
@@ -80,7 +93,7 @@ resource type WireScratch: send {
 resource type CreditPart: send {
     request: prof.Word,
     to: Sender[CreditRelease],
-    epoch: u64,
+    epoch: ConnectionEpoch,
     sequence: u64,
     byte_count: u32,
     reply_max: u32,
@@ -134,7 +147,7 @@ pub opaque type CreditParts: send {
 
 fn credit_parts(
     to: Sender[CreditRelease],
-    epoch: u64,
+    epoch: ConnectionEpoch,
     sequence: u64,
     size: u64,
     maximum: u64,
@@ -373,12 +386,12 @@ type PlaceCredit: send {
     worker: Option[(u64, core.Client[WorkerEvent])],
     requests: Deque[LeaseCommand],
     request_index: Option[Box[LeaseIndex]],
-    peers: SeatTable[u64, CreditPeer],
+    peers: SeatTable[ConnectionEpoch, CreditPeer],
     // Live peers in join order. A departed epoch stays until departures are half the list.
-    orders: List[u64],
+    orders: List[ConnectionEpoch],
     departed: u64,
-    head_waiting: Deque[(u64, u64)],
-    plain_waiting: Deque[(u64, u64)],
+    head_waiting: Deque[(u64, ConnectionEpoch)],
+    plain_waiting: Deque[(u64, ConnectionEpoch)],
     waiters: u64,
     callers: SeatTable[Arc[Bytes], u64],
     demand: CreditAmount,
@@ -389,11 +402,11 @@ type PlaceCredit: send {
     backing: u64,
     session_max: u64,
     scratch: u64,
-    reader_scratch: SeatTable[u64, u64],
+    reader_scratch: SeatTable[ConnectionEpoch, u64],
     live_count: u64,
-    next_epoch: u64,
+    last_epoch: ConnectionEpoch,
     next_wait: u64,
-    reclaiming_head: u64,
+    reclaiming_head: ConnectionEpoch,
     scanned: u64,
     floor_item: CreditAmount,
     floor_cap: u64,
@@ -402,9 +415,9 @@ type PlaceCredit: send {
     floors: u64,
     floor_backing: u64,
     floor_callers: SeatTable[Arc[Bytes], u64],
-    floor_queue: List[u64],
+    floor_queue: List[ConnectionEpoch],
     floor_waiting: u64,
-    floor_idle: Deque[(u64, u64, u64)],
+    floor_idle: Deque[(u64, u64, ConnectionEpoch)],
     floor_now: u64,
     floor_raise: bool,
     floor_refresh: bool,
@@ -437,9 +450,9 @@ fn place_credit(
         scratch: 0u64,
         reader_scratch: seat_table(),
         live_count: 0u64,
-        next_epoch: 0u64,
+        last_epoch: NO_CONNECTION,
         next_wait: 0u64,
-        reclaiming_head: 0u64,
+        reclaiming_head: NO_CONNECTION,
         scanned: 0u64,
         floor_item: NO_CREDIT,
         floor_cap: 0u64,
@@ -472,14 +485,14 @@ fn credit_floor_setup(mut book: PlaceCredit, maximum: u64, pool: u64, idle_ns: u
     book.floor_idle_ns = idle_ns
 }
 
-fn wire_scratch_held(book: PlaceCredit, epoch: u64) -> u64 noalloc {
+fn wire_scratch_held(book: PlaceCredit, epoch: ConnectionEpoch) -> u64 noalloc {
     match seat_value(book.reader_scratch, epoch) {
         Some(n) => n,
         None => 0u64
     }
 }
 
-fn wire_scratch_room(book: PlaceCredit, epoch: u64) -> u64 noalloc {
+fn wire_scratch_room(book: PlaceCredit, epoch: ConnectionEpoch) -> u64 noalloc {
     let active = match seat_value(book.peers, epoch) {
         Some(peer) => peer.backing,
         None => 0u64,
@@ -490,13 +503,13 @@ fn wire_scratch_room(book: PlaceCredit, epoch: u64) -> u64 noalloc {
     )
 }
 
-fn wire_scratch_add(mut book: PlaceCredit, epoch: u64, amount: u64) {
+fn wire_scratch_add(mut book: PlaceCredit, epoch: ConnectionEpoch, amount: u64) {
     let used = wire_scratch_held(book, epoch)
     book.scratch += amount
     seat_store(mut book.reader_scratch, epoch, used + amount)
 }
 
-fn wire_scratch_release(mut book: PlaceCredit, epoch: u64, amount: u64) {
+fn wire_scratch_release(mut book: PlaceCredit, epoch: ConnectionEpoch, amount: u64) {
     let rest = wire_scratch_held(book, epoch) - amount
     book.scratch -= amount
     if rest == 0u64 {
@@ -511,12 +524,12 @@ fn credit_join(
     take caller: Bytes,
     want: WindowWant,
     take reply_bounds: List[u64],
-) -> u64 {
+) -> ConnectionEpoch {
     book.live_count += 1u64
-    book.next_epoch += 1u64
+    book.last_epoch = next_connection_epoch(book.last_epoch)
     book.next_wait += 1u64
     let opened_at = book.next_wait
-    let epoch = book.next_epoch
+    let epoch = book.last_epoch
     reserve_seat_entry(mut book.orders)
     list.push(mut book.orders, epoch)
     let maximum = reply_slots_max(reply_bounds)
@@ -572,7 +585,7 @@ fn credit_price_slot_at(mut book: PlaceCredit, i: u64, slot_index: u32) -> u64 n
     maximum
 }
 
-fn credit_price_slot(mut book: PlaceCredit, epoch: u64, slot_index: u32) -> u64 {
+fn credit_price_slot(mut book: PlaceCredit, epoch: ConnectionEpoch, slot_index: u32) -> u64 {
     let i = option.unwrap(seat_position(book.peers, epoch))
     credit_price_slot_at(mut book, i, slot_index)
 }
@@ -605,7 +618,7 @@ fn credit_demand_fits(book: PlaceCredit) -> bool noalloc {
 
 fn credit_change_demand(
     mut book: PlaceCredit,
-    epoch: u64,
+    epoch: ConnectionEpoch,
     before: CreditAmount,
     after: CreditAmount,
 ) -> bool {
@@ -625,7 +638,7 @@ fn credit_change_demand(
     false
 }
 
-fn credit_set_share(mut book: PlaceCredit, epoch: u64, share: CreditAmount) {
+fn credit_set_share(mut book: PlaceCredit, epoch: ConnectionEpoch, share: CreditAmount) {
     let floor = book.floor_item
     let _ = seat_change(
         mut book.peers,
@@ -647,7 +660,9 @@ fn credit_divide(mut book: PlaceCredit) {
 
 fn credit_divide_callers(mut book: PlaceCredit, per_caller: u64) {
     let mut index: Map[Arc[Bytes], u64] = map.new()
-    let mut peers: List[(u64, List[u64])] = list.with_capacity(book.live_count)
+    let mut peers: List[
+        (ConnectionEpoch, List[ConnectionEpoch]),
+    ] = list.with_capacity(book.live_count)
     let mut wants_calls: List[u64] = list.with_capacity(book.live_count)
     let mut wants_bytes: List[u64] = list.with_capacity(book.live_count)
     for epoch in book.orders {
@@ -750,14 +765,17 @@ fn credit_wait_status_at(book: PlaceCredit, i: u64) -> (bool, bool, Option[u64],
     )
 }
 
-fn credit_wait_status(book: PlaceCredit, epoch: u64) -> (bool, bool, Option[u64], bool) {
+fn credit_wait_status(
+    book: PlaceCredit,
+    epoch: ConnectionEpoch,
+) -> (bool, bool, Option[u64], bool) {
     match seat_position(book.peers, epoch) {
         Some(i) => credit_wait_status_at(book, i),
         None => (false, false, None, false),
     }
 }
 
-fn credit_mark_waiting_at(mut book: PlaceCredit, i: u64, epoch: u64) {
+fn credit_mark_waiting_at(mut book: PlaceCredit, i: u64, epoch: ConnectionEpoch) {
     let (waiting, needs_head, marked, was_head) = credit_wait_status_at(book, i)
     if let Some(_) = marked {
         if waiting && needs_head == was_head {
@@ -785,13 +803,13 @@ fn credit_mark_waiting_at(mut book: PlaceCredit, i: u64, epoch: u64) {
     }
 }
 
-fn credit_mark_waiting(mut book: PlaceCredit, epoch: u64) {
+fn credit_mark_waiting(mut book: PlaceCredit, epoch: ConnectionEpoch) {
     if let Some(i) = seat_position(book.peers, epoch) {
         credit_mark_waiting_at(mut book, i, epoch)
     }
 }
 
-fn credit_unmark(mut book: PlaceCredit, epoch: u64) {
+fn credit_unmark(mut book: PlaceCredit, epoch: ConnectionEpoch) {
     let _ = seat_change(
         mut book.peers,
         epoch,
@@ -804,9 +822,9 @@ fn credit_unmark(mut book: PlaceCredit, epoch: u64) {
 }
 
 fn credit_wait_position(
-    peers: SeatTable[u64, CreditPeer],
+    peers: SeatTable[ConnectionEpoch, CreditPeer],
     stamp: u64,
-    epoch: u64,
+    epoch: ConnectionEpoch,
 ) -> Option[u64] noalloc {
     let i = seat_position(peers, epoch)?
     if peers.rows[i].1.wait_since == Some(stamp) {
@@ -817,10 +835,10 @@ fn credit_wait_position(
 }
 
 fn credit_queue_front(
-    peers: SeatTable[u64, CreditPeer],
-    mut queue: Deque[(u64, u64)],
+    peers: SeatTable[ConnectionEpoch, CreditPeer],
+    mut queue: Deque[(u64, ConnectionEpoch)],
     mut scanned: u64,
-) -> Option[(u64, u64)] {
+) -> Option[(u64, ConnectionEpoch)] {
     while let Some((stamp, epoch)) = option.copied(deque.front(queue)) {
         scanned += 1u64
         if let Some(i) = credit_wait_position(peers, stamp, epoch) {
@@ -831,16 +849,19 @@ fn credit_queue_front(
     None
 }
 
-fn credit_oldest(mut book: PlaceCredit) -> Option[(u64, u64)] {
+fn credit_oldest(mut book: PlaceCredit) -> Option[(u64, ConnectionEpoch)] {
     match credit_queue_front(book.peers, mut book.head_waiting, mut book.scanned) {
         Some(front) => Some(front),
         None => credit_queue_front(book.peers, mut book.plain_waiting, mut book.scanned),
     }
 }
 
-fn credit_live_entries(mut book: PlaceCredit, take from: Deque[(u64, u64)]) -> Deque[(u64, u64)] {
+fn credit_live_entries(
+    mut book: PlaceCredit,
+    take from: Deque[(u64, ConnectionEpoch)],
+) -> Deque[(u64, ConnectionEpoch)] {
     let mut rest = take from
-    let mut kept: Deque[(u64, u64)] = deque.new()
+    let mut kept: Deque[(u64, ConnectionEpoch)] = deque.new()
     while let Some((stamp, epoch)) = deque.pop_front(mut rest) {
         book.scanned += 1u64
         if option.is_some(credit_wait_position(book.peers, stamp, epoch)) {
@@ -864,8 +885,8 @@ fn credit_compact_waiting(mut book: PlaceCredit) {
     book.plain_waiting = take live_plain
 }
 
-fn credit_raises(mut book: PlaceCredit) -> List[(u64, CallCredit)] {
-    let mut grants: List[(u64, CallCredit)] = list.new()
+fn credit_raises(mut book: PlaceCredit) -> List[(ConnectionEpoch, CallCredit)] {
+    let mut grants: List[(ConnectionEpoch, CallCredit)] = list.new()
     while let Some((i, epoch)) = credit_oldest(mut book) {
         let (by, charged) = {
             let peer = view book.peers.rows[i].1
@@ -949,7 +970,12 @@ fn credit_subtract(
     }
 }
 
-fn credit_finished(mut book: PlaceCredit, epoch: u64, amount: CreditAmount, maximum: u64) {
+fn credit_finished(
+    mut book: PlaceCredit,
+    epoch: ConnectionEpoch,
+    amount: CreditAmount,
+    maximum: u64,
+) {
     let Some(i) = seat_position(book.peers, epoch) else {
         return
     }
@@ -973,7 +999,7 @@ fn credit_finished(mut book: PlaceCredit, epoch: u64, amount: CreditAmount, maxi
     }
 }
 
-fn credit_leave(mut book: PlaceCredit, epoch: u64) {
+fn credit_leave(mut book: PlaceCredit, epoch: ConnectionEpoch) {
     if let (_, _, Some(_), _) = credit_wait_status(book, epoch) {
         credit_unmark(mut book, epoch)
     }
@@ -1050,7 +1076,7 @@ fn credit_floor_count(mut book: PlaceCredit, caller: Arc[Bytes], backing: u64, o
     }
 }
 
-fn credit_floor_set(mut book: PlaceCredit, epoch: u64, on: bool) {
+fn credit_floor_set(mut book: PlaceCredit, epoch: ConnectionEpoch, on: bool) {
     let fits = credit_demand_fits(book)
     let floor = book.floor_item
     let Some(
@@ -1093,7 +1119,7 @@ fn credit_floor_set(mut book: PlaceCredit, epoch: u64, on: bool) {
 fn credit_floor_admit(mut book: PlaceCredit) {
     while book.floors < book.floor_cap && book.floor_waiting != 0u64 {
         let queue = replace(mut book.floor_queue, list.new())
-        let mut kept: List[u64] = list.with_capacity(book.floor_waiting)
+        let mut kept: List[ConnectionEpoch] = list.with_capacity(book.floor_waiting)
         let mut chosen: Option[(u64, u64)] = None
         for epoch in queue {
             book.scanned += 1u64
@@ -1130,7 +1156,7 @@ fn credit_floor_admit(mut book: PlaceCredit) {
     }
 }
 
-fn credit_floor_touch_at(mut book: PlaceCredit, i: u64, epoch: u64) {
+fn credit_floor_touch_at(mut book: PlaceCredit, i: u64, epoch: ConnectionEpoch) {
     book.next_wait += 1u64
     let stamp = book.next_wait
     book.peers.rows[i].1.floor_touched = stamp
@@ -1156,20 +1182,20 @@ fn credit_floor_touch_at(mut book: PlaceCredit, i: u64, epoch: u64) {
     }
 }
 
-fn credit_floor_touch(mut book: PlaceCredit, epoch: u64) {
+fn credit_floor_touch(mut book: PlaceCredit, epoch: ConnectionEpoch) {
     if let Some(i) = seat_position(book.peers, epoch) {
         credit_floor_touch_at(mut book, i, epoch)
     }
 }
 
-fn credit_floor_current(book: PlaceCredit, stamp: u64, epoch: u64) -> bool noalloc {
+fn credit_floor_current(book: PlaceCredit, stamp: u64, epoch: ConnectionEpoch) -> bool noalloc {
     match seat_value(book.peers, epoch) {
         Some(peer) => peer.floor && peer.floor_touched == stamp,
         None => false,
     }
 }
 
-fn credit_floor_arrived_at(mut book: PlaceCredit, i: u64, epoch: u64, now: u64) {
+fn credit_floor_arrived_at(mut book: PlaceCredit, i: u64, epoch: ConnectionEpoch, now: u64) {
     if book.floor_cap == 0u64 {
         return
     }
@@ -1200,7 +1226,7 @@ fn credit_floor_arrived_at(mut book: PlaceCredit, i: u64, epoch: u64, now: u64) 
     credit_floor_sweep(mut book)
 }
 
-fn credit_floor_arrived(mut book: PlaceCredit, epoch: u64, now: u64) {
+fn credit_floor_arrived(mut book: PlaceCredit, epoch: ConnectionEpoch, now: u64) {
     if book.floor_cap == 0u64 {
         return
     }
@@ -1209,14 +1235,14 @@ fn credit_floor_arrived(mut book: PlaceCredit, epoch: u64, now: u64) {
     }
 }
 
-fn credit_floor_waits(book: PlaceCredit, epoch: u64) -> bool noalloc {
+fn credit_floor_waits(book: PlaceCredit, epoch: ConnectionEpoch) -> bool noalloc {
     match seat_value(book.peers, epoch) {
         Some(peer) => peer.live && peer.floor_queued,
         None => false,
     }
 }
 
-fn credit_floor_finished(mut book: PlaceCredit, epoch: u64, now: u64) {
+fn credit_floor_finished(mut book: PlaceCredit, epoch: ConnectionEpoch, now: u64) {
     if book.floor_cap == 0u64 {
         return
     }
@@ -1255,7 +1281,7 @@ fn credit_floor_sweep(mut book: PlaceCredit) {
     }
 }
 
-fn credit_in_order(book: PlaceCredit, epoch: u64) -> bool noalloc {
+fn credit_in_order(book: PlaceCredit, epoch: ConnectionEpoch) -> bool noalloc {
     match seat_value(book.peers, epoch) {
         Some(peer) => peer.live,
         None => false,
@@ -1280,7 +1306,7 @@ type WindowUpdate: key + send = InvalidWindow | UpdatedWindow | DividedWindow
 
 fn credit_window_update(
     mut book: PlaceCredit,
-    epoch: u64,
+    epoch: ConnectionEpoch,
     spent: CreditAmount,
     want: WindowWant,
 ) -> WindowUpdate {
@@ -1352,14 +1378,19 @@ fn credit_window_update(
     UpdatedWindow
 }
 
-fn credit_available(book: PlaceCredit, epoch: u64) -> CreditAmount noalloc {
+fn credit_available(book: PlaceCredit, epoch: ConnectionEpoch) -> CreditAmount noalloc {
     match seat_value(book.peers, epoch) {
         Some(peer) if peer.live => credit_left(peer.window.granted, peer.window.arrived),
         None | Some(..) => NO_CREDIT,
     }
 }
 
-fn credit_arrived_at(mut book: PlaceCredit, i: u64, epoch: u64, amount: CreditAmount) -> bool {
+fn credit_arrived_at(
+    mut book: PlaceCredit,
+    i: u64,
+    epoch: ConnectionEpoch,
+    amount: CreditAmount,
+) -> bool {
     if !book.peers.rows[i].1.live || !credit_spend(mut book.peers.rows[i].1.window, amount) {
         return false
     }
@@ -1375,7 +1406,7 @@ fn credit_arrived_at(mut book: PlaceCredit, i: u64, epoch: u64, amount: CreditAm
     true
 }
 
-fn credit_arrived(mut book: PlaceCredit, epoch: u64, amount: CreditAmount) -> bool {
+fn credit_arrived(mut book: PlaceCredit, epoch: ConnectionEpoch, amount: CreditAmount) -> bool {
     let Some(i) = seat_position(book.peers, epoch) else {
         return false
     }
@@ -1389,11 +1420,11 @@ type CreditRestore: shareable + key + send {
 
 type CreditUpdate: shareable + send {
     sequence: u64,
-    epoch: u64,
+    epoch: ConnectionEpoch,
     grant: CallCredit,
     refusal: Option[(u32, u32)],
     observed: CreditAmount,
-    reclaim_head: u64,
+    reclaim_head: ConnectionEpoch,
     restore: Option[CreditRestore],
 }
 
@@ -1409,11 +1440,11 @@ fn new_credit_update() -> Latest[CreditUpdate] {
         .new(arc
         .new(CreditUpdate(
         sequence: 0u64,
-        epoch: 0u64,
+        epoch: NO_CONNECTION,
         grant: NO_GRANT,
         refusal: None,
         observed: NO_CREDIT,
-        reclaim_head: 0u64,
+        reclaim_head: NO_CONNECTION,
         restore: None,
     )))
 }
@@ -1442,7 +1473,7 @@ fn credit_post(owner: CreditOwner, updated: CreditUpdate) {
 
 fn publish_credit(
     owner: CreditOwner,
-    epoch: u64,
+    epoch: ConnectionEpoch,
     grant: CallCredit,
     refusal: Option[(u32, u32)],
     observed: CreditAmount,
@@ -1476,23 +1507,25 @@ fn credit_with_share(grant: CallCredit, share: CreditAmount) -> CallCredit noall
 
 fn publish_credit_share(
     owner: CreditOwner,
-    epoch: u64,
+    epoch: ConnectionEpoch,
     window: CallWindow,
     keep: CreditAmount,
-    head: u64,
-    old_head: u64,
+    head: ConnectionEpoch,
+    old_head: ConnectionEpoch,
 ) {
     let mut next: CreditUpdate = copy_credit_update(latest.read(owner.state))
     let prior = next.grant
     let grant = credit_with_share(credit_totals(window), keep)
     let previous_head = next.reclaim_head
     let reclamation = if keep == window.share {
-        0u64
+        NO_CONNECTION
     } else {
         head
     }
     // A restoration survives coalescing with the next head's reduction.
-    let restore = previous_head != 0u64 && old_head != head && grant_share(prior) != window.share
+    let restore = previous_head != NO_CONNECTION
+        && old_head != head
+        && grant_share(prior) != window.share
     if restore {
         let sequence = match next.restore {
             Some(old) => old.sequence + 1u64,
@@ -1517,7 +1550,11 @@ type ReclaimRoom: key + send {
 
 const NO_RECLAIM: ReclaimRoom = ReclaimRoom(place: NO_CREDIT, caller_calls: 0u64, backing: 0u64)
 
-fn credit_reclaim_room(book: PlaceCredit, epoch: u64, oldest: CreditPeer) -> ReclaimRoom noalloc {
+fn credit_reclaim_room(
+    book: PlaceCredit,
+    epoch: ConnectionEpoch,
+    oldest: CreditPeer,
+) -> ReclaimRoom noalloc {
     let needed = credit_head_need(oldest.window)
     if credit_backing(needed, oldest.maximum)
         > book.session_max - wire_scratch_held(book, epoch) - oldest.backing {
@@ -1584,7 +1621,7 @@ fn credit_request_return(
 }
 
 type CreditHolder: send {
-    epoch: u64,
+    epoch: ConnectionEpoch,
     age: u64,
     maximum: u64,
     unused: CreditAmount,
@@ -1594,10 +1631,10 @@ type CreditHolder: send {
 
 fn credit_reclaim_plans(
     book: PlaceCredit,
-    owners: SeatTable[u64, CreditOwner],
-    oldest: u64,
-) -> Map[u64, CreditAmount] {
-    let mut plans: Map[u64, CreditAmount] = map.new()
+    owners: SeatTable[ConnectionEpoch, CreditOwner],
+    oldest: ConnectionEpoch,
+) -> Map[ConnectionEpoch, CreditAmount] {
+    let mut plans: Map[ConnectionEpoch, CreditAmount] = map.new()
     let Some(head) = seat_value(book.peers, oldest) else {
         return take plans
     }
@@ -1689,7 +1726,11 @@ fn credit_reclaim_plans(
     take plans
 }
 
-fn credit_publish_shares(book: PlaceCredit, owners: SeatTable[u64, CreditOwner], oldest: u64) {
+fn credit_publish_shares(
+    book: PlaceCredit,
+    owners: SeatTable[ConnectionEpoch, CreditOwner],
+    oldest: ConnectionEpoch,
+) {
     let plans = credit_reclaim_plans(book, owners, oldest)
     for epoch in book.orders {
         let Some(peer) = seat_value(book.peers, epoch) else {
@@ -1708,15 +1749,18 @@ fn credit_publish_shares(book: PlaceCredit, owners: SeatTable[u64, CreditOwner],
 
 fn credit_publish_raises(
     mut book: PlaceCredit,
-    owners: SeatTable[u64, CreditOwner],
+    owners: SeatTable[ConnectionEpoch, CreditOwner],
     refresh: bool,
 ) -> bool {
     let increases = credit_raises(mut book)
     let oldest = match credit_oldest(mut book) {
         Some((_, epoch)) => epoch,
-        None => 0u64,
+        None => NO_CONNECTION,
     }
-    let all = refresh || book.floor_refresh || oldest != 0u64 || book.reclaiming_head != 0u64
+    let all = refresh
+        || book.floor_refresh
+        || oldest != NO_CONNECTION
+        || book.reclaiming_head != NO_CONNECTION
     book.floor_raise = false
     book.floor_refresh = false
     if all {
@@ -1929,7 +1973,7 @@ fn wire_credit_frame(mut work: WireWork, credit: Option[Arc[CreditUpdate]]) -> O
                 restore: current.restore,
             )
             work.state.retained.announced = Some(arc.new(next))
-            return Some(Credit(current.epoch, grant))
+            return Some(Credit(current.epoch.n, grant))
         }
     }
     if let Some((head, maximum)) = current.refusal {
@@ -1937,40 +1981,40 @@ fn wire_credit_frame(mut work: WireWork, credit: Option[Arc[CreditUpdate]]) -> O
             let mut announced = copy_credit_update(current)
             announced.grant = previous.grant
             work.state.retained.announced = Some(arc.new(announced))
-            return Some(WindowRefused(current.epoch, head, maximum))
+            return Some(WindowRefused(current.epoch.n, head, maximum))
         }
     }
     if previous.grant != current.grant {
         work.state.retained.announced = Some(arc.share(current))
-        return Some(Credit(current.epoch, current.grant))
+        return Some(Credit(current.epoch.n, current.grant))
     }
     work.state.retained.announced = Some(take previous)
     None
 }
 
 type LeaseCommand: cross + send =
-    LeaseJoin(u64, Bytes, WindowWant, u64, u64)
-    | LeaseWant(u64, WindowWant)
-    | LeaseReturn(u64, CreditAmount)
-    | LeaseLeft(u64)
+    LeaseJoin(ConnectionEpoch, Bytes, WindowWant, u64, u64)
+    | LeaseWant(ConnectionEpoch, WindowWant)
+    | LeaseReturn(ConnectionEpoch, CreditAmount)
+    | LeaseLeft(ConnectionEpoch)
 
 type LeaseGrant: shareable + cross + send {
-    epoch: u64,
+    epoch: ConnectionEpoch,
     increase: CreditAmount,
     target: CreditAmount,
 }
 
 type LeaseRoute {
     worker: u64,
-    epoch: u64,
+    epoch: ConnectionEpoch,
     issued: CreditAmount,
     target: CreditAmount,
 }
 
 type SessionLeases {
     credit: PlaceCredit,
-    index: Map[(u64, u64), u64],
-    routes: SeatTable[u64, LeaseRoute],
+    index: Map[(u64, ConnectionEpoch), ConnectionEpoch],
+    routes: SeatTable[ConnectionEpoch, LeaseRoute],
     caller_demand: SeatTable[Arc[Bytes], u64],
     over_caller_max: u64,
     was_divided: bool,
@@ -2021,12 +2065,16 @@ fn lease_caller_demand_delta(
     }
 }
 
-fn lease_credit_join(mut book: PlaceCredit, take caller: Bytes, want: WindowWant) -> u64 {
+fn lease_credit_join(
+    mut book: PlaceCredit,
+    take caller: Bytes,
+    want: WindowWant,
+) -> ConnectionEpoch {
     book.live_count += 1u64
-    book.next_epoch += 1u64
+    book.last_epoch = next_connection_epoch(book.last_epoch)
     book.next_wait += 1u64
     let opened_at = book.next_wait
-    let epoch = book.next_epoch
+    let epoch = book.last_epoch
     reserve_seat_entry(mut book.orders)
     list.push(mut book.orders, epoch)
     let window = call_window(want)
@@ -2054,7 +2102,7 @@ fn lease_credit_join(mut book: PlaceCredit, take caller: Bytes, want: WindowWant
     epoch
 }
 
-fn lease_credit_leave(mut book: PlaceCredit, key: u64) {
+fn lease_credit_leave(mut book: PlaceCredit, key: ConnectionEpoch) {
     if let (_, _, Some(_), _) = credit_wait_status(book, key) {
         credit_unmark(mut book, key)
     }
@@ -2081,11 +2129,11 @@ fn apply_lease_command(
     mut leases: SessionLeases,
     worker: u64,
     take request: LeaseCommand,
-    mut touched: List[u64],
+    mut touched: List[ConnectionEpoch],
 ) {
     match take request {
         LeaseJoin(epoch, take caller, want, calls, caller_max) => {
-            if leases.credit.next_epoch == 0u64 {
+            if leases.credit.last_epoch == NO_CONNECTION {
                 leases.credit.limit.calls = order.min(leases.credit.limit.calls, calls)
                 leases.credit.caller_max = caller_max
             }
@@ -2194,7 +2242,10 @@ fn lease_emit_grant_at(
     }
 }
 
-fn finish_settle_leases(mut leases: SessionLeases, touched: List[u64]) -> List[(u64, LeaseGrant)] {
+fn finish_settle_leases(
+    mut leases: SessionLeases,
+    touched: List[ConnectionEpoch],
+) -> List[(u64, LeaseGrant)] {
     let caller_max = leases.credit.caller_max
     let uncontended = credit_demand_fits(leases.credit) && leases.over_caller_max == 0u64
     let ran_divide = if !uncontended {
@@ -2221,10 +2272,10 @@ fn finish_settle_leases(mut leases: SessionLeases, touched: List[u64]) -> List[(
     let raised = credit_raises(mut leases.credit)
     let oldest = match credit_oldest(mut leases.credit) {
         Some((_, key)) => key,
-        None => 0u64,
+        None => NO_CONNECTION,
     }
     let mut grants: List[(u64, LeaseGrant)] = list.new()
-    if oldest == 0u64 && !leases.had_reclaim && !ran_divide {
+    if oldest == NO_CONNECTION && !leases.had_reclaim && !ran_divide {
         for key in touched {
             if let Some(route_i) = seat_position(leases.routes, key) {
                 lease_emit_grant_at(mut leases, route_i, None, mut grants)
@@ -2237,12 +2288,12 @@ fn finish_settle_leases(mut leases: SessionLeases, touched: List[u64]) -> List[(
         }
         return take grants
     }
-    let plans = if oldest != 0u64 {
+    let plans = if oldest != NO_CONNECTION {
         credit_reclaim_plans(leases.credit, seat_table(), oldest)
     } else {
         map.new()
     }
-    leases.had_reclaim = oldest != 0u64
+    leases.had_reclaim = oldest != NO_CONNECTION
     for i in 0 .. list.len(leases.routes.rows) {
         let key = leases.routes.rows[i].0
         let planned = option.copied(map.get(plans, key))
@@ -2256,7 +2307,7 @@ fn settle_leases(
     worker: u64,
     take request: LeaseCommand,
 ) -> List[(u64, LeaseGrant)] {
-    let mut touched: List[u64] = list.with_capacity(1u64)
+    let mut touched: List[ConnectionEpoch] = list.with_capacity(1u64)
     apply_lease_command(mut leases, worker, take request, mut touched)
     finish_settle_leases(mut leases, touched)
 }
@@ -2301,10 +2352,10 @@ fn lease_desired_want(peer: CreditPeer, limit: CreditAmount) -> WindowWant noall
 // itself authoritative: the worker pops a prefix and puts back a blocked head.
 type LeaseIndex: send {
     count: u64,
-    positions: Map[(u64, bool), u64],
+    positions: Map[(ConnectionEpoch, bool), u64],
 }
 
-fn lease_key(command: LeaseCommand) -> Option[(u64, bool)] noalloc {
+fn lease_key(command: LeaseCommand) -> Option[(ConnectionEpoch, bool)] noalloc {
     match command {
         LeaseJoin(e, ..) | LeaseWant(e, _) => Some((e, false)),
         LeaseReturn(e, _) => Some((e, true)),
@@ -2328,7 +2379,10 @@ fn push_lease(mut book: PlaceCredit, take command: LeaseCommand) {
     deque.push_back(mut book.requests, take command)
 }
 
-fn short_lease_position(requests: Deque[LeaseCommand], key: (u64, bool)) -> Option[u64] {
+fn short_lease_position(
+    requests: Deque[LeaseCommand],
+    key: (ConnectionEpoch, bool),
+) -> Option[u64] {
     let mut i = deque.len(requests)
     while i != 0u64 {
         i -= 1u64
@@ -2339,7 +2393,7 @@ fn short_lease_position(requests: Deque[LeaseCommand], key: (u64, bool)) -> Opti
     None
 }
 
-fn pending_lease(mut book: PlaceCredit, key: (u64, bool)) -> Option[u64] {
+fn pending_lease(mut book: PlaceCredit, key: (ConnectionEpoch, bool)) -> Option[u64] {
     let n = deque.len(book.requests)
     if n < 8u64 {
         book.request_index = None
@@ -2350,7 +2404,7 @@ fn pending_lease(mut book: PlaceCredit, key: (u64, bool)) -> Option[u64] {
             return option.copied(map.get(index.positions, key))
         }
     }
-    let mut positions: Map[(u64, bool), u64] = map.new()
+    let mut positions: Map[(ConnectionEpoch, bool), u64] = map.new()
     for i in 0u64 .. n {
         if let Some(slot) = lease_key(option.unwrap(deque.get(book.requests, i))) {
             map.insert(mut positions, slot, i)
@@ -2361,7 +2415,7 @@ fn pending_lease(mut book: PlaceCredit, key: (u64, bool)) -> Option[u64] {
     found
 }
 
-fn queue_lease_want(mut book: PlaceCredit, epoch: u64, want: WindowWant) {
+fn queue_lease_want(mut book: PlaceCredit, epoch: ConnectionEpoch, want: WindowWant) {
     if let Some(i) = pending_lease(mut book, (epoch, false)) {
         let next = if let LeaseJoin(
             _,
@@ -2388,7 +2442,11 @@ fn add_lease_return(mut requests: Deque[LeaseCommand], i: u64, amount: CreditAmo
     let _ = deque.set(mut requests, i, take next)
 }
 
-fn queue_lease_return(mut requests: Deque[LeaseCommand], epoch: u64, amount: CreditAmount) {
+fn queue_lease_return(
+    mut requests: Deque[LeaseCommand],
+    epoch: ConnectionEpoch,
+    amount: CreditAmount,
+) {
     if let Some(i) = short_lease_position(requests, (epoch, true)) {
         add_lease_return(mut requests, i, amount)
     } else {
@@ -2396,7 +2454,7 @@ fn queue_lease_return(mut requests: Deque[LeaseCommand], epoch: u64, amount: Cre
     }
 }
 
-fn queue_lease_left(mut book: PlaceCredit, epoch: u64) {
+fn queue_lease_left(mut book: PlaceCredit, epoch: ConnectionEpoch) {
     book.request_index = None
     let mut had_join = false
     for _ in 0u64 .. deque.len(book.requests) {
@@ -2419,7 +2477,7 @@ fn queue_lease_left(mut book: PlaceCredit, epoch: u64) {
     }
 }
 
-fn return_lease_at(mut book: PlaceCredit, i: u64, epoch: u64) {
+fn return_lease_at(mut book: PlaceCredit, i: u64, epoch: ConnectionEpoch) {
     let peer = view book.peers.rows[i].1
     let current = peer_lease(peer).held
     let target = if peer.live {
@@ -2441,7 +2499,7 @@ fn return_lease_at(mut book: PlaceCredit, i: u64, epoch: u64) {
     }
 }
 
-fn return_lease(mut book: PlaceCredit, epoch: u64) {
+fn return_lease(mut book: PlaceCredit, epoch: ConnectionEpoch) {
     let Some(i) = seat_position(book.peers, epoch) else {
         queue_lease_left(mut book, epoch)
         return

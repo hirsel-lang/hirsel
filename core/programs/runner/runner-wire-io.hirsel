@@ -674,8 +674,8 @@ type WireInput: send =
     | ReaderEvent(Box[ReaderWireEvent])
     | GrantedDone(Tick, Outcome)
     | LatestRead(Option[Frame])
-    | QueueClaimed(StreamId, u64, Latest[bool], Option[store.QueueResume])
-    | CrossQueueClaimedEv(StreamId, u64, u64, store.QueueResume)
+    | QueueClaimed(StreamId, store.QueueEpoch, Latest[bool], Option[store.QueueResume])
+    | CrossQueueClaimedEv(StreamId, store.QueueEpoch, u64, store.QueueResume)
     | CrossQueueRepliesEv(List[CrossQueueReplyPayload])
     | CrossPublication(Box[(Update, List[CrossQueueReplyPayload])])
     | CrossQueueCheckedEv(u64, Bytes)
@@ -736,8 +736,8 @@ type WireShared[C: send] {
     steps: Option[WireStepChannel[C]],
     limits: Arc[WireLoopLimits],
     ledger: PlaceCredit,
-    owners: SeatTable[u64, CreditOwner],
-    settling: Map[(u64, u64), ()],
+    owners: SeatTable[ConnectionEpoch, CreditOwner],
+    settling: Map[(ConnectionEpoch, u64), ()],
     // Credit the row turns settled that no place publish has announced yet.
     unpublished: bool,
     sessions: u64,
@@ -909,7 +909,7 @@ fn shared_regenerate[C: send](
 }
 
 resource type CreditEpoch: send {
-    epoch: u64,
+    epoch: ConnectionEpoch,
     releases: Sender[CreditRelease],
 } drop(lease) {
     // try_send-drop-ok: capacity is reserved for every outstanding return
@@ -1434,7 +1434,7 @@ fn wire_message(
     frame_max: u64,
     at: u64,
     clock: Clock,
-    epoch: u64,
+    epoch: ConnectionEpoch,
     return_to: Sender[CreditRelease],
     take scratch: Option[WireScratch],
     mut ledger: PlaceCredit,
@@ -1460,7 +1460,7 @@ fn wire_message_with_limits(
     frame_max: u64,
     at: u64,
     clock: Clock,
-    epoch: u64,
+    epoch: ConnectionEpoch,
     return_to: Sender[CreditRelease],
     take scratch: Option[WireScratch],
     mut ledger: PlaceCredit,
@@ -1547,7 +1547,7 @@ fn wire_message_with_limits(
 
 fn wire_message_scratch(
     payload: Bytes,
-    epoch: u64,
+    epoch: ConnectionEpoch,
     frame_max: u64,
     return_to: Sender[CreditRelease],
     mut ledger: PlaceCredit,
@@ -1601,8 +1601,8 @@ fn argument_route(
     let (requested, epoch, position, once) = match view start {
         StreamStart(_, value) => return Ok(PartialStream(value.stream, value.p)),
         LocalStart(_, value) => return Ok(PartialLocal(value.id)),
-        NumberedStart(_, value) => (value.handle, value.epoch, value.position, false),
-        OnceStart(_, value) => (value.handle, value.epoch, value.position, true),
+        NumberedStart(_, value) => (value.handle, queue_item_epoch(value), value.position, false),
+        OnceStart(_, value) => (value.handle, queue_item_epoch(value), value.position, true),
     }
     if let Some(WireQueueHandle(owner, watch, ..)) = map.get(handles, requested) {
         if store.queue_owner_epoch(owner) == epoch {
@@ -1811,7 +1811,7 @@ fn shared_message[C: send](
     message: Bytes,
     separate: Option[Bytes],
     at: u64,
-    epoch: u64,
+    epoch: ConnectionEpoch,
     mut arguments: Map[u64, HeldArgument],
     mut draining: Map[u64, (u32, u32)],
     handles: Map[u64, WireQueueHandle],
@@ -1912,16 +1912,16 @@ fn shared_join[C: send](
     let Ok(
         take lease,
     ) = CreditEpoch(
-        epoch: shared.ledger.next_epoch + 1u64,
+        epoch: next_connection_epoch(shared.ledger.last_epoch),
         releases: channel.sender(shared.releases),
     ) else {
         return Error(1013u16)
     }
-    if shared.ledger.next_epoch == 0u64 {
+    if shared.ledger.last_epoch == NO_CONNECTION {
         shared.ledger.limit.calls = order.min(sample.stream_max, shared.window.calls)
         shared.ledger.caller_max = sample.caller_max
     }
-    if shared.ledger.next_epoch == 0u64 && option.is_none(shared.ledger.worker) {
+    if shared.ledger.last_epoch == NO_CONNECTION && option.is_none(shared.ledger.worker) {
         let largest = credit_item_maximum(shared.ledger, shared.maximum, REPLY_CEILING)
         credit_floor_setup(
             mut shared.ledger,
@@ -1964,7 +1964,10 @@ fn shared_call_released[C: send](
     true
 }
 
-fn shared_call_settled(mut settling: Map[(u64, u64), ()], released: ReleasedCall) -> bool {
+fn shared_call_settled(
+    mut settling: Map[(ConnectionEpoch, u64), ()],
+    released: ReleasedCall,
+) -> bool {
     let item = (released.epoch, released.sequence)
     if option.is_some(map.remove(mut settling, item)) {
         return true
@@ -1975,7 +1978,7 @@ fn shared_call_settled(mut settling: Map[(u64, u64), ()], released: ReleasedCall
 
 fn shared_calls_finished[C: send](
     mut shared: WireShared[C],
-    epoch: u64,
+    epoch: ConnectionEpoch,
     amount: CreditAmount,
     reply_max: u32,
     mut now: Option[u64],
@@ -2005,7 +2008,7 @@ fn shared_settle[C: send](mut shared: WireShared[C], mut freed: List[CreditPart]
     let mut parts = replace(mut freed, list.new())
     list.reverse(mut parts)
     let mut run = NO_CREDIT
-    let mut run_epoch = 0u64
+    let mut run_epoch = NO_CONNECTION
     let mut run_max = 0u32
     while let Some(take part) = list.pop(mut parts) {
         let CreditPart(epoch, sequence, byte_count, reply_max, whole, ..) = take part
@@ -2086,7 +2089,7 @@ fn shared_released[C: send](mut shared: WireShared[C], take filled: List[CreditR
     let _ = channel.try_send(shared.reuse, take batch)
 }
 
-fn shared_observed[C: send](shared: WireShared[C], epoch: u64) -> CreditAmount noalloc {
+fn shared_observed[C: send](shared: WireShared[C], epoch: ConnectionEpoch) -> CreditAmount noalloc {
     match seat_value(shared.ledger.peers, epoch) {
         Some(peer) => peer.window.arrived,
         None => NO_CREDIT,
@@ -2233,8 +2236,8 @@ fn bounded_window_want(want: WindowWant, maximum: u64) -> (WindowWant, Option[(u
 
 fn wire_apply_window(
     mut ledger: PlaceCredit,
-    owners: SeatTable[u64, CreditOwner],
-    epoch: u64,
+    owners: SeatTable[ConnectionEpoch, CreditOwner],
+    epoch: ConnectionEpoch,
     maximum: u64,
     wants_max: u64,
     take packet: Result[Option[WirePacket], std.wsock.Error],
@@ -2265,8 +2268,8 @@ fn wire_apply_window(
     } else {
         return take packet
     }
-    if epoch == 0u64
-        || message_epoch != epoch
+    if epoch == NO_CONNECTION
+        || message_epoch != epoch.n
         || !valid_window_want(want)
         || list.len(cursors) > wants_max {
         return Error(Protocol(1008u16))
@@ -2303,7 +2306,7 @@ fn wire_apply_window(
         return Ok(Some(Fragment))
     }
     Ok(Some(Decoded(
-        Window(epoch, want, calls, spent_bytes, take cursors),
+        Window(epoch.n, want, calls, spent_bytes, take cursors),
         at,
         take parts,
         take scratch,
