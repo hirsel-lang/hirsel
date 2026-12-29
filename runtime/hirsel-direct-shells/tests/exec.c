@@ -686,14 +686,14 @@ static uint8_t embedded(Word ctx, Word cfg, Word out) {
     return 0;
 }
 
-#ifdef __x86_64__
-#include "refuse.h"
-
 static uint8_t launched(Word ctx, Word cfg, Word out) {
     (void)cfg; (void)out;
     exits(ctx);
     return 0;
 }
+
+#ifdef __x86_64__
+#include "refuse.h"
 
 static unsigned entries(const char *path) {
     DIR *d = opendir(path);

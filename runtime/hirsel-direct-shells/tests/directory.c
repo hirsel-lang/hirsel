@@ -770,7 +770,7 @@ static void volume(Word ctx, uint8_t op, Word dir, Word value, Word error) {
 
 static void views(Word ctx) {
     Buffer sub = {"sub", 3, 0}, app = {"app", 3, 0}, bin = {"bin", 3, 0};
-    Buffer bad = {"a/b", 3, 0}, target = {"../x", 4, 0}, nul = {"a\0b", 3, 0};
+    Buffer bad = {"a/../b", 6, 0}, target = {"../x", 4, 0}, nul = {"a\0b", 3, 0};
     char name[35] = "tmp", bytes[5] = "!";
     Buffer tmp = {name, 3, sizeof name}, buf = {bytes, 1, 4};
     Word plain = ok(hirsel_core_provide_dir(ctx, 32, 0));
@@ -816,6 +816,9 @@ static void views(Word ctx) {
     denied(hirsel_core_host_dir_restrict(ctx, temp, 16, 0));
     denied(hirsel_core_host_dir_entry(ctx, 81, view, &nul, NULL, 0));
     denied(hirsel_core_host_dir_entry(ctx, 84, temp, &bad, NULL, 0));
+    denied(hirsel_core_host_dir_entry(ctx, 84, temp, &(Buffer){"/a", 2, 0}, NULL, 0));
+    denied(hirsel_core_host_dir_entry(ctx, 84, temp, &(Buffer){"a//b", 4, 0}, NULL, 0));
+    denied(hirsel_core_host_dir_entry(ctx, 84, temp, &(Buffer){"a/", 2, 0}, NULL, 0));
     denied(hirsel_core_host_dir_entry(ctx, 84, view, &app, NULL, 0));
     denied(hirsel_core_host_dir_entry(ctx, 85, view, &app, &target, 0));
     Word regular = ok(hirsel_core_host_dir_entry(ctx, 81, view, &app, NULL, 0));
@@ -1002,9 +1005,11 @@ static uint8_t inspect(Word ctx, Word cfg, Word out) {
     denied(hirsel_core_host_dir_restrict(ctx, dir, 4, 0));
     denied(hirsel_core_host_dir_restrict(ctx, dir, 32, 0));
     denied(hirsel_core_host_op(ctx, 43, dir, &link, 0, 0));
-    Buffer bad[] = {{"..", 2, 0}, {".", 1, 0}, {"a/b", 3, 0}, {"a\0b", 3, 0}, {"", 0, 0}};
+    Buffer bad[] = {{"..", 2, 0}, {".", 1, 0}, {"a/../b", 6, 0}, {"/a", 2, 0}, {"a//b", 4, 0},
+                    {"a/", 2, 0}, {"link/x", 6, 0}, {"a\0b", 3, 0}, {"", 0, 0}};
     for (unsigned i = 0; i < sizeof bad / sizeof *bad; ++i)
         denied(hirsel_core_host_dir_entry(ctx, 83, dir, &bad[i], &buf, 0));
+    assert(hirsel_core_host_dir_entry(ctx, 83, dir, &(Buffer){"a/b", 3, 0}, &buf, 0).error == 1);
     Word classify = ok(hirsel_core_host_dir_restrict(ctx, dir, 2, 0));
     denied(hirsel_core_host_dir_entry(ctx, 83, classify, &link, &buf, 0));
     file = ok(hirsel_core_host_op(ctx, 0, classify, &app, 0, 0));
@@ -1331,11 +1336,33 @@ static void nested_names(Word ctx, Word dir, Word ro) {
     }
     assert(!entry_mode("full/leaf/new") && entry_mode("../outside/safe") == (S_IFREG | 0600));
 
-    // Only open, stat and a regular open take nested names here.
-    denied(hirsel_core_host_dir_entry(ctx, 83, dir, &link, &buf, 0));
-    denied(hirsel_core_host_dir_entry(ctx, 84, dir, &fresh, NULL, 0));
-    denied(hirsel_core_host_dir_entry(ctx, 85, dir, &fresh, &text, 0));
+    // read_link, create_executable and create_link take nested RawPaths and refuse parent links.
+    // Temporary file/dir prefixes remain single components (no slash).
+    buf.len = 0;
+    assert(ok(hirsel_core_host_dir_entry(ctx, 83, dir, &link, &buf, 0)) == 3);
+    assert(buf.len == 3 && !memcmp(bytes, "ref", 3));
+    file = ok(hirsel_core_host_dir_entry(ctx, 84, dir, &fresh, NULL, 0));
+    assert(entry_mode("full/leaf/new") == (S_IFREG | 0775));
+    ok(hirsel_core_host_op(ctx, 3, file, NULL, 0, 0));
+    assert(!unlink("full/leaf/new"));
+    ok(hirsel_core_host_dir_entry(ctx, 85, dir, &fresh, &text, 0));
+    assert((entry_mode("full/leaf/new") & S_IFMT) == S_IFLNK);
+    buf.len = 0;
+    assert(ok(hirsel_core_host_dir_entry(ctx, 83, dir, &fresh, &buf, 0)) == 4);
+    assert(buf.len == 4 && !memcmp(bytes, "main", 4));
+    assert(!unlink("full/leaf/new"));
+    Buffer link_parents[] = {{"full/leaf/up/link", 17, 0}, {"full/leaf/up/new", 16, 0}};
+    denied(hirsel_core_host_dir_entry(ctx, 83, dir, &link_parents[0], &buf, 0));
+    denied(hirsel_core_host_dir_entry(ctx, 84, dir, &link_parents[1], NULL, 0));
+    denied(hirsel_core_host_dir_entry(ctx, 85, dir, &link_parents[1], &text, 0));
+    for (unsigned i = 0; i < sizeof refused / sizeof *refused; ++i) {
+        denied(hirsel_core_host_dir_entry(ctx, 83, dir, &refused[i], &buf, 0));
+        denied(hirsel_core_host_dir_entry(ctx, 84, dir, &refused[i], NULL, 0));
+        denied(hirsel_core_host_dir_entry(ctx, 85, dir, &refused[i], &text, 0));
+    }
     denied(hirsel_core_host_op(ctx, 119, dir, &tmp, 0, 0));
+    denied(hirsel_core_host_op(ctx, 7, dir, &tmp, 0, 0));
+    assert(tmp.len == 11);
     // The directories search_only opened stay open until the launch ends.
     assert(!entry_mode("full/leaf/new") && count_open_fds() == fds + 4);
     assert(!unlink("full/leaf/ref") && !unlink("full/leaf/link") && !unlink("full/leaf/up"));
@@ -1418,7 +1445,9 @@ static uint8_t writable_views(Word ctx, Word cfg, Word out) {
     denied(hirsel_core_host_dir_entry(ctx, 85, programs, &link, &away, 0));
     denied(hirsel_core_host_dir_entry(ctx, 84, links, &tool, NULL, 0));
     denied(hirsel_core_host_dir_restrict(ctx, programs, 12, 0));
-    denied(hirsel_core_host_dir_entry(ctx, 84, dir, &deep, NULL, 0));
+    assert(hirsel_core_host_dir_entry(ctx, 84, dir, &deep, NULL, 0).error == 1);
+    denied(hirsel_core_host_dir_entry(ctx, 84, dir, &through, NULL, 0));
+    denied(hirsel_core_host_dir_entry(ctx, 84, dir, &away, NULL, 0));
 
     static const struct { mode_t mask, file, program; } masks[] = {{0022, 0644, 0755}, {0002, 0664, 0775}};
     Word file;
@@ -2000,9 +2029,18 @@ static uint8_t chosen_modes(Word ctx, Word cfg, Word out) {
     assert(creates(ctx, dir, "f", 0666).error == 3 && creates(ctx, dir, "dangling", 0666).error == 3);
     has_mode("root/f", 0600);
     assert(access("root/nowhere", F_OK) && errno == ENOENT);
-    denied(creates(ctx, dir, "a/new", 0600));
+    Word nested_file = ok(creates(ctx, dir, "a/new", 0600));
+    has_mode("root/a/new", 0600);
+    ok(hirsel_core_host_op(ctx, 3, nested_file, NULL, 0, 0));
+    assert(!unlink("root/a/new"));
+    assert(creates(ctx, dir, "missing/new", 0600).error == 1);
+    denied(creates(ctx, dir, "dangling/new", 0600));
+    denied(creates(ctx, dir, "alias/new", 0600));
+    denied(creates(ctx, dir, "a/../new", 0600));
+    denied(creates(ctx, dir, "../new", 0600));
     denied(creates(ctx, dir, "..", 0600));
     denied(creates(ctx, dir, "", 0600));
+    assert(access("root/a/new", F_OK) && errno == ENOENT);
 
     // Neither right gives what the other one allows, and a read-only view gives nothing.
     Word modes_only = ok(hirsel_core_host_dir_restrict(ctx, dir, 256, 0));
@@ -2101,7 +2139,7 @@ static uint8_t chosen_modes(Word ctx, Word cfg, Word out) {
 static void launch_chosen_modes(void) {
     char tmp[] = "chosen-modes-XXXXXX";
     assert(mkdtemp(tmp) && !chdir(tmp) && !mkdir("root", 0700) && !mkdir("root/a", 0750));
-    assert(!symlink("nowhere", "root/dangling"));
+    assert(!symlink("nowhere", "root/dangling") && !symlink("a", "root/alias"));
     int file = open("root/f", O_CREAT | O_EXCL | O_WRONLY, 0600);
     assert(file >= 0 && !close(file));
 #define SLOT(s) (Word)(s), sizeof(s) - 1
@@ -2115,7 +2153,7 @@ static void launch_chosen_modes(void) {
 #undef SLOT
     Word refused[40] = {1048576, [3] = (Word)fixed, [4] = 1, [7] = (Word)params, [8] = 1};
     assert(hirsel_core_os_run(refused, 0, chosen_modes) == 103);
-    assert(!unlink("root/f") && !unlink("root/dangling") && !rmdir("root/a") && !rmdir("root"));
+    assert(!unlink("root/f") && !unlink("root/dangling") && !unlink("root/alias") && !rmdir("root/a") && !rmdir("root"));
     assert(!chdir("..") && !rmdir(tmp));
 }
 
@@ -2212,7 +2250,8 @@ static void scoped_metadata(Word ctx, Word root) {
         assert(i < 6 && !(seen & (1u << i)));
         seen |= 1u << i;
         char path[64];
-        snprintf(path, sizeof path, "root/a/%s", names[i]);
+        int len = snprintf(path, sizeof path, "root/a/%s", names[i]);
+        assert(len > 0 && (size_t)len < sizeof path);
         struct stat st;
         assert(!lstat(path, &st));
         Word kind = S_ISREG(st.st_mode) ? 0 : S_ISDIR(st.st_mode) ? 1 : S_ISLNK(st.st_mode) ? 2 : 3;
