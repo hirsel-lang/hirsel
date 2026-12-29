@@ -1,8 +1,13 @@
 fn fixture(ops: Bytes) -> Bytes {
+    with_locals(b"\x00", ops)
+}
+
+fn with_locals(locals: Bytes, ops: Bytes) -> Bytes {
     let mut raw =
         b"\x00asm\x01\x00\x00\x00\x01\x06\x01\x60\x01\x7f\x01\x7f\x03\x02\x01\x00\x05\x03\x01\x00\x01\x07\x07\x01\x03run\x00\x00\x0a"
-    let len: u8 = int.narrow(list.len(ops))
-    list.append(mut raw, [len + 4, 1, len + 2, 0])
+    let len: u8 = int.narrow(list.len(locals) + list.len(ops))
+    list.append(mut raw, [len + 3, 1, len + 1])
+    list.append(mut raw, locals)
     list.append(mut raw, ops)
     list.push(mut raw, 11)
     take raw
@@ -15,7 +20,7 @@ fn evaluate(ops: Bytes, arg: u64, counted: bool) -> Result[(u64, u64), String] {
 fn evaluate_module(raw: Bytes, arg: u64, counted: bool) -> Result[(u64, u64), String] {
     let mut p = translate(raw, counted)?
     let mut s = [0u64; 8192]
-    let mut callers = [Caller(pc: 0u64, base: 0u64); 1024]
+    let mut callers = [Caller(pc: 0u64, frame: 0u64); 1024]
     execute(
         p.code,
         p.funcs,
@@ -32,8 +37,14 @@ fn evaluate_module(raw: Bytes, arg: u64, counted: bool) -> Result[(u64, u64), St
 }
 
 fn probe(ops: Bytes, arg: u64) -> Result[(u64, u64), String] {
-    let (result, _) = evaluate(ops, arg, false)?
-    let (expected, count) = evaluate(ops, arg, true)?
+    probe_locals(b"\x00", ops, arg)
+}
+
+/// Counting puts an operation between every two others, so that run combines nothing.
+fn probe_locals(locals: Bytes, ops: Bytes, arg: u64) -> Result[(u64, u64), String] {
+    let raw = with_locals(locals, ops)
+    let (result, _) = evaluate_module(raw, arg, false)?
+    let (expected, count) = evaluate_module(raw, arg, true)?
     assert(result == expected)
     Ok((result, count))
 }
@@ -113,5 +124,174 @@ fn each_body_starts_with_its_own_locals_and_empty_stack() -> Result[(), String] 
         assert(evaluate_module(with_helper(b"\x20\x01"), 37, counted) == Error("invalid local"))
         assert(!result.is_ok(translate(with_helper(b"\x41\x01\x6a"), counted)))
     }
+    Ok(())
+}
+
+fn number(mut out: Bytes, value: i64) {
+    let mut x = value
+    loop {
+        let low: u8 = int.truncate(x & 127)
+        x = x >> 7
+        if (x == 0 && low < 64) || (x == -1 && low >= 64) {
+            list.push(mut out, low)
+            return
+        }
+        list.push(mut out, low | 128)
+    }
+}
+
+/// Counts the passes of `do i += step while i < bound` for the given comparison.
+fn passes(
+    wide: bool,
+    cmp: u8,
+    start: i64,
+    step: i64,
+    bound: i64,
+    near: bool,
+) -> Result[u64, String] {
+    let (ty, constant, add) = if wide {
+        (126u8, 66u8, 124u8)
+    } else {
+        (127u8, 65u8, 106u8)
+    }
+    // Local 1 is i, 2 the bound, 3 a variable step and 4 the count.
+    let mut ops: Bytes = [constant]
+    number(mut ops, start)
+    list.append(mut ops, [33, 1, constant])
+    number(mut ops, bound)
+    list.append(mut ops, [33, 2, constant])
+    number(mut ops, step)
+    list.append(mut ops, b"\x21\x03\x03\x40\x20\x04\x41\x01\x6a\x21\x04\x20\x01")
+    if wide {
+        list.push(mut ops, constant)
+        number(mut ops, step)
+    } else {
+        list.append(mut ops, [32, 3])
+    }
+    list.append(mut ops, [add, 34, 1])
+    if near {
+        list.push(mut ops, constant)
+        number(mut ops, bound)
+    } else {
+        list.append(mut ops, [32, 2])
+    }
+    list.append(mut ops, [cmp, 13, 0, 11, 32, 4])
+    let (n, _) = probe_locals([2, 3, ty, 1, 127], ops, 0)?
+    Ok(n)
+}
+
+@test
+fn loop_steps_keep_their_width_and_signedness() -> Result[(), String] {
+    for near in [false, true] {
+        assert(passes(true, 0x52, 1, 2, 5, near)? == 2)
+        assert(passes(true, 0x52, -3, 1, 0, near)? == 3)
+        assert(passes(true, 0x53, -2, 1, 2, near)? == 4)
+        assert(passes(true, 0x54, -2, 1, 2, near)? == 1)
+        assert(passes(true, 0x54, 0, 1, 3, near)? == 3)
+        assert(passes(true, 0x54, 0xffffffff, 1, 3, near)? == 1)
+    }
+    assert(passes(true, 0x52, 0xfffffffe, 1, 0x100000002, false)? == 4)
+    assert(passes(true, 0x54, 0xffffffff, 1, 0x100000003, false)? == 4)
+    assert(passes(false, 0x48, -4, 3, 5, false)? == 3)
+    assert(passes(false, 0x49, -4, 3, 5, false)? == 1)
+    assert(passes(false, 0x49, 1, 3, 8, false)? == 3)
+    assert(passes(false, 0x49, -2, 3, 5, false)? == 3)
+    Ok(())
+}
+
+/// Local 1 is 5.
+fn after_five(ops: Bytes, arg: u64) -> Result[u64, String] {
+    let mut all = b"\x41\x05\x21\x01"
+    list.append(mut all, ops)
+    let (v, _) = probe_locals(b"\x01\x02\x7f", all, arg)?
+    Ok(v)
+}
+
+@test
+fn combined_writes_keep_source_order() -> Result[(), String] {
+    // a += b, b += a and then a * 256 + b, with b = 5
+    let mixed =
+        b"\x20\x00\x20\x01\x6a\x21\x00\x20\x01\x20\x00\x6a\x21\x01\x20\x00\x41\x08\x74\x20\x01\x6a"
+    assert(after_five(mixed, 1)? == 1547)
+    let steps =
+        b"\x20\x00\x41\x7f\x6a\x21\x00\x20\x01\x41\xe4\x00\x6a\x21\x01\x20\x00\x41\x08\x74\x20\x01\x6a"
+    assert(after_five(steps, 3)? == 617)
+    let same = b"\x20\x00\x41\x03\x6a\x21\x00\x20\x00\x41\x04\x6a\x21\x00\x20\x00"
+    assert(after_five(same, 10)? == 17)
+    let copied = b"\x20\x00\x41\x79\x6a\x22\x02\x21\x00\x20\x00\x20\x02\x6a"
+    assert(after_five(copied, 10)? == 6)
+    // Two pending locals settle at a block entry.
+    assert(after_five(b"\x20\x00\x20\x01\x02\x40\x0b\x6b", 12)? == 7)
+    // The product waits on the stack while the old local is still read.
+    let waiting = b"\x20\x00\x41\x03\x6c\x20\x00\x41\x01\x6a\x21\x01\x21\x00\x20\x00\x20\x01\x6b"
+    assert(after_five(waiting, 7)? == 13)
+    // A taken branch skips the write to the local.
+    let skipped = b"\x02\x40\x20\x00\x41\x03\x6c\x20\x01\x0d\x00\x21\x00\x0b\x20\x00"
+    assert(after_five(skipped, 7)? == 7)
+    Ok(())
+}
+
+/// Local 1 is the 64-bit 0xf00000010 and local 2 is 36.
+fn with_wide(ops: Bytes, arg: u64) -> Result[u64, String] {
+    let mut all = b"\x42\x90\x80\x80\x80\xf0\x01\x21\x01\x41\x24\x21\x02"
+    list.append(mut all, ops)
+    let (v, _) = probe_locals(b"\x02\x01\x7e\x01\x7f", all, arg)?
+    Ok(v)
+}
+
+@test
+fn combined_operands_keep_their_width() -> Result[(), String] {
+    assert(with_wide(b"\x20\x01\xa7\x41\x04\x76", 0)? == 1)
+    assert(with_wide(b"\x20\x01\xa7\x20\x00\x76", 4)? == 1)
+    assert(with_wide(b"\x20\x01\xa7\x20\x00\x6a", 4)? == 20)
+    assert(with_wide(b"\x20\x01\xa7\x20\x01\xa7\x6c", 0)? == 256)
+    assert(with_wide(b"\x20\x01\x42\xff\xff\xff\xff\x0f\x83\x42\x04\x88\xa7", 0)? == 1)
+    assert(with_wide(b"\x20\x01\x20\x01\x20\x00\xad\x88\x85\xa7", 68)? == 0xf0000011)
+    assert(with_wide(b"\x20\x01\x42\xee\xff\xff\xff\x0f\x83\x42\x01\x84\x42\x04\x88\xa7", 0)? == 0)
+    // rotl(arg + 1, 36) and rotl(36, arg + 36)
+    assert(with_wide(b"\x20\x00\x41\x01\x21\x00\x20\x00\x6a\x20\x02\x77", 0x80000000)? == 0x18)
+    assert(with_wide(b"\x20\x02\x20\x00\x20\x02\x6a\x77", 0x80000000)? == 576)
+    assert(with_wide(b"\x20\x00\x20\x02\x72\x20\x01\xa7\x72", 0x80000001)? == 0x80000035)
+    Ok(())
+}
+
+@test
+fn combined_loads_and_branches() -> Result[(), String] {
+    // Stores 77 at 1028, then loads 1024 + ((arg & 3) << 2).
+    let table =
+        b"\x41\x84\x08\x41\xcd\x00\x36\x02\x00\x20\x00\x41\x03\x71\x41\x02\x74\x28\x02\x80\x08"
+    assert(probe(table, 5)? == (77, 9))
+    assert(probe(table, 6)? == (0, 9))
+    let edge = b"\x20\x00\x41\x03\x71\x41\x02\x74\x28\x02\xf8\xff\x03"
+    assert(probe(edge, 0xfffffffd)? == (0, 6))
+    assert(probe(edge, 2) == Error("memory bounds"))
+    // Stores 9 at 105, then branches on the byte at arg + 5.
+    let store = b"\x41\xe9\x00\x41\x09\x3a\x00\x00"
+    for (test, zero, other) in [(b"\x0d\x00", 1u64, 2u64), (b"\x45\x0d\x00", 2u64, 1u64)] {
+        let mut ops = clone(store)
+        list.append(mut ops, b"\x02\x40\x20\x00\x2d\x00\x05")
+        list.append(mut ops, test)
+        list.append(mut ops, b"\x41\x01\x0f\x0b\x41\x02")
+        for (arg, expected) in [(100u64, other), (99u64, zero), (65530u64, zero)] {
+            let (v, _) = probe(ops, arg)?
+            assert(v == expected)
+        }
+        assert(probe(ops, 65531) == Error("memory bounds"))
+    }
+    let switch =
+        b"\x02\x40\x02\x40\x02\x40\x20\x00\x41\x1e\x76\x0e\x02\x00\x01\x02\x0b\x41\x0a\x0f\x0b\x41\x14\x0f\x0b\x41\x1e"
+    for (
+        arg,
+        expected,
+    ) in [(1u64, 10u64), (0x40000000u64, 20u64), (0x80000000u64, 30u64), (0xffffffffu64, 30u64)] {
+        let (v, _) = probe(switch, arg)?
+        assert(v == expected)
+    }
+    // x += arg odd ? 3 : 5, with the loop step shared by both arms
+    let arms =
+        b"\x03\x40\x20\x00\x41\x01\x71\x04\x40\x20\x01\x41\x03\x6a\x21\x01\x05\x20\x01\x41\x05\x6a\x21\x01\x0b\x20\x00\x41\x7f\x6a\x22\x00\x0d\x00\x0b\x20\x01"
+    let (v, _) = probe_locals(b"\x01\x01\x7f", arms, 3)?
+    assert(v == 11)
+    assert(result.is_ok(translate(fixture(b"\x03\x40\x0c\x00\x0b\x41\x00"), false)))
     Ok(())
 }

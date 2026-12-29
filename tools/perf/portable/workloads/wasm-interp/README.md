@@ -64,6 +64,20 @@ logical right shift by a constant with XOR, and a 64-bit integer product
 with an add. Double-precision multiply followed by add or subtract and
 subtract followed by add keep both roundings.
 
+Further combinations cover 64-bit loop counters, 32-bit counters with a
+variable step, a pair of moves or in-place adds, an add copied to a second
+local, a masked and scaled table load, a byte load that decides a branch, a
+shift that selects a `br_table` case, a three-way OR, AND followed by OR with
+a constant, a variable right shift with XOR, and an add followed by a rotate.
+An operation that reads 32 bits takes its operand from before an
+`i32.wrap_i64`. A value that waits on the stack goes straight to the local it
+ends in, unless something in between branches, calls or uses either slot.
+A jump whose target is a branch or a return becomes a copy of that operation,
+followed by a jump to what comes after the original.
+
+The interpreter adds the frame base to all four slot fields of a word in one
+addition. Immediates, offsets and targets come from the unmodified word.
+
 `interpret` calls nothing that returns to its loop, so the program counter,
 frame base and code pointer stay in registers. Float to integer truncation
 and rounding leave it for `convert` and re-enter.
@@ -82,6 +96,31 @@ control window exclude file reads, counting and hashing. Execution includes
 one call and its result. Translation includes validation, allocation,
 initialization, code generation, export lookup and releasing previous
 instances. No guest instructions execute in that window.
+
+## Execution cost
+
+Median within-pair cycle ratios over 63 rounds:
+
+| Row | Instructions, new / old | Cycles, new / old | Cycles, new / wasm3 Clang | Cycles, new / wasm3 GCC |
+|---|---:|---:|---:|---:|
+| fib | 1.034 | 1.014 | 0.75 | 0.68 |
+| integer | 0.658 | 0.674 | 1.17 | 1.22 |
+| sieve | 0.781 | 0.802 | 1.30 | 1.14 |
+| crc | 0.807 | 0.808 | 1.13 | 1.10 |
+| mandelbrot | 0.928 | 0.957 | 1.71 | 1.44 |
+| states | 0.778 | 0.856 | 1.26 | 1.16 |
+| indirect | 0.847 | 0.850 | 0.99 | 0.91 |
+| raster | 0.750 | 0.763 | 1.47 | 1.28 |
+| translate | 1.056 | 1.051 | 0.44 | 0.42 |
+
+"Old" is the translator before the further combinations above. The
+measurement used release kit `243a7f4e4a1d`, x86-64-v3 and Core i9-13900
+P-cores with ASLR disabled. Each round rotated the order of the four builds on
+the idlest core pair. Other work kept the machine's load average near 17, so
+cycles include contention and instruction counts are the steadier figure.
+
+wasm3 passes values between operations in registers through tail calls. This
+interpreter stores every result in its frame and dispatches from one `match`.
 
 ## Translation buffers
 
