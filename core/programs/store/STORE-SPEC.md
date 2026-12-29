@@ -863,7 +863,8 @@ pub fn find_next[J, K, V, P](read_handle: Reader, s: Snapshot, ix: Index[J, K, V
 The ID returned inside a transaction is provisional. The commit ticket covers the row, indexes and counter together, including a counter advance whose row was deleted in the same commit. Recovery and follower apply observe one such prefix. A repeated keyed call returns its recorded reply under the usual durability rules.
 
 ```hirsel signatures store/store
-pub type Mark = Journal(FrameSeq, u32, u64) | Cut(u64)   // journal frame sequence with the commit's branch id and version (§12.5); or checkpoint generation
+pub type ManifestGeneration: plain + codec + key + ordered + shareable + send + cross { n: u64 }  // the number of a MANIFEST; each cut takes the next
+pub type Mark = Journal(FrameSeq, u32, u64) | Cut(ManifestGeneration)   // journal frame sequence with the commit's branch id and version (§12.5); or checkpoint generation
 pub type FrameSeq: plain + codec + key + ordered + shareable + send + cross { n: u64 }      // the number of a commit frame in this open
 pub type Ticket { store: StoreId, open: u64, mark: Mark }
 pub fn durable(mut db: Db, t: Ticket) -> Result[(), Error] waits
@@ -3176,7 +3177,7 @@ The harnesses are §5's. **S1** is the store's law functions (`law_*`, `disk_law
 pub opaque type Scrub
 pub type ScrubMode: key + send = Device | Buffered
 pub type ScrubRead: codec + key + shareable + send = Direct | BufferedFallback | Buffered
-pub type ScrubReport: send { generation: u64, checked: u64, next: Option[format.FileSeq], provenance: Option[ScrubRead], faults: List[Fault] }
+pub type ScrubReport: send { generation: ManifestGeneration, checked: u64, next: Option[format.FileSeq], provenance: Option[ScrubRead], faults: List[Fault] }
 pub fn begin_scrub_with_mode(mut db: Db, mode: ScrubMode) -> Result[Scrub, Error]
 pub fn begin_scrub(mut db: Db) -> Result[Scrub, Error]
 pub fn scrub_step(mut tour: Scrub, budget: u64) -> Result[ScrubReport, Error] waits

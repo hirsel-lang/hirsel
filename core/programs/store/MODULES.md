@@ -459,7 +459,7 @@ L2 adds the root-owned follower list described in §3.5. Replacing or deleting a
 | 29 | `changes` | `u64` | `txn.AccountingState` | Monotonic count of non-skipped commits and cut-made mutations; also supplies `memory@1` commit ticket sequences (`store-commit.hirsel:254`). |
 | 30 | `settled` | `u64` | `txn.AccountingState` | `changes` value at which `resident` was last exact (`settled <= changes`). |
 | 31 | `ceiling` | `u64` | `txn.AccountingState` | **Mutable** effective resident admission ceiling: initialized to `options.resident_limit`, lowered by `reserve_import` (`store.hirsel:3262`), and restored by `forget_import` (`store-install.hirsel:84`). Exposed via `reserve_ceiling` / `restore_ceiling`. |
-| 32 | `checkpointed` | `u64` | `txn.AccountingState` | Latest durable cut generation installed (`0` on memory before cut, `>= 1` on disk/object). |
+| 32 | `checkpointed` | `store.ManifestGeneration` | `txn.AccountingState` | Latest durable cut generation installed (`0` on memory before cut, `>= 1` on disk/object). |
 | 33 | `keyed_credit` | `KeyedCredit` | `txn.CallStreamState` | Exact resident/padding/journal credit reserved for open keyed claims. |
 | 34 | `admits` | `Map[Bytes, OpenAdmit]` | `txn.CallStreamState` | Active unreplied `Admitted(p)` call-stream entries committed during this open (`§1.8`). |
 | 35 | `stream_retention_ms` | `u64` | `txn.CallStreamState` | Effective policy copied from `Options` on open (including memory opens). |

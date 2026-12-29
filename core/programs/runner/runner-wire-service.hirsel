@@ -6,8 +6,17 @@ fn limited_reply(take b: Bytes, available: u64) -> Outcome noalloc {
     }
 }
 
+// Numbers the calls a session accepts, so a deadline or a reply names one of them.
+type CallGeneration: plain + codec + key + ordered + shareable + send + cross {
+    n: u64
+}
+
+fn next_call_generation(generation: CallGeneration) -> CallGeneration noalloc {
+    CallGeneration(n: generation.n + 1u64)
+}
+
 type WireOwed: send {
-    generation: u64,
+    generation: CallGeneration,
     reply: Bytes,
     credit: Option[CreditPart],
 }
@@ -30,13 +39,13 @@ pub opaque type WireWork {
 type WireTasks {
     asking: Option[Task[()]],
     reading: Option[Task[()]],
-    granted: Map[u64, Task[Outcome]],
+    granted: Map[CallGeneration, Task[Outcome]],
 }
 
 // The complete sendable part of the work moves through the step channel as one value.
 type WireProgress: send {
     reading: bool,
-    granted: Map[u64, u64],
+    granted: Map[CallGeneration, u64],
     granted_bytes: u64,
     opening: WireOpeningProgress,
     requests: WireRequestProgress,
@@ -56,8 +65,8 @@ type WireRequestProgress: send {
     active_credit: Option[CreditParts],
     plan_call: bool,
     quota_wait: bool,
-    timers: Map[u64, WindowDeadline],
-    first_timer: Option[(u64, u64)],
+    timers: Map[CallGeneration, WindowDeadline],
+    first_timer: Option[(u64, CallGeneration)],
     posts: List[HeadIn],
     cross_posts: List[CrossHeadItem],
     queue_ready: Option[Box[Frame]],
@@ -94,7 +103,7 @@ type WireTransfer: send {
     record: Bytes,
     at: u64,
     check: Option[u64],
-    generations: List[(u32, u64)],
+    generations: List[(u32, SubGeneration)],
 }
 
 type WireRetainedProgress: send {
@@ -279,7 +288,7 @@ type WireMarkKind: send =
     | V1
     | WriteUnit(Bytes)
     | LocalUnit(u64)
-    | EventInstances(List[(u32, u64)])
+    | EventInstances(List[(u32, SubGeneration)])
     | EventStorage(u64)
 
 type WireMark: send {
@@ -315,7 +324,7 @@ type WireOutput: send {
     encoded: List[EncodedDone],
     tapes: List[OwedGroup],
     marks: List[WireMark],
-    generations: List[(u32, u64)],
+    generations: List[(u32, SubGeneration)],
     external: OutputSource,
     check: Option[u64]
 }
@@ -334,7 +343,7 @@ fn wire_set_deadline(mut work: WireWork, at: u64, take tick: Tick) {
     map.insert(mut work.state.requests.timers, generation, WindowDeadline(at, tick: take tick))
 }
 
-fn wire_clear_deadline(mut work: WireWork, generation: u64) {
+fn wire_clear_deadline(mut work: WireWork, generation: CallGeneration) {
     let _ = map.remove(mut work.state.requests.timers, generation)
     if let Some((_, first)) = work.state.requests.first_timer {
         if first == generation {
@@ -343,12 +352,12 @@ fn wire_clear_deadline(mut work: WireWork, generation: u64) {
     }
 }
 
-fn wire_first_deadline(mut work: WireWork) -> Option[(u64, u64)] {
+fn wire_first_deadline(mut work: WireWork) -> Option[(u64, CallGeneration)] {
     if map.len(work.state.requests.timers) == 0u64 {
         return None
     }
     if option.is_none(work.state.requests.first_timer) {
-        let mut first: Option[(u64, u64)] = None
+        let mut first: Option[(u64, CallGeneration)] = None
         for (_, deadline) in work.state.requests.timers {
             let candidate = (deadline.at, deadline.tick.generation)
             if option.is_none(first) || candidate < option.unwrap(first) {
@@ -360,7 +369,7 @@ fn wire_first_deadline(mut work: WireWork) -> Option[(u64, u64)] {
     work.state.requests.first_timer
 }
 
-fn wire_deadline_notice(mut work: WireWork, generation: u64) -> WireEvent {
+fn wire_deadline_notice(mut work: WireWork, generation: CallGeneration) -> WireEvent {
     let WindowDeadline(
         tick: take tick,
         ..,
@@ -488,7 +497,7 @@ pub opaque type WireSession[G: send]: send {
 type WireJoinWait: send {
     answer: Receiver[Admit],
     sub: u32,
-    generation: u64
+    generation: SubGeneration
 }
 
 type SubscribeRoute: send = PublisherRoute | RoomRoute(RoomRequest) | ReaderRoute(u32, Reads, Bytes)
@@ -550,13 +559,13 @@ type WireServiceSeat: send {
     anonymous: Arc[Caller],
     n_place: u64,
     // The generation of the Registry that accepted this session's Hello.
-    place_generation: u64,
+    place_generation: RegistryGeneration,
     launch: Arc[WireLaunch],
     handshake: Handshake,
     // Each slot's reply bound at Hello; a rebind keeps every slot within it.
     reply_bounds: List[u64],
     last: u64,
-    generation: u64,
+    generation: CallGeneration,
     joined: Option[u64],
     waiting: SeatWait,
     join_lease: Option[Box[WireJoinLease]],
@@ -564,8 +573,8 @@ type WireServiceSeat: send {
     // The largest Complete-bearing Batch this session may send: its Hello offer within the
     // session's own record limit.
     record_limit: u64,
-    sub_generation: u64,
-    subs: List[(u32, u64)],
+    sub_generation: SubGeneration,
+    subs: List[(u32, SubGeneration)],
     pub_subs: List[u32],
     reset_seen: bool,
     holding: bool,
@@ -735,7 +744,7 @@ pub type ServicePlan: send =
     | PlannedCalls(List[ServicePlan], bool)
     | PlannedLocal(u64, Caller, Bytes, Option[u16], Bytes, u64, u64)
     | LocalRefusal(u64, Outcome)
-    | PlannedUpdate(WireOutputQueue, List[u64], List[CreditPart])
+    | PlannedUpdate(WireOutputQueue, List[CallGeneration], List[CreditPart])
     | PlannedSubscribe(u32, SubscriptionInput)
     | PlannedReaderSubscribe(u32, u32, Reads, Option[Freshness], Bytes, SubscriptionInput)
     | PlannedLegSubscribe(u32, u32, Bytes, Option[Freshness])
@@ -1097,7 +1106,7 @@ fn wire_apply_plan_at[G: send](
         return Ok(())
     }
     if let CrossHead(_) = s.head {
-        s.seat.generation += 1u64
+        s.seat.generation = next_call_generation(s.seat.generation)
         let until = match work.state.retained.deadline {
             Some(cut) => if cut < sent.deadline {
                 cut
@@ -1124,7 +1133,7 @@ fn wire_apply_plan_at[G: send](
             let digest = sent.digest
             let send_id = match view head_credit {
                 Some(c) => c.sequence.n,
-                None => s.seat.generation,
+                None => s.seat.generation.n,
             }
             if let Some(take hc) = take head_credit {
                 map.insert(mut s.calls.stream_head_credits, clone(k), take hc)
@@ -1191,7 +1200,7 @@ fn wire_apply_plan_at[G: send](
     } else {
         None
     }
-    s.seat.generation += 1u64
+    s.seat.generation = next_call_generation(s.seat.generation)
     let until = match work.state.retained.deadline {
         Some(cut) => if cut < sent.deadline {
             cut
@@ -1302,7 +1311,7 @@ fn wire_start_granted[G: send](
                 Budget(Room(requested: cost, available)),
             )
         }
-        s.seat.generation += 1u64
+        s.seat.generation = next_call_generation(s.seat.generation)
         let generation = s.seat.generation
         let until = match work.state.retained.deadline {
             Some(cut) => if cut < deadline {
@@ -1399,7 +1408,7 @@ fn wire_start_granted[G: send](
     if let Error(cap) = reserved {
         return wire_refused(mut s, mut work, stream, p, Budget(capacity_room(cap)))
     }
-    s.seat.generation += 1u64
+    s.seat.generation = next_call_generation(s.seat.generation)
     let generation = s.seat.generation
     let until = match work.state.retained.deadline {
         Some(cut) => if cut < deadline {
@@ -1595,7 +1604,7 @@ fn wire_service_allocate[G: send, H: shareable + inert + send](
             ) = take delivery
             let mut output = take previous
             let mut freed: List[CreditPart] = list.new()
-            let mut completed: List[u64] = list.new()
+            let mut completed: List[CallGeneration] = list.new()
             for take upd in published {
                 wire_stage_update(mut s, mut output, mut completed, mut freed, drain, take upd)?
             }
