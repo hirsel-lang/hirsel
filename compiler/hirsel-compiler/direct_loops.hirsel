@@ -4,10 +4,6 @@ const ONCE: u64 = 65536
 
 const TURNS: u64 = 8
 
-// A loop entered only after the checked tail of a packed operation is a cold
-// cleanup loop.  Counting it as a full steady-state turn makes the allocator
-// evict values carried by the outer loop.  The checked-loop analysis marks the
-// entry in `rare`, so keep the multiplier in one place for both weighting passes.
 fn loop_turns(rare: List[bool], t: u64) -> u64 {
     if t < list.len(rare) && rare[t] {
         1
@@ -446,6 +442,71 @@ fn guarded_entry(b: ir.Body, f: Flow, head: u64, s: u64) -> bool {
     guards >= 3
 }
 
+// A nested copy tail starts at the end of the unrolled prefix. The header
+// itself tests whether there is anything left, even on its first visit.
+fn copy_tail(b: ir.Body, f: Flow, consts: Consts, t: u64) -> bool {
+    let ir.Branch(condition: c, ..) = b.blocks[t].term else {
+        return false
+    }
+    let range = b.blocks[t].insts
+    for k in int.widen(range.start) .. ir.end(range) {
+        let ir.Compare(op: ir.Lt, ty: ir.U64, result: r, left: index, ..) = b.insts[k] else {
+            continue
+        }
+        if r != c {
+            continue
+        }
+        for j in 0u64 .. int.widen(b.blocks[t].params.len) {
+            if index != ir.param(b, t, j) {
+                continue
+            }
+            let mut found = false
+            let mut stepped = false
+            let mut edges: List[u64] = []
+            for i in f.first[t] .. f.first[t + 1] {
+                let p = f.preds[i]
+                ir.clear(mut edges)
+                terminator_edges(b, p, mut edges)
+                for e in edges {
+                    let edge = b.edges[e]
+                    if int.widen::[u32, u64](edge.target.id) != t {
+                        continue
+                    }
+                    let seed = b.pool[int.widen(edge.args.start) + j]
+                    if f.at[p] >= f.at[t] {
+                        let latch = b.blocks[p].insts
+                        for q in int.widen(latch.start) .. ir.end(latch) {
+                            if let ir.Binary(
+                                op: ir.Add,
+                                result: next,
+                                left: base,
+                                right: step,
+                                ..,
+                            ) = b.insts[
+                                q
+                            ] && next == seed
+                                && base == index
+                                && const_of(consts, ir.value_name(step)) == Some(16) {
+                                stepped = true
+                            }
+                        }
+                        continue
+                    }
+                    let Some(start) = const_of(consts, ir.value_name(seed)) else {
+                        return false
+                    }
+                    if start < 32 || start % 16 != 0 {
+                        return false
+                    }
+                    found = true
+                }
+            }
+            return found && stepped
+        }
+    }
+    false
+}
+
 // In a task the exit first writes back the steps it used and the common
 // entry can be a preheader. Follow only forward jumps to a sibling loop.
 fn checked_loops(b: ir.Body, f: Flow, inner: List[u64], around: List[u64], mut rare: List[bool]) {
@@ -523,8 +584,15 @@ fn weights_in(
         list.push(mut tests, equality(b, consts, t))
         list.push(mut rare, grows(b, t))
     }
-    if f.loops && b.packed.len != 0 {
-        checked_loops(b, f, inner, around, mut rare)
+    if f.loops {
+        if b.packed.len != 0 {
+            checked_loops(b, f, inner, around, mut rare)
+        }
+        for t in f.order {
+            if depth[t] > 1 && inner[t] == t && copy_tail(b, f, consts, t) {
+                rare[t] = true
+            }
+        }
     }
     prefer_dispatch(b, depth, mut tests)
     let mut kept: List[u64] = ir.empty_list()
