@@ -1,0 +1,370 @@
+const PACKETS: u64 = 16384
+
+const PER_PACKET: u64 = 32
+
+const COUNT: u64 = PACKETS * PER_PACKET
+
+const LOW: i64 = -32768
+
+const HIGH: i64 = 32767
+
+type Kind: key = Bits | Delta | Quant | Quat | Varint
+
+type Record {
+    raw: u32,
+    width: u32,
+    bounded: i32,
+    base: i32,
+    value: i32,
+    coordinate: f32,
+    rotation: bitpack.Quat,
+    u: u64,
+    s: i64,
+    z: i64,
+}
+
+fn read_file(d: Dir, path: String) -> Result[Bytes, String] waits {
+    let mut raw: Bytes = list.new()
+    std.file.read_bounded(d, mut raw, path, 67108864) ?=> |_| "cannot read \(path)"
+    Ok(take raw)
+}
+
+fn records(raw: Bytes) -> Result[List[Record], String] {
+    if list.len(raw) != COUNT * 64 {
+        return Error("bad record count")
+    }
+    let mut out: List[Record] = list.with_capacity(COUNT)
+    for i in 0u64 .. COUNT {
+        let at = i * 64
+        list.push(
+            mut out,
+            Record(
+                raw: list.word_le(raw, at),
+                width: list.word_le(raw, at + 4),
+                bounded: list.word_le(raw, at + 8),
+                base: list.word_le(raw, at + 12),
+                value: list.word_le(raw, at + 16),
+                coordinate: float.from_bits32(list.word_le(raw, at + 20)),
+                rotation: bitpack.quat(
+                    float.from_bits32(list.word_le(raw, at + 24)),
+                    float.from_bits32(list.word_le(raw, at + 28)),
+                    float.from_bits32(list.word_le(raw, at + 32)),
+                    float.from_bits32(list.word_le(raw, at + 36)),
+                ),
+                u: list.word_le(raw, at + 40),
+                s: list.word_le(raw, at + 48),
+                z: list.word_le(raw, at + 56),
+            ),
+        )
+    }
+    Ok(take out)
+}
+
+fn split(raw: Bytes, count: u64) -> Result[List[Bytes], String] {
+    let mut frames: List[Bytes] = list.with_capacity(count)
+    let mut at = 0u64
+    for _ in 0u64 .. count {
+        if at + 4 > list.len(raw) {
+            return Error("missing length")
+        }
+        let size: u64 = int.widen(list.word_le::[u32](raw, at))
+        at += 4
+        if size > 1024 || at + size > list.len(raw) {
+            return Error("bad length")
+        }
+        list.push(mut frames, clone(list.slice(raw, at, at + size)))
+        at += size
+    }
+    if at != list.len(raw) {
+        return Error("trailing frame")
+    }
+    Ok(take frames)
+}
+
+fn join(frames: List[Bytes]) -> Bytes {
+    let mut out: Bytes = list.with_capacity(list.len(frames) * 1028)
+    for packet in frames {
+        let size: u32 = int.truncate(list.len(packet))
+        list.put_word_le(mut out, size)
+        list.extend(mut out, packet)
+    }
+    take out
+}
+
+fn empty_packets() -> List[Bytes] {
+    let mut frames: List[Bytes] = list.with_capacity(PACKETS)
+    for _ in 0u64 .. PACKETS {
+        list.push(mut frames, list.with_capacity(1024))
+    }
+    take frames
+}
+
+fn pack(
+    kind: Kind,
+    rows: List[Record],
+    mut frames: List[Bytes],
+    grid: bitpack.FloatSpec,
+) -> Result[(), bitpack.Error] {
+    for packet in 0u64 .. PACKETS {
+        let buffer = list.set(mut frames, packet, list.new())
+        let first = packet * PER_PACKET
+        if kind == Varint {
+            let mut w = bitpack.byte_writer_on(take buffer)
+            for i in first .. first + PER_PACKET {
+                bitpack.bw_put_uleb128(mut w, rows[i].u)
+                bitpack.bw_put_sleb128(mut w, rows[i].s)
+                bitpack.bw_put_zigzag(mut w, rows[i].z)
+            }
+            let _ = list.set(mut frames, packet, bitpack.bw_finish(take w))
+        } else {
+            let mut w = bitpack.writer_on(take buffer)
+            for i in first .. first + PER_PACKET {
+                let r = rows[i]
+                match kind {
+                    Bits => {
+                        bitpack.write_bits(mut w, r.raw, r.width)?
+                        bitpack.write_int(mut w, int.widen(r.bounded), LOW, HIGH)?
+                    },
+                    Delta => bitpack.write_delta_int(
+                        mut w,
+                        int.widen(r.value),
+                        int.widen(r.base),
+                        LOW,
+                        HIGH,
+                        5,
+                    )?,
+                    Quant => bitpack.write_float_spec(mut w, r.coordinate, grid)?,
+                    Quat => bitpack.write_quat(mut w, r.rotation, 10)?,
+                    Varint => return Error(bitpack.InvalidRange),
+                }
+            }
+            if kind == Bits {
+                bitpack.write_align(mut w)
+            }
+            let _ = list.set(mut frames, packet, bitpack.finish(take w))
+        }
+    }
+    Ok(())
+}
+
+fn unpack(
+    kind: Kind,
+    rows: List[Record],
+    frames: List[Bytes],
+    grid: bitpack.FloatSpec,
+    mut out: Bytes,
+) -> Result[(), bitpack.Error] {
+    for packet in 0u64 .. PACKETS {
+        if kind == Varint {
+            let mut r = bitpack.byte_reader(frames[packet])
+            for _ in 0u64 .. PER_PACKET {
+                list.put_word_le(mut out, bitpack.br_read_uleb128(mut r)?)
+                list.put_word_le(mut out, bitpack.br_read_sleb128(mut r)?)
+                list.put_word_le(mut out, bitpack.br_read_zigzag(mut r)?)
+            }
+            if bitpack.br_remaining(r) != 0 {
+                return Error(bitpack.OutOfRange)
+            }
+        } else {
+            let mut r = bitpack.reader(frames[packet])
+            let first = packet * PER_PACKET
+            for i in first .. first + PER_PACKET {
+                match kind {
+                    Bits => {
+                        list.put_word_le(mut out, bitpack.read_bits(mut r, rows[i].width)?)
+                        let bounded: i32 = int.truncate(bitpack.read_int(mut r, LOW, HIGH)?)
+                        list.put_word_le(mut out, bounded)
+                    },
+                    Delta => {
+                        let value: i32 = int.truncate(
+                            bitpack.read_delta_int(mut r, int.widen(rows[i].base), LOW, HIGH, 5)?,
+                        )
+                        list.put_word_le(mut out, value)
+                    },
+                    Quant => {
+                        let coordinate = bitpack.read_float_spec(mut r, grid)?
+                        list.put_word_le(mut out, float.to_bits32(coordinate))
+                    },
+                    Quat => {
+                        let q = bitpack.read_quat(mut r, 10)?
+                        list.put_word_le(mut out, float.to_bits32(q.x))
+                        list.put_word_le(mut out, float.to_bits32(q.y))
+                        list.put_word_le(mut out, float.to_bits32(q.z))
+                        list.put_word_le(mut out, float.to_bits32(q.w))
+                    },
+                    Varint => return Error(bitpack.InvalidRange),
+                }
+            }
+            if kind == Bits {
+                bitpack.read_align(mut r)?
+            }
+            if bitpack.bits_remaining(r) >= 8 {
+                return Error(bitpack.OutOfRange)
+            }
+        }
+    }
+    Ok(())
+}
+
+fn refusals(bad: List[Bytes]) -> Result[Bytes, String] {
+    let mut answer: Bytes = list.new()
+    for i in 0u64 .. list.len(bad) {
+        let mut r = bitpack.reader(bad[i])
+        if i < 128 {
+            if bitpack.read_bits(mut r, 32) != Error(bitpack.Truncated) {
+                return Error("expected truncated packet")
+            }
+            list.push(mut answer, 1)
+        } else {
+            if bitpack.read_int(mut r, 0, 128) != Error(bitpack.OutOfRange) {
+                return Error("expected spare integer code")
+            }
+            list.push(mut answer, 2)
+        }
+        if !bitpack.is_failed(r)
+            || bitpack.read_bits(mut r, 1) != Error(bitpack.Truncated)
+            || !bitpack.is_failed(r) {
+            return Error("failure did not latch")
+        }
+    }
+    Ok(take answer)
+}
+
+fn verify(d: Dir, path: String, actual: Bytes) -> Result[(), String] waits {
+    let expected = read_file(d, path)?
+    if actual != expected {
+        for i in 0u64 .. list.len(expected) {
+            if i >= list.len(actual) || actual[i] != expected[i] {
+                return Error("\(path) differs at byte \(i)")
+            }
+        }
+        return Error("extra bytes in \(path)")
+    }
+    Ok(())
+}
+
+fn families() -> List[(String, Kind)] {
+    [("bits", Bits), ("delta", Delta), ("quant", Quant), ("quat", Quat), ("varint", Varint)]
+}
+
+fn check(d: Dir, rows: List[Record], grid: bitpack.FloatSpec) -> Result[(), String] waits {
+    let bad = split(read_file(d, "negative.wire")?, 256)?
+    verify(d, "negative.answer", refusals(bad)?)?
+    for (name, kind) in families() {
+        let mut frames = empty_packets()
+        pack(kind, rows, mut frames, grid) ?=> |_| "\(name) write refused"
+        let packed = join(frames)
+        verify(d, "\(name).wire", packed)?
+        if kind == Bits {
+            std.file.write(d, "hirsel-bits.wire", packed) ?=> |_| "cannot save bit packets"
+        }
+        let wire = split(read_file(d, "\(name).wire")?, PACKETS)?
+        let mut out: Bytes = list.with_capacity(COUNT * 24)
+        unpack(kind, rows, wire, grid, mut out) ?=> |_| "\(name) read refused"
+        verify(d, "\(name).answer", out)?
+    }
+    Ok(())
+}
+
+fn digest(raw: Bytes) -> String {
+    let mut h = 14695981039346656037u64
+    for byte in raw {
+        h = int.wrapping_mul(h ^ int.widen(byte), 1099511628211u64)
+    }
+    hex_u64(h)
+}
+
+fn hex_u64(v: u64) -> String {
+    let mut out: Bytes = list.with_capacity(16u64)
+    for shift in [
+        60u64,
+        56u64,
+        52u64,
+        48u64,
+        44u64,
+        40u64,
+        36u64,
+        32u64,
+        28u64,
+        24u64,
+        20u64,
+        16u64,
+        12u64,
+        8u64,
+        4u64,
+        0u64,
+    ] {
+        let n: u8 = int.truncate((v >> shift) & 15u64)
+        list.push(
+            mut out,
+            if n < 10u8 {
+                b'0' + n
+            } else {
+                b'a' + n - 10u8
+            },
+        )
+    }
+    result.unwrap(string.from_utf8(take out))
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let Some(row) = args.get(argv, 0) else {
+        return Error("missing row")
+    }
+    let rows = records(read_file(d, "records.bin")?)?
+    let grid = bitpack.float_spec(-1.0, 1.0, 0.125) ?=> |_| "invalid grid"
+    if row == "check" {
+        return check(d, rows, grid)
+    }
+    let mut fifo: Option[(String, String)] = None
+    if let Some(ctl) = args.get(argv, 1) {
+        let Some(ack) = args.get(argv, 2) else {
+            return Error("missing perf acknowledgement")
+        }
+        fifo = perf_fifo_ready(d, Some((clone(ctl), clone(ack))))
+    }
+    for (name, kind) in families() {
+        let packing = row == "\(name)-pack"
+        if !packing && row != "\(name)-unpack" {
+            continue
+        }
+        let mut frames = if packing {
+            empty_packets()
+        } else {
+            split(read_file(d, "\(name).wire")?, PACKETS)?
+        }
+        let mut answer: Bytes = list.with_capacity(COUNT * 24)
+        toggle(d, fifo, "enable\n")?
+        let start = host.mono_ns(clock)
+        if packing {
+            pack(kind, rows, mut frames, grid) ?=> |_| "write refused"
+        } else {
+            unpack(kind, rows, frames, grid, mut answer) ?=> |_| "read refused"
+        }
+        let ns = host.mono_ns(clock) - start
+        toggle(d, fifo, "disable\n")?
+        if packing {
+            answer = join(frames)
+        }
+        verify(
+            d,
+            if packing {
+                "\(name).wire"
+            } else {
+                "\(name).answer"
+            },
+            answer,
+        )?
+        let units = if kind == Varint {
+            COUNT * 3
+        } else {
+            COUNT
+        }
+        stdout.write(
+            out, "{\"row\":\"\(row)\",\"units\":\(units),\"kernel_ns\":\(ns),\"digest\":\"\(digest(answer))\"}\n",
+        )
+            ?=> |_| "stdout"
+        return Ok(())
+    }
+    Error("unknown row")
+}

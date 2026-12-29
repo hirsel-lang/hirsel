@@ -1,0 +1,128 @@
+fn wire_bits(value: u32, bits: u32) -> Bytes {
+    let mut w = bitpack.writer()
+    result.unwrap(bitpack.write_bits(mut w, value, bits))
+    bitpack.finish(take w)
+}
+
+@test
+fn lsb_first_bits_match_hand_vectors() -> Result[(), String] waits {
+    assert(wire_bits(5u32, 3u32) == b"\x05", "five in three bits")
+    let mut w = bitpack.writer()
+    result.unwrap(bitpack.write_bits(mut w, 5u32, 3u32))
+    result.unwrap(bitpack.write_bits(mut w, 3u32, 2u32))
+    result.unwrap(bitpack.write_bits(mut w, 0xabu32, 8u32))
+    assert(bitpack.finish(take w) == b"\x7d\x15", "cross-byte bit order")
+    Ok(())
+}
+
+@test
+fn bounded_ranges_use_minimal_width_and_refuse_bad_values() -> Result[(), String] waits {
+    let mut w = bitpack.writer()
+    result.unwrap(bitpack.write_int(mut w, -2i64, -3i64, 4i64))
+    result.unwrap(bitpack.write_int(mut w, 4i64, -3i64, 4i64))
+    let raw = bitpack.finish(take w)
+    assert(raw == b"\x39", "range wire")
+    let mut r = bitpack.reader(raw)
+    assert(result.unwrap(bitpack.read_int(mut r, -3i64, 4i64)) == -2i64, "first range")
+    assert(result.unwrap(bitpack.read_int(mut r, -3i64, 4i64)) == 4i64, "second range")
+    let mut bad = bitpack.writer()
+    assert(
+        bitpack.write_int(mut bad, 5i64, -3i64, 4i64) == Error(bitpack.OutOfRange),
+        "write bound",
+    )
+    Ok(())
+}
+
+@test
+fn delta_and_varint_vectors_follow_the_specification() -> Result[(), String] waits {
+    let mut w = bitpack.writer()
+    result.unwrap(bitpack.write_delta_int(mut w, 101i64, 100i64, -1000i64, 1000i64, 5u32))
+    let raw = bitpack.finish(take w)
+    assert(raw == b"\x01", "changed, short and a positive step of one")
+    let mut r = bitpack.reader(raw)
+    assert(
+        result.unwrap(bitpack.read_delta_int(mut r, 100i64, -1000i64, 1000i64, 5u32)) == 101i64,
+        "delta",
+    )
+    let mut mixed = bitpack.writer()
+    for v in [101i64, 99i64, 200i64] {
+        result.unwrap(bitpack.write_delta_int(mut mixed, v, 100, LOW, HIGH, 5))
+    }
+    let stream = bitpack.finish(take mixed)
+    assert(stream == b"\x81\xc2\xc8\x80", "two seven-bit deltas and an eighteen-bit escape")
+    let mut changes = bitpack.reader(stream)
+    for v in [101i64, 99i64, 200i64] {
+        assert(
+            result.unwrap(bitpack.read_delta_int(mut changes, 100, LOW, HIGH, 5)) == v,
+            "signed delta",
+        )
+    }
+    let mut b = bitpack.byte_writer()
+    bitpack.bw_put_uleb128(mut b, 624485u64)
+    bitpack.bw_put_sleb128(mut b, -624485i64)
+    bitpack.bw_put_zigzag(mut b, -2i64)
+    let wire = bitpack.bw_finish(take b)
+    assert(wire == b"\xe5\x8e\x26\x9b\xf1\x59\x03", "DWARF vectors")
+    let mut reader = bitpack.byte_reader(wire)
+    assert(result.unwrap(bitpack.br_read_uleb128(mut reader)) == 624485u64, "uleb")
+    assert(result.unwrap(bitpack.br_read_sleb128(mut reader)) == -624485i64, "sleb")
+    assert(result.unwrap(bitpack.br_read_zigzag(mut reader)) == -2i64, "zigzag")
+    Ok(())
+}
+
+@test
+fn truncated_bit_reads_latch_for_later_reads() -> Result[(), String] waits {
+    let mut r = bitpack.reader(b"\x01")
+    assert(bitpack.read_bits(mut r, 9u32) == Error(bitpack.Truncated), "short read")
+    assert(bitpack.is_failed(r), "latched failure")
+    assert(bitpack.read_bits(mut r, 1u32) == Error(bitpack.Truncated), "later short read")
+    let mut spare = bitpack.reader(b"\x81\x01")
+    assert(bitpack.read_int(mut spare, 0, 128) == Error(bitpack.OutOfRange), "spare code")
+    assert(bitpack.read_bits(mut spare, 1) == Error(bitpack.Truncated), "spare code latched")
+    assert(bitpack.is_failed(spare), "reader stays poisoned with a byte left")
+    Ok(())
+}
+
+@test
+fn quantized_and_quaternion_wire_values_are_deterministic() -> Result[(), String] waits {
+    let spec = result.unwrap(bitpack.float_spec(-1.0, 1.0, 0.125))
+    assert(bitpack.float_spec_bits(spec) == 5u32, "quant width")
+    let mut w = bitpack.writer()
+    result.unwrap(bitpack.write_float_spec(mut w, 0.0, spec))
+    let qwire = bitpack.finish(take w)
+    assert(qwire == b"\x08", "quant wire")
+    let mut tie = bitpack.writer()
+    result.unwrap(bitpack.write_float_spec(mut tie, -0.0625, spec))
+    let midpoint = bitpack.finish(take tie)
+    assert(midpoint == b"\x08", "round halfway up toward the larger wire code")
+    let mut coordinate = bitpack.reader(midpoint)
+    assert(
+        float.to_bits32(result.unwrap(bitpack.read_float_spec(mut coordinate, spec))) == 0,
+        "positive zero",
+    )
+    let mut qw = bitpack.writer()
+    result.unwrap(bitpack.write_quat(mut qw, bitpack.quat(0.0, 0.0, 0.0, 1.0), 10u32))
+    let identity = bitpack.finish(take qw)
+    assert(identity == b"\x03\x08\x20\x80", "identity quaternion wire")
+    let mut rotation = bitpack.reader(identity)
+    let q = result.unwrap(bitpack.read_quat(mut rotation, 10))
+    assert(
+        float.to_bits32(q.x) == 0x3a353240
+            && float.to_bits32(q.y) == 0x3a353240
+            && float.to_bits32(q.z) == 0x3a353240,
+        "1 / (1023 sqrt(2))",
+    )
+    assert(float.to_bits32(q.w) == 0x3f7ffff4, "positive square root")
+    Ok(())
+}
+
+@test
+fn frame_boundaries_and_digest_are_observable() -> Result[(), String] waits {
+    let wire = b"\x01\x00\x00\x00x\x02\x00\x00\x00yz"
+    assert(split(wire, 2)? == [b"x", b"yz"], "framed values")
+    assert(join([b"x", b"yz"]) == wire, "little-endian lengths")
+    assert(!result.is_ok(split(wire, 1)), "reject trailing packet")
+    assert(!result.is_ok(split(b"\x02\x00\x00\x00x", 1)), "reject short packet")
+    assert(digest(b"foobar") == "85944171f73967e8", "FNV-1a 64-bit test vector")
+    Ok(())
+}
