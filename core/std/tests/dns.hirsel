@@ -635,6 +635,35 @@ fn request_url_example() {
     assert(userinfo)
 }
 
+@test
+fn resolver_url_boundaries() {
+    let question = result.unwrap(std.dns.name("www.example.com"))
+    for resolver in ["HTTPS://dns.example/dns-query", "https://[::1]:443/dns-query"] {
+        let mut out = string.new()
+        let n = result.unwrap(std.doh.request_url(resolver, question, std.dns.A_TYPE, mut out))
+        assert(n == string.byte_len(out))
+        assert(out == "\(resolver)?dns=AAABAAABAAAAAAAAA3d3dwdleGFtcGxlA2NvbQAAAQAB")
+    }
+    for resolver in [
+        "http://dns.example/dns-query",
+        "https://dns.example/dns-query?a=1",
+        "https://dns.example/dns-query#x",
+        "https:///dns-query",
+        "https://:443/dns-query",
+        "https:/dns-query",
+        "/dns-query",
+        "https://dns.example/dns-query ",
+    ] {
+        let mut out = string.from("unchanged")
+        let Error(
+            Resolver,
+        ) = std.doh.request_url(resolver, question, std.dns.A_TYPE, mut out) else {
+            fail("expected Resolver for \(resolver)")
+        }
+        assert(out == "unchanged")
+    }
+}
+
 fn www() -> Bytes {
     b"03777777076578616d706c6503636f6d00"
 }
@@ -691,6 +720,90 @@ fn response_gate() {
     assert(html)
     assert(mixed)
     assert(large)
+}
+
+fn repeated_type_peer(
+    take listener: Listener,
+    take chain: List[Bytes],
+    take key: Secret[Bytes],
+    take until: Until,
+) waits {
+    let mut site = take listener
+    let alpn: List[String] = ["http/1.1"]
+    for _ in 0u64 .. 2 {
+        let (take socket, _) = result.unwrap(host.accept(mut site, until))
+        let hello = result.unwrap(tls.hello(take socket, until))
+        let (take rx, take tx, _) = result.unwrap(tls.accept(take hello, chain, key, alpn, until))
+        let mut input = take rx
+        let mut output = take tx
+        let mut request: Bytes = list.with_capacity(1024)
+        let mut head = std.http1.head()
+        loop {
+            let room = 1024 - list.len(request)
+            assert(
+                room > 0
+                    && result.unwrap(host.recv_bounded(mut input, mut request, room, until)) > 0,
+            )
+            match std.http1.request(request, mut head) {
+                Complete => break,
+                Partial => (),
+                std.http1.Bad | std.http1.TooLarge => fail("invalid DoH request"),
+            }
+        }
+        let response =
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\ncontent-type: application/dns-message\r\nConnection: close\r\nContent-Length: 33\r\n\r\n"
+        result
+            .unwrap(std.net.send_all(
+            mut output,
+            response,
+            example_answer(b"0000", www(), b"0001"),
+            until,
+        ))
+    }
+}
+
+@test
+fn both_queries_refuse_repeated_content_type(n: Net, clock: Clock, tasks: Tasks) waits {
+    let (take site, addr) = result.unwrap(host.listen(n, Addr(ip: net.LOCALHOST_V4, port: 0), 2))
+    let (take chain, take key, take roots) = support.server_identity()
+    let end = host.mono_ns(clock) + 5000000000
+    let peer = task.spawn(
+        tasks,
+        bytes 262144,
+        take site,
+        take chain,
+        take key,
+        At(clock, end),
+        repeated_type_peer,
+    )
+    let pool = result
+        .unwrap(std.http_client.pool(
+        n,
+        clock,
+        tasks,
+        Roots(take roots),
+        PublicWeb1,
+        std.http_client.limits(1024),
+    ))
+    let client = std.http_client.handle(pool)
+    let url = "https://127.0.0.1:\((int.widen(addr.port): u64))/dns-query"
+    let question = result.unwrap(std.dns.name("www.example.com"))
+    let typed = std.doh.query(client, url, question, std.dns.A_TYPE, end)
+    let wire = std.doh.query_wire(
+        client,
+        url,
+        question,
+        std.dns.A_TYPE,
+        std.dns.DEFAULT_WIRE_LIMITS,
+        end,
+    )
+    result.unwrap(task.join(take peer))
+    let Error(ContentType) = typed else {
+        fail("query accepted a repeated Content-Type")
+    }
+    let Error(ContentType) = wire else {
+        fail("query_wire accepted a repeated Content-Type")
+    }
 }
 
 fn mismatch(body: Bytes) -> bool {

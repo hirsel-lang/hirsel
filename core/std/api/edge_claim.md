@@ -76,11 +76,14 @@ routes.
 A site is one host's names, together with every HTTP route on them across
 destinations. `claim_site` claims each destination's routes in the caller's
 `EdgeRouteClaims`, which also holds the caller's other sites and relays, and returns
-the destinations in order of first appearance. `select_site` returns the `selected`
-destinations in the same order. It refuses an unknown destination
-(`EdgeSiteUnknown`). It also refuses, rather than widening, a selection that would let
-a selected public route serve a path by longest match that an omitted route served
-before (`EdgeSiteWidens(selected, omitted)`). This includes a dropped private denial.
+the destinations in order of first appearance. The claim is all-or-nothing.
+If any destination is refused, `claims` stays unchanged.
+
+`select_site` returns the selected destinations in the same order. An unknown
+destination gives `EdgeSiteUnknown`. If a selected public route would win the
+longest match for an omitted path, the selection gives
+`EdgeSiteWidens(omitted_path, winning_selected_dest)`. This includes dropping a
+private denial that would expose its path to a public route.
 
 ## Laws
 
@@ -94,3 +97,4 @@ wire laws check the same rules through its adapter.
 | **EC3** canonical form | two spellings of one path or name | `/a%2a`, `/a%41`, `/a%7E`, `/a%2F`, `/a/`, `/a//b`, `/a/../b` and `/café` are refused, `/a%2A` and `/caf%C3%A9` accepted; a 253-byte name and 63-byte label are accepted, 254 bytes and a 64-byte label refused. |
 | **EC4** TURN lifetime | a relay with zero lifetime or a public bind | Lifetime 0 or a non-loopback address gives `EdgeInvalidListener`; lifetimes 1 and 2³²−1 on loopback are accepted; port `:0` gives `None`; a stream on an unspecified address is refused. |
 | **EC5** no widening | a partial selection that serves an omitted route's paths | With `web` at `/` and `api` at `/api`, selecting `web` alone gives `EdgeSiteWidens("/api", "web")`, and dropping a private `/ops` under `web` likewise; selecting `api` alone is accepted; the result follows first appearance. |
+| **EC6** atomic refusal | a refused site reserving an earlier destination's paths | After a later malformed path or name conflict, fresh names are still available, earlier paths can be claimed, and prior claims still conflict. |

@@ -29,8 +29,9 @@ pub fn query_wire(c: http_client.Client, resolver: String, name: dns.Name, kind:
    ([RFC 4648 §5](https://www.rfc-editor.org/rfc/rfc4648#section-5)) of
    `dns.encode_query(n, kind, 0, None, …)`, without EDNS. The ID is 0, as RFC 8484 §4.1 asks, so equal
    questions are equal URLs and an HTTP cache can share their answers. `resolver` must be
-   an absolute `https` URI ([uri](uri.md)) with no query, no fragment and no userinfo;
-   otherwise `Resolver`. `query` sends `GET` to that URL with
+   an absolute `https` URI ([uri](uri.md)) with a non-empty host, no query, no fragment
+   and no userinfo. An invalid resolver gives `Resolver` and leaves the output unchanged.
+   `query` sends `GET` to that URL with
    `Accept: application/dns-message` and no body, through `http_client.fetch` on `c`.
 2. **Response gate.** The query functions check status and media type before collecting
    a body. The same checks are available for a response you already hold via `check`
@@ -38,9 +39,8 @@ pub fn query_wire(c: http_client.Client, resolver: String, name: dns.Name, kind:
    - `Status(s)` for a final status other than 200;
    - `ContentType` unless the media type is `application/dns-message`, compared without
      regard to ASCII case and with parameters ignored
-     ([media type](media_type.md));
-     `query` passes `None`, so `ContentType`, when the response has no `Content-Type`
-     field or more than one;
+     ([media type](media_type.md)). Both `query` and `query_wire` require exactly one
+     `Content-Type` field, even when repeated fields have identical values.
    - `TooLarge` past `MAX_RESPONSE` for the typed path; `Dns(MessageLimit)` past the
      requested packet or record limit for the wire path;
    - `Dns(e)` when the DNS parser refuses the body;

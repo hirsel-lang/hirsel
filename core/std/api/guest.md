@@ -7,6 +7,10 @@
 hold the shared evaluation defaults and bounds, checked by
 `check_evaluate_steps` and `check_evaluate_bytes`.
 
+Passing `0` to either check returns `true` and disables evaluation under the launch
+settings. `compiler.evaluate` has a separate contract and rejects a zero step or byte
+limit, so a caller that invokes the compiler directly must provide a positive bound.
+
 `guest.evaluate(k, guest, abi, input, step_limit, byte_limit)` runs one call of
 a guest export `fn(I) -> O` through `compiler.evaluate`
 ([PACK-3](../../../docs/spec/packing.md#guest-source)). `I` and `O` are `codec`

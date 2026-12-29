@@ -78,11 +78,17 @@ bytes differ at offset 2; got 2 bytes, want 3 bytes
 A string shown whole (`ne_str`, the relation checks) is cut after 120 bytes, followed by its
 length.
 
-**Floats.** `approx_f64` follows Python's `math.isclose` (PEP 485): the values are close when
-`|got − want| ≤ max(rel_tol × max(|got|, |want|), abs_tol)`. Equal values are always close,
-infinities included, and `0.0` is close to `-0.0`. An infinity is close only to itself, and
-NaN to nothing. Near zero only `abs_tol` can help, because a relative tolerance of a tiny value
-is tinier. A negative or NaN tolerance is an `Error` naming both. Values print as
+**Floats.** `approx_f64` requires finite, non-negative `abs_tol` and `rel_tol`.
+It checks them first and names both in the error if either is invalid. With valid
+tolerances, equal values pass, including equal infinities and the two signed zeros.
+An infinity is close only to itself. NaN is close to nothing.
+
+For finite values the rule is
+`|got − want| ≤ max(rel_tol × max(|got|, |want|), abs_tol)` (PEP 485).
+A relative tolerance of 2 or more covers every finite pair. For smaller tolerances,
+when either magnitude exceeds half the largest finite value, the comparison halves
+both sides to avoid overflow. If the difference itself exceeds the finite range,
+the message reports half the difference and half the tolerance. Values print as
 `float.push_f64` writes them.
 
 ## Decisions

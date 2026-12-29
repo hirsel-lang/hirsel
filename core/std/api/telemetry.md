@@ -97,7 +97,9 @@ fn checkout(s: telemetry.Scope, done: telemetry.Name, requests: telemetry.Counte
   `disclose` and a text field. Each distinct name takes the next id, from 0 to 255.
   Repeating a name returns the same id, even at capacity. Lookup costs O(names).
   A record carries the id. `failed(n)` sets bit 31 for admission into the failure reserve.
-  Label comparisons and lookups ignore that bit.
+  A positional `Field::Label(failed(n))` preserves bit 31 in its four-byte wire id.
+  `with_label` masks both the scope key and value with `& 0x7fffffff` before storing
+  them, so `n` and `failed(n)` update the same scope label.
 - **Counters.** `counter[D]` reserves one cell for each variant of `D`, after the cells
   already given out, and `count` adds to the cell whose ordinal is that of `dim`'s
   outermost variant in declaration order. A variant's payload does not pick the cell, so
