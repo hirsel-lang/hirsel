@@ -1019,6 +1019,8 @@ native startup through `hirsel_core_place_serving_bind(ctx, reader, intake)`.
 written to descriptor 2 as [records](adapters/log.hirsel), as in a pack worker. It binds one entry and admits the lifecycle stream
 on fd 4, the Front stream on fd 7 and the working directory as scratch.
 Each is taken once with that entry, and an untaken one closes with the run.
+The start of a program that is no Place passes the same checks and binds no entry, so
+its descriptors all close with the run.
 A Prepare holds only the lifecycle stream and binds no entry. It takes the stream once
 through `hirsel_core_prepare_session(ctx)`, which returns 0 when it has none.
 Ordinary Places grants cannot accept. Open takes a manager Places grant,

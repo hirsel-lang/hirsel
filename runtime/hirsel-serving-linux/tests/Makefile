@@ -739,16 +739,18 @@ sealed-start:
 	}
 	trap cleanup_entries EXIT
 	src=tools/tests/fixtures/operator-lifecycle
-	sed 's/_input: Stdin,/early: Secret[Bytes], late: Secret[Bytes], login: Cred, out: Stdout,/; /runner.serve_checked(/i\    check_entries(early, late, login, out)?' "$$src/place.hirsel" > "$$root/main.hirsel"
-	cat $(HERE)/entries.hirsel >> "$$root/main.hirsel"
-	sed -e 's/pkg_v1.Package(/pkg_v1.Package(apps: [("app.hirsel", "entries")],/' \
-	    -e 's/536870912/1073741824/' \
+	mkdir "$$root/ledger"
+	sed 's/_input: Stdin,/early: Secret[Bytes], late: Secret[Bytes], login: Cred, out: Stdout,/; /runner.serve_checked(/i\    check_entries(early, late, login, out)?' "$$src/place.hirsel" > "$$root/ledger/main.hirsel"
+	cat $(HERE)/entries.hirsel >> "$$root/ledger/main.hirsel"
+	cp -R $(HERE)/beat "$$root/beat"
+	sed -e 's/536870912/1073741824/' \
 	    -e 's/Stdin/Secret(parameter: "early", source: Sealed("before"), policy: "mac stdout_plain"), Secret(parameter: "late", source: Sealed("after"), policy: "mac"), Cred(parameter: "login", source: "sealed:account", policy: "kdf"), Stdout, Disclose("stdout_plain from vault")/' \
-	    "$$src/place.hdata" > "$$root/hirsel.hdata"
+	    "$$src/place.hdata" > "$$root/ledger/hirsel.hdata"
+	echo 'pkg_v1.Workspace(apps: [("app.hirsel", "entries")], members: ["ledger", "beat"])' > "$$root/hirsel.hdata"
 	cd "$$root"
 	mkdir state config operator
 	export XDG_CONFIG_HOME=$$root/config XDG_STATE_HOME=$$root/operator
-	echo 'pub fn compose() -> List[app.Decl] { let p = app.place("ledger", "."); [app.host(p, app.Process), app.memory(p, 3221225472u64)] }' > app.hirsel
+	echo 'pub fn compose() -> List[app.Decl] { let p = app.place("ledger", "ledger"); [app.host(p, app.Process), app.memory(p, 3221225472u64), app.host_program(app.program("beat", "beat"))] }' > app.hirsel
 	"$$cli" lock . --offline
 	seal() { "$$cli" secret "$$@" --state state; }
 	seal init --recovery-recipient de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f
@@ -781,9 +783,11 @@ sealed-start:
 	}
 	deploy
 	"$$cli" status --group ledger --ready --json >before
+	"$$cli" status --group beat --ready --json >beat.status
+	grep -Eq '^place\[[0-9a-f]{16}\] stderr: beat runs$$' host.log
 	empty_rows original
 	previous=$$(python3 -c 'import json; print(json.load(open("before"))["result"]["revision"])')
-	sed -i 's/"original"/"updated"/' main.hirsel
+	sed -i 's/"original"/"updated"/' ledger/main.hirsel
 	deploy --set deploy.previous_revision="$$previous"
 	"$$cli" status --group ledger --ready --json >after
 	python3 -c 'import json; a,b=(json.load(open(p))["result"] for p in ("before","after")); assert a["store_id"] == b["store_id"] and a["incarnation"] == b["incarnation"], (a,b)'
@@ -796,7 +800,7 @@ sealed-start:
 	test "$$(wc -l <told)" -ge 2
 	test -z "$$(uniq -d told)"
 	test "$$(grep -Ec '^place\[[0-9a-f]{16}\] stdout: early=<Jefe>$$' host.log)" = "$$(wc -l <told)"
-	echo "Live host pre-boot Secret, post-boot rotation, Cred, disclosed output and empty table update passed"
+	echo "Live host pre-boot Secret, post-boot rotation, Cred, disclosed output, empty table update and a program without a Runner passed"
 
 # A host with certificate settings runs `certs@1` and serves HTTPS (certs.md, CERT-9). The kit
 # also needs certs_host. The host and a private CA share a network namespace that has loopback

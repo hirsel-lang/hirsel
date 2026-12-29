@@ -394,6 +394,16 @@ static uint8_t leaf(Word ctx, Word cfg, Word ignored) {
     return 0;
 }
 
+// A program that is no Place has no entry to serve. Its streams stay open until it ends.
+static uint8_t program(Word ctx, Word cfg, Word ignored) {
+    (void)cfg, (void)ignored;
+    entered++;
+    assert(!getenv("HIRSEL_CONTROL_FD") && !getenv("HIRSEL_HOST_IMAGE") && !getenv("HIRSEL_LOG"));
+    assert(!hirsel_core_serving_entry(ctx, 4) && !hirsel_core_prepare_session(ctx));
+    assert(open_end(front) && open_end(control));
+    return 0;
+}
+
 static const char *plain[] = {"--hirsel-n-place=321", "--hirsel-generation=7", NULL};
 
 static void lifecycle_byte(Word ctx, Word reader, unsigned char expected) {
@@ -546,6 +556,7 @@ static void launch(Entry entry, const char *fd, const char *host, const char **a
     Word params[] = {18, 0};
     Word dirs[] = {(Word)".", 1};
     if (entry == prepares) input[3] = (Word)dirs, input[4] = 1;
+    if (entry == program) input[28] = 0;
     if (entry == leaf) input[7] = (Word)params, input[8] = 1;
     Word held[][2] = {{11, 0}, {11, 0}, {4, 0}}, names[] = {(Word)"k", 1, (Word)"m", 1, (Word)"out", 3};
     Word bound[] = {(Word)"k", 1, (Word)"file:key", 8, (Word)"stdout_plain", 12,
@@ -624,6 +635,11 @@ int main(void) {
     launch(prepares, "4", IMAGE, (const char *[]){"--hirsel-n-place=321", "--hirsel-prepare", cwd,
         "0123456789abcdef0000000000000001", GENERATION, "ff00", NULL}, 0);
     launch(links, "4", IMAGE, plain, 0);
+    launch(program, "4", IMAGE, full, 103);
+    full[7] = NULL;
+    launch(program, "4", IMAGE, full, 0);
+    launch(program, "4", IMAGE, (const char *[]){"--hirsel-n-place=321", NULL}, 103);
+    launch(program, "4", NULL, plain, 103);
     int places[2];
     assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, places));
     int kept = fcntl(places[0], F_DUPFD, 30);

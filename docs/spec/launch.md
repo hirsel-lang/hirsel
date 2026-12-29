@@ -80,7 +80,9 @@ require or extract a constant argument.
   `HIRSEL_HOST_IMAGE`, and the Place never reads its own image. A start with a
   lifecycle stream and no well-formed digest is refused. The start also names its custody
   operation in `HIRSEL_LOG`, which the Place puts before each record of its declared output
-  in the host's log ([secret.md](secret.md)). The launcher checks the SHA-256 of
+  in the host's log ([secret.md](secret.md)). A hosted program that is not a Place gets the same
+  start with the same checks. No Runner takes its lifecycle stream or its Front stream, so both
+  stay open until it ends, and the host counts it as ready once it runs. The launcher checks the SHA-256 of
   the opened, read-only content-addressed image and executes that same file by
   descriptor. A running host does not read an image again for its later starts
   while the name holds the same file with the same size and change time. Replacing
