@@ -531,15 +531,32 @@ pub fn hirsel_core_try_send(p: u64, src: u64) -> u8 noalloc {
     }
 }
 
-// Most items are a few words, for which starting a string copy costs more than the copy.
+// Keep this leaf small enough to inline in both ring operations. A call or a
+// string copy costs more than moving one or two words while holding the lock.
 @private_kernel
-fn copy_item(to: u64, from: u64, n: u64) noalloc {
+fn copy_short_item(to: u64, from: u64, n: u64) -> bool noalloc {
     if n == 8 {
         rt.store64(to, rt.load64(from))
+        true
     } else if n == 16 {
         rt.store64(to, rt.load64(from))
         rt.store64(to + 8, rt.load64(from + 8))
-    } else if n > 64 || (n & 7) != 0 {
+        true
+    } else {
+        false
+    }
+}
+
+@private_kernel
+fn copy_item(to: u64, from: u64, n: u64) noalloc {
+    if !copy_short_item(to, from, n) {
+        copy_other_item(to, from, n)
+    }
+}
+
+@private_kernel
+fn copy_other_item(to: u64, from: u64, n: u64) noalloc {
+    if n > 64 || (n & 7) != 0 {
         rt.copy(to, from, n)
     } else {
         let mut at = 0
@@ -903,27 +920,32 @@ fn send_copy(ctx: u64, p: u64, data: u64) -> bool noalloc {
         && rt.atomic_load8(ctx + rt.offset_of(DirectContext, refund_flag), Acquire) == 0
     let mut owed = 0
     if ready {
-        let unit = rt.borrow(DirectContext, ctx).unit_root
         let front = conn.ring.receivers
         progress(ctx)
-        if n == 0 && front != 0 && takes_item(front, unit) {
+        if n == 0 && front != 0 && takes_item(front, rt.borrow(DirectContext, ctx).unit_root) {
             copy_item(rt.borrow(RingTicket, front).data, data, conn.common.stride - 8)
             dlist_unlink(channel_receivers(p), front, rt.offset_of(RingTicket, prev))
-            owed = signal_ticket(front, 2, false, unit)
+            owed = signal_ticket(front, 2, false, rt.borrow(DirectContext, ctx).unit_root)
         } else {
             let item = connection_slot(p, n)
             rt.store64(item, 0)
-            copy_item(item + 8, data, conn.common.stride - 8)
+            let size = conn.common.stride - 8
+            if !copy_short_item(item + 8, data, size) {
+                copy_other_item(item + 8, data, size)
+            }
             rt.atomic_store64(p + rt.offset_of(ChannelCommon, depth), n + 1, Release)
             if front != 0 {
-                owed = channel_wake(p, false, false, unit)
+                owed = channel_wake(p, false, false, rt.borrow(DirectContext, ctx).unit_root)
             }
             if conn.watch != 0 {
                 owed = owed | wake_watch(p)
             }
         }
     }
-    unlock_ring(p, owed)
+    spin_unlock(channel_lock(p))
+    if owed != 0 {
+        notify_pool(owed)
+    }
     ready
 }
 
@@ -938,11 +960,11 @@ fn receive_copy(ctx: u64, p: u64, data: u64) -> bool noalloc {
         && rt.atomic_load8(ctx + rt.offset_of(DirectContext, refund_flag), Acquire) == 0
     let mut owed = 0
     if ready {
-        copy_item(
-            data,
-            ring_step(p, p + rt.offset_of(ConnChannel, ring), bytes[ConnChannel]) + 8,
-            conn.common.stride - 8,
-        )
+        let item = ring_step(p, channel_head(p), bytes[ConnChannel])
+        let size = conn.common.stride - 8
+        if !copy_short_item(data, item + 8, size) {
+            copy_other_item(data, item + 8, size)
+        }
         rt.atomic_store64(p + rt.offset_of(ChannelCommon, depth), n - 1, Release)
         progress(ctx)
         if conn.room_waiters != 0 {
@@ -952,7 +974,10 @@ fn receive_copy(ctx: u64, p: u64, data: u64) -> bool noalloc {
             owed = owed | channel_wake(p, false, false, rt.borrow(DirectContext, ctx).unit_root)
         }
     }
-    unlock_ring(p, owed)
+    spin_unlock(channel_lock(p))
+    if owed != 0 {
+        notify_pool(owed)
+    }
     ready
 }
 
