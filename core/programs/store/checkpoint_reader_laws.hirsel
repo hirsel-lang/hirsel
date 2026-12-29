@@ -993,3 +993,261 @@ fn recovery_checkpoint_blob_classes(d: Dir) -> Result[(), Error] waits {
     }
     Ok(())
 }
+
+fn checkpoint_fault_proxy(take job: (FdCountProxy, u8)) waits {
+    let (take proxy, fault) = take job
+    let mut which = fault
+    serve_fd_proxy_with(
+        take proxy,
+        false,
+        mut which,
+        fn(
+            mut s: core.Served[DirOp],
+            mut files: Map[u64, HostFile],
+            next_id: u64,
+            mut fault: u8,
+        ) -> Option[Call[DirOp]] waits {
+            let Some(take call) = provide.next(mut s) else {
+                return None
+            }
+            let op = provide.dir_op(call)
+            let hit = if let Open(..) = op {
+                fault == 1
+            } else if let Remove(..) = op {
+                fault == 2
+            } else if let Write(..) = op {
+                fault == 3
+            } else if let ReadAt(at: 72, ..) = op {
+                fault == 4
+            } else {
+                false
+            }
+            if !hit {
+                return Some(take call)
+            }
+            let reply: DirReply = if fault == 3 {
+                WriteFailed(WriteError(written: 0, error: Other(28)))
+            } else {
+                Failed(Other(28))
+            }
+            fault = 0
+            fd_proxy_reply(mut s, take call, reply)
+            provide.next(mut s)
+        },
+    )
+}
+
+fn checkpoint_fault_dir(d: Dir, tasks: Tasks, fault: u8) -> (Dir, Task[()], Latest[(u64, u64)]) {
+    let counts = latest.new(arc.new((0u64, 0u64)))
+    let (root, port) = provide.dir(bytes 2097152u64)
+    let proxy = FdCountProxy(backing: clone(d), port: take port, counts: latest.handle(counts))
+    let job = task.spawn(tasks, bytes 16777216u64, (take proxy, fault), checkpoint_fault_proxy)
+    (take root, take job, take counts)
+}
+
+@test
+fn checkpoint_spill_is_unlinked_and_closed_on_every_exit(
+    d: Dir,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    for fault in 0u8 .. 4 {
+        let home = disk_test_directory(d)
+        let (take root, take job, take counts) = checkpoint_fault_dir(home, tasks, fault)
+        let outcome = manifest.law_spill_one_frame(root)
+        assert(latest.read(counts).0 == 0)
+        drop(take root)
+        let _ = task.join(take job)
+        let mut entries: List[std.dir.Entry] = list.new()
+        result.unwrap(std.dir.list(home, mut entries, None))
+        assert(list.is_empty(entries))
+        if fault == 0 {
+            outcome?
+        } else {
+            let Error(Io(Other(28))) = outcome else {
+                fail("spill did not preserve the injected I/O failure")
+            }
+        }
+    }
+    Ok(())
+}
+
+fn checkpoint_blob_locations(
+    body: page_layout.BlobRef,
+    index: u64,
+    size: u64,
+    leaf: page_layout.PagePtr,
+) -> Result[manifest.PageLocations, Error] {
+    let mut locations = manifest.new_page_locations()
+    let blob = page_layout.blob_frame(body)
+    let pack = pages.PagePack(
+        class: 4,
+        frames: 1,
+        live: int.widen(blob.wire),
+        payload_bytes: size,
+        index,
+    )
+    types
+        .capacity(manifest.disk_index_put(
+        mut locations.packs,
+        body.pack,
+        pack,
+        manifest.pack_edge_charge,
+    ))?
+    manifest.add_location(mut locations, blob, 4, 0, list.new())?
+    let page = pages.PagePack(
+        class: 0,
+        frames: 1,
+        live: int.widen(leaf.len),
+        payload_bytes: int.widen(leaf.len),
+        index: 0,
+    )
+    types
+        .capacity(manifest.disk_index_put(
+        mut locations.packs,
+        leaf.pack,
+        page,
+        manifest.pack_edge_charge,
+    ))?
+    manifest.add_location(
+        mut locations,
+        page_layout.page_frame(leaf),
+        0,
+        int.narrow(leaf.len),
+        [body.stamp],
+    )?
+    Ok(take locations)
+}
+
+@test
+fn checkpoint_zstd_blob_lookup_cursor_pin_and_read_faults(
+    d: Dir,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let home = disk_test_directory(d)
+    let owner = StoreId(hi: 3, lo: 4)
+    let value = list.filled(8000u64, 0x41u8)
+    let mut raw = zstd1_class_pack(owner, 4, 0x0022)
+    let mut body = page_layout.hot_blob_ref(5, value, list.len(value), 0)
+    body.pack = 8
+    body.offset = 72
+    body.wire = list.len(raw) - 96
+    assert(body.wire < body.len)
+    let index = manifest.append_pack_index(
+        mut raw,
+        format.DiskContext(store: owner, role: 3, seq: body.pack),
+        [manifest.blob_index_row(body, 1, clone(b"k"))],
+    )?
+    manifest.disk_write_synced(home, manifest.paged_pack_path(8)?, raw)?
+    let row = page_layout.Entry(key: clone(b"k"), cell: BlobValue(body))
+    let image = pages.page_result(page_layout.encode([take row], 0, 6, Collection))?
+    let leaf = l68_write_page_pack(home, owner, 9, 6, page_layout.payload(image))?
+    let mut locations = checkpoint_blob_locations(body, index, list.len(raw), leaf)?
+    let _ = manifest.write_location_index(home, owner, 10, mut locations, list.new(), KeepTables)?
+    let root = option.unwrap(locations.checkpoint)
+    let tree = pages.DirectoryTree(
+        store: owner,
+        root: leaf,
+        index: root,
+        next_stamp: 8,
+        cache: None,
+        lease: None,
+    )
+    let leading = catalog.prefix(1)?
+    let high = catalog.prefix(2)?
+    let mut descriptor = pages.collection_header(leaf.stamp, 1, 0, 1, ResidentMemory, false)?
+    page_layout.put_ptr(mut descriptor, 0, leaf)
+    let entry = page_layout.Entry(key: clone(leading), cell: InlineValue(take descriptor))
+    let parent = pages.page_result(page_layout.encode([take entry], 0, 7, CollectionMap))?
+    let collections = pages.page_result(page_layout.attach_checkpoint_page(take parent))?
+    for current in [clone(tree), manifest.law_unindexed(tree)] {
+        let Some(
+            found,
+        ) = manifest.checkpoint_collection_child_row(home, current, leaf, b"k")? else {
+            fail("checkpoint lookup lost the compressed row")
+        }
+        assert(found == value)
+        let mut pins = manifest.new_checkpoint_pin_session(None)
+        let pinned = manifest.checkpoint_pin_in_session(
+            home,
+            current,
+            Collection,
+            TieredBlob(body),
+            mut pins,
+        )?
+        let TieredValue(bytes_in) = view pinned.payload else {
+            fail("pin returned a page for a blob")
+        }
+        assert(list.compare_bytes(bytes_in, value) == Equal)
+        manifest.finish_checkpoint_pin_session(take pins)?
+        for reverse in [false, true] {
+            let mut cursor = manifest.checkpoint_cursor(
+                home,
+                current,
+                collections,
+                leading,
+                leading,
+                high,
+                reverse,
+            )?
+            let Some((key, row_value)) = manifest.checkpoint_next(home, mut cursor)? else {
+                fail("checkpoint cursor lost the compressed row")
+            }
+            assert(key == b"k" && row_value == value)
+            assert(!manifest.checkpoint_has_next(home, mut cursor)?)
+            manifest.close_checkpoint_cursor(take cursor)?
+        }
+    }
+    manifest.scrub_checkpoint_index(home, owner, root, 0)?
+    for mode in 0u8 .. 3 {
+        let (take faulty, take job, take counts) = checkpoint_fault_dir(home, tasks, 4)
+        let refused = if mode == 0 {
+            manifest.scrub_checkpoint_index(faulty, owner, root, 0)
+        } else if mode == 1 {
+            match manifest.reseal_checkpoint_index(home, faulty, owner, owner, root, false) {
+                Ok(_) => Ok(()),
+                Error(take e) => Error(take e),
+            }
+        } else {
+            let mut fresh = checkpoint_blob_locations(body, index, list.len(raw), leaf)?
+            match manifest.write_location_index(
+                faulty,
+                owner,
+                11,
+                mut fresh,
+                list.new(),
+                KeepTables,
+            ) {
+                Ok(_) => Ok(()),
+                Error(take e) => Error(take e),
+            }
+        }
+        let Error(Io(Other(28))) = refused else {
+            fail("checkpoint operation swallowed a pack read failure")
+        }
+        assert(latest.read(counts).0 == 0)
+        drop(take faulty)
+        let _ = task.join(take job)
+    }
+    raw[96] = raw[96] ^ 1
+    manifest.disk_write_synced(home, manifest.paged_pack_path(8)?, raw)?
+    for reverse in [false, true] {
+        let mut cursor = manifest.checkpoint_cursor(
+            home,
+            tree,
+            collections,
+            leading,
+            leading,
+            high,
+            reverse,
+        )?
+        assert(manifest.law_cursor_has_reader(cursor))
+        let Error(
+            Corrupt(Fault(why: Checksum, ..)),
+        ) = manifest.checkpoint_next(home, mut cursor) else {
+            fail("cursor accepted corrupt external data")
+        }
+        assert(!manifest.law_cursor_has_reader(cursor))
+        manifest.close_checkpoint_cursor(take cursor)?
+    }
+    Ok(())
+}

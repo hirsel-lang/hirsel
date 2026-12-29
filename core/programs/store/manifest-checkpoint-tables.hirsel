@@ -488,6 +488,17 @@ fn read_checkpoint_directory(
     mut input: IndexInput,
     root: page_layout.CheckpointRoot,
 ) -> Result[CheckpointDirectory, store.Error] waits {
+    let loaded = load_checkpoint_directory(mut input, root)
+    if result.is_err(loaded) {
+        let _ = close_index_input(mut input)
+    }
+    take loaded
+}
+
+fn load_checkpoint_directory(
+    mut input: IndexInput,
+    root: page_layout.CheckpointRoot,
+) -> Result[CheckpointDirectory, store.Error] waits {
     let head = read_checkpoint_head(mut input, root)?
     let directory = CheckpointDirectory(
         packs: read_index_tree(mut input, DIRECTORY_SHAPE, head.packs)?,
@@ -1489,6 +1500,18 @@ fn finish_index_pack(
     Ok(take retired)
 }
 
+fn needed_table_files(rows: Bytes) -> Result[Map[u64, u64], store.Error] {
+    let mut needed: Map[u64, u64] = map.new()
+    for i in 0 .. list.len(rows) / DIRECTORY_SHAPE.width {
+        let table = directory_table(rows, DIRECTORY_SHAPE.width * i)
+        if table.root.pack == 0 {
+            continue
+        }
+        add_index_bytes(mut needed, table.root.pack, 0)?
+    }
+    Ok(take needed)
+}
+
 fn write_index_directory(
     take started: IndexOutput,
     before: Option[Arc[CheckpointDirectory]],
@@ -1506,11 +1529,7 @@ fn write_index_directory(
         Some(held) => Some(view held.files),
         None => None,
     }
-    let mut needed: Map[u64, u64] = map.new()
-    for i in 0 .. list.len(rows) / DIRECTORY_SHAPE.width {
-        let table = directory_table(rows, DIRECTORY_SHAPE.width * i)
-        add_index_bytes(mut needed, table.root.pack, 0)?
-    }
+    let mut needed = needed_table_files(rows)?
     let packs = write_index_tree(mut output, DIRECTORY_SHAPE, old_packs, take rows, reclaimed)?
     add_tree_files(packs, mut needed)?
     // Which nodes of the file tree stay depends on the rows it gets. Listing the
@@ -1551,6 +1570,36 @@ pkg fn reseal_checkpoint_index(
     funded: bool,
 ) -> Result[page_layout.CheckpointRoot, store.Error] waits {
     let mut input = index_input(from, parent)
+    let built = reseal_tables(mut input, to, child, root, funded)
+    let closed = close_index_input(mut input)
+    let (take output, take rows, tables) = built?
+    closed?
+    let (
+        fresh,
+        _,
+        _,
+    ) = write_index_directory(take output, None, None, take rows, map.new(), tables)?
+    Ok(fresh)
+}
+
+fn with_table_pack(
+    take opened: HostFile,
+    visit: scoped fn(mut HostFile) -> Result[(), store.Error] waits,
+) -> Result[(), store.Error] waits {
+    let mut file = take opened
+    let visited = visit(mut file)
+    let closed = disk_io(host.close(take file))
+    visited?
+    take closed
+}
+
+fn reseal_tables(
+    mut input: IndexInput,
+    to: Dir,
+    child: store.StoreId,
+    root: page_layout.CheckpointRoot,
+    funded: bool,
+) -> Result[(IndexOutput, Bytes, u64), store.Error] waits {
     let directory = read_checkpoint_directory(mut input, root)?
     let mut rows: Bytes = clone(directory.packs.levels[0u64])
     let mut output = index_output(to, child, root.pack, funded)?
@@ -1565,24 +1614,23 @@ pkg fn reseal_checkpoint_index(
         let class = directory_pack(paged_pack_path(root.pack)?, rows, at)?.class
         let (take raw, take frames) = read_table(mut input, seq, class, old)?
         let mut draft = table_draft(output)
-        let (mut file, size) = open_frame_pack(to, paged_pack_path(seq)?)?
-        for row in frames {
-            let mut frame = row.frame
-            frame.digest = checkpoint_local_wire_digest(mut file, size, frame)?
-            add_table_frame(mut output, mut draft, frame, table_children(raw, row)?)?
-        }
-        disk_io(host.close(take file))?
+        let (take opened, size) = open_frame_pack(to, paged_pack_path(seq)?)?
+        with_table_pack(
+            take opened,
+            scoped fn(mut file: HostFile) -> Result[(), store.Error] waits {
+                for row in frames {
+                    let mut frame = row.frame
+                    frame.digest = checkpoint_local_wire_digest(mut file, size, frame)?
+                    add_table_frame(mut output, mut draft, frame, table_children(raw, row)?)?
+                }
+                Ok(())
+            },
+        )?
         let table = finish_table(mut output, take draft)?
         tables += index_table_bytes(table)
         set_row_table(mut rows, at, table)?
     }
-    close_index_input(mut input)?
-    let (
-        fresh,
-        _,
-        _,
-    ) = write_index_directory(take output, None, None, take rows, map.new(), tables)?
-    Ok(fresh)
+    Ok((take output, take rows, tables))
 }
 
 // Checks every node and table a checkpoint reaches. Frames in packs from
@@ -1593,32 +1641,59 @@ pkg fn scrub_checkpoint_index(
     root: page_layout.CheckpointRoot,
     settled_below: u64,
 ) -> Result[(), store.Error] waits {
-    let mut input = index_input(d, id)
-    let directory = read_checkpoint_directory(mut input, root)?
-    check_index_sizes(d, index_files_of(directory.files.levels[0u64], root, 0)?, root)?
-    let rows = view directory.packs.levels[0u64]
+    let tables = open_checkpoint_index_tables(d, id, root)?
+    verify_index_tables(d, take tables, settled_below)
+}
+
+fn verify_index_tables(
+    d: Dir,
+    take tables: CheckpointIndexTables,
+    settled_below: u64,
+) -> Result[(), store.Error] waits {
+    let mut owned = take tables
+    let verified = verify_unchecked_tables(d, mut owned, settled_below)
+    let closed = close_checkpoint_index_tables(take owned)
+    verified?
+    take closed
+}
+
+fn verify_unchecked_tables(
+    d: Dir,
+    mut tables: CheckpointIndexTables,
+    settled_below: u64,
+) -> Result[(), store.Error] waits {
+    let rows = view tables.directory.packs.levels[0u64]
+    let root_path = paged_pack_path(tables.root.pack)?
     for i in 0 .. list.len(rows) / DIRECTORY_SHAPE.width {
         let at = DIRECTORY_SHAPE.width * i
         let seq: u64 = list.word_le(rows, at)
-        let pack = directory_pack(paged_pack_path(root.pack)?, rows, at)?
+        if map.contains(tables.checked, seq) {
+            continue
+        }
+        let pack = directory_pack(root_path, rows, at)?
         let table = directory_table(rows, at)
         if table.root.pack == 0 {
             continue
         }
-        let (_, frames) = read_table(mut input, seq, pack.class, table)?
+        let (_, frames) = read_table(mut tables.input, seq, pack.class, table)?
         if seq < settled_below {
             continue
         }
         let path = paged_pack_path(seq)?
-        let (mut file, size) = open_frame_pack(d, path)?
-        for row in frames {
-            if !checkpoint_wire_digest_matches(mut file, size, row.frame)? {
-                return Error(format.disk_fault(path, row.frame.place.offset, Checksum))
-            }
-        }
-        disk_io(host.close(take file))?
+        let (take opened, size) = open_frame_pack(d, path)?
+        with_table_pack(
+            take opened,
+            scoped fn(mut file: HostFile) -> Result[(), store.Error] waits {
+                for row in frames {
+                    if !checkpoint_wire_digest_matches(mut file, size, row.frame)? {
+                        return Error(format.disk_fault(path, row.frame.place.offset, Checksum))
+                    }
+                }
+                Ok(())
+            },
+        )?
     }
-    close_index_input(mut input)
+    Ok(())
 }
 
 // Holds an open checkpoint index directory so single-pass offline verify can
@@ -1637,13 +1712,7 @@ pkg fn open_checkpoint_index_tables(
     root: page_layout.CheckpointRoot,
 ) -> Result[CheckpointIndexTables, store.Error] waits {
     let mut input = index_input(d, id)
-    let directory = match read_checkpoint_directory(mut input, root) {
-        Ok(take dir) => take dir,
-        Error(take e) => {
-            let _ = close_index_input(mut input)
-            return Error(take e)
-        },
-    }
+    let directory = read_checkpoint_directory(mut input, root)?
     if let Error(
         take e,
     ) = check_index_sizes(
@@ -1722,78 +1791,7 @@ pkg fn finish_checkpoint_index_tables(
     d: Dir,
     take tables: CheckpointIndexTables,
 ) -> Result[(), store.Error] waits {
-    let mut owned = take tables
-    let rows = clone(owned.directory.packs.levels[0u64])
-    let root_path = match paged_pack_path(owned.root.pack) {
-        Ok(take p) => take p,
-        Error(take e) => {
-            let _ = close_index_input(mut owned.input)
-            return Error(take e)
-        },
-    }
-    for i in 0 .. list.len(rows) / DIRECTORY_SHAPE.width {
-        let at = DIRECTORY_SHAPE.width * i
-        let seq: u64 = list.word_le(rows, at)
-        if map.contains(owned.checked, seq) {
-            continue
-        }
-        let pack = match directory_pack(root_path, rows, at) {
-            Ok(p) => p,
-            Error(take e) => {
-                let _ = close_index_input(mut owned.input)
-                return Error(take e)
-            },
-        }
-        let table = directory_table(rows, at)
-        if table.root.pack == 0 {
-            continue
-        }
-        let (_, frames) = match read_table(mut owned.input, seq, pack.class, table) {
-            Ok(take pair) => take pair,
-            Error(take e) => {
-                let _ = close_index_input(mut owned.input)
-                return Error(take e)
-            },
-        }
-        let path = match paged_pack_path(seq) {
-            Ok(take p) => take p,
-            Error(take e) => {
-                let _ = close_index_input(mut owned.input)
-                return Error(take e)
-            },
-        }
-        let (mut file, size) = match open_frame_pack(d, path) {
-            Ok(take pair) => take pair,
-            Error(take e) => {
-                let _ = close_index_input(mut owned.input)
-                return Error(take e)
-            },
-        }
-        for row in frames {
-            match checkpoint_wire_digest_matches(mut file, size, row.frame) {
-                Ok(true) => (),
-                Ok(false) => {
-                    match host.close(take file) {
-                        Ok(()) | Error(_) => (),
-                    }
-                    let _ = close_index_input(mut owned.input)
-                    return Error(format.disk_fault(path, row.frame.place.offset, Checksum))
-                },
-                Error(take e) => {
-                    match host.close(take file) {
-                        Ok(()) | Error(_) => (),
-                    }
-                    let _ = close_index_input(mut owned.input)
-                    return Error(take e)
-                },
-            }
-        }
-        if let Error(take e) = disk_io(host.close(take file)) {
-            let _ = close_index_input(mut owned.input)
-            return Error(take e)
-        }
-    }
-    close_index_input(mut owned.input)
+    verify_index_tables(d, take tables, 0)
 }
 
 // One range of an index file that a scrub reads and checks by itself: a node,
@@ -1901,6 +1899,19 @@ pkg fn checkpoint_pack_pointers(
     seq: u64,
 ) -> Result[List[page_layout.LocatedFrame], store.Error] waits {
     let mut input = index_input(d, id)
+    let loaded = read_pack_pointers(mut input, root, seq)
+    let closed = close_index_input(mut input)
+    let places = loaded?
+    closed?
+    io = (int.saturating_add(io.0, input.io.0), int.saturating_add(io.1, input.io.1))
+    Ok(take places)
+}
+
+fn read_pack_pointers(
+    mut input: IndexInput,
+    root: page_layout.CheckpointRoot,
+    seq: u64,
+) -> Result[List[page_layout.LocatedFrame], store.Error] waits {
     let path = paged_pack_path(root.pack)?
     let head = read_checkpoint_head(mut input, root)?
     let mut places: List[page_layout.LocatedFrame] = list.new()
@@ -1929,8 +1940,6 @@ pkg fn checkpoint_pack_pointers(
             list.push(mut places, row.frame.place)
         }
     }
-    close_index_input(mut input)?
-    io = (int.saturating_add(io.0, input.io.0), int.saturating_add(io.1, input.io.1))
     Ok(take places)
 }
 
@@ -1986,8 +1995,10 @@ pkg fn check_checkpoint_root(
     root: page_layout.CheckpointRoot,
 ) -> Result[(), store.Error] waits {
     let mut input = index_input(d, id)
-    let _ = read_checkpoint_head(mut input, root)?
-    close_index_input(mut input)
+    let head = read_checkpoint_head(mut input, root)
+    let closed = close_index_input(mut input)
+    let _ = head?
+    take closed
 }
 
 // The index packs a checkpoint reads, the newest last.

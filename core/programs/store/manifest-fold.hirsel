@@ -62,7 +62,9 @@ pkg fn fold_reader(
             if list.len(validated.graph.postorder) == 0 {
                 return Ok(None)
             }
-            SpilledFrames(spill_frames(d, id, validated, funded)?)
+            SpilledFrames(
+                spill_frames(d, id, validated.manifest.next_stamp, validated.graph, funded)?,
+            )
         },
     }
     let mut roots: Map[u64, page_layout.PagePtr] = map.new()
@@ -324,10 +326,15 @@ pkg fn fold_retire[in current, in change](
     let kept = share_page_locations(known)
     for tip in image.branches {
         let owner = HolderSource(0, int.widen(tip.id), 0)
-        let mut reached: Map[u64, bool] = map.new()
         let root = tip.roots.collections.stamp
-        if root == 0 || branch_reaches(kept, root, owner, mut reached) {
+        if root == 0 {
             continue
+        }
+        let mut reached: Map[u64, bool] = map.new()
+        if let Some(frame) = disk_index_get(kept.frames, root) {
+            if owned_by(frame, owner) || branch_reaches(kept, root, owner, mut reached) {
+                continue
+            }
         }
         let origin = match map.get(installed.installed.lists.rows.forks, tip.id) {
             Some(row) => row.watermark,
@@ -429,12 +436,14 @@ pkg fn write_fold_index(
             },
         }
     }
-    write_layout_index(d, id, mut layout, KeepTables, funded, mut spilled)?
+    let built = write_layout_index(d, id, mut layout, KeepTables, funded, mut spilled)
     if let Some(take spill) = spilled {
         let FrameSpill(file: take file, ..) = take spill
-        disk_io(host.close(take file))?
+        let closed = disk_io(host.close(take file))
+        built?
+        return take closed
     }
-    Ok(())
+    take built
 }
 
 const SPILL_CHUNK: u64 = 65536
@@ -539,14 +548,52 @@ fn spill_page(
 fn spill_frames(
     d: Dir,
     id: store.StoreId,
-    validated: ValidatedPageManifest,
+    next_stamp: u64,
+    graph: PageGraph,
     funded: bool,
 ) -> Result[FrameSpill, store.Error] waits {
     let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
     let output = disk_io(host.mkstemp(d, mut name))?
     let input = host.open(d, name, Read)
-    disk_io(host.remove(d, name))?
-    let file = disk_io(take input)?
+    if let Error(e) = host.remove(d, name) {
+        if let Ok(take file) = take input {
+            let _ = host.close(take file)
+        }
+        let _ = host.close(take output)
+        let _ = host.remove(d, name)
+        return Error(Io(e))
+    }
+    let file = match take input {
+        Ok(take opened) => take opened,
+        Error(e) => {
+            let _ = host.close(take output)
+            return Error(Io(e))
+        },
+    }
+    let heads = match write_spill(d, id, next_stamp, graph, funded, take output) {
+        Ok(take built) => take built,
+        Error(take e) => {
+            let _ = host.close(take file)
+            return Error(take e)
+        },
+    }
+    Ok(FrameSpill(
+        file: take file,
+        path: take name,
+        heads: take heads,
+        window: list.new(),
+        start: 0,
+    ))
+}
+
+fn write_spill(
+    d: Dir,
+    id: store.StoreId,
+    next_stamp: u64,
+    graph: PageGraph,
+    funded: bool,
+    take output: HostFile,
+) -> Result[Map[u64, (u64, u32)], store.Error] waits {
     let mut out = SpillWriter(
         funded,
         file: take output,
@@ -555,8 +602,22 @@ fn spill_frames(
         heads: map.new(),
         seen: no_stamps(),
     )
-    let graph = view validated.graph
-    let mut source = open_unindexed_checkpoint_reader(d, id, validated.manifest.next_stamp)
+    let mut source = open_unindexed_checkpoint_reader(d, id, next_stamp)
+    let built = spill_graph(mut source, mut out, graph)
+    let closed = close_checkpoint_reader(take source)
+    let SpillWriter(file: take written, heads: take heads, ..) = take out
+    let finished = disk_io(host.close(take written))
+    built?
+    closed?
+    finished?
+    Ok(take heads)
+}
+
+fn spill_graph(
+    mut source: CheckpointReader,
+    mut out: SpillWriter,
+    graph: PageGraph,
+) -> Result[(), store.Error] waits {
     for stamp in graph.postorder {
         if !add_stamp(mut out.seen, stamp)? {
             continue
@@ -580,17 +641,7 @@ fn spill_frames(
         }
         spill_frame(mut out, place, links)?
     }
-    close_checkpoint_reader(take source)?
-    flush_spill(mut out)?
-    let SpillWriter(file: take written, heads: take heads, ..) = take out
-    disk_io(host.close(take written))?
-    Ok(FrameSpill(
-        file: take file,
-        path: take name,
-        heads: take heads,
-        window: list.new(),
-        start: 0,
-    ))
+    flush_spill(mut out)
 }
 
 fn spilled_pack_frames(
@@ -661,13 +712,26 @@ fn write_spilled_table(
 ) -> Result[IndexTable, store.Error] waits {
     let (take raw, take rows) = spilled_pack_frames(mut spill, seq, class)?
     let mut draft = table_draft(output)
-    let (mut file, header) = open_unindexed_pack(output.d, id, seq)?
-    for row in rows {
-        let mut frame = row.frame
-        frame.digest = unindexed_frame_digest(mut file, header, id, frame.place, class, mut zstd)?
-        add_table_frame(mut output, mut draft, frame, table_children(raw, row)?)?
-    }
-    disk_io(host.close(take file))?
+    let (take opened, header) = open_unindexed_pack(output.d, id, seq)?
+    with_table_pack(
+        take opened,
+        scoped fn(mut file: HostFile) -> Result[(), store.Error] waits {
+            for row in rows {
+                let mut frame = row.frame
+                frame
+                    .digest = unindexed_frame_digest(
+                    mut file,
+                    header,
+                    id,
+                    frame.place,
+                    class,
+                    mut zstd,
+                )?
+                add_table_frame(mut output, mut draft, frame, table_children(raw, row)?)?
+            }
+            Ok(())
+        },
+    )?
     finish_table(mut output, take draft)
 }
 

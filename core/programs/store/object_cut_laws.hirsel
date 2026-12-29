@@ -1608,3 +1608,88 @@ fn bucket_test_ignored_conditions_refuse_genesis(
         bucket_ignored_conditions_run(c, r, tasks, seed_grant),
     )
 }
+
+@test
+fn object_follower_replay_room_preserves_resident_charge() -> Result[(), Error] {
+    for cap in [0u64, 1u64, 65536u64, 18446744073709551614u64] {
+        assert(object_follow_room(cap, 0)? == cap)
+        assert(object_follow_room(cap, cap)? == 0)
+        for charge in [cap + 1, 18446744073709551615u64] {
+            let Error(Full(Resident(refused))) = object_follow_room(cap, charge) else {
+                fail("an existing capture exceeded its resident limit")
+            }
+            assert(refused.requested == charge && refused.available == cap)
+        }
+    }
+    Ok(())
+}
+
+@test
+fn object_multipart_existing_pack_requires_exact_bytes(
+    c: Clock,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let Error(Remote(Precondition)) = history.history_require_existing_pack(Ok(false)) else {
+        fail("a missing confirmation lost the multipart precondition")
+    }
+    let sim = s3.bucket.start(tasks, c, s3.bucket.spec(248))
+    let key = "p-00000000000000000007-00000000000000000001-0123456789abcdef"
+    let raw = list.filled(1048581u64, 0x41u8)
+    upload_pack_with_expired_completion(tasks, sim, key, raw)?
+    upload_pack_with_expired_completion(tasks, sim, key, raw)?
+    for pos in [0u64, 65536u64, list.len(raw) - 1] {
+        let mut changed = clone(raw)
+        changed[pos] = 0x42u8
+        let Error(
+            Corrupt(Fault(why: Malformed, ..)),
+        ) = upload_pack_with_expired_completion(tasks, sim, key, changed) else {
+            fail("a conflicting multipart completion was not reported as corrupt")
+        }
+    }
+    let report = bucket_law_finish(take sim)
+    assert(report.writes == 1 && option.unwrap(map.get(report.objects, key)).data == raw)
+    assert(list.is_empty(report.pending))
+    Ok(())
+}
+
+@test
+fn stream_xindex_counts_must_fit_the_sealed_payload() -> Result[(), Error] {
+    let sid = stream_law_sid()
+    let owner = StoreId(hi: 1, lo: 2)
+    let index = format.XIndex(
+        k: 7,
+        low_inc: 1,
+        low_seq: 2,
+        covers_inc: 1,
+        covers_seq: 4,
+        entries: [format.XIndexEntry(store: owner, epoch: 3, batches: [(1u64, 3u64)])],
+        pins: [
+            format.StreamPin(
+                store: owner,
+                pin_inc: 1,
+                pin_seq: 3,
+                prefix: "p/",
+                first_pinned_ns: 0,
+            ),
+        ],
+    )
+    let mut raw: Bytes = list.new()
+    let mut meta = format.stream_xindex_encode(mut raw, sid, 1, 1, index)?
+    let ctx = manifest.stream_read_header("x-7", raw, sid, format.ROLE_XINDEX)?.ctx
+    let good = manifest.stream_xindex_decode("x-7", raw, sid, meta)?
+    assert(good.entries[0].batches[0] == (1u64, 3u64) && good.pins[0].prefix == "p/")
+    for offset in [32u64, 36u64 + 24, 36u64 + 28 + 16] {
+        for count in [4u32, 0x7fffffffu32, 0xffffffffu32] {
+            let mut bad = clone(raw)
+            list.set_word_le(mut bad, 88 + offset, count)
+            types.capacity(format.history_seal(mut bad, ctx, 72, 0x0104))?
+            meta.digest = std.check.xxh3(bad, 0, list.len(bad))
+            let Error(
+                Corrupt(Fault(why: Malformed, ..)),
+            ) = manifest.stream_xindex_decode("x-7", bad, sid, meta) else {
+                fail("XINDEX count exceeded the authenticated payload")
+            }
+        }
+    }
+    Ok(())
+}

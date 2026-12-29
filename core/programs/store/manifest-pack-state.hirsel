@@ -16,6 +16,8 @@ type ScrubRepairState: send {
     feeds: List[Receiver[ScrubDamage]],
     damaged: Map[u64, ()],
     damaged_segments: Map[u64, ()],
+    // Reserved with the damage sets so installing a cut never allocates.
+    retired: List[u64],
     repaired: u64,
     // §11.17 Budget: what is left of this round's repair account. Beginning
     // a tour sets it; a published cut charges the live bytes of each damaged
@@ -49,6 +51,7 @@ fn empty_scrub_repair() -> ScrubRepairState {
         feeds: list.new(),
         damaged: map.new(),
         damaged_segments: map.new(),
+        retired: list.new(),
         repaired: 0,
         repair: RepairAccount(bytes_left: 0, ops_left: 0, ms_left: 0),
     )
@@ -144,20 +147,14 @@ pkg fn install_pack_cut_with_live(
     previous.live.pending_forked = list.new()
     // A damaged pack the installed cut no longer lists left through that
     // cut: relocated, or retired by the ordinary rule.
-    // The set is a handful of packs, so a rescan per removal costs nothing
-    // and install allocates nothing.
-    loop limit map.len(previous.live.scrub_repair.damaged) + 1 {
-        let mut gone: Option[u64] = None
-        for (seq, _) in previous.live.scrub_repair.damaged {
-            if option.is_none(disk_index_get(previous.installed.locations.packs, seq))
-                && !index_file_listed(previous.installed.locations, seq) {
-                gone = Some(seq)
-                break
-            }
+    let mut retired = replace(mut previous.live.scrub_repair.retired, list.new())
+    for (seq, _) in previous.live.scrub_repair.damaged {
+        if option.is_none(disk_index_get(previous.installed.locations.packs, seq))
+            && !index_file_listed(previous.installed.locations, seq) {
+            list.push(mut retired, seq)
         }
-        let Some(seq) = gone else {
-            break
-        }
+    }
+    for seq in retired {
         let _ = map.remove(mut previous.live.scrub_repair.damaged, seq)
         previous.live.scrub_repair.repaired += 1
         if let Some(pack) = disk_index_get(prior_installed.locations.packs, seq) {
@@ -172,19 +169,17 @@ pkg fn install_pack_cut_with_live(
         }
     }
     drop_damaged_index(mut previous)
-    loop limit map.len(previous.live.scrub_repair.damaged_segments) + 1 {
-        let mut gone_seg: Option[u64] = None
-        for (seq, _) in previous.live.scrub_repair.damaged_segments {
-            if seq < first_live {
-                gone_seg = Some(seq)
-                break
-            }
+    list.clear(mut retired)
+    for (seq, _) in previous.live.scrub_repair.damaged_segments {
+        if seq < first_live {
+            list.push(mut retired, seq)
         }
-        let Some(seq) = gone_seg else {
-            break
-        }
+    }
+    for seq in retired {
         let _ = map.remove(mut previous.live.scrub_repair.damaged_segments, seq)
     }
+    list.clear(mut retired)
+    previous.live.scrub_repair.retired = take retired
 }
 
 pkg fn pack_repair_account(state: PackDiskState) -> RepairAccount {
@@ -252,6 +247,11 @@ pkg fn add_pack_scrub(
     Ok(())
 }
 
+fn reserve_retired(mut repair: ScrubRepairState) -> Result[(), Capacity] {
+    let count = order.max(map.len(repair.damaged), map.len(repair.damaged_segments))
+    list.try_reserve(mut repair.retired, count + 1)
+}
+
 // Drops the leases of ended tours and moves every reported damaged pack or
 // live journal segment into the damage sets. An entry it cannot make room for
 // stays queued on its feed.
@@ -268,10 +268,12 @@ pkg fn prune_pack_scrubs(mut state: PackDiskState) {
             if let Error(_) = map.try_reserve(mut state.live.scrub_repair.damaged_segments, 1) {
                 break
             }
+            if let Error(_) = reserve_retired(mut state.live.scrub_repair) {
+                break
+            }
             match channel.try_receive(state.live.scrub_repair.feeds[slot]) {
                 Ok(DamagedPack(seq)) => {
-                    let _ = map.insert(mut state.live.scrub_repair.damaged, seq, ())
-                    drop_damaged_index(mut state)
+                    record_pack_damage(mut state, seq)
                 },
                 Ok(DamagedSegment(seq)) => {
                     let _ = map.insert(mut state.live.scrub_repair.damaged_segments, seq, ())
@@ -297,9 +299,16 @@ pkg fn prune_pack_scrubs(mut state: PackDiskState) {
 // retires the old files.
 pkg fn mark_pack_damaged(mut state: PackDiskState, seq: u64) -> Result[(), store.Error] {
     types.capacity(map.try_reserve(mut state.live.scrub_repair.damaged, 1))?
-    map.insert(mut state.live.scrub_repair.damaged, seq, ())
-    drop_damaged_index(mut state)
+    types.capacity(reserve_retired(mut state.live.scrub_repair))?
+    record_pack_damage(mut state, seq)
     Ok(())
+}
+
+fn record_pack_damage(mut state: PackDiskState, seq: u64) {
+    map.insert(mut state.live.scrub_repair.damaged, seq, ())
+    if index_file_listed(state.installed.locations, seq) {
+        state.installed.locations.directory = None
+    }
 }
 
 pkg fn pack_index_damaged(state: PackDiskState) -> bool {
@@ -312,14 +321,17 @@ pkg fn pack_index_damaged(state: PackDiskState) -> bool {
 }
 
 fn index_file_listed(known: PageLocations, seq: u64) -> bool {
-    if let Some(listed) = listed_index_files(known) {
-        for file in listed {
-            if file.seq == seq {
-                return true
-            }
-        }
+    let Some(listed) = listed_index_files(known) else {
+        return false
     }
-    false
+    let at = list.partition_point(
+        listed,
+        seq,
+        fn(file: IndexFile, target: u64) -> bool noalloc {
+            file.seq < target
+        },
+    )
+    at < list.len(listed) && listed[at].seq == seq
 }
 
 fn drop_damaged_index(mut state: PackDiskState) {
