@@ -35,6 +35,38 @@ pub type Server: send {
     port: Served[ExecOp]
 }
 
+/// Returns the refusal for a second wait submitted while one wait is pending.
+pub fn duplicate_await_error(pending: bool) -> Option[ExecError] noalloc {
+    if pending {
+        Some(Other(16))
+    } else {
+        None
+    }
+}
+
+/// Returns the I/O refusal for a second read submitted while one read is pending.
+pub fn duplicate_recv_error(pending: bool) -> Option[NetError] noalloc {
+    if pending {
+        Some(Other(16))
+    } else {
+        None
+    }
+}
+
+/// Validates a model pipe id. Stdin is 2 and stdout/stderr are 3 and 4.
+pub fn valid_pipe(pipe: u64, input: bool) -> bool noalloc {
+    if input {
+        pipe == 2
+    } else {
+        pipe == 3 || pipe == 4
+    }
+}
+
+/// Adds the two payload lengths without wrapping.
+pub fn checked_send_length(prefix: u64, tail: u64) -> Option[u64] noalloc {
+    int.checked_add(prefix, tail)
+}
+
 type Child {
     started: bool,
     status: Option[Termination],
@@ -146,6 +178,10 @@ fn read_pipe(
     mut port: Served[ExecOp],
     take call: Call[ExecOp],
 ) -> Option[Call[ExecOp]] {
+    if !valid_pipe(pipe, false) {
+        let _ = answer(mut port, take call, IoFailed(Other(22)))
+        return None
+    }
     let mut c = take call
     let staged = if pipe == 3 {
         transfer(program.stdout, state.out_at, max, mut port, mut c)
@@ -179,10 +215,15 @@ fn prefix_matches(expected: Bytes, at: u64, incoming: Bytes) -> bool noalloc {
 fn write_pipe(
     program: Program,
     mut state: Child,
+    pipe: u64,
     n: u64,
     mut port: Served[ExecOp],
     take call: Call[ExecOp],
 ) {
+    if !valid_pipe(pipe, true) {
+        let _ = answer(mut port, take call, IoFailed(Other(22)))
+        return
+    }
     if let Some(_) = state.status {
         let _ = answer(mut port, take call, IoFailed(Reset))
         return
@@ -294,7 +335,11 @@ pub fn serve(take server: Server) -> Report waits {
                 let _ = answer(mut port, take call, Failed(Denied))
             },
             Await(proc: _) => {
-                awaiting = Some(take call)
+                if let Some(error) = duplicate_await_error(option.is_some(awaiting)) {
+                    let _ = answer(mut port, take call, Failed(error))
+                } else {
+                    awaiting = Some(take call)
+                }
             },
             Resize(..) => {
                 let _ = answer(mut port, take call, Failed(Other(25)))
@@ -304,18 +349,29 @@ pub fn serve(take server: Server) -> Report waits {
                 signal: s,
             ) => signal(program, mut state, time, mut report, s, mut port, take call),
             Recv(pipe: pipe, max: max, room: _) => {
-                let pending = read_pipe(program, mut state, pipe, max, mut port, take call)
                 if pipe == 3 {
-                    out_read = take pending
+                    if let Some(error) = duplicate_recv_error(option.is_some(out_read)) {
+                        let _ = answer(mut port, take call, IoFailed(error))
+                    } else {
+                        out_read = read_pipe(program, mut state, pipe, max, mut port, take call)
+                    }
+                } else if pipe == 4 {
+                    if let Some(error) = duplicate_recv_error(option.is_some(err_read)) {
+                        let _ = answer(mut port, take call, IoFailed(error))
+                    } else {
+                        err_read = read_pipe(program, mut state, pipe, max, mut port, take call)
+                    }
                 } else {
-                    err_read = take pending
+                    let _ = answer(mut port, take call, IoFailed(Other(22)))
                 }
             },
-            Send(
-                pipe: _,
-                prefix: prefix,
-                tail: tail,
-            ) => write_pipe(program, mut state, prefix + tail, mut port, take call),
+            Send(pipe: pipe, prefix: prefix, tail: tail) => {
+                let Some(n) = checked_send_length(prefix, tail) else {
+                    let _ = answer(mut port, take call, IoFailed(Other(75)))
+                    continue
+                }
+                write_pipe(program, mut state, pipe, n, mut port, take call)
+            },
             Released(id: id, part: part) => {
                 let _ = take call
                 match (id, part) {
