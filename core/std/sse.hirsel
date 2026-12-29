@@ -34,16 +34,46 @@ fn valid_field(value: String, id_field: bool) -> bool noalloc {
     }
 }
 
-fn line(raw: Bytes, from: u64) -> (u64, u64) noalloc {
+fn line(raw: Bytes, from: u64, track_ascii: bool) -> (u64, u64, bool) noalloc {
     let n = list.len(raw)
-    let Some(end) = list.find_byte2(raw, from, n, b'\r', b'\n') else {
-        return (n, n)
+    let mut at = from
+    let mut ascii = true
+    while n - at >= 32 {
+        let lane: Simd[u8, 32] = list.lanes(raw, at)
+        let non_ascii = if track_ascii { simd.bitmask(lane) } else { 0 }
+        let separators = simd.bitmask(
+            simd.eq(lane, simd.splat(b'\r')) | simd.eq(lane, simd.splat(b'\n')),
+        )
+        if separators != 0 {
+            if non_ascii != 0
+                && int.trailing_zeros(non_ascii) < int.trailing_zeros(separators) {
+                ascii = false
+            }
+            let end = at + int.widen(int.trailing_zeros(separators))
+            if raw[end] == b'\r' && end + 1 < n && raw[end + 1] == b'\n' {
+                return (end, end + 2, ascii)
+            }
+            return (end, end + 1, ascii)
+        }
+        if non_ascii != 0 {
+            ascii = false
+        }
+        at += 32
     }
-    if raw[end] == b'\r' && end + 1 < n && raw[end + 1] == b'\n' {
-        (end, end + 2)
-    } else {
-        (end, end + 1)
+    while at < n {
+        let byte = raw[at]
+        if track_ascii && byte & 0x80 != 0 {
+            ascii = false
+        }
+        if byte == b'\r' || byte == b'\n' {
+            if byte == b'\r' && at + 1 < n && raw[at + 1] == b'\n' {
+                return (at, at + 2, ascii)
+            }
+            return (at, at + 1, ascii)
+        }
+        at += 1
     }
+    (n, n, ascii)
 }
 
 fn push_line(mut data: Bytes, prefix: String, value: Bytes) {
@@ -57,7 +87,7 @@ fn push_lines(mut data: Bytes, prefix: String, raw: Bytes, rollback: u64) -> Res
     let overhead = string.byte_len(prefix) + 2
     let mut start = 0u64
     loop {
-        let (end, next) = line(raw, start)
+        let (end, next, _) = line(raw, start, false)
         if int.saturating_add(end - start, overhead) > list.capacity(data) - list.len(data) {
             list.truncate(mut data, rollback)
             return Error(TooLarge)
@@ -143,7 +173,9 @@ pub opaque type Decoder: send {
     retry: Option[u64],
     first_line: bool,
     skip_lf: bool,
-    stopped: bool
+    stopped: bool,
+    line_ascii: bool,
+    comment_bytes: u64
 }
 
 /// Grows its buffers as input arrives, up to `max_bytes` of content per buffer.
@@ -160,6 +192,8 @@ pub fn decoder(max_bytes: u64) -> Decoder noalloc {
         first_line: true,
         skip_lf: false,
         stopped: false,
+        line_ascii: true,
+        comment_bytes: 0,
     )
 }
 
@@ -179,13 +213,16 @@ fn bounded_append(mut out: Bytes, raw: Bytes, max: u64) -> Result[(), SseError] 
     Ok(())
 }
 
-// ASCII separators cannot be part of a UTF-8 continuation. Decode complete
-// field values, using one replacement per invalid UTF-8 unit.
-fn append_utf8(mut out: Bytes, raw: Bytes, max: u64) -> Result[(), SseError] {
-    if !string.append_utf8_lossy_bytes(mut out, raw, max) {
-        return Error(TooLarge)
+// The line scan reads each input byte once. Non-ASCII values still go through
+// the shared repair pass, which checks valid UTF-8 and replaces ill-formed units.
+fn append_value(mut out: Bytes, raw: Bytes, max: u64, ascii: bool) -> Result[(), SseError] {
+    if ascii {
+        bounded_append(mut out, raw, max)
+    } else if !string.append_utf8_lossy_bytes(mut out, raw, max) {
+        Error(TooLarge)
+    } else {
+        Ok(())
     }
-    Ok(())
 }
 
 fn dispatch[E](
@@ -214,7 +251,6 @@ fn dispatch[E](
     take control
 }
 
-// WHATWG HTML, "Interpreting an event stream". Field names are case-sensitive.
 fn field_val(raw: Bytes, after_name: u64, end: u64) -> Option[u64] noalloc {
     if after_name == end {
         return Some(end)
@@ -230,21 +266,21 @@ fn field_val(raw: Bytes, after_name: u64, end: u64) -> Option[u64] noalloc {
     }
 }
 
-fn append_data(mut d: Decoder, value: Bytes) -> Result[(), SseError] {
+fn append_data(mut d: Decoder, value: Bytes, ascii: bool) -> Result[(), SseError] {
     if d.max_bytes == 0 || list.len(d.data) >= d.max_bytes {
         return Error(TooLarge)
     }
     let limit = d.max_bytes - 1
-    if !string.append_utf8_lossy_bytes(mut d.data, value, limit) {
-        return Error(TooLarge)
-    }
+    append_value(mut d.data, value, limit, ascii)?
     let _ = list.push(mut d.data, b'\n')
     Ok(())
 }
 
+// WHATWG HTML, "Interpreting an event stream". Field names are case-sensitive.
 fn decode_line[E](
     mut d: Decoder,
     raw_line: Bytes,
+    ascii: bool,
     on_event: scoped fn(Bytes, Bytes, Bytes) -> FeedControl[E],
 ) -> Result[FeedControl[E], SseError] {
     let end = list.len(raw_line)
@@ -264,20 +300,20 @@ fn decode_line[E](
     let rem = end - start
     if raw_line[start] == b'd' && rem >= 4 && list.word_le::[u32](raw_line, start) == 0x61746164 {
         if let Some(at) = field_val(raw_line, start + 4, end) {
-            append_data(mut d, list.slice(raw_line, at, end))?
+            append_data(mut d, list.slice(raw_line, at, end), ascii)?
         }
     } else if raw_line[start] == b'e' && rem >= 5
         && list.word_le::[u32](raw_line, start + 1) == 0x746e6576 {
         if let Some(at) = field_val(raw_line, start + 5, end) {
             list.clear(mut d.name)
-            append_utf8(mut d.name, list.slice(raw_line, at, end), d.max_bytes)?
+            append_value(mut d.name, list.slice(raw_line, at, end), d.max_bytes, ascii)?
         }
     } else if raw_line[start] == b'i' && rem >= 2 && raw_line[start + 1] == b'd' {
         if let Some(at) = field_val(raw_line, start + 2, end) {
             let value = list.slice(raw_line, at, end)
             if list.find_byte(value, 0, list.len(value), 0) == None {
                 list.clear(mut d.pending_id)
-                append_utf8(mut d.pending_id, value, d.max_bytes)?
+                append_value(mut d.pending_id, value, d.max_bytes, ascii)?
                 d.id_changed = true
             }
         }
@@ -314,62 +350,74 @@ pub fn feed[E](
         }
     }
     while consumed < end {
-        let found = list.find_byte2(input, consumed, end, b'\n', b'\r')
-        let seg_end = match found {
-            Some(at) => at,
-            None => end,
-        }
-        let seg_len = seg_end - consumed
         let buffered = list.len(d.line)
+        let comment = d.comment_bytes != 0 || (buffered == 0 && input[consumed] == b':')
+        if comment {
+            let (seg_end, next, _) = line(input, consumed, false)
+            let seg_len = seg_end - consumed
+            let avail = d.max_bytes - d.comment_bytes
+            if seg_len > avail {
+                consumed += avail
+                d.stopped = true
+                return Error(Decode(TooLarge, consumed))
+            }
+            d.comment_bytes += seg_len
+            if seg_end == end {
+                return Ok(Consumed(end))
+            }
+            if input[seg_end] == b'\r' && seg_end + 1 == end {
+                d.skip_lf = true
+            }
+            d.comment_bytes = 0
+            consumed = next
+            continue
+        }
+        let (seg_end, next, segment_ascii) = line(input, consumed, d.line_ascii)
+        let has_end = seg_end != end
+        let seg_len = seg_end - consumed
         let avail = d.max_bytes - buffered
         if seg_len > avail {
             consumed += avail
             d.stopped = true
             return Error(Decode(TooLarge, consumed))
         }
-        match found {
-            None => {
-                if seg_len > 0 {
-                    let _ = list.append(mut d.line, list.slice(input, consumed, seg_end))
-                }
-                return Ok(Consumed(end))
+        if !has_end {
+            if seg_len > 0 {
+                let _ = list.append(mut d.line, list.slice(input, consumed, seg_end))
+                d.line_ascii = d.line_ascii && segment_ascii
+            }
+            return Ok(Consumed(end))
+        }
+        let c = input[seg_end]
+        if c == b'\r' && seg_end + 1 == end {
+            d.skip_lf = true
+        }
+        let line_ascii = d.line_ascii && segment_ascii
+        let result = if buffered == 0 {
+            decode_line(mut d, list.slice(input, consumed, seg_end), line_ascii, on_event)
+        } else {
+            if seg_len > 0 {
+                let _ = list.append(mut d.line, list.slice(input, consumed, seg_end))
+            }
+            let line_buf = replace(mut d.line, list.new())
+            let res = decode_line(mut d, line_buf, line_ascii, on_event)
+            d.line = take line_buf
+            list.clear(mut d.line)
+            take res
+        }
+        d.line_ascii = true
+        consumed = next
+        let control = match take result {
+            Ok(take control) => take control,
+            Error(e) => {
+                d.stopped = true
+                return Error(Decode(e, consumed))
             },
-            Some(at) => {
-                let c = input[at]
-                let mut next = at + 1
-                if c == b'\r' {
-                    if next == end {
-                        d.skip_lf = true
-                    } else if input[next] == b'\n' {
-                        next += 1
-                    }
-                }
-                let result = if buffered == 0 {
-                    decode_line(mut d, list.slice(input, consumed, at), on_event)
-                } else {
-                    if seg_len > 0 {
-                        let _ = list.append(mut d.line, list.slice(input, consumed, at))
-                    }
-                    let line_buf = replace(mut d.line, list.new())
-                    let res = decode_line(mut d, line_buf, on_event)
-                    d.line = take line_buf
-                    list.clear(mut d.line)
-                    take res
-                }
-                consumed = next
-                let control = match take result {
-                    Ok(take control) => take control,
-                    Error(e) => {
-                        d.stopped = true
-                        return Error(Decode(e, consumed))
-                    },
-                }
-                match control {
-                    Continue => (),
-                    Stop => return Ok(Stopped(consumed)),
-                    Fail(take e) => return Error(Callback(take e, consumed)),
-                }
-            },
+        }
+        match control {
+            Continue => (),
+            Stop => return Ok(Stopped(consumed)),
+            Fail(take e) => return Error(Callback(take e, consumed)),
         }
     }
     Ok(Consumed(consumed))
@@ -382,6 +430,7 @@ pub fn finish(mut d: Decoder) {
     list.clear(mut d.name)
     list.clear(mut d.pending_id)
     d.id_changed = false
+    d.comment_bytes = 0
     d.stopped = true
 }
 

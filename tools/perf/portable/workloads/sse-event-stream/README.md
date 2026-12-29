@@ -61,27 +61,61 @@ Peer revisions and builds are pinned by `Cargo.lock`. Rust uses edition 2021,
 Cargo and `RUSTFLAGS`. Hirsel uses the release `x86-64-v3` build from the
 portable runner.
 
-## Round 2 decoder measurement
+## Round 3 decoder measurement
 
-The new decoder reads each complete line once for field recognition and value
-handling, with one bounded append for `data` and its separator. Measurements
-below are medians from seven interleaved repetitions with the current compiler
-kit `1af6fe6e6c1e`, shown as instructions/B and cycles/B. `old` is the source at
-`68e1313e562`, `new` is this change, and `sse-core` is the pinned peer.
+The round-3 candidate uses one `line` scan for separators and ASCII classification.
+ASCII values use one bounded append. Non-ASCII values retain the shared
+`append_utf8_lossy_bytes` repair pass. Comment lines skip the event buffers, and
+`dispatch` swaps the id buffer only when an id changed. There is one decoder and
+one line routine. The source is 486 lines.
+
+The table reports medians from seven interleaved repetitions. Each row uses the
+old source at `68e1313e562`, the round-3 source, and the pinned `sse-core`
+0.3.0 peer. Values are `instructions/B · cycles/B`. The candidate is one
+`x86-64-v3` binary with SHA-256
+`d694f6aa60691543e660d7a7498f20a893407c91d0c87c282bbcdb834166bfa0`, copied
+unchanged to both boxes. The peer hash is
+`f3b59f300f058fed2992fc354c45c9a8dd9e4820fb070e1dec603f14fc23d7c5`.
 
 | row | AMD old/new/peer | Intel old/new/peer |
 | --- | --- | --- |
-| tokens-64 | 26.19/12.23 · 21.38/9.62 · 17.51/10.53 | 26.19/4.51 · 23.75/4.20 · 17.51/3.74 |
-| tokens-1460 | 24.05/10.92 · 19.25/7.42 · 15.09/8.69 | 24.05/3.96 · 21.62/3.65 · 15.09/3.45 |
-| tokens-16384 | 23.99/12.04 · 19.18/9.04 · 14.99/8.62 | 23.99/3.90 · 21.55/3.50 · 14.99/3.37 |
-| fields-64 | 31.06/17.31 · 26.29/14.69 · 22.65/16.55 | 31.06/6.45 · 27.54/5.77 · 22.65/6.54 |
-| fields-1460 | 27.71/14.56 · 22.95/12.04 · 20.10/13.04 | 27.71/5.05 · 24.19/4.43 · 20.10/5.53 |
-| html-1024 | 7.81/3.99 · 6.42/3.05 · 3.93/2.39 | 7.81/1.53 · 6.99/1.44 · 3.94/1.04 |
-| html-8192 | 7.55/3.84 · 6.16/2.87 · 3.77/2.23 | 7.55/1.39 · 6.72/1.30 · 3.79/0.96 |
-| unicode-512 | 45.88/28.50 · 43.05/25.46 · 25.32/19.96 | 45.88/16.88 · 41.69/16.16 · 25.32/12.85 |
-| comments-crlf-64 | 10.83/5.05 · 10.87/4.80 · 5.96/2.90 | 10.83/3.07 · 10.87/2.04 · 5.96/1.45 |
-| long-1460 | 0.99/0.70 · 0.99/0.73 · 0.94/0.58 | 0.99/0.33 · 0.99/0.33 · 0.94/0.22 |
+| tokens-64 | 23.36/8.81 · 22.32/7.66 · 17.51/7.67 | 23.36/4.39 · 22.32/4.22 · 17.51/3.96 |
+| tokens-1460 | 21.08/7.55 · 16.59/4.93 · 15.09/5.96 | 21.08/3.76 · 16.59/2.92 · 15.09/3.59 |
+| tokens-16384 | 21.01/7.69 · 16.35/5.29 · 14.99/5.43 | 21.01/3.78 · 16.35/2.75 · 14.99/3.62 |
+| fields-64 | 27.17/15.62 · 23.14/10.85 · 22.65/12.79 | 27.17/6.30 · 23.14/6.05 · 22.65/7.11 |
+| fields-1460 | 23.79/12.58 · 16.88/7.16 · 20.10/11.49 | 23.79/4.90 · 16.88/3.42 · 20.10/5.81 |
+| html-1024 | 6.81/2.83 · 4.37/1.42 · 3.93/1.63 | 6.81/1.53 · 4.37/0.97 · 3.94/1.15 |
+| html-8192 | 6.56/2.67 · 4.00/1.33 · 3.77/1.55 | 6.56/1.38 · 4.00/0.82 · 3.79/1.03 |
+| unicode-512 | 41.01/24.41 · 38.26/28.91 · 25.32/21.87 | 41.01/17.23 · 38.26/16.54 · 25.32/13.53 |
+| comments-crlf-64 | 10.54/3.43 · 10.73/3.63 · 5.96/2.17 | 10.54/1.97 · 10.73/2.07 · 5.96/1.34 |
+| long-1460 | 0.96/0.48 · 1.46/0.58 · 0.94/0.33 | 0.96/0.34 · 1.46/0.42 · 0.94/0.24 |
 
-The empty-decoder harness stayed below 15% of timed cycles on every row on
-both processors. The encoder rows are unchanged except for the shared source
-build and remain Hirsel-only.
+The empty-decoder harness was measured with the same chunk walk and fold. Its
+median cycle share was 0.53% to 6.17% on AMD and 0.48% to 6.17% on Intel, below
+the 15% limit.
+
+## Round 3 hypotheses
+
+- Combining ASCII classification with the separator scan and using a bounded
+  append held. Removing that fast path raised `tokens-64` from 22.32 to 27.84
+  instructions/B and `unicode-512` from 38.26 to 42.94.
+- The shared UTF-8 repair pass was left unchanged. One-variable validation
+  experiments did not beat the candidate, so the Unicode gap remains visible.
+- Skipping comment buffering and guarding the id-buffer swap were retained.
+  Their additional fixed-cost savings were below measurement noise.
+- Direct long-line append and state variants were rejected. Every one-variable
+  build was slower on `long-1460`. The candidate remains slower than round 2
+  at 1.46 versus 0.96 instructions/B, while the peer is 0.94.
+
+The differential oracle compared the pre-round-2 decoder with this decoder over
+200,000 streams. It records events, callback states, errors and consumed counts,
+last-event-id, retry state, and post-error progress. It includes 24 edge classes,
+wide SIMD-lane input, split valid and invalid UTF-8, BOMs, near-miss field names,
+missing colons, long lines, and small byte limits. Four planted mutations were
+caught in `fault-skip_lf.log`, `fault-max_off_by_one.log`,
+`fault-id_dispatch.log`, and `fault-ascii_half.log`.
+
+The focused `sse_laws` and `b6_sse_chunk_splits_and_crlf` checks passed.
+`compiler-project` passed with the compiler kit `0ded5303fa74`. The full std-test
+package was not completed because its 300-second compile budget expired, and the
+old `target/ci-check` binary still rejects an unrelated carried-source symbol.
