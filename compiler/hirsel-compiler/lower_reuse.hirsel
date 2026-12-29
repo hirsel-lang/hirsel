@@ -4296,6 +4296,7 @@ fn reuse_results(
     let mut constants: Map[u64, u64] = map.new()
     let mut sums: Map[(u64, u64), (u64, u64, bool)] = map.new()
     let mut binary: Map[(ir.BinaryOp, ir.Int, u64, u64), (u64, u64, bool)] = map.new()
+    let mut quotients: Map[u64, ir.ValueId] = map.new()
     let mut compare: Map[(ir.CompareOp, ir.Int, u64, u64), (u64, u64, bool)] = map.new()
     let mut calls: Map[(u64, u64, u64, u64), (u64, u64, bool)] = map.new()
     // The blocks the first branch on a condition leads to.
@@ -4544,6 +4545,43 @@ fn reuse_results(
             if gone[i] {
                 renamed = true
                 exits_changed = exits_changed || after_fail
+            } else if let ir.Binary(
+                op: op,
+                ty: ty,
+                result: r,
+                left: a,
+                right: d,
+                ..,
+            ) = orig && (op == ir.Div || op == ir.Rem) && main_edit == None {
+                // Forwarding can reveal the other half of a division, even across a block edge.
+                let other = if op == ir.Div {
+                    ir.Rem
+                } else {
+                    ir.Div
+                }
+                let divisor = number_of(s, constants, to, d)
+                let key = (other, ty, number_of(s, constants, to, a), divisor)
+                if let Some(
+                    seen,
+                ) = ir.map_get(
+                    binary,
+                    key,
+                ) && (!after_fail || facts.exact[seen.0])
+                    && facts.at[seen.0] >= int.saturating_sub(i, NEAR)
+                    && facts.at[seen.0] < i + NEAR
+                    && reaches(k.idom, seen, t) {
+                    if op == ir.Rem {
+                        ir.map_insert(mut quotients, ir.value_name(r), value_of(seen.0))
+                    } else if !ir.map_contains(quotients, seen.0)
+                        && (
+                            !rw_signed(ty)
+                                || s.root[divisor] == PR_NONE && s.offset[divisor] != int.U64_MAX
+                        ) {
+                        // MIN % -1 succeeds. Its quotient must not fail here instead.
+                        ir.map_insert(mut quotients, seen.0, r)
+                        ir.map_insert(mut quotients, ir.value_name(r), value_of(seen.0))
+                    }
+                }
             }
             if let Some(inst) = main_edit {
                 set_inst(b, mut owned, i, inst)
@@ -4600,7 +4638,7 @@ fn reuse_results(
             any = true
         }
     }
-    if any {
+    if any || !map.is_empty(quotients) {
         let mut w = match replace(mut owned, None) {
             Some(take w) => take w,
             None => ir.dup(b),
@@ -4609,6 +4647,10 @@ fn reuse_results(
             pr_apply(mut w, to, gone)
         } else {
             pr_apply(mut w, [], gone)
+        }
+        if !map.is_empty(quotients) {
+            share_quotients(mut w, quotients)
+            exits_changed = true
         }
         owned = Some(take w)
     } else if !exits_changed
@@ -4644,6 +4686,46 @@ fn reuse_results(
         }
     }
     exits_changed
+}
+
+// A remainder names its quotient. A quotient with a reverse entry moves to the earlier
+// remainder, where it inherits that operation's operands, origin and failure edge.
+fn share_quotients(mut w: ir.Body, quotients: Map[u64, ir.ValueId]) {
+    let capacity = list.len(w.insts) + map.len(quotients)
+    let insts = replace(mut w.insts, list.with_capacity(capacity))
+    let origins = replace(mut w.origins, list.with_capacity(capacity))
+    for t in 0u64 .. list.len(w.blocks) {
+        let span = w.blocks[t].insts
+        let start = list.len(w.insts)
+        for i in int.widen(span.start) .. ir.end(span) {
+            if let ir.Binary(
+                op: ir.Div,
+                result: q,
+                ..,
+            ) = insts[i] && ir.map_contains(quotients, ir.value_name(q)) {
+                continue
+            }
+            if let Some(
+                (ty, r, a, d, f),
+            ) = rem_of(insts[i]) && ir.map_contains(quotients, ir.value_name(r)) {
+                let q = option.unwrap(ir.map_get(quotients, ir.value_name(r)))
+                if ir.map_get(quotients, ir.value_name(q)) == Some(r) {
+                    fuse_push_inst(
+                        mut w,
+                        ir.Binary(op: ir.Div, ty, result: q, left: a, right: d, fail: f),
+                        origins[i],
+                        true,
+                    )
+                }
+                let back = fresh_value(mut w)
+                fuse_push_inst(mut w, word_op(ir.Mul, back, q, d), origins[i], true)
+                fuse_push_inst(mut w, word_op(ir.Sub, r, a, back), origins[i], true)
+            } else {
+                fuse_push_inst(mut w, insts[i], origins[i], true)
+            }
+        }
+        w.blocks[t].insts = pk_range(start, list.len(w.insts))
+    }
 }
 
 // Dominators of the start `2 * t` and the end `2 * t + 1` of every block, a failure
