@@ -8412,19 +8412,87 @@ fn an_outer_loop_reads_a_word_once_only_when_no_turn_may_write_it() {
     }
 }
 
-// Whether some block that reads memory can run again.
-fn loop_reads(b: ir.Body) -> bool {
-    for t in 0u64 .. list.len(b.blocks) {
-        let mut reads = false
-        for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
-            if let ir.Read(..) = b.insts[k] {
-                reads = true
+// Whether `u` contains only the pure index/site/branch ops and `rt.task_tick` guard
+// of a coalesced tick-replay loop, and whether it executes `rt.task_tick`.
+fn tick_loop_block_info(b: ir.Body, u: u64) -> (bool, bool) {
+    if b.blocks[u].params.len > 1 {
+        return (false, false)
+    }
+    let mut has_tick = false
+    for k in int.widen(b.blocks[u].insts.start) .. ir.end(b.blocks[u].insts) {
+        match b.insts[k] {
+            ir.Const(..) | ir.Compare(..) => {}
+            ir.Binary(op: ir.Add, fail: None, ..) => {}
+            ir.Call(..) => {
+                if machine.inline_task_guard(b, k) == Some(true) {
+                    has_tick = true
+                } else {
+                    return (false, false)
+                }
             }
+            ir.Literal(..)
+                | ir.Binary(..)
+                | ir.Place(..)
+                | ir.Read(..)
+                | ir.Locate(..)
+                | ir.Store(..)
+                | ir.Drop(..)
+                | ir.Tick(..) => return (false, false),
         }
-        if !reads {
+    }
+    (true, has_tick)
+}
+
+fn has_cycle_skipping_from(b: ir.Body, u: u64, skip: List[bool], mut color: List[u8]) -> bool {
+    color[u] = 1
+    for v in rip_targets(b, u) {
+        if skip[v] {
             continue
         }
-        let mut seen: List[bool] = list.filled(list.len(b.blocks), false)
+        if color[v] == 1 {
+            return true
+        }
+        if color[v] == 0 && has_cycle_skipping_from(b, v, skip, mut color) {
+            return true
+        }
+    }
+    color[u] = 2
+    false
+}
+
+// Whether any reachable cycle is not strictly a cold `rt.task_tick` replay loop:
+// either a block on a cycle carries other ops, or a cycle executes no `rt.task_tick`.
+fn has_non_tick_cycle(b: ir.Body) -> bool {
+    let n = list.len(b.blocks)
+    if n == 0 {
+        return false
+    }
+    let mut reachable: List[bool] = list.filled(n, false)
+    let mut stack: List[u64] = [0]
+    reachable[0] = true
+    while let Some(u) = list.pop(mut stack) {
+        for v in rip_targets(b, u) {
+            if !reachable[v] {
+                reachable[v] = true
+                list.push(mut stack, v)
+            }
+        }
+    }
+    let mut only_tick_ops: List[bool] = list.filled(n, false)
+    let mut has_tick: List[bool] = list.filled(n, false)
+    for u in 0u64 .. n {
+        if !reachable[u] {
+            continue
+        }
+        let (ok, tick) = tick_loop_block_info(b, u)
+        only_tick_ops[u] = ok
+        has_tick[u] = tick
+    }
+    for t in 0u64 .. n {
+        if !reachable[t] || only_tick_ops[t] {
+            continue
+        }
+        let mut seen: List[bool] = list.filled(n, false)
         let mut left: List[u64] = [t]
         while let Some(u) = list.pop(mut left) {
             for s in rip_targets(b, u) {
@@ -8435,6 +8503,14 @@ fn loop_reads(b: ir.Body) -> bool {
                     seen[s] = true
                     list.push(mut left, s)
                 }
+            }
+        }
+    }
+    let mut color: List[u8] = list.filled(n, 0u8)
+    for u in 0u64 .. n {
+        if reachable[u] && !has_tick[u] && color[u] == 0 {
+            if has_cycle_skipping_from(b, u, has_tick, mut color) {
+                return true
             }
         }
     }
@@ -8498,10 +8574,19 @@ fn short_loops_become_straight_code_with_the_same_faults_stores_and_steps() {
             },
         )
         let led = led_loops(raw)
-        // A task may still loop to settle its ticks, which touches none of the program's words.
         for k in 0u64 .. 3 {
-            assert(loop_reads(raw[k]))
-            assert(loop_reads(led[k]) == (k == 2), graph.print(led[k]))
+            assert(has_non_tick_cycle(raw[k]))
+        }
+        if counted {
+            // A task may still loop on its cold slow path to replay coalesced `rt.task_tick`s.
+            assert(!has_non_tick_cycle(led[0]), graph.print(led[0]))
+            assert(!has_non_tick_cycle(led[1]), graph.print(led[1]))
+            assert(has_cycle(led[2]))
+            assert(has_non_tick_cycle(led[2]), graph.print(led[2]))
+        } else {
+            assert(!has_cycle(led[0]), graph.print(led[0]))
+            assert(!has_cycle(led[1]), graph.print(led[1]))
+            assert(has_cycle(led[2]))
         }
         let turns: List[(u64, u64, u64)] = if counted {
             [(1, 1, 40), (5, 2, 9), (32, 32, 0), (7, 7, 0), (4, 1, 1)]
