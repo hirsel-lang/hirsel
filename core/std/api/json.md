@@ -97,13 +97,20 @@ fn wrap_raw(raw_value: String, count: u64, note: Option[String]) -> Result[Strin
 
 `json.interop_with(policy, CamelCase)` prepares external names with a lower
 initial and converts single underscores before lower-case letters to word
-boundaries. `json.interop(policy)` uses declared names. An explicit
-`@wire("externalName")` on a live codec field or tagged variant takes
-precedence in both external formats. `CamelCase` also converts the names a
-variant gives its fields, which take no `@wire`. Preparation refuses colliding names.
+boundaries. `json.interop(policy)` uses declared names. `CamelCase` also converts
+a variant's named fields. A protocol can prepare a different external format
+for the same type with `json.mapped(policy, plan)`. In a `json.Plan[T]`,
+`Rename(owner: "Request", member: "metadata", external: "_meta")` gives a record
+field or tagged variant its final name. Rules name declarations by full path,
+unambiguous short name, or `""` for the root. A rule applies to every use of
+the declaration within T. `json.try_plan::[T](naming, rules)` returns a typed
+error for unknown, ambiguous or conflicting rules and colliding final names.
+Use `json.checked` to report a bad mapping where a named constant is defined.
+The constant stores the resolved paths and overrides. Preparing the runtime
+format binds those paths to the schema and builds the dispatch tables once.
 Decode errors and JSON Schema use the same external names as the writer.
 
-An external format for a codec sum declared with `= @json(untagged)` selects
+`Bare("RequestId")` omits the tag of a sum. The format selects
 one variant from the input's JSON kind. A unit case is null, and a case that
 names its fields is an object of them. Without names, a one-field case uses
 the field directly and a multi-field case uses a tuple array. The
@@ -111,16 +118,20 @@ prepared table refuses overlapping kinds and cycles that inspect the same
 input position. For example, two numeric cases overlap even when their
 integer ranges differ. Strict `json.typed()` uses the declared names and
 tags. Binary value bytes, schema bytes, and codec fingerprints exclude the
-JSON annotations.
+external mapping.
 
 ```hirsel
-type RequestId: codec + readable + buildable = @json(untagged) IntId(i64) | StrId(String)
+type RequestId: codec + readable + buildable = IntId(i64) | StrId(String)
 type Request: codec + readable + buildable {
     request_id: RequestId,
-    @wire("_meta") metadata: Option[String],
+    metadata: Option[String],
 }
+const MCP: std.json.Plan[Request] = std.json.checked::[Request](
+    CamelCase,
+    [Bare("RequestId"), Rename(owner: "", member: "metadata", external: "_meta")],
+)
 fn request_format() -> Result[std.json.Format[Request], std.json.TypedError] {
-    std.json.interop_with(RejectUnknown, CamelCase)
+    std.json.mapped(RejectUnknown, MCP)
 }
 ```
 

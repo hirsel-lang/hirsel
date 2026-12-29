@@ -1,29 +1,7 @@
-// Whether `def` is `std.presence.Presence`, whose first case is a record member the object does
-// not have. Every program that uses this module carries its literals and this code, so the length
-// prefix and the path, 25 bytes in all, are compared as numbers.
 pkg fn is_presence(s: codec.Schema, def: u64) -> bool noalloc {
-    let d = codec.schema_nominal(s, def)
-    let mut first = 0u64
-    let mut middle = 0u64
-    let mut last = 0u64
-    let mut left = 25u64
-    for x in d {
-        if left == 0 {
-            break
-        }
-        left -= 1
-        first = first << 8 | middle >> 56
-        middle = middle << 8 | last >> 56
-        last = last << 8 | int.widen(x)
-    }
-    // The first byte of the length 21, its others and `std.p`, `resence.`, `Presence`.
-    d[0] == 21
-        && first == 0x7374642e70
-        && middle == 0x726573656e63652e
-        && last == 0x50726573656e6365
+    codec.schema_path(s, def) == b"std.presence.Presence"
 }
 
-/// Whether the profile rejects undeclared members of a record.
 pub fn rejects_unknown(profile: json.Profile) -> bool noalloc {
     profile != External(IgnoreUnknown)
 }
@@ -157,13 +135,14 @@ pub fn prepare(
     take description: codec.Schema,
     profile: json.Profile,
 ) -> Result[json.JsonPlan, json.TypedError] {
-    prepare_with(take description, profile, Declared)
+    prepare_with(take description, profile, Declared, [])
 }
 
 pkg fn prepare_with(
     take description: codec.Schema,
     profile: json.Profile,
     naming: json.Naming,
+    rules: Bytes,
 ) -> Result[json.JsonPlan, json.TypedError] {
     let count = codec.schema_definitions(description)
     let mut shapes: List[json.Shape] = list.with_capacity(count)
@@ -188,6 +167,7 @@ pkg fn prepare_with(
             node,
             profile,
             naming,
+            rules,
             d,
             mut shapes,
             mut seen,
@@ -269,6 +249,7 @@ fn compile_definition(
     def: u64,
     profile: json.Profile,
     naming: json.Naming,
+    rules: Bytes,
     b: Bytes,
     mut shapes: List[json.Shape],
     mut seen: Bytes,
@@ -280,6 +261,7 @@ fn compile_definition(
     }
     let n = codec.schema_word(b, pos)
     pos += 4
+    let path = codec.schema_path(description, def)
     let mut renamed = false
     if b[0] == 0 {
         let mut fields: List[json.Field] = list.new()
@@ -289,7 +271,7 @@ fn compile_definition(
             let name = schema_name(b, mut pos)?
             if live {
                 let shape = compile_shape(b, mut pos, mut shapes, mut seen, mut pending)?
-                if let Some(take wire) = external_name(description, def, profile, naming, name) {
+                if let Some(take wire) = mapped_name(rules, path, naming, name) {
                     renamed = true
                     list.push(
                         mut fields,
@@ -324,7 +306,7 @@ fn compile_definition(
         return Ok(Record(take fields))
     }
     let presence = is_presence(description, def)
-    let untagged = presence || profile != Strict && codec.schema_json_untagged(description, def)
+    let untagged = presence || profile != Strict && option.is_some(rule(rules, path, ""))
     let mut children: List[Option[u64]] = list.new()
     if untagged {
         list.reserve(mut children, n + 6)
@@ -392,7 +374,7 @@ fn compile_definition(
             list.push(mut children, child)
         } else {
             let wire = if live {
-                external_name(description, def, profile, naming, name)
+                mapped_name(rules, path, naming, name)
             } else {
                 None
             }
@@ -431,7 +413,7 @@ fn compile_definition(
 }
 
 // The record of the `width` named fields at pos. They are no definition's entries: they have
-// no default, and an `@wire` name in their sum is a variant's.
+// no default, and mappings on their sum name variants.
 fn payload_shape(
     b: Bytes,
     mut pos: u64,
@@ -514,27 +496,276 @@ pkg fn camel_eq(key: Bytes, name: String) -> bool noalloc {
     j == key_len
 }
 
-fn external_name(
-    description: codec.Schema,
-    def: u64,
-    profile: json.Profile,
-    naming: json.Naming,
-    name: String,
-) -> Option[String] {
-    if profile == Strict {
-        return None
+fn declaration(d: description.Description, owner: String) -> Result[String, json.TypedError] {
+    let mut path = string.new()
+    for i in 0u32 .. description.nodes(d) {
+        let p = description.path(d, i)
+        if string.is_empty(p)
+            || !(
+                if string.is_empty(owner) {
+                    i == 0
+                } else {
+                    p == owner || description.name(d, i) == owner
+                }
+            ) {
+            continue
+        }
+        if !string.is_empty(path) && p != path {
+            return Error(Schema(19, InvalidMapping(string.from(owner))))
+        }
+        path = take p
     }
-    if let Some(wire) = codec.schema_wire_name(description, def, name) {
-        return if wire == name {
-            None
-        } else {
-            Some(string.from(wire))
+    if string.is_empty(path) || path == "std.presence.Presence" {
+        return Error(Schema(19, InvalidMapping(string.from(owner))))
+    }
+    Ok(take path)
+}
+
+fn rule_part(mut out: Bytes, s: String) {
+    list.put_word_le(mut out, string.byte_len(s))
+    list.append(mut out, string.as_bytes(s))
+}
+
+fn part(b: Bytes, mut at: u64) -> View[Bytes] in b noalloc {
+    let size: u64 = list.word_le(b, at)
+    let start = at + 8
+    at = start + size
+    list.slice(b, start, at)
+}
+
+fn rule(rules: Bytes, path: Bytes, name: String) -> Option[View[Bytes]] in rules noalloc {
+    let mut at = 0u64
+    while at < list.len(rules) {
+        let owner = part(rules, mut at)
+        let member = part(rules, mut at)
+        let external = part(rules, mut at)
+        if owner == path && member == string.as_bytes(name) {
+            return Some(external)
         }
     }
-    if naming != CamelCase {
-        return None
+    None
+}
+
+fn has_entry(d: description.Description, node: u32, name: String) -> bool {
+    if let Record(rows) = description.shape(d, node) {
+        for i in 0u32 .. rows.len {
+            if description.field(d, rows.start + i).name == name {
+                return true
+            }
+        }
     }
-    camel_name(name)
+    if let Sum(rows) = description.shape(d, node) {
+        if string.is_empty(name) {
+            return true
+        }
+        for i in 0u32 .. rows.len {
+            if description.variant(d, rows.start + i).name == name {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pkg fn resolve(
+    d: description.Description,
+    naming: json.Naming,
+    changes: List[json.Mapping],
+) -> Result[FrozenBytes, json.TypedError] {
+    let mut rules: Bytes = []
+    for change in changes {
+        let (owner, name, external) = match change {
+            Bare(owner) => (string.from(owner), "", ""),
+            Rename(owner: owner, member: member, external: external) => {
+                if string.is_empty(member) {
+                    return Error(Schema(19, InvalidMapping(string.from(owner))))
+                }
+                (string.from(owner), string.from(member), string.from(external))
+            },
+        }
+        let path = declaration(d, owner)?
+        for i in 0u32 .. description.nodes(d) {
+            if description.path(d, i) == path && !has_entry(d, i, name) {
+                return Error(Schema(19, InvalidMapping("\(path).\(name)")))
+            }
+        }
+        let mut at = 0u64
+        while at < list.len(rules) {
+            let other = part(rules, mut at)
+            let member = part(rules, mut at)
+            let _ = part(rules, mut at)
+            if other == string.as_bytes(path)
+                && (
+                    list.is_empty(member)
+                        || string.is_empty(name)
+                        || member == string.as_bytes(name)
+                ) {
+                return Error(Schema(19, InvalidMapping("\(path).\(name)")))
+            }
+        }
+        rule_part(mut rules, path)
+        rule_part(mut rules, name)
+        rule_part(mut rules, external)
+    }
+    let mut shapes: List[json.Shape] = list.with_capacity(int.widen(description.nodes(d)))
+    for i in 0u32 .. description.nodes(d) {
+        list.push(mut shapes, Atom(255))
+    }
+    for i in 0u32 .. description.nodes(d) {
+        let s = declared_shape(d, i, naming, rules, mut shapes)?
+        let _ = list.set(mut shapes, int.widen(i), take s)
+    }
+    let facts = shape_facts(shapes, true)?
+    prepare_untagged(facts, mut shapes)?
+    Ok(bytebuf.freeze(take rules))
+}
+
+fn mapped_name(rules: Bytes, path: Bytes, naming: json.Naming, name: String) -> Option[String] {
+    if let Some(external) = rule(rules, path, name) {
+        if external == string.as_bytes(name) {
+            return None
+        }
+        return Some(string.lossy_utf8(external))
+    }
+    if naming == CamelCase {
+        return camel_name(name)
+    }
+    None
+}
+
+fn checked_name(
+    rules: Bytes,
+    path: Bytes,
+    naming: json.Naming,
+    name: String,
+    mut names: set.Set[String],
+) -> Result[(), json.TypedError] {
+    if let Some(external) = mapped_name(rules, path, naming, name) {
+        return check_name(external, mut names)
+    }
+    check_name(name, mut names)
+}
+
+fn declared_fields(
+    d: description.Description,
+    rows: description.Rows,
+    naming: json.Naming,
+    rules: Bytes,
+    path: Bytes,
+) -> Result[json.Shape, json.TypedError] {
+    let mut names: set.Set[String] = set.new()
+    let mut fields: List[json.Field] = []
+    for i in 0u32 .. rows.len {
+        let f = description.field(d, rows.start + i)
+        checked_name(rules, path, naming, f.name, mut names)?
+        list.push(
+            mut fields,
+            json.Field(label: list.new(), name: "", shape: int.widen(f.node), source_name: None),
+        )
+    }
+    Ok(Record(take fields))
+}
+
+fn declared_sum(
+    d: description.Description,
+    rows: description.Rows,
+    naming: json.Naming,
+    rules: Bytes,
+    path: String,
+    mut shapes: List[json.Shape],
+) -> Result[json.Shape, json.TypedError] {
+    let presence = path == "std.presence.Presence"
+    let bare = presence || option.is_some(rule(rules, string.as_bytes(path), ""))
+    let mut names: set.Set[String] = set.new()
+    let mut variants: List[json.Variant] = []
+    let mut children: List[Option[u64]] = []
+    if bare {
+        list.fill(mut children, 6, None)
+        if presence {
+            children[0] = Some(1)
+        }
+    }
+    for i in 0u32 .. rows.len {
+        let v = description.variant(d, rows.start + i)
+        let mut fields: List[u64] = []
+        if v.fields.len != 0 && description.field(d, v.fields.start).name != "" {
+            let payload = declared_fields(d, v.fields, naming, [], [])?
+            list.push(mut fields, list.len(shapes))
+            list.push(mut shapes, take payload)
+        } else {
+            for j in 0u32 .. v.fields.len {
+                list.push(mut fields, int.widen(description.field(d, v.fields.start + j).node))
+            }
+        }
+        if bare {
+            let node = if presence && i == 0 {
+                None
+            } else if list.len(fields) == 1 {
+                Some(fields[0])
+            } else {
+                let child = list.len(shapes)
+                if list.is_empty(fields) {
+                    list.push(mut shapes, Atom(0))
+                } else {
+                    list.push(mut shapes, Tuple(take fields))
+                }
+                Some(child)
+            }
+            list.push(mut children, node)
+        } else {
+            checked_name(rules, string.as_bytes(path), naming, v.name, mut names)?
+            list.push(
+                mut variants,
+                json.Variant(label: list.new(), name: "", fields: take fields, live: true),
+            )
+        }
+    }
+    if bare {
+        Ok(Untagged(take children))
+    } else {
+        Ok(Sum(take variants))
+    }
+}
+
+fn declared_shape(
+    d: description.Description,
+    i: u32,
+    naming: json.Naming,
+    rules: Bytes,
+    mut shapes: List[json.Shape],
+) -> Result[json.Shape, json.TypedError] {
+    let path = description.path(d, i)
+    let shape: json.Shape = match description.shape(d, i) {
+        Unit => Atom(0),
+        Leaf(Bool) => Atom(1),
+        Leaf(Char) => Atom(2),
+        Leaf(Str) => Atom(13),
+        Leaf(Octets) | FrozenOctets => Atom(2),
+        Leaf(U8) => Atom(3),
+        Leaf(U16 | U32 | U64 | I8 | I16 | I32 | I64 | F32 | F64) => Atom(4),
+        OptionOf(child) => Optional(int.widen(child)),
+        ResultOf(ok: a, err: b) => Outcome(int.widen(a), int.widen(b)),
+        ListOf(child) => Array(int.widen(child)),
+        MapOf(k: k, v: v) => Pairs(int.widen(k), int.widen(v)),
+        BoxOf(child) | Opaque(representation: Some(child)) => Via(int.widen(child)),
+        ArrayOf(item: child, count: n) => if n == 0 {
+            Tuple([])
+        } else {
+            Tuple([int.widen(child)])
+        },
+        TupleOf(rows) => {
+            let mut fields: List[u64] = []
+            for j in 0u32 .. rows.len {
+                list.push(mut fields, int.widen(description.field(d, rows.start + j).node))
+            }
+            Tuple(take fields)
+        },
+        Record(rows) => declared_fields(d, rows, naming, rules, string.as_bytes(path))?,
+        Sum(rows) => declared_sum(d, rows, naming, rules, path, mut shapes)?,
+        Opaque(representation: None)
+            | Undescribed => return Error(Schema(19, InvalidMapping(take path))),
+    }
+    Ok(take shape)
 }
 
 // The camel-case spelling of a declared name, if it differs.

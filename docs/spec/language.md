@@ -694,13 +694,12 @@ fn compare[T: readable](before: T, after: T) {
 
 * `structure.fields::[T]()` visits a record or tuple in declaration order.
   Either bound admits metadata. `f.index` is a zero-based `u32`, `f.name` the
-  declared name or the empty string for a positional member, `f.wire` the wire
-  name or `f.name`, and `f.has_default` says whether the declaration supplies
+  declared name or the empty string for a positional member, and `f.has_default` says whether the declaration supplies
   a default. Only `readable` admits `f.get(x)`. Each named subject must have type
   `T`. Every projection in the iteration borrows the same member type `f.Type`
   under the ordinary view rules. A projection grants no mutation.
 * `structure.cases::[T](x)` visits the active variant. Its token `v` has
-  `name`, `wire` and `index`, and `for f in v.fields() { ... }` visits its
+  `name` and `index`, and `for f in v.fields() { ... }` visits its
   payload. `structure.pair::[T](x, y, { ... })` takes the block argument on
   different tags. Equal tags enter the body once, with projections aligned
   on the two inspected subjects. Each subject's tag is inspected once.
@@ -1429,12 +1428,14 @@ one node.
 - `shape(d, node)` is what a node is: a `Leaf` with its `Scalar`, a container with the nodes it
   holds, a `Record` or a `TupleOf` with its `Rows` of fields, a `Sum` with its `Rows` of variants, or
   an `ArrayOf` with one item node and a count, whatever the count is.
-- `field(d, row)` and `variant(d, row)` read one row: the name in the application, the name on the
-  wire, and a field's node and whether it has a default. `name(d, node)` and `path(d, node)` give
+- `field(d, row)` and `variant(d, row)` give the declared name, and for a field, its
+  node and whether it has a default. Removed fields and variants have no rows.
+  `name(d, node)` and `path(d, node)` give
   the declared name and the definition path
   ([SEM-10](semantics.md#sem-10-codecs)) of a node's type.
-- An `opaque` type is `Opaque`, with the node of the public representation its owner declares, if
-  any. No description holds the type's own fields, and having a `codec` does not change that.
+- A type with a `via` clause describes the representation its owner publishes. Its shape is
+  `Opaque`, with a node for a closed representation. An opaque type without a closed
+  representation gives `Opaque(representation: None)`. No description holds the type's own fields, and having a `codec` does not change that.
 - A description gives no access to a value of `T`.
 
 **Assertions.** A constant named `_`, `const _: T = e`, is an

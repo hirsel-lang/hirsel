@@ -53,8 +53,6 @@
 
 [
   (attribute)
-  (wire_name)
-  (json_untagged)
 ] @attribute
 
 ((identifier) @type.builtin
