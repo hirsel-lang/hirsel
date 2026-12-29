@@ -50,44 +50,70 @@ make -f tools/perf/portable/workloads/sse-event-stream/Makefile all check
 
 ## Current measurements
 
-Seven interleaved rounds per row with `setarch x86_64 -R`, FIFO-gated `perf
-stat`, and one shared `x86-64-v3` binary per engine across both CPUs (AMD EPYC
-7401P and Intel Core i9-13900 P-core). Values are `instructions/B` and
-`cycles/B` as `median (min)`. `6e4aff640dde` is the prior landed decoder,
-`current` is the decoder with short-text SIMD UTF-8 validation/repair and
-streaming multi-chunk `data:` lines, and `sse-core` is the pinned peer. All
-engines matched `wire_sha256`, `event_sha256`, and output folds on every decode
-row; `check-edge` matched `sse-core` on all 13 edge classes.
+Each table is one interleaved run. `4eced454839^` is the decoder before
+short-text SIMD UTF-8 validation and streamed `data:` lines, `4eced454839` the
+one that added them, `current` the one that holds its phase in an enum, and
+`sse-core` the pinned peer. The three Hirsel decoders are built by the same
+compiler for `x86-64-v3`, each with the UTF-8 code of its own commit. All
+matched `sse-core` in `check` and `check-edge`, and in the output folds of every
+decode row.
 
-| row | AMD `6e4aff640dde` | AMD `current` | AMD `sse-core` | Intel `6e4aff640dde` | Intel `current` | Intel `sse-core` |
-| --- | --- | --- | --- | --- | --- | --- |
-| tokens-64 | 16.48i / 6.58 (6.57)c | 16.41i / 7.53 (5.72)c | 17.51i / 8.87 (7.20)c | 16.48i / 2.78 (2.73)c | 16.41i / 2.76 (2.65)c | 17.51i / 3.72 (3.70)c |
-| tokens-1460 | 11.29i / 4.02 (3.90)c | 11.34i / 3.10 (3.09)c | 15.09i / 5.82 (5.13)c | 11.29i / 1.90 (1.89)c | 11.34i / 1.91 (1.89)c | 15.09i / 3.42 (3.39)c |
-| tokens-16384 | 11.08i / 4.15 (3.91)c | 11.13i / 5.78 (2.98)c | 14.99i / 8.91 (8.82)c | 11.08i / 1.83 (1.81)c | 11.13i / 1.83 (1.79)c | 14.99i / 3.34 (3.32)c |
-| fields-64 | 18.87i / 8.09 (8.08)c | 19.35i / 12.50 (12.36)c | 22.65i / 16.92 (16.86)c | 18.87i / 4.13 (4.11)c | 19.35i / 4.29 (4.22)c | 22.65i / 6.51 (6.45)c |
-| fields-1460 | 13.71i / 4.99 (4.98)c | 14.06i / 4.79 (4.75)c | 20.11i / 12.63 (9.31)c | 13.71i / 2.62 (2.61)c | 14.06i / 2.65 (2.62)c | 20.11i / 5.45 (5.33)c |
-| html-1024 | 3.37i / 1.20 (1.20)c | 3.39i / 1.14 (1.13)c | 3.93i / 1.64 (1.63)c | 3.37i / 0.76 (0.71)c | 3.39i / 0.73 (0.71)c | 3.94i / 1.00 (0.99)c |
-| html-8192 | 3.09i / 1.00 (1.00)c | 3.13i / 1.02 (0.95)c | 3.77i / 1.52 (1.50)c | 3.09i / 0.64 (0.62)c | 3.13i / 0.63 (0.62)c | 3.79i / 0.93 (0.91)c |
-| unicode-512 | 34.78i / 26.12 (18.59)c | 20.29i / 7.58 (7.54)c | 25.32i / 16.51 (15.03)c | 34.78i / 14.56 (14.51)c | 20.29i / 3.71 (3.67)c | 25.32i / 12.70 (12.56)c |
-| comments-crlf-64 | 5.97i / 1.69 (1.63)c | 6.18i / 3.21 (3.15)c | 5.96i / 3.33 (3.24)c | 5.97i / 1.00 (0.98)c | 6.18i / 1.01 (1.00)c | 5.96i / 1.15 (1.14)c |
-| long-1460 | 0.89i / 0.68 (0.44)c | 0.80i / 0.48 (0.30)c | 0.94i / 0.66 (0.65)c | 0.89i / 0.28 (0.26)c | 0.80i / 0.19 (0.18)c | 0.94i / 0.21 (0.21)c |
-| encode-1 | 7.27i / 2.38 (2.32)c | 7.31i / 4.16 (4.09)c | — | 7.27i / 1.32 (1.29)c | 7.31i / 1.33 (1.31)c | — |
-| encode-8 | 3.67i / 1.31 (1.31)c | 3.46i / 1.94 (1.90)c | — | 3.67i / 0.74 (0.73)c | 3.46i / 0.70 (0.70)c | — |
+Where the code lands in the binary moves a row by a few percent, so every
+decoder is built in seven code layouts (three for the peer). Values are the
+median over the layouts of each layout's `median (min)`. `encode-1` and
+`encode-8` run the same encoder in all three, so their differences show what
+placement and noise still leave.
 
-## Notes on `unicode-512` and `long-1460`
+Intel Core i9-13900 P-core, 11 rounds, FIFO-gated `perf stat`,
+`instructions/B` and `cycles/B`. A sample is repeated, up to 40 times, when
+the core's other thread ran during it:
 
-`current` is faster than `sse-core` on all 10 decode rows on both CPUs
-(including `unicode-512`: 7.58 vs 16.51c AMD, 3.71 vs 12.70c Intel; and
-`long-1460`: 0.48 vs 0.66c AMD, 0.19 vs 0.21c Intel).
+| row | `4eced454839^` | `4eced454839` | `current` | `sse-core` |
+| --- | --- | --- | --- | --- |
+| tokens-64 | 15.82i / 2.64 (2.62)c | 15.78i / 2.70 (2.68)c | 15.87i / 2.66 (2.61)c | 17.51i / 3.75 (3.72)c |
+| tokens-1460 | 10.78i / 1.85 (1.76)c | 10.80i / 1.84 (1.81)c | 10.80i / 1.84 (1.80)c | 15.09i / 3.45 (3.40)c |
+| tokens-16384 | 10.56i / 1.67 (1.66)c | 10.59i / 1.72 (1.69)c | 10.59i / 1.73 (1.71)c | 14.99i / 3.33 (3.31)c |
+| fields-64 | 18.50i / 4.11 (4.07)c | 18.69i / 4.04 (3.98)c | 18.59i / 4.03 (3.98)c | 22.65i / 6.52 (6.46)c |
+| fields-1460 | 13.47i / 2.54 (2.49)c | 13.51i / 2.56 (2.52)c | 13.51i / 2.57 (2.54)c | 20.10i / 5.42 (5.29)c |
+| html-1024 | 3.34i / 0.71 (0.69)c | 3.32i / 0.71 (0.69)c | 3.33i / 0.71 (0.69)c | 3.94i / 1.06 (1.03)c |
+| html-8192 | 3.07i / 0.61 (0.60)c | 3.07i / 0.62 (0.61)c | 3.07i / 0.61 (0.61)c | 3.79i / 0.96 (0.92)c |
+| unicode-512 | 34.08i / 14.28 (14.17)c | 19.64i / 3.54 (3.48)c | 19.57i / 3.54 (3.49)c | 25.32i / 12.70 (12.57)c |
+| comments-crlf-64 | 5.88i / 1.03 (0.99)c | 5.94i / 0.98 (0.96)c | 5.83i / 0.95 (0.93)c | 5.96i / 1.16 (1.14)c |
+| long-1460 | 0.88i / 0.27 (0.27)c | 0.79i / 0.19 (0.19)c | 0.79i / 0.19 (0.18)c | 0.94i / 0.21 (0.21)c |
+| encode-1 | 7.30i / 1.25 (1.24)c | 7.30i / 1.30 (1.28)c | 7.30i / 1.32 (1.30)c | — |
+| encode-8 | 3.47i / 0.74 (0.71)c | 3.47i / 0.75 (0.73)c | 3.47i / 0.76 (0.73)c | — |
 
-- **`long-1460` root cause and fix:** `scan_line` already executes a 256-bit
-  AVX2 `vpcmpeqb %ymm` loop in `x86-64-v3` builds (the 128-bit loop beside it
-  is dead code). The earlier 0.28 vs 0.20c gap on Intel came from double-copying
-  multi-chunk `data:` lines: each 1,460-byte chunk was appended to `d.line` and
-  then copied a second time into `d.data` when the newline arrived. Streaming
-  multi-chunk ASCII `data:` lines directly into `d.data` cut `long-1460` from
-  0.89i / 0.28c to 0.80i / 0.19c on Intel and 0.68c to 0.48 (0.30)c on AMD.
-- **`comments-crlf-64`:** Hirsel beats `sse-core` in cycles on both CPUs (3.21
-  vs 3.33c AMD; 1.01 vs 1.15c Intel) while retiring slightly more instructions
-  (6.18 vs 5.96i/B) from per-line control checks around short CRLF comment
-  lines.
+AMD EPYC virtual machine without hardware counters, 60 rounds, `ns/B`. The
+binaries are the ones of the Intel table:
+
+| row | `4eced454839^` | `4eced454839` | `current` | `sse-core` |
+| --- | --- | --- | --- | --- |
+| tokens-64 | 1.092 (0.981) | 1.062 (0.962) | 1.082 (0.965) | 1.648 (1.494) |
+| tokens-1460 | 0.715 (0.630) | 0.707 (0.631) | 0.708 (0.630) | 1.496 (1.335) |
+| tokens-16384 | 0.663 (0.598) | 0.666 (0.596) | 0.683 (0.597) | 1.452 (1.315) |
+| fields-64 | 1.476 (1.283) | 1.489 (1.309) | 1.490 (1.296) | 2.555 (2.267) |
+| fields-1460 | 1.076 (0.867) | 1.070 (0.866) | 1.052 (0.862) | 2.295 (1.967) |
+| html-1024 | 0.244 (0.204) | 0.247 (0.205) | 0.249 (0.204) | 0.391 (0.319) |
+| html-8192 | 0.190 (0.178) | 0.193 (0.180) | 0.193 (0.179) | 0.318 (0.288) |
+| unicode-512 | 4.480 (4.055) | 1.306 (1.196) | 1.320 (1.202) | 4.503 (4.156) |
+| comments-crlf-64 | 0.396 (0.340) | 0.383 (0.345) | 0.385 (0.340) | 0.432 (0.372) |
+| long-1460 | 0.102 (0.084) | 0.066 (0.062) | 0.067 (0.061) | 0.096 (0.084) |
+| encode-1 | 0.507 (0.459) | 0.505 (0.473) | 0.504 (0.474) | — |
+| encode-8 | 0.333 (0.260) | 0.330 (0.257) | 0.331 (0.258) | — |
+
+## Notes
+
+`current` is faster than `sse-core` on all 10 decode rows on both machines, from
+1.12 times on `comments-crlf-64` on AMD to 3.6 times on `unicode-512` on Intel.
+
+- **`unicode-512`:** short-text SIMD validation cuts 34.08i / 14.28c to
+  19.64i / 3.54c on Intel and 4.480 to 1.306 ns/B on AMD.
+- **`long-1460`:** streaming multi-chunk ASCII `data:` lines straight into
+  `d.data` avoids copying each chunk a second time when the newline arrives:
+  0.88i / 0.27c to 0.79i / 0.19c on Intel, 0.102 to 0.066 ns/B on AMD.
+- **`fields-*` and `comments-crlf-64`:** with one compiler for all versions,
+  `4eced454839` retires 1 % more instructions than its parent on `fields-64`,
+  0.3 % on `fields-1460` and 1 % on `comments-crlf-64`. The larger rises shown
+  here before compared binaries from different compilers. The enum takes back
+  half of it on `fields-64` and all of it on `comments-crlf-64`, and costs 0.6 %
+  more instructions on `tokens-64`; no row gets measurably slower.
