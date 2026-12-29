@@ -741,7 +741,7 @@ and drop `tests/`:
 
 ```hdata
 pkg_v1.Package(
-    name: "local/app", version: "1.0.0", min_hirsel: "0.6.0", charge: ChargeV1,
+    name: "local/app", version: "1.0.0", min_hirsel: "0.6.0",
     sources: [
         ("src/main.hirsel", "main"),
     ],

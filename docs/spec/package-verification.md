@@ -21,7 +21,6 @@ pkg_v1.Package(
     name: "fixture.test/json",
     version: "1.0.0",
     min_hirsel: "0.6.0",
-    charge: ChargeV1,
     sources: [("json.hirsel", "json")],
     dependencies: [],
 )

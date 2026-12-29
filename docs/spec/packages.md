@@ -402,7 +402,7 @@ Every other composition file also needs an entry. Renaming a file together with
 its entry or moving the project preserves the key. These entries are App
 metadata and do not enter package recipes or published package identities.
 
-A workspace manifest declares its members and may supply charge, dependencies and selections.
+A workspace manifest declares its members and may supply dependencies and selections.
 
 **Members.** Each member is a directory relative to the root, under the section 1 path
 component rules (a component may also lack the `.hirsel` ending). A member path never climbs
@@ -419,8 +419,7 @@ than the member's own, is this root's. A member that a nearer workspace root wou
 refused before inheritance or lock derivation, so one member directory is never expanded under
 two roots.
 
-**Inheritance.** A package using `WorkspaceCharge` inherits the workspace's `charge`.
-An `Inherit` dependency takes the workspace's declaration under that alias. Workspace
+**Inheritance.** An `Inherit` dependency takes the workspace's declaration under that alias. Workspace
 declarations use explicit dependency variants. A path
 in it, a `path` or an `archive`, is relative to the root's directory, because the root's
 manifest wrote it. A git binding's `dir` is a path inside the commit and is never rebased. An

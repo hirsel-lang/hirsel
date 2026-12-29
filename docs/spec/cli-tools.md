@@ -1481,7 +1481,6 @@ pkg_v1.Package(
     name: "example.test/render",
     version: "1.0.0",
     min_hirsel: "0.6.0",
-    charge: ChargeV1,
     sources: [("render.hirsel", "render"), ("bonus.hirsel", "render")],
     dependencies: [],
 )
@@ -1493,7 +1492,6 @@ pkg_v1.Package(
     name: "local/consumer",
     version: "1.0.0",
     min_hirsel: "0.6.0",
-    charge: ChargeV1,
     sources: [("main.hirsel", "main")],
     dependencies: [],
     tests: Some(Tests(sources: [("laws.hirsel", "main")], root_limit: None, grants: [], runs: [])),

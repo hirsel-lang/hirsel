@@ -506,7 +506,7 @@ An App holds each manifest in a normalized form, so comments and layout never ch
 - Fields keep the order of the source manifest. Reordering them changes the root.
 - `apps`, `tests`, `toolchain` and every field whose value is `None` are left out. A field that spells out a default stays.
 - `dependencies`, `foreign`, `sources` and `assets` are sorted by key. Keys compare as counted text, so a shorter key comes first when both are under 128 bytes. A repeated key is refused.
-- `Inherit` becomes the dependency that the workspace declares, and `WorkspaceCharge` becomes `ChargeV1`.
+- `Inherit` becomes the dependency that the workspace declares.
 - A `locator` becomes `Store`.
 
 For the declaration digest, a workspace keeps only `members`, `root_package` and `selections`. `members` lists the members that the App reaches, sorted, without the root package. `root_package` is present when the App reaches it. `selections` keeps the published packages that the App reaches, sorted by key as above, and is left out when none remain.

@@ -310,7 +310,6 @@ pkg_v1.Package(
     name: "local/app",
     version: "1.0.0",
     min_hirsel: "0.5.0",
-    charge: ChargeV1,
     sources: [("main.hirsel", "main")],
     dependencies: [],
 )
@@ -337,7 +336,7 @@ First-party libraries outside the toolchain inventory use the `hirsel.ai/` scope
 | `topics` | `Option[List[String]]` | Up to five discovery topics, each a lowercase ASCII slug matching `[a-z][a-z0-9-]{1,23}`. This field is outside canonical library content. |
 | `stated_loops` | `Option[bool]` | With `Some(true)`, refuses a `loop` or `while` without `limit` or `forever` in this package's sources and `tests.sources` ([LANG-16](language.md#lang-16-loops)). It never applies to a dependency. This field is outside canonical library content. |
 | `comptime` | `Option[Comptime]` | Bounds on evaluating this package's computed constants and assertions (`steps`, `bytes`, `activations`, `package_steps`). |
-| `charge` | `Charge` | `ChargeV1` selects the [charge policy](programs.md#prog-1-packages). `WorkspaceCharge` inherits the workspace's charge. |
+| `charge` | `Charge` | Optional. Selects the [charge policy](programs.md#prog-1-packages); defaults to `ChargeV1` when omitted. |
 | `sources` | `Map[String, String]` | Package-relative source file to module path. Several files may form one module. At least one source is required. Published content uses the same source inventory. The [path and file rules](packages.md#1-canonical-library-content) apply. |
 | `assets` | `Option[List[String]]` | Literal package-relative companion files covered by the package root; exported explicitly via `hirsel assets export`. |
 | `dependencies` | `Map[String, Dependency]` | Source alias to [dependency binding](#dependency-bindings). Use `[]` when the package declares no bindings. |
@@ -364,7 +363,6 @@ The [`Workspace` schema][pkg-schema] declares the following fields.
 | Field | Type | Meaning |
 |---|---|---|
 | `members` | `List[String]` | Explicit member directories relative to the workspace. The root package belongs to the workspace through `root_package`. |
-| `charge` | `Option[Charge]` | Charge policy for packages that use `WorkspaceCharge`. Only `ChargeV1` is allowed here. |
 | `dependencies` | `Option[Map[String, Dependency]]` | Explicit bindings available to members through `Inherit`. |
 | `root_package` | `Option[Package]` | The package in the root directory. Put its selections on the surrounding `Workspace`. |
 | `selections` | `Option[Map[String, Selection]]` | [Published-root selections](#selections) for the workspace closure. |
@@ -372,7 +370,7 @@ The [`Workspace` schema][pkg-schema] declares the following fields.
 
 The loader refuses a repeated member path, `.`, parent traversal, and other
 invalid member paths. It also refuses a workspace that tries to inherit its own
-charge or dependency declarations. [Workspace membership and inheritance](packages.md#4-workspaces)
+dependency declarations. [Workspace membership and inheritance](packages.md#4-workspaces)
 define the checks that need the surrounding manifests, including duplicate
 identities and members claimed by a nearer workspace. [Manifest validation][manifest-loader].
 
