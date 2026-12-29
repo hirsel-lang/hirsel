@@ -34,11 +34,11 @@ Profiles cover the full process, including setup for each maintenance pass.
 
 The portable runner uses [its own workspace pin](package/workspace.hdata).
 It loads `package/vector.hpkg`, packed from `hirsel-lang/vector` 1.0.6 at
-`432310161aaf7f5612cab50d5cfabefb009b6a0c`. The same consumer inherits the
+`a9ab04765a10222c2fda1d0cd116566de94b801f`. The same consumer inherits the
 vector root required by hybrid-search when built in the repository's
 [perf workspace](../../../hirsel.hdata).
 
-The current vector head reuses the rotation masks across each writer page, prunes centroid prefixes after an exact incumbent distance, and skips completed Hadamard runs. On the shared Intel P-core, compact measured 0.9401x cycles and build 0.9491x cycles against the old head. Against the previous pin, compact measured 0.9428x and build 0.9539x. Query rows stayed within measurement noise, and all six rows preserved the native hit counts, digests, units, and totals. The compiler comparison is recorded in the [alternating dword blend vein](../../../mine/veins/x64-alternating-dword-blend/main.hirsel), whose hot origin is `hadamard` line 206.
+The current vector head reuses pre-encoded RaBitQ slot headers and raw code slices directly during same-lineage IVF merges, checks cluster balance from fills before reading code samples, checks once per merge page whether output places already exist at or past the resume key, initializes the writer encoder lazily, pre-sizes open code sections, and uses a min-heap for Form A exact scans. On the shared Intel P-core (5 alternating rounds against the prior pin), `compact` dropped 46.3% cycles (53.3% insns, 2.010x USearch), `flat` dropped 4.9% cycles (1.972x USearch), `build` dropped 1.1% cycles (0.226x USearch), and query rows (`ann` 0.783x, `filtered-1` 0.152x, `filtered-10` 0.405x) held steady with identical hit counts and ordered digests. The earlier compiler comparison is recorded in the [alternating dword blend vein](../../../mine/veins/x64-alternating-dword-blend/main.hirsel), whose hot origin is `hadamard` line 206.
 
 The [peer build](../../ann/Makefile)
 uses the three upstream headers and Apache 2.0 license from
