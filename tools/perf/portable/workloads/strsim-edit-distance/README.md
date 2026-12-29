@@ -8,7 +8,7 @@ similarity functions. Suggestions exercise the same data in the untimed oracle.
 
 The [Hirsel driver](hirsel/main.hirsel) builds the unmodified `strsim.hirsel`,
 `suggest.hirsel` and `fuzzy.hirsel` from
-[hirsel-lang/strsim at 636fc7e2](https://github.com/hirsel-lang/strsim/tree/636fc7e29ebbd43d547a268362dfd57a56c6b063)
+[hirsel-lang/strsim at 41bf81bc](https://github.com/hirsel-lang/strsim/tree/41bf81bc920b6736f7c40e4205fe7d27eeb68a3d)
 as one module. The fuzzy matcher file supplies the shared ASCII check.
 See [LICENSE](LICENSE) and [NOTICES.md](NOTICES.md).
 
@@ -55,6 +55,34 @@ keeps distances at most three and orders distinct results by distance then
 Unicode scalar order. Ties cross the eighth place. All 64 ranked results
 matched byte for byte and `best_match` agreed with the first result for all
 eight queries.
+
+## Unicode Levenshtein and optimal string alignment at `41bf81bc`
+
+Levenshtein builds mask rows directly from the Unicode pattern. It
+looks them up while streaming the longer UTF-8 operand, avoiding two
+arrays of decoded IDs. Patterns with more than 128 distinct scalars
+use the existing strip algorithm.
+
+Optimal string alignment (OSA) uses the final column's population
+counts to score each block. It reads ASCII bytes directly. A swap can
+still span a 64-row boundary, including the last partial word.
+
+Each time below is the median in milliseconds for the listed passes
+over all 16,384 pairs. Each ratio is the median within five interleaved
+old/new pairs after one warmup. Each round ran the baseline, three
+Hirsel candidates and RapidFuzz on the same core. The table shows
+the fastest candidate.
+
+| Kernel | Passes | `636fc7e2` | `41bf81bc` | RapidFuzz | Time | Instructions | Cycles |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Levenshtein | 8 | 164.950 | 133.840 | 128.841 | 0.8111× | 0.8890× | 0.8112× |
+| OSA | 4 | 113.965 | 101.998 | 73.708 | 0.8934× | 0.9392× | 0.8935× |
+
+Hirsel used `243a7f4e4a1d` and x86-64-v3 release builds with ASLR
+disabled on one quiet Core i9-13900 P-core. Driver-controlled counters
+reported 100% P-core coverage and `cpu_atom` as `<not counted>` across
+all 60 runs. The digests matched RapidFuzz for all 131,072 Levenshtein
+and 65,536 OSA distances.
 
 ## ASCII Levenshtein at `636fc7e2`
 

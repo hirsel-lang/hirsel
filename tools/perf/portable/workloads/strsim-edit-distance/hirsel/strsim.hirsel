@@ -230,6 +230,38 @@ fn levenshtein_ascii_myers64(long: Bytes, short: Bytes) -> u64 noalloc {
     column_score(long_len, pv, mv, short_len)
 }
 
+fn myers_column(mut state: List[(u64, u64)], peq: List[u64], base: u64) noalloc {
+    let blocks = list.len(state)
+    let mut ph_in: u64 = 1
+    let mut mh_in: u64 = 0
+    for b in 0u64 .. blocks {
+        let (pv, mv) = state[b]
+        let eq = peq[base + b]
+        let xv = eq | mv
+        let a = eq | mh_in
+        let xh = (int.wrapping_add(a & pv, pv) ^ pv) | a
+        let ph = mv | ~(xh | pv)
+        let mh = pv & xh
+        let next_ph = ph >> 63
+        let next_mh = mh >> 63
+        let ph_s = (ph << 1) | ph_in
+        let mh_s = (mh << 1) | mh_in
+        state[b] = (mh_s | ~(xv | ph_s), ph_s & xv)
+        ph_in = next_ph
+        mh_in = next_mh
+    }
+}
+
+fn myers_score(state: List[(u64, u64)], long_len: u64, short_len: u64) -> u64 noalloc {
+    let blocks = list.len(state)
+    let mut score = long_len
+    for b in 0u64 .. blocks {
+        let (pv, mv) = state[b]
+        score = column_score(score, pv, mv, min2(64, short_len - b * 64))
+    }
+    score
+}
+
 fn levenshtein_ascii_myers_multi(long: Bytes, short: Bytes) -> u64 {
     let short_len = list.len(short)
     let long_len = list.len(long)
@@ -247,31 +279,51 @@ fn levenshtein_ascii_myers_multi(long: Bytes, short: Bytes) -> u64 {
     list.fill(mut state, blocks, (0xffffffffffffffffu64, 0u64))
     for i in 0u64 .. long_len {
         let base: u64 = int.widen(long[i]) * blocks
-        let mut ph_in: u64 = 1
-        let mut mh_in: u64 = 0
-        for b in 0u64 .. blocks {
-            let (pv, mv) = state[b]
-            let eq = peq[base + b]
-            let xv = eq | mv
-            let a = eq | mh_in
-            let xh = (int.wrapping_add(a & pv, pv) ^ pv) | a
-            let ph = mv | ~(xh | pv)
-            let mh = pv & xh
-            let next_ph = ph >> 63
-            let next_mh = mh >> 63
-            let ph_s = (ph << 1) | ph_in
-            let mh_s = (mh << 1) | mh_in
-            state[b] = (mh_s | ~(xv | ph_s), ph_s & xv)
-            ph_in = next_ph
-            mh_in = next_mh
+        myers_column(mut state, peq, base)
+    }
+    myers_score(state, long_len, short_len)
+}
+
+// The empty code is outside Unicode. At most half the slots are occupied.
+fn mask_slot(codes: View[Inline[u32, 256]], code: u32) -> u64 noalloc {
+    let mut slot: u64 = int.widen(code & 255)
+    while codes[slot] != 0xffff_ffff && codes[slot] != code {
+        slot = (slot + 1) & 255
+    }
+    slot
+}
+
+// For small alphabets the slot is also the mask row. Stream columns
+// straight from UTF-8 without materializing either string as scalar IDs.
+fn levenshtein_unicode_blocks(long: String, short: String, long_len: u64, short_len: u64) -> u64 {
+    let blocks = (short_len + 63) / 64
+    let mut codes: Inline[u32, 256] = [0xffff_ffff; 256]
+    let mut peq: List[u64] = list.filled(256 * blocks, 0u64)
+    let mut distinct = 0u64
+    let mut at = 0u64
+    for j in 0u64 .. short_len {
+        let (ch, next) = option.unwrap(string.next_scalar(short, at))
+        let code = char.to_u32(ch)
+        let slot = mask_slot(codes, code)
+        if codes[slot] != code {
+            if distinct == 128 {
+                return levenshtein_unicode_myers(long, short, short_len)
+            }
+            codes[slot] = code
+            distinct += 1
         }
+        let idx = slot * blocks + (j >> 6)
+        peq[idx] = peq[idx] | (1u64 << (j & 63))
+        at = next
     }
-    let mut score = long_len
-    for b in 0u64 .. blocks {
-        let (pv, mv) = state[b]
-        score = column_score(score, pv, mv, min2(64, short_len - b * 64))
+    let mut state = list.filled(blocks, (0xffffffffffffffffu64, 0u64))
+    at = 0
+    while let Some((ch, next)) = string.next_scalar(long, at) {
+        let slot = mask_slot(codes, char.to_u32(ch))
+        myers_column(mut state, peq, slot * blocks)
+        at = next
     }
-    score
+    myers_score(state, long_len, short_len)
 }
 
 /// Calculates the minimum number of single-scalar insertions, deletions, and
@@ -332,7 +384,7 @@ pub fn levenshtein(a: String, b: String) -> u64 {
     if short_len <= 64 {
         return levenshtein_scalars_myers64(long, short, max2(a_len, b_len), short_len)
     }
-    levenshtein_unicode_myers(long, short, short_len)
+    levenshtein_unicode_blocks(long, short, max2(a_len, b_len), short_len)
 }
 
 // The rows of a short string of at most 64 scalars that hold each scalar, as an
@@ -416,8 +468,6 @@ fn osa_ascii_hyyro64(long: Bytes, short: Bytes) -> u64 noalloc {
     let mut vn: u64 = 0
     let mut d0: u64 = 0
     let mut prev_eq: u64 = 0
-    let mut score = short_len
-    let high_bit = 1u64 << (short_len - 1)
     for i in 0u64 .. long_len {
         let eq = peq[int.widen(long[i])]
         let tr = (((~d0) & eq) << 1) & prev_eq
@@ -425,18 +475,13 @@ fn osa_ascii_hyyro64(long: Bytes, short: Bytes) -> u64 noalloc {
         d0 = (int.wrapping_add(eq_eff & vp, vp) ^ vp) | eq_eff | vn
         let mut hp = vn | ~(d0 | vp)
         let mut hn = vp & d0
-        if (hp & high_bit) != 0 {
-            score += 1
-        } else if (hn & high_bit) != 0 {
-            score -= 1
-        }
         hp = (hp << 1) | 1
         hn = hn << 1
         vp = hn | ~(d0 | hp)
         vn = hp & d0
         prev_eq = eq
     }
-    score
+    column_score(long_len, vp, vn, short_len)
 }
 
 fn osa_ascii_tiny(long: Bytes, short: Bytes) -> u64 noalloc {
@@ -475,18 +520,6 @@ fn osa_ascii_tiny(long: Bytes, short: Bytes) -> u64 noalloc {
         prev_a = a_ch
     }
     prev[short_len]
-}
-
-fn osa_ascii_blocks(long: Bytes, short: Bytes) -> u64 {
-    let mut long_ids: List[u32] = list.with_capacity(list.len(long))
-    for byte in long {
-        list.push(mut long_ids, int.widen(byte))
-    }
-    let mut short_ids: List[u32] = list.with_capacity(list.len(short))
-    for byte in short {
-        list.push(mut short_ids, int.widen(byte))
-    }
-    osa_blocks(long_ids, short_ids, 128)
 }
 
 /// Calculates the Optimal String Alignment (OSA / restricted Damerau-Levenshtein)
@@ -531,7 +564,7 @@ pub fn osa_distance(a: String, b: String) -> u64 {
             if b_len <= 64 {
                 return osa_ascii_hyyro64(ab, bb)
             }
-            return osa_ascii_blocks(ab, bb)
+            return osa_blocks(ab, bb, 128)
         }
         if a_len <= 16 && a_len * b_len <= 48 {
             return osa_ascii_tiny(bb, ab)
@@ -539,7 +572,7 @@ pub fn osa_distance(a: String, b: String) -> u64 {
         if a_len <= 64 {
             return osa_ascii_hyyro64(bb, ab)
         }
-        return osa_ascii_blocks(bb, ab)
+        return osa_blocks(bb, ab, 128)
     }
     let (long, short, short_len) = if a_len >= b_len {
         (a_mid, b_mid, b_len)
@@ -547,20 +580,18 @@ pub fn osa_distance(a: String, b: String) -> u64 {
         (b_mid, a_mid, a_len)
     }
     if short_len <= 64 {
-        return osa_scalars_hyyro64(long, short, short_len)
+        return osa_scalars_hyyro64(long, short, max2(a_len, b_len), short_len)
     }
     let (long_ids, short_ids, ids) = scalar_ids(long, short, short_len)
     osa_blocks(long_ids, short_ids, ids)
 }
 
-fn osa_scalars_hyyro64(long: String, short: String, short_len: u64) -> u64 noalloc {
+fn osa_scalars_hyyro64(long: String, short: String, long_len: u64, short_len: u64) -> u64 noalloc {
     let rows = row_masks(short)
     let mut vp: u64 = 0xffffffffffffffff
     let mut vn: u64 = 0
     let mut d0: u64 = 0
     let mut prev_eq: u64 = 0
-    let mut score = short_len
-    let high_bit = 1u64 << (short_len - 1)
     let mut at = 0u64
     while let Some((ch, next)) = string.next_scalar(long, at) {
         let eq = rows.masks[row_slot(rows, char.to_u32(ch))]
@@ -568,35 +599,31 @@ fn osa_scalars_hyyro64(long: String, short: String, short_len: u64) -> u64 noall
         d0 = (int.wrapping_add(eq & vp, vp) ^ vp) | eq | vn | tr
         let hp = vn | ~(d0 | vp)
         let hn = vp & d0
-        if (hp & high_bit) != 0 {
-            score += 1
-        } else if (hn & high_bit) != 0 {
-            score -= 1
-        }
         let hp_s = (hp << 1) | 1
         vp = (hn << 1) | ~(d0 | hp_s)
         vn = hp_s & d0
         prev_eq = eq
         at = next
     }
-    score
+    column_score(long_len, vp, vn, short_len)
 }
 
 // Hyyro's bit-parallel OSA distance over scalar ids below `ids`, one 64-row block
 // of `short` at a time. `carry` holds what each column passes down: 1 for +1, 2 for
 // -1, and 4 when a transposition may end on the next block's first row.
-fn osa_blocks(long_ids: View[List[u32]], short_ids: View[List[u32]], ids: u64) -> u64 {
+fn osa_blocks[T: integer](long_ids: List[T], short_ids: List[T], ids: u64) -> u64 {
     let long_len = list.len(long_ids)
     let short_len = list.len(short_ids)
     let mut peq: List[u64] = list.new()
     list.fill(mut peq, ids, 0u64)
     let mut carry: Bytes = list.new()
     list.fill(mut carry, long_len, 1u8)
+    let mut score = long_len
     let mut start = 0u64
     while start < short_len {
         let rows = min2(short_len - start, 64)
         for j in 0u64 .. rows {
-            let id: u64 = int.widen(short_ids[start + j])
+            let id: u64 = int.narrow(short_ids[start + j])
             peq[id] = peq[id] | (1u64 << j)
         }
         let mut vp = 0xffffffffffffffffu64
@@ -604,7 +631,8 @@ fn osa_blocks(long_ids: View[List[u32]], short_ids: View[List[u32]], ids: u64) -
         let mut d0 = 0u64
         let mut prev_eq = 0u64
         for i in 0u64 .. long_len {
-            let eq = peq[int.widen(long_ids[i])]
+            let id: u64 = int.narrow(long_ids[i])
+            let eq = peq[id]
             let above: u64 = int.widen(carry[i])
             let swap = (~d0) & eq
             let tr = ((swap << 1) | (above >> 2)) & prev_eq
@@ -612,29 +640,18 @@ fn osa_blocks(long_ids: View[List[u32]], short_ids: View[List[u32]], ids: u64) -
             d0 = (int.wrapping_add(x & vp, vp) ^ vp) | x | vn | tr
             let hp = vn | ~(d0 | vp)
             let hn = vp & d0
-            carry[
-                i
-            ] = int.truncate(
-                ((hp >> (rows - 1)) & 1) | (((hn >> (rows - 1)) & 1) << 1) | ((swap >> 63) << 2),
-            )
+            carry[i] = int.truncate((hp >> 63) | ((hn >> 63) << 1) | ((swap >> 63) << 2))
             let hp_s = (hp << 1) | (above & 1)
             let hn_s = (hn << 1) | ((above >> 1) & 1)
             vp = hn_s | ~(d0 | hp_s)
             vn = hp_s & d0
             prev_eq = eq
         }
+        score = column_score(score, vp, vn, rows)
         for j in 0u64 .. rows {
-            peq[int.widen(short_ids[start + j])] = 0
+            peq[int.narrow(short_ids[start + j])] = 0
         }
         start += rows
-    }
-    let mut score = short_len
-    for step in carry {
-        if step & 1 != 0 {
-            score += 1
-        } else if step & 2 != 0 {
-            score -= 1
-        }
     }
     score
 }
