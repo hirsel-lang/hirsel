@@ -1789,6 +1789,12 @@ fn builds_in(p: machine.Plan, ins: List[u64], i: u64, j: u64, s: u8, d: u8) -> O
             }
             continue
         }
+        let (reads, writes) = reg_effect(p, ops, k)
+        if reads & both == reg_bit(s)
+            && writes & both == 0
+            && option.is_some(moved_word(ops[k], s, d)) {
+            continue
+        }
         match ops[k] {
             machine.Branch(to: t, ..) => {
                 if t >= list.len(ins) || ins[t] & both != 0 {
@@ -2356,9 +2362,21 @@ fn sink_address(
             if over != reg_bit(s) || s == machine.RSP {
                 return false
             }
-            let Some(mut made) = begun_in(o, s, d) else {
+            let mut begun = begun_in(o, s, d)
+            if let machine.ArithImm(
+                op: machine.Add,
+                dst: r,
+                imm: n,
+            ) = o && r == s && flags_dead(ops, m) {
+                begun = Some(machine.Address(
+                    dst: d,
+                    at: machine.Sum(base: s, index: machine.NO_REG, shift: 0, offset: n),
+                ))
+            }
+            let Some(new) = begun else {
                 return false
             }
+            let mut made = new
             if let Some(first) = moved {
                 if live_at(p, ins, mut scratch.tail, at, m + 1) & held != 0 {
                     return false
@@ -3532,6 +3550,8 @@ fn land_results(
                         ] = machine.Extend(dst: d, src: s, width: w, signed: signed)
                     } else if let Some((o, _)) = landed(p.blocks[i].ops[k], s, d) {
                         p.blocks[i].ops[k] = o
+                    } else if let Some(o) = moved_word(p.blocks[i].ops[k], s, d) {
+                        p.blocks[i].ops[k] = o
                     }
                 }
                 p.blocks[i].ops[j] = machine.Term
@@ -3548,4 +3568,183 @@ fn land_results(
     if changed {
         list.clear(mut ins)
     }
+}
+
+// The sum `x` with the frame address `at` in place of its base `d`.
+fn framed_sum(x: machine.Sum, d: u8, at: i64, reached: bool) -> Option[machine.Sum] {
+    if x.base != d || x.index == d || reached && x.index != machine.NO_REG && x.offset > 0 {
+        return None
+    }
+    shifted(machine.Sum(base: machine.RBP, index: x.index, shift: x.shift, offset: x.offset), at)
+}
+
+// Every use of the frame address op `j` puts in `d`, reading the frame itself. None when one needs
+// the address in a register. When `reached`, `wide_reach` reads how deep in the frame an access
+// goes from its offset, so none may start above the address and count back to it.
+fn framed_uses(
+    p: machine.Plan,
+    ins: List[u64],
+    mut scratch: BackendScratch,
+    i: u64,
+    j: u64,
+    d: u8,
+    at: i64,
+    reached: bool,
+) -> Option[List[(u64, machine.Op)]] {
+    let ops = view p.blocks[i].ops
+    let bit = reg_bit(d)
+    let mut edits: List[(u64, machine.Op)] = [(j, machine.Term)]
+    let mut last = j
+    let mut k = j + 1
+    while let Some(m) = next_op(ops, mut k) {
+        let o = ops[m]
+        if let machine.Branch(to: t, ..)
+            | machine.Jump(to: t)
+            | machine.TaskGuard(to: t, ..) = o && entry_live(ins, t) & bit != 0 {
+            return None
+        }
+        let (reads, writes) = reg_effect(p, ops, m)
+        if reads & bit != 0 {
+            if let machine.LoadAt(dst: r, at: x, width: w, signed: signed) = o {
+                let y = framed_sum(x, d, at, reached)?
+                list.push(mut edits, (m, machine.LoadAt(dst: r, at: y, width: w, signed: signed)))
+            } else if let machine.StoreAt(src: s, at: x, width: w) = o && s != d {
+                let y = framed_sum(x, d, at, reached)?
+                list.push(mut edits, (m, machine.StoreAt(src: s, at: y, width: w)))
+            } else if let machine.Address(dst: r, at: x) = o {
+                list.push(
+                    mut edits,
+                    (m, machine.Address(dst: r, at: framed_sum(x, d, at, reached)?)),
+                )
+            } else if let machine.FloatAt(op: fo, wide: w, dst: r, left: l, at: x) = o {
+                let y = framed_sum(x, d, at, reached)?
+                list.push(mut edits, (m, machine.FloatAt(op: fo, wide: w, dst: r, left: l, at: y)))
+            } else {
+                return None
+            }
+            last = m
+        }
+        if writes & bit != 0 {
+            break
+        }
+    }
+    if last == j || live_at(p, ins, mut scratch.tail, i, last + 1) & bit != 0 {
+        return None
+    }
+    Some(take edits)
+}
+
+// Whether control can come back to block `from` through one of the blocks of `vectors`.
+fn turns_vectors(p: machine.Plan, vectors: List[bool], from: u64) -> bool {
+    let mut seen: List[(bool, bool)] = []
+    ir.fill(mut seen, list.len(p.blocks), (false, false))
+    let mut left: List[(u64, bool)] = [(from, false)]
+    while let Some((k, before)) = list.pop(mut left) {
+        let past = before || vectors[k]
+        let (plain, wide) = seen[k]
+        if past && wide || !past && plain {
+            continue
+        }
+        seen[k] = (plain || !past, wide || past)
+        let mut on = true
+        for o in view p.blocks[k].ops {
+            if let machine.Branch(to: t, ..)
+                | machine.Jump(to: t)
+                | machine.TaskGuard(to: t, ..) = o {
+                if t == from && past {
+                    return true
+                }
+                if t < list.len(p.blocks) {
+                    list.push(mut left, (t, past))
+                }
+            }
+            if let machine.Jump(..) | machine.Ret | machine.Trap = o {
+                on = false
+                break
+            }
+        }
+        if on && k + 1 < list.len(p.blocks) {
+            if k + 1 == from && past {
+                return true
+            }
+            list.push(mut left, (k + 1, past))
+        }
+    }
+    false
+}
+
+fn holds_vectors(ops: List[machine.Op]) -> bool {
+    for o in view ops {
+        if wide_vector(o) {
+            return true
+        }
+    }
+    false
+}
+
+// Indexed accesses to words of the frame that name the frame's own register, so that no
+// instruction makes the address of the first word.
+fn frame_accesses(mut p: machine.Plan, mut scratch: BackendScratch) {
+    let mut ins: List[u64] = []
+    let mut vectors: List[bool] = []
+    let mut vector = false
+    for b in view p.blocks {
+        let some = holds_vectors(b.ops)
+        vector = vector || some
+        list.push(mut vectors, some)
+    }
+    let mut asked = 0u64
+    for i in 0u64 .. list.len(p.blocks) {
+        // Runs of vector ops are paired by the frame address they start at.
+        if vectors[i] {
+            continue
+        }
+        let mut folded = false
+        for j in 0u64 .. list.len(p.blocks[i].ops) {
+            let machine.Lea(dst: d, slot: slot) = p.blocks[i].ops[j] else {
+                continue
+            }
+            let Some(off): Option[i64] = int.try_narrow(slot) else {
+                continue
+            }
+            if d >= 16 || d == machine.R10 {
+                continue
+            }
+            if list.is_empty(ins) {
+                find_live_ins(p, mut ins, mut scratch)
+            }
+            if let Some(take edits) = framed_uses(p, ins, mut scratch, i, j, d, -8 - off, vector) {
+                // `wide_loops` follows the frame addresses made in a loop that computes with vectors.
+                if vector && !folded {
+                    asked += 1
+                    if asked > 32 || turns_vectors(p, vectors, i) {
+                        break
+                    }
+                }
+                for (k, o) in edits {
+                    p.blocks[i].ops[k] = o
+                }
+                scratch.tail.block = int.U64_MAX
+                folded = true
+            }
+        }
+        if !folded || vector {
+            continue
+        }
+        for j in 0u64 .. list.len(p.blocks[i].ops) {
+            let machine.Address(dst: d, at: x) = p.blocks[i].ops[j] else {
+                continue
+            }
+            if x.base != machine.RBP || x.index == d || d == machine.R10 {
+                continue
+            }
+            if list.is_empty(ins) {
+                find_live_ins(p, mut ins, mut scratch)
+            }
+            if sink_address(mut p, ins, mut scratch, i, j, d, x) {
+                list.clear(mut ins)
+            }
+        }
+    }
+    scratch.tail.block = int.U64_MAX
 }
