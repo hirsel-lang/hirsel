@@ -447,25 +447,47 @@ static Components strong(const Graph &g) {
     return out;
 }
 
-// Rem's union-find. A parent never exceeds its child, so each root is the least of its set.
-static Components weak(const Graph &g, bool both) {
-    const Word n = g.n();
-    std::vector<Word> parent(n);
-    for (Word v = 0; v < n; ++v) parent[v] = v;
-    for (Word v = 0; v < n; ++v)
-        for (size_t i = g.offsets[v], end = g.offsets[v + 1]; i < end; ++i) {
-            Word a = v, b = g.to[i];
-            if (both && b > a) break;
-            while (parent[a] != parent[b]) {
-                if (parent[a] < parent[b]) std::swap(a, b);
-                const Word above = parent[a];
-                parent[a] = parent[b];
-                if (above == a) break;
-                a = above;
-            }
+// Splice the higher parent into the other chain and return a vertex of the joined set.
+static Wide join_parents(std::vector<Wide> &parent, Wide a, Wide b) {
+    Wide left = parent[a], right = parent[b];
+    while (left != right) {
+        if (left > right) {
+            parent[a] = right;
+            if (left == a) return right;
+            a = left;
+            left = parent[a];
+        } else {
+            parent[b] = left;
+            if (right == b) return left;
+            b = right;
+            right = parent[b];
         }
+    }
+    return left;
+}
+
+static Components weak(const Graph &g, bool both) {
+    const size_t n = g.n();
     Components out{0, std::vector<Wide>(n)};
-    for (Word v = 0; v < n; ++v) out.of[v] = parent[v] == v ? out.count++ : out.of[parent[v]];
+    auto &ids = out.of;
+    if (both) {
+        for (size_t v = 0; v < n; ++v) {
+            Wide p = v;
+            for (size_t i = g.offsets[v], end = g.offsets[v + 1]; i < end; ++i) {
+                const Word w = g.to[i];
+                if (w >= v) break;
+                const Wide other = ids[w];
+                if (other != p) p = p == v ? other : join_parents(ids, p, w);
+            }
+            ids[v] = p;
+        }
+    } else {
+        for (size_t v = 0; v < n; ++v) ids[v] = v;
+        for (size_t v = 0; v < n; ++v)
+            for (size_t i = g.offsets[v], end = g.offsets[v + 1]; i < end; ++i)
+                join_parents(ids, v, g.to[i]);
+    }
+    for (size_t v = 0; v < n; ++v) ids[v] = ids[v] == v ? out.count++ : ids[ids[v]];
     return out;
 }
 
