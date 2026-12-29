@@ -20,9 +20,9 @@ document keys and both one-based ranks, with zero for a missing leg.
 The profiler repeats the batch as described in the vector workload.
 
 `package/hybrid.hpkg` packs `hirsel-lang/search`'s hybrid module from
-`35a3a14a46240945dae3a68b1048153e98f51d8c` with archive bindings to
-the exact [Tantivy workload's search package](../tantivy-bm25/README.md)
-and the vector package above. Its closure supplies all three imports.
+`daccfe981662b433f939b2931385be786caaec3d`. Its closure supplies all three
+imports, including the same [search](../tantivy-bm25/README.md) and
+[vector](../vector-ann/README.md) packages as the individual workloads.
 The native peer uses the same Tantivy revision and locked dependencies as
 `tantivy-bm25`. An initial offline peer build needs those sources in the
 host's Cargo cache. Later setups reuse the compiled peer.
