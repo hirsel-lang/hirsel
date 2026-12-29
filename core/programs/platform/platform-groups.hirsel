@@ -338,6 +338,7 @@ fn retire_rows(
     match w.wake {
         Clean(_) => {
             drop_rows(mut tx, t, name, g, false, disposition)?
+            forget_installation(mut tx, t, name)?
             Ok((g, true))
         },
         Dirty(_) => {
@@ -733,6 +734,72 @@ fn take_member_store(
     Ok(())
 }
 
+/// Frees the alias of an App that was removed: none of its members has a group, and none that its
+/// current revision names has a kept Store to come back to. The next install under the alias is
+/// another App with its own ID. The receipts of the old App's operations stay, so a late retry of
+/// one still reads what became of it.
+fn forget_installation(mut tx: store.Tx, t: Tables, name: String) -> Result[(), Refused] {
+    let Some(owner) = st(store.fetch(tx, t.install_members, name))? else {
+        return Ok(())
+    }
+    let app = "app-\(owner:x)"
+    let prefix = "\(app)-"
+    {
+        let mut rows = store.range(tx, t.install_members, Included(clone(prefix)), Unbounded)
+            ?=> |e| Store(take e)
+        while let Some((member, _)) = st(store.next_in(tx, mut rows))? {
+            if !string.starts_with(member, prefix) {
+                break
+            }
+            if option.is_some(st(store.fetch(tx, t.groups, member))?) {
+                return Ok(())
+            }
+        }
+    }
+    let Some(head) = st(store.fetch(tx, t.deployment_heads, app))? else {
+        return Ok(())
+    }
+    let revision = st(store.fetch(tx, t.deployment_revisions, head))?
+        ?=> |_| Missing("installation revision")
+    let Some(state) = view revision.installation else {
+        return Ok(())
+    }
+    for member in state.plan.members {
+        if option.is_some(st(store.fetch(tx, t.kept_members, "\(prefix)\(member)"))?) {
+            return Ok(())
+        }
+    }
+    if !revision_ended(tx, t, revision)? {
+        return Ok(())
+    }
+    let key = install_key(state.plan.tenant, state.plan.alias)
+    if st(store.fetch(tx, t.installations, key))? == Some(clone(head)) {
+        let _ = st(store.delete(mut tx, t.installations, key))?
+    }
+    Ok(())
+}
+
+/// Whether the revision will add no group of its own accord: every member had its outcome, or one
+/// failed and the members that wait for it never start.
+fn revision_ended(tx: store.Tx, t: Tables, revision: DeploymentRevision) -> Result[bool, Refused] {
+    let mut waiting = false
+    let mut failed = false
+    for id in revision.requests {
+        match st(store.fetch(tx, t.requests, id))? {
+            None => {
+                waiting = true
+            },
+            Some(row) => match view row.status {
+                Held(_) | Open => return Ok(false),
+                Done(phase) => if let FailedPhase(..) = phase {
+                    failed = true
+                },
+            },
+        }
+    }
+    Ok(failed || !waiting)
+}
+
 fn drop_rows(
     mut tx: store.Tx,
     t: Tables,
@@ -754,9 +821,15 @@ fn drop_rows(
         let _ = st(store.delete(mut tx, t.name_generations, name))?
     }
     match disposition {
-        Keep => keep_member_store(mut tx, t, name, g)?,
+        Keep => {
+            keep_member_store(mut tx, t, name, g)?
+            if !group_is_place(g) && option.is_some(st(store.fetch(tx, t.install_members, name))?) {
+                st(store.put(mut tx, t.kept_members, name, ()))?
+            }
+        },
         Delete => {
             let _ = st(store.delete(mut tx, t.member_stores, name))?
+            let _ = st(store.delete(mut tx, t.kept_members, name))?
         },
     }
     let _ = st(store.delete(mut tx, t.groups, name))?
