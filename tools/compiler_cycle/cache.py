@@ -871,7 +871,7 @@ def stage_shell_kit(dest: Path, *, root: Path = ROOT, seed: Path, reuse: Path | 
 
     if compiler_kit:
         seed_mode = seed_receipt.get("stage_mode") if isinstance(seed_receipt, dict) else None
-        via_reader = bool(isinstance(seed_receipt, dict) and seed_receipt.get("_via_reader"))
+        seed_refused = bool(isinstance(seed_receipt, dict) and seed_receipt.get("_seed_refused"))
         needs_clean_stage = seed_mode != "compiler-kit"
         if needs_clean_stage:
             # Bootstrap transition from a pre---compiler-kit seed: restage into a clean directory with the
@@ -906,7 +906,7 @@ def stage_shell_kit(dest: Path, *, root: Path = ROOT, seed: Path, reuse: Path | 
             # Reuse `seed` when it ran seed_stage directly so hirsel-compiler-c2 and private-launcher-object
             # both hit (~2s pin rebind via bind_launcher_elf).
             seed_driver = _driver_digest_of_record(dest)
-            rebind_seed = cli if via_reader else seed
+            rebind_seed = cli if seed_refused else seed
             t_phase = time.monotonic()
             _log_phase("rebind_stage", "start")
             try:
@@ -2027,9 +2027,9 @@ def _stage_from_seed(dest: Path, *, root: Path, seed: Path, compiler_kit: bool =
                 )
                 return stage_hirsel(dest, root=root, seed=seed, **pins)
             # A seed can read the store but still carry earlier toolchain pins.
-            if not (seed.parent / "revision").is_file():
-                if not pins or not re.search(r"hirsel self-host: (unknown option |invalid --)", str(err)):
-                    raise
+            published = (seed.parent / "revision").is_file()
+            refusal = "invalid --" if published else "(unknown option |invalid --)"
+            if pins and re.search(f"hirsel self-host: {refusal}", str(err)):
                 print(
                     f"compiler-cycle: direct stage with pins refused ({err}); "
                     "retrying bare kit before applying pins",
@@ -2037,9 +2037,10 @@ def _stage_from_seed(dest: Path, *, root: Path, seed: Path, compiler_kit: bool =
                     flush=True,
                 )
                 # It may not take every pin. The bare kit it stages does.
-                stage_hirsel(dest, root=root, seed=seed)
-                return stage_hirsel(dest, root=root, seed=dest / "hirsel", **stage_kw, **pins)
-            if not isinstance(err, _SeedBuildFailed):
+                stage_hirsel(dest, root=root, seed=seed, **stage_kw)
+                receipt = stage_hirsel(dest, root=root, seed=dest / "hirsel", **stage_kw, **pins)
+                return {**receipt, "_seed_refused": True}
+            if not published or not isinstance(err, _SeedBuildFailed):
                 raise
             first_error = err
     reason = f"after direct stage refused ({first_error})" if first_error is not None else "for project seed"
@@ -2076,5 +2077,5 @@ def _stage_from_seed(dest: Path, *, root: Path, seed: Path, compiler_kit: bool =
             raise
         _log_phase("reader_stage", "done", wall_s=time.monotonic() - t_stage, detail=_receipt_detail(receipt))
         if isinstance(receipt, dict):
-            receipt = {**receipt, "_via_reader": True}
+            receipt = {**receipt, "_seed_refused": True}
         return receipt
