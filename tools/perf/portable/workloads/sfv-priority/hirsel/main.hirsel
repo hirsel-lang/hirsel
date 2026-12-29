@@ -1,0 +1,202 @@
+fn hex_u64(v: u64) -> String {
+    let digits = b"0123456789abcdef"
+    let mut out: Bytes = list.with_capacity(16)
+    let mut shift: u64 = 60
+    loop {
+        let nib: u64 = (v >> shift) & 15u64
+        list.push(mut out, digits[nib])
+        if shift == 0u64 {
+            break
+        }
+        shift -= 4u64
+    }
+    match string.from_utf8(out) {
+        Ok(s) => s,
+        Error(_) => "",
+    }
+}
+
+fn canonical_table() -> List[Bytes] {
+    [
+        b"u=0",
+        b"u=0, i",
+        b"u=1",
+        b"u=1, i",
+        b"u=2",
+        b"u=2, i",
+        b"u=3",
+        b"u=3, i",
+        b"u=4",
+        b"u=4, i",
+        b"u=5",
+        b"u=5, i",
+        b"u=6",
+        b"u=6, i",
+        b"u=7",
+        b"u=7, i",
+    ]
+}
+
+fn verify_format() -> Result[(), String] {
+    let table = canonical_table()
+    let mut out: Bytes = list.with_capacity(8)
+    for u in 0u8 .. 8u8 {
+        for inc_i in 0u8 .. 2u8 {
+            let inc = inc_i == 1u8
+            let idx: u64 = int.widen(u) * 2 + int.widen(inc_i)
+            let p = http_wire.priority.priority(u, inc)
+            let (buf, len) = http_wire.priority.field_value(p)
+            let view_bytes = bytebuf.view_inline(buf, 0, len)
+            if list.compare_bytes(view_bytes, table[idx]) != Equal {
+                return Error("field_value mismatch")
+            }
+            list.clear(mut out)
+            http_wire.priority.format(p, mut out)
+            if list.compare_bytes(out, table[idx]) != Equal {
+                return Error("format mismatch")
+            }
+            if http_wire.priority.parse(out) != p {
+                return Error("reparse mismatch")
+            }
+        }
+    }
+    let clamped = http_wire.priority.priority(42, true)
+    list.clear(mut out)
+    http_wire.priority.format(clamped, mut out)
+    if list.compare_bytes(out, b"u=7, i") != Equal {
+        return Error("clamped format mismatch")
+    }
+    Ok(())
+}
+
+fn run_generate(d: Dir) -> Result[(), String] waits {
+    for name in row_names() {
+        let entries = generate_row(clone(name))
+        write_row_file(d, clone(name), entries)?
+    }
+    Ok(())
+}
+
+fn run_verify(d: Dir, out: Stdout) -> Result[(), String] waits {
+    verify_format()?
+    let mut all_results: Bytes = list.with_capacity(ROW_COUNT * 9)
+    let mut summary = string.new()
+    for name in row_names() {
+        let entries = load_row_file(d, clone(name))?
+        let mut h = std.sha256.start()
+        let mut row_bytes: Bytes = list.with_capacity(list.len(entries))
+        for e in entries {
+            let p = http_wire.priority.parse_onto(e.raw, e.base)
+            let code = encode_base(p)
+            list.push(mut row_bytes, code)
+            list.push(mut all_results, code)
+        }
+        std.sha256.add(mut h, row_bytes, 0, list.len(row_bytes))
+        let digest = std.sha256.hex_of(std.sha256.finish(h))
+        string.push(mut summary, "\(name) \(list.len(entries)) \(digest)\n")
+    }
+    std.file.write(d, "hirsel.out", all_results) ?=> |_| "cannot write hirsel.out"
+    stdout.write(out, summary) ?=> |_| "stdout"
+    Ok(())
+}
+
+fn run_parse_row(
+    d: Dir,
+    name: String,
+    passes: u64,
+    fifo: Option[String],
+    clock: Clock,
+    out: Stdout,
+) -> Result[(), String] waits {
+    let entries = load_row_file(d, clone(name))?
+    let n = list.len(entries)
+    let mut acc = 0u64
+    perf_ctl(d, clone(fifo), "enable\n")?
+    let start = host.mono_ns(clock)
+    for _ in 0u64 .. passes {
+        for i in 0u64 .. n {
+            let p = http_wire.priority.parse_onto(entries[i].raw, entries[i].base)
+            let inc: u64 = if p.incremental {
+                1u64
+            } else {
+                0u64
+            }
+            let code: u64 = (int.widen(p.urgency) << 1) | inc
+            acc = int.wrapping_add(int.wrapping_mul(acc, 31u64), code + 1u64)
+        }
+    }
+    let elapsed = host.mono_ns(clock) - start
+    perf_ctl(d, fifo, "disable\n")?
+    let total = n * passes
+    stdout.write(
+        out, "{\"row\":\"\(name)\",\"values\":\(total),\"checksum\":\"\(hex_u64(acc))\",\"kernel_ns\":\(elapsed)}\n",
+    )
+        ?=> |_| "stdout"
+    Ok(())
+}
+
+fn run_format_row(
+    d: Dir,
+    passes: u64,
+    fifo: Option[String],
+    clock: Clock,
+    out: Stdout,
+) -> Result[(), String] waits {
+    verify_format()?
+    let mut inputs: List[http_wire.priority.Priority] = list.with_capacity(ROW_COUNT)
+    let mut st = SEED ^ 10
+    for _ in 0u64 .. ROW_COUNT {
+        let r = splitmix64(mut st)
+        let u: u8 = int.narrow(r & 15)
+        let inc = ((r >> 4) & 1) == 1
+        list.push(mut inputs, http_wire.priority.Priority(urgency: u, incremental: inc))
+    }
+    let n = list.len(inputs)
+    let mut buf: Bytes = list.with_capacity(16)
+    let mut acc = 0u64
+    perf_ctl(d, clone(fifo), "enable\n")?
+    let start = host.mono_ns(clock)
+    for _ in 0u64 .. passes {
+        for i in 0u64 .. n {
+            list.clear(mut buf)
+            http_wire.priority.format(inputs[i], mut buf)
+            let len = list.len(buf)
+            let b2: u64 = int.widen(buf[2])
+            let tail: u64 = int.widen(buf[len - 1])
+            acc = int.wrapping_add(int.wrapping_mul(acc, 31u64), (len << 16) ^ (b2 << 8) ^ tail)
+        }
+    }
+    let elapsed = host.mono_ns(clock) - start
+    perf_ctl(d, fifo, "disable\n")?
+    let total = n * passes
+    stdout.write(
+        out, "{\"row\":\"format\",\"values\":\(total),\"checksum\":\"\(hex_u64(acc))\",\"kernel_ns\":\(elapsed)}\n",
+    )
+        ?=> |_| "stdout"
+    Ok(())
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let op = word(argv, 0)
+    if op == "generate" {
+        return run_generate(d)
+    }
+    if op == "verify" {
+        return run_verify(d, out)
+    }
+    let base_passes = row_passes(clone(op))
+    if base_passes == 0u64 {
+        return Error("unknown row: \(op)")
+    }
+    let arg1 = word(argv, 1)
+    let passes = if arg1 == "profile" {
+        base_passes * 8u64
+    } else {
+        base_passes
+    }
+    let fifo = counted(d, argv, 1)
+    if op == "format" {
+        return run_format_row(d, passes, fifo, clock, out)
+    }
+    run_parse_row(d, op, passes, fifo, clock, out)
+}
