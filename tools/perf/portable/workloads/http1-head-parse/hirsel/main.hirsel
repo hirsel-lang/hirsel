@@ -1,0 +1,175 @@
+type Record {
+    response: bool,
+    start: u64,
+    end: u64,
+}
+
+fn records(raw: Bytes) -> Result[List[Record], String] {
+    let mut at = 0u64
+    let mut rows: List[Record] = list.new()
+    while at < list.len(raw) {
+        if at + 5 > list.len(raw) || raw[at] > 1 {
+            return Error(string.from("invalid record"))
+        }
+        let length: u64 = int.widen(list.word_le::[u32](raw, at + 1))
+        let end = at + 5 + length
+        if length == 0 || end > list.len(raw) {
+            return Error(string.from("invalid head length"))
+        }
+        list.push(mut rows, Record(response: raw[at] == 1, start: at + 5, end))
+        at = end
+    }
+    Ok(take rows)
+}
+
+fn parse(
+    input: Bytes,
+    response: bool,
+    width: u64,
+    mut h: std.http1.Head,
+) -> std.http1.Progress noalloc {
+    if width == 0 {
+        if response {
+            return std.http1.response(input, mut h)
+        }
+        return std.http1.request(input, mut h)
+    }
+    h = std.http1.head()
+    let mut cursor = if response {
+        std.http1.response_cursor()
+    } else {
+        std.http1.cursor()
+    }
+    let mut end = 0u64
+    loop {
+        end = order.min(list.len(input), end + width)
+        let result = std.http1.resume(list.slice(input, 0, end), mut h, mut cursor)
+        if end == list.len(input) {
+            return result
+        }
+        if result != Partial {
+            return Partial
+        }
+    }
+}
+
+fn word(mut out: Bytes, n: u64) {
+    for i in 0u64 .. 4 {
+        list.push(mut out, int.truncate(n >> (8 * i)))
+    }
+}
+
+fn span(mut out: Bytes, s: std.http1.Span) {
+    word(mut out, s.start)
+    word(mut out, s.end)
+}
+
+fn dump(mut out: Bytes, input: Bytes, h: std.http1.Head, response: bool) {
+    word(mut out, h.end)
+    word(mut out, int.widen(h.version))
+    word(mut out, int.widen(h.status))
+    if response {
+        span(mut out, h.reason)
+    } else {
+        span(mut out, h.method)
+        span(mut out, h.target)
+    }
+    word(mut out, h.count)
+    let mut fields = std.http1.fields()
+    while let Some(f) = std.http1.next_field(input, h, mut fields) {
+        span(mut out, f.name)
+        span(mut out, f.value)
+    }
+}
+
+fn drive(
+    raw: Bytes,
+    rows: List[Record],
+    width: u64,
+    rounds: u64,
+    reject: bool,
+    mut spans: Bytes,
+) -> Result[(u64, u64), String] {
+    let mut h = std.http1.head()
+    let mut units = 0u64
+    let mut guard = 0u64
+    for _ in 0u64 .. order.max(rounds, 1) {
+        for row in rows {
+            let mut at = row.start
+            while at < row.end {
+                let input = list.slice(raw, at, row.end)
+                let result = parse(input, row.response, width, mut h)
+                units += 1
+                guard = int.wrapping_mul(guard, 31)
+                if result == Complete && !reject && (width == 0 || h.end == list.len(input)) {
+                    if rounds == 0 {
+                        dump(mut spans, input, h, row.response)
+                    }
+                    guard = int.wrapping_add(guard, h.end * 256 + h.count)
+                    at += h.end
+                } else if reject && (result == Bad || result == TooLarge) {
+                    let tag = if result == TooLarge {
+                        2u64
+                    } else {
+                        1u64
+                    }
+                    if rounds == 0 {
+                        word(mut spans, 0)
+                        word(mut spans, tag)
+                    }
+                    guard = int.wrapping_add(guard, tag)
+                    break
+                } else {
+                    return Error("unexpected progress at byte \(at)")
+                }
+            }
+        }
+    }
+    Ok((units, guard))
+}
+
+fn run(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let (
+        Some(row),
+        Some(count),
+        Some(feed),
+    ) = (args.get(argv, 0), args.get(argv, 1), args.get(argv, 2)) else {
+        return Error(string.from("usage: ROW ROUNDS WIDTH [--perf-fifo CTL ACK]"))
+    }
+    let rounds: u64 = int.parse(count) ?=> |_| string.from("invalid rounds")
+    let width: u64 = int.parse(feed) ?=> |_| string.from("invalid feed size")
+    let mut raw: Bytes = list.new()
+    std.file.read_bounded(d, mut raw, "\(row).bin", 67108864) ?=> |_| string.from("missing corpus")
+    let rows = records(raw)?
+    let total = (list.len(raw) - list.len(rows) * 5) * order.max(rounds, 1)
+    let mut fifo: Option[(String, String)] = None
+    if let (
+        Some("--perf-fifo"),
+        Some(ctl),
+        Some(ack),
+    ) = (args.get(argv, 3), args.get(argv, 4), args.get(argv, 5)) {
+        fifo = perf_fifo_ready(d, Some((clone(ctl), clone(ack))))
+    }
+    let mut spans: Bytes = list.new()
+    toggle(d, fifo, "enable\n")?
+    let start = host.mono_ns(clock)
+    let (units, guard) = drive(raw, rows, width, rounds, row == "malformed", mut spans)?
+    let ns = host.mono_ns(clock) - start
+    toggle(d, fifo, "disable\n")?
+    if rounds == 0 {
+        std.file.write(d, "hirsel.spans", spans) ?=> |_| string.from("cannot write spans")
+    }
+    stdout.write(
+        out, "{\"units\":\(units),\"bytes\":\(total),\"guard\":\"\(guard:016x)\",\"kernel_ns\":\(ns)}\n",
+    )
+        ?=> |_| string.from("stdout")
+    Ok(())
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), Exit] waits {
+    if let Error(why) = run(argv, d, clock, out) {
+        stdout.write(out, "\(why)\n") ?=> |_| Exit(status: 1)
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}
