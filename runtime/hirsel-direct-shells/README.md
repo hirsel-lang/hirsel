@@ -2238,6 +2238,8 @@ The name operand is a file offset. The data operand points to two words, a lengt
 | 104 | advise the kernel | 0 normal, 1 random, 2 sequential, 3 will need | none from the kernel |
 
 - One file has at most one map. Closing or dropping the file unmaps it.
+- The caller lends the file to the call alone until it returns. The call takes no hold on the file record, so a close
+  or a second call on the same file must not run beside it.
 - No pointer into the mapping leaves the runtime, because another process can change the file at any time.
 - `rt.guarded_copy` makes the copy. `DirectContext.mapped_read` names the copy that is under way on the thread, with its
   mapping and the address where it continues after a fault. Nothing in the copy can yield.

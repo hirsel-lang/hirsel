@@ -31,7 +31,10 @@ extern Outcome hirsel_core_host_op(Word, uint8_t, Word, Buffer *, uint8_t, Word)
 extern Outcome hirsel_core_host_dir_entry(Word, uint8_t, Word, Word, const Word *, Word);
 extern void hirsel_core_hostfile_drop(Word, Word);
 extern UnitSpawn hirsel_core_spawn_unit(Word, Word, Word, Word *, const Unit *, Word);
+extern UnitSpawn hirsel_core_spawn(Word, Word, Word, Word *, Body, Layout, Word);
 extern Join hirsel_core_join(Word, Word, Word *, Word);
+extern void hirsel_core_cancel(Word, Word);
+extern void hirsel_core_causes_drop(Word);
 
 enum { Step = 65536, Size = 16 * Step, Rounds = 20000 };
 static const Word Truncated = 5 | 0x40000006UL << 32, Invalid = 5 | 22UL << 32, NoMemory = 5 | 12UL << 32;
@@ -245,12 +248,37 @@ static void threads(Word ctx, Word dir) {
     barrier_destroy(&race.ready);
 }
 
+static uint8_t stopped(Word ctx, Word *result, Word *input) {
+    (void)result;
+    char few[8];
+    Buffer out = {few, 0, sizeof few};
+    Outcome r = hirsel_core_host_dir_entry(ctx, 103, *input, 0, (Word[]){1, (Word)&out}, 0);
+    assert(r.status == 1 && !out.len);
+    return r.status;
+}
+
+// CONC-7: a read observes a pending cancellation before it copies. Packed code leaves this to the runtime.
+static void cancellation(Word ctx, Word dir) {
+    Word file = open_file(ctx, dir, "mapped-whole", 0), value;
+    Value word = {8, 8, 8, 0};
+    assert(!map(ctx, file, 0, Size));
+    UnitSpawn child = hirsel_core_spawn(ctx, 10, 65536, &file, stopped, (Layout){word, word}, 0);
+    assert(child.task && !child.status);
+    hirsel_core_cancel(ctx, child.task);
+    Join j = hirsel_core_join(ctx, child.task, &value, 0);
+    assert(!j.status && j.kind == 2 && j.causes);
+    hirsel_core_causes_drop(j.causes);
+    same(ctx, file, 0, 20);
+    hirsel_core_hostfile_drop(ctx, file);
+}
+
 static uint8_t exercise(Word ctx, Word cfg, Word out) {
     (void)out;
     Word dir = hirsel_core_entry_grant(cfg, 0, 0);
     truncation(ctx, dir);
     ranges(ctx, dir);
     threads(ctx, dir);
+    cancellation(ctx, dir);
     return 0;
 }
 
@@ -306,5 +334,5 @@ int main(void) {
     assert(!sigaction(SIGSEGV, &action, 0) && !sigaction(SIGBUS, &action, 0));
     launch(exercise);
     unlink("mapped-cut"), unlink("mapped-whole"), unlink("mapped-huge"), unlink("mapped-write");
-    puts("Mapped reads of cut files, outside faults, ranges, limits, unmapping and concurrent faults passed");
+    puts("Mapped reads of cut files, outside faults, ranges, limits, unmapping, concurrent faults and cancellation passed");
 }
