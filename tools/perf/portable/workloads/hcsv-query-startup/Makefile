@@ -30,7 +30,7 @@ xan: xan.tar.gz
 		CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 RUSTFLAGS='-C target-cpu=x86-64-v3' cargo build --release --locked --bin xan -j 8; \
 	fi
 	cp target/release/xan "$(CURDIR)/$@"
-	sha256sum "$@" > xan.sha256
+	sha256sum "$(CURDIR)/$@" > "$(CURDIR)/xan.sha256"
 
 check: peer xan
 	./peer . generate
