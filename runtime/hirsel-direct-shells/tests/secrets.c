@@ -46,7 +46,7 @@ extern void __real_free(void *);
 
 #define TEXT(s) {(void *)(s), sizeof(s) - 1, 0}
 enum { ED25519, P256, RS256, MLDSA65, LIVE = 4 };
-enum { DEPTH = 12288, SLOTS = 1 << 18, BLOCKS = 4096, CALLS = 64 };
+enum { DEPTH = 12288, SLOTS = 1 << 18, BLOCKS = 4096, CALLS = 80 };
 enum { FIRST, REPEAT, CHANGED, RUNS };
 
 typedef struct { Word used, words[SLOTS]; } Set;
@@ -505,7 +505,7 @@ static void mlkem1024(Word ctx) {
 static void aead(Word ctx) {
     static const char *const uses[] = {"aead(chacha20-poly1305)", "aead(aes128-gcm)", "aead(aes256-gcm)"};
     static uint8_t raw[32], text[1000], sealed[1016], opened[1000], iv[12] = {1};
-    static const Word sizes[] = {0, 16, 127, 200};
+    static const Word sizes[] = {0, 16, 64, 127, 200};
     for (Word alg = 0; alg < 3; alg++) for (Word i = 0; i < sizeof sizes / sizeof *sizes; i++) {
         Word n = sizes[i];
         draw(raw, 32);

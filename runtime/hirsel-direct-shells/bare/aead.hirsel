@@ -65,7 +65,9 @@ fn crypt_record(
     }
     let ok = valid
         && (
-            if suite == 2 {
+            if chacha_is_short(suite, len, more, n) {
+                chacha_short(append_type, enc, key, nonce, aad, len, src, n, dst)
+            } else if suite == 2 {
                 chacha_record(append_type, enc, key, nonce, aad, len, extra, more, src, n, dst)
             } else if mode == 2 {
                 wide_record(append_type, enc, keys, nonce, aad, len, extra, more, src, n, dst)
@@ -93,10 +95,11 @@ fn crypt_record(
     ok
 }
 
+// The 12-byte nonce of a record: the base with the sequence number added into its last 8 bytes.
 @private_kernel
-fn xor_counter(nonce: u64, domain: u64, seq: u64) noalloc {
-    rt.store32(nonce, rt.load32(nonce) ^ (rt.reverse64(domain) >> 32))
-    rt.store64(nonce + 4, rt.load64(nonce + 4) ^ rt.reverse64(seq))
+fn sequence_nonce(nonce: u64, base: u64, seq: u64) noalloc {
+    rt.store32(nonce, rt.load32(base))
+    rt.store64(nonce + 4, rt.load64(base + 4) ^ rt.reverse64(seq))
 }
 
 @private_kernel
@@ -165,13 +168,21 @@ fn secret_cipher(
         n
     }
     let iv = rt.stack_alloc(16, 8)
-    let mut answer = denied()
+    let mut value = 0
+    let mut error = 1
+    let mut written = 0
+    let mut status = 0u8
     if c.hirsel_core_work_steps(ctx, size + rt.load64(aad + 8), 8, 1, site) != 0u8 {
-        answer = cancelled()
+        status = 1u8
+        error = 0
     } else {
         acquire(cfg)
         let h = secret_at(cfg, key)
-        let nh = secret_at(cfg, handle)
+        let nh = if kind == 1u8 {
+            secret_at(cfg, handle)
+        } else {
+            0
+        }
         if alg <= 2
             && aead_allowed(h, suite, enc)
             && (
@@ -182,72 +193,81 @@ fn secret_cipher(
                             && rt.load64(nh + 40) <= rt.load64(h + 40)
                     )
             ) {
-            if rt.load64(h + 24)
-                != (
-                    if suite == 0 {
-                        16
-                    } else {
-                        32
-                    }
-                )
-                || n > 0x7fffffff
-                || (
-                    if kind == 0u8 {
-                        rt.load64(nonce + 8)
-                    } else {
-                        rt.load64(nh + 24)
-                    }
-                )
-                    != 12 {
-                answer = result(0, 2, 0)
-            } else if need > spare(out) {
-                answer = result(need, 4, spare(out))
+            let mut base = 0
+            let mut base_len = 0
+            let mut place = 0
+            if kind == 0u8 {
+                base = rt.load64(nonce)
+                base_len = rt.load64(nonce + 8)
             } else {
-                if kind == 0u8 {
-                    rt.copy(iv, rt.load64(nonce), 12)
-                } else {
-                    rt.copy(iv, material(nh), 12)
-                    xor_counter(iv, 0, seq)
-                }
+                base = material(nh)
+                base_len = rt.load64(nh + 24)
+                place = seq
+            }
+            let key_len = if suite == 0 {
+                16
+            } else {
+                32
+            }
+            if rt.load64(h + 24) != key_len || n > 0x7fffffff || base_len != 12 {
+                error = 2
+            } else if need > spare(out) {
+                value = need
+                error = 4
+                written = spare(out)
+            } else {
+                sequence_nonce(iv, base, place)
+                let backing = secret_backing(h)
+                let bytes_at = rt.borrow(SecretBacking, backing).data
+                let text = rt.load64(src)
+                let to = tail_ptr(out)
                 let mut keys = 0
                 if suite < 2 {
-                    let b = rt.borrow_mut(SecretBacking, secret_backing(h))
+                    let b = rt.borrow_mut(SecretBacking, backing)
                     let mode = c.hirsel_core_aes_mode()
                     let tag = (suite + 1) | (mode << 4)
                     keys = secret_cache(h)
                     if b.cached != tag {
-                        gcm_prepare(suite, material(h), keys, mode)
+                        gcm_prepare(suite, bytes_at, keys, mode)
                         b.cached = tag
                     }
                 }
-                if (enc || size >= 16)
-                    && crypt_record(
+                let head = rt.load64(aad)
+                let len = rt.load64(aad + 8)
+                let ok = if !enc && size < 16 {
+                    false
+                } else if chacha_is_short(suite, len, 0, n) {
+                    chacha_short(false, enc, bytes_at, iv, head, len, text, n, to)
+                } else {
+                    crypt_record(
                         false,
                         enc,
                         suite,
-                        material(h),
+                        bytes_at,
                         keys,
                         true,
                         iv,
-                        rt.load64(aad),
-                        rt.load64(aad + 8),
+                        head,
+                        len,
                         0,
                         0,
-                        rt.load64(src),
+                        text,
                         n,
-                        tail_ptr(out),
-                    ) {
+                        to,
+                    )
+                }
+                error = 3
+                if ok {
                     advance(out, need)
-                    answer = result(need, 0, 0)
-                } else {
-                    answer = result(0, 3, 0)
+                    value = need
+                    error = 0
                 }
             }
         }
         release(cfg)
     }
     rt.wipe(iv, 16)
-    answer
+    Outcome(value: value, error: error, written: written, status: status, kind: 0u8)
 }
 
 @private_kernel

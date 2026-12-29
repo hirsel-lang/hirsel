@@ -105,7 +105,7 @@ fn chacha_rest(
     if rem != 0 {
         chacha_load(append_type, buf, src + start, rem)
         chacha_xor(st, buf, buf, chacha_blocks(rem, mode), mode)
-        chacha_copy(dst + start, buf, rem)
+        cipher_copy(dst + start, buf, rem)
     }
 }
 
@@ -129,7 +129,7 @@ fn chacha_xor(st: u64, src: u64, dst: u64, blocks: u64, mode: u64) noalloc {
 
 // Copy between buffers that do not overlap.
 @private_kernel
-fn chacha_copy(dst: u64, src: u64, n: u64) noalloc {
+fn cipher_copy(dst: u64, src: u64, n: u64) noalloc {
     if n >= 8 {
         let last = n - 8
         let mut i = 0
@@ -161,7 +161,7 @@ fn chacha_copy(dst: u64, src: u64, n: u64) noalloc {
 
 // Up to 8 bytes as a word.
 @private_kernel
-fn chacha_word(src: u64, n: u64) -> u64 noalloc {
+fn cipher_word(src: u64, n: u64) -> u64 noalloc {
     if n >= 4 {
         rt.load32(src) | (rt.load32(src + n - 4) << ((n - 4) << 3))
     } else {
@@ -178,10 +178,104 @@ fn chacha_word(src: u64, n: u64) -> u64 noalloc {
 @private_kernel
 fn chacha_load(append_type: bool, dst: u64, src: u64, n: u64) noalloc {
     let have = n - rt.u64(append_type)
-    chacha_copy(dst, src, have)
+    cipher_copy(dst, src, have)
     if append_type {
         rt.store8(dst + have, 23)
     }
+}
+
+@private_kernel
+fn chacha_is_short(suite: u64, len: u64, more: u64, n: u64) -> bool noalloc {
+    suite == 2 && n <= 64 && len <= 16 && more == 0
+}
+
+// A record that chacha_is_short admits. The authenticator reads one run: the associated data
+// in front of block 1, the sealed text, and the lengths after it.
+//
+// The work area holds the cipher state, the authenticator, the tag, and that run behind block
+// 0. Opened text waits in the 128 bytes after the run until the tag is known to be right.
+// A wrong tag clears the destination.
+@private_kernel
+fn chacha_short(
+    append_type: bool,
+    enc: bool,
+    key: u64,
+    nonce: u64,
+    aad: u64,
+    len: u64,
+    src: u64,
+    n: u64,
+    dst: u64,
+) -> bool noalloc {
+    let st = rt.stack_alloc(416, 8)
+    let state = st + 64
+    let tag = st + 128
+    let run = st + 144
+    let text = run + 64
+    let blocks = 1 + rt.u64(n != 0)
+    let mode = chacha_avx2_mode()
+    chacha_start(st, key, nonce)
+    rt.zero(run, 144)
+    if n != 0 {
+        chacha_load(append_type, text, src, n)
+    }
+    let made = if enc {
+        run
+    } else {
+        run + 144
+    }
+    chacha_xor(st, run, made, blocks, mode)
+    poly_init(state, made)
+    let mut from = text
+    if len != 0 {
+        from = text - 16
+        cipher_pad(from, aad, len)
+    }
+    let whole = n & 0x70
+    let mut end = text + whole
+    if n != whole {
+        if enc {
+            cipher_pad(end, end, n - whole)
+        }
+        end = end + 16
+    }
+    rt.store64(end, len)
+    rt.store64(end + 8, n)
+    poly_blocks(state, from, (end + 16 - from) >> 4, mode)
+    poly_finish(state, tag)
+    let mut ok = true
+    if enc {
+        cipher_copy(dst, text, n)
+        rt.store64(dst + n, rt.load64(tag))
+        rt.store64(dst + n + 8, rt.load64(tag + 8))
+    } else {
+        let wrong = (rt.load64(tag) ^ rt.load64(src + n))
+            | (rt.load64(tag + 8) ^ rt.load64(src + n + 8))
+        if wrong == 0 {
+            cipher_copy(dst, made + 64, n)
+        } else {
+            rt.wipe(dst, n)
+            ok = false
+        }
+        rt.wipe(made, 128)
+    }
+    rt.wipe(st, 144)
+    rt.wipe(run, 144)
+    chacha_forget_short()
+    ok
+}
+
+// The cipher state for block 0.
+@private_kernel
+fn chacha_start(st: u64, key: u64, nonce: u64) noalloc {
+    rt.store64(st, 0x3320646e61707865)
+    rt.store64(st + 8, 0x6b20657479622d32)
+    rt.store64(st + 16, rt.load64(key))
+    rt.store64(st + 24, rt.load64(key + 8))
+    rt.store64(st + 32, rt.load64(key + 16))
+    rt.store64(st + 40, rt.load64(key + 24))
+    rt.store64(st + 48, rt.load32(nonce) << 32)
+    rt.store64(st + 56, rt.load64(nonce + 4))
 }
 
 // Block 0 gives the one-time key and block 1 starts the text, so one call makes both with up
@@ -210,19 +304,8 @@ fn chacha_record(
     let buf = st + 176
     let text = buf + 64
     let mode = chacha_avx2_mode()
-    rt.store64(st, 0x3320646e61707865)
-    rt.store64(st + 8, 0x6b20657479622d32)
-    rt.store64(st + 16, rt.load64(key))
-    rt.store64(st + 24, rt.load64(key + 8))
-    rt.store64(st + 32, rt.load64(key + 16))
-    rt.store64(st + 40, rt.load64(key + 24))
-    rt.store64(st + 48, rt.load32(nonce) << 32)
-    rt.store64(st + 56, rt.load64(nonce + 4))
-    let mut i = 0
-    while i < 64 {
-        rt.store64(buf + i, 0)
-        i = i + 8
-    }
+    chacha_start(st, key, nonce)
+    rt.zero(buf, 64)
     let first = shared_min(n, 448)
     if first != 0 {
         chacha_load(append_type && first == n, text, src, first)
@@ -233,14 +316,14 @@ fn chacha_record(
     let head = len + more
     if head != 0 {
         if more == 0 && len <= 16 {
-            chacha_pad(last, aad, len)
+            cipher_pad(last, aad, len)
             poly_blocks(state, last, 1, mode)
         } else {
             auth_parts(state, true, mode, aad, len, extra, more)
         }
     }
     let sealed = if enc {
-        chacha_copy(dst, text, first)
+        cipher_copy(dst, text, first)
         if n > first {
             chacha_rest(append_type, mode, st, buf, src, n, dst, first)
         }
@@ -255,7 +338,7 @@ fn chacha_record(
     let part = n & 15
     let mut end = last
     if part != 0 {
-        chacha_pad(last, sealed + n - part, part)
+        cipher_pad(last, sealed + n - part, part)
         end = last + 16
     }
     rt.store64(end, head)
@@ -269,31 +352,44 @@ fn chacha_record(
         rt.store64(dst + n, rt.load64(tag))
         rt.store64(dst + n + 8, rt.load64(tag + 8))
     } else if ok {
-        chacha_copy(dst, text, first)
+        cipher_copy(dst, text, first)
         if n > first {
             chacha_rest(append_type, mode, st, buf, src, n, dst, first)
         }
     }
-    rt.wipe(st, 176 + (blocks << 6))
+    rt.wipe(st, 176)
+    let mut at = buf
+    while at < buf + (blocks << 6) {
+        rt.wipe(at, 64)
+        at = at + 64
+    }
     chacha_forget()
     ok
 }
 
-// Clears what the calls of chacha_record left below its frame. The kernels clear their own.
+// Clears what the calls of a record left below its frame. The kernels clear their own.
 @private_kernel
 fn chacha_forget() noalloc {
     let below = rt.stack_alloc(512, 8)
-    rt.wipe(below, 512)
+    rt.wipe(below, 256)
+    rt.wipe(below + 256, 256)
 }
 
-// One block of up to 16 bytes and zeros.
+// The calls of chacha_short reach less far down.
 @private_kernel
-fn chacha_pad(dst: u64, src: u64, n: u64) noalloc {
+fn chacha_forget_short() noalloc {
+    let below = rt.stack_alloc(256, 8)
+    rt.wipe(below, 256)
+}
+
+// One block of 1 to 16 bytes and zeros. The bytes may already be in place.
+@private_kernel
+fn cipher_pad(dst: u64, src: u64, n: u64) noalloc {
     if n > 8 {
         rt.store64(dst, rt.load64(src))
         rt.store64(dst + 8, rt.load64(src + n - 8) >> ((16 - n) << 3))
     } else {
-        rt.store64(dst, chacha_word(src, n))
+        rt.store64(dst, cipher_word(src, n))
         rt.store64(dst + 8, 0)
     }
 }
@@ -378,10 +474,10 @@ fn gcm_body(
         let tmp = rt.stack_alloc(144, 8)
         rt.zero(tmp, 128)
         if append_type {
-            rt.copy(tmp, src + start, remaining - 1)
+            cipher_copy(tmp, src + start, remaining - 1)
             rt.store8(tmp + remaining - 1, 23)
         } else {
-            rt.copy(tmp, src + start, remaining)
+            cipher_copy(tmp, src + start, remaining)
         }
         let blocks = (remaining + 15) >> 4
         if !enc {
@@ -391,10 +487,12 @@ fn gcm_body(
         }
         rt.store32(iv + 12, rt.reverse64(1 + groups * 8) >> 32)
         rt.aes_ctr8(keys, rounds, iv, tmp, tmp, 1)
-        rt.copy(dst + start, tmp, remaining)
+        cipher_copy(dst + start, tmp, remaining)
         if enc {
-            if (remaining & 15) != 0 {
-                rt.zero(tmp + remaining, blocks * 16 - remaining)
+            let part = remaining & 15
+            if part != 0 {
+                let last = tmp + remaining - part
+                cipher_pad(last, last, part)
             }
             rt.store64(tmp + blocks * 16, rt.load64(lengths))
             rt.store64(tmp + blocks * 16 + 8, rt.load64(lengths + 8))
@@ -439,9 +537,7 @@ fn authenticated_cipher(
     aes_block(keys, end, iv, tag, mode)
     if mode != 0 && more == 0 && len <= 16 {
         if len != 0 {
-            rt.store64(buf, 0)
-            rt.store64(buf + 8, 0)
-            rt.copy(buf, aad, len)
+            cipher_pad(buf, aad, len)
             rt.ghash_blocks(state + 16, keys + 240, buf, 1, mode)
         }
     } else if mode != 0 && more == 0 && (len & 15) == 0 {
