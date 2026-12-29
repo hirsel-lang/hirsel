@@ -31,9 +31,112 @@ fn label(name: String, seen: List[String]) -> bool {
     true
 }
 
+pub type LeasedExecEnv: key {
+    name: String,
+    fixed: Option[String],
+}
+
+pub type LeasedExecProfile: key {
+    name: String,
+    argv0: String,
+    args: List[String],
+    env: List[LeasedExecEnv],
+    dir: String,
+}
+
+fn valid_leased_text(text: String, forbid_eq: bool) -> bool {
+    if string.byte_len(text) == 0 {
+        return false
+    }
+    for b in string.as_bytes(text) {
+        if b == 0 || b == 44 || b == 58 || b == 59 || b == 124 || (forbid_eq && b == 61) {
+            return false
+        }
+    }
+    true
+}
+
+fn encode_leased_profile(profile: LeasedExecProfile) -> Option[String] {
+    if !label(profile.name, [])
+        || !valid_leased_text(profile.argv0, false)
+        || list.is_empty(profile.args)
+        || list.is_empty(profile.env)
+        || !label(profile.dir, []) {
+        return None
+    }
+    let mut out = ir.cat2(ir.cat2(profile.name, ":LEASED:"), profile.argv0)
+    out = ir.cat2(out, ":")
+    for i in 0u64 .. list.len(profile.args) {
+        let arg = view profile.args[i]
+        if !valid_leased_text(arg, false) {
+            return None
+        }
+        if i > 0 {
+            out = ir.cat2(out, ",")
+        }
+        out = ir.cat2(out, "=")
+        out = ir.cat2(out, arg)
+    }
+    out = ir.cat2(out, ":")
+    let mut env_names: List[String] = list.new()
+    let mut dynamic = 0u64
+    for i in 0u64 .. list.len(profile.env) {
+        let entry = view profile.env[i]
+        if !label(entry.name, env_names) {
+            return None
+        }
+        ir.push(mut env_names, ir.dup(entry.name))
+        if i > 0 {
+            out = ir.cat2(out, ",")
+        }
+        out = ir.cat2(out, entry.name)
+        if let Some(fixed) = view entry.fixed {
+            if !valid_leased_text(fixed, true) {
+                return None
+            }
+            out = ir.cat2(out, "=")
+            out = ir.cat2(out, fixed)
+        } else {
+            dynamic += 1
+        }
+    }
+    if dynamic != 1 {
+        return None
+    }
+    out = ir.cat2(out, ":")
+    out = ir.cat2(out, profile.dir)
+    Some(out)
+}
+
+pub fn leased_exec_grant(profile: LeasedExecProfile) -> Option[Grant] {
+    let spec = encode_leased_profile(profile)?
+    let mut data: Bytes = list.new()
+    let Some(_) = exec_data_mode(mut data, spec, true) else {
+        return None
+    }
+    Some(InlineExec(spec))
+}
+
+pub fn leased_exec_grant_with(inline_spec: String, profile: LeasedExecProfile) -> Option[Grant] {
+    if string.byte_len(inline_spec) == 0 {
+        return None
+    }
+    let mut inline_data: Bytes = list.new()
+    let Some(_) = exec_data_mode(mut inline_data, inline_spec, false) else {
+        return None
+    }
+    let leased = encode_leased_profile(profile)?
+    let combined = ir.cat2(ir.cat2(inline_spec, ";"), leased)
+    let mut data: Bytes = list.new()
+    let Some(_) = exec_data_mode(mut data, combined, true) else {
+        return None
+    }
+    Some(InlineExec(combined))
+}
+
 fn exec_grant(value: String) -> Option[Grant] {
     let mut data: Bytes = list.new()
-    let Some(_) = exec_data(mut data, value) else {
+    let Some(_) = exec_data_mode(mut data, value, false) else {
         return None
     }
     Some(InlineExec(ir.dup(value)))
@@ -107,10 +210,44 @@ fn environment_data(mut pool: Bytes, env: String) -> Option[u64] {
     Some(frozen(mut pool, rows, list.len(rows) / 24))
 }
 
-const LEASED_MINIMUM_PROFILE: String =
-    "minimum-:LEASED:hirsel:=check,=proof.hpkg,=--store,=compiler,=--offline:XDG_CONFIG_HOME=/proc/self/cwd,HIRSEL_TOOLCHAIN,HIRSEL_COMPILER_SELECTED_BY=+SPEC:work"
+fn leased_forms_valid(forms: String) -> bool {
+    if string.byte_len(forms) == 0 || list.len(parts(forms, 124)) != 1 {
+        return false
+    }
+    for item in parts(forms, 44) {
+        let raw = string.as_bytes(item)
+        if list.len(raw) < 2 || raw[0] != 61 {
+            return false
+        }
+    }
+    true
+}
+
+fn leased_env_valid(env: String) -> bool {
+    if string.byte_len(env) == 0 {
+        return false
+    }
+    let mut dynamic = 0u64
+    for entry in parts(env, 44) {
+        let pair = parts(entry, 61)
+        if list.len(pair) == 1 {
+            dynamic += 1
+        } else if list.len(pair) == 2 {
+            if string.byte_len(pair[1]) == 0 {
+                return false
+            }
+        } else {
+            return false
+        }
+    }
+    dynamic == 1
+}
 
 fn exec_data(mut pool: Bytes, value: String) -> Option[u64] {
+    exec_data_mode(mut pool, value, true)
+}
+
+fn exec_data_mode(mut pool: Bytes, value: String, allow_leased: bool) -> Option[u64] {
     for b in string.as_bytes(value) {
         if b == 0 {
             return None
@@ -119,13 +256,22 @@ fn exec_data(mut pool: Bytes, value: String) -> Option[u64] {
     let mut names: List[String] = list.new()
     let mut rows: Bytes = list.new()
     let mut fd = 3u64
+    let mut saw_leased = false
     for profile in parts(value, 59) {
         let mut fields = parts(profile, 58)
         let leased = list.len(fields) >= 2 && fields[1] == "LEASED"
         let at = if leased {
-            if profile != LEASED_MINIMUM_PROFILE || !label(fields[0], names) {
+            if !allow_leased
+                || saw_leased
+                || list.len(fields) != 6
+                || !label(fields[0], names)
+                || string.byte_len(fields[2]) == 0
+                || !leased_forms_valid(fields[3])
+                || !leased_env_valid(fields[4])
+                || list.len(parts(fields[5], 44)) != 1 {
                 return None
             }
+            saw_leased = true
             2u64
         } else {
             if list.len(fields) == 1 {
@@ -174,7 +320,7 @@ fn exec_data(mut pool: Bytes, value: String) -> Option[u64] {
     Some(handle)
 }
 
-const EXEC_SOURCE: String =
+pkg const EXEC_SOURCE: String =
     #|type Profile {
     #|    name: String,
     #|    image: u64,
@@ -417,10 +563,11 @@ const EXEC_SOURCE: String =
     #|        list.append(mut want_prog, key)
     #|        if string.as_bytes(l.program) != want_prog { return None }
     #|        if list.len(p.forms) != 1 || !matches(p.forms[0], l.args) { return None }
-    #|        if list.len(p.env) != 4 || list.len(l.env) != 4 { return None }
+    #|        let env_len = list.len(p.env)
+    #|        if env_len == 0 || list.len(l.env) != env_len { return None }
     #|        let mut dynamic = 0u64
     #|        let mut env: List[Bytes] = list.new()
-    #|        for i in 0u64 .. 4 {
+    #|        for i in 0u64 .. env_len {
     #|            if l.env[i].0 != p.env[i].0 { return None }
     #|            if let Some(fixed) = p.env[i].1 {
     #|                if l.env[i].1 != fixed { return None }
