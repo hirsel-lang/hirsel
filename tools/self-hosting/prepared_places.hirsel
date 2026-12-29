@@ -1,0 +1,226 @@
+// The Places of a command: a member of an installed App that runs on this machine. The host answers
+// for them. Its Fleet client opens them as that member and carries each frame, and the launcher
+// gives the program the stream to the client.
+
+/// The installation that a command belongs to.
+pub type Installation {
+    host: service_commands.LocalCatalog,
+    tenant: String,
+    alias: String,
+}
+
+/// The member of the App `app` that a request runs.
+pub type Command {
+    app: String,
+    member: String,
+    // The class of each Places parameter whose grant names one.
+    classes: List[(String, String)],
+    installation: Option[Installation],
+}
+
+/// The launcher of a request that runs `command`.
+pub fn commanding(launcher: Launcher, take command: Command) -> Launcher {
+    let mut next = clone(launcher)
+    next.command = Some(take command)
+    next
+}
+
+const HOW_TO_START: String =
+    "install the App with hirsel deploy, and start the program with hirsel run --instance NAME --tenant ID. --context NAME selects a host other than the current one"
+
+fn command_places(
+    launcher: Launcher,
+    m: source.syntax.Module,
+    checked: check.Checked,
+) -> Result[Option[native.PlacesRows], String] {
+    if let Some(kind) = native.hosted_parameter(m, checked) {
+        return Error("this program takes a \(kind), which only a program that a host runs receives")
+    }
+    let rows = native.places_rows(m, checked)
+    let Some(command) = view launcher.command else {
+        if option.is_none(rows) {
+            return Ok(None)
+        }
+        return Error(
+            "this program takes Places, which the host of an installed App provides. Declare it in an app.hirsel with app.entry, \(HOW_TO_START)",
+        )
+    }
+    let installed = option.is_some(view command.installation)
+    if option.is_none(view rows) {
+        if installed {
+            return Error(
+                "\(command.member) takes no Places, so it runs without an installation: leave out --instance",
+            )
+        }
+        return Ok(None)
+    }
+    if !installed {
+        return Error(
+            "\(command.member) takes Places, which the host that runs the App \(command.app) provides: \(HOW_TO_START)",
+        )
+    }
+    if host_triple() == "aarch64-apple-darwin" {
+        return Error("\(command.member) takes Places, which hirsel run provides on Linux only")
+    }
+    Ok(take rows)
+}
+
+const RELAY_PREFIX: String = ".hirsel-places-"
+
+// The Fleet client that carries the Places of a running command.
+resource type Relay {
+    child: List[Proc],
+    err: HostFile,
+    // The directory of a client that asks another machine.
+    room: Option[Stage],
+}
+
+// A private directory for the socket of one client.
+fn relay_room() -> Result[(Stage, String, u64, u64), String] waits {
+    let failed = "cannot make a private directory for the program's Places"
+    let root = cache_root_dir() ?=> |_| failed
+    let area = std.dir.create_dir_all(root, "relays") ?=> |_| failed
+    clear_dead_runs(area, RELAY_PREFIX)
+    let gate = self_host.acquire_lock(area, "lock", true) ?=> |_| failed
+    let made = locked_dir(area, RELAY_PREFIX)
+    self_host.release_lock(take gate)
+    let (_, take name, take lock, take path) = (take made) ?=> |_| failed
+    let kept = clone(name)
+    let Ok(take room) = Stage(area, name: take name, lock: take lock) else {
+        let _ = remove_run(area, kept)
+        return Error(failed)
+    }
+    let Ok((device, inode)) = dir_identity(area, kept) else {
+        remove_stage(room)
+        return Error(failed)
+    }
+    Ok((take room, take path, device, inode))
+}
+
+fn relay_words(
+    command: Command,
+    at: Installation,
+    remote: bool,
+    rows: native.PlacesRows,
+) -> List[String] {
+    let verb = if remote {
+        "remote-places"
+    } else {
+        "places"
+    }
+    let mut words: List[
+        String,
+    ] = [
+        "fleet_ask",
+        verb,
+        "json", "\(at.host.hi)", "\(at.host.lo)",
+        clone(at.tenant),
+        clone(at.alias),
+        clone(command.member),
+    ]
+    for (parameter, row) in rows.names {
+        let mut class = clone(parameter)
+        for (named, given) in command.classes {
+            if named == parameter {
+                class = clone(given)
+            }
+        }
+        list.push(mut words, "\(class)=\(row)")
+    }
+    take words
+}
+
+// Opens the Places of `rows` as the command, and holds the stream for the next program. The error
+// says why the host or its client refused.
+fn open_relay(launcher: Launcher, rows: native.PlacesRows) -> Result[Relay, String] waits {
+    let Some(command) = view launcher.command else {
+        return Error("the program has no App")
+    }
+    let Some(at) = view command.installation else {
+        return Error("the program has no installation")
+    }
+    let remote = string.starts_with(at.host.state, "quic://")
+    let mut room: Option[Stage] = None
+    let mut cwd = clone(at.host.state)
+    let (device, inode) = if remote {
+        let (take made, take path, device, inode) = relay_room()?
+        room = Some(take made)
+        cwd = take path
+        (device, inode)
+    } else {
+        closed_state(cwd)?
+        let (_, device, inode) = readonly_dir(cwd) ?=> |_| "cannot open Fleet state directory"
+        (device, inode)
+    }
+    let words = relay_words(command, at, remote, rows)
+    let (
+        take child,
+        take output,
+        take err,
+    ) = match spawn_bound(launcher, "fleet_ask", cwd, words, [device, inode], b"", 19) {
+        Ok(take started) => take started,
+        Error(take why) => {
+            leave_room(take room)
+            return Error(take why)
+        },
+    }
+    // The launcher writes a word there once it holds the stream.
+    if let Ok(word) = captured_with_limit(take output, 64) && !list.is_empty(word) {
+        return Ok(
+            Relay(child: [take child], err: take err, room: take room)
+                ?=> |_| "no memory is left to run the program",
+        )
+    }
+    let mut ended = take child
+    let _ = exec.wait(mut ended, Never)
+    leave_room(take room)
+    let why = relay_reason(take err)
+    Error(
+        if why == "" {
+            "the host client did not open the program's Places"
+        } else {
+            take why
+        },
+    )
+}
+
+fn leave_room(take room: Option[Stage]) waits {
+    if let Some(take held) = take room {
+        remove_stage(held)
+    }
+}
+
+fn relay_reason(take err: HostFile) -> String waits {
+    let Ok(text) = captured_with_limit(take err, 1048576) else {
+        return "cannot read why the host client ended"
+    }
+    let shown = string.lossy_utf8(text)
+    let line = string.trim(shown)
+    match string.strip_prefix(line, "hirsel: ") {
+        Some(rest) => clone(rest),
+        None => clone(line),
+    }
+}
+
+// How long the client may take to end once the program closed its stream.
+const RELAY_END_MS: i64 = 2000
+
+// Ends the client of a program that has ended. The answer says why the Places ended before the
+// program did, and is empty otherwise.
+fn close_relay(take relay: Relay) -> String waits {
+    let Relay(child: take child, err: take err, room: take room) = take relay
+    let mut running = take child
+    let late = !ended_within(running, RELAY_END_MS)
+    if late {
+        let _ = exec.signal(mut running[0], SigKill)
+    }
+    let ended = exec.wait(mut running[0], Never)
+    leave_room(take room)
+    if late {
+        return ""
+    }
+    match ended {
+        Ok(Exited(0)) => "",
+        Ok(Exited(_)) | Ok(Signalled(_)) | Error(_) => relay_reason(take err),
+    }
+}

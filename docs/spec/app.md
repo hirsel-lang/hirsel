@@ -80,7 +80,7 @@ Names resolve globally across the flattened declaration list before relationship
 
 ### Created Places
 
-Any hosted program of the App, a Place or not, can hold a capability to create Places. `app.create` names the holder, the configuration and the most Places that can exist from it. The holder is an `app.program` reference. A Place is named by the reference with its own key and package. The configuration is an ordinary `app.place` reference that is not itself an App member. The holder receives the capability through the parameter it declares as `Places(parameter: "kids", class: "site")`, where the class is the configuration's key. A hosted program can also grant a bare `Places`, which binds each parameter to the configuration with its name. A created Place that creates Places of its own must name the class: the host refuses its code while a `Places` parameter is unbound, and names that parameter.
+Any hosted program of the App, a Place or not, can hold a capability to create Places, and so can [a command](#places-of-a-command). `app.create` names the holder, the configuration and the most Places that can exist from it. The holder is an `app.program` reference. A Place is named by the reference with its own key and package. The configuration is an ordinary `app.place` reference that is not itself an App member. The holder receives the capability through the parameter it declares as `Places(parameter: "kids", class: "site")`, where the class is the configuration's key. A hosted program can also grant a bare `Places`, which binds each parameter to the configuration with its name. A created Place that creates Places of its own must name the class: the host refuses its code while a `Places` parameter is unbound, and names that parameter.
 
 ```hirsel unbuilt
 pub fn compose() -> List[app.Decl] {
@@ -159,6 +159,20 @@ app.grants(site, [
 ```
 
 The operator approves each parameter, vault name and set of uses with the App. A child can omit a grant or request fewer uses for the same parameter and source. Every child of the class shares the named secret. **Whoever can publish code into the class can run code that reads the secret.** The host resolves the name from its vault at each start and refuses a missing name before starting the child. The App and its publication carry only the binding.
+
+#### Places of a command
+
+An `app.entry` program can hold the same capabilities, so a command line tool can create a Place and leave it to other holders. Declare them with `app.create`, `app.manage` and `app.publish` as for a hosted program, install the App with `hirsel deploy`, and start the command as that member of the installation:
+
+```console
+hirsel run --member cli --instance shop --tenant TENANT [--context NAME]
+```
+
+- The host answers for the command. `hirsel run` opens the connection with the saved host login before the program starts. If the host refuses, it prints the host's reason and exits 1, and the program does not run.
+- The holder is the member of the installed App, not the person, the machine or the process that runs it. Two runs of one command are one holder. A Place outlives the run that created it, and a run on another machine operates on it with the same rights.
+- The rights are the ones the installed release declares. An update that takes a right away ends it for a running command too. The saved login only opens the connection and adds no right.
+- An App that is removed and installed again is a new holder, even under the same name. The Places its commands created before belong to the removed registration.
+- Without `--instance`, outside an App or on macOS, a program that takes `Places` is refused before it starts. So is one that takes a `places.Seed` or a `places.PlaceRef`, which only a program that the host runs receives. For the same reason the host refuses `places.hosted_exchange` from a command.
 
 #### Places authority at run time
 

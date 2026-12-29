@@ -2735,6 +2735,12 @@ protocol. An `Env` input replaces the caller's variable of that name, and one th
 unattached is removed from the entry's environment. An input cannot bind a name that no `Env`
 grant covers.
 
+`hirsel run --member KEY --instance NAME --tenant ID [--context NAME]` runs an App entry that
+takes `Places` as [that member of the installed App](app.md#places-of-a-command). The three
+options are those of `hirsel call`. An entry that takes no `Places` needs no installation and is
+refused with `--instance`. When the host ends the connection before the program ends, the command
+prints the reason on stderr and keeps the program's exit status.
+
 The App may be in a folder below its workspace's manifest, and the workspace may lie above the
 working directory. The entry starts in the workspace directory, however the App's path is spelled
 and also when the command is given from above the workspace. The relative directory grants in its

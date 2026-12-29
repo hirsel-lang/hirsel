@@ -6018,7 +6018,9 @@ executable these services:
 | staged assets | `HIRSEL_ASSETS` (the decimal number of an inherited descriptor, the read-only `tree` directory of the asset generation), with the generation's digest in `--hirsel-asset-generation`<!-- doc-ref: external -->. A serving start takes both or neither, and reports that digest as part of its release | a read-only `Dir` grant over a staged [`app.place_assets`](app.md#app-5-files-and-private-executables) root ([hdata](hdata.md#deployment-declarations)) |
 
 `hirsel run`, `hirsel dev`, `hirsel test`, `hirsel launcher run` and the serving launcher
-supply each service the executable's grants need. Install and prepare children resolve
+supply each service the executable's grants need, except `places`: only a host gives it.
+`hirsel run` gets it from the host of an installed App
+([Places of a command](app.md#places-of-a-command)). Install and prepare children resolve
 no names, so they are given no resolver: their `Net` grant has no rules, and an STS
 endpoint named by DNS is `Denied` there. A describe or preview child with such a `Cred`
 starts without a resolver too.
@@ -6141,8 +6143,10 @@ For a `Secret` with `Sealed("fixture_seed")` and policy `seed(ed25519)`, supply 
 fixture bytes with `sealed_creds: Some([("session_key", "fixtures/seed.bin")])` and approve
 the binding with `--grant 'Secret:session_key=sealed:fixture_seed seed(ed25519)'`. The
 runner sends each `ENTRY_SECRET` with its Secret parameter index and exact policy.
-`hirsel run` and `hirsel launcher run` supply no `places` service, so a program with a
-`Places` or `Seed` parameter does not start there.
+`hirsel launcher run` supplies no `places` service, so a program with a `Places` or `Seed`
+parameter does not start there. `hirsel run` supplies it to a member of an installed App
+([Places of a command](app.md#places-of-a-command)). It refuses a `places.Seed` or
+`places.PlaceRef` parameter, which only a program that a host runs receives.
 For this service the line ends `; run it under a platform host, hirsel dev or hirsel test`.
 
 The other descriptors a launcher may pass (the serving lifecycle endpoint, socket
