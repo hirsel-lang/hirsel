@@ -1198,12 +1198,14 @@ fn op_max_bytes(o: machine.Op) -> u64 {
         } else {
             6
         },
-        machine.Imm(dst: d, bits: bits) => if bits <= 4294967295 {
+        machine.Imm(dst: d, bits: bits) => if bits <= 2147483647 {
             if d < 8 {
                 5
             } else {
                 6
             }
+        } else if bits <= 4294967295 {
+            7
         } else {
             10
         },
@@ -3950,6 +3952,236 @@ fn bmi(p: machine.Plan, ops: List[machine.Op], j: u64) -> Option[Bmi] {
     }
 }
 
+fn bswap32(mut a: Asm, dst: u8) -> Result[(), EncodeFault] {
+    start(mut a)
+    if dst >= 8 {
+        byte(mut a, 0x41)?
+    }
+    byte(mut a, 0x0F)?
+    byte(mut a, 0xC8 | (dst & 7))
+}
+
+fn valid_movbe_sum(x: machine.Sum) -> bool {
+    if x.base == machine.NO_REG && x.index == machine.NO_REG
+        || x.index == machine.RSP
+        || x.shift > 3 {
+        return false
+    }
+    if x.base != machine.NO_REG && x.base >= 16 {
+        return false
+    }
+    if x.index != machine.NO_REG && x.index >= 16 {
+        return false
+    }
+    true
+}
+
+fn movbe_load(mut a: Asm, wide: bool, reg: u8, x: machine.Sum) -> Result[(), EncodeFault] {
+    if reg >= 16 || !valid_movbe_sum(x) {
+        return Error(Shape(block: 0, op: 0))
+    }
+    let bare = x.base == machine.NO_REG
+    let base = if bare {
+        machine.RBP
+    } else {
+        x.base
+    }
+    let mode: u8 = if bare || x.offset == 0 && base & 7 != 5 {
+        0
+    } else if short_imm(x.offset) {
+        1
+    } else {
+        2
+    }
+    start(mut a)
+    let scaled = x.index != machine.NO_REG
+    let high: u8 = if scaled && x.index >= 8 {
+        2
+    } else {
+        0
+    }
+    let prefix = rex(wide, reg, base) | high
+    if prefix != 0x40 {
+        byte(mut a, prefix)?
+    }
+    byte(mut a, 0x0F)?
+    byte(mut a, 0x38)?
+    byte(mut a, 0xF0)?
+    sum_tail(mut a, reg, x, base, mode)
+}
+
+// `bswap64(x) >> 32` is identical to zero-extending 32-bit `bswap32(x)` for all 64-bit `x`.
+fn narrow_bswap_tail(
+    ops: List[machine.Op],
+    swap_idx: u64,
+    d1: u8,
+    limit: u64,
+    input_at: u64,
+) -> Option[(u8, u64, u64)] {
+    let k1 = past(ops, swap_idx + 1)
+    if k1 >= limit || k1 == input_at {
+        return None
+    }
+    if let machine.ShiftImm(op: machine.ShiftRight, dst: dst, count: 32) = ops[k1] && dst == d1 {
+        return Some((dst, k1 + 1, k1))
+    }
+    if let machine.Move(
+        dst: machine.Reg(d2),
+        src: machine.Reg(m_src),
+    ) = ops[k1] && d2 < 16 && m_src == d1 {
+        let k2 = past(ops, k1 + 1)
+        if k2 >= limit || k2 == input_at {
+            return None
+        }
+        if let machine.ShiftImm(
+            op: machine.ShiftRight,
+            dst: dst,
+            count: 32,
+        ) = ops[k2] && dst == d2 {
+            return Some((dst, k2 + 1, k2))
+        }
+    }
+    None
+}
+
+type MovbeLoad {
+    dst: u8,
+    x: machine.Sum,
+    wide: bool,
+    uses_field: bool,
+    dead_mask: u64,
+    needs_flags_dead: Option[u64],
+    end: u64,
+}
+
+fn movbe_match(
+    ops: List[machine.Op],
+    j: u64,
+    field: Option[(u8, u32)],
+    limit: u64,
+    input_at: u64,
+) -> Option[MovbeLoad] {
+    let (r, x, wide, uses_field) = match ops[j] {
+        machine.LoadAt(dst: r, at: x, width: 4, signed: false) if field == None => {
+            (r, x, false, false)
+        }
+        machine.LoadAt(dst: r, at: x, width: 8, ..) if field == None => (r, x, true, false),
+        machine.LoadNarrow(dst: r, width: 4, signed: false) => match field {
+            Some((b, off)) => (r, shifted(only(b), int.widen(off))?, false, true),
+            None => (r, only(machine.R10), false, false),
+        },
+        machine.Load(dst: r) => match field {
+            Some((b, off)) => (r, shifted(only(b), int.widen(off))?, true, true),
+            None => (r, only(machine.R10), true, false),
+        },
+        machine.Enter(..)
+            | machine.Move(..)
+            | machine.Imm(..)
+            | machine.Literal(..)
+            | machine.Status(..)
+            | machine.KeepStatus
+            | machine.Site(..)
+            | machine.TaskSite(..)
+            | machine.Lea(..)
+            | machine.Field(..)
+            | machine.Arith(..)
+            | machine.ArithImm(..)
+            | machine.BitCount(..)
+            | machine.Prefetch(..)
+            | machine.Wide(..)
+            | machine.Shift(..)
+            | machine.ShiftImm(..)
+            | machine.Float(..)
+            | machine.CanonFloat(..)
+            | machine.FloatAt(..)
+            | machine.FloatFlags(..)
+            | machine.Pack(..)
+            | machine.MovePack(..)
+            | machine.LoadPack(..)
+            | machine.StorePack(..)
+            | machine.Cmp(..)
+            | machine.CmpImm(..)
+            | machine.CmpLiteral(..)
+            | machine.TestBit(..)
+            | machine.Select(..)
+            | machine.SetBit(..)
+            | machine.Address(..)
+            | machine.LoadAt(..)
+            | machine.StoreAt(..)
+            | machine.Extend(..)
+            | machine.ArithSlot(..)
+            | machine.CmpSlot(..)
+            | machine.CmpSlotImm(..)
+            | machine.Store(..)
+            | machine.LoadNarrow(..)
+            | machine.StoreNarrow(..)
+            | machine.Charge
+            | machine.StepOut(..)
+            | machine.TaskGuard(..)
+            | machine.Call(..)
+            | machine.Count(..)
+            | machine.Invoke
+            | machine.SymbolAddress(..)
+            | machine.FrameAddress(..)
+            | machine.TaskEntry(..)
+            | machine.Test(..)
+            | machine.Branch(..)
+            | machine.Jump(..)
+            | machine.Ret
+            | machine.Trap
+            | machine.Origin(..)
+            | machine.Term
+            | machine.Expect(..)
+            | machine.Define(..) => return None,
+    }
+    if r >= 16 || !valid_movbe_sum(x) {
+        return None
+    }
+    let k = past(ops, j + 1)
+    if k >= limit || k == input_at {
+        return None
+    }
+    let machine.BitCount(op: machine.SwapBytes, dst: d1, src: s1) = ops[k] else {
+        return None
+    }
+    if s1 != r || d1 >= 16 {
+        return None
+    }
+    if wide {
+        let dead_mask = if r != d1 {
+            reg_bit(r)
+        } else {
+            0
+        }
+        return Some(MovbeLoad(
+            dst: d1,
+            x: x,
+            wide: true,
+            uses_field: uses_field,
+            dead_mask: dead_mask,
+            needs_flags_dead: None,
+            end: k + 1,
+        ))
+    }
+    let (dst, end, shift_idx) = narrow_bswap_tail(ops, k, d1, limit, input_at)?
+    let mut dead_mask = 0u64
+    if r != dst {
+        dead_mask = dead_mask | reg_bit(r)
+    }
+    if d1 != dst {
+        dead_mask = dead_mask | reg_bit(d1)
+    }
+    Some(MovbeLoad(
+        dst: dst,
+        x: x,
+        wide: false,
+        uses_field: uses_field,
+        dead_mask: dead_mask,
+        needs_flags_dead: Some(shift_idx),
+        end: end,
+    ))
+}
+
 // Counting bits waits for the register it writes, though it reads nothing there.
 fn fresh_count(mut a: Asm, d: u8, s: u8) -> Result[(), EncodeFault] {
     if d == s {
@@ -6551,6 +6783,68 @@ fn encode_entry_with(
                         continue
                     }
                 }
+                if let machine.Imm(
+                    dst: r,
+                    bits: bits,
+                ) = o && j != input_at && r < 16 && bits > 2147483647 && bits <= 4294967295 {
+                    let k = past(blk.ops, j + 1)
+                    if k < table_at
+                        && k != input_at
+                        && (run_index >= list.len(runs) || runs[run_index].first >= first + k + 1) {
+                        if let machine.Arith(
+                            op: machine.And,
+                            dst: d,
+                            src: s,
+                        ) = blk.ops[k] && d < 16 && s < 16 && d != s && flags_dead(blk.ops, k) {
+                            let imm: i32 = int.truncate(bits)
+                            if s == r && dead_word(p, mut ins, mut scratch, i, k + 1, r) {
+                                adjust32(mut a, d, 4, imm)?
+                                held = None
+                                copied = None
+                                stored = None
+                                resume = k + 1
+                                zero = None
+                                zero_regs = 0
+                                continue
+                            } else if d == r {
+                                low_op(mut a, [0x89], s, r, false, false)?
+                                adjust32(mut a, r, 4, imm)?
+                                held = None
+                                copied = None
+                                stored = None
+                                resume = k + 1
+                                zero = None
+                                zero_regs = 0
+                                continue
+                            }
+                        }
+                    }
+                }
+                if let machine.BitCount(
+                    op: machine.SwapBytes,
+                    dst: d1,
+                    src: s1,
+                ) = o && j != input_at && d1 < 16 && s1 < 16 {
+                    if let Some(
+                        (dst, end, shift_idx),
+                    ) = narrow_bswap_tail(blk.ops, j, d1, table_at, input_at) {
+                        if (run_index >= list.len(runs) || runs[run_index].first >= first + end)
+                            && flags_dead(blk.ops, shift_idx)
+                            && (d1 == dst || dead_word(p, mut ins, mut scratch, i, end, d1)) {
+                            if dst != s1 {
+                                low_op(mut a, [0x89], s1, dst, false, false)?
+                            }
+                            bswap32(mut a, dst)?
+                            held = None
+                            copied = None
+                            stored = None
+                            resume = end
+                            zero = None
+                            zero_regs = 0
+                            continue
+                        }
+                    }
+                }
                 if arithmetic || reg_move {
                     if let Some(c32) = checked32(blk.ops, j) {
                         emit_checked32(
@@ -6692,6 +6986,45 @@ fn encode_entry_with(
                         zero = None
                         zero_regs = 0
                         continue
+                    }
+                }
+            }
+            if v3
+                && frame == None
+                && j != input_at
+                && (
+                    if let machine.LoadAt(..) | machine.LoadNarrow(..) | machine.Load(..) = o {
+                        true
+                    } else {
+                        false
+                    }
+                ) {
+                if let Some(mb) = movbe_match(blk.ops, j, field, table_at, input_at) {
+                    if run_index >= list.len(runs) || runs[run_index].first >= first + mb.end {
+                        let flags_ok = match mb.needs_flags_dead {
+                            Some(shift_idx) => flags_dead(blk.ops, shift_idx),
+                            None => true,
+                        }
+                        if flags_ok {
+                            if mb.dead_mask != 0 && list.is_empty(ins) {
+                                find_live_ins(p, mut ins, mut scratch)
+                            }
+                            if mb.dead_mask == 0
+                                || live_at(p, ins, mut scratch.tail, i, mb.end) & mb.dead_mask
+                                    == 0 {
+                                movbe_load(mut a, mb.wide, mb.dst, mb.x)?
+                                if mb.uses_field {
+                                    field = None
+                                }
+                                held = None
+                                copied = None
+                                stored = None
+                                zero = None
+                                zero_regs = 0
+                                resume = mb.end
+                                continue
+                            }
+                        }
                     }
                 }
             }
