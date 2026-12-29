@@ -34,12 +34,13 @@ index keeps the first snapshot across later changes to the same paragraph.
 Peer deltas use the shared writer's `external_splice` and `external_marks`
 operations. Projected spans reuse byte offsets at the window boundaries.
 The editor passes each affected layout, its prior spans and the new runs
-to [`ui_text.text.relayout_rich_text`](https://github.com/hirsel-lang/ui/tree/d6b583e2657226cf9c543b513e6851cc8187f4ed/ui_text)
+to [`ui_text.text.relayout_rich_text`](https://github.com/hirsel-lang/ui/tree/e03e70b906fbee9abe33e514a3bcbcb6593159c1/ui_text)
 with the same font registry. The library updates both layout and spans.
 The editor releases the map and updated spans before drawing. The library can
-reuse matching printable ASCII glyphs for independent faces, then breaks and
-places the whole paragraph. Contextual shaping, hard breaks and Unicode
-fall back to fresh layout.
+reuse matching printable ASCII glyphs for independent faces. With the vector
+font used here, it writes changed glyphs into the retained buffer and skips
+line breaking when the paragraph fits on one line. Contextual shaping,
+hard breaks and Unicode fall back to fresh layout.
 
 The full oracle reads the entire text and all spans, uses a separate font
 registry and calls `layout_rich_text` for every paragraph after each edit.
