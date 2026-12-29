@@ -491,26 +491,127 @@ fn span_has_ret(insns: List[Insn], lo: u64, hi: u64) -> bool {
     false
 }
 
+fn find_insn_index_in(insns: List[Insn], lo_idx: u64, hi_idx: u64, addr: u64) -> Option[u64] {
+    let mut l = lo_idx
+    let mut r = hi_idx
+    while l <= r {
+        let mid = l + (r - l) / 2u64
+        let a = insns[mid].addr
+        if a == addr {
+            return Some(mid)
+        } else if a < addr {
+            l = mid + 1u64
+        } else {
+            if mid == 0u64 {
+                return None
+            }
+            r = mid - 1u64
+        }
+    }
+    None
+}
+
+/// Verifies that a backward branch `hi_idx -> lo_idx` actually closes a CFG cycle inside
+/// `[lo_idx, hi_idx]` (i.e. `hi_idx` is reachable from `lo_idx` without falling through an
+/// unconditional jump, `ret`, or trap). Rejects acyclic out-of-line merge trampolines such as
+/// cold empty-argument or error-setup blocks placed after a preheader's unconditional jump.
+fn span_is_cfg_cycle(insns: List[Insn], arch: Arch, lo_idx: u64, hi_idx: u64) -> bool {
+    if hi_idx <= lo_idx {
+        return false
+    }
+    let lo = insns[lo_idx].addr
+    let hi = insns[hi_idx].addr
+    let span_len = hi_idx - lo_idx + 1u64
+    let mut visited: List[bool] = list.filled(span_len, false)
+    let mut queue: List[u64] = list.new()
+    visited[0u64] = true
+    list.push(mut queue, 0u64)
+    let mut head = 0u64
+    while head < list.len(queue) {
+        let rel = queue[head]
+        head += 1u64
+        let idx = lo_idx + rel
+        if idx == hi_idx {
+            return true
+        }
+        let ins = insns[idx]
+        let m = view ins.mnemonic
+        if is_ret_insn(m) || m == "ud2" || m == "brk" || m == "udf" || m == "hlt" {
+            continue
+        }
+        if m == "br" || m == "braa" || m == "brab" || m == "braaz" || m == "brabz" {
+            return true
+        }
+        if is_uncond_branch(m, arch) {
+            if option.is_some(ins.reloc) {
+                continue
+            }
+            match branch_target(ins, arch) {
+                Some(t) => {
+                    if t >= lo && t <= hi {
+                        if let Some(target_idx) = find_insn_index_in(insns, lo_idx, hi_idx, t) {
+                            let t_rel = target_idx - lo_idx
+                            if !visited[t_rel] {
+                                visited[t_rel] = true
+                                list.push(mut queue, t_rel)
+                            }
+                        }
+                    }
+                },
+                None => {
+                    return true
+                },
+            }
+            continue
+        }
+        if rel + 1u64 < span_len && !visited[rel + 1u64] {
+            visited[rel + 1u64] = true
+            list.push(mut queue, rel + 1u64)
+        }
+        if is_cond_branch(m, arch) && option.is_none(ins.reloc) {
+            if let Some(t) = branch_target(ins, arch) {
+                if t >= lo && t <= hi {
+                    if let Some(target_idx) = find_insn_index_in(insns, lo_idx, hi_idx, t) {
+                        let t_rel = target_idx - lo_idx
+                        if !visited[t_rel] {
+                            visited[t_rel] = true
+                            list.push(mut queue, t_rel)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Discovers candidate backward-edge loops without blindly merging unrelated overlapping spans.
-/// Only collapses multiple back-edges sharing the exact same loop header when the wider span
+/// Requires each candidate back-edge `hi -> lo` to form a real CFG cycle inside `[lo, hi]`, and
+/// only collapses multiple back-edges sharing the exact same loop header when the wider span
 /// does not cross a `ret` or swallow another loop header (preventing downstream cold-block
 /// return jumps from absorbing the hot compute loop + epilogue/IO).
 fn find_loops(insns: List[Insn], arch: Arch) -> List[LoopSpan] {
     if list.is_empty(insns) {
         return list.new()
     }
+    let n = list.len(insns)
     let fn_lo = insns[0u64].addr
-    let fn_hi = insns[list.len(insns) - 1u64].addr
+    let fn_hi = insns[n - 1u64].addr
     let mut raw_loops: List[LoopSpan] = list.new()
-    for ins in insns {
+    for hi_idx in 0u64 .. n {
+        let ins = insns[hi_idx]
         if is_branch(ins.mnemonic, arch) && option.is_none(ins.reloc) {
             if let Some(target) = branch_target(ins, arch) {
                 if target >= fn_lo && target < ins.addr && ins.addr <= fn_hi {
-                    let cond = is_cond_branch(ins.mnemonic, arch)
-                    list.push(
-                        mut raw_loops,
-                        LoopSpan(lo: target, hi: ins.addr, cond_backedge: cond),
-                    )
+                    if let Some(lo_idx) = find_insn_index_in(insns, 0u64, hi_idx, target) {
+                        if span_is_cfg_cycle(insns, arch, lo_idx, hi_idx) {
+                            let cond = is_cond_branch(ins.mnemonic, arch)
+                            list.push(
+                                mut raw_loops,
+                                LoopSpan(lo: target, hi: ins.addr, cond_backedge: cond),
+                            )
+                        }
+                    }
                 }
             }
         }
