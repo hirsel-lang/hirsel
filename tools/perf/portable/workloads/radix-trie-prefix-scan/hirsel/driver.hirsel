@@ -1,0 +1,305 @@
+fn perf_ctl(d: Dir, dir: Option[String], command: String) -> Result[(), String] waits {
+    let Some(at) = dir else {
+        return Ok(())
+    }
+    let mut ctl = std.file.open(d, "\(at)/perf.ctl", Write) ?=> |_| "cannot open perf.ctl"
+    std.file.write_all(mut ctl, string.as_bytes(command)) ?=> |_| "cannot write perf.ctl"
+    std.file.close(take ctl) ?=> |_| "cannot close perf.ctl"
+    let mut ack = std.file.open(d, "\(at)/perf.ack", Read) ?=> |_| "cannot open perf.ack"
+    let mut got: Bytes = list.with_capacity(5)
+    while list.len(got) < 5 limit 5 {
+        let n = std.file.read_into(mut ack, mut got) ?=> |_| "cannot read perf.ack"
+        if n == 0 {
+            return Error("perf.ack closed")
+        }
+    }
+    std.file.close(take ack) ?=> |_| "cannot close perf.ack"
+    if got != b"ack\n\x00" {
+        return Error("perf did not acknowledge")
+    }
+    Ok(())
+}
+
+fn counted(d: Dir, argv: Args, at: u64) -> Option[String] waits {
+    let Some(dir) = args.get(argv, at) else {
+        return None
+    }
+    if result.is_ok(std.dir.stat(d, "\(dir)/perf.ctl")) {
+        Some(clone(dir))
+    } else {
+        None
+    }
+}
+
+fn word_at(argv: Args, at: u64) -> String {
+    match args.get(argv, at) {
+        Some(text) => clone(text),
+        None => "",
+    }
+}
+
+type Data {
+    keys: List[Bytes],
+    extended: List[Bytes],
+    queries: List[Bytes],
+    ops: List[u32],
+}
+
+fn read(d: Dir, path: String) -> Result[Bytes, String] waits {
+    let mut raw: Bytes = []
+    std.file.read(d, mut raw, path) ?=> |_| "cannot read \(path)"
+    Ok(take raw)
+}
+
+fn strings(raw: Bytes) -> List[Bytes] {
+    let mut items: List[Bytes] = []
+    let mut pos = 0u64
+    while pos < list.len(raw) {
+        let n: u32 = list.word_le(raw, pos)
+        pos += 4
+        let end = pos + int.widen(n)
+        list.push(mut items, clone(list.slice(raw, pos, end)))
+        pos = end
+    }
+    take items
+}
+
+fn load(d: Dir, profile: String) -> Result[Data, String] waits {
+    let keys = strings(read(d, "\(profile).keys")?)
+    let queries = strings(read(d, "\(profile).queries")?)
+    let raw = read(d, "\(profile).ops")?
+    let mut ops: List[u32] = list.with_capacity(list.len(raw) / 4)
+    for i in 0u64 .. list.len(raw) / 4 {
+        let op: u32 = list.word_le(raw, i * 4)
+        list.push(mut ops, op)
+    }
+    let mut extended: List[Bytes] = list.with_capacity(list.len(keys))
+    for i in 0u64 .. list.len(keys) {
+        let mut q = clone(keys[i])
+        if i % 4 != 0 {
+            list.append(mut q, b"/more")
+        }
+        list.push(mut extended, take q)
+    }
+    Ok(Data(keys: take keys, extended: take extended, queries: take queries, ops: take ops))
+}
+
+fn number(id: u64) -> u64 {
+    id
+}
+
+fn text(id: u64) -> String {
+    "\(id:08d)"
+}
+
+fn text_word(s: String) -> u64 {
+    let raw = string.as_bytes(s)
+    assert(list.len(raw) == 8)
+    list.word_le(raw, 0)
+}
+
+fn build[V](
+    mut tree: collections.radix.RadixTree[V],
+    keys: List[Bytes],
+    mut values: List[V],
+    word: fn(V) -> u64,
+    mut results: List[u64],
+) {
+    for key in keys {
+        let v = option.unwrap(list.pop(mut values))
+        let prev = match collections.radix.insert(mut tree, key, take v) {
+            Some(old) => word(old),
+            None => 0u64,
+        }
+        list.push(mut results, prev)
+    }
+}
+
+fn mixed[V](
+    mut tree: collections.radix.RadixTree[V],
+    data: Data,
+    mut values: List[V],
+    word: fn(V) -> u64,
+    mut results: List[u64],
+) {
+    for op in data.ops {
+        let i: u64 = int.widen(op >> 2)
+        let result = match op & 3 {
+            0 => {
+                let v = option.unwrap(list.pop(mut values))
+                match collections.radix.insert(mut tree, data.keys[i], take v) {
+                    Some(old) => word(old),
+                    None => 0u64,
+                }
+            },
+            1 => match collections.radix.get(tree, data.keys[i]) {
+                Some(v) => word(v),
+                None => 0u64,
+            },
+            2 => match collections.radix.longest_prefix(tree, data.extended[i]) {
+                Some((n, v)) => {
+                    list.push(mut results, n)
+                    word(v)
+                },
+                None => {
+                    list.push(mut results, 0u64)
+                    0u64
+                },
+            },
+            _ => match collections.radix.remove(mut tree, data.keys[i]) {
+                Some(old) => word(old),
+                None => 0u64,
+            },
+        }
+        list.push(mut results, result)
+    }
+}
+
+fn scan[V](
+    tree: collections.radix.RadixTree[V],
+    prefix: Bytes,
+    limit: u64,
+    word: fn(V) -> u64,
+    mut results: List[u64],
+) {
+    let count = collections.radix.prefix_values(
+        tree,
+        prefix,
+        limit,
+        scoped fn(v: V) -> bool {
+            list.push(mut results, word(v))
+            true
+        },
+    )
+    list.push(mut results, count)
+}
+
+fn verify(d: Dir, path: String, results: List[u64]) -> Result[u64, String] waits {
+    let expected = read(d, "\(path).expected")?
+    if list.len(expected) != 8 * list.len(results) {
+        return Error("\(path) wrong result length")
+    }
+    let mut hash = 0u64
+    for i in 0u64 .. list.len(results) {
+        let want: u64 = list.word_le(expected, i * 8)
+        let got = results[i]
+        if got != want {
+            return Error("\(path) word \(i) got \(got) expected \(want)")
+        }
+        hash = int.wrapping_add(int.wrapping_mul(hash, 31), got)
+    }
+    Ok(hash)
+}
+
+fn run[V](
+    data: Data,
+    root: String,
+    phase: String,
+    make: fn(u64) -> V,
+    word: fn(V) -> u64,
+    d: Dir,
+    dir: Option[String],
+    c: Clock,
+    out: Stdout,
+) -> Result[(), String] waits {
+    let mut tree: collections.radix.RadixTree[V] = collections.radix.new()
+    let n = list.len(data.keys)
+    let mut values: List[V] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        list.push(mut values, make(n - i))
+    }
+    let mut results: List[u64] = list.with_capacity(4000000)
+    if phase != "build" {
+        build(mut tree, data.keys, mut values, word, mut results)
+        list.clear(mut results)
+    }
+    if phase == "mixed" {
+        for j in 0u64 .. list.len(data.ops) {
+            let i = list.len(data.ops) - j - 1
+            if (data.ops[i] & 3) == 0 {
+                list.push(mut values, make(n + i + 1))
+            }
+        }
+    }
+    let units = match phase {
+        "build" => n,
+        "mixed" => list.len(data.ops),
+        _ => list.len(data.queries),
+    }
+    let cap = if phase == "stop16" {
+        16u64
+    } else {
+        n
+    }
+    perf_ctl(d, dir, "enable\n")?
+    let start = host.mono_ns(c)
+    match phase {
+        "build" => build(mut tree, data.keys, mut values, word, mut results),
+        "mixed" => mixed(mut tree, data, mut values, word, mut results),
+        "full" | "stop16" => {
+            for q in data.queries {
+                scan(tree, q, cap, word, mut results)
+            }
+        },
+        _ => return Error("bad phase"),
+    }
+    let ns = host.mono_ns(c) - start
+    perf_ctl(d, dir, "disable\n")?
+    list.push(mut results, collections.radix.len(tree))
+    let words = list.len(results)
+    let mut digest = verify(d, "\(root)-\(phase)", results)?
+    if phase == "build" || phase == "mixed" {
+        list.clear(mut results)
+        scan(tree, b"", n, word, mut results)
+        for key in data.keys {
+            let v = match collections.radix.get(tree, key) {
+                Some(item) => word(item),
+                None => 0u64,
+            }
+            list.push(mut results, v)
+        }
+        for q in data.queries {
+            list.push(mut results, collections.radix.prefix_count(tree, q))
+        }
+        let state = if phase == "build" {
+            "built"
+        } else {
+            "updated"
+        }
+        digest = int.wrapping_add(
+            int.wrapping_mul(digest, 31),
+            verify(d, "\(root)-\(state)", results)?,
+        )
+    }
+    stdout.write(
+        out, "{\"ops\":\(units),\"words\":\(words),\"digest\":\"\(digest:016x)\",\"kernel_ns\":\(ns)}\n",
+    )
+        ?=> |_| "stdout"
+    Ok(())
+}
+
+pub fn main(argv: Args, d: Dir, c: Clock, out: Stdout) -> Result[(), String] waits {
+    let mode = word_at(argv, 0)
+    let profile = word_at(argv, 1)
+    let kind = word_at(argv, 2)
+    let root = "\(profile)-\(kind)"
+    let dir = counted(d, argv, 3)
+    let data = load(d, profile)?
+    for phase in ["build", "mixed", "full", "stop16"] {
+        if mode == "audit" || mode == phase {
+            match kind {
+                "u64" => run(data, root, phase, number, number, d, dir, c, out)?,
+                "string" => run(data, root, phase, text, text_word, d, dir, c, out)?,
+                _ => return Error("bad kind"),
+            }
+            if mode != "audit" {
+                return Ok(())
+            }
+        }
+    }
+    if mode == "audit" {
+        Ok(())
+    } else {
+        Error("bad phase")
+    }
+}
