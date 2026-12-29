@@ -2,7 +2,7 @@
 
 Run `bash hirsel-perf/run --rows flex-layout` in the portable bundle. Setup needs
 G++ with C++20, GNU Make, cmp and OpenSSL development headers. The engines
-are the retained [UI solver](https://github.com/hirsel-lang/ui/tree/afeee5d30d76184393c79c42fa3c94a0f41136fb/ui_core)
+are the retained [UI solver](https://github.com/hirsel-lang/ui/tree/349f8e5bd4bc7d2c79f0dd624891821ba9df8772/ui_core)
 and [Yoga](https://github.com/facebook/yoga/tree/d2023f775376c1e8bf7895983a0f2d34052d22c1)
 ([MIT](third_party/yoga/LICENSE)). The driver calls `YGNodeCalculateLayout`
 with LTR direction and scale 1. Both execute on one x86-64 thread. Hirsel
@@ -25,9 +25,11 @@ The narrow case wraps and shrinks the middle leaf.
 | resize-64 | 193 | 1024 | 1566, 1538 |
 
 Full runs prebuild a separate unmeasured tree for every call. Resize runs
-prime one tree at the narrow width, then alternate wide and narrow. Both
-check the root width on every call. Construction, priming, hashing and output
-are outside the counter and clock window. There is no text or rendering.
+prime one tree at the narrow width, then alternate wide and narrow. The
+Hirsel driver marks a changed root width dirty, measures the root and calls
+`layout_tree`. Both check the root width on every call. Construction,
+priming, hashing and output are outside the counter and clock window. There
+is no text or rendering.
 
 Setup passes a count of two to request the complete output for both widths.
 It compares the engines and the two modes byte for byte before sampling.
