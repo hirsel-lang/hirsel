@@ -32,8 +32,13 @@ The portable profiler removes `--perf-fifo` and its two paths. In this mode
 the program repeats the same batch for 1.8 seconds to collect samples.
 Profiles cover the full process, including setup for each maintenance pass.
 
-`package/vector.hpkg` is packed from `hirsel-lang/vector` at
-`4bb161e2925e8da877a215acc2053aa42e17c96a`. The [peer build](../../ann/Makefile)
+The portable runner uses [its own workspace pin](package/workspace.hdata).
+It loads `package/vector.hpkg`, packed from `hirsel-lang/vector` 1.0.6 at
+`0aba9e1dbec18087f818111aeb9aa4bcae11eedd`. The same consumer inherits the
+vector root required by hybrid-search when built in the repository's
+[perf workspace](../../../hirsel.hdata).
+
+The [peer build](../../ann/Makefile)
 uses the three upstream headers and Apache 2.0 license from
 [`USearch v2.26.6`](https://github.com/unum-cloud/usearch/tree/v2.26.6)
 in `../../ann/third_party/usearch`. The shared peer cache keys the binary
