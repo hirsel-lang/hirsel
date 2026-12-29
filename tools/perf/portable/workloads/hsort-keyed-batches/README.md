@@ -4,7 +4,7 @@ Sub-128-row field-2 keyed TSV batch sorting in pure Hirsel (`hirsel.ai/sort.sort
 
 ## Pinned Sources & Toolchains
 
-- **Hirsel subject:** `hirsel-lang/htools` commit `835fa187b24e686bdb00ae2b7ccaab2cea45e0f6`, `packages/sort/sort.hirsel` (`sha256: 334b094e21853b6051edfdf8367cdfcbf9a073113d6c781c3708ff1db0a3b914`), vendored verbatim at `hirsel/sort.hirsel` with zero external dependencies beyond `std@1`. For these small batches, `field_run` records the field boundaries from `key_bounds` once per row. The comparator passed to `sort_slice` reads those bounds on prefix ties.
+- **Hirsel subject:** `hirsel-lang/htools` commit `2651fba502c0c14d1aabcf46d2ff4c39da60fa4a`, `packages/sort/sort.hirsel` (`sha256: 065460f93b8dd79821842ca948d1b42eeb7ed33951626fb6e87a51f1b750595c`), vendored verbatim at `hirsel/sort.hirsel` with zero external dependencies beyond `std@1`. For sub-128-row keyed inputs up to 65,535 bytes (`!numeric`, non-full-line keys), `small_field_sorted` packs each row into a stack-resident `Inline[SmallFieldRow, 128]` via a single-pass SIMD scanner (`scan_small_field2` / `scan_small_sep`), sorts on pure 64-bit pre-flipped big-endian prefix keys (`sort_by_key_small`) with zero closure calls, refines only equal-key runs in 8-byte word chunks (`refine_small_run` / `sort_full_line_ties_at`), and renders directly to the output buffer.
 - **Rust peer:** `peer.rs` built with `rustc --edition 2021 -C opt-level=3 -C lto=fat -C codegen-units=1 -C target-cpu=x86-64-v3` (target spec `rustc 1.94.0` `4a4ef493e3a1488c6e321570238084b38948f6db`; baseline measured on the benchmark host with installed `rustc 1.93.1 (01f6ddf75 2026-02-11)` and cached at `$HOME/.cache/hirsel-bench-peers/hsort-keyed-batches`).
 - **Build flags:** Both Hirsel (`--release --frozen --target-cpu x86-64-v3`) and Rust (`-C opt-level=3 -C lto=fat -C codegen-units=1 -C target-cpu=x86-64-v3`) target matched `x86-64-v3`.
 
@@ -32,11 +32,28 @@ Sort options for all cases: field 2 only (`first = 2`, `last = 2`, `separator = 
 - 64 direct per-batch `LC_ALL=C sort -t $'\t' -k2,2` (and `-r`) byte comparisons covering all 8 profiles × 4 sizes × 2 directions.
 - `hirsel test --no-cache tools/perf/portable/workloads/hsort-keyed-batches/hirsel`: 5 unit/law tests including independent batch-boundary, order, and multiplicity checks.
 
-## Timed Protocol & Baseline P-Core Results
+## Timed Protocol & Results
 
-The table and profiles below describe the original `dd997275` baseline, before field boundaries were cached.
+Single process per engine, pinned to a single core (`taskset -c <cpu> setarch x86_64 -R`), `perf stat --delay=-1 --control=fifo` windowing preloaded batches (timing row construction, prefix extraction, sorting, and LF-terminated byte rendering together; excluding startup, corpus generation, and oracle checks).
 
-Single process per engine, pinned to a single P-core (`taskset -c 2 setarch x86_64 -R`), `perf stat --delay=-1 --control=fifo` windowing preloaded batches (timing row construction, prefix extraction, comparison sort, and LF-terminated byte rendering together; excluding startup, corpus generation, and oracle checks).
+### Current Pinned Subject (`2651fba502`, `pairs=5` ABAB)
+
+Measured on benchmark host 2 (AMD EPYC 7401P, pinned CPU 14, 100.00% counter scaling across all runs; compiler-kit `1af6fe6e6c1e`, `rustc 1.99.0 (b940084d7 2026-09-28)`, matched `x86-64-v3`; 5 alternating ABAB pairs + 1 warmup per engine):
+
+| Row | Hirsel ins/r | Rust ins/r | Insn Ratio | Hirsel cyc/r | Rust cyc/r | Cycle Ratio | Hirsel ns/r | Rust ns/r | Wall Ratio | Hirsel bmiss/r | Rust bmiss/r |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `rows8-asc` | 410.8 | 849.7 | 0.483× | 227.9 | 407.6 | 0.559× | 192.4 | 343.6 | 0.560× | 3.30 | 5.30 |
+| `rows8-rev` | 413.7 | 861.6 | 0.480× | 227.0 | 410.4 | 0.553× | 191.8 | 346.4 | 0.554× | 3.27 | 5.26 |
+| `rows32-asc` | 395.9 | 1,327.3 | 0.298× | 212.9 | 567.5 | 0.375× | 180.0 | 478.7 | 0.376× | 3.73 | 6.24 |
+| `rows32-rev` | 396.9 | 1,370.6 | 0.290× | 211.5 | 581.3 | 0.364× | 178.7 | 491.1 | 0.364× | 3.69 | 6.35 |
+| `rows96-asc` | 399.5 | 1,745.3 | 0.229× | 204.0 | 704.5 | 0.290× | 173.4 | 595.4 | 0.291× | 3.84 | 6.73 |
+| `rows96-rev` | 402.9 | 1,759.8 | 0.229× | 205.1 | 711.4 | 0.288× | 173.8 | 602.5 | 0.288× | 3.86 | 6.78 |
+| `rows127-asc` | 403.0 | 1,852.3 | 0.218× | 204.3 | 739.5 | 0.276× | 173.1 | 626.0 | 0.277× | 3.87 | 6.80 |
+| `rows127-rev` | 406.6 | 1,868.0 | 0.218× | 204.4 | 746.1 | 0.274× | 172.7 | 630.3 | 0.274× | 3.90 | 6.86 |
+
+### Historical Admission Baseline (`dd997275`)
+
+The table and profiles below describe the original `dd997275` baseline, before field boundaries were cached or the stack-backed small-batch fast path was introduced.
 
 Measured on the benchmark host (13th Gen Intel Core i9-13900, P-core 2, `cpu_atom` `<not counted>` on all 16 runs; `rustc 1.93.1`):
 
