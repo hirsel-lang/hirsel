@@ -1,0 +1,805 @@
+// Differential llvm-mca parser, auto-clusterer, and JSON/Markdown report renderer.
+
+pub const GAP_RATIO_THRESHOLD: f64 = 1.25
+
+pub type McaMetrics: codec + send {
+    uops: f64,
+    rthroughput: f64,
+    cycles: f64,
+    instructions: f64,
+    ipc: f64,
+    top_port: String,
+    top_port_pressure: f64,
+}
+
+pub type KernelSide: codec + send {
+    func_name: String,
+    is_loop: bool,
+    filtered_cold_insns: u64,
+    metrics: McaMetrics,
+    counts: mca_extract.StaticCounts,
+}
+
+pub type KernelEntry: codec + send {
+    id: String,
+    source: String,
+    category: String,
+    arch: String,
+    mcpu: String,
+    status: String,
+    note: String,
+    hirsel: Option[KernelSide],
+    c_twin: Option[KernelSide],
+    uops_ratio: f64,
+    rthroughput_ratio: f64,
+    cycles_ratio: f64,
+    is_gap: bool,
+    cluster: String,
+    secondary_tags: List[String],
+    evidence: String,
+    apple_m2_uops_ratio: Option[f64],
+    apple_m2_rthroughput_ratio: Option[f64],
+}
+
+pub type ClusterSummary: codec {
+    cluster: String,
+    count: u64,
+    median_uops_ratio: f64,
+    max_uops_ratio: f64,
+    median_rthroughput_ratio: f64,
+    max_rthroughput_ratio: f64,
+    top_kernels: List[String],
+}
+
+pub type TargetSummary: codec {
+    arch: String,
+    mcpu: String,
+    total: u64,
+    analyzed: u64,
+    gaps: u64,
+    skipped: u64,
+    c_unsupported: u64,
+    errors: u64,
+    median_uops_ratio: f64,
+    median_rthroughput_ratio: f64,
+    clusters: List[ClusterSummary],
+}
+
+pub type McaReport: codec {
+    schema_version: u64,
+    kit: String,
+    cc: String,
+    wall_ms: u64,
+    total_kernels: u64,
+    vein_kernels: u64,
+    seed_kernels: u64,
+    targets: List[TargetSummary],
+    combined_clusters: List[ClusterSummary],
+    entries: List[KernelEntry],
+}
+
+// ---- llvm-mca --json Parser ---------------------------------------------------------------
+
+fn clean_resource_name(raw: String) -> String {
+    let bs = string.as_bytes(raw)
+    let mut out_bytes: Bytes = list.new()
+    for b in bs {
+        // Strip NUL and control characters (e.g. Neoverse-N2 emits `"N2UnitB.\u0000"`)
+        if b >= 32u8 && b <= 126u8 {
+            list.push(mut out_bytes, b)
+        }
+    }
+    let s = match string.from_utf8(out_bytes) {
+        Ok(v) => v,
+        Error(_) => string.from("unknown"),
+    }
+    let trimmed = string.trim(s)
+    match string.strip_suffix(trimmed, ".") {
+        Some(no_dot) => string.from(no_dot),
+        None => string.from(trimmed),
+    }
+}
+
+/// Parses `llvm-mca --json --instruction-info=false` stdout into per-iteration metrics and top
+/// bottleneck execution port/resource pressure.
+pub fn parse_mca_json(raw_json: String) -> Result[McaMetrics, String] {
+    region r {
+        let doc = std.json.parse(r, string.trim(raw_json))
+            ?=> |_| string.from("llvm-mca output is not valid JSON")
+        let Some(regions) = std.json.pointer(doc, "/CodeRegions") else {
+            return Error(string.from("llvm-mca JSON missing /CodeRegions"))
+        }
+        let Some(reg0) = std.json.array_get(regions, 0u64) else {
+            return Error(string.from("llvm-mca JSON /CodeRegions is empty"))
+        }
+        let summary = std.json.object_field(reg0, "SummaryView")
+            ?=> |_| string.from("llvm-mca JSON missing SummaryView")
+        let iterations = result.unwrap_or(std.json.u64_field(summary, "Iterations"), 100u64)
+        let iters_f: f64 = if iterations == 0u64 { 1.0 } else { float.from_int(iterations) }
+        let total_uops = std.json.f64_field(summary, "TotaluOps")
+            ?=> |_| string.from("llvm-mca JSON missing TotaluOps")
+        let total_cycles = std.json.f64_field(summary, "TotalCycles")
+            ?=> |_| string.from("llvm-mca JSON missing TotalCycles")
+        let total_insns = std.json.f64_field(summary, "Instructions")
+            ?=> |_| string.from("llvm-mca JSON missing Instructions")
+        let rthroughput = std.json.f64_field(summary, "BlockRThroughput")
+            ?=> |_| string.from("llvm-mca JSON missing BlockRThroughput")
+        let ipc = result.unwrap_or(std.json.f64_field(summary, "IPC"), 0.0)
+        // Collect TargetInfo.Resources
+        let mut res_names: List[String] = list.new()
+        if let Some(res_arr) = std.json.pointer(doc, "/TargetInfo/Resources") {
+            let n_res = option.unwrap_or(std.json.array_len(res_arr), 0u64)
+            for i in 0u64 .. n_res {
+                if let Some(item) = std.json.array_get(res_arr, i) {
+                    let name = match std.json.as_text(item) {
+                        Some(t) => clean_resource_name(string.from(t)),
+                        None => "res_\(i)",
+                    }
+                    list.push(mut res_names, take name)
+                }
+            }
+        }
+        // Aggregate per-iteration pressure entries have InstructionIndex == len(Instructions)
+        let block_insn_len = match std.json.field(reg0, "Instructions") {
+            Some(arr) => option.unwrap_or(std.json.array_len(arr), 0u64),
+            None => 0u64,
+        }
+        let mut top_port = string.from("none")
+        let mut top_pressure: f64 = 0.0
+        if let Ok(rpv) = std.json.object_field(reg0, "ResourcePressureView") {
+            if let Ok(rpi) = std.json.array_field(rpv, "ResourcePressureInfo") {
+                let n_rp = option.unwrap_or(std.json.array_len(rpi), 0u64)
+                for i in 0u64 .. n_rp {
+                    if let Some(entry) = std.json.array_get(rpi, i) {
+                        let inst_idx = result.unwrap_or(std.json.u64_field(entry, "InstructionIndex"), 0u64)
+                        if inst_idx != block_insn_len {
+                            continue
+                        }
+                        let res_idx = result.unwrap_or(std.json.u64_field(entry, "ResourceIndex"), 0u64)
+                        let usage = result.unwrap_or(std.json.f64_field(entry, "ResourceUsage"), 0.0)
+                        if usage > top_pressure {
+                            top_pressure = usage
+                            top_port = if res_idx < list.len(res_names) {
+                                clone(res_names[res_idx])
+                            } else {
+                                "res_\(res_idx)"
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(McaMetrics(
+            uops: total_uops / iters_f,
+            rthroughput: rthroughput,
+            cycles: total_cycles / iters_f,
+            instructions: total_insns / iters_f,
+            ipc: ipc,
+            top_port: take top_port,
+            top_port_pressure: top_pressure,
+        ))
+    }
+}
+
+// ---- Auto-Clustering (>1.25x Gap) ---------------------------------------------------------
+
+pub fn safe_ratio(num: f64, den: f64) -> f64 {
+    if den <= 0.000001 {
+        if num <= 0.000001 { 1.0 } else { 99.0 }
+    } else {
+        num / den
+    }
+}
+
+fn push_diff_note(mut parts: List[String], label: String, h: u64, c: u64) {
+    if h > c {
+        list.push(mut parts, "\(label) +\(h - c) (\(h) vs \(c))")
+    } else if c > h {
+        list.push(mut parts, "\(label) -\(c - h) (\(h) vs \(c))")
+    }
+}
+
+fn join_with(items: List[String], sep: String) -> String {
+    let mut out = string.new()
+    for i in 0u64 .. list.len(items) {
+        if i > 0u64 {
+            string.push(mut out, sep)
+        }
+        string.push(mut out, items[i])
+    }
+    out
+}
+
+/// Classifies a Hirsel vs C differential kernel pair into a primary gap cluster, secondary tags,
+/// and human-readable diff evidence.
+pub fn classify_gap(
+    h: KernelSide,
+    c: KernelSide,
+) -> (bool, String, List[String], String) {
+    let uops_ratio = safe_ratio(h.metrics.uops, c.metrics.uops)
+    let rtp_ratio = safe_ratio(h.metrics.rthroughput, c.metrics.rthroughput)
+    let is_gap = uops_ratio > GAP_RATIO_THRESHOLD || rtp_ratio > GAP_RATIO_THRESHOLD
+    let hc = view h.counts
+    let cc = view c.counts
+    let mut notes: List[String] = list.new()
+    if hc.runtime_calls != cc.runtime_calls {
+        push_diff_note(mut notes, string.from("runtime_calls"), hc.runtime_calls, cc.runtime_calls)
+    } else if hc.calls != cc.calls {
+        push_diff_note(mut notes, string.from("calls"), hc.calls, cc.calls)
+    }
+    if cc.simd_ops > 0u64 || hc.simd_ops > 0u64 {
+        if hc.simd_ops != cc.simd_ops {
+            push_diff_note(mut notes, string.from("simd_ops"), hc.simd_ops, cc.simd_ops)
+        }
+    }
+    if hc.spills_reloads != cc.spills_reloads {
+        push_diff_note(mut notes, string.from("spills_reloads"), hc.spills_reloads, cc.spills_reloads)
+    }
+    if hc.branches != cc.branches {
+        push_diff_note(mut notes, string.from("branches"), hc.branches, cc.branches)
+    }
+    if hc.isel_special_ops != cc.isel_special_ops {
+        push_diff_note(mut notes, string.from("isel_ops"), hc.isel_special_ops, cc.isel_special_ops)
+    }
+    if hc.div_ops != cc.div_ops {
+        push_diff_note(mut notes, string.from("div_ops"), hc.div_ops, cc.div_ops)
+    }
+    if hc.moves_addressing > cc.moves_addressing + 2u64 {
+        push_diff_note(mut notes, string.from("moves_addr"), hc.moves_addressing, cc.moves_addressing)
+    }
+    if list.is_empty(notes) {
+        list.push(mut notes, "insns \(hc.insns) vs \(cc.insns), port \(h.metrics.top_port)")
+    }
+    let evidence = join_with(notes, string.from(", "))
+    if !is_gap {
+        return (false, string.from("parity"), list.new(), evidence)
+    }
+    // Evaluate all matching signature predicates
+    let has_runtime = hc.runtime_calls > cc.runtime_calls || hc.calls > cc.calls
+    let has_scalarized = cc.simd_ops >= 2u64 && hc.simd_ops * 2u64 < cc.simd_ops
+    let spill_delta = if hc.spills_reloads > cc.spills_reloads { hc.spills_reloads - cc.spills_reloads } else { 0u64 }
+    let has_spills = spill_delta >= 2u64
+    let has_bounds = hc.branches > cc.branches
+    let has_missing_isel = cc.isel_special_ops > hc.isel_special_ops || hc.div_ops > cc.div_ops
+    let has_pro_epi = hc.prologue_epilogue > cc.prologue_epilogue + 1u64
+    let has_moves = hc.moves_addressing > cc.moves_addressing + 2u64
+
+    let mut matched: List[String] = list.new()
+    if has_runtime {
+        list.push(mut matched, string.from("runtime_calls"))
+    }
+    if has_scalarized {
+        list.push(mut matched, string.from("scalarized_simd"))
+    }
+    if has_spills {
+        list.push(mut matched, string.from("extra_spills_reloads"))
+    }
+    if has_bounds {
+        list.push(mut matched, string.from("extra_bounds_jumps"))
+    }
+    if has_missing_isel {
+        list.push(mut matched, string.from("missing_isel"))
+    }
+    if has_pro_epi {
+        list.push(mut matched, string.from("prologue_epilogue_overhead"))
+    }
+    if has_moves {
+        list.push(mut matched, string.from("extra_moves_addressing"))
+    }
+    if list.is_empty(matched) {
+        return (true, string.from("unclustered"), list.new(), evidence)
+    }
+    let primary = clone(matched[0u64])
+    let mut secondary: List[String] = list.new()
+    for i in 1u64 .. list.len(matched) {
+        list.push(mut secondary, clone(matched[i]))
+    }
+    (true, primary, secondary, evidence)
+}
+
+pub fn build_entry(
+    id: String,
+    source: String,
+    category: String,
+    arch: String,
+    mcpu: String,
+    h: KernelSide,
+    c: KernelSide,
+    apple_m2_uops_ratio: Option[f64],
+    apple_m2_rthroughput_ratio: Option[f64],
+) -> KernelEntry {
+    let uops_ratio = safe_ratio(h.metrics.uops, c.metrics.uops)
+    let rtp_ratio = safe_ratio(h.metrics.rthroughput, c.metrics.rthroughput)
+    let cyc_ratio = safe_ratio(h.metrics.cycles, c.metrics.cycles)
+    let (is_gap, cluster, secondary, evidence) = classify_gap(clone(h), clone(c))
+    KernelEntry(
+        id: clone(id),
+        source: clone(source),
+        category: clone(category),
+        arch: clone(arch),
+        mcpu: clone(mcpu),
+        status: string.from("ok"),
+        note: string.new(),
+        hirsel: Some(clone(h)),
+        c_twin: Some(clone(c)),
+        uops_ratio: uops_ratio,
+        rthroughput_ratio: rtp_ratio,
+        cycles_ratio: cyc_ratio,
+        is_gap: is_gap,
+        cluster: cluster,
+        secondary_tags: secondary,
+        evidence: evidence,
+        apple_m2_uops_ratio: apple_m2_uops_ratio,
+        apple_m2_rthroughput_ratio: apple_m2_rthroughput_ratio,
+    )
+}
+
+pub fn skipped_entry(
+    id: String,
+    source: String,
+    category: String,
+    arch: String,
+    mcpu: String,
+    status: String,
+    note: String,
+) -> KernelEntry {
+    KernelEntry(
+        id: clone(id),
+        source: clone(source),
+        category: clone(category),
+        arch: clone(arch),
+        mcpu: clone(mcpu),
+        status: clone(status),
+        note: clone(note),
+        hirsel: None,
+        c_twin: None,
+        uops_ratio: 0.0,
+        rthroughput_ratio: 0.0,
+        cycles_ratio: 0.0,
+        is_gap: false,
+        cluster: string.from("skipped"),
+        secondary_tags: list.new(),
+        evidence: string.new(),
+        apple_m2_uops_ratio: None,
+        apple_m2_rthroughput_ratio: None,
+    )
+}
+
+// ---- Aggregation & Ranking ----------------------------------------------------------------
+
+fn by_f64(a: f64, b: f64) -> Order {
+    if a < b {
+        Less
+    } else if a > b {
+        Greater
+    } else {
+        Equal
+    }
+}
+
+fn median_f64(raw: List[f64]) -> f64 {
+    let mut xs = clone(raw)
+    let n = list.len(xs)
+    if n == 0u64 {
+        return 0.0
+    }
+    list.sort(mut xs, by_f64)
+    let mid = n / 2u64
+    if n % 2u64 == 1u64 {
+        xs[mid]
+    } else {
+        (xs[mid - 1u64] + xs[mid]) / 2.0
+    }
+}
+
+fn max_f64(xs: List[f64]) -> f64 {
+    let mut best: f64 = 0.0
+    for x in xs {
+        if x > best {
+            best = x
+        }
+    }
+    best
+}
+
+fn entry_severity(e: KernelEntry) -> f64 {
+    if e.rthroughput_ratio > e.uops_ratio {
+        e.rthroughput_ratio
+    } else {
+        e.uops_ratio
+    }
+}
+
+fn by_entry_severity_desc(a: KernelEntry, b: KernelEntry) -> Order {
+    let sa = entry_severity(a)
+    let sb = entry_severity(b)
+    if sa > sb {
+        Less
+    } else if sa < sb {
+        Greater
+    } else if a.id < b.id {
+        Less
+    } else if a.id > b.id {
+        Greater
+    } else {
+        Equal
+    }
+}
+
+fn by_cluster_rank(a: ClusterSummary, b: ClusterSummary) -> Order {
+    if a.count > b.count {
+        Less
+    } else if a.count < b.count {
+        Greater
+    } else if a.median_rthroughput_ratio > b.median_rthroughput_ratio {
+        Less
+    } else if a.median_rthroughput_ratio < b.median_rthroughput_ratio {
+        Greater
+    } else if a.cluster < b.cluster {
+        Less
+    } else if a.cluster > b.cluster {
+        Greater
+    } else {
+        Equal
+    }
+}
+
+fn summarize_clusters(entries: List[KernelEntry]) -> List[ClusterSummary] {
+    let mut buckets: Map[String, List[KernelEntry]] = map.new()
+    for e in entries {
+        if e.status != "ok" || !e.is_gap {
+            continue
+        }
+        let mut cur = match map.get(buckets, e.cluster) {
+            Some(existing) => clone(existing),
+            None => list.new(),
+        }
+        list.push(mut cur, clone(e))
+        map.insert(mut buckets, clone(e.cluster), take cur)
+    }
+    let mut out: List[ClusterSummary] = list.new()
+    for (name, raw_items) in buckets {
+        let mut items = clone(raw_items)
+        list.sort(mut items, by_entry_severity_desc)
+        let mut uops_r: List[f64] = list.new()
+        let mut rtp_r: List[f64] = list.new()
+        let mut top: List[String] = list.new()
+        for i in 0u64 .. list.len(items) {
+            list.push(mut uops_r, items[i].uops_ratio)
+            list.push(mut rtp_r, items[i].rthroughput_ratio)
+            if i < 5u64 {
+                list.push(mut top, "\(items[i].id)[\(items[i].arch)]")
+            }
+        }
+        list.push(
+            mut out,
+            ClusterSummary(
+                cluster: clone(name),
+                count: list.len(items),
+                median_uops_ratio: median_f64(uops_r),
+                max_uops_ratio: max_f64(uops_r),
+                median_rthroughput_ratio: median_f64(rtp_r),
+                max_rthroughput_ratio: max_f64(rtp_r),
+                top_kernels: take top,
+            ),
+        )
+    }
+    list.sort(mut out, by_cluster_rank)
+    out
+}
+
+pub fn build_report(
+    kit: String,
+    cc: String,
+    wall_ms: u64,
+    vein_kernels: u64,
+    seed_kernels: u64,
+    raw_entries: List[KernelEntry],
+) -> McaReport {
+    let mut entries = clone(raw_entries)
+    list.sort(mut entries, by_entry_severity_desc)
+    // Discover distinct (arch, mcpu) pairs in deterministic order
+    let mut arch_order: List[(String, String)] = list.new()
+    for e in entries {
+        let pair = (clone(e.arch), clone(e.mcpu))
+        if !list.contains(arch_order, pair) {
+            list.push(mut arch_order, take pair)
+        }
+    }
+    let mut targets: List[TargetSummary] = list.new()
+    for (arch, mcpu) in arch_order {
+        let mut sub: List[KernelEntry] = list.new()
+        let mut analyzed = 0u64
+        let mut gaps = 0u64
+        let mut skipped = 0u64
+        let mut c_unsup = 0u64
+        let mut errs = 0u64
+        let mut uops_r: List[f64] = list.new()
+        let mut rtp_r: List[f64] = list.new()
+        for e in entries {
+            if e.arch != arch {
+                continue
+            }
+            list.push(mut sub, clone(e))
+            if e.status == "ok" {
+                analyzed += 1u64
+                if e.is_gap {
+                    gaps += 1u64
+                }
+                list.push(mut uops_r, e.uops_ratio)
+                list.push(mut rtp_r, e.rthroughput_ratio)
+            } else if e.status == "c_unsupported_on_arch" {
+                c_unsup += 1u64
+                skipped += 1u64
+            } else if e.status == "skipped" {
+                skipped += 1u64
+            } else {
+                errs += 1u64
+            }
+        }
+        list.push(
+            mut targets,
+            TargetSummary(
+                arch: clone(arch),
+                mcpu: clone(mcpu),
+                total: list.len(sub),
+                analyzed: analyzed,
+                gaps: gaps,
+                skipped: skipped,
+                c_unsupported: c_unsup,
+                errors: errs,
+                median_uops_ratio: median_f64(uops_r),
+                median_rthroughput_ratio: median_f64(rtp_r),
+                clusters: summarize_clusters(sub),
+            ),
+        )
+    }
+    let combined = summarize_clusters(entries)
+    McaReport(
+        schema_version: 1u64,
+        kit: clone(kit),
+        cc: clone(cc),
+        wall_ms: wall_ms,
+        total_kernels: vein_kernels + seed_kernels,
+        vein_kernels: vein_kernels,
+        seed_kernels: seed_kernels,
+        targets: take targets,
+        combined_clusters: combined,
+        entries: take entries,
+    )
+}
+
+// ---- Formatting Helpers -------------------------------------------------------------------
+
+fn fmt2(x: f64) -> String {
+    let mut out = string.new()
+    std.float.push_fixed64(mut out, x, 2u64)
+    out
+}
+
+fn fmt1(x: f64) -> String {
+    let mut out = string.new()
+    std.float.push_fixed64(mut out, x, 1u64)
+    out
+}
+
+// ---- JSON Renderer ------------------------------------------------------------------------
+
+fn write_counts(w: std.json.Writer, mut out: String, depth: u64, c: mca_extract.StaticCounts) {
+    std.json.object(w, mut out, depth, scoped fn(w2: std.json.Writer, mut o: String, mut it: std.json.Items) {
+        std.json.field_u64(w2, mut o, mut it, "insns", c.insns)
+        std.json.field_u64(w2, mut o, mut it, "spills_reloads", c.spills_reloads)
+        std.json.field_u64(w2, mut o, mut it, "branches", c.branches)
+        std.json.field_u64(w2, mut o, mut it, "calls", c.calls)
+        std.json.field_u64(w2, mut o, mut it, "runtime_calls", c.runtime_calls)
+        std.json.field_u64(w2, mut o, mut it, "simd_ops", c.simd_ops)
+        std.json.field_u64(w2, mut o, mut it, "isel_special_ops", c.isel_special_ops)
+        std.json.field_u64(w2, mut o, mut it, "div_ops", c.div_ops)
+        std.json.field_u64(w2, mut o, mut it, "moves_addressing", c.moves_addressing)
+        std.json.field_u64(w2, mut o, mut it, "prologue_epilogue", c.prologue_epilogue)
+    })
+}
+
+fn write_side(w: std.json.Writer, mut out: String, depth: u64, s: KernelSide) {
+    std.json.object(w, mut out, depth, scoped fn(w2: std.json.Writer, mut o: String, mut it: std.json.Items) {
+        std.json.field_string(w2, mut o, mut it, "func_name", s.func_name)
+        std.json.field_bool(w2, mut o, mut it, "is_loop", s.is_loop)
+        std.json.field_u64(w2, mut o, mut it, "filtered_cold_insns", s.filtered_cold_insns)
+        std.json.field_f64(w2, mut o, mut it, "uops", s.metrics.uops)
+        std.json.field_f64(w2, mut o, mut it, "rthroughput", s.metrics.rthroughput)
+        std.json.field_f64(w2, mut o, mut it, "cycles", s.metrics.cycles)
+        std.json.field_f64(w2, mut o, mut it, "instructions", s.metrics.instructions)
+        std.json.field_f64(w2, mut o, mut it, "ipc", s.metrics.ipc)
+        std.json.field_string(w2, mut o, mut it, "top_port", s.metrics.top_port)
+        std.json.field_f64(w2, mut o, mut it, "top_port_pressure", s.metrics.top_port_pressure)
+        std.json.write_member(w2, mut o, mut it, "counts")
+        write_counts(w2, mut o, depth + 1u64, s.counts)
+    })
+}
+
+fn write_cluster_summary(w: std.json.Writer, mut out: String, depth: u64, cs: ClusterSummary) {
+    std.json.object(w, mut out, depth, scoped fn(w2: std.json.Writer, mut o: String, mut it: std.json.Items) {
+        std.json.field_string(w2, mut o, mut it, "cluster", cs.cluster)
+        std.json.field_u64(w2, mut o, mut it, "count", cs.count)
+        std.json.field_f64(w2, mut o, mut it, "median_uops_ratio", cs.median_uops_ratio)
+        std.json.field_f64(w2, mut o, mut it, "max_uops_ratio", cs.max_uops_ratio)
+        std.json.field_f64(w2, mut o, mut it, "median_rthroughput_ratio", cs.median_rthroughput_ratio)
+        std.json.field_f64(w2, mut o, mut it, "max_rthroughput_ratio", cs.max_rthroughput_ratio)
+        std.json.write_member(w2, mut o, mut it, "top_kernels")
+        std.json.array(w2, mut o, depth + 1u64, scoped fn(w3: std.json.Writer, mut o3: String, mut it3: std.json.Items) {
+            for k in cs.top_kernels {
+                std.json.element(w3, mut o3, mut it3)
+                std.json.write_string_value(w3, mut o3, k)
+            }
+        })
+    })
+}
+
+pub fn render_json(report: McaReport) -> String {
+    let mut out = string.new()
+    std.json.write(mut out, true, scoped fn(w: std.json.Writer, mut o: String) {
+        std.json.object(w, mut o, 0u64, scoped fn(w2: std.json.Writer, mut o2: String, mut it: std.json.Items) {
+            std.json.field_u64(w2, mut o2, mut it, "schema_version", report.schema_version)
+            std.json.field_string(w2, mut o2, mut it, "kit", report.kit)
+            std.json.field_string(w2, mut o2, mut it, "cc", report.cc)
+            std.json.field_u64(w2, mut o2, mut it, "wall_ms", report.wall_ms)
+            std.json.field_f64(w2, mut o2, mut it, "gap_threshold", GAP_RATIO_THRESHOLD)
+            std.json.field_u64(w2, mut o2, mut it, "total_kernels", report.total_kernels)
+            std.json.field_u64(w2, mut o2, mut it, "vein_kernels", report.vein_kernels)
+            std.json.field_u64(w2, mut o2, mut it, "seed_kernels", report.seed_kernels)
+            std.json.write_member(w2, mut o2, mut it, "targets")
+            std.json.array(w2, mut o2, 1u64, scoped fn(w3: std.json.Writer, mut o3: String, mut it3: std.json.Items) {
+                for t in report.targets {
+                    std.json.element(w3, mut o3, mut it3)
+                    std.json.object(w3, mut o3, 2u64, scoped fn(w4: std.json.Writer, mut o4: String, mut it4: std.json.Items) {
+                        std.json.field_string(w4, mut o4, mut it4, "arch", t.arch)
+                        std.json.field_string(w4, mut o4, mut it4, "mcpu", t.mcpu)
+                        std.json.field_u64(w4, mut o4, mut it4, "total", t.total)
+                        std.json.field_u64(w4, mut o4, mut it4, "analyzed", t.analyzed)
+                        std.json.field_u64(w4, mut o4, mut it4, "gaps", t.gaps)
+                        std.json.field_u64(w4, mut o4, mut it4, "skipped", t.skipped)
+                        std.json.field_u64(w4, mut o4, mut it4, "c_unsupported", t.c_unsupported)
+                        std.json.field_u64(w4, mut o4, mut it4, "errors", t.errors)
+                        std.json.field_f64(w4, mut o4, mut it4, "median_uops_ratio", t.median_uops_ratio)
+                        std.json.field_f64(w4, mut o4, mut it4, "median_rthroughput_ratio", t.median_rthroughput_ratio)
+                        std.json.write_member(w4, mut o4, mut it4, "clusters")
+                        std.json.array(w4, mut o4, 3u64, scoped fn(w5: std.json.Writer, mut o5: String, mut it5: std.json.Items) {
+                            for cs in t.clusters {
+                                std.json.element(w5, mut o5, mut it5)
+                                write_cluster_summary(w5, mut o5, 4u64, cs)
+                            }
+                        })
+                    })
+                }
+            })
+            std.json.write_member(w2, mut o2, mut it, "combined_clusters")
+            std.json.array(w2, mut o2, 1u64, scoped fn(w3: std.json.Writer, mut o3: String, mut it3: std.json.Items) {
+                for cs in report.combined_clusters {
+                    std.json.element(w3, mut o3, mut it3)
+                    write_cluster_summary(w3, mut o3, 2u64, cs)
+                }
+            })
+            std.json.write_member(w2, mut o2, mut it, "kernels")
+            std.json.array(w2, mut o2, 1u64, scoped fn(w3: std.json.Writer, mut o3: String, mut it3: std.json.Items) {
+                for e in report.entries {
+                    std.json.element(w3, mut o3, mut it3)
+                    std.json.object(w3, mut o3, 2u64, scoped fn(w4: std.json.Writer, mut o4: String, mut it4: std.json.Items) {
+                        std.json.field_string(w4, mut o4, mut it4, "id", e.id)
+                        std.json.field_string(w4, mut o4, mut it4, "source", e.source)
+                        std.json.field_string(w4, mut o4, mut it4, "category", e.category)
+                        std.json.field_string(w4, mut o4, mut it4, "arch", e.arch)
+                        std.json.field_string(w4, mut o4, mut it4, "mcpu", e.mcpu)
+                        std.json.field_string(w4, mut o4, mut it4, "status", e.status)
+                        if !string.is_empty(e.note) {
+                            std.json.field_string(w4, mut o4, mut it4, "note", e.note)
+                        }
+                        if let Some(h) = e.hirsel {
+                            std.json.write_member(w4, mut o4, mut it4, "hirsel")
+                            write_side(w4, mut o4, 3u64, h)
+                        }
+                        if let Some(c) = e.c_twin {
+                            std.json.write_member(w4, mut o4, mut it4, "c_twin")
+                            write_side(w4, mut o4, 3u64, c)
+                        }
+                        std.json.field_f64(w4, mut o4, mut it4, "uops_ratio", e.uops_ratio)
+                        std.json.field_f64(w4, mut o4, mut it4, "rthroughput_ratio", e.rthroughput_ratio)
+                        std.json.field_f64(w4, mut o4, mut it4, "cycles_ratio", e.cycles_ratio)
+                        std.json.field_bool(w4, mut o4, mut it4, "is_gap", e.is_gap)
+                        std.json.field_string(w4, mut o4, mut it4, "cluster", e.cluster)
+                        std.json.write_member(w4, mut o4, mut it4, "secondary_tags")
+                        std.json.array(w4, mut o4, 3u64, scoped fn(w5: std.json.Writer, mut o5: String, mut it5: std.json.Items) {
+                            for tag in e.secondary_tags {
+                                std.json.element(w5, mut o5, mut it5)
+                                std.json.write_string_value(w5, mut o5, tag)
+                            }
+                        })
+                        std.json.field_string(w4, mut o4, mut it4, "evidence", e.evidence)
+                        if let Some(m2u) = e.apple_m2_uops_ratio {
+                            std.json.field_f64(w4, mut o4, mut it4, "apple_m2_uops_ratio", m2u)
+                        }
+                        if let Some(m2r) = e.apple_m2_rthroughput_ratio {
+                            std.json.field_f64(w4, mut o4, mut it4, "apple_m2_rthroughput_ratio", m2r)
+                        }
+                    })
+                }
+            })
+        })
+    })
+    string.push(mut out, "\n")
+    out
+}
+
+// ---- Markdown Renderer --------------------------------------------------------------------
+
+fn append_cluster_table(mut md: String, clusters: List[ClusterSummary]) {
+    if list.is_empty(clusters) {
+        string.push(mut md, "_No >1.25x gaps detected._\n\n")
+        return
+    }
+    string.push(mut md, "| Cluster | Gaps | Med uOps | Max uOps | Med RThr | Max RThr | Worst Kernels |\n")
+    string.push(mut md, "|---|---:|---:|---:|---:|---:|---|\n")
+    for cs in clusters {
+        let tops = join_with(cs.top_kernels, string.from(", "))
+        string.push(
+            mut md,
+            "| `\(cs.cluster)` | \(cs.count) | \(fmt2(cs.median_uops_ratio))x | \(fmt2(cs.max_uops_ratio))x | \(fmt2(cs.median_rthroughput_ratio))x | \(fmt2(cs.max_rthroughput_ratio))x | \(tops) |\n",
+        )
+    }
+    string.push(mut md, "\n")
+}
+
+pub fn render_markdown(report: McaReport) -> String {
+    let mut md = string.new()
+    let wall_f: f64 = float.from_int(report.wall_ms)
+    let wall_s = fmt2(wall_f / 1000.0)
+    string.push(mut md, "# Differential `llvm-mca` Micro-Kernel Gap Report\n\n")
+    string.push(
+        mut md,
+        "- **Kit:** `\(report.kit)`\n- **C Compiler:** `\(report.cc) -O3`\n- **Corpus:** \(report.total_kernels) kernels (\(report.vein_kernels) veins + \(report.seed_kernels) seeds)\n- **Gap Threshold:** `uops_ratio > 1.25x` OR `rthroughput_ratio > 1.25x`\n- **Total Sweep Wall Time:** \(wall_s)s\n\n",
+    )
+    string.push(mut md, "## Target Summary\n\n")
+    string.push(mut md, "| Target | CPU Model | Analyzed | >1.25x Gaps | Skipped (C unsup) | Errors | Med uOps Ratio | Med RThroughput Ratio |\n")
+    string.push(mut md, "|---|---|---:|---:|---:|---:|---:|---:|\n")
+    for t in report.targets {
+        string.push(
+            mut md,
+            "| `\(t.arch)` | `\(t.mcpu)` | \(t.analyzed)/\(t.total) | \(t.gaps) | \(t.skipped) (\(t.c_unsupported)) | \(t.errors) | \(fmt2(t.median_uops_ratio))x | \(fmt2(t.median_rthroughput_ratio))x |\n",
+        )
+    }
+    string.push(mut md, "\n## Combined Cross-ISA Cluster Ranking\n\n")
+    append_cluster_table(mut md, report.combined_clusters)
+
+    for t in report.targets {
+        string.push(mut md, "## Target: `\(t.arch)` (`\(t.mcpu)`)\n\n")
+        append_cluster_table(mut md, t.clusters)
+        // Top kernels per cluster (up to 5 per cluster)
+        for cs in t.clusters {
+            string.push(mut md, "### `\(t.arch)` / `\(cs.cluster)` (\(cs.count) gaps)\n\n")
+            string.push(mut md, "| Kernel | Src | uOps (H/C) | RThr (H/C) | Cycles (H/C) | IPC (H/C) | Bottleneck Port | Diff Evidence |\n")
+            string.push(mut md, "|---|---|---:|---:|---:|---:|---|---|\n")
+            let mut shown = 0u64
+            for e in report.entries {
+                if e.arch != t.arch || e.status != "ok" || !e.is_gap || e.cluster != cs.cluster {
+                    continue
+                }
+                if shown >= 8u64 {
+                    break
+                }
+                let (Some(h), Some(c)) = (e.hirsel, e.c_twin) else {
+                    continue
+                }
+                let m2_note = match e.apple_m2_rthroughput_ratio {
+                    Some(r) => " (M2: \(fmt2(r))x)",
+                    None => string.new(),
+                }
+                string.push(
+                    mut md,
+                    "| `\(e.id)` | \(e.source) | \(fmt2(e.uops_ratio))x (\(fmt1(h.metrics.uops))/\(fmt1(c.metrics.uops))) | \(fmt2(e.rthroughput_ratio))x (\(fmt2(h.metrics.rthroughput))/\(fmt2(c.metrics.rthroughput)))\(m2_note) | \(fmt2(e.cycles_ratio))x (\(fmt1(h.metrics.cycles))/\(fmt1(c.metrics.cycles))) | \(fmt2(h.metrics.ipc))/\(fmt2(c.metrics.ipc)) | `\(h.metrics.top_port)` | \(e.evidence) |\n",
+                )
+                shown += 1u64
+            }
+            string.push(mut md, "\n")
+        }
+    }
+    md
+}

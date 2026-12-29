@@ -1,0 +1,1451 @@
+// Pure-Hirsel hot-kernel/hot-loop disassembly extractor, cold-stub filter, llvm-mca asm sanitizer,
+// and static instruction-feature analyzer for x86-64 (AT&T) and AArch64.
+
+pub type Arch: codec + key = X86_64 | Aarch64
+
+pub type Insn: key {
+    addr: u64,
+    mnemonic: String,
+    operands: String,
+    reloc: Option[String],
+}
+
+pub type FuncBlock: key {
+    name: String,
+    start: u64,
+    end: u64,
+    insns: List[Insn],
+}
+
+pub type StaticCounts: codec + key + send {
+    insns: u64,
+    spills_reloads: u64,
+    branches: u64,
+    calls: u64,
+    runtime_calls: u64,
+    simd_ops: u64,
+    isel_special_ops: u64,
+    div_ops: u64,
+    moves_addressing: u64,
+    prologue_epilogue: u64,
+}
+
+pub type ExtractedKernel: key {
+    func_name: String,
+    is_loop: bool,
+    asm: String,
+    counts: StaticCounts,
+    raw_insn_count: u64,
+    filtered_cold_insns: u64,
+}
+
+pub fn empty_counts() -> StaticCounts {
+    StaticCounts(
+        insns: 0u64,
+        spills_reloads: 0u64,
+        branches: 0u64,
+        calls: 0u64,
+        runtime_calls: 0u64,
+        simd_ops: 0u64,
+        isel_special_ops: 0u64,
+        div_ops: 0u64,
+        moves_addressing: 0u64,
+        prologue_epilogue: 0u64,
+    )
+}
+
+pub fn arch_label(arch: Arch) -> String {
+    match arch {
+        X86_64 => string.from("x86-64-v3"),
+        Aarch64 => string.from("aarch64"),
+    }
+}
+
+// ---- Objdump parser -----------------------------------------------------------------------
+
+fn parse_hex_prefix(s: String) -> Option[u64] {
+    let trimmed = string.trim(s)
+    let stripped = match string.strip_prefix(trimmed, "0x") {
+        Some(rest) => rest,
+        None => match string.strip_prefix(trimmed, "0X") {
+            Some(rest) => rest,
+            None => trimmed,
+        },
+    }
+    if string.is_empty(stripped) {
+        return None
+    }
+    let mut end = 0u64
+    let raw = string.as_bytes(stripped)
+    while end < list.len(raw) {
+        let b = raw[end]
+        let is_hex = (b >= 48u8 && b <= 57u8)
+            || (b >= 97u8 && b <= 102u8)
+            || (b >= 65u8 && b <= 70u8)
+        if !is_hex {
+            break
+        }
+        end += 1u64
+    }
+    if end == 0u64 {
+        return None
+    }
+    match int.parse_uint(string.slice(stripped, 0u64, end), 16) {
+        Ok(v) => Some(v),
+        Error(_) => None,
+    }
+}
+
+fn parse_symbol_header(line: String) -> Option[(u64, String)] {
+    let trimmed = string.trim(line)
+    if !string.ends_with(trimmed, ">:") {
+        return None
+    }
+    let Some((addr_part, rest)) = string.split_once(trimmed, " <") else {
+        return None
+    }
+    let Some(addr) = parse_hex_prefix(string.from(addr_part)) else {
+        return None
+    }
+    let Some(name) = string.strip_suffix(rest, ">:") else {
+        return None
+    }
+    Some((addr, string.from(name)))
+}
+
+fn parse_reloc_line(line: String) -> Option[String] {
+    let trimmed = string.trim(line)
+    let Some((_, rest)) = string.split_once(trimmed, ":  R_") else {
+        let Some((_, rest2)) = string.split_once(trimmed, ": R_") else {
+            return None
+        }
+        let Some((_, target)) = split_ws_once(string.from(rest2)) else {
+            return None
+        }
+        return Some(string.from(string.trim(target)))
+    }
+    let Some((_, target)) = split_ws_once(string.from(rest)) else {
+        return None
+    }
+    Some(string.from(string.trim(target)))
+}
+
+fn split_ws_once(s: String) -> Option[(String, String)] {
+    let trimmed = string.trim(s)
+    let raw = string.as_bytes(trimmed)
+    let mut i = 0u64
+    while i < list.len(raw) {
+        if raw[i] == 32u8 || raw[i] == 9u8 {
+            let head = string.from(string.slice(trimmed, 0u64, i))
+            let tail = string.from(string.trim(string.slice(trimmed, i, list.len(raw))))
+            return Some((head, tail))
+        }
+        i += 1u64
+    }
+    if string.is_empty(trimmed) {
+        None
+    } else {
+        Some((string.from(trimmed), string.new()))
+    }
+}
+
+fn parse_insn_line(line: String) -> Option[Insn] {
+    let trimmed = string.trim(line)
+    if string.is_empty(trimmed) || string.ends_with(trimmed, ">:") {
+        return None
+    }
+    let Some((addr_s, rest)) = string.split_once(trimmed, ":") else {
+        return None
+    }
+    // Relocation lines start with 16-hex address followed by `:  R_`
+    let rest_trim = string.trim(rest)
+    if string.starts_with(rest_trim, "R_") || string.is_empty(rest_trim) {
+        return None
+    }
+    let Some(addr) = parse_hex_prefix(string.from(addr_s)) else {
+        return None
+    }
+    let Some((mnem, ops)) = split_ws_once(string.from(rest_trim)) else {
+        return None
+    }
+    if mnem == "<unknown>" || string.starts_with(mnem, ".word") || string.starts_with(mnem, ".byte") {
+        return None
+    }
+    Some(Insn(addr: addr, mnemonic: mnem, operands: ops, reloc: None))
+}
+
+/// Parses `llvm-objdump -d [-r] --no-show-raw-insn` output into function blocks.
+pub fn parse_objdump(text: String) -> List[FuncBlock] {
+    let mut blocks: List[FuncBlock] = list.new()
+    let mut cur_name = string.new()
+    let mut cur_start = 0u64
+    let mut cur_insns: List[Insn] = list.new()
+    let mut active = false
+    let mut at = 0u64
+    while let Some((line_v, next_at)) = string.next_line(text, at) {
+        at = next_at
+        let line = string.from(line_v)
+        if let Some((addr, name)) = parse_symbol_header(line) {
+            if active && !list.is_empty(cur_insns) {
+                let last_addr = cur_insns[list.len(cur_insns) - 1u64].addr + 4u64
+                list.push(
+                    mut blocks,
+                    FuncBlock(name: take cur_name, start: cur_start, end: last_addr, insns: take cur_insns),
+                )
+            }
+            cur_name = name
+            cur_start = addr
+            cur_insns = list.new()
+            active = true
+            continue
+        }
+        if !active {
+            continue
+        }
+        if let Some(rel) = parse_reloc_line(line) {
+            if !list.is_empty(cur_insns) {
+                let idx = list.len(cur_insns) - 1u64
+                cur_insns[idx].reloc = Some(rel)
+            }
+            continue
+        }
+        if let Some(ins) = parse_insn_line(line) {
+            list.push(mut cur_insns, take ins)
+        }
+    }
+    if active && !list.is_empty(cur_insns) {
+        let last_addr = cur_insns[list.len(cur_insns) - 1u64].addr + 4u64
+        list.push(
+            mut blocks,
+            FuncBlock(name: cur_name, start: cur_start, end: last_addr, insns: cur_insns),
+        )
+    }
+    blocks
+}
+
+// ---- Branch & Loop Analysis ---------------------------------------------------------------
+
+fn strip_comment(ops: String, arch: Arch) -> String {
+    let s1 = match arch {
+        // On x86-64 (AT&T), `#` starts an objdump comment (`# imm = 0x100`).
+        // On AArch64, `#` is the immediate prefix (`#0x10`) — NEVER strip `#` on AArch64!
+        X86_64 => match string.split_once(ops, "#") {
+            Some((before, _)) => string.from(before),
+            None => clone(ops),
+        },
+        Aarch64 => clone(ops),
+    }
+    let s2 = match string.split_once(s1, "//") {
+        Some((before, _)) => string.from(before),
+        None => s1,
+    }
+    string.from(string.trim(s2))
+}
+
+fn strip_angle_note(s: String) -> String {
+    match string.split_once(s, " <") {
+        Some((before, _)) => string.from(string.trim(before)),
+        None => string.from(string.trim(s)),
+    }
+}
+
+fn is_x86_cond_branch(m: String) -> bool {
+    string.starts_with(m, "j") && m != "jmp" && m != "jmpq" && m != "jmpl"
+}
+
+fn is_x86_branch(m: String) -> bool {
+    string.starts_with(m, "j")
+}
+
+fn is_arm64_cond_branch(m: String) -> bool {
+    string.starts_with(m, "b.")
+        || m == "cbz"
+        || m == "cbnz"
+        || m == "tbz"
+        || m == "tbnz"
+}
+
+fn is_arm64_branch(m: String) -> bool {
+    m == "b" || is_arm64_cond_branch(m)
+}
+
+fn is_cond_branch(m: String, arch: Arch) -> bool {
+    match arch {
+        X86_64 => is_x86_cond_branch(m),
+        Aarch64 => is_arm64_cond_branch(m),
+    }
+}
+
+fn is_uncond_branch(m: String, arch: Arch) -> bool {
+    match arch {
+        X86_64 => m == "jmp" || m == "jmpq" || m == "jmpl",
+        Aarch64 => m == "b",
+    }
+}
+
+fn is_branch(m: String, arch: Arch) -> bool {
+    match arch {
+        X86_64 => is_x86_branch(m),
+        Aarch64 => is_arm64_branch(m),
+    }
+}
+
+fn is_call(m: String, arch: Arch) -> bool {
+    match arch {
+        X86_64 => m == "call" || m == "callq" || m == "calll",
+        Aarch64 => m == "bl" || m == "blr",
+    }
+}
+
+fn branch_target(ins: Insn, arch: Arch) -> Option[u64] {
+    if !is_branch(ins.mnemonic, arch) && !is_call(ins.mnemonic, arch) {
+        return None
+    }
+    let clean = strip_angle_note(strip_comment(ins.operands, arch))
+    if string.starts_with(clean, "*") {
+        return None
+    }
+    // For cbz/cbnz/tbz/tbnz, the target is the last comma-separated operand.
+    let tok = match string.rsplit_once(clean, ",") {
+        Some((_, last)) => string.from(string.trim(last)),
+        None => clean,
+    }
+    if !string.starts_with(tok, "0x") && !string.starts_with(tok, "0X") {
+        // Objdump x86-64 prints bare hex addresses without 0x prefix (e.g. `7280 <...>`)
+        let raw = string.as_bytes(tok)
+        if list.is_empty(raw) {
+            return None
+        }
+        // Reject register operands like `x16`, `%rax`
+        if raw[0u64] == 37u8 || raw[0u64] == 120u8 || raw[0u64] == 119u8 {
+            return None
+        }
+    }
+    parse_hex_prefix(tok)
+}
+
+fn is_cold_trap_or_runtime_call(ins: Insn, arch: Arch) -> bool {
+    let m = view ins.mnemonic
+    if m == "ud2" || m == "brk" || m == "udf" || m == "hlt" {
+        return true
+    }
+    if is_call(m, arch) {
+        // Indirect call via runtime table (fuel/stack check `blr x16` or `callq *...`)
+        if m == "blr" || string.starts_with(string.trim(ins.operands), "*") {
+            return true
+        }
+        let target_text = match ins.reloc {
+            Some(r) => clone(r),
+            None => clone(ins.operands),
+        }
+        if is_runtime_symbol_name(target_text) {
+            return true
+        }
+    }
+    false
+}
+
+fn is_runtime_symbol_name(s: String) -> bool {
+    string.contains(s, "hirsel_")
+        || string.contains(s, "panic")
+        || string.contains(s, "fail")
+        || string.contains(s, "abort")
+        || string.contains(s, "trap")
+        || string.contains(s, "bounds")
+        || string.contains(s, "overflow")
+        || string.contains(s, "alloc")
+        || string.contains(s, "drop")
+        || string.contains(s, "fuel")
+        || string.contains(s, "stack_check")
+        || string.contains(s, "memcpy")
+        || string.contains(s, "memmove")
+        || string.contains(s, "memset")
+        || string.contains(s, "__stack_chk")
+}
+
+/// Filters cold inline slow-path stubs (fuel-exhaustion save/call/restore blocks, bounds-fail
+/// trap blocks) that a forward conditional branch skips over on the hot path, while keeping the
+/// hot-path check + branch instruction itself.
+fn filter_cold_stubs(insns: List[Insn], arch: Arch, span_lo: u64, span_hi: u64) -> (List[Insn], u64) {
+    let n = list.len(insns)
+    if n == 0u64 {
+        return (list.new(), 0u64)
+    }
+    let mut skip: List[bool] = list.filled(n, false)
+    let mut i = 0u64
+    while i < n {
+        if !skip[i] && is_cond_branch(insns[i].mnemonic, arch) {
+            if let Some(target) = branch_target(insns[i], arch) {
+                if target > insns[i].addr && target <= span_hi {
+                    // Find index of target inside insns
+                    let mut j = i + 1u64
+                    while j < n && insns[j].addr < target {
+                        j += 1u64
+                    }
+                    if j > i + 1u64 && j < n && insns[j].addr == target {
+                        let stub_len = j - (i + 1u64)
+                        // Check whether the skipped block (i+1 .. j) is a cold fuel/stack/panic stub
+                        let mut has_cold = false
+                        let mut has_stack_save = false
+                        let mut has_uncond_escape = false
+                        for k in (i + 1u64) .. j {
+                            if is_cold_trap_or_runtime_call(insns[k], arch) {
+                                has_cold = true
+                            }
+                            if (insns[k].mnemonic == "stp" && string.contains(insns[k].operands, "[sp"))
+                                || (insns[k].mnemonic == "sub" && string.contains(insns[k].operands, "sp, sp"))
+                                || (insns[k].mnemonic == "subq" && string.contains(insns[k].operands, "%rsp")) {
+                                has_stack_save = true
+                            }
+                            if is_uncond_branch(insns[k].mnemonic, arch) {
+                                if let Some(bt) = branch_target(insns[k], arch) {
+                                    if bt < span_lo || bt > span_hi {
+                                        has_uncond_escape = true
+                                    }
+                                }
+                            }
+                        }
+                        let ends_with_trap_or_escape = has_uncond_escape
+                            || is_cold_trap_or_runtime_call(insns[j - 1u64], arch)
+                        // Fuel/stack-check stubs are typically 8-40 insns with save+blr+restore;
+                        // panic/bounds-fail stubs end in trap or jump out of the loop.
+                        if (has_cold && (has_stack_save || stub_len <= 48u64))
+                            || ends_with_trap_or_escape {
+                            for k in (i + 1u64) .. j {
+                                skip[k] = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    let mut kept: List[Insn] = list.new()
+    let mut dropped = 0u64
+    for idx in 0u64 .. n {
+        if skip[idx] {
+            dropped += 1u64
+        } else {
+            list.push(mut kept, clone(insns[idx]))
+        }
+    }
+    (kept, dropped)
+}
+
+type LoopSpan: key {
+    lo: u64,
+    hi: u64,
+    cond_backedge: bool,
+}
+
+fn by_loop_lo(a: LoopSpan, b: LoopSpan) -> Order {
+    if a.lo < b.lo {
+        Less
+    } else if a.lo > b.lo {
+        Greater
+    } else if a.hi < b.hi {
+        Less
+    } else if a.hi > b.hi {
+        Greater
+    } else {
+        Equal
+    }
+}
+
+fn is_ret_insn(m: String) -> bool {
+    m == "ret" || m == "retq" || m == "retl"
+}
+
+fn span_has_ret(insns: List[Insn], lo: u64, hi: u64) -> bool {
+    for ins in insns {
+        if ins.addr >= lo && ins.addr <= hi && is_ret_insn(ins.mnemonic) {
+            return true
+        }
+    }
+    false
+}
+
+/// Discovers candidate backward-edge loops without blindly merging unrelated overlapping spans.
+/// Only collapses multiple back-edges sharing the exact same loop header when the wider span
+/// does not cross a `ret` or swallow another loop header (preventing downstream cold-block
+/// return jumps from absorbing the hot compute loop + epilogue/IO).
+fn find_loops(insns: List[Insn], arch: Arch) -> List[LoopSpan] {
+    if list.is_empty(insns) {
+        return list.new()
+    }
+    let fn_lo = insns[0u64].addr
+    let fn_hi = insns[list.len(insns) - 1u64].addr
+    let mut raw_loops: List[LoopSpan] = list.new()
+    for ins in insns {
+        if is_branch(ins.mnemonic, arch) && option.is_none(ins.reloc) {
+            if let Some(target) = branch_target(ins, arch) {
+                if target >= fn_lo && target < ins.addr && ins.addr <= fn_hi {
+                    let cond = is_cond_branch(ins.mnemonic, arch)
+                    list.push(mut raw_loops, LoopSpan(lo: target, hi: ins.addr, cond_backedge: cond))
+                }
+            }
+        }
+    }
+    if list.is_empty(raw_loops) {
+        return raw_loops
+    }
+    list.sort(mut raw_loops, by_loop_lo)
+    // Deduplicate identical (lo, hi) spans and merge tightly-coupled multi-latch loops
+    // sharing the same header `lo` only if no other header sits strictly between latches
+    // and no `ret` lies in the extended span.
+    let mut out: List[LoopSpan] = list.new()
+    for span in raw_loops {
+        if list.is_empty(out) {
+            list.push(mut out, span)
+            continue
+        }
+        let last_idx = list.len(out) - 1u64
+        let prev = out[last_idx]
+        if prev.lo == span.lo && prev.hi == span.hi {
+            if span.cond_backedge && !prev.cond_backedge {
+                out[last_idx] = LoopSpan(lo: prev.lo, hi: prev.hi, cond_backedge: true)
+            }
+            continue
+        }
+        if prev.lo == span.lo && (span.hi - prev.hi) <= 128u64 && !span_has_ret(insns, prev.lo, span.hi) {
+            // Check whether another loop starts inside (prev.lo, span.hi]
+            let mut swallows_other = false
+            for other in raw_loops {
+                if other.lo > prev.lo && other.lo <= span.hi {
+                    swallows_other = true
+                    break
+                }
+            }
+            if !swallows_other {
+                out[last_idx] = LoopSpan(
+                    lo: prev.lo,
+                    hi: span.hi,
+                    cond_backedge: prev.cond_backedge || span.cond_backedge,
+                )
+                continue
+            }
+        }
+        list.push(mut out, span)
+    }
+    out
+}
+
+fn slice_insns(insns: List[Insn], lo: u64, hi: u64) -> List[Insn] {
+    let mut out: List[Insn] = list.new()
+    for ins in insns {
+        if ins.addr >= lo && ins.addr <= hi {
+            list.push(mut out, clone(ins))
+        }
+    }
+    out
+}
+
+/// Checks if a compact loop's exit/latch compares against a small fixed init constant
+/// (e.g. 16, 24, 256, 1024), verifying the paired branch actually exits or latches the loop
+/// so in-body value comparisons (like ASCII bounds checks) are not misclassified.
+fn looks_like_small_const_init_loop(insns: List[Insn], arch: Arch, span_lo: u64, span_hi: u64) -> bool {
+    let n = list.len(insns)
+    if n < 2u64 || n > 28u64 {
+        return false
+    }
+    for i in 0u64 .. n {
+        let m = view insns[i].mnemonic
+        let ops = strip_comment(insns[i].operands, arch)
+        let is_cmp = match arch {
+            X86_64 => string.starts_with(m, "cmp"),
+            Aarch64 => m == "cmp" || m == "subs",
+        }
+        if !is_cmp {
+            continue
+        }
+        let imm = match arch {
+            X86_64 => match string.split_once(ops, "$") {
+                Some((_, after)) => parse_hex_prefix(string.from(after)),
+                None => None,
+            },
+            Aarch64 => match string.split_once(ops, "#") {
+                Some((_, after)) => parse_hex_prefix(string.from(after)),
+                None => None,
+            },
+        }
+        let Some(v) = imm else {
+            continue
+        }
+        if v < 8u64 || v > 4096u64 {
+            continue
+        }
+        // Check whether an immediately following conditional branch exits or latches this loop
+        let max_j = if i + 3u64 < n { i + 3u64 } else { n }
+        for j in (i + 1u64) .. max_j {
+            if is_cond_branch(insns[j].mnemonic, arch) {
+                if let Some(t) = branch_target(insns[j], arch) {
+                    if t == span_lo || t > span_hi || t < span_lo {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Detects Hirsel's inlined `int.parse_uint(..., 10)` CLI argument-parsing loop in `main`,
+/// characterized by subtracting ASCII `'0'` (`0x30`) plus checked multiply-by-10 accumulation.
+fn looks_like_cli_parse_uint_loop(insns: List[Insn], arch: Arch) -> bool {
+    let mut has_ascii_zero_sub = false
+    let mut has_mul_or_checked_flag = false
+    for ins in insns {
+        let m = view ins.mnemonic
+        let ops = strip_comment(ins.operands, arch)
+        match arch {
+            X86_64 => {
+                if (m == "subq" || m == "subl" || m == "subb") && string.contains(ops, "$0x30") {
+                    has_ascii_zero_sub = true
+                }
+                if m == "mulxq" || m == "mulq" || m == "sete" || m == "setae" {
+                    has_mul_or_checked_flag = true
+                }
+            },
+            Aarch64 => {
+                if (m == "sub" || m == "subs") && string.contains(ops, "#0x30") {
+                    has_ascii_zero_sub = true
+                }
+                if m == "umulh" || m == "mul" || m == "cset" {
+                    has_mul_or_checked_flag = true
+                }
+            },
+        }
+    }
+    has_ascii_zero_sub && has_mul_or_checked_flag
+}
+
+fn count_calls_in(insns: List[Insn], arch: Arch) -> u64 {
+    let mut n = 0u64
+    for ins in insns {
+        if is_call(ins.mnemonic, arch) {
+            n += 1u64
+        }
+    }
+    n
+}
+
+fn extract_hot_region(func: FuncBlock, arch: Arch, is_main_fn: bool) -> ExtractedKernel {
+    let loops = find_loops(func.insns, arch)
+    if list.is_empty(loops) {
+        let lo = if list.is_empty(func.insns) { func.start } else { func.insns[0u64].addr }
+        let hi = if list.is_empty(func.insns) { func.end } else { func.insns[list.len(func.insns) - 1u64].addr }
+        let (kept, dropped) = filter_cold_stubs(func.insns, arch, lo, hi)
+        let (asm, counts) = sanitize_and_count(kept, arch)
+        return ExtractedKernel(
+            func_name: clone(func.name),
+            is_loop: false,
+            asm: asm,
+            counts: counts,
+            raw_insn_count: list.len(func.insns),
+            filtered_cold_insns: dropped,
+        )
+    }
+    // Precompute filtered properties for each candidate loop
+    let m = list.len(loops)
+    let mut kept_lens: List[u64] = list.new()
+    let mut has_rets: List[bool] = list.new()
+    let mut is_inits: List[bool] = list.new()
+    let mut is_cli_parses: List[bool] = list.new()
+    let mut call_counts: List[u64] = list.new()
+    for i in 0u64 .. m {
+        let span = loops[i]
+        let raw_body = slice_insns(func.insns, span.lo, span.hi)
+        let (kept, _) = filter_cold_stubs(raw_body, arch, span.lo, span.hi)
+        list.push(mut kept_lens, list.len(kept))
+        list.push(mut has_rets, span_has_ret(kept, span.lo, span.hi))
+        let init_flag = is_main_fn && looks_like_small_const_init_loop(kept, arch, span.lo, span.hi)
+        list.push(mut is_inits, init_flag)
+        let parse_flag = is_main_fn && looks_like_cli_parse_uint_loop(kept, arch)
+        list.push(mut is_cli_parses, parse_flag)
+        list.push(mut call_counts, count_calls_in(kept, arch))
+    }
+    // Score candidate loops:
+    // 1. Exclude spans crossing a `ret` (out-of-line cold return jumps).
+    // 2. Strongly prefer innermost loops (do not enclose another valid non-init compute loop).
+    // 3. Strongly prefer compute loops over inlined CLI `int.parse_uint` loops in `main`.
+    // 4. Strongly prefer dynamic-bound compute loops over small constant init loops in `main`.
+    // 5. Prefer conditional back-edges and call-free/low-call tight loops over wide IO wrappers.
+    let mut best_idx = 0u64
+    let mut best_score = 0u64
+    for i in 0u64 .. m {
+        let span = loops[i]
+        let mut encloses_valid_inner = false
+        for j in 0u64 .. m {
+            if i == j {
+                continue
+            }
+            let other = loops[j]
+            let strictly_inside = other.lo >= span.lo
+                && other.hi <= span.hi
+                && !(other.lo == span.lo && other.hi == span.hi)
+            if strictly_inside && !has_rets[j] && kept_lens[j] >= 3u64 && !is_inits[j] && !is_cli_parses[j] {
+                encloses_valid_inner = true
+                break
+            }
+        }
+        let mut score = if kept_lens[i] > 120u64 { 120u64 } else { kept_lens[i] }
+        if !has_rets[i] {
+            score += 50000u64
+        }
+        if !encloses_valid_inner {
+            score += 20000u64
+        }
+        if !is_cli_parses[i] {
+            score += 15000u64
+        }
+        if !is_inits[i] {
+            score += 10000u64
+        }
+        if span.cond_backedge {
+            score += 3000u64
+        }
+        if call_counts[i] == 0u64 {
+            score += 2500u64
+        } else if call_counts[i] <= 2u64 {
+            score += 1000u64
+        }
+        if kept_lens[i] >= 4u64 {
+            score += 1000u64
+        }
+        // Slight preference for later loops in main if scores are close (init comes before compute)
+        if is_main_fn && !is_inits[i] && !is_cli_parses[i] && !encloses_valid_inner {
+            score += i * 5u64
+        }
+        if score >= best_score {
+            best_score = score
+            best_idx = i
+        }
+    }
+    let chosen = loops[best_idx]
+    let raw_body = slice_insns(func.insns, chosen.lo, chosen.hi)
+    let (kept, dropped) = filter_cold_stubs(raw_body, arch, chosen.lo, chosen.hi)
+    let (asm, counts) = sanitize_and_count(kept, arch)
+    ExtractedKernel(
+        func_name: clone(func.name),
+        is_loop: true,
+        asm: asm,
+        counts: counts,
+        raw_insn_count: list.len(raw_body),
+        filtered_cold_insns: dropped,
+    )
+}
+
+// ---- Kernel Function Selection (C, Hirsel x86-64, Hirsel AArch64) -------------------------
+
+fn is_c_libc_stub(name: String) -> bool {
+    name == "_start"
+        || name == "register_tm_clones"
+        || name == "deregister_tm_clones"
+        || name == "__do_global_dtors_aux"
+        || name == "frame_dummy"
+        || string.starts_with(name, "__")
+        || string.starts_with(name, ".plt")
+}
+
+/// Returns `(ExtractedKernel, used_non_main_helper)` for a compiled C `.o` disassembly.
+pub fn select_c_kernel(blocks: List[FuncBlock], arch: Arch) -> Result[(ExtractedKernel, bool), String] {
+    if list.is_empty(blocks) {
+        return Error(string.from("C object contains no disassembled functions"))
+    }
+    // Priority 1: explicit `kernel` or `kernel.*` symbol
+    for b in blocks {
+        if b.name == "kernel" || string.starts_with(b.name, "kernel.") {
+            return Ok((extract_hot_region(b, arch, false), true))
+        }
+    }
+    // Priority 2: largest non-main user helper that has a loop (or >= 6 insns)
+    let mut best_helper: Option[FuncBlock] = None
+    let mut best_len = 0u64
+    for b in blocks {
+        if b.name == "main" || is_c_libc_stub(b.name) {
+            continue
+        }
+        let has_loop = !list.is_empty(find_loops(b.insns, arch))
+        let score = list.len(b.insns) + (if has_loop { 1000u64 } else { 0u64 })
+        if score > best_len {
+            best_len = score
+            best_helper = Some(clone(b))
+        }
+    }
+    if let Some(h) = best_helper {
+        if best_len >= 1000u64 || list.len(h.insns) >= 8u64 {
+            return Ok((extract_hot_region(h, arch, false), true))
+        }
+    }
+    // Priority 3: `main`
+    for b in blocks {
+        if b.name == "main" {
+            return Ok((extract_hot_region(b, arch, true), false))
+        }
+    }
+    Ok((extract_hot_region(blocks[0u64], arch, true), false))
+}
+
+/// Selects the hot kernel function/loop from Hirsel x86-64 disassembly using DWARF subprogram ranges.
+pub fn select_hirsel_x64_kernel(
+    blocks: List[FuncBlock],
+    dwarf_funcs: List[(String, u64, u64)],
+    prefer_helper: bool,
+) -> Result[ExtractedKernel, String] {
+    // Flatten all disassembled instructions
+    let mut all_insns: List[Insn] = list.new()
+    for b in blocks {
+        for ins in b.insns {
+            list.push(mut all_insns, clone(ins))
+        }
+    }
+    if list.is_empty(all_insns) {
+        return Error(string.from("Hirsel x86-64 disassembly is empty"))
+    }
+    // Build FuncBlocks for every `local/vein@1/` DWARF function
+    let mut user_funcs: List[FuncBlock] = list.new()
+    for (name, addr, size) in dwarf_funcs {
+        if !string.starts_with(name, "local/vein@1/") || size == 0u64 {
+            continue
+        }
+        let end = addr + size
+        let mut insns: List[Insn] = list.new()
+        for ins in all_insns {
+            if ins.addr >= addr && ins.addr < end {
+                list.push(mut insns, clone(ins))
+            }
+        }
+        if !list.is_empty(insns) {
+            list.push(mut user_funcs, FuncBlock(name: clone(name), start: addr, end: end, insns: take insns))
+        }
+    }
+    if list.is_empty(user_funcs) {
+        return Error(string.from("no local/vein@1/ DWARF functions found in Hirsel x86-64 binary"))
+    }
+    // Priority 1: `local/vein@1/main/kernel` if it actually emitted code (was not inlined)
+    for f in user_funcs {
+        if string.ends_with(f.name, "/kernel") {
+            return Ok(extract_hot_region(f, X86_64, false))
+        }
+    }
+    // Priority 2: if C used a non-main helper, look for a non-main user helper with a loop
+    if prefer_helper {
+        let mut best_h: Option[FuncBlock] = None
+        let mut best_score = 0u64
+        for f in user_funcs {
+            if string.ends_with(f.name, "/main") {
+                continue
+            }
+            let has_loop = !list.is_empty(find_loops(f.insns, X86_64))
+            let sc = list.len(f.insns) + (if has_loop { 1000u64 } else { 0u64 })
+            if sc > best_score {
+                best_score = sc
+                best_h = Some(clone(f))
+            }
+        }
+        if let Some(h) = best_h {
+            if best_score >= 1000u64 {
+                return Ok(extract_hot_region(h, X86_64, false))
+            }
+        }
+    }
+    // Priority 3: `local/vein@1/main/main` (extracts its dynamic-bound hot compute loop!)
+    for f in user_funcs {
+        if string.ends_with(f.name, "/main") {
+            return Ok(extract_hot_region(f, X86_64, true))
+        }
+    }
+    Ok(extract_hot_region(user_funcs[0u64], X86_64, true))
+}
+
+// ---- Hirsel AArch64 .o Function Discovery -------------------------------------------------
+
+fn parse_dot_text_offset(reloc: String) -> Option[u64] {
+    let Some((_, off)) = string.split_once(reloc, ".text+0x") else {
+        return None
+    }
+    parse_hex_prefix(string.from(off))
+}
+
+fn find_first_bl_in_range(insns: List[Insn], start_addr: u64, limit_insns: u64) -> Option[u64] {
+    let mut seen = false
+    let mut count = 0u64
+    for ins in insns {
+        if ins.addr >= start_addr {
+            seen = true
+        }
+        if !seen {
+            continue
+        }
+        count += 1u64
+        if count > limit_insns {
+            return None
+        }
+        if ins.mnemonic == "bl" && option.is_none(ins.reloc) {
+            if let Some(t) = branch_target(ins, Aarch64) {
+                return Some(t)
+            }
+        }
+    }
+    None
+}
+
+/// Extracts the upper 16 bits of the Hirsel module site-ID loaded before the stack-guard `blr x16`
+/// (`movk x1, #0xXXXX, lsl #16`), which uniquely groups all functions from the same source module.
+fn arm64_module_site_tag(insns: List[Insn]) -> Option[u64] {
+    let limit = if list.len(insns) > 35u64 { 35u64 } else { list.len(insns) }
+    for i in 0u64 .. limit {
+        if insns[i].mnemonic == "movk" && string.starts_with(insns[i].operands, "x1, #") {
+            if let Some((_, after)) = string.split_once(insns[i].operands, "#") {
+                if let Some(tag) = parse_hex_prefix(string.from(after)) {
+                    return Some(tag)
+                }
+            }
+        }
+    }
+    None
+}
+
+fn by_u64(a: u64, b: u64) -> Order {
+    if a < b {
+        Less
+    } else if a > b {
+        Greater
+    } else {
+        Equal
+    }
+}
+
+/// Selects the hot kernel function/loop from a Hirsel AArch64 relocatable `.o` disassembly
+/// (`llvm-objdump -d -r --no-show-raw-insn h_arm64.o`).
+pub fn select_hirsel_arm64_kernel(
+    objdump_text: String,
+    prefer_helper: bool,
+) -> Result[ExtractedKernel, String] {
+    let blocks = parse_objdump(objdump_text)
+    if list.is_empty(blocks) {
+        return Error(string.from("Hirsel aarch64 disassembly is empty"))
+    }
+    // Locate `<main>` and `.text` instructions
+    let mut text_insns: List[Insn] = list.new()
+    let mut main_wrapper: Option[FuncBlock] = None
+    for b in blocks {
+        if b.name == "main" {
+            main_wrapper = Some(clone(b))
+        } else {
+            for ins in b.insns {
+                list.push(mut text_insns, clone(ins))
+            }
+        }
+    }
+    let Some(wrapper) = main_wrapper else {
+        return Error(string.from("Hirsel aarch64 .o missing <main> entry wrapper"))
+    }
+    // Step 1: In `<main>`, find `.text+0xW` relocation right before `hirsel_core_os_run`
+    let mut tramp_opt: Option[u64] = None
+    for i in 0u64 .. list.len(wrapper.insns) {
+        if let Some(ref_sym) = wrapper.insns[i].reloc {
+            if string.contains(ref_sym, "hirsel_core_os_run") {
+                let mut back = i
+                while back > 0u64 {
+                    back -= 1u64
+                    if let Some(r2) = wrapper.insns[back].reloc {
+                        if let Some(off) = parse_dot_text_offset(r2) {
+                            tramp_opt = Some(off)
+                            break
+                        }
+                    }
+                }
+                break
+            }
+        }
+    }
+    let Some(tramp_addr) = tramp_opt else {
+        return Error(string.from("could not locate Hirsel aarch64 launch trampoline before hirsel_core_os_run"))
+    }
+    // Step 2: Follow trampoline -> launch adapter -> user_main
+    let Some(adapter_addr) = find_first_bl_in_range(text_insns, tramp_addr, 12u64) else {
+        return Error(string.from("could not locate launch adapter call in aarch64 trampoline"))
+    }
+    let Some(user_main_addr) = find_first_bl_in_range(text_insns, adapter_addr, 32u64) else {
+        return Error(string.from("could not locate user main call in aarch64 launch adapter"))
+    }
+    // Step 3: Partition `.text` into functions using prologues + trampoline + adapter + user_main
+    let mut starts_map: Map[u64, bool] = map.new()
+    map.insert(mut starts_map, tramp_addr, true)
+    map.insert(mut starts_map, adapter_addr, true)
+    map.insert(mut starts_map, user_main_addr, true)
+    for ins in text_insns {
+        if ins.mnemonic == "stp"
+            && (string.starts_with(ins.operands, "x29, x30, [sp, #-")
+                || string.starts_with(ins.operands, "x28, x30, [sp, #-")) {
+            map.insert(mut starts_map, ins.addr, true)
+        }
+    }
+    // Also add any local `bl` targets from the tentative user_main region (handles leaf user fns)
+    let mut rough_starts: List[u64] = list.new()
+    for (k, _) in starts_map {
+        list.push(mut rough_starts, k)
+    }
+    list.sort(mut rough_starts, by_u64)
+    let mut main_end_rough = tramp_addr
+    for s in rough_starts {
+        if s > user_main_addr {
+            main_end_rough = s
+            break
+        }
+    }
+    let mut local_callees: List[u64] = list.new()
+    for ins in text_insns {
+        if ins.addr >= user_main_addr && ins.addr < main_end_rough {
+            if ins.mnemonic == "bl" && option.is_none(ins.reloc) {
+                if let Some(t) = branch_target(ins, Aarch64) {
+                    if t < tramp_addr {
+                        map.insert(mut starts_map, t, true)
+                        if !list.contains(local_callees, t) {
+                            list.push(mut local_callees, t)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut starts: List[u64] = list.new()
+    for (k, _) in starts_map {
+        list.push(mut starts, k)
+    }
+    list.sort(mut starts, by_u64)
+    // Helper to slice a function starting at `fn_addr`
+    let slice_fn = scoped fn(fn_addr: u64, label: String) -> FuncBlock {
+        let mut end_addr = tramp_addr
+        for s in starts {
+            if s > fn_addr {
+                end_addr = s
+                break
+            }
+        }
+        let mut body: List[Insn] = list.new()
+        for ins in text_insns {
+            if ins.addr >= fn_addr && ins.addr < end_addr {
+                list.push(mut body, clone(ins))
+            }
+        }
+        FuncBlock(name: clone(label), start: fn_addr, end: end_addr, insns: take body)
+    }
+    let user_main = slice_fn(user_main_addr, string.from("local/vein@1/main/main"))
+    if list.is_empty(user_main.insns) {
+        return Error(string.from("extracted Hirsel aarch64 user main is empty"))
+    }
+    // Step 4: Identify user helper (e.g. `kernel`) if present and preferred
+    let main_tag = arm64_module_site_tag(user_main.insns)
+    if prefer_helper {
+        let mut best_helper: Option[FuncBlock] = None
+        let mut best_score = 0u64
+        for callee in local_callees {
+            if callee == user_main_addr {
+                continue
+            }
+            let fb = slice_fn(callee, "local/vein@1/main/helper_\(callee)")
+            if list.is_empty(fb.insns) {
+                continue
+            }
+            let same_module = match (main_tag, arm64_module_site_tag(fb.insns)) {
+                (Some(a), Some(b)) => a == b,
+                (None | Some(..), None | Some(..)) => false,
+            }
+            if !same_module {
+                continue
+            }
+            let has_loop = !list.is_empty(find_loops(fb.insns, Aarch64))
+            let sc = list.len(fb.insns) + (if has_loop { 10000u64 } else { 0u64 })
+            if sc > best_score {
+                best_score = sc
+                best_helper = Some(fb)
+            }
+        }
+        if let Some(h) = best_helper {
+            return Ok(extract_hot_region(h, Aarch64, false))
+        }
+    }
+    Ok(extract_hot_region(user_main, Aarch64, true))
+}
+
+// ---- Sanitizer & Static Feature Counter ---------------------------------------------------
+
+fn is_nop_or_marker(m: String) -> bool {
+    m == "nop"
+        || m == "nopl"
+        || m == "nopw"
+        || m == "nopq"
+        || m == "data16"
+        || m == "cs"
+        || m == "endbr64"
+        || m == "bti"
+        || m == "paciasp"
+        || m == "autiasp"
+        || m == "hint"
+}
+
+fn is_x86_prologue_epilogue(m: String, ops: String) -> bool {
+    string.starts_with(m, "push")
+        || string.starts_with(m, "pop")
+        || m == "ret"
+        || m == "retq"
+        || m == "leave"
+        || m == "leaveq"
+        || (m == "movq" && (ops == "%rsp, %rbp" || ops == "%rbp, %rsp"))
+}
+
+fn is_arm64_prologue_epilogue(m: String, ops: String) -> bool {
+    m == "ret"
+        || ((m == "stp" || m == "ldp") && string.contains(ops, "x29, x30"))
+        || (m == "mov" && (ops == "x29, sp" || ops == "sp, x29"))
+}
+
+fn is_x86_spill_reload(m: String, ops: String) -> bool {
+    if is_x86_prologue_epilogue(m, ops) {
+        return false
+    }
+    // Exclude lea (address computation, not memory load/store)
+    if string.starts_with(m, "lea") {
+        return false
+    }
+    string.contains(ops, "(%rsp)") || string.contains(ops, "(%rbp)")
+}
+
+fn is_arm64_spill_reload(m: String, ops: String) -> bool {
+    if is_arm64_prologue_epilogue(m, ops) {
+        return false
+    }
+    let is_mem = string.starts_with(m, "ldr")
+        || string.starts_with(m, "str")
+        || m == "ldp"
+        || m == "stp"
+    is_mem && (string.contains(ops, "[sp") || string.contains(ops, "[x29"))
+}
+
+fn is_x86_simd(m: String, ops: String) -> bool {
+    if string.contains(ops, "%xmm") || string.contains(ops, "%ymm") || string.contains(ops, "%zmm") {
+        // Distinguish packed/vector ops from scalar float ops only if vector-typed,
+        // or count vector/SSE/AVX register operations directly (scalar *ss/*sd excluded so
+        // scalar f64 code doesn't look like SIMD).
+        if string.ends_with(m, "ss") || string.ends_with(m, "sd") {
+            return false
+        }
+        return true
+    }
+    false
+}
+
+fn is_arm64_simd(m: String, ops: String) -> bool {
+    string.contains(ops, ".16b")
+        || string.contains(ops, ".8b")
+        || string.contains(ops, ".8h")
+        || string.contains(ops, ".4h")
+        || string.contains(ops, ".4s")
+        || string.contains(ops, ".2s")
+        || string.contains(ops, ".2d")
+        || string.contains(ops, "z0.")
+        || string.contains(ops, "z1.")
+        || string.contains(ops, "z2.")
+        || string.contains(ops, "z3.")
+        || string.contains(ops, "z4.")
+        || string.contains(ops, "p0/")
+        || string.contains(ops, "p1/")
+        || string.starts_with(m, "ld1")
+        || string.starts_with(m, "st1")
+        || m == "addv"
+        || m == "uaddlv"
+        || m == "saddlv"
+        || m == "faddp"
+        || m == "tbl"
+        || m == "uzp1"
+        || m == "uzp2"
+        || m == "zip1"
+        || m == "zip2"
+        || m == "sqxtn"
+        || m == "uqxtn"
+        || m == "sqxtun"
+        || m == "sqxtun2"
+        || m == "xtn"
+        || m == "xtn2"
+}
+
+fn is_x86_isel_special(m: String) -> bool {
+    string.starts_with(m, "popcnt")
+        || string.starts_with(m, "lzcnt")
+        || string.starts_with(m, "tzcnt")
+        || string.starts_with(m, "bsf")
+        || string.starts_with(m, "bsr")
+        || string.starts_with(m, "bswap")
+        || string.starts_with(m, "rol")
+        || string.starts_with(m, "ror")
+        || string.starts_with(m, "shlx")
+        || string.starts_with(m, "shrx")
+        || string.starts_with(m, "sarx")
+        || string.starts_with(m, "bextr")
+        || string.starts_with(m, "blsr")
+        || string.starts_with(m, "blsi")
+        || string.starts_with(m, "andn")
+        || string.starts_with(m, "cmov")
+        || string.starts_with(m, "adc")
+        || string.starts_with(m, "sbb")
+        || string.starts_with(m, "mulx")
+        || string.starts_with(m, "vfmadd")
+        || string.starts_with(m, "vfmsub")
+        || string.starts_with(m, "set")
+}
+
+fn is_arm64_isel_special(m: String) -> bool {
+    m == "clz"
+        || m == "rbit"
+        || m == "rev"
+        || m == "rev16"
+        || m == "rev32"
+        || m == "ror"
+        || m == "extr"
+        || m == "ubfx"
+        || m == "sbfx"
+        || m == "bfi"
+        || m == "bfxil"
+        || m == "bfm"
+        || m == "ubfm"
+        || m == "sbfm"
+        || m == "csel"
+        || m == "csinc"
+        || m == "csinv"
+        || m == "csneg"
+        || m == "cset"
+        || m == "cinc"
+        || m == "umulh"
+        || m == "adcs"
+        || m == "sbcs"
+        || m == "madd"
+        || m == "msub"
+        || m == "fmadd"
+        || m == "fmsub"
+        || m == "cnt"
+        || m == "bic"
+        || m == "orn"
+        || m == "eon"
+}
+
+fn is_div_op(m: String, arch: Arch) -> bool {
+    match arch {
+        X86_64 => m == "divq" || m == "idivq" || m == "divl" || m == "idivl" || m == "div" || m == "idiv",
+        Aarch64 => m == "udiv" || m == "sdiv",
+    }
+}
+
+fn is_move_or_addr(m: String, ops: String, arch: Arch) -> bool {
+    match arch {
+        X86_64 => {
+            if is_x86_spill_reload(m, ops) || is_x86_prologue_epilogue(m, ops) {
+                return false
+            }
+            string.starts_with(m, "mov") || string.starts_with(m, "lea")
+        },
+        Aarch64 => {
+            if is_arm64_prologue_epilogue(m, ops) {
+                return false
+            }
+            m == "mov" || m == "movz" || m == "movk" || m == "movn" || m == "adrp" || m == "sxtw" || m == "uxtw"
+        },
+    }
+}
+
+fn rewrite_rip_relative(ops: String) -> String {
+    if !string.contains(ops, "(%rip)") {
+        return clone(ops)
+    }
+    // Replace any `0x1234(%rip)` or `-0x1234(%rip)` with `0(%rip)` so llvm-mca doesn't complain
+    let Some((before, after)) = string.split_once(ops, "(%rip)") else {
+        return clone(ops)
+    }
+    let raw = string.as_bytes(before)
+    let mut cut = list.len(raw)
+    while cut > 0u64 {
+        let b = raw[cut - 1u64]
+        let ok = (b >= 48u8 && b <= 57u8)
+            || (b >= 97u8 && b <= 102u8)
+            || (b >= 65u8 && b <= 70u8)
+            || b == 120u8
+            || b == 88u8
+            || b == 45u8
+        if !ok {
+            break
+        }
+        cut -= 1u64
+    }
+    let prefix = string.slice(before, 0u64, cut)
+    "\(prefix)0(%rip)\(after)"
+}
+
+fn sanitize_insn(ins: Insn, arch: Arch) -> Option[String] {
+    let m = view ins.mnemonic
+    if is_nop_or_marker(m) {
+        return None
+    }
+    // Skip `ret` at end so llvm-mca models the block cleanly without return-prediction artifacts
+    if m == "ret" || m == "retq" {
+        return None
+    }
+    let clean_ops = strip_angle_note(strip_comment(ins.operands, arch))
+    match arch {
+        X86_64 => {
+            if is_x86_branch(m) {
+                if string.starts_with(clean_ops, "*") {
+                    let fixed = rewrite_rip_relative(clean_ops)
+                    return Some("\t\(m)\t\(fixed)")
+                }
+                return Some("\t\(m)\t.L0")
+            }
+            if is_call(m, X86_64) {
+                if string.starts_with(clean_ops, "*") {
+                    let fixed = rewrite_rip_relative(clean_ops)
+                    return Some("\t\(m)\t\(fixed)")
+                }
+                return Some("\tcallq\t__ext_call")
+            }
+            let fixed = rewrite_rip_relative(clean_ops)
+            if string.is_empty(fixed) {
+                Some("\t\(m)")
+            } else {
+                Some("\t\(m)\t\(fixed)")
+            }
+        },
+        Aarch64 => {
+            if m == "b" || string.starts_with(m, "b.") {
+                return Some("\t\(m)\t.L0")
+            }
+            if m == "cbz" || m == "cbnz" || m == "tbz" || m == "tbnz" {
+                if let Some((prefix, _)) = string.rsplit_once(clean_ops, ",") {
+                    return Some("\t\(m)\t\(prefix), .L0")
+                }
+                return Some("\t\(m)\t.L0")
+            }
+            if m == "bl" {
+                return Some("\tbl\t__ext_call")
+            }
+            if m == "adrp" || (m == "adr" && !string.contains(clean_ops, "[")) {
+                if let Some((reg, _)) = string.split_once(clean_ops, ",") {
+                    return Some("\t\(m)\t\(reg), .L0")
+                }
+            }
+            if (m == "ldr" || m == "ldrsw" || m == "prfm") && !string.contains(clean_ops, "[") {
+                if let Some((reg, target)) = string.split_once(clean_ops, ",") {
+                    if option.is_some(parse_hex_prefix(string.from(target))) {
+                        return Some("\t\(m)\t\(reg), .L0")
+                    }
+                }
+            }
+            // LLVM 18 Neoverse-N2 / Apple-M2 scheduling models omit ARMv8.1/8.3 LDAPR and LSE
+            // atomic instructions (`ldapr`, `ldadd*`, `cas*`, `swp*`, `stadd*`); lower to `ldar`/`stlr`
+            // so llvm-mca models the atomic memory op instead of aborting on the whole block.
+            if m == "ldapr" || m == "ldaprb" || m == "ldaprh" {
+                let lowered = if m == "ldaprb" { "ldarb" } else if m == "ldaprh" { "ldarh" } else { "ldar" }
+                return Some("\t\(lowered)\t\(clean_ops)")
+            }
+            if string.starts_with(m, "ldadd")
+                || string.starts_with(m, "ldclr")
+                || string.starts_with(m, "ldset")
+                || string.starts_with(m, "ldeor")
+                || string.starts_with(m, "swp")
+                || string.starts_with(m, "cas") {
+                if let Some((first_reg, rest)) = string.split_once(clean_ops, ",") {
+                    if let Some((_, mem_part)) = string.split_once(string.from(rest), "[") {
+                        return Some("\tldar\t\(string.trim(first_reg)), [\(mem_part)")
+                    }
+                }
+            }
+            if string.starts_with(m, "stadd")
+                || string.starts_with(m, "stclr")
+                || string.starts_with(m, "stset")
+                || string.starts_with(m, "steor") {
+                return Some("\tstlr\t\(clean_ops)")
+            }
+            if string.is_empty(clean_ops) {
+                Some("\t\(m)")
+            } else {
+                Some("\t\(m)\t\(clean_ops)")
+            }
+        },
+    }
+}
+
+/// Sanitizes an instruction sequence for `llvm-mca` (zero syntax errors) and computes static
+/// instruction-feature counts on the exact same instructions.
+pub fn sanitize_and_count(insns: List[Insn], arch: Arch) -> (String, StaticCounts) {
+    let mut out = string.from(".L0:\n")
+    let mut c = empty_counts()
+    for ins in insns {
+        let m = view ins.mnemonic
+        if is_nop_or_marker(m) {
+            continue
+        }
+        let ops = strip_comment(ins.operands, arch)
+        let is_pro = match arch {
+            X86_64 => is_x86_prologue_epilogue(m, ops),
+            Aarch64 => is_arm64_prologue_epilogue(m, ops),
+        }
+        if is_pro {
+            c.prologue_epilogue += 1u64
+        }
+        if m == "ret" || m == "retq" {
+            continue
+        }
+        let Some(line) = sanitize_insn(ins, arch) else {
+            continue
+        }
+        string.push(mut out, line)
+        string.push(mut out, "\n")
+        c.insns += 1u64
+        match arch {
+            X86_64 => {
+                if is_x86_spill_reload(m, ops) {
+                    c.spills_reloads += 1u64
+                }
+                if is_x86_simd(m, ops) {
+                    c.simd_ops += 1u64
+                }
+                if is_x86_isel_special(m) {
+                    c.isel_special_ops += 1u64
+                }
+            },
+            Aarch64 => {
+                if is_arm64_spill_reload(m, ops) {
+                    c.spills_reloads += 1u64
+                }
+                if is_arm64_simd(m, ops) {
+                    c.simd_ops += 1u64
+                }
+                if is_arm64_isel_special(m) {
+                    c.isel_special_ops += 1u64
+                }
+            },
+        }
+        if is_branch(m, arch) {
+            c.branches += 1u64
+        }
+        if is_call(m, arch) {
+            c.calls += 1u64
+            let sym = match ins.reloc {
+                Some(r) => clone(r),
+                None => clone(ins.operands),
+            }
+            if is_runtime_symbol_name(sym)
+                || m == "blr"
+                || string.starts_with(string.trim(ins.operands), "*") {
+                c.runtime_calls += 1u64
+            }
+        }
+        if is_div_op(m, arch) {
+            c.div_ops += 1u64
+        }
+        if is_move_or_addr(m, ops, arch) {
+            c.moves_addressing += 1u64
+        }
+    }
+    (out, c)
+}

@@ -1,0 +1,362 @@
+// Laws covering llvm-mca JSON parsing (x86-64 + aarch64), hot-loop/function extraction,
+// cold fuel-stub filtering, static feature counting, >1.25x diff clustering, and report rendering.
+
+@test
+fn parse_mca_json_handles_x86_64_and_aarch64_control_char_resources() {
+    let x64_json =
+        #|{
+        #|  "CodeRegions": [
+        #|    {
+        #|      "Instructions": ["popcntq %rdi, %rdi", "addq %rdi, %rcx", "addq $1, %r8", "cmpq %rbx, %r8", "jb .L0"],
+        #|      "SummaryView": {
+        #|        "Iterations": 100,
+        #|        "Instructions": 500,
+        #|        "TotalCycles": 318,
+        #|        "TotaluOps": 500,
+        #|        "IPC": 1.572327,
+        #|        "BlockRThroughput": 1.25
+        #|      },
+        #|      "ResourcePressureView": {
+        #|        "ResourcePressureInfo": [
+        #|          {"InstructionIndex": 0, "ResourceIndex": 1, "ResourceUsage": 1.0},
+        #|          {"InstructionIndex": 5, "ResourceIndex": 0, "ResourceUsage": 0.5},
+        #|          {"InstructionIndex": 5, "ResourceIndex": 1, "ResourceUsage": 1.25}
+        #|        ]
+        #|      }
+        #|    }
+        #|  ],
+        #|  "TargetInfo": {
+        #|    "Resources": ["HWPort0", "HWPort1"]
+        #|  }
+        #|}
+    let m1 = result.unwrap(mca.parse_mca_json(x64_json))
+    assert(m1.uops > 4.99 && m1.uops < 5.01)
+    assert(m1.rthroughput > 1.24 && m1.rthroughput < 1.26)
+    assert(m1.cycles > 3.17 && m1.cycles < 3.19)
+    assert(m1.instructions > 4.99 && m1.instructions < 5.01)
+    assert(m1.top_port == "HWPort1")
+    assert(m1.top_port_pressure > 1.24)
+
+    let arm_json =
+        #|{
+        #|  "CodeRegions": [
+        #|    {
+        #|      "Instructions": ["cnt v2.8b, v2.8b", "addv b2, v2.8b"],
+        #|      "SummaryView": {
+        #|        "Iterations": 100,
+        #|        "Instructions": 200,
+        #|        "TotalCycles": 204,
+        #|        "TotaluOps": 200,
+        #|        "IPC": 0.98,
+        #|        "BlockRThroughput": 1.0
+        #|      },
+        #|      "ResourcePressureView": {
+        #|        "ResourcePressureInfo": [
+        #|          {"InstructionIndex": 2, "ResourceIndex": 0, "ResourceUsage": 0.25},
+        #|          {"InstructionIndex": 2, "ResourceIndex": 1, "ResourceUsage": 1.5}
+        #|        ]
+        #|      }
+        #|    }
+        #|  ],
+        #|  "TargetInfo": {
+        #|    "Resources": ["N2UnitB.\u0000", "N2UnitV.\u0000"]
+        #|  }
+        #|}
+    let m2 = result.unwrap(mca.parse_mca_json(arm_json))
+    assert(m2.top_port == "N2UnitV")
+    assert(m2.uops > 1.99 && m2.uops < 2.01)
+    assert(m2.rthroughput > 0.99 && m2.rthroughput < 1.01)
+}
+
+@test
+fn x86_64_extractor_skips_const_init_loop_and_extracts_dynamic_hot_loop() {
+    let disasm =
+        #|00000000000071e0 <.text.hirsel>:
+        #|    71e0:      	pushq	%rbp
+        #|    71e1:      	movq	%rsp, %rbp
+        #|    7240:      	movq	%rdi, (%r9,%rdi,8)
+        #|    7244:      	addq	$0x1, %rdi
+        #|    7248:      	cmpq	$0x100, %rdi            # imm = 0x100
+        #|    724f:      	jb	0x7240 <.text.hirsel+0x60>
+        #|    7280:      	movq	%r8, %rdi
+        #|    7283:      	andq	%rdx, %rdi
+        #|    7286:      	movq	(%r9,%rdi,8), %rdi
+        #|    728a:      	xorq	%rcx, %rdi
+        #|    728d:      	popcntq	%rdi, %rdi
+        #|    7292:      	addq	%rdi, %rcx
+        #|    7295:      	addq	$0x1, %r8
+        #|    7299:      	cmpq	%rbx, %r8
+        #|    729c:      	jb	0x7280 <.text.hirsel+0xa0>
+        #|    729e:      	retq
+    let blocks = mca_extract.parse_objdump(disasm)
+    let dwarf: List[(String, u64, u64)] = [(string.from("local/vein@1/main/main"), 0x71e0u64, 0x100u64)]
+    let ext = result.unwrap(mca_extract.select_hirsel_x64_kernel(blocks, dwarf, false))
+    assert(ext.is_loop)
+    assert(ext.counts.insns == 9u64)
+    assert(ext.counts.isel_special_ops == 1u64)
+    assert(ext.counts.branches == 1u64)
+    assert(string.contains(ext.asm, "popcntq\t%rdi, %rdi"))
+    assert(string.contains(ext.asm, "\tjb\t.L0"))
+    assert(!string.contains(ext.asm, "$0x100"))
+}
+
+@test
+fn x86_64_extractor_ignores_cold_block_return_jmp_wrapping_hot_loop() {
+    let disasm =
+        #|00000000000071e0 <.text.hirsel>:
+        #|    71e0:      	pushq	%rbp
+        #|    7236:      	jmp	0x74e7 <.text.hirsel+0x307>
+        #|    7240:      	movq	%rdi, (%r9,%rdi,8)
+        #|    7244:      	addq	$0x1, %rdi
+        #|    7248:      	cmpq	$0x100, %rdi            # imm = 0x100
+        #|    724f:      	jb	0x7240 <.text.hirsel+0x60>
+        #|    7280:      	movq	%r8, %rdi
+        #|    7283:      	andq	%rdx, %rdi
+        #|    7286:      	movq	(%r9,%rdi,8), %rdi
+        #|    728a:      	xorq	%rcx, %rdi
+        #|    728d:      	popcntq	%rdi, %rdi
+        #|    7292:      	addq	%rdi, %rcx
+        #|    7295:      	addq	$0x1, %r8
+        #|    7299:      	cmpq	%rbx, %r8
+        #|    729c:      	jb	0x7280 <.text.hirsel+0xa0>
+        #|    72a0:      	callq	0x9000 <stdout_write>
+        #|    72a5:      	retq
+        #|    74e7:      	movq	$0x0, %rdi
+        #|    74ee:      	jmp	0x7240 <.text.hirsel+0x60>
+    let blocks = mca_extract.parse_objdump(disasm)
+    let dwarf: List[(String, u64, u64)] = [(string.from("local/vein@1/main/main"), 0x71e0u64, 0x320u64)]
+    let ext = result.unwrap(mca_extract.select_hirsel_x64_kernel(blocks, dwarf, false))
+    assert(ext.is_loop)
+    assert(ext.counts.insns == 9u64)
+    assert(ext.counts.calls == 0u64)
+    assert(ext.counts.branches == 1u64)
+    assert(string.contains(ext.asm, "popcntq\t%rdi, %rdi"))
+    assert(!string.contains(ext.asm, "__ext_call"))
+}
+
+@test
+fn x86_64_extractor_skips_inlined_cli_parse_uint_loop_in_main() {
+    let disasm =
+        #|00000000000071e0 <.text.hirsel>:
+        #|    72ce:      	addq	$0x1, %rdi
+        #|    72d2:      	cmpq	%r11, %rdi
+        #|    72d5:      	jae	0x7244 <.text.hirsel+0x64>
+        #|    72db:      	movzbq	(%rdx,%rdi), %rsi
+        #|    72e0:      	movzbq	(%rcx,%rdi), %r8
+        #|    72e5:      	cmpq	%r8, %rsi
+        #|    72e8:      	jne	0x7280 <.text.hirsel+0xa0>
+        #|    72ea:      	jmp	0x72ce <.text.hirsel+0xee>
+        #|    74e0:      	movq	%r9, %rdx
+        #|    74e3:      	mulxq	%r15, %rax, %rdx
+        #|    74e8:      	addq	%rax, %rsi
+        #|    74eb:      	xorl	%r9d, %r9d
+        #|    74ee:      	testq	%rdx, %rdx
+        #|    74f1:      	sete	%r9b
+        #|    752b:      	movzbq	(%rbx,%rdi), %rsi
+        #|    7530:      	subq	$0x30, %rsi
+        #|    7534:      	cmpq	%r15, %rsi
+        #|    7537:      	jb	0x74e0 <.text.hirsel+0x300>
+    let blocks = mca_extract.parse_objdump(disasm)
+    let dwarf: List[(String, u64, u64)] = [(string.from("local/vein@1/main/main"), 0x71e0u64, 0x400u64)]
+    let ext = result.unwrap(mca_extract.select_hirsel_x64_kernel(blocks, dwarf, false))
+    assert(ext.is_loop)
+    assert(ext.counts.insns == 8u64)
+    assert(!string.contains(ext.asm, "mulxq"))
+    assert(!string.contains(ext.asm, "$0x30"))
+    assert(string.contains(ext.asm, "movzbq\t(%rdx,%rdi), %rsi"))
+}
+
+@test
+fn arm64_extractor_traces_trampoline_helper_and_strips_cold_fuel_stub() {
+    let disasm =
+        #|0000000000000000 <.text>:
+        #|    2440:      	stp	x29, x30, [sp, #-0x10]!
+        #|    2444:      	mov	x29, sp
+        #|    2448:      	movk	x1, #0x5f18, lsl #16
+        #|    256c:      	ldr	x9, [x10]
+        #|    2570:      	ldr	x10, [sp, #0x28]
+        #|    2574:      	cnt	v2.8b, v2.8b
+        #|    2578:      	addv	b2, v2.8b
+        #|    257c:      	ldr	x16, [x28, #0x10]
+        #|    2580:      	subs	x16, x16, #0x1
+        #|    2584:      	str	x16, [x28, #0x10]
+        #|    2588:      	b.gt	0x25a0 <.text+0x25a0>
+        #|    258c:      	sub	sp, sp, #0x50
+        #|    2590:      	stp	x0, x1, [sp]
+        #|    2594:      	blr	x16
+        #|    2598:      	ldp	x0, x1, [sp]
+        #|    259c:      	add	sp, sp, #0x50
+        #|    25a0:      	adds	x8, x8, #0x1
+        #|    25a4:      	cmp	x8, x1
+        #|    25a8:      	b.lt	0x256c <.text+0x256c>
+        #|    25ac:      	ret
+        #|    2700:      	stp	x29, x30, [sp, #-0x10]!
+        #|    2704:      	mov	x29, sp
+        #|    2708:      	movk	x1, #0x5f18, lsl #16
+        #|    270c:      	bl	0x2440 <.text+0x2440>
+        #|    2710:      	ret
+        #|    42c0:      	stp	x28, x30, [sp, #-0x40]!
+        #|    42c4:      	bl	0x42d8 <.text+0x42d8>
+        #|    42c8:      	ret
+        #|    42d8:      	stp	x29, x30, [sp, #-0x10]!
+        #|    42dc:      	bl	0x2700 <.text+0x2700>
+        #|    42e0:      	ret
+        #|
+        #|0000000000004400 <main>:
+        #|    44a8:      	adrp	x2, 0x4000 <.text+0x4000>
+        #|		00000000000044a8:  R_AARCH64_ADR_PREL_PG_HI21	.text+0x42c0
+        #|    44b0:      	bl	0x44b0 <main+0xb0>
+        #|		00000000000044b0:  R_AARCH64_CALL26	hirsel_core_os_run
+        #|    44b4:      	ret
+    let ext = result.unwrap(mca_extract.select_hirsel_arm64_kernel(disasm, true))
+    assert(ext.is_loop)
+    // Cold fuel-refill stub (258c..259c = 5 insns) must be stripped, keeping hot check + b.gt
+    assert(ext.filtered_cold_insns == 5u64)
+    assert(ext.counts.runtime_calls == 0u64)
+    assert(ext.counts.branches == 2u64)
+    assert(ext.counts.spills_reloads == 1u64)
+    assert(ext.counts.isel_special_ops == 1u64)
+    assert(!string.contains(ext.asm, "blr"))
+    assert(string.contains(ext.asm, "ldr\tx10, [sp, #0x28]"))
+    assert(string.contains(ext.asm, "adds\tx8, x8, #0x1"))
+    assert(string.contains(ext.asm, "\tb.gt\t.L0"))
+    assert(string.contains(ext.asm, "\tb.lt\t.L0"))
+}
+
+@test
+fn arm64_extractor_preserves_sve_adr_and_ignores_self_branch_tailcall() {
+    let disasm =
+        #|0000000000000000 <copy_chunk>:
+        #|       0:      	cmp	x5, x1
+        #|       4:      	b.hi	0x28 <copy_chunk+0x28>
+        #|       8:      	add	x1, x2, x4
+        #|       c:      	mov	x2, x5
+        #|      10:      	b	0x10 <copy_chunk+0x10>
+        #|		0000000000000010:  R_AARCH64_JUMP26	memcpy
+        #|      14:      	ret
+        #|
+        #|0000000000000040 <kernel>:
+        #|      40:      	ld1d	{ z5.d }, p0/z, [x0, x15, lsl #3]
+        #|      44:      	adr	z2.d, [z2.d, z4.d, lsl #1]
+        #|      48:      	add	z2.d, z2.d, z5.d
+        #|      4c:      	incw	x15
+        #|      50:      	cmp	x11, x15
+        #|      54:      	b.ne	0x40 <kernel>
+        #|      58:      	ret
+    let blocks = mca_extract.parse_objdump(disasm)
+    // `copy_chunk` has NO loop (self-branch `b 0x10` is a tail call, not a 1-insn loop).
+    // `kernel` is selected with its SVE loop and `adr z2.d, [...]` preserved intact.
+    let (ext, used_helper) = result.unwrap(mca_extract.select_c_kernel(blocks, mca_extract.Aarch64))
+    assert(used_helper)
+    assert(ext.func_name == "kernel")
+    assert(ext.is_loop)
+    assert(ext.counts.insns == 6u64)
+    assert(ext.counts.simd_ops >= 3u64)
+    assert(string.contains(ext.asm, "adr\tz2.d, [z2.d, z4.d, lsl #1]"))
+}
+
+fn make_side(uops: f64, rtp: f64, counts: mca_extract.StaticCounts) -> mca.KernelSide {
+    mca.KernelSide(
+        func_name: string.from("kernel"),
+        is_loop: true,
+        filtered_cold_insns: 0u64,
+        metrics: mca.McaMetrics(
+            uops: uops,
+            rthroughput: rtp,
+            cycles: uops * 0.7,
+            instructions: uops,
+            ipc: 1.4,
+            top_port: string.from("HWPort0"),
+            top_port_pressure: rtp,
+        ),
+        counts: counts,
+    )
+}
+
+@test
+fn auto_clustering_classifies_all_primary_gap_buckets_and_respects_1_25x_threshold() {
+    let base_c = mca_extract.StaticCounts(
+        insns: 8u64, spills_reloads: 0u64, branches: 1u64, calls: 0u64,
+        runtime_calls: 0u64, simd_ops: 0u64, isel_special_ops: 1u64,
+        div_ops: 0u64, moves_addressing: 1u64, prologue_epilogue: 0u64,
+    )
+    // 1. Parity (<= 1.25x)
+    let (gap0, cl0, _, _) = mca.classify_gap(make_side(10.0, 2.5, base_c), make_side(8.0, 2.0, base_c))
+    assert(!gap0 && cl0 == "parity")
+
+    // 2. runtime_calls
+    let mut h_rt = base_c
+    h_rt.runtime_calls = 1u64
+    h_rt.calls = 1u64
+    let (gap1, cl1, _, ev1) = mca.classify_gap(make_side(18.0, 5.0, h_rt), make_side(8.0, 2.0, base_c))
+    assert(gap1 && cl1 == "runtime_calls" && string.contains(ev1, "runtime_calls +1"))
+
+    // 3. scalarized_simd
+    let mut c_simd = base_c
+    c_simd.simd_ops = 6u64
+    let (gap2, cl2, _, _) = mca.classify_gap(make_side(20.0, 5.0, base_c), make_side(8.0, 2.0, c_simd))
+    assert(gap2 && cl2 == "scalarized_simd")
+
+    // 4. extra_spills_reloads
+    let mut h_sp = base_c
+    h_sp.spills_reloads = 4u64
+    let (gap3, cl3, _, _) = mca.classify_gap(make_side(16.0, 4.0, h_sp), make_side(8.0, 2.0, base_c))
+    assert(gap3 && cl3 == "extra_spills_reloads")
+
+    // 5. extra_bounds_jumps
+    let mut h_br = base_c
+    h_br.branches = 3u64
+    let (gap4, cl4, _, _) = mca.classify_gap(make_side(14.0, 3.5, h_br), make_side(8.0, 2.0, base_c))
+    assert(gap4 && cl4 == "extra_bounds_jumps")
+
+    // 6. missing_isel
+    let mut h_ni = base_c
+    h_ni.isel_special_ops = 0u64
+    let (gap5, cl5, _, _) = mca.classify_gap(make_side(14.0, 3.5, h_ni), make_side(8.0, 2.0, base_c))
+    assert(gap5 && cl5 == "missing_isel")
+}
+
+@test
+fn report_renders_valid_json_and_ranked_markdown() {
+    let base_c = mca_extract.StaticCounts(
+        insns: 8u64, spills_reloads: 0u64, branches: 1u64, calls: 0u64,
+        runtime_calls: 0u64, simd_ops: 0u64, isel_special_ops: 1u64,
+        div_ops: 0u64, moves_addressing: 1u64, prologue_epilogue: 0u64,
+    )
+    let mut h_sp = base_c
+    h_sp.spills_reloads = 4u64
+    let e1 = mca.build_entry(
+        string.from("bit-popcnt-u64"),
+        string.from("seed"),
+        string.from("bit-twiddling"),
+        string.from("aarch64"),
+        string.from("neoverse-n2"),
+        make_side(24.0, 6.0, h_sp),
+        make_side(8.0, 2.0, base_c),
+        Some(2.9),
+        Some(2.8),
+    )
+    let e2 = mca.build_entry(
+        string.from("bit-popcnt-u64"),
+        string.from("seed"),
+        string.from("bit-twiddling"),
+        string.from("x86-64-v3"),
+        string.from("x86-64-v3"),
+        make_side(9.0, 2.25, base_c),
+        make_side(8.0, 2.0, base_c),
+        None,
+        None,
+    )
+    let rep = mca.build_report(string.from("/kit/hirsel"), string.from("clang"), 12345u64, 218u64, 49u64, [e1, e2])
+    let js = mca.render_json(rep)
+    region r {
+        let doc = result.unwrap(std.json.parse(r, js))
+        assert(std.json.u64_field(doc, "total_kernels") == Ok(267u64))
+        assert(std.json.u64_field(doc, "wall_ms") == Ok(12345u64))
+    }
+    let md = mca.render_markdown(rep)
+    assert(string.contains(md, "Differential `llvm-mca` Micro-Kernel Gap Report"))
+    assert(string.contains(md, "`extra_spills_reloads`"))
+    assert(string.contains(md, "`bit-popcnt-u64`"))
+    assert(string.contains(md, "(M2: 2.80x)"))
+}
