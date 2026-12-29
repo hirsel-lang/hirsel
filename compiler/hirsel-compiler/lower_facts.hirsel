@@ -11,6 +11,10 @@ type Facts {
     lo: List[u64],
     top: List[u64],
     crossing: Map[u64, (i64, i64)],
+    length_caps: Map[u64, u64],
+    // The last checked unsigned subtraction from each word, by block and amount.
+    subtracted: Map[u64, (u64, u64)],
+    block: u64,
     // Known 0-bits and known 1-bits of each 64-bit word. Invariant: (zeros & ones) == 0.
     zeros: List[u64],
     ones: List[u64],
@@ -49,6 +53,84 @@ type Order: plain {
     strict: bool
 }
 
+// Match indexed_within and element_address together. Field 1 alone can
+// be an unrelated word, and a scaled byte offset is not an element size.
+fn indexed_storage(b: ir.Body, block: ir.Block) -> Option[(u64, u64)] {
+    let ir.Branch(condition: test, yes: pass, no: fail_to) = block.term else {
+        return None
+    }
+    let end = ir.end(block.insts)
+    if block.insts.len < 2 {
+        return None
+    }
+    let ir.Compare(
+        op: ir.Lt,
+        ty: ir.U64,
+        result: cond,
+        left: index,
+        right: n,
+    ) = b.insts[end - 1] else {
+        return None
+    }
+    let ir.Read(result: size, address: len) = b.insts[end - 2] else {
+        return None
+    }
+    if test != cond || n != size {
+        return None
+    }
+    let header = mask_field(b, len, 1)?
+    let ir.Raise(
+        cause: ir.Bounds,
+        ..,
+    ) = b.blocks[int.widen(b.edges[int.widen(fail_to.id)].target.id)].term else {
+        return None
+    }
+    let r = b.blocks[int.widen(b.edges[int.widen(pass.id)].target.id)].insts
+    let i: u64 = int.widen(r.start)
+    if r.len < 5 {
+        return None
+    }
+    let ir.Place(address: placed, fail: None) = b.insts[i] else {
+        return None
+    }
+    let ir.Read(result: data, address: first) = b.insts[i + 1] else {
+        return None
+    }
+    let ir.Const(bits: stride, result: scale) = b.insts[i + 2] else {
+        return None
+    }
+    let ir.Binary(
+        op: ir.Mul,
+        ty: ir.I64,
+        left: idx,
+        right: by,
+        result: offset,
+        fail: None,
+    ) = b.insts[i + 3] else {
+        return None
+    }
+    let ir.Binary(
+        op: ir.Add,
+        ty: ir.I64,
+        left: base,
+        right: step,
+        fail: None,
+        ..,
+    ) = b.insts[i + 4] else {
+        return None
+    }
+    if stride >= 2
+        && first == placed
+        && mask_field(b, first, 0) == Some(header)
+        && idx == index
+        && by == scale
+        && base == data
+        && step == offset {
+        return Some((header, int.U64_MAX / stride))
+    }
+    None
+}
+
 fn no_facts(b: ir.Body) -> Facts {
     let n: u64 = int.widen(b.values)
     let mut lo: List[u64] = ir.empty_list()
@@ -69,7 +151,13 @@ fn no_facts(b: ir.Body) -> Facts {
     ir.fill(mut enters, n, (PR_NONE, 0))
     let mut tests_at: List[u64] = ir.empty_list()
     ir.fill(mut tests_at, list.len(b.blocks), PR_NONE)
+    let mut length_caps: Map[u64, u64] = map.new()
     for t in 0u64 .. list.len(b.blocks) {
+        if !list.is_empty(b.addresses) {
+            if let Some((header, cap)) = indexed_storage(b, b.blocks[t]) {
+                ir.map_insert(mut length_caps, header, cap)
+            }
+        }
         for i in 0u64 .. int.widen(b.blocks[t].params.len) {
             enters[ir.value_name(ir.param(b, t, i))] = (t, i)
         }
@@ -78,6 +166,9 @@ fn no_facts(b: ir.Body) -> Facts {
         lo: take lo,
         top: take top,
         crossing: map.new(),
+        length_caps: take length_caps,
+        subtracted: map.new(),
+        block: 0,
         zeros: take zeros,
         ones: take ones,
         exact: take exact,
@@ -170,20 +261,35 @@ fn gap(
     depth: u64,
 ) -> Option[u64] {
     let mut best: Option[u64] = None
+    if let Some((ir.Sub, from, less)) = exact_parts(b, to, k, x) && from == whole {
+        best = Some(k.lo[less])
+    }
     let mut walk = Climb(node: t * 2, left: FACT_CLIMB)
     while let Some((o, _)) = next_order(b, f, idom, s, to, k, mut walk) {
-        let past: u64 = if o.strict {
-            1
-        } else {
-            0
+        let mut past = step_over(o.strict)
+        if o.high != whole {
+            let Some((ir.Sub, from, less)) = exact_parts(b, to, k, o.high) else {
+                continue
+            }
+            if from != whole {
+                continue
+            }
+            if less == x {
+                let floor = lowest(b, f, idom, s, to, k, o.low, t)
+                best = roomier(best, added(floor, past))
+            }
+            past = added(past, k.lo[less])
         }
-        if o.low == x && o.high == whole {
+        if o.low == x {
             best = roomier(best, past)
-        } else if let Some((ir.Sub, from, less)) = exact_parts(b, to, k, o.high) {
-            if from == whole && o.low == x && s.root[less] == PR_NONE {
-                best = roomier(best, added(s.offset[less], past))
-            } else if from == whole && less == x && s.root[o.low] == PR_NONE {
-                best = roomier(best, added(s.offset[o.low], past))
+        } else if let Some((ir.Add, l, r)) = exact_parts(b, to, k, o.low) {
+            if l == x || r == x {
+                let step = if l == x {
+                    r
+                } else {
+                    l
+                }
+                best = roomier(best, added(k.lo[step], past))
             }
         }
     }
@@ -213,6 +319,9 @@ fn gap(
         return best
     }
     let ways = passed(b, f, to, k, x)
+    if !list.is_empty(ways) && !made_before(b, f, idom, k, whole, k.enters[x].0) {
+        return best
+    }
     let mut least: Option[u64] = None
     for (p, arg) in ways {
         let Some(g) = gap(b, f, idom, s, to, k, arg, whole, p, depth - 1) else {
@@ -486,6 +595,13 @@ fn learn_word(
                         let high = (1u64 << (int.widen::[u8, u64](w) * 8 - 1)) - 1
                         record_span(mut k, name, rw_si(~high), rw_si(high))
                     }
+                    ir.Field(1) if !map.is_empty(k.length_caps) => {
+                        if let Some(header) = mask_field(b, a, 1) {
+                            if let Some(cap) = ir.map_get(k.length_caps, header) {
+                                refine(mut k, name, 0, cap, 0, 0)
+                            }
+                        }
+                    }
                     ir.Field(..) | ir.Index(..) | ir.Element(..) | ir.Lane(..) | ir.Deref => {}
                 }
             }
@@ -498,15 +614,27 @@ fn learn_word(
             k.signed[name] = rw_signed(ty)
             let la = pr_resolve(to, ir.value_name(l))
             let y = pr_resolve(to, ir.value_name(x))
-            let a_lo = k.lo[la]
-            let a = k.top[la]
+            let mut a_lo = k.lo[la]
+            let mut a = k.top[la]
             let az = k.zeros[la]
             let ao = k.ones[la]
-            let c_lo = k.lo[y]
-            let c = k.top[y]
+            let mut c_lo = k.lo[y]
+            let mut c = k.top[y]
             let cz = k.zeros[y]
             let co = k.ones[y]
             let limit = greatest(ty)
+            if ty == ir.I64
+                && k.tests_here != PR_NONE
+                && (op == ir.Div || op == ir.Rem || op == ir.Shr) {
+                let (left_lo, left_hi) = held_span(k, la)
+                let (right_lo, right_hi) = held_span(k, y)
+                if left_lo >= 0 && right_lo >= 0 {
+                    a_lo = int.truncate(left_lo)
+                    a = int.truncate(left_hi)
+                    c_lo = int.truncate(right_lo)
+                    c = int.truncate(right_hi)
+                }
+            }
             let plain = !rw_signed(ty) || a <= limit && c <= limit
             let mut lo = 0u64
             let mut hi = 18446744073709551615u64
@@ -568,6 +696,9 @@ fn learn_word(
                     }
                 }
                 ir.Sub => {
+                    if ty == ir.U64 && f != None && !list.is_empty(k.path) {
+                        ir.map_insert(mut k.subtracted, la, (k.block, y))
+                    }
                     if f == None {
                         if let Some(rem_hi) = rem_from_div(b, s, to, k, la, y) {
                             k.exact[name] = true
@@ -577,11 +708,24 @@ fn learn_word(
                             refine(mut k, name, lo, hi, 0, 0)
                             return
                         }
+                        // A hoisted range end may follow a larger checked
+                        // subtraction in the very same block.
+                        if (ty == ir.I64 || ty == ir.U64) && !map.is_empty(k.subtracted) {
+                            if let Some(
+                                (p, taken),
+                            ) = ir.map_get(
+                                k.subtracted,
+                                la,
+                            ) && p == k.block && (taken == y || c <= k.lo[taken]) {
+                                k.exact[name] = true
+                                k.signed[name] = false
+                            }
+                        }
                     }
                     let (kz, ko) = known_sub_bits(az, ao, cz, co)
                     z = kz
                     o = ko
-                    if k.exact[name] && !rw_signed(ty) {
+                    if k.exact[name] && !k.signed[name] {
                         lo = if a_lo > c {
                             a_lo - c
                         } else {
@@ -1541,6 +1685,41 @@ fn incoming_span(b: ir.Body, k: Facts, x: u64) -> (i64, i64) {
     signed_bounds(k, x)
 }
 
+// A switch target can be shared by several keys. Keep only the keys
+// consistent with the incoming word, and never assume the default is absent.
+fn hold_switch(b: ir.Body, to: List[u64], mut k: Facts, p: u64, t: u64) {
+    let ir.Switch(value: v, arms: arms, otherwise: other) = b.blocks[p].term else {
+        return
+    }
+    if arms.len > 32 || int.widen::[u32, u64](b.edges[int.widen(other.id)].target.id) == t {
+        return
+    }
+    let x = pr_resolve(to, ir.value_name(v))
+    let (start, end) = held_span(k, x)
+    let mut lo = int.I64_MAX
+    let mut hi = int.I64_MIN
+    for i in int.widen(arms.start) .. ir.end(arms) {
+        let arm = b.arms[i]
+        let word = arm.key
+        let key = rw_si(word)
+        if int.widen::[u32, u64](b.edges[int.widen(arm.edge.id)].target.id) == t
+            && key >= start
+            && key <= end
+            && word >= k.lo[x]
+            && word <= k.top[x]
+            && word & k.zeros[x] == 0
+            && word & k.ones[x] == k.ones[x] {
+            lo = order.min(lo, key)
+            hi = order.max(hi, key)
+        }
+    }
+    if lo <= hi && (lo, hi) != (start, end) {
+        let before = k.tests_here
+        k.tests_here = list.len(k.tests)
+        ir.push(mut k.tests, SignedTest(word: x, lo: lo, hi: hi, before: before))
+    }
+}
+
 fn enter_facts(
     b: ir.Body,
     f: PrFlow,
@@ -1550,6 +1729,7 @@ fn enter_facts(
     mut k: Facts,
     t: u64,
 ) {
+    k.block = t
     if list.is_empty(k.cursor_at)
         && !list.is_empty(f.headers)
         && f.headers[t]
@@ -1582,9 +1762,14 @@ fn enter_facts(
         }
     }
     k.tests_here = k.tests_at[idom[t * 2] / 2]
-    if f.tested[t] && !f.exc[t] && list.len(f.preds[t]) == 1 {
-        if let Some((cond, holds)) = way_taken(b, to, f.preds[t][0], t) {
-            hold_test(b, to, mut k, cond, holds)
+    if !f.exc[t] && list.len(f.preds[t]) == 1 {
+        let p = f.preds[t][0]
+        if let ir.Switch(..) = b.blocks[p].term {
+            hold_switch(b, to, mut k, p, t)
+        } else if f.tested[t] {
+            if let Some((cond, holds)) = way_taken(b, to, p, t) {
+                hold_test(b, to, mut k, cond, holds)
+            }
         }
     }
     k.tests_at[t] = k.tests_here
@@ -1648,6 +1833,35 @@ fn starts_tested(f: PrFlow, node: u64) -> bool {
     node % 2 == 0 && f.tested[node / 2]
 }
 
+fn edge_comparison(
+    b: ir.Body,
+    f: PrFlow,
+    to: List[u64],
+    k: Facts,
+    node: u64,
+) -> Option[(ir.Int, ir.CompareOp, u64, u64)] {
+    let d = node / 2
+    if node % 2 == 1 || f.exc[d] || list.len(f.preds[d]) != 1 {
+        return None
+    }
+    let (cond, holds) = way_taken(b, to, f.preds[d][0], d)?
+    let ir.Compare(
+        op: op,
+        ty: ty,
+        left: l,
+        right: r,
+        ..,
+    ) = mask_inst(b, k.at, value_of(cond))? else {
+        return None
+    }
+    let rel = if holds {
+        op
+    } else {
+        ir.opposite(op)
+    }
+    Some((ty, rel, pr_resolve(to, ir.value_name(l)), pr_resolve(to, ir.value_name(r))))
+}
+
 // The order the one edge into a block proves, `node` being where that block starts, and
 // whether its two words are the same one.
 fn word_edge_order(
@@ -1658,40 +1872,26 @@ fn word_edge_order(
     k: Facts,
     node: u64,
 ) -> Option[(Order, bool)] {
-    let d = node / 2
-    if node % 2 == 1 || f.exc[d] || list.len(f.preds[d]) != 1 {
-        return None
-    }
-    let ir.Branch(condition: c, yes: y, no: n) = b.blocks[f.preds[d][0]].term else {
-        return None
-    }
-    let i = k.at[pr_resolve(to, ir.value_name(c))]
-    if i == PR_NONE {
-        return None
-    }
-    let ir.Compare(op: op, ty: ty, left: l, right: x, ..) = b.insts[i] else {
-        return None
-    }
-    let holds = int.widen::[u32, u64](b.edges[int.widen(y.id)].target.id) == d
-    if holds && int.widen::[u32, u64](b.edges[int.widen(n.id)].target.id) == d {
-        return None
-    }
-    let a = pr_resolve(to, ir.value_name(l))
-    let c = pr_resolve(to, ir.value_name(x))
+    let (ty, op, a, c) = edge_comparison(b, f, to, k, node)?
     if rw_signed(ty) && more(k.top[a], k.top[c]) > 9223372036854775807 {
         return None
     }
-    let (up, down) = (Order(low: a, high: c, strict: false), Order(low: c, high: a, strict: false))
-    match (op, holds) {
-        (ir.Lt, true) | (ir.Ge, false) => Some((Order(low: a, high: c, strict: true), false)),
-        (ir.Gt, true) | (ir.Le, false) => Some((Order(low: c, high: a, strict: true), false)),
-        (ir.Le, true) | (ir.Gt, false) => Some((up, false)),
-        (ir.Ge, true) | (ir.Lt, false) => Some((down, false)),
-        (ir.Ne, true) | (ir.Eq, false) if word_is(s, c, 0) => {
-            Some((Order(low: c, high: a, strict: true), false))
+    if op == ir.Ne {
+        if word_is(s, c, 0) {
+            return Some((Order(low: c, high: a, strict: true), false))
         }
-        (ir.Eq, true) | (ir.Ne, false) => Some((up, true)),
-        _ => None,
+        if word_is(s, a, 0) {
+            return Some((Order(low: a, high: c, strict: true), false))
+        }
+    }
+    comparison_order(op, a, c)
+}
+
+fn comparison_order(rel: ir.CompareOp, a: u64, c: u64) -> Option[(Order, bool)] {
+    match rel {
+        ir.Lt | ir.Le | ir.Eq => Some((Order(low: a, high: c, strict: rel == ir.Lt), rel == ir.Eq)),
+        ir.Gt | ir.Ge => Some((Order(low: c, high: a, strict: rel == ir.Gt), false)),
+        ir.Ne => None,
     }
 }
 
@@ -1701,6 +1901,17 @@ fn word_is(s: WordView, x: u64, bits: u64) -> bool {
 
 fn equal_words(s: WordView, x: u64, y: u64) -> bool {
     x == y || s.root[y] == PR_NONE && word_is(s, x, s.offset[y])
+}
+
+// Wrapping word negation lowers to an unchecked i64 subtraction, even for u64.
+fn negates_word(b: ir.Body, s: WordView, to: List[u64], k: Facts, neg: u64, x: u64) -> bool {
+    if let Some(
+        ir.Binary(op: ir.Sub, ty: ir.I64 | ir.U64, left: l, right: r, fail: None, ..),
+    ) = mask_inst(b, k.at, value_of(neg)) {
+        return word_is(s, pr_resolve(to, ir.value_name(l)), 0)
+            && pr_resolve(to, ir.value_name(r)) == x
+    }
+    false
 }
 
 // Whether `a` is below `c`, or at most it, by what defines them alone.
@@ -3231,6 +3442,10 @@ fn words_below(
     q: Order,
     t: u64,
 ) -> bool {
+    // This also checks the subtraction itself. Require a completed predecessor.
+    if !map.is_empty(k.subtracted) && after_subtraction(idom, k, q, t, false) {
+        return true
+    }
     let mut bounds = BoundsAt(cap: None, floor: None)
     let mut orders: Option[List[Order]] = None
     below_with_bounds(b, f, idom, s, to, k, q, t, mut bounds, mut orders)
@@ -3625,9 +3840,24 @@ fn room(
     o: Order,
     x: u64,
     y: u64,
+    t: u64,
 ) -> u64 {
     let Some((ir.Sub, whole, taken)) = exact_parts(b, to, k, o.high) else {
         return PR_NONE
+    }
+    // The test consumed a successful difference. Its lower bound may itself
+    // have been established by an earlier guard.
+    if taken == x || taken == y {
+        let other = if taken == x {
+            y
+        } else {
+            x
+        }
+        if s.root[other] == PR_NONE
+            && s.offset[other]
+                <= added(lowest(b, f, idom, s, to, k, o.low, t), step_over(o.strict)) {
+            return whole
+        }
     }
     let fits = equal_words(s, o.low, x)
         && by_definition(b, f, idom, s, to, k, Order(low: y, high: taken, strict: false), 1)
@@ -3865,7 +4095,17 @@ fn lowest_at(
     let limit = greatest(ty)
     let word64 = fail == None && (ty == ir.I64 || ty == ir.U64)
     let derived = match op {
-        ir.BitAnd => k.ones[x],
+        ir.BitAnd => {
+            if ty == ir.U64 && bot == 0 {
+                for (word, neg) in [(la, y), (y, la)] {
+                    if negates_word(b, s, to, k, neg, word)
+                        && lowest_at(b, f, idom, s, to, k, word, t, depth - 1) > 0 {
+                        return 1
+                    }
+                }
+            }
+            k.ones[x]
+        }
         ir.BitOr => {
             let a_lo = lowest_at(b, f, idom, s, to, k, la, t, depth - 1)
             let c_lo = lowest_at(b, f, idom, s, to, k, y, t, depth - 1)
@@ -4680,9 +4920,13 @@ fn never_fails(
     let c = pr_resolve(to, ir.value_name(x))
     if op == ir.Div || op == ir.Rem {
         let is_signed = rw_signed(ty)
+        let (lo, hi) = held_span(k, c)
+        if lo > 0 || hi < -1 || !is_signed && hi < 0 {
+            return true
+        }
         let right_lo = lowest(b, f, idom, s, to, k, c, t)
-        let right_hi = word_max(b, f, idom, s, to, k, c, t)
-        let nonzero = right_lo >= 1
+        let nonzero = hi < 0
+            || right_lo >= 1
             || k.ones[c] != 0
             || (s.root[c] == PR_NONE && s.offset[c] != 0)
             || guard_proves_ne(b, f, idom, s, to, k, c, 0, is_signed, t)
@@ -4690,14 +4934,9 @@ fn never_fails(
             return false
         }
         if !is_signed {
-            if ty == ir.U64 {
-                let left_hi = word_max(b, f, idom, s, to, k, a, t)
-                if more(left_hi, right_hi) > 9223372036854775807 {
-                    return false
-                }
-            }
             return true
         }
+        let right_hi = word_max(b, f, idom, s, to, k, c, t)
         let neg1 = 18446744073709551615u64
         let not_neg1 = k.zeros[c] != 0
             || right_hi < neg1
@@ -4708,7 +4947,8 @@ fn never_fails(
         }
         let min_bits = neg1 << (direct_bits(ty) - 1)
         let left_hi = word_max(b, f, idom, s, to, k, a, t)
-        return (k.zeros[a] & min_bits) != 0
+        return held_span(k, a).0 > rw_si(min_bits)
+            || (k.zeros[a] & min_bits) != 0
             || (k.ones[a] & ~min_bits) != 0
             || left_hi < min_bits
             || (s.root[a] == PR_NONE && s.offset[a] != min_bits)
@@ -4781,7 +5021,7 @@ fn never_fails(
             for _ in 0u64 .. FACT_CLIMB {
                 if starts_tested(f, node) {
                     if let Some((o, _)) = word_edge_order(b, f, s, to, k, node) {
-                        let whole = room(b, f, idom, s, to, k, o, a, c)
+                        let whole = room(b, f, idom, s, to, k, o, a, c, t)
                         if whole != PR_NONE && k.top[whole] <= limit {
                             return true
                         }
@@ -4831,6 +5071,98 @@ fn never_fails(
     }
 }
 
+// Signed chains have their own queue. An unsigned edge or a different
+// comparison width cannot join a chain that crosses the sign bit.
+fn signed_chain(s: WordView, edges: List[Order], low: u64, high: u64, strict: bool) -> bool {
+    let mut reach = Reach(vals: [low; 16], stricts: [false; 16], count: 1)
+    let mut i = 0u64
+    while i < reach.count {
+        for edge in edges {
+            if !equal_words(s, reach.vals[i], edge.low) {
+                continue
+            }
+            let less = reach.stricts[i] || edge.strict
+            if equal_words(s, edge.high, high) && (less || !strict) {
+                return true
+            }
+            push_reach(mut reach, s, edge.high, less)
+        }
+        i += 1
+    }
+    false
+}
+
+fn signed_decision(
+    b: ir.Body,
+    f: PrFlow,
+    idom: List[u64],
+    s: WordView,
+    to: List[u64],
+    k: Facts,
+    ty: ir.Int,
+    op: ir.CompareOp,
+    a: u64,
+    c: u64,
+    t: u64,
+) -> Option[bool] {
+    let mut edges: List[Order] = []
+    let mut node = t * 2
+    for _ in 0u64 .. FACT_CLIMB {
+        if node == 0 || node == PR_NONE || list.len(edges) >= FACT_EDGES {
+            break
+        }
+        let here = node
+        node = idom[node]
+        if !starts_tested(f, here) {
+            continue
+        }
+        let Some((kind, rel, l, r)) = edge_comparison(b, f, to, k, here) else {
+            continue
+        }
+        if kind != ty {
+            continue
+        }
+        let Some((edge, same)) = comparison_order(rel, l, r) else {
+            continue
+        }
+        ir.push(mut edges, edge)
+        if same && list.len(edges) < FACT_EDGES {
+            ir.push(mut edges, Order(low: edge.high, high: edge.low, strict: false))
+        }
+    }
+    if list.is_empty(edges) {
+        return None
+    }
+    if op == ir.Eq || op == ir.Ne {
+        if signed_chain(s, edges, a, c, true) || signed_chain(s, edges, c, a, true) {
+            return Some(op == ir.Ne)
+        }
+        if signed_chain(s, edges, a, c, false) && signed_chain(s, edges, c, a, false) {
+            return Some(op == ir.Eq)
+        }
+        return None
+    }
+    let (q, _) = comparison_order(op, a, c)?
+    if signed_chain(s, edges, q.low, q.high, q.strict) {
+        Some(true)
+    } else if signed_chain(s, edges, q.high, q.low, !q.strict) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+// The forward walk has passed the subtraction in this block. In another
+// block only its normal exit proves that the subtraction succeeded.
+fn after_subtraction(idom: List[u64], k: Facts, q: Order, t: u64, here: bool) -> bool {
+    let Some((p, taken)) = ir.map_get(k.subtracted, q.high) else {
+        return false
+    }
+    let fits = k.top[q.low] < k.lo[taken]
+        || !q.strict && (q.low == taken || k.top[q.low] == k.lo[taken])
+    fits && (here && p == t || pr_dominates(idom, 2 * p + 1, 2 * t))
+}
+
 // What a comparison in block `t` always gives, if anything decides it.
 fn decided(
     b: ir.Body,
@@ -4856,8 +5188,11 @@ fn decided(
         }
     }
     if rw_signed(ty) && more(k.top[a], k.top[c]) > 9223372036854775807 {
-        let (lo, hi) = signed_bounds(k, a)
-        let (other_lo, other_hi) = signed_bounds(k, c)
+        let (lo, hi) = held_span(k, a)
+        let (other_lo, other_hi) = held_span(k, c)
+        if lo == hi && other_lo == other_hi && lo == other_lo {
+            return Some(op == ir.Eq || op == ir.Le || op == ir.Ge)
+        }
         if hi < other_lo {
             return Some(op == ir.Lt || op == ir.Le || op == ir.Ne)
         }
@@ -4870,7 +5205,7 @@ fn decided(
         if lo == other_hi && (op == ir.Ge || op == ir.Lt) {
             return Some(op == ir.Ge)
         }
-        return None
+        return signed_decision(b, f, idom, s, to, k, ty, op, a, c, t)
     }
     let mut orders: Option[List[Order]] = None
     let mut forward_bounds = BoundsAt(cap: None, floor: None)
@@ -4933,31 +5268,19 @@ fn decided(
         (c, a)
     }
     let strict = op == ir.Lt || op == ir.Gt
-    if below_with_bounds(
-        b,
-        f,
-        idom,
-        s,
-        to,
-        k,
-        Order(low: low, high: high, strict: strict),
-        t,
-        mut forward_bounds,
-        mut orders,
-    ) {
+    let forward = Order(low: low, high: high, strict: strict)
+    let reverse = Order(low: high, high: low, strict: !strict)
+    if ty == ir.U64 && !map.is_empty(k.subtracted) {
+        if after_subtraction(idom, k, forward, t, true) {
+            return Some(true)
+        }
+        if after_subtraction(idom, k, reverse, t, true) {
+            return Some(false)
+        }
+    }
+    if below_with_bounds(b, f, idom, s, to, k, forward, t, mut forward_bounds, mut orders) {
         Some(true)
-    } else if below_with_bounds(
-        b,
-        f,
-        idom,
-        s,
-        to,
-        k,
-        Order(low: high, high: low, strict: !strict),
-        t,
-        mut reverse_bounds,
-        mut orders,
-    ) {
+    } else if below_with_bounds(b, f, idom, s, to, k, reverse, t, mut reverse_bounds, mut orders) {
         Some(false)
     } else {
         None

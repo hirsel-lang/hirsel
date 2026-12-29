@@ -1544,3 +1544,392 @@ fn loop_early_exit_clamping_preserves_traps_side_effects_and_distinct_exits() {
     // Turn 2: sum=22, push 12 (len=4). Turn 3: sum=34 (len=4). Turn 4: 4 >= 4 -> break!
     assert(rn_body(mut vm, fast_grow, 0, [slot, 10]) == Some([34]) && vm.status == 0)
 }
+
+@test
+fn unsigned_division_facts_cover_high_words_but_keep_division_traps() {
+    let high = 1u64 << 63
+    let quotient = guarded(
+        "fn q(x: u64, y: u64) -> u64 { x / (y | 1) }",
+        false,
+        [([], [int.U64_MAX, int.U64_MAX], ends(1)), ([], [high, 0], ends(high))],
+    )
+    assert(count_checked_div_rem(quotient) == 0, graph.print(quotient))
+    let remainder = guarded(
+        "fn r(x: u64, y: u64) -> u64 { x % ((y & 255) | 1) }",
+        false,
+        [([], [int.U64_MAX, 0], ends(0)), ([], [high, 3], ends(2))],
+    )
+    assert(count_checked_div_rem(remainder) == 0, graph.print(remainder))
+    let joined = guarded(
+        "fn q(x: u64, d: u64, skip: bool) -> u64 { if skip && d == 0 { return 7 }\n x / d }",
+        false,
+        [
+            ([], [high, 0, 0], traps(ZERO_DIV)),
+            ([], [high, 0, 1], ends(7)),
+            ([], [high, 2, 0], ends(high / 2)),
+        ],
+    )
+    assert(count_checked_div_rem(joined) == 1, graph.print(joined))
+    let signed = guarded(
+        "fn q(x: i64, d: i64) -> i64 { if d != 0 { x / d } else { 7 } }",
+        false,
+        [([], [high, int.U64_MAX], traps(OVER)), ([], [7, int.U64_MAX], ends(int.U64_MAX - 6))],
+    )
+    assert(count_checked_div_rem(signed) == 1, graph.print(signed))
+}
+
+@test
+fn isolated_low_bit_proves_nonzero_source_only() {
+    let high = 1u64 << 63
+    for guard in ["x != 0", "0 != x"] {
+        for bit in ["x & int.wrapping_sub(0u64, x)", "int.wrapping_sub(0u64, x) & x", "x"] {
+            let b = guarded(
+                "fn before(x: u64) -> u64 { if \(guard) { (\(bit)) - 1 } else { 99 } }",
+                false,
+                [
+                    ([], [0], ends(99)),
+                    ([], [1], ends(0)),
+                    ([], [8], ends(7)),
+                    ([], [high], ends(high - 1)),
+                ],
+            )
+            assert(sub_checks(b) == 0, graph.print(b))
+        }
+    }
+    let missing = guarded(
+        "fn before(x: u64) -> u64 { (x & int.wrapping_sub(0u64, x)) - 1 }",
+        false,
+        [([], [0], traps(OVER)), ([], [12], ends(3))],
+    )
+    assert(sub_checks(missing) == 1, graph.print(missing))
+    for other in [
+        "int.wrapping_sub(0u64, y)",
+        "int.wrapping_sub(x, 1)",
+        "int.wrapping_sub(1u64, x)",
+    ] {
+        let b = guarded(
+            "fn before(x: u64, y: u64) -> u64 { if x != 0 { (x & \(other)) - 1 } else { y } }",
+            false,
+            [([], [1, 0], traps(OVER))],
+        )
+        assert(sub_checks(b) == 1, graph.print(b))
+    }
+}
+
+@test
+fn checked_difference_facts_need_the_full_remaining_room() {
+    let order =
+        #|fn check(n: u64, at: u64) -> u64 {
+        #|    let rem = n - at
+        #|    if at <= n { rem } else { 42 }
+        #|}
+    let same = guarded(
+        order,
+        false,
+        [([], [7, 7], ends(0)), ([], [7, 6], ends(1)), ([], [7, 8], traps(OVER))],
+    )
+    assert(count_compares(same) == 0 && sub_checks(same) == 1, graph.print(same))
+    let strict = guarded(
+        swap(order, "at <= n", "at < n"),
+        false,
+        [([], [7, 7], ends(42)), ([], [7, 6], ends(1))],
+    )
+    assert(count_compares(strict) == 1)
+    let bypass = guarded(
+        swap(order, "n - at", "if n == 7 { n - at } else { 0 }"),
+        false,
+        [([], [6, 8], ends(42)), ([], [7, 8], traps(OVER)), ([], [9, 8], ends(0))],
+    )
+    assert(count_compares(bypass) == 2, graph.print(bypass))
+    let signed = guarded(
+        swap(order, "n: u64, at: u64) -> u64", "n: i64, at: i64) -> i64"),
+        false,
+        [([], [6, 8], ends(42)), ([], [7, 6], ends(1))],
+    )
+    assert(count_compares(signed) == 1)
+    let src =
+        #|fn read(xs: List[u64], at: u64, room: u64) -> u64 {
+        #|    let rem = list.len(xs) - at
+        #|    if room < 2 || rem < room { return 0 }
+        #|    xs[at + 1]
+        #|}
+    let b = guarded(
+        src,
+        false,
+        [([[4, 5]], [0, 2], ends(5)), ([[4, 5]], [1, 2], ends(0)), ([[4, 5]], [3, 2], traps(OVER))],
+    )
+    assert(bounds_tests(b) == 0 && add_checks(b) == 0, graph.print(b))
+    let short = guarded(
+        swap(src, "room < 2", "room < 1"),
+        false,
+        [([[4, 5]], [1, 1], traps(PAST_END))],
+    )
+    assert(bounds_tests(short) > 0)
+    let wrapping = guarded(
+        swap(src, "list.len(xs) - at", "int.wrapping_sub(list.len(xs), at)"),
+        false,
+        [([[4, 5]], [3, 2], traps(PAST_END)), ([[4, 5]], [int.U64_MAX, 2], traps(OVER))],
+    )
+    assert(add_checks(wrapping) == 1 && bounds_tests(wrapping) > 0)
+}
+
+@test
+fn signed_orders_cross_zero_only_along_the_same_path_and_width() {
+    let src =
+        #|fn check(a: i64, b: i64, c: i64) -> u64 {
+        #|    if a > b { return 7 }
+        #|    if b >= c { return 9 }
+        #|    if a < c { 1 } else { 0 }
+        #|}
+    let neg = int.U64_MAX
+    let strong = guarded(
+        src,
+        false,
+        [
+            ([], [neg, 0, 3], ends(1)),
+            ([], [neg, neg, 0], ends(1)),
+            ([], [7, 0, 1], ends(7)),
+            ([], [0, 0, 0], ends(9)),
+        ],
+    )
+    assert(count_compares(strong) == 2, graph.print(strong))
+    let weak = guarded(
+        swap(src, "b >= c", "b > c"),
+        false,
+        [([], [neg, neg, neg], ends(0)), ([], [neg, 0, 0], ends(1))],
+    )
+    assert(count_compares(weak) == 3, graph.print(weak))
+    let mixed = guarded(
+        swap(src, "a < c", "int.truncate::[i64, u64](a) < int.truncate::[i64, u64](c)"),
+        false,
+        [([], [neg, 0, 3], ends(0)), ([], [1, 1, 3], ends(1))],
+    )
+    assert(count_compares(mixed) == 3, graph.print(mixed))
+    let bypass = guarded(
+        swap(src, "a > b", "a > b && c == 0"),
+        false,
+        [([], [4, neg, 3], ends(0)), ([], [neg, 0, 3], ends(1))],
+    )
+    assert(count_compares(bypass) >= 3)
+}
+
+@test
+fn signed_division_uses_only_nonnegative_guarded_ranges() {
+    let src =
+        #|fn divide(x: i64, d: i64) -> i64 {
+        #|    if x < 0 || x > 2000 || d < 1 || d > 10 { return 77 }
+        #|    let q = x / d
+        #|    if q <= 2000 { q } else { 88 }
+        #|}
+    let safe = guarded(
+        src,
+        false,
+        [([], [2000, 1], ends(2000)), ([], [12, 3], ends(4)), ([], [0, 0], ends(77))],
+    )
+    assert(count_checked_div_rem(safe) == 0, graph.print(safe))
+    assert(count_compares(safe) <= 4, graph.print(safe))
+    for (expr, value) in [("x % d", 2u64), ("x >> 1", 500u64)] {
+        let b = guarded(
+            swap(src, "x / d", expr),
+            false,
+            [([], [1001, 3], ends(value)), ([], [int.U64_MAX, 3], ends(77))],
+        )
+        assert(count_compares(b) <= 4 && count_checked_div_rem(b) == 0, graph.print(b))
+    }
+    let cross = swap(swap(src, "d < 1", "d < -1"), "x / d", "(x - 1000) / d")
+    let kept = guarded(
+        cross,
+        false,
+        [
+            ([], [100, 3], ends(int.U64_MAX - 299)),
+            ([], [100, int.U64_MAX], ends(900)),
+            ([], [100, 0], traps(ZERO_DIV)),
+        ],
+    )
+    assert(count_checked_div_rem(kept) == 1, graph.print(kept))
+    let skipped = guarded(
+        "fn q(x: i64, d: i64, flag: bool) -> i64 { if flag && d <= 0 { return 7 }\n x / d }",
+        false,
+        [
+            ([], [1u64 << 63, int.U64_MAX, 0], traps(OVER)),
+            ([], [1u64 << 63, int.U64_MAX, 1], ends(7)),
+            ([], [100, 0, 0], traps(ZERO_DIV)),
+        ],
+    )
+    assert(count_checked_div_rem(skipped) == 1)
+}
+
+@test
+fn switch_case_division_preserves_negative_keys_and_fallbacks() {
+    let src =
+        #|fn pick(x: i64, d: i64) -> i64 {
+        #|    match d { -2 => x / d, -1 => x / d, 0 => 72, 1 => 73, 2 => x / d, _ => 74 }
+        #|}
+    let neg = int.U64_MAX
+    let b = guarded(
+        src,
+        false,
+        [
+            ([], [14, neg - 1], ends(neg - 6)),
+            ([], [1u64 << 63, neg], traps(OVER)),
+            ([], [14, 0], ends(72)),
+            ([], [14, 2], ends(7)),
+            ([], [14, 3], ends(74)),
+        ],
+    )
+    assert(count_checked_div_rem(b) == 1, graph.print(b))
+    let fallback = guarded(
+        swap(src, "_ => 74", "_ => x / (d - 3)"),
+        false,
+        [([], [14, 3], traps(ZERO_DIV))],
+    )
+    assert(count_checked_div_rem(fallback) >= 1)
+}
+
+@test
+fn heap_child_arithmetic_needs_a_matching_multibyte_element_access() {
+    let src =
+        #|fn heap(xs: List[u64], at: u64) -> u64 {
+        #|    if at >= list.len(xs) { return 0 }
+        #|    let child = at * 2 + 1
+        #|    if child < list.len(xs) { xs[child] } else { 0 }
+        #|}
+    let checked = guarded(
+        src,
+        false,
+        [([[1, 2, 3]], [0], ends(2)), ([[1, 2, 3]], [1], ends(0)), ([[]], [int.U64_MAX], ends(0))],
+    )
+    assert(add_checks(checked) == 0, graph.print(checked))
+    for ty in ["u8", "u16", "u32"] {
+        let text = swap(swap(src, "List[u64]", "List[\(ty)]"), "xs[child]", "int.widen(xs[child])")
+        let raw = cost_bodies(text)
+        let done = led_loops(raw)
+        assert((add_checks(done[0]) == 0) == (ty != "u8"), graph.print(raw[0]))
+    }
+    let empty =
+        #|fn heap(xs: List[()], at: u64) -> u64 {
+        #|    if at < list.len(xs) { at * 2 + 1 } else { 0 }
+        #|}
+    let zero = guarded(empty, false, [([[]], [1], ends(0))])
+    assert(add_checks(zero) > 0)
+    let other = swap(
+        swap(src, "xs: List[u64]", "ys: Bytes, xs: List[u64]"),
+        "at >= list.len(xs)",
+        "at >= list.len(ys)",
+    )
+    let mismatched = guarded(other, false, [([[1], [1, 2]], [0], ends(2))])
+    assert(add_checks(mismatched) > 0)
+    let byte_src = swap(
+        swap(src, "List[u64]", "Bytes"),
+        "xs[child]",
+        "int.widen(list.word_le::[u16](xs, child))",
+    )
+    let scaled = guarded(byte_src, false, [([[7, 1]], [0], traps(PAST_END))])
+    assert(add_checks(scaled) > 0, graph.print(scaled))
+}
+
+@test
+fn trailer_offsets_and_inner_words_keep_short_and_wrapped_failures() {
+    let src =
+        #|fn read(b: Bytes, i: u64, cell: u64) -> u64 {
+        #|    let end = list.len(b) - 6
+        #|    if i >= 3 { return 0 }
+        #|    let slot: u64 = int.widen(list.word_le::[u16](b, end + 2 * i))
+        #|    if cell + 3 > end { return 0 }
+        #|    slot ^ int.widen(list.word_le::[u16](b, cell + 1))
+        #|}
+    let data: Bytes = [0, 7, 0, 1, 0, 2, 0, 3, 0]
+    let raw = cost_bodies(src)
+    let done = led_loops(raw)
+    assert(range_tests(done[0]) == 0, graph.print(done[0]))
+    assert(sub_checks(done[0]) == 1)
+    for (
+        i,
+        cell,
+        want,
+    ) in [
+        (0u64, 0u64, ends(6)),
+        (2u64, 0u64, ends(4)),
+        (2u64, 1u64, ends(0)),
+        (3u64, 0u64, ends(0)),
+        (1u64, int.U64_MAX, traps(OVER)),
+    ] {
+        assert(range_run(raw, data, i, cell) == want)
+        assert(range_run(done, data, i, cell) == want)
+    }
+    assert(range_run(done, [0, 0, 0, 0, 0], 3, 0) == traps(OVER))
+    let far = led_loops(cost_bodies(swap(src, "i >= 3", "i > 3")))
+    assert(range_tests(far[0]) > 0 && range_run(far, data, 3, 0) == traps(PAST_END))
+    let wrapped = led_loops(cost_bodies(swap(src, "cell + 3", "int.wrapping_add(cell, 3)")))
+    assert(range_tests(wrapped[0]) > 0)
+    assert(range_run(wrapped, data, 0, int.U64_MAX - 1) == traps(PAST_END))
+}
+
+@test
+fn unrolled_trailer_reads_use_the_successful_length_subtraction() {
+    let src =
+        #|fn decode(b: Bytes) -> u64 {
+        #|    let (end, mut at, mut sum) = (list.len(b) - 6, 0u64, 0u64)
+        #|    for i in 0u64 .. 3 {
+        #|        if int.widen(list.word_le::[u16](b, end + 2 * i)) != at || at + 2 > end {
+        #|            return 0
+        #|        }
+        #|        let cell = at + 2 + int.widen(list.word_le::[u16](b, at))
+        #|        if cell + 3 > end || b[cell] != 0 {
+        #|            return 0
+        #|        }
+        #|        let width: u64 = int.widen(list.word_le::[u16](b, cell + 1))
+        #|        at = cell + 3 + width
+        #|        if at > end || (i == 2 && at != end) {
+        #|            return 0
+        #|        }
+        #|        sum = sum * 31 + width
+        #|    }
+        #|    sum
+        #|}
+    let raw = cost_bodies(src)
+    let done = auto_body(raw[0])
+    assert(
+        range_tests(done) == 0 && add_checks(done) == 0 && sub_checks(done) == 1,
+        graph.print(done),
+    )
+    let page: Bytes = [
+        0,
+        0,
+        0,
+        3,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        3,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        3,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        8,
+        0,
+        16,
+        0,
+    ]
+    for b in [clone(raw[0]), take done] {
+        let mut vm = rn_vm()
+        let full = rn_make_bytes(mut vm, page)
+        let short = rn_make_bytes(mut vm, [0, 0, 0, 0, 0])
+        assert(rn_body(mut vm, [clone(b)], 0, [full]) == Some([2979]) && vm.status == 0)
+        assert(rn_body(mut vm, [clone(b)], 0, [short]) == None && vm.status == OVER)
+    }
+}
