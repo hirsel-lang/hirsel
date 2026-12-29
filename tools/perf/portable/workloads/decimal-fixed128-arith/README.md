@@ -1,7 +1,7 @@
 # Fixed-point decimal arithmetic
 
 The Hirsel driver uses the unmodified `decimal.hirsel`, LICENSE and NOTICE from
-[hirsel-lang/decimal](https://github.com/hirsel-lang/decimal/tree/406d839e6b466fdf08cdd78648d6ddbf002dc902).
+[hirsel-lang/decimal](https://github.com/hirsel-lang/decimal/tree/4492a86d4c8bfdc96650500d77ea0de815143b71).
 The peer is [rust-decimal 1.43.0](https://github.com/paupino/rust-decimal/tree/8592462ca2d928ea46e6358e530a5c7d4b38f7d6).
 Both target x86-64-v3. The Makefile builds the peer directly with
 `rustc --edition 2021 -C opt-level=3 -C lto=fat -C codegen-units=1 -C target-cpu=x86-64-v3`.
@@ -57,11 +57,14 @@ and boundary bytes of printed strings, both limbs, sign and scale of arithmetic
 results, overflow tags or comparison outcomes. Startup, input preparation,
 oracle comparisons and SHA-256 work are outside the timed interval.
 
-Hirsel's `finish` constructs canonical text with each arithmetic result.
-The peer stores the number alone. The timings include each library's normal
-result construction, so a row's full difference cannot be attributed to codegen.
+Neither library builds text for an arithmetic result. Both store the number alone,
+and only `parse-print` includes formatting.
 
 ## Compiler finding
+
+These two findings come from decimal 1.0.3 at revision
+[406d839](https://github.com/hirsel-lang/decimal/tree/406d839e6b466fdf08cdd78648d6ddbf002dc902).
+Version 2.0.0 no longer has either shape.
 
 The division profile reached `rounded` at line 406 and its inlined `mul_add`
 at line 238. Incrementing the quotient emitted two `mulx` instructions with
@@ -71,3 +74,10 @@ retained the loop and removed the multiply. Across seven alternating runs at
 three sizes on a Core i9-13900, the Hirsel slope was 4.17 cycles per iteration.
 Replacing only the product with `(0u64, x)` gave 3.00 cycles, matching both C
 builds. Swapping the final words changed all three output lines.
+
+The multiplication profile spent about 5% of its samples on one load after a
+call to `mul_add`, which returned a carry beside a two-word number. The callee
+stored the words one at a time and the caller copied them with one 16-byte
+load, which had to wait for both stores. The [isolated loop](../../../mine/veins/x64-call-result-pair-load)
+takes 33.6 cycles per iteration in Hirsel and 9.6 with GCC, which reads the words
+back one at a time.
