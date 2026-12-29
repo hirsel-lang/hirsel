@@ -149,8 +149,7 @@ call may lose.
 
 **Image.** An image carries one read-only table of the `secret fn`s that it links. A
 descriptor has 184 bytes and holds the version, the right, the most stack that the function
-and all it calls take, the SHA-256 of its placed machine code, its entry and the rows of its
-inputs and outputs. Each row states a length and a [layout](#secret-1-payload-layouts). A call
+and all it calls take, its code hash, its entry and the rows of its inputs and outputs. Each row states a length and a [layout](#secret-1-payload-layouts). A call
 must name a descriptor in that table. A row with version 0 or no stack depth denies access, and
 so does an image without a table.
 
@@ -159,8 +158,17 @@ through a pointer or calls a routine whose frame the link does not know is refus
 handled on the same stack while the body runs may leave a copy of the registers below that
 depth.
 
-[`hirsel inspect --binary`](cli.md#embedded-policy) lists each linked `secret fn` with its right
-and digest. The list informs a reader. It approves and refuses nothing.
+The *code hash* of a `secret fn` is a SHA-256 over the machine code of the function and of every
+function it can reach. Each function counts once, in the order of its first call, and a call
+counts as the position of its callee in that order. The hash also covers the constants that this
+code reads. It covers no address, so it changes when the function, a helper or a constant
+changes, and stays when only other code of the program does.
+
+A Linux executable, compiled or assembled from a recipe, also lists the right and code hash of
+each linked `secret fn` in [a section of its own](exec.md#exec-11-a-standalone-executable-carries-its-policy-record).
+[`hirsel inspect --binary`](cli.md#embedded-policy) prints that list. It informs a reader. It
+approves and refuses nothing. A `.hirsel-mod` holds the right and code hash in its descriptor
+table only.
 
 Laws:
 

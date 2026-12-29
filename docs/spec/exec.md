@@ -1298,6 +1298,13 @@ with its NUL, padded to 8) and type 1. The
 descriptor is the record and its size is the record's size. Zeros after it pad the section to 4 bytes.
 A macOS executable has one `__TEXT,__hirsel_policy` section that holds the record alone.
 
+**Secret functions.** A Linux executable that links a `secret fn` has a second non-allocated
+`SHT_NOTE` section, `.note.hirsel.secret-fns`, with the same alignment and owner and type 2. Its
+descriptor is an unsigned 32-bit little-endian row count and then the rows. A row is the byte
+length of the right as such an integer, the right in UTF-8, and the 32 bytes of the function's
+[code hash](secret.md#secret-2-protected-invocation). The section is not part of the policy
+record. An executable without a `secret fn` has no such section.
+
 **Layout, version 1.** Every integer is an unsigned 32-bit little-endian word. A *string* is
 an integer byte length and that many bytes of UTF-8 with no NUL. Fields follow each other
 without padding.
