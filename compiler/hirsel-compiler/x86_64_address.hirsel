@@ -55,6 +55,19 @@ fn sum_op(
     reg: u8,
     x: machine.Sum,
 ) -> Result[(), EncodeFault] {
+    // The high bit of shift is metadata from memory_compare. Ordinary x86
+    // scales remain in 0..3.
+    let byte_compare = x.shift >= 4
+        && list.len(form.2) == 1
+        && (form.2[0] == 0x81 || form.2[0] == 0x83)
+    let mut x = x
+    let mut wide = form.1
+    let mut opcode = form.2[0]
+    if byte_compare {
+        x.shift -= 4
+        wide = false
+        opcode = 0x80
+    }
     // Without an index a missing base would select RIP-relative addressing.
     if x.base == machine.NO_REG && x.index == machine.NO_REG
         || x.index == machine.RSP
@@ -65,7 +78,7 @@ fn sum_op(
         && form.2[0] == 0x0F
         && (form.2[1] == 0x10 || form.2[1] == 0x11 || form.2[1] == 0xD6)
     let is_prefetch = list.len(form.2) == 2 && form.2[0] == 0x0F && form.2[1] == 0x18
-    if x.index == machine.NO_REG && x.offset >= 0 && !is_prefetch {
+    if x.index == machine.NO_REG && x.offset >= 0 && !is_prefetch && !byte_compare {
         if is_xmm {
             return xmm_field_op(mut a, form.2[1], reg, x.base, int.truncate(x.offset))
         }
@@ -94,15 +107,18 @@ fn sum_op(
     } else {
         0
     }
-    let prefix = rex(form.1, reg, base) | high
+    let prefix = rex(wide, reg, base) | high
     // Only the byte store can name SPL, BPL, SIL or DIL here. Without
     // REX the same register field names AH, CH, DH or BH.
     let byte_reg = list.len(form.2) == 1 && form.2[0] == 0x88
     if prefix != 0x40 || byte_reg && reg >= 4 {
         byte(mut a, prefix)?
     }
-    for c in form.2 {
-        byte(mut a, c)?
+    byte(mut a, opcode)?
+    if list.len(form.2) > 1 {
+        for k in 1u64 .. list.len(form.2) {
+            byte(mut a, form.2[k])?
+        }
     }
     sum_tail(mut a, reg, x, base, mode)
 }
@@ -194,12 +210,21 @@ fn memory_compare(
     j: u64,
     field: Option[(u8, u32)],
 ) -> Option[(u8, machine.Sum, i32, u64)] {
-    let (d, x) = match ops[j] {
+    let (d, x, byte) = match ops[j] {
         machine.Load(dst: d) => {
             let (r, off) = field?
-            (d, shifted(only(r), int.widen(off))?)
+            (d, shifted(only(r), int.widen(off))?, false)
         }
-        machine.LoadAt(dst: d, at: x, width: 8, ..) if field == None => (d, x),
+        machine.LoadAt(dst: d, at: x, width: 8, ..) if field == None => (d, x, false),
+        machine.LoadAt(
+            dst: d,
+            at: x,
+            width: 1,
+            signed: false,
+        ) if field == None
+            && x.shift <= 3
+            && x.index != machine.RSP
+            && (x.base != machine.NO_REG || x.index != machine.NO_REG) => (d, x, true),
         machine.Enter(..)
             | machine.Move(..)
             | machine.Imm(..)
@@ -264,9 +289,17 @@ fn memory_compare(
     if d >= 16 || k == list.len(ops) {
         return None
     }
-    match ops[k] {
-        machine.Test(r) if r == d => Some((d, x, 0, k + 1)),
-        machine.CmpImm(left: r, imm: n) if r == d => Some((d, x, n, k + 1)),
+    let n: i64 = match ops[k] {
+        machine.Test(r) if r == d => 0i64,
+        machine.CmpImm(left: r, imm: n) if r == d && (!byte || n >= 0 && n <= 255) => {
+            // `cmpb` carries one raw byte. Keep it in the short-immediate
+            // path by using its signed spelling for values 128..255.
+            if byte && n > 127 {
+                int.widen::[i32, i64](n) - 256i64
+            } else {
+                int.widen::[i32, i64](n)
+            }
+        }
         machine.Enter(..)
             | machine.Move(..)
             | machine.Imm(..)
@@ -326,8 +359,34 @@ fn memory_compare(
             | machine.Origin(..)
             | machine.Term
             | machine.Expect(..)
-            | machine.Define(..) => None,
+            | machine.Define(..) => return None,
     }
+    if byte && !byte_compare_flags_safe(ops, k + 1) {
+        return None
+    }
+    let marked = if byte {
+        let mut y = x
+        y.shift += 4
+        y
+    } else {
+        x
+    }
+    Some((d, marked, int.try_narrow::[i64, i32](n)?, k + 1))
+}
+
+fn byte_compare_flags_safe(ops: List[machine.Op], from: u64) -> bool {
+    let mut saw = false
+    for k in from .. list.len(ops) {
+        if let Some(cond) = flags_read(ops[k]) {
+            if cond != machine.Equal && cond != machine.NonZero {
+                return false
+            }
+            saw = true
+        } else if clobbers_flags(ops[k]) {
+            break
+        }
+    }
+    saw
 }
 
 fn shifted(x: machine.Sum, by: i64) -> Option[machine.Sum] {
