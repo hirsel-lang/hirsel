@@ -443,6 +443,47 @@ fn follower_step(
     }
 }
 
+// A replay that fell short answers only the same Await from the same
+// published capture. No private roots survive a poll or count as applied.
+fn follower_poll_step(
+    mut source: object_writer.FollowerSource,
+    mut progress: object_writer.LogCaptureProgress,
+    mut short: Option[Position],
+    ceiling: u64,
+    take request: object_writer.FollowerRequest,
+) -> Result[FollowerResponse, Error] waits {
+    let target = match view request {
+        Await(previous, wanted, _, _) => Some((previous.log_id, wanted)),
+        Apply(..) | Bind(..) | Floor(..) | Fresh(..) | Witness(..) => None,
+    }
+    if let Some(last) = short {
+        let same = match target {
+            Some(
+                (_, p),
+            ) => last.store == p.store && last.branch == p.branch && last.version == p.version,
+            None => false,
+        }
+        if !same {
+            progress.last = None
+            short = None
+        }
+    }
+    let serial = progress.next_id
+    let answer = follower_step(mut source, mut progress, ceiling, take request)
+    if progress.next_id != serial {
+        short = None
+        if let Some((id, wanted)) = target {
+            if let Ok(Observed(FollowerWaiting(_))) = view answer {
+                if let Some(mut attempt) = progress.last {
+                    attempt.capture_id = id
+                    short = Some(wanted)
+                }
+            }
+        }
+    }
+    take answer
+}
+
 fn follower_apply(
     commands: Receiver[FollowerCommand],
     ceiling: u64,
@@ -496,11 +537,13 @@ fn follower_apply(
     )
     let _ = take reply_to
     if admitted {
+        let mut short: Option[Position] = None
         while let Ok(take next_command) = channel.receive(commands) forever {
             let FollowerCommand(request: take requested, reply: take outlet) = take next_command
-            let candidate = follower_step(
+            let candidate = follower_poll_step(
                 mut source,
                 mut progress,
+                mut short,
                 ceiling,
                 box.unbox(take requested),
             )
@@ -910,14 +953,24 @@ fn follower_deadline(wanted: Position, published: Option[Position]) -> Error {
 }
 
 pub fn at_least(mut f: Follower, p: Position, deadline_ns: u64) -> Result[Snapshot, Error] waits {
+    if let Some(problem) = f.stopped {
+        let b = Branch(store: p.store, id: p.branch)
+        match capture_tip(f.capture, b) {
+            Ok(
+                tip,
+            ) if tip.head >= p.version => return Ok(follower_snapshot(f.capture, tip, f.open)),
+            Ok(_) => return Error(Full(problem)),
+            Error(take why) => {
+                if let Unseen(_) = view why {
+                    return Error(Full(problem))
+                }
+                return Error(take why)
+            },
+        }
+    }
     loop forever {
         let now = host.mono_ns(f.clock)
-        let stopped = if let Some(_) = f.stopped {
-            true
-        } else {
-            false
-        }
-        let due: Option[u64] = if stopped || now >= deadline_ns {
+        let due: Option[u64] = if now >= deadline_ns {
             None
         } else if f.on_log {
             Some(deadline_ns)
@@ -961,9 +1014,6 @@ pub fn at_least(mut f: Follower, p: Position, deadline_ns: u64) -> Result[Snapsh
             FollowerWaiting(published) => {
                 if host.mono_ns(f.clock) >= deadline_ns {
                     return Error(follower_deadline(p, published))
-                }
-                if let Some(problem) = f.stopped {
-                    return Error(Full(problem))
                 }
                 let poll = clock.deadline_after_ms(host.mono_ns(f.clock), 10)
                 host.sleep_until(f.clock, order.min(poll, deadline_ns))
