@@ -1027,14 +1027,6 @@ fn compact_snapshot(text: String) -> String {
     take out
 }
 
-fn publish_snapshot(d: Dir, old: String, main: String, detail: String) -> Result[(), Fail] waits {
-    let saved = preserve_snapshot(old, main, "veins")
-    if !snapshot_is_populated(old, "veins") || snapshot_is_populated(main, "veins") {
-        put(d, "VEINS-detail.md", clone(detail))?
-    }
-    put(d, "VEINS.md", saved)
-}
-
 /// Why `row` has no profile samples, in one short line.
 fn lost_profile(row: MineReceipt) -> String {
     let mut why = "it has no profile samples"
@@ -1184,23 +1176,19 @@ fn publish_mine(
     let runtime_json = model.whole_stack.render_json(clone(ranked))
     let runtime_md = model.whole_stack.render_markdown(ranked)
     let (compile_json, compile_md) = compile_board(d)
-    put(d, "veins.json", json)?
-    put(d, "whole_stack.json", runtime_json)?
-    put(d, "whole_stack.md", clone(runtime_md))?
-    put(d, "compile_speed.json", compile_json)?
-    put(d, "compile_speed.md", clone(compile_md))?
-    let old_md = match need_text(d, "VEINS.md", 67108864u64) {
-        Ok(text) => text,
-        Error(_) => "",
-    }
     let products = string.contains(md, "## Durable Places")
-    let md_good = products || n > 0u64 || !snapshot_is_populated(old_md, "veins")
-    let (pages, extra) = snapshot_sections([md, nightly, runtime_md, compile_md], take detail)
+    let (
+        pages,
+        extra,
+    ) = snapshot_sections([md, nightly, clone(runtime_md), clone(compile_md)], take detail)
     let combined = "\(pages)\(DETAIL_LINK)"
-    publish_snapshot(d, old_md, combined, extra)?
     let mut inputs: List[model.coverage.Workload] = []
     let mut findings: List[model.mine.JoinedFinding] = []
+    let mut healthy_rows = 0u64
     for row in rows {
+        if row_is_healthy(row) {
+            healthy_rows += 1u64
+        }
         if let Some(receipt) = row.candidate {
             if model.mine.digest_gate(receipt) == model.mine.DigestMatched {
                 list.push(
@@ -1223,23 +1211,55 @@ fn publish_mine(
         matrix.ranking = strict_rank_rows(clone(rows))
         if matrix.active_workloads > 0u64 {
             coverage = model.coverage.encode_coverage_json(matrix)
-            put(d, "coverage.json", coverage)?
         }
     }
-    if let Some(parent_path) = mirror_parent_dir(path) {
-        let parent = mine_dir(env.data, parent_path, true)?
-        let old_parent_md = match need_text(parent, "VEINS.md", 67108864u64) {
-            Ok(text) => text,
-            Error(_) => "",
+    let bundle = SnapshotBundle(
+        veins_json: take json,
+        whole_stack_json: take runtime_json,
+        whole_stack_md: take runtime_md,
+        compile_speed_json: take compile_json,
+        compile_speed_md: take compile_md,
+        veins_md: take combined,
+        veins_detail_md: take extra,
+        coverage_json: take coverage,
+    )
+    let commit = commit_snapshot_bundle(
+        d,
+        clone(bundle),
+        kit,
+        env.now,
+        list.len(rows),
+        healthy_rows,
+        true,
+    )?
+    if commit == Commit {
+        let mut current_ids: List[String] = []
+        for row in rows {
+            list.push(mut current_ids, clone(row.id))
         }
-        if md_good || !snapshot_is_populated(old_parent_md, "veins") {
-            publish_snapshot(parent, old_parent_md, combined, extra)?
+        let merged_ids = merge_index_ids(read_prior_index_ids(d), current_ids)
+        if !list.is_empty(merged_ids) {
+            put(d, "index.json", model.measurement.json(merged_ids))?
         }
-        if coverage != "" {
-            put(parent, "coverage.json", coverage)?
+        if let Some(parent_path) = mirror_parent_dir(path) {
+            let parent = mine_dir(env.data, parent_path, true)?
+            let _ = commit_snapshot_bundle(
+                parent,
+                bundle,
+                kit,
+                env.now,
+                list.len(rows),
+                healthy_rows,
+                false,
+            )?
         }
     }
     let mut s = "mine · \(list.len(rows)) receipts, \(n) ranked veins under \(path)\n"
+    if let Withhold(reasons) = view commit {
+        string.push(
+            mut s, "snapshot preserved: withheld degraded publish (\(join_mine(clone(reasons), "; ")))\n",
+        )
+    }
     for row in rows {
         let placement = if row.builder != "" && row.builder != row.host {
             "\(row.builder) → \(row.host)"
@@ -1260,7 +1280,12 @@ fn publish_mine(
             profiles = true
         }
     }
-    if n == 0 && (!products || profiles) {
+    if let Withhold(reasons) = commit {
+        report
+            .refused = Some(Unavailable(
+            "withheld degraded snapshot publish: \(join_mine(reasons, "; "))",
+        ))
+    } else if n == 0 && (!products || profiles) {
         report.refused = Some(Unavailable("no digest-verified findings reached the sample floor"))
     }
     Ok(take report)
@@ -5770,9 +5795,7 @@ fn refresh_waiting(
 }
 
 fn save_row(d: Dir, mut rows: List[MineReceipt], take row: MineReceipt) -> Result[(), Fail] waits {
-    put(d, "\(row.id).json", model.measurement.json(row))?
-    list.push(mut rows, take row)
-    Ok(())
+    save_row_guarded(d, mut rows, take row)
 }
 
 fn start(env: RuntimeEnv, mut pending: TaskSet[RemoteRun], j: MineJob) {
@@ -6283,11 +6306,7 @@ fn sweep(
             Done(_, Error(Cancelled(..))) | Empty => return Error(Producer("lost mining job")),
         }
     }
-    let mut ids: List[String] = []
-    for row in rows {
-        list.push(mut ids, clone(row.id))
-    }
-    put(d, "index.json", model.measurement.json(ids))?
+    let merged_rows = merge_prior_unrun_rows(d, rows)
     let probe_issues = run_compile_probes(
         env,
         path,
@@ -6296,10 +6315,12 @@ fn sweep(
         planned.fanout.candidate_hosts,
         machines,
     )
-    let mut report = publish_mine(env, path, d, live, rows)?
+    let mut report = publish_mine(env, path, d, live, merged_rows)?
     for issue in probe_issues {
         string.push(mut report.text, "\(issue)\n")
     }
-    string.push(mut report.text, "Reused \(reused) of \(list.len(rows)) workload receipts.\n")
+    string.push(
+        mut report.text, "Reused \(reused) of \(list.len(merged_rows)) workload receipts.\n",
+    )
     Ok(take report)
 }

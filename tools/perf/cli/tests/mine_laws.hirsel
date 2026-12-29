@@ -2325,3 +2325,385 @@ fn profile_lock_http_readiness_and_instant_load_probe_contracts() {
     assert(commands.parse_load("30432 48\n") == Some((30432u64, 634u64)))
     assert(commands.parse_load("48000 48\n") == Some((48000u64, 1000u64)))
 }
+
+fn synthetic_coverage_json(
+    active: u64,
+    covered: u64,
+    thin: u64,
+    unmeasured: u64,
+    ranked: u64,
+    unranked: u64,
+) -> String {
+    let mut axes = string.new()
+    let mut first = true
+    for i in 0u64 .. covered {
+        if !first {
+            string.push(mut axes, ",")
+        }
+        first = false
+        string.push(mut axes, "{\"axis\":\"cov_\(i)\",\"status\":\"covered\"}")
+    }
+    for i in 0u64 .. thin {
+        if !first {
+            string.push(mut axes, ",")
+        }
+        first = false
+        string.push(mut axes, "{\"axis\":\"thin_\(i)\",\"status\":\"thin\"}")
+    }
+    for i in 0u64 .. unmeasured {
+        if !first {
+            string.push(mut axes, ",")
+        }
+        first = false
+        string.push(mut axes, "{\"axis\":\"unm_\(i)\",\"status\":\"unmeasured\"}")
+    }
+    "{\"schema\":\"hirsel.perf.coverage/1\",\"kit_sha\":\"\(NEW_KIT)\",\"generated_at\":\"1\",\"active_workloads\":\(active),\"ranking\":{\"ranked_count\":\(ranked),\"visible_unranked_count\":\(unranked),\"rows\":[]},\"axes\":[\(axes)]}"
+}
+
+fn synthetic_board_b_json(ranked: u64, stale: u64) -> String {
+    let mut rows: List[model.whole_stack.RuntimeRank] = []
+    for i in 0u64 .. ranked {
+        list.push(
+            mut rows,
+            model.whole_stack.RuntimeRank(
+                vein: "v_ranked_\(i)",
+                workload: "w\(i)",
+                kit_sha: clone(NEW_KIT),
+                score: 0.25,
+                samples: 2000u64,
+                code_bytes: 512u64,
+                ranked: true,
+                reason: "",
+            ),
+        )
+    }
+    for i in 0u64 .. stale {
+        list.push(
+            mut rows,
+            model.whole_stack.RuntimeRank(
+                vein: "v_stale_\(i)",
+                workload: "s\(i)",
+                kit_sha: clone(OLD_KIT),
+                score: 0.1,
+                samples: 1000u64,
+                code_bytes: 256u64,
+                ranked: false,
+                reason: "carried",
+            ),
+        )
+    }
+    model.whole_stack.render_json(rows)
+}
+
+fn synthetic_compile_json(count: u64) -> String {
+    let mut out = "["
+    for i in 0u64 .. count {
+        if i > 0u64 {
+            string.push(mut out, ",")
+        }
+        string.push(mut out, "{\"project\":\"p\(i)\"}")
+    }
+    string.push(mut out, "]")
+    take out
+}
+
+@test
+fn snapshot_guard_rejects_degraded_or_peer_blind_sweeps_and_merges_partial_rows() {
+    let healthy_cov = synthetic_coverage_json(55u64, 19u64, 1u64, 2u64, 28u64, 33u64)
+    let healthy_b = synthetic_board_b_json(49u64, 12u64)
+    let healthy_c = synthetic_compile_json(600u64)
+    let healthy_veins = "# Optimization veins\n\n| diagnosed | loop |\n"
+
+    let prev = commands.snapshot_health_of(healthy_cov, healthy_b, healthy_c, healthy_veins)
+    assert(prev.coverage.active_workloads == 55u64)
+    assert(prev.coverage.covered_axes == 19u64)
+    assert(prev.coverage.thin_axes == 1u64)
+    assert(prev.coverage.unmeasured_axes == 2u64)
+    assert(prev.coverage.ranked_count == 28u64)
+    assert(prev.coverage.total_rows == 61u64)
+    assert(prev.board_b_ranked == 49u64 && prev.board_b_total == 61u64)
+    assert(prev.compile_reports == 600u64 && prev.veins_populated)
+
+    // 1. First-ever sweep against empty prior commits cleanly.
+    assert(
+        commands.evaluate_snapshot_commit(commands.empty_snapshot_health(), prev)
+            == commands.Commit,
+    )
+
+    // 2. Degraded 00:34-style partial sweep (9 active, 11/3/8 axes, 0 ranked, Board B 6/93) is withheld.
+    let degraded = commands.snapshot_health_of(
+        synthetic_coverage_json(9u64, 11u64, 3u64, 8u64, 0u64, 68u64),
+        synthetic_board_b_json(6u64, 93u64),
+        synthetic_compile_json(600u64),
+        healthy_veins,
+    )
+    let commands.Withhold(
+        degraded_reasons,
+    ) = commands.evaluate_snapshot_commit(prev, degraded) else {
+        fail("degraded partial sweep must be withheld")
+    }
+    assert(list.len(degraded_reasons) >= 4u64)
+
+    // 3. PEER_BLIND-only collapse (ranked_count 28 -> 0) is withheld even when active_workloads stays 55.
+    let peer_blind = commands.snapshot_health_of(
+        synthetic_coverage_json(55u64, 19u64, 1u64, 2u64, 0u64, 61u64),
+        healthy_b,
+        healthy_c,
+        healthy_veins,
+    )
+    assert(commands.evaluate_snapshot_commit(prev, peer_blind) != commands.Commit)
+
+    // 4. Board C collapse (600 -> 0) is withheld.
+    let lost_c = commands.snapshot_health_of(
+        healthy_cov,
+        healthy_b,
+        synthetic_compile_json(0u64),
+        healthy_veins,
+    )
+    assert(commands.evaluate_snapshot_commit(prev, lost_c) != commands.Commit)
+
+    // 5. Legitimate full sweep with minor variance commits cleanly.
+    let normal_next = commands.snapshot_health_of(
+        synthetic_coverage_json(52u64, 18u64, 1u64, 3u64, 26u64, 35u64),
+        synthetic_board_b_json(46u64, 15u64),
+        synthetic_compile_json(590u64),
+        healthy_veins,
+    )
+    assert(commands.evaluate_snapshot_commit(prev, normal_next) == commands.Commit)
+
+    // 6. Full recovery after a degraded snapshot commits cleanly.
+    assert(commands.evaluate_snapshot_commit(degraded, prev) == commands.Commit)
+
+    // 7. Partial/subset merge preserves unrun healthy prior rows with original kit/recorded metadata,
+    //    and never hides a failed row that actually ran in the current sweep.
+    let mut old_http = physics(OLD_KIT, true, [])
+    old_http.id = "http"
+    old_http.recorded = 1000u64
+    let mut old_json = physics(OLD_KIT, true, [])
+    old_json.id = "json"
+    old_json.recorded = 1000u64
+    let mut old_parquet = physics(OLD_KIT, true, [])
+    old_parquet.id = "parquet"
+    old_parquet.recorded = 1000u64
+
+    let mut fresh_http = physics(NEW_KIT, true, [])
+    fresh_http.id = "http"
+    fresh_http.recorded = 2000u64
+    let failed_json = swept("json", ["ssh timeout"])
+
+    assert(commands.row_is_healthy(old_http))
+    assert(!commands.row_is_healthy(failed_json))
+
+    let merged = commands.merge_unrun_receipts(
+        [old_http, old_json, old_parquet],
+        [fresh_http, failed_json],
+    )
+    assert(list.len(merged) == 3u64)
+    for r in merged {
+        if r.id == "http" {
+            assert(r.recorded == 2000u64 && option.unwrap(clone(r.candidate)).kit_sha == NEW_KIT)
+        } else if r.id == "json" {
+            // Ran and failed in current sweep: kept as failed so degraded full sweeps are not masked.
+            assert(!commands.row_is_healthy(r))
+        } else if r.id == "parquet" {
+            // Unrun in partial sweep: preserved honestly with original kit & timestamp.
+            assert(r.recorded == 1000u64 && option.unwrap(clone(r.candidate)).kit_sha == OLD_KIT)
+        } else {
+            fail("unexpected merged row \(r.id)")
+        }
+    }
+    assert(
+        commands.merge_index_ids(["http", "json", "parquet"], ["http"])
+            == ["http", "json", "parquet"],
+    )
+}
+
+@test
+fn staged_snapshot_commit_preserves_healthy_files_on_degraded_or_interrupted_sweeps(
+    root: Dir,
+) -> Result[(), String] waits {
+    let mut tmp_name = string.with_capacity(128u64)
+    let tmp = std.dir.create_temp(root, mut tmp_name) ?=> |_| "cannot create temp dir"
+    let mine_dir = std.dir.create_dir_all(tmp, "mine") ?=> |_| "cannot create mine dir"
+    let parent_dir = std.dir.create_dir_all(tmp, "parent") ?=> |_| "cannot create parent dir"
+
+    let healthy_cov = synthetic_coverage_json(55u64, 19u64, 1u64, 2u64, 28u64, 33u64)
+    let healthy_b = synthetic_board_b_json(49u64, 12u64)
+    let healthy_c = synthetic_compile_json(12u64)
+    let healthy_veins = "# Optimization veins\n\n| diagnosed | loop |\n"
+    let healthy_bundle = commands.SnapshotBundle(
+        veins_json: "{\"veins\":1}",
+        whole_stack_json: clone(healthy_b),
+        whole_stack_md: "# Board B healthy\n",
+        compile_speed_json: clone(healthy_c),
+        compile_speed_md: "# Board C healthy\n",
+        veins_md: clone(healthy_veins),
+        veins_detail_md: "# Detail healthy\n",
+        coverage_json: clone(healthy_cov),
+    )
+
+    // 1. Initial healthy snapshot commits cleanly to both mine/ and parent/.
+    let d1 = commands.commit_snapshot_bundle(
+        mine_dir,
+        clone(healthy_bundle),
+        OLD_KIT,
+        1000u64,
+        61u64,
+        55u64,
+        true,
+    )
+        ?=> |e| commands.fail_text(e)
+    assert(d1 == commands.Commit)
+    let p1 = commands.commit_snapshot_bundle(
+        parent_dir,
+        clone(healthy_bundle),
+        OLD_KIT,
+        1000u64,
+        61u64,
+        55u64,
+        false,
+    )
+        ?=> |e| commands.fail_text(e)
+    assert(p1 == commands.Commit)
+
+    // 2. Seed healthy per-workload receipts, then simulate an interrupted/failed row save.
+    let mut old_http = physics(OLD_KIT, true, [])
+    old_http.id = "http"
+    old_http.recorded = 1000u64
+    let mut old_json = physics(OLD_KIT, true, [])
+    old_json.id = "json"
+    old_json.recorded = 1000u64
+    let mut saved_rows: List[commands.MineReceipt] = []
+    commands.save_row_guarded(mine_dir, mut saved_rows, take old_http) ?=> |e| commands.fail_text(e)
+    commands.save_row_guarded(mine_dir, mut saved_rows, take old_json) ?=> |e| commands.fail_text(e)
+    let idx_bytes = string.into_bytes(model.measurement.json(["http", "json"]))
+    let _ = host.durable.publish(mine_dir, "index.json", idx_bytes)
+
+    // Failed retry for `json` must NOT clobber healthy `json.json` on disk.
+    let mut retry_rows: List[commands.MineReceipt] = []
+    commands.save_row_guarded(mine_dir, mut retry_rows, swept("json", ["box disconnected"]))
+        ?=> |e| commands.fail_text(e)
+    assert(list.len(retry_rows) == 1u64 && !commands.row_is_healthy(retry_rows[0]))
+    assert(commands.has_healthy_receipt(mine_dir, "json"))
+
+    // Fresh healthy update for `http` atomically replaces `http.json`, and partial merge keeps `json`.
+    let mut fresh_http = physics(NEW_KIT, true, [])
+    fresh_http.id = "http"
+    fresh_http.recorded = 2000u64
+    let mut subset_rows: List[commands.MineReceipt] = []
+    commands.save_row_guarded(mine_dir, mut subset_rows, take fresh_http)
+        ?=> |e| commands.fail_text(e)
+    let merged_disk = commands.merge_prior_unrun_rows(mine_dir, subset_rows)
+    assert(list.len(merged_disk) == 2u64)
+    for r in merged_disk {
+        if r.id == "http" {
+            assert(r.recorded == 2000u64)
+        } else if r.id == "json" {
+            assert(r.recorded == 1000u64 && option.unwrap(clone(r.candidate)).kit_sha == OLD_KIT)
+        } else {
+            fail("unexpected row \(r.id)")
+        }
+    }
+
+    // 3. Degraded/partial bundle MUST be withheld: live files in mine/ and parent/ stay byte-identical,
+    //    and last_sweep_status.json records the withheld status and reasons.
+    let degraded_bundle = commands.SnapshotBundle(
+        veins_json: "{\"veins\":0}",
+        whole_stack_json: synthetic_board_b_json(6u64, 93u64),
+        whole_stack_md: "# Board B degraded\n",
+        compile_speed_json: synthetic_compile_json(12u64),
+        compile_speed_md: "# Board C degraded\n",
+        veins_md: "# Optimization veins\n\n| Kind | Pass |\n",
+        veins_detail_md: "# Detail degraded\n",
+        coverage_json: synthetic_coverage_json(9u64, 11u64, 3u64, 8u64, 0u64, 68u64),
+    )
+    let d2 = commands.commit_snapshot_bundle(
+        mine_dir,
+        clone(degraded_bundle),
+        NEW_KIT,
+        2500u64,
+        68u64,
+        9u64,
+        true,
+    )
+        ?=> |e| commands.fail_text(e)
+    assert(d2 != commands.Commit)
+
+    let mut got_cov = string.new()
+    std.file.read_string(mine_dir, mut got_cov, "coverage.json") ?=> |_| "read coverage.json"
+    assert(got_cov == healthy_cov)
+    let mut got_ws_md = string.new()
+    std.file.read_string(mine_dir, mut got_ws_md, "whole_stack.md") ?=> |_| "read whole_stack.md"
+    assert(got_ws_md == "# Board B healthy\n")
+    let mut got_veins = string.new()
+    std.file.read_string(mine_dir, mut got_veins, "VEINS.md") ?=> |_| "read VEINS.md"
+    assert(got_veins == healthy_veins)
+    let mut got_status = string.new()
+    std.file.read_string(mine_dir, mut got_status, commands.SWEEP_STATUS_FILE)
+        ?=> |_| "read sweep status"
+    assert(string.contains(got_status, "\"status\":\"withheld\""))
+    assert(string.contains(got_status, "Board B"))
+
+    // 4. Completed healthy full sweep atomically replaces all live snapshot files with zero leftover stage dirs.
+    let next_cov = synthetic_coverage_json(56u64, 20u64, 1u64, 1u64, 32u64, 29u64)
+    let next_bundle = commands.SnapshotBundle(
+        veins_json: "{\"veins\":2}",
+        whole_stack_json: synthetic_board_b_json(52u64, 9u64),
+        whole_stack_md: "# Board B next\n",
+        compile_speed_json: synthetic_compile_json(14u64),
+        compile_speed_md: "# Board C next\n",
+        veins_md: "# Optimization veins\n\n| diagnosed | next |\n",
+        veins_detail_md: "# Detail next\n",
+        coverage_json: clone(next_cov),
+    )
+    let d3 = commands.commit_snapshot_bundle(
+        mine_dir,
+        clone(next_bundle),
+        NEW_KIT,
+        3000u64,
+        61u64,
+        56u64,
+        true,
+    )
+        ?=> |e| commands.fail_text(e)
+    assert(d3 == commands.Commit)
+    let p3 = commands.commit_snapshot_bundle(
+        parent_dir,
+        next_bundle,
+        NEW_KIT,
+        3000u64,
+        61u64,
+        56u64,
+        false,
+    )
+        ?=> |e| commands.fail_text(e)
+    assert(p3 == commands.Commit)
+
+    let mut updated_cov = string.new()
+    std.file.read_string(mine_dir, mut updated_cov, "coverage.json") ?=> |_| "read updated coverage"
+    assert(updated_cov == next_cov)
+    let mut updated_parent_cov = string.new()
+    std.file.read_string(parent_dir, mut updated_parent_cov, "coverage.json")
+        ?=> |_| "read updated parent coverage"
+    assert(updated_parent_cov == next_cov)
+    let mut updated_ws = string.new()
+    std.file.read_string(mine_dir, mut updated_ws, "whole_stack.md") ?=> |_| "read updated ws"
+    assert(updated_ws == "# Board B next\n")
+    let mut updated_status = string.new()
+    std.file.read_string(mine_dir, mut updated_status, commands.SWEEP_STATUS_FILE)
+        ?=> |_| "read committed status"
+    assert(string.contains(updated_status, "\"status\":\"committed\""))
+
+    // Verify no leftover staging directories remain in mine_dir or parent_dir.
+    let mut entries: List[std.dir.Entry] = []
+    std.dir.list(mine_dir, mut entries, None) ?=> |_| "list mine_dir"
+    for entry in entries {
+        match entry.kind {
+            Directory => fail("leftover staging directory: \(entry.name)"),
+            File | Symlink | Other => (),
+        }
+    }
+
+    let _ = std.dir.remove_all(root, tmp_name)
+    Ok(())
+}

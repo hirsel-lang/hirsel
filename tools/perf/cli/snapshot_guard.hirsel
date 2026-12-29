@@ -1,0 +1,468 @@
+// Snapshot integrity guard and atomic staged publishing for `mine`.
+//
+// Keeps `/workspace/notes/hirsel-perf-snapshots/mine/` (and its parent mirror) free of partial,
+// mid-sweep, or catastrophically degraded overwrites while recording exact diagnostics in
+// `last_sweep_status.json` so operators and heartbeats stay informed without blinding consumers.
+
+pub const SWEEP_STATUS_FILE: String = "last_sweep_status.json"
+
+pub type CoverageHealth: codec + key {
+    active_workloads: u64,
+    covered_axes: u64,
+    thin_axes: u64,
+    unmeasured_axes: u64,
+    ranked_count: u64,
+    total_rows: u64,
+}
+
+pub type SnapshotHealth: codec + key {
+    coverage: CoverageHealth,
+    board_b_ranked: u64,
+    board_b_total: u64,
+    compile_reports: u64,
+    veins_populated: bool,
+}
+
+pub type CommitDecision: codec + key = Commit | Withhold(List[String])
+
+pub type SnapshotBundle {
+    veins_json: String,
+    whole_stack_json: String,
+    whole_stack_md: String,
+    compile_speed_json: String,
+    compile_speed_md: String,
+    veins_md: String,
+    veins_detail_md: String,
+    coverage_json: String,
+}
+
+pub type SweepStatusRecord: codec {
+    schema: String,
+    status: String,
+    kit_sha: String,
+    recorded_at: u64,
+    rows_total: u64,
+    rows_healthy: u64,
+    previous: SnapshotHealth,
+    candidate: SnapshotHealth,
+    reasons: List[String],
+}
+
+pub fn empty_coverage_health() -> CoverageHealth {
+    CoverageHealth(
+        active_workloads: 0u64,
+        covered_axes: 0u64,
+        thin_axes: 0u64,
+        unmeasured_axes: 0u64,
+        ranked_count: 0u64,
+        total_rows: 0u64,
+    )
+}
+
+pub fn empty_snapshot_health() -> SnapshotHealth {
+    SnapshotHealth(
+        coverage: empty_coverage_health(),
+        board_b_ranked: 0u64,
+        board_b_total: 0u64,
+        compile_reports: 0u64,
+        veins_populated: false,
+    )
+}
+
+/// Parses coverage metrics from a `coverage.json` payload. Missing, empty, or malformed text
+/// parses as `empty_coverage_health()`.
+pub fn parse_coverage_health(raw: String) -> CoverageHealth {
+    if string.byte_len(string.trim(raw)) == 0u64 {
+        return empty_coverage_health()
+    }
+    region g {
+        let Ok(doc) = std.json.parse(g, raw) else {
+            return empty_coverage_health()
+        }
+        let active = result.unwrap_or(std.json.u64_field(doc, "active_workloads"), 0u64)
+        let mut covered = 0u64
+        let mut thin = 0u64
+        let mut unmeasured = 0u64
+        if let Some(axes) = std.json.field(doc, "axes") {
+            let n = option.unwrap_or(std.json.array_len(axes), 0u64)
+            for i in 0u64 .. n {
+                if let Some(cell) = std.json.array_get(axes, i) {
+                    if let Ok(st) = std.json.text_field(cell, "status") {
+                        if st == "covered" {
+                            covered += 1u64
+                        } else if st == "thin" {
+                            thin += 1u64
+                        } else if st == "unmeasured" {
+                            unmeasured += 1u64
+                        }
+                    }
+                }
+            }
+        }
+        let mut ranked = 0u64
+        let mut total = 0u64
+        if let Ok(rk) = std.json.object_field(doc, "ranking") {
+            ranked = result.unwrap_or(std.json.u64_field(rk, "ranked_count"), 0u64)
+            let unranked = result.unwrap_or(std.json.u64_field(rk, "visible_unranked_count"), 0u64)
+            total = ranked + unranked
+        }
+        CoverageHealth(
+            active_workloads: active,
+            covered_axes: covered,
+            thin_axes: thin,
+            unmeasured_axes: unmeasured,
+            ranked_count: ranked,
+            total_rows: total,
+        )
+    }
+}
+
+/// Parses `(ranked_count, total_count)` from a `whole_stack.json` Board B payload.
+pub fn parse_board_b_health(raw: String) -> (u64, u64) {
+    let Ok(rows) = model.whole_stack.parse_board(raw) else {
+        return (0u64, 0u64)
+    }
+    let mut ranked = 0u64
+    for row in rows {
+        if row.ranked {
+            ranked += 1u64
+        }
+    }
+    (ranked, list.len(rows))
+}
+
+/// Counts ranked compile-speed report rows in a `compile_speed.json` payload.
+pub fn parse_compile_health(raw: String) -> u64 {
+    if string.byte_len(string.trim(raw)) == 0u64 {
+        return 0u64
+    }
+    region g {
+        let Ok(doc) = std.json.parse(g, raw) else {
+            return 0u64
+        }
+        option.unwrap_or(std.json.array_len(doc), 0u64)
+    }
+}
+
+/// Computes `SnapshotHealth` from rendered snapshot payloads.
+pub fn snapshot_health_of(
+    coverage_json: String,
+    whole_stack_json: String,
+    compile_speed_json: String,
+    veins_md: String,
+) -> SnapshotHealth {
+    let (board_b_ranked, board_b_total) = parse_board_b_health(whole_stack_json)
+    SnapshotHealth(
+        coverage: parse_coverage_health(coverage_json),
+        board_b_ranked: board_b_ranked,
+        board_b_total: board_b_total,
+        compile_reports: parse_compile_health(compile_speed_json),
+        veins_populated: snapshot_is_populated(veins_md, "veins"),
+    )
+}
+
+/// Decides whether `next` may replace `prev` without blinding downstream consumers.
+///
+/// Rejects catastrophic/partial regressions compared to an already-populated `prev` snapshot:
+/// - active coverage workloads collapsing to 0 or dropping by >50% (when prior had >=4)
+/// - covered axes dropping by >50% (when prior had >=4)
+/// - unmeasured axes spiking by >3 while active workloads dropped
+/// - strict peer ranking collapsing to 0 (`PEER_BLIND`) when prior had ranked rows
+/// - Board B (`whole_stack`) ranked veins collapsing to 0 or dropping by >50% (when prior had >=4)
+/// - Board C (`compile_speed`) collapsing to 0 reports when prior was populated
+/// - Board A (`VEINS.md`) losing all ranked veins while active workloads fell
+pub fn evaluate_snapshot_commit(prev: SnapshotHealth, next: SnapshotHealth) -> CommitDecision {
+    let mut reasons: List[String] = list.new()
+    if prev.coverage.active_workloads > 0u64 {
+        if next.coverage.active_workloads == 0u64 {
+            list.push(
+                mut reasons, "coverage collapsed to 0 active workloads (prior had \(prev.coverage.active_workloads))",
+            )
+        } else if prev.coverage.active_workloads >= 4u64
+            && next.coverage.active_workloads * 2u64 < prev.coverage.active_workloads {
+            list.push(
+                mut reasons, "coverage active workloads dropped by >50% (\(prev.coverage.active_workloads) -> \(next.coverage.active_workloads))",
+            )
+        }
+        if prev.coverage.covered_axes >= 4u64
+            && next.coverage.covered_axes * 2u64 < prev.coverage.covered_axes {
+            list.push(
+                mut reasons, "covered axes dropped by >50% (\(prev.coverage.covered_axes) -> \(next.coverage.covered_axes))",
+            )
+        }
+        if next.coverage.unmeasured_axes > prev.coverage.unmeasured_axes + 3u64
+            && next.coverage.active_workloads < prev.coverage.active_workloads {
+            list.push(
+                mut reasons, "unmeasured axes spiked (\(prev.coverage.unmeasured_axes) -> \(next.coverage.unmeasured_axes)) while active workloads fell (\(prev.coverage.active_workloads) -> \(next.coverage.active_workloads))",
+            )
+        }
+        if prev.coverage.ranked_count > 0u64 && next.coverage.ranked_count == 0u64 {
+            list.push(
+                mut reasons, "strict ranking collapsed to 0 ranked rows (prior had \(prev.coverage.ranked_count))",
+            )
+        }
+    }
+    if prev.board_b_ranked > 0u64 {
+        if next.board_b_ranked == 0u64 {
+            list.push(
+                mut reasons, "Board B (whole_stack) collapsed to 0 ranked veins (prior had \(prev.board_b_ranked))",
+            )
+        } else if prev.board_b_ranked >= 4u64 && next.board_b_ranked * 2u64 < prev.board_b_ranked {
+            list.push(
+                mut reasons, "Board B (whole_stack) ranked veins dropped by >50% (\(prev.board_b_ranked) -> \(next.board_b_ranked))",
+            )
+        }
+    }
+    if prev.compile_reports > 0u64 && next.compile_reports == 0u64 {
+        list.push(
+            mut reasons, "Board C (compile_speed) collapsed to 0 reports (prior had \(prev.compile_reports))",
+        )
+    }
+    if prev.veins_populated
+        && !next.veins_populated
+        && next.coverage.active_workloads < prev.coverage.active_workloads {
+        list.push(
+            mut reasons, "VEINS.md lost all ranked veins while active workloads fell (\(prev.coverage.active_workloads) -> \(next.coverage.active_workloads))",
+        )
+    }
+    if list.is_empty(reasons) {
+        Commit
+    } else {
+        Withhold(take reasons)
+    }
+}
+
+/// True when `row` carries a verified measurement (or paired product result) worth preserving
+/// on disk over an unmeasured/failed retry.
+pub fn row_is_healthy(row: MineReceipt) -> bool {
+    if model.places.product(model.places.suite_of(row.id)) {
+        return row.status == "paired" || row.status == "measured"
+    }
+    if row.status != "measured" {
+        return false
+    }
+    let Some(cand) = row.candidate else {
+        return false
+    }
+    model.mine.digest_gate(cand) == model.mine.DigestMatched
+}
+
+/// Merges prior `index.json` workload IDs with the current sweep's IDs without dropping unrun
+/// workloads from a partial/subset sweep. Preserves deterministic order with no duplicates.
+pub fn merge_index_ids(prior_ids: List[String], current_ids: List[String]) -> List[String] {
+    let mut out: List[String] = list.new()
+    for id in current_ids {
+        if string.trim(id) != "" && !list.contains(out, id) {
+            list.push(mut out, clone(id))
+        }
+    }
+    for id in prior_ids {
+        if string.trim(id) != "" && !list.contains(out, id) {
+            list.push(mut out, clone(id))
+        }
+    }
+    take out
+}
+
+/// Merges healthy prior receipts for workloads that were NOT selected in `current_rows`,
+/// preserving each unrun row's exact original `kit_sha`, `recorded`, and `inputs` metadata.
+/// Workloads that DID run in `current_rows` always keep their current result (healthy or failed)
+/// so degraded full sweeps are never silently masked.
+pub fn merge_unrun_receipts(
+    prior_rows: List[MineReceipt],
+    current_rows: List[MineReceipt],
+) -> List[MineReceipt] {
+    let mut seen: List[String] = list.new()
+    let mut out: List[MineReceipt] = list.new()
+    for row in current_rows {
+        list.push(mut seen, clone(row.id))
+        list.push(mut out, clone(row))
+    }
+    for old in prior_rows {
+        if !list.contains(seen, old.id) && row_is_healthy(old) {
+            list.push(mut seen, clone(old.id))
+            list.push(mut out, clone(old))
+        }
+    }
+    take out
+}
+
+fn read_optional_file(d: Dir, name: String, max: u64) -> String waits {
+    match read_text(d, name, max) {
+        Ok(Some(text)) => text,
+        Ok(None) | Error(_) => "",
+    }
+}
+
+/// Reads the health of the currently published snapshot in `d`.
+pub fn read_snapshot_health(d: Dir) -> SnapshotHealth waits {
+    let cov = read_optional_file(d, "coverage.json", 67108864u64)
+    let ws = read_optional_file(d, "whole_stack.json", 67108864u64)
+    let cs = read_optional_file(d, "compile_speed.json", 67108864u64)
+    let veins = read_optional_file(d, "VEINS.md", 67108864u64)
+    snapshot_health_of(cov, ws, cs, veins)
+}
+
+/// Reads prior `index.json` IDs if present and valid.
+pub fn read_prior_index_ids(d: Dir) -> List[String] waits {
+    let raw = read_optional_file(d, "index.json", 1048576u64)
+    if string.byte_len(string.trim(raw)) == 0u64 {
+        return []
+    }
+    result.unwrap_or(model.measurement.decode(raw), [])
+}
+
+/// Loads healthy prior receipts from `d` for any workload ID in `prior_ids` not present in
+/// `current_rows`, merging them without modifying their original commit/freshness metadata.
+pub fn merge_prior_unrun_rows(d: Dir, current_rows: List[MineReceipt]) -> List[MineReceipt] waits {
+    let prior_ids = read_prior_index_ids(d)
+    if list.is_empty(prior_ids) {
+        return clone(current_rows)
+    }
+    let mut ran: List[String] = list.new()
+    for row in current_rows {
+        list.push(mut ran, clone(row.id))
+    }
+    let mut prior_rows: List[MineReceipt] = list.new()
+    for id in prior_ids {
+        if list.contains(ran, id) || string.trim(id) == "" {
+            continue
+        }
+        let raw = read_optional_file(d, "\(id).json", 67108864u64)
+        if string.byte_len(string.trim(raw)) == 0u64 {
+            continue
+        }
+        let decoded: Option[MineReceipt] = result.ok(model.measurement.decode(raw))
+        if let Some(receipt) = decoded {
+            if receipt.id == id && row_is_healthy(receipt) {
+                list.push(mut prior_rows, clone(receipt))
+            }
+        }
+    }
+    merge_unrun_receipts(prior_rows, current_rows)
+}
+
+/// True when `d/<id>.json` already holds a healthy measured/paired receipt.
+pub fn has_healthy_receipt(d: Dir, id: String) -> bool waits {
+    let raw = read_optional_file(d, "\(id).json", 67108864u64)
+    if string.byte_len(string.trim(raw)) == 0u64 {
+        return false
+    }
+    let decoded: Option[MineReceipt] = result.ok(model.measurement.decode(raw))
+    match decoded {
+        Some(receipt) => receipt.id == id && row_is_healthy(receipt),
+        None => false,
+    }
+}
+
+/// Persists `row` into `d/<id>.json` via atomic replace unless `row` failed and `d/<id>.json`
+/// already holds a healthy receipt (preserving last-good per-workload evidence on disk).
+pub fn save_row_guarded(
+    d: Dir,
+    mut rows: List[MineReceipt],
+    take row: MineReceipt,
+) -> Result[(), Fail] waits {
+    if row_is_healthy(row) || !has_healthy_receipt(d, row.id) {
+        put(d, "\(row.id).json", model.measurement.json(row))?
+    }
+    list.push(mut rows, take row)
+    Ok(())
+}
+
+fn write_bundle_files(
+    target: Dir,
+    bundle: SnapshotBundle,
+    full_dir: bool,
+) -> Result[(), Fail] waits {
+    if full_dir {
+        put(target, "veins.json", clone(bundle.veins_json))?
+        put(target, "whole_stack.json", clone(bundle.whole_stack_json))?
+        put(target, "whole_stack.md", clone(bundle.whole_stack_md))?
+        put(target, "compile_speed.json", clone(bundle.compile_speed_json))?
+        put(target, "compile_speed.md", clone(bundle.compile_speed_md))?
+    }
+    let old_md = read_optional_file(target, "VEINS.md", 67108864u64)
+    let saved = preserve_snapshot(old_md, bundle.veins_md, "veins")
+    if !snapshot_is_populated(old_md, "veins") || snapshot_is_populated(bundle.veins_md, "veins") {
+        put(target, "VEINS-detail.md", clone(bundle.veins_detail_md))?
+    }
+    put(target, "VEINS.md", saved)?
+    if bundle.coverage_json != "" {
+        put(target, "coverage.json", clone(bundle.coverage_json))?
+    }
+    Ok(())
+}
+
+/// Stages all bundle artifacts into a sweep-private temp directory inside `d` and atomically
+/// publishes them to `d` (via `host.durable.publish` = temp+fsync+rename) only when
+/// `evaluate_snapshot_commit(prev, next)` approves the commit.
+///
+/// Always atomically writes `last_sweep_status.json` in `d` (when `full_dir` is true) so
+/// withheld/degraded runs remain visible without blinding consumers.
+pub fn commit_snapshot_bundle(
+    d: Dir,
+    bundle: SnapshotBundle,
+    kit_sha: String,
+    now: u64,
+    rows_total: u64,
+    rows_healthy: u64,
+    full_dir: bool,
+) -> Result[CommitDecision, Fail] waits {
+    let prev = read_snapshot_health(d)
+    let next = snapshot_health_of(
+        bundle.coverage_json,
+        bundle.whole_stack_json,
+        bundle.compile_speed_json,
+        bundle.veins_md,
+    )
+    let decision = evaluate_snapshot_commit(prev, next)
+    match view decision {
+        Withhold(reasons) => {
+            if full_dir {
+                let status = SweepStatusRecord(
+                    schema: "hirsel.perf.sweep_status/1",
+                    status: "withheld",
+                    kit_sha: clone(kit_sha),
+                    recorded_at: now,
+                    rows_total: rows_total,
+                    rows_healthy: rows_healthy,
+                    previous: clone(prev),
+                    candidate: clone(next),
+                    reasons: clone(reasons),
+                )
+                put(d, SWEEP_STATUS_FILE, model.measurement.json(status))?
+            }
+            Ok(take decision)
+        },
+        Commit => {
+            // Stage every file into a sweep-private directory first so any write/space error
+            // aborts cleanly before any live published snapshot file is replaced.
+            let mut stage_name = string.with_capacity(128u64)
+            let stage = std.dir.create_temp(d, mut stage_name)
+                ?=> |e| Unavailable("create snapshot staging dir: \(host.durable.io_text(e))")
+            let staged = write_bundle_files(stage, clone(bundle), full_dir)
+            if let Error(e) = staged {
+                let _ = std.dir.remove_all(d, stage_name)
+                return Error(clone(e))
+            }
+            let published = write_bundle_files(d, bundle, full_dir)
+            let _ = std.dir.remove_all(d, stage_name)
+            published?
+            if full_dir {
+                let status = SweepStatusRecord(
+                    schema: "hirsel.perf.sweep_status/1",
+                    status: "committed",
+                    kit_sha: clone(kit_sha),
+                    recorded_at: now,
+                    rows_total: rows_total,
+                    rows_healthy: rows_healthy,
+                    previous: clone(prev),
+                    candidate: clone(next),
+                    reasons: [],
+                )
+                put(d, SWEEP_STATUS_FILE, model.measurement.json(status))?
+            }
+            Ok(Commit)
+        },
+    }
+}
