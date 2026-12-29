@@ -22,9 +22,14 @@ effect and receives no transport capability. The local draw must finish with
 one pending operation before opening the Place. Network overlap must be zero.
 
 The incremental path uses the UI line index and change note, Fugue insert and
-mark deltas, and a cache of independently wrapped rich paragraphs. It resolves
-changed style ranges against the winning spans. These edits preserve paragraph
-boundaries and use fixed line spacing. The cache replaces only touched entries.
+mark deltas, and a cache of independently wrapped rich paragraphs. It calls
+`crdt.project` over each changed mark range with a limit of 16 results.
+The projected scalar endpoints are absolute. An oversized result fails the
+sample. The oracle independently reads all spans. These edits preserve paragraph
+boundaries and use fixed line spacing. Before shaping a changed paragraph,
+the cache releases its invalidated layout. It moves the last entry into the
+gap temporarily and restores the original order in constant time. This
+avoids keeping two giant glyph arrays live while the replacement is built.
 The comparison reads the complete text and spans and reconstructs every layout.
 Both use the same geometric fallback font and emit the visible glyphs into a
 600 × 480 UI scene. After each edit the harness compares text, marks, byte
@@ -38,16 +43,44 @@ Five interleaved samples per engine run both paths and their equality checks.
 The engine selects which local and peer intervals count toward instructions
 and cycles per edit. `hirsel` counts incremental work and `full_recompute` counts
 reconstruction. Both report the four monotonic timings and paired speedups
-(full time divided by incremental time). Peak retained memory is process peak
-RSS across the whole sample, including the oracle and Place. It cannot
-attribute retained bytes to one layout path.
+(full time divided by incremental time). To reproduce the single-paragraph
+case, run `bash hirsel-perf/run --rows collab-writing/one_giant_paragraph`.
 
-The pinned Fugue kernel matches the [shared writer](https://github.com/hirsel-lang/ui/tree/71175bf74cf1a6b41e12e917b183d901c5c0bd0c/examples/shared_writer_app).
+The measured engine also reports these phases. The portable runner divides
+their totals by two edits. The `local_` and `peer_` fields are per event.
+
+| Metric | Interval |
+|---|---|
+| `prefix_read_ns` | Time inside `byte_at` building prefixes for scalar-to-byte conversions. Local typing already has its byte caret. |
+| `span_materialize_ns` | Only `crdt.project` on incremental mark changes or `crdt.spans` on the full path. The local insertion has no mark change. |
+| `run_construction_ns` | Converting the editor's marks and text into UI styled runs, averaged over both edits |
+| `shaping_ns` | Calls to `ui_text.text.layout_rich_text`, including allocations inside those calls |
+| `local_replace_ns`, `peer_replace_ns` | Evicting and replacing the touched cache entry, zero for the oracle |
+
+These intervals exclude other work such as applying CRDT operations, editing
+the UI model and emitting the scene. The full path pays for a set of clock
+reads per paragraph. Epoch 2 distinguishes these samples from older runs.
+
+Before each timed sample, GNU time records peak RSS in three separate
+processes. `incremental_peak_rss_bytes` covers opening the document and
+applying both edits with one live editor. `oracle_peak_rss_bytes` covers
+opening and rebuilding from scratch after each edit. Both include the seed
+and peer operations. `place_peak_rss_bytes` covers only the process that
+loads the two serialized batches and exercises the Store and subscription.
+The oracle and parity run must reproduce the exact bytes that process used.
+`peak_retained_memory_bytes` remains the peak RSS of the combined parity
+run. These process high-water marks include runtime overhead and cannot
+be added together to infer allocator retention.
+
+The workload and the shared-writer fixtures use the same
+[Fugue kernel](https://github.com/hirsel-lang/crdt/tree/eae41e2389d35cd17afcbaafb79500e84e3a4b6f/packages/crdt).
 `crdt_keystroke_ns` and `crdt_apply_ns` repeat the native
 [CRDT benchmark](https://github.com/hirsel-lang/crdt/blob/3cda7842f385689b2b73e3b053b3ecc670d6ae42/bench/RESULTS.md)
 operations on this row's seed (insert plus UTF-16 mapping, then remote
 apply). The lock and vendored packages include the UI libraries and the
-toolchain's published dependencies. No external editing corpus is downloaded.
+toolchain's published dependencies. The CRDT repository's `oracle/traces.txt`
+pins external files by digest. Their payloads are absent, so these rows
+do not download or replay the external corpus.
 
 A disposable directory Store runs under Runner's lifecycle fixture over
 loopback. Two recovered transactions append the encoded edit batches, one per
@@ -72,12 +105,32 @@ membership update and clean subscription close. These counts describe the
 controlled events in the workload. Runner exposes no general per-view
 invalidation or fanout counters here.
 
+## Shared writer Place
+
+Portable setup selects the shared-writer recovery law in the test executable.
+This keeps the example server out of the measured executable's peak RSS.
+Two clients connect to the example's own Place over loopback. One observes
+the other's formatted insertion on a live query and publishes its own.
+After a disk reopen, retrying the first request must return the original
+revision. The reader checks both revisions, authors, proofs and edit bytes.
+This check uses the example's own small seed and anonymous session. Its
+snapshot writes stay outside the three timed, permission-bound edit rows.
+
+The [UI example at 6658002](https://github.com/hirsel-lang/ui/tree/66580027ac91c65beac90cf4020b1a3c9fb46c1c/examples)
+uses local packages that Hirsel cannot pack as Git dependencies.
+`fixtures/shared_writer_doc/doc.hirsel` and
+`fixtures/shared_writer_place/place.hirsel` are verbatim from that commit.
+Their library manifests omit the standalone server and upstream test
+targets and share the example's CRDT pin. The lifecycle helpers in
+`hirsel/example.hirsel` follow the example's `journey.hirsel`.
+
 ## Host paint receipts
 
-The shared writer is a local example. Its headless path writes a raster and
-the web path returns a frame. Neither supplies a presentation timestamp.
-The recurring rows end at draw-stream production and explicitly report
-missing native and web presentation coverage.
+The shared writer's headless path writes a raster and the web path returns a frame.
+The Linux tracer can receive Wayland presentation feedback. The example
+still needs to associate that feedback with each writer event and profile.
+The web host needs an actual frame presentation callback. The recurring
+rows end at draw-stream production and report each missing observation.
 
 For a separate host observation, pass the built `writing` executable the
 profile, `incremental` or `full_recompute`, and a third argument containing a
@@ -85,6 +138,21 @@ JSON object of at most 1,024 bytes. Set `source` to `shared_writer`, `host` to
 `native` or `web`, and `profile` to the same row ID. Supply host monotonic
 nanoseconds for `local_input_ns`, `local_draw_ns`, `local_present_ns`,
 `peer_edit_ns`, `peer_draw_ns` and `peer_present_ns`. Each triple must advance
-strictly. The output separates input-to-present and edit-to-present from
-the two draw-to-present intervals. These externally supplied observations
-stay separate from the recurring kernel measurements.
+strictly. Use positive increasing `local_frame` and `peer_frame` IDs.
+`local_present_frame` and `peer_present_frame` must match them. Both
+`local_present_clock` and `peer_present_clock` must match `clock`.
+
+- For native Wayland set `observed_by` to `wp_presentation_feedback`,
+  `clock` to `CLOCK_MONOTONIC` and both `local_hw_completion` and
+  `peer_hw_completion` to true. Use the actual display time from
+  `win_native.presented` converted from microseconds to nanoseconds.
+  Discard zero timestamps and callback arrival times.
+- For a platform callback reporting actual display, use
+  `observed_by` = `platform_presented` and `clock` = `host_monotonic`.
+  Frame construction, GPU submission and `requestAnimationFrame` cannot
+  supply this observation.
+
+The hook validates the supplied metadata and timestamps. The host is
+responsible for their provenance. The output separates input-to-present
+and edit-to-present from the two draw-to-present intervals and continues
+to report the missing observation for the other host.

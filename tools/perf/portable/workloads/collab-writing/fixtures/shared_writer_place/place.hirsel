@@ -1,0 +1,264 @@
+pub const PORT: u16 = 8794
+
+pub type Tables: shareable + send {
+    document: store.Table[u32, doc.doc.Saved],
+    history: store.Table[u64, doc.doc.Revision],
+    receipts: store.Table[(u32, u64), u64],
+    cursors: store.Table[u32, doc.doc.Cursor],
+    head: store.Table[u32, u64],
+}
+
+pub fn schema(mut d: store.Declare) -> Result[Tables, store.Error] {
+    let a: store.TableDecl[u32, doc.doc.Saved] = store.declare_table(mut d, "document")?
+    let b: store.TableDecl[u64, doc.doc.Revision] = store.declare_table(mut d, "history")?
+    let c: store.TableDecl[(u32, u64), u64] = store.declare_table(mut d, "receipts")?
+    let p: store.TableDecl[u32, doc.doc.Cursor] = store.declare_table(mut d, "cursors")?
+    let latest: store.TableDecl[u32, u64] = store.declare_table(mut d, "head")?
+    let document = store.finish(mut d, take a)?
+    let history = store.finish(mut d, take b)?
+    let receipts = store.finish(mut d, take c)?
+    let cursors = store.finish(mut d, take p)?
+    let head = store.finish(mut d, take latest)?
+    Ok(Tables(document, history, receipts, cursors, head))
+}
+
+pub fn publish(
+    mut tx: store.Tx,
+    h: Tables,
+    _caller: runner.Caller,
+    take input: Bytes,
+) -> Result[u64, String] {
+    if list.len(input) > 32768 {
+        return Error("Edit exceeds 32 KiB")
+    }
+    let decoded: Option[doc.doc.Request] = doc.doc.decode(input)
+    let Some(take r) = decoded else {
+        return Error("Invalid edit")
+    }
+    if r.site < 1 || r.site > 2 || r.serial == 0 {
+        return Error("Unknown writer")
+    }
+    let key = (r.site, r.serial)
+    if let Some(number) = store.fetch(tx, h.receipts, key) ?=> |_| "Receipt unavailable" {
+        let prior = store.fetch(tx, h.history, number) ?=> |_| "Missing revision"
+        let Some(record) = prior else {
+            return Error("Missing revision")
+        }
+        if record.proof != doc.doc.proof(r) {
+            return Error("Writer already active")
+        }
+        return Ok(number)
+    }
+    let mut snapshot = match store.fetch(tx, h.document, 0u32) ?=> |_| "Document unavailable" {
+        Some(take existing) => take existing,
+        None => doc.doc.begin(),
+    }
+    let change = doc.doc.commit(mut snapshot, r)?
+    let n = change.number
+    store.put(mut tx, h.head, 0u32, n) ?=> |_| "Cannot advance revision"
+    store.put(mut tx, h.history, n, change) ?=> |_| "Cannot save revision"
+    store.put(mut tx, h.document, 0u32, snapshot) ?=> |_| "Cannot save document"
+    store.put(mut tx, h.receipts, key, n) ?=> |_| "Cannot save receipt"
+    Ok(n)
+}
+
+pub fn point(
+    mut tx: store.Tx,
+    h: Tables,
+    _caller: runner.Caller,
+    take input: Bytes,
+) -> Result[u64, String] {
+    let decoded: Option[doc.doc.Cursor] = doc.doc.decode(input)
+    let Some(c) = decoded else {
+        return Error("Invalid cursor")
+    }
+    if c.site < 1 || c.site > 2 {
+        return Error("Unknown writer")
+    }
+    store.put(mut tx, h.cursors, c.site, c) ?=> |_| "Cannot update cursor"
+    Ok(0)
+}
+
+pub fn page(tx: store.Tx, h: Tables, take key: u64) -> Result[runner.Answer[Bytes], Capacity] {
+    let after = key / 2
+    let peer = if key % 2 == 0 {
+        2u32
+    } else {
+        1u32
+    }
+    let mut changes: List[doc.doc.Revision] = list.new()
+    let mut used = 0u64
+    let mut n = after
+    while list.len(changes) < 16 {
+        let Some(take row) = result.unwrap(store.fetch(tx, h.history, n + 1)) else {
+            break
+        }
+        used += list.len(doc.doc.encode(row))
+        if used > 49152 && n != after {
+            break
+        }
+        list.push(mut changes, take row)
+        n += 1
+    }
+    let head = option.unwrap_or(result.unwrap(store.fetch(tx, h.head, 0u32)), 0u64)
+    let cursor = result.unwrap(store.fetch(tx, h.cursors, peer))
+    let body = doc.doc.Page(head, changes: take changes, peer: take cursor)
+    Ok(runner.Answer(value: doc.doc.encode(body), covers: runner.covers()))
+}
+
+pub fn register(mut registry: runner.Registry[(), Tables]) -> Result[(), runner.RegisterError] {
+    runner.transact_unrecovered(
+        mut registry,
+        code.describe(publish),
+        16777216,
+        runner.DEFAULT_STEPS,
+    )?
+    runner.transact_unrecovered(mut registry, code.describe(point), 65536, runner.DEFAULT_STEPS)?
+    runner.query(mut registry, code.describe(page), runner.slots(), 2097152, runner.DEFAULT_STEPS)
+}
+
+pub type Config = runner.PlaceConfig[(), Tables, (), ()]
+
+pub fn setup(
+    directory: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace: Telemetry,
+    port: u16,
+    take selection: runner.Selection,
+) -> Result[Config, runner.StartError] {
+    let mut config: runner.ServingConfig[
+        (),
+        Tables,
+        (),
+        (),
+    ] = result.unwrap(runner.anonymous(net, trace))
+    let origins = result.unwrap(std.http_origin.origin_policy(["http://localhost:8795"], false))
+    let mut session = runner.wire_defaults(65536, take origins)
+    session.n_pool = 8388608
+    runner.serve_session(mut config, take session)
+    runner.serve_max_sessions(mut config, 4)
+    let mut settings = store.default_settings()
+    settings.resident_limit = Some(16777216)
+    settings.checkpoint_bytes = Some(33554432)
+    settings.pack_bytes = Some(65536)
+    settings.group_bytes = Some(4194304)
+    let policy = runner.StorePolicy(
+        settings: take settings,
+        triggers: runner.triggers.empty_entries(),
+        allowance: 16777216,
+    )
+    runner.serving_place_config(
+        runner.disk_backing(directory),
+        take selection,
+        code.describe(register),
+        code.describe(schema),
+        take policy,
+        Network(std.net.localhost(port)),
+        tasks,
+        clock,
+        random,
+        take config,
+    )
+}
+
+pub fn connect(
+    tasks: Tasks,
+    net: Net,
+    clock: Clock,
+    random: Random,
+    addr: Addr,
+) -> Result[runner.client.Client, runner.client.CallError] waits {
+    let keys = result.unwrap(runner.client.entry_keys(code.describe(register)))
+    runner.client.client_at(
+        tasks,
+        runner.client.client_cost(Anonymous),
+        net,
+        clock,
+        random,
+        keys,
+        std.wsock.defaults(std.http_origin.native_origin()),
+        addr,
+        b"localhost",
+        Anonymous,
+        None,
+        2000,
+    )
+}
+
+pub fn watch(
+    mut client: runner.client.Client,
+    key: u64,
+) -> Result[runner.client.Subscription[Bytes], runner.client.CallError] waits {
+    let entry = runner.client.query_entry(code.describe(page), runner.slots())
+    runner.client.subscribe(mut client, entry, key, 2000)
+}
+
+pub fn send(
+    mut client: runner.client.Client,
+    presence: bool,
+    take data: Bytes,
+) -> Result[u64, String] waits {
+    let entry = if presence {
+        runner.client.unrecovered_entry(code.describe(point))
+    } else {
+        runner.client.unrecovered_entry(code.describe(publish))
+    }
+    let reply = runner.client.call(mut client, entry, take data, 2000) ?=> |_| "Disconnected"
+    let runner.client.Replied(answer: take answer, ..) = take reply
+    match take answer {
+        Returned(take outcome) => take outcome,
+        Failed(_) | Refused(_) | Abandoned => Error("Write refused"),
+    }
+}
+
+pub fn main(
+    directory: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace: Telemetry,
+    a: Args,
+    process: Process,
+    errors: Stderr,
+) -> Result[(), Exit] waits {
+    runner.launch_server(
+        a,
+        clock,
+        code.describe(register),
+        code.describe(schema),
+        scoped fn() -> Result[(), Exit] waits {
+            runner.serve_main(
+                process,
+                errors,
+                tasks,
+                scoped fn(take stop: Receiver[()]) -> Result[runner.Ended, runner.MainError] waits {
+                    let config = setup(
+                        directory,
+                        clock,
+                        random,
+                        tasks,
+                        net,
+                        trace,
+                        PORT,
+                        runner.launch_selection(a) ?=> Usage,
+                    )
+                        ?=> Start
+                    Ok(
+                        runner.operate_report(
+                            take config,
+                            take stop,
+                            result.unwrap(runner.status_root()),
+                            None,
+                            errors,
+                        )
+                            ?=> Start,
+                    )
+                },
+            )
+        },
+    )
+}

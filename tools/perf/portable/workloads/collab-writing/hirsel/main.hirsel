@@ -97,14 +97,19 @@ fn deliver(mut doc: crdt.Text, body: Bytes) -> List[crdt.Edit] {
     take changes
 }
 
-fn splice(mut ed: ui_edit.edit.TextEdit, doc: crdt.Text, changes: List[crdt.Edit]) -> (u64, u64) {
+fn splice(
+    mut times: Phases,
+    mut ed: ui_edit.edit.TextEdit,
+    doc: crdt.Text,
+    changes: List[crdt.Edit],
+) -> (u64, u64) {
     let mut lo = string.byte_len(ed.text)
     let mut hi = 0u64
     let mut marks = 0u64
     for change in changes {
         match change {
             Inserted(at, at16, text) => {
-                let pos = byte_at(doc, at)
+                let pos = offset(mut times, doc, at)
                 assert(crdt.to16(doc, at) == Some(at16))
                 assert(ui_edit.edit.replace_marked(mut ed, pos, pos, text, [], EkOther))
                 lo = order.min(lo, pos)
@@ -116,10 +121,10 @@ fn splice(mut ed: ui_edit.edit.TextEdit, doc: crdt.Text, changes: List[crdt.Edit
                         && crdt.to16(doc, from) == Some(from16)
                         && crdt.to16(doc, to) == Some(to16),
                 )
-                let start = byte_at(doc, from)
-                let end = byte_at(doc, to)
+                let start = offset(mut times, doc, from)
+                let end = offset(mut times, doc, to)
                 let _ = ui_edit.rich.remove_mark(mut ed, start, end, MkBold)
-                styles(mut ed, doc, from, to)
+                styles(mut times, mut ed, doc, from, to)
                 lo = order.min(lo, start)
                 hi = order.max(hi, end)
                 marks += 1
@@ -132,6 +137,10 @@ fn splice(mut ed: ui_edit.edit.TextEdit, doc: crdt.Text, changes: List[crdt.Edit
 }
 
 type Trace {
+    local: Phases,
+    peer: Phases,
+    full_local: Phases,
+    full_peer: Phases,
     local_ns: u64,
     peer_ns: u64,
     local_full: u64,
@@ -170,6 +179,7 @@ fn counter(window: Option[Window], full: bool, command: String) waits {
 }
 
 fn offline_input(
+    mut times: Phases,
     mut doc: crdt.Text,
     mut fonts: ui_text.text.FontRegistry,
     mut page: Page,
@@ -183,8 +193,23 @@ fn offline_input(
         fail("missing typing splice")
     }
     assert(at == caret && inserted == string.byte_len(test.key))
-    let work = refresh(mut fonts, mut page, at, at + inserted)
+    let work = refresh(mut times, mut fonts, mut page, at, at + inserted)
     (take ops, work, draw(mut fonts, page, caret))
+}
+
+fn peer_input(
+    mut times: Phases,
+    mut doc: crdt.Text,
+    mut fonts: ui_text.text.FontRegistry,
+    mut page: Page,
+    remote: Bytes,
+    focus: u64,
+) -> (u64, List[u32]) {
+    let changes = deliver(mut doc, remote)
+    let (lo, hi) = splice(mut times, mut page.edit, doc, changes)
+    let peer_work = refresh(mut times, mut fonts, mut page, lo, hi)
+    let peer_draw = draw(mut fonts, page, focus)
+    (peer_work, take peer_draw)
 }
 
 fn exercise(test: Case, c: Clock, window: Option[Window]) -> Trace waits {
@@ -194,20 +219,29 @@ fn exercise(test: Case, c: Clock, window: Option[Window]) -> Trace waits {
     let remote = concurrent(mut peer, test)
     let mut fonts = ui_text.text.registry_new()
     let mut oracle = ui_text.text.registry_new()
-    let mut page = full_recompute(mut fonts, doc)
+    let mut setup = phases(c)
+    let mut local_times = phases(c)
+    let mut peer_times = phases(c)
+    let mut full_local = phases(c)
+    let mut full_peer = phases(c)
+    let mut page = full_recompute(mut setup, mut fonts, doc)
     assert(list.len(page.paragraphs) == test.paragraphs && page.edit.text == test.text)
     let caret = byte_at(doc, test.base + 6)
     ui_edit.edit.set_selection(mut page.edit, caret, caret)
     counter(window, false, "enable\n")
     let start = host.mono_ns(c)
-    let (take ops, local_work, take local_draw) = offline_input(mut doc, mut fonts, mut page, test)
+    let (
+        take ops,
+        local_work,
+        take local_draw,
+    ) = offline_input(mut local_times, mut doc, mut fonts, mut page, test)
     let local_drawn = host.mono_ns(c)
     let local_ns = local_drawn - start
     counter(window, false, "disable\n")
     counter(window, true, "enable\n")
     let full_start = host.mono_ns(c)
     let fresh_ops = type_key(mut reference, test)
-    let full = full_recompute(mut oracle, reference)
+    let full = full_recompute(mut full_local, mut oracle, reference)
     let full_draw = draw(mut oracle, full, caret)
     let local_full = host.mono_ns(c) - full_start
     counter(window, true, "disable\n")
@@ -220,16 +254,16 @@ fn exercise(test: Case, c: Clock, window: Option[Window]) -> Trace waits {
     let focus = byte_at(reference, test.base)
     counter(window, false, "enable\n")
     let before = host.mono_ns(c)
-    let changes = deliver(mut doc, remote)
-    let (lo, hi) = splice(mut page.edit, doc, changes)
-    let peer_work = refresh(mut fonts, mut page, lo, hi)
-    let peer_draw = draw(mut fonts, page, focus)
+    let (
+        peer_work,
+        take peer_draw,
+    ) = peer_input(mut peer_times, mut doc, mut fonts, mut page, remote, focus)
     let peer_ns = host.mono_ns(c) - before
     counter(window, false, "disable\n")
     counter(window, true, "enable\n")
     let recompute = host.mono_ns(c)
     let _ = deliver(mut reference, remote)
-    let complete = full_recompute(mut oracle, reference)
+    let complete = full_recompute(mut full_peer, mut oracle, reference)
     let complete_draw = draw(mut oracle, complete, focus)
     let peer_full = host.mono_ns(c) - recompute
     counter(window, true, "disable\n")
@@ -240,13 +274,17 @@ fn exercise(test: Case, c: Clock, window: Option[Window]) -> Trace waits {
     assert(list.is_empty(deliver(mut peer, local)))
     assert(crdt.verify(doc) && crdt.verify(peer))
     let mut converged = ui_text.text.registry_new()
-    equivalent(page, full_recompute(mut converged, peer))
+    equivalent(page, full_recompute(mut setup, mut converged, peer))
     assert(
         list.len(page.edit.marks) == 2 && page.edit.marks[0].start == byte_at(doc, test.base + 2),
     )
     assert(local_work == 1 && peer_work == 1 && list.len(complete.paragraphs) == test.paragraphs)
     assert(list.len(local) <= MAX_EDIT && list.len(remote) <= MAX_EDIT)
     Trace(
+        local: local_times,
+        peer: peer_times,
+        full_local,
+        full_peer,
         local_drawn,
         pending,
         matches,
@@ -261,6 +299,59 @@ fn exercise(test: Case, c: Clock, window: Option[Window]) -> Trace waits {
     )
 }
 
+fn timing(mut row: String, local: Phases, peer: Phases) {
+    string.push(
+        mut row, ",\"prefix_read_ns\":\(local.prefix + peer.prefix),\"span_materialize_ns\":\(local.spans + peer.spans),\"run_construction_ns\":\(local.runs + peer.runs),\"shaping_ns\":\(local.shaping + peer.shaping)",
+    )
+    string.push(
+        mut row, ",\"local_prefix_read_ns\":\(local.prefix),\"local_span_materialize_ns\":\(local.spans),\"local_shaping_ns\":\(local.shaping),\"local_replace_ns\":\(local.replace)",
+    )
+    string.push(
+        mut row, ",\"peer_prefix_read_ns\":\(peer.prefix),\"peer_span_materialize_ns\":\(peer.spans),\"peer_shaping_ns\":\(peer.shaping),\"peer_replace_ns\":\(peer.replace)",
+    )
+}
+
+fn isolated(test: Case, c: Clock, oracle: bool) -> List[Bytes] {
+    let mut doc = seed(test)
+    let mut other = clone(doc)
+    let remote = concurrent(mut other, test)
+    let mut fonts = ui_text.text.registry_new()
+    let mut times = phases(c)
+    let caret = byte_at(doc, test.base + 6)
+    let focus = byte_at(doc, test.base)
+    let mut page = full_recompute(mut times, mut fonts, doc)
+    ui_edit.edit.set_selection(mut page.edit, caret, caret)
+    if oracle {
+        drop(take page)
+        let local = encoded(type_key(mut doc, test))
+        let typed = full_recompute(mut times, mut fonts, doc)
+        assert(!list.is_empty(draw(mut fonts, typed, caret)))
+        drop(take typed)
+        let _ = deliver(mut doc, remote)
+        let final_page = full_recompute(mut times, mut fonts, doc)
+        assert(!list.is_empty(draw(mut fonts, final_page, focus)))
+        return [take local, take remote]
+    }
+    let (take ops, work, take drawn) = offline_input(mut times, mut doc, mut fonts, mut page, test)
+    assert(work == 1 && !list.is_empty(drawn) && list.len(ops) == 1)
+    let (changed, take updated) = peer_input(mut times, mut doc, mut fonts, mut page, remote, focus)
+    assert(changed == 1 && !list.is_empty(updated))
+    [encoded(ops), take remote]
+}
+
+fn read_sample(d: Dir, path: String, limit: u64) -> Bytes waits {
+    let mut raw: Bytes = []
+    result.unwrap(std.file.read_bounded(d, mut raw, path, limit))
+    take raw
+}
+
+fn peak_bytes(d: Dir, mode: String) -> u64 waits {
+    let raw = result.unwrap(string.from_utf8(read_sample(d, "\(mode).rss", 32)))
+    let kb: u64 = result.unwrap(int.parse_uint(string.trim(raw), 10))
+    assert(kb > 0)
+    kb * 1024
+}
+
 pub fn main(
     argv: Args,
     out: Stdout,
@@ -273,6 +364,22 @@ pub fn main(
 ) -> Result[(), Exit] waits {
     let name = args.get(argv, 0) ?=> |_| Exit(status: 2)
     let mode = args.get(argv, 1) ?=> |_| Exit(status: 2)
+    if mode == "rss-incremental" || mode == "rss-oracle" {
+        let ops = isolated(profile(name), c, mode == "rss-oracle")
+        let batches = encoded(ops)
+        if mode == "rss-incremental" {
+            std.file.write(d, "edit-batches", batches) ?=> |_| Exit(status: 1)
+        } else {
+            assert(batches == read_sample(d, "edit-batches", 2048))
+        }
+        return Ok(())
+    }
+    if mode == "rss-place" {
+        let ops: List[Bytes] = decoded(read_sample(d, "edit-batches", 2048))
+        let proof = place(d, n, tasks, c, random, tel, ops)
+        assert(proof.revoked)
+        return Ok(())
+    }
     if mode != "incremental" && mode != "full_recompute" {
         return Error(Exit(status: 2))
     }
@@ -306,9 +413,38 @@ pub fn main(
         mut row, ",\"local_network_overlap_ns\":\(overlap),\"pending_at_draw\":\(t.pending),\"edits\":\(list.len(t.edits)),\"equivalent\":\(t.matches)",
     )
     string.push(mut row, ",\"crdt_keystroke_ns\":\(typed),\"crdt_apply_ns\":\(applied)")
-    let supplied = args.get(argv, 2)
+    if mode == "incremental" {
+        timing(mut row, t.local, t.peer)
+    } else {
+        timing(mut row, t.full_local, t.full_peer)
+    }
+    let sample = args.get(argv, 2) == Some("--rss")
+    if sample {
+        assert(encoded(t.edits) == read_sample(d, "edit-batches", 2048))
+        let inc = peak_bytes(d, "incremental")
+        let full = peak_bytes(d, "oracle")
+        let store_peak = peak_bytes(d, "place")
+        string.push(
+            mut row, ",\"incremental_peak_rss_bytes\":\(inc),\"oracle_peak_rss_bytes\":\(full),\"place_peak_rss_bytes\":\(store_peak)",
+        )
+    }
+    let supplied = args.get(
+        argv,
+        if sample {
+            3
+        } else {
+            2
+        },
+    )
+    let mut native = false
+    let mut web = false
     if let Some(raw) = supplied {
         let paint = paint_receipt(raw, name) ?=> |_| Exit(status: 2)
+        native = paint.kind == "native"
+        web = paint.kind == "web"
+        string.push(
+            mut row, ",\"observed_by\":\"\(paint.observed_by)\",\"local_frame\":\(paint.local_frame),\"peer_frame\":\(paint.peer_frame)",
+        )
         string.push(
             mut row, ",\"host\":\"\(paint.kind)\",\"local_input_to_paint_ns\":\(paint.local),\"peer_edit_to_paint_ns\":\(paint.peer)",
         )
@@ -317,12 +453,15 @@ pub fn main(
         )
     }
     string.push(mut row, ",\"missing_coverage\":[")
-    if option.is_none(supplied) {
-        string.push(mut row, "\"native_present\",\"web_present\",")
+    if !native {
+        string.push(mut row, "\"native_present\",")
+    }
+    if !web {
+        string.push(mut row, "\"web_present\",")
     }
     string.push(
         mut row,
-        "\"per_view_invalidation_counters\",\"journal_amplification\",\"external_trace_corpus\"]}\n",
+        "\"per_view_invalidation_counters\",\"journal_amplification\",\"external_trace_corpus\",\"shared_writer_stress_rows\"]}\n",
     )
     stdout.write(out, row) ?=> |_| Exit(status: 1)
     Ok(())

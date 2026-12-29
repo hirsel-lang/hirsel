@@ -1,0 +1,135 @@
+type Running {
+    address: Addr,
+    task: Task[Result[runner.Ended, runner.StartError]],
+    halt: Sender[()],
+}
+
+fn run(
+    take config: writer.place.Config,
+    take stop: Receiver[()],
+    take status: Latest[runner.Status],
+    take changes: Sender[Receiver[runner.Phase]],
+) -> Result[runner.Ended, runner.StartError] waits {
+    runner.operate(take config, take stop, status, Some(take changes))
+}
+
+fn start(
+    dir: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace: Telemetry,
+) -> Running waits {
+    let config = result.unwrap(writer.place.setup(dir, clock, random, tasks, net, trace, 0, Reopen))
+    let (halt, stop): (Sender[()], Receiver[()]) = channel.new(1)
+    let (
+        tx,
+        rx,
+    ): (Sender[Receiver[runner.Phase]], Receiver[Receiver[runner.Phase]]) = channel.new(1)
+    let status = result.unwrap(runner.status_root())
+    let plan = result.unwrap(store.planned(Directory, 18446744073709551615u64, config.sizes))
+    let budget = result.unwrap(runner.operate_bytes(config))
+        + result.unwrap(runner.front_bytes(config))
+        + runner.PLACE_KEEP
+        + config.n_place
+        + store.planned_bytes(plan)
+    let running = task.spawn(
+        tasks,
+        bytes budget,
+        take config,
+        take stop,
+        latest.handle(status),
+        take tx,
+        run,
+    )
+    let phases = result.unwrap(channel.receive(rx))
+    loop {
+        match channel.receive(phases) {
+            Ok(Ready) => break,
+            Ok(Starting(_)) => {},
+            Ok(Draining | Paused) | Error(_) => {
+                if let Ok(Error(reason)) = task.join(take running) {
+                    fail(runner.start_text(reason))
+                }
+                fail("Place failed to start")
+            },
+        }
+    }
+    Running(address: option.unwrap(latest.read(status).addr), task: take running, halt: take halt)
+}
+
+fn stop(take service: Running) waits {
+    let Running(task: take server, halt: take halt, ..) = take service
+    result.unwrap(channel.send(halt, ()))
+    if let Ok(Ok(Stopped(_))) = task.join(take server) {} else {
+        fail("Place did not drain")
+    }
+}
+
+fn request(site: u32, at: u64, text: String) -> doc.doc.Request {
+    let mut t = doc.doc.seed()
+    let mut author = crdt.Author(site, counter: 0)
+    let mut ops: List[crdt.Op] = []
+    result.unwrap(crdt.insert(mut t, mut author, mut ops, at, text))
+    result.unwrap(crdt.mark(mut t, mut author, mut ops, at, at + 1, "bold", Some(b"true"), None))
+    doc.doc.Request(site, serial: 1, intent: Write(take ops))
+}
+
+fn check_page(raw: Bytes, requests: List[doc.doc.Request]) {
+    let page: doc.doc.Page = option.unwrap(doc.doc.decode(raw))
+    assert(page.head == list.len(requests) && list.len(page.changes) == page.head)
+    for i in 0 .. page.head {
+        let change = view page.changes[i]
+        let sent = view requests[i]
+        assert(change.number == i + 1 && change.site == sent.site && change.serial == sent.serial)
+        assert(change.proof == doc.doc.proof(sent))
+        let Written(ops) = view change.effect else {
+            fail("expected a shared writer revision")
+        }
+        let Write(input) = view sent.intent else {
+            fail("expected an edit")
+        }
+        assert(doc.doc.encode(ops) == doc.doc.encode(input))
+    }
+}
+
+@test
+fn shared_writer_replays_both_authors_after_restart(
+    parent: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace: Telemetry,
+) waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let dir = result.unwrap(host.mkdtemp(parent, mut name))
+    let first = request(1, 4, "🪶")
+    let second = request(2, 8, "א")
+    let service = start(dir, clock, random, tasks, net, trace)
+    let mut a = result.unwrap(writer.place.connect(tasks, net, clock, random, service.address))
+    let mut b = result.unwrap(writer.place.connect(tasks, net, clock, random, service.address))
+    let sub = result.unwrap(writer.place.watch(mut b, 1))
+    let initial = option.unwrap(result.unwrap(runner.client.current(b, sub, 0)))
+    check_page(initial.value, [])
+    assert(result.unwrap(writer.place.send(mut a, false, doc.doc.encode(first))) == 1)
+    let seen = result.unwrap(runner.client.changed(mut b, sub, initial.version, 2000))
+    check_page(seen.value, [clone(first)])
+    runner.client.unsubscribe(mut b, sub)
+    assert(result.unwrap(writer.place.send(mut b, false, doc.doc.encode(second))) == 2)
+    runner.client.close(take a)
+    runner.client.close(take b)
+    stop(take service)
+    let reopened = start(dir, clock, random, tasks, net, trace)
+    let mut reader = result
+        .unwrap(writer.place.connect(tasks, net, clock, random, reopened.address))
+    assert(result.unwrap(writer.place.send(mut reader, false, doc.doc.encode(first))) == 1)
+    let again = result.unwrap(writer.place.watch(mut reader, 0))
+    let current = option.unwrap(result.unwrap(runner.client.current(reader, again, 0)))
+    check_page(current.value, [take first, take second])
+    runner.client.unsubscribe(mut reader, again)
+    runner.client.close(take reader)
+    stop(take reopened)
+    result.unwrap(std.dir.remove_all(parent, name))
+}

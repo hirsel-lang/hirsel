@@ -1,0 +1,245 @@
+pub const SEED: String =
+    "The last ferry leaves at dusk.\nMeet us on the old pier.\nBring a lamp and a notebook."
+
+pub const LIMIT: u64 = 8388608
+
+pub type Quote: codec + send {
+    start: crdt.Anchor,
+    end: crdt.Anchor,
+    ids: List[crdt.IdSpan],
+    expected: String,
+    revision: u64,
+}
+
+pub type Review: codec + send {
+    target: Quote,
+    body: String,
+    suggestion: bool,
+}
+
+pub type Note: codec + send {
+    number: u64,
+    site: u32,
+    review: Review,
+    resolution: String,
+}
+
+pub type Cursor: codec + send {
+    site: u32,
+    anchor: crdt.Anchor,
+    focus: crdt.Anchor,
+}
+
+pub type Intent: codec + send = Write(List[crdt.Op]) | Post(Review) | Decide(u64, bool) | Compact
+
+pub type Request: codec + send {
+    site: u32,
+    serial: u64,
+    intent: Intent,
+}
+
+pub type Effect: codec + send =
+    Written(List[crdt.Op])
+    | Posted(Review)
+    | Decided(u64, String, List[crdt.Op])
+    | Compacted(u64)
+
+pub type Revision: codec + send {
+    number: u64,
+    site: u32,
+    serial: u64,
+    effect: Effect,
+    proof: Bytes,
+}
+
+pub type Page: codec + send {
+    head: u64,
+    changes: List[Revision],
+    peer: Option[Cursor],
+}
+
+pub type Saved: codec + send {
+    revision: u64,
+    counter: u32,
+    image: Bytes,
+    notes: List[Note],
+}
+
+pub fn seed() -> crdt.Text {
+    let mut t = crdt.new(0)
+    let mut author = crdt.Author(site: 7, counter: 0)
+    let mut ops: List[crdt.Op] = list.new()
+    result.unwrap(crdt.insert(mut t, mut author, mut ops, 0, SEED))
+    take t
+}
+
+pub fn read(t: crdt.Text, a: u64, b: u64) -> String {
+    let mut s = string.new()
+    if !crdt.read(t, mut s, a, b) {
+        fail("invalid writing range")
+    }
+    take s
+}
+
+pub fn save(t: crdt.Text) -> Bytes {
+    let mut out: Bytes = list.new()
+    crdt.save(t, mut out, Plain)
+    take out
+}
+
+pub fn begin() -> Saved {
+    Saved(revision: 0, counter: 0, image: save(seed()), notes: list.new())
+}
+
+pub fn encode[T: codec](value: T) -> Bytes {
+    let coding: std.codec.Codec[T] = std.codec.of()
+    let mut data: Bytes = list.new()
+    result.unwrap(std.codec.encode(coding, mut data, value))
+    take data
+}
+
+pub fn decode[T: codec](data: Bytes) -> Option[T] {
+    let coding: std.codec.Codec[T] = std.codec.of()
+    result.ok(std.codec.decode(coding, data))
+}
+
+pub fn quote(t: crdt.Text, lo: u64, hi: u64, revision: u64) -> Quote {
+    let mut ids: List[crdt.IdSpan] = list.new()
+    if !crdt.ids(t, mut ids, lo, hi) {
+        fail("invalid selection")
+    }
+    Quote(
+        start: option.unwrap(crdt.anchor(t, lo, Both)),
+        end: option.unwrap(crdt.anchor(t, hi, Before)),
+        ids: take ids,
+        expected: read(t, lo, hi),
+        revision,
+    )
+}
+
+pub fn bounds(t: crdt.Text, q: Quote) -> Option[(u64, u64)] {
+    let a = crdt.resolve(t, q.start)?
+    let b = crdt.resolve(t, q.end)?
+    if a >= b {
+        return None
+    }
+    for span in q.ids {
+        for i in 0u32 .. span.count {
+            if let Live(
+                _,
+            ) = crdt.locate(t, crdt.Id(site: span.id.site, counter: span.id.counter + i)) {
+                return Some((a, b))
+            }
+        }
+    }
+    None
+}
+
+pub fn exact(t: crdt.Text, q: Quote) -> Option[(u64, u64)] {
+    let (a, b) = bounds(t, q)?
+    let mut ids: List[crdt.IdSpan] = list.new()
+    if !crdt.ids(t, mut ids, a, b) || encode(ids) != encode(q.ids) || read(t, a, b) != q.expected {
+        return None
+    }
+    Some((a, b))
+}
+
+pub fn review_update(mut notes: List[Note], change: Revision) {
+    match change.effect {
+        Posted(
+            r,
+        ) => list.push(
+            mut notes,
+            Note(number: change.number, site: change.site, review: clone(r), resolution: ""),
+        ),
+        Decided(number, status, _) => {
+            for i in 0 .. list.len(notes) {
+                if notes[i].number == number
+                    && string.is_empty(notes[i].resolution)
+                    && status != "Conflict" {
+                    notes[i].resolution = clone(status)
+                }
+            }
+        },
+        Written(_) | Compacted(_) => {},
+    }
+}
+
+pub fn carry_notes(mut notes: List[Note], t: crdt.Text) {
+    for i in 0 .. list.len(notes) {
+        let start = crdt.reanchor(t, notes[i].review.target.start)
+        let end = crdt.reanchor(t, notes[i].review.target.end)
+        notes[i].review.target.start = start
+        notes[i].review.target.end = end
+    }
+}
+
+fn decide(mut t: crdt.Text, mut state: Saved, number: u64, accept: bool) -> Effect {
+    let mut ops: List[crdt.Op] = list.new()
+    for note in state.notes {
+        if note.number != number || !string.is_empty(note.resolution) {
+            continue
+        }
+        if !accept {
+            return Decided(number, "Closed", take ops)
+        }
+        if !note.review.suggestion {
+            break
+        }
+        let Some((a, b)) = exact(t, note.review.target) else {
+            break
+        }
+        let mut author = crdt.Author(site: 8, counter: state.counter)
+        result.unwrap(crdt.delete(mut t, mut ops, a, b - a))
+        result.unwrap(crdt.insert(mut t, mut author, mut ops, a, note.review.body))
+        state.counter = author.counter
+        return Decided(number, "Accepted", take ops)
+    }
+    Decided(number, "Conflict", take ops)
+}
+
+pub fn proof(request: Request) -> Bytes {
+    clone(bytebuf.view_inline(std.sha256.hash(encode(request)), 0, 32))
+}
+
+pub fn commit(mut state: Saved, request: Request) -> Result[Revision, String] {
+    let mut t = crdt.load(state.image, LIMIT) ?=> |_| "Unreadable document"
+    let effect = match request.intent {
+        Write(ops) => {
+            let mut edits: List[crdt.Edit] = list.new()
+            for op in ops {
+                crdt.apply(mut t, mut edits, op) ?=> |_| "Refresh the draft"
+            }
+            Written(clone(ops))
+        },
+        Post(review) => {
+            if string.is_empty(review.body)
+                || string.is_empty(review.target.expected)
+                || review.target.revision > state.revision {
+                return Error("Invalid review")
+            }
+            Posted(clone(review))
+        },
+        Decide(n, accept) => decide(mut t, mut state, n, accept),
+        Compact => {
+            carry_notes(mut state.notes, t)
+            let epoch = crdt.epoch(t) + 1
+            crdt.compact(mut t, epoch) ?=> |_| "Cannot compact"
+            Compacted(epoch)
+        },
+    }
+    state.revision += 1
+    state.image = save(t)
+    if list.len(state.image) > LIMIT {
+        return Error("Document full")
+    }
+    let change = Revision(
+        number: state.revision,
+        site: request.site,
+        serial: request.serial,
+        effect: take effect,
+        proof: proof(request),
+    )
+    review_update(mut state.notes, change)
+    Ok(take change)
+}
