@@ -1,0 +1,576 @@
+type CloseMatrixRow: codec {
+    code: u32,
+    welcomed: bool,
+    outcome: String,
+    retryable: bool,
+    reported_close_code: Option[u32],
+}
+
+type TraceStep: codec {
+    action: String,
+    intent: Option[u8],
+    call_kind: Option[String],
+    arg: Option[String],
+    code: Option[u32],
+    token: Option[String],
+    token_failed: Option[bool],
+    refusal: Option[String],
+    expect_state: Option[String],
+    expect_auto_retry: Option[bool],
+    expect_credential_requested: Option[bool],
+    check_close_code: Option[bool],
+    expect_close_code: Option[u32],
+    expect_unknown: Option[List[u32]],
+    expect_unknown_at_least: Option[List[u32]],
+    expect_unknown_total: Option[List[u32]],
+    expect_retained: Option[List[u32]],
+    expect_replayed_same_identity: Option[bool],
+    expect_ambiguous_replayed: Option[u64],
+    expect_settled_ok: Option[List[u32]],
+}
+
+type ReconnectTrace: codec {
+    name: String,
+    initial_credential: Option[String],
+    steps: List[TraceStep],
+}
+
+type ReconnectTracesFile: codec {
+    contract: String,
+    close_matrix: List[CloseMatrixRow],
+    traces: List[ReconnectTrace],
+}
+
+type SentRecovered {
+    intent: u8,
+    stream: wire.StreamId,
+    p: u64,
+    arg: Bytes,
+}
+
+type TraceRunner {
+    client: kernel.ClientState,
+    attempt: u64,
+    epoch: u64,
+    clock_ms: u64,
+    pending_credential_op: Option[u64],
+    recovered: List[SentRecovered],
+    replayed_same: bool,
+    ambiguous_replayed: u64,
+    ended_reason: Option[wire.EndReason],
+    settled_unknown: List[u32],
+    all_settled_unknown: List[u32],
+    settled_ok: List[u32],
+}
+
+fn trace_want(index: u8) -> wire.Want {
+    let recovery: Option[wire.Recovery] = match index {
+        0 => Some(Recovered),
+        1 => None,
+        _ => Some(Unrecovered),
+    }
+    wire.Want(identity: [index], args_fp: 1, result_fp: 2, recovery)
+}
+
+fn trace_place() -> kernel.PlaceConfiguration {
+    let entries: List[
+        kernel.EntryValidation,
+    ] = [
+        kernel.EntryValidation(
+            want: trace_want(0),
+            role: Compute,
+            slots: list.new(),
+            arguments: any_bytes,
+            result: any_bytes,
+        ),
+        kernel.EntryValidation(
+            want: trace_want(1),
+            role: Granted,
+            slots: list.new(),
+            arguments: any_bytes,
+            result: any_bytes,
+        ),
+        kernel.EntryValidation(
+            want: trace_want(2),
+            role: Compute,
+            slots: list.new(),
+            arguments: any_bytes,
+            result: any_bytes,
+        ),
+    ]
+    kernel.PlaceConfiguration(digest: b"\x25\x63", target: "trace", allowance: 1048576, entries)
+}
+
+fn trace_open_config() -> wire.Open {
+    wire.Open(
+        required: [SessionMemory, Live],
+        hard: wire.Budget(bytes: 1000000, work: 10000),
+        reserve: wire.Budget(bytes: 1024, work: 32),
+    )
+}
+
+fn trace_welcome(epoch: u64) -> wire.Frame {
+    Welcome(
+        wire.Caller(issuer: 2, subject: b"\x01\x02"),
+        epoch,
+        wire.CallCredit(calls: 64, byte_count: 262144, share_calls: 64, share_bytes: 262144),
+        262144,
+        65536,
+        b"\x25\x63",
+        "trace",
+        1048576,
+        1369353600000,
+        100000,
+        wire.StoreId(hi: 7, lo: 8),
+        3,
+        wire.QueueLimits(item_bytes: 65536, positions: 64, retained_bytes: 262144),
+    )
+}
+
+fn new_runner() -> TraceRunner {
+    TraceRunner(
+        client: kernel.new(trace_place(), 77),
+        attempt: 0,
+        epoch: 0,
+        clock_ms: 100,
+        pending_credential_op: None,
+        recovered: list.new(),
+        replayed_same: false,
+        ambiguous_replayed: 0,
+        ended_reason: None,
+        settled_unknown: list.new(),
+        all_settled_unknown: list.new(),
+        settled_ok: list.new(),
+    )
+}
+
+fn token_bytes(token: Option[String]) -> Option[Bytes] {
+    match token {
+        Some(text) => Some(clone(string.as_bytes(text))),
+        None => None,
+    }
+}
+
+fn inspect_sent_call(mut r: TraceRunner, frame: wire.Frame) {
+    let Call(starts, _) = frame else {
+        return
+    }
+    for start in starts {
+        match start {
+            StreamStart(_, item) => {
+                if item.slot == 0 {
+                    let mut matched = false
+                    for prev in r.recovered {
+                        if prev.stream == item.stream && prev.p == item.p && prev.arg == item.arg {
+                            r.replayed_same = true
+                            matched = true
+                        }
+                    }
+                    if !matched {
+                        // Record initial recovered call identity using the single matching pending intent.
+                        for p in kernel.pending(r.client) {
+                            if p.entry == trace_want(0) && p.arguments == item.arg {
+                                list.push(
+                                    mut r.recovered,
+                                    SentRecovered(
+                                        intent: p.intent[0],
+                                        stream: item.stream,
+                                        p: item.p,
+                                        arg: clone(item.arg),
+                                    ),
+                                )
+                                break
+                            }
+                        }
+                    }
+                } else {
+                    // Granted calls (slot 1) must never be replayed after disconnect.
+                    if r.epoch > 1 {
+                        r.ambiguous_replayed += 1
+                    }
+                }
+            },
+            LocalStart(_, _) => {
+                if r.epoch > 1 {
+                    r.ambiguous_replayed += 1
+                }
+            },
+            OnceStart(..) | NumberedStart(..) => {},
+        }
+    }
+}
+
+fn drain_publications(mut r: TraceRunner) {
+    let big = wire.Budget(bytes: 1000000, work: 10000)
+    loop {
+        let out = kernel.step_input(mut r.client, Host(Pull(big)))
+        let Some(Page(page)) = out.pull else {
+            return
+        }
+        let fates: List[wire.Fate] = match page.unit {
+            Batch(batch) => clone(batch.fates),
+            Gap(gap) => clone(gap.fates),
+            Ended(end) => {
+                r.ended_reason = Some(clone(end.reason))
+                clone(end.fates)
+            },
+            Room(..) | Latest(..) => list.new(),
+        }
+        for fate in fates {
+            match fate.outcome {
+                LocallyUnknown => {
+                    list.push(mut r.settled_unknown, int.widen(fate.intent[0]))
+                    list.push(mut r.all_settled_unknown, int.widen(fate.intent[0]))
+                },
+                Runner(Returned(_), _) => list.push(mut r.settled_ok, int.widen(fate.intent[0])),
+                Runner(..) | LocalRefusal(..) => {},
+            }
+        }
+        let _ = kernel.step_input(mut r.client, Host(Release(page.id)))
+    }
+}
+
+fn process_effects(mut r: TraceRunner, effects: List[wire.StepEffect], auto_dial: bool) {
+    for effect in effects {
+        match effect.request {
+            Credential => {
+                r.pending_credential_op = Some(effect.operation)
+            },
+            Connect => {
+                r.attempt = effect.operation
+                if auto_dial {
+                    let out = kernel.step_input(mut r.client, Completed(effect.operation, Done))
+                    assert(out.refusal == None)
+                    process_effects(mut r, out.effects, auto_dial)
+                }
+            },
+            Clock => {
+                r.clock_ms += 10
+                let out = kernel.step_input(
+                    mut r.client,
+                    Completed(effect.operation, Time(r.clock_ms)),
+                )
+                assert(out.refusal == None)
+                process_effects(mut r, out.effects, auto_dial)
+            },
+            Send(frame) => {
+                inspect_sent_call(mut r, clone(frame))
+                let out = kernel.step_input(mut r.client, Completed(effect.operation, Done))
+                assert(out.refusal == None)
+                process_effects(mut r, out.effects, auto_dial)
+            },
+            Hangup => {
+                let out = kernel.step_input(mut r.client, Completed(effect.operation, Done))
+                assert(out.refusal == None)
+                process_effects(mut r, out.effects, auto_dial)
+            },
+            WaitUntil(..) | Storage(..) => fail("unexpected driver effect in trace"),
+        }
+    }
+}
+
+fn finish_welcome(mut r: TraceRunner) {
+    r.epoch += 1
+    let attempt = r.attempt
+    let out = kernel.step_input(mut r.client, Received(attempt, trace_welcome(r.epoch)))
+    assert(out.refusal == None)
+    process_effects(mut r, out.effects, true)
+    for slot in 0 .. 3u32 {
+        let placed = kernel.step_input(mut r.client, Received(attempt, Placed(Ready(slot))))
+        assert(placed.refusal == None)
+        process_effects(mut r, placed.effects, true)
+    }
+    drain_publications(mut r)
+}
+
+fn step_credential(mut r: TraceRunner, token: Option[String], failed: bool) {
+    let Some(op) = r.pending_credential_op else {
+        fail("expected pending Credential request")
+    }
+    r.pending_credential_op = None
+    let completion: wire.Completion = if failed {
+        Failed("CredentialUnavailable")
+    } else {
+        Credential(token_bytes(token))
+    }
+    let out = kernel.step_input(mut r.client, Completed(op, take completion))
+    assert(out.refusal == None)
+    process_effects(mut r, out.effects, true)
+    drain_publications(mut r)
+}
+
+fn current_state_label(r: TraceRunner) -> String {
+    match kernel.phase(r.client) {
+        Active => "ready",
+        Dialing => if r.pending_credential_op != None {
+            "refresh_credential"
+        } else {
+            "dialing"
+        },
+        Offline => match kernel.handshake_refusal(r.client) {
+            Some(Behind(_)) => "handshake_behind",
+            Some(BookmarkReset) => "handshake_bookmark_reset",
+            None | Some(SubjectTooLong(..) | Launch(..)) => "retryable",
+        },
+        Terminated => match kernel.handshake_refusal(r.client) {
+            Some(SubjectTooLong(_, _)) => "terminal_subject_too_long",
+            None
+                | Some(
+                    Behind(..) | BookmarkReset | Launch(..),
+                ) => match kernel.last_reconnect_outcome(r.client) {
+                Some(Incompatible(_)) => "terminal_incompatible",
+                Some(BindingRevoked) => "terminal_revoked",
+                Some(ConnectDenied) => "terminal_denied",
+                Some(RefreshCredential) => "terminal_unbound",
+                None | Some(Transient) => match r.ended_reason {
+                    Some(Malformed) => "terminal_incompatible",
+                    Some(Fenced) => "terminal_unbound",
+                    None
+                        | Some(
+                            Subscription(..)
+                                | Closed
+                                | Capacity(..)
+                                | CapabilityUnavailable(..)
+                                | StorageUnavailable,
+                        ) => "terminated",
+                },
+            },
+        },
+        Idle => "idle",
+        AwaitWelcome => "await_welcome",
+        Placing => "placing",
+    }
+}
+
+fn auto_retry_allowed(r: TraceRunner) -> bool {
+    let state = current_state_label(r)
+    state == "retryable" || state == "refresh_credential"
+}
+
+fn pending_intent_ids(r: TraceRunner) -> List[u32] {
+    let mut ids: List[u32] = list.new()
+    for p in kernel.pending(r.client) {
+        list.push(mut ids, int.widen(p.intent[0]))
+    }
+    take ids
+}
+
+fn check_step_expectations(r: TraceRunner, step: TraceStep, trace_name: String) {
+    if let Some(expected) = step.expect_state {
+        let got = current_state_label(r)
+        assert(got == expected, "\(trace_name): expected state \(expected), got \(got)")
+    }
+    if let Some(expected) = step.expect_auto_retry {
+        assert(auto_retry_allowed(r) == expected, "\(trace_name): auto_retry mismatch")
+    }
+    if let Some(expected) = step.expect_credential_requested {
+        assert(
+            (r.pending_credential_op != None)
+                == expected, "\(trace_name): credential_requested mismatch",
+        )
+    }
+    if step.check_close_code == Some(true) {
+        assert(
+            kernel.last_close_code(r.client)
+                == step.expect_close_code, "\(trace_name): last_close_code mismatch",
+        )
+    }
+    if let Some(expected_unknown) = step.expect_unknown {
+        assert(r.settled_unknown == expected_unknown, "\(trace_name): settled_unknown mismatch")
+    }
+    if let Some(expected_min) = step.expect_unknown_at_least {
+        for id in expected_min {
+            let mut found = false
+            for got in r.settled_unknown {
+                if got == id {
+                    found = true
+                }
+            }
+            assert(found, "\(trace_name): missing expected unknown intent \(id)")
+        }
+    }
+    if let Some(expected_total) = step.expect_unknown_total {
+        assert(
+            r.all_settled_unknown == expected_total, "\(trace_name): all_settled_unknown mismatch",
+        )
+    }
+    if let Some(expected_retained) = step.expect_retained {
+        assert(pending_intent_ids(r) == expected_retained, "\(trace_name): retained mismatch")
+    }
+    if let Some(expected) = step.expect_replayed_same_identity {
+        assert(r.replayed_same == expected, "\(trace_name): replayed_same_identity mismatch")
+    }
+    if let Some(expected) = step.expect_ambiguous_replayed {
+        assert(r.ambiguous_replayed == expected, "\(trace_name): ambiguous_replayed mismatch")
+    }
+    if let Some(expected_ok) = step.expect_settled_ok {
+        assert(r.settled_ok == expected_ok, "\(trace_name): settled_ok mismatch")
+    }
+}
+
+fn outcome_name(outcome: kernel.ReconnectOutcome) -> String {
+    match outcome {
+        Transient => "transient",
+        RefreshCredential => "refresh_credential",
+        BindingRevoked => "binding_revoked",
+        ConnectDenied => "connect_denied",
+        Incompatible(_) => "incompatible",
+    }
+}
+
+fn outcome_retryable(outcome: kernel.ReconnectOutcome) -> bool {
+    match outcome {
+        Transient | RefreshCredential => true,
+        BindingRevoked | ConnectDenied | Incompatible(_) => false,
+    }
+}
+
+pub fn check_reconnect_traces(recordings: Dir) -> Result[(), String] waits {
+    let mut raw: Bytes = list.new()
+    std.file.read(recordings, mut raw, "client-reconnect-traces.json")
+        ?=> |_| "cannot read client-reconnect-traces.json"
+    let format: std.json.Format[
+        ReconnectTracesFile,
+    ] = result.unwrap(std.json.interop(RejectUnknown))
+    let fixture = result.unwrap(std.json.decode_typed(format, take raw, 4194304))
+    assert(fixture.contract == "hirsel.client.reconnect.v1")
+    assert(list.len(fixture.close_matrix) == 40)
+    for row in fixture.close_matrix {
+        let got = kernel.classify_close(row.welcomed, row.code)
+        assert(outcome_name(got) == row.outcome, "close_matrix outcome mismatch")
+        assert(outcome_retryable(got) == row.retryable, "close_matrix retryable mismatch")
+        let mut r = new_runner()
+        let open = kernel.step_input(mut r.client, Host(Open(trace_open_config())))
+        process_effects(mut r, open.effects, true)
+        step_credential(mut r, Some("tok"), false)
+        if row.welcomed {
+            finish_welcome(mut r)
+        }
+        let attempt = r.attempt
+        let _ = kernel.step_input(mut r.client, Lost(attempt, row.code))
+        assert(
+            kernel.last_close_code(r.client) == row.reported_close_code,
+            "close_matrix reported_close_code mismatch",
+        )
+    }
+    assert(list.len(fixture.traces) == 17)
+    for trace in fixture.traces {
+        let mut r = new_runner()
+        for step in trace.steps {
+            r.settled_unknown = list.new()
+            r.settled_ok = list.new()
+            r.replayed_same = false
+            match step.action {
+                "connect_ready" => {
+                    let open = kernel.step_input(mut r.client, Host(Open(trace_open_config())))
+                    assert(open.refusal == None)
+                    process_effects(mut r, open.effects, true)
+                    step_credential(mut r, clone(trace.initial_credential), false)
+                    finish_welcome(mut r)
+                },
+                "connect_await_welcome" => {
+                    let open = kernel.step_input(mut r.client, Host(Open(trace_open_config())))
+                    assert(open.refusal == None)
+                    process_effects(mut r, open.effects, true)
+                    step_credential(mut r, clone(trace.initial_credential), false)
+                },
+                "send_call" => {
+                    let id = option.unwrap(step.intent)
+                    let kind = option.unwrap(clone(step.call_kind))
+                    let slot: u8 = match kind {
+                        "recovered" => 0,
+                        "granted" => 1,
+                        "unrecovered" => 2,
+                        _ => fail("unknown call_kind"),
+                    }
+                    let arg = clone(string.as_bytes(option.unwrap(clone(step.arg))))
+                    let out = kernel.step_input(
+                        mut r.client,
+                        Host(Call([id], trace_want(slot), take arg, Some(5000), b"")),
+                    )
+                    assert(out.refusal == None)
+                    process_effects(mut r, out.effects, true)
+                },
+                "lose" => {
+                    let code = option.unwrap(step.code)
+                    let attempt = r.attempt
+                    let out = kernel.step_input(mut r.client, Lost(attempt, code))
+                    assert(out.refusal == None)
+                    process_effects(mut r, out.effects, true)
+                    drain_publications(mut r)
+                },
+                "supply_credential" => {
+                    step_credential(mut r, clone(step.token), step.token_failed == Some(true))
+                },
+                "supply_credential_await_welcome" => {
+                    step_credential(mut r, clone(step.token), step.token_failed == Some(true))
+                },
+                "supply_credential_ready" => {
+                    step_credential(mut r, clone(step.token), step.token_failed == Some(true))
+                    finish_welcome(mut r)
+                },
+                "reconnect_ready" => {
+                    let out = kernel.step_input(mut r.client, Host(Reconnect))
+                    assert(out.refusal == None)
+                    process_effects(mut r, out.effects, true)
+                    step_credential(mut r, clone(step.token), false)
+                    finish_welcome(mut r)
+                },
+                "refusal" => {
+                    let attempt = r.attempt
+                    let frame: wire.Frame = match option.unwrap(clone(step.refusal)) {
+                        "subject_too_long" => SubjectTooLong(64, 70),
+                        "behind" => RefusedOpen(Behind(wire.StorePosition(
+                            store: wire.StoreId(hi: 7, lo: 8),
+                            branch: 3,
+                            version: 4,
+                        ))),
+                        "bookmark_reset" => Reset(4, Holder, 0, list.new(), list.new(), list.new()),
+                        _ => fail("unknown refusal"),
+                    }
+                    let out = kernel.step_input(mut r.client, Received(attempt, take frame))
+                    assert(out.refusal == None)
+                    process_effects(mut r, out.effects, true)
+                    drain_publications(mut r)
+                },
+                "reply_ok" | "reply_history_unavailable" => {
+                    let id = option.unwrap(step.intent)
+                    let mut found: Option[SentRecovered] = None
+                    for rec in r.recovered {
+                        if rec.intent == id {
+                            found = Some(clone(rec))
+                        }
+                    }
+                    let Some(rec) = found else {
+                        fail("missing recovered call record")
+                    }
+                    let outcome: wire.Outcome = if step.action == "reply_ok" {
+                        Returned(b"ok")
+                    } else {
+                        Refused(HistoryUnavailable)
+                    }
+                    let done = wire.Done(stream: rec.stream, p: rec.p, outcome: take outcome)
+                    let batch: wire.Frame = Batch(
+                        r.epoch + 10,
+                        Holder,
+                        0,
+                        list.new(),
+                        [take done],
+                        list.new(),
+                        list.new(),
+                        None,
+                        None,
+                    )
+                    let attempt = r.attempt
+                    let out = kernel.step_input(mut r.client, Received(attempt, take batch))
+                    assert(out.refusal == None)
+                    process_effects(mut r, out.effects, true)
+                    drain_publications(mut r)
+                },
+                _ => fail("unknown trace action"),
+            }
+            check_step_expectations(r, step, trace.name)
+        }
+    }
+    Ok(())
+}

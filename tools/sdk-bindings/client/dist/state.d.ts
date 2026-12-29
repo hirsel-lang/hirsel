@@ -222,6 +222,24 @@ interface Transition {
 export declare const current: (phase: Phase, { epoch }: Epoch) => boolean;
 export declare const canReconnect: (phase: Phase) => phase is Reconnectable;
 export declare const credential: (phase: Phase) => Uint8Array | undefined;
+export type ReconnectOutcome = {
+    tag: 'Transient';
+    closeCode?: number;
+} | {
+    tag: 'RefreshCredential';
+    closeCode: number;
+} | {
+    tag: 'BindingRevoked';
+    closeCode: number;
+} | {
+    tag: 'ConnectDenied';
+    closeCode: number;
+} | {
+    tag: 'Incompatible';
+    code: number;
+    closeCode: number;
+};
+export declare function classifyClose(welcomed: boolean, code?: number): ReconnectOutcome;
 export declare const laneAttempt: (phase: Extract<Phase, {
     tag: "Ready";
 }>, id: number) => Lane;

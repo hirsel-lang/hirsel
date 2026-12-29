@@ -257,6 +257,7 @@ public actor RemoteSession {
     public var handshakeRefusal: HandshakeRefusal? { state.handshakeRefusal }
     public var isOffline: Bool { state.isOffline }
     public var lastCloseCode: UInt32? { state.lastCloseCode }
+    public var lastReconnectOutcome: ReconnectOutcome? { state.lastReconnectOutcome }
 
     public func pending() -> [PendingIntent] { state.pending }
 

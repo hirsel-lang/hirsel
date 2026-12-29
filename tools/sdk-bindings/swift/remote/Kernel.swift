@@ -175,7 +175,26 @@ public enum HandshakeRefusal: Error, Equatable, Sendable {
     case bookmarkReset
 }
 
+public enum ReconnectOutcome: Equatable, Sendable {
+    case transient
+    case refreshCredential
+    case bindingRevoked
+    case connectDenied
+    case incompatible(UInt32)
+}
+
 public struct ClientState: Sendable {
+    public static func classifyClose(welcomed: Bool, code: UInt32) -> ReconnectOutcome {
+        switch code {
+        case 4403: return .connectDenied
+        case 4401: return .refreshCredential
+        case 4402: return .bindingRevoked
+        case 1008 where !welcomed: return .refreshCredential
+        case 1002, 1003, 1007, 1008, 1009, 4404, 4405: return .incompatible(code)
+        default: return .transient
+        }
+    }
+
     public private(set) var handshakeRefusal: HandshakeRefusal?
     public private(set) var bookmark: StorePosition?
     package var awaitingWelcome: Bool {
@@ -190,6 +209,9 @@ public struct ClientState: Sendable {
     private var phase: Phase = .idle
     private var nextOperation: UInt64 = 1
     private var inFlight: [UInt64: DriverRequest] = [:]
+    private var credential: Data?
+    private var refusedCredential: Data?
+    private var refreshingCredential = false
     private var caller: Caller?
     private var subscriptions: [Subscription] = []
     private var nextWire: UInt64 = 1
@@ -253,6 +275,7 @@ public struct ClientState: Sendable {
     }
 
     public private(set) var lastCloseCode: UInt32?
+    public private(set) var lastReconnectOutcome: ReconnectOutcome?
 
     public var pendingIDs: [Data] { intents.map(\.id) }
 
@@ -440,8 +463,18 @@ public struct ClientState: Sendable {
     private mutating func complete(_ id: UInt64, _ completion: Completion, _ effects: inout [StepEffect]) throws {
         guard let request = inFlight.removeValue(forKey: id) else { return }
         switch (request, completion) {
-        case (.credential, .credential):
+        case let (.credential, .credential(token)):
             guard case .awaitingCredential = phase else { return }
+            if refreshingCredential {
+                refreshingCredential = false
+                guard let token, !token.isEmpty, token != refusedCredential else {
+                    credential = nil
+                    refusedCredential = nil
+                    end(.fenced, &effects)
+                    return
+                }
+            }
+            credential = token
             phase = .dialing(attempt: effect(.connect, &effects))
         case (.connect, .done):
             guard case let .dialing(attempt) = phase, attempt == id else { return }
@@ -466,6 +499,9 @@ public struct ClientState: Sendable {
                 break
             }
         case (.credential, .failed):
+            credential = nil
+            refusedCredential = nil
+            refreshingCredential = false
             end(.fenced, &effects)
         default:
             throw HirselCodecError.invalidTag
@@ -510,6 +546,8 @@ public struct ClientState: Sendable {
             }
             caller = principal
             handshakeRefusal = nil
+            refusedCredential = nil
+            refreshingCredential = false
             frameLimit = Int(limit)
             _ = effect(.clock, &effects)
             let conn = LiveConnection(
@@ -986,30 +1024,80 @@ public struct ClientState: Sendable {
     }
 
     private mutating func lost(_ code: UInt32, _ effects: inout [StepEffect], fromPeer: Bool) throws {
+        let welcomed: Bool
         let after: UInt64?
-        if case let .ready(conn) = phase { after = conn.version } else { after = nil }
+        switch phase {
+        case .placing:
+            welcomed = true
+            after = nil
+        case let .ready(conn):
+            welcomed = true
+            after = conn.version
+        default:
+            welcomed = false
+            after = nil
+        }
+        let outcome = Self.classifyClose(welcomed: welcomed, code: code)
+        lastReconnectOutcome = outcome
         lastCloseCode = fromPeer && ![0, 1005, 1006, 1015].contains(code) ? code : nil
         inFlight.removeAll()
         phase = .offline
-        if [1002, 1003, 1007, 1009, 4404, 4405].contains(code) {
+        switch outcome {
+        case .incompatible:
+            refreshingCredential = false
             end(.malformed, &effects)
             return
-        }
-        if [4401, 4402, 4403, 1008].contains(code) {
+        case .bindingRevoked:
+            credential = nil
+            refusedCredential = nil
+            refreshingCredential = false
             end(.fenced, &effects)
             return
-        }
-        // The read changes nothing, so the next connection asks again.
-        latest?.sent = false
-        let affected = invalidate(sendUnsubscribe: false, &effects)
-        let fates = unknownFates(nonReplayableOnly: true)
-        for index in intents.indices {
-            if case let .sendingStream(lane, position, _) = intents[index].state {
-                intents[index].state = .retryStream(lane: lane, position: position)
+        case .connectDenied:
+            refreshingCredential = false
+            end(.fenced, &effects)
+            return
+        case .refreshCredential:
+            guard let current = credential, !current.isEmpty, refusedCredential == nil else {
+                credential = nil
+                refusedCredential = nil
+                refreshingCredential = false
+                end(.fenced, &effects)
+                return
             }
+            if welcomed {
+                latest?.sent = false
+                let affected = invalidate(sendUnsubscribe: false, &effects)
+                let fates = unknownFates(nonReplayableOnly: true)
+                for index in intents.indices {
+                    if case let .sendingStream(lane, position, _) = intents[index].state {
+                        intents[index].state = .retryStream(lane: lane, position: position)
+                    }
+                }
+                let gap = PublishedGap(after: after, handles: affected, fates: fates)
+                try enqueue(.gap(gap), 0, fates.count, fates, &effects)
+                guard !isEnded else { return }
+            }
+            refusedCredential = current
+            credential = nil
+            refreshingCredential = true
+            phase = .awaitingCredential
+            _ = effect(.credential, &effects)
+            return
+        case .transient:
+            refreshingCredential = false
+            // The read changes nothing, so the next connection asks again.
+            latest?.sent = false
+            let affected = invalidate(sendUnsubscribe: false, &effects)
+            let fates = unknownFates(nonReplayableOnly: true)
+            for index in intents.indices {
+                if case let .sendingStream(lane, position, _) = intents[index].state {
+                    intents[index].state = .retryStream(lane: lane, position: position)
+                }
+            }
+            let gap = PublishedGap(after: after, handles: affected, fates: fates)
+            try enqueue(.gap(gap), 0, fates.count, fates, &effects)
         }
-        let gap = PublishedGap(after: after, handles: affected, fates: fates)
-        try enqueue(.gap(gap), 0, fates.count, fates, &effects)
     }
 
     private mutating func unknownFates(nonReplayableOnly: Bool = false, includeQueued: Bool = false) -> [Fate] {

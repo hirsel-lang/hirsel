@@ -201,26 +201,40 @@ function lose(phase, loss, ctx) {
     }
 }
 /**
+ * @typedef {| {tag: 'Transient'; closeCode?: number}
+  | {tag: 'RefreshCredential'; closeCode: number}
+  | {tag: 'BindingRevoked'; closeCode: number}
+  | {tag: 'ConnectDenied'; closeCode: number}
+  | {tag: 'Incompatible'; code: number; closeCode: number}} ReconnectOutcome
+ */
+/**
+ * @param {boolean} welcomed
+ * @param {number} [code]
+ * @returns {ReconnectOutcome}
+ */
+export function classifyClose(welcomed, code) {
+    if (code === 4403)
+        return { tag: 'ConnectDenied', closeCode: code };
+    if (code === 4401)
+        return { tag: 'RefreshCredential', closeCode: code };
+    if (code === 4402)
+        return { tag: 'BindingRevoked', closeCode: code };
+    if (code === 1008 && !welcomed)
+        return { tag: 'RefreshCredential', closeCode: code };
+    if (code === 1002 || code === 1003 || code === 1007 || code === 1008 || code === 1009 || code === 4404 || code === 4405)
+        return { tag: 'Incompatible', code, closeCode: code };
+    const closeCode = code === 0 || code === 1005 || code === 1006 || code === 1015 ? undefined : code;
+    return { tag: 'Transient', closeCode };
+}
+/**
  * @param {Connection} phase
  * @param {number} [code]
  * @returns {Loss}
  */
 function socketLoss(phase, code) {
-    if (code === 4403)
-        return { tag: 'ConnectDenied', closeCode: code };
-    if (code === 4401)
-        return { tag: 'CredentialLost', closeCode: code };
-    if (code === 4402)
-        return { tag: 'BindingRevoked', closeCode: code };
-    if (code === 1008 && phase.tag !== 'Ready' && phase.tag !== 'Placing')
-        return { tag: 'CredentialLost', closeCode: code };
-    // 4404: the place's binding returned the reserved anonymous issuer. Retrying the credential
-    // cannot help, so it ends as Incompatible with its code, not CredentialLost.
-    // 4405: the Place serves another wire revision. Only a reload with a newer client can connect.
-    if (code === 1007 || code === 1008 || code === 1009 || code === 4404 || code === 4405)
-        return { tag: 'Incompatible', code, closeCode: code };
-    const closeCode = code === 0 || code === 1005 || code === 1006 || code === 1015 ? undefined : code;
-    return { tag: 'Transient', closeCode };
+    const welcomed = phase.tag === 'Binding' || phase.tag === 'Placing' || phase.tag === 'Ready';
+    const outcome = classifyClose(welcomed, code);
+    return outcome.tag === 'RefreshCredential' ? { tag: 'CredentialLost', closeCode: outcome.closeCode } : outcome;
 }
 const connected = (/**
  * @param {Phase} phase
@@ -384,6 +398,8 @@ export function transition(phase, event, ctx) {
             }
             if (phase.tag === 'AwaitWelcome' && frame.tag === 'SubjectTooLong') {
                 const [limit, actual] = frame.values;
+                if (actual <= limit)
+                    return hangUp(lose(phase, { tag: 'Incompatible', code: 1008 }, ctx));
                 return hangUp(change({ tag: 'SubjectTooLong', epoch: phase.epoch + 1, limit, actual }, ...teardown, { tag: 'State', state: 'SubjectTooLong' }, { tag: 'RejectReady', code: 'SubjectTooLong' }, { tag: 'RejectCalls', code: 'SubjectTooLong' }));
             }
             if (phase.tag === 'AwaitWelcome' && frame.tag === 'Welcome')

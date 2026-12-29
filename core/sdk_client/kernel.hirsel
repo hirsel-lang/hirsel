@@ -7,6 +7,24 @@ pub type PlaceConfiguration {
 
 pub type Phase: key = Idle | Dialing | AwaitWelcome | Placing | Active | Offline | Terminated
 
+pub type ReconnectOutcome: key =
+    Transient
+    | RefreshCredential
+    | BindingRevoked
+    | ConnectDenied
+    | Incompatible(u32)
+
+pub fn classify_close(welcomed: bool, code: u32) -> ReconnectOutcome {
+    match code {
+        4403 => ConnectDenied,
+        4401 => RefreshCredential,
+        4402 => BindingRevoked,
+        1008 if !welcomed => RefreshCredential,
+        1002 | 1003 | 1007 | 1008 | 1009 | 4404 | 4405 => Incompatible(code),
+        _ => Transient,
+    }
+}
+
 pub type HandshakeRefusal: key =
     SubjectTooLong(u64, u64)
     | Behind(wire.StorePosition)
@@ -51,6 +69,10 @@ pub opaque type ClientState {
     flight: List[Operation],
     attempt: Option[u64],
     last_close: Option[u32],
+    last_outcome: Option[ReconnectOutcome],
+    credential: Option[Bytes],
+    refused_credential: Option[Bytes],
+    refreshing_credential: bool,
     refusal: Option[HandshakeRefusal],
     frame_limit: u64,
     offer: u32,
@@ -109,6 +131,10 @@ pub fn new(take place: PlaceConfiguration, nonce: u64) -> ClientState {
         flight: list.new(),
         attempt: None,
         last_close: None,
+        last_outcome: None,
+        credential: None,
+        refused_credential: None,
+        refreshing_credential: false,
         refusal: None,
         frame_limit: 262144,
         offer: 0,
@@ -164,6 +190,10 @@ pub fn phase(s: ClientState) -> Phase {
 
 pub fn last_close_code(s: ClientState) -> Option[u32] {
     s.last_close
+}
+
+pub fn last_reconnect_outcome(s: ClientState) -> Option[ReconnectOutcome] {
+    s.last_outcome
 }
 
 pub fn handshake_refusal(s: ClientState) -> Option[HandshakeRefusal] {
@@ -300,6 +330,9 @@ fn release(mut s: ClientState, id: u64) {
 }
 
 fn lost(mut s: ClientState, mut out: wire.StepOutput, code: u32, from_peer: bool) {
+    let welcomed = s.phase == Placing || s.phase == Active
+    let outcome = classify_close(welcomed, code)
+    s.last_outcome = Some(outcome)
     s.last_close = None
     if from_peer && code != 0 && code != 1005 && code != 1006 && code != 1015 {
         s.last_close = Some(code)
@@ -310,29 +343,71 @@ fn lost(mut s: ClientState, mut out: wire.StepOutput, code: u32, from_peer: bool
     s.sends = 0
     s.send_credit = 0
     s.partial = None
-    if code == 1002
-        || code == 1003
-        || code == 1007
-        || code == 1009
-        || code == 4404
-        || code == 4405 {
-        end(mut s, mut out, Malformed)
-        return
+    match outcome {
+        Incompatible(_) => {
+            s.refreshing_credential = false
+            end(mut s, mut out, Malformed)
+        },
+        BindingRevoked => {
+            s.credential = None
+            s.refused_credential = None
+            s.refreshing_credential = false
+            end(mut s, mut out, Fenced)
+        },
+        ConnectDenied => {
+            s.refreshing_credential = false
+            end(mut s, mut out, Fenced)
+        },
+        RefreshCredential => {
+            let can_refresh = match s.credential {
+                Some(raw_bytes) => !list.is_empty(raw_bytes) && s.refused_credential == None,
+                None => false,
+            }
+            if !can_refresh {
+                s.credential = None
+                s.refused_credential = None
+                s.refreshing_credential = false
+                end(mut s, mut out, Fenced)
+                return
+            }
+            if welcomed {
+                s.phase = Offline
+                drop_owners(mut s)
+                s.entries = list.new()
+                let handles = invalidate(mut s, mut out)
+                let mut fates: List[wire.Fate] = list.new()
+                abandon(mut s, mut fates, false, false)
+                let cost = budget(0, list.len(fates))
+                let gap = wire.PublishedGap(
+                    after: s.version,
+                    handles: take handles,
+                    fates: take fates,
+                )
+                s.version = None
+                enqueue(mut s, mut out, Gap(take gap), cost)
+                if s.phase == Terminated {
+                    return
+                }
+            }
+            s.refused_credential = replace(mut s.credential, None)
+            s.refreshing_credential = true
+            s.phase = Dialing
+            emit(mut s, mut out, Credential)
+        },
+        Transient => {
+            s.refreshing_credential = false
+            s.phase = Offline
+            drop_owners(mut s)
+            s.entries = list.new()
+            let handles = invalidate(mut s, mut out)
+            let mut fates: List[wire.Fate] = list.new()
+            abandon(mut s, mut fates, false, false)
+            let cost = budget(0, list.len(fates))
+            let gap = wire.PublishedGap(after: s.version, handles: take handles, fates: take fates)
+            s.version = None
+            enqueue(mut s, mut out, Gap(take gap), cost)
+        },
     }
-    if code == 4401 || code == 4402 || code == 4403 || code == 1008 {
-        end(mut s, mut out, Fenced)
-        return
-    }
-    s.phase = Offline
-    drop_owners(mut s)
-    s.entries = list.new()
-    let handles = invalidate(mut s, mut out)
-    let mut fates: List[wire.Fate] = list.new()
-    abandon(mut s, mut fates, false, false)
-    let cost = budget(0, list.len(fates))
-    let gap = wire.PublishedGap(after: s.version, handles: take handles, fates: take fates)
-    s.version = None
-    enqueue(mut s, mut out, Gap(take gap), cost)
 }
 
 fn open_session(mut s: ClientState, mut out: wire.StepOutput, config: wire.Open) {
@@ -403,6 +478,7 @@ fn command(mut s: ClientState, mut out: wire.StepOutput, cmd: wire.HostCommand) 
                 emit(mut s, mut out, Hangup)
             }
             if s.phase == Offline {
+                s.refusal = None
                 s.phase = Dialing
                 emit(mut s, mut out, Credential)
             }
@@ -465,11 +541,33 @@ fn complete(mut s: ClientState, mut out: wire.StepOutput, id: u64, done: wire.Co
             let op = std.list.swap_remove(mut s.flight, i)
             if op.kind == NeedCredential {
                 match done {
-                    Credential(_) => {
+                    Credential(token) => {
+                        if s.refreshing_credential {
+                            let accepted = match token {
+                                Some(
+                                    raw_bytes,
+                                ) => !list.is_empty(raw_bytes)
+                                    && Some(clone(raw_bytes)) != s.refused_credential,
+                                None => false,
+                            }
+                            s.refreshing_credential = false
+                            if !accepted {
+                                s.credential = None
+                                s.refused_credential = None
+                                end(mut s, mut out, Fenced)
+                                return
+                            }
+                        }
+                        s.credential = clone(token)
                         emit(mut s, mut out, Connect)
                         s.attempt = Some(s.operation)
                     },
-                    Failed(_) => end(mut s, mut out, Fenced),
+                    Failed(_) => {
+                        s.credential = None
+                        s.refused_credential = None
+                        s.refreshing_credential = false
+                        end(mut s, mut out, Fenced)
+                    },
                     Done | Time(..) | Acquired(..) | Fenced => end(mut s, mut out, Malformed),
                 }
                 return

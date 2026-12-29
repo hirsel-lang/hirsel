@@ -588,4 +588,81 @@ final class StateMachineTests: XCTestCase {
         let refusal = await session.handshakeRefusal
         XCTAssertEqual(refusal, .subjectTooLong(limit: 64, actual: 70))
     }
+
+    func testRemoteSession4401RefreshesCredentialAndPreservesRecoveredIdentity() async throws {
+        let first = MockTransport(), second = MockTransport()
+        let dials = Dials([first, second])
+        final class TokenLog: @unchecked Sendable {
+            private let lock = NSLock()
+            var issued = 0
+            var presented: [Data?] = []
+            func nextToken() -> Data? {
+                lock.lock(); defer { lock.unlock() }
+                issued += 1
+                return Data("tok-\(issued)".utf8)
+            }
+            func record(_ token: Data?) {
+                lock.lock(); defer { lock.unlock() }
+                presented.append(token)
+            }
+        }
+        let log = TokenLog()
+        let session = RemoteSession(place: makePlace(), credential: { log.nextToken() }) { token, opened, _ in
+            log.record(token)
+            Task { opened(subprotocolName) }
+            return dials.next()
+        }
+        let config = openConfig
+        let opening = Task { try await session.submit(.open(config)) }
+        await first.waitForSendCount(1)
+        try first.enqueueFrame(makeWelcome(epoch: 1))
+        for slot in UInt32(0)..<4 { try first.enqueueFrame(.placed(.ready(slot))) }
+        try await opening.value
+
+        try await session.submit(.call(Data([1]), recoveredWant, Data("rec".utf8), 5_000, Data()))
+        try await session.submit(.call(Data([2]), grantedWant, Data("gr".utf8), 5_000, Data()))
+        await first.waitForCalls(2)
+        let originalStarts = first.sent.compactMap { frame -> (StreamId, UInt64, Data)? in
+            guard case let .call(starts, _) = frame else { return nil }
+            for start in starts {
+                if case let .streamStart(_, s) = start, s.slot == 0 { return (s.stream, s.p, s.arg) }
+            }
+            return nil
+        }
+        XCTAssertEqual(originalStarts.count, 1)
+
+        // 4401 triggers a single automatic credential refresh, settles ambiguous granted call as
+        // LocallyUnknown, and preserves recovered request identity for replay after Welcome.
+        first.enqueue(.failure(TransportFailure.closed(4401, fromPeer: true)))
+        guard case let .page(gapPage) = try await session.next(bigBudget),
+              case let .gap(gap) = gapPage.unit else {
+            return XCTFail("expected gap page after 4401")
+        }
+        XCTAssertEqual(gap.fates.count, 1)
+        XCTAssertEqual(gap.fates[0].intent, Data([2]))
+        XCTAssertEqual(gap.fates[0].outcome, .locallyUnknown)
+        let outcome = await session.lastReconnectOutcome
+        XCTAssertEqual(outcome, .refreshCredential)
+        let closeCode = await session.lastCloseCode
+        XCTAssertEqual(closeCode, 4401)
+        await session.release(gapPage.id)
+
+        await second.waitForSendCount(1)
+        XCTAssertEqual(log.presented, [Data("tok-1".utf8), Data("tok-2".utf8)])
+        try second.enqueueFrame(makeWelcome(epoch: 2))
+        for slot in UInt32(0)..<4 { try second.enqueueFrame(.placed(.ready(slot))) }
+        await second.waitForCalls(1)
+        let replayedStarts = second.sent.compactMap { frame -> (StreamId, UInt64, Data)? in
+            guard case let .call(starts, _) = frame else { return nil }
+            for start in starts {
+                if case let .streamStart(_, s) = start { return (s.stream, s.p, s.arg) }
+            }
+            return nil
+        }
+        XCTAssertEqual(replayedStarts.count, 1)
+        XCTAssertEqual(replayedStarts[0].0, originalStarts[0].0)
+        XCTAssertEqual(replayedStarts[0].1, originalStarts[0].1)
+        XCTAssertEqual(replayedStarts[0].2, originalStarts[0].2)
+        await session.close()
+    }
 }
