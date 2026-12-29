@@ -17,7 +17,8 @@ type MultipartTail: key =
     | FormCR(bool)
 
 pub opaque type Multipart {
-    delimiter: Bytes,
+    marker: Bytes,
+    probe: u64,
     limits: MultipartLimits,
     total: u64,
     parts: u64,
@@ -28,6 +29,40 @@ pub opaque type Multipart {
     previous_cr: bool,
     held: Bytes,
     fault: Option[MultipartError]
+}
+
+fn byte_rank(b: u8) -> u8 noalloc {
+    if b == b'-' || b == b' ' {
+        3
+    } else if b >= b'A' && b <= b'Z' {
+        2
+    } else if b >= b'a' && b <= b'z' {
+        1
+    } else {
+        0
+    }
+}
+
+fn pick_probe(marker: Bytes) -> u64 noalloc {
+    let m = list.len(marker)
+    let mut best = m - 1
+    let mut best_rank = byte_rank(marker[best])
+    if best_rank == 0 {
+        return best
+    }
+    let mut i = best
+    while i > 4 {
+        i -= 1
+        let r = byte_rank(marker[i])
+        if r < best_rank {
+            best = i
+            best_rank = r
+            if r == 0 {
+                return best
+            }
+        }
+    }
+    best
 }
 
 /// Starts a decoder from the request's Content-Type field value.
@@ -63,11 +98,13 @@ pub fn multipart(
     }
     check_boundary(b)?
     let n = list.len(b)
-    let mut delimiter: Bytes = list.with_capacity(n + 2)
-    list.append(mut delimiter, b"--")
-    list.append(mut delimiter, b)
+    let mut marker: Bytes = list.with_capacity(n + 4)
+    list.append(mut marker, b"\r\n--")
+    list.append(mut marker, b)
+    let probe = pick_probe(marker)
     Ok(Multipart(
-        delimiter: take delimiter,
+        marker: take marker,
+        probe,
         limits,
         total: 0,
         parts: 0,
@@ -191,6 +228,223 @@ pub fn multipart_finish[E](
     Ok(())
 }
 
+type SuffixCheck: key =
+    SuffixReject(u64)
+    | SuffixMatch(bool, u64)
+    | SuffixPartial(MultipartTail, u64, bool)
+    | SuffixHeaderLimit
+
+fn check_suffix(block: Bytes, start: u64, n: u64, max_pad: u64) -> SuffixCheck noalloc {
+    let mut p = start
+    let mut close = false
+    if p == n {
+        return SuffixPartial(FormSuffix, 0, false)
+    }
+    if block[p] == b'-' {
+        if p + 1 == n {
+            return SuffixPartial(FormDash, 0, false)
+        }
+        if block[p + 1] != b'-' {
+            return SuffixReject(p + 1)
+        }
+        close = true
+        p += 2
+    }
+    let pad_start = p
+    while p < n && form_space(block[p]) {
+        p += 1
+    }
+    let pad = p - pad_start
+    if pad > max_pad {
+        return SuffixHeaderLimit
+    }
+    if p == n {
+        return SuffixPartial(FormPadding(close), pad, false)
+    }
+    if block[p] == b'\r' {
+        if p + 1 == n {
+            return SuffixPartial(FormCR(close), pad, true)
+        }
+        if block[p + 1] == b'\n' {
+            return SuffixMatch(close, p + 2)
+        }
+        return SuffixReject(p + 1)
+    }
+    SuffixReject(p + 1)
+}
+
+fn suffix_rejected(block: Bytes, start: u64, n: u64, max_pad: u64) -> bool noalloc {
+    let mut p = start
+    while p < n && form_space(block[p]) {
+        p += 1
+    }
+    if p - start > max_pad || p == n {
+        return false
+    }
+    if block[p] == b'\r' && (p + 1 == n || block[p + 1] == b'\n') {
+        return false
+    }
+    true
+}
+
+fn candidate_hits(
+    block: Bytes,
+    cr: u64,
+    n: u64,
+    marker: Bytes,
+    m: u64,
+    max_pad: u64,
+) -> bool noalloc {
+    if list.slice(block, cr, cr + m) != marker {
+        return false
+    }
+    let p = cr + m
+    if p == n {
+        return true
+    }
+    let ch = block[p]
+    if ch == b'\r' {
+        p + 1 == n || block[p + 1] == b'\n'
+    } else if ch == b'-' {
+        p + 1 == n
+            || (
+                block[p + 1] == b'-'
+                    && (
+                        (p + 3 < n && block[p + 2] == b'\r' && block[p + 3] == b'\n')
+                            || !suffix_rejected(block, p + 2, n, max_pad)
+                    )
+            )
+    } else {
+        form_space(ch) && !suffix_rejected(block, p, n, max_pad)
+    }
+}
+
+fn pair_next(
+    cr_win: Bytes,
+    pr_win: Bytes,
+    b1: u8,
+    from: u64,
+    count: u64,
+) -> (u64, u64, u64) noalloc {
+    let vcr: Simd[u8, 32] = simd.splat(b'\r')
+    let v1: Simd[u8, 32] = simd.splat(b1)
+    let mut i = from
+    if count - i >= 64 {
+        let end = count - 64
+        while i <= end {
+            let a0: Simd[u8, 32] = list.lanes(cr_win, i)
+            let b0: Simd[u8, 32] = list.lanes(pr_win, i)
+            let m0 = simd.eq(a0, vcr) & simd.eq(b0, v1)
+            let a1: Simd[u8, 32] = list.lanes(cr_win, int.wrapping_add(i, 32))
+            let b1v: Simd[u8, 32] = list.lanes(pr_win, int.wrapping_add(i, 32))
+            let m1 = simd.eq(a1, vcr) & simd.eq(b1v, v1)
+            if simd.bitmask(m0 | m1) != 0 {
+                let mask = simd.bitmask(m0) | (simd.bitmask(m1) << 32)
+                return (i, mask, int.wrapping_add(i, 64))
+            }
+            i = int.wrapping_add(i, 64)
+        }
+    }
+    if count - i > 32 {
+        let a: Simd[u8, 32] = list.lanes(cr_win, i)
+        let b: Simd[u8, 32] = list.lanes(pr_win, i)
+        let mid = simd.bitmask(simd.eq(a, vcr) & simd.eq(b, v1))
+        if mid != 0 {
+            return (i, mid, int.wrapping_add(i, 32))
+        }
+        i = int.wrapping_add(i, 32)
+    }
+    if i < count {
+        let at = count - 32
+        let a: Simd[u8, 32] = list.lanes(cr_win, at)
+        let b: Simd[u8, 32] = list.lanes(pr_win, at)
+        let tail = simd.bitmask(simd.eq(a, vcr) & simd.eq(b, v1)) >> (i - at)
+        if tail != 0 {
+            return (i, tail, count)
+        }
+    }
+    (count, 0, count)
+}
+
+fn scan_candidates(
+    block: Bytes,
+    start: u64,
+    n: u64,
+    marker: Bytes,
+    probe: u64,
+    max_pad: u64,
+) -> Option[u64] noalloc {
+    let m = list.len(marker)
+    if n - start < m {
+        return None
+    }
+    let count = n - start - m + 1
+    let b1 = marker[probe]
+    let cr_win = list.slice(block, start, start + count)
+    if count < 32 {
+        let mut i: u64 = 0
+        while let Some(pos) = list.find_byte(cr_win, i, count, b'\r') {
+            let cr = int.wrapping_add(start, pos)
+            if block[cr + probe] == b1 && candidate_hits(block, cr, n, marker, m, max_pad) {
+                return Some(cr)
+            }
+            i = pos + 1
+        }
+        return None
+    }
+    let pr_win = list.slice(block, start + probe, start + probe + count)
+    let vcr: Simd[u8, 32] = simd.splat(b'\r')
+    let v1: Simd[u8, 32] = simd.splat(b1)
+    let mut base: u64 = 0
+    let mut bits = simd.bitmask(
+        simd.eq(list.lanes(cr_win, 0), vcr) & simd.eq(list.lanes(pr_win, 0), v1),
+    )
+    let mut from: u64 = 32
+    loop {
+        while bits != 0 {
+            let cr = int.wrapping_add(
+                start,
+                int.wrapping_add(base, int.widen(int.trailing_zeros(bits))),
+            )
+            if list.slice(block, cr, cr + m) == marker {
+                let p = cr + m
+                if p == n {
+                    return Some(cr)
+                }
+                let ch = block[p]
+                if ch == b'\r' {
+                    if p + 1 == n || block[p + 1] == b'\n' {
+                        return Some(cr)
+                    }
+                } else if ch == b'-' {
+                    if p + 1 == n {
+                        return Some(cr)
+                    }
+                    if block[p + 1] == b'-' {
+                        if (p + 3 < n && block[p + 2] == b'\r' && block[p + 3] == b'\n')
+                            || !suffix_rejected(block, p + 2, n, max_pad) {
+                            return Some(cr)
+                        }
+                    }
+                } else if form_space(ch) && !suffix_rejected(block, p, n, max_pad) {
+                    return Some(cr)
+                }
+            }
+            bits = bits & (bits - 1)
+        }
+        if from >= count {
+            return None
+        }
+        let (next_base, next_bits, next_from) = pair_next(cr_win, pr_win, b1, from, count)
+        if next_bits == 0 {
+            return None
+        }
+        base = next_base
+        bits = next_bits
+        from = next_from
+    }
+}
+
 fn form_block[E](
     mut form: Multipart,
     block: Bytes,
@@ -201,6 +455,7 @@ fn form_block[E](
         return Error(Form(MultipartTotalLimit))
     }
     form.total += n
+    let m = list.len(form.marker)
     let mut at: u64 = 0
     while at < n {
         if form.phase == FormClosed {
@@ -212,56 +467,129 @@ fn form_block[E](
             }
             continue
         }
-        if form.tail == FormLine && !form.previous_cr {
-            let end = match list.find_byte(block, at, n, b'\r') {
-                Some(i) => i,
-                None => n,
-            }
-            if end > at && form.phase == FormBody {
-                form_data(mut form.size, form.limits.part, list.slice(block, at, end), sink)?
-            }
-            if end == n {
-                return Ok(())
-            }
-            at = end + 1
-            if at == n {
-                form_hold(mut form, b'\r')
-                form.previous_cr = true
-                return Ok(())
-            }
-            if block[at] == b'\n' {
-                at += 1
-                if list.starts_with_at(block, at, form.delimiter) {
-                    at += list.len(form.delimiter)
-                    if list.starts_with_at(block, at, b"\r\n") {
+        if form.tail == FormPrefix(0) && !form.previous_cr && list.len(form.held) == 0 {
+            if block[at] != b'-' {
+                form.tail = FormLine
+            } else if n - at >= m - 2 {
+                if list.slice(block, at, at + m - 2) == list.slice(form.marker, 2, m) {
+                    let p = at + m - 2
+                    if p + 2 <= n && block[p] == b'\r' && block[p + 1] == b'\n' {
                         form_delimiter(mut form, false, sink)?
-                        at += 2
+                        at = p + 2
                         continue
                     }
-                    if list.starts_with_at(block, at, b"--\r\n") {
+                    if p + 4 <= n
+                        && block[p] == b'-'
+                        && block[p + 1] == b'-'
+                        && block[p + 2] == b'\r'
+                        && block[p + 3] == b'\n' {
                         form_delimiter(mut form, true, sink)?
                         return Ok(())
                     }
-                    form.tail = FormSuffix
+                    match check_suffix(block, p, n, form.limits.headers) {
+                        SuffixMatch(close, next_at) => {
+                            form_delimiter(mut form, close, sink)?
+                            at = next_at
+                            continue
+                        },
+                        SuffixPartial(tail, pad, prev_cr) => {
+                            if form.phase == FormBody {
+                                list.append(mut form.held, list.slice(block, at, n))
+                            }
+                            form.tail = tail
+                            form.padding = pad
+                            form.previous_cr = prev_cr
+                            return Ok(())
+                        },
+                        SuffixHeaderLimit => return Error(Form(MultipartHeaderLimit)),
+                        SuffixReject(_) => {
+                            form.tail = FormLine
+                        },
+                    }
                 } else {
-                    let start = at
-                    while at < n && block[at] == form.delimiter[at - start] {
-                        at += 1
-                    }
-                    if at == n {
-                        form.tail = FormPrefix(at - start)
-                    }
+                    form.tail = FormLine
                 }
             }
-            if form.phase == FormBody {
-                let prefix = list.slice(block, end, at)
-                if form.tail == FormLine {
-                    form_data(mut form.size, form.limits.part, prefix, sink)?
-                } else {
-                    list.append(mut form.held, prefix)
+        }
+        if form.tail == FormLine && !form.previous_cr {
+            if let Some(
+                cr,
+            ) = scan_candidates(block, at, n, form.marker, form.probe, form.limits.headers) {
+                if cr > at && form.phase == FormBody {
+                    form_data(mut form.size, form.limits.part, list.slice(block, at, cr), sink)?
+                }
+                let p = cr + m
+                if p + 2 <= n && block[p] == b'\r' && block[p + 1] == b'\n' {
+                    form_delimiter(mut form, false, sink)?
+                    at = p + 2
+                    continue
+                }
+                if p + 4 <= n
+                    && block[p] == b'-'
+                    && block[p + 1] == b'-'
+                    && block[p + 2] == b'\r'
+                    && block[p + 3] == b'\n' {
+                    form_delimiter(mut form, true, sink)?
+                    return Ok(())
+                }
+                match check_suffix(block, p, n, form.limits.headers) {
+                    SuffixMatch(close, next_at) => {
+                        form_delimiter(mut form, close, sink)?
+                        at = next_at
+                        continue
+                    },
+                    SuffixPartial(tail, pad, prev_cr) => {
+                        if form.phase == FormBody {
+                            list.append(mut form.held, list.slice(block, cr, n))
+                        }
+                        form.tail = tail
+                        form.padding = pad
+                        form.previous_cr = prev_cr
+                        return Ok(())
+                    },
+                    SuffixHeaderLimit => return Error(Form(MultipartHeaderLimit)),
+                    SuffixReject(_) => {
+                        at = cr + 1
+                        continue
+                    },
                 }
             }
-            continue
+            let mut t = order.max(at, int.saturating_sub(n, m - 1))
+            while let Some(cr) = list.find_byte(block, t, n, b'\r') {
+                if cr + 1 == n {
+                    if cr > at && form.phase == FormBody {
+                        form_data(mut form.size, form.limits.part, list.slice(block, at, cr), sink)?
+                    }
+                    form_hold(mut form, b'\r')
+                    form.previous_cr = true
+                    return Ok(())
+                }
+                if block[cr + 1] == b'\n' {
+                    if list.starts_with_at(form.marker, 0, list.slice(block, cr, n)) {
+                        if cr > at && form.phase == FormBody {
+                            form_data(
+                                mut form.size,
+                                form.limits.part,
+                                list.slice(block, at, cr),
+                                sink,
+                            )?
+                        }
+                        if form.phase == FormBody {
+                            list.append(mut form.held, list.slice(block, cr, n))
+                        }
+                        form.tail = FormPrefix(n - cr - 2)
+                        form.previous_cr = false
+                        return Ok(())
+                    }
+                    t = cr + 2
+                } else {
+                    t = cr + 1
+                }
+            }
+            if n > at && form.phase == FormBody {
+                form_data(mut form.size, form.limits.part, list.slice(block, at, n), sink)?
+            }
+            return Ok(())
         }
         let byte = block[at]
         if form.previous_cr && byte == b'\n' {
@@ -275,7 +603,7 @@ fn form_block[E](
             at += 1
             continue
         }
-        let next = form_tail(form.delimiter, form.tail, byte)
+        let next = form_tail(list.slice(form.marker, 2, m), form.tail, byte)
         if next == FormLine {
             form_release(mut form, sink)?
             continue
