@@ -6,9 +6,8 @@ and probes scattered integer keys. Its second phase builds three wide-space
 `std.hi_bitset.HiBitSet` values and repeatedly walks `next_set` plus
 `next_common_3`, crossing empty 4K and 256K hierarchy spans.
 
-The manifest uses the portable runner's perf window. Reported instruction and
-cycle metrics are measured counters, while `kernel_ns` is the workload's
-monotonic-clock interval.
+Instruction and cycle metrics count the whole process, which does nothing but the
+two phases. `kernel_ns` is the workload's monotonic-clock interval.
 
 ## Public peer and oracle
 
