@@ -390,7 +390,8 @@ fn inline_scoped_record_reads_keep_their_checked_failures() {
 }
 
 // The owner of a scoped record rewrites its view for the next record it holds there, so a body that
-// keeps the view, hands it on or writes the record stays a call.
+// keeps the view, hands it on, overwrites the record or its view/owned fields, or forwards `mut c`
+// to a non-inlined or indirect call stays a call.
 @test
 fn inline_scoped_record_views_are_never_named_handed_on_or_written() {
     for (
@@ -402,11 +403,26 @@ fn inline_scoped_record_views_are_never_named_handed_on_or_written() {
         ("fn f(c: Cur) -> View[Bytes] in c { view c.input }", "list.len(f(c))", 6u64),
         ("fn f(c: Cur) -> Cur in c { Cur(input: view c.input, pos: 2) }", "f(c).pos", 2u64),
         ("fn f(c: Cur) -> u64 { size(c.input) - c.pos }", "f(c)", 5u64),
-        ("fn f(mut c: Cur) -> u64 { c.pos += 1; list.len(c.input) - c.pos }", "f(mut c)", 4u64),
         (
             "fn f(c: Cur) -> u64 { if c.pos == 0 { list.len(c.input) } else { f(Cur(input: view c.input, pos: c.pos - 1)) } }",
             "f(c)",
             6u64,
+        ),
+        (
+            "fn f(mut c: Cur) -> u64 { c = Cur(input: view c.input, pos: 2); list.len(c.input) - c.pos }",
+            "f(mut c)",
+            4u64,
+        ),
+        ("fn f(mut c: Cur) -> u64 { out_step(mut c) }", "f(mut c)", 2u64),
+        (
+            "fn f(mut c: Cur, cb: fn(mut Cur) -> u64) -> u64 { cb(mut c) }",
+            "f(mut c, out_step)",
+            2u64,
+        ),
+        (
+            "fn f(mut c: Cur) -> Result[Cur, u64] in source(c) { c.pos += 1; Ok(Cur(input: list.slice(c.input, 0, c.pos), pos: 0)) }",
+            "match f(mut c) { Ok(sub) => list.len(sub.input), Error(e) => e }",
+            2u64,
         ),
     ] {
         let (
@@ -414,11 +430,340 @@ fn inline_scoped_record_views_are_never_named_handed_on_or_written() {
             c,
             bodies,
         ) = wf_lower(
-            "scoped type Cur { input: View[Bytes], pos: u64 }\nfn size(xs: Bytes) -> u64 { return list.len(xs) }\n\(helper)\nfn main() -> u64 {\n    let xs: Bytes = [3, 1, 4, 1, 5, 9]\n    let mut c = Cur(input: view xs, pos: 1)\n    c.pos = 1\n    \(call)\n}\n",
+            "scoped type Cur { input: View[Bytes], pos: u64 }\nfn size(xs: Bytes) -> u64 { return list.len(xs) }\nfn out_step(mut c: Cur) -> u64 { c.pos += 1; return c.pos }\n\(helper)\nfn main() -> u64 {\n    let xs: Bytes = [3, 1, 4, 1, 5, 9]\n    let mut c = Cur(input: view xs, pos: 1)\n    c.pos = 1\n    \(call)\n}\n",
         )
         assert(check.inlined(m, c, wf_fn_index(m, "f")) == None, helper)
         assert(choice_calls(m, bodies, "main", "f") == 1, helper)
         let ran = rn_start(c, bodies)
         assert(ran.result == Some([want]) && ran.leaked == 0, helper)
     }
+
+    // Overwriting a nested scoped record field or mutating an owned non-plain field inside a scoped
+    // record must also stay out of line.
+    for (
+        helper,
+        call,
+        want,
+    ) in [
+        (
+            "fn f(mut o: Outer) -> u64 { o.cur = Cur(input: view o.cur.input, pos: 2); o.cur.pos }",
+            "f(mut o)",
+            2u64,
+        ),
+        (
+            "fn f(mut o: Outer) -> u64 { list.push(mut o.out, 7); list.len(o.out) }",
+            "f(mut o)",
+            3u64,
+        ),
+        ("fn f(mut o: Outer) -> u64 { o.out = [7, 8, 9]; list.len(o.out) }", "f(mut o)", 3u64),
+        ("fn f(mut o: Outer) -> u64 { o.out[0] = 9; int.widen(o.out[0]) }", "f(mut o)", 9u64),
+    ] {
+        let (
+            m,
+            c,
+            bodies,
+        ) = wf_lower(
+            "scoped type Cur { input: View[Bytes], pos: u64 }\nscoped type Outer { cur: Cur, out: Bytes, tag: u64 }\n\(helper)\nfn main() -> u64 {\n    let xs: Bytes = [3, 1, 4, 1, 5, 9]\n    let mut o = Outer(cur: Cur(input: view xs, pos: 1), out: [1, 2], tag: 0)\n    \(call)\n}\n",
+        )
+        assert(check.inlined(m, c, wf_fn_index(m, "f")) == None, helper)
+        assert(choice_calls(m, bodies, "main", "f") == 1, helper)
+        let ran = rn_start(c, bodies)
+        assert(ran.result == Some([want]) && ran.leaked == 0, helper)
+    }
+
+    // Unsafe aliasing (OWN-9), mutating through a view field, mutating the backing buffer while an
+    // inlined cursor is live, or returning a cursor sliced from a local buffer are all refused.
+    let replace_scoped =
+        #|scoped type Cur { input: View[Bytes], pos: u64 }
+        #|fn f(mut c: Cur, ys: Bytes) -> u64 {
+        #|    let next = Cur(input: view ys, pos: 2)
+        #|    let _ = replace(mut c, next)
+        #|    c.pos
+        #|}
+        #|fn main() -> u64 { let xs: Bytes = [3, 1]; let mut c = Cur(input: view xs, pos: 0); f(mut c, xs) }
+        #|
+    assert(twins(
+        replace_scoped,
+        swap(replace_scoped, "    let _ = replace(mut c, next)\n", ""),
+        "cannot move out of a scoped reader",
+    ))
+
+    let rewrite_view_field =
+        #|scoped type Cur { input: View[Bytes], pos: u64 }
+        #|fn f(mut c: Cur) -> u64 {
+        #|    c.input = list.slice(c.input, 1, 2)
+        #|    list.len(c.input)
+        #|}
+        #|fn main() -> u64 { let xs: Bytes = [3, 1, 4]; let mut c = Cur(input: view xs, pos: 0); f(mut c) }
+        #|
+    assert(twins(
+        rewrite_view_field,
+        swap(rewrite_view_field, "    c.input = list.slice(c.input, 1, 2)\n", "    c.pos += 1\n"),
+        "cannot replace a scoped borrow",
+    ))
+
+    let mut_through_view =
+        #|scoped type Cur { input: View[Bytes], pos: u64 }
+        #|fn f(mut c: Cur) -> u64 { c.input[0] = 1; c.pos }
+        #|fn main() -> u64 { let xs: Bytes = [3, 1]; let mut c = Cur(input: view xs, pos: 0); f(mut c) }
+        #|
+    assert(twins(
+        mut_through_view,
+        swap(mut_through_view, "c.input[0] = 1", "c.pos += 1"),
+        "cannot replace a scoped borrow",
+    ))
+
+    let nested_view_write =
+        #|scoped type Cur { input: View[Bytes], pos: u64 }
+        #|scoped type Outer { cur: Cur, tag: u64 }
+        #|fn f(mut o: Outer) -> u64 { o.cur.input[0] = 1; o.cur.pos }
+        #|fn main() -> u64 { let xs: Bytes = [3, 1]; let mut o = Outer(cur: Cur(input: view xs, pos: 0), tag: 0); f(mut o) }
+        #|
+    assert(twins(
+        nested_view_write,
+        swap(nested_view_write, "o.cur.input[0] = 1", "o.cur.pos += 1"),
+        "cannot replace a scoped borrow",
+    ))
+
+    let alias_backing =
+        #|scoped type Cur { input: View[Bytes], pos: u64 }
+        #|fn over(buf: Bytes, lo: u64, hi: u64) -> Result[Cur, u64] in buf noalloc {
+        #|    if lo > hi || hi > list.len(buf) { return Error(1) }
+        #|    Ok(Cur(input: list.slice(buf, lo, hi), pos: 0))
+        #|}
+        #|fn step(mut c: Cur) -> u64 noalloc { c.pos += 1; list.len(c.input) - c.pos }
+        #|fn main() -> Result[u64, u64] {
+        #|    let mut buf: Bytes = [3, 1, 4, 1]
+        #|    let mut c = over(buf, 0, 4)?
+        #|    list.push(mut buf, 9)
+        #|    Ok(step(mut c))
+        #|}
+        #|
+    assert(twins(
+        alias_backing,
+        swap(alias_backing, "    list.push(mut buf, 9)\n", ""),
+        "`buf` is viewed",
+    ))
+
+    let own9_cursor =
+        #|scoped type Cur { input: View[Bytes], pos: u64 }
+        #|fn bump(mut c: Cur) -> u64 noalloc { c.pos += 1; c.pos }
+        #|fn advance(mut c: Cur, delta: u64) -> u64 noalloc { c.pos += delta; c.pos }
+        #|fn main() -> u64 {
+        #|    let xs: Bytes = [1, 2, 3, 4]
+        #|    let mut c = Cur(input: view xs, pos: 0)
+        #|    advance(mut c, bump(mut c))
+        #|}
+        #|
+    let own9_ok = swap(
+        own9_cursor,
+        "    advance(mut c, bump(mut c))",
+        "    let d = bump(mut c)\n    advance(mut c, d)",
+    )
+    assert(twins(own9_cursor, own9_ok, "`c` is lent `mut` to this call"))
+
+    let own9_read_then_mut =
+        #|scoped type Cur { input: View[Bytes], pos: u64 }
+        #|fn bump(mut c: Cur) -> u64 noalloc { c.pos += 1; c.pos }
+        #|fn check_pair(c: Cur, delta: u64) -> u64 noalloc { list.len(c.input) - c.pos + delta }
+        #|fn main() -> u64 {
+        #|    let xs: Bytes = [1, 2, 3, 4]
+        #|    let mut c = Cur(input: view xs, pos: 0)
+        #|    check_pair(c, bump(mut c))
+        #|}
+        #|
+    let own9_read_ok = swap(
+        own9_read_then_mut,
+        "    check_pair(c, bump(mut c))",
+        "    let d = bump(mut c)\n    check_pair(c, d)",
+    )
+    assert(twins(own9_read_then_mut, own9_read_ok, "`c` is viewed by an argument of this call"))
+
+    let local_escape =
+        #|scoped type Cur { input: View[Bytes], pos: u64 }
+        #|fn over(buf: Bytes, lo: u64, hi: u64) -> Result[Cur, u64] in buf {
+        #|    let own: Bytes = clone(buf)
+        #|    Ok(Cur(input: list.slice(own, lo, hi), pos: 0))
+        #|}
+        #|
+    assert(twins(
+        local_escape,
+        swap(local_escape, "list.slice(own, lo, hi)", "list.slice(buf, lo, hi)"),
+        "`own` is viewed",
+    ))
+}
+
+fn mut_cursor_vint_program() -> String {
+    #|scoped type Cur { input: View[Bytes], pos: u64 }
+    #|scoped type Outer { cur: Cur, counts: Inline[u64, 2] }
+    #|fn over(input: Bytes, lo: u64, hi: u64) -> Result[Cur, u64] in input noalloc {
+    #|    BACK {
+    #|        if lo > hi || hi > list.len(input) { return Error(1) }
+    #|        Ok(Cur(input: list.slice(input, lo, hi), pos: 0))
+    #|    }
+    #|}
+    #|fn remaining(c: Cur) -> u64 noalloc { list.len(c.input) - c.pos }
+    #|fn peek_be(c: Cur, width: u64) -> Result[u64, u64] noalloc {
+    #|    if width == 0 || width > 8 { return Error(2) }
+    #|    if width > list.len(c.input) - c.pos { return Error(3) }
+    #|    let value: u64 = match width {
+    #|        1 => int.widen(c.input[c.pos]),
+    #|        2 => int.widen(list.word_be::[u16](c.input, c.pos)),
+    #|        3 => (int.widen(c.input[c.pos]) << 16) | int.widen(list.word_be::[u16](c.input, c.pos + 1)),
+    #|        4 => int.widen(list.word_be::[u32](c.input, c.pos)),
+    #|        8 => list.word_be(c.input, c.pos),
+    #|        _ => {
+    #|            let head: u32 = list.word_be(c.input, c.pos)
+    #|            let tail: u32 = list.word_be(c.input, c.pos + width - 4)
+    #|            (int.widen(head) << ((width - 4) * 8)) | int.widen(tail)
+    #|        },
+    #|    }
+    #|    Ok(value)
+    #|}
+    #|fn take_be_n(mut c: Cur, width: u64) -> Result[u64, u64] noalloc {
+    #|    let value = peek_be(c, width)?
+    #|    c.pos += width
+    #|    Ok(value)
+    #|}
+    #|fn other_peek(c: Cur, width: u64) -> Result[u64, u64] noalloc {
+    #|    return peek_be(c, width)
+    #|}
+    #|fn ebml_vint(mut c: Cur) -> Result[u64, u64] noalloc {
+    #|    BACK2 {
+    #|        if remaining(c) == 0 { return Error(3) }
+    #|        let first = c.input[c.pos]
+    #|        if first == 0 { return Error(4) }
+    #|        let width: u64 = int.widen(int.leading_zeros(first)) + 1
+    #|        let word = take_be_n(mut c, width)?
+    #|        Ok(word & ((1u64 << (7 * width)) - 1))
+    #|    }
+    #|}
+    #|fn bump_nested(mut o: Outer) -> u64 noalloc {
+    #|    o.cur.pos += 1
+    #|    o.counts[0] += 1
+    #|    list.len(o.cur.input) - o.cur.pos + o.counts[0]
+    #|}
+    #|fn probe(n: u64) -> Result[u64, u64] {
+    #|    let mut buf: Bytes = []
+    #|    for j in 0u64 .. 64 {
+    #|        let b: u64 = match j & 3 {
+    #|            0 => 0x80 | ((j * 7 + 3) & 0x7f),
+    #|            1 => 0x40 | ((j * 5 + 1) & 0x3f),
+    #|            2 => 0x20 | ((j * 3 + 5) & 0x1f),
+    #|            _ => 0x10 | ((j * 11 + 7) & 0x0f),
+    #|        }
+    #|        list.push(mut buf, int.truncate(b))
+    #|    }
+    #|    let mut sum = 0u64
+    #|    for i in 0u64 .. n {
+    #|        let at = (i ^ sum) & 31
+    #|        let mut c = over(buf, at, 64)?
+    #|        let v = ebml_vint(mut c)?
+    #|        sum = int.wrapping_add(int.wrapping_mul(sum, 31), v + c.pos)
+    #|    }
+    #|    let mut nested = Outer(cur: Cur(input: view buf, pos: 1), counts: [2, 3])
+    #|    Ok(sum + bump_nested(mut nested))
+    #|}
+    #|fn check_err(kind: u64) -> Result[u64, u64] {
+    #|    let buf: Bytes = [0x00, 0x40]
+    #|    let code: u64 = match kind {
+    #|        0 => match over(buf, 3, 2) { Ok(_) => 99, Error(e) => e },
+    #|        1 => match over(buf, 0, 5) { Ok(_) => 99, Error(e) => e },
+    #|        2 => {
+    #|            let mut c = over(buf, 0, 0)?
+    #|            match ebml_vint(mut c) { Ok(_) => 99, Error(e) => e }
+    #|        },
+    #|        3 => {
+    #|            let mut c = over(buf, 0, 2)?
+    #|            match ebml_vint(mut c) { Ok(_) => 99, Error(e) => e }
+    #|        },
+    #|        _ => {
+    #|            let mut c = over(buf, 1, 2)?
+    #|            match ebml_vint(mut c) { Ok(_) => 99, Error(e) => e }
+    #|        },
+    #|    }
+    #|    Ok(code)
+    #|}
+    #|fn main() -> Result[u64, u64] { probe(8) }
+    #|
+}
+
+@test
+fn inline_mut_scoped_record_plain_field_updates_inline_and_match_calls() {
+    let base = mut_cursor_vint_program()
+    let inlined_src = swap(swap(base, "BACK ", ""), "BACK2 ", "")
+    let called_src = swap(swap(base, "BACK ", "return "), "BACK2 ", "return ")
+    let (m_in, c_in, b_in) = wf_lower(inlined_src)
+    let (m_call, c_call, b_call) = wf_lower(called_src)
+    for name in ["over", "remaining", "peek_be", "take_be_n", "ebml_vint", "bump_nested"] {
+        assert(check.inlined(m_in, c_in, wf_fn_index(m_in, name)) != None, name)
+        assert(choice_calls(m_in, b_in, "probe", name) == 0, "probe still calls \(name)")
+    }
+    assert(choice_calls(m_call, b_call, "probe", "over") == 1)
+    assert(choice_calls(m_call, b_call, "probe", "ebml_vint") == 1)
+    let p_in = wf_fn_index(m_in, "probe")
+    let p_call = wf_fn_index(m_call, "probe")
+    for n in [1u64, 4u64, 16u64] {
+        let (v_in, _, _, live_in, _) = left_behind(b_in, p_in, [n], RN_NONE)
+        let (v_call, _, _, live_call, _) = left_behind(b_call, p_call, [n], RN_NONE)
+        assert(v_in != None && v_in == v_call && live_in == 0 && live_call == 0, "n=\(n)")
+    }
+    let e_in = wf_fn_index(m_in, "check_err")
+    let e_call = wf_fn_index(m_call, "check_err")
+    for (kind, want) in [(0u64, 1u64), (1u64, 1u64), (2u64, 3u64), (3u64, 4u64), (4u64, 3u64)] {
+        let (v_in, _, _, live_in, _) = left_behind(b_in, e_in, [kind], RN_NONE)
+        let (v_call, _, _, live_call, _) = left_behind(b_call, e_call, [kind], RN_NONE)
+        assert(
+            v_in == Some([0u64, want])
+                && v_call == Some([0u64, want])
+                && live_in == 0
+                && live_call == 0, "err \(kind)",
+        )
+    }
+}
+
+@test
+fn inline_scoped_slice_constructor_keeps_distinct_headers_and_loop_reassignment() {
+    let src =
+        #|scoped type Cur { input: View[Bytes], pos: u64 }
+        #|fn over(buf: Bytes, lo: u64, hi: u64) -> Result[Cur, u64] in buf noalloc {
+        #|    if lo > hi || hi > list.len(buf) { return Error(1) }
+        #|    Ok(Cur(input: list.slice(buf, lo, hi), pos: 0))
+        #|}
+        #|fn wrap(buf: Bytes, lo: u64, hi: u64) -> Result[Cur, u64] in buf {
+        #|    return over(buf, lo, hi)
+        #|}
+        #|fn step(mut c: Cur) -> u64 noalloc {
+        #|    let b: u64 = int.widen(c.input[c.pos])
+        #|    c.pos += 1
+        #|    b
+        #|}
+        #|fn main() -> Result[u64, u64] {
+        #|    let buf: Bytes = [10, 20, 30, 40, 50, 60]
+        #|    let mut a = over(buf, 0, 3)?
+        #|    let mut b = over(buf, 3, 6)?
+        #|    let pair = step(mut a) * 100 + step(mut b)
+        #|    let mut best = over(buf, 0, 2)?
+        #|    for i in 1u64 .. 4 {
+        #|        let cur = over(buf, i, i + 2)?
+        #|        if i == 2 {
+        #|            best = cur
+        #|        }
+        #|    }
+        #|    let kept = step(mut best) * 100 + step(mut best)
+        #|    let mut wrapped = wrap(buf, 4, 6)?
+        #|    let from_wrap = step(mut wrapped) * 100 + step(mut wrapped)
+        #|    Ok(pair * 100000000 + kept * 10000 + from_wrap)
+        #|}
+        #|
+    let (m, c, bodies) = wf_lower(src)
+    assert(check.inlined(m, c, wf_fn_index(m, "over")) != None)
+    assert(check.inlined(m, c, wf_fn_index(m, "wrap")) == None)
+    assert(choice_calls(m, bodies, "main", "over") == 0)
+    assert(choice_calls(m, bodies, "wrap", "over") == 0)
+    assert(choice_calls(m, bodies, "main", "wrap") == 1)
+    assert(choice_calls(m, bodies, "main", "step") == 0)
+    let ran = rn_start(c, bodies)
+    // pair = 10*100 + 40 = 1040; kept = 30*100 + 40 = 3040; from_wrap = 50*100 + 60 = 5060.
+    assert(ran.result == Some([0u64, 104030405060u64]) && ran.leaked == 0)
 }

@@ -147,6 +147,14 @@ fn inline_gives_slice(m: source.syntax.Module, c: Checked, id: u64) -> bool {
     }
 }
 
+// Whether `id` returns a scoped record (or wrapper containing one) with a view field, which a call
+// always writes through memory rather than returning as a register view pair.
+fn inline_gives_scoped_slice(m: source.syntax.Module, c: Checked, id: u64) -> bool {
+    id < list.len(m.functions)
+        && !takes_callback(c, id)
+        && types.has_view_field(m, c.tys, c.signatures[id].result)
+}
+
 // How many times a type expression spells the prelude's `View[T]`.
 fn views_written(m: source.syntax.Module, t: source.syntax.TypeId) -> u64 {
     let (own, args) = match m.types[int.widen(t.index)] {
@@ -232,7 +240,7 @@ fn inline_function(m: source.syntax.Module, c: Checked, id: u64, mut budget: Inl
     for k in skip .. list.len(sig.params) {
         let t = sig.params[k]
         let ok = if sig.modes[k] == source.syntax.MUT {
-            inline_place(m, c, t)
+            inline_place(m, c, t) || budget.lent && inline_scoped_place(m, c, t)
         } else {
             (sig.modes[k] == source.syntax.PLAIN || budget.lent && inline_handed(m, c, sig, k))
                 && inline_seen(m, c, t, budget.lent, mut words)
@@ -382,7 +390,7 @@ pkg fn inline_refusal(m: source.syntax.Module, c: Checked, id: u64) -> (String, 
     let mut width = INLINE_WORDS
     for k in skip .. list.len(sig.params) {
         let held = if sig.modes[k] == source.syntax.MUT {
-            inline_place(m, c, sig.params[k])
+            inline_place(m, c, sig.params[k]) || inline_scoped_place(m, c, sig.params[k])
         } else if sig.modes[k] == source.syntax.PLAIN || inline_handed(m, c, sig, k) {
             // A caller may still embed a short body over a wide record, and asks for this reason.
             let whole = inline_viewed(m, c, sig.params[k], mut width)
@@ -1754,6 +1762,168 @@ fn inline_view_field(c: Checked, at: u64, budget: InlineBudget) -> bool {
     budget.lent && c.kind[at] == VIEW_FIELD
 }
 
+// Whether `t` is a scoped record (not a resource or finalized) that a lent body may receive by
+// `mut`, provided writes target only plain fields and never overwrite the record or its views.
+fn inline_scoped_place(m: source.syntax.Module, c: Checked, t: u32) -> bool {
+    if int.widen(t) < types.FIRST_COMPOSITE {
+        return false
+    }
+    let types.RecordOf(r) = c.tys[int.widen(t)] else {
+        return false
+    }
+    let row = view m.records[int.widen(r)]
+    row.is_scoped && !row.is_resource && row.finalizer == None && inline_lent(m, c, t)
+}
+
+fn is_scoped_record(m: source.syntax.Module, c: Checked, t: u32) -> bool {
+    if int.widen(t) < types.FIRST_COMPOSITE {
+        return false
+    }
+    if let types.RecordOf(r) = c.tys[int.widen(t)] {
+        m.records[int.widen(r)].is_scoped
+    } else {
+        false
+    }
+}
+
+// Whether a written path starts at a local holding a scoped record value (not a `View` binding).
+fn path_root_scoped(m: source.syntax.Module, c: Checked, e: source.syntax.ExprId) -> bool {
+    match source.syntax.expr(m, e) {
+        Field(base: b, ..) | Index(base: b, ..) => path_root_scoped(m, c, b),
+        Name(..) => {
+            let at: u64 = int.widen(e.index)
+            c.kind[at] == LOCAL
+                && !c.local_view[int.widen(c.target[at])]
+                && is_scoped_record(m, c, c.types[at])
+        }
+        source.syntax.Literal(..)
+            | Unit(..)
+            | source.syntax.Unary(..)
+            | source.syntax.Binary(..)
+            | source.syntax.Call(..)
+            | source.syntax.If(..)
+            | source.syntax.Block(..)
+            | source.syntax.Return(..)
+            | source.syntax.Loop(..)
+            | source.syntax.While(..)
+            | source.syntax.For(..)
+            | source.syntax.Interval(..)
+            | source.syntax.Break(..)
+            | source.syntax.Continue(..)
+            | source.syntax.Try(..)
+            | source.syntax.TryMap(..)
+            | source.syntax.Match(..)
+            | source.syntax.Elements(..)
+            | source.syntax.Repeat(..)
+            | source.syntax.Format(..)
+            | source.syntax.Tuple(..)
+            | source.syntax.Ascribe(..)
+            | source.syntax.Moved(..)
+            | source.syntax.Explicit(..)
+            | source.syntax.Closure(..)
+            | source.syntax.Bound(..)
+            | source.syntax.StepBound(..)
+            | source.syntax.RegionBlock(..)
+            | source.syntax.SizeOf(..)
+            | source.syntax.Unset(..)
+            | source.syntax.Entered(..)
+            | source.syntax.Update(..) => false,
+    }
+}
+
+// A written path rooted at a scoped record: either a plain field/element reached through non-view
+// fields, or (when `allow_record` is true, for an inlined callee) the scoped record itself.
+fn inline_scoped_target(
+    m: source.syntax.Module,
+    c: Checked,
+    e: source.syntax.ExprId,
+    allow_record: bool,
+    mut budget: InlineBudget,
+) -> bool {
+    let at: u64 = int.widen(e.index)
+    let ty = c.types[at]
+    let ok_ty = types.plain(m, c.tys, c.field_ty, ty)
+        || allow_record && inline_scoped_place(m, c, ty)
+    ok_ty && inline_scoped_chain(m, c, e, mut budget)
+}
+
+fn inline_scoped_chain(
+    m: source.syntax.Module,
+    c: Checked,
+    e: source.syntax.ExprId,
+    mut budget: InlineBudget,
+) -> bool {
+    let at: u64 = int.widen(e.index)
+    let ty = c.types[at]
+    match source.syntax.expr(m, e) {
+        Name(..) => {
+            c.kind[at] == LOCAL
+                && !list.contains(budget.slices, c.target[at])
+                && budget.lent
+                && inline_scoped_place(m, c, ty)
+        }
+        Field(base: b, ..) => {
+            if c.kind[at] != FIELD {
+                return false
+            }
+            if !types.plain(m, c.tys, c.field_ty, ty) && !inline_scoped_place(m, c, ty) {
+                return false
+            }
+            if budget.left == 0 {
+                return false
+            }
+            budget.left -= 1
+            budget.at = e.index
+            inline_scoped_chain(m, c, b, mut budget)
+        }
+        Index(base: b, index: i, ..) => {
+            let bt = c.types[int.widen(b.index)]
+            if !is_inline(c, bt) || !types.plain(m, c.tys, c.field_ty, bt) {
+                return false
+            }
+            if budget.left == 0 {
+                return false
+            }
+            budget.left -= 1
+            budget.at = e.index
+            budget.fails = true
+            inline_scoped_chain(m, c, b, mut budget) && inline_expr(m, c, i, mut budget)
+        }
+        source.syntax.Literal(..)
+            | Unit(..)
+            | source.syntax.Unary(..)
+            | source.syntax.Binary(..)
+            | source.syntax.Call(..)
+            | source.syntax.If(..)
+            | source.syntax.Block(..)
+            | source.syntax.Return(..)
+            | source.syntax.Loop(..)
+            | source.syntax.While(..)
+            | source.syntax.For(..)
+            | source.syntax.Interval(..)
+            | source.syntax.Break(..)
+            | source.syntax.Continue(..)
+            | source.syntax.Try(..)
+            | source.syntax.TryMap(..)
+            | source.syntax.Match(..)
+            | source.syntax.Elements(..)
+            | source.syntax.Repeat(..)
+            | source.syntax.Format(..)
+            | source.syntax.Tuple(..)
+            | source.syntax.Ascribe(..)
+            | source.syntax.Moved(..)
+            | source.syntax.Explicit(..)
+            | source.syntax.Closure(..)
+            | source.syntax.Bound(..)
+            | source.syntax.StepBound(..)
+            | source.syntax.RegionBlock(..)
+            | source.syntax.SizeOf(..)
+            | source.syntax.Unset(..)
+            | source.syntax.Entered(..)
+            | source.syntax.Update(..) => false,
+    }
+}
+
 fn inline_place_path(m: source.syntax.Module, c: Checked, x: source.syntax.ExprId) -> bool {
     let at: u64 = int.widen(x.index)
     if let Field(base: b, ..) = source.syntax.expr(m, x) {
@@ -1806,14 +1976,19 @@ fn inline_stmt(m: source.syntax.Module, c: Checked, s: u64, mut budget: InlineBu
             let mut words = INLINE_WORDS
             budget.fails = budget.fails || op != source.syntax.SET
             let t = c.types[int.widen(x.index)]
-            (
+            let target_ok = if path_root_scoped(m, c, x) {
                 inline_held(m, c, t, budget.lent, mut words)
-                    || budget.lent && inline_list(m, c, t)
-                    || op == source.syntax.SET && inline_names_view(m, c, x, budget)
-                    || budget.steps && vector_value(m, c, t, 0) == Ok(())
-            )
-                && inline_path(m, c, x, true, mut budget)
-                && inline_expr(m, c, y, mut budget)
+                    && inline_scoped_target(m, c, x, false, mut budget)
+            } else {
+                (
+                    inline_held(m, c, t, budget.lent, mut words)
+                        || budget.lent && inline_list(m, c, t)
+                        || op == source.syntax.SET && inline_names_view(m, c, x, budget)
+                        || budget.steps && vector_value(m, c, t, 0) == Ok(())
+                )
+                    && inline_path(m, c, x, true, mut budget)
+            }
+            target_ok && inline_expr(m, c, y, mut budget)
         }
     }
 }
@@ -2001,7 +2176,10 @@ fn inline_call(
                     || kind == UNWRAP_OR
                     || kind == PREFETCH
             )
-        || kind == REPLACE && budget.lent && inline_roomy(m, c, c.types[at])
+        || kind == REPLACE
+            && budget.lent
+            && inline_roomy(m, c, c.types[at])
+            && !types.has_view_field(m, c.tys, c.types[at])
         || kind == LIST_CLEAR && inline_whole_list(m, c, arg(m, args, 0).value, budget)
         || kind == SAME_WORDS
         || kind == PUT_WORD_WITHIN
@@ -2028,7 +2206,11 @@ fn inline_call(
                     && budget.lent
                     && (
                         inline_gives_slice(m, c, budget.current)
-                            || (use == BindSlice || use == CloneSlice)
+                            || (
+                                use == BindSlice
+                                    || use == CloneSlice
+                                    || inline_gives_scoped_slice(m, c, budget.current)
+                            )
                                 && inline_list_input(m, c, budget.current, arg(m, args, 0).value)
                     )
                 || kind == LANES_CALL && budget.lent && inline_lane_copy(m, c, budget.current, args)
@@ -2094,11 +2276,19 @@ fn inline_call(
     if indirect_call && !inline_expr(m, c, callee, mut budget) {
         return false
     }
+    let mut mut_scoped = false
     for i in 0u64 .. int.widen(args.len) {
         let a = arg(m, args, i)
         budget.at = a.value.index
         let ok = if a.mode == source.syntax.MUT {
-            inline_path(m, c, a.value, true, mut budget)
+            if path_root_scoped(m, c, a.value) {
+                if is_scoped_record(m, c, c.types[int.widen(a.value.index)]) {
+                    mut_scoped = true
+                }
+                inline_scoped_target(m, c, a.value, kind == FUNCTION, mut budget)
+            } else {
+                inline_path(m, c, a.value, true, mut budget)
+            }
         } else if a.mode == source.syntax.VIEW {
             let mut words = INLINE_WORDS
             inline_seen(m, c, c.types[int.widen(a.value.index)], budget.lent, mut words)
@@ -2192,6 +2382,9 @@ fn inline_call(
         budget.cycle_depth = saved_cycle
         budget.fails = saved_fails
         budget.at = saved_at
+    }
+    if mut_scoped {
+        return false
     }
     if !budget.steps {
         if budget.left <= 4 {
