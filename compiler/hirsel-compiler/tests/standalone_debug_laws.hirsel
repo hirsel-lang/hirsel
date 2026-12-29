@@ -433,7 +433,7 @@ fn sd_task_shell() -> Bytes {
     take raw
 }
 
-fn sd_section(image: Bytes, want: String) -> Option[(u64, u64, u64)] {
+fn sd_section_header(image: Bytes, want: String) -> Option[u64] {
     let shoff = sd_word(image, 40, 8)
     let shnum = sd_word(image, 60, 2)
     let names = sd_word(image, shoff + 64 * sd_word(image, 62, 2) + 24, 8)
@@ -442,14 +442,98 @@ fn sd_section(image: Bytes, want: String) -> Option[(u64, u64, u64)] {
         let at = names + sd_word(image, h, 4)
         let end = sd_cstr_end(image, at)
         if list.slice(image, at, end) == string.as_bytes(want) {
-            return Some((
-                sd_word(image, h + 16, 8),
-                sd_word(image, h + 24, 8),
-                sd_word(image, h + 32, 8),
-            ))
+            return Some(h)
         }
     }
     None
+}
+
+fn sd_section(image: Bytes, want: String) -> Option[(u64, u64, u64)] {
+    let h = sd_section_header(image, want)?
+    Some((sd_word(image, h + 16, 8), sd_word(image, h + 24, 8), sd_word(image, h + 32, 8)))
+}
+
+@test
+fn release_elf_symbols_cover_the_linked_functions() -> Result[(), ()] {
+    let src =
+        #|fn named_recursive(n: u64) -> u64 {
+        #|    if n < 2 { n } else { named_recursive(n - 1) + named_recursive(n - 2) }
+        #|}
+        #|pub fn main() -> Result[(), Exit] {
+        #|    if named_recursive(20) == 6765 { Ok(()) } else { Error(Exit(status: 1)) }
+        #|}
+        #|
+    let mut m = inc_read_units([("guest", src)])
+    let c = check.check(mut m) ?=> |_| ()
+    for target in [member.X86_64Linux, member.Aarch64Linux] {
+        let raw = sd_noted_shell(target)
+        let shell = standalone.read_shell(target, raw) ?=> |_| ()
+        let pin = st_pin_for(shell, None, 67108864)
+        let mut s = native.one_shot()
+        s.omit_frames = true
+        let image = standalone.compile_standalone(mut s, m, c, [], raw, pin) ?=> |_| ()
+        assert(standalone.verify_filled(raw, pin, image) == Ok(()))
+        let Some(link) = native.checked_link(s) else {
+            return Error(())
+        }
+        let prefix = if target == member.X86_64Linux {
+            list.len(native.entry_prefix())
+        } else {
+            0u64
+        }
+        let table = option.unwrap(sd_section_header(image, ".symtab"))
+        let strings = option.unwrap(sd_section_header(image, ".strtab"))
+        let code = option.unwrap(sd_section_header(image, ".text.hirsel"))
+        let headers = sd_word(image, 40, 8)
+        assert(sd_word(image, table + 4, 4) == 2 && sd_word(image, table + 56, 8) == 24)
+        assert(headers + 64 * sd_word(image, table + 40, 4) == strings)
+        assert(sd_word(image, strings + 4, 4) == 3 && sd_word(image, code + 8, 8) == 6)
+        let start = sd_word(image, code + 16, 8)
+        let limit = start + sd_word(image, code + 32, 8)
+        let names = sd_word(image, strings + 24, 8)
+        let end = names + sd_word(image, strings + 32, 8)
+        let first = sd_word(image, table + 44, 4)
+        let size = sd_word(image, table + 32, 8)
+        assert(size % 24 == 0 && first > 0 && first < size / 24)
+        let mut found = [false, false]
+        for i in 0u64 .. size / 24 {
+            let at = sd_word(image, table + 24, 8) + i * 24
+            let info = image[at + 4]
+            assert((info >> 4 == 0) == (i < first))
+            let name = names + sd_word(image, at, 4)
+            assert(name < end && sd_cstr_end(image, name) < end)
+            let text = list.slice(image, name, sd_cstr_end(image, name))
+            let id = match text {
+                b"/guest/named_recursive" => 0u64,
+                b"/guest/main" => 1u64,
+                _ => continue,
+            }
+            assert(!found[id] && info == 2 && image[at + 5] == 0)
+            assert(headers + 64 * sd_word(image, at + 6, 2) == code)
+            let pc = sd_word(image, at + 8, 8)
+            let len = sd_word(image, at + 16, 8)
+            assert(pc >= start && len > 0 && pc + len <= limit)
+            for k in 0u64 .. list.len(link.members) {
+                let item = view link.members[k]
+                for d in item.defs {
+                    if d.symbol == member.Function(int.narrow(id)) && d.role == member.Code {
+                        assert(
+                            pc
+                                == start
+                                    + prefix
+                                    + link.starts[k]
+                                    + item.sections[d.section].start
+                                    + d.offset,
+                        )
+                        assert(len == d.extent)
+                        found[id] = true
+                    }
+                }
+            }
+        }
+        assert(found[0] && found[1])
+    }
+    Ok(())
 }
 
 fn sd_compile(
