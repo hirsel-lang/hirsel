@@ -29,21 +29,34 @@ key every 11 hours and keeps an old one until it is 24 hours old. An accept loop
 your own calls `renew_tickets(mut server)` before each `share`. A virtual Random gives
 no ticket key, and then no client gets a ticket.
 
-`edge(take keks)` is the host's edge set: it starts empty, `install` adds a
-proven certificate row, `remove` drops a name, and `accept` declines a name no
-certificate holds. `ticket_keys(server, rows)` unwraps each wrapped `TicketRow`
+`edge(take keks)` starts with no certificates and declines a client whose
+name no certificate covers. `install` adds a proven row or replaces the row
+for the same name. On either kind of server, `remove(server, name)` drops
+every certificate listing that name, ignoring ASCII case. This also removes
+the certificate's other names.
+
+`version(server)` starts at zero for an edge and one for a server built from
+identities. Across all shares, each successful install and each remove advances
+the revision exactly once, even when updates overlap or a remove finds no
+match. A refused install leaves the set and revision unchanged. An in-flight
+handshake keeps the chain and key it selected.
+
+`ticket_keys(server, rows)` unwraps each wrapped `TicketRow`
 under the edge KEK matching its `kek_gen` for `tls_ticket`, preserving `rows`'s
 order and omitting entries whose KEK is absent or fail to unwrap.
 `accept_with_tickets(take hello, server, alpn, tickets, until)` runs the
 TLS 1.3 server handshake (TLS-9) using `tickets` for stateless session
 resumption with early data disabled, falling back to a full handshake with no
 tickets issued when `tickets` is empty. `accept` passes the keys of
-`with_tickets`. `version(server)` returns the certificate set's monotonic
-revision (incremented on every `install` and `remove`), and `serving_identities(server)`
-snapshots the installed certificates with each key confined to `tls_serve` for
-transports such as QUIC / HTTP/3 that select SNI identities dynamically.
-`wildcard_covers(pattern, name)` says whether a `*.` pattern covers a name by
-exactly one leftmost label. Its suffix must contain at least two labels.
+`with_tickets`. `serving_identities(server)` snapshots the installed certificates
+with each key confined to `tls_serve` for transports such as QUIC / HTTP/3
+that select SNI identities dynamically.
+
+A wildcard SAN such as `*.example.com` covers `api.example.com` but neither
+`example.com` nor `one.api.example.com`. `wildcard_covers(pattern, name)`
+requires a suffix of at least two labels and a single concrete leftmost label.
+Exact names take precedence. An SNI or install row name containing `*` is
+refused, even when it equals a wildcard SAN.
 
 `install` accepts at most eight certificates fitting a 65,535-byte TLS 1.3
 Certificate body, including framing. The leaf must be valid at `now_ns`.

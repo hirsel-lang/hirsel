@@ -86,16 +86,11 @@ fn ed25519_row(kek: Secret[Bytes], r: Random, fill: u8, p256: bool, far: u64) ->
     )
 }
 
-// TLS-10's serving-key case (CERT-5): an edge server installs a certificate row only
-// after its key, unwrapped for signing under the row's KEK, signs a probe the leaf
-// verifies, and its leaf holds the row's name. Rows: 0 good; 1 its key under another
-// KEK generation; 2 a leaf for another name; 3 a chain with another row's key;
-// 4 expired on arrival; 5 a second good issuance replacing the first; 6 an Ed25519 leaf
-// with its own key; 7 that leaf with another Ed25519 key; 8 that leaf with a P-256 key.
-// Oracle: the installed names after each attempt, and the step each refusal names.
-@test
-fn rotate_tls_serving_key() -> Result[(), ()] waits {
-    let r = provide.random(9049)
+const NOW_NS: u64 = 1800000000000000000
+
+const FAR_NS: u64 = 4102444800000000000
+
+fn edge_fixture(r: Random) -> (Secret[Bytes], std.x509_build.Issuer, std.https.Server) {
     let mut raw: Bytes = list.with_capacity(32)
     host.random(r, mut raw)
     let kek = result.unwrap(secret.seal(take raw, "wrap"))
@@ -109,8 +104,22 @@ fn rotate_tls_serving_key() -> Result[(), ()] waits {
     let mut keks: List[std.https.Kek] = list.new()
     list.push(mut keks, std.https.Kek(generation: 1, key: secret.share(kek)))
     let edge = std.https.edge(take keks)
-    let far = 4102444800000000000u64
-    let now_ns = 1800000000000000000u64
+    (take kek, take issuer, take edge)
+}
+
+// TLS-10's serving-key case (CERT-5): an edge server installs a certificate row only
+// after its key, unwrapped for signing under the row's KEK, signs a probe the leaf
+// verifies, and its leaf holds the row's name. Rows: 0 good; 1 its key under another
+// KEK generation; 2 a leaf for another name; 3 a chain with another row's key;
+// 4 expired on arrival; 5 a second good issuance replacing the first; 6 an Ed25519 leaf
+// with its own key; 7 that leaf with another Ed25519 key; 8 that leaf with a P-256 key.
+// Oracle: the installed names after each attempt, and the step each refusal names.
+@test
+fn rotate_tls_serving_key() -> Result[(), ()] waits {
+    let r = provide.random(9049)
+    let (take kek, take issuer, take edge) = edge_fixture(r)
+    let far = FAR_NS
+    let now_ns = NOW_NS
     let mut held = list.len(std.https.serving_names(edge)) == 0
     let good = serving_row(kek, issuer, r, "edge.test", "edge.test", 2, far)
     held = held && step(std.https.install(edge, take good, r, now_ns)) == "ok"
@@ -159,4 +168,191 @@ fn wildcard_requires_two_suffix_labels() {
     assert(!std.https.wildcard_covers("*.com", "example.com"))
     assert(!std.https.wildcard_covers("*.example.test", "two.one.example.test"))
     assert(std.https.wildcard_covers("*.Example.test", "one.example.test"))
+}
+
+const ROUNDS: u64 = 12
+
+const REMOVES: u64 = 64
+
+fn rotate_worker(
+    take edge: std.https.Server,
+    take row: std.https.Row,
+    take retired: String,
+    take start: Receiver[()],
+    seed: u64,
+) waits {
+    let r = provide.random(seed)
+    result.unwrap(channel.receive(start))
+    let mut previous = std.https.version(edge)
+    for round in 0 .. ROUNDS {
+        result.unwrap(std.https.install(edge, clone(row), r, NOW_NS))
+        let installed = std.https.version(edge)
+        assert(installed > previous)
+        previous = installed
+        for i in 0 .. REMOVES {
+            std.https.remove(edge, retired)
+            let removed = std.https.version(edge)
+            assert(removed > previous)
+            previous = removed
+        }
+    }
+}
+
+@test
+fn concurrent_install_remove_revisions(tasks: Tasks) waits {
+    let r = provide.random(7100)
+    let (take kek, take issuer, take edge) = edge_fixture(r)
+    let old: List[String] = ["a.old", "b.old", "c.old", "d.old", "e.old", "f.old"]
+    let new: List[String] = ["a.new", "b.new", "c.new", "d.new", "e.new", "f.new"]
+    let mut starts: List[Sender[()]] = []
+    let mut workers: List[Task[()]] = []
+    assert(std.https.version(edge) == 0)
+    for i in 0 .. list.len(old) {
+        let retired = serving_row(kek, issuer, r, old[i], old[i], 10 + i, FAR_NS)
+        result.unwrap(std.https.install(edge, take retired, r, NOW_NS))
+        let row = serving_row(kek, issuer, r, new[i], new[i], 20 + i, FAR_NS)
+        let (start, go) = channel.new::[()](1)
+        list.push(mut starts, take start)
+        list.push(
+            mut workers,
+            task.spawn(
+                tasks,
+                bytes 1048576,
+                std.https.share(edge),
+                take row,
+                clone(old[i]),
+                take go,
+                7200 + i,
+                rotate_worker,
+            ),
+        )
+    }
+    for start in starts {
+        result.unwrap(channel.send(start, ()))
+    }
+    for take worker in take workers {
+        result.unwrap(task.join(take worker))
+    }
+    assert(std.https.version(edge) == list.len(old) * (1 + ROUNDS * (1 + REMOVES)))
+    let names = std.https.serving_names(edge)
+    assert(list.len(names) == list.len(new))
+    for name in new {
+        assert(list.contains(names, name))
+    }
+}
+
+fn identity(take names: List[String], id: u8) -> std.https.Identity {
+    let mut der: Bytes = clone(b"\x30\x08\x30\x00\x30\x00\x03\x02\x00")
+    list.push(mut der, id)
+    std.https.Identity(
+        names: take names,
+        chain: [take der],
+        key: result.unwrap(secret.seal(clone(b"key"), "tls_serve")),
+    )
+}
+
+@test
+fn remove_multi_san_identity() {
+    let server = option
+        .unwrap(std
+        .https
+        .server([
+        identity(["a.example", "b.example"], 1),
+        identity(["other.example"], 2),
+        identity(["B.EXAMPLE", "c.example"], 3),
+    ]))
+    assert(std.https.version(server) == 1)
+    std.https.remove(server, "b.Example")
+    assert(std.https.version(server) == 2)
+    assert(std.https.serving_names(server) == ["other.example"])
+    let held = std.https.serving_identities(server)
+    assert(list.len(held) == 1 && held[0].chain[0][9] == 2)
+}
+
+@test
+fn wildcard_proof_requires_concrete_name() waits {
+    let r = provide.random(7301)
+    let (take kek, take issuer, take edge) = edge_fixture(r)
+    let pattern = "*.example.com"
+    let mut row = serving_row(kek, issuer, r, pattern, pattern, 2, FAR_NS)
+    assert(step(std.https.install(edge, clone(row), r, NOW_NS)) == "name")
+    assert(std.https.version(edge) == 0)
+    row.name = "api.example.com"
+    result.unwrap(std.https.install(edge, take row, r, NOW_NS))
+    assert(std.https.serving_names(edge) == ["api.example.com"])
+    assert(!std.https.wildcard_covers(pattern, pattern))
+    assert(!std.https.wildcard_covers(pattern, "-api.example.com"))
+    assert(std.https.wildcard_covers(pattern, "api.example.com"))
+}
+
+fn serve_names(take n: Net, take server: std.https.Server) waits {
+    let (listener, _) = result.unwrap(host.listen(n, Addr(ip: V4(127, 0, 0, 1), port: 443), 4))
+    let mut l = take listener
+    for i in 0u64 .. 2 {
+        let (socket, _) = result.unwrap(host.accept(mut l, Never))
+        let hello = result.unwrap(tls.hello(take socket, Never))
+        let _ = result.unwrap(std.https.accept(take hello, server, [], Never))
+    }
+}
+
+@test
+fn wildcard_sni_and_default_survive_concurrent_removal(tasks: Tasks) waits {
+    let server = option
+        .unwrap(std.https.server([identity(["default.test"], 1), identity(["*.example.com"], 2)]))
+    let (n, driver) = provide.net(bytes 256)
+    let mut served = take driver
+    let child = task.spawn(tasks, bytes 262144, take n, std.https.share(server), serve_names)
+    let names: List[String] = ["", "api.example.com"]
+    let mut at = 0u64
+    let mut chains: Bytes = []
+    while let Some(take request) = provide.next(mut served) {
+        let mut call = take request
+        let op = provide.net_op(call)
+        let reply: NetReply = if let Listen(addr, ..) = op {
+            Listener(7, addr)
+        } else if let Accept(..) = op {
+            Socket(10 + at, Addr(ip: V4(127, 0, 0, 1), port: 5000))
+        } else if let Hello(..) = op {
+            let took = provide.fill(mut served, mut call, string.as_bytes(names[at]))
+            assert(took == list.len(string.as_bytes(names[at])))
+            at += 1
+            Count(took)
+        } else if let Serve(..) = op {
+            let mut packed: Bytes = list.with_capacity(14)
+            provide.payload(call, 1, mut packed)
+            list.push(mut chains, packed[13])
+            if at == 2 {
+                // The pending handshake must not pin the publication root.
+                std.https.remove(server, "*.example.com")
+            }
+            Accepted(protocol: None)
+        } else if let Released(..) = op {
+            Done
+        } else {
+            Failed(Denied)
+        }
+        result.unwrap(provide.reply(mut served, take call, provide.net_reply(reply)))
+    }
+    result.unwrap(task.join(take child))
+    assert(at == 2 && chains == b"\x01\x02")
+    assert(std.https.serving_names(server) == ["default.test"])
+}
+
+@test
+fn interrupted_remove_leaves_a_complete_revision() {
+    for fuel in 1u64 .. 64 {
+        let server = option.unwrap(std.https.server([identity(["a.example"], 1)]))
+        let outcome = bound steps fuel {
+            std.https.remove(server, "a.example")
+        }
+        let revision = std.https.version(server)
+        let names = std.https.serving_names(server)
+        if revision == 1 {
+            assert(result.is_err(outcome) && names == ["a.example"])
+        } else {
+            assert(revision == 2 && list.len(names) == 0)
+        }
+        std.https.remove(server, "a.example")
+        assert(std.https.version(server) == revision + 1)
+    }
 }
