@@ -1789,11 +1789,328 @@ fn wide_local_store(
     true
 }
 
+// Update the bitset of general registers that may hold an address derived from the current frame
+// pointer (rbp or rsp). Returns `None` if a frame-derived address may escape to memory, a stack
+// slot, a vector register, or a call.
+fn wide_frame_ptrs_step(status: u64, ops: List[machine.Op], j: u64, mask: u64) -> Option[u64] {
+    let frame = reg_bit(machine.RBP) | reg_bit(machine.RSP)
+    let mut m = mask | frame
+    match view ops[j] {
+        machine.Lea(dst: d, ..) => {
+            if d >= 16 {
+                return None
+            }
+            m = m | reg_bit(d)
+        }
+        machine.Field(base: b, ..) => {
+            if b < 16 && reg_bit(b) & m != 0 {
+                m = m | reg_bit(machine.R10)
+            } else {
+                m = m & ~reg_bit(machine.R10)
+            }
+        }
+        machine.Address(dst: d, at: x) => {
+            if d >= 16 {
+                return None
+            }
+            if sum_regs(x) & m != 0 {
+                m = m | reg_bit(d)
+            } else {
+                m = m & ~reg_bit(d)
+            }
+        }
+        machine.Load(dst: d)
+            | machine.LoadNarrow(dst: d, ..)
+            | machine.LoadPack(dst: d)
+            | machine.LoadAt(dst: d, ..) => {
+            if d < 16 {
+                m = m & ~reg_bit(d)
+            }
+        }
+        machine.Move(dst: machine.Slot(_), src: machine.Reg(s)) => {
+            if s < 16 && reg_bit(s) & m != 0 {
+                return None
+            }
+        }
+        machine.Move(dst: machine.Reg(d), src: machine.Slot(_)) => {
+            if d < 16 {
+                m = m & ~reg_bit(d)
+            }
+        }
+        machine.Move(dst: machine.Reg(d), src: machine.Reg(s)) => {
+            let taint = s < 16 && reg_bit(s) & m != 0
+            if d >= 16 {
+                if taint {
+                    return None
+                }
+            } else if taint {
+                m = m | reg_bit(d)
+            } else {
+                m = m & ~reg_bit(d)
+            }
+        }
+        machine.Store(src: s) | machine.StoreAt(src: s, ..) | machine.StoreNarrow(src: s, ..) => {
+            if s < 16 && reg_bit(s) & m != 0 {
+                return None
+            }
+        }
+        machine.Arith(op: machine.Xor, dst: d, src: s) if d == s && d < 16 => {
+            m = m & ~reg_bit(d)
+        }
+        machine.KeepStatus => {
+            if reg_bit(machine.RDX) & m != 0 {
+                return None
+            }
+        }
+        machine.StepOut(..) => {
+            if reg_bit(machine.R15) & m != 0 {
+                return None
+            }
+        }
+        machine.TaskGuard(site: loc, site_bits: bits, ..) => {
+            let used = reg_bit(machine.R14)
+                | (
+                    if bits == None {
+                        loc_bit(loc)
+                    } else {
+                        0
+                    }
+                )
+            if used & m != 0 {
+                return None
+            }
+        }
+        machine.Call(
+            member.Runtime(id),
+            _,
+        ) if direct.runtime_attr_id(id).flags & direct.RT_CLEAN != 0 => {
+            // Pure leaf runtime helpers (fill_bytes, move_bytes, byte/crypto inspections and
+            // buffer transforms) neither capture pointer arguments nor return a frame address.
+            m = m & ~(ALL_REGS & ~KEPT_REGS & ~frame)
+        }
+        machine.Call(member.Function(_) | member.Runtime(_), passed) => {
+            let passed_regs = (passed | reg_bit(machine.R14) | reg_bit(machine.R15)) & ~frame
+            if passed_regs & m != 0 {
+                return None
+            }
+            m = m & ~(ALL_REGS & ~KEPT_REGS & ~frame)
+        }
+        machine.Call(member.Slot(_) | member.Pool(_), _)
+            | machine.Invoke
+            | machine.FrameAddress(..)
+            | machine.TaskEntry(..) => {
+            return None
+        }
+        machine.Enter(..)
+            | machine.Move(..)
+            | machine.MovePack(..)
+            | machine.Pack(..)
+            | machine.StorePack(..)
+            | machine.Imm(..)
+            | machine.Literal(..)
+            | machine.Status(..)
+            | machine.Site(..)
+            | machine.TaskSite(..)
+            | machine.Arith(..)
+            | machine.ArithImm(..)
+            | machine.BitCount(..)
+            | machine.Prefetch(..)
+            | machine.Wide(..)
+            | machine.Shift(..)
+            | machine.ShiftImm(..)
+            | machine.Float(..)
+            | machine.CanonFloat(..)
+            | machine.FloatAt(..)
+            | machine.FloatFlags(..)
+            | machine.Cmp(..)
+            | machine.CmpImm(..)
+            | machine.CmpLiteral(..)
+            | machine.TestBit(..)
+            | machine.Select(..)
+            | machine.SetBit(..)
+            | machine.Extend(..)
+            | machine.ArithSlot(..)
+            | machine.CmpSlot(..)
+            | machine.CmpSlotImm(..)
+            | machine.Charge
+            | machine.Count(..)
+            | machine.SymbolAddress(..)
+            | machine.Test(..)
+            | machine.Branch(..)
+            | machine.Jump(..)
+            | machine.Ret
+            | machine.Trap
+            | machine.Origin(..)
+            | machine.Term
+            | machine.Expect(..)
+            | machine.Define(..) => {
+            let (reads, defs) = op_effect(status, ops, j)
+            if reads & m != 0 {
+                if defs & ~0xFFFFu64 != 0 {
+                    return None
+                }
+                m = m | defs & 0xFFFFu64
+            } else {
+                m = m & ~(defs & 0xFFFFu64)
+            }
+        }
+    }
+    Some(m | frame)
+}
+
+// Entry bitset of general registers that may hold a frame-derived address at each block of `p`.
+// Returns `None` if any reachable operation may let a frame-derived address escape.
+fn wide_frame_ptrs(p: machine.Plan) -> Option[List[u64]] {
+    let n = list.len(p.blocks)
+    let frame = reg_bit(machine.RBP) | reg_bit(machine.RSP)
+    let mut in_mask: List[u64] = []
+    let mut reached: List[bool] = []
+    ir.fill(mut in_mask, n, 0u64)
+    ir.fill(mut reached, n, false)
+    if n == 0 {
+        return Some(take in_mask)
+    }
+    in_mask[0] = frame
+    reached[0] = true
+    let mut work: List[u64] = [0]
+    let mut head = 0u64
+    while head < list.len(work) {
+        let b = work[head]
+        head += 1
+        let ops = view p.blocks[b].ops
+        let mut m = in_mask[b] | frame
+        let mut on = true
+        for j in 0u64 .. list.len(ops) {
+            let Some(next) = wide_frame_ptrs_step(p.status, ops, j, m) else {
+                return None
+            }
+            m = next
+            match view ops[j] {
+                machine.Branch(to: t, ..) | machine.TaskGuard(to: t, ..) => {
+                    if t < n && (!reached[t] || m & ~in_mask[t] != 0) {
+                        reached[t] = true
+                        in_mask[t] = in_mask[t] | m
+                        list.push(mut work, t)
+                    }
+                }
+                machine.Jump(to: t) => {
+                    if t < n && (!reached[t] || m & ~in_mask[t] != 0) {
+                        reached[t] = true
+                        in_mask[t] = in_mask[t] | m
+                        list.push(mut work, t)
+                    }
+                    on = false
+                    break
+                }
+                machine.Ret | machine.Trap => {
+                    on = false
+                    break
+                }
+                machine.Enter(..)
+                    | machine.Move(..)
+                    | machine.Imm(..)
+                    | machine.Literal(..)
+                    | machine.Status(..)
+                    | machine.KeepStatus
+                    | machine.Site(..)
+                    | machine.TaskSite(..)
+                    | machine.Lea(..)
+                    | machine.Field(..)
+                    | machine.Arith(..)
+                    | machine.ArithImm(..)
+                    | machine.BitCount(..)
+                    | machine.Prefetch(..)
+                    | machine.Wide(..)
+                    | machine.Shift(..)
+                    | machine.ShiftImm(..)
+                    | machine.Float(..)
+                    | machine.CanonFloat(..)
+                    | machine.FloatAt(..)
+                    | machine.FloatFlags(..)
+                    | machine.Pack(..)
+                    | machine.MovePack(..)
+                    | machine.LoadPack(..)
+                    | machine.StorePack(..)
+                    | machine.Cmp(..)
+                    | machine.CmpImm(..)
+                    | machine.CmpLiteral(..)
+                    | machine.TestBit(..)
+                    | machine.Select(..)
+                    | machine.SetBit(..)
+                    | machine.Address(..)
+                    | machine.LoadAt(..)
+                    | machine.StoreAt(..)
+                    | machine.Extend(..)
+                    | machine.ArithSlot(..)
+                    | machine.CmpSlot(..)
+                    | machine.CmpSlotImm(..)
+                    | machine.Load(..)
+                    | machine.Store(..)
+                    | machine.LoadNarrow(..)
+                    | machine.StoreNarrow(..)
+                    | machine.Charge
+                    | machine.StepOut(..)
+                    | machine.Call(..)
+                    | machine.Count(..)
+                    | machine.Invoke
+                    | machine.SymbolAddress(..)
+                    | machine.FrameAddress(..)
+                    | machine.TaskEntry(..)
+                    | machine.Test(..)
+                    | machine.Origin(..)
+                    | machine.Term
+                    | machine.Expect(..)
+                    | machine.Define(..) => {}
+            }
+        }
+        if on && b + 1 < n {
+            let t = b + 1
+            if !reached[t] || m & ~in_mask[t] != 0 {
+                reached[t] = true
+                in_mask[t] = in_mask[t] | m
+                list.push(mut work, t)
+            }
+        }
+    }
+    for b in 0u64 .. n {
+        if !reached[b] {
+            in_mask[b] = 0xFFFFu64
+        }
+    }
+    Some(take in_mask)
+}
+
+fn wide_frame_ptrs_at(p: machine.Plan, in_mask: List[u64], at: At) -> Option[u64] {
+    if at.block >= list.len(in_mask) {
+        return None
+    }
+    let ops = view p.blocks[at.block].ops
+    if at.op > list.len(ops) {
+        return None
+    }
+    let mut m = in_mask[at.block]
+    for j in 0u64 .. at.op {
+        let Some(next) = wide_frame_ptrs_step(p.status, ops, j, m) else {
+            return None
+        }
+        m = next
+    }
+    Some(m)
+}
+
 // The frame places the loop may keep in registers, and whether it may leave them unwritten until
-// it ends. Any address but a fixed place in the frame may point at any of them.
-fn wide_rows(w: WideLoop, ops: List[machine.Op], slots: List[u64]) -> (List[u64], bool) {
+// it ends. Any load whose address may derive from the frame pointer, or any function where a
+// frame-derived pointer may escape, keeps row stores in the loop.
+fn wide_rows(
+    p: machine.Plan,
+    w: WideLoop,
+    ops: List[machine.Op],
+    slots: List[u64],
+) -> (List[u64], bool) {
     let mut rows: List[u64] = []
     let mut read = false
+    let mut checked = false
+    let mut frame_ptrs: Option[List[u64]] = None
     for o in view ops {
         if let Some(s) = wide_row(o) && !list.contains(rows, s) {
             list.push(mut rows, s)
@@ -1801,10 +2118,31 @@ fn wide_rows(w: WideLoop, ops: List[machine.Op], slots: List[u64]) -> (List[u64]
     }
     // The moves on the ways out name no memory but slots.
     for e in 0u64 .. list.len(w.events) {
-        let WideRun(o) = view w.events[e].1 else {
+        let (at, WideRun(o)) = view w.events[e] else {
             continue
         }
         if let machine.LoadAt(at: x, ..) = o && wide_place(x) == None {
+            if !read && !list.is_empty(rows) {
+                if !checked {
+                    checked = true
+                    frame_ptrs = wide_frame_ptrs(p)
+                }
+                let mut safe = false
+                if let Some(in_mask) = view frame_ptrs {
+                    if let Some(m) = wide_frame_ptrs_at(p, in_mask, at) {
+                        safe = sum_regs(x) & m == 0
+                    }
+                }
+                if !safe {
+                    read = true
+                }
+            } else {
+                read = true
+            }
+        } else if let machine.Load(..)
+            | machine.LoadNarrow(..)
+            | machine.LoadPack(..)
+            | machine.FloatAt(..) = o {
             read = true
         } else if let machine.StoreAt(at: x, width: width, ..) = o && wide_place(x) == None {
             if !wide_local_store(w.events, e, x, width, rows, slots) {
@@ -3988,7 +4326,7 @@ fn wide_heads(mut a: Asm, at: At, w: WideLoop) -> Result[bool, EncodeFault] {
     }
     for step in view w.steps {
         if let WideHead(HeadSlot(l), HeadSlot(h)) = step.op {
-            wide_slots(mut a, at, w, step.reg, l, h)?
+            wide_head_slots(mut a, at, w, step.reg, l, h)?
         }
     }
     for k in 0u64 .. 3 {
@@ -4159,6 +4497,34 @@ fn wide_tables(mut a: Asm, w: WideLoop) -> Result[(), EncodeFault] {
         insn(mut a, b"\x58")?
     }
     Ok(())
+}
+
+// Join two frame slots entering a wide loop as separate 128-bit reads. The entering block writes
+// frame rows as 128-bit halves, so a single 256-bit load across adjacent halves would block store
+// forwarding until both narrow stores commit.
+fn wide_head_slots(
+    mut a: Asm,
+    at: At,
+    w: WideLoop,
+    d: u8,
+    l: u64,
+    h: u64,
+) -> Result[(), EncodeFault] {
+    let Some(x) = pack_slot(l) else {
+        return Error(Shape(block: at.block, op: at.op))
+    }
+    ymm_memory(mut a, 1, 0x6F, d, 0x7A, x)?
+    if w.single {
+        return Ok(())
+    }
+    if l == h {
+        return vex_rr(mut a, 5, 3, false, 0x38, d, d, d, Some(1))
+    }
+    let Some(z) = pack_slot(h) else {
+        return Error(Shape(block: at.block, op: at.op))
+    }
+    ymm_memory(mut a, 3, 0x38, d, 5 | ((~d & 15) << 3), z)?
+    byte(mut a, 1)
 }
 
 // Two slots joined, or one in an XMM register.
@@ -6045,7 +6411,7 @@ fn wide_plan(
     if !wide_frame(ops, slots) {
         return Ok(None)
     }
-    let (take found, sink) = wide_rows(w, ops, slots)
+    let (take found, sink) = wide_rows(p, w, ops, slots)
     let mut rows = take found
     let mut private: Map[u64, bool] = map.new()
     for s in slots {

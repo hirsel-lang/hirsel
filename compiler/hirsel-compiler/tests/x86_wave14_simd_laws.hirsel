@@ -764,3 +764,204 @@ fn x86_wave14_wide_pairs_keep_multi_row_chains_aligned_without_phantom_pair() {
     }
     assert(main_loop && tail_loop, "expected 32-mul main loop and 8-mul tail loop")
 }
+
+// Count 256-bit `vmovdqu disp(%rbp), %ymm` loads in `m` (VEX L=1, map=1, op=0x6F, rbp-based disp).
+fn wave14_rbp_ymm_loads(m: member.Member) -> u64 {
+    let code = code_of(m)
+    let mut hits = 0u64
+    for i in decoded(code) {
+        let k = i.at
+        let (is_l1, map, at) = if code[k] == 0xC5 {
+            (code[k + 1] & 4 != 0, 1u8, k + 2)
+        } else if code[k] == 0xC4 {
+            (code[k + 2] & 4 != 0, code[k + 1] & 31, k + 3)
+        } else {
+            continue
+        }
+        if !is_l1 || map != 1 || code[at] != 0x6F || at + 1 >= list.len(code) {
+            continue
+        }
+        let modrm = code[at + 1]
+        if (modrm >> 6 == 1 || modrm >> 6 == 2) && modrm & 7 == 5 {
+            hits += 1
+        }
+    }
+    hits
+}
+
+fn wave14_halves_joined_step(mut x: List[f64]) noalloc {
+    let mut t: Inline[Simd[f64, 4], 8] = [simd.splat(0.0); 8]
+    for i in 0u64 .. 8 {
+        t[i] = list.lanes(x, 4 * i)
+    }
+    for k in 32u64 .. 36 {
+        let low: Simd[f64, 4] = list.lanes(x, 8 * k)
+        let high: Simd[f64, 4] = list.lanes(x, 8 * k + 4)
+        for i in 0u64 .. 4 {
+            t[2 * i] = simd.add(t[2 * i], simd.mul(simd.splat(x[8 * k + i]), low))
+            t[2 * i + 1] = simd.add(t[2 * i + 1], simd.mul(simd.splat(x[8 * k + i]), high))
+        }
+    }
+    for i in 0u64 .. 8 {
+        list.set_lanes(mut x, 4 * i, t[i])
+    }
+}
+
+@test
+fn x86_wave14_wide_heads_split_frame_loads_and_sink_non_escaping_row_stores() {
+    let src =
+        #|fn step(mut x: List[f64]) noalloc {
+        #|    let mut t: Inline[Simd[f64, 4], 8] = [simd.splat(0.0); 8]
+        #|    for i in 0u64 .. 8 {
+        #|        t[i] = list.lanes(x, 4 * i)
+        #|    }
+        #|    for k in 32u64 .. 36 {
+        #|        let low: Simd[f64, 4] = list.lanes(x, 8 * k)
+        #|        let high: Simd[f64, 4] = list.lanes(x, 8 * k + 4)
+        #|        for i in 0u64 .. 4 {
+        #|            t[2 * i] = simd.add(t[2 * i], simd.mul(simd.splat(x[8 * k + i]), low))
+        #|            t[2 * i + 1] = simd.add(t[2 * i + 1], simd.mul(simd.splat(x[8 * k + i]), high))
+        #|        }
+        #|    }
+        #|    for i in 0u64 .. 8 {
+        #|        list.set_lanes(mut x, 4 * i, t[i])
+        #|    }
+        #|}
+    let b = compiled_packed_body(src)
+    let (take p, _, take live) = result.unwrap(direct.native_selection(b))
+    assert(direct_check.native_plan(b, p) == Ok(()))
+    let closed = result.unwrap(x86_64.encode_closed(b, live, clone(p), 0))
+    assert(list.is_empty(ymm_opcodes(closed)))
+    let v3 = result.unwrap(x86_64.encode_target(b, live, clone(p), 0, true))
+    let _ = decoded(code_of(v3))
+    // Head joins from frame slots must load 128-bit halves (vmovdqu xmm + vinserti128) rather
+    // than 256-bit vmovdqu disp(%rbp), %ymm across recently-written 128-bit stores.
+    let rbp_ymm = wave14_rbp_ymm_loads(v3)
+    assert(rbp_ymm == 0, "expected 0 rbp 256-bit loads, got \(rbp_ymm)")
+    // Non-escaping heap loads in the loop allow sinking all 8 frame row stores to loop exit.
+    let (rounds, _, frame_stores) = wide_nests(v3)
+    assert(!list.is_empty(rounds), "expected a widened 256-bit loop")
+    assert(frame_stores == 0, "expected 0 in-loop frame vector stores, got \(frame_stores)")
+    let mut wide_adds = 0u64
+    for ops in view rounds {
+        wide_adds += times(ops, 0x158)
+    }
+    assert(wide_adds >= 8, "expected >= 8 wide vaddpd, got \(wide_adds)")
+    // Exact runtime parity with scalar oracle.
+    let mut got: List[f64] = list.filled(288, 0.0)
+    let mut want: List[f64] = list.filled(288, 0.0)
+    for i in 0u64 .. 288 {
+        let v: f64 = float.from_int(i * 7 % 5)
+        got[i] = v
+        want[i] = v
+    }
+    for _ in 0u64 .. 4 {
+        wave14_halves_joined_step(mut got)
+        for k in 32u64 .. 36 {
+            for i in 0u64 .. 4 {
+                let s = want[8 * k + i]
+                for lane in 0u64 .. 4 {
+                    want[4 * (2 * i) + lane] = want[4 * (2 * i) + lane] + s * want[8 * k + lane]
+                    want[
+                        4 * (2 * i + 1) + lane
+                    ] = want[4 * (2 * i + 1) + lane] + s * want[8 * k + 4 + lane]
+                }
+            }
+        }
+    }
+    for i in 0u64 .. 32 {
+        assert(float.to_bits64(got[i]) == float.to_bits64(want[i]), "lane \(i) mismatch")
+    }
+}
+
+fn wave14_alias_frame_read(mut x: List[f64], n: u64) -> f64 noalloc {
+    let mut t: Inline[f64, 16] = [0.0; 16]
+    for i in 0u64 .. 4 {
+        let v: Simd[f64, 4] = list.lanes(x, 4 * i)
+        inline.set_lanes(mut t, 4 * i, v)
+    }
+    let mut acc: f64 = 0.0
+    for k in 0u64 .. n {
+        let low: Simd[f64, 4] = list.lanes(x, 16)
+        let r0: Simd[f64, 4] = inline.lanes(t, 0)
+        let r1: Simd[f64, 4] = inline.lanes(t, 4)
+        let r2: Simd[f64, 4] = inline.lanes(t, 8)
+        let r3: Simd[f64, 4] = inline.lanes(t, 12)
+        inline.set_lanes(mut t, 0, simd.add(r0, low))
+        inline.set_lanes(mut t, 4, simd.add(r1, simd.mul(r0, low)))
+        inline.set_lanes(mut t, 8, simd.add(r2, low))
+        inline.set_lanes(mut t, 12, simd.add(r3, simd.mul(r2, low)))
+        acc = acc + t[k & 15]
+    }
+    for i in 0u64 .. 4 {
+        let v: Simd[f64, 4] = inline.lanes(t, 4 * i)
+        list.set_lanes(mut x, 4 * i, v)
+    }
+    acc
+}
+
+@test
+fn x86_wave14_wide_rows_keep_frame_stores_when_frame_pointer_may_alias() {
+    // Negative soundness law: reading a frame array dynamically inside the loop derives a
+    // frame pointer for LoadAt, so row stores must remain observable to that read.
+    let src =
+        #|fn alias_read(mut x: List[f64], n: u64) -> f64 noalloc {
+        #|    let mut t: Inline[f64, 16] = [0.0; 16]
+        #|    for i in 0u64 .. 4 {
+        #|        let v: Simd[f64, 4] = list.lanes(x, 4 * i)
+        #|        inline.set_lanes(mut t, 4 * i, v)
+        #|    }
+        #|    let mut acc: f64 = 0.0
+        #|    for k in 0u64 .. n {
+        #|        let low: Simd[f64, 4] = list.lanes(x, 16)
+        #|        let r0: Simd[f64, 4] = inline.lanes(t, 0)
+        #|        let r1: Simd[f64, 4] = inline.lanes(t, 4)
+        #|        let r2: Simd[f64, 4] = inline.lanes(t, 8)
+        #|        let r3: Simd[f64, 4] = inline.lanes(t, 12)
+        #|        inline.set_lanes(mut t, 0, simd.add(r0, low))
+        #|        inline.set_lanes(mut t, 4, simd.add(r1, simd.mul(r0, low)))
+        #|        inline.set_lanes(mut t, 8, simd.add(r2, low))
+        #|        inline.set_lanes(mut t, 12, simd.add(r3, simd.mul(r2, low)))
+        #|        acc = acc + t[k & 15]
+        #|    }
+        #|    for i in 0u64 .. 4 {
+        #|        let v: Simd[f64, 4] = inline.lanes(t, 4 * i)
+        #|        list.set_lanes(mut x, 4 * i, v)
+        #|    }
+        #|    acc
+        #|}
+    let b = compiled_packed_body(src)
+    let (take p, _, take live) = result.unwrap(direct.native_selection(b))
+    assert(direct_check.native_plan(b, p) == Ok(()))
+    let v3 = result.unwrap(x86_64.encode_target(b, live, clone(p), 0, true))
+    let _ = decoded(code_of(v3))
+    let (rounds, _, frame_stores) = wide_nests(v3)
+    if !list.is_empty(rounds) {
+        assert(frame_stores != 0, "frame-derived LoadAt must not sink frame stores out of loop")
+    }
+    let mut got: List[f64] = list.filled(24, 0.0)
+    let mut want: List[f64] = list.filled(24, 0.0)
+    for i in 0u64 .. 24 {
+        let v: f64 = float.from_int((i + 1) % 7) * 0.25
+        got[i] = v
+        want[i] = v
+    }
+    let got_acc = wave14_alias_frame_read(mut got, 12)
+    let mut want_acc: f64 = 0.0
+    for k in 0u64 .. 12 {
+        for lane in 0u64 .. 4 {
+            let lo = want[16 + lane]
+            let r0 = want[lane]
+            let r2 = want[8 + lane]
+            want[lane] = r0 + lo
+            want[4 + lane] = want[4 + lane] + r0 * lo
+            want[8 + lane] = r2 + lo
+            want[12 + lane] = want[12 + lane] + r2 * lo
+        }
+        want_acc = want_acc + want[k & 15]
+    }
+    assert(float.to_bits64(got_acc) == float.to_bits64(want_acc))
+    for i in 0u64 .. 16 {
+        assert(float.to_bits64(got[i]) == float.to_bits64(want[i]), "alias lane \(i)")
+    }
+}
