@@ -343,22 +343,56 @@ fn body_piece(mut b: WireBody, max: u64) -> BodyPiece noalloc {
     piece
 }
 
+// A stopping server ends a wait for body bytes this long before it closes its connections. The
+// time left is for the handler to say that it did not get the request.
+const STOP_ANSWER_MS: u64 = 100
+
+// The end of a wait for body bytes. No signal wakes a parked read, so while the server can still
+// be stopped the wait looks again after `STOP_ANSWER_MS`.
+fn body_wait(b: WireBody, deadline: u64, status: u16, now: u64) -> (u64, u16, bool) noalloc {
+    if option.is_none(b.stop) {
+        return (deadline, status, true)
+    }
+    if let Some(closes) = stop_deadline(b.stop) {
+        let last = int.saturating_sub(closes, STOP_ANSWER_MS * 1000000)
+        if last < deadline {
+            return (last, 503, true)
+        }
+        return (deadline, status, true)
+    }
+    let look = clock.deadline_after_ms(now, STOP_ANSWER_MS)
+    (order.min(look, deadline), status, deadline <= look)
+}
+
 fn refill_body(
     mut b: WireBody,
     max: u64,
     deadline: u64,
     timeout_status: u16,
 ) -> Result[(), BodyError] waits {
-    let until = clamp_deadline(b.stop, deadline)
-    if host.mono_ns(b.clock) >= until {
-        return Error(body_fault(mut b, timeout_status))
-    }
-    let received = match b.scratch {
-        BodyStage(
-            buf: mut buf,
-            at: mut at,
-        ) => receive_staged(mut b.reader, mut buf, mut at, max, At(b.clock, until)),
-        HeldReplies(..) => fail("refill_body while replies are held"),
+    let mut status = timeout_status
+    let received = loop {
+        let now = host.mono_ns(b.clock)
+        let (until, ends_with, last) = body_wait(b, deadline, timeout_status, now)
+        status = ends_with
+        if now >= until {
+            return Error(body_fault(mut b, status))
+        }
+        let got = match b.scratch {
+            BodyStage(
+                buf: mut buf,
+                at: mut at,
+            ) => receive_staged(mut b.reader, mut buf, mut at, max, At(b.clock, until)),
+            HeldReplies(..) => fail("refill_body while replies are held"),
+        }
+        let timed_out = if let Error(TimedOut) = got {
+            true
+        } else {
+            false
+        }
+        if last || !timed_out {
+            break got
+        }
     }
     match received {
         Ok(0) => match body_eof(mut b.decoder) {
@@ -370,7 +404,7 @@ fn refill_body(
             },
         },
         Ok(_) => Ok(()),
-        Error(TimedOut) => Error(body_fault(mut b, timeout_status)),
+        Error(TimedOut) => Error(body_fault(mut b, status)),
         Error(Aborted) => {
             task.check_cancel()
             b.exchange.upload_disconnected = true
