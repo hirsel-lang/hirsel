@@ -59,4 +59,4 @@ Open a new terminal. Run `command -v hirsel` and check for `~/.hirsel/bin` in th
 
 ## Why won't the notes page sign in?
 
-In the [Place quickstart](PLACES.md), open the exact loopback link printed by `hirsel dev`. Changing the hostname or port changes the browser Origin. If sign-in expired, run `hirsel dev token` in the project directory and paste the result into the sign-in form. Keep it private.
+In the [Place quickstart](PLACES.md), open the public address printed by `hirsel dev` over HTTP. Changing the hostname or port changes the browser Origin. To sign in or renew an expired token, run `hirsel dev token` in the project directory and paste the result into the sign-in form. Keep it private.

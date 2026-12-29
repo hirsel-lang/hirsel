@@ -5,7 +5,7 @@ Find a guide, library or command. Run `hirsel explain index` for this map. With 
 ## Getting started
 
 - App or library: `hirsel new app` or `hirsel new app --lib`; in `app/`, run `hirsel check`, `hirsel test --all` and `hirsel run`. `guide/first-day`, `guide/packages#package-layout`
-- Place: `hirsel new notes --place`; run the printed `hirsel test` command and `hirsel dev`, then open the sign-in link. `guide/places`
+- Place: `hirsel new notes --place`; run the printed `hirsel test` command and `hirsel dev`, then open the public HTTP address and sign in with `hirsel dev token`. `guide/places`
 - Language and examples: `hirsel docs show guide/primer` (`hirsel explain primer` offline), `guide/cookbook`.
 - Install, toolchains and status: `guide/faq`, `guide/building`, `hirsel help toolchain`, `guide/status`.
 - Coding agents: `guide/with-agents`, `hirsel explain --agent-bundle`.
@@ -27,7 +27,7 @@ Find a guide, library or command. Run `hirsel explain index` for this map. With 
 
 - CLI args and env: `guide/cookbook#1-cli-configuration-with-args-and-env`
 - Files and dirs (`std.file`, `std.dir`): `guide/cookbook#2-files-confined-directories-and-bounded-reads`
-- Web UIs (default): use a **Place** (`/hirsel` WebSocket) serving plain HTML/CSS/ESM via `hirsel.ai/assets` (`sdk: true`) and `hirsel sdk ts . -o web/dist/sdk/main --browser-only` (refreshed by `hirsel dev`) — no npm/Vite/React/Svelte/Datastar or REST polling. `guide/places`, `guide/cookbook#live-updates-from-store`
+- Web UIs (default): use a **Place** (`/hirsel` WebSocket) serving plain HTML/CSS/ESM via `hirsel.ai/assets` (`sdk: true`) and `hirsel sdk ts . -o web/dist/sdk/main --browser-only` (refreshed by `hirsel dev` with `app.sdk`) — no npm/Vite/React/Svelte/Datastar or REST polling. `guide/places`, `guide/cookbook#live-updates-from-store`
 - Raw HTTP/JSON (`std.http`, `std.router`, `std.json`, `std.http_client`): `guide/cookbook#3-http-server-parameterized-router-and-json-responses`
 - Non-Place live refresh (`std.sse`, `std.websocket`) with `store.snapshot` + `store.changes` cursor: `guide/cookbook#live-updates-from-store`
 - Cross-origin guard: `std.http.origin_matches` or `std.http_origin` before POST, PUT, PATCH and DELETE: `guide/cookbook#refuse-cross-origin-state-changes`

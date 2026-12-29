@@ -337,7 +337,7 @@ contract (`hirsel.ai/assets` with `sdk: true`). Do **not** reach for ad-hoc REST
 React/Svelte/npm/Vite bundlers, or Datastar: one Place binary serves both the live protocol
 and the static UI with zero npm and zero build step.
 
-Generate the browser-only ESM + `.d.ts` tree (or let `hirsel dev` keep `web/dist/sdk/` current):
+Generate the browser-only ESM + `.d.ts` tree (or declare `app.sdk(place, "ts", "web/dist/sdk/main")` for `hirsel dev`):
 
 ```sh
 hirsel sdk ts . -o web/dist/sdk/main --browser-only

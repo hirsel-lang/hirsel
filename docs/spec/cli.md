@@ -3611,18 +3611,19 @@ name `github.com/sam/json` at version `0.1.0`. An invalid scoped name is refused
 before any files are written. Prefix a relative directory with `./` to use it
 as a directory when its first component contains a dot.
 
-In a fresh Place directory, run `hirsel dev` and open the loopback sign-in link
-it prints. Dev generates the starter's web SDK and admits its own public
-address as the browser Origin. The link's
-fragment carries a ten-minute local credential. The browser removes the fragment
-and presents the credential to the Place's normal binding flow.
+In a fresh Place directory, run `hirsel dev` and open the printed public address over HTTP.
+Dev generates the declared web SDK and admits its own public address as the browser Origin.
+Run `hirsel dev token` in a second terminal in that directory and paste the token into the page.
+The starter's `README.md` also shows how to make a sign-in link. Its fragment carries the
+local credential. The page removes the fragment and presents the credential to the Place's
+normal binding flow.
 The `main.note_edits` event feed publishes each committed edit's note ID and text.
 
 ### Setting up an existing directory
 
 `hirsel init` and `hirsel new` in an existing directory never overwrite a file. Both exit 2
 and write nothing when the directory holds `hirsel.hdata`, `hirsel.lock` or a starter source
-of either layout. An existing `.gitignore` or `AGENTS.md` is kept.
+of either layout. Existing `.gitignore`, `AGENTS.md` and `README.md` files are kept.
 
 `hirsel init --migrate` moves each file that `sources` lists to `src/` and each file that
 `tests.sources` lists to `tests/`, keeping the path below the package root:
@@ -3757,8 +3758,8 @@ objects, and each Place's `members/ID/addresses.json` while the session runs.
 Member IDs use the same digest rule with the Place key. `dev-release` keeps
 the previous ports. `dev-edit` names the running process and the last edit.
 `dev-stop` requests a stop of that process. In a test directory, `dev-source`
-records the source workspace for `wait` and the starter directory for `token`.
-The starter's issuer key stays with its source.
+records the source workspace for `wait` and the directory of the single selected local
+issuer for `token`, if there is one. The key stays with its source.
 
 Wait for the `address` record and the Place's `Serving` event before connecting.
 Dev asks the host for the selected run's health after installation. A failed

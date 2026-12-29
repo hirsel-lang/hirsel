@@ -29,6 +29,7 @@ pub fn compose() -> List[app.Decl] {
         app.host(notes, app.Process),
         app.memory(notes, 3221225472),
         app.place_assets(notes, "web", "web"),
+        app.sdk(notes, "ts", "web/dist/sdk/main"),
         http.publish(web),
     ]
 }

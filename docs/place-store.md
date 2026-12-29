@@ -335,7 +335,7 @@ runner.transact_recovered(
 )?
 ```
 
-In `web/dist/app.js`, change `session.api.call.modules.main.entries.write_note` to `session.api.call.modules.main.entries.save_note`. Stop `hirsel dev` if running, run `hirsel check`, and start `hirsel dev` to regenerate the browser SDK. Open the loopback sign-in link in two tabs and save a note in one; the other tab's `notes` subscription updates once the commit is durable.
+In `web/dist/app.js`, change `session.api.call.modules.main.entries.write_note` to `session.api.call.modules.main.entries.save_note`. Stop `hirsel dev` if running, run `hirsel check`, and start `hirsel dev` to regenerate the browser SDK. Open the public HTTP address in two tabs. Sign in to both with a token from `hirsel dev token` and save a note in one. Then the other tab's `notes` subscription updates once the commit is durable.
 
 Note that the starter caps `Edit.text` at 16,384 bytes, above `store.INLINE_VALUE_MAX` (1,022 bytes), so longer notes spill transparently to out-of-line `BLOB` frames without any schema change.
 

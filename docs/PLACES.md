@@ -9,7 +9,7 @@ hirsel test --all
 hirsel dev
 ```
 
-Open the sign-in link printed in your terminal and save a note. Open the link in a second tab. Edit the same numbered note in the first tab and watch it update live in the second over `/hirsel` WebSocket without polling or reload. `hirsel dev` keeps the browser-only ESM + `.d.ts` bindings current in `web/dist/sdk/main/` and `web/dist/sdk/client/`; for standalone builds or releases, generate the same tree with `hirsel sdk ts . -o web/dist/sdk/main --browser-only`.
+Open the public address that `hirsel dev` prints over HTTP. In another terminal in `notes`, run `hirsel dev token` and paste the token into the sign-in form. Save a note and sign in to a second tab. The generated `README.md` also shows how to make a local sign-in link. Edit the same numbered note in the first tab and watch it update live in the second over `/hirsel` WebSocket without polling or reload. The starter declares `app.sdk(place, "ts", "web/dist/sdk/main")` inside its `web` assets. `hirsel dev` keeps the browser-only ESM + `.d.ts` bindings current in `web/dist/sdk/main/` and `web/dist/sdk/client/`; for standalone builds or releases, generate the same tree with `hirsel sdk ts . -o web/dist/sdk/main --browser-only`.
 
 The tests use the grants that `tests.grants` declares. `hirsel new` prints the same command. It runs the two tests in `tests.hirsel`:
 

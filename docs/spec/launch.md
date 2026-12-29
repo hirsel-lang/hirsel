@@ -1557,16 +1557,16 @@ Place stages its checked module in the running executor and activates it at that
 writer. A dedicated Place uses ordinary install and reopen ("Place activation"). The Store
 persists across dev sessions.
 
-A Place package with the regular files `.dev-issuer.jwk` and `web/dist/index.html`, as
-`hirsel new --place` writes them, is a starter Place. Dev keeps `web/dist/sdk/main` and
-`web/dist/sdk/client` up to date, so the Place serves the SDK of its own interface. An SDK follows
-the manifest its Place serves at `/hirsel/manifest.json`: when there is no SDK yet, or an edit that
-now serves changed the exported interface, dev writes the SDK and publishes once more before it
-reports the start or the edit. The interface includes typed HTTP routes, whichever package declares
+`hirsel dev` generates browser bindings for a selected Place with `app.sdk(place, "ts", output)`.
+The output and the shared `client` directory beside it are relative to the App workspace.
+`hirsel new --place` declares `web/dist/sdk/main` inside its `web` asset directory, so the
+Place serves its own bindings. Dev reads the active interface at `/hirsel/manifest.json`.
+If the SDK is missing or the interface changed, dev refreshes the SDK and republishes any
+changed assets before reporting the start or edit. The interface includes typed HTTP routes, whichever package declares
 them. Dev writes only files whose content differs, and none when the edit leaves the exported
 interface alone. A Place that does not build fails the edit, and the SDK and the serving version
-stay. When a starter Place first serves, dev prints a loopback sign-in link after its address line, on stderr beside a
-foreground program and not at all with `--json`.
+stay. Dev announces the public address. To sign in to the generated page, use
+[`hirsel dev token`](cli.md#dev-loop) in the project directory.
 
 Dev holds the public listener while it rebuilds and replays each client's Hello and
 Subscribe after the next Place serves. An upgraded Runner connection wakes when either

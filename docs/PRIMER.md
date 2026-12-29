@@ -314,7 +314,7 @@ immutable values between units:
 
 Default web UI: a **Place** (`/hirsel` WS) serving plain HTML/CSS/ESM via
 `hirsel.ai/assets` (`sdk: true`) and `hirsel sdk ts . -o web/dist/sdk/main --browser-only`
-(`hirsel dev` refreshes it live) — no npm/Vite, React/Svelte, Datastar, or REST polling.
+(`hirsel dev` refreshes outputs declared with `app.sdk`) — no npm/Vite, React/Svelte, Datastar, or REST polling.
 For non-Place HTTP only: `std.sse` / `std.websocket`, plus `std.http.origin_matches` or
 `std.http_origin` (`SameSite=Lax` is not enough). [Live recipes](COOKBOOK.md#live-updates-from-store).
 
@@ -388,5 +388,5 @@ for registry packages. [Capability map](../core/std/CAPABILITIES.md).
 
 Default web backend: durable `store` state, typed entries, and live `/hirsel` WS queries,
 feeds, and rooms with plain HTML/CSS/ESM. `hirsel new notes --place` scaffolds one;
-`hirsel dev` serves it and refreshes `web/dist/sdk/`. Declare deployment in `app.hirsel`.
+`hirsel dev` serves it and refreshes the SDK declared in `app.hirsel`. Declare deployment there too.
 [Places](PLACES.md) · [First day](FIRST-DAY.md) · [Cookbook](COOKBOOK.md)

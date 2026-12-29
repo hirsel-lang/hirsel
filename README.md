@@ -21,12 +21,14 @@ hirsel new hello && cd hello
 hirsel check && hirsel test --all && hirsel run
 ```
 
-Start a local Place — `hirsel dev` generates the browser SDK and prints a loopback sign-in link:
+Start a local Place with its declared browser SDK.
 
 ```sh
 cd .. && hirsel new notes --place && cd notes
 hirsel dev
 ```
+
+Open the printed address over HTTP. In another terminal in `notes`, run `hirsel dev token` and paste the result into the sign-in form.
 
 Create a library with `hirsel new example.com/mylib --lib`. Follow [First day with Hirsel](docs/FIRST-DAY.md) to add a library, develop a Place, and deploy with `hirsel deploy .` ([CLI spec](docs/spec/cli.md)). On `main` (upcoming `v0.6.0-pre`), multi-member composition and deployment policy live in `app.hirsel` rather than `hirsel.hdata`, and package encoding 7 requires `min_hirsel: "0.6.0"`.
 
