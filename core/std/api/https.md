@@ -55,8 +55,9 @@ that select SNI identities dynamically.
 A wildcard SAN such as `*.example.com` covers `api.example.com` but neither
 `example.com` nor `one.api.example.com`. `wildcard_covers(pattern, name)`
 requires a suffix of at least two labels and a single concrete leftmost label.
-Exact names take precedence. An SNI or install row name containing `*` is
-refused, even when it equals a wildcard SAN.
+Exact names take precedence. An SNI name containing `*` is refused, even when
+it equals a wildcard SAN; `install` accepts a concrete DNS name or a valid
+wildcard row name (such as `*.example.com`) when covered by the leaf's SANs.
 
 `install` accepts at most eight certificates fitting a 65,535-byte TLS 1.3
 Certificate body, including framing. The leaf must be valid at `now_ns`.
