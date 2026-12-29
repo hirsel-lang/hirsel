@@ -1,7 +1,7 @@
 # `proxy_protocol_v2_codec`
 
 Pure-Hirsel HAProxy PROXY Protocol v1 and v2 parsing and encoding from
-[`hirsel-lang/net_proto`](https://github.com/hirsel-lang/net_proto/tree/71297b52da0f07a749031667e2e26a160a32f312)
+[`hirsel-lang/net_proto`](https://github.com/hirsel-lang/net_proto/tree/97d9a75e85e566a4e123980ca09113e91b0c0433)
 (`proxy/v2.hirsel`, `proxy/tlv.hirsel`, `proxy/v1.hirsel`) against
 [`misalcedo/ppp`](https://github.com/misalcedo/ppp/tree/9f87faf031b168d69c272fc5c0ab97d37a152654)
 v2.3.0. The peer is built with `rustc --edition 2021 -C opt-level=3 -C lto=fat
@@ -31,8 +31,8 @@ is pinned in `answers.sha256`. The corpus file digests are in `corpus.sha256`.
 - `v1-parse` parses the ASCII corpus.
 - `v1-encode` formats the parsed v1 endpoints.
 
-Each row preloads records before the timer, excludes process startup and corpus
-hashing, and emits a SHA-256 digest, unit count and kernel nanoseconds. The
+Each row preloads records before the timer, excludes process startup, corpus
+hashing and oracle digest accounting, and emits a SHA-256 digest, unit count and kernel nanoseconds. The
 measurement run uses interleaved pairs on one pinned P-core and checks that the
 atom PMU is not counted.
 
@@ -44,22 +44,22 @@ Normalized output digests remained identical across all five rows.
 
 ## Measured ratios and mining
 
-Measurements were collected on 2026-12-29 on `bazelbox-05`, an Intel 13th Gen
+Measurements were collected on 2026-12-29 on `bazelbox-04`, an Intel 13th Gen
 Core i9-13900. The timed engines were pinned to P-core `0` from the available
 P-core set `0-15`, with the governor changed from `powersave` to `performance`
 and restored by an exit trap. The shared kit was
-`243a7f4e4a1d802670a5996f8b933bb875595ead`,
-`rustc 1.99.0 (b940084d7)`, and every counter row reported `100.00%` on
+`fcc8b97becbd92025af64ce5acb553a8cbf09b818eb4b90e4498e147c957c2a7`,
+`rustc 1.93.1 (01f6ddf75)`, and every counter row reported `100.00%` on
 `cpu_core` with `cpu_atom` `<not counted>`. Ratios below are medians of pairs
-1 through 5, with Hirsel divided by `ppp`.
+0 through 5, with Hirsel divided by `ppp`.
 
 | Row | Units | H/Peer instructions | H/Peer cycles | H/Peer branch misses | H/Peer kernel ns |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `v2-parse-min` | 32,768 | 15.024x | 16.584x | 0.385x | 16.109x |
-| `v2-parse-heavy` | 32,768 | 5.530x | 2.541x | 2.175x | 2.518x |
-| `v2-encode` | 131,072 | 3.989x | 3.029x | 3.596x | 3.012x |
-| `v1-parse` | 131,072 | 1.748x | 2.031x | 1.496x | 2.039x |
-| `v1-encode` | 131,072 | 0.750x | 0.631x | 0.860x | 0.849x |
+| `v2-parse-min` | 32,768 | 5.303x | 6.403x | 1.580x | 6.465x |
+| `v2-parse-heavy` | 32,768 | 0.512x | 0.207x | 0.004x | 0.207x |
+| `v2-encode` | 131,072 | 0.938x | 0.407x | 0.955x | 0.408x |
+| `v1-parse` | 131,072 | 1.596x | 2.005x | 1.506x | 2.006x |
+| `v1-encode` | 131,072 | 0.720x | 0.858x | 0.895x | 0.859x |
 
 `hirsel prof exec --pmu instructions` on the evidence twin, with a 64-pass
 profile mode, attributed the binary rows to `parse_v2` and its endpoint helper,
@@ -71,13 +71,13 @@ disassembly reproduced two existing open veins. `parse_tlvs` materializes the
 extending `unchanged-view-copied-back`. Both veins already have registered
 probes in `tools/perf/mine/defect_probes.hirsel`. No new vein or probe was
 isolated. The remaining heavy-row cost is dominated by the package's typed TLV
-construction, UTF conversion, list allocation and SHA-256 oracle accounting,
-rather than a distinct compiler pattern.
+construction, UTF conversion and list allocation, rather than a distinct
+compiler pattern.
 
 ## Package
 
 `package/proxy.hpkg` is `hirsel.ai/proxy@1` packed from net_proto revision
-`71297b52da0f07a749031667e2e26a160a32f312`. It has `min_hirsel: 0.5.0` and only
+`97d9a75e85e566a4e123980ca09113e91b0c0433`. It has `min_hirsel: 0.5.0` and only
 the `std@1` toolchain dependency, so no 0.7.0 package is placed in `core/vendor`.
 `hirsel/laws.hirsel` declares the package test used by the portable package-law
 gate.
