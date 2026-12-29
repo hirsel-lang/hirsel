@@ -7,7 +7,7 @@ builds both drivers and verifies the full corpus before any row runs.
 The Hirsel driver calls `media_container.ogg` (`read`, `header`, `next`,
 `open_stream`, `demux`, `write_page`) from
 [hirsel-lang/realtime](https://github.com/hirsel-lang/realtime) at
-`95266d1efeef2225556932c1f76eb533d7cdffd9`, held in [vendor](vendor/).
+`0230aed48ec072d87e9a51a63ba1120048038291`, held in [vendor](vendor/).
 [The peer](peer.c) calls `ogg_sync_pageseek`, `ogg_sync_pageout`,
 `ogg_stream_pagein`, `ogg_stream_packetout`, `ogg_stream_packetin`,
 `ogg_stream_pageout`, `ogg_stream_flush` and `ogg_page_*` from
@@ -79,48 +79,47 @@ make -C "$out" -f "$PWD/Makefile" CPU="$CPU" measure
 ```
 
 [Raw ABAB pairs](measurements.tsv) were collected on 2026-12-29 on bazelbox-03,
-an i9-13900, physical P-core CPU 0, Linux 7.0.0-22-generic, perf 7.0.14, with
+an i9-13900, physical P-core CPU 14, Linux 7.0.0-22-generic, perf 7.0.14, with
 Hirsel kit `243a7f4e4a1d802670a5996f8b933bb875595ead` and clang 21.1.8. Pair 0
 warmed up; even pairs ran Hirsel first and odd pairs ran libogg first. The
 table shows medians across pairs 1–5. `cpu_core` counters ran 100.00% of the
-window and `cpu_atom` stayed `<not counted>`. The host was shared during the
-run: instruction and branch counts are deterministic, while cycles varied by up
-to 20% and kernel wall time by up to 145% within a row, so read cycles and wall
-time as indicative.
+window and `cpu_atom` stayed `<not counted>`. Cycles varied by up to 1.3% within
+a row, except Hirsel's `demux-large` and `mux` (7%).
 
-| Row | Engine | Instructions | Cycles | Branches | Branch misses | Kernel ns |
-|---|---|---:|---:|---:|---:|---:|
-| scan | Hirsel | 396,387,119 | 134,969,635 | 22,634,937 | 54,183 | 42,310,774 |
-| scan | libogg | 221,127,315 | 136,144,211 | 9,008,523 | 49,942 | 44,371,520 |
-| demux-small | Hirsel | 238,675,894 | 92,719,027 | 20,770,268 | 399,435 | 29,617,460 |
-| demux-small | libogg | 140,155,159 | 84,733,848 | 11,136,454 | 324,678 | 27,656,831 |
-| demux-large | Hirsel | 364,560,438 | 136,228,620 | 22,328,763 | 35,952 | 41,021,985 |
-| demux-large | libogg | 199,891,609 | 155,010,617 | 8,729,705 | 33,791 | 64,441,870 |
-| mux | Hirsel | 458,177,187 | 189,976,475 | 34,801,039 | 214,962 | 120,374,488 |
-| mux | libogg | 245,084,007 | 196,561,163 | 14,151,546 | 157,680 | 116,566,633 |
+| Row | Engine | Instructions | Cycles | Branches | Branch misses | Kernel ns | Cycles / libogg |
+|---|---|---:|---:|---:|---:|---:|---:|
+| scan | Hirsel | 122,507,176 | 40,468,978 | 8,271,099 | 63,344 | 11,213,518 | 0.300 |
+| scan | libogg | 221,127,312 | 134,868,527 | 9,008,520 | 49,124 | 36,770,881 | 1.000 |
+| demux-small | Hirsel | 127,620,206 | 42,985,821 | 14,790,864 | 423,546 | 13,674,267 | 0.569 |
+| demux-small | libogg | 140,156,470 | 75,480,351 | 11,136,729 | 311,707 | 22,647,488 | 1.000 |
+| demux-large | Hirsel | 118,444,421 | 53,159,196 | 9,459,780 | 36,276 | 15,414,605 | 0.356 |
+| demux-large | libogg | 199,891,607 | 149,169,638 | 8,729,703 | 33,349 | 54,326,091 | 1.000 |
+| mux | Hirsel | 187,945,496 | 77,732,162 | 20,972,032 | 198,517 | 23,467,279 | 0.440 |
+| mux | libogg | 245,084,027 | 176,527,357 | 14,151,544 | 137,410 | 63,151,833 | 1.000 |
+
+`media_container` at `95266d1e` looked 16 bytes up in tables per step and took
+0.99× (`scan`), 1.09× (`demux-small`), 0.88× (`demux-large`) and 0.97× (`mux`)
+of libogg's cycles in the first recorded run. The current version folds pages
+64 bytes at a time with carry-less multiplication, so both engines compute the
+same checksum with different methods: libogg 1.3.6 has only the table method.
+The fold needs PCLMULQDQ, which `x86-64-v3` does not include; libogg does not use it.
 
 ## Compiler findings
 
-`media_container/ogg.hirsel:crc_bytes` accounted for **95.9%** of sampled
-cycles on `scan`, **68.9%** on `demux-small`, **77.4%** on `demux-large` and
-**68.5%** on `mux` (AVX2 `memcpy` took 14.8% on `demux-large` and 16.6% on
-`mux`). Hirsel executes 1.70x–1.87x more instructions and 1.87x–2.56x more
-branches than libogg despite using slicing-by-16 vs libogg's slicing-by-8
-because of two compiler gaps inside `crc_bytes`:
+In a local profile, `media_container/ogg.hirsel:crc_from` takes about 91% of
+`scan` cycles, 43% of `demux-small`, 49% of `demux-large` and 35% of `mux`. Its
+helper `crc_block` takes another 21% of `demux-small`, where short pages leave
+more bytes to the tables. `memcpy` takes about 38% of `demux-large` and 31% of
+`mux`.
 
-* **Subrange word-load and subtraction checks in `while hi - at >= 16`**:
-  `crc_bytes` emits a loop-invariant `len < 8` check, two per-step bounds
-  checks (`at <= len - 8` and `at + 8 <= len - 8`) and a checked-subtraction
-  underflow branch (`hi - at`) on every 16-byte iteration — 5 branches per
-  iteration instead of 1. Recorded as another origin of
+* **Vector sums moved through integer registers and the stack**: in the loop
+  `while to - at >= 64`, each sum's halves go to integer registers and back for
+  every `simd.clmul`, and the products and reversed input are stored on the
+  stack. A repro takes 2.7 times the cycles of gcc's code. Recorded as
+  [x64-carryless-lanes-spilled](../../../mine/veins/x64-carryless-lanes-spilled/).
+* **Range tests on every load**: the same loop tests each of its four loads
+  although its condition covers them. Recorded as an origin of
   [subrange-word-loop-check](../../../mine/veins/subrange-word-loop-check/).
-* **Unfolded indexed `u32` table loads into `xor`**: each of the 15
-  `^ CRC[offset + ((word >> shift) & 255)]` lookups in `crc_bytes` emits a
-  separate 32-bit load into a register followed by a 64-bit register `xor`
-  (`mov disp(%base,%idx,4), %reg32; xor %reg64, %acc64`) instead of folding the
-  indexed load directly into `xor disp(%base,%idx,4), %acc32`, plus
-  `mov + shr + movzbl` per byte instead of high-byte extraction. Recorded as
-  new open vein [x64-xor-table-load](../../../mine/veins/x64-xor-table-load/).
-* **Secondary detail**: on `--target-cpu x86-64-v3`, `list.word_be` emits
-  `mov + mov + bswap` instead of `movbe` (2 loads per 16 bytes, ~2% of `scan`
-  instructions; not broken out into a separate vein).
+* **Table loads not folded into `xor`**: each of the 15 `^ CRC[...]` lookups in
+  `crc_block` loads into a register before the `xor`. Recorded as
+  [x64-xor-table-load](../../../mine/veins/x64-xor-table-load/).
