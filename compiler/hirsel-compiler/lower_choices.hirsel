@@ -780,6 +780,177 @@ fn fork_settles(b: ir.Body, f: PrFlow, idom: List[u64], t: u64, y: u64, n: u64) 
     }
 }
 
+// A plain one-word payload gives two word comparisons and their conjunction.
+// Only the comparison results disappear. Both operands have already been evaluated.
+fn equality_pair(b: ir.Body, k: u64) -> Option[ir.ValueId] {
+    let ir.Binary(op: ir.BitAnd, left: a, right: d, result: v, fail: None, ..) = b.insts[k] else {
+        return None
+    }
+    let ir.Compare(op: ir.Eq, ty: ir.U64, result: x, ..) = b.insts[k - 2] else {
+        return None
+    }
+    let ir.Compare(op: ir.Eq, ty: ir.U64, result: y, ..) = b.insts[k - 1] else {
+        return None
+    }
+    if a == x && d == y {
+        Some(v)
+    } else {
+        None
+    }
+}
+
+// For a value result, test the two differences for zero together. An immediately
+// negated equality can test the differences for nonzero directly.
+fn emit_word_equality(b: ir.Body, u: ForkNames, k: u64, end: u64, mut w: ir.Body) -> u64 {
+    for i in k - 2 .. k {
+        let ir.Compare(result: v, left: x, right: y, ..) = b.insts[i] else {
+            fail("missing word comparison")
+        }
+        fuse_push_inst(mut w, word_op(ir.BitXor, v, x, y), b.origins[i], true)
+    }
+    let ir.Binary(result: v, left: a, right: d, ..) = b.insts[k] else {
+        fail("missing conjunction")
+    }
+    let origin = b.origins[k]
+    let diff = fresh_value(mut w)
+    fuse_push_inst(mut w, word_op(ir.BitOr, diff, a, d), origin, true)
+    if k + 2 < end && u.uses[ir.value_name(v)] == 1 {
+        if let (
+            ir.Const(bits: 0, result: zero),
+            ir.Compare(op: ir.Eq, left: x, right: y, result: r, ..),
+        ) = (b.insts[k + 1], b.insts[k + 2]) && x == v && y == zero {
+            fuse_push_inst(mut w, b.insts[k + 1], b.origins[k + 1], true)
+            fuse_push_inst(
+                mut w,
+                ir.Compare(op: ir.Ne, ty: ir.U64, result: r, left: diff, right: zero),
+                b.origins[k + 2],
+                true,
+            )
+            return k + 3
+        }
+    }
+    let zero = fresh_value(mut w)
+    fuse_push_inst(mut w, ir.Const(result: zero, bits: 0), origin, true)
+    fuse_push_inst(
+        mut w,
+        ir.Compare(op: ir.Eq, ty: ir.U64, result: v, left: diff, right: zero),
+        origin,
+        true,
+    )
+    k + 1
+}
+
+// A constant tag often matches. Try the variable payload first, so that a
+// mismatch usually takes a single branch, even for an unpredictable tag.
+fn payload_first(b: ir.Body, u: ForkNames, k: u64) -> bool {
+    let ir.Compare(left: tag, right: key, ..) = b.insts[k - 2] else {
+        return false
+    }
+    let ir.Compare(left: x, right: y, ..) = b.insts[k - 1] else {
+        return false
+    }
+    let read = u.def[ir.value_name(tag)]
+    if read == PR_NONE {
+        return false
+    }
+    let ir.Read(..) = b.insts[read] else {
+        return false
+    }
+    option.is_some(word_const(b, u.def, key))
+        && option.is_none(word_const(b, u.def, x))
+        && option.is_none(word_const(b, u.def, y))
+}
+
+// A choice of zero or a constant often feeds one wrapping update. Pass the
+// updated word across the join instead. Each path still computes its base
+// exactly once, and the zero path no longer needs a boolean or an addition.
+fn choice_update(mut w: ir.Body, f: PrFlow, u: ForkNames, yes: u64, no: u64) -> bool {
+    let hit = w.blocks[yes]
+    let miss = w.blocks[no]
+    if hit.insts.len != 1 || miss.insts.len != 1 || hit.params.len != 0 || miss.params.len != 0 {
+        return false
+    }
+    let (ir.Jump(y), ir.Jump(n)) = (hit.term, miss.term) else {
+        return false
+    }
+    let a = w.edges[int.widen(y.id)]
+    let d = w.edges[int.widen(n.id)]
+    let j: u64 = int.widen(a.target.id)
+    if j == 0
+        || a.target != d.target
+        || f.exc[j]
+        || list.len(f.preds[j]) != 2
+        || a.args.len != 1
+        || d.args.len != 1 {
+        return false
+    }
+    let join = w.blocks[j]
+    if join.insts.len != 2 || join.params.len != 1 {
+        return false
+    }
+    let h: u64 = int.widen(hit.insts.start)
+    let m: u64 = int.widen(miss.insts.start)
+    let ir.Const(result: delta, ..) = w.insts[h] else {
+        return false
+    }
+    let ir.Const(result: zero, bits: 0) = w.insts[m] else {
+        return false
+    }
+    if w.pool[int.widen(a.args.start)] != delta
+        || w.pool[int.widen(d.args.start)] != zero
+        || u.uses[ir.value_name(zero)] != 1
+        || u.uses[ir.value_name(delta)] != 1 {
+        return false
+    }
+    let k: u64 = int.widen(join.insts.start)
+    let ir.Binary(
+        op: op,
+        ty: ir.I64,
+        result: base,
+        left: l,
+        right: r,
+        fail: None,
+    ) = w.insts[k] else {
+        return false
+    }
+    let ir.Binary(
+        op: ir.Add,
+        ty: ir.I64,
+        result: sum,
+        left: x,
+        right: bit,
+        fail: None,
+    ) = w.insts[k + 1] else {
+        return false
+    }
+    if (op != ir.Mul && op != ir.Add && op != ir.Sub && op != ir.BitXor)
+        || base != x
+        || bit != ir.param(w, j, 0)
+        || u.uses[ir.value_name(base)] != 1
+        || u.uses[ir.value_name(bit)] != 1 {
+        return false
+    }
+    w.insts[m] = w.insts[k]
+    w.origins[m] = w.origins[k]
+    let start = list.len(w.insts)
+    let origin = w.origins[k]
+    let added = w.origins[k + 1]
+    let constant = w.insts[h]
+    let at = w.origins[h]
+    fuse_push_inst(mut w, word_op(op, zero, l, r), origin, true)
+    fuse_push_inst(mut w, constant, at, true)
+    fuse_push_inst(mut w, word_op(ir.Add, bit, zero, delta), added, true)
+    w.blocks[yes].insts = pk_range(start, list.len(w.insts))
+    w.blocks[j].insts.len = 0
+    let params = pk_pool(mut w, [sum])
+    let on_hit = pk_pool(mut w, [bit])
+    let on_miss = pk_pool(mut w, [base])
+    w.blocks[j].params = params
+    w.edges[int.widen(y.id)].args = on_hit
+    w.edges[int.widen(n.id)].args = on_miss
+    true
+}
+
 // The test each instruction of block `t` runs before, `FORK_NO` for one that joined tests. A
 // pure word that only a later test reads waits for that test.
 fn fork_places(
@@ -788,6 +959,7 @@ fn fork_places(
     t: u64,
     tests: List[ForkTest],
     joins: List[u64],
+    defer_tag: bool,
 ) -> List[u64] {
     let r = b.blocks[t].insts
     let start: u64 = int.widen(r.start)
@@ -800,6 +972,7 @@ fn fork_places(
     let mut used: List[u64] = ir.empty_list()
     let mut made: List[u64] = ir.empty_list()
     let mut k = ir.end(r)
+    let mut reads_can_wait = defer_tag
     while k > start {
         k -= 1
         if place[k - start] == FORK_NO {
@@ -814,10 +987,15 @@ fn fork_places(
                 at = i
             }
         }
-        if at == 0
-            && list.len(made) == 1
-            && u.uses[made[0]] == 1
-            && guard_pure_head_inst(b.insts[k]) {
+        let pure = guard_pure_head_inst(b.insts[k])
+        if reads_can_wait && !pure {
+            reads_can_wait = if let ir.Read(..) | ir.Place(fail: None, ..) = b.insts[k] {
+                true
+            } else {
+                false
+            }
+        }
+        if at == 0 && list.len(made) == 1 && u.uses[made[0]] == 1 && (pure || reads_can_wait) {
             for (name, i) in waits {
                 if name == made[0] {
                     at = i
@@ -876,30 +1054,26 @@ fn fork_edge(mut w: ir.Body, mut way: ForkWay) -> ir.EdgeId {
     fresh_edge(mut w, to, ir.empty_list())
 }
 
-/// `b` with a jump on each comparison of a joined condition whose branch rarely changes its
-/// way, so none becomes a word and one that settles the branch skips the rest.
+/// Branch from comparison flags when an early exit is likely. For a pair of
+/// equalities needed as a value, materialize just the final answer.
 pkg fn short_circuits(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     let mut joined: List[u64] = ir.empty_list()
+    let mut pairs: List[(u64, u64)] = ir.empty_list()
     for t in 0u64 .. list.len(b.blocks) {
-        let ir.Branch(condition: v, ..) = b.blocks[t].term else {
-            continue
-        }
         let r = b.blocks[t].insts
-        let mut k = ir.end(r)
-        while k > int.widen(r.start) + 2 {
-            k -= 1
-            if let ir.Binary(
-                op: ir.BitAnd | ir.BitOr,
-                result: x,
-                fail: None,
-                ..,
-            ) = b.insts[k] && x == v {
+        for k in int.widen(r.start) + 2 .. ir.end(r) {
+            let ir.Binary(op: ir.BitAnd | ir.BitOr, result: x, fail: None, ..) = b.insts[k] else {
+                continue
+            }
+            if let ir.Branch(condition: v, ..) = b.blocks[t].term && x == v {
                 ir.push(mut joined, t)
-                break
+            }
+            if option.is_some(equality_pair(b, k)) {
+                ir.push(mut pairs, (t, k))
             }
         }
     }
-    if list.is_empty(joined) || !know_flow(b, mut known) {
+    if list.is_empty(joined) && list.is_empty(pairs) || !know_flow(b, mut known) {
         return None
     }
     let Some(f) = view known.flow else {
@@ -913,7 +1087,10 @@ pkg fn short_circuits(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     ir.fill(mut u.def, ir.names(b), PR_NONE)
     for t in joined {
         for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
-            if let ir.Binary(result: r, ..) | ir.Compare(result: r, ..) = b.insts[k] {
+            if let ir.Binary(result: r, ..)
+                | ir.Compare(result: r, ..)
+                | ir.Read(result: r, ..)
+                | ir.Const(result: r, ..) = b.insts[k] {
                 u.def[ir.value_name(r)] = k
             }
         }
@@ -924,6 +1101,8 @@ pkg fn short_circuits(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     }
     let mut found: List[bool] = ir.empty_list()
     ir.fill(mut found, list.len(b.blocks), false)
+    let mut flip: List[bool] = ir.empty_list()
+    ir.fill(mut flip, list.len(b.blocks), false)
     let mut any = false
     for t in joined {
         let ir.Branch(condition: v, yes: y, no: n) = b.blocks[t].term else {
@@ -931,10 +1110,26 @@ pkg fn short_circuits(b: ir.Body, mut known: Known) -> Option[ir.Body] {
         }
         let yes: u64 = int.widen(b.edges[int.widen(y.id)].target.id)
         let no: u64 = int.widen(b.edges[int.widen(n.id)].target.id)
-        if f.reach[t]
-            && fork_leaves(b, u, t, v, FORK_DEPTH) != 0
-            && fork_settles(b, f, idom, t, yes, no) {
+        if !f.reach[t] || fork_leaves(b, u, t, v, FORK_DEPTH) == 0 {
+            continue
+        }
+        let k = u.def[ir.value_name(v)]
+        flip[t] = yes != no && equality_pair(b, k) == Some(v) && payload_first(b, u, k)
+        if flip[t] || fork_settles(b, f, idom, t, yes, no) {
             found[t] = true
+            any = true
+        }
+    }
+    let mut combine: List[bool] = ir.empty_list()
+    for (t, k) in pairs {
+        if !found[t]
+            && f.reach[t]
+            && u.uses[word_result(b, b.insts[k - 2])] == 1
+            && u.uses[word_result(b, b.insts[k - 1])] == 1 {
+            if list.is_empty(combine) {
+                ir.fill(mut combine, list.len(b.insts), false)
+            }
+            combine[k - 2] = true
             any = true
         }
     }
@@ -951,9 +1146,15 @@ pkg fn short_circuits(b: ir.Body, mut known: Known) -> Option[ir.Body] {
         let from: u64 = int.widen(r.start)
         let start = list.len(w.insts)
         if !found[t] {
-            for k in from .. ir.end(r) {
-                ir.push(mut w.insts, b.insts[k])
-                ir.push(mut w.origins, b.origins[k])
+            let mut k = from
+            while k < ir.end(r) {
+                if !list.is_empty(combine) && combine[k] {
+                    k = emit_word_equality(b, u, k + 2, ir.end(r), mut w)
+                } else {
+                    ir.push(mut w.insts, b.insts[k])
+                    ir.push(mut w.origins, b.origins[k])
+                    k += 1
+                }
             }
             w.blocks[t].insts = pk_range(start, list.len(w.insts))
             continue
@@ -964,7 +1165,12 @@ pkg fn short_circuits(b: ir.Body, mut known: Known) -> Option[ir.Body] {
         let mut tests: List[ForkTest] = ir.empty_list()
         let mut joins: List[u64] = ir.empty_list()
         fork_tests(b, u, t, v, FORK_YES, FORK_NO, mut tests, mut joins)
-        let place = fork_places(b, u, t, tests, joins)
+        if flip[t] {
+            let first = tests[0].inst
+            tests[0].inst = tests[1].inst
+            tests[1].inst = first
+        }
+        let place = fork_places(b, u, t, tests, joins, flip[t])
         let mut yes = fork_way(mut w, y, tests, FORK_YES)
         let mut no = fork_way(mut w, n, tests, FORK_NO)
         // Test `i` past the first gets block `base + i`.
@@ -1026,6 +1232,21 @@ pkg fn short_circuits(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     for k in added {
         ir.push(mut w.insts, b.insts[k])
         ir.push(mut w.origins, b.origins[k])
+    }
+    let mut updated = false
+    for t in joined {
+        if !flip[t] {
+            continue
+        }
+        let ir.Branch(yes: y, no: n, ..) = b.blocks[t].term else {
+            continue
+        }
+        if choice_update(mut w, f, u, lane_target(b, y), lane_target(b, n)) {
+            updated = true
+        }
+    }
+    if updated {
+        return Some(keep_reached(w, reached_blocks(w)))
     }
     Some(w)
 }
