@@ -113,11 +113,20 @@ fn ready_id(line: String, previous: String) -> Result[String, String] {
     Ok(clone(id))
 }
 
+fn children(h: Host, pid: u64) -> Result[List[u64], String] waits {
+    let kids = words(load(h.proc, "\(pid)/task/\(pid)/children")?)
+    let mut pids: List[u64] = []
+    for kid in kids {
+        list.push(mut pids, unsigned(kid)?)
+    }
+    Ok(take pids)
+}
+
 // Zero stands for a process with no child or several.
 fn only_child(h: Host, pid: u64) -> Result[u64, String] waits {
-    let kids = words(load(h.proc, "\(pid)/task/\(pid)/children")?)
+    let kids = children(h, pid)?
     if list.len(kids) == 1 {
-        unsigned(kids[0])
+        Ok(kids[0])
     } else {
         Ok(0)
     }
@@ -125,32 +134,85 @@ fn only_child(h: Host, pid: u64) -> Result[u64, String] waits {
 
 // The launcher runs the Place from a memfd, so its image is known by digest.
 fn place_pid(h: Host, name: String) -> Result[u64, String] waits {
-    let members = load(h.group, "place-\(name)/cgroup.procs")?
-    let mut at = 0u64
-    let mut pids: List[u64] = []
-    while let Some((line, next)) = string.next_line(members, at) {
-        at = next
-        list.push(mut pids, unsigned(line)?)
+    let pids = cgroup_pids(h, "place-\(name)")?
+    if list.len(pids) != 2 {
+        return Error("expected a launcher and Place in \(name), found \(list.len(pids)) processes")
     }
-    if list.len(pids) != 3 {
-        return Error(
-            "expected an Exec helper, launcher and Place in \(name), found \(list.len(pids)) processes",
-        )
-    }
+    let helpers = cgroup_pids(h, "supervisor")?
     for launcher in pids {
         let place = only_child(h, launcher)?
         if !list.contains(pids, place) {
             continue
         }
-        for helper in pids {
-            if only_child(h, helper)? == launcher
-                && invoke(h, "readlink", ["--", "/proc/\(launcher)/exe"])? == "\(h.paths[2])/hirsel"
-                && binary_pin(h, "/proc/\(place)/exe")? == binary_pin(h, h.paths[3])? {
-                return Ok(place)
-            }
+        let helper = parent_pid(load(h.proc, "\(launcher)/stat")?)?
+        if list.contains(helpers, helper)
+            && parent_pid(load(h.proc, "\(helper)/stat")?)? == h.pid
+            && only_child(h, helper)? == launcher
+            && invoke(h, "readlink", ["--", "/proc/\(launcher)/exe"])? == "\(h.paths[2])/hirsel"
+            && binary_pin(h, "/proc/\(place)/exe")? == binary_pin(h, h.paths[3])? {
+            return Ok(place)
         }
     }
     Error("launcher child identity mismatch")
+}
+
+fn restore_supervisor(h: Host, group: String) -> Result[(), String] waits {
+    let mut failure = control(h.group, "supervisor/cgroup.procs", "\(h.pid)")
+    let members = cgroup_pids(h, group)?
+    for pid in members {
+        if pid == h.pid {
+            continue
+        }
+        if let Ok(stat) = load(h.proc, "\(pid)/stat") {
+            if parent_pid(stat) == Ok(h.pid) {
+                let moved = control(h.group, "supervisor/cgroup.procs", "\(pid)")
+                if result.is_ok(failure) {
+                    failure = moved
+                }
+            }
+        }
+    }
+    failure
+}
+
+// Standalone Linux Exec pools idle helper processes across spawns. Migrate
+// the supervisor and every idle helper into the Place cgroup around spawn so
+// the launcher and Place start charged to it, then return the supervisor and
+// every Exec helper to the supervisor cgroup.
+fn spawn_in_place(h: Host, name: String, launch: Launch) -> Result[Spawned, String] waits {
+    let group = "place-\(name)"
+    let existing = cgroup_pids(h, group)?
+    if list.len(existing) != 0 {
+        return Error(
+            "expected \(group) to be empty before launch, found \(list.len(existing)) processes",
+        )
+    }
+    let mut to_move: List[u64] = [h.pid]
+    for pid in cgroup_pids(h, "supervisor")? {
+        if pid != h.pid
+            && parent_pid(load(h.proc, "\(pid)/stat")?)? == h.pid
+            && list.len(children(h, pid)?) == 0 {
+            list.push(mut to_move, pid)
+        }
+    }
+    let mut setup: Result[(), String] = Ok(())
+    for pid in to_move {
+        if let Error(why) = control(h.group, "\(group)/cgroup.procs", "\(pid)") {
+            setup = Error(clone(why))
+            break
+        }
+    }
+    if let Error(why) = setup {
+        let _ = restore_supervisor(h, group)
+        return Error(clone(why))
+    }
+    let spawned = exec.spawn(h.tools, launch)
+    let restored = restore_supervisor(h, group)
+    restored?
+    match take spawned {
+        Ok(take child) => Ok(take child),
+        Error(_) => Error("cannot launch Place"),
+    }
 }
 
 fn open_place(h: Host, mut p: Place) -> Result[(), String] waits {
@@ -179,12 +241,12 @@ fn open_place(h: Host, mut p: Place) -> Result[(), String] waits {
         },
         io: Streams(stdin: Piped, stdout: Piped, stderr: Piped),
     )
-    control(h.group, "place-\(p.name)/cgroup.procs", "\(h.pid)")?
-    let spawned = exec.spawn(h.tools, launch)
-    control(h.group, "supervisor/cgroup.procs", "\(h.pid)")?
-    let Ok(
-        Spawned(take child, Some(take input), Some(take output), Some(take errors)),
-    ) = take spawned else {
+    let Spawned(
+        take child,
+        Some(take input),
+        Some(take output),
+        Some(take errors),
+    ) = spawn_in_place(h, p.name, launch)? else {
         return Error("cannot launch Place")
     }
     let worker = task.spawn(h.tasks, bytes 65536, take errors, take stderr1, log_errors)
@@ -208,6 +270,8 @@ fn open_place(h: Host, mut p: Place) -> Result[(), String] waits {
 
 fn close_writer(take input: WriteHalf) {}
 
+fn close_proc(take _child: Proc) {}
+
 fn reap(h: Host, mut p: Place, expected: u8) -> Result[(), String] waits {
     let Some(
         Pipe(child: take child, input: take input, errors: take errors, ..),
@@ -217,8 +281,13 @@ fn reap(h: Host, mut p: Place, expected: u8) -> Result[(), String] waits {
     let mut process1 = take child
     close_writer(take input)
     let code = exec.wait(mut process1, deadline(h.clock)) ?=> |_| "Place failed to stop"
+    close_proc(take process1)
     let Ok(Ok(())) = task.join(take errors) else {
         return Error("Place log failed")
+    }
+    let left = cgroup_pids(h, "place-\(p.name)")?
+    if list.len(left) != 0 {
+        return Error("Place \(p.name) left \(list.len(left)) processes in its cgroup")
     }
     let Exited(status) = code else {
         return Error("launcher was signalled")
