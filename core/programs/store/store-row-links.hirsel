@@ -27,6 +27,9 @@ fn remember_points(
     if list.len(points) == 0 {
         return Ok(())
     }
+    if let Some(_) = pages.get_page_row(links.points, key) {
+        return Error(MigrationFault)
+    }
     let mut sorted = take points
     list.sort(mut sorted, list.compare_bytes)
     let mut distinct: List[Bytes] = list.with_capacity(list.len(sorted))
@@ -39,12 +42,13 @@ fn remember_points(
     let codec: std.codec.Codec[List[Bytes]] = std.codec.of_list()
     let mut encoded: Bytes = list.new()
     std.codec.encode(codec, mut encoded, distinct) ?=> |_| Limit(Value)
-    let mut needed = int.saturating_add(links.charged, txn.entry(key, encoded))
+    let mut needed = int.checked_add(links.charged, txn.entry(key, encoded)) ?=> |_| Limit(Value)
     let member_charge = capture.stored_row_charge(list.len(key), 0)
     for point in distinct {
-        needed = int.saturating_add(needed, member_charge)
+        needed = int.checked_add(needed, member_charge) ?=> |_| Limit(Value)
         if !map.contains(links.sources, point) {
-            needed = int.saturating_add(needed, capture.stored_row_charge(list.len(point), 0))
+            needed = int.checked_add(needed, capture.stored_row_charge(list.len(point), 0))
+                ?=> |_| Limit(Value)
         }
     }
     catalog.over_ceiling(needed, room)?
@@ -63,30 +67,41 @@ fn remember_points(
 
 // Return the points whose last source disappeared, so a seed can retract them.
 fn forget_links(mut links: RowLinks, key: Bytes) -> Result[List[Bytes], Error] {
-    let points = {
-        let Some(raw) = pages.get_page_row(links.points, key) else {
-            return Ok(list.new())
-        }
-        links.charged -= txn.entry(key, raw)
-        let codec: std.codec.Codec[List[Bytes]] = std.codec.of_list()
-        catalog.decoded(std.codec.decode(codec, raw))?
+    let Some(raw) = pages.get_page_row(links.points, key) else {
+        return Ok(list.new())
     }
-    let _ = pages.remove_page_row(mut links.points, key, 1, mut links.next_stamp)?
+    let codec: std.codec.Codec[List[Bytes]] = std.codec.of_list()
+    let points = catalog.decoded(std.codec.decode(codec, raw))?
+    let mut left = int.checked_sub(links.charged, txn.entry(key, raw)) ?=> |_| MigrationFault
+    let member_charge = capture.stored_row_charge(list.len(key), 0)
+    for point in points {
+        let Some(members) = map.get(links.sources, point) else {
+            return Error(MigrationFault)
+        }
+        left = int.checked_sub(left, member_charge) ?=> |_| MigrationFault
+        if page_layout.totals(members.root).0 == 1 {
+            left = int.checked_sub(left, capture.stored_row_charge(list.len(point), 0))
+                ?=> |_| MigrationFault
+        }
+    }
+    if !pages.remove_page_row(mut links.points, key, 1, mut links.next_stamp)? {
+        return Error(MigrationFault)
+    }
     let mut gone: List[Bytes] = list.new()
     for take point in take points {
         let Some(take tree) = map.remove(mut links.sources, point) else {
-            continue
+            return Error(MigrationFault)
         }
         let mut members = take tree
-        let _ = pages.remove_page_row(mut members, key, 1, mut links.next_stamp)?
-        let (remaining, _) = page_layout.totals(members.root)
-        links.charged -= capture.stored_row_charge(list.len(key), 0)
-        if remaining == 0 {
-            links.charged -= capture.stored_row_charge(list.len(point), 0)
+        if !pages.remove_page_row(mut members, key, 1, mut links.next_stamp)? {
+            return Error(MigrationFault)
+        }
+        if page_layout.totals(members.root).0 == 0 {
             list.push(mut gone, take point)
         } else {
             map.insert(mut links.sources, take point, take members)
         }
     }
+    links.charged = left
     Ok(take gone)
 }

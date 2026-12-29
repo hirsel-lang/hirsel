@@ -2093,8 +2093,10 @@ fn bulk_stream() -> Result[(), ()] {
             let mut whole_next = 100u64
             let whole = result.unwrap(page_layout.bulk(rows, Unprefixed, inline, mut whole_next))
             let mut tree = result.unwrap(page_layout.bulk_tree(Unprefixed, inline, 100))
+            assert(page_layout.bulk_last_value(tree) == None)
             for row in rows {
                 result.unwrap(page_layout.bulk_push(mut tree, row.key, row.value, row.charge))
+                assert(page_layout.bulk_last_value(tree) == Some(view row.value))
             }
             let mut stream_next = 100u64
             let streamed = result.unwrap(page_layout.finish_bulk(take tree, mut stream_next))
@@ -4226,5 +4228,234 @@ fn direct_overwrite_tree_byte_parity() -> Result[(), ()] {
             mut neg_charge,
         ),
     )
+    Ok(())
+}
+
+@test
+fn collection_descriptor_compression_domain() -> Result[(), ()] {
+    let mut raw = filled_bytes(63, 0)
+    raw[7 + 52] = 1
+    for tag in 0u64 .. 256 {
+        raw[7 + 54] = int.truncate(tag)
+        let fixed = page_descriptor.fields(raw, 7, 56)
+        let whole = page_descriptor.collection_descriptor(list.slice(raw, 7, 63))
+        if tag < 2 {
+            assert(result.unwrap(fixed).compress == (tag == 0))
+            assert(result.unwrap(whole).compress == (tag == 0))
+        } else {
+            let (Error(UnsupportedPage), Error(UnsupportedPage)) = (fixed, whole) else {
+                fail("reserved compression byte decoded as a policy")
+            }
+        }
+    }
+    Ok(())
+}
+
+@test
+fn tiered_install_checks_located_page_bounds() -> Result[(), page_layout.Error] {
+    let key = b"\0\0\0\x01"
+    let mut next = 1u64
+    let mut child = page_layout.empty(0, 0, Collection)
+    page_layout.insert(mut child, b"k", b"v", None, 1024, 1, mut next)?
+    let mut desc = filled_bytes(56, 0)
+    page_layout.put_ptr(
+        mut desc,
+        0,
+        page_layout.unlocated(page_layout.stamp(page_layout.image_of(child))),
+    )
+    let (rows, charge) = page_layout.totals(child)
+    list.set_word_le(mut desc, 36, rows)
+    list.set_word_le(mut desc, 44, charge)
+    desc[52] = 1
+    desc[53] = 1
+    let mut root = page_layout.empty(0, 0, CollectionMap)
+    page_layout.insert(mut root, key, desc, Some(take child), 1024, 1, mut next)?
+    for logical in [23u32, 24u32, 128u32, 8384u32, 8385u32, 65536u32] {
+        for wire in [0u32, 8u32, 9u32, logical - 1, logical, logical + 1] {
+            let ptr = page_layout.PagePtr(
+                pack: 1,
+                offset: 72,
+                len: logical,
+                wire,
+                checksum: 19,
+                stamp: 7,
+            )
+            let mut candidate = arc.share(root)
+            let installed = page_layout.install_tiered_root(
+                mut candidate,
+                key,
+                ColdPage(ptr),
+                mut next,
+            )
+            let (_, raw) = option.unwrap(page_layout.collection_slot(candidate, key))
+            if logical >= 24 && logical <= 8384 && wire >= 9 && wire <= logical {
+                installed?
+                assert(page_layout.decode_ptr(list.slice(raw, 0, 36))? == ptr)
+            } else {
+                let Error(MalformedPage) = installed else {
+                    fail("malformed cold pointer entered the collection map")
+                }
+                assert(raw == desc)
+            }
+        }
+    }
+    Ok(())
+}
+
+@test
+fn log_refresh_checks_exclusive_end() -> Result[(), page_layout.Error] {
+    let max = 0xffffffffffffffffu64
+    let key = b"\0\0\0\x04"
+    for remaining in 0u64 .. 4 {
+        let first = max - remaining
+        let mut desc = filled_bytes(72, 0)
+        desc[52] = 4
+        list.set_word_le(mut desc, 56, first)
+        list.set_word_le(mut desc, 64, first)
+        let mut root = page_layout.empty(0, 0, CollectionMap)
+        let mut next = 1u64
+        page_layout.insert(
+            mut root,
+            key,
+            desc,
+            Some(page_layout.empty(0, 0, Collection)),
+            1024,
+            1,
+            mut next,
+        )?
+        for i in 0u64 .. remaining + 1 {
+            let edited = page_layout.edit_collection(
+                mut root,
+                key,
+                1,
+                mut next,
+                scoped fn(
+                    mut child: Arc[page_layout.Page],
+                    mut cursor: u64,
+                ) -> Result[(), page_layout.Error] {
+                    page_layout.insert(mut child, be(first + i), b"x", None, 1024, 1, mut cursor)
+                },
+            )
+            if i == remaining {
+                let Error(MalformedPage) = edited else {
+                    fail("overflowing log end was not refused")
+                }
+            } else {
+                edited?
+            }
+            let (_, raw) = option.unwrap(page_layout.collection_slot(root, key))
+            page_descriptor.validate(raw, 0, 72)?
+            let following: u64 = list.word_le(raw, 56)
+            assert(following == first + order.min(i + 1, remaining))
+        }
+    }
+    Ok(())
+}
+
+@test
+fn remove_resolves_once_and_keeps_misses_cold() -> Result[(), page_layout.Error] {
+    let mut leaf_rows: List[page_layout.Entry] = list.new()
+    for i in 0u64 .. 3 {
+        list.push(mut leaf_rows, inline_row(be(i), filled_bytes(600, 1)))
+    }
+    let leaf = page_layout.attach(
+        page_layout.encode(leaf_rows, 0, 5, Collection)?,
+        list.new(),
+        list.new(),
+    )?
+    let ptr = page_layout.PagePtr(pack: 1, offset: 72, len: 1858, wire: 1858, checksum: 1, stamp: 5)
+    let other = page_layout.PagePtr(
+        pack: 1,
+        offset: 2000,
+        len: 128,
+        wire: 128,
+        checksum: 2,
+        stamp: 6,
+    )
+    let (rows, charge) = page_layout.totals(leaf)
+    let mut branches: List[page_layout.Entry] = list.new()
+    list.push(
+        mut branches,
+        page_layout.Entry(key: b"", cell: Child(page_layout.Branch(child: ptr, rows, charge))),
+    )
+    list.push(mut branches, branch_row(be(10), other))
+    let root = page_layout.attach_cold(page_layout.encode(branches, 1, 7, Collection)?)?
+    let empty = page_layout.empty(0, 0, Collection)
+    for probe in [3u64, 1u64] {
+        let mut draws = 0u64
+        let mut candidate = arc.share(root)
+        let mut next = 8u64
+        let removed = page_layout.remove_resolved(
+            mut candidate,
+            be(probe),
+            empty,
+            0,
+            mut next,
+            scoped fn(
+                place: page_layout.PagePtr,
+            ) -> Result[Arc[page_layout.Page], page_layout.Error] {
+                assert(place == ptr)
+                draws += 1
+                Ok(arc.share(leaf))
+            },
+        )?
+        assert(draws == 1 && removed == (probe == 1))
+        if removed {
+            assert(next == 10 && page_layout.stamp(page_layout.image_of(candidate)) == 8)
+            assert(child_stamp(candidate, 0) == 9)
+            assert(page_layout.lookup(candidate, be(1)) == None)
+            assert(page_layout.lookup(leaf, be(1)) != None)
+        } else {
+            assert(next == 8 && page_layout.stamp(page_layout.image_of(candidate)) == 7)
+            let Some(ColdPage(kept)) = page_layout.child_slot(candidate, 0) else {
+                fail("a miss materialized the cold edge")
+            }
+            assert(kept == ptr)
+            assert(option
+                .is_none(arc.with_unique(mut candidate, fn(mut _page: page_layout.Page) {})))
+        }
+    }
+    Ok(())
+}
+
+@test
+fn dense_three_way_splits_and_absent_deletes() -> Result[(), page_layout.Error] {
+    let n = 400u64
+    let mut entries: List[page_layout.Entry] = list.with_capacity(n)
+    for k in 0 .. n {
+        list.push(mut entries, inline_row(be(2 * k), list.new()))
+    }
+    let base = page_layout.attach(
+        page_layout.encode(entries, 0, 1, Collection)?,
+        list.new(),
+        list.new(),
+    )?
+    for cut in [1u64, 37u64, n / 2, n - 1] {
+        let mut root = arc.share(base)
+        let mut next = 2u64
+        let mut key = be(2 * cut - 1)
+        list.fill(mut key, page_layout.COLLECTION_KEY_MAX - 8, 0)
+        page_layout.insert(mut root, key, b"wide", None, 1024, 1, mut next)?
+        assert(check_btree_invariants(root, true, None, None) == 1)
+        assert(page_layout.count(page_layout.image_of(root)) == 3)
+        assert(page_layout.totals(option.unwrap(page_layout.child(root, 0))).0 == cut)
+        assert(page_layout.totals(option.unwrap(page_layout.child(root, 1))).0 == 1)
+        assert(page_layout.totals(option.unwrap(page_layout.child(root, 2))).0 == n - cut)
+        assert(option.unwrap(page_layout.lookup(root, key)) == b"wide")
+        let before = page_layout.stamp(page_layout.image_of(root))
+        for start in [next, 0u64, 0xffffffffffffffffu64] {
+            let mut draw = start
+            assert(!page_layout.remove(mut root, be(2 * cut - 1), 0, mut draw)?)
+            assert(draw == start && page_layout.stamp(page_layout.image_of(root)) == before)
+        }
+        let held = arc.share(root)
+        assert(!page_layout.remove(mut root, be(2 * n), 1, mut next)?)
+        assert(option.is_none(arc.with_unique(mut root, fn(mut _page: page_layout.Page) {})))
+        assert(page_layout.remove(mut root, key, 1, mut next)?)
+        assert(page_layout.lookup(root, key) == None)
+        assert(option.unwrap(page_layout.lookup(held, key)) == b"wide")
+        let _ = check_btree_invariants(root, true, None, None)
+        assert(page_layout.totals(root) == page_layout.totals(base))
+    }
     Ok(())
 }
