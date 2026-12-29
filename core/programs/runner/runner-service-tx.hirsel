@@ -288,34 +288,31 @@ fn admit_service(
     Some(take bound)
 }
 
-fn service_entry_kind(r: HttpRegData, key: Bytes) -> Option[Kind] {
-    let at = http_reg_ordinal(r, key)?
-    let exported = slot_exported_index(r.rows[at])?
-    Some(r.exported[exported].described.kind)
-}
-
-fn service_allows(r: HttpRegData, callees: List[ServiceCallee], ask: LocalAsk) -> bool {
-    let mut listed = false
+fn service_ordinal(r: HttpRegData, callees: List[ServiceCallee], ask: LocalAsk) -> Option[u64] {
+    if ask.kind != Transact || ask.local != option.is_none(ask.at) {
+        return None
+    }
     for callee in callees {
-        if callee.key == ask.key && callee.kind == ask.kind && callee.local == ask.local {
-            listed = true
+        if callee.kind != ask.kind || callee.local != ask.local || callee.key != ask.key {
+            continue
+        }
+        let at = http_reg_ordinal(r, ask.key)?
+        let row = view r.rows[at]
+        if row.ingress_only {
+            return None
+        }
+        let index = slot_exported_index(row)?
+        let entry = view r.exported[index].described
+        if entry.kind != Transact {
+            return None
+        }
+        return match entry.recovery {
+            Some(Recovered) if !ask.local => Some(at),
+            Some(Unrecovered | Participating) if ask.local => Some(at),
+            None | Some(..) => None,
         }
     }
-    if !listed || ask.kind != Transact || service_entry_kind(r, ask.key) != Some(Transact) {
-        return false
-    }
-    if map.contains(r.ingress_only, ask.key) {
-        return false
-    }
-    if ask.local != option.is_none(ask.at) {
-        return false
-    }
-    match http_reg_recovery(r, ask.key) {
-        Some(Recovered) => !ask.local,
-        Some(Unrecovered) => ask.local,
-        Some(Participating) => ask.local,
-        None => false,
-    }
+    None
 }
 
 type ServiceRoute: send {
@@ -355,7 +352,10 @@ fn service_dispatch(
     let Some(bound) = view service else {
         return LocalRefused(NotAllowed)
     }
-    if cell.get(denied) || !service_allows(r, callees, ask) {
+    if cell.get(denied) {
+        return LocalRefused(NotAllowed)
+    }
+    let Some(ordinal) = service_ordinal(r, callees, ask) else {
         return LocalRefused(NotAllowed)
     }
     let live = scoped fn() -> bool waits {
@@ -372,7 +372,7 @@ fn service_dispatch(
     let validated = match http_reg_validate_admitted_ordinal(
         r,
         bound,
-        http_reg_ordinal(r, ask.key),
+        Some(ordinal),
         ask.arg,
         arrived,
         int.widen(ask.deadline_ms),
@@ -383,7 +383,8 @@ fn service_dispatch(
     if host.mono_ns(route.clock) >= validated {
         return LocalRefused(Deadline)
     }
-    let maximum = http_reg_reply_max(r, ask.key)
+    let maximum = r.rows[ordinal].reply_max
+    let hint = ordinal_hint(Some(ordinal))
     let LocalAsk(key: take key, arg: take arg, at, ..) = take ask
     let call = match at {
         Some((stream, p)) => {
@@ -398,11 +399,13 @@ fn service_dispatch(
                 validated,
                 digest,
             )
+            sent.ordinal = hint
             sent.activation = route.activation
             RecoveredAsk(take sent)
         },
         None => {
             let mut sent = prepare_local_send(bound, maximum, take key, take arg, validated)
+            sent.ordinal = hint
             sent.activation = route.activation
             UnrecoveredAsk(take sent)
         },
@@ -476,6 +479,34 @@ fn http_service_call[A: send](
         Some(seed) => Some(seed.handle),
         None => None,
     }
+    let route = http_service_route(
+        conn.relay,
+        conn.clock,
+        conn.tasks,
+        activation,
+        request,
+        service,
+        deadline,
+    )
+    let outer = scoped fn() -> bool waits {
+        admission_live(request, conn.clock)
+    }
+    let answer = service_dispatch(reg, service, policy.callees, route, denied, outer, take ask)
+    if let LocalOutcome(_) = view answer {
+        cell.set(released, true)
+    }
+    take answer
+}
+
+fn http_service_route(
+    relay: Relay,
+    clock: Clock,
+    tasks: Tasks,
+    activation: Option[u64],
+    request: Admitted,
+    service: Option[Admitted],
+    deadline: u64,
+) -> ServiceRoute {
     let (watch, expires) = match view service {
         Some(
             bound,
@@ -488,24 +519,16 @@ fn http_service_call[A: send](
         ),
         None => (None, None),
     }
-    let route = ServiceRoute(
-        relay: relay_endpoint(conn.relay),
-        clock: conn.clock,
-        tasks: conn.tasks,
+    ServiceRoute(
+        relay: relay_endpoint(relay),
+        clock,
+        tasks,
         activation,
         request_arrived: Some(request.arrived),
-        deadline: order.min(deadline, service_wait_end(expires, conn.clock)),
+        deadline: order.min(deadline, service_wait_end(expires, clock)),
         watch: take watch,
         expires,
     )
-    let outer = scoped fn() -> bool waits {
-        admission_live(request, conn.clock)
-    }
-    let answer = service_dispatch(reg, service, policy.callees, route, denied, outer, take ask)
-    if let LocalOutcome(_) = view answer {
-        cell.set(released, true)
-    }
-    take answer
 }
 
 fn service_wait_end(expires: Option[u64], clock: Clock) -> u64 {
