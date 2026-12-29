@@ -18,11 +18,15 @@ fn io_code(e: IoError) -> u64 {
     }
 }
 
-/// An IoError's code, or 7 for NotUtf8.
+/// An IoError's code, 7 for NotUtf8, or 8..11 for WrongKind.
 fn read_code(e: std.file.Error) -> u64 {
     match e {
         Io(x) => io_code(x),
         NotUtf8 => 7,
+        WrongKind(File) => 8,
+        WrongKind(Directory) => 9,
+        WrongKind(Symlink) => 10,
+        WrongKind(Other) => 11,
     }
 }
 
@@ -578,4 +582,243 @@ fn peer_replies_during_sleep(clock: Clock, tasks: Tasks) waits {
     let (ok, _) = handoff_replies(replies)
     result.unwrap(task.join(take peer))
     assert(ok)
+}
+
+fn kind_eq(a: Kind, b: Kind) -> bool {
+    match (a, b) {
+        (File, File) | (Directory, Directory) | (Symlink, Symlink) | (Other, Other) => true,
+        (File, Directory | Symlink | Other)
+            | (Directory, File | Symlink | Other)
+            | (Symlink, File | Directory | Other)
+            | (Other, File | Directory | Symlink) => false,
+    }
+}
+
+fn is_obstacle(found: Option[(String, Kind)], path: String, kind: Kind) -> bool {
+    match found {
+        Some((p, k)) => p == path && kind_eq(k, kind),
+        None => false,
+    }
+}
+
+// Reading a folder fails with WrongKind(Directory) and leaves out untouched;
+// a file as parent keeps Io(Denied) and obstacle names the blocking file.
+@test
+fn read_folder_and_file_as_parent(d: Dir) waits {
+    result.unwrap(std.dir.create_dir(d, "folder"))
+    result.unwrap(std.file.write(d, "reg", b"hello"))
+
+    let mut raw: Bytes = list.new()
+    list.append(mut raw, b"pre")
+    let Error(WrongKind(Directory)) = std.file.read(d, mut raw, "folder") else {
+        fail("reading a folder did not return WrongKind(Directory)")
+    }
+    assert(raw == b"pre")
+    let Error(
+        ReadError(WrongKind(Directory)),
+    ) = std.file.read_bounded(d, mut raw, "folder", 64) else {
+        fail("bounded read of a folder did not return WrongKind(Directory)")
+    }
+    assert(raw == b"pre")
+    let mut text = string.from("pre")
+    let Error(WrongKind(Directory)) = std.file.read_string(d, mut text, "folder") else {
+        fail("read_string of a folder did not return WrongKind(Directory)")
+    }
+    assert(text == "pre")
+    let Error(
+        ReadError(WrongKind(Directory)),
+    ) = std.file.read_string_bounded(d, mut text, "folder", 64) else {
+        fail("read_string_bounded of a folder did not return WrongKind(Directory)")
+    }
+    assert(text == "pre")
+    assert(is_obstacle(std.file.obstacle(d, "folder"), "folder", Directory))
+
+    // A regular file as a parent component keeps Io(Denied) on read, and obstacle finds it.
+    let Error(Io(Denied)) = std.file.read(d, mut raw, "reg/child") else {
+        fail("reading below a file did not return Io(Denied)")
+    }
+    assert(raw == b"pre")
+    let Error(ReadError(Io(Denied))) = std.file.read_bounded(d, mut raw, "reg/child", 64) else {
+        fail("bounded read below a file did not return Io(Denied)")
+    }
+    assert(raw == b"pre")
+    assert(is_obstacle(std.file.obstacle(d, "reg/child"), "reg", File))
+    assert(is_obstacle(std.file.obstacle(d, "reg/a/b"), "reg", File))
+
+    // Normal files, missing paths, and invalid paths report no obstacle.
+    assert(option.is_none(std.file.obstacle(d, "reg")))
+    assert(option.is_none(std.file.obstacle(d, "missing")))
+    assert(option.is_none(std.file.obstacle(d, "folder/missing")))
+    assert(option.is_none(std.file.obstacle(d, "../escape")))
+}
+
+// Reading a symlink that the host refuses returns WrongKind(Symlink), and obstacle reports
+// both the link itself and a path routed through it.
+@test
+fn read_link_to_file_returns_wrong_kind(tasks: Tasks) waits {
+    let (clock, _hand) = provide.clock(0, 0)
+    let mut image = std.sim.fs.new()
+    result.unwrap(std.sim.fs.plant_link(mut image, "link", b"target"))
+    let (
+        d,
+        server,
+    ) = result
+        .unwrap(std.sim.fs.mount_with_rights(
+        tasks,
+        clock,
+        take image,
+        [host.ReadLinkData],
+        8192,
+        bytes 131072,
+    ))
+    result.unwrap(std.file.write(d, "target", b"hello"))
+
+    let mut raw: Bytes = list.new()
+    list.append(mut raw, b"pre")
+    let Error(WrongKind(Symlink)) = std.file.read(d, mut raw, "link") else {
+        fail("reading a link did not return WrongKind(Symlink)")
+    }
+    assert(raw == b"pre")
+    let Error(ReadError(WrongKind(Symlink))) = std.file.read_bounded(d, mut raw, "link", 64) else {
+        fail("bounded read of a link did not return WrongKind(Symlink)")
+    }
+    assert(raw == b"pre")
+    let mut text = string.from("pre")
+    let Error(WrongKind(Symlink)) = std.file.read_string(d, mut text, "link") else {
+        fail("read_string of a link did not return WrongKind(Symlink)")
+    }
+    assert(text == "pre")
+    assert(is_obstacle(std.file.obstacle(d, "link"), "link", Symlink))
+    assert(is_obstacle(std.file.obstacle(d, "link/child"), "link", Symlink))
+    assert(option.is_none(std.file.obstacle(d, "target")))
+
+    drop(take d)
+    let _ = result.unwrap(task.join(take server))
+}
+
+fn serve_read_kinds(take port: Served[DirOp]) waits {
+    let mut s = take port
+    while let Some(take call) = provide.next(mut s) {
+        let c = take call
+        let reply: DirReply = match provide.dir_op(c) {
+            Open(path: n, mode: Read, ..) => {
+                let mut raw: Bytes = list.with_capacity(n)
+                provide.payload(c, 1, mut raw)
+                if raw == b"unreadable" || raw == b"fifo" {
+                    Failed(Denied)
+                } else if raw == b"dir_eisdir" {
+                    File(9)
+                } else {
+                    Failed(NotFound)
+                }
+            },
+            Read(file: 9, ..) => Failed(Other(21)),
+            StatFile(file: 9) => Stat(Stat(kind: Directory, size: 0, modified_ns: 0, inode: 3)),
+            Stat(path: n, ..) => {
+                let mut raw: Bytes = list.with_capacity(n)
+                provide.payload(c, 1, mut raw)
+                if raw == b"unreadable" {
+                    Stat(Stat(kind: File, size: 5, modified_ns: 0, inode: 1))
+                } else if raw == b"fifo" {
+                    Stat(Stat(kind: Other, size: 0, modified_ns: 0, inode: 2))
+                } else if raw == b"dir_eisdir" {
+                    Stat(Stat(kind: Directory, size: 0, modified_ns: 0, inode: 3))
+                } else {
+                    Failed(NotFound)
+                }
+            },
+            Close(file: 9) => Done,
+            Released(..) => continue,
+            Open(
+                dir: _,
+                path: _,
+                mode: Read
+                    | Write
+                    | Append
+                    | CreateNew
+                    | ReadWrite
+                    | Durable
+                    | Direct
+                    | ReadDevice
+                    | WriteExisting,
+            )
+                | OpenDir(..)
+                | Mkdtemp(..)
+                | Mkdir(..)
+                | Remove(..)
+                | RemoveTree(..)
+                | Rename(..)
+                | SyncDir(..)
+                | Entries(..)
+                | Read(..)
+                | ReadAt(..)
+                | Write(..)
+                | WriteAt(..)
+                | StatFile(..)
+                | Sync(..)
+                | TryLock(..)
+                | Unlock(..)
+                | Close(..)
+                | NextEntries(..)
+                | Released(..)
+                | Mkstemp(..)
+                | ZeroExtension(..)
+                | TryLockShared(..)
+                | ZeroAt(..)
+                | RenameDir(..)
+                | DirWindowsBacked(..)
+                | OpenRegular(..)
+                | ClassifyExecutable(..)
+                | ReadLink(..)
+                | CreateExecutable(..)
+                | CreateLink(..)
+                | SyncDirAt(..)
+                | PosixMetadata(..)
+                | FilePosixMetadata(..)
+                | EffectiveUid(..)
+                | CreateMode(..)
+                | SetMode(..)
+                | HardLink(..)
+                | SetTimes(..)
+                | WriteBehind(..)
+                | RemoveEmptyDir(..) => fail("unexpected op in serve_read_kinds"),
+        }
+        let _ = provide.reply(mut s, take c, provide.dir_reply(reply))
+    }
+}
+
+// An unreadable regular file keeps Io(Denied); Other and EISDIR become WrongKind.
+@test
+fn unreadable_regular_file_stays_denied(tasks: Tasks) waits {
+    let (d, port) = provide.dir(bytes 65536)
+    let server = task.spawn(tasks, bytes 131072, take port, serve_read_kinds)
+
+    let mut raw: Bytes = list.new()
+    list.append(mut raw, b"pre")
+    let Error(Io(Denied)) = std.file.read(d, mut raw, "unreadable") else {
+        fail("unreadable regular file did not stay Io(Denied)")
+    }
+    assert(raw == b"pre")
+    let Error(ReadError(Io(Denied))) = std.file.read_bounded(d, mut raw, "unreadable", 64) else {
+        fail("bounded read of unreadable regular file did not stay Io(Denied)")
+    }
+    assert(raw == b"pre")
+    assert(option.is_none(std.file.obstacle(d, "unreadable")))
+
+    let Error(WrongKind(Other)) = std.file.read(d, mut raw, "fifo") else {
+        fail("non-regular Other entry did not return WrongKind(Other)")
+    }
+    assert(is_obstacle(std.file.obstacle(d, "fifo"), "fifo", Other))
+
+    let Error(WrongKind(Directory)) = std.file.read(d, mut raw, "dir_eisdir") else {
+        fail("EISDIR on read did not return WrongKind(Directory)")
+    }
+    let Error(
+        ReadError(WrongKind(Directory)),
+    ) = std.file.read_bounded(d, mut raw, "dir_eisdir", 64) else {
+        fail("bounded EISDIR on read did not return WrongKind(Directory)")
+    }
+
+    drop(take d)
+    std.task.value(take server)
 }

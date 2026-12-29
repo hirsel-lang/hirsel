@@ -5,7 +5,15 @@
 Files use core's `HostFile` resource directly. An open file owns its position;
 its finalizer closes it and discards the close error, while `close` exposes it.
 Read, Write, Append, CreateNew and ReadWrite retain the host modes' distinct effects.
-`file.Error` has the variants `Io(IoError)` and `NotUtf8`. A refused buffer
+`file.Error` has the variants `Io(IoError)`, `NotUtf8` and `WrongKind(Kind)`.
+When `file.read`, `file.read_string`, `file.read_bounded` or `file.read_string_bounded`
+fails with `Denied` or `Other(21)`, it inspects the path with `host.stat` and reports
+`WrongKind(kind)` when the entry is not a regular file (`Directory`, `Symlink` or `Other`).
+A real permission failure on a regular file stays `Io(Denied)`, and a successful read makes
+no extra call. The reported kind describes the path at the moment of the lookup.
+`file.obstacle(d, p)` inspects `p` and, on `Denied` or `Other(20)`, its ancestor prefixes up
+to `d`, returning `Some((at, kind))` for a non-regular entry at `p` or a non-directory
+ancestor `at` at the moment of the lookup, or `None` otherwise. A refused buffer
 growth raises `Capacity`. Cleanup closes the file and refunds the buffer.
 
 `file.open_raw(d, c, mode)`, `file.remove_raw(d, c)` and

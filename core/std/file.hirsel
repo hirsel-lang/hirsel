@@ -13,8 +13,8 @@
 // empties a file for writing; Append creates or opens one for writing at the end;
 // CreateNew creates one for writing and fails with Exists; ReadWrite opens for reading and
 // writing and creates the file when absent.
-/// A host error or invalid UTF-8 encountered while reading.
-pub type Error = Io(IoError) | NotUtf8
+/// A host error, invalid UTF-8, or a non-regular entry encountered while reading.
+pub type Error = Io(IoError) | NotUtf8 | WrongKind(Kind)
 
 /// A host error, invalid UTF-8, or a file that exceeds the requested byte limit.
 pub type BoundedReadError = ReadError(Error) | TooLarge(u64)
@@ -122,9 +122,55 @@ fn grow_read(mut f: HostFile, mut out: Bytes, got: u64, mut hint: u64) waits {
     list.reserve(mut out, got)
 }
 
+fn read_error(d: Dir, p: String, e: IoError) -> Error waits {
+    match e {
+        Denied | Other(21) => match host.stat(d, p) {
+            Ok(Stat(kind: Directory, ..)) => WrongKind(Directory),
+            Ok(Stat(kind: Symlink, ..)) => WrongKind(Symlink),
+            Ok(Stat(kind: Other, ..)) => WrongKind(Other),
+            Ok(Stat(kind: File, ..)) | Error(..) => Io(e),
+        },
+        NotFound | Exists | Closed | NoSpace | Other(..) => Io(e),
+    }
+}
+
+/// Inspects p and, when host.stat fails with Denied or Other(20), its parent prefixes up to d,
+/// returning the path and kind of a non-regular entry at p or a non-directory ancestor blocking
+/// p. The answer describes the path at the moment of the lookup. Returns None when p is a
+/// regular file, absent below valid directories, invalid, or cannot be inspected.
+pub fn obstacle(d: Dir, p: String) -> Option[(String, Kind)] waits {
+    if !path.is_valid(p) {
+        return None
+    }
+    match host.stat(d, p) {
+        Ok(Stat(kind: File, ..)) => return None,
+        Ok(Stat(kind: Directory, ..)) => return Some((string.from(p), Directory)),
+        Ok(Stat(kind: Symlink, ..)) => return Some((string.from(p), Symlink)),
+        Ok(Stat(kind: Other, ..)) => return Some((string.from(p), Other)),
+        Error(Denied | Other(20)) => {},
+        Error(NotFound | Exists | Closed | NoSpace | Other(..)) => return None,
+    }
+    let mut end = string.byte_len(p)
+    while let Some((prefix, _)) = string.rsplit_once(string.slice(p, 0, end), "/") {
+        end = string.byte_len(prefix)
+        match host.stat(d, prefix) {
+            Ok(Stat(kind: Directory, ..)) => return None,
+            Ok(Stat(kind: File, ..)) => return Some((string.from(prefix), File)),
+            Ok(Stat(kind: Symlink, ..)) => return Some((string.from(prefix), Symlink)),
+            Ok(Stat(kind: Other, ..)) => return Some((string.from(prefix), Other)),
+            Error(Denied | Other(20)) => {},
+            Error(NotFound | Exists | Closed | NoSpace | Other(..)) => return None,
+        }
+    }
+    None
+}
+
 /// Reads the whole file p and appends it to out until EOF. After reading 16 KiB,
 /// a regular file's size can guide growth. The size never limits the read.
-/// Fails: Error(Io(_)) on a host error, with out at its entry length. Refused growth
+/// When opening or reading fails with Denied or Other(21), inspects p with host.stat and
+/// returns Error(WrongKind(k)) if p is not a regular file at the moment of the lookup; a real
+/// permission failure stays Error(Io(Denied)), and a successful read makes no stat call.
+/// Fails: Error(Io(_)) or Error(WrongKind(_)), with out at its entry length. Refused growth
 /// raises Capacity and cleanup closes the file (FAIL-5).
 /// Alloc: growth of out, current limit.
 /// Prefix: nothing on the host changes. Cost: O(size).
@@ -133,7 +179,7 @@ pub fn read(d: Dir, mut out: Bytes, p: String) -> Result[(), Error] waits {
     let entry = list.len(out)
     let mut f = match host.open(d, p, Read) {
         Ok(take h) => take h,
-        Error(e) => return Error(Io(e)),
+        Error(e) => return Error(read_error(d, p, e)),
     }
     let mut hint = 0u64
     loop {
@@ -157,7 +203,7 @@ pub fn read(d: Dir, mut out: Bytes, p: String) -> Result[(), Error] waits {
             Ok(_) => {}
             Error(e) => {
                 list.truncate(mut out, entry)
-                return Error(Io(e))
+                return Error(read_error(d, p, e))
             }
         }
     }
@@ -239,7 +285,10 @@ pub fn read_bounded(
     max_bytes: u64,
 ) -> Result[(), BoundedReadError] waits {
     let entry = list.len(out)
-    let mut f = host.open(d, p, Read) ?=> |e| ReadError(Io(e))
+    let mut f = match host.open(d, p, Read) {
+        Ok(take h) => take h,
+        Error(e) => return Error(ReadError(read_error(d, p, e))),
+    }
     let ceiling = int.saturating_add(max_bytes, 1)
     // A regular file supplies the first allocation size. EOF still decides the
     // length if the file changes, or its provider cannot report a size.
@@ -255,7 +304,7 @@ pub fn read_bounded(
                 Ok(n) => n,
                 Error(e) => {
                     list.truncate(mut out, entry)
-                    return Error(ReadError(Io(e)))
+                    return Error(ReadError(read_error(d, p, e)))
                 }
             }
             if probed == 0 {
@@ -273,7 +322,7 @@ pub fn read_bounded(
             Ok(n) => n,
             Error(e) => {
                 list.truncate(mut out, entry)
-                return Error(ReadError(Io(e)))
+                return Error(ReadError(read_error(d, p, e)))
             }
         }
         if n == 0 {
