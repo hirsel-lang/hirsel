@@ -1,6 +1,10 @@
-// Differential llvm-mca parser, auto-clusterer, and JSON/Markdown report renderer.
+// Differential llvm-mca parser, auto-clusterer, dual-peer comparator (GCC primary + optional
+// external Clang matched-peer), explicit Unknown classification, verification controls, and
+// JSON/Markdown report renderer.
 
 pub const GAP_RATIO_THRESHOLD: f64 = 1.25
+pub const VERIFY_POSITIVE_ID: String = "short-loop-early-exit"
+pub const VERIFY_CONTROL_ID: String = "ctrl-nonmatching-parity"
 
 pub type McaMetrics: codec + send {
     uops: f64,
@@ -20,25 +24,46 @@ pub type KernelSide: codec + send {
     counts: mca_extract.StaticCounts,
 }
 
+/// Optional matched-peer comparison (e.g. external Clang object/disassembly/compile alongside GCC).
+/// Missing, noisy, or confounded rows are explicitly marked `verdict = "Unknown"` with `None`
+/// ratios — never fabricating numbers.
+pub type PeerComparison: codec + send {
+    peer: String,
+    source: String,
+    verdict: String,
+    unknown_reason: String,
+    side: Option[KernelSide],
+    uops_ratio: Option[f64],
+    rthroughput_ratio: Option[f64],
+    cycles_ratio: Option[f64],
+    is_gap: bool,
+    cluster: String,
+    evidence: String,
+}
+
 pub type KernelEntry: codec + send {
     id: String,
     source: String,
     category: String,
     arch: String,
     mcpu: String,
+    peer_cc: String,
     status: String,
+    verdict: String,
+    unknown_reason: String,
     note: String,
     hirsel: Option[KernelSide],
     c_twin: Option[KernelSide],
-    uops_ratio: f64,
-    rthroughput_ratio: f64,
-    cycles_ratio: f64,
+    uops_ratio: Option[f64],
+    rthroughput_ratio: Option[f64],
+    cycles_ratio: Option[f64],
     is_gap: bool,
     cluster: String,
     secondary_tags: List[String],
     evidence: String,
     apple_m2_uops_ratio: Option[f64],
     apple_m2_rthroughput_ratio: Option[f64],
+    clang_peer: Option[PeerComparison],
 }
 
 pub type ClusterSummary: codec {
@@ -51,17 +76,41 @@ pub type ClusterSummary: codec {
     top_kernels: List[String],
 }
 
+pub type VerificationControl: codec {
+    id: String,
+    role: String,
+    arch: String,
+    mcpu: String,
+    peer_cc: String,
+    status: String,
+    verdict: String,
+    unknown_reason: String,
+    cluster: String,
+    uops_ratio: Option[f64],
+    rthroughput_ratio: Option[f64],
+    evidence: String,
+    clang_peer_verdict: String,
+    clang_peer_uops_ratio: Option[f64],
+    clang_peer_rthroughput_ratio: Option[f64],
+}
+
 pub type TargetSummary: codec {
     arch: String,
     mcpu: String,
     total: u64,
     analyzed: u64,
     gaps: u64,
+    parity: u64,
+    unknown: u64,
     skipped: u64,
     c_unsupported: u64,
+    confounded: u64,
     errors: u64,
-    median_uops_ratio: f64,
-    median_rthroughput_ratio: f64,
+    clang_peer_analyzed: u64,
+    clang_peer_gaps: u64,
+    clang_peer_unknown: u64,
+    median_uops_ratio: Option[f64],
+    median_rthroughput_ratio: Option[f64],
     clusters: List[ClusterSummary],
 }
 
@@ -74,6 +123,7 @@ pub type McaReport: codec {
     vein_kernels: u64,
     seed_kernels: u64,
     targets: List[TargetSummary],
+    verification_controls: List[VerificationControl],
     combined_clusters: List[ClusterSummary],
     entries: List[KernelEntry],
 }
@@ -181,14 +231,45 @@ pub fn parse_mca_json(raw_json: String) -> Result[McaMetrics, String] {
     }
 }
 
-// ---- Auto-Clustering (>1.25x Gap) ---------------------------------------------------------
+// ---- Checked Ratios, Confound Detection & Auto-Clustering (>1.25x Gap) --------------------
 
-pub fn safe_ratio(num: f64, den: f64) -> f64 {
-    if den <= 0.000001 {
-        if num <= 0.000001 { 1.0 } else { 99.0 }
-    } else {
-        num / den
+fn is_positive_finite(x: f64) -> bool {
+    x > 0.000001 && x < 1000000000000.0
+}
+
+/// Computes `num / den` ONLY when both operands are strictly positive and finite.
+/// Returns `None` otherwise — NEVER fabricates sentinel ratios like `99.0` or `0.0`.
+pub fn checked_ratio(num: f64, den: f64) -> Option[f64] {
+    if !is_positive_finite(num) || !is_positive_finite(den) {
+        return None
     }
+    let r = num / den
+    if is_positive_finite(r) {
+        Some(r)
+    } else {
+        None
+    }
+}
+
+/// Checks whether a Hirsel vs C MCA pair is noisy or confounded and must therefore be classified
+/// explicitly as `Unknown` instead of producing a misleading ratio.
+pub fn confound_reason(h: KernelSide, c: KernelSide) -> Option[String] {
+    if h.counts.insns < 2u64 || c.counts.insns < 2u64 {
+        return Some(string.from("degenerate_extraction_too_few_insns"))
+    }
+    if option.is_none(checked_ratio(h.metrics.uops, c.metrics.uops))
+        || option.is_none(checked_ratio(h.metrics.rthroughput, c.metrics.rthroughput))
+        || option.is_none(checked_ratio(h.metrics.cycles, c.metrics.cycles)) {
+        return Some(string.from("non_positive_mca_metrics"))
+    }
+    if h.is_loop != c.is_loop {
+        return Some(string.from("confounded_loop_vs_nonloop"))
+    }
+    if h.filtered_cold_insns > h.counts.insns * 3u64
+        || c.filtered_cold_insns > c.counts.insns * 3u64 {
+        return Some(string.from("noisy_excessive_cold_stub_filtering"))
+    }
+    None
 }
 
 fn push_diff_note(mut parts: List[String], label: String, h: u64, c: u64) {
@@ -210,14 +291,14 @@ fn join_with(items: List[String], sep: String) -> String {
     out
 }
 
-/// Classifies a Hirsel vs C differential kernel pair into a primary gap cluster, secondary tags,
-/// and human-readable diff evidence.
+/// Classifies a clean (non-confounded) Hirsel vs C differential kernel pair into a primary gap
+/// cluster, secondary tags, and human-readable diff evidence.
 pub fn classify_gap(
     h: KernelSide,
     c: KernelSide,
 ) -> (bool, String, List[String], String) {
-    let uops_ratio = safe_ratio(h.metrics.uops, c.metrics.uops)
-    let rtp_ratio = safe_ratio(h.metrics.rthroughput, c.metrics.rthroughput)
+    let uops_ratio = option.unwrap_or(checked_ratio(h.metrics.uops, c.metrics.uops), 0.0)
+    let rtp_ratio = option.unwrap_or(checked_ratio(h.metrics.rthroughput, c.metrics.rthroughput), 0.0)
     let is_gap = uops_ratio > GAP_RATIO_THRESHOLD || rtp_ratio > GAP_RATIO_THRESHOLD
     let hc = view h.counts
     let cc = view c.counts
@@ -297,28 +378,123 @@ pub fn classify_gap(
     (true, primary, secondary, evidence)
 }
 
+/// Builds a `PeerComparison` (e.g. optional Clang matched-peer alongside GCC), classifying any
+/// noisy or confounded comparison explicitly as `Unknown` with `None` ratios.
+pub fn build_peer_comparison(
+    peer: String,
+    source: String,
+    h: KernelSide,
+    p: KernelSide,
+) -> PeerComparison {
+    if let Some(why) = confound_reason(clone(h), clone(p)) {
+        return PeerComparison(
+            peer: clone(peer),
+            source: clone(source),
+            verdict: string.from("Unknown"),
+            unknown_reason: why,
+            side: Some(clone(p)),
+            uops_ratio: None,
+            rthroughput_ratio: None,
+            cycles_ratio: None,
+            is_gap: false,
+            cluster: string.from("Unknown"),
+            evidence: string.new(),
+        )
+    }
+    let uops_ratio = checked_ratio(h.metrics.uops, p.metrics.uops)
+    let rtp_ratio = checked_ratio(h.metrics.rthroughput, p.metrics.rthroughput)
+    let cyc_ratio = checked_ratio(h.metrics.cycles, p.metrics.cycles)
+    let (is_gap, cluster, _, evidence) = classify_gap(clone(h), clone(p))
+    let verdict = if is_gap { string.from("gap") } else { string.from("parity") }
+    PeerComparison(
+        peer: clone(peer),
+        source: clone(source),
+        verdict: verdict,
+        unknown_reason: string.new(),
+        side: Some(clone(p)),
+        uops_ratio: uops_ratio,
+        rthroughput_ratio: rtp_ratio,
+        cycles_ratio: cyc_ratio,
+        is_gap: is_gap,
+        cluster: cluster,
+        evidence: evidence,
+    )
+}
+
+pub fn unknown_peer_comparison(
+    peer: String,
+    source: String,
+    reason: String,
+) -> PeerComparison {
+    PeerComparison(
+        peer: clone(peer),
+        source: clone(source),
+        verdict: string.from("Unknown"),
+        unknown_reason: clone(reason),
+        side: None,
+        uops_ratio: None,
+        rthroughput_ratio: None,
+        cycles_ratio: None,
+        is_gap: false,
+        cluster: string.from("Unknown"),
+        evidence: string.new(),
+    )
+}
+
 pub fn build_entry(
     id: String,
     source: String,
     category: String,
     arch: String,
     mcpu: String,
+    peer_cc: String,
     h: KernelSide,
     c: KernelSide,
     apple_m2_uops_ratio: Option[f64],
     apple_m2_rthroughput_ratio: Option[f64],
+    clang_peer: Option[PeerComparison],
 ) -> KernelEntry {
-    let uops_ratio = safe_ratio(h.metrics.uops, c.metrics.uops)
-    let rtp_ratio = safe_ratio(h.metrics.rthroughput, c.metrics.rthroughput)
-    let cyc_ratio = safe_ratio(h.metrics.cycles, c.metrics.cycles)
+    if let Some(why) = confound_reason(clone(h), clone(c)) {
+        return KernelEntry(
+            id: clone(id),
+            source: clone(source),
+            category: clone(category),
+            arch: clone(arch),
+            mcpu: clone(mcpu),
+            peer_cc: clone(peer_cc),
+            status: string.from("confounded"),
+            verdict: string.from("Unknown"),
+            unknown_reason: clone(why),
+            note: clone(why),
+            hirsel: Some(clone(h)),
+            c_twin: Some(clone(c)),
+            uops_ratio: None,
+            rthroughput_ratio: None,
+            cycles_ratio: None,
+            is_gap: false,
+            cluster: string.from("Unknown"),
+            secondary_tags: list.new(),
+            evidence: string.new(),
+            apple_m2_uops_ratio: None,
+            apple_m2_rthroughput_ratio: None,
+            clang_peer: clone(clang_peer),
+        )
+    }
+    let uops_ratio = checked_ratio(h.metrics.uops, c.metrics.uops)
+    let rtp_ratio = checked_ratio(h.metrics.rthroughput, c.metrics.rthroughput)
+    let cyc_ratio = checked_ratio(h.metrics.cycles, c.metrics.cycles)
     let (is_gap, cluster, secondary, evidence) = classify_gap(clone(h), clone(c))
+    let verdict = if is_gap { string.from("gap") } else { string.from("parity") }
     KernelEntry(
         id: clone(id),
         source: clone(source),
         category: clone(category),
         arch: clone(arch),
         mcpu: clone(mcpu),
+        peer_cc: clone(peer_cc),
         status: string.from("ok"),
+        verdict: verdict,
+        unknown_reason: string.new(),
         note: string.new(),
         hirsel: Some(clone(h)),
         c_twin: Some(clone(c)),
@@ -331,37 +507,51 @@ pub fn build_entry(
         evidence: evidence,
         apple_m2_uops_ratio: apple_m2_uops_ratio,
         apple_m2_rthroughput_ratio: apple_m2_rthroughput_ratio,
+        clang_peer: clone(clang_peer),
     )
 }
 
-pub fn skipped_entry(
+/// Constructs an explicit `Unknown` row for missing, unsupported, or failed MCA runs.
+/// Ratios are always `None` (serialized as `null` / `Unknown`) — NEVER fabricated.
+pub fn unknown_entry(
     id: String,
     source: String,
     category: String,
     arch: String,
     mcpu: String,
+    peer_cc: String,
     status: String,
     note: String,
+    clang_peer: Option[PeerComparison],
 ) -> KernelEntry {
+    let reason = if string.is_empty(note) {
+        clone(status)
+    } else {
+        "\(status): \(note)"
+    }
     KernelEntry(
         id: clone(id),
         source: clone(source),
         category: clone(category),
         arch: clone(arch),
         mcpu: clone(mcpu),
+        peer_cc: clone(peer_cc),
         status: clone(status),
+        verdict: string.from("Unknown"),
+        unknown_reason: reason,
         note: clone(note),
         hirsel: None,
         c_twin: None,
-        uops_ratio: 0.0,
-        rthroughput_ratio: 0.0,
-        cycles_ratio: 0.0,
+        uops_ratio: None,
+        rthroughput_ratio: None,
+        cycles_ratio: None,
         is_gap: false,
-        cluster: string.from("skipped"),
+        cluster: string.from("Unknown"),
         secondary_tags: list.new(),
         evidence: string.new(),
         apple_m2_uops_ratio: None,
         apple_m2_rthroughput_ratio: None,
+        clang_peer: clone(clang_peer),
     )
 }
 
@@ -377,18 +567,18 @@ fn by_f64(a: f64, b: f64) -> Order {
     }
 }
 
-fn median_f64(raw: List[f64]) -> f64 {
+fn median_f64_opt(raw: List[f64]) -> Option[f64] {
     let mut xs = clone(raw)
     let n = list.len(xs)
     if n == 0u64 {
-        return 0.0
+        return None
     }
     list.sort(mut xs, by_f64)
     let mid = n / 2u64
     if n % 2u64 == 1u64 {
-        xs[mid]
+        Some(xs[mid])
     } else {
-        (xs[mid - 1u64] + xs[mid]) / 2.0
+        Some((xs[mid - 1u64] + xs[mid]) / 2.0)
     }
 }
 
@@ -403,11 +593,12 @@ fn max_f64(xs: List[f64]) -> f64 {
 }
 
 fn entry_severity(e: KernelEntry) -> f64 {
-    if e.rthroughput_ratio > e.uops_ratio {
-        e.rthroughput_ratio
-    } else {
-        e.uops_ratio
+    if e.verdict == "Unknown" {
+        return -1.0
     }
+    let u = option.unwrap_or(e.uops_ratio, 0.0)
+    let r = option.unwrap_or(e.rthroughput_ratio, 0.0)
+    if r > u { r } else { u }
 }
 
 fn by_entry_severity_desc(a: KernelEntry, b: KernelEntry) -> Order {
@@ -447,7 +638,7 @@ fn by_cluster_rank(a: ClusterSummary, b: ClusterSummary) -> Order {
 fn summarize_clusters(entries: List[KernelEntry]) -> List[ClusterSummary] {
     let mut buckets: Map[String, List[KernelEntry]] = map.new()
     for e in entries {
-        if e.status != "ok" || !e.is_gap {
+        if e.verdict != "gap" || !e.is_gap {
             continue
         }
         let mut cur = match map.get(buckets, e.cluster) {
@@ -465,8 +656,12 @@ fn summarize_clusters(entries: List[KernelEntry]) -> List[ClusterSummary] {
         let mut rtp_r: List[f64] = list.new()
         let mut top: List[String] = list.new()
         for i in 0u64 .. list.len(items) {
-            list.push(mut uops_r, items[i].uops_ratio)
-            list.push(mut rtp_r, items[i].rthroughput_ratio)
+            if let Some(u) = items[i].uops_ratio {
+                list.push(mut uops_r, u)
+            }
+            if let Some(r) = items[i].rthroughput_ratio {
+                list.push(mut rtp_r, r)
+            }
             if i < 5u64 {
                 list.push(mut top, "\(items[i].id)[\(items[i].arch)]")
             }
@@ -476,9 +671,9 @@ fn summarize_clusters(entries: List[KernelEntry]) -> List[ClusterSummary] {
             ClusterSummary(
                 cluster: clone(name),
                 count: list.len(items),
-                median_uops_ratio: median_f64(uops_r),
+                median_uops_ratio: option.unwrap_or(median_f64_opt(uops_r), 0.0),
                 max_uops_ratio: max_f64(uops_r),
-                median_rthroughput_ratio: median_f64(rtp_r),
+                median_rthroughput_ratio: option.unwrap_or(median_f64_opt(rtp_r), 0.0),
                 max_rthroughput_ratio: max_f64(rtp_r),
                 top_kernels: take top,
             ),
@@ -486,6 +681,57 @@ fn summarize_clusters(entries: List[KernelEntry]) -> List[ClusterSummary] {
     }
     list.sort(mut out, by_cluster_rank)
     out
+}
+
+fn control_role(id: String) -> Option[String] {
+    if id == VERIFY_POSITIVE_ID {
+        Some(string.from("positive_early_exit_vein"))
+    } else if id == VERIFY_CONTROL_ID {
+        Some(string.from("nonmatching_control"))
+    } else {
+        None
+    }
+}
+
+fn collect_verification_controls(entries: List[KernelEntry]) -> List[VerificationControl] {
+    let mut controls: List[VerificationControl] = list.new()
+    // Emit in deterministic order: positive_early_exit_vein first, then nonmatching_control
+    let pinned: List[String] = [VERIFY_POSITIVE_ID, VERIFY_CONTROL_ID]
+    for target_id in pinned {
+        let Some(role) = control_role(target_id) else {
+            continue
+        }
+        for e in entries {
+            if e.id != target_id {
+                continue
+            }
+            let (cp_verdict, cp_uops, cp_rtp) = match e.clang_peer {
+                Some(cp) => (clone(cp.verdict), cp.uops_ratio, cp.rthroughput_ratio),
+                None => (string.from("Unknown"), None, None),
+            }
+            list.push(
+                mut controls,
+                VerificationControl(
+                    id: clone(e.id),
+                    role: clone(role),
+                    arch: clone(e.arch),
+                    mcpu: clone(e.mcpu),
+                    peer_cc: clone(e.peer_cc),
+                    status: clone(e.status),
+                    verdict: clone(e.verdict),
+                    unknown_reason: clone(e.unknown_reason),
+                    cluster: clone(e.cluster),
+                    uops_ratio: e.uops_ratio,
+                    rthroughput_ratio: e.rthroughput_ratio,
+                    evidence: clone(e.evidence),
+                    clang_peer_verdict: cp_verdict,
+                    clang_peer_uops_ratio: cp_uops,
+                    clang_peer_rthroughput_ratio: cp_rtp,
+                ),
+            )
+        }
+    }
+    controls
 }
 
 pub fn build_report(
@@ -511,9 +757,15 @@ pub fn build_report(
         let mut sub: List[KernelEntry] = list.new()
         let mut analyzed = 0u64
         let mut gaps = 0u64
+        let mut parity = 0u64
+        let mut unknown = 0u64
         let mut skipped = 0u64
         let mut c_unsup = 0u64
+        let mut confounded = 0u64
         let mut errs = 0u64
+        let mut cp_analyzed = 0u64
+        let mut cp_gaps = 0u64
+        let mut cp_unknown = 0u64
         let mut uops_r: List[f64] = list.new()
         let mut rtp_r: List[f64] = list.new()
         for e in entries {
@@ -521,20 +773,41 @@ pub fn build_report(
                 continue
             }
             list.push(mut sub, clone(e))
-            if e.status == "ok" {
+            if e.verdict == "gap" || e.verdict == "parity" {
                 analyzed += 1u64
                 if e.is_gap {
                     gaps += 1u64
+                } else {
+                    parity += 1u64
                 }
-                list.push(mut uops_r, e.uops_ratio)
-                list.push(mut rtp_r, e.rthroughput_ratio)
-            } else if e.status == "c_unsupported_on_arch" {
-                c_unsup += 1u64
-                skipped += 1u64
-            } else if e.status == "skipped" {
-                skipped += 1u64
+                if let Some(u) = e.uops_ratio {
+                    list.push(mut uops_r, u)
+                }
+                if let Some(r) = e.rthroughput_ratio {
+                    list.push(mut rtp_r, r)
+                }
             } else {
-                errs += 1u64
+                unknown += 1u64
+                if e.status == "c_unsupported_on_arch" {
+                    c_unsup += 1u64
+                    skipped += 1u64
+                } else if e.status == "skipped" {
+                    skipped += 1u64
+                } else if e.status == "confounded" {
+                    confounded += 1u64
+                } else {
+                    errs += 1u64
+                }
+            }
+            if let Some(cp) = e.clang_peer {
+                if cp.verdict == "gap" || cp.verdict == "parity" {
+                    cp_analyzed += 1u64
+                    if cp.is_gap {
+                        cp_gaps += 1u64
+                    }
+                } else {
+                    cp_unknown += 1u64
+                }
             }
         }
         list.push(
@@ -545,18 +818,25 @@ pub fn build_report(
                 total: list.len(sub),
                 analyzed: analyzed,
                 gaps: gaps,
+                parity: parity,
+                unknown: unknown,
                 skipped: skipped,
                 c_unsupported: c_unsup,
+                confounded: confounded,
                 errors: errs,
-                median_uops_ratio: median_f64(uops_r),
-                median_rthroughput_ratio: median_f64(rtp_r),
+                clang_peer_analyzed: cp_analyzed,
+                clang_peer_gaps: cp_gaps,
+                clang_peer_unknown: cp_unknown,
+                median_uops_ratio: median_f64_opt(uops_r),
+                median_rthroughput_ratio: median_f64_opt(rtp_r),
                 clusters: summarize_clusters(sub),
             ),
         )
     }
+    let controls = collect_verification_controls(entries)
     let combined = summarize_clusters(entries)
     McaReport(
-        schema_version: 1u64,
+        schema_version: 2u64,
         kit: clone(kit),
         cc: clone(cc),
         wall_ms: wall_ms,
@@ -564,6 +844,7 @@ pub fn build_report(
         vein_kernels: vein_kernels,
         seed_kernels: seed_kernels,
         targets: take targets,
+        verification_controls: take controls,
         combined_clusters: combined,
         entries: take entries,
     )
@@ -581,6 +862,20 @@ fn fmt1(x: f64) -> String {
     let mut out = string.new()
     std.float.push_fixed64(mut out, x, 1u64)
     out
+}
+
+fn fmt_opt_ratio(x: Option[f64]) -> String {
+    match x {
+        Some(v) => "\(fmt2(v))x",
+        None => string.from("Unknown"),
+    }
+}
+
+fn field_opt_f64(w: std.json.Writer, mut out: String, mut it: std.json.Items, key: String, val: Option[f64]) {
+    match val {
+        Some(v) => std.json.field_f64(w, mut out, mut it, key, v),
+        None => std.json.field_null(w, mut out, mut it, key),
+    }
 }
 
 // ---- JSON Renderer ------------------------------------------------------------------------
@@ -614,6 +909,29 @@ fn write_side(w: std.json.Writer, mut out: String, depth: u64, s: KernelSide) {
         std.json.field_f64(w2, mut o, mut it, "top_port_pressure", s.metrics.top_port_pressure)
         std.json.write_member(w2, mut o, mut it, "counts")
         write_counts(w2, mut o, depth + 1u64, s.counts)
+    })
+}
+
+fn write_peer_comparison(w: std.json.Writer, mut out: String, depth: u64, p: PeerComparison) {
+    std.json.object(w, mut out, depth, scoped fn(w2: std.json.Writer, mut o: String, mut it: std.json.Items) {
+        std.json.field_string(w2, mut o, mut it, "peer", p.peer)
+        std.json.field_string(w2, mut o, mut it, "source", p.source)
+        std.json.field_string(w2, mut o, mut it, "verdict", p.verdict)
+        if !string.is_empty(p.unknown_reason) {
+            std.json.field_string(w2, mut o, mut it, "unknown_reason", p.unknown_reason)
+        }
+        if let Some(s) = p.side {
+            std.json.write_member(w2, mut o, mut it, "side")
+            write_side(w2, mut o, depth + 1u64, s)
+        }
+        field_opt_f64(w2, mut o, mut it, "uops_ratio", p.uops_ratio)
+        field_opt_f64(w2, mut o, mut it, "rthroughput_ratio", p.rthroughput_ratio)
+        field_opt_f64(w2, mut o, mut it, "cycles_ratio", p.cycles_ratio)
+        std.json.field_bool(w2, mut o, mut it, "is_gap", p.is_gap)
+        std.json.field_string(w2, mut o, mut it, "cluster", p.cluster)
+        if !string.is_empty(p.evidence) {
+            std.json.field_string(w2, mut o, mut it, "evidence", p.evidence)
+        }
     })
 }
 
@@ -657,11 +975,17 @@ pub fn render_json(report: McaReport) -> String {
                         std.json.field_u64(w4, mut o4, mut it4, "total", t.total)
                         std.json.field_u64(w4, mut o4, mut it4, "analyzed", t.analyzed)
                         std.json.field_u64(w4, mut o4, mut it4, "gaps", t.gaps)
+                        std.json.field_u64(w4, mut o4, mut it4, "parity", t.parity)
+                        std.json.field_u64(w4, mut o4, mut it4, "unknown", t.unknown)
                         std.json.field_u64(w4, mut o4, mut it4, "skipped", t.skipped)
                         std.json.field_u64(w4, mut o4, mut it4, "c_unsupported", t.c_unsupported)
+                        std.json.field_u64(w4, mut o4, mut it4, "confounded", t.confounded)
                         std.json.field_u64(w4, mut o4, mut it4, "errors", t.errors)
-                        std.json.field_f64(w4, mut o4, mut it4, "median_uops_ratio", t.median_uops_ratio)
-                        std.json.field_f64(w4, mut o4, mut it4, "median_rthroughput_ratio", t.median_rthroughput_ratio)
+                        std.json.field_u64(w4, mut o4, mut it4, "clang_peer_analyzed", t.clang_peer_analyzed)
+                        std.json.field_u64(w4, mut o4, mut it4, "clang_peer_gaps", t.clang_peer_gaps)
+                        std.json.field_u64(w4, mut o4, mut it4, "clang_peer_unknown", t.clang_peer_unknown)
+                        field_opt_f64(w4, mut o4, mut it4, "median_uops_ratio", t.median_uops_ratio)
+                        field_opt_f64(w4, mut o4, mut it4, "median_rthroughput_ratio", t.median_rthroughput_ratio)
                         std.json.write_member(w4, mut o4, mut it4, "clusters")
                         std.json.array(w4, mut o4, 3u64, scoped fn(w5: std.json.Writer, mut o5: String, mut it5: std.json.Items) {
                             for cs in t.clusters {
@@ -669,6 +993,31 @@ pub fn render_json(report: McaReport) -> String {
                                 write_cluster_summary(w5, mut o5, 4u64, cs)
                             }
                         })
+                    })
+                }
+            })
+            std.json.write_member(w2, mut o2, mut it, "verification_controls")
+            std.json.array(w2, mut o2, 1u64, scoped fn(w3: std.json.Writer, mut o3: String, mut it3: std.json.Items) {
+                for vc in report.verification_controls {
+                    std.json.element(w3, mut o3, mut it3)
+                    std.json.object(w3, mut o3, 2u64, scoped fn(w4: std.json.Writer, mut o4: String, mut it4: std.json.Items) {
+                        std.json.field_string(w4, mut o4, mut it4, "id", vc.id)
+                        std.json.field_string(w4, mut o4, mut it4, "role", vc.role)
+                        std.json.field_string(w4, mut o4, mut it4, "arch", vc.arch)
+                        std.json.field_string(w4, mut o4, mut it4, "mcpu", vc.mcpu)
+                        std.json.field_string(w4, mut o4, mut it4, "peer_cc", vc.peer_cc)
+                        std.json.field_string(w4, mut o4, mut it4, "status", vc.status)
+                        std.json.field_string(w4, mut o4, mut it4, "verdict", vc.verdict)
+                        if !string.is_empty(vc.unknown_reason) {
+                            std.json.field_string(w4, mut o4, mut it4, "unknown_reason", vc.unknown_reason)
+                        }
+                        std.json.field_string(w4, mut o4, mut it4, "cluster", vc.cluster)
+                        field_opt_f64(w4, mut o4, mut it4, "uops_ratio", vc.uops_ratio)
+                        field_opt_f64(w4, mut o4, mut it4, "rthroughput_ratio", vc.rthroughput_ratio)
+                        std.json.field_string(w4, mut o4, mut it4, "evidence", vc.evidence)
+                        std.json.field_string(w4, mut o4, mut it4, "clang_peer_verdict", vc.clang_peer_verdict)
+                        field_opt_f64(w4, mut o4, mut it4, "clang_peer_uops_ratio", vc.clang_peer_uops_ratio)
+                        field_opt_f64(w4, mut o4, mut it4, "clang_peer_rthroughput_ratio", vc.clang_peer_rthroughput_ratio)
                     })
                 }
             })
@@ -689,7 +1038,12 @@ pub fn render_json(report: McaReport) -> String {
                         std.json.field_string(w4, mut o4, mut it4, "category", e.category)
                         std.json.field_string(w4, mut o4, mut it4, "arch", e.arch)
                         std.json.field_string(w4, mut o4, mut it4, "mcpu", e.mcpu)
+                        std.json.field_string(w4, mut o4, mut it4, "peer_cc", e.peer_cc)
                         std.json.field_string(w4, mut o4, mut it4, "status", e.status)
+                        std.json.field_string(w4, mut o4, mut it4, "verdict", e.verdict)
+                        if !string.is_empty(e.unknown_reason) {
+                            std.json.field_string(w4, mut o4, mut it4, "unknown_reason", e.unknown_reason)
+                        }
                         if !string.is_empty(e.note) {
                             std.json.field_string(w4, mut o4, mut it4, "note", e.note)
                         }
@@ -701,9 +1055,9 @@ pub fn render_json(report: McaReport) -> String {
                             std.json.write_member(w4, mut o4, mut it4, "c_twin")
                             write_side(w4, mut o4, 3u64, c)
                         }
-                        std.json.field_f64(w4, mut o4, mut it4, "uops_ratio", e.uops_ratio)
-                        std.json.field_f64(w4, mut o4, mut it4, "rthroughput_ratio", e.rthroughput_ratio)
-                        std.json.field_f64(w4, mut o4, mut it4, "cycles_ratio", e.cycles_ratio)
+                        field_opt_f64(w4, mut o4, mut it4, "uops_ratio", e.uops_ratio)
+                        field_opt_f64(w4, mut o4, mut it4, "rthroughput_ratio", e.rthroughput_ratio)
+                        field_opt_f64(w4, mut o4, mut it4, "cycles_ratio", e.cycles_ratio)
                         std.json.field_bool(w4, mut o4, mut it4, "is_gap", e.is_gap)
                         std.json.field_string(w4, mut o4, mut it4, "cluster", e.cluster)
                         std.json.write_member(w4, mut o4, mut it4, "secondary_tags")
@@ -719,6 +1073,10 @@ pub fn render_json(report: McaReport) -> String {
                         }
                         if let Some(m2r) = e.apple_m2_rthroughput_ratio {
                             std.json.field_f64(w4, mut o4, mut it4, "apple_m2_rthroughput_ratio", m2r)
+                        }
+                        if let Some(cp) = e.clang_peer {
+                            std.json.write_member(w4, mut o4, mut it4, "clang_peer")
+                            write_peer_comparison(w4, mut o4, 3u64, cp)
                         }
                     })
                 }
@@ -748,6 +1106,16 @@ fn append_cluster_table(mut md: String, clusters: List[ClusterSummary]) {
     string.push(mut md, "\n")
 }
 
+fn fmt_clang_peer_cell(cp_opt: Option[PeerComparison]) -> String {
+    let Some(cp) = cp_opt else {
+        return string.from("—")
+    }
+    if cp.verdict == "Unknown" {
+        return "Unknown (`\(cp.unknown_reason)`)"
+    }
+    "\(cp.verdict) \(fmt_opt_ratio(cp.uops_ratio))/\(fmt_opt_ratio(cp.rthroughput_ratio))"
+}
+
 pub fn render_markdown(report: McaReport) -> String {
     let mut md = string.new()
     let wall_f: f64 = float.from_int(report.wall_ms)
@@ -755,31 +1123,57 @@ pub fn render_markdown(report: McaReport) -> String {
     string.push(mut md, "# Differential `llvm-mca` Micro-Kernel Gap Report\n\n")
     string.push(
         mut md,
-        "- **Kit:** `\(report.kit)`\n- **C Compiler:** `\(report.cc) -O3`\n- **Corpus:** \(report.total_kernels) kernels (\(report.vein_kernels) veins + \(report.seed_kernels) seeds)\n- **Gap Threshold:** `uops_ratio > 1.25x` OR `rthroughput_ratio > 1.25x`\n- **Total Sweep Wall Time:** \(wall_s)s\n\n",
+        "- **Kit:** `\(report.kit)`\n- **Peer Mode (`LLVM-FREE` oracle only):** `\(report.cc)` (GCC twin preserved; optional external Clang matched-peer alongside GCC when present; missing/noisy/confounded rows classified explicitly as `Unknown`)\n- **Corpus:** \(report.total_kernels) kernels (\(report.vein_kernels) veins + \(report.seed_kernels) seeds)\n- **Gap Threshold:** `uops_ratio > 1.25x` OR `rthroughput_ratio > 1.25x`\n- **Total Sweep Wall Time:** \(wall_s)s\n\n",
     )
     string.push(mut md, "## Target Summary\n\n")
-    string.push(mut md, "| Target | CPU Model | Analyzed | >1.25x Gaps | Skipped (C unsup) | Errors | Med uOps Ratio | Med RThroughput Ratio |\n")
-    string.push(mut md, "|---|---|---:|---:|---:|---:|---:|---:|\n")
+    string.push(mut md, "| Target | CPU Model | Analyzed | >1.25x Gaps | Parity | Unknown (C unsup / Confounded / Err) | Clang Peer (Gaps / Unknown) | Med uOps Ratio | Med RThroughput Ratio |\n")
+    string.push(mut md, "|---|---|---:|---:|---:|---:|---:|---:|---:|\n")
     for t in report.targets {
         string.push(
             mut md,
-            "| `\(t.arch)` | `\(t.mcpu)` | \(t.analyzed)/\(t.total) | \(t.gaps) | \(t.skipped) (\(t.c_unsupported)) | \(t.errors) | \(fmt2(t.median_uops_ratio))x | \(fmt2(t.median_rthroughput_ratio))x |\n",
+            "| `\(t.arch)` | `\(t.mcpu)` | \(t.analyzed)/\(t.total) | \(t.gaps) | \(t.parity) | \(t.unknown) (\(t.c_unsupported) / \(t.confounded) / \(t.errors)) | \(t.clang_peer_analyzed) (\(t.clang_peer_gaps) / \(t.clang_peer_unknown)) | \(fmt_opt_ratio(t.median_uops_ratio)) | \(fmt_opt_ratio(t.median_rthroughput_ratio)) |\n",
         )
     }
-    string.push(mut md, "\n## Combined Cross-ISA Cluster Ranking\n\n")
+
+    string.push(mut md, "\n## Verification Controls (`short-loop-early-exit` + Nonmatching Control)\n\n")
+    if list.is_empty(report.verification_controls) {
+        string.push(mut md, "_Verification controls not present in this filtered run._\n\n")
+    } else {
+        string.push(mut md, "| Kernel | Role | Target | Primary Peer | Verdict | Cluster | uOps Ratio | RThr Ratio | Clang Peer | Evidence / Reason |\n")
+        string.push(mut md, "|---|---|---|---|---|---|---:|---:|---|---|\n")
+        for vc in report.verification_controls {
+            let detail = if vc.verdict == "Unknown" {
+                clone(vc.unknown_reason)
+            } else {
+                clone(vc.evidence)
+            }
+            let cp_cell = if vc.clang_peer_verdict == "Unknown" {
+                string.from("Unknown")
+            } else {
+                "\(vc.clang_peer_verdict) \(fmt_opt_ratio(vc.clang_peer_uops_ratio))/\(fmt_opt_ratio(vc.clang_peer_rthroughput_ratio))"
+            }
+            string.push(
+                mut md,
+                "| `\(vc.id)` | `\(vc.role)` | `\(vc.arch)` | `\(vc.peer_cc)` | `\(vc.verdict)` | `\(vc.cluster)` | \(fmt_opt_ratio(vc.uops_ratio)) | \(fmt_opt_ratio(vc.rthroughput_ratio)) | \(cp_cell) | \(detail) |\n",
+            )
+        }
+        string.push(mut md, "\n")
+    }
+
+    string.push(mut md, "## Combined Cross-ISA Cluster Ranking\n\n")
     append_cluster_table(mut md, report.combined_clusters)
 
     for t in report.targets {
         string.push(mut md, "## Target: `\(t.arch)` (`\(t.mcpu)`)\n\n")
         append_cluster_table(mut md, t.clusters)
-        // Top kernels per cluster (up to 5 per cluster)
+        // Top kernels per cluster (up to 8 per cluster)
         for cs in t.clusters {
             string.push(mut md, "### `\(t.arch)` / `\(cs.cluster)` (\(cs.count) gaps)\n\n")
-            string.push(mut md, "| Kernel | Src | uOps (H/C) | RThr (H/C) | Cycles (H/C) | IPC (H/C) | Bottleneck Port | Diff Evidence |\n")
-            string.push(mut md, "|---|---|---:|---:|---:|---:|---|---|\n")
+            string.push(mut md, "| Kernel | Src | uOps (H/C) | RThr (H/C) | Cycles (H/C) | IPC (H/C) | Bottleneck Port | Clang Peer | Diff Evidence |\n")
+            string.push(mut md, "|---|---|---:|---:|---:|---:|---|---|---|\n")
             let mut shown = 0u64
             for e in report.entries {
-                if e.arch != t.arch || e.status != "ok" || !e.is_gap || e.cluster != cs.cluster {
+                if e.arch != t.arch || e.verdict != "gap" || !e.is_gap || e.cluster != cs.cluster {
                     continue
                 }
                 if shown >= 8u64 {
@@ -794,7 +1188,7 @@ pub fn render_markdown(report: McaReport) -> String {
                 }
                 string.push(
                     mut md,
-                    "| `\(e.id)` | \(e.source) | \(fmt2(e.uops_ratio))x (\(fmt1(h.metrics.uops))/\(fmt1(c.metrics.uops))) | \(fmt2(e.rthroughput_ratio))x (\(fmt2(h.metrics.rthroughput))/\(fmt2(c.metrics.rthroughput)))\(m2_note) | \(fmt2(e.cycles_ratio))x (\(fmt1(h.metrics.cycles))/\(fmt1(c.metrics.cycles))) | \(fmt2(h.metrics.ipc))/\(fmt2(c.metrics.ipc)) | `\(h.metrics.top_port)` | \(e.evidence) |\n",
+                    "| `\(e.id)` | \(e.source) | \(fmt_opt_ratio(e.uops_ratio)) (\(fmt1(h.metrics.uops))/\(fmt1(c.metrics.uops))) | \(fmt_opt_ratio(e.rthroughput_ratio)) (\(fmt2(h.metrics.rthroughput))/\(fmt2(c.metrics.rthroughput)))\(m2_note) | \(fmt_opt_ratio(e.cycles_ratio)) (\(fmt1(h.metrics.cycles))/\(fmt1(c.metrics.cycles))) | \(fmt2(h.metrics.ipc))/\(fmt2(c.metrics.ipc)) | `\(h.metrics.top_port)` | \(fmt_clang_peer_cell(e.clang_peer)) | \(e.evidence) |\n",
                 )
                 shown += 1u64
             }

@@ -1,6 +1,10 @@
 // Pure-Hirsel differential llvm-mca micro-kernel sweeper (`hirsel-perf mca` and `mine` stage).
-// Compiles veins + MCA seeds for x86-64-v3 and aarch64 in parallel, extracts hot loops/functions,
-// runs llvm-mca --json, clusters >1.25x gaps, and publishes mca_gaps.json + mca_gaps.md.
+// Strictly LLVM-FREE: uses `llvm-mca` and optional external Clang matched-peer objects/disassembly
+// strictly as an external measurement oracle (zero LLVM build/qualification dependency or codegen
+// inputs). Preserves GCC twins as primary baseline, optionally evaluates external Clang matched
+// peers alongside GCC, classifies missing/noisy/confounded rows explicitly as `Unknown` (never
+// fabricating numbers), and emits `mca_gaps.json` + `mca_gaps.md` with verification controls
+// (`short-loop-early-exit` + `ctrl-nonmatching-parity`).
 
 const MCA_HIRSEL_KIT: String = "hirsel-kit"
 const MCA_CLANG: String = "clang"
@@ -28,8 +32,11 @@ type McaKernelSpec: key + send {
 
 type McaRunCtx: send {
     env: RuntimeEnv,
+    corpus_dir: Dir,
+    clang_peer_dir: Option[Dir],
     kit: String,
     cc: String,
+    clang_available: bool,
     run_x64: bool,
     run_arm64: bool,
     run_apple_m2: bool,
@@ -86,6 +93,14 @@ fn probe_mca_available(env: RuntimeEnv) -> Result[(), String] waits {
     }
 }
 
+fn probe_clang_available(env: RuntimeEnv) -> bool waits {
+    let argv: List[String] = [string.from("-O3"), string.from("--version")]
+    match spawn_bounded(env, MCA_CLANG, argv, string.new(), 10u64, 65536u64) {
+        Ok(r) => host.command.clean(r),
+        Error(_) => false,
+    }
+}
+
 fn infer_seed_category(name: String) -> String {
     if string.starts_with(name, "bit-") {
         string.from("bit-twiddling")
@@ -101,6 +116,8 @@ fn infer_seed_category(name: String) -> String {
         string.from("atomics-rc")
     } else if string.starts_with(name, "div-") {
         string.from("division-shifts")
+    } else if string.starts_with(name, "ctrl-") {
+        string.from("control")
     } else {
         string.from("vein")
     }
@@ -137,6 +154,11 @@ fn read_bytes_bounded(d: Dir, name: String, max: u64) -> Result[Bytes, Fail] wai
         Error(TooLarge(_)) => Error(Invalid("\(name) exceeds \(max) bytes")),
         Error(std.file.ReadError(..)) => Error(Unavailable("cannot read \(name)")),
     }
+}
+
+fn write_bytes_file(d: Dir, name: String, data: Bytes) -> Result[(), Fail] waits {
+    std.file.write(d, name, data) ?=> |_| Unavailable("cannot write \(name)")
+    Ok(())
 }
 
 fn by_entry_name(a: std.dir.Entry, b: std.dir.Entry) -> Order {
@@ -292,6 +314,304 @@ fn c_looks_arch_unsupported(stderr: String, c_src: String, is_arm64: bool) -> bo
         || string.contains(stderr, "unsupported inline asm")
 }
 
+/// Attempts to load a pre-built external Clang matched-peer artifact (object `.o`, objdump
+/// disassembly `.disasm`, or assembly `.s`) from `--clang-peer-dir` or the kernel's directory,
+/// returning `(source_tag, ExtractedKernel)` when found.
+fn load_external_clang_peer(
+    ctx: McaRunCtx,
+    spec: McaKernelSpec,
+    k_rel: String,
+    k_dir: Dir,
+    arch: mine.mca_extract.Arch,
+    arch_tag: String,
+) -> Option[Result[(String, mine.mca_extract.ExtractedKernel), String]] waits {
+    // 1. Try pre-built object (.o), objdump (.disasm), or asm (.s) in --clang-peer-dir
+    if let Some(pdir) = ctx.clang_peer_dir {
+        let obj_candidates: List[String] = [
+            "\(spec.id)/\(arch_tag).o",
+            "\(spec.id)_\(arch_tag).o",
+        ]
+        for rel in obj_candidates {
+            if let Ok(raw_obj) = read_bytes_bounded(pdir, clone(rel), MCA_OBJ_READ_MAX) {
+                let obj_name = "ext_clang_\(arch_tag).o"
+                if let Error(e) = write_bytes_file(k_dir, clone(obj_name), raw_obj) {
+                    return Some(Error("external_obj_write_error: \(fail_text(e))"))
+                }
+                let od_args: List[String] = match arch {
+                    mine.mca_extract.X86_64 => [
+                        string.from("-d"),
+                        string.from("-r"),
+                        string.from("--no-show-raw-insn"),
+                        string.from("--x86-asm-syntax=att"),
+                        clone(obj_name),
+                    ],
+                    mine.mca_extract.Aarch64 => [
+                        string.from("-d"),
+                        string.from("-r"),
+                        string.from("--no-show-raw-insn"),
+                        clone(obj_name),
+                    ],
+                }
+                let Ok((od_ok, disasm, od_err)) = run_cmd_capture(ctx.env, MCA_OBJDUMP, od_args, k_rel, MCA_DISASM_MAX) else {
+                    return Some(Error(string.from("external_obj_objdump_spawn_error")))
+                }
+                if !od_ok {
+                    return Some(Error("external_obj_objdump_error: \(string.trim(od_err))"))
+                }
+                let blocks = mine.mca_extract.parse_objdump(disasm)
+                return match mine.mca_extract.select_c_kernel(blocks, arch) {
+                    Ok((ext, _)) => Some(Ok((string.from("external_obj"), ext))),
+                    Error(why) => Some(Error("external_obj_extract_error: \(why)")),
+                }
+            }
+        }
+        let disasm_candidates: List[String] = [
+            "\(spec.id)/\(arch_tag).disasm",
+            "\(spec.id)_\(arch_tag).disasm",
+        ]
+        for rel in disasm_candidates {
+            if let Ok(Some(text)) = read_text(pdir, clone(rel), MCA_DISASM_MAX) {
+                let blocks = mine.mca_extract.parse_objdump(text)
+                return match mine.mca_extract.select_c_kernel(blocks, arch) {
+                    Ok((ext, _)) => Some(Ok((string.from("external_disasm"), ext))),
+                    Error(why) => Some(Error("external_disasm_extract_error: \(why)")),
+                }
+            }
+        }
+        let asm_candidates: List[String] = [
+            "\(spec.id)/\(arch_tag).s",
+            "\(spec.id)_\(arch_tag).s",
+        ]
+        for rel in asm_candidates {
+            if let Ok(Some(text)) = read_text(pdir, clone(rel), MCA_DISASM_MAX) {
+                return match mine.mca_extract.extract_raw_asm(text, string.from("clang_peer"), arch) {
+                    Ok(ext) => Some(Ok((string.from("external_asm"), ext))),
+                    Error(why) => Some(Error("external_asm_extract_error: \(why)")),
+                }
+            }
+        }
+    }
+    // 2. Also check inline optional clang_peer_<arch_tag>.{o,disasm,s} next to twin.c in kernel dir
+    if let Ok(src_kdir) = std.dir.narrow(ctx.corpus_dir, spec.rel_dir) {
+        let obj_rel = "clang_peer_\(arch_tag).o"
+        if let Ok(raw_obj) = read_bytes_bounded(src_kdir, clone(obj_rel), MCA_OBJ_READ_MAX) {
+            let obj_name = "inline_clang_\(arch_tag).o"
+            if let Error(e) = write_bytes_file(k_dir, clone(obj_name), raw_obj) {
+                return Some(Error("inline_clang_obj_write_error: \(fail_text(e))"))
+            }
+            let od_args: List[String] = match arch {
+                mine.mca_extract.X86_64 => [
+                    string.from("-d"),
+                    string.from("-r"),
+                    string.from("--no-show-raw-insn"),
+                    string.from("--x86-asm-syntax=att"),
+                    clone(obj_name),
+                ],
+                mine.mca_extract.Aarch64 => [
+                    string.from("-d"),
+                    string.from("-r"),
+                    string.from("--no-show-raw-insn"),
+                    clone(obj_name),
+                ],
+            }
+            let Ok((od_ok, disasm, od_err)) = run_cmd_capture(ctx.env, MCA_OBJDUMP, od_args, k_rel, MCA_DISASM_MAX) else {
+                return Some(Error(string.from("inline_clang_objdump_spawn_error")))
+            }
+            if !od_ok {
+                return Some(Error("inline_clang_objdump_error: \(string.trim(od_err))"))
+            }
+            let blocks = mine.mca_extract.parse_objdump(disasm)
+            return match mine.mca_extract.select_c_kernel(blocks, arch) {
+                Ok((ext, _)) => Some(Ok((string.from("external_obj"), ext))),
+                Error(why) => Some(Error("inline_clang_extract_error: \(why)")),
+            }
+        }
+        if let Ok(Some(text)) = read_text(src_kdir, "clang_peer_\(arch_tag).disasm", MCA_DISASM_MAX) {
+            let blocks = mine.mca_extract.parse_objdump(text)
+            return match mine.mca_extract.select_c_kernel(blocks, arch) {
+                Ok((ext, _)) => Some(Ok((string.from("external_disasm"), ext))),
+                Error(why) => Some(Error("inline_clang_disasm_error: \(why)")),
+            }
+        }
+        if let Ok(Some(text)) = read_text(src_kdir, "clang_peer_\(arch_tag).s", MCA_DISASM_MAX) {
+            return match mine.mca_extract.extract_raw_asm(text, string.from("clang_peer"), arch) {
+                Ok(ext) => Some(Ok((string.from("external_asm"), ext))),
+                Error(why) => Some(Error("inline_clang_asm_error: \(why)")),
+            }
+        }
+    }
+    None
+}
+
+/// Evaluates an optional external Clang matched-peer alongside GCC (strictly external measurement
+/// oracle — never fails the primary GCC twin and classifies missing/noisy/confounded rows as
+/// explicit `Unknown`).
+fn analyze_clang_peer(
+    ctx: McaRunCtx,
+    spec: McaKernelSpec,
+    k_rel: String,
+    k_dir: Dir,
+    arch: mine.mca_extract.Arch,
+    arch_tag: String,
+    triple: String,
+    mcpu: String,
+    h_side: mine.mca.KernelSide,
+) -> Option[mine.mca.PeerComparison] waits {
+    // Only evaluate secondary Clang peer when primary is GCC (`both` or `gcc` with external peer)
+    if ctx.cc == "clang" {
+        return None
+    }
+    let want_compile = ctx.cc == "both"
+    let ext_loaded = load_external_clang_peer(ctx, spec, k_rel, k_dir, arch, arch_tag)
+    let (src_tag, ext) = match take ext_loaded {
+        Some(Ok((take tag, take k))) => (tag, k),
+        Some(Error(take why)) => {
+            return Some(mine.mca.unknown_peer_comparison(
+                string.from("clang"),
+                string.from("external_artifact"),
+                why,
+            ))
+        },
+        None => {
+            if !want_compile {
+                if option.is_some(ctx.clang_peer_dir) {
+                    return Some(mine.mca.unknown_peer_comparison(
+                        string.from("clang"),
+                        string.from("external_artifact"),
+                        string.from("external_clang_peer_missing"),
+                    ))
+                }
+                return None
+            }
+            if !ctx.clang_available {
+                return Some(mine.mca.unknown_peer_comparison(
+                    string.from("clang"),
+                    string.from("unavailable"),
+                    string.from("clang_unavailable_or_not_permitted"),
+                ))
+            }
+            let obj_name = "clang_peer_\(arch_tag).o"
+            let c_args: List[String] = match arch {
+                mine.mca_extract.X86_64 => [
+                    string.from("-O3"),
+                    string.from("-march=x86-64-v3"),
+                    string.from("-c"),
+                    string.from("twin.c"),
+                    string.from("-o"),
+                    clone(obj_name),
+                ],
+                mine.mca_extract.Aarch64 => [
+                    string.from("-O3"),
+                    string.from("--target=aarch64-unknown-linux-gnu"),
+                    string.from("-mcpu=neoverse-n2"),
+                    string.from("-c"),
+                    string.from("twin.c"),
+                    string.from("-o"),
+                    clone(obj_name),
+                ],
+            }
+            let Ok((c_ok, _, c_err)) = run_cmd_capture(ctx.env, MCA_CLANG, c_args, k_rel, 1048576u64) else {
+                return Some(mine.mca.unknown_peer_comparison(
+                    string.from("clang"),
+                    string.from("external_clang"),
+                    string.from("clang_spawn_error"),
+                ))
+            }
+            if !c_ok {
+                let is_arm = match arch {
+                    mine.mca_extract.Aarch64 => true,
+                    mine.mca_extract.X86_64 => false,
+                }
+                let reason = if c_looks_arch_unsupported(c_err, spec.twin_c, is_arm) {
+                    string.from("clang_unsupported_on_arch")
+                } else if c_needs_gcc_fallback(c_err) {
+                    string.from("clang_unsupported_gcc_builtin")
+                } else {
+                    "clang_compile_error: \(string.trim(c_err))"
+                }
+                return Some(mine.mca.unknown_peer_comparison(
+                    string.from("clang"),
+                    string.from("external_clang"),
+                    reason,
+                ))
+            }
+            let od_args: List[String] = match arch {
+                mine.mca_extract.X86_64 => [
+                    string.from("-d"),
+                    string.from("-r"),
+                    string.from("--no-show-raw-insn"),
+                    string.from("--x86-asm-syntax=att"),
+                    clone(obj_name),
+                ],
+                mine.mca_extract.Aarch64 => [
+                    string.from("-d"),
+                    string.from("-r"),
+                    string.from("--no-show-raw-insn"),
+                    clone(obj_name),
+                ],
+            }
+            let Ok((od_ok, disasm, od_err)) = run_cmd_capture(ctx.env, MCA_OBJDUMP, od_args, k_rel, MCA_DISASM_MAX) else {
+                return Some(mine.mca.unknown_peer_comparison(
+                    string.from("clang"),
+                    string.from("external_clang"),
+                    string.from("clang_objdump_spawn_error"),
+                ))
+            }
+            if !od_ok {
+                return Some(mine.mca.unknown_peer_comparison(
+                    string.from("clang"),
+                    string.from("external_clang"),
+                    "clang_objdump_error: \(string.trim(od_err))",
+                ))
+            }
+            let blocks = mine.mca_extract.parse_objdump(disasm)
+            match mine.mca_extract.select_c_kernel(blocks, arch) {
+                Ok((k, _)) => (string.from("external_clang"), k),
+                Error(why) => {
+                    return Some(mine.mca.unknown_peer_comparison(
+                        string.from("clang"),
+                        string.from("external_clang"),
+                        "clang_extract_error: \(why)",
+                    ))
+                },
+            }
+        },
+    }
+    if ext.counts.insns == 0u64 {
+        return Some(mine.mca.unknown_peer_comparison(
+            string.from("clang"),
+            src_tag,
+            string.from("clang_extract_zero_insns"),
+        ))
+    }
+    let asm_name = "clang_peer_\(arch_tag).s"
+    if let Error(e) = put(k_dir, clone(asm_name), ext.asm) {
+        return Some(mine.mca.unknown_peer_comparison(
+            string.from("clang"),
+            src_tag,
+            fail_text(e),
+        ))
+    }
+    let cp_mca = match run_llvm_mca_file(ctx.env, k_rel, asm_name, triple, mcpu) {
+        Ok(m) => m,
+        Error(why) => {
+            return Some(mine.mca.unknown_peer_comparison(
+                string.from("clang"),
+                src_tag,
+                "clang_mca_error: \(why)",
+            ))
+        },
+    }
+    let cp_side = mine.mca.KernelSide(
+        func_name: clone(ext.func_name),
+        is_loop: ext.is_loop,
+        filtered_cold_insns: ext.filtered_cold_insns,
+        metrics: cp_mca,
+        counts: ext.counts,
+    )
+    Some(mine.mca.build_peer_comparison(string.from("clang"), src_tag, h_side, cp_side))
+}
+
 fn analyze_x86_64(
     ctx: McaRunCtx,
     spec: McaKernelSpec,
@@ -301,6 +621,8 @@ fn analyze_x86_64(
     let arch_s = string.from("x86-64-v3")
     let mcpu_s = string.from("x86-64-v3")
     let triple = string.from("x86_64-unknown-linux-gnu")
+    let use_clang_primary = ctx.cc == "clang"
+    let mut peer_cc = if use_clang_primary { string.from("clang") } else { string.from("gcc") }
     // 1. Build Hirsel x86-64-v3 executable (preserves DWARF subprogram ranges)
     let mut h_args: List[String] = [
         string.from("HIRSEL_MAX_JOBS=1"),
@@ -317,13 +639,13 @@ fn analyze_x86_64(
     list.push(mut h_args, string.from("-o"))
     list.push(mut h_args, string.from("h_x64"))
     let Ok((h_ok, _, h_err)) = run_cmd_capture(ctx.env, MCA_HIRSEL_KIT, h_args, k_rel, 1048576u64) else {
-        return mine.mca.skipped_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, string.from("error"), string.from("failed spawning hirsel-kit for x86-64-v3"))
+        return mine.mca.unknown_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, peer_cc, string.from("error"), string.from("failed spawning hirsel-kit for x86-64-v3"), None)
     }
     if !h_ok {
-        return mine.mca.skipped_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, string.from("hirsel_compile_error"), string.from(string.trim(h_err)))
+        return mine.mca.unknown_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, peer_cc, string.from("hirsel_compile_error"), string.from(string.trim(h_err)), None)
     }
-    // 2. Build C twin object for x86-64-v3 (with automatic gcc fallback for GCC-only builtins/target_clones)
-    let c_prof = if ctx.cc == "gcc" { MCA_GCC } else { MCA_CLANG }
+    // 2. Build primary C twin object for x86-64-v3 (GCC preserved by default; clang when --cc clang)
+    let c_prof = if use_clang_primary { MCA_CLANG } else { MCA_GCC }
     let c_args: List[String] = [
         string.from("-O3"),
         string.from("-march=x86-64-v3"),
@@ -333,12 +655,15 @@ fn analyze_x86_64(
         string.from("c_x64.o"),
     ]
     let Ok((mut c_ok, _, mut c_err)) = run_cmd_capture(ctx.env, c_prof, clone(c_args), k_rel, 1048576u64) else {
-        return mine.mca.skipped_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, string.from("error"), string.from("failed spawning C compiler for x86-64-v3"))
+        return mine.mca.unknown_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, peer_cc, string.from("error"), string.from("failed spawning C compiler for x86-64-v3"), None)
     }
-    if !c_ok && ctx.cc != "gcc" && c_needs_gcc_fallback(c_err) {
+    if !c_ok && use_clang_primary && c_needs_gcc_fallback(c_err) {
         if let Ok((fb_ok, _, fb_err)) = run_cmd_capture(ctx.env, MCA_GCC, c_args, k_rel, 1048576u64) {
             c_ok = fb_ok
             c_err = fb_err
+            if fb_ok {
+                peer_cc = string.from("gcc")
+            }
         }
     }
     if !c_ok {
@@ -347,9 +672,9 @@ fn analyze_x86_64(
         } else {
             string.from("c_compile_error")
         }
-        return mine.mca.skipped_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, status, string.from(string.trim(c_err)))
+        return mine.mca.unknown_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, peer_cc, status, string.from(string.trim(c_err)), None)
     }
-    // 3. Disassemble C object and extract hot kernel/loop
+    // 3. Disassemble primary C object and extract hot kernel/loop
     let c_od_args: List[String] = [
         string.from("-d"),
         string.from("-r"),
@@ -358,24 +683,24 @@ fn analyze_x86_64(
         string.from("c_x64.o"),
     ]
     let Ok((cod_ok, c_disasm, cod_err)) = run_cmd_capture(ctx.env, MCA_OBJDUMP, c_od_args, k_rel, MCA_DISASM_MAX) else {
-        return mine.mca.skipped_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, string.from("error"), string.from("failed spawning llvm-objdump on c_x64.o"))
+        return mine.mca.unknown_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, peer_cc, string.from("error"), string.from("failed spawning llvm-objdump on c_x64.o"), None)
     }
     if !cod_ok {
-        return mine.mca.skipped_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, string.from("error"), string.from(string.trim(cod_err)))
+        return mine.mca.unknown_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, peer_cc, string.from("error"), string.from(string.trim(cod_err)), None)
     }
     let c_blocks = mine.mca_extract.parse_objdump(c_disasm)
     let Ok((c_ext, prefer_helper)) = mine.mca_extract.select_c_kernel(c_blocks, mine.mca_extract.X86_64) else {
-        return mine.mca.skipped_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, string.from("extract_error"), string.from("failed extracting C x86-64 kernel"))
+        return mine.mca.unknown_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, peer_cc, string.from("extract_error"), string.from("failed extracting C x86-64 kernel"), None)
     }
     if c_ext.counts.insns == 0u64 {
-        return mine.mca.skipped_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, string.from("extract_error"), string.from("extracted C x86-64 kernel has 0 instructions"))
+        return mine.mca.unknown_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, peer_cc, string.from("extract_error"), string.from("extracted C x86-64 kernel has 0 instructions"), None)
     }
     // 4. Parse Hirsel ELF64 DWARF functions and disassemble only [min_addr, max_end) of local/vein@1/
     let Ok(h_raw) = read_bytes_bounded(k_dir, string.from("h_x64"), MCA_OBJ_READ_MAX) else {
-        return mine.mca.skipped_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, string.from("error"), string.from("cannot read h_x64 ELF"))
+        return mine.mca.unknown_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, peer_cc, string.from("error"), string.from("cannot read h_x64 ELF"), None)
     }
     let Ok(named) = host.elf_layout.dwarf_functions(h_raw) else {
-        return mine.mca.skipped_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, string.from("extract_error"), string.from("failed reading DWARF functions from h_x64"))
+        return mine.mca.unknown_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, peer_cc, string.from("extract_error"), string.from("failed reading DWARF functions from h_x64"), None)
     }
     let mut dwarf_tuples: List[(String, u64, u64)] = list.new()
     let mut min_addr = 0xffffffffffffffffu64
@@ -392,7 +717,7 @@ fn analyze_x86_64(
         }
     }
     if list.is_empty(dwarf_tuples) || min_addr >= max_end {
-        return mine.mca.skipped_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, string.from("extract_error"), string.from("no local/vein@1/ DWARF functions in h_x64"))
+        return mine.mca.unknown_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, peer_cc, string.from("extract_error"), string.from("no local/vein@1/ DWARF functions in h_x64"), None)
     }
     let h_od_args: List[String] = [
         string.from("-d"),
@@ -403,32 +728,32 @@ fn analyze_x86_64(
         string.from("h_x64"),
     ]
     let Ok((hod_ok, h_disasm, hod_err)) = run_cmd_capture(ctx.env, MCA_OBJDUMP, h_od_args, k_rel, MCA_DISASM_MAX) else {
-        return mine.mca.skipped_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, string.from("error"), string.from("failed spawning llvm-objdump on h_x64"))
+        return mine.mca.unknown_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, peer_cc, string.from("error"), string.from("failed spawning llvm-objdump on h_x64"), None)
     }
     if !hod_ok {
-        return mine.mca.skipped_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, string.from("error"), string.from(string.trim(hod_err)))
+        return mine.mca.unknown_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, peer_cc, string.from("error"), string.from(string.trim(hod_err)), None)
     }
     let h_blocks = mine.mca_extract.parse_objdump(h_disasm)
     let Ok(h_ext) = mine.mca_extract.select_hirsel_x64_kernel(h_blocks, dwarf_tuples, prefer_helper) else {
-        return mine.mca.skipped_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, string.from("extract_error"), string.from("failed extracting Hirsel x86-64 kernel"))
+        return mine.mca.unknown_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, peer_cc, string.from("extract_error"), string.from("failed extracting Hirsel x86-64 kernel"), None)
     }
     if h_ext.counts.insns == 0u64 {
-        return mine.mca.skipped_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, string.from("extract_error"), string.from("extracted Hirsel x86-64 kernel has 0 instructions"))
+        return mine.mca.unknown_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, peer_cc, string.from("extract_error"), string.from("extracted Hirsel x86-64 kernel has 0 instructions"), None)
     }
     // 5. Write sanitized asm snippets and run llvm-mca --json on both
     if let Error(e) = put(k_dir, string.from("h_x64.s"), h_ext.asm) {
-        return mine.mca.skipped_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, string.from("error"), fail_text(e))
+        return mine.mca.unknown_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, peer_cc, string.from("error"), fail_text(e), None)
     }
     if let Error(e) = put(k_dir, string.from("c_x64.s"), c_ext.asm) {
-        return mine.mca.skipped_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, string.from("error"), fail_text(e))
+        return mine.mca.unknown_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, peer_cc, string.from("error"), fail_text(e), None)
     }
     let h_mca = match run_llvm_mca_file(ctx.env, k_rel, string.from("h_x64.s"), triple, mcpu_s) {
         Ok(m) => m,
-        Error(why) => return mine.mca.skipped_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, string.from("mca_error"), why),
+        Error(why) => return mine.mca.unknown_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, peer_cc, string.from("mca_error"), why, None),
     }
     let c_mca = match run_llvm_mca_file(ctx.env, k_rel, string.from("c_x64.s"), triple, mcpu_s) {
         Ok(m) => m,
-        Error(why) => return mine.mca.skipped_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, string.from("mca_error"), why),
+        Error(why) => return mine.mca.unknown_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, peer_cc, string.from("mca_error"), why, None),
     }
     let h_side = mine.mca.KernelSide(
         func_name: clone(h_ext.func_name),
@@ -444,7 +769,18 @@ fn analyze_x86_64(
         metrics: c_mca,
         counts: c_ext.counts,
     )
-    mine.mca.build_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, h_side, c_side, None, None)
+    let clang_peer = analyze_clang_peer(
+        ctx,
+        spec,
+        k_rel,
+        k_dir,
+        mine.mca_extract.X86_64,
+        string.from("x86_64"),
+        triple,
+        mcpu_s,
+        clone(h_side),
+    )
+    mine.mca.build_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, peer_cc, h_side, c_side, None, None, clang_peer)
 }
 
 fn last_non_empty_line(s: String) -> String {
@@ -469,7 +805,9 @@ fn analyze_aarch64(
     let arch_s = string.from("aarch64")
     let mcpu_s = string.from("neoverse-n2")
     let triple = string.from("aarch64-unknown-linux-gnu")
-    // 1. Build C twin object for aarch64 FIRST (fast skip for x86-only <immintrin.h> veins!)
+    let use_clang_primary = ctx.cc == "clang"
+    let mut peer_cc = if use_clang_primary { string.from("clang") } else { string.from("gcc") }
+    // 1. Build primary C twin object for aarch64 FIRST (fast skip for x86-only <immintrin.h> veins!)
     let gcc_arm64_args: List[String] = [
         string.from("-O3"),
         string.from("-mcpu=neoverse-n2"),
@@ -478,8 +816,8 @@ fn analyze_aarch64(
         string.from("-o"),
         string.from("c_arm64.o"),
     ]
-    let c_prof = if ctx.cc == "gcc" { MCA_AARCH64_GCC } else { MCA_CLANG }
-    let c_args: List[String] = if ctx.cc == "gcc" {
+    let c_prof = if use_clang_primary { MCA_CLANG } else { MCA_AARCH64_GCC }
+    let c_args: List[String] = if !use_clang_primary {
         clone(gcc_arm64_args)
     } else {
         [
@@ -493,12 +831,15 @@ fn analyze_aarch64(
         ]
     }
     let Ok((mut c_ok, _, mut c_err)) = run_cmd_capture(ctx.env, c_prof, c_args, k_rel, 1048576u64) else {
-        return mine.mca.skipped_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, string.from("error"), string.from("failed spawning C compiler for aarch64"))
+        return mine.mca.unknown_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, peer_cc, string.from("error"), string.from("failed spawning C compiler for aarch64"), None)
     }
-    if !c_ok && ctx.cc != "gcc" && c_needs_gcc_fallback(c_err) {
+    if !c_ok && use_clang_primary && c_needs_gcc_fallback(c_err) {
         if let Ok((fb_ok, _, fb_err)) = run_cmd_capture(ctx.env, MCA_AARCH64_GCC, gcc_arm64_args, k_rel, 1048576u64) {
             c_ok = fb_ok
             c_err = fb_err
+            if fb_ok {
+                peer_cc = string.from("gcc")
+            }
         }
     }
     if !c_ok {
@@ -507,7 +848,7 @@ fn analyze_aarch64(
         } else {
             string.from("c_compile_error")
         }
-        return mine.mca.skipped_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, status, string.from(string.trim(c_err)))
+        return mine.mca.unknown_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, peer_cc, status, string.from(string.trim(c_err)), None)
     }
     // 2. Build Hirsel aarch64 relocatable object via two-step recipe (no target shell needed!)
     let mut r_args: List[String] = [
@@ -527,10 +868,10 @@ fn analyze_aarch64(
         list.push(mut r_args, clone(g))
     }
     let Ok((r_ok, r_out, r_err)) = run_cmd_capture(ctx.env, MCA_HIRSEL_KIT, r_args, k_rel, 1048576u64) else {
-        return mine.mca.skipped_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, string.from("error"), string.from("failed spawning hirsel-kit recipe for aarch64"))
+        return mine.mca.unknown_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, peer_cc, string.from("error"), string.from("failed spawning hirsel-kit recipe for aarch64"), None)
     }
     if !r_ok {
-        return mine.mca.skipped_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, string.from("hirsel_compile_error"), string.from(string.trim(r_err)))
+        return mine.mca.unknown_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, peer_cc, string.from("hirsel_compile_error"), string.from(string.trim(r_err)), None)
     }
     let recipe_hash = last_non_empty_line(r_out)
     let o_args: List[String] = [
@@ -545,12 +886,12 @@ fn analyze_aarch64(
         string.from("h_arm64.o"),
     ]
     let Ok((o_ok, _, o_err)) = run_cmd_capture(ctx.env, MCA_HIRSEL_KIT, o_args, k_rel, 1048576u64) else {
-        return mine.mca.skipped_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, string.from("error"), string.from("failed spawning hirsel-kit --recipe for aarch64"))
+        return mine.mca.unknown_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, peer_cc, string.from("error"), string.from("failed spawning hirsel-kit --recipe for aarch64"), None)
     }
     if !o_ok {
-        return mine.mca.skipped_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, string.from("hirsel_compile_error"), string.from(string.trim(o_err)))
+        return mine.mca.unknown_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, peer_cc, string.from("hirsel_compile_error"), string.from(string.trim(o_err)), None)
     }
-    // 3. Disassemble C aarch64 object
+    // 3. Disassemble primary C aarch64 object
     let c_od_args: List[String] = [
         string.from("-d"),
         string.from("-r"),
@@ -558,17 +899,17 @@ fn analyze_aarch64(
         string.from("c_arm64.o"),
     ]
     let Ok((cod_ok, c_disasm, cod_err)) = run_cmd_capture(ctx.env, MCA_OBJDUMP, c_od_args, k_rel, MCA_DISASM_MAX) else {
-        return mine.mca.skipped_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, string.from("error"), string.from("failed spawning llvm-objdump on c_arm64.o"))
+        return mine.mca.unknown_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, peer_cc, string.from("error"), string.from("failed spawning llvm-objdump on c_arm64.o"), None)
     }
     if !cod_ok {
-        return mine.mca.skipped_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, string.from("error"), string.from(string.trim(cod_err)))
+        return mine.mca.unknown_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, peer_cc, string.from("error"), string.from(string.trim(cod_err)), None)
     }
     let c_blocks = mine.mca_extract.parse_objdump(c_disasm)
     let Ok((c_ext, prefer_helper)) = mine.mca_extract.select_c_kernel(c_blocks, mine.mca_extract.Aarch64) else {
-        return mine.mca.skipped_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, string.from("extract_error"), string.from("failed extracting C aarch64 kernel"))
+        return mine.mca.unknown_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, peer_cc, string.from("extract_error"), string.from("failed extracting C aarch64 kernel"), None)
     }
     if c_ext.counts.insns == 0u64 {
-        return mine.mca.skipped_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, string.from("extract_error"), string.from("extracted C aarch64 kernel has 0 instructions"))
+        return mine.mca.unknown_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, peer_cc, string.from("extract_error"), string.from("extracted C aarch64 kernel has 0 instructions"), None)
     }
     // 4. Disassemble Hirsel aarch64 object with relocations
     let h_od_args: List[String] = [
@@ -578,32 +919,32 @@ fn analyze_aarch64(
         string.from("h_arm64.o"),
     ]
     let Ok((hod_ok, h_disasm, hod_err)) = run_cmd_capture(ctx.env, MCA_OBJDUMP, h_od_args, k_rel, MCA_DISASM_MAX) else {
-        return mine.mca.skipped_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, string.from("error"), string.from("failed spawning llvm-objdump on h_arm64.o"))
+        return mine.mca.unknown_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, peer_cc, string.from("error"), string.from("failed spawning llvm-objdump on h_arm64.o"), None)
     }
     if !hod_ok {
-        return mine.mca.skipped_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, string.from("error"), string.from(string.trim(hod_err)))
+        return mine.mca.unknown_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, peer_cc, string.from("error"), string.from(string.trim(hod_err)), None)
     }
     let h_ext = match mine.mca_extract.select_hirsel_arm64_kernel(h_disasm, prefer_helper) {
         Ok(x) => x,
-        Error(why) => return mine.mca.skipped_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, string.from("extract_error"), why),
+        Error(why) => return mine.mca.unknown_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, peer_cc, string.from("extract_error"), why, None),
     }
     if h_ext.counts.insns == 0u64 {
-        return mine.mca.skipped_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, string.from("extract_error"), string.from("extracted Hirsel aarch64 kernel has 0 instructions"))
+        return mine.mca.unknown_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, peer_cc, string.from("extract_error"), string.from("extracted Hirsel aarch64 kernel has 0 instructions"), None)
     }
     // 5. Write sanitized asm snippets and run llvm-mca --json (primary neoverse-n2 + optional apple-m2)
     if let Error(e) = put(k_dir, string.from("h_arm64.s"), h_ext.asm) {
-        return mine.mca.skipped_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, string.from("error"), fail_text(e))
+        return mine.mca.unknown_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, peer_cc, string.from("error"), fail_text(e), None)
     }
     if let Error(e) = put(k_dir, string.from("c_arm64.s"), c_ext.asm) {
-        return mine.mca.skipped_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, string.from("error"), fail_text(e))
+        return mine.mca.unknown_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, peer_cc, string.from("error"), fail_text(e), None)
     }
     let h_mca = match run_llvm_mca_file(ctx.env, k_rel, string.from("h_arm64.s"), triple, mcpu_s) {
         Ok(m) => m,
-        Error(why) => return mine.mca.skipped_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, string.from("mca_error"), why),
+        Error(why) => return mine.mca.unknown_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, peer_cc, string.from("mca_error"), why, None),
     }
     let c_mca = match run_llvm_mca_file(ctx.env, k_rel, string.from("c_arm64.s"), triple, mcpu_s) {
         Ok(m) => m,
-        Error(why) => return mine.mca.skipped_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, string.from("mca_error"), why),
+        Error(why) => return mine.mca.unknown_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, peer_cc, string.from("mca_error"), why, None),
     }
     let mut m2_uops: Option[f64] = None
     let mut m2_rtp: Option[f64] = None
@@ -611,8 +952,8 @@ fn analyze_aarch64(
         let hm2 = run_llvm_mca_file(ctx.env, k_rel, string.from("h_arm64.s"), string.from("aarch64-apple-darwin"), string.from("apple-m2"))
         let cm2 = run_llvm_mca_file(ctx.env, k_rel, string.from("c_arm64.s"), string.from("aarch64-apple-darwin"), string.from("apple-m2"))
         if let (Ok(hm), Ok(cm)) = (hm2, cm2) {
-            m2_uops = Some(mine.mca.safe_ratio(hm.uops, cm.uops))
-            m2_rtp = Some(mine.mca.safe_ratio(hm.rthroughput, cm.rthroughput))
+            m2_uops = mine.mca.checked_ratio(hm.uops, cm.uops)
+            m2_rtp = mine.mca.checked_ratio(hm.rthroughput, cm.rthroughput)
         }
     }
     let h_side = mine.mca.KernelSide(
@@ -629,18 +970,30 @@ fn analyze_aarch64(
         metrics: c_mca,
         counts: c_ext.counts,
     )
-    mine.mca.build_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, h_side, c_side, m2_uops, m2_rtp)
+    let clang_peer = analyze_clang_peer(
+        ctx,
+        spec,
+        k_rel,
+        k_dir,
+        mine.mca_extract.Aarch64,
+        string.from("aarch64"),
+        triple,
+        mcpu_s,
+        clone(h_side),
+    )
+    mine.mca.build_entry(spec.id, spec.source, spec.category, arch_s, mcpu_s, peer_cc, h_side, c_side, m2_uops, m2_rtp, clang_peer)
 }
 
 fn run_one_kernel(take ctx: McaRunCtx, take spec: McaKernelSpec) -> List[mine.mca.KernelEntry] waits {
     let mut out: List[mine.mca.KernelEntry] = list.new()
     let k_rel = "\(ctx.scratch_rel)/k_\(spec.idx)"
+    let primary_cc = if ctx.cc == "clang" { string.from("clang") } else { string.from("gcc") }
     let Ok(k_dir) = subdir(ctx.env.data, k_rel) else {
         if ctx.run_x64 {
-            list.push(mut out, mine.mca.skipped_entry(spec.id, spec.source, spec.category, string.from("x86-64-v3"), string.from("x86-64-v3"), string.from("error"), string.from("cannot create scratch dir")))
+            list.push(mut out, mine.mca.unknown_entry(spec.id, spec.source, spec.category, string.from("x86-64-v3"), string.from("x86-64-v3"), clone(primary_cc), string.from("error"), string.from("cannot create scratch dir"), None))
         }
         if ctx.run_arm64 {
-            list.push(mut out, mine.mca.skipped_entry(spec.id, spec.source, spec.category, string.from("aarch64"), string.from("neoverse-n2"), string.from("error"), string.from("cannot create scratch dir")))
+            list.push(mut out, mine.mca.unknown_entry(spec.id, spec.source, spec.category, string.from("aarch64"), string.from("neoverse-n2"), clone(primary_cc), string.from("error"), string.from("cannot create scratch dir"), None))
         }
         return out
     }
@@ -691,6 +1044,7 @@ fn execute_mca_sweep(
     env: RuntimeEnv,
     corpus_dir: Dir,
     out_dir: Dir,
+    clang_peer_dir: Option[Dir],
     kit: String,
     cc: String,
     run_x64: bool,
@@ -735,10 +1089,18 @@ fn execute_mca_sweep(
             return Error(e)
         },
     }
+    let clang_avail = if cc == "both" || cc == "clang" {
+        probe_clang_available(env)
+    } else {
+        false
+    }
     let ctx = McaRunCtx(
         env: clone(env),
+        corpus_dir: corpus_dir,
+        clang_peer_dir: clang_peer_dir,
         kit: clone(kit),
         cc: clone(cc),
+        clang_available: clang_avail,
         run_x64: run_x64,
         run_arm64: run_arm64,
         run_apple_m2: run_apple_m2,
@@ -798,12 +1160,27 @@ fn execute_mca_sweep(
     Ok(report)
 }
 
+fn summarize_controls_line(controls: List[mine.mca.VerificationControl]) -> String {
+    if list.is_empty(controls) {
+        return string.new()
+    }
+    let mut s = string.from(" controls:")
+    for vc in controls {
+        string.push(mut s, " \(vc.id)@\(vc.arch)=\(vc.verdict)(clang:\(vc.clang_peer_verdict))")
+    }
+    s
+}
+
 /// Standalone `hirsel-perf mca` command entrypoint.
 pub fn run_mca(env: RuntimeEnv, op: args.McaArgs) -> Result[Report, Fail] waits {
     let _ = probe_mca_available(env) ?=> |why| Unavailable("llvm-mca unavailable: \(why)")
     let kit = resolve_mca_kit(env, op.kit)?
     let corpus_dir = open_dir_flex(env.data, op.corpus, false)?
     let out_dir = open_dir_flex(env.data, op.out, true)?
+    let clang_peer_dir = match op.clang_peer_dir {
+        Some(p) => Some(open_dir_flex(env.data, p, false)?),
+        None => None,
+    }
     let mut run_x64 = false
     let mut run_arm64 = false
     for a in op.arches {
@@ -817,6 +1194,7 @@ pub fn run_mca(env: RuntimeEnv, op: args.McaArgs) -> Result[Report, Fail] waits 
         env,
         corpus_dir,
         out_dir,
+        clang_peer_dir,
         kit,
         op.cc,
         run_x64,
@@ -826,12 +1204,16 @@ pub fn run_mca(env: RuntimeEnv, op: args.McaArgs) -> Result[Report, Fail] waits 
         op.filter,
     )?
     let mut summary = string.from("MCA sweep complete: ")
-    string.push(mut summary, "\(report.total_kernels) kernels (\(report.vein_kernels) veins + \(report.seed_kernels) seeds) in \(report.wall_ms) ms\n")
+    string.push(mut summary, "\(report.total_kernels) kernels (\(report.vein_kernels) veins + \(report.seed_kernels) seeds) in \(report.wall_ms) ms [cc=\(report.cc)]\n")
     for t in report.targets {
         string.push(
             mut summary,
-            "  \(t.arch) (\(t.mcpu)): analyzed \(t.analyzed)/\(t.total), gaps \(t.gaps), skipped \(t.skipped) (c_unsup \(t.c_unsupported)), errors \(t.errors)\n",
+            "  \(t.arch) (\(t.mcpu)): analyzed \(t.analyzed)/\(t.total) (gaps \(t.gaps), parity \(t.parity)), Unknown \(t.unknown) (c_unsup \(t.c_unsupported), confounded \(t.confounded), err \(t.errors)); clang_peer analyzed \(t.clang_peer_analyzed) (gaps \(t.clang_peer_gaps), Unknown \(t.clang_peer_unknown))\n",
         )
+    }
+    let ctrl_line = summarize_controls_line(report.verification_controls)
+    if !string.is_empty(ctrl_line) {
+        string.push(mut summary, "  Verification\(ctrl_line)\n")
     }
     string.push(mut summary, "Wrote mca_gaps.json and mca_gaps.md to \(op.out)\n")
     Ok(said(summary))
@@ -840,6 +1222,7 @@ pub fn run_mca(env: RuntimeEnv, op: args.McaArgs) -> Result[Report, Fail] waits 
 /// Optional MCA stage wired into `hirsel-perf mine`. Emits `mca_gaps.json` and `mca_gaps.md`
 /// into the snapshot directory when `llvm-mca` + exec profiles + corpus are available; otherwise
 /// skips gracefully with a clear diagnostic line so existing systemd runs never fail.
+/// Preserves GCC twins and optionally evaluates external Clang matched-peers alongside GCC.
 pub fn run_mine_mca_stage(
     env: RuntimeEnv,
     snapshot_dir: Dir,
@@ -866,8 +1249,9 @@ pub fn run_mine_mca_stage(
         env,
         corpus_dir,
         snapshot_dir,
+        None,
         kit,
-        string.from("clang"),
+        string.from("both"),
         true,
         true,
         true,
@@ -878,8 +1262,9 @@ pub fn run_mine_mca_stage(
             let mut s = string.from("MCA stage published mca_gaps.json + mca_gaps.md: ")
             string.push(mut s, "\(r.total_kernels) kernels in \(r.wall_ms) ms")
             for t in r.targets {
-                string.push(mut s, " [\(t.arch): \(t.gaps) gaps / \(t.analyzed) analyzed]")
+                string.push(mut s, " [\(t.arch): \(t.gaps) gaps / \(t.analyzed) ok / \(t.unknown) Unknown]")
             }
+            string.push(mut s, summarize_controls_line(r.verification_controls))
             s
         },
         Error(f) => "MCA stage skipped (non-fatal): \(fail_text(f))",

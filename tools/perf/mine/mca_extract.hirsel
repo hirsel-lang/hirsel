@@ -541,9 +541,10 @@ fn slice_insns(insns: List[Insn], lo: u64, hi: u64) -> List[Insn] {
     out
 }
 
-/// Checks if a compact loop's exit/latch compares against a small fixed init constant
-/// (e.g. 16, 24, 256, 1024), verifying the paired branch actually exits or latches the loop
-/// so in-body value comparisons (like ASCII bounds checks) are not misclassified.
+/// Checks if a compact top-level loop's exit/latch compares a 64-bit counter against a small
+/// fixed init constant (e.g. 16, 24, 256, 1024, 4096), verifying the paired branch actually
+/// exits or latches the loop so in-body byte/32-bit value comparisons (e.g. `cmpl $0x80` for
+/// LEB128 continuation bit checks) are never misclassified as init loops.
 fn looks_like_small_const_init_loop(insns: List[Insn], arch: Arch, span_lo: u64, span_hi: u64) -> bool {
     let n = list.len(insns)
     if n < 2u64 || n > 28u64 {
@@ -553,8 +554,8 @@ fn looks_like_small_const_init_loop(insns: List[Insn], arch: Arch, span_lo: u64,
         let m = view insns[i].mnemonic
         let ops = strip_comment(insns[i].operands, arch)
         let is_cmp = match arch {
-            X86_64 => string.starts_with(m, "cmp"),
-            Aarch64 => m == "cmp" || m == "subs",
+            X86_64 => m == "cmpq",
+            Aarch64 => (m == "cmp" || m == "subs") && string.contains(ops, "x"),
         }
         if !is_cmp {
             continue
@@ -653,24 +654,47 @@ fn extract_hot_region(func: FuncBlock, arch: Arch, is_main_fn: bool) -> Extracte
     let mut is_inits: List[bool] = list.new()
     let mut is_cli_parses: List[bool] = list.new()
     let mut call_counts: List[u64] = list.new()
+    let mut enclosed_by_outer: List[bool] = list.new()
     for i in 0u64 .. m {
         let span = loops[i]
         let raw_body = slice_insns(func.insns, span.lo, span.hi)
         let (kept, _) = filter_cold_stubs(raw_body, arch, span.lo, span.hi)
         list.push(mut kept_lens, list.len(kept))
         list.push(mut has_rets, span_has_ret(kept, span.lo, span.hi))
-        let init_flag = is_main_fn && looks_like_small_const_init_loop(kept, arch, span.lo, span.hi)
-        list.push(mut is_inits, init_flag)
         let parse_flag = is_main_fn && looks_like_cli_parse_uint_loop(kept, arch)
         list.push(mut is_cli_parses, parse_flag)
         list.push(mut call_counts, count_calls_in(kept, arch))
+        list.push(mut is_inits, false)
+        list.push(mut enclosed_by_outer, false)
+    }
+    for i in 0u64 .. m {
+        let span = loops[i]
+        for j in 0u64 .. m {
+            if i == j || has_rets[j] {
+                continue
+            }
+            let outer = loops[j]
+            let strictly_enclosed = outer.lo <= span.lo
+                && outer.hi >= span.hi
+                && !(outer.lo == span.lo && outer.hi == span.hi)
+            if strictly_enclosed {
+                enclosed_by_outer[i] = true
+                break
+            }
+        }
+        if is_main_fn && !enclosed_by_outer[i] {
+            let raw_body = slice_insns(func.insns, span.lo, span.hi)
+            let (kept, _) = filter_cold_stubs(raw_body, arch, span.lo, span.hi)
+            is_inits[i] = looks_like_small_const_init_loop(kept, arch, span.lo, span.hi)
+        }
     }
     // Score candidate loops:
     // 1. Exclude spans crossing a `ret` (out-of-line cold return jumps).
     // 2. Strongly prefer innermost loops (do not enclose another valid non-init compute loop).
     // 3. Strongly prefer compute loops over inlined CLI `int.parse_uint` loops in `main`.
-    // 4. Strongly prefer dynamic-bound compute loops over small constant init loops in `main`.
-    // 5. Prefer conditional back-edges and call-free/low-call tight loops over wide IO wrappers.
+    // 4. Strongly prefer nested timed loops (`for _ in 0..n { ... }`) over top-level setup/IO loops in `main`.
+    // 5. Strongly prefer dynamic-bound compute loops over small constant init loops in `main`.
+    // 6. Prefer conditional back-edges and call-free/low-call tight loops over wide IO wrappers.
     let mut best_idx = 0u64
     let mut best_score = 0u64
     for i in 0u64 .. m {
@@ -698,6 +722,9 @@ fn extract_hot_region(func: FuncBlock, arch: Arch, is_main_fn: bool) -> Extracte
         }
         if !is_cli_parses[i] {
             score += 15000u64
+        }
+        if is_main_fn && enclosed_by_outer[i] && !encloses_valid_inner {
+            score += 12000u64
         }
         if !is_inits[i] {
             score += 10000u64
@@ -1448,4 +1475,93 @@ pub fn sanitize_and_count(insns: List[Insn], arch: Arch) -> (String, StaticCount
         }
     }
     (out, c)
+}
+
+/// Parses a pre-extracted external assembly snippet (`.s`, e.g. from `--clang-peer-dir`) into an
+/// `ExtractedKernel`, computing identical static counts and loop detection without invoking Clang.
+pub fn extract_raw_asm(raw_asm: String, func_name: String, arch: Arch) -> Result[ExtractedKernel, String] {
+    let mut insns: List[Insn] = list.new()
+    let mut addr = 0u64
+    let mut saw_label = false
+    let mut has_back_branch = false
+    let mut labels: List[String] = list.new()
+    let mut at = 0u64
+    while let Some((raw_line, next_at)) = string.next_line(raw_asm, at) {
+        at = next_at
+        let trimmed = string.trim(raw_line)
+        if string.is_empty(trimmed)
+            || string.starts_with(trimmed, "#")
+            || string.starts_with(trimmed, "//")
+            || string.starts_with(trimmed, ";") {
+            continue
+        }
+        if string.ends_with(trimmed, ":") {
+            let lbl = match string.strip_suffix(trimmed, ":") {
+                Some(s) => string.from(string.trim(s)),
+                None => string.from(trimmed),
+            }
+            if !string.is_empty(lbl) {
+                saw_label = true
+                list.push(mut labels, take lbl)
+            }
+            continue
+        }
+        if string.starts_with(trimmed, ".") {
+            // Assembler directive (.text, .p2align, .globl, .cfi_*, etc.)
+            continue
+        }
+        // Split mnemonic and operands on first whitespace
+        let mut mnem = string.new()
+        let mut ops = string.new()
+        let bs = string.as_bytes(trimmed)
+        let mut sp = list.len(bs)
+        for i in 0u64 .. list.len(bs) {
+            if bs[i] == 32u8 || bs[i] == 9u8 {
+                sp = i
+                break
+            }
+        }
+        if sp < list.len(bs) {
+            let mut mb: Bytes = list.new()
+            for i in 0u64 .. sp {
+                list.push(mut mb, bs[i])
+            }
+            let mut ob: Bytes = list.new()
+            for i in (sp + 1u64) .. list.len(bs) {
+                list.push(mut ob, bs[i])
+            }
+            mnem = result.unwrap_or(string.from_utf8(mb), string.new())
+            ops = string.from(string.trim(result.unwrap_or(string.from_utf8(ob), string.new())))
+        } else {
+            mnem = string.from(trimmed)
+        }
+        if string.is_empty(mnem) {
+            continue
+        }
+        if saw_label && is_branch(mnem, arch) {
+            for lbl in labels {
+                if string.contains(ops, lbl) {
+                    has_back_branch = true
+                    break
+                }
+            }
+        }
+        list.push(
+            mut insns,
+            Insn(addr: addr, mnemonic: mnem, operands: ops, reloc: None),
+        )
+        addr += 4u64
+    }
+    if list.is_empty(insns) {
+        return Error(string.from("external asm snippet contains no instructions"))
+    }
+    let (asm, counts) = sanitize_and_count(insns, arch)
+    Ok(ExtractedKernel(
+        func_name: clone(func_name),
+        is_loop: has_back_branch,
+        asm: asm,
+        counts: counts,
+        raw_insn_count: list.len(insns),
+        filtered_cold_insns: 0u64,
+    ))
 }
