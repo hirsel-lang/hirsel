@@ -20,9 +20,8 @@ checks, builds and runs every case with the pinned `hirsel`:
 - `// expect: on TARGET ...`: the line's verdict for that target. Another target's verdict never
   stands in for it.
 - `// native: ...`: an expectation that only a native run can meet.
-- `// fixture: source PACKAGE MODULE [test]`, `// fixture: stated_loops` and
-  `// fixture: bound MODULE RECORD FIELD LEAST MODULE.CONSTANT`: a module or manifest field the
-  case adds.
+- `// fixture: source PACKAGE MODULE [test]` and `// fixture: stated_loops`: a module or
+  manifest field the case adds.
 
 `cases.txt` is the ledger of every case. A row is `PATH COUNT` and, for each expectation the
 compiler does not meet, a word saying how and the ordinals of the lines, starting at 1. Ordinal 0

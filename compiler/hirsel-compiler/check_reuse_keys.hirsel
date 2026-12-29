@@ -1660,13 +1660,6 @@ fn record_own_hash(m: source.syntax.Module, c: Ctx, mut idx: RevIndex, r: u32) -
     let mut private_rows: List[Digest] = []
     for k in low(row.fields) .. high(row.fields) {
         let start = list.len(buf)
-        if let Some(interval) = ir.map_get(c.ranges, k) {
-            put_u8(mut buf, 1)
-            limit_hash(m, c, mut idx, mut buf, interval.lo)
-            limit_hash(m, c, mut idx, mut buf, interval.hi)
-        } else {
-            put_u8(mut buf, 0)
-        }
         let f = m.fields[k]
         hash_field_header(mut buf, m, f)
         if row.generics.len == 0 && row.compact == source.syntax.NO_TOKEN {
@@ -1806,7 +1799,12 @@ fn hash_type_deps(
                             k,
                         ) = constant_in(m, u, name) && types.is_integer(c.const_ty[int.widen(k)]) {
                             put_u8(mut buf, 4)
-                            limit_hash(m, c, mut idx, mut buf, ConstantRow(int.widen(k)))
+                            if idx.naming {
+                                ir.push(mut idx.named, decl_node(DECL_CONSTANT, k))
+                            } else {
+                                put_u8(mut buf, 1)
+                                put_digest(mut buf, const_dep_hash(m, c, mut idx, k))
+                            }
                             continue
                         }
                     }
@@ -2785,7 +2783,6 @@ pub type OptFactStore {
     outline_context: Digest,
     fn_count: u64,
     rec_count: u64,
-    range_digest: Digest,
     layout_hashes: List[Digest],
     borrow_hashes: List[Digest],
 }
@@ -2804,49 +2801,9 @@ pub fn empty_opt_fact_store() -> OptFactStore {
         outline_context: [0; 8],
         fn_count: 0,
         rec_count: 0,
-        range_digest: [0; 8],
         layout_hashes: ir.empty_list(),
         borrow_hashes: ir.empty_list(),
     )
-}
-
-fn opt_all_ranges_digest(c: Ctx) -> Digest {
-    if map.len(c.ranges) == 0 {
-        return [0; 8]
-    }
-    let mut keys: List[u64] = list.with_capacity(map.len(c.ranges))
-    for (k, _) in c.ranges {
-        ir.push(mut keys, k)
-    }
-    list.sort(
-        mut keys,
-        fn(a: u64, b: u64) -> Order {
-            order.compare(a, b)
-        },
-    )
-    let mut buf: Bytes = list.with_capacity(16 + list.len(keys) * 24)
-    put_u8(mut buf, 0xA9)
-    put_u64(mut buf, list.len(keys))
-    for k in keys {
-        if let Some(r) = ir.map_get(c.ranges, k) {
-            put_u64(mut buf, k)
-            match opt_limit_value(c, r.lo) {
-                Some(v) => {
-                    put_u8(mut buf, 1)
-                    put_u64(mut buf, v)
-                }
-                None => put_u8(mut buf, 0),
-            }
-            match opt_limit_value(c, r.hi) {
-                Some(v) => {
-                    put_u8(mut buf, 1)
-                    put_u64(mut buf, v)
-                }
-                None => put_u8(mut buf, 0),
-            }
-        }
-    }
-    digest_bytes(buf)
 }
 
 pub fn opt_fact_key(kind: OptFactKind, owner: String) -> String {
@@ -3114,17 +3071,6 @@ fn derive_noalloc_fact(
     )
 }
 
-fn opt_limit_value(c: Ctx, end: Limit) -> Option[u64] {
-    match end {
-        FixedValue(bits) => Some(bits),
-        ConstantRow(i) => if i < list.len(c.const_bits) {
-            Some(c.const_bits[i])
-        } else {
-            None
-        },
-    }
-}
-
 fn opt_layout_range_premise(
     m: source.syntax.Module,
     c: Ctx,
@@ -3134,18 +3080,8 @@ fn opt_layout_range_premise(
     let key: u64 = int.widen(r)
     let row = m.records[key]
     let layout = private_layout(m, c, r)
-    let mut range_buf: Bytes = list.with_capacity(64)
-    put_u8(mut range_buf, 0xA4)
-    let mut ranged = 0u32
-    for k in low(row.fields) .. high(row.fields) {
-        if let Some(interval) = ir.map_get(c.ranges, k) {
-            ranged += 1
-            put_u32(mut range_buf, ir.narrow(k - low(row.fields)))
-            limit_hash(m, c, mut idx, mut range_buf, interval.lo)
-            limit_hash(m, c, mut idx, mut range_buf, interval.hi)
-        }
-    }
-    let range_digest = digest_bytes(range_buf)
+    let ranged = 0u32
+    let range_digest: Digest = [0; 8]
     let mut buf: Bytes = list.with_capacity(128)
     put_u8(mut buf, 0xA4)
     put_str(mut buf, idx.rec_names[key])
@@ -3280,55 +3216,6 @@ fn opt_effect_premise(
     (digest_bytes(buf), ir.narrow(list.len(names)), callees_noalloc, callees_wait)
 }
 
-fn bound_word_from_record_ranges(
-    m: source.syntax.Module,
-    c: Ctx,
-    r: u32,
-    dom_digest: Digest,
-) -> (CarriedBoundWord, bool, u64) {
-    let row = m.records[int.widen(r)]
-    let mut word = unconstrained_bound_word(dom_digest)
-    let mut ordered = false
-    let mut minimum = 0u64
-    let mut any_range = false
-    for k in low(row.fields) .. high(row.fields) {
-        let Some(interval) = ir.map_get(c.ranges, k) else {
-            continue
-        }
-        let Some(lo) = opt_limit_value(c, interval.lo) else {
-            continue
-        }
-        let Some(hi) = opt_limit_value(c, interval.hi) else {
-            continue
-        }
-        if !any_range {
-            any_range = true
-            word.top = hi
-            word.nonzero = lo > 0
-            minimum = lo
-            ordered = lo <= hi
-            if hi < 18446744073709551615 {
-                word.room = hi - lo + 1
-            }
-        } else {
-            if hi > word.top {
-                word.top = hi
-            }
-            if lo == 0 {
-                word.nonzero = false
-            }
-            if lo < minimum {
-                minimum = lo
-            }
-            ordered = ordered && lo <= hi
-        }
-    }
-    if any_range && word.nonzero {
-        word.answers = 1
-    }
-    (word, ordered, minimum)
-}
-
 fn opt_bounds_room_premise(
     m: source.syntax.Module,
     c: Ctx,
@@ -3348,9 +3235,9 @@ fn opt_bounds_room_premise(
     let mut dom_buf: Bytes = list.with_capacity(64)
     put_u8(mut dom_buf, 0xD5)
     put_digest(mut dom_buf, body_hash)
-    let mut word = unconstrained_bound_word(digest_bytes(dom_buf))
-    let mut ordered = false
-    let mut minimum = 0u64
+    let word = unconstrained_bound_word(digest_bytes(dom_buf))
+    let ordered = false
+    let minimum = 0u64
     if i < list.len(c.signatures) {
         let sig = view c.signatures[i]
         for k in 0u64 .. list.len(sig.params) {
@@ -3377,10 +3264,6 @@ fn opt_bounds_room_premise(
                         put_digest(mut buf, lf.fact_digest)
                     }
                 }
-                let (w, ord, min) = bound_word_from_record_ranges(m, c, rec, word.dom_digest)
-                word = w
-                ordered = ord
-                minimum = min
             }
         }
     }
@@ -3417,7 +3300,6 @@ fn try_reconcile_opt_facts_delta(
         || store.outline_context != outline_context
         || store.fn_count != list.len(m.functions)
         || store.rec_count != list.len(m.records)
-        || store.range_digest != opt_all_ranges_digest(c)
         || store.layout_hashes != c.layout_hashes
         || store.borrow_hashes != c.borrow_hashes {
         return false
@@ -3840,7 +3722,6 @@ fn reconcile_opt_facts(
     next.outline_context = outline_context
     next.fn_count = list.len(m.functions)
     next.rec_count = list.len(m.records)
-    next.range_digest = opt_all_ranges_digest(c)
     next.layout_hashes = ir.dup(c.layout_hashes)
     next.borrow_hashes = ir.dup(c.borrow_hashes)
     take next

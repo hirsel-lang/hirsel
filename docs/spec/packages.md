@@ -98,10 +98,9 @@ byte length as such a number followed by its UTF-8 bytes. `C` holds, in order:
 9. in encoding 8 only, its **extension**, after which EOF follows:
    - its `Open` alias, a text: the alias of the driver's client, empty when the package is
      not a driver. It is an alias as below and never one of the package's bindings;
-   - its **header declarations**, framed as a byte length followed by the bytes: the field
-     bounds ([LANG-22](language.md#lang-22-field-bounds)), then the provider inputs, then
-     the provider operations, each a count followed by its rows in canonical order, then the
-     provider protocol, `0` for none or `1` followed by the protocol;
+   - its **header declarations**, framed as a byte length followed by the bytes: the provider
+     inputs, then the provider operations, each a count followed by its rows in canonical
+     order, then the provider protocol, `0` for none or `1` followed by the protocol;
    - for a driver only, its entry: `0` (process), `1` (hosted) followed by the hosted key (a
      text) and either `0` or `1` and the producer's module path, encoded as in item 6, or
      `2` (exports only); then its host protocol, `0` for none or `1` followed by the
@@ -112,11 +111,11 @@ byte length as such a number followed by its UTF-8 bytes. `C` holds, in order:
      text, in strictly ascending order of key).
 
 **Which encoding.** A package has exactly one encoding. It is 8 when the package is a
-driver or declares field bounds, provider inputs, provider operations or a provider
-protocol. Every other package, including an application that only selects a driver, is
-encoding 7, byte for byte as above: the selection lives in its program settings, outside
-`C`. Encoding 7 has no item 9, so extension bytes after item 8 are trailing bytes, and a
-decoder refuses encoding 8 that carries neither a driver nor a declaration.
+driver or declares provider inputs, provider operations or a provider protocol. Every
+other package, including an application that only selects a driver, is encoding 7, byte
+for byte as above: the selection lives in its program settings, outside `C`. Encoding 7
+has no item 9, so extension bytes after item 8 are trailing bytes, and a decoder refuses
+encoding 8 that carries neither a driver nor a declaration.
 
 Foreign modules are in strictly ascending order of module path, compared component by
 component, each component by its UTF-8 bytes bytewise, and a path that is a proper prefix of
