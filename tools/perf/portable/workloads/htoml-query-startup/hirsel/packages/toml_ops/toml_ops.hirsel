@@ -1,0 +1,447 @@
+fn diagnostic(problem: toml.Error) -> String {
+    match problem {
+        Syntax(at) => "TOML syntax error at byte \(at)",
+        InvalidEscape(at) => "invalid escape at byte \(at)",
+        InvalidUtf8(at) => "invalid UTF-8 at byte \(at)",
+        Redefined(at) => "duplicate TOML key at byte \(at)",
+        NumberRange(at) => "number out of range at byte \(at)",
+        Depth(at) => "TOML too deeply nested at byte \(at)",
+        ByteLimit => "TOML byte limit exceeded",
+        StepLimit => "TOML work limit exceeded",
+        Memory(_) => "insufficient memory for TOML",
+    }
+}
+
+fn parse(source: String) -> Result[toml.Document, String] {
+    Ok(toml.parse(string.as_bytes(source), toml.limits()) ?=> |e| diagnostic(e))
+}
+
+pub fn check(source: String) -> Result[(), String] {
+    let _ = parse(source)?
+    Ok(())
+}
+
+fn serialize(doc: toml.Document) -> Result[String, String] {
+    let mut buf: Bytes = []
+    toml.serialize(mut buf, doc, toml.limits()) ?=> |e| diagnostic(e)
+    Ok(result.unwrap(string.from_utf8(take buf)))
+}
+
+pub fn format(source: String) -> Result[String, String] {
+    let doc = parse(source)?
+    serialize(doc)
+}
+
+fn keys(path: String) -> Result[List[String], String] {
+    if string.find(path, 0, "\n") != None {
+        return Error("invalid path")
+    }
+    let doc = parse("\(path) = 0")?
+    let mut parts: List[String] = []
+    let mut node = 0u64
+    while let Some(Table(entries)) = toml.value(doc, node) {
+        if list.len(entries) != 1 {
+            return Error("invalid path")
+        }
+        list.push(mut parts, clone(entries[0].key))
+        node = entries[0].child
+    }
+    let Some(Integer(0)) = toml.value(doc, node) else {
+        return Error("invalid path")
+    }
+    Ok(take parts)
+}
+
+fn lookup(doc: toml.Document, node: u64, key: String) -> Option[u64] {
+    if let Some(Array(items)) = toml.value(doc, node) {
+        let parsed: Result[u64, ParseError] = int.parse(key)
+        let Ok(i) = parsed else {
+            return None
+        }
+        if i >= list.len(items) {
+            return None
+        }
+        return Some(items[i])
+    }
+    toml.child(doc, node, key)
+}
+
+fn temporal(value: toml.Value) -> Result[String, String] {
+    let mut doc = toml.new()
+    let _ = option.unwrap(toml.insert(mut doc, 0, "v", clone(value)))
+    let text = serialize(doc)?
+    Ok(string.from(std.string.trim_ascii(string.slice(text, 4, string.byte_len(text)))))
+}
+
+fn emit(doc: toml.Document, node: u64, raw: bool, mut out: String) -> Result[(), String] {
+    let Some(value) = toml.value(doc, node) else {
+        return Error("missing value")
+    }
+    match view value {
+        Table(entries) => {
+            string.push(mut out, "{")
+            for i in 0u64 .. list.len(entries) {
+                if i > 0 {
+                    string.push(mut out, ",")
+                }
+                std.json.push_quoted(mut out, entries[i].key)
+                string.push(mut out, ":")
+                emit(doc, entries[i].child, false, mut out)?
+            }
+            string.push(mut out, "}")
+        },
+        Array(items) => {
+            string.push(mut out, "[")
+            for i in 0u64 .. list.len(items) {
+                if i > 0 {
+                    string.push(mut out, ",")
+                }
+                emit(doc, items[i], false, mut out)?
+            }
+            string.push(mut out, "]")
+        },
+        Text(t) => if raw {
+            string.push(mut out, t)
+        } else {
+            std.json.push_quoted(mut out, t)
+        },
+        Integer(n) => string.push(mut out, "\(n)"),
+        Boolean(b) => string.push(
+            mut out,
+            if b {
+                "true"
+            } else {
+                "false"
+            },
+        ),
+        Float(bits) => std.float.push_json_f64(mut out, float.from_bits64(bits)),
+        Date(_) | LocalTime(_) | LocalDateTime(..) | OffsetDateTime(..) => {
+            let text = temporal(value)?
+            if raw {
+                string.push(mut out, text)
+            } else {
+                std.json.push_quoted(mut out, text)
+            }
+        },
+    }
+    Ok(())
+}
+
+pub fn json(source: String) -> Result[String, String] {
+    let doc = parse(source)?
+    let mut out = string.new()
+    emit(doc, 0, false, mut out)?
+    Ok(take out)
+}
+
+pub fn get(source: String, path: String) -> Result[String, String] {
+    let parts = keys(path)?
+    let doc = toml.parse_for_key(source, parts[0], toml.limits()) ?=> |e| diagnostic(e)
+    let mut node = 0u64
+    for key in parts {
+        let Some(next) = lookup(doc, node, key) else {
+            return Error("unknown path \(path)")
+        }
+        node = next
+    }
+    let mut out = string.new()
+    emit(doc, node, true, mut out)?
+    Ok(take out)
+}
+
+fn shell(doc: toml.Document, node: u64) -> toml.Value {
+    let Some(value) = toml.value(doc, node) else {
+        fail("missing TOML node")
+    }
+    match view value {
+        Table(_) => Table([]),
+        Array(_) => Array([]),
+        Text(_)
+            | Boolean(_)
+            | Integer(_)
+            | Float(_)
+            | Date(_)
+            | LocalTime(_)
+            | LocalDateTime(..)
+            | OffsetDateTime(..) => clone(value),
+    }
+}
+
+type Edit {
+    replacement: toml.Document,
+    value: u64,
+    target: Option[u64],
+    parent: u64,
+    parts: List[String],
+    missing: u64
+}
+
+fn copy_children(
+    src: toml.Document,
+    node: u64,
+    mut dst: toml.Document,
+    dest: u64,
+    edit: Edit,
+    editing: bool,
+) -> Result[(), String] {
+    match toml.value(src, node) {
+        Some(Table(entries)) => {
+            for entry in entries {
+                let change = editing && edit.target == Some(entry.child)
+                let v = if change {
+                    shell(edit.replacement, edit.value)
+                } else {
+                    shell(src, entry.child)
+                }
+                let Some(child) = toml.insert(mut dst, dest, clone(entry.key), take v) else {
+                    return Error("invalid table edit")
+                }
+                if change {
+                    copy_children(edit.replacement, edit.value, mut dst, child, edit, false)?
+                } else {
+                    copy_children(src, entry.child, mut dst, child, edit, editing)?
+                }
+            }
+            if editing && edit.target == None && node == edit.parent {
+                let mut table = dest
+                let last = list.len(edit.parts) - 1
+                for i in edit.missing .. last {
+                    let Some(
+                        child,
+                    ) = toml.insert(mut dst, table, clone(edit.parts[i]), Table([])) else {
+                        return Error("invalid table path")
+                    }
+                    table = child
+                }
+                let Some(
+                    child,
+                ) = toml.insert(
+                    mut dst,
+                    table,
+                    clone(edit.parts[last]),
+                    shell(edit.replacement, edit.value),
+                ) else {
+                    return Error("invalid key")
+                }
+                copy_children(edit.replacement, edit.value, mut dst, child, edit, false)?
+            }
+        },
+        Some(Array(items)) => for item in items {
+            let change = editing && edit.target == Some(item)
+            let v = if change {
+                shell(edit.replacement, edit.value)
+            } else {
+                shell(src, item)
+            }
+            let Some(child) = toml.append(mut dst, dest, take v) else {
+                return Error("invalid array edit")
+            }
+            if change {
+                copy_children(edit.replacement, edit.value, mut dst, child, edit, false)?
+            } else {
+                copy_children(src, item, mut dst, child, edit, editing)?
+            }
+        },
+        Some(
+            Text(_)
+                | Boolean(_)
+                | Integer(_)
+                | Float(_)
+                | Date(_)
+                | LocalTime(_)
+                | LocalDateTime(..)
+                | OffsetDateTime(..),
+        ) => {},
+        None => return Error("missing value"),
+    }
+    Ok(())
+}
+
+fn equivalent(candidate: String, expected: toml.Document) -> bool {
+    let Ok(actual) = parse(candidate) else {
+        return false
+    }
+    result.unwrap_or(toml.equal(actual, expected, toml.limits().steps), false)
+}
+
+fn preserve(
+    source: String,
+    key: String,
+    literal: String,
+    expected: toml.Document,
+) -> Option[String] {
+    let mut at = 0u64
+    let mut attempts = 0u64
+    while let Some((line, next)) = std.string.next_line(source, at) {
+        let base = at
+        at = next
+        let Some(eq) = string.find(line, 0, "=") else {
+            continue
+        }
+        let lhs = std.string.trim_ascii(string.slice(line, 0, eq))
+        if std.string.starts_with(lhs, "#") {
+            continue
+        }
+        if !std.string.ends_with(lhs, key)
+            && !std.string.ends_with(lhs, "\"")
+            && !std.string.ends_with(lhs, "'") {
+            continue
+        }
+        let raw = string.as_bytes(line)
+        let mut start = eq + 1
+        while start < list.len(raw) && (raw[start] == 32 || raw[start] == 9) {
+            start += 1
+        }
+        let mut end = start
+        let mut quote = 0u8
+        while end < list.len(raw) {
+            let c = raw[end]
+            if quote == 0 && c == b'#' {
+                break
+            }
+            if quote == 0 && (c == b'"' || c == 39) {
+                quote = c
+            } else if c == quote {
+                quote = 0
+            } else if quote == b'"' && c == 92 && end + 1 < list.len(raw) {
+                end += 1
+            }
+            end += 1
+        }
+        while end > start && (raw[end - 1] == 32 || raw[end - 1] == 9) {
+            end -= 1
+        }
+        let mut candidate = string.from(string.slice(source, 0, base + start))
+        string.push(mut candidate, literal)
+        string.push(mut candidate, string.slice(source, base + end, string.byte_len(source)))
+        if equivalent(candidate, expected) {
+            return Some(take candidate)
+        }
+        attempts += 1
+        if attempts == 32 {
+            break
+        }
+    }
+    None
+}
+
+fn insert_line(
+    source: String,
+    path: String,
+    literal: String,
+    edit: Edit,
+    expected: toml.Document,
+) -> Option[String] {
+    let newline = if string.find(source, 0, "\r\n") != None {
+        "\r\n"
+    } else {
+        "\n"
+    }
+    let prefix = "\(path) = \(literal)\(newline)\(source)"
+    if equivalent(prefix, expected) {
+        return Some(take prefix)
+    }
+    let mut suffix = string.new()
+    for i in edit.missing .. list.len(edit.parts) {
+        if i > edit.missing {
+            string.push(mut suffix, ".")
+        }
+        let key = edit.parts[i]
+        let mut bare = key != ""
+        for c in string.as_bytes(key) {
+            if !int.is_ascii_alnum(c) && c != b'_' && c != b'-' {
+                bare = false
+            }
+        }
+        if bare {
+            string.push(mut suffix, key)
+        } else {
+            std.json.push_quoted(mut suffix, key)
+        }
+    }
+    let mut at = 0u64
+    let mut attempts = 0u64
+    while let Some((line, next)) = std.string.next_line(source, at) {
+        at = next
+        if !std.string.starts_with(std.string.trim_ascii(line), "[") {
+            continue
+        }
+        let mut candidate = string.from(string.slice(source, 0, next))
+        if !std.string.ends_with(candidate, "\n") {
+            string.push(mut candidate, newline)
+        }
+        string.push(mut candidate, "\(suffix) = \(literal)\(newline)")
+        string.push(mut candidate, string.slice(source, next, string.byte_len(source)))
+        if equivalent(candidate, expected) {
+            return Some(take candidate)
+        }
+        attempts += 1
+        if attempts == 32 {
+            break
+        }
+    }
+    None
+}
+
+pub fn set(source: String, path: String, value: String) -> Result[String, String] {
+    let doc = parse(source)?
+    let parts = keys(path)?
+    let mut literal = string.from(std.string.trim_ascii(value))
+    let replacement = match parse("v = \(literal)") {
+        Ok(take parsed) => take parsed,
+        Error(_) => {
+            if literal == "" || !int.is_ascii_alpha(string.as_bytes(literal)[0]) {
+                return Error("invalid TOML value")
+            }
+            for c in string.as_bytes(literal) {
+                if !int.is_ascii_alnum(c) && c != b'-' && c != b'_' {
+                    return Error("invalid TOML value")
+                }
+            }
+            literal = std.json.quote(literal)
+            parse("v = \(literal)")?
+        },
+    }
+    let Some(Table(entries)) = toml.value(replacement, 0) else {
+        return Error("invalid assignment")
+    }
+    if list.len(entries) != 1 {
+        return Error("expected a single value")
+    }
+    let id = entries[0].child
+    let mut node = 0u64
+    let mut missing = 0u64
+    for key in parts {
+        let Some(next) = lookup(doc, node, key) else {
+            let Some(Table(_)) = toml.value(doc, node) else {
+                return Error("invalid path \(path)")
+            }
+            break
+        }
+        node = next
+        missing += 1
+    }
+    let target = if missing == list.len(parts) {
+        Some(node)
+    } else {
+        None
+    }
+    let edit = Edit(
+        replacement: take replacement,
+        value: id,
+        target,
+        parent: node,
+        parts: take parts,
+        missing,
+    )
+    let mut dst = toml.new()
+    copy_children(doc, 0, mut dst, 0, edit, true)?
+    if target == None {
+        if let Some(take candidate) = insert_line(source, path, literal, edit, dst) {
+            return Ok(take candidate)
+        }
+    } else if let Some(take patched) = preserve(source, edit.parts[missing - 1], literal, dst) {
+        return Ok(take patched)
+    }
+    serialize(dst)
+}

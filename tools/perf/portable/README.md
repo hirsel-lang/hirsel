@@ -457,3 +457,4 @@ lookup outcomes. A partially populated depot has its own `remote-mixed` outcome.
 | [`std_pem_rfc7468_codec`](workloads/std_pem_rfc7468_codec/README.md) | RFC 7468 PEM bundle decoding, single-block parsing, and 64-column encoding against RustCrypto pem-rfc7468 1.0.0 |
 | [`ws-frame-codec`](workloads/ws-frame-codec/README.md) | Pure-Hirsel RFC 6455 WebSocket frame decoding, AVX2 masking, UTF-8 validation and encoding against tungstenite-rs 0.30.0 |
 | [`ui-text-bidi-resolve`](workloads/ui-text-bidi-resolve/README.md) | Unicode UAX #9 bidi screening, embedding-level resolution and visual reorder against servo/unicode-bidi 0.3.18 |
+| [`htoml-query-startup`](workloads/htoml-query-startup/README.md) | Pure-Hirsel TOML 1.0 CLI cold startup, validation, dotted-path lookup and formatting against tamasfe/taplo 0.9.3 |
