@@ -458,7 +458,10 @@ fn bool_word(b: ir.Body, defs: List[u64], v: ir.ValueId, depth: u64) -> bool {
     }
     match b.insts[k] {
         ir.Const(bits: 0 | 1, ..) | ir.Compare(..) => true,
-        ir.Binary(op: ir.BitAnd | ir.BitOr, left: l, right: r, fail: None, ..) if depth != 0 => {
+        ir.Binary(op: ir.BitAnd, left: l, right: r, fail: None, ..) if depth != 0 => {
+            bool_word(b, defs, l, depth - 1) || bool_word(b, defs, r, depth - 1)
+        }
+        ir.Binary(op: ir.BitOr, left: l, right: r, fail: None, ..) if depth != 0 => {
             bool_word(b, defs, l, depth - 1) && bool_word(b, defs, r, depth - 1)
         }
         ir.Const(..)
@@ -1118,11 +1121,295 @@ fn choices_after_pair(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     value_choices(b, mut known)
 }
 
+// Collect operands of any `Mul` instruction in `arm.block` that contributes to
+// `arm.value`.
+fn arm_mul_inputs(b: ir.Body, arm: ChoiceArm, mut inputs: List[u64]) -> bool {
+    if arm.block == PR_NONE {
+        return false
+    }
+    let r = b.blocks[arm.block].insts
+    let start: u64 = int.widen(r.start)
+    let mut needed: List[u64] = [ir.value_name(arm.value)]
+    let mut found = false
+    let mut k = ir.end(r)
+    while k > start {
+        k -= 1
+        let inst = b.insts[k]
+        let res = word_result(b, inst)
+        if res == PR_NONE || !list.contains(needed, res) {
+            continue
+        }
+        match inst {
+            ir.Binary(op: ir.Mul, left: l, right: x, ..) => {
+                found = true
+                let ln = ir.value_name(l)
+                let rn = ir.value_name(x)
+                ir.push(mut inputs, ln)
+                ir.push(mut inputs, rn)
+                ir.push(mut needed, ln)
+                ir.push(mut needed, rn)
+            }
+            ir.Binary(left: l, right: x, ..) | ir.Compare(left: l, right: x, ..) => {
+                ir.push(mut needed, ir.value_name(l))
+                ir.push(mut needed, ir.value_name(x))
+            }
+            ir.Const(..)
+                | ir.Literal(..)
+                | ir.Place(..)
+                | ir.Read(..)
+                | ir.Locate(..)
+                | ir.Store(..)
+                | ir.Drop(..)
+                | ir.Tick(..)
+                | ir.Call(..) => {}
+        }
+    }
+    found
+}
+
+fn recurrence_through_header(
+    b: ir.Body,
+    f: PrFlow,
+    def: List[u64],
+    h: u64,
+    inside: List[bool],
+    latches: List[u64],
+    res: u64,
+    mul_ins: List[u64],
+) -> bool {
+    // 1. Find header parameter slots of `h` that reach `mul_ins` through pure
+    //    arithmetic/comparison/in-loop-phi edges inside the loop.
+    let nparams: u64 = int.widen(b.blocks[h].params.len)
+    let mut dep_slots: List[u64] = ir.empty_list()
+    let mut back_seen: List[u64] = ir.empty_list()
+    let mut back_q: List[u64] = ir.empty_list()
+    for v in mul_ins {
+        if !list.contains(back_seen, v) && list.len(back_seen) < 32 {
+            ir.push(mut back_seen, v)
+            ir.push(mut back_q, v)
+        }
+    }
+    let mut bi = 0u64
+    while bi < list.len(back_q) {
+        let v = back_q[bi]
+        bi += 1
+        let mut is_header_param = false
+        for slot in 0u64 .. nparams {
+            if ir.value_name(ir.param(b, h, slot)) == v {
+                is_header_param = true
+                if !list.contains(dep_slots, slot) {
+                    ir.push(mut dep_slots, slot)
+                }
+                break
+            }
+        }
+        if is_header_param {
+            continue
+        }
+        let k = def[v]
+        if k != PR_NONE {
+            if let ir.Binary(left: l, right: x, ..)
+                | ir.Compare(left: l, right: x, ..) = b.insts[k] {
+                for next in [ir.value_name(l), ir.value_name(x)] {
+                    if !list.contains(back_seen, next) && list.len(back_seen) < 32 {
+                        ir.push(mut back_seen, next)
+                        ir.push(mut back_q, next)
+                    }
+                }
+            }
+            continue
+        }
+        // Trace through block parameters of non-header blocks inside the loop.
+        for blk in 0u64 .. list.len(inside) {
+            if !inside[blk] || blk == h || b.blocks[blk].params.len == 0 {
+                continue
+            }
+            let ps = b.blocks[blk].params
+            for slot in 0u64 .. int.widen(ps.len) {
+                if ir.value_name(ir.param(b, blk, slot)) != v {
+                    continue
+                }
+                for e in 0u64 .. list.len(f.src) {
+                    let src = f.src[e]
+                    if src != PR_NONE
+                        && inside[src]
+                        && int.widen::[u32, u64](b.edges[e].target.id) == blk
+                        && slot < int.widen(b.edges[e].args.len) {
+                        let arg = ir.value_name(b.pool[int.widen(b.edges[e].args.start) + slot])
+                        if !list.contains(back_seen, arg) && list.len(back_seen) < 32 {
+                            ir.push(mut back_seen, arg)
+                            ir.push(mut back_q, arg)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if list.is_empty(dep_slots) {
+        return false
+    }
+    // 2. Check whether `res` reaches any back-edge argument for a slot in `dep_slots`.
+    let mut fwd_seen: List[u64] = [res]
+    let mut fwd_q: List[u64] = [res]
+    let mut fi = 0u64
+    let mut edges: List[u64] = ir.empty_list()
+    while fi < list.len(fwd_q) {
+        let cur = fwd_q[fi]
+        fi += 1
+        for latch in latches {
+            ir.clear(mut edges)
+            rw_term_edges(b, latch, mut edges)
+            for e in edges {
+                let edge = b.edges[e]
+                if int.widen::[u32, u64](edge.target.id) != h {
+                    continue
+                }
+                for slot in dep_slots {
+                    if slot < int.widen(edge.args.len)
+                        && ir.value_name(b.pool[int.widen(edge.args.start) + slot]) == cur {
+                        return true
+                    }
+                }
+            }
+        }
+        for blk in 0u64 .. list.len(inside) {
+            if !inside[blk] {
+                continue
+            }
+            let r = b.blocks[blk].insts
+            for k in int.widen(r.start) .. ir.end(r) {
+                match b.insts[k] {
+                    ir.Binary(result: out, left: l, right: x, ..)
+                        | ir.Compare(result: out, left: l, right: x, ..) => {
+                        if ir.value_name(l) == cur || ir.value_name(x) == cur {
+                            let next = ir.value_name(out)
+                            if !list.contains(fwd_seen, next) && list.len(fwd_seen) < 32 {
+                                ir.push(mut fwd_seen, next)
+                                ir.push(mut fwd_q, next)
+                            }
+                        }
+                    }
+                    ir.Call(call: c) => {
+                        let row = b.calls[int.widen(c.id)]
+                        if row.results.len == 1
+                            && row.args.len == 3
+                            && machine.inline_select(b, k) {
+                            let y = ir.value_name(b.pool[int.widen(row.args.start) + 1])
+                            let n = ir.value_name(b.pool[int.widen(row.args.start) + 2])
+                            if y == cur || n == cur {
+                                let next = ir.value_name(b.pool[int.widen(row.results.start)])
+                                if !list.contains(fwd_seen, next) && list.len(fwd_seen) < 32 {
+                                    ir.push(mut fwd_seen, next)
+                                    ir.push(mut fwd_q, next)
+                                }
+                            }
+                        }
+                    }
+                    ir.Const(..)
+                        | ir.Literal(..)
+                        | ir.Place(..)
+                        | ir.Read(..)
+                        | ir.Locate(..)
+                        | ir.Store(..)
+                        | ir.Drop(..)
+                        | ir.Tick(..) => {}
+                }
+            }
+            ir.clear(mut edges)
+            rw_term_edges(b, blk, mut edges)
+            for e in edges {
+                let edge = b.edges[e]
+                let dst: u64 = int.widen(edge.target.id)
+                if !inside[dst] || dst == h {
+                    continue
+                }
+                for slot in 0u64 .. int.widen(edge.args.len) {
+                    if ir.value_name(b.pool[int.widen(edge.args.start) + slot]) == cur
+                        && slot < int.widen(b.blocks[dst].params.len) {
+                        let next = ir.value_name(ir.param(b, dst, slot))
+                        if !list.contains(fwd_seen, next) && list.len(fwd_seen) < 32 {
+                            ir.push(mut fwd_seen, next)
+                            ir.push(mut fwd_q, next)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+// Whether if-converting this diamond would serialize a multiply + cmov onto a
+// loop-carried recurrence (where keeping the branch lets prediction avoid
+// adding cmov latency onto the critical dependency chain).
+fn mul_on_loop_recurrence(
+    b: ir.Body,
+    f: PrFlow,
+    mut idom: List[u64],
+    mut def: List[u64],
+    t: u64,
+    a: ChoiceArm,
+    d: ChoiceArm,
+    j: u64,
+) -> bool {
+    if list.is_empty(f.headers) {
+        return false
+    }
+    let mut mul_ins: List[u64] = ir.empty_list()
+    let has_a = arm_mul_inputs(b, a, mut mul_ins)
+    let has_d = arm_mul_inputs(b, d, mut mul_ins)
+    if !has_a && !has_d {
+        return false
+    }
+    if list.is_empty(idom) {
+        idom = pr_idoms(f, list.len(b.blocks))
+    }
+    choice_defs(b, mut def)
+    let res = ir.value_name(ir.param(b, j, 0))
+    let mut h = t
+    while true {
+        if f.headers[h] && b.blocks[h].params.len != 0 {
+            let mut inside: List[bool] = ir.empty_list()
+            ir.fill(mut inside, list.len(f.headers), false)
+            let mut stack: List[u64] = ir.empty_list()
+            let mut latches: List[u64] = ir.empty_list()
+            for p in f.preds[h] {
+                if pr_dominates(idom, h, p) {
+                    ir.push(mut stack, p)
+                    ir.push(mut latches, p)
+                }
+            }
+            if !list.is_empty(latches) {
+                inside[h] = true
+                while let Some(p) = ir.pop(mut stack) {
+                    if !inside[p] {
+                        inside[p] = true
+                        for q in f.preds[p] {
+                            ir.push(mut stack, q)
+                        }
+                    }
+                }
+                if inside[t]
+                    && inside[j]
+                    && recurrence_through_header(b, f, def, h, inside, latches, res, mul_ins) {
+                    return true
+                }
+            }
+        }
+        if idom[h] == h || idom[h] == PR_NONE {
+            return false
+        }
+        h = idom[h]
+    }
+    false
+}
+
 fn value_choices(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     let Some(f) = view known.flow else {
         return None
     }
     let mut def: List[u64] = ir.empty_list()
+    let mut idom: List[u64] = ir.empty_list()
     let mut found: List[(u64, ir.ValueId, ChoiceArm, ChoiceArm)] = ir.empty_list()
     let mut pairs: List[(u64, ir.ValueId, ChoiceArm, ChoiceArm)] = ir.empty_list()
     for t in f.order {
@@ -1148,7 +1435,7 @@ fn value_choices(b: ir.Body, mut known: Known) -> Option[ir.Body] {
         }
         if option.is_some(a.second) {
             ir.push(mut pairs, (t, v, a, d))
-        } else {
+        } else if !mul_on_loop_recurrence(b, f, mut idom, mut def, t, a, d, j) {
             ir.push(mut found, (t, v, a, d))
         }
     }

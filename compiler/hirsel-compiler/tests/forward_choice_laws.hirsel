@@ -1796,3 +1796,371 @@ fn a_shared_temporary_stays_while_code_after_the_call_still_uses_it() {
         }
     }
 }
+
+fn fc_count_cmp(b: ir.Body, want: ir.CompareOp) -> u64 {
+    let mut n = 0u64
+    for inst in b.insts {
+        if let ir.Compare(op: op, ..) = inst && op == want {
+            n += 1
+        }
+    }
+    n
+}
+
+fn fc_count_x86_ops(code: List[u8]) -> (u64, u64, u64) {
+    let mut bts = 0u64
+    let mut cmovs = 0u64
+    let mut setccs = 0u64
+    for insn in decoded(code) {
+        if insn.opcode == 0x0FA3 {
+            bts += 1
+        } else if insn.opcode >= 0x0F40 && insn.opcode <= 0x0F4F {
+            cmovs += 1
+        } else if insn.opcode >= 0x0F90 && insn.opcode <= 0x0F9F {
+            setccs += 1
+        }
+    }
+    (bts, cmovs, setccs)
+}
+
+fn fc_compile_body(raw: ir.Body) -> ir.Body {
+    let mut work = lower.no_passes()
+    let done = match lower.compiled_body(raw, mut work, still_clock) {
+        Ok(take x) => option.unwrap_or(take x, clone(raw)),
+        Error(take e) => fail(ir.diagnostic(take e)),
+    }
+    assert(ir.validate(done, ir.After) == Ok(()))
+    assert(direct_check.arm_plan(done, arm_plan_of(done)) == Ok(()))
+    take done
+}
+
+@test
+fn sparse_byte_equalities_loop_uses_guarded_bt_and_keeps_mul_recurrence_branching() {
+    let src =
+        #|fn hash_non_ws(data: List[u8]) -> u64 {
+        #|    let mut h = 1u64
+        #|    for ch in data {
+        #|        if ch == 32 || ch == 10 || ch == 9 || ch == 13 {
+        #|            continue
+        #|        }
+        #|        h = int.wrapping_add(int.wrapping_mul(h, 16777619), int.widen(ch))
+        #|    }
+        #|    h
+        #|}
+        #|fn main() -> u64 {
+        #|    let mut data: List[u8] = []
+        #|    list.fill(mut data, 256, 0u8)
+        #|    for i in 0u64 .. 256 {
+        #|        data[i] = int.truncate(i)
+        #|    }
+        #|    hash_non_ws(data)
+        #|}
+        #|
+    let (m, c, raw) = wf_lower(src)
+    let idx = wf_fn_index(m, "hash_non_ws")
+    let done = fc_compile_body(clone(raw[idx]))
+    assert(count_binary(done, ir.Shr) >= 1, graph.print(done))
+    assert(fc_count_cmp(done, ir.Le) >= 1, graph.print(done))
+    assert(!calls_runtime(done, machine.SELECT_WORD), graph.print(done))
+
+    let Ok((take xp, _, take live)) = direct.native_selection(done) else {
+        fail("sparse_byte_equalities: direct.native_selection refused")
+    }
+    assert(direct_check.native_plan(done, xp) == Ok(()))
+    let Ok(take mem) = x86_64.encode_native(done, live, take xp, 0) else {
+        fail("sparse_byte_equalities: x86_64.encode_native refused")
+    }
+    let code = code_of(mem)
+    let (bts, cmovs, setccs) = fc_count_x86_ops(code)
+    assert(bts >= 1, "expected bt instruction in guarded sparse byte loop\n\(graph.print(done))")
+    assert(cmovs == 0, "loop-carried multiply recurrence must not if-convert to cmov")
+    assert(setccs == 0, "guarded sparse byte branch must not materialize setcc")
+
+    let mut want = 1u64
+    for i in 0u64 .. 256 {
+        if i != 9 && i != 10 && i != 13 && i != 32 {
+            want = int.wrapping_add(int.wrapping_mul(want, 16777619), i)
+        }
+    }
+    let ran = rn_start(c, raw)
+    assert(ran.result == Some([want]) && ran.leaked == 0)
+}
+
+@test
+fn sparse_byte_equality_omits_range_guard_only_when_value_is_proven_below_64() {
+    let src =
+        #|fn hit_and63(ch: u8) -> u64 {
+        #|    let k = ch & 63u8
+        #|    if k == 32 || k == 10 || k == 9 || k == 13 { 1 } else { 0 }
+        #|}
+        #|fn hit_shr2(ch: u8) -> u64 {
+        #|    let k = ch >> 2u8
+        #|    if k == 32 || k == 10 || k == 9 || k == 13 { 1 } else { 0 }
+        #|}
+        #|fn hit_rem40(ch: u8) -> u64 {
+        #|    let k = ch % 40u8
+        #|    if k == 32 || k == 10 || k == 9 || k == 13 { 1 } else { 0 }
+        #|}
+        #|fn hit_unbounded(ch: u8) -> u64 {
+        #|    if ch == 32 || ch == 10 || ch == 9 || ch == 13 { 1 } else { 0 }
+        #|}
+        #|fn hit_and127(ch: u8) -> u64 {
+        #|    let k = ch & 127u8
+        #|    if k == 32 || k == 10 || k == 9 || k == 13 { 1 } else { 0 }
+        #|}
+        #|fn hit_shr1(ch: u8) -> u64 {
+        #|    let k = ch >> 1u8
+        #|    if k == 32 || k == 10 || k == 9 || k == 13 { 1 } else { 0 }
+        #|}
+        #|fn main() -> u64 {
+        #|    let mut acc = 0u64
+        #|    for i in 0u64 .. 256 {
+        #|        let ch: u8 = int.truncate(i)
+        #|        acc += hit_and63(ch)
+        #|        acc += hit_shr2(ch) * 1000
+        #|        acc += hit_rem40(ch) * 1000000
+        #|        acc += hit_unbounded(ch) * 1000000000
+        #|        acc += hit_and127(ch) * 1000000000000
+        #|        acc += hit_shr1(ch) * 1000000000000000
+        #|    }
+        #|    acc
+        #|}
+        #|
+    let (m, c, raw) = wf_lower(src)
+    for name in ["hit_and63", "hit_shr2", "hit_rem40"] {
+        let idx = wf_fn_index(m, name)
+        let done = fc_compile_body(clone(raw[idx]))
+        assert(count_binary(done, ir.Shr) >= 1, "\(name)\n\(graph.print(done))")
+        assert(fc_count_cmp(done, ir.Le) == 0, "\(name) kept range check\n\(graph.print(done))")
+        if name != "hit_rem40" {
+            assert(count_binary(done, ir.Sub) == 0, "\(name) kept base sub\n\(graph.print(done))")
+        }
+    }
+    for name in ["hit_unbounded", "hit_and127", "hit_shr1"] {
+        let idx = wf_fn_index(m, name)
+        let done = fc_compile_body(clone(raw[idx]))
+        assert(count_binary(done, ir.Shr) >= 1, "\(name)\n\(graph.print(done))")
+        assert(
+            fc_count_cmp(done, ir.Le)
+                >= 1, "\(name) dropped needed range check\n\(graph.print(done))",
+        )
+    }
+    let mut want = 0u64
+    for i in 0u64 .. 256 {
+        let is_ws = fn(v: u64) -> u64 {
+            if v == 9 || v == 10 || v == 13 || v == 32 {
+                1
+            } else {
+                0
+            }
+        }
+        want += is_ws(i & 63)
+        want += is_ws(i >> 2) * 1000
+        want += is_ws(i % 40) * 1000000
+        want += is_ws(i) * 1000000000
+        want += is_ws(i & 127) * 1000000000000
+        want += is_ws(i >> 1) * 1000000000000000
+    }
+    let ran = rn_start(c, raw)
+    assert(ran.result == Some([want]) && ran.leaked == 0)
+}
+
+@test
+fn mul_if_conversion_skips_loop_recurrence_but_keeps_non_recurrent_choices() {
+    let src =
+        #|fn direct_recurrence(xs: List[u64]) -> u64 {
+        #|    let mut h = 1u64
+        #|    for x in xs {
+        #|        if x > 32 {
+        #|            h = int.wrapping_add(int.wrapping_mul(h, 16777619), x)
+        #|        }
+        #|    }
+        #|    h
+        #|}
+        #|fn indirect_recurrence(xs: List[u64]) -> u64 {
+        #|    let mut h = 1u64
+        #|    for x in xs {
+        #|        let t = h ^ x
+        #|        let next = if x > 32 {
+        #|            int.wrapping_mul(t, 16777619)
+        #|        } else {
+        #|            h
+        #|        }
+        #|        h = int.wrapping_add(next, 1)
+        #|    }
+        #|    h
+        #|}
+        #|fn acyclic_choice(x: u64, flag: bool) -> u64 {
+        #|    if flag { int.wrapping_mul(x, 3) } else { x }
+        #|}
+        #|fn loop_independent_choice(xs: List[u64]) -> u64 {
+        #|    let mut sum = 0u64
+        #|    for x in xs {
+        #|        let term = if x > 32 { int.wrapping_mul(x, 3) } else { x }
+        #|        sum = int.wrapping_add(sum, term)
+        #|    }
+        #|    sum
+        #|}
+        #|fn main() -> u64 {
+        #|    let xs: List[u64] = [10, 40, 20, 50, 32, 99]
+        #|    int.wrapping_add(
+        #|        int.wrapping_add(direct_recurrence(xs), indirect_recurrence(xs)),
+        #|        int.wrapping_add(acyclic_choice(7, true) + acyclic_choice(7, false), loop_independent_choice(xs)),
+        #|    )
+        #|}
+        #|
+    let (m, c, raw) = wf_lower(src)
+    for name in ["direct_recurrence", "indirect_recurrence"] {
+        let idx = wf_fn_index(m, name)
+        let done = fc_compile_body(clone(raw[idx]))
+        assert(
+            !calls_runtime(
+                done,
+                machine.SELECT_WORD,
+            ), "\(name) should not if-convert loop-carried multiply\n\(graph.print(done))",
+        )
+    }
+    for name in ["acyclic_choice", "loop_independent_choice"] {
+        let idx = wf_fn_index(m, name)
+        let done = fc_compile_body(clone(raw[idx]))
+        assert(
+            calls_runtime(
+                done,
+                machine.SELECT_WORD,
+            ), "\(name) should keep branchless select\n\(graph.print(done))",
+        )
+    }
+    let xs: List[u64] = [10, 40, 20, 50, 32, 99]
+    let mut h1 = 1u64
+    let mut h2 = 1u64
+    let mut sum = 0u64
+    for x in xs {
+        if x > 32 {
+            h1 = int.wrapping_add(int.wrapping_mul(h1, 16777619), x)
+        }
+        let next = if x > 32 {
+            int.wrapping_mul(h2 ^ x, 16777619)
+        } else {
+            h2
+        }
+        h2 = int.wrapping_add(next, 1)
+        sum = int.wrapping_add(
+            sum,
+            if x > 32 {
+                int.wrapping_mul(x, 3)
+            } else {
+                x
+            },
+        )
+    }
+    let want = int.wrapping_add(int.wrapping_add(h1, h2), int.wrapping_add(28, sum))
+    let ran = rn_start(c, raw)
+    assert(ran.result == Some([want]) && ran.leaked == 0)
+}
+
+@test
+fn masked_loop_cursor_eliminates_increment_overflow_check_and_keeps_unsafe_masks() {
+    let src =
+        #|fn probe(slots: List[u64], hash: u64) -> u64 noalloc {
+        #|    let mask = list.len(slots) - 1
+        #|    let mut slot = hash & mask
+        #|    loop {
+        #|        let entry = slots[slot]
+        #|        if entry == 0 || (entry ^ hash) >> 32 == 0 {
+        #|            return slot
+        #|        }
+        #|        slot = (slot + 1) & mask
+        #|    }
+        #|}
+        #|fn unmasked_step(start: u64, stop: u64) -> u64 {
+        #|    let mut slot = start
+        #|    loop {
+        #|        if slot == stop {
+        #|            return slot
+        #|        }
+        #|        slot = slot + 1
+        #|    }
+        #|}
+        #|fn wrapping_mask_step(len: u64, hash: u64, steps: u64) -> u64 {
+        #|    let mask = int.wrapping_sub(len, 1)
+        #|    let mut slot = hash & mask
+        #|    for _ in 0u64 .. steps {
+        #|        slot = (slot + 1) & mask
+        #|    }
+        #|    slot
+        #|}
+        #|fn variant_mask_step(init_mask: u64, extra: u64, hash: u64, steps: u64) -> u64 {
+        #|    let mut mask = init_mask & 7
+        #|    let mut slot = hash & mask
+        #|    for _ in 0u64 .. steps {
+        #|        slot = (slot + 1) & mask
+        #|        mask = mask | extra
+        #|    }
+        #|    slot
+        #|}
+        #|fn main() -> u64 {
+        #|    let mut slots: List[u64] = []
+        #|    list.fill(mut slots, 8, 0u64)
+        #|    slots[6] = 0x1111000000000001
+        #|    slots[7] = 0x2222000000000002
+        #|    slots[0] = 0x3333000000000003
+        #|    let a = probe(slots, 0x3333000000000006)
+        #|    let b = probe(slots, 0x9999000000000006)
+        #|    let c = unmasked_step(10, 14)
+        #|    let d = wrapping_mask_step(8, 7, 3)
+        #|    let e = variant_mask_step(7, 0, 6, 3)
+        #|    a + b * 10 + c * 100 + d * 10000 + e * 1000000
+        #|}
+        #|
+    let (m, c, raw) = wf_lower(src)
+    let probe_idx = wf_fn_index(m, "probe")
+    let probe_done = fc_compile_body(clone(raw[probe_idx]))
+    // `slot + 1` must not keep an overflow check because `mask = len - 1 < U64_MAX`
+    // bounds every masked loop cursor strictly below `U64_MAX`.
+    assert(add_checks(probe_done) == 0, graph.print(probe_done))
+
+    // Negative soundness cases: none of these prove `slot < U64_MAX`, so `slot + 1`
+    // must keep its overflow check.
+    for name in ["unmasked_step", "wrapping_mask_step", "variant_mask_step"] {
+        let idx = wf_fn_index(m, name)
+        let done = fc_compile_body(clone(raw[idx]))
+        assert(add_checks(done) >= 1, "\(name) dropped needed overflow check\n\(graph.print(done))")
+    }
+
+    let ran = rn_start(c, raw)
+    // a = 0 (wraps 6 -> 7 -> 0), b = 1 (wraps 6 -> 7 -> 0 -> 1 empty), c = 14, d = 2, e = 1
+    assert(ran.result == Some([1021410u64]) && ran.leaked == 0)
+
+    // Verify that the unsafe wrapping-mask and loop-variant-mask functions actually trap on U64_MAX + 1.
+    let trap_wrap =
+        #|fn main() -> u64 {
+        #|    let mask = int.wrapping_sub(0u64, 1)
+        #|    let mut slot = int.U64_MAX & mask
+        #|    for _ in 0u64 .. 1u64 {
+        #|        slot = (slot + 1) & mask
+        #|    }
+        #|    slot
+        #|}
+        #|
+    let (_, cw, raww) = wf_lower(trap_wrap)
+    let ran_w = rn_start(cw, raww)
+    assert(ran_w.result == None && ran_w.leaked == 0)
+
+    let trap_variant =
+        #|fn main() -> u64 {
+        #|    let mut mask = 7u64
+        #|    let mut slot = 0u64 & mask
+        #|    for i in 0u64 .. 3u64 {
+        #|        if i == 1 {
+        #|            slot = int.U64_MAX & mask
+        #|        }
+        #|        slot = (slot + 1) & mask
+        #|        mask = mask | int.U64_MAX
+        #|    }
+        #|    slot
+        #|}
+        #|
+    let (_, cv, rawv) = wf_lower(trap_variant)
+    let ran_v = rn_start(cv, rawv)
+    assert(ran_v.result == None && ran_v.leaked == 0)
+}

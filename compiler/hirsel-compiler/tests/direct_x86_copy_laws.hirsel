@@ -2284,3 +2284,477 @@ fn x86_direct_x86_copy_splits_sum_keeps_address_sums_and_branch_checks_apart() {
         assert(bytes_leave(unrelated_code, args) == x86_run(unrelated_plan, args))
     }
 }
+
+fn loop_read_op(regs: List[u64], op: x86_model.Operand) -> u64 {
+    match op {
+        x86_model.Register(r) => regs[int.widen(r)],
+        x86_model.Immediate(n) => int.truncate(n),
+    }
+}
+
+fn loop_bytes_leave(code: Bytes, args: List[u64]) -> (u64, u64) {
+    let insns = result.unwrap(x86_model.decode(code))
+    let mut by_at: Map[u64, u64] = map.new()
+    for i in 0u64 .. list.len(insns) {
+        map.insert(mut by_at, insns[i].at, i)
+    }
+    let mut regs: List[u64] = []
+    list.fill(mut regs, 16, 0)
+    for r in 0u64 .. 16 {
+        if r != 4 && r != 5 {
+            regs[r] = 0xDEAD + r
+        }
+    }
+    for i in 0u64 .. list.len(args) {
+        regs[int.widen(machine.arg_reg(i))] = args[i]
+    }
+    let mut zf = false
+    let mut of = false
+    let mut ip = 0u64
+    let mut steps = 0u64
+    while ip < list.len(insns) {
+        steps += 1
+        assert(steps <= 10000, "loop_bytes_leave step cap")
+        let insn = insns[ip]
+        ip += 1
+        match insn.op {
+            x86_model.Move(width: w, dst: d, src: s) => {
+                let v = loop_read_op(regs, s)
+                regs[int.widen(d)] = if w == 32 {
+                    v & 0xffffffff
+                } else {
+                    v
+                }
+            }
+            x86_model.Extend(signed: signed, width: w, dst: d, src: s, from: from) => {
+                let v = regs[int.widen(s)]
+                let out = if !signed && from == 32 {
+                    v & 0xffffffff
+                } else if signed && from == 32 {
+                    let lo: i32 = int.truncate(v)
+                    int.truncate(int.widen::[i32, i64](lo))
+                } else {
+                    fail("loop_bytes_leave: unsupported Extend")
+                }
+                regs[int.widen(d)] = if w == 32 {
+                    out & 0xffffffff
+                } else {
+                    out
+                }
+            }
+            x86_model.Alu(op: op, width: w, dst: d, src: s) => {
+                let mask = if w == 32 {
+                    0xffffffffu64
+                } else {
+                    int.U64_MAX
+                }
+                let sign = if w == 32 {
+                    0x80000000u64
+                } else {
+                    1u64 << 63
+                }
+                let a = regs[int.widen(d)] & mask
+                let b = loop_read_op(regs, s) & mask
+                let (res, ov) = match op {
+                    0u8 => {
+                        let r = int.wrapping_add(a, b) & mask
+                        (r, ((~(a ^ b)) & (a ^ r) & sign) != 0)
+                    }
+                    4u8 => (a & b, false),
+                    5u8 => {
+                        let r = int.wrapping_sub(a, b) & mask
+                        (r, ((a ^ b) & (a ^ r) & sign) != 0)
+                    }
+                    6u8 => (a ^ b, false),
+                    _ => fail("loop_bytes_leave: unsupported Alu op \(op)"),
+                }
+                regs[int.widen(d)] = res
+                zf = res == 0
+                of = ov
+            }
+            x86_model.Shift(op: op, width: w, dst: d, count: Some(cnt)) => {
+                let mask = if w == 32 {
+                    0xffffffffu64
+                } else {
+                    int.U64_MAX
+                }
+                let c: u64 = int.widen(cnt)
+                    & (
+                        if w == 32 {
+                            31
+                        } else {
+                            63
+                        }
+                    )
+                let a = regs[int.widen(d)] & mask
+                let res = match op {
+                    4u8 => int.wrapping_shl(a, int.truncate(c)) & mask,
+                    5u8 => (a >> c) & mask,
+                    _ => fail("loop_bytes_leave: unsupported Shift op \(op)"),
+                }
+                regs[int.widen(d)] = res
+                if c != 0 {
+                    zf = res == 0
+                }
+            }
+            x86_model.Multiply(width: w, dst: d, left: l, right: r) => {
+                let a = regs[int.widen(l)]
+                let b = loop_read_op(regs, r)
+                if w == 32 {
+                    let sa: i64 = int.widen(int.truncate::[u64, i32](a))
+                    let sb: i64 = int.widen(int.truncate::[u64, i32](b))
+                    let prod = int.wrapping_mul(sa, sb)
+                    let trunc: i64 = int.widen(int.truncate::[i64, i32](prod))
+                    regs[int.widen(d)] = int.truncate::[i64, u64](prod) & 0xffffffff
+                    of = prod != trunc
+                } else {
+                    let lo = int.wrapping_mul(a, b)
+                    let (hi_u, _) = int.mul_wide(a, b)
+                    let mut hi_s = hi_u
+                    if (a >> 63) != 0 {
+                        hi_s = int.wrapping_sub(hi_s, b)
+                    }
+                    if (b >> 63) != 0 {
+                        hi_s = int.wrapping_sub(hi_s, a)
+                    }
+                    let sign_ext = if (lo >> 63) != 0 {
+                        int.U64_MAX
+                    } else {
+                        0u64
+                    }
+                    regs[int.widen(d)] = lo
+                    of = hi_s != sign_ext
+                }
+            }
+            x86_model.Set(cond: c, dst: d) => {
+                let bit = match c {
+                    0u8 => if of {
+                        1u64
+                    } else {
+                        0u64
+                    },
+                    4u8 => if zf {
+                        1u64
+                    } else {
+                        0u64
+                    },
+                    5u8 => if !zf {
+                        1u64
+                    } else {
+                        0u64
+                    },
+                    _ => fail("loop_bytes_leave: unsupported Set cond \(c)"),
+                }
+                regs[int.widen(d)] = (regs[int.widen(d)] & ~0xffu64) | bit
+            }
+            x86_model.Jump(cond: None, to: to) => {
+                ip = option.unwrap(option.copied(map.get(by_at, to)))
+            }
+            x86_model.Jump(cond: Some(c), to: to) => {
+                let take_br = match c {
+                    4u8 => zf,
+                    5u8 => !zf,
+                    _ => fail("loop_bytes_leave: unsupported Jump cond \(c)"),
+                }
+                if take_br {
+                    ip = option.unwrap(option.copied(map.get(by_at, to)))
+                }
+            }
+            x86_model.Return => return (regs[0], regs[2]),
+            x86_model.Nothing => {}
+            x86_model.Shift(count: None, ..)
+                | x86_model.Address(..)
+                | x86_model.Locate(..)
+                | x86_model.Unary(..)
+                | x86_model.Select(..)
+                | x86_model.MultiplyWide(..)
+                | x86_model.SwapBytes(..)
+                | x86_model.Exchange(..)
+                | x86_model.SpreadSign(..)
+                | x86_model.Bit(..)
+                | x86_model.Scan(..)
+                | x86_model.SetCarry(..) => fail("loop_bytes_leave: unsupported op at \(insn.at)"),
+        }
+    }
+    fail("loop_bytes_leave: fell off end")
+}
+
+fn near_power_loop_plan(dst: u8, n: i32, narrow: bool) -> machine.Plan {
+    let mut body: List[
+        machine.Op,
+    ] = [
+        machine.ArithImm(op: machine.Mul, dst: dst, imm: n),
+        machine.ArithImm(op: machine.Add, dst: dst, imm: 77),
+    ]
+    if narrow {
+        list.push(mut body, low_half(dst, dst))
+    }
+    ir.extend(
+        mut body,
+        [
+            machine.ArithImm(op: machine.Sub, dst: machine.RSI, imm: 1),
+            machine.Branch(cond: machine.NonZero, to: 2),
+            machine.Jump(to: 3),
+        ],
+    )
+    machine.Plan(
+        sites: [],
+        blocks: [
+            machine.MBlock(kind: machine.Entry, ops: [machine.Jump(to: 1)]),
+            machine.MBlock(
+                kind: machine.Body(block: 0),
+                ops: [br_move(dst, machine.RDI), machine.Jump(to: 2)],
+            ),
+            machine.MBlock(kind: machine.Body(block: 1), ops: take body),
+            machine.MBlock(
+                kind: machine.Body(block: 2),
+                ops: [
+                    br_move(machine.RAX, dst),
+                    machine.Imm(dst: machine.RDX, bits: 0),
+                    machine.Ret,
+                ],
+            ),
+        ],
+        body: [1, 2, 3],
+        params: [],
+        homes: [],
+        frame: 0,
+        status: 0,
+    )
+}
+
+@test
+fn x86_low_near_power_product_in_loop_uses_32bit_shift_and_preserves_semantics() {
+    let dirty_edges: List[
+        u64,
+    ] = [
+        0u64,
+        1u64,
+        7u64,
+        0x7fffffffu64,
+        0x80000000u64,
+        0xffffffffu64,
+        0x12345678ffffffffu64,
+        0xffffffff80000001u64,
+        1u64 << 63,
+        int.U64_MAX,
+    ]
+    // 1. Positive: in a loop under `half_arithmetic`, near-power multiplies emit 32-bit
+    //    shift + add/sub (no `imul`), including high registers R8/R9 and edge 2^31-1 / 2^30+1.
+    for dst in [machine.RDI, machine.RCX, machine.R8, machine.R9] {
+        for n in [7i32, 17i32, 31i32, 33i32, 127i32, 65535i32, 1073741825i32, 2147483647i32] {
+            let p = near_power_loop_plan(dst, n, true)
+            let code = code_of(encoded(p, 0, 0))
+            let insns = result.unwrap(x86_model.decode(code))
+            let mut muls = 0u64
+            let mut shl32 = 0u64
+            for insn in insns {
+                if let x86_model.Multiply(..) = insn.op {
+                    muls += 1
+                } else if let x86_model.Shift(op: 4, width: 32, count: Some(_), ..) = insn.op {
+                    shl32 += 1
+                }
+            }
+            assert(muls == 0 && shl32 >= 1, "dst=\(dst) n=\(n) muls=\(muls) shl32=\(shl32)")
+            for x in dirty_edges {
+                for iters in [1u64, 3u64] {
+                    assert(
+                        loop_bytes_leave(code, [x, iters])
+                            == x86_run(p, [x, iters]), "dst=\(dst) n=\(n) x=\(x) iters=\(iters)",
+                    )
+                }
+            }
+        }
+    }
+
+    // 2. End-to-end `bounded-f32-bits` hot loop emits 32-bit `shl $5` + `sub` and no `imul $31`.
+    let hull_src =
+        #|fn hull_sum(stop: u32) -> u32 {
+        #|    let mut sum = 0u32
+        #|    for index in 0u32 .. stop {
+        #|        if index >= 16u32 {
+        #|            break
+        #|        }
+        #|        let bits = float.to_bits32(float.from_bits32(index))
+        #|        sum = int.wrapping_add(int.wrapping_mul(sum, 31), bits)
+        #|    }
+        #|    sum
+        #|}
+        #|
+    let hull_plan = built_plan(hull_src)
+    let hull_code = code_of(encoded(hull_plan, 0, 0))
+    let mut hull_muls = 0u64
+    let mut hull_shl5 = 0u64
+    for insn in decoded(hull_code) {
+        if insn.opcode == 0x69 || insn.opcode == 0x6B || insn.opcode == 0x0FAF {
+            hull_muls += 1
+        } else if insn.opcode == 0xC1 && insn.len >= 3 && hull_code[insn.at + insn.len - 1] == 5 {
+            hull_shl5 += 1
+        }
+    }
+    assert(hull_muls == 0 && hull_shl5 >= 1, "hull_muls=\(hull_muls) hull_shl5=\(hull_shl5)")
+
+    // 3. Negative: when upper 32 bits are live in a loop (`half_arithmetic` false), keep 64-bit
+    //    shift + add/sub and preserve upper 32 bits verbatim.
+    let wide_p = near_power_loop_plan(machine.R8, 31i32, false)
+    let wide_code = code_of(encoded(wide_p, 0, 0))
+    let mut shl64 = 0u64
+    for insn in result.unwrap(x86_model.decode(wide_code)) {
+        if let x86_model.Shift(op: 4, width: 64, count: Some(5), ..) = insn.op {
+            shl64 += 1
+        }
+    }
+    assert(shl64 >= 1, "wide loop product must stay 64-bit")
+    for x in dirty_edges {
+        assert(loop_bytes_leave(wide_code, [x, 2]) == x86_run(wide_p, [x, 2]))
+    }
+
+    // 4. Negative: live flags after `Mul` in a loop must keep `imul` rather than clobbering flags.
+    let flags_p = machine.Plan(
+        sites: [],
+        blocks: [
+            machine.MBlock(kind: machine.Entry, ops: [machine.Jump(to: 1)]),
+            machine.MBlock(
+                kind: machine.Body(block: 0),
+                ops: [
+                    machine.Imm(dst: machine.R8, bits: 0),
+                    machine.ArithImm(op: machine.Mul, dst: machine.RDI, imm: 31),
+                    machine.SetBit(cond: machine.Overflow, dst: machine.R8),
+                    low_half(machine.RDI, machine.RDI),
+                    machine.Arith(op: machine.Xor, dst: machine.RDI, src: machine.R8),
+                    machine.ArithImm(op: machine.Sub, dst: machine.RSI, imm: 1),
+                    machine.Branch(cond: machine.NonZero, to: 1),
+                    br_move(machine.RAX, machine.RDI),
+                    machine.Imm(dst: machine.RDX, bits: 0),
+                    machine.Ret,
+                ],
+            ),
+        ],
+        body: [1],
+        params: [],
+        homes: [],
+        frame: 0,
+        status: 0,
+    )
+    let flags_code = code_of(encoded(flags_p, 0, 0))
+    assert(immediate_product(flags_code), "live flags after Mul must keep imul")
+    for x in dirty_edges {
+        assert(loop_bytes_leave(flags_code, [x, 2]) == x86_run(flags_p, [x, 2]))
+    }
+
+    // 5. Negative: when all scratch registers are live across `Mul` in a loop (`src == dst`),
+    //    `free_reg` returns None and encoding falls back to 32-bit `imul` without corrupting regs.
+    let tight_p = machine.Plan(
+        sites: [],
+        blocks: [
+            machine.MBlock(kind: machine.Entry, ops: [machine.Jump(to: 1)]),
+            machine.MBlock(
+                kind: machine.Body(block: 0),
+                ops: [
+                    machine.Imm(dst: machine.RAX, bits: 1),
+                    machine.Imm(dst: machine.RCX, bits: 2),
+                    machine.Imm(dst: machine.RDX, bits: 3),
+                    machine.Imm(dst: machine.R8, bits: 4),
+                    machine.Imm(dst: machine.R9, bits: 5),
+                    machine.Imm(dst: machine.R11, bits: 6),
+                    machine.Jump(to: 2),
+                ],
+            ),
+            machine.MBlock(
+                kind: machine.Body(block: 1),
+                ops: [
+                    machine.ArithImm(op: machine.Mul, dst: machine.RDI, imm: 31),
+                    machine.ArithImm(op: machine.Add, dst: machine.RDI, imm: 77),
+                    low_half(machine.RDI, machine.RDI),
+                    machine.Arith(op: machine.Add, dst: machine.RAX, src: machine.RCX),
+                    machine.Arith(op: machine.Add, dst: machine.RAX, src: machine.RDX),
+                    machine.Arith(op: machine.Add, dst: machine.RAX, src: machine.R8),
+                    machine.Arith(op: machine.Add, dst: machine.RAX, src: machine.R9),
+                    machine.Arith(op: machine.Add, dst: machine.RAX, src: machine.R11),
+                    machine.ArithImm(op: machine.Sub, dst: machine.RSI, imm: 1),
+                    machine.Branch(cond: machine.NonZero, to: 2),
+                    machine.Arith(op: machine.Xor, dst: machine.RAX, src: machine.RDI),
+                    machine.Imm(dst: machine.RDX, bits: 0),
+                    machine.Ret,
+                ],
+            ),
+        ],
+        body: [1, 2],
+        params: [],
+        homes: [],
+        frame: 0,
+        status: 0,
+    )
+    let tight_code = code_of(encoded(tight_p, 0, 0))
+    let mut mul32 = 0u64
+    for insn in result.unwrap(x86_model.decode(tight_code)) {
+        if let x86_model.Multiply(width: 32, right: x86_model.Immediate(31), ..) = insn.op {
+            mul32 += 1
+        }
+    }
+    assert(mul32 >= 1, "expected 32-bit imul fallback when no scratch register is free")
+    for x in dirty_edges {
+        assert(loop_bytes_leave(tight_code, [x, 2]) == x86_run(tight_p, [x, 2]))
+    }
+
+    // 6. `bit_test` folds `shr r, cl; mov d, r; and d, 1; test d` into `bt r, count` only
+    //    when both `r` and `d` are dead after the flag test.
+    for live_kind in [0u8, 1u8, 2u8] {
+        let exit_yes: List[machine.Op] = match live_kind {
+            0u8 => [
+                machine.Imm(dst: machine.RAX, bits: 11),
+                machine.Imm(dst: machine.RDX, bits: 0),
+                machine.Ret,
+            ],
+            1u8 => [machine.Imm(dst: machine.RDX, bits: 0), machine.Ret],
+            _ => [
+                br_move(machine.RAX, machine.R8),
+                machine.Imm(dst: machine.RDX, bits: 0),
+                machine.Ret,
+            ],
+        }
+        let bt_plan = machine.Plan(
+            sites: [],
+            blocks: [
+                machine.MBlock(kind: machine.Entry, ops: [machine.Jump(to: 1)]),
+                machine.MBlock(
+                    kind: machine.Body(block: 0),
+                    ops: [
+                        br_move(machine.RAX, machine.RDI),
+                        br_move(machine.RCX, machine.RSI),
+                        machine.Shift(op: machine.ShiftRight, dst: machine.RAX),
+                        br_move(machine.R8, machine.RAX),
+                        machine.ArithImm(op: machine.And, dst: machine.R8, imm: 1),
+                        machine.Test(machine.R8),
+                        machine.Branch(cond: machine.NonZero, to: 2),
+                        machine.Imm(dst: machine.RAX, bits: 22),
+                        machine.Imm(dst: machine.RDX, bits: 0),
+                        machine.Ret,
+                    ],
+                ),
+                machine.MBlock(kind: machine.Body(block: 1), ops: take exit_yes),
+            ],
+            body: [1, 2],
+            params: [],
+            homes: [],
+            frame: 0,
+            status: 0,
+        )
+        let bt_code = operand_bytes_of(bt_plan)
+        let mut bts = 0u64
+        for insn in decoded(bt_code) {
+            if insn.opcode == 0x0FA3 {
+                bts += 1
+            }
+        }
+        assert((bts >= 1) == (live_kind == 0), "live_kind=\(live_kind) bts=\(bts)")
+        for x in [0x800013u64, 0u64, int.U64_MAX] {
+            for bit in [0u64, 1u64, 4u64, 5u64, 23u64, 63u64] {
+                assert(
+                    bytes_leave(bt_code, [x, bit])
+                        == x86_run(bt_plan, [x, bit]), "live_kind=\(live_kind) x=\(x) bit=\(bit)",
+                )
+            }
+        }
+    }
+}
