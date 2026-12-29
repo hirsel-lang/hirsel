@@ -1,0 +1,649 @@
+// Editor Tree-sitter grammar verification in pure Hirsel.
+//
+// Subcommands:
+//   tree-sitter fetch PLATFORM       download & verify pinned tree-sitter CLI to target/tree-sitter/tree-sitter
+//   tree-sitter check [--paths ...]  verify queries, reserved/contextual words, core/*.hirsel, docs fences, and *.hdata
+
+const TS_USAGE: String = "usage: tree-sitter (fetch PLATFORM | check [--paths PATH...])"
+
+const TS_VERSION: String = "0.25.10"
+
+const TS_DIR: String = "target/tree-sitter"
+
+const TS_BIN: String = "target/tree-sitter/tree-sitter"
+
+const TS_GZ: String = "target/tree-sitter/tree-sitter.gz"
+
+const TS_WORK: String = "target/tree-sitter/work"
+
+const TS_OUTPUT: u64 = 16777216
+
+fn ts_gz_pin(platform: String) -> Option[String] {
+    if platform == "linux-x64" {
+        Some(string.from("8283ddba69253c698f6e987ba0e2f9285e079c8db4d36ebe1394b5bb3a0ebdfd"))
+    } else {
+        None
+    }
+}
+
+fn run_in(
+    tasks: Tasks,
+    x: Exec,
+    program: String,
+    dir: String,
+    argv: List[String],
+) -> Result[tool.command.Text, String] waits {
+    tool.command.run(
+        tasks,
+        x,
+        tool.command.new(program, dir, argv),
+        tool.command.Limits(stdout: TS_OUTPUT, stderr: TS_OUTPUT),
+        Never,
+    )
+}
+
+fn ts_fetch(tasks: Tasks, x: Exec, root: Dir, platform: String) -> Result[(), String] waits {
+    let Some(want_gz) = ts_gz_pin(platform) else {
+        return Error("no pinned tree-sitter CLI digest for \(platform)")
+    }
+    if let Ok(st) = std.dir.stat(root, TS_BIN) {
+        if let File = st.kind {
+            return Ok(())
+        }
+    }
+    std.dir.create_dir_all(root, TS_DIR) ?=> |_| "cannot create \(TS_DIR)"
+    let url = "https://github.com/tree-sitter/tree-sitter/releases/download/v\(TS_VERSION)/tree-sitter-\(platform).gz"
+    tool.command.success(
+        "curl",
+        run_in(
+            tasks,
+            x,
+            "curl",
+            "repo",
+            ["--proto", "=https", "--tlsv1.2", "-fsSL", "-o", TS_GZ, clone(url)],
+        )?,
+    )?
+    let mut gz_bytes: Bytes = list.new()
+    std.file.read(root, mut gz_bytes, TS_GZ) ?=> |_| "cannot read \(TS_GZ)"
+    let got = std.sha256.hex(gz_bytes)
+    if got != want_gz {
+        let _ = std.file.remove(root, TS_GZ)
+        return Error("\(url) SHA-256 \(got) does not match pinned \(want_gz)")
+    }
+    let _ = std.file.remove(root, TS_BIN)
+    tool.command.success("gzip", run_in(tasks, x, "gzip", "repo", ["-df", TS_GZ])?)?
+    tool.command.success("chmod", run_in(tasks, x, "chmod", "repo", ["555", TS_BIN])?)?
+    Ok(())
+}
+
+fn collect_hirsel_recursive(
+    root: Dir,
+    rel: String,
+    mut out: List[String],
+) -> Result[(), String] waits {
+    let mut entries: List[std.dir.Entry] = list.new()
+    std.dir.list(root, mut entries, Some(clone(rel))) ?=> |_| "cannot list \(rel)"
+    for e in entries {
+        let child = "\(rel)/\(e.name)"
+        match e.kind {
+            Directory => collect_hirsel_recursive(root, child, mut out)?,
+            File => if string.ends_with(e.name, ".hirsel") {
+                list.push(mut out, take child)
+            },
+            Symlink | Other => {},
+        }
+    }
+    Ok(())
+}
+
+fn write_paths_file(
+    root: Dir,
+    file_rel: String,
+    prefix: String,
+    paths: List[String],
+) -> Result[(), String] waits {
+    let mut buf = string.new()
+    for p in paths {
+        string.push(mut buf, prefix)
+        string.push(mut buf, p)
+        string.push(mut buf, "\n")
+    }
+    std.file.write(root, file_rel, string.as_bytes(buf)) ?=> |_| "cannot write \(file_rel)"
+    Ok(())
+}
+
+fn compile_queries(
+    tasks: Tasks,
+    x: Exec,
+    root: Dir,
+    dir_label: String,
+    dummy_from_dir: String,
+    queries: List[String],
+) -> Result[(), String] waits {
+    let broken_rel = "\(TS_WORK)/broken.scm"
+    std.file.write(root, broken_rel, b"(no_such_node) @broken\n")
+        ?=> |_| "cannot write \(broken_rel)"
+    let broken_from_dir = if dir_label == "grammar" {
+        "../../\(broken_rel)"
+    } else {
+        "../../../\(broken_rel)"
+    }
+    let probe = run_in(
+        tasks,
+        x,
+        "tree_sitter",
+        dir_label,
+        ["query", "-q", take broken_from_dir, clone(dummy_from_dir)],
+    )?
+    if probe.code == 0 {
+        return Error("a query naming an unknown node compiled")
+    }
+    for q in queries {
+        let res = run_in(
+            tasks,
+            x,
+            "tree_sitter",
+            dir_label,
+            ["query", "-q", clone(q), clone(dummy_from_dir)],
+        )?
+        if res.code != 0 {
+            return Error("\(q): \(string.trim(res.err))\(string.trim(res.out))")
+        }
+    }
+    Ok(())
+}
+
+type CheckItem {
+    file_rel: String,
+    display_path: String,
+    source: Bytes,
+    start_opt: Option[u64],
+    line_offset: u64,
+}
+
+fn parse_and_check_items(
+    tasks: Tasks,
+    x: Exec,
+    root: Dir,
+    batch_name: String,
+    items: List[CheckItem],
+    mut issues: List[String],
+) -> Result[u64, String] waits {
+    if list.is_empty(items) {
+        return Ok(0)
+    }
+    let mut all_paths: List[String] = list.new()
+    for it in items {
+        list.push(mut all_paths, clone(it.file_rel))
+    }
+    let all_list_rel = "\(TS_WORK)/\(batch_name).paths"
+    write_paths_file(root, all_list_rel, "../../", all_paths)?
+    let quiet_res = run_in(
+        tasks,
+        x,
+        "tree_sitter",
+        "grammar",
+        ["parse", "--quiet", "--paths", "../../\(all_list_rel)"],
+    )?
+    let failed_paths = parse_quiet_failures(quiet_res.out)
+
+    let mut inspect_indices: List[u64] = list.new()
+    let mut inspect_paths: List[String] = list.new()
+    for idx in 0u64 .. list.len(items) {
+        let it = items[idx]
+        let gram_rel = "../../\(it.file_rel)"
+        let is_fence = option.is_some(it.start_opt)
+        if list.contains(failed_paths, gram_rel) || has_refusal_marker(it.source, is_fence) {
+            list.push(mut inspect_indices, idx)
+            list.push(mut inspect_paths, clone(it.file_rel))
+        }
+    }
+    let mut negative_count = 0u64
+    if !list.is_empty(inspect_indices) {
+        let cst_list_rel = "\(TS_WORK)/\(batch_name).cst.paths"
+        write_paths_file(root, cst_list_rel, "../../", inspect_paths)?
+        let cst_res = run_in(
+            tasks,
+            x,
+            "tree_sitter",
+            "grammar",
+            ["parse", "--cst", "--paths", "../../\(cst_list_rel)"],
+        )?
+        let blocks = split_cst_blocks(cst_res.out)
+        if list.len(blocks) != list.len(inspect_indices) {
+            return Error(
+                "tree-sitter CST block count mismatch in \(batch_name): got \(list.len(blocks)), expected \(list.len(inspect_indices))",
+            )
+        }
+        for bi in 0u64 .. list.len(inspect_indices) {
+            let it = items[inspect_indices[bi]]
+            let diag = parse_cst_block(blocks[bi])
+            let (
+                is_neg,
+                item_issues,
+            ) = check_cst_against_source(
+                it.display_path,
+                it.source,
+                it.start_opt,
+                it.line_offset,
+                diag,
+            )?
+            if is_neg {
+                negative_count += 1
+            }
+            for msg in item_issues {
+                list.push(mut issues, clone(msg))
+            }
+        }
+    }
+    Ok(negative_count)
+}
+
+fn check_data_grammar(
+    tasks: Tasks,
+    x: Exec,
+    root: Dir,
+    out: Stdout,
+    paths: Option[List[String]],
+) -> Result[(), String] waits {
+    let dummy_rel = "\(TS_WORK)/dummy.hdata"
+    std.file.write(root, dummy_rel, b"a.B()\n") ?=> |_| "cannot write \(dummy_rel)"
+    compile_queries(
+        tasks,
+        x,
+        root,
+        "data_grammar", "../../../\(dummy_rel)",
+        ["queries/hirsel_data/highlights.scm"],
+    )?
+
+    let cases: List[
+        (String, bool),
+    ] = [
+        ("// cfg\npkg_v1.Package(sources: [(\"main.hirsel\", \"main\")],)", true),
+        ("a.B()", true),
+        ("a.type()", false),
+        ("pub.B()", false),
+        ("a.B() a.C()", false),
+        ("B()", false),
+        ("const x: T = T()", false),
+    ]
+    let mut case_paths: List[String] = list.new()
+    for i in 0u64 .. list.len(cases) {
+        let p = "\(TS_WORK)/data_case_\(i).hdata"
+        std.file.write(root, p, string.as_bytes(cases[i].0)) ?=> |_| "cannot write \(p)"
+        list.push(mut case_paths, take p)
+    }
+    let case_list_rel = "\(TS_WORK)/data_cases.paths"
+    write_paths_file(root, case_list_rel, "../../../", case_paths)?
+    let cst_res = run_in(
+        tasks,
+        x,
+        "tree_sitter",
+        "data_grammar",
+        ["parse", "--cst", "--paths", "../../../\(case_list_rel)"],
+    )?
+    let blocks = split_cst_blocks(cst_res.out)
+    if list.len(blocks) != list.len(cases) {
+        return Error(
+            "data case CST block count mismatch: got \(list.len(blocks)), expected \(list.len(cases))",
+        )
+    }
+    for i in 0u64 .. list.len(cases) {
+        let diag = parse_cst_block(blocks[i])
+        let ok = diag.root_type == "data_document" && !diag.has_error
+        if ok != cases[i].1 {
+            return Error(
+                "unexpected data parse for `\(cases[i].0)` (root=\(diag.root_type), has_error=\(diag.has_error))",
+            )
+        }
+    }
+
+    let documents: List[String] = match paths {
+        None => {
+            let listed = tool.command.success(
+                "git",
+                run_in(tasks, x, "git", "repo", ["ls-files", "--", "*.hdata"])?,
+            )?
+            let mut found: List[String] = list.new()
+            let mut at = 0u64
+            while let Some((line, next)) = string.next_line(listed, at) {
+                at = next
+                let t = string.trim(line)
+                if t != "" {
+                    list.push(mut found, string.from(t))
+                }
+            }
+            take found
+        },
+        Some(given) => {
+            let mut found: List[String] = list.new()
+            for p in given {
+                if string.ends_with(p, ".hdata") {
+                    list.push(mut found, clone(p))
+                }
+            }
+            take found
+        },
+    }
+    if !list.is_empty(documents) {
+        let doc_list_rel = "\(TS_WORK)/data_docs.paths"
+        write_paths_file(root, doc_list_rel, "../../../", documents)?
+        let res = run_in(
+            tasks,
+            x,
+            "tree_sitter",
+            "data_grammar",
+            ["parse", "--quiet", "--paths", "../../../\(doc_list_rel)"],
+        )?
+        let failed = parse_quiet_failures(res.out)
+        if !list.is_empty(failed) {
+            return Error("\(failed[0]): unexpected data parse")
+        }
+        if res.code != 0 {
+            return Error(
+                "data parser exited \(res.code): \(string.trim(res.err))\(string.trim(res.out))",
+            )
+        }
+    }
+    stdout.write(out, "\(list.len(documents)) configuration files, 0 unexpected data parses\n")
+        ?=> |_| "cannot write stdout"
+    Ok(())
+}
+
+fn check_corpus(
+    tasks: Tasks,
+    x: Exec,
+    root: Dir,
+    out: Stdout,
+    err: Stderr,
+    paths: Option[List[String]],
+) -> Result[bool, String] waits {
+    let _ = std.dir.remove_all(root, TS_WORK)
+    std.dir.create_dir_all(root, TS_WORK) ?=> |_| "cannot create \(TS_WORK)"
+
+    check_data_grammar(tasks, x, root, out, paths)?
+
+    let dummy_hirsel = "\(TS_WORK)/dummy.hirsel"
+    std.file.write(root, dummy_hirsel, b"fn ok() {}\n") ?=> |_| "cannot write \(dummy_hirsel)"
+    compile_queries(
+        tasks,
+        x,
+        root,
+        "grammar", "../../\(dummy_hirsel)",
+        [
+            "queries/highlights.scm",
+            "queries/locals.scm",
+            "queries/tags.scm",
+            "queries/injections.scm",
+        ],
+    )?
+
+    let mut issues: List[String] = list.new()
+
+    // 1. Contextual `removed` field check.
+    let removed_rel = "\(TS_WORK)/removed.hirsel"
+    let removed_src = b"type Deletion: codec { removed: bool, removed note: String }\n"
+    std.file.write(root, removed_rel, removed_src) ?=> |_| "cannot write \(removed_rel)"
+    let _ = parse_and_check_items(
+        tasks,
+        x,
+        root,
+        "removed",
+        [
+            CheckItem(
+                file_rel: take removed_rel,
+                display_path: string.from("contextual removed field"),
+                source: removed_src,
+                start_opt: None,
+                line_offset: 0,
+            ),
+        ],
+        mut issues,
+    )?
+
+    // 2. Compiler reserved & contextual word check.
+    let mut lex_bytes: Bytes = list.new()
+    std.file.read(root, mut lex_bytes, "compiler/hirsel-source/lex.hirsel")
+        ?=> |_| "cannot read compiler/hirsel-source/lex.hirsel"
+    let lex_str = string.from_utf8(take lex_bytes) ?=> |_| "lex.hirsel is not UTF-8"
+    let mut syn_bytes: Bytes = list.new()
+    std.file.read(root, mut syn_bytes, "compiler/hirsel-source/syntax.hirsel")
+        ?=> |_| "cannot read compiler/hirsel-source/syntax.hirsel"
+    let syn_str = string.from_utf8(take syn_bytes) ?=> |_| "syntax.hirsel is not UTF-8"
+    let (reserved, contextual) = compiler_words(lex_str, syn_str)?
+
+    let mut gram_bytes: Bytes = list.new()
+    std.file.read(root, mut gram_bytes, "editors/tree-sitter-hirsel/src/grammar.json")
+        ?=> |_| "cannot read editors/tree-sitter-hirsel/src/grammar.json"
+    let gram_str = string.from_utf8(take gram_bytes) ?=> |_| "grammar.json is not UTF-8"
+    let ours = grammar_reserved(gram_str)?
+
+    for w in ours {
+        if !list.contains(reserved, w) {
+            list.push(mut issues, "grammar reserves '\(w)', which the compiler does not")
+        }
+    }
+    for w in reserved {
+        if !list.contains(ours, w) {
+            list.push(mut issues, "compiler reserves '\(w)', which the grammar does not")
+        }
+    }
+
+    let mut word_files: List[String] = list.new()
+    let mut word_labels: List[(String, String)] = list.new()
+    let mut widx = 0u64
+    for w in contextual {
+        for pos_idx in 0u64 .. 19u64 {
+            let src = format_identifier_position(pos_idx, w)
+            let f = "\(TS_WORK)/word_\(widx).hirsel"
+            std.file.write(root, f, string.as_bytes(src)) ?=> |_| "cannot write \(f)"
+            list.push(mut word_files, clone(f))
+            list.push(mut word_labels, (clone(w), take src))
+            widx += 1
+        }
+    }
+    if !list.is_empty(word_files) {
+        let wl = "\(TS_WORK)/words.paths"
+        write_paths_file(root, wl, "../../", word_files)?
+        let wres = run_in(
+            tasks,
+            x,
+            "tree_sitter",
+            "grammar",
+            ["parse", "--quiet", "--paths", "../../\(wl)"],
+        )?
+        let wfail = parse_quiet_failures(wres.out)
+        for i in 0u64 .. list.len(word_files) {
+            if list.contains(wfail, "../../\(word_files[i])") {
+                list.push(
+                    mut issues, "contextual word '\(word_labels[i].0)' is refused as an identifier: \(word_labels[i].1)",
+                )
+            }
+        }
+    }
+
+    // 3. Core `.hirsel` sources.
+    let sources: List[String] = match paths {
+        None => {
+            let mut found: List[String] = list.new()
+            collect_hirsel_recursive(root, string.from("core"), mut found)?
+            list.sort_ordered(mut found)
+            take found
+        },
+        Some(given) => {
+            let mut found: List[String] = list.new()
+            for p in given {
+                if string.ends_with(p, ".hirsel") && is_under_dir(p, "core") {
+                    list.push(mut found, clone(p))
+                }
+            }
+            take found
+        },
+    }
+    let mut source_items: List[CheckItem] = list.new()
+    for srel in sources {
+        let mut sbytes: Bytes = list.new()
+        std.file.read(root, mut sbytes, srel) ?=> |_| "cannot read \(srel)"
+        list.push(
+            mut source_items,
+            CheckItem(
+                file_rel: clone(srel),
+                display_path: clone(srel),
+                source: take sbytes,
+                start_opt: None,
+                line_offset: 0,
+            ),
+        )
+    }
+    let source_count = list.len(source_items)
+    let source_negative = parse_and_check_items(tasks, x, root, "core", source_items, mut issues)?
+
+    // 4. Documentation fences.
+    let docs = select_corpus_docs(root, paths)?
+    let mut live_items: List[CheckItem] = list.new()
+    let mut sig_items: List[CheckItem] = list.new()
+    let mut signature_count = 0u64
+    let mut unbuilt_count = 0u64
+    let mut fidx = 0u64
+
+    for drel in docs {
+        let mut dbytes: Bytes = list.new()
+        std.file.read(root, mut dbytes, drel) ?=> |_| "cannot read \(drel)"
+        let dtext = string.from_utf8(take dbytes) ?=> |_| "\(drel) is not UTF-8"
+        let fences = extract_hirsel_fences(drel, dtext)?
+        let is_std_api = is_under_dir(drel, STD_API_DIR)
+        for f in fences {
+            let info_len = list.len(f.info)
+            if info_len == 2 && f.info[0] == "hirsel" && f.info[1] == "unbuilt" {
+                unbuilt_count += 1
+                continue
+            }
+            if (info_len == 2 && f.info[0] == "hirsel" && f.info[1] == "core")
+                || (info_len >= 2 && f.info[0] == "hirsel" && f.info[1] == "signatures") {
+                let rel_f = "\(TS_WORK)/sig_\(fidx).hirsel"
+                fidx += 1
+                std.file.write(root, rel_f, f.source) ?=> |_| "cannot write \(rel_f)"
+                list.push(
+                    mut sig_items,
+                    CheckItem(
+                        file_rel: take rel_f,
+                        display_path: clone(drel),
+                        source: clone(f.source),
+                        start_opt: Some(f.start_line),
+                        line_offset: 0,
+                    ),
+                )
+                signature_count += 1
+                continue
+            }
+            let mut src_bytes = clone(f.source)
+            let mut line_offset = 0u64
+            if is_std_api && info_len == 1 && f.info[0] == "hirsel" {
+                let recipe = string.from_utf8(clone(src_bytes))
+                    ?=> |_| "\(drel):\(f.start_line): not UTF-8"
+                let first = first_code_line(recipe)
+                if string.starts_with(first, "pub") || first == "" {
+                    signature_count += 1
+                    continue
+                }
+                let doc_rel = match string.strip_prefix(drel, "\(STD_API_DIR)/") {
+                    Some(rest) => string.from(rest),
+                    None => clone(drel),
+                }
+                match recipe_fragment(doc_rel, recipe) {
+                    Error(why) => {
+                        list.push(mut issues, "\(drel):\(f.start_line): \(why)")
+                        continue
+                    },
+                    Ok(Some((prefix, suffix))) => {
+                        let wrapped = "\(prefix)\(recipe)\(suffix)"
+                        let pb = string.as_bytes(prefix)
+                        let mut nl = 0u64
+                        for c in pb {
+                            if c == b'\n' {
+                                nl += 1
+                            }
+                        }
+                        line_offset = nl
+                        src_bytes = string.into_bytes(take wrapped)
+                    },
+                    Ok(None) => {},
+                }
+            }
+            let rel_f = "\(TS_WORK)/live_\(fidx).hirsel"
+            fidx += 1
+            std.file.write(root, rel_f, src_bytes) ?=> |_| "cannot write \(rel_f)"
+            list.push(
+                mut live_items,
+                CheckItem(
+                    file_rel: take rel_f,
+                    display_path: clone(drel),
+                    source: take src_bytes,
+                    start_opt: Some(f.start_line),
+                    line_offset: line_offset,
+                ),
+            )
+        }
+    }
+
+    let _ = parse_and_check_items(tasks, x, root, "signatures", sig_items, mut issues)?
+    let live_count = list.len(live_items)
+    let live_negative = parse_and_check_items(tasks, x, root, "live", live_items, mut issues)?
+
+    if option.is_none(paths) && (source_count == 0 || live_count == 0) {
+        return Error("empty core source or documentation fence inventory")
+    }
+    for msg in issues {
+        stderr.write(err, "\(msg)\n") ?=> |_| "cannot write stderr"
+    }
+    stdout.write(
+        out, "\(source_count) core files (\(source_negative) syntax-negative), \(live_count) live Hirsel fences (\(live_negative) syntax-negative), \(signature_count) signature listings, \(unbuilt_count) unbuilt samples, \(list.len(contextual)) contextual words, \(list.len(issues)) unexpected parse results\n",
+    )
+        ?=> |_| "cannot write stdout"
+
+    let _ = std.dir.remove_all(root, TS_WORK)
+    Ok(list.is_empty(issues))
+}
+
+pub fn main(
+    words: List[String],
+    out: Stdout,
+    err: Stderr,
+    tasks: Tasks,
+    x: Exec,
+    root: Dir,
+) -> Result[(), Exit] waits {
+    let n = list.len(words)
+    let result = if n == 2 && words[0] == "fetch" {
+        match ts_fetch(tasks, x, root, words[1]) {
+            Ok(()) => Ok(true),
+            Error(why) => Error(why),
+        }
+    } else if n >= 1 && words[0] == "check" {
+        let paths_opt: Result[Option[List[String]], String] = if n == 1 {
+            Ok(None)
+        } else if words[1] == "--paths" {
+            let mut ps: List[String] = list.new()
+            for i in 2u64 .. n {
+                list.push(mut ps, clone(words[i]))
+            }
+            Ok(Some(take ps))
+        } else {
+            Error(string.from(TS_USAGE))
+        }
+        match paths_opt {
+            Ok(p) => check_corpus(tasks, x, root, out, err, p),
+            Error(why) => Error(clone(why)),
+        }
+    } else {
+        Error(string.from(TS_USAGE))
+    }
+    match result {
+        Ok(true) => Ok(()),
+        Ok(false) => Error(Exit(status: 1)),
+        Error(msg) => {
+            stderr.write(err, "tree-sitter: \(msg)\n") ?=> |_| Exit(status: 74)
+            Error(Exit(status: 2))
+        },
+    }
+}

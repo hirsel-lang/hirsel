@@ -1,0 +1,742 @@
+// Pure validation, manifest rewriting, and lock verification for pinned workspaces.
+
+const REALTIME_URL: String = "https://github.com/hirsel-lang/realtime"
+
+const REALTIME_REV: String = "109e10bc2ebffb2ee64c053da3d03d84266d6298"
+
+const QUIC_URL: String = "https://github.com/hirsel-lang/quic"
+
+const QUIC_REV: String = "e6d37e8668e9e0b5617c3eb643ddbfdb1c4499b2"
+
+const LIBRARY_ROOT_TAG: String = "hirsel.library-root.v1"
+
+type PinnedMember {
+    alias: String,
+    package: String,
+    root: String,
+    revision: String,
+    member: String,
+}
+
+type RepoGroup {
+    url: String,
+    rev: String,
+    locator: String,
+    members: List[PinnedMember],
+}
+
+type LockedPublished {
+    key: String,
+    root: String,
+    version: String,
+}
+
+fn is_lower_hex(s: String, expected_len: u64) -> bool {
+    let b = string.as_bytes(s)
+    if list.len(b) != expected_len {
+        return false
+    }
+    for c in b {
+        if !((c >= b'0' && c <= b'9') || (c >= b'a' && c <= b'f')) {
+            return false
+        }
+    }
+    true
+}
+
+fn is_sha256_root(root: String) -> bool {
+    let Some(digest) = string.strip_prefix(root, "sha256:") else {
+        return false
+    }
+    is_lower_hex(string.from(digest), 64)
+}
+
+fn is_valid_alias(alias: String) -> bool {
+    let b = string.as_bytes(alias)
+    if list.is_empty(b) {
+        return false
+    }
+    if !(b[0] >= b'a' && b[0] <= b'z') {
+        return false
+    }
+    for i in 1u64 .. list.len(b) {
+        let c = b[i]
+        if !((c >= b'a' && c <= b'z') || (c >= b'0' && c <= b'9') || c == b'_') {
+            return false
+        }
+    }
+    true
+}
+
+fn add_u64_le(mut h: std.sha256.Sha256, n: u64) {
+    for i in 0u64 .. 8u64 {
+        std.sha256.add_byte(mut h, int.truncate(n >> (8 * i)))
+    }
+}
+
+/// Computes the canonical `hirsel.library-root.v1` SHA-256 hex digest of vendored bytes.
+fn library_root_digest(data: Bytes) -> String {
+    let tag = string.as_bytes(LIBRARY_ROOT_TAG)
+    let mut h = std.sha256.start()
+    add_u64_le(mut h, list.len(tag))
+    std.sha256.add(mut h, tag, 0, list.len(tag))
+    add_u64_le(mut h, list.len(data))
+    std.sha256.add(mut h, data, 0, list.len(data))
+    std.sha256.hex_of(std.sha256.finish(h))
+}
+
+/// Returns the vendor-relative path `<dd>/<rest>` for a validated `sha256:<hex64>` root.
+fn vendor_rel_path(root: String) -> Result[String, String] {
+    if !is_sha256_root(root) {
+        return Error("invalid published root `\(root)`")
+    }
+    let digest = string.slice(root, 7, 71)
+    let shard = string.slice(digest, 0, 2)
+    let tail = string.slice(digest, 2, 64)
+    Ok("\(shard)/\(tail)")
+}
+
+/// Verifies vendored root bytes against `root` (`sha256:<hex64>`).
+fn verify_vendor_bytes(path_label: String, data: Bytes, root: String) -> Result[(), String] {
+    let Some(digest) = string.strip_prefix(root, "sha256:") else {
+        return Error("\(path_label): invalid root `\(root)`")
+    }
+    let actual = library_root_digest(data)
+    if actual != digest {
+        return Error("\(path_label): vendored content does not match \(root)")
+    }
+    Ok(())
+}
+
+fn json_option_str(node: std.json.Json) -> Result[Option[String], String] {
+    let Ok(tag) = std.json.text_field(node, "case") else {
+        return Error("expected Option case")
+    }
+    if tag == "None" {
+        return Ok(None)
+    }
+    if tag != "Some" {
+        return Error("unexpected Option case `\(tag)`")
+    }
+    let Ok(fields) = std.json.array_field(node, "fields") else {
+        return Error("Option Some missing fields")
+    }
+    let Some(first) = std.json.array_get(fields, 0) else {
+        return Error("Option Some has empty fields")
+    }
+    let Some(text) = std.json.as_text(first) else {
+        return Error("Option Some field is not a string")
+    }
+    Ok(Some(string.from(text)))
+}
+
+fn exported_value(
+    doc: std.json.Json,
+    expected_root: String,
+) -> Result[View[std.json.Json], String] in doc {
+    if let Ok(result) = std.json.object_field(doc, "result") {
+        let Ok(root) = std.json.text_field(result, "root") else {
+            return Error("missing export root")
+        }
+        if root != expected_root {
+            return Error("expected \(expected_root), got \(root)")
+        }
+        let Ok(val) = std.json.object_field(result, "value") else {
+            return Error("missing export value")
+        }
+        return Ok(val)
+    }
+    Ok(view doc)
+}
+
+/// Parses an exported `pkg_v1.Package` JSON into repository checkout groups.
+/// Does not perform filesystem vendor verification; callers verify every `Store` member's root.
+fn parse_repositories(
+    pinset_label: String,
+    package_json: String,
+) -> Result[List[RepoGroup], String] {
+    region r {
+        let Ok(doc) = std.json.parse(r, package_json) else {
+            return Error("\(pinset_label): invalid package JSON")
+        }
+        let val = exported_value(doc, "pkg_v1.Package")?
+        let Ok(deps) = std.json.array_field(val, "dependencies") else {
+            return Error("\(pinset_label): missing dependencies array")
+        }
+        let Some(n) = std.json.array_len(deps) else {
+            return Error("\(pinset_label): invalid dependencies array")
+        }
+        let mut groups: List[RepoGroup] = list.new()
+        for i in 0u64 .. n {
+            let Some(pair) = std.json.array_get(deps, i) else {
+                continue
+            }
+            let Some(alias_j) = std.json.array_get(pair, 0) else {
+                return Error("\(pinset_label): malformed dependency pair")
+            }
+            let Some(alias_v) = std.json.as_text(alias_j) else {
+                return Error("\(pinset_label): dependency alias is not a string")
+            }
+            let alias = string.from(alias_v)
+            let Some(binding) = std.json.array_get(pair, 1) else {
+                return Error("\(pinset_label): missing dependency binding for \(alias)")
+            }
+            let Ok(bcase) = std.json.text_field(binding, "case") else {
+                return Error("\(pinset_label): missing binding case for \(alias)")
+            }
+            if bcase == "Toolchain" {
+                continue
+            }
+            if bcase != "Published" {
+                return Error("\(pinset_label): \(alias) needs an exact published root")
+            }
+            let Ok(pin) = std.json.object_field(binding, "fields") else {
+                return Error("\(pinset_label): \(alias) missing Published fields")
+            }
+            let Ok(root) = std.json.text_field(pin, "root") else {
+                return Error("\(pinset_label): \(alias) needs an exact published root")
+            }
+            if !is_sha256_root(root) {
+                return Error("\(pinset_label): \(alias) needs an exact published root")
+            }
+            let Ok(pkg_name) = std.json.text_field(pin, "package") else {
+                return Error("\(pinset_label): \(alias) missing package name")
+            }
+            let Ok(major) = std.json.u64_field(pin, "major") else {
+                return Error("\(pinset_label): \(alias) missing major version")
+            }
+            let Ok(locator) = std.json.object_field(pin, "locator") else {
+                return Error("\(pinset_label): \(alias) missing locator")
+            }
+            let Ok(lcase) = std.json.text_field(locator, "case") else {
+                return Error("\(pinset_label): \(alias) missing locator case")
+            }
+            let (url, rev, member_opt): (String, String, Option[String]) = if lcase == "Store" {
+                if pkg_name != "hirsel.ai/\(alias)" || !is_valid_alias(alias) {
+                    return Error("\(pinset_label): \(alias) does not match \(pkg_name)")
+                }
+                if alias == "quic" {
+                    (string.from(QUIC_URL), string.from(QUIC_REV), None)
+                } else {
+                    (string.from(REALTIME_URL), string.from(REALTIME_REV), Some(clone(alias)))
+                }
+            } else if lcase == "Git" {
+                let Ok(fields) = std.json.object_field(locator, "fields") else {
+                    return Error("\(pinset_label): \(alias) missing Git locator fields")
+                }
+                let Ok(gurl) = std.json.text_field(fields, "url") else {
+                    return Error("\(pinset_label): \(alias) missing Git url")
+                }
+                let Ok(grev) = std.json.text_field(fields, "rev") else {
+                    return Error("\(pinset_label): \(alias) missing Git rev")
+                }
+                let Ok(ref_node) = std.json.object_field(fields, "reference") else {
+                    return Error("\(pinset_label): \(alias) missing Git reference")
+                }
+                let reference = json_option_str(ref_node)?
+                if !is_lower_hex(grev, 40) || option.is_some(reference) {
+                    return Error(
+                        "\(pinset_label): \(alias) must name a full commit without a reference",
+                    )
+                }
+                let Ok(dir_node) = std.json.object_field(fields, "dir") else {
+                    return Error("\(pinset_label): \(alias) missing Git dir")
+                }
+                let dir_opt = json_option_str(dir_node)?
+                (gurl, grev, dir_opt)
+            } else {
+                return Error("\(pinset_label): \(alias) is not an exact Git or Store binding")
+            }
+            let revision = match member_opt {
+                Some(m) => "git:\(url)#\(rev)/\(m)",
+                None => "git:\(url)#\(rev)",
+            }
+            let member_dir = match member_opt {
+                Some(m) => clone(m),
+                None => string.from("."),
+            }
+            let entry = PinnedMember(
+                alias: clone(alias),
+                package: "\(pkg_name)@\(major)",
+                root: root,
+                revision: revision,
+                member: member_dir,
+            )
+            let mut placed = false
+            for gi in 0u64 .. list.len(groups) {
+                if groups[gi].url == url && groups[gi].rev == rev && groups[gi].locator == lcase {
+                    list.push(mut groups[gi].members, clone(entry))
+                    placed = true
+                    break
+                }
+            }
+            if !placed {
+                list.push(
+                    mut groups,
+                    RepoGroup(url: url, rev: rev, locator: lcase, members: [entry]),
+                )
+            }
+        }
+        Ok(take groups)
+    }
+}
+
+fn exported_any_value(doc: std.json.Json) -> Result[View[std.json.Json], String] in doc {
+    if let Ok(result) = std.json.object_field(doc, "result") {
+        let Ok(val) = std.json.object_field(result, "value") else {
+            return Error("missing export value")
+        }
+        return Ok(val)
+    }
+    Ok(view doc)
+}
+
+fn unwrap_root_package(val: std.json.Json) -> Result[View[std.json.Json], String] in val {
+    if let Ok(rp) = std.json.object_field(val, "root_package") {
+        let Ok(tag) = std.json.text_field(rp, "case") else {
+            return Error("missing root_package case")
+        }
+        if tag != "Some" {
+            return Error("workspace has no root_package")
+        }
+        let Ok(fields) = std.json.array_field(rp, "fields") else {
+            return Error("root_package missing fields")
+        }
+        let Some(first) = std.json.array_get(fields, 0) else {
+            return Error("root_package empty")
+        }
+        return Ok(first)
+    }
+    Ok(view val)
+}
+
+/// Checks that an exported `pkg_v1.Package` (or `pkg_v1.Workspace` with `root_package`) JSON
+/// matches the expected `name@major`.
+fn check_member_manifest(
+    manifest_json: String,
+    expected_package: String,
+    revision: String,
+) -> Result[bool, String] {
+    region r {
+        let Ok(doc) = std.json.parse(r, manifest_json) else {
+            return Error("\(revision): invalid manifest JSON")
+        }
+        let val = exported_any_value(doc) ?=> |msg| "\(revision): \(msg)"
+        let pkg = unwrap_root_package(val) ?=> |msg| "\(revision): \(msg)"
+        let Ok(name) = std.json.text_field(pkg, "name") else {
+            return Error("\(revision): manifest missing name")
+        }
+        let Ok(version) = std.json.text_field(pkg, "version") else {
+            return Error("\(revision): manifest missing version")
+        }
+        let major = match string.split_once(version, ".") {
+            Some((m, _)) => string.from(m),
+            None => clone(version),
+        }
+        let found = "\(name)@\(major)"
+        if found != expected_package {
+            return Error("\(revision) holds \(found), but the pinset binds \(expected_package)")
+        }
+        let mut has_test_deps = false
+        if let Ok(tests) = std.json.object_field(pkg, "tests") {
+            if let Ok(tag) = std.json.text_field(tests, "case") {
+                if tag == "Some" {
+                    if let Ok(fields) = std.json.array_field(tests, "fields") {
+                        if let Some(t) = std.json.array_get(fields, 0) {
+                            if let Ok(tdeps) = std.json.object_field(t, "dependencies") {
+                                if let Ok(dtag) = std.json.text_field(tdeps, "case") {
+                                    if dtag == "Some" {
+                                        if let Ok(df) = std.json.array_field(tdeps, "fields") {
+                                            if let Some(arr) = std.json.array_get(df, 0) {
+                                                if let Some(len) = std.json.array_len(arr) {
+                                                    if len > 0 {
+                                                        has_test_deps = true
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if let Ok(arr) = std.json.array_field(t, "dependencies") {
+                                if let Some(len) = std.json.array_len(arr) {
+                                    if len > 0 {
+                                        has_test_deps = true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(has_test_deps)
+    }
+}
+
+/// Parses Published rows from an exported `pkg_v1.Lock` JSON.
+fn parse_lock_published(lock_json: String) -> Result[List[LockedPublished], String] {
+    region r {
+        let Ok(doc) = std.json.parse(r, lock_json) else {
+            return Error("invalid lock JSON")
+        }
+        let val = exported_value(doc, "pkg_v1.Lock")?
+        let Ok(pkgs) = std.json.array_field(val, "packages") else {
+            return Error("lock missing packages")
+        }
+        let Some(n) = std.json.array_len(pkgs) else {
+            return Error("lock packages is not an array")
+        }
+        let mut out: List[LockedPublished] = list.new()
+        for i in 0u64 .. n {
+            let Some(pair) = std.json.array_get(pkgs, i) else {
+                continue
+            }
+            let Some(key_j) = std.json.array_get(pair, 0) else {
+                continue
+            }
+            let Some(key_v) = std.json.as_text(key_j) else {
+                continue
+            }
+            let Some(row) = std.json.array_get(pair, 1) else {
+                continue
+            }
+            let Ok(kind) = std.json.object_field(row, "kind") else {
+                continue
+            }
+            let Ok(kcase) = std.json.text_field(kind, "case") else {
+                continue
+            }
+            if kcase != "Published" {
+                continue
+            }
+            let Ok(fields) = std.json.object_field(kind, "fields") else {
+                continue
+            }
+            let Ok(root) = std.json.text_field(fields, "root") else {
+                continue
+            }
+            let Ok(version) = std.json.text_field(fields, "version") else {
+                continue
+            }
+            list.push(
+                mut out,
+                LockedPublished(key: string.from(key_v), root: root, version: version),
+            )
+        }
+        Ok(take out)
+    }
+}
+
+/// Verifies that every pinned member appears in `lock_json` as a `Member` at `source/<member>`
+/// reproducing its exact `root`.
+fn verify_store_lock(lock_json: String, members: List[PinnedMember]) -> Result[(), String] {
+    region r {
+        let Ok(doc) = std.json.parse(r, lock_json) else {
+            return Error("invalid workspace lock JSON")
+        }
+        let val = exported_value(doc, "pkg_v1.Lock")?
+        let Ok(pkgs) = std.json.array_field(val, "packages") else {
+            return Error("workspace lock missing packages")
+        }
+        let Some(n) = std.json.array_len(pkgs) else {
+            return Error("workspace lock packages is not an array")
+        }
+        for m in members {
+            let expected_dir = if m.member == "." {
+                string.from("source")
+            } else {
+                "source/\(m.member)"
+            }
+            let mut matched = false
+            for i in 0u64 .. n {
+                let Some(pair) = std.json.array_get(pkgs, i) else {
+                    continue
+                }
+                let Some(key_j) = std.json.array_get(pair, 0) else {
+                    continue
+                }
+                let Some(key_v) = std.json.as_text(key_j) else {
+                    continue
+                }
+                if key_v != m.package {
+                    continue
+                }
+                let Some(row) = std.json.array_get(pair, 1) else {
+                    continue
+                }
+                let Ok(kind) = std.json.object_field(row, "kind") else {
+                    continue
+                }
+                let Ok(kcase) = std.json.text_field(kind, "case") else {
+                    continue
+                }
+                if kcase != "Member" {
+                    continue
+                }
+                let Ok(fields) = std.json.object_field(kind, "fields") else {
+                    continue
+                }
+                let Ok(dir) = std.json.text_field(fields, "dir") else {
+                    continue
+                }
+                let Ok(er_node) = std.json.object_field(fields, "exact_root") else {
+                    continue
+                }
+                let exact_root = json_option_str(er_node)?
+                if dir == expected_dir && exact_root == Some(clone(m.root)) {
+                    matched = true
+                }
+                break
+            }
+            if !matched {
+                return Error("\(m.revision) did not reproduce \(m.package) at \(m.root)")
+            }
+        }
+        Ok(())
+    }
+}
+
+fn find_published(rows: List[LockedPublished], key: String) -> Option[LockedPublished] {
+    for row in rows {
+        if row.key == key {
+            return Some(clone(row))
+        }
+    }
+    None
+}
+
+fn find_unique_by_package(
+    rows: List[LockedPublished],
+    pkg_name: String,
+    pinset_label: String,
+) -> Result[LockedPublished, String] {
+    let mut found: Option[LockedPublished] = None
+    let mut count = 0u64
+    for row in rows {
+        if let Some((name, _)) = string.rsplit_once(row.key, "@") {
+            if name == pkg_name {
+                found = Some(clone(row))
+                count += 1
+            }
+        }
+    }
+    if count != 1 {
+        return Error("\(pinset_label): the lock binds \(pkg_name) \(count) times")
+    }
+    match take found {
+        Some(row) => Ok(row),
+        None => Error("\(pinset_label): the lock binds \(pkg_name) 0 times"),
+    }
+}
+
+fn trim_right_ws(s: String) -> String {
+    let b = string.as_bytes(s)
+    let mut end = list.len(b)
+    while end > 0
+        && (
+            b[end - 1] == b' ' || b[end - 1] == b'\t' || b[end - 1] == b'\n' || b[end - 1] == b'\r'
+        ) {
+        end -= 1
+    }
+    string.from(string.slice(s, 0, end))
+}
+
+fn trim_right_slash(s: String) -> String {
+    let b = string.as_bytes(s)
+    let mut end = list.len(b)
+    while end > 1 && b[end - 1] == b'/' {
+        end -= 1
+    }
+    string.from(string.slice(s, 0, end))
+}
+
+/// Unwraps `pkg_v1.Workspace(... root_package: Some(Package(...)))` into `pkg_v1.Package(...)\n`.
+fn unwrap_workspace_root_package(text: String) -> String {
+    if !string.starts_with(text, "pkg_v1.Workspace(") {
+        return clone(text)
+    }
+    let Some((_, rest)) = string.split_once(text, "root_package: Some(Package(") else {
+        return clone(text)
+    }
+    let trimmed = trim_right_ws(string.from(rest))
+    let Some(no_outer) = string.strip_suffix(trimmed, ")") else {
+        return clone(text)
+    }
+    let inner = trim_right_ws(string.from(no_outer))
+    let Some(pkg_body) = string.strip_suffix(inner, ")") else {
+        return clone(text)
+    }
+    "pkg_v1.Package(\(pkg_body)\n"
+}
+
+fn is_ident_byte(c: u8) -> bool {
+    (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || (c >= b'0' && c <= b'9') || c == b'_'
+}
+
+fn skip_ws(b: Bytes, start: u64) -> u64 {
+    let mut i = start
+    while i < list.len(b) && (b[i] == b' ' || b[i] == b'\t' || b[i] == b'\n' || b[i] == b'\r') {
+        i += 1
+    }
+    i
+}
+
+fn match_lit(b: Bytes, at: u64, lit: Bytes) -> Option[u64] {
+    let n = list.len(lit)
+    if at + n > list.len(b) {
+        return None
+    }
+    for i in 0u64 .. n {
+        if b[at + i] != lit[i] {
+            return None
+        }
+    }
+    Some(at + n)
+}
+
+/// Rewrites `Published(package: "...", major: N, root: "sha256:...", locator: ..., authority:`
+/// entries to point at the lock's major & root with `locator: Store, authority:`.
+fn rewrite_published_bindings(
+    text: String,
+    rows: List[LockedPublished],
+    pinset_label: String,
+) -> Result[String, String] {
+    let b = string.as_bytes(text)
+    let n = list.len(b)
+    let mut out = string.new()
+    let mut pos = 0u64
+    let needle = b"Published("
+    while pos < n {
+        let Some(found) = list.find_bytes(b, pos, needle) else {
+            string.push(mut out, string.slice(text, pos, n))
+            break
+        }
+        let after_pub = found + list.len(needle)
+        let mut cursor = skip_ws(b, after_pub)
+        let Some(c1) = match_lit(b, cursor, b"package: \"") else {
+            string.push(mut out, string.slice(text, pos, after_pub))
+            pos = after_pub
+            continue
+        }
+        let Some(pkg_end) = list.find_byte(b, c1, n, b'"') else {
+            string.push(mut out, string.slice(text, pos, after_pub))
+            pos = after_pub
+            continue
+        }
+        let pkg_name = string.from(string.slice(text, c1, pkg_end))
+        let Some(c2) = match_lit(b, pkg_end + 1, b",") else {
+            string.push(mut out, string.slice(text, pos, after_pub))
+            pos = after_pub
+            continue
+        }
+        let c3 = skip_ws(b, c2)
+        let Some(major_start) = match_lit(b, c3, b"major: ") else {
+            string.push(mut out, string.slice(text, pos, after_pub))
+            pos = after_pub
+            continue
+        }
+        let mut major_end = major_start
+        while major_end < n && b[major_end] >= b'0' && b[major_end] <= b'9' {
+            major_end += 1
+        }
+        if major_end == major_start {
+            string.push(mut out, string.slice(text, pos, after_pub))
+            pos = after_pub
+            continue
+        }
+        let Some(c4) = match_lit(b, major_end, b",") else {
+            string.push(mut out, string.slice(text, pos, after_pub))
+            pos = after_pub
+            continue
+        }
+        let root_pos = skip_ws(b, c4)
+        let Some(root_start) = match_lit(b, root_pos, b"root: \"sha256:") else {
+            string.push(mut out, string.slice(text, pos, after_pub))
+            pos = after_pub
+            continue
+        }
+        if root_start + 65 > n
+            || !is_lower_hex(string.from(string.slice(text, root_start, root_start + 64)), 64)
+            || b[root_start + 64] != b'"' {
+            string.push(mut out, string.slice(text, pos, after_pub))
+            pos = after_pub
+            continue
+        }
+        let Some(c5) = match_lit(b, root_start + 65, b",") else {
+            string.push(mut out, string.slice(text, pos, after_pub))
+            pos = after_pub
+            continue
+        }
+        let loc_pos = skip_ws(b, c5)
+        let Some(after_loc) = match_lit(b, loc_pos, b"locator: ") else {
+            string.push(mut out, string.slice(text, pos, after_pub))
+            pos = after_pub
+            continue
+        }
+        let Some(auth_pos) = list.find_bytes(b, after_loc, b"authority:") else {
+            string.push(mut out, string.slice(text, pos, after_pub))
+            pos = after_pub
+            continue
+        }
+        let row = find_unique_by_package(rows, pkg_name, pinset_label)?
+        let major_str = match string.rsplit_once(row.key, "@") {
+            Some((_, m)) => string.from(m),
+            None => return Error("\(pinset_label): lock key `\(row.key)` has no @major"),
+        }
+        string.push(mut out, string.slice(text, pos, major_start))
+        string.push(mut out, major_str)
+        string.push(mut out, string.slice(text, major_end, root_pos))
+        string.push(mut out, "root: \"\(row.root)\", locator: Store, authority:")
+        pos = auth_pos + 10
+    }
+    Ok(take out)
+}
+
+/// Replaces the first `version: "..."` field in a package manifest.
+fn rewrite_first_version(text: String, version: String) -> String {
+    let b = string.as_bytes(text)
+    let n = list.len(b)
+    let needle = b"version: \""
+    let mut at = 0u64
+    while let Some(found) = list.find_bytes(b, at, needle) {
+        if found == 0 || !is_ident_byte(b[found - 1]) {
+            let val_start = found + list.len(needle)
+            if let Some(val_end) = list.find_byte(b, val_start, n, b'"') {
+                return "\(string.slice(text, 0, val_start))\(version)\(string.slice(text, val_end, n))"
+            }
+        }
+        at = found + 1
+    }
+    clone(text)
+}
+
+/// Applies all store manifest rewrites for a single pinned member.
+fn rewrite_store_manifest(
+    text: String,
+    rows: List[LockedPublished],
+    source_package: String,
+    source_root: String,
+    pinset_label: String,
+) -> Result[String, String] {
+    let Some(locked) = find_published(rows, source_package) else {
+        return Error("\(pinset_label): \(source_package) does not match the locked root")
+    }
+    if locked.root != source_root {
+        return Error("\(pinset_label): \(source_package) does not match the locked root")
+    }
+    let unwrapped = unwrap_workspace_root_package(text)
+    let rebound = rewrite_published_bindings(unwrapped, rows, pinset_label)?
+    Ok(rewrite_first_version(rebound, locked.version))
+}
+
+fn workspace_manifest(members: List[String]) -> String {
+    let mut out = string.from("pkg_v1.Workspace(members: [")
+    for i in 0u64 .. list.len(members) {
+        if i > 0 {
+            string.push(mut out, ", ")
+        }
+        string.push(mut out, "\"\(members[i])\"")
+    }
+    string.push(mut out, "])\n")
+    take out
+}

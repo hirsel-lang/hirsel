@@ -1,0 +1,368 @@
+// Stage the pinned realtime workspace at core/programs/realtime_cohort's pins.
+//
+// Usage:
+//   pinned_workspace realtime <out_abs_dir>
+//
+// Grants:
+//   --grant Args --grant Stdout --grant Stderr --grant Tasks
+//   --grant "Exec=<policy> git,hirsel"
+//   --dir <repo_root> --dir <out_dir>
+//
+// Prints the absolute path of the staged realtime checkout to stdout.
+
+const USAGE: String = "usage: pinned_workspace realtime <out_abs_dir>"
+
+const COHORT: String = "core/programs/realtime_cohort"
+
+const COHORT_LOCK: String = "core/programs/hirsel.lock"
+
+const VENDOR: String = "core/vendor"
+
+const REALTIME_PATCH: String = "core/tools/realtime.patch"
+
+const MAX_OUTPUT: u64 = 16777216
+
+type Runner {
+    tasks: Tasks,
+    x: Exec,
+    repo: Dir,
+    out: Dir,
+    err: Stderr,
+}
+
+fn exec_cmd(
+    r: Runner,
+    program: String,
+    dir: String,
+    rel_path: String,
+    argv: List[String],
+) -> Result[String, String] waits {
+    let mut raw: List[Bytes] = list.new()
+    for a in argv {
+        list.push(mut raw, string.into_bytes(clone(a)))
+    }
+    let launch = Launch(
+        program: clone(program),
+        args: take raw,
+        env: [],
+        dir: clone(dir),
+        path: clone(rel_path),
+        io: Streams(stdin: Discard, stdout: Piped, stderr: Piped),
+    )
+    let done = std.exec.output(r.tasks, r.x, launch, bytes MAX_OUTPUT, bytes MAX_OUTPUT, Never)
+        ?=> |_| "cannot execute \(program)"
+    let out_str = match string.from_utf8(clone(done.stdout.data)) {
+        Ok(s) => s,
+        Error(_) => return Error("\(program): non-UTF-8 stdout"),
+    }
+    let err_str = match string.from_utf8(clone(done.stderr.data)) {
+        Ok(s) => s,
+        Error(_) => return Error("\(program): non-UTF-8 stderr"),
+    }
+    match done.termination {
+        Exited(0) => Ok(out_str),
+        Exited(code) => Error("\(program) exited \(code): \(err_str)\(out_str)"),
+        Signalled(sig) => Error("\(program) signalled \(sig): \(err_str)\(out_str)"),
+    }
+}
+
+fn export_json(
+    r: Runner,
+    dir: String,
+    rel_path: String,
+    file: String,
+) -> Result[String, String] waits {
+    exec_cmd(r, "hirsel", dir, rel_path, ["config", "export", clone(file), "--json"])
+}
+
+fn verify_store_vendors(repo: Dir, groups: List[RepoGroup]) -> Result[(), String] waits {
+    for group in groups {
+        if group.locator != "Store" {
+            continue
+        }
+        for m in group.members {
+            let rel = vendor_rel_path(m.root)?
+            let full = "\(VENDOR)/\(rel)"
+            let mut data: Bytes = list.new()
+            std.file.read(repo, mut data, full) ?=> |_| "cannot read \(full)"
+            verify_vendor_bytes(full, data, m.root)?
+        }
+    }
+    Ok(())
+}
+
+fn copy_tree(src: Dir, src_rel: String, dst: Dir, dst_rel: String) -> Result[(), String] waits {
+    std.dir.create_dir_all(dst, dst_rel) ?=> |_| "cannot create \(dst_rel)"
+    let mut entries: List[std.dir.Entry] = list.new()
+    std.dir.list(src, mut entries, Some(clone(src_rel))) ?=> |_| "cannot list \(src_rel)"
+    for entry in entries {
+        let s = "\(src_rel)/\(entry.name)"
+        let d = "\(dst_rel)/\(entry.name)"
+        match entry.kind {
+            Directory => copy_tree(src, s, dst, d)?,
+            File => {
+                let mut data: Bytes = list.new()
+                std.file.read(src, mut data, s) ?=> |_| "cannot read \(s)"
+                std.file.write(dst, d, data) ?=> |_| "cannot write \(d)"
+            },
+            Symlink | Other => return Error("unsupported entry kind at \(s)"),
+        }
+    }
+    Ok(())
+}
+
+fn checkout_revision(
+    r: Runner,
+    stage_rel: String,
+    url: String,
+    rev: String,
+) -> Result[(), String] waits {
+    if !is_lower_hex(rev, 40) {
+        return Error("\(url): `\(rev)` is not a full commit")
+    }
+    std.dir.create_dir_all(r.out, stage_rel) ?=> |_| "cannot create \(stage_rel)"
+    let _ = exec_cmd(
+        r,
+        "git",
+        "out",
+        stage_rel,
+        ["-c", "advice.detachedHead=false", "init", "--quiet"],
+    )?
+    let _ = exec_cmd(
+        r,
+        "git",
+        "out",
+        stage_rel,
+        [
+            "-c",
+            "advice.detachedHead=false",
+            "fetch",
+            "--quiet",
+            "--depth",
+            "1",
+            clone(url),
+            clone(rev),
+        ],
+    )?
+    let _ = exec_cmd(
+        r,
+        "git",
+        "out",
+        stage_rel,
+        ["-c", "advice.detachedHead=false", "checkout", "--quiet", "--detach", "FETCH_HEAD"],
+    )?
+    let head_raw = exec_cmd(
+        r,
+        "git",
+        "out",
+        stage_rel,
+        ["-c", "advice.detachedHead=false", "rev-parse", "HEAD"],
+    )?
+    let head = string.trim(head_raw)
+    if head != rev {
+        return Error("\(url): fetched \(head), but the pinset binds \(rev)")
+    }
+    let lock_path = "\(stage_rel)/hirsel.lock"
+    let Ok(st) = std.dir.stat(r.out, lock_path) else {
+        return Error("\(url)#\(rev): the workspace has no lock")
+    }
+    match st.kind {
+        File => Ok(()),
+        Directory | Symlink | Other => Error("\(url)#\(rev): the workspace has no lock"),
+    }
+}
+
+fn hirsel_out(r: Runner, work_rel: String, argv: List[String]) -> Result[(), String] waits {
+    let out_str = exec_cmd(r, "hirsel", "out", work_rel, argv)?
+    if out_str != "" {
+        let _ = stderr.write(r.err, out_str)
+    }
+    Ok(())
+}
+
+fn member_manifest_rel(source_rel: String, member: String) -> String {
+    if member == "." {
+        "\(source_rel)/hirsel.hdata"
+    } else {
+        "\(source_rel)/\(member)/hirsel.hdata"
+    }
+}
+
+fn stage_realtime(r: Runner, out_abs: String) -> Result[String, String] waits {
+    let pkg_json = export_json(r, "repo", "", "\(COHORT)/hirsel.hdata")?
+    let groups = parse_repositories(COHORT, pkg_json)?
+    verify_store_vendors(r.repo, groups)?
+
+    let mut matched: Option[RepoGroup] = None
+    let mut match_count = 0u64
+    for g in groups {
+        for m in g.members {
+            if m.alias == "dtls" {
+                matched = Some(clone(g))
+                match_count += 1
+                break
+            }
+        }
+    }
+    if match_count != 1 {
+        return Error("\(COHORT): missing or ambiguous dtls pin")
+    }
+    let Some(group) = take matched else {
+        return Error("\(COHORT): missing dtls pin")
+    }
+
+    let target_name = if group.locator == "Store" {
+        string.from("realtime")
+    } else {
+        "realtime-\(group.rev)"
+    }
+    let scratch = ".pinned-stage-work"
+    let _ = std.dir.remove_all(r.out, scratch)
+    std.dir.create_dir_all(r.out, scratch) ?=> |_| "cannot create \(scratch)"
+
+    let source_rel = "\(scratch)/source"
+    let stage_result = if group.locator == "Git" {
+        checkout_revision(r, source_rel, group.url, group.rev)?;
+        for m in group.members {
+            let mjson = export_json(r, "out", "", member_manifest_rel(source_rel, m.member))?
+            let _ = check_member_manifest(mjson, m.package, m.revision)?
+        }
+        hirsel_out(r, source_rel, ["fetch", "."])
+    } else {
+        checkout_revision(r, source_rel, group.url, group.rev)?;
+        let is_realtime = group.url == REALTIME_URL && group.rev == REALTIME_REV
+        if is_realtime {
+            let mut patch_bytes: Bytes = list.new()
+            std.file.read(r.repo, mut patch_bytes, REALTIME_PATCH)
+                ?=> |_| "cannot read \(REALTIME_PATCH)"
+            let staged_patch = "\(scratch)/realtime.patch"
+            std.file.write(r.out, staged_patch, patch_bytes) ?=> |_| "cannot write \(staged_patch)"
+            let _ = exec_cmd(r, "git", "out", source_rel, ["apply", "../realtime.patch"])?
+        }
+
+        let lock_json = export_json(r, "repo", "", COHORT_LOCK)?
+        let locked_rows = parse_lock_published(lock_json)?
+        for m in group.members {
+            let mpath = member_manifest_rel(source_rel, m.member)
+            let mut raw: Bytes = list.new()
+            std.file.read(r.out, mut raw, mpath) ?=> |_| "cannot read \(mpath)"
+            let text = string.from_utf8(take raw) ?=> |_| "\(mpath) is not UTF-8"
+            let rewritten = rewrite_store_manifest(text, locked_rows, m.package, m.root, COHORT)?
+            std.file.write(r.out, mpath, string.as_bytes(rewritten)) ?=> |_| "cannot write \(mpath)"
+        }
+
+        let mut test_check_member: Option[String] = None
+        for m in group.members {
+            let mjson = export_json(r, "out", "", member_manifest_rel(source_rel, m.member))?
+            let has_test_deps = check_member_manifest(mjson, m.package, m.revision)?
+            if has_test_deps && option.is_none(test_check_member) {
+                test_check_member = Some(clone(m.member))
+            }
+        }
+
+        if is_realtime {
+            std.file.remove(r.out, "\(source_rel)/hirsel.hdata")
+                ?=> |_| "cannot remove root hirsel.hdata"
+        }
+
+        copy_tree(r.repo, COHORT, r.out, "\(scratch)/pins")?
+        copy_tree(r.repo, VENDOR, r.out, "\(scratch)/store")?
+
+        let mut ws_members: List[String] = ["pins"]
+        for m in group.members {
+            let p = if m.member == "." {
+                string.from("source")
+            } else {
+                "source/\(m.member)"
+            }
+            list.push(mut ws_members, take p)
+        }
+        std.file.write(
+            r.out, "\(scratch)/hirsel.hdata",
+            string.as_bytes(workspace_manifest(ws_members)),
+        )
+            ?=> |_| "cannot write workspace hirsel.hdata"
+
+        hirsel_out(r, scratch, ["lock", ".", "--offline", "--package-store", "store"])?
+        let resolved_lock = export_json(r, "out", scratch, "hirsel.lock")?
+        verify_store_lock(resolved_lock, group.members)?
+
+        std.file.remove(r.out, "\(scratch)/hirsel.hdata")
+            ?=> |_| "cannot remove scratch hirsel.hdata"
+        if is_realtime {
+            let mut rt_members: List[String] = list.new()
+            for m in group.members {
+                list.push(mut rt_members, clone(m.member))
+            }
+            std.file.write(
+                r.out, "\(source_rel)/hirsel.hdata",
+                string.as_bytes(workspace_manifest(rt_members)),
+            )
+                ?=> |_| "cannot write source hirsel.hdata"
+        }
+        hirsel_out(r, source_rel, ["lock", ".", "--offline", "--package-store", "../store"])?
+        if let Some(member) = take test_check_member {
+            hirsel_out(
+                r,
+                source_rel,
+                ["check", take member, "--offline", "--package-store", "../store"],
+            )?
+        }
+        hirsel_out(r, source_rel, ["fetch", ".", "--frozen"])
+    }
+
+    if let Error(take msg) = take stage_result {
+        let _ = std.dir.remove_all(r.out, scratch)
+        return Error(take msg)
+    }
+
+    let final_name = match std.dir.stat(r.out, target_name) {
+        Ok(_) => "\(target_name).ready",
+        Error(_) => clone(target_name),
+    }
+    let _ = std.dir.remove_all(r.out, final_name)
+    host.rename_dir(r.out, source_rel, final_name) ?=> |_| "cannot publish \(final_name)"
+    let _ = std.dir.remove_all(r.out, scratch)
+
+    let trimmed = trim_right_slash(out_abs)
+    Ok("\(trimmed)/\(final_name)")
+}
+
+pub fn main(
+    argv: Args,
+    out: Stdout,
+    err: Stderr,
+    tasks: Tasks,
+    x: Exec,
+    repo: Dir,
+    target_dir: Dir,
+) -> Result[(), Exit] waits {
+    let n = args.len(argv)
+    if n != 2 {
+        let _ = stderr.write(err, "\(USAGE)\n")
+        return Error(Exit(status: 2))
+    }
+    let Some(cmd) = args.get(argv, 0) else {
+        let _ = stderr.write(err, "\(USAGE)\n")
+        return Error(Exit(status: 2))
+    }
+    let Some(out_abs) = args.get(argv, 1) else {
+        let _ = stderr.write(err, "\(USAGE)\n")
+        return Error(Exit(status: 2))
+    }
+    if cmd != "realtime" {
+        let _ = stderr.write(err, "\(USAGE)\n")
+        return Error(Exit(status: 2))
+    }
+    let runner = Runner(tasks: tasks, x: x, repo: repo, out: target_dir, err: err)
+    match stage_realtime(runner, clone(out_abs)) {
+        Ok(path) => {
+            stdout.write(out, "\(path)\n") ?=> |_| Exit(status: 74)
+            Ok(())
+        },
+        Error(msg) => {
+            let _ = stderr.write(err, "pinned_workspace: \(msg)\n")
+            Error(Exit(status: 1))
+        },
+    }
+}

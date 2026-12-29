@@ -1,10 +1,9 @@
 # Hirsel Tree-sitter grammar
 
-Run `editors/tree-sitter-hirsel/check-local` from the repository root to
-build the parser and check the corpus. The command caches Tree-sitter CLI
-0.25.10 and a Python environment with tree-sitter 0.25.2 in
-`~/.cache/hirsel-tree-sitter/`. It needs a C compiler and Python with
-`venv` support.
+Run the Hirsel CLI corpus checker from the repository root to fetch the pinned
+Tree-sitter CLI 0.25.10 (`tree-sitter fetch linux-x64`) and verify queries,
+reserved/contextual words, `core/**/*.hirsel`, docs fences, and `*.hdata`
+files (`tree-sitter check`) via `tools/ci/cli` and `tools/ci/exec_policy`.
 
 Run these development commands from this directory with Tree-sitter CLI
 0.25.10 and `ts_query_ls` 3.16.0 installed.

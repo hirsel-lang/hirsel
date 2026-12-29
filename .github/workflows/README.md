@@ -46,7 +46,8 @@ Additional scheduled workflows on `main` (each also supports `workflow_dispatch`
 `store-apfs.yml` accepts an explicit public-repository dispatch. The default runs one cycle. The deep mode runs three 180-minute shards from an exact release ref or through the macOS release call, with all checkouts pinned to the planned source SHA. A Mac cannot build its own compiler, so the Linux job cross-builds the kit with `.github/actions/build-mac-kit`, and the Mac jobs here and in `mac-ci.yml` check its digest and signature with `.github/actions/mac-kit`. GitHub takes both actions from the commit being tested, so a run whose `source_commit` is older than these actions fails.
 
 Secret scanning runs on pull requests and pushes to `main`. On Linux x86-64,
-install the CI scanner with `tools/install-gitleaks ~/.local/bin`. With
+install the CI scanner with `tools/ci/cli` (`gitleaks install`, using the
+`gitleaks-install` policy from `tools/ci/exec_policy`). With
 `git config core.hooksPath .githooks`, Git scans outgoing commits before pushing.
 Run `.githooks/scan-secrets --staged` to check the index before committing.
 Add exceptions to `.gitleaks.toml` only after verifying the exact fixture.

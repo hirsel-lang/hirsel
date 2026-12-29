@@ -1,0 +1,1776 @@
+// Runs the pinned hirsel-lang/front package laws, native reload check, direct SIGHUP signal
+// laws, and full HUP live-reload / credit-draining / refusal / rollback / coalescing laws.
+//
+// Usage:
+//   front-gate <repo_abs> <work_abs> <hirsel_abs>
+
+fn within_ms(c: Clock, ms: u64) -> Until {
+    At(c, std.clock.deadline_after_ms(host.mono_ns(c), ms))
+}
+
+fn sleep_ms(c: Clock, ms: u64) waits {
+    host.sleep_until(c, std.clock.deadline_after_ms(host.mono_ns(c), ms))
+}
+
+fn to_arg_bytes(argv: List[String]) -> List[Bytes] {
+    let mut out: List[Bytes] = list.new()
+    for a in argv {
+        list.push(mut out, clone(string.as_bytes(a)))
+    }
+    take out
+}
+
+fn to_env_bytes(pairs: List[(String, String)]) -> List[(String, Bytes)] {
+    let mut out: List[(String, Bytes)] = list.new()
+    for (k, v) in pairs {
+        list.push(mut out, (clone(k), clone(string.as_bytes(v))))
+    }
+    take out
+}
+
+fn run_cmd(
+    tasks: Tasks,
+    x: Exec,
+    program: String,
+    dir: String,
+    path: String,
+    argv: List[String],
+    env_pairs: List[(String, String)],
+) -> Result[(u64, String, String), String] waits {
+    let l = Launch(
+        program: clone(program),
+        args: to_arg_bytes(argv),
+        env: to_env_bytes(env_pairs),
+        dir: clone(dir),
+        path: clone(path),
+        io: Streams(stdin: Discard, stdout: Piped, stderr: Piped),
+    )
+    let res = std.exec.output(tasks, x, l, bytes 16777216, bytes 16777216, Never)
+        ?=> |_| "\(program) launch failed"
+    let std.exec.Output(
+        termination: term,
+        stdout: std.exec.Capture(data: take out_bytes, ..),
+        stderr: std.exec.Capture(data: take err_bytes, ..),
+    ) = take res
+    let code: u64 = match term {
+        Exited(c) => int.widen(c),
+        Signalled(s) => 128 + int.widen(s),
+    }
+    let out_s = match string.from_utf8(take out_bytes) {
+        Ok(s) => s,
+        Error(_) => string.from("<non-utf8 stdout>"),
+    }
+    let err_s = match string.from_utf8(take err_bytes) {
+        Ok(s) => s,
+        Error(_) => string.from("<non-utf8 stderr>"),
+    }
+    Ok((code, take out_s, take err_s))
+}
+
+fn run_ok(
+    tasks: Tasks,
+    x: Exec,
+    program: String,
+    dir: String,
+    path: String,
+    argv: List[String],
+    env_pairs: List[(String, String)],
+) -> Result[String, String] waits {
+    let (code, out_s, err_s) = run_cmd(tasks, x, program, dir, path, argv, env_pairs)?
+    if code != 0 {
+        return Error("\(program) exited \(code): \(err_s)\(out_s)")
+    }
+    Ok(take out_s)
+}
+
+fn helper_ok(tasks: Tasks, x: Exec, argv: List[String]) -> Result[String, String] waits {
+    run_ok(tasks, x, string.from("helper"), string.from("work"), string.new(), argv, list.new())
+}
+
+fn helper_identity(tasks: Tasks, x: Exec, abs_path: String) -> Result[String, String] waits {
+    let s = helper_ok(tasks, x, [string.from("identity"), clone(abs_path)])?
+    Ok(string.from(string.trim(s)))
+}
+
+fn helper_hup_pending(tasks: Tasks, x: Exec, pid: String) -> Result[bool, String] waits {
+    let s = helper_ok(tasks, x, [string.from("hup-pending"), clone(pid)])?
+    Ok(string.trim(s) == "1")
+}
+
+fn helper_listeners(tasks: Tasks, x: Exec, pid: String) -> Result[List[String], String] waits {
+    let s = helper_ok(tasks, x, [string.from("listeners"), clone(pid)])?
+    let mut out: List[String] = list.new()
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(s, at) {
+        at = next
+        let t = string.trim(line)
+        if t != "" {
+            list.push(mut out, string.from(t))
+        }
+    }
+    Ok(take out)
+}
+
+// Buffered reader over a ReadHalf (socket or pipe).
+type BufReader {
+    half: ReadHalf,
+    buf: Bytes,
+    pos: u64,
+}
+
+fn reader_new(take half: ReadHalf) -> BufReader {
+    BufReader(half: take half, buf: list.with_capacity(8192), pos: 0)
+}
+
+fn ensure_room(mut r: BufReader, extra: u64) {
+    let rem = list.len(r.buf) - r.pos
+    let mut fresh: Bytes = list.with_capacity(rem + extra)
+    if rem > 0 {
+        for i in r.pos .. list.len(r.buf) {
+            list.push(mut fresh, r.buf[i])
+        }
+    }
+    r.buf = take fresh
+    r.pos = 0
+}
+
+fn compact_buf(mut r: BufReader) {
+    ensure_room(mut r, 8192)
+}
+
+fn net_err_str(e: NetError) -> String {
+    match e {
+        TimedOut => string.from("TimedOut"),
+        Denied => string.from("Denied"),
+        Refused => string.from("Refused"),
+        Unreachable => string.from("Unreachable"),
+        InUse => string.from("InUse"),
+        Reset => string.from("Reset"),
+        Aborted => string.from("Aborted"),
+        Other(code) => "Other(\(code))",
+        Tls(..) => string.from("Tls"),
+        BoundNotListening(..) => string.from("BoundNotListening"),
+        Oversize(..) => string.from("Oversize"),
+        Exhausted => string.from("Exhausted"),
+        NoSpace => string.from("NoSpace"),
+    }
+}
+
+fn read_line_bytes(c: Clock, mut r: BufReader) -> Result[Option[Bytes], String] waits {
+    loop {
+        let n = list.len(r.buf)
+        if let Some(nl) = list.find_byte(r.buf, r.pos, n, b'\n') {
+            let line = clone(list.slice(r.buf, r.pos, nl + 1))
+            r.pos = nl + 1
+            if r.pos > 4096 {
+                compact_buf(mut r)
+            }
+            return Ok(Some(take line))
+        }
+        ensure_room(mut r, 4096)
+        let got = host.recv_bounded(mut r.half, mut r.buf, 4096, within_ms(c, WAIT_MS))
+            ?=> |e| "stream read error: \(net_err_str(e))"
+        if got == 0 {
+            if r.pos < list.len(r.buf) {
+                let rem = clone(list.slice(r.buf, r.pos, list.len(r.buf)))
+                r.buf = list.with_capacity(8192)
+                r.pos = 0
+                return Ok(Some(take rem))
+            }
+            return Ok(None)
+        }
+    }
+}
+
+fn read_exact_bytes(c: Clock, mut r: BufReader, want: u64) -> Result[Bytes, String] waits {
+    if want == 0 {
+        return Ok(list.new())
+    }
+    while list.len(r.buf) - r.pos < want {
+        let need = want - (list.len(r.buf) - r.pos)
+        let chunk = if need < 4096 {
+            4096u64
+        } else {
+            need
+        }
+        ensure_room(mut r, chunk)
+        let got = host.recv_bounded(mut r.half, mut r.buf, chunk, within_ms(c, WAIT_MS))
+            ?=> |e| "stream read_exact error: \(net_err_str(e))"
+        if got == 0 {
+            return Error("unexpected EOF reading \(want) bytes (got \(list.len(r.buf)))")
+        }
+    }
+    let out = clone(list.slice(r.buf, r.pos, r.pos + want))
+    r.pos += want
+    if r.pos > 4096 {
+        compact_buf(mut r)
+    }
+    Ok(take out)
+}
+
+fn send_all(c: Clock, mut w: WriteHalf, data: Bytes) -> Result[(), String] waits {
+    let total = list.len(data)
+    let mut off = 0u64
+    while off < total {
+        let slice = clone(list.slice(data, off, total))
+        let sent = host.send_pair(mut w, slice, b"", within_ms(c, WAIT_MS))
+            ?=> |_| "stream write error or timeout"
+        if sent == 0 {
+            return Error("zero-byte write")
+        }
+        off += sent
+    }
+    Ok(())
+}
+
+fn strip_crlf(raw: Bytes) -> String {
+    let mut end = list.len(raw)
+    if end > 0 && raw[end - 1] == b'\n' {
+        end -= 1
+    }
+    if end > 0 && raw[end - 1] == b'\r' {
+        end -= 1
+    }
+    match string.from_utf8(clone(list.slice(raw, 0, end))) {
+        Ok(s) => s,
+        Error(_) => string.new(),
+    }
+}
+
+// HTTP/1.1 client connection over TCP or Unix socket.
+type HttpConn {
+    r: BufReader,
+    w: WriteHalf,
+}
+
+fn http_from_socket(take sock: Socket) -> HttpConn {
+    let (take rh, take wh) = net.split(take sock)
+    HttpConn(r: reader_new(take rh), w: take wh)
+}
+
+fn http_unix(
+    n: Net,
+    c: Clock,
+    root_name: String,
+    sock_name: String,
+) -> Result[HttpConn, String] waits {
+    let sock = host.connect_unix(n, root_name, sock_name, within_ms(c, WAIT_MS))
+        ?=> |_| "connect_unix \(root_name)/\(sock_name) failed"
+    Ok(http_from_socket(take sock))
+}
+
+fn http_tcp(n: Net, c: Clock, ip: Ip, port: u16) -> Result[HttpConn, String] waits {
+    let sock = host.connect(n, Addr(ip: ip, port: port), within_ms(c, WAIT_MS))
+        ?=> |_| "TCP connect port \(port) failed"
+    Ok(http_from_socket(take sock))
+}
+
+fn http_send_str(c: Clock, mut conn: HttpConn, s: String) -> Result[(), String] waits {
+    send_all(c, mut conn.w, clone(string.as_bytes(s)))
+}
+
+fn http_response_head(c: Clock, mut conn: HttpConn) -> Result[(u64, u64), String] waits {
+    let Some(first_raw) = read_line_bytes(c, mut conn.r)? else {
+        return Error("EOF reading HTTP status line")
+    }
+    let status = parse_http_status_line(strip_crlf(first_raw))?
+    let mut length = 0u64
+    loop {
+        let Some(hline) = read_line_bytes(c, mut conn.r)? else {
+            return Error("EOF reading HTTP headers")
+        }
+        let s = strip_crlf(hline)
+        if s == "" {
+            return Ok((status, length))
+        }
+        if let Some((name, val)) = string.split_once(s, ":") {
+            if to_lower_ascii(string.from(name)) == "content-length" {
+                if let Some(cl) = parse_u64_str(string.from(string.trim(val))) {
+                    length = cl
+                }
+            }
+        }
+    }
+}
+
+fn http_response(c: Clock, mut conn: HttpConn) -> Result[(u64, Bytes), String] waits {
+    let (status, length) = http_response_head(c, mut conn)?
+    let body = if status >= 200 {
+        read_exact_bytes(c, mut conn.r, length)?
+    } else {
+        list.new()
+    }
+    Ok((status, take body))
+}
+
+fn http_get(
+    c: Clock,
+    mut conn: HttpConn,
+    path: String,
+    headers: String,
+) -> Result[(u64, Bytes), String] waits {
+    http_send_str(c, mut conn, "GET \(path) HTTP/1.1\r\n\(headers)\r\n")?
+    http_response(c, mut conn)
+}
+
+fn http_upload(c: Clock, mut conn: HttpConn, length: u64) -> Result[(u64, Bytes), String] waits {
+    http_send_str(
+        c,
+        mut conn, "POST /relay HTTP/1.1\r\n\(SOURCE_HEADERS)Content-Length: \(length)\r\nExpect: 100-continue\r\n\r\n",
+    )?
+    http_response(c, mut conn)
+}
+
+// Upstream HTTP/1.1 echo + /slow gate server running on Hirsel Tasks.
+fn upstream_serve_conn(
+    c: Clock,
+    take s: Socket,
+    take gtx: Sender[Sender[()]],
+    take ttx: Sender[String],
+) waits {
+    let mut conn = http_from_socket(take s)
+    loop {
+        let Ok(Some(req_raw)) = read_line_bytes(c, mut conn.r) else {
+            return
+        }
+        let req_line = strip_crlf(req_raw)
+        let is_slow = string.starts_with(req_line, "GET /slow ")
+        let mut host_val = string.new()
+        let mut length = 0u64
+        let mut header_ok = true
+        loop {
+            let Ok(Some(hraw)) = read_line_bytes(c, mut conn.r) else {
+                header_ok = false
+                break
+            }
+            let hs = strip_crlf(hraw)
+            if hs == "" {
+                break
+            }
+            if let Some((name, val)) = string.split_once(hs, ":") {
+                let lname = to_lower_ascii(string.from(name))
+                if lname == "host" {
+                    host_val = string.from(string.trim(val))
+                } else if lname == "content-length" {
+                    if let Some(cl) = parse_u64_str(string.from(string.trim(val))) {
+                        length = cl
+                    }
+                }
+            }
+        }
+        if !header_ok {
+            return
+        }
+        let Ok(body_bytes) = read_exact_bytes(c, mut conn.r, length) else {
+            return
+        }
+        if is_slow {
+            let prefix = "\(host_val):"
+            let total_len = string.byte_len(prefix) + 4
+            let (open_tx, open_rx): (Sender[()], Receiver[()]) = channel.new(1)
+            let _ = channel.send(gtx, take open_tx)
+            let head = "HTTP/1.1 200 OK\r\nContent-Length: \(total_len)\r\n\r\n\(prefix)"
+            if result.is_err(http_send_str(c, mut conn, head)) {
+                return
+            }
+            let _ = channel.receive_until(open_rx, within_ms(c, WAIT_MS))
+            if result.is_err(send_all(c, mut conn.w, b"tail")) {
+                return
+            }
+            continue
+        }
+        let body_str = match string.from_utf8(take body_bytes) {
+            Ok(s) => s,
+            Error(_) => string.new(),
+        }
+        let payload = "\(host_val):\(body_str)"
+        let _ = channel.send(ttx, clone(payload))
+        let resp = "HTTP/1.1 200 OK\r\nContent-Length: \(string.byte_len(payload))\r\n\r\n\(payload)"
+        if result.is_err(http_send_str(c, mut conn, resp)) {
+            return
+        }
+    }
+}
+
+fn upstream_accept_loop(
+    t: Tasks,
+    c: Clock,
+    take l_in: Listener,
+    take gtx: Sender[Sender[()]],
+    take ttx: Sender[String],
+    take srx: Receiver[()],
+) waits {
+    let mut l = take l_in
+    let mut workers: List[Task[()]] = list.new()
+    loop {
+        if let Ok(()) = channel.try_receive(srx) {
+            break
+        }
+        match host.accept(mut l, within_ms(c, 50)) {
+            Ok((take sock, _)) => {
+                let w = task.spawn(
+                    t,
+                    bytes 262144,
+                    c,
+                    take sock,
+                    channel.sender(gtx),
+                    channel.sender(ttx),
+                    upstream_serve_conn,
+                )
+                list.push(mut workers, take w)
+            },
+            Error(e) => if let TimedOut = e {
+                continue
+            } else {
+                break
+            },
+        }
+    }
+    let _ = take workers
+}
+
+// Archive verification (SHA-256 + PAX commit comment), extraction, and runtime patch.
+fn verify_and_extract_front(
+    tasks: Tasks,
+    x: Exec,
+    c: Clock,
+    repo: Dir,
+    work: Dir,
+    repo_abs: String,
+    work_abs: String,
+    sub_rel: String,
+) -> Result[(), String] waits {
+    let mut data: Bytes = list.new()
+    std.file.read(repo, mut data, "tools/tests/fixtures/front.tar.gz")
+        ?=> |_| "cannot read tools/tests/fixtures/front.tar.gz"
+    let digest = std.sha256.hex(data)
+    if digest != ARCHIVE_SHA256 {
+        return Error(
+            "tools/tests/fixtures/front.tar.gz SHA-256 \(digest) != pinned \(ARCHIVE_SHA256)",
+        )
+    }
+    // Verify PAX global header `comment` matches REVISION by decompressing the tar prefix.
+    let gz_launch = Launch(
+        program: string.from("gzip"),
+        args: [b"-dc", clone(string.as_bytes("\(repo_abs)/tools/tests/fixtures/front.tar.gz"))],
+        env: list.new(),
+        dir: string.from("work"),
+        path: string.new(),
+        io: Streams(stdin: Discard, stdout: Piped, stderr: Piped),
+    )
+    let gz_out = std.exec.output(
+        tasks,
+        x,
+        gz_launch,
+        bytes 2097152,
+        bytes 65536,
+        within_ms(c, WAIT_MS),
+    )
+        ?=> |_| "cannot launch gzip to inspect front.tar.gz"
+    let std.exec.Output(stdout: std.exec.Capture(data: take tar_bytes, ..), ..) = take gz_out
+    let comment = pax_comment(tar_bytes)?
+    if comment != REVISION {
+        return Error("front.tar.gz PAX comment \(comment) != \(REVISION)")
+    }
+
+    let _ = std.dir.remove_all(work, sub_rel)
+    std.dir.create_dir_all(work, sub_rel) ?=> |_| "cannot create \(sub_rel)"
+    let _ = run_ok(
+        tasks,
+        x,
+        string.from("tar"),
+        string.from("work"),
+        string.new(),
+        [
+            string.from("-xzf"), "\(repo_abs)/tools/tests/fixtures/front.tar.gz",
+            string.from("-C"), "\(work_abs)/\(sub_rel)",
+        ],
+        list.new(),
+    )?
+    let _ = run_ok(
+        tasks,
+        x,
+        string.from("git"),
+        string.from("work"),
+        clone(sub_rel),
+        [
+            string.from("apply"),
+            string.from("--no-index"), "\(repo_abs)/tools/tests/fixtures/front-runtime.patch",
+        ],
+        list.new(),
+    )?
+    Ok(())
+}
+
+// Phase 1: front package laws (`hirsel test --all . --frozen ...`).
+fn run_laws(
+    tasks: Tasks,
+    x: Exec,
+    c: Clock,
+    out: Stdout,
+    repo: Dir,
+    work: Dir,
+    repo_abs: String,
+    work_abs: String,
+) -> Result[(), String] waits {
+    verify_and_extract_front(tasks, x, c, repo, work, repo_abs, work_abs, string.from("laws-src"))?
+    let (
+        code,
+        stdout_s,
+        stderr_s,
+    ) = run_cmd(
+        tasks,
+        x,
+        string.from("hirsel"),
+        string.from("work"),
+        string.from("laws-src"),
+        [
+            string.from("test"),
+            string.from("--all"),
+            string.from("."),
+            string.from("--frozen"),
+            string.from("--package-store"),
+            string.from("vendor"),
+            string.from("--grant"),
+            string.from("Clock"),
+            string.from("--grant"),
+            string.from("Tasks"),
+            string.from("--grant"),
+            string.from("Fs"),
+            string.from("--grant"),
+            string.from("Net"),
+            string.from("--rerun"),
+            string.from("--test-timeout"),
+            string.from("300"),
+        ],
+        list.new(),
+    )?
+    let _ = stdout.write(out, stdout_s)
+    let _ = stdout.write(out, stderr_s)
+    if code != 0 {
+        return Error("hirsel test hirsel.ai/front@1 exited \(code)")
+    }
+    let _ = check_test_summary(stdout_s)?
+    Ok(())
+}
+
+// Phase 2: front's external fixture `tests/native_reload.py`.
+fn run_native(
+    tasks: Tasks,
+    x: Exec,
+    c: Clock,
+    repo: Dir,
+    work: Dir,
+    repo_abs: String,
+    work_abs: String,
+    hirsel_abs: String,
+) -> Result[(), String] waits {
+    let _ = std.dir.remove_all(work, "native")
+    std.dir.create_dir_all(work, "native") ?=> |_| "cannot create native"
+    verify_and_extract_front(
+        tasks,
+        x,
+        c,
+        repo,
+        work,
+        repo_abs,
+        work_abs,
+        string.from("native/front-src"),
+    )?
+    let native_abs = "\(work_abs)/native"
+    let _ = run_ok(
+        tasks,
+        x,
+        string.from("python"),
+        string.from("work"),
+        string.from("native"),
+        [
+            "\(native_abs)/front-src/tests/native_reload.py",
+            clone(hirsel_abs), "\(native_abs)/hirsel-front",
+        ],
+        [(string.from("TMPDIR"), native_abs)],
+    )?
+    Ok(())
+}
+
+// Build helper shared by `direct` and `hup`.
+fn build_front(
+    tasks: Tasks,
+    x: Exec,
+    cwd_rel: String,
+    package_abs: String,
+    image_abs: String,
+    grants: List[String],
+    extra: List[String],
+) -> Result[(), String] waits {
+    let mut argv: List[
+        String,
+    ] = [
+        string.from("build"),
+        clone(package_abs),
+        string.from("--entry"),
+        string.from(ENTRY),
+        string.from("--output"),
+        clone(image_abs),
+    ]
+    for g in grants {
+        list.push(mut argv, string.from("--grant"))
+        list.push(mut argv, clone(g))
+    }
+    for e in extra {
+        list.push(mut argv, clone(e))
+    }
+    let _ = run_ok(tasks, x, string.from("hirsel"), string.from("work"), cwd_rel, argv, list.new())?
+    Ok(())
+}
+
+// Supervised `signal-helper run-direct` wrapper.
+fn direct_reader_task(
+    c: Clock,
+    take rh: ReadHalf,
+    take init_buf: Bytes,
+    init_pos: u64,
+    take otx: Sender[String],
+    take rtx: Sender[String],
+    take etx: Sender[String],
+) waits {
+    let mut r = BufReader(half: take rh, buf: take init_buf, pos: init_pos)
+    loop {
+        match read_line_bytes(c, mut r) {
+            Ok(Some(raw)) => {
+                let line = strip_crlf(raw)
+                if let Some(rest) = string.strip_prefix(line, "OUT ") {
+                    let _ = channel.send(otx, string.from(rest))
+                } else if let Some(rest) = string.strip_prefix(line, "EXIT ") {
+                    let _ = channel.send(etx, string.from(rest))
+                    return
+                } else {
+                    let _ = channel.send(rtx, take line)
+                }
+            },
+            Ok(None) => return,
+            Error(_) => return,
+        }
+    }
+}
+
+type DirectService {
+    pid: String,
+    proc: Proc,
+    stdin: WriteHalf,
+    out_rx: Receiver[String],
+    reply_rx: Receiver[String],
+    exit_rx: Receiver[String],
+    reader_task: Task[()],
+}
+
+fn start_direct(
+    tasks: Tasks,
+    x: Exec,
+    c: Clock,
+    image_abs: String,
+    arg: String,
+) -> Result[DirectService, String] waits {
+    let l = Launch(
+        program: string.from("helper"),
+        args: to_arg_bytes([string.from("run-direct"), clone(image_abs), clone(arg)]),
+        env: list.new(),
+        dir: string.from("work"),
+        path: string.new(),
+        io: Streams(stdin: Piped, stdout: Piped, stderr: Discard),
+    )
+    let Spawned(
+        take proc,
+        Some(take w),
+        Some(take r),
+        _,
+    ) = exec.spawn(x, l) ?=> |_| "cannot start signal-helper run-direct" else {
+        return Error("signal-helper run-direct missing stdio pipes")
+    }
+    let mut br = reader_new(take r)
+    let Some(pid_raw) = read_line_bytes(c, mut br)? else {
+        let _ = exec.release(take proc)
+        return Error("signal-helper run-direct exited before PID")
+    }
+    let pid_line = strip_crlf(pid_raw)
+    let Some(pid_s) = string.strip_prefix(pid_line, "PID ") else {
+        let _ = exec.release(take proc)
+        return Error("unexpected run-direct header: \(pid_line)")
+    }
+    let (out_tx, out_rx): (Sender[String], Receiver[String]) = channel.new(64)
+    let (reply_tx, reply_rx): (Sender[String], Receiver[String]) = channel.new(64)
+    let (exit_tx, exit_rx): (Sender[String], Receiver[String]) = channel.new(4)
+    let BufReader(half: take rh, buf: take bbuf, pos: bpos) = take br
+    let reader_task = task.spawn(
+        tasks,
+        bytes 262144,
+        c,
+        take rh,
+        take bbuf,
+        bpos,
+        take out_tx,
+        take reply_tx,
+        take exit_tx,
+        direct_reader_task,
+    )
+    Ok(DirectService(
+        pid: string.from(pid_s),
+        proc: take proc,
+        stdin: take w,
+        out_rx: take out_rx,
+        reply_rx: take reply_rx,
+        exit_rx: take exit_rx,
+        reader_task: take reader_task,
+    ))
+}
+
+fn direct_cmd_ok(c: Clock, mut svc: DirectService, cmd: String) -> Result[(), String] waits {
+    send_all(c, mut svc.stdin, clone(string.as_bytes("\(cmd)\n")))?
+    let reply = channel.receive_until(svc.reply_rx, within_ms(c, WAIT_MS))
+        ?=> |_| "timeout waiting for direct helper reply to \(cmd)"
+    if reply != "OK" {
+        return Error("direct helper failed \(cmd): \(reply)")
+    }
+    Ok(())
+}
+
+fn direct_line(c: Clock, svc: DirectService) -> Result[String, String] waits {
+    Ok(
+        channel.receive_until(svc.out_rx, within_ms(c, WAIT_MS))
+            ?=> |_| "Front exited or timed out before output line",
+    )
+}
+
+fn direct_wait_exit(c: Clock, take svc: DirectService) -> Result[String, String] waits {
+    let DirectService(
+        proc: take p,
+        stdin: take w,
+        out_rx: orx,
+        exit_rx: erx,
+        reader_task: take rt,
+        ..,
+    ) = take svc
+    let exit_s = channel.receive_until(erx, within_ms(c, WAIT_MS))
+        ?=> |_| "timeout waiting for direct Front exit"
+    let _ = take w
+    let _ = task.join(take rt)
+    // Ensure no extra stdout lines remained unread.
+    if let Ok(extra) = channel.try_receive(orx) {
+        let _ = exec.release(take p)
+        return Error("unexpected trailing stdout line: \(extra)")
+    }
+    let _ = exec.release(take p)
+    Ok(take exit_s)
+}
+
+fn close_direct(c: Clock, take svc: DirectService) waits {
+    let DirectService(proc: take p, stdin: mut w, reader_task: take rt, ..) = take svc
+    let _ = send_all(c, mut w, b"CLOSE\n")
+    let _ = exec.release(take p)
+    let _ = task.join(take rt)
+}
+
+fn split_spaces(s: String) -> List[String] {
+    let mut out: List[String] = list.new()
+    let mut pos = 0u64
+    while let Some((part, next)) = string.next_split(s, pos, " ") {
+        pos = next
+        if part != "" {
+            list.push(mut out, string.from(part))
+        }
+    }
+    take out
+}
+
+// Phase 3: direct stand-in SIGHUP reservation, coalescing, sigqueue marker, and ordinary delivery.
+fn run_direct(
+    tasks: Tasks,
+    x: Exec,
+    c: Clock,
+    n: Net,
+    work: Dir,
+    work_abs: String,
+) -> Result[(), String] waits {
+    let _ = std.file.remove(work, "direct/control/reload.sock")
+    let _ = std.file.remove(work, "direct/origin/front.sock")
+    let _ = std.dir.remove_all(work, "direct/reserved")
+    let _ = std.dir.remove_all(work, "direct/unreserved")
+    std.dir.create_dir_all(work, "direct/origin") ?=> |_| "cannot create direct/origin"
+    let control_abs = "\(work_abs)/direct/control"
+    let origin_abs = "\(work_abs)/direct/origin"
+    let _ = helper_ok(tasks, x, [string.from("mkdir-private"), clone(control_abs)])?
+
+    let control_sock = "\(control_abs)/reload.sock"
+    let public_sock = "\(origin_abs)/front.sock"
+    let grants: List[
+        String,
+    ] = [
+        string.from("Process"),
+        string.from("Stdin"),
+        string.from(
+            "Stdout",
+        ), "Net=UnixRoot control \(control_abs);UnixListen control reload.sock;UnixRoot origin \(origin_abs);UnixListen origin front.sock;Listen 127.0.0.1/32 0-65535;Listen ::1/128 0-65535",
+    ]
+
+    std.dir.create_dir_all(work, "direct/reserved") ?=> |_| "cannot create direct/reserved"
+    std.file.write(work, "direct/reserved/hirsel.hdata", string.as_bytes(DIRECT_MANIFEST))
+        ?=> |_| "cannot write reserved/hirsel.hdata"
+    std.file.write(
+        work,
+        "direct/reserved/main.hirsel",
+        string.as_bytes(direct_front_source(string.from("reload_wake"))),
+    )
+        ?=> |_| "cannot write reserved/main.hirsel"
+    let reserved_img = "\(work_abs)/direct/reserved-front"
+    build_front(
+        tasks,
+        x,
+        string.from("direct"), "\(work_abs)/direct/reserved",
+        clone(reserved_img),
+        clone(grants),
+        list.new(),
+    )?
+
+    let mut svc = start_direct(tasks, x, c, clone(reserved_img), string.from("--serve"))?
+    let ready_line = direct_line(c, svc)?
+    let ports = split_spaces(ready_line)
+    if list.len(ports) != 3 || ports[0] != "ready" {
+        close_direct(c, take svc)
+        return Error("unexpected direct ready line: \(ready_line)")
+    }
+    let Some(p4_u64) = parse_u64_str(ports[1]) else {
+        close_direct(c, take svc)
+        return Error("bad v4 port: \(ports[1])")
+    }
+    let Some(p6_u64) = parse_u64_str(ports[2]) else {
+        close_direct(c, take svc)
+        return Error("bad v6 port: \(ports[2])")
+    }
+    let p4: u16 = int.truncate(p4_u64)
+    let p6: u16 = int.truncate(p6_u64)
+
+    let id_ctl = helper_identity(tasks, x, clone(control_sock))?
+    let id_pub = helper_identity(tasks, x, clone(public_sock))?
+    let sockets = helper_listeners(tasks, x, clone(svc.pid))?
+    if list.len(sockets) != 4 {
+        close_direct(c, take svc)
+        return Error("expected 4 listening sockets in direct, got \(list.len(sockets))")
+    }
+    let exe_id = helper_identity(tasks, x, "/proc/\(svc.pid)/exe")?
+    let img_id = helper_identity(tasks, x, clone(reserved_img))?
+    if exe_id != img_id {
+        close_direct(c, take svc)
+        return Error("direct /proc/pid/exe identity \(exe_id) != image \(img_id)")
+    }
+
+    direct_cmd_ok(c, mut svc, string.from("SIGQUEUE 1"))?
+    for _ in 0u64 .. 8u64 {
+        direct_cmd_ok(c, mut svc, "KILL \(SIG_HUP)")?
+    }
+    if !helper_hup_pending(tasks, x, clone(svc.pid))? {
+        close_direct(c, take svc)
+        return Error("expected SIGHUP pending before first wake")
+    }
+    let s1 = host.connect_unix(n, "direct_control", "reload.sock", within_ms(c, WAIT_MS))
+        ?=> |_| "connect direct_control failed"
+    let _ = take s1
+    let first = direct_line(c, svc)?
+    if first != "first" {
+        close_direct(c, take svc)
+        return Error("expected `first`, got `\(first)`")
+    }
+    if helper_hup_pending(tasks, x, clone(svc.pid))? {
+        close_direct(c, take svc)
+        return Error("SIGHUP still pending after first wake")
+    }
+
+    direct_cmd_ok(c, mut svc, string.from("SIGQUEUE 2"))?
+    for _ in 0u64 .. 3u64 {
+        direct_cmd_ok(c, mut svc, "KILL \(SIG_HUP)")?
+    }
+    if !helper_hup_pending(tasks, x, clone(svc.pid))? {
+        close_direct(c, take svc)
+        return Error("expected SIGHUP pending before second wake")
+    }
+    let s2 = host.connect_unix(n, "direct_origin", "front.sock", within_ms(c, WAIT_MS))
+        ?=> |_| "connect direct_origin failed"
+    let _ = take s2
+    let second = direct_line(c, svc)?
+    if second != "second" {
+        close_direct(c, take svc)
+        return Error("expected `second`, got `\(second)`")
+    }
+    if helper_hup_pending(tasks, x, clone(svc.pid))? {
+        close_direct(c, take svc)
+        return Error("SIGHUP still pending after second wake")
+    }
+    if helper_identity(tasks, x, clone(control_sock))? != id_ctl
+        || helper_identity(tasks, x, clone(public_sock))? != id_pub {
+        close_direct(c, take svc)
+        return Error("unix socket identities changed during direct")
+    }
+    if helper_listeners(tasks, x, clone(svc.pid))? != sockets {
+        close_direct(c, take svc)
+        return Error("listener set changed during direct")
+    }
+    if helper_identity(tasks, x, "/proc/\(svc.pid)/exe")? != exe_id {
+        close_direct(c, take svc)
+        return Error("exe identity changed during direct")
+    }
+    let t4 = host.connect(n, Addr(ip: V4(127, 0, 0, 1), port: p4), within_ms(c, WAIT_MS))
+        ?=> |_| "TCP v4 connect failed"
+    let _ = take t4
+    let t6 = host.connect(n, Addr(ip: V6(0, 0, 0, 0, 0, 0, 0, 1), port: p6), within_ms(c, WAIT_MS))
+        ?=> |_| "TCP v6 connect failed"
+    let _ = take t6
+
+    direct_cmd_ok(c, mut svc, string.from("SIGQUEUE 3"))?
+    let third = direct_line(c, svc)?
+    if third != "third" {
+        close_direct(c, take svc)
+        return Error("expected `third`, got `\(third)`")
+    }
+    direct_cmd_ok(c, mut svc, "KILL \(SIG_HUP)")?
+    if !helper_hup_pending(tasks, x, clone(svc.pid))? {
+        close_direct(c, take svc)
+        return Error("expected SIGHUP pending before SIGTERM")
+    }
+    direct_cmd_ok(c, mut svc, "KILL \(SIG_TERM)")?
+    let exit_s = direct_wait_exit(c, take svc)?
+    if exit_s != "0" {
+        return Error("reserved direct exited \(exit_s), expected 0")
+    }
+
+    // Ordinary SIGHUP delivery on `--check-config`.
+    let _ = std.file.remove(work, "direct/origin/front.sock")
+    let _ = std.file.remove(work, "direct/control/reload.sock")
+    let mut ord1 = start_direct(tasks, x, c, clone(reserved_img), string.from("--check-config"))?
+    let r1 = direct_line(c, ord1)?
+    if !string.starts_with(r1, "ready ") {
+        close_direct(c, take ord1)
+        return Error("expected ready line for --check-config, got `\(r1)`")
+    }
+    direct_cmd_ok(c, mut ord1, "KILL \(SIG_HUP)")?
+    let ex1 = direct_wait_exit(c, take ord1)?
+    if ex1 != "-1" {
+        return Error("--check-config exited \(ex1), expected -1 (SIGHUP)")
+    }
+
+    // Ordinary SIGHUP delivery on unreserved entry (`user_input` instead of `reload_wake`).
+    std.dir.create_dir_all(work, "direct/unreserved") ?=> |_| "cannot create direct/unreserved"
+    std.file.write(work, "direct/unreserved/hirsel.hdata", string.as_bytes(DIRECT_MANIFEST))
+        ?=> |_| "cannot write unreserved/hirsel.hdata"
+    std.file.write(
+        work,
+        "direct/unreserved/main.hirsel",
+        string.as_bytes(direct_front_source(string.from("user_input"))),
+    )
+        ?=> |_| "cannot write unreserved/main.hirsel"
+    let unreserved_img = "\(work_abs)/direct/unreserved-front"
+    build_front(
+        tasks,
+        x,
+        string.from("direct"), "\(work_abs)/direct/unreserved",
+        clone(unreserved_img),
+        grants,
+        list.new(),
+    )?
+    let _ = std.file.remove(work, "direct/origin/front.sock")
+    let _ = std.file.remove(work, "direct/control/reload.sock")
+    let mut ord2 = start_direct(tasks, x, c, unreserved_img, string.from("--serve"))?
+    let r2 = direct_line(c, ord2)?
+    if !string.starts_with(r2, "ready ") {
+        close_direct(c, take ord2)
+        return Error("expected ready line for unreserved, got `\(r2)`")
+    }
+    direct_cmd_ok(c, mut ord2, "KILL \(SIG_HUP)")?
+    let ex2 = direct_wait_exit(c, take ord2)?
+    if ex2 != "-1" {
+        return Error("unreserved direct exited \(ex2), expected -1 (SIGHUP)")
+    }
+    Ok(())
+}
+
+// Supervised `signal-helper run-hup` wrapper.
+fn hup_reader_task(
+    c: Clock,
+    take rh: ReadHalf,
+    take init_buf: Bytes,
+    init_pos: u64,
+    take erx: Sender[String],
+    take rtx: Sender[String],
+    take etx: Sender[String],
+) -> List[String] waits {
+    let mut r = BufReader(half: take rh, buf: take init_buf, pos: init_pos)
+    let mut lines: List[String] = list.new()
+    loop {
+        match read_line_bytes(c, mut r) {
+            Ok(Some(raw)) => {
+                let line = strip_crlf(raw)
+                if let Some(rest) = string.strip_prefix(line, "STDERR ") {
+                    let s = string.from(rest)
+                    if string.starts_with(s, "error ") {
+                        let _ = channel.send(erx, clone(s))
+                    }
+                    list.push(mut lines, take s)
+                } else if let Some(rest) = string.strip_prefix(line, "EXIT ") {
+                    let _ = channel.send(etx, string.from(rest))
+                    return take lines
+                } else {
+                    let _ = channel.send(rtx, take line)
+                }
+            },
+            Ok(None) => return take lines,
+            Error(_) => return take lines,
+        }
+    }
+}
+
+type HupFront {
+    pid: String,
+    proc: Proc,
+    stdin: WriteHalf,
+    err_rx: Receiver[String],
+    reply_rx: Receiver[String],
+    exit_rx: Receiver[String],
+    reader_task: Task[List[String]],
+    state_abs: String,
+}
+
+fn start_hup_front(
+    tasks: Tasks,
+    x: Exec,
+    c: Clock,
+    hup_abs: String,
+    image_abs: String,
+    state_abs: String,
+) -> Result[HupFront, String] waits {
+    let l = Launch(
+        program: string.from("helper"),
+        args: to_arg_bytes([
+            string.from("run-hup"),
+            clone(hup_abs),
+            clone(image_abs),
+            string.from("--serve"),
+        ]),
+        env: list.new(),
+        dir: string.from("work"),
+        path: string.new(),
+        io: Streams(stdin: Piped, stdout: Piped, stderr: Discard),
+    )
+    let Spawned(
+        take proc,
+        Some(take w),
+        Some(take r),
+        _,
+    ) = exec.spawn(x, l) ?=> |_| "cannot start signal-helper run-hup" else {
+        return Error("signal-helper run-hup missing stdio pipes")
+    }
+    let mut br = reader_new(take r)
+    let Some(pid_raw) = read_line_bytes(c, mut br)? else {
+        let _ = exec.release(take proc)
+        return Error("signal-helper run-hup exited before PID")
+    }
+    let pid_line = strip_crlf(pid_raw)
+    let Some(pid_s) = string.strip_prefix(pid_line, "PID ") else {
+        let _ = exec.release(take proc)
+        return Error("unexpected run-hup header: \(pid_line)")
+    }
+    let (err_tx, err_rx): (Sender[String], Receiver[String]) = channel.new(128)
+    let (reply_tx, reply_rx): (Sender[String], Receiver[String]) = channel.new(64)
+    let (exit_tx, exit_rx): (Sender[String], Receiver[String]) = channel.new(4)
+    let BufReader(half: take rh, buf: take bbuf, pos: bpos) = take br
+    let reader_task = task.spawn(
+        tasks,
+        bytes 524288,
+        c,
+        take rh,
+        take bbuf,
+        bpos,
+        take err_tx,
+        take reply_tx,
+        take exit_tx,
+        hup_reader_task,
+    )
+    Ok(HupFront(
+        pid: string.from(pid_s),
+        proc: take proc,
+        stdin: take w,
+        err_rx: take err_rx,
+        reply_rx: take reply_rx,
+        exit_rx: take exit_rx,
+        reader_task: take reader_task,
+        state_abs: clone(state_abs),
+    ))
+}
+
+fn hup_hold(c: Clock, mut f: HupFront) -> Result[(), String] waits {
+    let fifo = "\(f.state_abs)/reload.json"
+    send_all(c, mut f.stdin, clone(string.as_bytes("HOLD \(fifo)\n")))?
+    let reply = channel.receive_until(f.reply_rx, within_ms(c, WAIT_MS))
+        ?=> |_| "timeout waiting for HOLD reply"
+    if reply != "HELD" {
+        return Error("HOLD failed: \(reply)")
+    }
+    Ok(())
+}
+
+fn hup_write_held(c: Clock, mut f: HupFront, payload: String) -> Result[(), String] waits {
+    let payload_bytes = string.as_bytes(payload)
+    let header = "WRITE \(list.len(payload_bytes))\n"
+    send_all(c, mut f.stdin, clone(string.as_bytes(header)))?
+    send_all(c, mut f.stdin, clone(payload_bytes))?
+    let reply = channel.receive_until(f.reply_rx, within_ms(c, WAIT_MS))
+        ?=> |_| "timeout waiting for WRITE reply"
+    if reply != "WROTE" {
+        return Error("WRITE failed: \(reply)")
+    }
+    Ok(())
+}
+
+fn hup_attempt(c: Clock, mut f: HupFront, payload: String) -> Result[(), String] waits {
+    hup_hold(c, mut f)?
+    hup_write_held(c, mut f, payload)
+}
+
+fn hup_kill(c: Clock, mut f: HupFront, sig: u64) -> Result[(), String] waits {
+    send_all(c, mut f.stdin, clone(string.as_bytes("KILL \(sig)\n")))?
+    let reply = channel.receive_until(f.reply_rx, within_ms(c, WAIT_MS))
+        ?=> |_| "timeout waiting for KILL reply"
+    if reply != "OK" {
+        return Error("KILL \(sig) failed: \(reply)")
+    }
+    Ok(())
+}
+
+fn hup_refusal(c: Clock, f: HupFront) -> Result[String, String] waits {
+    Ok(
+        channel.receive_until(f.err_rx, within_ms(c, WAIT_MS))
+            ?=> |_| "no refusal reported within timeout",
+    )
+}
+
+fn close_hup_front(c: Clock, take f: HupFront) waits {
+    let HupFront(proc: take p, stdin: mut w, reader_task: take rt, ..) = take f
+    let _ = send_all(c, mut w, b"CLOSE\n")
+    let _ = exec.release(take p)
+    let _ = task.join(take rt)
+}
+
+fn finish_hup_front(c: Clock, take f: HupFront) -> Result[(String, List[String]), String] waits {
+    let HupFront(
+        proc: take p,
+        stdin: mut w,
+        exit_rx: erx,
+        reply_rx: rrx,
+        reader_task: take rt,
+        ..,
+    ) = take f
+    send_all(c, mut w, clone(string.as_bytes("KILL \(SIG_TERM)\n")))?
+    let reply = channel.receive_until(rrx, within_ms(c, WAIT_MS))
+        ?=> |_| "timeout waiting for KILL SIGTERM reply"
+    if reply != "OK" {
+        let _ = exec.release(take p)
+        let _ = task.join(take rt)
+        return Error("KILL SIGTERM failed: \(reply)")
+    }
+    let exit_s = channel.receive_until(erx, within_ms(c, WAIT_MS))
+        ?=> |_| "timeout waiting for Front SIGTERM exit"
+    let _ = take w
+    let all_lines = task.join(take rt) ?=> |_| "hup reader task failed"
+    let _ = exec.release(take p)
+    Ok((take exit_s, take all_lines))
+}
+
+fn read_committed(work: Dir) -> Result[Bytes, String] waits {
+    let mut b: Bytes = list.new()
+    std.file.read(work, mut b, "hup/state/committed.front")
+        ?=> |_| "cannot read hup/state/committed.front"
+    Ok(take b)
+}
+
+fn check_readiness(n: Net, c: Clock, port: u16) -> Result[(), String] waits {
+    let mut c4 = http_tcp(n, c, V4(127, 0, 0, 1), port)?
+    let (st4, body4) = http_get(c, mut c4, string.from("/ready"), string.from("Host: ready\r\n"))?
+    let _ = take c4
+    if st4 != 200 || body4 != b"ready\n" {
+        return Error("v4 readiness failed: status=\(st4)")
+    }
+    let mut c6 = http_tcp(n, c, V6(0, 0, 0, 0, 0, 0, 0, 1), port)?
+    let (st6, body6) = http_get(c, mut c6, string.from("/ready"), string.from("Host: ready\r\n"))?
+    let _ = take c6
+    if st6 != 200 || body6 != b"ready\n" {
+        return Error("v6 readiness failed: status=\(st6)")
+    }
+    Ok(())
+}
+
+fn open_slow(
+    n: Net,
+    c: Clock,
+    gates_rx: Receiver[Sender[()]],
+    expected_host: String,
+) -> Result[(HttpConn, Sender[()]), String] waits {
+    let mut conn = http_unix(n, c, string.from("hup_tunnel"), string.from("origin.sock"))?
+    http_send_str(c, mut conn, "GET /slow HTTP/1.1\r\n\(SOURCE_HEADERS)\r\n")?
+    let (status, length) = http_response_head(c, mut conn)?
+    if status != 200 {
+        let body = read_exact_bytes(c, mut conn.r, length)?
+        let bstr = match string.from_utf8(take body) {
+            Ok(s) => s,
+            Error(_) => string.from("<binary>"),
+        }
+        return Error("open_slow status \(status), expected 200, body=`\(bstr)`")
+    }
+    let prefix = "\(expected_host):"
+    let prefix_b = string.as_bytes(prefix)
+    if length != list.len(prefix_b) + 4 {
+        return Error("open_slow content-length \(length) != \(list.len(prefix_b) + 4)")
+    }
+    let got = read_exact_bytes(c, mut conn.r, list.len(prefix_b))?
+    if got != prefix_b {
+        return Error("open_slow prefix mismatch")
+    }
+    let gate = channel.receive_until(gates_rx, within_ms(c, WAIT_MS))
+        ?=> |_| "timeout waiting for upstream slow gate"
+    Ok((take conn, take gate))
+}
+
+fn write_bundle(work: Dir, data: Bytes) -> Result[String, String] waits {
+    let digest = std.sha256.hex(data)
+    std.file.write(work, "hup/state/bundle-\(digest).hdata", data)
+        ?=> |_| "cannot write bundle-\(digest).hdata"
+    Ok(take digest)
+}
+
+fn repeat_space(count: u64) -> String {
+    let mut b: Bytes = list.with_capacity(count)
+    for _ in 0u64 .. count {
+        list.push(mut b, b' ')
+    }
+    match string.from_utf8(take b) {
+        Ok(s) => s,
+        Error(_) => string.new(),
+    }
+}
+
+// Phase 4: full real Front HUP reload, credit draining, refusals, rollback, and coalescing.
+fn run_hup(
+    tasks: Tasks,
+    x: Exec,
+    c: Clock,
+    n: Net,
+    repo: Dir,
+    work: Dir,
+    repo_abs: String,
+    work_abs: String,
+) -> Result[(), String] waits {
+    let _ = std.file.remove(work, "hup/tunnel/origin.sock")
+    let _ = std.dir.remove_all(work, "hup/config")
+    let _ = std.dir.remove_all(work, "hup/state")
+    let _ = std.dir.remove_all(work, "hup/control")
+    let _ = std.dir.remove_all(work, "hup/assets")
+    std.dir.create_dir_all(work, "hup/tunnel") ?=> |_| "cannot create hup/tunnel"
+    verify_and_extract_front(
+        tasks,
+        x,
+        c,
+        repo,
+        work,
+        repo_abs,
+        work_abs,
+        string.from("hup/front-src"),
+    )?
+    let hup_abs = "\(work_abs)/hup"
+    let config_abs = "\(hup_abs)/config"
+    let state_abs = "\(hup_abs)/state"
+    let tunnel_abs = "\(hup_abs)/tunnel"
+    let control_abs = "\(hup_abs)/control"
+    let assets_abs = "\(hup_abs)/assets"
+    let _ = helper_ok(
+        tasks,
+        x,
+        [
+            string.from("mkdir-private"),
+            clone(config_abs),
+            clone(state_abs),
+            clone(tunnel_abs),
+            clone(control_abs),
+            clone(assets_abs),
+        ],
+    )?
+
+    // Pick a free readiness port on 127.0.0.1 and release it immediately.
+    let (
+        take probe_listener,
+        probe_addr,
+    ) = host.listen(n, Addr(ip: V4(127, 0, 0, 1), port: 0), 1) ?=> |_| "cannot bind probe port"
+    let port = probe_addr.port
+    let _ = take probe_listener
+
+    // Start Upstream HTTP server on 127.0.0.1:0.
+    let (
+        take up_listener,
+        up_addr,
+    ) = host.listen(n, Addr(ip: V4(127, 0, 0, 1), port: 0), 16)
+        ?=> |_| "cannot bind upstream server"
+    let upstream_port = up_addr.port
+    let (gates_tx, gates_rx): (Sender[Sender[()]], Receiver[Sender[()]]) = channel.new(32)
+    let (transfers_tx, transfers_rx): (Sender[String], Receiver[String]) = channel.new(32)
+    let (up_stop_tx, up_stop_rx): (Sender[()], Receiver[()]) = channel.new(1)
+    let up_task = task.spawn(
+        tasks,
+        bytes 16777216,
+        tasks,
+        c,
+        take up_listener,
+        take gates_tx,
+        take transfers_tx,
+        take up_stop_rx,
+        upstream_accept_loop,
+    )
+
+    let old = settings(
+        port,
+        upstream_port,
+        string.from("one.txt"),
+        1,
+        string.from("old"),
+        2,
+        string.from("origin.sock"),
+    )
+    let new_cfg = settings(
+        port,
+        upstream_port,
+        string.from("two.txt"),
+        2,
+        string.from("next"),
+        1,
+        string.from("origin.sock"),
+    )
+    let moved_cfg = settings(
+        port,
+        upstream_port,
+        string.from("two.txt"),
+        2,
+        string.from("next"),
+        1,
+        string.from("moved.sock"),
+    )
+    std.file.write(work, "hup/config/baseline.hdata", string.as_bytes(old))
+        ?=> |_| "cannot write baseline.hdata"
+    std.file.write(work, "hup/config/one.txt", b"old\n") ?=> |_| "cannot write one.txt"
+    std.file.write(work, "hup/config/two.txt", b"new\n") ?=> |_| "cannot write two.txt"
+    std.file.write(work, "hup/config/ready.txt", b"ready\n") ?=> |_| "cannot write ready.txt"
+    std.file.write(work, "hup/assets/asset.txt", b"static asset\n") ?=> |_| "cannot write asset.txt"
+
+    let old_digest = write_bundle(work, clone(string.as_bytes(old)))?
+    let new_digest = write_bundle(work, clone(string.as_bytes(new_cfg)))?
+    let invalid_digest = write_bundle(work, b"not an HDATA document")?
+    let moved_digest = write_bundle(work, clone(string.as_bytes(moved_cfg)))?
+    let mismatched = "0000000000000000000000000000000000000000000000000000000000000000"
+    std.file.write(work, "hup/state/bundle-\(mismatched).hdata", string.as_bytes(new_cfg))
+        ?=> |_| "cannot write mismatched bundle"
+
+    let net_grant = "Net=UnixRoot tunnel \(tunnel_abs);UnixListen tunnel origin.sock;UnixRoot control \(control_abs);UnixListen control reload.sock;Listen ::/0 \(port)-\(port);Listen 0.0.0.0/0 \(port)-\(port);Connect 127.0.0.1/32 \(upstream_port)-\(upstream_port)"
+    let image_abs = "\(hup_abs)/hirsel-front"
+    let package_abs = "\(hup_abs)/front-src"
+    build_front(
+        tasks,
+        x,
+        string.from("hup"),
+        clone(package_abs),
+        clone(image_abs),
+        [
+            string.from("Clock"),
+            string.from("Tasks"),
+            string.from("Process"),
+            string.from("Stdin"),
+            string.from("Stdout"),
+            string.from("Stderr"), "ReadOnlyDir=\(config_abs)", "ReadOnlyDir=\(assets_abs)",
+            take net_grant,
+        ],
+        [
+            string.from("--frozen"),
+            string.from("--package-store"), "\(package_abs)/vendor",
+            string.from("--set"),
+            string.from("build.root_limit=134217728"),
+            string.from("--dir"),
+            clone(state_abs),
+        ],
+    )?
+
+    let mut front = start_hup_front(
+        tasks,
+        x,
+        c,
+        clone(hup_abs),
+        clone(image_abs),
+        clone(state_abs),
+    )?
+    let origin_sock_abs = "\(tunnel_abs)/origin.sock"
+    let control_sock_abs = "\(control_abs)/reload.sock"
+
+    // Wait for Front to listen on origin.sock and serve /payload == "old\n".
+    let ready_deadline = std.clock.deadline_after_ms(host.mono_ns(c), WAIT_MS)
+    let mut keep = loop {
+        if let Ok(ex) = channel.try_receive(front.exit_rx) {
+            close_hup_front(c, take front)
+            let _ = channel.send(up_stop_tx, ())
+            return Error("Front exited early with \(ex)")
+        }
+        if host.mono_ns(c) >= ready_deadline {
+            close_hup_front(c, take front)
+            let _ = channel.send(up_stop_tx, ())
+            return Error("Front did not become ready within timeout")
+        }
+        match http_unix(n, c, string.from("hup_tunnel"), string.from("origin.sock")) {
+            Ok(mut conn) => {
+                let (
+                    st,
+                    body,
+                ) = http_get(c, mut conn, string.from("/payload"), string.from(SOURCE_HEADERS))?
+                if st != 200 || body != b"old\n" {
+                    close_hup_front(c, take front)
+                    let _ = channel.send(up_stop_tx, ())
+                    return Error("initial /payload returned status=\(st)")
+                }
+                break take conn
+            },
+            Error(_) => sleep_ms(c, 20),
+        }
+    }
+
+    check_readiness(n, c, port)?
+    let pid = clone(front.pid)
+    let bound = helper_listeners(tasks, x, clone(pid))?
+    if list.len(bound) != 4 {
+        return Error("expected 4 listeners in hup, got \(list.len(bound))")
+    }
+    let id_origin = helper_identity(tasks, x, clone(origin_sock_abs))?
+    let id_ctl = helper_identity(tasks, x, clone(control_sock_abs))?
+    let executable = helper_identity(tasks, x, "/proc/\(pid)/exe")?
+    let bootstrap = read_committed(work)?
+
+    let mut held = http_unix(n, c, string.from("hup_tunnel"), string.from("origin.sock"))?
+    let (held_st, _) = http_upload(c, mut held, 1)?
+    if held_st != 100 {
+        return Error("expected 100 Continue for held upload, got \(held_st)")
+    }
+    let (mut slow1, gate1) = open_slow(n, c, gates_rx, string.from("old.example"))?
+    let (mut slow2, gate2) = open_slow(n, c, gates_rx, string.from("old.example"))?
+
+    hup_attempt(c, mut front, manifest(1, clone(new_digest)))?
+    hup_attempt(c, mut front, string.from("{}"))?
+    let ref0 = hup_refusal(c, front)?
+    if ref0 != "error invalid reload manifest" {
+        return Error("expected `error invalid reload manifest`, got `\(ref0)`")
+    }
+    let (
+        p_st,
+        p_body,
+    ) = http_get(c, mut keep, string.from("/payload"), string.from(SOURCE_HEADERS))?
+    if p_st != 200 || p_body != b"new\n" {
+        return Error("after reload /payload returned status=\(p_st)")
+    }
+    let published = read_committed(work)?
+    if published == bootstrap {
+        return Error("committed.front did not change after reload")
+    }
+
+    let (s_st1, _) = http_get(c, mut keep, string.from("/slow"), string.from(SOURCE_HEADERS))?
+    if s_st1 != 503 {
+        return Error("expected 503 on saturated /slow, got \(s_st1)")
+    }
+    let _ = channel.send(gate1, ())
+    if read_exact_bytes(c, mut slow1.r, 4)? != b"tail" {
+        return Error("slow1 tail mismatch")
+    }
+    let _ = take slow1
+    sleep_ms(c, 30)
+    let (s_st2, _) = http_get(c, mut keep, string.from("/slow"), string.from(SOURCE_HEADERS))?
+    if s_st2 != 503 {
+        return Error("expected 503 while slow2 still active, got \(s_st2)")
+    }
+    let _ = channel.send(gate2, ())
+    if read_exact_bytes(c, mut slow2.r, 4)? != b"tail" {
+        return Error("slow2 tail mismatch")
+    }
+    let _ = take slow2
+
+    let credit_deadline = std.clock.deadline_after_ms(host.mono_ns(c), WAIT_MS)
+    let (mut slow3, gate3) = loop {
+        let mut conn = http_unix(n, c, string.from("hup_tunnel"), string.from("origin.sock"))?
+        http_send_str(c, mut conn, "GET /slow HTTP/1.1\r\n\(SOURCE_HEADERS)\r\n")?
+        let (st, length) = http_response_head(c, mut conn)?
+        if st == 200 {
+            let prefix_b = b"next.example:"
+            if length != list.len(prefix_b) + 4 {
+                return Error("slow3 content-length mismatch")
+            }
+            if read_exact_bytes(c, mut conn.r, list.len(prefix_b))? != prefix_b {
+                return Error("slow3 prefix mismatch")
+            }
+            let g3 = channel.receive_until(gates_rx, within_ms(c, WAIT_MS))
+                ?=> |_| "timeout waiting for slow3 gate"
+            break (take conn, take g3)
+        }
+        let _ = take conn
+        if st != 503 {
+            return Error("expected 503 waiting for epoch 2 slow credit, got \(st)")
+        }
+        if host.mono_ns(c) >= credit_deadline {
+            return Error("epoch 2 slow credit never returned")
+        }
+        sleep_ms(c, 20)
+    }
+    let (s_st3, _) = http_get(c, mut keep, string.from("/slow"), string.from(SOURCE_HEADERS))?
+    if s_st3 != 503 {
+        return Error("expected 503 while slow3 active, got \(s_st3)")
+    }
+    let _ = channel.send(gate3, ())
+    if read_exact_bytes(c, mut slow3.r, 4)? != b"tail" {
+        return Error("slow3 tail mismatch")
+    }
+    let _ = take slow3
+
+    send_all(c, mut held.w, b"x")?
+    let (h_st, h_body) = http_response(c, mut held)?
+    if h_st != 200 || h_body != b"old.example:x" {
+        return Error("held upload response mismatch: status=\(h_st)")
+    }
+    let mut admitted = http_unix(n, c, string.from("hup_tunnel"), string.from("origin.sock"))?
+    let (adm_st, _) = http_upload(c, mut admitted, 2)?
+    if adm_st != 100 {
+        return Error("expected 100 Continue for admitted upload, got \(adm_st)")
+    }
+    send_all(c, mut admitted.w, b"xy")?
+    let (a_st, a_body) = http_response(c, mut admitted)?
+    if a_st != 200 || a_body != b"next.example:xy" {
+        return Error("admitted upload response mismatch: status=\(a_st)")
+    }
+    let tr1 = channel.receive_until(transfers_rx, within_ms(c, WAIT_MS))
+        ?=> |_| "missing upstream transfer 1"
+    let tr2 = channel.receive_until(transfers_rx, within_ms(c, WAIT_MS))
+        ?=> |_| "missing upstream transfer 2"
+    if tr1 != "old.example:x" || tr2 != "next.example:xy" {
+        return Error("upstream transfers mismatch: [\(tr1), \(tr2)]")
+    }
+    if let Ok(extra) = channel.try_receive(transfers_rx) {
+        return Error("unexpected extra upstream transfer: \(extra)")
+    }
+    check_readiness(n, c, port)?
+
+    // 4 refusal cases with draining retry.
+    let mut draining = 0u64
+    let refusal_cases: List[
+        (String, String),
+    ] = [
+        (manifest(1, clone(old_digest)), string.from("error stale epoch, current is 2")),
+        (manifest(2, string.from(mismatched)), string.from("error bundle digest mismatch")),
+        (manifest(2, clone(invalid_digest)), string.from("error ")),
+        (manifest(2, clone(moved_digest)), string.from("error listener")),
+    ]
+    for (body, prefix) in refusal_cases {
+        let drain_deadline = std.clock.deadline_after_ms(host.mono_ns(c), WAIT_MS)
+        let line = loop {
+            hup_attempt(c, mut front, clone(body))?
+            let l = hup_refusal(c, front)?
+            if l != "error epoch 1 still draining" {
+                break take l
+            }
+            draining += 1
+            if host.mono_ns(c) >= drain_deadline {
+                return Error("epoch 1 never finished draining")
+            }
+            sleep_ms(c, 20)
+        }
+        if !string.starts_with(line, prefix) || string.contains(line, "draining") {
+            return Error("unexpected refusal `\(line)` (wanted prefix `\(prefix)`)")
+        }
+        if read_committed(work)? != published {
+            return Error("committed.front changed on refused reload")
+        }
+        let (st, rb) = http_get(c, mut keep, string.from("/payload"), string.from(SOURCE_HEADERS))?
+        if st != 200 || rb != b"new\n" {
+            return Error("policy changed on refused reload")
+        }
+    }
+
+    // Rollback to epoch 3 (old_digest).
+    hup_attempt(c, mut front, manifest(2, clone(old_digest)))?
+    hup_attempt(c, mut front, string.from("{}"))?
+    let ref_rb = hup_refusal(c, front)?
+    if ref_rb != "error invalid reload manifest" {
+        return Error("expected `error invalid reload manifest` after rollback, got `\(ref_rb)`")
+    }
+    let (
+        rb_st,
+        rb_body,
+    ) = http_get(c, mut keep, string.from("/payload"), string.from(SOURCE_HEADERS))?
+    if rb_st != 200 || rb_body != b"old\n" {
+        return Error("after rollback /payload returned status=\(rb_st)")
+    }
+    if read_committed(work)? == published {
+        return Error("committed.front did not change after rollback")
+    }
+    let (mut rb1, rbg1) = open_slow(n, c, gates_rx, string.from("old.example"))?
+    let (mut rb2, rbg2) = open_slow(n, c, gates_rx, string.from("old.example"))?
+    let (rb_s, _) = http_get(c, mut keep, string.from("/slow"), string.from(SOURCE_HEADERS))?
+    if rb_s != 503 {
+        return Error("expected 503 during rollback slow check, got \(rb_s)")
+    }
+    let _ = channel.send(rbg1, ())
+    if read_exact_bytes(c, mut rb1.r, 4)? != b"tail" {
+        return Error("rb1 tail mismatch")
+    }
+    let _ = channel.send(rbg2, ())
+    if read_exact_bytes(c, mut rb2.r, 4)? != b"tail" {
+        return Error("rb2 tail mismatch")
+    }
+    let _ = take rb1
+    let _ = take rb2
+
+    // Held reload + 5 coalesced SIGHUPs + atomic rename of reload.json.
+    hup_hold(c, mut front)?
+    for _ in 0u64 .. 5u64 {
+        hup_kill(c, mut front, SIG_HUP)?
+    }
+    if !helper_hup_pending(tasks, x, clone(pid))? {
+        return Error("expected SIGHUP pending during held reload")
+    }
+    let stale_manifest = manifest(2, new_digest)
+    std.file.write(work, "hup/state/reload.pending", string.as_bytes(stale_manifest))
+        ?=> |_| "cannot write reload.pending"
+    let _ = helper_ok(
+        tasks,
+        x,
+        [string.from("rename"), "\(state_abs)/reload.pending", "\(state_abs)/reload.json"],
+    )?
+    hup_write_held(c, mut front, string.from("{}"))?
+    let ref_c1 = hup_refusal(c, front)?
+    if ref_c1 != "error invalid reload manifest" {
+        return Error("coalesced refusal 1 mismatch: `\(ref_c1)`")
+    }
+    let ref_c2 = hup_refusal(c, front)?
+    if ref_c2 != "error stale epoch, current is 3" {
+        return Error("coalesced refusal 2 mismatch: `\(ref_c2)`")
+    }
+
+    // Oversized manifest (2048 spaces).
+    hup_attempt(c, mut front, repeat_space(2048))?
+    let ref_big = hup_refusal(c, front)?
+    if ref_big != "error could not read bounded reload input" {
+        return Error("oversized refusal mismatch: `\(ref_big)`")
+    }
+    if helper_hup_pending(tasks, x, clone(pid))? {
+        return Error("SIGHUP still pending after oversized refusal")
+    }
+    let (
+        fin_st,
+        fin_body,
+    ) = http_get(c, mut keep, string.from("/payload"), string.from(SOURCE_HEADERS))?
+    if fin_st != 200 || fin_body != b"old\n" {
+        return Error("final /payload mismatch: status=\(fin_st)")
+    }
+
+    // Process, socket, and executable identity invariants.
+    if helper_listeners(tasks, x, clone(pid))? != bound {
+        return Error("listeners changed during hup")
+    }
+    if helper_identity(tasks, x, clone(origin_sock_abs))? != id_origin
+        || helper_identity(tasks, x, clone(control_sock_abs))? != id_ctl {
+        return Error("unix socket identities changed during hup")
+    }
+    if helper_identity(tasks, x, "/proc/\(pid)/exe")? != executable {
+        return Error("exe identity changed during hup")
+    }
+    check_readiness(n, c, port)?
+
+    let _ = take keep
+    let _ = take held
+    let _ = take admitted
+
+    let (exit_s, all_lines) = finish_hup_front(c, take front)?
+    let _ = channel.send(up_stop_tx, ())
+    let _ = task.join(take up_task)
+    if exit_s != "0" {
+        return Error("Front exited \(exit_s) on SIGTERM, expected 0")
+    }
+    let mut err_count = 0u64
+    for l in all_lines {
+        if string.starts_with(l, "error ") {
+            err_count += 1
+        }
+    }
+    if err_count != 9 + draining {
+        return Error("expected \(9 + draining) error lines, got \(err_count)")
+    }
+    Ok(())
+}
+
+pub fn main(
+    argv: Args,
+    out: Stdout,
+    err: Stderr,
+    clock: Clock,
+    tasks: Tasks,
+    net: Net,
+    x: Exec,
+    repo: Dir,
+    work: Dir,
+) -> Result[(), Exit] waits {
+    if args.len(argv) != 3 {
+        let _ = stderr.write(err, "usage: front-gate <repo_abs> <work_abs> <hirsel_abs>\n")
+        return Error(Exit(status: 2))
+    }
+    let Some(repo_abs) = args.get(argv, 0) else {
+        return Error(Exit(status: 2))
+    }
+    let Some(work_abs) = args.get(argv, 1) else {
+        return Error(Exit(status: 2))
+    }
+    let Some(hirsel_abs) = args.get(argv, 2) else {
+        return Error(Exit(status: 2))
+    }
+    let repo_s = clone(repo_abs)
+    let work_s = clone(work_abs)
+    let hirsel_s = clone(hirsel_abs)
+
+    let run_res: Result[
+        (),
+        String,
+    ] = match run_laws(tasks, x, clock, out, repo, work, clone(repo_s), clone(work_s)) {
+        Error(why) => Error(clone(why)),
+        Ok(
+            (),
+        ) => match run_native(
+            tasks,
+            x,
+            clock,
+            repo,
+            work,
+            clone(repo_s),
+            clone(work_s),
+            clone(hirsel_s),
+        ) {
+            Error(why) => Error(clone(why)),
+            Ok(()) => match run_direct(tasks, x, clock, net, work, clone(work_s)) {
+                Error(why) => Error(clone(why)),
+                Ok(()) => run_hup(tasks, x, clock, net, repo, work, repo_s, work_s),
+            },
+        },
+    }
+    match run_res {
+        Ok(()) => {
+            let _ = stdout.write(
+                out, "hirsel-lang/front@\(REVISION) with front-runtime.patch passed\n",
+            )
+            Ok(())
+        },
+        Error(why) => {
+            let _ = stderr.write(err, "front-gate: \(why)\n")
+            Error(Exit(status: 1))
+        },
+    }
+}
