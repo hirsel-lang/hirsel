@@ -69,6 +69,8 @@ type WireRequestProgress: send {
     first_timer: Option[(u64, CallGeneration)],
     posts: List[HeadIn],
     cross_posts: List[CrossHeadItem],
+    cross_bufs: List[Arc[Bytes]],
+    raw_call: Option[RawCallBatch],
     queue_ready: Option[Box[Frame]],
     queue_claim: Option[Box[QueueClaim]],
     queue_cursors: List[QueueCursorRequest],
@@ -224,6 +226,8 @@ fn wire_request_progress() -> WireRequestProgress {
         first_timer: None,
         posts: list.new(),
         cross_posts: list.new(),
+        cross_bufs: list.new(),
+        raw_call: None,
         queue_ready: None,
         queue_claim: None,
         queue_cursors: list.new(),
@@ -593,6 +597,7 @@ type WireServiceSeat: send {
 type WireCallState[G: send]: send {
     launches: Deque[GrantedLaunch[G]],
     pending: List[BatchCall],
+    bufs: List[Arc[Bytes]],
     held: Map[Bytes, WireHeld],
     local_inflight: Map[u64, Option[CreditPart]],
     stream_head_credits: Map[Bytes, CreditPart],
@@ -609,6 +614,7 @@ fn wire_call_state[G: send]() -> WireCallState[G] {
     WireCallState(
         launches: deque.new(),
         pending: list.new(),
+        bufs: list.new(),
         held: map.new(),
         local_inflight: map.new(),
         stream_head_credits: map.new(),
@@ -735,14 +741,56 @@ fn wire_read_latest(
 
 pub type CallRun: send = Computed(Outcome) | Launched | Durable | Uncallable
 
+type RawPlannedOrdered: send {
+    handle: u64,
+    position: u64,
+    recovered: Option[(StreamId, store.RequestDigest)],
+    caller: Caller,
+    buf: u32,
+    key: WireByteSpan,
+    arg: WireByteSpan,
+    ordinal: Option[u16],
+    maximum: u64,
+    deadline: u64,
+    refusal: Option[Refusal],
+}
+
+type RawPlannedLocal: send {
+    id: u64,
+    caller: Caller,
+    key: Bytes,
+    ordinal: Option[u16],
+    buf: u32,
+    arg: WireByteSpan,
+    deadline: u64,
+    at: u64,
+}
+
+type RawPlannedCall: send {
+    digest: store.RequestDigest,
+    stream: StreamId,
+    p: u64,
+    caller: Caller,
+    key: Bytes,
+    ordinal: Option[u16],
+    buf: u32,
+    arg: WireByteSpan,
+    deadline: u64,
+    maximum: u64,
+    at: u64,
+}
+
 pub type ServicePlan: send =
     ReplySlots(List[u64], DigestSlots)
     | Rebound(Option[DigestSlots])
     | PlanRefusal(StreamId, u64, Refusal)
     | PlannedCall(Send, StreamId, Bytes, CallRun, u64)
+    | PlannedCallRaw(RawPlannedCall)
     | PlannedOrdered(u64, QueueOperation, Option[Refusal])
+    | PlannedOrderedRaw(RawPlannedOrdered)
     | PlannedCalls(List[ServicePlan], bool)
     | PlannedLocal(u64, Caller, Bytes, Option[u16], Bytes, u64, u64)
+    | PlannedLocalRaw(RawPlannedLocal)
     | LocalRefusal(u64, Outcome)
     | PlannedUpdate(WireOutputQueue, List[CallGeneration], List[CreditPart])
     | PlannedSubscribe(u32, SubscriptionInput)
@@ -869,12 +917,241 @@ fn wire_plan_call_at[G: send, H: shareable + inert + send](
     Ok(PlannedCall(take sent, stream, take backing, take run, at))
 }
 
+fn wire_plan_call_raw[G: send, H: shareable + inert + send](
+    mut s: WireSession[G],
+    r: Registry[G, H],
+    take pending: RawStreamPending,
+    bufs: List[Arc[Bytes]],
+    now: u64,
+) -> Result[ServicePlan, u16] {
+    let RawStreamPending(
+        digest,
+        stream,
+        p,
+        wire_slot,
+        deadline: deadline_ms,
+        buf,
+        arg: arg_span,
+        at,
+    ) = take pending
+    let index: u64 = int.widen(wire_slot)
+    let Open(caller, entries) = view s.seat.handshake else {
+        return Error(1008u16)
+    }
+    if index >= list.len(entries) {
+        return Ok(PlanRefusal(stream, p, NoEntry))
+    }
+    let known = entries[index].1
+    if known_is_neither(known) {
+        return Ok(PlanRefusal(stream, p, NoEntry))
+    }
+    let Some(hashed) = digest else {
+        return Error(1008u16)
+    }
+    let key: View[Bytes] = entries[index].0
+    let ordinal = if known_is_registered(known) {
+        resolved_ordinal(r, key, known_hint(known))
+    } else {
+        registered_ordinal(r, key)
+    }
+    if !wire_origin_allows_ordinal(r, ordinal, key, s.seat.ingress) {
+        return Ok(PlanRefusal(stream, p, NotAllowed))
+    }
+    if option.is_none(ordinal) && !map.contains(r.t.gone, key) {
+        return Ok(PlanRefusal(stream, p, NoEntry))
+    }
+    let arg_view = wire_span_slice(bufs, buf, arg_span)
+    let context = wire_call_context(s, caller, at, now, list.len(arg_view))
+    let deadline = match validate_admitted_call_ordinal(
+        r,
+        context,
+        ordinal,
+        arg_view,
+        int.widen(deadline_ms),
+    ) {
+        Ok(end) => end,
+        Error(take why) => return Ok(PlanRefusal(stream, p, take why)),
+    }
+    let maximum = ordinal_reply_max(r, ordinal, key)
+    let hint = ordinal_hint(ordinal)
+    let recovery = ordinal_recovery(r, ordinal)
+    if let Some(runner.Unrecovered | runner.Participating) = recovery {
+        return Ok(PlanRefusal(stream, p, Malformed(Bad(kind: 6u32, at: 0u64))))
+    }
+    let is_durable = match recovery {
+        Some(Recovered) => true,
+        None => option.is_none(ordinal_adapter(r, ordinal)),
+        Some(runner.Unrecovered | runner.Participating) => false,
+    }
+    if is_durable {
+        if let CrossHead(_) = s.head {
+            let Admitted(caller: take admitted_caller, ..) = take context
+            return Ok(PlannedCallRaw(RawPlannedCall(
+                digest: hashed,
+                stream,
+                p,
+                caller: take admitted_caller,
+                key: clone(key),
+                ordinal: hint,
+                buf,
+                arg: arg_span,
+                deadline,
+                maximum,
+                at,
+            )))
+        }
+    }
+    let owned_arg = clone(arg_view)
+    let mut sent = prepare_send(
+        context,
+        maximum,
+        clone(key),
+        stream,
+        p,
+        take owned_arg,
+        deadline,
+        hashed,
+    )
+    sent.ordinal = hint
+    let backing: Bytes = list.with_capacity(maximum)
+    let run = match recovery {
+        Some(Recovered) => Durable,
+        Some(
+            runner.Unrecovered | runner.Participating,
+        ) => return Ok(PlanRefusal(stream, p, Malformed(Bad(kind: 6u32, at: 0u64)))),
+        None => match ordinal_adapter(r, ordinal) {
+            Some(Compute(_)) => Computed(call(r, sent.key, sent.arg)),
+            Some(Granted(launch)) => match s.head {
+                ReaderHead(_) => Launched,
+                CrossHead(port) => if port.has_call_grants {
+                    deque.push_back(mut s.calls.launches, launch());
+                    Launched
+                } else {
+                    Uncallable
+                },
+                LifecycleHead(_) => match s.grants {
+                    Some(grant) if call_grant_allows(grant, r, sent.key) => {
+                        deque.push_back(mut s.calls.launches, launch());
+                        Launched
+                    },
+                    None | Some(..) => Uncallable,
+                },
+            },
+            None => Durable,
+            None
+                | Some(
+                    runner.Compute(..)
+                        | runner.Granted(..)
+                        | runner.Transact(..)
+                        | runner.Query(..)
+                        | Fenced(..)
+                        | runner.SessionQuery(..),
+                ) => Uncallable,
+        },
+    }
+    Ok(PlannedCall(take sent, stream, take backing, take run, at))
+}
+
+fn wire_apply_call_raw[G: send](
+    mut s: WireSession[G],
+    mut work: WireWork,
+    take raw: RawPlannedCall,
+    buf_base: u32,
+) -> Result[(), u16] {
+    let RawPlannedCall(
+        digest,
+        stream,
+        p,
+        caller: take caller,
+        key: take key,
+        ordinal,
+        buf,
+        arg: arg_span,
+        deadline,
+        maximum,
+        at: dispatch_ns,
+    ) = take raw
+    let stream_key = store.StreamKey(caller: clone(caller), id: stream)
+    let stream_bytes = result.unwrap(store.stream_key_bytes(stream_key))
+    let k = slot_key(stream_bytes, p)
+    let (forwarded, queued) = match map.get(s.calls.held, k) {
+        Some(h) => {
+            if h.digest != digest {
+                return Error(1008u16)
+            }
+            (h.forwarded, h.queued)
+        },
+        None => (false, 0u64),
+    }
+    if wire_admission_closed(work, s.origin.clock) && !forwarded {
+        return wire_refused(mut s, mut work, stream, p, Overloaded)
+    }
+    s.seat.generation += 1u64
+    let until = match work.state.retained.deadline {
+        Some(cut) => if cut < deadline {
+            cut
+        } else {
+            deadline
+        },
+        None => deadline,
+    }
+    if option.is_none(s.me) {
+        return Error(1008u16)
+    }
+    map.reserve(mut s.calls.held, 1u64)
+    let (take owner_credit, take head_credit) = wire_split_credit(mut work)
+    let reply: Bytes = list.with_capacity(maximum)
+    let owed = WireOwed(generation: s.seat.generation, reply: take reply, credit: take owner_credit)
+    if forwarded {
+        let mut held = option.unwrap(map.remove(mut s.calls.held, k))
+        list.push(mut held.owed, take owed)
+        map.insert(mut s.calls.held, take k, take held)
+    } else {
+        let send_id = match view head_credit {
+            Some(c) => c.sequence,
+            None => s.seat.generation,
+        }
+        if let Some(take hc) = take head_credit {
+            map.insert(mut s.calls.stream_head_credits, clone(k), take hc)
+        }
+        let req = CrossHeadItem(
+            call: CrossCall(
+                send_id,
+                dispatch_ns,
+                position: p,
+                recovered: Some((stream, digest)),
+                deadline,
+                ordinal,
+                ordered: None,
+                activation: None,
+            ),
+            caller: take caller,
+            key: WireOwned(take key),
+            arg: WireRef(buf_base + buf, arg_span),
+        )
+        let mut sends: List[WireOwed] = list.new()
+        list.push(mut sends, take owed)
+        list.push(mut work.state.requests.cross_posts, take req)
+        map.insert(
+            mut s.calls.held,
+            take k,
+            WireHeld(stream, p, digest, forwarded: true, queued, owed: take sends),
+        )
+    }
+    wire_set_deadline(
+        mut work,
+        until,
+        Tick(stream: take stream_bytes, p, generation: s.seat.generation),
+    )
+    Ok(())
+}
+
 fn wire_apply_plan[G: send](
     mut s: WireSession[G],
     mut work: WireWork,
     take plan: ServicePlan,
 ) -> Result[(), u16] {
-    wire_apply_plan_at(mut s, mut work, take plan, None)
+    wire_apply_plan_at(mut s, mut work, take plan, None, 0u32)
 }
 
 fn wire_apply_plan_at[G: send](
@@ -882,23 +1159,42 @@ fn wire_apply_plan_at[G: send](
     mut work: WireWork,
     take plan: ServicePlan,
     batch: Option[PostBatch],
+    buf_base: u32,
 ) -> Result[(), u16] {
     let (take sent, stream, take reply, take run, dispatch_ns) = match take plan {
         ReplySlots(..) => return Ok(()),
         Rebound(_) => return Ok(()),
-        PlanRefusal(
-            stream,
-            p,
-            take why,
-        ) => return wire_refused(mut s, mut work, stream, p, take why),
+        PlanRefusal(stream, p, take why) => {
+            if !list.is_empty(s.calls.bufs) {
+                s.calls.bufs = list.new()
+            }
+            return wire_refused(mut s, mut work, stream, p, take why)
+        },
         PlannedOrdered(
             handle,
             take op,
             take why,
         ) => return wire_post_ordered(s, mut work.state, handle, take op, take why, batch),
+        PlannedOrderedRaw(
+            take raw,
+        ) => return wire_post_ordered_raw(s, mut work.state, take raw, buf_base, batch),
+        PlannedCallRaw(take raw) => return wire_apply_call_raw(mut s, mut work, take raw, buf_base),
         PlannedCalls(take plans, _) => {
             let previously_batching = work.state.retained.batching
             work.state.retained.batching = true
+            let next_base: u32 = if !list.is_empty(s.calls.bufs) {
+                let base: u32 = int.narrow(list.len(work.state.requests.cross_bufs))
+                if list.is_empty(work.state.requests.cross_bufs) {
+                    work.state.requests.cross_bufs = replace(mut s.calls.bufs, list.new())
+                } else {
+                    for take b in replace(mut s.calls.bufs, list.new()) {
+                        list.push(mut work.state.requests.cross_bufs, take b)
+                    }
+                }
+                base
+            } else {
+                buf_base
+            }
             let batch = if list.is_empty(plans) {
                 None
             } else {
@@ -911,7 +1207,7 @@ fn wire_apply_plan_at[G: send](
             for take planned in plans {
                 let popped = deque.pop_front(mut work.state.requests.call_credits)
                 work.state.requests.active_credit = popped
-                wire_apply_plan_at(mut s, mut work, take planned, batch)?
+                wire_apply_plan_at(mut s, mut work, take planned, batch, next_base)?
             }
             work.state.retained.batching = previously_batching
             return Ok(())
@@ -920,6 +1216,9 @@ fn wire_apply_plan_at[G: send](
             id,
             take outcome,
         ) => return wire_local_reply(mut s, mut work, id, take outcome),
+        PlannedLocalRaw(
+            take raw,
+        ) => return wire_post_local_raw(mut s, mut work, take raw, buf_base),
         PlannedLocal(id, take caller, take key, ordinal, take arg, deadline, at) => match s.head {
             ReaderHead(
                 _,
@@ -1158,8 +1457,8 @@ fn wire_apply_plan_at[G: send](
                     activation: None,
                 ),
                 caller: take caller,
-                key: take key,
-                arg: take arg,
+                key: WireOwned(take key),
+                arg: WireOwned(take arg),
             )
             let mut sends: List[WireOwed] = list.new()
             list.push(mut sends, take owed)
@@ -1533,16 +1832,16 @@ fn wire_service_allocate[G: send, H: shareable + inert + send](
                 list.new()
             }
             let mut needs_owner = false
-            let checked = count > 1u64 && wire_arguments_checked(s, r, queued)
+            let checked = count > 1u64 && wire_arguments_checked(s, r, queued, s.calls.bufs)
             let now = if count > 0u64 {
                 host.mono_ns(s.origin.clock)
             } else {
                 0u64
             }
             for take call_item in queued {
-                let planned = match take call_item {
-                    StreamCall(take pending) => wire_plan_call_at(mut s, r, take pending, now)?,
-                    LocalCall(take pending, at) => wire_plan_local_at(s, r, take pending, at, now)?,
+                let planned_res = match take call_item {
+                    StreamCall(take pending) => wire_plan_call_at(mut s, r, take pending, now),
+                    LocalCall(take pending, at) => wire_plan_local_at(s, r, take pending, at, now),
                     OrderedOnceCall(
                         stream,
                         take pending,
@@ -1557,7 +1856,7 @@ fn wire_service_allocate[G: send, H: shareable + inert + send](
                         at,
                         now,
                         checked,
-                    )?,
+                    ),
                     OrderedCall(
                         stream,
                         take pending,
@@ -1573,11 +1872,34 @@ fn wire_service_allocate[G: send, H: shareable + inert + send](
                         at,
                         now,
                         checked,
-                    )?,
-
+                    ),
+                    StreamRawCall(take pending) => {
+                        let bufs = replace(mut s.calls.bufs, list.new())
+                        let res = wire_plan_call_raw(mut s, r, take pending, bufs, now)
+                        s.calls.bufs = take bufs
+                        take res
+                    },
+                    LocalRawCall(
+                        take pending,
+                    ) => wire_plan_local_raw(s, r, take pending, s.calls.bufs, now),
+                    OrderedRawCall(
+                        take pending,
+                    ) => wire_plan_ordered_raw(s, r, take pending, s.calls.bufs, now, checked),
+                }
+                let planned = match take planned_res {
+                    Ok(take ok) => take ok,
+                    Error(code) => {
+                        if !list.is_empty(s.calls.bufs) {
+                            s.calls.bufs = list.new()
+                        }
+                        return Error(code)
+                    },
                 }
                 if count == 1u64 {
                     if let PlanRefusal(..) = planned {
+                        if !list.is_empty(s.calls.bufs) {
+                            s.calls.bufs = list.new()
+                        }
                         return Ok(take planned)
                     }
                 }
@@ -1585,6 +1907,13 @@ fn wire_service_allocate[G: send, H: shareable + inert + send](
                     needs_owner = true
                 }
                 list.push(mut plans, take planned)
+            }
+            if needs_owner && !list.is_empty(s.calls.bufs) {
+                let bufs = replace(mut s.calls.bufs, list.new())
+                for i in 0 .. list.len(plans) {
+                    let p = replace(mut plans[i], ResumeReset)
+                    plans[i] = materialize_raw_plan(s.budget, take p, bufs)
+                }
             }
             Ok(PlannedCalls(take plans, needs_owner))
         },
@@ -1898,6 +2227,244 @@ fn wire_step_input[G: send](
     Ok(())
 }
 
+fn materialize_raw_plan(
+    budget: u64,
+    take plan: ServicePlan,
+    bufs: List[Arc[Bytes]],
+) -> ServicePlan {
+    if let PlannedOrderedRaw(..) = view plan {
+        let PlannedOrderedRaw(
+            RawPlannedOrdered(
+                handle,
+                position,
+                recovered,
+                caller: take caller,
+                buf,
+                key,
+                arg,
+                ordinal,
+                maximum,
+                deadline,
+                refusal: take why,
+            ),
+        ) = take plan else {
+            fail("unreachable")
+        }
+        let owned_key = clone(wire_span_slice(bufs, buf, key))
+        let owned_arg = clone(wire_span_slice(bufs, buf, arg))
+        let op = match recovered {
+            Some((stream, verified)) => {
+                let mut sent = owned_stream_send(
+                    store.StreamKey(caller: take caller, id: stream),
+                    budget,
+                    None,
+                    maximum,
+                    take owned_key,
+                    position,
+                    take owned_arg,
+                    deadline,
+                    verified,
+                )
+                sent.ordinal = ordinal
+                QueueCall(take sent)
+            },
+            None => {
+                let mut sent = owned_local_send(
+                    take caller,
+                    None,
+                    maximum,
+                    take owned_key,
+                    take owned_arg,
+                    deadline,
+                )
+                sent.ordinal = ordinal
+                QueueLocal(position, take sent)
+            },
+        }
+        return PlannedOrdered(handle, take op, take why)
+    }
+    if let PlannedLocalRaw(..) = view plan {
+        let PlannedLocalRaw(
+            RawPlannedLocal(
+                id,
+                caller: take caller,
+                key: take key,
+                ordinal,
+                buf,
+                arg,
+                deadline,
+                at,
+            ),
+        ) = take plan else {
+            fail("unreachable")
+        }
+        return PlannedLocal(
+            id,
+            take caller,
+            take key,
+            ordinal,
+            clone(wire_span_slice(bufs, buf, arg)),
+            deadline,
+            at,
+        )
+    }
+    if let PlannedCallRaw(..) = view plan {
+        let PlannedCallRaw(
+            RawPlannedCall(
+                digest,
+                stream,
+                p,
+                caller: take caller,
+                key: take key,
+                ordinal,
+                buf,
+                arg,
+                deadline,
+                maximum,
+                at,
+            ),
+        ) = take plan else {
+            fail("unreachable")
+        }
+        let mut sent = owned_stream_send(
+            store.StreamKey(caller: take caller, id: stream),
+            budget,
+            None,
+            maximum,
+            take key,
+            p,
+            clone(wire_span_slice(bufs, buf, arg)),
+            deadline,
+            digest,
+        )
+        sent.ordinal = ordinal
+        return PlannedCall(take sent, stream, list.with_capacity(maximum), Durable, at)
+    }
+    take plan
+}
+
+fn wire_accept_raw_call[G: send](
+    mut s: WireSession[G],
+    mut work: WireWork,
+    take raw: RawCallBatch,
+    at: u64,
+) -> Result[(), u16] {
+    if let Open(..) = s.seat.handshake {} else {
+        return Error(1008u16)
+    }
+    let RawCallBatch(buf: take buf, items: take items, cursors: take cursors, ..) = take raw
+    wire_report_cursors(s, mut work, cursors)?
+    let buf_idx: u32 = int.narrow(list.len(s.calls.bufs))
+    let mut index = 0u64
+    for take item in items {
+        let Some(parts) = deque.get(work.state.requests.call_credits, index) else {
+            s.calls.pending = list.new()
+            return Error(1007u16)
+        }
+        index += 1u64
+        let arg_len: u64 = int.widen(item.arg.hi - item.arg.lo)
+        if int.widen(item.declared) != arg_len {
+            s.calls.pending = list.new()
+            return Error(1007u16)
+        }
+        match item.kind {
+            RawStream(stream, p) => {
+                list.push(
+                    mut s.calls.pending,
+                    StreamRawCall(RawStreamPending(
+                        digest: parts.digest,
+                        stream,
+                        p,
+                        wire_slot: item.slot,
+                        deadline: item.deadline_ms,
+                        buf: buf_idx,
+                        arg: item.arg,
+                        at,
+                    )),
+                )
+            },
+            RawLocal(id) => {
+                list.push(
+                    mut s.calls.pending,
+                    LocalRawCall(RawLocalPending(
+                        id,
+                        slot: item.slot,
+                        deadline_ms: item.deadline_ms,
+                        buf: buf_idx,
+                        arg: item.arg,
+                        at,
+                    )),
+                )
+            },
+            RawNumbered(handle, epoch, key, position) => {
+                let Some(queue) = map.get(work.state.retained.queue_handles, handle) else {
+                    s.calls.pending = list.new()
+                    return Error(1008u16)
+                }
+                if store.queue_owner_epoch(queue.owner) != store.QueueEpoch(n: epoch) {
+                    s.calls.pending = list.new()
+                    return Error(1008u16)
+                }
+                let Some(verified) = parts.digest else {
+                    s.calls.pending = list.new()
+                    return Error(1008u16)
+                }
+                list.push(
+                    mut s.calls.pending,
+                    OrderedRawCall(RawOrderedPending(
+                        stream: queue.stream,
+                        handle,
+                        epoch,
+                        position,
+                        slot: item.slot,
+                        deadline_ms: item.deadline_ms,
+                        buf: buf_idx,
+                        key,
+                        arg: item.arg,
+                        once: false,
+                        digest: Some(verified),
+                        at,
+                    )),
+                )
+            },
+            RawOnce(handle, epoch, key, position) => {
+                let Some(queue) = map.get(work.state.retained.queue_handles, handle) else {
+                    s.calls.pending = list.new()
+                    return Error(1008u16)
+                }
+                if store.queue_owner_epoch(queue.owner) != store.QueueEpoch(n: epoch) {
+                    s.calls.pending = list.new()
+                    return Error(1008u16)
+                }
+                if option.is_some(parts.digest) {
+                    s.calls.pending = list.new()
+                    return Error(1008u16)
+                }
+                list.push(
+                    mut s.calls.pending,
+                    OrderedRawCall(RawOrderedPending(
+                        stream: queue.stream,
+                        handle,
+                        epoch,
+                        position,
+                        slot: item.slot,
+                        deadline_ms: item.deadline_ms,
+                        buf: buf_idx,
+                        key,
+                        arg: item.arg,
+                        once: true,
+                        digest: None,
+                        at,
+                    )),
+                )
+            },
+        }
+    }
+    list.push(mut s.calls.bufs, take buf)
+    work.state.requests.plan_call = true
+    Ok(())
+}
+
 fn wire_owned_input[G: send](
     mut s: WireSession[G],
     mut work: WireWork,
@@ -1949,75 +2516,79 @@ fn wire_owned_input[G: send](
                 wire_begin_hello(s, mut work, take token)?
             },
             Call(take items, take cursors) => {
-                if let Open(..) = s.seat.handshake {} else {
-                    return Error(1008u16)
-                }
-                wire_report_cursors(s, mut work, cursors)?
-                let mut index = 0u64
-                for take start in items {
-                    let Some(parts) = deque.get(work.state.requests.call_credits, index) else {
-                        return Error(1007u16)
+                if let Some(take raw) = replace(mut work.state.requests.raw_call, None) {
+                    wire_accept_raw_call(mut s, mut work, take raw, at)?
+                } else {
+                    if let Open(..) = s.seat.handshake {} else {
+                        return Error(1008u16)
                     }
-                    index += 1u64
-                    match take start {
-                        StreamStart(length, take item) => {
-                            if int.widen(length) != list.len(item.arg) {
-                                return Error(1007u16)
-                            }
-                            let CallItem(
-                                stream,
-                                p,
-                                slot: wire_slot,
-                                deadline_ms,
-                                arg: take arg,
-                                ..,
-                            ) = take item
-                            list.push(
-                                mut s.calls.pending,
-                                StreamCall(WirePending(
-                                    digest: parts.digest,
+                    wire_report_cursors(s, mut work, cursors)?
+                    let mut index = 0u64
+                    for take start in items {
+                        let Some(parts) = deque.get(work.state.requests.call_credits, index) else {
+                            return Error(1007u16)
+                        }
+                        index += 1u64
+                        match take start {
+                            StreamStart(length, take item) => {
+                                if int.widen(length) != list.len(item.arg) {
+                                    return Error(1007u16)
+                                }
+                                let CallItem(
                                     stream,
                                     p,
-                                    wire_slot,
-                                    deadline: deadline_ms,
+                                    slot: wire_slot,
+                                    deadline_ms,
                                     arg: take arg,
-                                    at,
-                                )),
-                            )
-                        },
-                        LocalStart(length, take item) => {
-                            if int.widen(length) != list.len(item.arg) {
-                                return Error(1007u16)
-                            }
-                            list.push(mut s.calls.pending, LocalCall(take item, at))
-                        },
-                        NumberedStart(
-                            length,
-                            take item,
-                        ) => wire_accept_ordered(
-                            mut s,
-                            work,
-                            length,
-                            take item,
-                            false,
-                            parts.digest,
-                            at,
-                        )?,
-                        OnceStart(
-                            length,
-                            take item,
-                        ) => wire_accept_ordered(
-                            mut s,
-                            work,
-                            length,
-                            take item,
-                            true,
-                            parts.digest,
-                            at,
-                        )?,
+                                    ..,
+                                ) = take item
+                                list.push(
+                                    mut s.calls.pending,
+                                    StreamCall(WirePending(
+                                        digest: parts.digest,
+                                        stream,
+                                        p,
+                                        wire_slot,
+                                        deadline: deadline_ms,
+                                        arg: take arg,
+                                        at,
+                                    )),
+                                )
+                            },
+                            LocalStart(length, take item) => {
+                                if int.widen(length) != list.len(item.arg) {
+                                    return Error(1007u16)
+                                }
+                                list.push(mut s.calls.pending, LocalCall(take item, at))
+                            },
+                            NumberedStart(
+                                length,
+                                take item,
+                            ) => wire_accept_ordered(
+                                mut s,
+                                work,
+                                length,
+                                take item,
+                                false,
+                                parts.digest,
+                                at,
+                            )?,
+                            OnceStart(
+                                length,
+                                take item,
+                            ) => wire_accept_ordered(
+                                mut s,
+                                work,
+                                length,
+                                take item,
+                                true,
+                                parts.digest,
+                                at,
+                            )?,
+                        }
                     }
+                    work.state.requests.plan_call = true
                 }
-                work.state.requests.plan_call = true
             },
             // The owner plans each Subscribe against the shared Registry (ValidateSubscribe)
             // and steps the plan as WPrepared; a Subscribe never reaches the step.

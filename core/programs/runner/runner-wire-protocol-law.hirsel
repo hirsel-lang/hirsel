@@ -2102,3 +2102,491 @@ fn wire_pending_leases_keep_fifo_across_partial_drains() {
     }
     assert(wanted.n == 2u64 && window_want_eq(updated, want) && deque.is_empty(book.requests))
 }
+
+fn stalled_slab_encode_local(id: u64, value: u32) -> Bytes {
+    let codec: std.codec.Codec[Frame] = std.codec.of()
+    let mut raw: Bytes = list.new()
+    result
+        .unwrap(std.codec.encode(
+        codec,
+        mut raw,
+        Call(
+            [
+                inline_local(LocalItem(
+                    id,
+                    slot: 0u32,
+                    deadline_ms: 1000u32,
+                    arg: w3c_arg(value),
+                    trace: None,
+                )),
+            ],
+            list.new(),
+        ),
+    ))
+    list.fill(mut raw, digest_trailer_bytes(1u64), 0u8)
+    take raw
+}
+
+fn stalled_slab_collect_args(head_inbox: Inbox[ServeToHead]) -> List[(u64, Bytes)] {
+    let mut out: List[(u64, Bytes)] = list.new()
+    while let Ok(take msg) = conn.try_receive(head_inbox) {
+        if let CrossTurnBatch(turn) = take msg {
+            let n_runs = cross_run_count(turn)
+            let mut call_start = 0u64
+            for r in 0u64 .. n_runs {
+                let run = cross_run_at(turn, r)
+                for c in call_start .. run.end {
+                    list.push(mut out, (run.row_id, clone(turn_argument(turn, r, c))))
+                }
+                call_start = run.end
+            }
+        }
+    }
+    take out
+}
+
+fn stalled_slab_seat(
+    mut seats: SeatTable[u64, SessionTask[WireSession[()], ()]],
+    mut shared: WireShared[WireSession[()]],
+    id: u64,
+    key: Bytes,
+    ordinal: u64,
+    caller: Caller,
+    to_head: core.Client[ServeToHead],
+    to_pub: core.Client[CrossPubIn],
+    config: WireConfig,
+    window: operator.Window,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    pub_to: PublisherPost,
+    to: Sender[ServeInput],
+    out: Sender[FrontOut],
+    pool: std.wsock.PendingPool,
+) {
+    let no_bind: Option[BindGrant[()]] = None
+    let no_grants: Option[CallGrant[()]] = None
+    let mut service = wire_service_with_head(
+        random,
+        take no_bind,
+        take no_grants,
+        CrossHead(CrossHeadPort(
+            row_id: id,
+            to_head: conn.client(to_head),
+            to_pub: conn.client(to_pub),
+            has_wire_bind: false,
+            has_call_grants: false,
+            watch_bridge: None,
+        )),
+        clock,
+        tasks,
+        clone(config),
+        "stalled-slab",
+        arc.new(b"stalled-slab"),
+    )
+    service
+        .seat
+        .handshake = Open(
+        caller: arc.new(clone(caller)),
+        entries: [(arc.new(clone(key)), known_registered(ordinal))],
+    )
+    service.seat.reply_bounds = one_reply_bound(DEFAULT_REPLY_MAX)
+    service.me = Some(row_port(id, to))
+    service.publisher = Some(share_post(pub_to))
+    let pending = option.unwrap(result.unwrap(std.wsock.acquire(pool)))
+    let mut row = result
+        .unwrap(wire_row_open(
+        WireOwner(
+            source: std.net.LOCALHOST_V4,
+            credential: None,
+            timers: std.wsock.timers(config.socket, host.mono_ns(clock)),
+            pending: take pending,
+            service: box.new(take service),
+            publisher: share_post(pub_to),
+            config: clone(config),
+            reclaim_ns: window.reclaim_ns,
+            clock,
+            tasks,
+            managed: None,
+            port: front_row_port(id, channel.sender(out), 0u64),
+            to: row_port(id, to),
+            read_window: SESSION_OUTPUT_C,
+        ),
+        id,
+        false,
+        mut shared,
+    ))
+    row.transport.phase = TransportOpen
+    row.turn.opening.hello_at = None
+    row.work.state.retained.cross_unit = true
+    let sample = StreamTime(
+        queue_limits: (64u64, 16777216u64),
+        now_ms: 0u64,
+        retention_ms: 60000u64,
+        stream_max: 64u64,
+        caller_max: 64u64,
+        position: store.Position(
+            store: store.StoreId(hi: 0u64, lo: 1u64),
+            branch: 0u32,
+            version: 0u64,
+        ),
+    )
+    let credit_root = match view row.work.state.retained.window {
+        Some(window_root) => latest.handle(window_root),
+        None => fail("missing window"),
+    }
+    let (
+        take lease,
+        item_max,
+    ) = result
+        .unwrap(shared_join(
+        mut shared,
+        CreditOwner(state: take credit_root, wake: row_port(id, to)),
+        caller,
+        WindowWant(calls: 16u32, byte_count: 65536u64, head_bytes: 0u32),
+        one_reply_bound(DEFAULT_REPLY_MAX),
+        sample,
+    ))
+    row.work.state.retained.item_max = item_max
+    row.transport.window_lease = Some(take lease)
+    seat_store(
+        mut seats,
+        id,
+        SessionTask(phase: Seated(Some(id), Resident(box.new(take row)), false), retirement: None),
+    )
+}
+
+@test
+fn wire_stalled_call_releases_shared_receive_slab(
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+) -> Result[(), String] waits {
+    let mut r: Registry[(), W3cHandles] = registry()
+    result.unwrap(transact_unrecovered(mut r, w3c_put, 65536u64, DEFAULT_STEPS))
+    let entry = list.len(r.t.exported) - 1u64
+    let key = http_law_key(r.t.exported[entry])
+    let ordinal = option.unwrap(registered_ordinal(r, key))
+    let allocate = wire_allocator(take r, 65536u64)
+    let mut config = wire_defaults(8192u64, std.http_origin.native_origin())
+    config.socket.max_frame = 4096u64
+    config.n_pool = 2097152u64
+    let window = operator.call_window(operator.defaults())
+    let (to, _inbox): (Sender[ServeInput], Receiver[ServeInput]) = channel.new(64u64)
+    let (pub_to, _published) = publisher_channel(16u64, RowsOnly)
+    let (out, _wire): (Sender[FrontOut], Receiver[FrontOut]) = channel.new(64u64)
+    let (
+        to_head,
+        head_inbox,
+    ): (
+        core.Client[ServeToHead],
+        Inbox[ServeToHead],
+    ) = result.unwrap(conn.new(1u64, bytes 65536u64))
+    let (
+        to_pub,
+        _pub_inbox,
+    ): (core.Client[CrossPubIn], Inbox[CrossPubIn]) = result.unwrap(conn.new(4u64, bytes 16384u64))
+    let mut shared = result
+        .unwrap(wire_shared(
+        tasks,
+        clone(config),
+        clock,
+        config.n_pool,
+        16u64,
+        window,
+        to,
+        wire_ops(),
+        take allocate,
+    ))
+    let pool = result.unwrap(std.wsock.pending(config.socket))
+    let caller = store.Caller(issuer: 1u8, subject: b"slab-law")
+    let mut seats: SeatTable[u64, SessionTask[WireSession[()], ()]] = seat_table()
+    stalled_slab_seat(
+        mut seats,
+        mut shared,
+        1u64,
+        key,
+        ordinal,
+        caller,
+        to_head,
+        to_pub,
+        config,
+        window,
+        clock,
+        random,
+        tasks,
+        pub_to,
+        to,
+        out,
+        pool,
+    )
+    stalled_slab_seat(
+        mut seats,
+        mut shared,
+        2u64,
+        key,
+        ordinal,
+        caller,
+        to_head,
+        to_pub,
+        config,
+        window,
+        clock,
+        random,
+        tasks,
+        pub_to,
+        to,
+        out,
+        pool,
+    )
+    let (slab_to, slab_rx): (Sender[FrontSlab], Receiver[FrontSlab]) = channel.new(4u64)
+    let mut queues = ServeRowQueues(
+        recycle: Some(take slab_to),
+        pending_slabs: list.new(),
+        due: serve_deadlines(16u64),
+        wall_due: serve_deadlines(16u64),
+        effects: deque.new(),
+        ready: deque.new(),
+    )
+    let mut cross_outbox: Option[
+        ServeCrossOutbox,
+    ] = Some(new_serve_cross_outbox(tasks, to, conn.client(to_head), conn.client(to_pub), 65536u64))
+    let park_noop = fn(mut _row: WireRow[WireSession[()]]) -> () {
+        ()
+    }
+    let resume_noop = fn(mut _row: WireRow[WireSession[()]], take _saved: ()) {}
+    let deliver_and_step = scoped fn(
+        mut seats: SeatTable[u64, SessionTask[WireSession[()], ()]],
+        mut shared: WireShared[WireSession[()]],
+        mut queues: ServeRowQueues,
+        mut cross_outbox: Option[ServeCrossOutbox],
+        take rows: List[(u64, u64)],
+        take body: Bytes,
+    ) waits {
+        let backing: Option[Arc[Bytes]] = Some(arc.new(take body))
+        if let Some(shared_body) = view backing {
+            deliver_front_burst_shared(
+                mut seats,
+                mut shared,
+                mut queues.ready,
+                rows,
+                shared_body,
+                backing,
+            )
+        }
+        if let Some(take shared_body) = take backing {
+            list.push(mut queues.pending_slabs, (take rows, take shared_body))
+        }
+        step_ready_rows_mode(
+            (),
+            mut seats,
+            mut shared,
+            window,
+            clock,
+            tasks,
+            pub_to,
+            to,
+            config.socket,
+            16u64,
+            park_noop,
+            resume_noop,
+            mut queues,
+            mut cross_outbox,
+        )
+    }
+
+    // Scenario A: row 1 is deferred (not service-ready) beside busy row 2 in the same slab.
+    if let Seated(_, Resident(mut row1), _) = seats.rows[0].1.phase {
+        row1.transport.service_ready = false
+    } else {
+        return Error("row 1 missing")
+    }
+    let f_defer = stalled_slab_encode_local(101u64, 0x11111111u32)
+    let f_busy_a = stalled_slab_encode_local(201u64, 0x22222222u32)
+    let mut body_a: Bytes = list.new()
+    list.append(mut body_a, f_defer)
+    let end1_a = list.len(body_a)
+    list.append(mut body_a, f_busy_a)
+    let end2_a = list.len(body_a)
+    deliver_and_step(
+        mut seats,
+        mut shared,
+        mut queues,
+        mut cross_outbox,
+        [(1u64, end1_a), (2u64, end2_a)],
+        take body_a,
+    )
+    let Ok((_, _)) = channel.try_receive(slab_rx) else {
+        return Error("deferred stalled call pinned the shared receive slab")
+    }
+    let got_a = stalled_slab_collect_args(head_inbox)
+    if list.len(got_a) != 1u64 || got_a[0].0 != 2u64 || got_a[0].1 != w3c_arg(0x22222222u32) {
+        return Error("busy row 2 call missing or corrupted beside deferred row 1")
+    }
+    if let Seated(_, Resident(mut row1), _) = seats.rows[0].1.phase {
+        row1.transport.service_ready = true
+    } else {
+        return Error("row 1 not resident after defer")
+    }
+    deliver_row_event(mut seats, mut queues.ready, 1u64, wire_event(JoinReady))
+    step_ready_rows_mode(
+        (),
+        mut seats,
+        mut shared,
+        window,
+        clock,
+        tasks,
+        pub_to,
+        to,
+        config.socket,
+        16u64,
+        park_noop,
+        resume_noop,
+        mut queues,
+        mut cross_outbox,
+    )
+    let got_a_after = stalled_slab_collect_args(head_inbox)
+    if list.len(got_a_after) != 1u64
+        || got_a_after[0].0 != 1u64
+        || got_a_after[0].1 != w3c_arg(0x11111111u32) {
+        return Error("deferred row 1 call did not flush with exact bytes")
+    }
+
+    // Scenario B: Head backpressure stalls row 1 cross_posts across 4 consecutive bursts.
+    if let Some(mut outbox) = cross_outbox {
+        outbox.head_waiting = true
+    }
+    for round in 0u64 .. 4u64 {
+        let val: u32 = 0x33000000u32 + int.narrow(round)
+        let f_bp = stalled_slab_encode_local(300u64 + round, val)
+        let end_bp = list.len(f_bp)
+        deliver_and_step(
+            mut seats,
+            mut shared,
+            mut queues,
+            mut cross_outbox,
+            [(1u64, end_bp)],
+            take f_bp,
+        )
+        let Ok((_, _)) = channel.try_receive(slab_rx) else {
+            return Error("backpressured cross_posts pinned the shared receive slab")
+        }
+        if let Seated(_, Resident(row1), _) = seats.rows[0].1.phase {
+            if list.len(row1.work.state.requests.cross_bufs) != 0u64 {
+                return Error("backpressured row kept receive buffer arc in cross_bufs")
+            }
+        } else {
+            return Error("row 1 not resident under backpressure")
+        }
+    }
+    if let Some(mut outbox) = cross_outbox {
+        outbox.head_waiting = false
+    }
+    if let Seated(_, Resident(mut row1), _) = seats.rows[0].1.phase {
+        row1.turn.due.post_held = false
+    }
+    deque.push_back(mut queues.ready, 1u64)
+    step_ready_rows_mode(
+        (),
+        mut seats,
+        mut shared,
+        window,
+        clock,
+        tasks,
+        pub_to,
+        to,
+        config.socket,
+        16u64,
+        park_noop,
+        resume_noop,
+        mut queues,
+        mut cross_outbox,
+    )
+    let got_b = stalled_slab_collect_args(head_inbox)
+    if list.len(got_b) != 4u64 {
+        return Error("backpressured row 1 did not flush all 4 stalled calls")
+    }
+    for round in 0u64 .. 4u64 {
+        let expected = w3c_arg(0x33000000u32 + int.narrow(round))
+        if got_b[round].0 != 1u64 || got_b[round].1 != expected {
+            return Error("backpressured row 1 call payload corrupted after detach")
+        }
+    }
+
+    // Scenario C: row 1 sends a split Call (awaiting CallPiece) beside busy row 2 in the same slab.
+    let full_c = w3c_arg(0x44556677u32)
+    let codec: std.codec.Codec[Frame] = std.codec.of()
+    let mut f_split: Bytes = list.new()
+    result
+        .unwrap(std.codec.encode(
+        codec,
+        mut f_split,
+        Call(
+            [
+                LocalStart(
+                    4u32,
+                    LocalItem(
+                        id: 401u64,
+                        slot: 0u32,
+                        deadline_ms: 1000u32,
+                        arg: clone(list.slice(full_c, 0u64, 2u64)),
+                        trace: None,
+                    ),
+                ),
+            ],
+            list.new(),
+        ),
+    ))
+    list.fill(mut f_split, digest_trailer_bytes(1u64), 0u8)
+    let f_busy_c = stalled_slab_encode_local(202u64, 0x55555555u32)
+    let mut body_c: Bytes = list.new()
+    list.append(mut body_c, f_split)
+    let end1_c = list.len(body_c)
+    list.append(mut body_c, f_busy_c)
+    let end2_c = list.len(body_c)
+    deliver_and_step(
+        mut seats,
+        mut shared,
+        mut queues,
+        mut cross_outbox,
+        [(1u64, end1_c), (2u64, end2_c)],
+        take body_c,
+    )
+    let Ok((_, _)) = channel.try_receive(slab_rx) else {
+        return Error("split call awaiting CallPiece pinned the shared receive slab")
+    }
+    let got_c = stalled_slab_collect_args(head_inbox)
+    if list.len(got_c) != 1u64 || got_c[0].0 != 2u64 || got_c[0].1 != w3c_arg(0x55555555u32) {
+        return Error("busy row 2 call missing beside split row 1")
+    }
+    let mut f_piece: Bytes = list.new()
+    result
+        .unwrap(std.codec.encode(
+        codec,
+        mut f_piece,
+        CallPiece(5u64, 2u32, clone(list.slice(full_c, 2u64, 4u64))),
+    ))
+    let end_p = list.len(f_piece)
+    deliver_and_step(
+        mut seats,
+        mut shared,
+        mut queues,
+        mut cross_outbox,
+        [(1u64, end_p)],
+        take f_piece,
+    )
+    let Ok((_, _)) = channel.try_receive(slab_rx) else {
+        return Error("CallPiece turn did not recycle slab")
+    }
+    let got_c_after = stalled_slab_collect_args(head_inbox)
+    if list.len(got_c_after) != 1u64 || got_c_after[0].0 != 1u64 || got_c_after[0].1 != full_c {
+        return Error("reassembled split row 1 call did not flush with exact bytes")
+    }
+
+    if let Some(ServeCrossOutbox(waiter: take waiter, ..)) = replace(mut cross_outbox, None) {
+        let _ = task.cancel_join(take waiter)
+    }
+    let WireShared(relay: take active_relay, ..) = take shared
+    let _ = task.cancel_join(take active_relay)
+    Ok(())
+}

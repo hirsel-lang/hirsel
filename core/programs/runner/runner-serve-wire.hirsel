@@ -107,6 +107,13 @@ fn step_ready_rows_mode[C: send, S: send, M](
             mut cross_outbox,
         )
     }
+    while let Some((take rows, take shared_body)) = list.pop(mut queues.pending_slabs) {
+        if let Some(pool) = view queues.recycle {
+            if let Ok(take body) = arc.try_unwrap(take shared_body) {
+                offer_front_slab(pool, take rows, take body)
+            }
+        }
+    }
     // One place publish for the credit every row stepped this turn settled.
     shared_publish_settled(mut shared)
     if let Some(mut outbox) = cross_outbox {
@@ -169,6 +176,17 @@ fn deliver_front_burst[C: send, S: send](
     rows: List[(u64, u64)],
     body: Bytes,
 ) {
+    deliver_front_burst_shared(mut owners, mut shared, mut ready, rows, body, None)
+}
+
+fn deliver_front_burst_shared[C: send, S: send](
+    mut owners: SeatTable[u64, SessionTask[C, S]],
+    mut shared: WireShared[C],
+    mut ready: Deque[u64],
+    rows: List[(u64, u64)],
+    body: Bytes,
+    source: Option[Arc[Bytes]],
+) {
     let n = list.len(rows)
     let mut idx = 0u64
     let mut start = 0u64
@@ -191,9 +209,10 @@ fn deliver_front_burst[C: send, S: send](
                     if let Some(mut turn) = row.turn {
                         while idx < stop {
                             let end = rows[idx].1
+                            let base = start
                             let frame = list.slice(body, start, end)
                             start = end
-                            wire_row_message(
+                            wire_row_message_from(
                                 mut row.transport,
                                 mut turn.intake,
                                 row.work,
@@ -201,6 +220,8 @@ fn deliver_front_burst[C: send, S: send](
                                 mut shared,
                                 frame,
                                 None,
+                                source,
+                                base,
                             )
                             idx += 1u64
                         }
@@ -212,6 +233,7 @@ fn deliver_front_burst[C: send, S: send](
                 Resident(mut row) => {
                     while idx < stop {
                         let end = rows[idx].1
+                        let base = start
                         let frame = list.slice(body, start, end)
                         start = end
                         let relay_to: Option[
@@ -220,7 +242,7 @@ fn deliver_front_burst[C: send, S: send](
                             Some(relay) => Some(channel.sender(relay.to)),
                             None => None,
                         }
-                        wire_row_message(
+                        wire_row_message_from(
                             mut row.transport,
                             mut row.turn.intake,
                             row.work.state.retained,
@@ -228,6 +250,8 @@ fn deliver_front_burst[C: send, S: send](
                             mut shared,
                             frame,
                             None,
+                            source,
+                            base,
                         )
                         idx += 1u64
                     }
@@ -496,6 +520,7 @@ fn serve_rows_cross[C: send, S: send](
                             | runner.BellRoom(..)
                             | runner.RoomPassDone
                             | runner.Input(..)
+                            | runner.InputRaw(..)
                             | runner.FromRunner(..)
                             | runner.HelloBound(..)
                             | runner.ReaderEvent(..)
@@ -673,16 +698,58 @@ fn serve_rows_cross[C: send, S: send](
                             None,
                         )
                     }
+                    if let Some(pool) = view queues.recycle {
+                        offer_front_slab(pool, take rows, take body)
+                    }
+                } else if burst_has_call(rows, body) {
+                    let backing: Option[Arc[Bytes]] = Some(arc.new(take body))
+                    if let Some(shared_body) = view backing {
+                        deliver_front_burst_shared(
+                            mut owners,
+                            mut shared,
+                            mut queues.ready,
+                            rows,
+                            shared_body,
+                            backing,
+                        )
+                    }
+                    if option.is_some(queues.recycle) {
+                        if let Some(take shared_body) = take backing {
+                            list.push(mut queues.pending_slabs, (take rows, take shared_body))
+                        }
+                    }
                 } else {
                     deliver_front_burst(mut owners, mut shared, mut queues.ready, rows, body)
-                }
-                if let Some(pool) = view queues.recycle {
-                    offer_front_slab(pool, take rows, take body)
+                    if let Some(pool) = view queues.recycle {
+                        offer_front_slab(pool, take rows, take body)
+                    }
                 }
                 Ok(RowDone)
             },
             FrontMessage(id, take whole, take digests) => {
-                deliver_front_message(mut owners, mut shared, mut queues.ready, id, whole, digests)
+                if list.len(whole) >= 4u64 && list.word_le(whole, 0u64) == 1u32 {
+                    let backing: Option[Arc[Bytes]] = Some(arc.new(take whole))
+                    if let Some(shared_whole) = view backing {
+                        deliver_front_message_from(
+                            mut owners,
+                            mut shared,
+                            mut queues.ready,
+                            id,
+                            shared_whole,
+                            digests,
+                            backing,
+                        )
+                    }
+                } else {
+                    deliver_front_message(
+                        mut owners,
+                        mut shared,
+                        mut queues.ready,
+                        id,
+                        whole,
+                        digests,
+                    )
+                }
                 Ok(RowDone)
             },
             FrontControl(id, kind, take payload) => {
@@ -1488,8 +1555,8 @@ fn wire_post_local[G: send](
                     activation: None,
                 ),
                 caller: take caller,
-                key: take key,
-                arg: take arg,
+                key: WireOwned(take key),
+                arg: WireOwned(take arg),
             ),
         )
         return Ok(())
@@ -1531,6 +1598,58 @@ fn wire_post_local[G: send](
     )
     map.insert(mut s.calls.local_inflight, id, take owner_credit)
     list.push(mut work.state.requests.posts, LocalRequested(take req))
+    Ok(())
+}
+
+fn wire_post_local_raw[G: send](
+    mut s: WireSession[G],
+    mut work: WireWork,
+    take raw: RawPlannedLocal,
+    buf_base: u32,
+) -> Result[(), u16] {
+    let RawPlannedLocal(
+        id,
+        caller: take caller,
+        key: take key,
+        ordinal,
+        buf,
+        arg,
+        deadline,
+        at,
+    ) = take raw
+    if map.contains(s.calls.local_inflight, id) {
+        return Error(1008u16)
+    }
+    if wire_admission_closed(work, s.origin.clock) {
+        return wire_local_reply(mut s, mut work, id, Refused(Overloaded))
+    }
+    let (take owner_credit, take head_credit) = wire_split_credit(mut work)
+    let send_id = match view head_credit {
+        Some(c) => c.sequence,
+        None => id,
+    }
+    if let Some(take hc) = take head_credit {
+        map.insert(mut s.calls.local_head_credits, id, take hc)
+    }
+    map.insert(mut s.calls.local_inflight, id, take owner_credit)
+    list.push(
+        mut work.state.requests.cross_posts,
+        CrossHeadItem(
+            call: CrossCall(
+                send_id,
+                dispatch_ns: at,
+                position: id,
+                recovered: None,
+                deadline,
+                ordinal,
+                ordered: None,
+                activation: None,
+            ),
+            caller: take caller,
+            key: WireOwned(take key),
+            arg: WireRef(buf_base + buf, arg),
+        ),
+    )
     Ok(())
 }
 
@@ -1700,12 +1819,16 @@ fn wire_park_service[G: send](mut row: WireRow[WireSession[G]]) -> Option[Parked
     let mut calls = take active_calls
     let has_pending = deque.len(calls.launches) != 0u64
         || list.len(calls.pending) != 0u64
+        || list.len(calls.bufs) != 0u64
         || map.len(calls.held) != 0u64
         || map.len(calls.local_inflight) != 0u64
         || map.len(calls.stream_head_credits) != 0u64
         || map.len(calls.local_head_credits) != 0u64
         || calls.refusals != 0u64
     let pending = if has_pending {
+        if list.len(calls.bufs) == 0u64 {
+            calls.bufs = list.new()
+        }
         if map.len(calls.held) == 0u64 {
             calls.held = map.new()
         }

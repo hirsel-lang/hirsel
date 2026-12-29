@@ -268,6 +268,7 @@ fn wire_mail_held_when_full(event: WireEvent) -> bool noalloc {
             | runner.BellRoom(..)
             | runner.RoomPassDone
             | runner.Input(..)
+            | runner.InputRaw(..)
             | runner.FromRunner(Notice(e: runner.Updated(..) | runner.Expired(..)))
             | runner.HelloBound(..)
             | runner.ReaderEvent(..)
@@ -425,6 +426,7 @@ fn wire_nudge(staged: WireEvent) -> Option[WireNudge] noalloc {
             | runner.BellRoom(..)
             | runner.RoomPassDone
             | runner.Input(..)
+            | runner.InputRaw(..)
             | runner.FromRunner(..)
             | runner.HelloBound(..)
             | runner.ReaderEvent(..)
@@ -669,6 +671,7 @@ type WireInput: send =
     | BellRoom(RoomBell)
     | RoomPassDone
     | Input(Frame, u64, Deque[CreditParts], Option[WireScratch])
+    | InputRaw(RawCallBatch, u64, Deque[CreditParts], Option[WireScratch])
     | FromRunner(Notice)
     | HelloBound(Result[LiveBinding, BindRefusal], Option[StreamTime])
     | ReaderEvent(Box[ReaderWireEvent])
@@ -706,6 +709,7 @@ type WirePacket: send =
     IncompleteEnded(Box[ArgumentFailure])
     | Fragment
     | Decoded(Frame, u64, Deque[CreditParts], Option[WireScratch])
+    | DecodedRaw(RawCallBatch, u64, Deque[CreditParts], Option[WireScratch])
     | Pinged(Box[std.websocket.Control])
     | Ponged
     | PeerClosed(Box[std.websocket.Control])
@@ -942,6 +946,7 @@ type ServiceAllocationJob[C: send]: send {
 
 type WireCallInput: send =
     BatchInput(Frame, u64, Deque[CreditParts])
+    | BatchInputRaw(RawCallBatch, u64, Deque[CreditParts])
     // The plans a call frame has left, the next one last.
     | BatchPlans(List[ServicePlan])
 
@@ -1006,6 +1011,30 @@ fn wire_apply_call_input[C: send](
             }
             take planned
         },
+        BatchInputRaw(take raw, at, take parts) => {
+            work.state.requests.call_credits = take parts
+            work.state.requests.raw_call = Some(take raw)
+            let immediate = apply_input(
+                mut service,
+                mut work,
+                WClient(Call(list.new(), list.new()), at),
+            )
+            work.state.requests.raw_call = None
+            let immediate = immediate?
+            if !work.state.requests.plan_call {
+                return Ok((take immediate, None))
+            }
+            work.state.requests.plan_call = false
+            let mut planned = allocate(mut service, PlanCall)?
+            if let PlanRefusal(..) = planned {
+                let popped = deque.pop_front(mut work.state.requests.call_credits)
+                work.state.requests.active_credit = popped
+            }
+            if let PlannedCalls(mut plans, true) = planned {
+                list.reverse(mut plans)
+            }
+            take planned
+        },
         BatchPlans(take pending) => PlannedCalls(take pending, true),
     }
     let (take pooled, take owner) = if let PlannedCalls(_, true) = view plan {
@@ -1033,8 +1062,11 @@ fn wire_apply_call_input[C: send](
                             _,
                         )
                         | runner.PlannedOrdered(..)
+                        | runner.PlannedOrderedRaw(..)
                         | runner.PlannedCalls(..)
                         | runner.PlannedLocal(..)
+                        | runner.PlannedLocalRaw(..)
+                        | runner.PlannedCallRaw(..)
                         | runner.LocalRefusal(..)
                         | runner.PlannedUpdate(..)
                         | runner.PlannedSubscribe(..)
@@ -1467,6 +1499,38 @@ fn wire_message_with_limits(
     calls_max: u32,
     wants_max: u64,
 ) -> Result[Option[WirePacket], std.wsock.Error] {
+    wire_message_core(
+        payload,
+        trailer,
+        None,
+        0u64,
+        frame_max,
+        at,
+        clock,
+        epoch,
+        return_to,
+        take scratch,
+        mut ledger,
+        calls_max,
+        wants_max,
+    )
+}
+
+fn wire_message_core(
+    payload: Bytes,
+    trailer: Bytes,
+    source: Option[Arc[Bytes]],
+    base: u64,
+    frame_max: u64,
+    at: u64,
+    clock: Clock,
+    epoch: ConnectionEpoch,
+    return_to: Sender[CreditRelease],
+    take scratch: Option[WireScratch],
+    mut ledger: PlaceCredit,
+    calls_max: u32,
+    wants_max: u64,
+) -> Result[Option[WirePacket], std.wsock.Error] {
     let peer_i = seat_position(ledger.peers, epoch)
     let remaining = match peer_i {
         Some(
@@ -1478,6 +1542,60 @@ fn wire_message_with_limits(
             ledger.peers.rows[idx].1.window.arrived,
         ),
         None | Some(..) => NO_CREDIT,
+    }
+    if let Some(buf) = view source {
+        if list.len(payload) >= 4u64
+            && list.word_le(payload, 0u64) == 1u32
+            && base + list.len(payload) <= int.widen(int.U32_MAX) {
+            let (
+                cost,
+                first,
+            ) = wire_scan_call_with_limits(payload, remaining, frame_max, calls_max, wants_max)
+                ?=> |code| Protocol(code)
+            let raw = wire_read_call_raw(buf, base, payload, cost.calls, first)
+                ?=> |code| Protocol(code)
+            let Some(idx) = peer_i else {
+                return Error(Protocol(1008u16))
+            }
+            let n = list.len(raw.items)
+            if list.len(trailer) != digest_trailer_bytes(n) {
+                return Error(Protocol(1007u16))
+            }
+            let mut sequence = ledger.peers.rows[idx].1.window.arrived.calls
+            if !credit_arrived_at(mut ledger, idx, epoch, cost) {
+                return Error(Protocol(1008u16))
+            }
+            credit_floor_arrived_at(mut ledger, idx, epoch, at)
+            let mut funded: Deque[CreditParts] = deque.with_capacity(n)
+            for i in 0 .. n {
+                let digest = if trailer[n * 32u64 + i / 8u64]
+                    & (1u8 << (int.truncate(i % 8u64) : u8))
+                    != 0u8 {
+                    store.read_request_digest(trailer, i * 32u64)
+                } else {
+                    None
+                }
+                let (declared, initial, slot, metadata) = raw_start_lengths(raw.items[i])
+                let item_cost = if n == 1u64 {
+                    cost.byte_count
+                } else {
+                    start_charge(declared, initial, metadata, frame_max) ?=> |code| Protocol(code)
+                }
+                deque.push_back(
+                    mut funded,
+                    credit_parts(
+                        return_to,
+                        epoch,
+                        sequence,
+                        item_cost,
+                        credit_price_slot_at(mut ledger, idx, slot),
+                        digest,
+                    ),
+                )
+                sequence += 1u64
+            }
+            return Ok(Some(DecodedRaw(take raw, at, take funded, take scratch)))
+        }
     }
     match wire_decode_with_limits(payload, remaining, frame_max, calls_max, wants_max) {
         Ok((take frame, charge)) => {
@@ -1740,6 +1858,44 @@ fn assemble_starts(
     Ok(Some(Decoded(Call(take ready, take cursors), arrival, take funded, take backing)))
 }
 
+fn assemble_starts_raw(
+    handles: Map[u64, WireQueueHandle],
+    mut pending: Map[u64, HeldArgument],
+    maximum: u64,
+    argument_max: u64,
+    take raw: RawCallBatch,
+    arrival: u64,
+    take parts: Deque[CreditParts],
+    take backing: Option[WireScratch],
+) -> Result[Option[WirePacket], u16] {
+    let mut split = 0u64
+    for index in 0 .. list.len(raw.items) {
+        let Some(part) = deque.get(parts, index) else {
+            return Error(1007u16)
+        }
+        let (length, initial, _, _) = raw_start_lengths(raw.items[index])
+        if int.widen(part.owner.byte_count) > maximum || int.widen(length) > argument_max {
+            return Error(1008u16)
+        }
+        if int.widen(length) != initial {
+            split += 1u64
+        }
+    }
+    if split == 0u64 {
+        return Ok(Some(DecodedRaw(take raw, arrival, take parts, take backing)))
+    }
+    assemble_starts(
+        handles,
+        mut pending,
+        maximum,
+        argument_max,
+        raw_call_batch_to_frame(take raw),
+        arrival,
+        take parts,
+        take backing,
+    )
+}
+
 fn assemble_piece(
     mut draining: Map[CallSeq, (u32, u32)],
     mut pending: Map[CallSeq, HeldArgument],
@@ -1817,6 +1973,34 @@ fn shared_message[C: send](
     handles: Map[u64, WireQueueHandle],
     item_max: u64,
 ) -> Result[Option[WirePacket], std.wsock.Error] {
+    shared_message_from(
+        mut shared,
+        message,
+        separate,
+        None,
+        0u64,
+        at,
+        epoch,
+        mut arguments,
+        mut draining,
+        handles,
+        item_max,
+    )
+}
+
+fn shared_message_from[C: send](
+    mut shared: WireShared[C],
+    message: Bytes,
+    separate: Option[Bytes],
+    source: Option[Arc[Bytes]],
+    base: u64,
+    at: u64,
+    epoch: ConnectionEpoch,
+    mut arguments: Map[u64, HeldArgument],
+    mut draining: Map[u64, (u32, u32)],
+    handles: Map[u64, WireQueueHandle],
+    item_max: u64,
+) -> Result[Option[WirePacket], std.wsock.Error] {
     let end = if option.is_some(separate) {
         list.len(message)
     } else {
@@ -1850,9 +2034,11 @@ fn shared_message[C: send](
     ) {
         Ok(
             take scratch,
-        ) => wire_message_with_limits(
+        ) => wire_message_core(
             payload,
             trailer,
+            source,
+            base,
             shared.frame_max,
             at,
             shared.clock,
@@ -1879,6 +2065,23 @@ fn shared_message[C: send](
                 item_max,
                 shared.limits.budget,
                 take frame,
+                arrival,
+                take parts,
+                take backing,
+            )
+                ?=> |code| Protocol(code),
+        )
+    } else if let Ok(Some(DecodedRaw(..))) = view parsed {
+        let Ok(Some(DecodedRaw(take raw, arrival, take parts, take backing))) = take parsed else {
+            fail("unreachable")
+        }
+        Ok(
+            assemble_starts_raw(
+                handles,
+                mut arguments,
+                item_max,
+                shared.limits.budget,
+                take raw,
                 arrival,
                 take parts,
                 take backing,
@@ -2178,7 +2381,7 @@ fn wire_isolated_call[C: send](
     take job: Box[WireCallSlot[C]],
 ) -> Option[(Box[WireCallSlot[C]], Option[Box[WireTasks]])] {
     let mut largest = 0u64
-    if let Some(BatchInput(_, _, parts)) = view job.input {
+    if let Some(BatchInput(_, _, parts)) | Some(BatchInputRaw(_, _, parts)) = view job.input {
         for i in 0u64 .. deque.len(parts) {
             let item = option.unwrap(deque.get(parts, i))
             largest = order.max(largest, int.widen(item.owner.byte_count))
