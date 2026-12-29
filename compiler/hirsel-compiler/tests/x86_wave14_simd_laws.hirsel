@@ -161,3 +161,126 @@ fn x86_wave14_wide_loops_admit_bit_count_and_emit_256_bit_vmovmskpd() {
     }
     assert(got == want)
 }
+
+fn wave14_rt_stub(id: u32) -> member.Member {
+    let mut rt = runtime_drop()
+    rt.header.origin = member.Runtime(id)
+    rt.defs[0].symbol = member.Runtime(id)
+    rt
+}
+
+fn encoded_fma_body(b: ir.Body) -> (member.Member, member.Member) {
+    let Ok((take p, _, take live)) = direct.native_selection(b) else {
+        fail("vector selection")
+    }
+    assert(direct_check.native_plan(b, p) == Ok(()))
+    let m = result.unwrap(x86_64.encode_target(b, live, clone(p), 0, false))
+    assert(
+        direct_check.references(
+            [clone(m), wave14_rt_stub(direct.F64_MUL_ADD), wave14_rt_stub(direct.F32_MUL_ADD)],
+            0,
+        )
+            == Ok(()),
+    )
+    assert(x86_needs(m) == 0)
+    (m, result.unwrap(x86_64.encode_closed(b, live, take p, 0)))
+}
+
+@test
+fn x86_wave14_wide_loops_widen_f64_and_f32_fma() {
+    // 1. x64-avx2-f64-fma shape: 4-lane f64 mul_add widens to 256-bit vfmadd213pd (with
+    //    folded memory addend), baseline probes FMA_PROBE cleanly, and closed stays pure SSE2.
+    let f64_loop =
+        #|fn f(mut x: List[f64], n: u64) -> u64 noalloc {
+        #|    let minus: Simd[f64, 4] = simd.splat(-1.0)
+        #|    for k in 0u64 .. n {
+        #|        let j = (k & 127) * 4
+        #|        let a: Simd[f64, 4] = list.lanes(x, j)
+        #|        let b: Simd[f64, 4] = list.lanes(x, j + 512)
+        #|        list.set_lanes(mut x, j, simd.mul_add(a, minus, b))
+        #|    }
+        #|    float.to_bits64(x[0])
+        #|}
+        #|
+    let b64 = compiled_packed_body(f64_loop)
+    let (base64, closed64) = encoded_fma_body(b64)
+    assert(list.is_empty(ymm_opcodes(closed64)))
+    assert(
+        wave13_vex(base64, 2, 0xA8, true, true) + wave13_vex(base64, 2, 0xA8, true, false) >= 1,
+        "baseline f64 FMA loop must emit 256-bit vfmadd213pd behind AVX2+FMA probes",
+    )
+    let v3_64 = encoded_v3(b64)
+    assert(
+        wave13_vex(v3_64, 2, 0xA8, true, true) + wave13_vex(v3_64, 2, 0xA8, true, false) >= 1,
+        "v3 f64 FMA loop must emit 256-bit vfmadd213pd",
+    )
+    // 2. 8-lane f32 mul_add widens to 256-bit vfmadd213ps.
+    let f32_loop =
+        #|fn f(mut x: List[f32], n: u64) -> u64 noalloc {
+        #|    let scale: Simd[f32, 8] = simd.splat(1.25f32)
+        #|    for k in 0u64 .. n {
+        #|        let j = (k & 63) * 8
+        #|        let a: Simd[f32, 8] = list.lanes(x, j)
+        #|        let b: Simd[f32, 8] = list.lanes(x, j + 512)
+        #|        list.set_lanes(mut x, j, simd.mul_add(a, scale, b))
+        #|    }
+        #|    int.widen(float.to_bits32(x[0]))
+        #|}
+        #|
+    let b32 = compiled_packed_body(f32_loop)
+    let (_, closed32) = encoded_fma_body(b32)
+    assert(list.is_empty(ymm_opcodes(closed32)))
+    let v3_32 = encoded_v3(b32)
+    assert(
+        wave13_vex(v3_32, 2, 0xA8, true, true) + wave13_vex(v3_32, 2, 0xA8, true, false) >= 1,
+        "v3 f32 FMA loop must emit 256-bit vfmadd213ps",
+    )
+    // 3. Carried accumulators where d == c with shared live multiplicands (tests ymm0 scratch
+    //    path) plus self-aliased mul_add(a, a, a).
+    let acc_loop =
+        #|fn f(xs: List[f64], n: u64) -> Simd[f64, 4] noalloc {
+        #|    let mut acc0: Simd[f64, 4] = simd.splat(0.0)
+        #|    let mut acc1: Simd[f64, 4] = simd.splat(1.0)
+        #|    for k in 0u64 .. n {
+        #|        let j = (k & 63) * 4
+        #|        let a: Simd[f64, 4] = list.lanes(xs, j)
+        #|        let b: Simd[f64, 4] = list.lanes(xs, j + 256)
+        #|        acc0 = simd.mul_add(a, b, acc0)
+        #|        acc1 = simd.mul_add(b, a, acc1)
+        #|        acc0 = simd.mul_add(acc0, acc0, acc0)
+        #|    }
+        #|    simd.add(acc0, acc1)
+        #|}
+        #|
+    let bacc = compiled_packed_body(acc_loop)
+    let (base_acc, closed_acc) = encoded_fma_body(bacc)
+    assert(list.is_empty(ymm_opcodes(closed_acc)))
+    assert(wave13_vex(base_acc, 2, 0xA8, true, false) >= 3)
+    let v3_acc = encoded_v3(bacc)
+    assert(wave13_vex(v3_acc, 2, 0xA8, true, false) >= 3)
+    // 4. Runtime single-rounding FMA oracle (catches unfused mul+add rounding bugs and NaNs).
+    let p_hi = float.from_bits64(0x3ff0000000000001)
+    let p_lo = float.from_bits64(0x3fefffffffffffff)
+    let mut xs: List[f64] = list.filled(16, 0.0)
+    let mut ys: List[f64] = list.filled(16, 0.0)
+    for i in 0u64 .. 4 {
+        xs[i] = p_hi
+        ys[i] = p_lo
+    }
+    let mut c0: Simd[f64, 4] = simd.splat(-1.0)
+    let mut c1: Simd[f64, 4] = simd.splat(0.5)
+    for _ in 0u64 .. 2 {
+        let a: Simd[f64, 4] = list.lanes(xs, 0)
+        let b: Simd[f64, 4] = list.lanes(ys, 0)
+        c0 = simd.mul_add(a, b, c0)
+        c1 = simd.mul_add(b, a, c1)
+    }
+    let mut out64: Inline[f64, 4] = [0.0; 4]
+    inline.set_lanes(mut out64, 0, c0)
+    let mut exp: f64 = -1.0
+    for _ in 0u64 .. 2 {
+        exp = float.mul_add(p_hi, p_lo, exp)
+    }
+    assert(float.to_bits64(out64[0]) == float.to_bits64(exp))
+    assert(float.to_bits64(out64[3]) == float.to_bits64(exp))
+}
