@@ -1,0 +1,315 @@
+fn perf_ctl(d: Dir, dir: Option[String], command: String) -> Result[(), String] waits {
+    let Some(at) = dir else {
+        return Ok(())
+    }
+    let mut ctl = std.file.open(d, "\(at)/perf.ctl", Write) ?=> |_| "cannot open perf.ctl"
+    std.file.write_all(mut ctl, string.as_bytes(command)) ?=> |_| "cannot write perf.ctl"
+    std.file.close(take ctl) ?=> |_| "cannot close perf.ctl"
+    let mut ack = std.file.open(d, "\(at)/perf.ack", Read) ?=> |_| "cannot open perf.ack"
+    let mut got: Bytes = list.with_capacity(5)
+    while list.len(got) < 5 limit 5 {
+        let n = std.file.read_into(mut ack, mut got) ?=> |_| "cannot read perf.ack"
+        if n == 0 {
+            return Error("perf.ack closed")
+        }
+    }
+    std.file.close(take ack) ?=> |_| "cannot close perf.ack"
+    if got != b"ack\n\x00" {
+        return Error("perf did not acknowledge")
+    }
+    Ok(())
+}
+
+fn counted(d: Dir, argv: Args, at: u64) -> Option[String] waits {
+    let Some(dir) = args.get(argv, at) else {
+        return None
+    }
+    if result.is_ok(std.dir.stat(d, "\(dir)/perf.ctl")) {
+        Some(clone(dir))
+    } else {
+        None
+    }
+}
+
+const SEED: u64 = 0x4b45434b
+
+const MESSAGES: u64 = 65536
+
+const STREAMS: u64 = 256
+
+const STATES: u64 = 1024
+
+const CALLS: u64 = 262144
+
+const LONG: u64 = 67108864
+
+const VARIANTS: Inline[public_crypto.keccak.Variant, 4] = [Keccak256, Keccak512, Sha3_256, Sha3_512]
+
+// The byte range of one message, and the range of its slice lengths in `cuts`.
+type Span: plain {
+    from: u64,
+    to: u64,
+    first: u64,
+    last: u64
+}
+
+type Messages {
+    data: Bytes,
+    spans: List[Span],
+    cuts: List[u64]
+}
+
+fn word(data: Bytes, mut at: u64) -> Result[u64, String] {
+    if list.len(data) - at < 4 {
+        return Error("short word")
+    }
+    let value: u32 = list.word_le(data, at)
+    at += 4
+    Ok(int.widen(value))
+}
+
+fn parse(take data: Bytes, cut: bool) -> Result[Messages, String] {
+    let mut spans: List[Span] = []
+    let mut cuts: List[u64] = []
+    let mut at = 0u64
+    while at < list.len(data) {
+        let size = word(data, mut at)?
+        let count = if cut {
+            word(data, mut at)?
+        } else {
+            0
+        }
+        let first = list.len(cuts)
+        let mut sum = 0u64
+        for _ in 0u64 .. count {
+            let n = word(data, mut at)?
+            sum += n
+            list.push(mut cuts, n)
+        }
+        if cut && sum != size {
+            return Error("slices do not cover the message")
+        }
+        if list.len(data) - at < size {
+            return Error("short message")
+        }
+        list.push(mut spans, Span(from: at, to: at + size, first: first, last: first + count))
+        at += size
+    }
+    Ok(Messages(data: take data, spans: take spans, cuts: take cuts))
+}
+
+fn read(d: Dir, path: String) -> Result[Bytes, String] waits {
+    let mut data: Bytes = []
+    std.file.read(d, mut data, path) ?=> |_| "cannot read \(path)"
+    Ok(take data)
+}
+
+fn load(d: Dir, path: String, cut: bool, want: u64) -> Result[Messages, String] waits {
+    let messages = parse(read(d, path)?, cut)?
+    if list.len(messages.spans) != want {
+        return Error("wrong number of messages in \(path)")
+    }
+    Ok(take messages)
+}
+
+fn next(mut state: u64) -> u64 noalloc {
+    state = int.wrapping_add(state, 0x9e3779b97f4a7c15)
+    let mut z = state
+    z = int.wrapping_mul(z ^ (z >> 30), 0xbf58476d1ce4e5b9)
+    z = int.wrapping_mul(z ^ (z >> 27), 0x94d049bb133111eb)
+    z ^ (z >> 31)
+}
+
+fn long_buffer() -> Bytes {
+    let mut state = SEED + 2
+    let mut data: Bytes = list.with_capacity(LONG)
+    for _ in 0u64 .. LONG / 8 {
+        list.put_word_le(mut data, next(mut state))
+    }
+    data
+}
+
+fn put(mut out: Bytes, s: public_crypto.keccak.Sponge) {
+    let digest = public_crypto.keccak.finish(s)
+    list.append(mut out, list.slice(inline.as_list(digest), 0, public_crypto.keccak.width(s)))
+}
+
+fn whole(mut out: Bytes, v: public_crypto.keccak.Variant, message: Bytes) {
+    let mut s = public_crypto.keccak.start(v)
+    public_crypto.keccak.update(mut s, message)
+    put(mut out, s)
+}
+
+fn sliced(mut out: Bytes, v: public_crypto.keccak.Variant, m: Messages, span: Span) {
+    let mut s = public_crypto.keccak.start(v)
+    let mut at = span.from
+    for k in span.first .. span.last {
+        let end = at + m.cuts[k]
+        public_crypto.keccak.update(mut s, list.slice(m.data, at, end))
+        at = end
+    }
+    put(mut out, s)
+}
+
+fn permuted(mut out: Bytes, states: Bytes) -> bool {
+    for i in 0u64 .. list.len(states) / 200 {
+        let mut whole: Inline[u8, 200] = [0; 200]
+        let mut words: Inline[u64, 25] = [0; 25]
+        for k in 0u64 .. 25 {
+            words[k] = list.word_le(states, 200 * i + 8 * k)
+            inline.set_word_le(mut whole, 8 * k, words[k])
+        }
+        public_crypto.keccak.permute_bytes(mut whole)
+        public_crypto.keccak.permute(mut words)
+        for k in 0u64 .. 25 {
+            if inline.word_le(whole, 8 * k) != words[k] {
+                return false
+            }
+        }
+        list.append(mut out, inline.as_list(whole))
+    }
+    true
+}
+
+fn check(d: Dir) -> Result[(), String] waits {
+    let mut out: Bytes = list.with_capacity(192 * MESSAGES)
+    let states = read(d, "states.bin")?
+    if list.len(states) != 200 * STATES {
+        return Error("wrong number of states")
+    }
+    if !permuted(mut out, states) {
+        return Error("permute and permute_bytes differ")
+    }
+    std.file.write(d, "hirsel.permuted", out) ?=> |_| "cannot write permuted"
+    list.clear(mut out)
+    let messages = load(d, "short.bin", false, MESSAGES)?
+    let mut once: Bytes = list.with_capacity(96 * MESSAGES)
+    for span in messages.spans {
+        let message = list.slice(messages.data, span.from, span.to)
+        for v in VARIANTS {
+            whole(mut out, v, message)
+        }
+        let at = list.len(out) - 192
+        if list.slice(out, at, at + 32) != inline.as_list(public_crypto.keccak.keccak256(message))
+            || list.slice(out, at + 32, at + 96)
+                != inline.as_list(public_crypto.keccak.keccak512(message)) {
+            return Error("keccak256 or keccak512 differs from the sponge")
+        }
+        list.append(mut once, inline.as_list(sha3.hash256(message)))
+        list.append(mut once, inline.as_list(sha3.hash512(message)))
+    }
+    std.file.write(d, "hirsel.short", out) ?=> |_| "cannot write short"
+    std.file.write(d, "hirsel.oneshot", once) ?=> |_| "cannot write oneshot"
+    list.clear(mut out)
+    let streams = load(d, "streams.bin", true, STREAMS)?
+    for span in streams.spans {
+        for v in VARIANTS {
+            sliced(mut out, v, streams, span)
+        }
+    }
+    std.file.write(d, "hirsel.streams", out) ?=> |_| "cannot write streams"
+    list.clear(mut out)
+    let data = long_buffer()
+    if data != read(d, "long.bin")? {
+        return Error("the long buffers differ")
+    }
+    for v in VARIANTS {
+        whole(mut out, v, data)
+    }
+    std.file.write(d, "hirsel.long", out) ?=> |_| "cannot write long"
+    Ok(())
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let op = match args.get(argv, 0) {
+        Some(text) => clone(text),
+        None => "",
+    }
+    if op == "check" {
+        return check(d)
+    }
+    let dir = counted(d, argv, 1)
+    let mut answer: Bytes = list.with_capacity(32 * MESSAGES)
+    let mut units = 0u64
+    let mut begin = 0u64
+    let mut end = 0u64
+    if op == "permute" {
+        let mut state: Inline[u64, 25] = [0; 25]
+        units = CALLS
+        perf_ctl(d, dir, "enable\n")?
+        begin = host.mono_ns(clock)
+        for _ in 0u64 .. CALLS {
+            public_crypto.keccak.permute(mut state)
+        }
+        end = host.mono_ns(clock)
+        perf_ctl(d, dir, "disable\n")?
+        for lane in state {
+            list.put_word_le(mut answer, lane)
+        }
+    } else if op == "short-sha3-256" {
+        let messages = load(d, "short.bin", false, MESSAGES)?
+        units = MESSAGES
+        perf_ctl(d, dir, "enable\n")?
+        begin = host.mono_ns(clock)
+        for span in messages.spans {
+            whole(mut answer, Sha3_256, list.slice(messages.data, span.from, span.to))
+        }
+        end = host.mono_ns(clock)
+        perf_ctl(d, dir, "disable\n")?
+    } else if op == "short-keccak-256" {
+        let messages = load(d, "short.bin", false, MESSAGES)?
+        units = MESSAGES
+        perf_ctl(d, dir, "enable\n")?
+        begin = host.mono_ns(clock)
+        for span in messages.spans {
+            let message = list.slice(messages.data, span.from, span.to)
+            list.append(mut answer, inline.as_list(public_crypto.keccak.keccak256(message)))
+        }
+        end = host.mono_ns(clock)
+        perf_ctl(d, dir, "disable\n")?
+    } else if op == "short-sha3-256-core" {
+        let messages = load(d, "short.bin", false, MESSAGES)?
+        units = MESSAGES
+        perf_ctl(d, dir, "enable\n")?
+        begin = host.mono_ns(clock)
+        for span in messages.spans {
+            let message = list.slice(messages.data, span.from, span.to)
+            list.append(mut answer, inline.as_list(sha3.hash256(message)))
+        }
+        end = host.mono_ns(clock)
+        perf_ctl(d, dir, "disable\n")?
+    } else if op == "sliced-sha3-256" {
+        let streams = load(d, "streams.bin", true, STREAMS)?
+        for span in streams.spans {
+            units += span.to - span.from
+        }
+        perf_ctl(d, dir, "enable\n")?
+        begin = host.mono_ns(clock)
+        for span in streams.spans {
+            sliced(mut answer, Sha3_256, streams, span)
+        }
+        end = host.mono_ns(clock)
+        perf_ctl(d, dir, "disable\n")?
+    } else if op == "long-sha3-256" || op == "long-sha3-512" {
+        let data = long_buffer()
+        let v: public_crypto.keccak.Variant = if op == "long-sha3-256" {
+            Sha3_256
+        } else {
+            Sha3_512
+        }
+        units = LONG
+        perf_ctl(d, dir, "enable\n")?
+        begin = host.mono_ns(clock)
+        whole(mut answer, v, data)
+        end = host.mono_ns(clock)
+        perf_ctl(d, dir, "disable\n")?
+    } else {
+        return Error("unknown row")
+    }
+    let digest = std.sha256.hex(answer)
+    stdout.write(
+        out, "{\"op\":\"\(op)\",\"units\":\(units),\"digest\":\"\(digest)\",\"kernel_ns\":\(end - begin)}\n",
+    )
+        ?=> |_| "stdout"
+    Ok(())
+}
