@@ -1,6 +1,6 @@
 # `brotli-codec`
 
-RFC 7932 Brotli decode and encode (`lgwin = 22`, generic mode, qualities 1, 4, and 6) comparing pure-Hirsel [`hirsel.ai/brotli`](https://github.com/hirsel-lang/formats/tree/main/packages/brotli) (pinned at `81afbfbd9c9e3836fa24539e55a5b371e2e42de0`) against [`google/brotli`](https://github.com/google/brotli) (`v1.2.1`, pinned at `db24a98aed38a16de78cc05ca15cdd8dc2a0d92d`).
+RFC 7932 Brotli decode and encode (`lgwin = 22`, generic mode, qualities 1, 4, and 6) comparing pure-Hirsel [`hirsel.ai/brotli`](https://github.com/hirsel-lang/formats/tree/main/packages/brotli) (pinned at `4977139c0412b7d63663247286bc010dd54c8151`) against [`google/brotli`](https://github.com/google/brotli) (`v1.2.1`, pinned at `db24a98aed38a16de78cc05ca15cdd8dc2a0d92d`).
 
 ## Build and equal work
 
