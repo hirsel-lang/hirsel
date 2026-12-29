@@ -4,6 +4,14 @@ The [native-build App](../../compiler/app.hirsel) uses the Depot Program in
 the [compiler workspace](../../compiler/hirsel.hdata). Run these commands
 from the checkout root and choose a new output path for each archive.
 
+The pinned bootstrap seed cannot read the workspace field `apps`. Until a newer
+seed is pinned in `tools/compiler_cycle/seed.py`, add this line to your local copy
+of `compiler/hirsel.hdata` before you run the App commands, and do not commit it:
+
+```
+apps: [("app.hirsel", "native-build")],
+```
+
 ```sh
 hirsel check compiler/hirsel-depot-server
 hirsel inspect compiler/app.hirsel --json
