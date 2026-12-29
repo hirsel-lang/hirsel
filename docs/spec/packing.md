@@ -616,6 +616,12 @@ a non-waiting function over codec data. It builds a freestanding compute module
 with one call entry, checks compute admission and returns the Wasm bytes, their
 SHA-256 digest and the digest of the compute interface. The caller needs no Loader.
 
+The module takes the default [compute profile](hdata.md#compute). A `compute` field in
+the guest archive's manifest does not apply, because the profile is outside library
+content. The profile's limits are part of the
+[interface digest](sdk.md#freestanding-compute-bindings), so one binding loads every
+revision only if it was generated for the same single export with the default profile.
+
 **Request cache.** A designation keeps one cache of guest replies. The key is the
 digest of the whole request under the designation's toolchain identity, target and
 policy bits: the operation, the closure digest, each source path and text in the order
