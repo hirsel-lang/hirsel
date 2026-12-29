@@ -329,6 +329,7 @@ fn load_main_image(
     exe_file: String,
     sidecar_file: String,
     beside: bool,
+    visit: scoped fn(Bytes, Map[String, String]) -> Result[(), String],
 ) -> Result[(image.Image, String, Option[String]), String] waits {
     let main_bytes = read_dir_bytes(d, exe_file)?
     let main_obj = object.parse(main_bytes)?
@@ -352,17 +353,21 @@ fn load_main_image(
                 ) => return Error("could not read debug file: \(path)"),
                 Ok(()) => {},
             }
-            let dbg = image.unwrap_debug_bundle(raw)?
+            let dbg = image.debug_bytes(raw)?
             if !image.verify_detached_debug(main_obj, main_bytes, dbg)? {
                 return Error("detached debug does not match the captured executable")
             }
             sidecar_sha = Some(std.digest.sha256_hex(dbg))
-            main_source = image.DetachedDwarf(take dbg)
+            main_source = if list.len(dbg) == list.len(raw) {
+                image.DetachedDwarf(take raw)
+            } else {
+                image.DetachedDwarf(clone(dbg))
+            }
             break
         }
     }
     let tier = symbol_tier_str(main_source)
-    let main_img = image.from_object(main_obj, main_bytes, main_source, true)?
+    let main_img = image.from_object_visiting(main_obj, main_bytes, main_source, true, visit)?
     Ok((take main_img, take tier, take sidecar_sha))
 }
 
@@ -2015,36 +2020,48 @@ fn import_capture_obs(
     Ok(())
 }
 
-fn source_remarks(mut b: prof_import.ProfileBuilder, mut notes: SourceNotes, main: image.Image) {
-    for i in 0u64 .. list.len(main.remarks) {
-        let r = view main.remarks[i]
-        let fid = prof_import.intern_function(
-            mut b,
-            Some(clone(r.def_path)),
-            r.instance,
-            r.def_path,
-            "hirsel",
-        )
-        let digest: Option[String] = match map.get(main.source_digests, r.file) {
-            Some(v) => Some(clone(v)),
-            None => None,
-        }
-        note_source(mut notes, r.file, r.line, digest)
-        list.push(
-            mut b.hprof.codegen_remarks,
-            hprof_format.CodegenRemarkRow(
-                function_id: fid,
-                file: clone(r.file),
-                line: r.line,
-                col: r.col,
-                kind: clone(r.kind),
-                outcome: clone(r.outcome),
-                evidence_level: clone("source_remark"),
-                count: r.count,
-                details: clone(r.details),
-            ),
-        )
+fn source_remark(
+    mut b: prof_import.ProfileBuilder,
+    mut notes: SourceNotes,
+    take r: image.SourceRemark,
+    digests: Map[String, String],
+) {
+    let fid = prof_import.intern_function(
+        mut b,
+        Some(clone(r.def_path)),
+        r.instance,
+        r.def_path,
+        "hirsel",
+    )
+    let digest: Option[String] = match map.get(digests, r.file) {
+        Some(v) => Some(clone(v)),
+        None => None,
     }
+    note_source(mut notes, r.file, r.line, digest)
+    let image.SourceRemark(
+        file: file,
+        line: line,
+        col: col,
+        kind: kind,
+        outcome: outcome,
+        count: count,
+        details: details,
+        ..,
+    ) = take r
+    list.push(
+        mut b.hprof.codegen_remarks,
+        hprof_format.CodegenRemarkRow(
+            function_id: fid,
+            file: take file,
+            line: line,
+            col: col,
+            kind: take kind,
+            outcome: take outcome,
+            evidence_level: "source_remark",
+            count: count,
+            details: take details,
+        ),
+    )
 }
 
 fn encode_capture_output(hprof: Bytes, notes: SourceNotes) -> Bytes {
@@ -2184,11 +2201,36 @@ fn assemble_profile(
     d: Dir,
     input: AssemblyInput,
 ) -> Result[(hprof_format.Hprof, SourceNotes), String] waits {
+    let is_rolling = if let Some(RollingRecords(_)) = input.perf {
+        true
+    } else {
+        false
+    }
+    let mut b = prof_import.new_builder(input.pid)
+    let mut notes = new_source_notes()
     let (
         take main_img,
         tier,
         sidecar_sha,
-    ) = load_main_image(d, input.main_exe_file, input.sidecar_file, input.mode == "run")?
+    ) = load_main_image(
+        d,
+        input.main_exe_file,
+        input.sidecar_file,
+        input.mode == "run",
+        scoped fn(raw: Bytes, digests: Map[String, String]) -> Result[(), String] {
+            let count = image.remark_count(raw)?
+            if is_rolling {
+                return Ok(())
+            }
+            list.reserve(mut b.hprof.codegen_remarks, count)
+            image.visit_remarks_json(
+                raw,
+                scoped fn(take r: image.SourceRemark) {
+                    source_remark(mut b, mut notes, take r, digests)
+                },
+            )
+        },
+    )?
     if !runs_on(main_img.arch, input.target) {
         return Error("the program's image is not for the \(input.target) it is said to have run on")
     }
@@ -2199,19 +2241,7 @@ fn assemble_profile(
         let raw = read_dir_bytes(d, input.kallsyms_file)?
         procfs.parse_kallsyms(std.utf8.lossy_range(raw, 0, list.len(raw)))
     }
-    // A rolling cut is taken often and while the program runs, so it holds no code or remarks.
-    let is_rolling = if let Some(RollingRecords(_)) = input.perf {
-        true
-    } else {
-        false
-    }
-
-    let mut b = prof_import.new_builder(input.pid)
     let mut tr = new_tracker()
-    let mut notes = new_source_notes()
-    if !is_rolling {
-        source_remarks(mut b, mut notes, imgs.main)
-    }
     for e in input.meta {
         hprof_format.meta_set(mut b.hprof.meta, e.key, e.value, e.is_u64)
     }

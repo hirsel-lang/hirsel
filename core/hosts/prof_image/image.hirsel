@@ -104,7 +104,6 @@ pub type Image {
     symbols: List[object.Symbol],
     segments: List[object.ExecSegment],
     slab: bool,
-    remarks: List[SourceRemark],
 }
 
 const COMP_DIR_PREFIX: String = "/hirsel-source/"
@@ -188,9 +187,9 @@ fn elf_note_bytes(owner: Bytes, kind: u64, payload: Bytes) -> Bytes {
 /// Unwrap a HIRSELDB release debug bundle (format v1) to its `native-dwarf`
 /// section, matching `hirsel_observation_format::debug_bundle`. Non-bundle
 /// sidecars pass through unchanged.
-pub fn unwrap_debug_bundle(raw: Bytes) -> Result[Bytes, String] {
+pub fn debug_bytes(raw: Bytes) -> Result[View[Bytes], String] in raw {
     if !std.list.starts_with(raw, b"HIRSELDB") {
-        return Ok(clone(raw))
+        return Ok(view raw)
     }
     let total = list.len(raw)
     if total < 16 {
@@ -266,8 +265,11 @@ pub fn unwrap_debug_bundle(raw: Bytes) -> Result[Bytes, String] {
     if start > end || end > list.len(raw) {
         return Error("not a debug bundle: the file ends inside a section")
     }
-    let section = clone(list.slice(raw, start, end))
-    Ok(take section)
+    Ok(list.slice(raw, start, end))
+}
+
+pub fn unwrap_debug_bundle(raw: Bytes) -> Result[Bytes, String] {
+    Ok(clone(debug_bytes(raw)?))
 }
 
 pub type DebugSearch = BesideImage | SystemDebug | DebugDirectory(String) | DebugFile(String)
@@ -466,16 +468,22 @@ fn parse_source_digests_json(raw: Bytes) -> Result[Map[String, String], String] 
     Ok(take digests)
 }
 
-fn read_text(mut c: std.json.Cursor, s: String) -> Result[String, std.json.Error] {
-    let mut out = string.new()
-    std.json.read_string(mut out, s, mut c)?
-    Ok(take out)
-}
-
-fn read_remark(s: String, mut c: std.json.Cursor) -> Result[SourceRemark, std.json.Error] {
-    let mut fields: List[String] = list.new()
-    let mut numbers: List[u64] = list.new()
-    let mut details = clone("{}")
+fn read_remark(
+    s: String,
+    mut c: std.json.Cursor,
+    keep: bool,
+) -> Result[SourceRemark, std.json.Error] {
+    let mut row = SourceRemark(
+        def_path: "",
+        instance: "",
+        file: "",
+        line: 0,
+        col: 0,
+        kind: "",
+        outcome: "",
+        count: 0,
+        details: "{}",
+    )
     let mut count = 0u64
     std.json.visit_array(
         s,
@@ -485,37 +493,49 @@ fn read_remark(s: String, mut c: std.json.Cursor) -> Result[SourceRemark, std.js
             text: String,
             mut cursor: std.json.Cursor,
         ) -> Result[std.json.VisitControl, std.json.Error] {
-            if index == 3 || index == 4 || index == 7 {
-                list.push(mut numbers, std.json.read_u64(text, mut cursor)?)
-            } else if index == 8 {
-                if std.json.peek(text, cursor)? == std.json.JsonNull {
+            match index {
+                0 | 1 | 2 | 5 | 6 if !keep => {
+                    if std.json.peek(text, cursor)? != std.json.JsonString {
+                        return Error(std.json.Syntax(std.json.cursor_offset(cursor)))
+                    }
                     std.json.skip_value(text, mut cursor)?
-                } else {
-                    details = clone(std.json.read_raw(text, mut cursor)?)
-                }
-            } else if index < 8 {
-                list.push(mut fields, read_text(mut cursor, text)?)
-            } else {
-                return Error(std.json.Syntax(std.json.cursor_offset(cursor)))
+                },
+                0 => std.json.read_string(mut row.def_path, text, mut cursor)?,
+                1 => std.json.read_string(mut row.instance, text, mut cursor)?,
+                2 => std.json.read_string(mut row.file, text, mut cursor)?,
+                3 | 4 => {
+                    let Some(
+                        n,
+                    ) = int.try_narrow::[u64, u32](std.json.read_u64(text, mut cursor)?) else {
+                        return Error(std.json.Syntax(std.json.cursor_offset(cursor)))
+                    }
+                    if index == 3 {
+                        row.line = n
+                    } else {
+                        row.col = n
+                    }
+                },
+                5 => std.json.read_string(mut row.kind, text, mut cursor)?,
+                6 => std.json.read_string(mut row.outcome, text, mut cursor)?,
+                7 => {
+                    row.count = std.json.read_u64(text, mut cursor)?
+                },
+                8 => {
+                    let raw = std.json.read_raw(text, mut cursor)?
+                    if keep && raw != "null" {
+                        row.details = clone(raw)
+                    }
+                },
+                _ => return Error(std.json.Syntax(std.json.cursor_offset(cursor))),
             }
             count += 1
             Ok(std.json.Continue)
         },
     )?
-    if count != 9 || numbers[0] > 4294967295 || numbers[1] > 4294967295 {
+    if count != 9 {
         return Error(std.json.Syntax(std.json.cursor_offset(c)))
     }
-    Ok(SourceRemark(
-        def_path: clone(fields[0]),
-        instance: clone(fields[1]),
-        file: clone(fields[2]),
-        line: int.truncate(numbers[0]),
-        col: int.truncate(numbers[1]),
-        kind: clone(fields[3]),
-        outcome: clone(fields[4]),
-        count: numbers[2],
-        details: take details,
-    ))
+    Ok(take row)
 }
 
 fn opt_details_str(doc: std.json.Json, key: String) -> Result[Option[String], String] {
@@ -744,19 +764,57 @@ pub fn validate_direct_remark(r: SourceRemark) -> Result[RemarkDetails, String] 
 const OTHER_REMARKS: String =
     "these are not compiler remarks that this hirsel reads: build the program again with this hirsel"
 
-pub fn parse_remarks_json(raw: Bytes) -> Result[List[SourceRemark], String] {
+fn scan_remarks(
+    raw: Bytes,
+    keep: bool,
+    visit: scoped fn(take SourceRemark),
+) -> Result[u64, String] {
     let Some(doc) = string.view_utf8(raw) else {
         return Error(clone(OTHER_REMARKS))
     }
-    let remarks = std.json.decode(
+    let mut count = 0u64
+    std.json.decode(
         doc,
-        fn(s: String, mut c: std.json.Cursor) -> Result[List[SourceRemark], std.json.Error] {
-            let mut out: List[SourceRemark] = list.new()
-            std.json.list_of(mut out, s, mut c, read_remark)?
-            Ok(take out)
+        scoped fn(s: String, mut c: std.json.Cursor) -> Result[(), std.json.Error] {
+            std.json.visit_array(
+                s,
+                mut c,
+                scoped fn(
+                    _index: u64,
+                    text: String,
+                    mut cursor: std.json.Cursor,
+                ) -> Result[std.json.VisitControl, std.json.Error] {
+                    let row = read_remark(text, mut cursor, keep)?
+                    if keep {
+                        visit(take row)
+                    }
+                    count += 1
+                    Ok(std.json.Continue)
+                },
+            )
         },
     )
         ?=> |_| OTHER_REMARKS
+    Ok(count)
+}
+
+pub fn remark_count(raw: Bytes) -> Result[u64, String] {
+    scan_remarks(raw, false, fn(take _row: SourceRemark) {})
+}
+
+pub fn visit_remarks_json(raw: Bytes, visit: scoped fn(take SourceRemark)) -> Result[(), String] {
+    let _ = scan_remarks(raw, true, visit)?
+    Ok(())
+}
+
+pub fn parse_remarks_json(raw: Bytes) -> Result[List[SourceRemark], String] {
+    let mut remarks: List[SourceRemark] = list.with_capacity(remark_count(raw)?)
+    visit_remarks_json(
+        raw,
+        scoped fn(take row: SourceRemark) {
+            list.push(mut remarks, take row)
+        },
+    )?
     Ok(take remarks)
 }
 
@@ -783,20 +841,27 @@ fn load_source_digests_section(
     }
 }
 
-fn load_remarks_section(
+fn read_remarks_section[T](
     raw: Bytes,
     obj: object.ObjectFile,
-) -> Result[Option[List[SourceRemark]], String] {
+    read: scoped fn(Bytes) -> Result[T, String],
+) -> Result[Option[T], String] {
     match object.section_data(raw, obj, REMARK_SECTION)? {
-        Some(object.Slice(s, e)) => Ok(Some(parse_remarks_json(list.slice(raw, s, e))?)),
-        Some(object.Owned(b)) => Ok(Some(parse_remarks_json(b)?)),
+        Some(object.Slice(s, e)) => Ok(Some(read(list.slice(raw, s, e))?)),
+        Some(object.Owned(b)) => Ok(Some(read(b)?)),
         None => Ok(None),
     }
 }
 
+pub fn validate_remarks_from_object(raw: Bytes) -> Result[(), String] {
+    let obj = object.parse_headers(raw)?
+    let _ = read_remarks_section(raw, obj, remark_count)?
+    Ok(())
+}
+
 pub fn read_remarks_from_object(raw: Bytes) -> Result[Option[List[SourceRemark]], String] {
     let obj = object.parse_headers(raw)?
-    load_remarks_section(raw, obj)
+    read_remarks_section(raw, obj, parse_remarks_json)
 }
 
 pub fn slab(
@@ -825,7 +890,6 @@ pub fn slab(
         symbols: take symbols,
         segments: [object.ExecSegment(offset: 0, len: text_len, addr: 0, align: 1)],
         slab: true,
-        remarks: list.new(),
     )
 }
 
@@ -872,14 +936,45 @@ pub fn from_object(
     source: SymbolSource,
     main: bool,
 ) -> Result[Image, String] {
+    from_object_visiting(obj, raw, source, main, validate_remarks)
+}
+
+pub fn validate_remarks(raw: Bytes, _digests: Map[String, String]) -> Result[(), String] {
+    let _ = remark_count(raw)?
+    Ok(())
+}
+
+fn read_metadata(
+    raw: Bytes,
+    obj: object.ObjectFile,
+    visit: scoped fn(Bytes, Map[String, String]) -> Result[(), String],
+) -> Result[Map[String, String], String] {
+    let digests = load_source_digests_section(raw, obj)?
+    let _ = read_remarks_section(
+        raw,
+        obj,
+        scoped fn(section: Bytes) -> Result[(), String] {
+            visit(section, digests)
+        },
+    )?
+    Ok(take digests)
+}
+
+pub fn from_object_visiting(
+    obj: object.ObjectFile,
+    raw: Bytes,
+    source: SymbolSource,
+    main: bool,
+    visit: scoped fn(Bytes, Map[String, String]) -> Result[(), String],
+) -> Result[Image, String] {
     match source {
-        EmbeddedDwarf => from_object_parts(obj, raw, true, false, None, b"", main),
+        EmbeddedDwarf => from_object_parts(obj, raw, true, false, None, b"", main, visit),
         DetachedDwarf(dbg_bytes) => {
             let dbg_obj = object.parse_headers(dbg_bytes)?
-            from_object_parts(obj, raw, false, false, Some(take dbg_obj), dbg_bytes, main)
+            from_object_parts(obj, raw, false, false, Some(take dbg_obj), dbg_bytes, main, visit)
         },
-        SymtabOnly => from_object_parts(obj, raw, false, false, None, b"", main),
-        OffsetsOnly => from_object_parts(obj, raw, false, true, None, b"", main),
+        SymtabOnly => from_object_parts(obj, raw, false, false, None, b"", main, visit),
+        OffsetsOnly => from_object_parts(obj, raw, false, true, None, b"", main, visit),
     }
 }
 
@@ -891,6 +986,7 @@ fn from_object_parts(
     detached_obj: Option[object.ObjectFile],
     detached_bytes: Bytes,
     main: bool,
+    visit: scoped fn(Bytes, Map[String, String]) -> Result[(), String],
 ) -> Result[Image, String] {
     let mut eh_secs: List[(u64, Bytes)] = list.new()
     if let Some((a, take b)) = object.section_addr_and_bytes(raw, obj, ".eh_frame.hirsel")? {
@@ -968,21 +1064,14 @@ fn from_object_parts(
     }
 
     let mut source_digests: Map[String, String] = map.new()
-    let mut remarks: List[SourceRemark] = list.new()
     let mut dwarf: Option[dwarf_info.DwarfIndex] = None
     let mut linked_dwarf: Option[dwarf_info.DwarfIndex] = None
 
     if use_embedded {
-        source_digests = load_source_digests_section(raw, obj)?
-        if let Some(take rs) = load_remarks_section(raw, obj)? {
-            remarks = take rs
-        }
+        source_digests = read_metadata(raw, obj, visit)?
         dwarf = Some(dwarf_info.index(load_dwarf_sections(raw, obj, "")?))
     } else if let Some(dbg_obj) = detached_obj {
-        source_digests = load_source_digests_section(detached_bytes, dbg_obj)?
-        if let Some(take rs) = load_remarks_section(detached_bytes, dbg_obj)? {
-            remarks = take rs
-        }
+        source_digests = read_metadata(detached_bytes, dbg_obj, visit)?
         dwarf = Some(dwarf_info.index(load_dwarf_sections(detached_bytes, dbg_obj, "")?))
         if option.is_some(object.find_section_index(dbg_obj, ".hirsel_native.debug_info")) {
             linked_dwarf = Some(dwarf_info.index(
@@ -1038,7 +1127,6 @@ fn from_object_parts(
         symbols: take symbols,
         segments: clone(obj.segments),
         slab: false,
-        remarks: take remarks,
     ))
 }
 
