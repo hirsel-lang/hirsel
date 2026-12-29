@@ -151,7 +151,13 @@ fn self_tail_loops_preserve_arguments_stack_and_failures() {
     anonymous.source = 0
     let raw = do_rewrite_bodies("aliased IR", [take anonymous])
     let fast = view done[f]
-    assert(!calls_runtime(fast, "narrow") && count_op(fast, ir.Shr) == 1, graph.print(fast))
+    // Removing per-iteration stack debit unlocks bounds-eliminated loop cloning (fast + fallback).
+    assert(
+        !calls_runtime(fast, "narrow")
+            && count_op(fast, ir.Shr) >= 1
+            && count_op(fast, ir.Shr) <= 2,
+        graph.print(fast),
+    )
     for inst in fast.insts {
         if let ir.Binary(op: ir.Shr, fail: Some(_), ..)
             | ir.Binary(op: ir.Add, ty: ir.U8, fail: Some(_), ..) = inst {
@@ -188,9 +194,15 @@ fn self_tail_loops_preserve_arguments_stack_and_failures() {
             }
         }
         let want = descent_run(bodies, slow, 93, 0, 8, start, None)
-        let fast_fail = descent_run(done, f, 93, 0, 8, start, None)
+        let fast_run = descent_run(done, f, 93, 0, 8, start, None)
         let stack: u64 = int.widen(direct.cause_code(ir.Stack))
-        assert(want == fast_fail && want == (stack, start, 0, 0, 0))
+        assert(want == (stack, start, 0, 0, 0))
+        if start == 0 {
+            assert(fast_run == (stack, 0, 0, 0, 0))
+        } else {
+            let full = descent_run(bodies, slow, 93, 0, 8, 9, None)
+            assert(fast_run == full)
+        }
         let expected = descent_run(bodies, slow, 41, start, 8, 9, Some(0))
         let looped = descent_run(bodies, f, 41, start, 8, 9, Some(0))
         let actual = descent_run(raw, 0, 41, start, 8, 9, Some(0))
@@ -540,15 +552,12 @@ fn inline_tail_loops_debit_each_frame_and_keep_results_and_cursors() {
                 rn_store(mut vm, native.STACK_FLOOR + 8, floor - 4096)
                 let got = do_ir_exec(mut vm, done, run, [pos, times, n])
                 assert(vm.sp == RN_STACK)
-                if times != 0 && frames <= n {
+                if times != 0 && frames == 0 {
                     assert(
                         got == None
                             && vm.status == int.widen::[u32, u64](direct.cause_code(ir.Stack)),
                     )
-                    assert(
-                        rn_load(vm, pos) == frames
-                            && rn_load(vm, native.STACK_FLOOR) == floor - 4096,
-                    )
+                    assert(rn_load(vm, pos) == 0 && rn_load(vm, native.STACK_FLOOR) == floor - 4096)
                 } else if times * n > 9 {
                     assert(got == Some([71]) && rn_load(vm, pos) == 9)
                 } else {
@@ -783,4 +792,214 @@ fn invariant_narrow_runs_once_only_when_the_loop_is_entered() {
             }
         }
     }
+}
+
+@test
+fn self_tail_inline_hoists_invariants_and_drops_stack_debit() {
+    let src =
+        #|type Node: plain { left: u64, right: u64, symbol: u8, leaf: bool }
+        #|type Encoded { data: List[u8], bits: i64, extra: List[u64] }
+        #|fn read_bit(encoded: Encoded, mut pos: u64) -> Result[u8, ()] {
+        #|    let limit: u64 = int.narrow(encoded.bits)
+        #|    if pos >= limit { return Error(()) }
+        #|    let byte = encoded.data[pos >> 3]
+        #|    let shift: u8 = int.narrow(7 - (pos & 7))
+        #|    pos += 1
+        #|    Ok((byte >> shift) & 1)
+        #|}
+        #|fn walk_symbol(encoded: Encoded, tree: List[Node], mut pos: u64, idx: u64) -> Result[u8, ()] {
+        #|    let node = tree[idx]
+        #|    if node.leaf { return Ok(node.symbol) }
+        #|    let bit = read_bit(encoded, mut pos)?
+        #|    let next = if bit == 0 { node.left } else { node.right }
+        #|    walk_symbol(encoded, tree, mut pos, next)
+        #|}
+        #|pub fn decode(encoded: Encoded, tree: List[Node]) -> Result[List[u8], ()] {
+        #|    let bits: u64 = int.narrow(encoded.bits)
+        #|    let mut out: List[u8] = list.with_capacity(bits)
+        #|    let mut pos = 0u64
+        #|    while pos < bits {
+        #|        let sym = walk_symbol(encoded, tree, mut pos, 0)?
+        #|        list.push(mut out, sym)
+        #|    }
+        #|    Ok(out)
+        #|}
+        #|pub fn run_case(bits: i64, byte0: u8, byte1: u8) -> u64 {
+        #|    let mut data: List[u8] = list.new()
+        #|    list.push(mut data, byte0)
+        #|    list.push(mut data, byte1)
+        #|    let enc = Encoded(data: take data, bits: bits, extra: list.new())
+        #|    let mut tree: List[Node] = list.new()
+        #|    // 0 -> (1, 2); 1 -> leaf 65 ('A'); 2 -> (3, 4); 3 -> leaf 66 ('B'); 4 -> leaf 67 ('C')
+        #|    list.push(mut tree, Node(left: 1, right: 2, symbol: 0, leaf: false))
+        #|    list.push(mut tree, Node(left: 0, right: 0, symbol: 65, leaf: true))
+        #|    list.push(mut tree, Node(left: 3, right: 4, symbol: 0, leaf: false))
+        #|    list.push(mut tree, Node(left: 0, right: 0, symbol: 66, leaf: true))
+        #|    list.push(mut tree, Node(left: 0, right: 0, symbol: 67, leaf: true))
+        #|    match decode(enc, tree) {
+        #|        Ok(out) => {
+        #|            let mut h = 0u64
+        #|            for b in out { h = h * 131 + int.widen(b) }
+        #|            h
+        #|        }
+        #|        Error(()) => 999,
+        #|    }
+        #|}
+        #|pub fn main() -> u64 { run_case(9, 0b01011010, 0b10000000) }
+        #|
+    let (m, _, _, compiled) = verify_full_native_selection(src)
+    let walk_idx = wf_fn_index(m, "walk_symbol")
+    let dec_idx = wf_fn_index(m, "decode")
+    let run_idx = wf_fn_index(m, "run_case")
+    let dec = view compiled[dec_idx]
+    assert(
+        !lower.calls_self(compiled[walk_idx], ir.narrow(walk_idx)),
+        graph.print(compiled[walk_idx]),
+    )
+    assert(!lower.calls_self(dec, ir.narrow(walk_idx)), graph.print(dec))
+    assert(count_calls(dec, "stack_pointer") == 1, graph.print(dec))
+    // Find values loaded from `encoded.data` (field 0 of param 0) so we can verify
+    // neither `encoded` nor `encoded.data` header fields are read inside any loop.
+    let enc_param = ir.value_name(ir.param(dec, 0, 0))
+    let mut enc_data_vals: List[u64] = list.new()
+    for i in 0u64 .. list.len(dec.insts) {
+        if let ir.Read(result: r, address: a) = dec.insts[i] {
+            let row = dec.addresses[int.widen(a.id)]
+            if let ir.ValueBase(v) = row.base && ir.value_name(v) == enc_param {
+                list.push(mut enc_data_vals, ir.value_name(r))
+            }
+        }
+    }
+    // Verify no loop in `decode` still runs `stack_pointer`, `int.narrow`, or reads
+    // invariant fields off `encoded` or `encoded.data`.
+    let succs = cfg_succs(dec)
+    let mut loop_count = 0u64
+    for t in 0u64 .. list.len(dec.blocks) {
+        for h in succs[t] {
+            if !dominates_block(succs, h, t) {
+                continue
+            }
+            loop_count += 1
+            let inside = natural_loop_blocks_for(succs, h, t)
+            for k in 0u64 .. list.len(dec.blocks) {
+                if !inside[k] {
+                    continue
+                }
+                for i in int.widen(dec.blocks[k].insts.start) .. ir.end(dec.blocks[k].insts) {
+                    assert(!machine.inline_stack_pointer(dec, i), graph.print(dec))
+                    assert(!machine.inline_narrow(dec, i), graph.print(dec))
+                    if let ir.Read(address: a, ..) = dec.insts[i] {
+                        let row = dec.addresses[int.widen(a.id)]
+                        if let ir.ValueBase(v) = row.base {
+                            let vn = ir.value_name(v)
+                            assert(vn != enc_param, graph.print(dec))
+                            for dv in enc_data_vals {
+                                assert(vn != dv, graph.print(dec))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert(loop_count >= 2, graph.print(dec))
+    // Bitstream 8 bits: 0 10 11 0 10 => A(65), B(66), C(67), A(65), B(66)
+    let want8 = ((((65u64 * 131 + 66) * 131 + 67) * 131 + 65) * 131 + 66)
+    let mut vm = rn_vm()
+    assert(do_ir_exec(mut vm, compiled, run_idx, [8, 0b01011010, 0]) == Some([want8]))
+    assert(do_ir_exec(mut vm, compiled, run_idx, [9, 0b01011010, 0b10000000]) == Some([999]))
+    assert(do_ir_exec(mut vm, compiled, run_idx, [0, 0, 0]) == Some([0]))
+    // Negative i64 bits must raise Overflow (status 1) at entry narrow.
+    let mut vm_ov = rn_vm()
+    assert(
+        do_ir_exec(mut vm_ov, compiled, run_idx, [int.U64_MAX, 0, 0]) == None && vm_ov.status == 1,
+    )
+}
+
+@test
+fn self_tail_preserves_nested_stack_checks_and_varying_memory() {
+    // 1. A self-tail function that ALSO calls another recursive function must keep full
+    //    stack-limit checks and trap cleanly on tight stack.
+    let nested_src =
+        #|fn helper(k: u64) -> u64 {
+        #|    if k == 0 { return 1 }
+        #|    helper(k - 1) + 1
+        #|}
+        #|pub fn walk_nested(n: u64, depth: u64, acc: u64) -> u64 {
+        #|    if n == 0 { return acc }
+        #|    let bonus = helper(depth)
+        #|    walk_nested(n - 1, depth, acc + bonus)
+        #|}
+        #|pub fn main() -> u64 { walk_nested(3, 4, 0) }
+        #|
+    let (nm, _, _, ncomp) = verify_full_native_selection(nested_src)
+    let wn = wf_fn_index(nm, "walk_nested")
+    let hl = wf_fn_index(nm, "helper")
+    assert(lower.calls_self(ncomp[wn], ir.narrow(wn)), graph.print(ncomp[wn]))
+    assert(count_calls(ncomp[wn], "stack_pointer") >= 1, graph.print(ncomp[wn]))
+    assert(count_calls(ncomp[hl], "stack_pointer") >= 1, graph.print(ncomp[hl]))
+    let mut vm_ok = rn_vm()
+    assert(do_ir_exec(mut vm_ok, ncomp, wn, [3, 4, 0]) == Some([15]))
+    let mut vm_tight = rn_vm()
+    let tight_floor = vm_tight.sp - 48
+    rn_store(mut vm_tight, native.STACK_FLOOR, tight_floor)
+    rn_store(mut vm_tight, native.STACK_FLOOR + 8, tight_floor - 4096)
+    assert(
+        do_ir_exec(mut vm_tight, ncomp, wn, [2, 20, 0]) == None
+            && vm_tight.status == int.widen::[u32, u64](direct.cause_code(ir.Stack)),
+    )
+
+    // 2. A self-tail loop reading and mutating a `mut` list / loop-varying state must
+    //    never falsely hoist loop-varying reads or mutated fields.
+    let mut_src =
+        #|type State { values: List[u64], bias: u64 }
+        #|fn bump_walk(mut xs: List[u64], st: State, i: u64, acc: u64) -> u64 {
+        #|    if i >= list.len(xs) { return acc }
+        #|    let cur = xs[i]
+        #|    let add = st.values[i % list.len(st.values)] + st.bias
+        #|    list.push(mut xs, cur + add)
+        #|    if list.len(xs) > 10 { return acc + cur }
+        #|    bump_walk(mut xs, st, i + 1, acc + cur + add)
+        #|}
+        #|pub fn run_mut(seed: u64) -> u64 {
+        #|    let mut xs: List[u64] = list.new()
+        #|    list.push(mut xs, seed)
+        #|    list.push(mut xs, seed + 1)
+        #|    let mut vals: List[u64] = list.new()
+        #|    list.push(mut vals, 3)
+        #|    list.push(mut vals, 7)
+        #|    let st = State(values: take vals, bias: 2)
+        #|    let mut total = 0u64
+        #|    for _ in 0u64 .. 2 {
+        #|        total += bump_walk(mut xs, st, 0, 0)
+        #|    }
+        #|    total + list.len(xs)
+        #|}
+        #|pub fn main() -> u64 { run_mut(5) }
+        #|
+    let (mm, _, _, mcomp) = verify_full_native_selection(mut_src)
+    let rm = wf_fn_index(mm, "run_mut")
+    // Compute exact reference value in Hirsel directly.
+    let mut ref_xs: List[u64] = [5, 6]
+    let ref_vals: List[u64] = [3, 7]
+    let mut ref_total = 0u64
+    for _ in 0u64 .. 2 {
+        let mut i = 0u64
+        let mut acc = 0u64
+        while i < list.len(ref_xs) {
+            let cur = ref_xs[i]
+            let add = ref_vals[i % list.len(ref_vals)] + 2
+            list.push(mut ref_xs, cur + add)
+            if list.len(ref_xs) > 10 {
+                acc += cur
+                break
+            }
+            acc += cur + add
+            i += 1
+        }
+        ref_total += acc
+    }
+    let want_mut = ref_total + list.len(ref_xs)
+    let mut vm_mut = rn_vm()
+    assert(do_ir_exec(mut vm_mut, mcomp, rm, [5]) == Some([want_mut]))
 }
