@@ -752,6 +752,9 @@ fn pack_insns_v3(
     if half_products(op, count) {
         return vex_rr(mut a, 1 | size, 1, false, 0xF4, dst - 16, left - 16, right - 16, None)
     }
+    if let Some(opcode) = interleaved_bytes(op, count) {
+        return vex_rr(mut a, 1 | size, 1, false, opcode, dst - 16, left - 16, right - 16, None)
+    }
     if op == machine.PackMaskI8 {
         return vex_rr(mut a, 1, 1, false, 0xD7, dst, 0, left - 16, None)
     }
@@ -1429,7 +1432,7 @@ fn own_lanes(op: machine.PackOp) -> Option[u8] {
 }
 
 fn lane_order(ops: List[machine.Op], j: u64) -> Option[LaneOrder] {
-    let machine.Pack(op: op, dst: d, left: x, right: y, ..) = ops[j] else {
+    let machine.Pack(op: op, count: None, dst: d, left: x, right: y) = ops[j] else {
         return None
     }
     if x != y || x < 16 || d < 16 {
@@ -1440,7 +1443,7 @@ fn lane_order(ops: List[machine.Op], j: u64) -> Option[LaneOrder] {
     if k >= list.len(ops) {
         return None
     }
-    let machine.Pack(op: then, dst: to, left: l, right: r, ..) = ops[k] else {
+    let machine.Pack(op: then, count: None, dst: to, left: l, right: r) = ops[k] else {
         return None
     }
     if l != d || r != d || to < 16 {
@@ -1863,11 +1866,80 @@ fn ymm_access(ops: List[machine.Op], j: u64, words: bool) -> Option[(machine.Op,
 
 // Whether `count` stands in for the right operand of `op`.
 fn pack_counted(op: machine.PackOp, count: Option[u64]) -> bool {
-    count != None && op != machine.PackMulI32
+    count != None && op != machine.PackMulI32 && interleaved_bytes(op, count) == None
 }
 
 fn half_products(op: machine.PackOp, count: Option[u64]) -> bool {
     op == machine.PackMulI32 && count == Some(32)
+}
+
+// The opcode of `punpcklbw` or `punpckhbw` where `op` takes turns between the bytes of the low or
+// high halves it joins.
+fn interleaved_bytes(op: machine.PackOp, count: Option[u64]) -> Option[u8] {
+    if count != Some(8) {
+        None
+    } else if op == machine.PackLowLow {
+        Some(0x60)
+    } else if op == machine.PackHighHigh {
+        Some(0x68)
+    } else {
+        None
+    }
+}
+
+// Join two halves and take turns between their bytes in one instruction, where a shuffle did the
+// second part and nothing else reads the joined halves.
+fn interleave_halves(mut p: machine.Plan, mut scratch: BackendScratch) {
+    let mut ins: List[u64] = []
+    for i in 0u64 .. list.len(p.blocks) {
+        for j in 0u64 .. list.len(p.blocks[i].ops) {
+            let ops = view p.blocks[i].ops
+            let machine.Pack(op: op, count: None, dst: x, left: l, right: r) = ops[j] else {
+                continue
+            }
+            let half = if op == machine.PackJoin {
+                machine.PackLowLow
+            } else {
+                op
+            }
+            if interleaved_bytes(half, Some(8)) == None || x < 16 || l < 16 || r < 16 {
+                continue
+            }
+            let k = past_silent(ops, j + 1)
+            if k >= list.len(ops) {
+                continue
+            }
+            let machine.Pack(
+                op: machine.PackPickI8,
+                count: Some(n),
+                dst: d,
+                left: v,
+                ..,
+            ) = ops[k] else {
+                continue
+            }
+            if v != x || n != 32 && n != 33 {
+                continue
+            }
+            if d != x {
+                if list.is_empty(ins) {
+                    find_live_ins(p, mut ins, mut scratch)
+                    scratch.tail.block = int.U64_MAX
+                }
+                if live_at(p, ins, mut scratch.tail, i, k + 1) & reg_bit(x) != 0 {
+                    continue
+                }
+            }
+            let (a, b) = if n == 32 {
+                (l, r)
+            } else {
+                (r, l)
+            }
+            p.blocks[i].ops[j] = machine.Term
+            p.blocks[i].ops[k] = machine.Pack(op: half, count: Some(8), dst: d, left: a, right: b)
+            scratch.tail.block = int.U64_MAX
+        }
+    }
 }
 
 fn pack_step(
@@ -1890,6 +1962,18 @@ fn pack_step(
             0x0A
         }
         return vex_rr(mut a, 1, 3, false, opcode, dst - 16, left - 16, left - 16, Some(mode))
+    }
+    if let Some(opcode) = interleaved_bytes(op, count) && !a.v3 {
+        let to = if dst != right || left == right {
+            dst - 16
+        } else if dst == machine.XMM0 {
+            1u8
+        } else {
+            0u8
+        }
+        xmm_copy(mut a, to, left - 16)?
+        vector_pair(mut a, true, opcode, to, right - 16, None)?
+        return xmm_copy(mut a, dst - 16, to)
     }
     if a.v3 || !half_products(op, count) {
         return pack_insns(mut a, at, op, count, dst, left, right)
