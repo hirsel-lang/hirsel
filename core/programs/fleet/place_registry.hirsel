@@ -618,13 +618,18 @@ fn standing(
     let Some(approval) = approval_of(tx, t, generation)? else {
         return Ok(Stranger)
     }
-    let Some(row) = store.fetch(tx, tables.places, place)? else {
-        return Ok(Stranger)
-    }
     if option.is_some(store.fetch(tx, tables.removals, place)?) {
         return Ok(Stranger)
     }
-    if let Some(raw) = view row.scope {
+    let row = store.fetch(tx, tables.places, place)?
+    let scope: Option[Bytes] = match view row {
+        Some(placed) => clone(placed.scope),
+        None => match store.fetch(tx, tables.fork_holds, place)? {
+            Some(ForkHold(reservation: q, ..)) => Some(clone(q.scope)),
+            None => None,
+        },
+    }
+    if let Some(raw) = view scope {
         if let Some(at) = place_scope_identity(raw) {
             let Some(record) = store.fetch(tx, t.records, at)? else {
                 return Ok(Stranger)
@@ -641,6 +646,9 @@ fn standing(
                 },
             ))
         }
+    }
+    let Some(row) = row else {
+        return Ok(Stranger)
     }
     match view approval.owner {
         AppOwner(app) => {
@@ -1634,11 +1642,14 @@ fn places_ask_shaped(ask: platform.operator.PlacesAsk) -> bool {
 
 fn caller_seated(
     c: Control,
+    d: Deliveries,
     db: store.Db,
     ask: platform.operator.PlacesAsk,
 ) -> Result[bool, MoveError] waits {
     match view ask.asker {
-        AskerPlace(place) => Ok(!place_removed(c, db, place)? && seat_matches(c, db, ask, place)?),
+        AskerPlace(
+            place,
+        ) => Ok(!place_removed(c, db, place)? && seat_matches(c, d, db, ask, place)?),
         AskerCommand(_) => app_seated(c, db, ask),
     }
 }
@@ -1665,21 +1676,51 @@ fn place_removed(c: Control, db: store.Db, place: u64) -> Result[bool, MoveError
     Ok(option.is_some(removal))
 }
 
-/// Whether the asking host holds the calling Place's seat, or held it last. A removal keeps the
-/// Place's row.
+/// Whether the asking host holds the calling Place's seat, or held it last. A removal keeps a
+/// placed row, while a finished fork removal clears `fork_holds` and leaves the granted stream
+/// entry in `streams`.
 fn seat_matches(
     c: Control,
+    d: Deliveries,
     db: store.Db,
     ask: platform.operator.PlacesAsk,
     place: u64,
 ) -> Result[bool, MoveError] waits {
     let reader = store.reader(db) ?=> |_| Storage
-    let Some(
-        row,
-    ) = store.get(reader, store.snapshot(db), c.tables.places, place) ?=> |_| Storage else {
+    let snap = store.snapshot(db)
+    if let Some(row) = store.get(reader, snap, c.tables.places, place) ?=> |_| Storage {
+        return Ok(
+            row.kernel.incumbent_node == ask.node
+                && row.kernel.incumbent_incarnation <= ask.incarnation,
+        )
+    }
+    if let Some(
+        ForkHold(reservation: q, ..),
+    ) = store.get(reader, snap, c.tables.fork_holds, place) ?=> |_| Storage {
+        return Ok(q.node == ask.node && q.incarnation <= ask.incarnation)
+    }
+    if option.is_none(store.get(reader, snap, c.tables.removals, place) ?=> |_| Storage) {
         return Ok(false)
     }
-    Ok(row.kernel.incumbent_node == ask.node && row.kernel.incumbent_incarnation <= ask.incarnation)
+    let first = platform.operator.StreamEntry(
+        place,
+        node: ask.node,
+        incarnation: 0,
+        root: string.new(),
+        stream_hi: 0,
+        stream_lo: 0,
+    )
+    let mut entries = store.scan(reader, snap, d.tables.streams, Included(take first), Unbounded)
+        ?=> |_| Storage
+    while let Some((entry, _)) = store.next(reader, mut entries) ?=> |_| Storage {
+        if entry.place != place || entry.node != ask.node {
+            break
+        }
+        if entry.incarnation <= ask.incarnation {
+            return Ok(true)
+        }
+    }
+    Ok(false)
 }
 
 fn decide_authority(
@@ -1880,11 +1921,11 @@ fn retire_named(
         }
     }
     if let Some(place) = own {
-        if !seat_matches(c, db, ask, place)? {
+        if !seat_matches(c, d, db, ask, place)? {
             return Ok(PlacesRefused(PlacesDenied))
         }
     } else {
-        if !caller_seated(c, db, ask)? {
+        if !caller_seated(c, d, db, ask)? {
             return Ok(PlacesRefused(PlacesDenied))
         }
         if let Some(why) = decide_authority(c, d, mut db, ask, tenure)? {
@@ -1913,7 +1954,7 @@ pkg fn decide_places(
     if let RetirePlace(key, birth) = view ask.action {
         return retire_named(mut c, mut d, mut db, ask, key, birth, tenure)
     }
-    if !caller_seated(c, db, ask)? {
+    if !caller_seated(c, d, db, ask)? {
         return Ok(PlacesRefused(PlacesDenied))
     }
     let generation = ask.namespace_generation
