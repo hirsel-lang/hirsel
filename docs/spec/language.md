@@ -1297,9 +1297,6 @@ so reaching the constructor of a resource type refuses it, wherever the construc
 names the type and the chain of calls, or, when core builds the resource, the core function that
 code outside core called.
 
-`list.lanes` runs over `Bytes`, and is refused, as listed, over a list of wider elements. So is
-`list.set_lanes`, which is not listed because it runs over `Bytes`.
-
 The functions, by module:
 
 - `arc`: `new`;
@@ -1307,15 +1304,13 @@ The functions, by module:
 - `box`: `new`, `unbox`;
 - `cell`: `new`, `into_inner`;
 - `clock`: `advance_common`;
-- `code`: `identity`, `callable`, `share`, `hold`, `prepare`;
+- `code`: `identity`, `callable`, `share`, `hold`, `hold_send`, `prepare`;
 - `columns`: `new`, `with_capacity`;
 - `compiler`: `export_abi`;
 - `core_decimal`: `add_digit`, `shift_right`, `shift_left`, `push_fixed64`, `push_zeros`;
 - `core_ryu`: `shortest64`, `shortest32`, `decimal_quotient`, `parse_factor`, `decimal_power`;
 - `hashbank`: `draft`, `seal`, `patch`;
-- `host`: `component`;
 - `inline`: `lanes`;
-- `list`: `lanes`, `put_lanes`;
 - `log`: `new`;
 - `mldsa65`: `verify`;
 - `mlkem`: `public_from_bytes`;
