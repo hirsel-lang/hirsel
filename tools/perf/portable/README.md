@@ -176,6 +176,7 @@ Workloads outside the catalog, such as your own, stay in `results/`.
 | [`http1-head-parse`](workloads/http1-head-parse/README.md) | Request and response heads, pipelines, partial feeds and rejections against httparse 1.10.1. |
 | [`jsonschema-validate`](workloads/jsonschema-validate/README.md) | Checking and refusing instances and compiling and dropping schemas with `hirsel.ai/jsonschema` against the Rust jsonschema crate 0.68.0. |
 | [`mime-multipart`](workloads/mime-multipart/README.md) | Flat multipart and streaming, nested messages and transfer decoding against mail-parser 0.11.1. |
+| [`unicode-grapheme-width-scan`](workloads/unicode-grapheme-width-scan/README.md) | Unicode 18 grapheme iteration, byte-offset recovery and terminal cell widths against Rust unicode-segmentation 1.14.0 and a UCD width oracle. |
 | [`semver-req-resolve`](workloads/semver-req-resolve/README.md) | Strict SemVer parsing, sorting and package resolution against dtolnay/semver 1.0.28. |
 | [`shared-table`](workloads/shared-table/README.md) | Reading and updating one live table from one, two, four and eight cores, against Rust |
 | [`simdjson`](workloads/simdjson/README.md) | Parsing, walking and writing three JSON documents with `std.json`, against simdjson |

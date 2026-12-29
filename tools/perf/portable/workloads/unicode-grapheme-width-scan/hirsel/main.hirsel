@@ -1,0 +1,165 @@
+fn perf_ctl(d: Dir, dir: Option[String], command: String) -> Result[(), String] waits {
+    let Some(at) = dir else {
+        return Ok(())
+    }
+    let mut ctl = std.file.open(d, "\(at)/perf.ctl", Write) ?=> |_| "cannot open perf.ctl"
+    std.file.write_all(mut ctl, string.as_bytes(command)) ?=> |_| "cannot write perf.ctl"
+    std.file.close(take ctl) ?=> |_| "cannot close perf.ctl"
+    let mut ack = std.file.open(d, "\(at)/perf.ack", Read) ?=> |_| "cannot open perf.ack"
+    let mut got: Bytes = list.with_capacity(5)
+    while list.len(got) < 5 limit 5 {
+        let n = std.file.read_into(mut ack, mut got) ?=> |_| "cannot read perf.ack"
+        if n == 0 {
+            return Error("perf.ack closed")
+        }
+    }
+    std.file.close(take ack) ?=> |_| "cannot close perf.ack"
+    if got != b"ack\n\x00" {
+        return Error("perf did not acknowledge")
+    }
+    Ok(())
+}
+
+fn counted(d: Dir, argv: Args, at: u64) -> Option[String] waits {
+    let Some(dir) = args.get(argv, at) else {
+        return None
+    }
+    if result.is_ok(std.dir.stat(d, "\(dir)/perf.ctl")) {
+        Some(clone(dir))
+    } else {
+        None
+    }
+}
+
+fn word_at(argv: Args, at: u64) -> String {
+    match args.get(argv, at) {
+        Some(text) => clone(text),
+        None => "",
+    }
+}
+
+const NONE: u64 = 0xffffffff
+
+fn emit(mut out: Bytes, value: u64) {
+    list.put_word_le(mut out, int.narrow::[u64, u32](value))
+}
+
+fn ranges(mut out: Bytes, text: String) {
+    let mut cursor = unicode_text.unicode.graphemes(text)
+    while let Some((lo, hi)) = unicode_text.unicode.next(mut cursor) {
+        emit(mut out, lo)
+        emit(mut out, hi)
+        emit(mut out, unicode_text.unicode.cluster_cells(text, lo, hi, Narrow))
+    }
+    emit(mut out, NONE)
+    emit(mut out, unicode_text.unicode.cells(text, Narrow, 4))
+    emit(mut out, unicode_text.unicode.cells(text, Wide, 4))
+}
+
+fn span(text: String, offset: u64, index: u64) -> (u64, u64) {
+    let lo = offset % corpus.BLOCK
+    let hi = std.order.min(lo + index % 32, corpus.BLOCK)
+    let base = offset - lo
+    let block = string.slice(text, base, base + corpus.BLOCK)
+    unicode_text.unicode.span_cells(block, lo, hi, Narrow, 4)
+}
+
+fn oracle(d: Dir) -> Result[(), String] waits {
+    let mut vectors = string.new()
+    std.file.read_string(d, mut vectors, "vectors.txt") ?=> |_| "cannot read vectors"
+    let lines = string.split_lines(vectors)
+    if string.piece_count(lines) != corpus.VECTORS {
+        return Error("wrong vector count")
+    }
+    let mut out: Bytes = list.with_capacity(12 * corpus.SIZE + 2 * 1024 * 1024)
+    for i in 0u64 .. corpus.VECTORS {
+        let hex = option.unwrap(string.piece(lines, i))
+        let raw = std.hex.decode_string(hex) ?=> |_| "invalid hex vector"
+        let s = string.from_utf8(take raw) ?=> |_| "invalid UTF-8 vector"
+        ranges(mut out, s)
+        for offset in 0u64 .. (string.byte_len(s) + 1) {
+            emit(mut out, option.unwrap_or(unicode_text.unicode.next_boundary(s, offset), NONE))
+        }
+    }
+    let (text, offsets) = corpus.load(d)?
+    ranges(mut out, text)
+    for i in 0u64 .. list.len(offsets) {
+        let at = offsets[i]
+        emit(mut out, option.unwrap_or(unicode_text.unicode.next_boundary(text, at), NONE))
+        let (a, b) = span(text, at, i)
+        emit(mut out, a)
+        emit(mut out, b)
+    }
+    std.file.write(d, "oracle.hirsel", out) ?=> |_| "cannot write oracle"
+    Ok(())
+}
+
+type Op = Graphemes | Boundary | ClusterCells | Cells | SpanCells
+
+fn measure(op: Op, passes: u64, text: String, offsets: List[u64]) -> u64 {
+    let mut guard = 0u64
+    for _ in 0u64 .. passes {
+        match op {
+            Graphemes => {
+                let mut cursor = unicode_text.unicode.graphemes(text)
+                while let Some((lo, hi)) = unicode_text.unicode.next(mut cursor) {
+                    guard += lo + hi
+                }
+            },
+            Boundary => {
+                for at in offsets {
+                    guard += option.unwrap(unicode_text.unicode.next_boundary(text, at))
+                }
+            },
+            ClusterCells => {
+                let mut cursor = unicode_text.unicode.graphemes(text)
+                while let Some((lo, hi)) = unicode_text.unicode.next(mut cursor) {
+                    guard += unicode_text.unicode.cluster_cells(text, lo, hi, Narrow)
+                }
+            },
+            Cells => {
+                guard += unicode_text.unicode.cells(text, Narrow, 4)
+                guard += unicode_text.unicode.cells(text, Wide, 4)
+            },
+            SpanCells => {
+                for i in 0u64 .. list.len(offsets) {
+                    let (a, b) = span(text, offsets[i], i)
+                    guard += a + b
+                }
+            },
+        }
+    }
+    guard
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let name = word_at(argv, 0)
+    if name == "oracle" {
+        return oracle(d)
+    }
+    let (op, per_pass) = match name {
+        "graphemes" => (Graphemes, corpus.SIZE),
+        "next-boundary" => (Boundary, corpus.QUERIES),
+        "cluster-cells" => (ClusterCells, corpus.SIZE),
+        "cells" => (Cells, 2 * corpus.SIZE),
+        "span-cells" => (SpanCells, corpus.QUERIES),
+        _ => return Error("unknown operation"),
+    }
+    let passes: u64 = int.parse(word_at(argv, 1)) ?=> |_| "pass count"
+    if passes == 0 || passes > 64 {
+        return Error("expected 1 to 64 passes")
+    }
+    let units = per_pass * passes
+    let (text, offsets) = corpus.load(d)?
+    let dir = counted(d, argv, 2)
+    perf_ctl(d, dir, "enable\n")?
+    let start = host.mono_ns(clock)
+    let guard = measure(op, passes, text, offsets)
+    let ns = host.mono_ns(clock) - start
+    perf_ctl(d, dir, "disable\n")?
+    stdout.write(
+        out, "{\"op\":\"\(name)\",\"passes\":\(passes),\"units\":\(units),\"digest\":\"\(guard)\",\"kernel_ns\":\(ns)}\n",
+    )
+        ?=> |_| "stdout"
+    Ok(())
+}
