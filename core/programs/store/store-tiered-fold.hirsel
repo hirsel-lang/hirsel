@@ -9,11 +9,64 @@ pkg const CUT_PIN_BYTES: u64 = 4 * CUT_HEIGHT_MAX * (manifest.PAGE_LIMIT + 16)
     + (1048576 + 16)
     + (manifest.BLOB_LIMIT + 16)
 
+// Pins end with each step (§13.8). Keep at most one path's worth of
+// writer-owned copies, checked against the entire edge within one inventory.
+pkg type CutPages {
+    saved: Map[u64, Arc[format.TieredFrame]],
+    direct: Option[TieredCache],
+    reuse: bool
+}
+
+pkg fn cut_pages(reuse: bool) -> CutPages {
+    CutPages(saved: map.new(), direct: None, reuse)
+}
+
+fn cut_page_hit(
+    saved: Map[u64, Arc[format.TieredFrame]],
+    wanted: format.TieredFrameId,
+) -> Option[Arc[format.TieredFrame]] {
+    if let Some(frame) = map.get(saved, wanted.stamp % CUT_HEIGHT_MAX) {
+        if frame.identity == wanted {
+            return Some(arc.share(frame))
+        }
+    }
+    None
+}
+
+pkg fn cut_read(
+    source: TieredPageSource,
+    target: format.TieredTarget,
+    mut cache: CutPages,
+) -> Result[Arc[format.TieredFrame], store.Error] waits {
+    let identity = format.tiered_frame_id(target)
+    if cache.reuse && identity.kind == PageFrame {
+        if let Some(take hit) = cut_page_hit(cache.saved, identity) {
+            return Ok(take hit)
+        }
+    }
+    let frame = fold_fetch(source, target, mut cache.direct)?
+    if cache.reuse && identity.kind == PageFrame {
+        let slot = identity.stamp % CUT_HEIGHT_MAX
+        if !map.contains(cache.saved, slot) {
+            types.capacity(map.try_reserve(mut cache.saved, 1))?
+        }
+        let saved = manifest.disk_allocation(
+            scoped fn() -> Result[Arc[format.TieredFrame], store.Error] {
+                let page = page_layout.copy_with_stamp(manifest.fold_page(frame), identity.stamp)
+                Ok(arc.new(format.TieredFrame(identity, payload: TieredImage(take page))))
+            },
+        )?
+        map.insert(mut cache.saved, slot, take saved)
+    }
+    Ok(take frame)
+}
+
 fn fold_frame(
+    mut cache: CutPages,
     source: TieredPageSource,
     target: format.TieredTarget,
 ) -> Result[Arc[format.TieredFrame], store.Error] waits {
-    let fetched = fold_frame_at(source, target)
+    let fetched = cut_read(source, target, mut cache)
     match take fetched {
         Ok(take frame) => {
             if let TieredImage(page) = view frame.payload {
@@ -50,6 +103,15 @@ pkg fn fold_frame_at(
     source: TieredPageSource,
     target: format.TieredTarget,
 ) -> Result[Arc[format.TieredFrame], store.Error] waits {
+    let mut local: Option[TieredCache] = None
+    fold_fetch(source, target, mut local)
+}
+
+fn fold_fetch(
+    source: TieredPageSource,
+    target: format.TieredTarget,
+    mut local: Option[TieredCache],
+) -> Result[Arc[format.TieredFrame], store.Error] waits {
     let request = tiered_pager_target(
         source.packs,
         source.next_stamp,
@@ -58,8 +120,13 @@ pkg fn fold_frame_at(
         target,
     )?
     if let Some(DirectLocalPages(d, id)) = view source.direct {
-        let mut cache = new_tiered_cache(0)
-        return dir_tiered_pager_frame(d, mut cache, id, request)
+        if let None = local {
+            local = Some(new_tiered_cache(0))
+        }
+        if let Some(mut cache) = local {
+            return dir_tiered_pager_frame(d, mut cache, id, request)
+        }
+        fail("store: missing local cut reader")
     }
     let (
         answer,
@@ -103,14 +170,15 @@ fn cut_frame_reply[T](
     }
 }
 
-fn fold_cold_path(
+fn fold_cold_leaf(
+    mut cache: CutPages,
     cut: TieredPageSource,
     base: page_layout.PagePtr,
     key: Bytes,
-) -> Result[List[Arc[format.TieredFrame]], store.Error] waits {
-    let mut path: List[Arc[format.TieredFrame]] = list.new()
+    mut path: Option[List[Arc[format.TieredFrame]]],
+) -> Result[Option[Arc[format.TieredFrame]], store.Error] waits {
     if base.stamp == 0 {
-        return Ok(take path)
+        return Ok(None)
     }
     let mut target: format.TieredTarget = TieredPage(base)
     let mut expected_level: Option[u8] = None
@@ -125,12 +193,14 @@ fn fold_cold_path(
                 Malformed,
             ))
         }
-        types.capacity(list.try_reserve(mut path, 1))?
-        let frame = fold_frame(cut, target)?
+        let frame = fold_frame(mut cache, cut, target)?
         let child = tiered_point_continuation(frame, key, TieredPoint, expected_level)?
-        list.push(mut path, take frame)
+        if let Some(mut collected) = path {
+            types.capacity(list.try_reserve(mut collected, 1))?
+            list.push(mut collected, arc.share(frame))
+        }
         let Some((take following, height)) = take child else {
-            return Ok(take path)
+            return Ok(Some(take frame))
         }
         target = take following
         expected_level = Some(height)
@@ -138,28 +208,31 @@ fn fold_cold_path(
 }
 
 fn fold_base_prior(
+    mut cache: CutPages,
     cut: TieredPageSource,
     base: page_layout.PagePtr,
     logical: Bytes,
 ) -> Result[u32, store.Error] waits {
     let sought = list.slice(logical, 4, list.len(logical))
-    let path = fold_cold_path(cut, base, sought)?
-    if list.len(path) == 0 {
+    let mut path: Option[List[Arc[format.TieredFrame]]] = None
+    let Some(take frame) = fold_cold_leaf(mut cache, cut, base, sought, mut path)? else {
         return Ok(0u32)
     }
-    let leaf = manifest.fold_page(path[list.len(path) - 1])
-    Ok(tiered_leaf_prior(leaf, sought))
+    Ok(tiered_leaf_prior(manifest.fold_page(frame), sought))
 }
 
 // Sum the strict prefixes encountered while descending one boundary path.
 // Interior entries carry the charges for every subtree the path passes.
 fn fold_prefix_charge(
+    mut cache: CutPages,
     cut: TieredPageSource,
     base: page_layout.PagePtr,
     sequence_limit: u64,
 ) -> Result[u64, store.Error] waits {
     let key = types.key_word(sequence_limit)
-    let path = fold_cold_path(cut, base, key)?
+    let mut collected: Option[List[Arc[format.TieredFrame]]] = Some(list.new())
+    let _ = fold_cold_leaf(mut cache, cut, base, key, mut collected)?
+    let path = option.unwrap(take collected)
     let mut total = 0u64
     for frame in path {
         let image = page_layout.image_of(manifest.fold_page(frame))
@@ -220,20 +293,29 @@ pkg fn verify_tiered_fold(
     base: page_layout.PagePtr,
     overlay: Arc[pages.ReplayOverlay],
 ) -> Result[(), store.Error] waits {
+    let mut cache = cut_pages(std.omap.len(overlay.entries) > 1 || std.omap.len(overlay.trims) != 0)
+    verify_fold_rows(cut, base, overlay, mut cache)
+}
+
+fn verify_fold_rows(
+    cut: TieredPageSource,
+    base: page_layout.PagePtr,
+    overlay: Arc[pages.ReplayOverlay],
+    mut checked: CutPages,
+) -> Result[(), store.Error] waits {
     let pack_file = manifest.paged_pack_path(base.pack)?
-    let mut checked = ()
     if let Some(root) = std.omap.root(overlay.trims) {
         visit_fold_records(
             root,
             mut checked,
             scoped fn(
-                mut state: (),
+                mut state: CutPages,
                 _index: u64,
                 evidence: pages.ReplayTrimEvidence,
             ) -> Result[(), store.Error] waits {
                 if evidence.lo < evidence.hi {
-                    let low = fold_prefix_charge(cut, base, evidence.lo)?
-                    let high = fold_prefix_charge(cut, base, evidence.hi)?
+                    let low = fold_prefix_charge(mut state, cut, base, evidence.lo)?
+                    let high = fold_prefix_charge(mut state, cut, base, evidence.hi)?
                     if int.checked_sub(high, low) != Some(evidence.cold_charge) {
                         return Error(format.disk_fault(pack_file, base.offset, Malformed))
                     }
@@ -247,11 +329,11 @@ pkg fn verify_tiered_fold(
             root,
             mut checked,
             scoped fn(
-                mut state: (),
+                mut state: CutPages,
                 key: Bytes,
                 row: pages.ReplayRow,
             ) -> Result[(), store.Error] waits {
-                if fold_base_prior(cut, base, key)? != row.base {
+                if fold_base_prior(mut state, cut, base, key)? != row.base {
                     return Error(format.disk_fault(pack_file, base.offset, Malformed))
                 }
                 Ok(())
@@ -264,18 +346,21 @@ pkg fn verify_tiered_fold(
 // The paused writer runs one verified edit at a time. These pins are
 // released before it hands the changed path to the pack writer.
 fn retry_fold_edit[R](
+    mut cache: CutPages,
     cut: TieredPageSource,
     edit: scoped[view] fn(
         core.Cell[TieredTouchSet],
         Map[TieredCacheKey, Arc[format.TieredFrame]],
+        Map[u64, page_layout.PagePtr],
     ) -> Result[R, store.Error],
 ) -> Result[R, store.Error] waits {
     let mut pins: Map[TieredCacheKey, Arc[format.TieredFrame]] = map.new()
+    let mut edges: Map[u64, page_layout.PagePtr] = map.new()
     loop forever {
         let attempt = tiered_attempt(Bounded(CUT_PIN_BYTES), 0)
         let isolated = manifest.disk_allocation(
             scoped fn() -> Result[Result[R, store.Error], store.Error] {
-                Ok(edit(attempt, pins))
+                Ok(edit(attempt, pins, edges))
             },
         )
         let state = tiered_finish(take attempt)
@@ -293,10 +378,34 @@ fn retry_fold_edit[R](
                 }
             },
         }
-        types.capacity(map.try_reserve(mut pins, 1))?
-        let frame = fold_frame(cut, target)?
-        map.insert(mut pins, tiered_cache_key(frame.identity), take frame)
+        let frame = fold_frame(mut cache, cut, target)?
+        install_fold_frame(mut pins, mut edges, take frame)?
     }
+}
+
+pkg fn install_fold_frame(
+    mut pins: PinFrames,
+    mut edges: Map[u64, page_layout.PagePtr],
+    take frame: Arc[format.TieredFrame],
+) -> Result[(), store.Error] {
+    types.capacity(map.try_reserve(mut pins, 1))?
+    if frame.identity.kind == PageFrame {
+        types.capacity(map.try_reserve(mut edges, 1))?
+        map.insert(mut edges, frame.identity.stamp, pinned_page_ptr(frame.identity))
+    }
+    map.insert(mut pins, tiered_cache_key(frame.identity), take frame)
+    Ok(())
+}
+
+fn pinned_page_ptr(facts: format.TieredFrameId) -> page_layout.PagePtr {
+    page_layout.PagePtr(
+        pack: facts.pack,
+        offset: facts.offset,
+        len: int.truncate(facts.logical),
+        wire: int.truncate(facts.wire),
+        checksum: facts.checksum,
+        stamp: facts.stamp,
+    )
 }
 
 // Every pinned page frame's location by its stamp.
@@ -308,18 +417,7 @@ pkg fn pinned_page_edges(
     for (_, frame) in visible {
         let facts = frame.identity
         if facts.kind == PageFrame {
-            map.insert(
-                mut edges,
-                facts.stamp,
-                page_layout.PagePtr(
-                    pack: facts.pack,
-                    offset: facts.offset,
-                    len: int.truncate(facts.logical),
-                    wire: int.truncate(facts.wire),
-                    checksum: facts.checksum,
-                    stamp: facts.stamp,
-                ),
-            )
+            map.insert(mut edges, facts.stamp, pinned_page_ptr(facts))
         }
     }
     Ok(take edges)
@@ -338,9 +436,8 @@ pkg fn pinned_page_edge(
 fn restore_fold_slots(
     take root: Arc[page_layout.Page],
     first_stamp: u64,
-    visible: Map[TieredCacheKey, Arc[format.TieredFrame]],
+    edges: Map[u64, page_layout.PagePtr],
 ) -> Result[page_layout.Slot, store.Error] {
-    let edges = pinned_page_edges(visible)?
     let no_key: Bytes = list.new()
     Ok(page_layout.restore_cold_slots(
         take root,
@@ -490,16 +587,47 @@ pkg fn fold_materialize_row(
     mut next_stamp: u64,
     mut effects: Option[List[TieredFoldEffect]],
 ) -> Result[page_layout.Slot, store.Error] waits {
+    let mut cache = cut_pages(false)
+    fold_row(
+        mut cache,
+        cut,
+        current,
+        empty_root,
+        logical,
+        row,
+        inline,
+        log_rows,
+        private_from,
+        mut next_stamp,
+        mut effects,
+    )
+}
+
+fn fold_row(
+    mut cache: CutPages,
+    cut: TieredPageSource,
+    current: page_layout.Slot,
+    empty_root: Arc[page_layout.Page],
+    logical: Bytes,
+    row: pages.ReplayRow,
+    inline: u64,
+    log_rows: bool,
+    private_from: u64,
+    mut next_stamp: u64,
+    mut effects: Option[List[TieredFoldEffect]],
+) -> Result[page_layout.Slot, store.Error] waits {
     let record = option.is_some(effects)
     let (
         take ready,
         following_stamp,
         take replaced,
     ) = retry_fold_edit(
+        mut cache,
         cut,
         scoped fn(
             attempt: core.Cell[TieredTouchSet],
             visible: Map[TieredCacheKey, Arc[format.TieredFrame]],
+            edges: Map[u64, page_layout.PagePtr],
         ) -> Result[(page_layout.Slot, u64, List[TieredFoldEffect]), store.Error] {
             let mut draw = next_stamp
             let key = list.slice(logical, 4, list.len(logical))
@@ -515,7 +643,7 @@ pkg fn fold_materialize_row(
                 private_from,
                 mut draw,
             )?
-            let restored = restore_fold_slots(take page, next_stamp, visible)?
+            let restored = restore_fold_slots(take page, next_stamp, edges)?
             let mut unused = 0u64
             let removed: List[TieredFoldEffect] = if record {
                 folded_step_effects(current, restored, next_stamp, visible, false, mut unused)?
@@ -531,6 +659,7 @@ pkg fn fold_materialize_row(
 }
 
 pkg fn fold_materialize_trim(
+    mut cache: CutPages,
     cut: TieredPageSource,
     current: page_layout.Slot,
     empty_root: Arc[page_layout.Page],
@@ -546,10 +675,12 @@ pkg fn fold_materialize_trim(
         following_stamp,
         take replaced,
     ) = retry_fold_edit(
+        mut cache,
         cut,
         scoped fn(
             attempt: core.Cell[TieredTouchSet],
             visible: Map[TieredCacheKey, Arc[format.TieredFrame]],
+            edges: Map[u64, page_layout.PagePtr],
         ) -> Result[(page_layout.Slot, u64, List[TieredFoldEffect]), store.Error] {
             let mut draw = next_stamp
             let (
@@ -565,7 +696,7 @@ pkg fn fold_materialize_trim(
                 floor,
                 mut draw,
             )?
-            let restored = restore_fold_slots(take page, next_stamp, visible)?
+            let restored = restore_fold_slots(take page, next_stamp, edges)?
             let mut unused = 0u64
             let removed: List[TieredFoldEffect] = if record {
                 folded_step_effects(current, restored, next_stamp, visible, true, mut unused)?
@@ -581,12 +712,14 @@ pkg fn fold_materialize_trim(
 }
 
 type FoldCollection {
+    cache: CutPages,
     current: page_layout.Slot,
     next_stamp: u64,
     effects: Option[List[TieredFoldEffect]]
 }
 
 fn fold_log_before(
+    mut cache: CutPages,
     cut: TieredPageSource,
     current: page_layout.Slot,
     overlay: Arc[pages.ReplayOverlay],
@@ -616,7 +749,7 @@ fn fold_log_before(
                 charged
             },
             ColdPage(ptr) => {
-                let frame = fold_frame(cut, TieredPage(ptr))?
+                let frame = fold_frame(mut cache, cut, TieredPage(ptr))?
                 let (_, charged) = page_layout.totals(manifest.fold_page(frame))
                 charged
             },
@@ -654,6 +787,31 @@ fn fold_apply_overlay(
     mut next_stamp: u64,
     mut effects: Option[List[TieredFoldEffect]],
 ) -> Result[page_layout.Slot, store.Error] waits {
+    let mut cache = cut_pages(std.omap.len(overlay.entries) > 1)
+    fold_overlay(
+        mut cache,
+        cut,
+        base,
+        empty_root,
+        overlay,
+        inherited,
+        inline,
+        mut next_stamp,
+        mut effects,
+    )
+}
+
+fn fold_overlay(
+    mut cache: CutPages,
+    cut: TieredPageSource,
+    base: page_layout.Slot,
+    empty_root: Arc[page_layout.Page],
+    overlay: Arc[pages.ReplayOverlay],
+    inherited: Option[View[Arc[pages.ReplayOverlay]]],
+    inline: u64,
+    mut next_stamp: u64,
+    mut effects: Option[List[TieredFoldEffect]],
+) -> Result[page_layout.Slot, store.Error] waits {
     let previous_floor = match inherited {
         Some(previous) => previous.floor,
         None => None,
@@ -661,8 +819,12 @@ fn fold_apply_overlay(
     let mut current: page_layout.Slot = clone(base)
     if let Some(floor) = overlay.floor {
         if previous_floor != Some(floor) {
-            let (limits, before) = fold_log_before(cut, current, overlay, inherited, floor)?
+            let (
+                limits,
+                before,
+            ) = fold_log_before(mut cache, cut, current, overlay, inherited, floor)?
             current = fold_materialize_trim(
+                mut cache,
                 cut,
                 current,
                 empty_root,
@@ -677,6 +839,7 @@ fn fold_apply_overlay(
     let private_from = next_stamp
     let log_rows = overlay.cold_next != None
     let mut folded = FoldCollection(
+        cache: replace(mut cache, cut_pages(false)),
         current: take current,
         next_stamp: next_stamp,
         effects: replace(mut effects, None),
@@ -692,7 +855,8 @@ fn fold_apply_overlay(
             ) -> Result[(), store.Error] waits {
                 if !inherited_fold_value(inherited, key, row.now) {
                     working
-                        .current = fold_materialize_row(
+                        .current = fold_row(
+                        mut working.cache,
                         cut,
                         working.current,
                         empty_root,
@@ -712,10 +876,12 @@ fn fold_apply_overlay(
         Ok(())
     }
     let FoldCollection(
+        cache: take saved,
         current: take ready,
         next_stamp: following_stamp,
         effects: take fold_effects,
     ) = take folded
+    cache = take saved
     effects = take fold_effects
     next_stamp = following_stamp
     materialized?
@@ -736,12 +902,14 @@ fn fold_collection(
         ColdPage(ptr) => ptr,
         HotPage(_) => page_layout.unlocated(0),
     }
-    verify_tiered_fold(cut, location, overlay)?
+    let mut cache = cut_pages(true)
+    verify_fold_rows(cut, location, overlay, mut cache)?
     let mut starting: page_layout.Slot = clone(base)
     if let Some(previous) = inherited {
         let mut ignored: Option[List[TieredFoldEffect]] = None
-        verify_tiered_fold(cut, location, previous)?
-        starting = fold_apply_overlay(
+        verify_fold_rows(cut, location, previous, mut cache)?
+        starting = fold_overlay(
+            mut cache,
             cut,
             base,
             empty_root,
@@ -752,7 +920,8 @@ fn fold_collection(
             mut ignored,
         )?
     }
-    fold_apply_overlay(
+    fold_overlay(
+        mut cache,
         cut,
         starting,
         empty_root,

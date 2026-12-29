@@ -55,7 +55,7 @@ pkg fn tiered_scan_edge(
         assert(page_layout.key_at(mut key, image, selected))
         return Ok(Some(TieredScanLeaf(
             key: take key,
-            page: arc.share(page),
+            page: take page,
             slot: selected,
             edge: clone(edge),
         )))
@@ -86,7 +86,7 @@ pkg fn tiered_scan_edge(
 fn tiered_scan_hinted(
     attempt: core.Cell[TieredTouchSet],
     visible: TieredVisible,
-    hint: page_layout.Slot,
+    take hint: page_layout.Slot,
     low: Bytes,
     high: Option[View[Bytes]],
     reverse: bool,
@@ -131,12 +131,7 @@ fn tiered_scan_hinted(
     if !inside {
         return Ok(None)
     }
-    Ok(Some(TieredScanLeaf(
-        key: take key,
-        page: arc.share(page),
-        slot: selected,
-        edge: clone(hint),
-    )))
+    Ok(Some(TieredScanLeaf(key: take key, page: take page, slot: selected, edge: take hint)))
 }
 
 // Siblings are hints computed after the latch, named here when the missed
@@ -231,12 +226,18 @@ fn tiered_scan_overlay(
     high: Bytes,
     reverse: bool,
 ) -> Option[(Bytes, pages.ReplayValue)] {
+    if std.omap.len(edits.entries) == 0 {
+        return None
+    }
     let mut cursor = if reverse {
-        std.omap.range_reverse(edits.entries, Included(clone(low)), Excluded(clone(high)))
+        std.omap.range_reverse(edits.entries, Unbounded, Excluded(clone(high)))
     } else {
-        std.omap.range(edits.entries, Included(clone(low)), Excluded(clone(high)))
+        std.omap.range(edits.entries, Included(clone(low)), Unbounded)
     }
     while let Some((key, row)) = std.omap.next(mut cursor) forever {
+        if (reverse && key < low) || (!reverse && key >= high) {
+            break
+        }
         if let ReplayAbsent = view row.now {
             continue
         }
@@ -357,7 +358,7 @@ fn tiered_scan_find(
     if let Some(take hint) = cell.replace(leaf, None) {
         if let Some(
             take row,
-        ) = tiered_scan_hinted(attempt, visible, hint, cold_low, cold_high, reverse)? {
+        ) = tiered_scan_hinted(attempt, visible, take hint, cold_low, cold_high, reverse)? {
             return Ok(Some(take row))
         }
     }
@@ -383,19 +384,75 @@ pkg fn tiered_scan_row_at(
     } else {
         None
     }
-    let (take capped_low, take capped_high) = match staged {
-        Some((key, _)) => if reverse {
-            let mut after = clone(key)
+    let mut after: Bytes = list.new()
+    if reverse {
+        if let Some((key, _)) = view staged {
+            after = clone(key)
             list.push(mut after, 0u8)
-            (take after, clone(high))
-        } else {
-            (clone(low), clone(key))
-        },
-        None => (clone(low), clone(high)),
+        }
     }
-    let mut start = take capped_low
-    let mut stop = take capped_high
-    while start < stop forever {
+    let lower = if list.is_empty(after) {
+        view low
+    } else {
+        view after
+    }
+    let upper = match view staged {
+        Some((key, _)) if !reverse => view key,
+        None | Some(..) => view high,
+    }
+    let cold = tiered_scan_cold(
+        attempt,
+        visible,
+        edge,
+        collection,
+        overlay,
+        lower,
+        upper,
+        reverse,
+        leaf,
+    )
+    if let Some(take found) = (take cold)? {
+        return Ok(Some(take found))
+    }
+    match take staged {
+        Some((take key, ReplayPut(take stored))) => Ok(Some((take key, take stored))),
+        Some((take key, ReplayDirect(place))) => {
+            let stored = tiered_pinned_blob(attempt, visible, format.direct_ref(place))?
+            Ok(Some((take key, arc.share(stored))))
+        },
+        None
+            | Some(
+                (_, pages.ReplayPut(..) | pages.ReplayDirect(..) | pages.ReplayAbsent),
+            ) => Ok(None),
+    }
+}
+
+fn tiered_scan_cold(
+    attempt: core.Cell[TieredTouchSet],
+    visible: TieredVisible,
+    edge: page_layout.Slot,
+    collection: u32,
+    overlay: Option[View[Arc[pages.ReplayOverlay]]],
+    low: Bytes,
+    high: Bytes,
+    reverse: bool,
+    leaf: core.Cell[Option[page_layout.Slot]],
+) -> Result[Option[(Bytes, Arc[Bytes])], store.Error] {
+    let mut resume: Bytes = list.new()
+    loop forever {
+        let start = if !reverse && list.len(resume) != 0 {
+            view resume
+        } else {
+            view low
+        }
+        let stop = if reverse && list.len(resume) != 0 {
+            view resume
+        } else {
+            view high
+        }
+        if start >= stop {
+            return Ok(None)
+        }
         let sought = tiered_scan_find(
             attempt,
             visible,
@@ -416,45 +473,78 @@ pkg fn tiered_scan_row_at(
                 reverse,
             )
         }
-        let Some(take row) = (take sought)? else {
-            break
+        let Some(
+            TieredScanLeaf(key: take key, page: take page, slot, edge: take hint),
+        ) = (take sought)? else {
+            return Ok(None)
         }
-        cell.set(leaf, Some(clone(row.edge)))
-        let mut logical = catalog.logical_key(collection, row.key)?
+        cell.set(leaf, Some(take hint))
+        let mut logical = catalog.logical_key(collection, key)?
+        let mut selected = slot
         if let Some(edits) = overlay {
-            if let Some(_) = replay_overlay_at(edits, logical) {
-                if reverse {
-                    stop = take logical
-                } else {
-                    list.push(mut logical, 0u8)
-                    start = take logical
+            let image = page_layout.image_of(page)
+            let mut exhausted = false
+            while let Some(_) = replay_overlay_at(edits, logical) forever {
+                if (reverse && selected == 0)
+                    || (!reverse && selected + 1 == page_layout.count(image)) {
+                    exhausted = true
+                    break
                 }
+                selected = if reverse {
+                    selected - 1
+                } else {
+                    selected + 1
+                }
+                list.truncate(mut logical, 4)
+                assert(page_layout.key_at(mut logical, image, selected))
+                if (reverse && logical < start) || (!reverse && logical >= stop) {
+                    return Ok(None)
+                }
+            }
+            if exhausted {
+                if !reverse {
+                    list.push(mut logical, 0u8)
+                }
+                resume = take logical
                 continue
             }
         }
-        let value = tiered_point_value(attempt, visible, row.page, row.slot)
+        let value = tiered_point_value(attempt, visible, page, selected)
         if let Error(Missed) = value {
+            // Reconstruct the retry bound only when a checkpoint needs its window.
+            if selected != slot && tiered_checkpoint_missed(attempt) {
+                let previous = if reverse {
+                    selected + 1
+                } else {
+                    selected - 1
+                }
+                let mut bound = catalog.prefix(collection)?
+                assert(page_layout.key_at(mut bound, page_layout.image_of(page), previous))
+                if !reverse {
+                    list.push(mut bound, 0u8)
+                }
+                resume = take bound
+            }
+            let from = if !reverse && list.len(resume) != 0 {
+                view resume
+            } else {
+                view low
+            }
+            let until = if reverse && list.len(resume) != 0 {
+                view resume
+            } else {
+                view high
+            }
             checkpoint_scan_ahead(
                 attempt,
                 visible,
                 edge,
-                list.slice(start, 4, list.len(start)),
-                tiered_scan_end(collection, stop),
+                list.slice(from, 4, list.len(from)),
+                tiered_scan_end(collection, until),
                 reverse,
             )
         }
         return Ok(Some((take logical, (take value)?)))
-    }
-    match take staged {
-        Some((take key, ReplayPut(take stored))) => Ok(Some((take key, take stored))),
-        Some((take key, ReplayDirect(place))) => {
-            let stored = tiered_pinned_blob(attempt, visible, format.direct_ref(place))?
-            Ok(Some((take key, arc.share(stored))))
-        },
-        None
-            | Some(
-                (_, pages.ReplayPut(..) | pages.ReplayDirect(..) | pages.ReplayAbsent),
-            ) => Ok(None),
     }
 }
 

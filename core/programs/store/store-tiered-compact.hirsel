@@ -87,6 +87,7 @@ pkg type TieredRepairReads {
     // Copies that verified, by stamp, so a frame the cut loads again costs no
     // second read.
     verified: Map[u64, Arc[format.TieredFrame]],
+    indexed: Map[u64, Arc[format.TieredFrame]],
     // The pack outside the damage set whose frame failed the last load. The
     // cut starts its probes again with that pack in the set.
     suspect: Option[u64],
@@ -117,6 +118,7 @@ pkg fn no_repair_reads() -> TieredRepairReads {
         owner: store.StoreId(hi: 0, lo: 0),
         ops_left: 0,
         verified: map.new(),
+        indexed: map.new(),
         suspect: None,
         failed: None,
         stalled: false,
@@ -141,6 +143,7 @@ pkg fn repair_reads(
         owner,
         ops_left,
         verified: map.new(),
+        indexed: map.new(),
         suspect: None,
         failed: None,
         stalled: false,
@@ -196,6 +199,11 @@ fn compact_fold(
     if map.len(reads.verified) != 0 {
         if let Some(found) = map.get(reads.verified, wanted.stamp) {
             return Ok(arc.share(found))
+        }
+    }
+    if wanted.kind == PageFrame && !map.contains(reads.damaged, wanted.pack) {
+        if let Some(take hit) = cut_page_hit(reads.indexed, wanted) {
+            return Ok(take hit)
         }
     }
     let fetched = fold_frame_at(source, target)
@@ -351,11 +359,7 @@ fn compact_load(
     match edge {
         ColdPage(ptr) => {
             let frame = compact_fold(source, mut reads, TieredPage(ptr))?
-            manifest.disk_allocation(
-                scoped fn() -> Result[Arc[page_layout.Page], store.Error] {
-                    Ok(page_layout.copy_with_stamp(manifest.fold_page(frame), ptr.stamp))
-                },
-            )
+            Ok(arc.share(manifest.fold_page(frame)))
         },
         HotPage(page) => Ok(arc.share(page)),
     }
@@ -365,6 +369,7 @@ fn compact_load(
 // the left edge of each right subtree, keeping the children as they were.
 // The ordinary emission path derives PACK_INDEX from the updated image.
 fn compact_separator(
+    stamp: u64,
     source: TieredPageSource,
     mut reads: TieredRepairReads,
     page: Arc[page_layout.Page],
@@ -373,7 +378,10 @@ fn compact_separator(
     let height = page_layout.level(image)
     let mut rows: List[page_layout.Entry] = list.new()
     let mut kids: List[page_layout.Slot] = list.new()
-    for slot in 0 .. page_layout.count(image) {
+    let count = page_layout.count(image)
+    types.capacity(list.try_reserve(mut rows, count))?
+    types.capacity(list.try_reserve(mut kids, count))?
+    for slot in 0 .. count {
         let mut row = option.unwrap(page_layout.entry(image, slot))
         let child = option.unwrap(page_layout.child_slot(page, slot))
         if slot != 0 {
@@ -394,14 +402,14 @@ fn compact_separator(
         list.push(mut rows, take row)
         list.push(mut kids, clone(child))
     }
-    let fresh = pages
-        .page_result(page_layout.encode(rows, height, page_layout.stamp(image), Collection))?
+    let fresh = pages.page_result(page_layout.encode(rows, height, stamp, Collection))?
     Ok(HotPage(pages.page_result(page_layout.attach(take fresh, take kids, list.new()))?))
 }
 
 // The page with its stamp, one child or one BLOB replaced. Every other slot
 // keeps its location.
 fn compact_rebuild(
+    stamp: u64,
     page: Arc[page_layout.Page],
     at: u64,
     child: Option[page_layout.Slot],
@@ -413,7 +421,14 @@ fn compact_rebuild(
             let mut rows: List[page_layout.Entry] = list.new()
             let mut kids: List[page_layout.Slot] = list.new()
             let mut bodies: List[page_layout.BlobSlot] = list.new()
-            for slot in 0u64 .. page_layout.count(image) {
+            let count = page_layout.count(image)
+            types.capacity(list.try_reserve(mut rows, count))?
+            if page_layout.level(image) != 0 {
+                types.capacity(list.try_reserve(mut kids, count))?
+            } else {
+                types.capacity(list.try_reserve(mut bodies, count))?
+            }
+            for slot in 0u64 .. count {
                 let mut row = option.unwrap(page_layout.entry(image, slot))
                 match row.cell {
                     Child(mut edge) => {
@@ -456,7 +471,7 @@ fn compact_rebuild(
                 .page_result(page_layout.encode(
                 rows,
                 page_layout.level(image),
-                page_layout.stamp(image),
+                stamp,
                 page_layout.key_domain(image),
             ))?
             Ok(HotPage(pages.page_result(page_layout.attach(take ready, take kids, take bodies))?))
@@ -493,11 +508,19 @@ fn compact_relocate(
     depth: u64,
     mut work: TieredCompactWork,
 ) -> Result[page_layout.Slot, store.Error] waits {
+    let stamp = fold_slot_stamp(edge)
     let page = compact_load(source, mut reads, edge)?
     let path_end = list.len(path.slots)
     if depth == path_end {
-        if work.separator == Some(page_layout.stamp(page_layout.image_of(page))) {
-            return compact_separator(source, mut reads, page)
+        if work.separator == Some(stamp) {
+            return compact_separator(stamp, source, mut reads, page)
+        }
+        if let ColdPage(_) = edge {
+            return manifest.disk_allocation(
+                scoped fn() -> Result[page_layout.Slot, store.Error] {
+                    Ok(HotPage(page_layout.copy_with_stamp(page, stamp)))
+                },
+            )
         }
         return Ok(HotPage(take page))
     }
@@ -516,12 +539,12 @@ fn compact_relocate(
                     Ok(HotBlob(arc.new(clone(body))))
                 },
             )?
-            return compact_rebuild(page, at, None, Some(moved_body))
+            return compact_rebuild(stamp, page, at, None, Some(moved_body))
         }
     }
     let child: page_layout.Slot = clone(option.unwrap(page_layout.child_slot(page, at)))
     let moved_child = compact_relocate(source, mut reads, child, path, depth + 1, mut work)?
-    compact_rebuild(page, at, Some(moved_child), None)
+    compact_rebuild(stamp, page, at, Some(moved_child), None)
 }
 
 fn compact_queue_page(
@@ -617,6 +640,7 @@ type CompactQueueIndex {
 // AP20 orders page edges only. A cohort containing BLOBs needs every
 // reachable leaf, including those older than the first probed pack.
 fn compact_index_target(
+    mut cache: CutPages,
     source: TieredPageSource,
     probes: Map[u64, TieredProbeCursor],
     first: u64,
@@ -632,7 +656,9 @@ fn compact_index_target(
     }
     if let Some(cursor) = map.get(probes, identity.pack) {
         if identity.offset >= cursor.next_data {
-            types.capacity(map.try_reserve(mut index.locations, 1))?
+            if !map.contains(index.locations, (identity.pack, identity.offset)) {
+                types.capacity(map.try_reserve(mut index.locations, 1))?
+            }
             map.update_or_insert(
                 mut index.locations,
                 (identity.pack, identity.offset),
@@ -653,7 +679,7 @@ fn compact_index_target(
     if map.contains(damaged, ptr.pack) {
         return Ok(false)
     }
-    let frame = match fold_frame_at(source, target) {
+    let frame = match cut_read(source, target, mut cache) {
         Ok(take found) => take found,
         Error(take problem) => {
             if let Corrupt(_) = view problem {
@@ -677,6 +703,7 @@ fn compact_index_target(
                 return Ok(false)
             }
             if !compact_index_target(
+                mut cache,
                 source,
                 probes,
                 first,
@@ -693,6 +720,7 @@ fn compact_index_target(
                 return Ok(false)
             }
             let _ = compact_index_target(
+                mut cache,
                 source,
                 probes,
                 first,
@@ -708,6 +736,7 @@ fn compact_index_target(
 }
 
 fn compact_queue_index(
+    mut cache: CutPages,
     source: TieredPageSource,
     queued: List[manifest.DeferredFree],
     installed: Arc[page_layout.Page],
@@ -730,9 +759,20 @@ fn compact_queue_index(
     for at in 0 .. list.len(queued) {
         list.push(mut index.roots, (first_added + at, queued[at]))
     }
+    cache.reuse = list.len(index.roots) > 1
     for id in 0 .. list.len(index.roots) {
         let target = clone(index.roots[id].1.target)
-        if !compact_index_target(source, probes, first, damaged, target, None, id, mut index)? {
+        if !compact_index_target(
+            mut cache,
+            source,
+            probes,
+            first,
+            damaged,
+            target,
+            None,
+            id,
+            mut index,
+        )? {
             types.capacity(list.try_reserve(mut index.unresolved, 1))?
             list.push(mut index.unresolved, id)
         }
@@ -952,7 +992,9 @@ pkg fn compact_probes(
             }
         }
     }
+    let mut cache = cut_pages(false)
     let index = compact_queue_index(
+        mut cache,
         source,
         queued,
         installed_queue,
@@ -961,6 +1003,32 @@ pkg fn compact_probes(
         first,
         work.reads.damaged,
     )?
+    let CutPages(saved: take indexed, ..) = take cache
+    work.reads.indexed = take indexed
+    let result = compact_packs(
+        source,
+        index,
+        packs_in_order,
+        mut work,
+        mut probes,
+        mut retiring,
+        mut unrepaired,
+        budget,
+    )
+    work.reads.indexed = map.new()
+    take result
+}
+
+fn compact_packs(
+    source: TieredPageSource,
+    index: CompactQueueIndex,
+    packs_in_order: List[u64],
+    mut work: TieredCompactWork,
+    mut probes: Map[u64, TieredProbeCursor],
+    mut retiring: List[u64],
+    mut unrepaired: Map[u64, u64],
+    budget: u64,
+) -> Result[(), store.Error] waits {
     let mut left = budget
     for seq in packs_in_order {
         if left == 0 {

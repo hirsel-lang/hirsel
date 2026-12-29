@@ -1803,3 +1803,139 @@ fn test_l79_pinned_trim_records_boundary_charge() -> Result[(), Error] {
     }
     Ok(())
 }
+
+@test
+fn masked_cold_scans_respect_bounds_without_reading_deleted_blobs() -> Result[(), Error] {
+    let mut pins: pager.PinFrames = map.new()
+    let mut edits = pager.empty_replay_overlay(None)
+    let mut children: List[page_layout.Entry] = list.new()
+    for side in 0u64 .. 2 {
+        let first = side * 6
+        let mut rows: List[page_layout.Entry] = list.new()
+        let mut bodies = 0u16
+        for seq in first .. first + 6 {
+            let key = types.key_word(seq)
+            let cell: page_layout.Cell = if seq >= 2 && seq <= 9 {
+                let now: pages.ReplayValue = if seq == 2 || seq == 9 {
+                    ReplayPut(arc.new(types.key_word(seq + 100)))
+                } else {
+                    ReplayAbsent
+                }
+                pager.replay_overlay_edit(mut edits, "j-1", 72, pager.log_key(9, seq)?, 1026, now)?
+                let reference = page_layout.BlobRef(
+                    stamp: seq + 1,
+                    len: 1025,
+                    wire: 1025,
+                    checksum: 99,
+                    pack: 7,
+                    offset: 72 + 2048 * seq,
+                    body: bodies,
+                )
+                bodies += 1
+                BlobValue(reference)
+            } else {
+                InlineValue(types.key_word(seq))
+            }
+            list.push(mut rows, page_layout.Entry(key: take key, cell: take cell))
+        }
+        let stamp = 40 + side
+        let image = pages.page_result(page_layout.encode(rows, 0, stamp, Collection))?
+        let len: u32 = int.truncate(page_layout.sealed_size(image))
+        let ptr = page_layout.PagePtr(
+            pack: 8 + side,
+            offset: 72,
+            len,
+            wire: len,
+            checksum: stamp,
+            stamp,
+        )
+        let page = pages.page_result(page_layout.attach_cold(take image))?
+        let frame = arc
+            .new(format.TieredFrame(
+            identity: format.tiered_frame_id(TieredPage(ptr)),
+            payload: TieredImage(take page),
+        ))
+        map.insert(mut pins, (ptr.pack, ptr.offset), take frame)
+        let separator: Bytes = if side == 0 {
+            list.new()
+        } else {
+            types.key_word(first)
+        }
+        list.push(
+            mut children,
+            page_layout.Entry(
+                key: take separator,
+                cell: Child(page_layout.Branch(child: ptr, rows: 6, charge: 4612)),
+            ),
+        )
+    }
+    let branch = pages.page_result(page_layout.encode(children, 1, 42, Collection))?
+    let root: page_layout.Slot = HotPage(pages.page_result(page_layout.attach_cold(take branch))?)
+    let leaf: core.Cell[Option[page_layout.Slot]] = cell.new(None)
+    for reverse in [false, true] {
+        for low in 0u64 .. 13 {
+            for high in low .. 13 {
+                let mut expected: Option[(u64, u64)] = None
+                for seq in [0u64, 1u64, 2u64, 9u64, 10u64, 11u64] {
+                    if seq >= low && seq < high && (reverse || option.is_none(expected)) {
+                        expected = Some((
+                            seq,
+                            if seq == 2 || seq == 9 {
+                                seq + 100
+                            } else {
+                                seq
+                            },
+                        ))
+                    }
+                }
+                let attempt = pager.tiered_attempt(Bounded(4096), 8)
+                let found = pager.tiered_scan_row_at(
+                    attempt,
+                    SinglePins(view pins),
+                    root,
+                    9,
+                    Some(view edits),
+                    pager.log_key(9, low)?,
+                    pager.log_key(9, high)?,
+                    reverse,
+                    leaf,
+                )?
+                match (take found, expected) {
+                    (None, None) => (),
+                    (Some((key, value)), Some((seq, body))) => {
+                        assert(
+                            key == pager.log_key(9, seq)?
+                                && list.compare_bytes(value, types.key_word(body)) == Equal,
+                        )
+                    },
+                    _ => fail("masked scan differed from the surviving keys"),
+                }
+                let state = pager.tiered_finish(take attempt)
+                let Ok(None) = pager.tiered_result(state) else {
+                    fail("masked scan demanded a blob")
+                }
+            }
+        }
+    }
+    let attempt = pager.tiered_attempt(Bounded(4096), 8)
+    let Error(
+        Missed,
+    ) = pager.tiered_scan_row(
+        attempt,
+        pins,
+        root,
+        9,
+        None,
+        pager.log_key(9, 4)?,
+        pager.log_key(9, 5)?,
+        false,
+    ) else {
+        fail("unmasked cold blob was not demanded")
+    }
+    let missing = pager.tiered_finish(take attempt)
+    let Some(miss) = pager.tiered_result(missing)? else {
+        fail("missing demand")
+    }
+    assert(format.tiered_frame_id(miss.target).stamp == 5)
+    Ok(())
+}
