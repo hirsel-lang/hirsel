@@ -6,9 +6,9 @@ both drivers and verifies the entire corpus before any timed row runs.
 
 [The Hirsel driver](hirsel/main.hirsel) imports the pinned
 `hirsel.ai/qr` archive (`package/qr.hpkg`, root
-`sha256:44c2429031aaa6df75b5afda2948ec2ff76f10dcb9ca52770a0573554c5fe7d1`,
+`sha256:bb57b383064d99a78aa815cc3f80e6330754e5f4c453312e4b50c21b6515b396`,
 packed from `hirsel-lang/codecs` rev
-`160fbef7105a31bfb84b1f7d1fe7c8ac01a1e636:qr/`) and exercises
+`fee7a162a8d3000e1357e13ac6a96fbad69a058a:qr/`) and exercises
 `qr.encode_text`, `qr.encode_bytes`, `qr.version`, `qr.level`, `qr.mask`,
 `qr.side`, `qr.dark`, plus `qr.read_modules` round-trip decoding during
 `verify`.
@@ -75,18 +75,21 @@ Medians across measured pairs 1–5 in [measurements.tsv](measurements.tsv)
 
 | Row | Units | Hirsel insn/code | Peer insn/code | Hirsel cyc/code | Peer cyc/code | Hirsel ns/code | Peer ns/code |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `small` | 2,048 codes | 568,530.3 | 1,719,201.1 | 220,867.7 | 1,049,811.9 | 71,268.3 | 333,701.9 |
-| `medium` | 1,536 codes | 2,211,636.5 | 9,508,692.7 | 903,749.2 | 5,589,640.7 | 279,887.0 | 1,701,030.0 |
-| `large` | 512 codes | 8,404,051.9 | 36,356,041.8 | 3,754,099.8 | 21,535,581.6 | 1,253,762.7 | 6,970,580.6 |
-| `fixed` | 4,096 codes | 1,223,050.3 | 710,734.3 | 410,159.2 | 298,201.8 | 143,635.6 | 95,574.2 |
+| `small` | 2,048 codes | 403,330.6 | 1,719,200.9 | 86,621.3 | 766,742.9 | 17,470.3 | 161,621.0 |
+| `medium` | 1,536 codes | 1,071,693.7 | 9,508,692.1 | 470,214.0 | 4,318,658.7 | 141,114.4 | 1,223,934.7 |
+| `large` | 512 codes | 3,267,982.6 | 36,356,039.0 | 1,327,772.4 | 16,339,957.3 | 368,107.2 | 4,451,318.4 |
+| `fixed` | 4,096 codes | 253,563.5 | 710,734.3 | 51,308.8 | 182,105.0 | 15,444.8 | 46,673.5 |
 
 ## Admitted vein
 
-Profiling `qr-reed-solomon-codec/fixed` isolated
+Profiling `qr-reed-solomon-codec/fixed` with `hirsel-lang/codecs` rev
+`160fbef7105a31bfb84b1f7d1fe7c8ac01a1e636` isolated
 `x64-const-table-pointer-reloaded`
 (`tools/perf/mine/veins/x64-const-table-pointer-reloaded/`), where immutable
 `const Inline[u8, N]` lookup tables indexed inside a conditional branch of a
 versioned nested loop fail LICM and intra-block CSE, reloading the same global
 table pointer cell on every lookup (`mov $0x3f..., %r; mov (%r), %r`) instead
 of holding the table base address in a register. Paired counts across 7 pairs
-× 3 sizes are recorded in [reductions.tsv](reductions.tsv).
+× 3 sizes are recorded in [reductions.tsv](reductions.tsv). The pinned library
+divides by the generator with vectors and no longer has that loop, so the
+vein's own `main.hirsel` is what still shows it.
