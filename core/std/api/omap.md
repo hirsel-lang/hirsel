@@ -34,9 +34,10 @@ into the leaf's lists or into one shared row.
 
 `remove_sorted(mut ids,m,keys)` removes every key of a strictly increasing
 list in one pass and borrows m. A node on the path of several removed keys is
-rebuilt once and then joined to a short neighbour at most once, so k keys cost
-the distinct nodes they touch rather than k path copies. Absent keys are ignored; when all are absent
-the result shares m's root and issues no ids. Capacity leaves m valid.
+rebuilt once and then joined to a short neighbour at most once. Each changed
+leaf uses a removal mask to copy contiguous runs of surviving entries in order.
+Absent keys are ignored. When all are absent the result shares m's root and
+issues no ids. Capacity leaves m valid.
 
 `insert_owned(mut ids,take m,take k,take v)` is a separate consuming update.
 At a unique Arc, `arc.with_unique` lends the payload for in-place edits.

@@ -1,12 +1,8 @@
 // A generational slot pool (Rust slotmap / generational-arena), library code
 // as MEM-18 describes. Field legend: API.md, "Reading a contract"; design: api/pool.md.
-// It uses only core operations: `unique.new` for the pool's identity, `list.with_capacity`,
-// `list.push`, `list.get`, `list.set`, `list.len`, `replace` and checked arithmetic.
-//
-// Representation: `slots` is a List[Slot[T]] (24-byte header; storage capacity x
-// size(Slot[T]) with size(Slot[T]) = 8 + max(8 + size(T), 16)), charged like any list to
-// the limit where the pool was made (MEM-26). Vacant slots form an intrusive free list,
-// so removing never allocates. Each slot's generation starts at 0 and rises by one on
+// Columns store generations separately from the value or free-list link.
+// Vacant slots form an intrusive free list, so removing never allocates.
+// Each slot's generation starts at 0 and rises by one on
 // every removal; a slot whose generation reaches 2^64 - 1 is retired: never reused, its
 // storage kept until the pool is cleaned.
 //
@@ -19,12 +15,17 @@
 // cloning it; a new pool always receives a fresh identity.
 pub opaque type Pool[T] {
     me: Unique,
-    slots: List[Slot[T]],
+    slots: Columns[Slot[T]],
     free: u64,
     live: u64
 }
 
-type Slot[T] = Occupied(u64, T) | Vacant(u64, u64) // (generation, value | next free)
+type Slot[T] {
+    generation: u64,
+    item: Item[T]
+}
+
+type Item[T] = Occupied(T) | Vacant(u64)
 
 /// The end of the free list, and the generation at which a slot retires.
 const NONE: u64 = 18446744073709551615
@@ -46,14 +47,14 @@ pub type Stale = WrongPool | Removed
 /// An empty pool with no storage and a fresh identity (`unique.new`, which cannot fail).
 /// Alloc: nothing. Ex: `let mut p: std.pool.Pool[Entry] = std.pool.new()`
 pub fn new[T]() -> Pool[T] noalloc {
-    Pool(me: unique.new(), slots: list.new(), free: NONE, live: 0)
+    Pool(me: unique.new(), slots: columns.new(), free: NONE, live: 0)
 }
 
-/// An empty pool with storage for n slots: `list.with_capacity` of slots.
-/// Fails: Error(c). Alloc: n x size(Slot[T]) rounded to 8, current limit.
-/// Ex: `let mut p: std.pool.Pool[Entry] = std.pool.with_capacity(64)?`
+/// An empty pool with storage for n slots: `columns.with_capacity` of slots.
+/// Fails: a refused allocation raises Capacity. Alloc: n slots, current limit.
+/// Ex: `let mut p: std.pool.Pool[Entry] = std.pool.with_capacity(64)`
 pub fn with_capacity[T](n: u64) -> Pool[T] {
-    let slots: List[Slot[T]] = list.with_capacity(n)
+    let slots: Columns[Slot[T]] = columns.with_capacity(n)
     Pool(me: unique.new(), slots: take slots, free: NONE, live: 0)
 }
 
@@ -72,17 +73,18 @@ pub fn is_empty[T](p: Pool[T]) -> bool noalloc {
 /// Ex: `let h = std.pool.insert(mut l.pool, take entry)`
 pub fn insert[T](mut p: Pool[T], take x: T) -> Id[T] {
     if p.free == NONE {
-        let index = list.len(p.slots)
-        list.push(mut p.slots, Occupied(0, take x))
+        let index = columns.len(p.slots)
+        columns.push(mut p.slots, Slot(generation: 0, item: Occupied(take x)))
         p.live += 1
         return Id(pool: p.me, index, generation: 0)
     }
     let index = p.free
-    let (generation, free_next) = match p.slots[index] {
-        Vacant(g, n) => (g, n),
-        Occupied(_, _) => fail("pool: the free list names an occupied slot"),
+    let generation = p.slots.generation[index]
+    let free_next = match p.slots.item[index] {
+        Vacant(n) => n,
+        Occupied(_) => fail("pool: the free list names an occupied slot"),
     }
-    let _ = list.set(mut p.slots, index, Occupied(generation, take x))
+    p.slots.item[index] = Occupied(take x)
     p.free = free_next
     p.live += 1
     Id(pool: p.me, index, generation)
@@ -94,9 +96,12 @@ pub fn get[T](p: Pool[T], h: Id[T]) -> Result[View[T], Stale] in p noalloc {
     if h.pool != p.me {
         return Error(WrongPool)
     }
-    match list.get(p.slots, h.index) {
-        Some(Occupied(g, v)) if g == h.generation => Ok(v),
-        None | Some(Occupied(..) | Vacant(..)) => Error(Removed),
+    if h.index >= columns.len(p.slots) || p.slots.generation[h.index] != h.generation {
+        return Error(Removed)
+    }
+    match p.slots.item[h.index] {
+        Occupied(v) => Ok(view v),
+        Vacant(_) => Error(Removed),
     }
 }
 
@@ -117,7 +122,7 @@ pub fn contains[T](p: Pool[T], h: Id[T]) -> bool noalloc {
 }
 
 /// Calls f with h's value as an owned local and puts the value back; returns f's result.
-/// The value is taken out with `list.set` of a Vacant placeholder and installed again
+/// The value is taken out with `columns.set` of a Vacant placeholder and installed again
 /// after f, so no mutable view is needed. f is a `scoped fn` (OWN-21): it may view or
 /// lend `mut` the caller's locals but not p, which is lent for the call. If f fails, the
 /// failure propagates, the value is cleaned with the local, and the slot is left vacant at
@@ -127,15 +132,20 @@ pub fn contains[T](p: Pool[T], h: Id[T]) -> bool noalloc {
 pub fn update[T, R](mut p: Pool[T], h: Id[T], f: scoped fn(mut T) -> R) -> Result[R, Stale] {
     check(p, h)?
     // An occupied slot's generation is below NONE (a slot retires on reaching it).
-    let placeholder: Slot[T] = Vacant(h.generation + 1, NONE)
-    let slot = list.set(mut p.slots, h.index, take placeholder)
-    let mut value = match slot {
-        Occupied(_, take v) => take v,
-        Vacant(_, _) => fail("pool.update: a checked slot was vacant"),
+    let placeholder: Slot[T] = Slot(generation: h.generation + 1, item: Vacant(NONE))
+    let slot = columns.set(mut p.slots, h.index, take placeholder)
+    let Slot(item: take item, ..) = take slot
+    let mut value = match take item {
+        Occupied(take v) => take v,
+        Vacant(_) => fail("pool.update: a checked slot was vacant"),
     }
     p.live -= 1
     let r = f(mut value)
-    let _ = list.set(mut p.slots, h.index, Occupied(h.generation, take value))
+    let _ = columns.set(
+        mut p.slots,
+        h.index,
+        Slot(generation: h.generation, item: Occupied(take value)),
+    )
     p.live += 1
     Ok(take r)
 }
@@ -153,14 +163,15 @@ pub fn remove[T](mut p: Pool[T], h: Id[T]) -> Result[T, Stale] {
     } else {
         p.free
     }
-    let slot = list.set(mut p.slots, h.index, Vacant(bumped, link))
+    let slot = columns.set(mut p.slots, h.index, Slot(generation: bumped, item: Vacant(link)))
     if !retired {
         p.free = h.index
     }
     p.live -= 1
-    match slot {
-        Occupied(_, take v) => Ok(take v),
-        Vacant(_, _) => fail("pool.remove: a checked slot was vacant"),
+    let Slot(item: take item, ..) = take slot
+    match take item {
+        Occupied(take v) => Ok(take v),
+        Vacant(_) => fail("pool.remove: a checked slot was vacant"),
     }
 }
 
@@ -177,14 +188,15 @@ fn check[T](p: Pool[T], h: Id[T]) -> Result[(), Stale] noalloc {
 /// Ex: `std.pool.clear(mut cache)`
 pub fn clear[T](mut p: Pool[T]) {
     p.free = NONE
-    let mut i = list.len(p.slots)
+    let mut i = columns.len(p.slots)
     while i > 0 {
         i -= 1
-        let generation = match p.slots[i] {
-            Occupied(g, _) => g + 1,
-            Vacant(g, _) => g,
+        let g = p.slots.generation[i]
+        let generation = match p.slots.item[i] {
+            Occupied(_) => g + 1,
+            Vacant(_) => g,
         }
-        let _ = list.set(mut p.slots, i, Vacant(generation, p.free))
+        let _ = columns.set(mut p.slots, i, Slot(generation, item: Vacant(p.free)))
         if generation != NONE {
             p.free = i
         }
@@ -199,8 +211,9 @@ pub fn clear[T](mut p: Pool[T]) {
 /// Ex: `if let Some((h, value, at)) = std.pool.next(p, 0) { .. }`
 pub fn next[T](p: Pool[T], at: u64) -> Option[(Id[T], View[T], u64)] in p noalloc {
     let mut i = at
-    while i < list.len(p.slots) {
-        if let Occupied(g, v) = p.slots[i] {
+    while i < columns.len(p.slots) {
+        if let Occupied(v) = p.slots.item[i] {
+            let g = p.slots.generation[i]
             return Some((Id(pool: p.me, index: i, generation: g), v, i + 1))
         }
         i += 1

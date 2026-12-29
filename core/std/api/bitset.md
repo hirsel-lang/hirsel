@@ -18,3 +18,7 @@ the storage of one `bool` per bit.
 `symmetric_difference`, `is_subset`, `is_disjoint`, `same_bits`) operate directly on
 64-bit words and support operands of differing bit lengths without violating the
 zero-tail invariant.
+
+`next_set` masks the cursor's first word. If no bits remain there, it skips
+four zero words at a time and searches the first nonempty block in order.
+The final partial block uses the same scalar search, including any tail bits.
