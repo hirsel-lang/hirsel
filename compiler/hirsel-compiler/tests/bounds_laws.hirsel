@@ -61,3 +61,371 @@ fn x86_a_search_compares_the_key_it_found_once() {
     }
     assert(made <= 3, "\(made) comparisons of two words")
 }
+
+fn block_in_cycle(b: ir.Body, start: u64) -> bool {
+    let n = list.len(b.blocks)
+    let mut seen: List[bool] = []
+    list.fill(mut seen, n, false)
+    let mut stack: List[u64] = []
+    let mut first = true
+    while first || !list.is_empty(stack) {
+        let cur = if first {
+            first = false
+            start
+        } else {
+            option.unwrap(list.pop(mut stack))
+        }
+        let edges: List[ir.EdgeId] = match b.blocks[cur].term {
+            ir.Jump(e) => [e],
+            ir.Branch(yes: y, no: x, ..) => [y, x],
+            ir.Switch(arms: arms, otherwise: other, ..) => {
+                let mut out: List[ir.EdgeId] = [other]
+                for i in int.widen(arms.start) .. ir.end(arms) {
+                    list.push(mut out, b.arms[i].edge)
+                }
+                take out
+            }
+            ir.Raise(..) | ir.Return(_) | ir.Propagate | ir.Unreachable => [],
+        }
+        for e in edges {
+            let to: u64 = int.widen(b.edges[int.widen(e.id)].target.id)
+            if to == start {
+                return true
+            }
+            if !seen[to] {
+                seen[to] = true
+                list.push(mut stack, to)
+            }
+        }
+    }
+    false
+}
+
+fn loop_fault_counts(b: ir.Body) -> (u64, u64, u64) {
+    let mut bounds = 0u64
+    let mut muls = 0u64
+    let mut adds = 0u64
+    for t in 0u64 .. list.len(b.blocks) {
+        if !block_in_cycle(b, t) {
+            continue
+        }
+        let blk = b.blocks[t]
+        for i in int.widen(blk.insts.start) .. ir.end(blk.insts) {
+            match b.insts[i] {
+                ir.Binary(op: ir.Mul, fail: Some(_), ..) => {
+                    muls += 1
+                }
+                ir.Binary(op: ir.Add, fail: Some(_), ..) => {
+                    adds += 1
+                }
+                ir.Const(..)
+                    | ir.Literal(..)
+                    | ir.Binary(..)
+                    | ir.Compare(..)
+                    | ir.Place(..)
+                    | ir.Read(..)
+                    | ir.Locate(..)
+                    | ir.Store(..)
+                    | ir.Drop(..)
+                    | ir.Tick(..)
+                    | ir.Call(..) => {}
+            }
+        }
+        if let ir.Branch(yes: y, no: x, ..) = blk.term {
+            for e in [y, x] {
+                let to = b.edges[int.widen(e.id)].target
+                if lower.stopped_by(b, int.widen(to.id)) == Some(ir.Bounds) {
+                    bounds += 1
+                }
+            }
+        }
+    }
+    (bounds, muls, adds)
+}
+
+fn bytes_count_run(
+    bodies: List[ir.Body],
+    len: u64,
+    count: u64,
+    mutable: bool,
+) -> (Option[List[u64]], u64) {
+    let mut data: List[u8] = list.with_capacity(len)
+    for i in 0u64 .. len {
+        list.push(mut data, int.truncate((i * 17 + 3) & 255))
+    }
+    let mut vm = rn_vm()
+    let handle = rn_make_bytes(mut vm, data)
+    let arg = if mutable {
+        rn_alloc_words(mut vm, [handle])
+    } else {
+        handle
+    }
+    let out = rn_body(mut vm, bodies, 0, [arg, count])
+    (take out, vm.status)
+}
+
+@test
+fn stripe_word_loop_eliminates_per_lane_bounds_and_offset_checks_soundly() {
+    let stripe =
+        #|fn probe(data: Bytes, start: u64) -> u64 {
+        #|    let n = list.len(data)
+        #|    let mut at = start
+        #|    let mut acc = 0u64
+        #|    while at + 32 <= n {
+        #|        acc = int.wrapping_add(acc, list.word_le::[u64](data, at))
+        #|        acc = int.wrapping_add(acc, list.word_le::[u64](data, at + 8))
+        #|        acc = int.wrapping_add(acc, list.word_le::[u64](data, at + 16))
+        #|        acc = int.wrapping_add(acc, list.word_le::[u64](data, at + 24))
+        #|        at += 32
+        #|    }
+        #|    acc
+        #|}
+    let stripe_write =
+        #|fn probe(mut data: Bytes, start: u64) -> u64 {
+        #|    let mut at = start
+        #|    while at + 32 <= list.len(data) {
+        #|        list.set_word_le::[u64](mut data, at, at)
+        #|        list.set_word_le::[u64](mut data, at + 8, at)
+        #|        list.set_word_le::[u64](mut data, at + 16, at)
+        #|        list.set_word_le::[u64](mut data, at + 24, at)
+        #|        at += 32
+        #|    }
+        #|    at
+        #|}
+    let guarded_if =
+        #|fn probe(data: Bytes, at: u64) -> u64 {
+        #|    let n = list.len(data)
+        #|    if at + 32 <= n {
+        #|        int.wrapping_add(list.word_le::[u64](data, at), list.word_le::[u64](data, at + 24))
+        #|    } else {
+        #|        0
+        #|    }
+        #|}
+    for (src, mutable, safe, max_adds) in [
+        // `split_loops` may clone the header `at + 32` check into fast+slow loops (<= 2 total),
+        // while all per-lane `+8`, `+16`, `+24` offset checks and all 4 bounds checks are gone.
+        (clone(stripe), false, true, 2u64),
+        (clone(stripe_write), true, true, 2u64),
+        (clone(guarded_if), false, true, 1u64),
+        (swap(stripe, "at + 24", "at + 25"), false, false, 4u64),
+        (swap(stripe, "at + 24", "at + 40"), false, false, 4u64),
+        (swap(stripe, "at + 32 <= n", "int.wrapping_add(at, 32) <= n"), false, false, 8u64),
+        (swap(guarded_if, "at + 24", "at + 25"), false, false, 2u64),
+    ] {
+        let raw = cost_bodies(src)
+        let done = do_rewrite_bodies("stripe word loop", raw)
+        if safe {
+            assert(bounds_tests(done[0]) == 0, "\(src)\n\(graph.print(done[0]))")
+            assert(add_checks(done[0]) <= max_adds, "\(src)\n\(graph.print(done[0]))")
+        } else {
+            assert(bounds_tests(done[0]) > 0, "\(src)\n\(graph.print(done[0]))")
+        }
+        let mut saw_bounds = false
+        let mut saw_overflow = false
+        for len in [0u64, 7u64, 31u64, 32u64, 33u64, 40u64, 64u64, 72u64] {
+            for start in [0u64, 8u64, 32u64, 40u64, int.U64_MAX - 16, int.U64_MAX] {
+                let before = bytes_count_run(raw, len, start, mutable)
+                let after = bytes_count_run(done, len, start, mutable)
+                assert(before == after, "\(src) len \(len) start \(start)")
+                saw_bounds = saw_bounds || after.1 == int.widen(direct.cause_code(ir.Bounds))
+                saw_overflow = saw_overflow || after.1 == OVER
+            }
+        }
+        assert(saw_bounds == !safe, src)
+        assert(saw_overflow || src != stripe, src)
+    }
+}
+
+@test
+fn reverse_strided_loop_hoists_bounds_and_overflow_checks_with_exact_traps() {
+    let scan =
+        #|fn probe(runs: Bytes, count: u64) -> u64 {
+        #|    let (mut k, mut acc) = (count, 0u64)
+        #|    while k > 0 {
+        #|        k -= 1
+        #|        let at = k * 40
+        #|        acc = int.wrapping_add(
+        #|            int.rotate_left(acc, 5) ^ list.word_le::[u64](runs, at + 32),
+        #|            list.word_le::[u64](runs, at),
+        #|        )
+        #|    }
+        #|    acc
+        #|}
+    let reversed_order =
+        #|fn probe(runs: Bytes, count: u64) -> u64 {
+        #|    let (mut k, mut acc) = (count, 0u64)
+        #|    while k > 0 {
+        #|        k -= 1
+        #|        let at = k * 40
+        #|        let first = list.word_le::[u64](runs, at)
+        #|        let second = list.word_le::[u64](runs, at + 32)
+        #|        acc = int.wrapping_add(int.rotate_left(acc, 5) ^ second, first)
+        #|    }
+        #|    acc
+        #|}
+    let narrow_stride =
+        #|fn probe(runs: Bytes, count: u64) -> u64 {
+        #|    let (mut k, mut acc) = (count, 0u64)
+        #|    while k > 0 {
+        #|        k -= 1
+        #|        let at = k * 40
+        #|        acc ^= list.word_le::[u64](runs, at)
+        #|    }
+        #|    acc
+        #|}
+    let reverse_write =
+        #|fn probe(mut runs: Bytes, count: u64) -> u64 {
+        #|    let mut k = count
+        #|    while k > 0 {
+        #|        k -= 1
+        #|        let at = k * 40
+        #|        list.set_word_le::[u64](mut runs, at + 32, k)
+        #|        list.set_word_le::[u64](mut runs, at, k)
+        #|    }
+        #|    k
+        #|}
+    let mul_ovf = int.U64_MAX / 40 + 2
+    let add_ovf = int.U64_MAX / 40 + 1
+    // Note: `rn_vm()` intentionally wraps `u64` multiply (see `rn_fits`), so `rn_vm`
+    // tests `0..=4` plus `add_ovf` (where `k * 40 = U64_MAX - 15` fits and `at + 32` traps
+    // `OVER`), while `diff_loop_body` + `x86_run` below executes real x86_64/arm64 code on
+    // `mul_ovf` and `U64_MAX`.
+    let counts: List[u64] = [0, 1, 2, 4, add_ovf]
+    let lens: List[u64] = [0, 3, 7, 8, 39, 40, 47, 48, 120, 159, 160]
+    for (
+        src,
+        mutable,
+        expect_add_ovf,
+    ) in [
+        (clone(scan), false, true),
+        (clone(reversed_order), false, false),
+        (clone(narrow_stride), false, false),
+        (clone(reverse_write), true, true),
+    ] {
+        let raw = cost_bodies(src)
+        let done = do_rewrite_bodies("reverse strided", raw)
+        let (loop_b, loop_m, loop_a) = loop_fault_counts(done[0])
+        assert(
+            loop_b == 0
+                && loop_m == 0
+                && loop_a
+                    == 0, "loop faults (\(loop_b), \(loop_m), \(loop_a))\n\(src)\n\(graph.print(done[0]))",
+        )
+        // Cold replay path outside the loop must preserve the checked multiply trap.
+        let mut total_muls = 0u64
+        for inst in done[0].insts {
+            if let ir.Binary(op: ir.Mul, ty: ir.U64, fail: Some(_), ..) = inst {
+                total_muls += 1
+            }
+        }
+        assert(total_muls == 1, "\(src)\n\(graph.print(done[0]))")
+        let mut saw_bounds = false
+        let mut saw_overflow = false
+        for len in lens {
+            for count in counts {
+                let before = bytes_count_run(raw, len, count, mutable)
+                let after = bytes_count_run(done, len, count, mutable)
+                assert(before == after, "\(src) len \(len) count \(count)")
+                saw_bounds = saw_bounds || after.1 == int.widen(direct.cause_code(ir.Bounds))
+                saw_overflow = saw_overflow || after.1 == OVER
+            }
+        }
+        assert(saw_bounds, src)
+        assert(saw_overflow == expect_add_ovf, src)
+        // `count == 0` must always succeed even on an empty buffer.
+        let zero_empty = bytes_count_run(done, 0, 0, mutable)
+        assert(zero_empty.0 != None && zero_empty.1 == 0, src)
+    }
+    // Real arm64 + x86_64 execution on fixed-size buffer covering `count == 0`, in-bounds,
+    // out-of-bounds (`Bounds`), `add_ovf` (`OVER`), `mul_ovf` (`OVER`), and `U64_MAX` (`OVER`).
+    let fixed_scan =
+        #|fn probe(count: u64) -> u64 {
+        #|    let buf = [7u8; 160]
+        #|    let (mut k, mut acc) = (count, 0u64)
+        #|    while k > 0 {
+        #|        k -= 1
+        #|        let at = k * 40
+        #|        acc = int.wrapping_add(acc, int.widen(buf[at + 32]))
+        #|        acc = int.wrapping_add(acc, int.widen(buf[at]))
+        #|    }
+        #|    acc
+        #|}
+    let fixed_done = do_rewrite_bodies("fixed reverse strided", cost_bodies(fixed_scan))
+    let fixed_body = fixed_done[0]
+    let (fb, fm, fa) = loop_fault_counts(fixed_body)
+    assert(fb == 0 && fm == 0 && fa == 0, graph.print(fixed_body))
+    let fixed_arm_plan = arm_plan_of(fixed_body)
+    assert(direct_check.arm_plan(fixed_body, fixed_arm_plan) == Ok(()))
+    let mut fixed_members: List[member.Member] = list.new()
+    match direct_aarch64.encode(fixed_arm_plan, 0, 0) {
+        Ok(take m) => list.push(mut fixed_members, take m),
+        Error(_) => fail("encoding refused"),
+    }
+    let fixed_arm = clean(take fixed_members)
+    let fixed_x86 = x86_selections(fixed_body)
+    assert_loop_diff(fixed_arm, fixed_x86, [0], Some(0))
+    assert_loop_diff(fixed_arm, fixed_x86, [1], Some(14))
+    assert_loop_diff(fixed_arm, fixed_x86, [4], Some(56))
+    assert_loop_diff(fixed_arm, fixed_x86, [5], None)
+    assert_loop_diff(fixed_arm, fixed_x86, [add_ovf], None)
+    assert_loop_diff(fixed_arm, fixed_x86, [mul_ovf], None)
+    assert_loop_diff(fixed_arm, fixed_x86, [int.U64_MAX], None)
+    for plan in fixed_x86 {
+        assert(x86_run(plan, [5]).1 == int.widen(direct.cause_code(ir.Bounds)))
+        assert(x86_run(plan, [add_ovf]).1 == OVER)
+        assert(x86_run(plan, [mul_ovf]).1 == OVER)
+        assert(x86_run(plan, [int.U64_MAX]).1 == OVER)
+    }
+    // `narrow_stride` with count = 1, len = 8 accesses only bytes 0..8 and must succeed.
+    let narrow_done = do_rewrite_bodies("narrow stride", cost_bodies(narrow_stride))
+    let narrow_ok = bytes_count_run(narrow_done, 8, 1, false)
+    assert(narrow_ok.0 != None && narrow_ok.1 == 0)
+    // Soundness controls: conditional access, wrapping mul, wrapping add, or length mutation
+    // must keep in-loop bounds checks and preserve exact semantics.
+    let conditional =
+        #|fn probe(runs: Bytes, count: u64) -> u64 {
+        #|    let (mut k, mut acc) = (count, 0u64)
+        #|    while k > 0 {
+        #|        k -= 1
+        #|        if k == 3 { continue }
+        #|        let at = k * 40
+        #|        acc ^= list.word_le::[u64](runs, at + 32)
+        #|    }
+        #|    acc
+        #|}
+    let wrap_mul = swap(scan, "k * 40", "int.wrapping_mul(k, 40)")
+    let wrap_add = swap(scan, "at + 32", "int.wrapping_add(at, 32)")
+    let clear_in_loop =
+        #|fn probe(mut runs: Bytes, count: u64) -> u64 {
+        #|    let (mut k, mut acc) = (count, 0u64)
+        #|    while k > 0 {
+        #|        k -= 1
+        #|        let at = k * 40
+        #|        acc ^= list.word_le::[u64](runs, at + 32)
+        #|        if k == 1 { list.clear(mut runs) }
+        #|    }
+        #|    acc
+        #|}
+    for (
+        bad,
+        mutable,
+    ) in [(conditional, false), (wrap_mul, false), (wrap_add, false), (clear_in_loop, true)] {
+        let raw = cost_bodies(bad)
+        let done = do_rewrite_bodies("reverse strided control", raw)
+        let (loop_b, _, _) = loop_fault_counts(done[0])
+        assert(loop_b > 0, "must keep loop bounds check:\n\(bad)\n\(graph.print(done[0]))")
+        for len in [0u64, 8u64, 39u64, 40u64, 80u64, 120u64, 160u64] {
+            for count in [0u64, 1u64, 2u64, 4u64, add_ovf] {
+                assert(
+                    bytes_count_run(raw, len, count, mutable)
+                        == bytes_count_run(
+                            done,
+                            len,
+                            count,
+                            mutable,
+                        ), "\(bad) len \(len) count \(count)",
+                )
+            }
+        }
+    }
+}

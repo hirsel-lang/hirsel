@@ -3448,7 +3448,8 @@ fn word_between(
     if o.high == whole && o.low != x {
         if let Some(low) = bits_made(b, q.defs, x) {
             if let Some(end) = int.checked_add(low, room) {
-                if added(floor_at(b, f, q, o.low, t), step_over(o.strict)) >= end {
+                if added(least_made(b, f, q, o.low, t, mut claims, mut left), step_over(o.strict))
+                    >= end {
                     return true
                 }
             }
@@ -3463,7 +3464,7 @@ fn word_between(
             return false
         }
         under = from
-        less = added(floor_at(b, f, q, o.low, t), less)
+        less = added(least_made(b, f, q, o.low, t, mut claims, mut left), less)
     }
     if under == x {
         return false
@@ -4426,9 +4427,31 @@ type Falling {
     lead: List[u64],
 }
 
-const FALL_LEAD: u64 = 5
+const FALL_LEAD: u64 = 8
 
 const FALL_TESTS: u64 = 8
+
+// A range test in a loop of a falling word scaled by a constant (and optionally shifted by a
+// constant offset) against a loop-invariant bound or `whole - width`. Once the pre-loop check
+// proves `start >= less_by`, `whole >= need`, `(start - less_by) <= U64_MAX / scale`, and
+// `(start - less_by) * scale <= whole - need`, the scale, offset adds, and subsumed range checks
+// hold on every turn.
+type StridedFalling {
+    test: u64,
+    way: bool,
+    head: u64,
+    into: u64,
+    start: ir.ValueId,
+    less: u64,
+    mul_inst: u64,
+    add_inst: u64,
+    scale: u64,
+    whole: u64,
+    need: u64,
+    lead: List[u64],
+    extra_ways: List[(u64, bool)],
+    extra_exact: List[u64],
+}
 
 // Whether the subtraction `k` of block `t` traps or is guarded where it would wrap.
 fn takes_exactly(b: ir.Body, f: PrFlow, q: RoomFacts, k: u64, t: u64) -> bool {
@@ -4873,6 +4896,608 @@ fn test_once(b: ir.Body, q: RoomFacts, r: Falling) -> Option[ir.Body] {
     Some(take w)
 }
 
+fn strided_stop_empty(b: ir.Body, e: ir.EdgeId) -> bool {
+    let stop = b.edges[int.widen(e.id)]
+    let bad = b.blocks[int.widen(stop.target.id)]
+    stops_range(b, e) && stop.args.len == 0 && bad.params.len == 0 && bad.insts.len == 0
+}
+
+// Like `falling_lead`, but also guarantees every intermediate branch between `head` and `t`
+// only diverts to an empty `Bounds` trap, and any `head` branch exits the loop cleanly.
+fn strided_lead(b: ir.Body, f: PrFlow, turn: Turning, head: u64, t: u64) -> Option[List[u64]] {
+    let mut lead: List[u64] = []
+    let mut at = t
+    loop {
+        let range = b.blocks[at].insts
+        for k in int.widen(range.start) .. ir.end(range) {
+            match b.insts[k] {
+                ir.Store(..) | ir.Drop(..) | ir.Tick(..) | ir.Call(..) => return None,
+                ir.Const(..)
+                    | ir.Literal(..)
+                    | ir.Compare(..)
+                    | ir.Read(..)
+                    | ir.Locate(..)
+                    | ir.Binary(..)
+                    | ir.Place(..) => {}
+            }
+        }
+        ir.push(mut lead, at)
+        if at == head {
+            return Some(take lead)
+        }
+        if list.len(lead) == FALL_LEAD
+            || b.blocks[at].params.len != 0
+            || f.exc[at]
+            || list.len(f.preds[at]) != 1 {
+            return None
+        }
+        let from = at
+        at = f.preds[at][0]
+        match b.blocks[at].term {
+            ir.Jump(_) => {}
+            ir.Branch(yes: y, no: n, ..) => {
+                let yes = int.widen::[u32, u64](b.edges[int.widen(y.id)].target.id) == from
+                let no = int.widen::[u32, u64](b.edges[int.widen(n.id)].target.id) == from
+                if yes == no {
+                    return None
+                }
+                let other = if yes {
+                    n
+                } else {
+                    y
+                }
+                if at == head {
+                    let out: u64 = int.widen(b.edges[int.widen(other.id)].target.id)
+                    if turn.inside[out] {
+                        return None
+                    }
+                } else if !strided_stop_empty(b, other) {
+                    return None
+                }
+            }
+            ir.Switch(..) | ir.Raise(..) | ir.Return(_) | ir.Propagate | ir.Unreachable => {
+                return None
+            }
+        }
+    }
+}
+
+fn in_lead(lead: List[u64], blk: u64) -> bool {
+    for t in lead {
+        if t == blk {
+            return true
+        }
+    }
+    false
+}
+
+// A checked unsigned constant offset `base + plus` (`plus > 0`).
+fn strided_add(b: ir.Body, q: RoomFacts, v: u64) -> Option[(u64, u64, u64)] {
+    let k = q.defs[v]
+    if k == PR_NONE {
+        return None
+    }
+    let ir.Binary(op: ir.Add, ty: ir.U64, left: l, right: r, fail: Some(_), ..) = b.insts[k] else {
+        return None
+    }
+    let (u, w) = (ir.value_name(l), ir.value_name(r))
+    if let Some(c) = bits_made(b, q.defs, w) && c > 0 {
+        return Some((u, c, k))
+    }
+    if let Some(c) = bits_made(b, q.defs, u) && c > 0 {
+        return Some((w, c, k))
+    }
+    None
+}
+
+// A checked unsigned constant scale `base * scale` (`scale >= 2`, including `base + base`).
+fn strided_mul(b: ir.Body, q: RoomFacts, v: u64) -> Option[(u64, u64, u64)] {
+    let k = q.defs[v]
+    if k == PR_NONE {
+        return None
+    }
+    let ir.Binary(op: op, ty: ir.U64, left: l, right: r, fail: Some(_), ..) = b.insts[k] else {
+        return None
+    }
+    let (u, w) = (ir.value_name(l), ir.value_name(r))
+    if op == ir.Mul {
+        if let Some(s) = bits_made(b, q.defs, w) && s >= 2 {
+            return Some((u, s, k))
+        }
+        if let Some(s) = bits_made(b, q.defs, u) && s >= 2 {
+            return Some((w, s, k))
+        }
+    } else if op == ir.Add && u == w {
+        return Some((u, 2, k))
+    }
+    None
+}
+
+// Unfolds `high = whole - width` when `width <= whole` already holds before the loop or is
+// checked by an intermediate range test in `lead`. Otherwise returns `(high, 0)`.
+fn strided_bound(
+    b: ir.Body,
+    f: PrFlow,
+    q: RoomFacts,
+    high: u64,
+    pre: u64,
+    head: u64,
+    lead: List[u64],
+) -> (u64, u64) {
+    let k = q.defs[high]
+    if k == PR_NONE {
+        return (high, 0)
+    }
+    let ir.Binary(op: ir.Sub, ty: ty, left: l, right: r, fail: lost, ..) = b.insts[k] else {
+        return (high, 0)
+    }
+    if ty != ir.U64 && ty != ir.I64 {
+        return (high, 0)
+    }
+    let Some(w) = bits_made(b, q.defs, ir.value_name(r)) else {
+        return (high, 0)
+    }
+    let whole = ir.value_name(l)
+    if w == 0 || !stands_before(b, q, whole, pre) {
+        return (high, 0)
+    }
+    if ty == ir.U64 && lost != None || floor_at(b, f, q, whole, pre) >= w {
+        return (whole, w)
+    }
+    for idx in 1u64 .. list.len(lead) {
+        let blk = lead[idx]
+        if blk == head {
+            continue
+        }
+        let Some(wb) = range_way(b, blk) else {
+            continue
+        }
+        let ir.Branch(condition: cb, ..) = b.blocks[blk].term else {
+            continue
+        }
+        if let Some(ob) = order_when(b, q.defs, cb, wb) && ob.high == whole {
+            if let Some(low_b) = bits_made(b, q.defs, ob.low) {
+                if added(low_b, step_over(ob.strict)) == w {
+                    return (whole, w)
+                }
+            }
+        }
+    }
+    (high, 0)
+}
+
+fn strided_falling_test(
+    b: ir.Body,
+    f: PrFlow,
+    q: RoomFacts,
+    loops: List[Turning],
+    o: Order,
+    way: bool,
+    t: u64,
+) -> Option[StridedFalling] {
+    let ir.Branch(yes: y_e, no: n_e, ..) = b.blocks[t].term else {
+        return None
+    }
+    let stop_edge = if way {
+        n_e
+    } else {
+        y_e
+    }
+    if !strided_stop_empty(b, stop_edge) {
+        return None
+    }
+    let mut at_val = o.low
+    let mut plus = 0u64
+    let mut add_inst = PR_NONE
+    if let Some((base, off, k)) = strided_add(b, q, o.low) {
+        at_val = base
+        plus = off
+        add_inst = k
+    }
+    let (mut x, scale, mul_inst) = strided_mul(b, q, at_val)?
+    let mut less = PR_NONE
+    if q.defs[x] != PR_NONE {
+        less = q.defs[x]
+        if !takes_exactly(b, f, q, less, q.home[x]) {
+            return None
+        }
+        let ir.Binary(left: l, ..) = b.insts[less] else {
+            return None
+        }
+        x = ir.value_name(l)
+    }
+    let head = q.home[x]
+    if head == PR_NONE || q.defs[x] != PR_NONE {
+        return None
+    }
+    let i = pr_param_index(b, head, value_of(x))
+    if i == PR_NONE {
+        return None
+    }
+    for turn in view loops {
+        if turn.head != head || !turn.inside[t] || list.len(turn.into) != 1 {
+            continue
+        }
+        let into = turn.into[0]
+        let pre = f.src[into]
+        if !stands_before(b, q, o.high, pre) {
+            return None
+        }
+        if less != PR_NONE {
+            if let ir.Binary(
+                right: r,
+                ..,
+            ) = b.insts[less] && !stands_before(b, q, ir.value_name(r), pre) {
+                return None
+            }
+        }
+        let mut falls = false
+        for e in turn.back {
+            let y = ir.value_name(b.pool[int.widen(b.edges[e].args.start) + i])
+            let mut seen: List[u64] = []
+            let mut left = ROOM_STEPS
+            if !never_above(b, f, q, y, x, head, mut seen, mut left) {
+                return None
+            }
+            falls = falls || y != x
+        }
+        if !falls {
+            return None
+        }
+        let lead = strided_lead(b, f, turn, head, t)?
+        let mul_blk = q.home[at_val]
+        if !in_lead(lead, mul_blk) {
+            return None
+        }
+        if add_inst != PR_NONE && !in_lead(lead, q.home[o.low]) {
+            return None
+        }
+        // When `head` carries the loop-exit branch, keep scaled arithmetic strictly inside the
+        // body blocks so we never drop an overflow trap on the exiting turn.
+        let head_exits = if head != t {
+            match b.blocks[head].term {
+                ir.Branch(..) => true,
+                ir.Jump(_)
+                    | ir.Switch(..)
+                    | ir.Raise(..)
+                    | ir.Return(_)
+                    | ir.Propagate
+                    | ir.Unreachable => false,
+            }
+        } else {
+            false
+        }
+        if head_exits
+            && (
+                mul_blk == head
+                    || add_inst != PR_NONE && q.home[o.low] == head
+                    || less != PR_NONE
+                        && q.home[
+                            ir.value_name(
+                                match b.insts[less] {
+                                    ir.Binary(result: res, ..) => res,
+                                    ir.Const(..)
+                                        | ir.Literal(..)
+                                        | ir.Compare(..)
+                                        | ir.Place(..)
+                                        | ir.Read(..)
+                                        | ir.Locate(..)
+                                        | ir.Store(..)
+                                        | ir.Drop(..)
+                                        | ir.Tick(..)
+                                        | ir.Call(..) => value_of(x),
+                                },
+                            )
+                        ]
+                            == head
+            ) {
+            return None
+        }
+        let (whole, width) = strided_bound(b, f, q, o.high, pre, head, lead)
+        let s1 = int.checked_add(plus, width)?
+        let need = int.checked_add(s1, step_over(o.strict))?
+        let mut extra_ways: List[(u64, bool)] = []
+        let mut extra_exact: List[u64] = []
+        for idx in 0u64 .. list.len(lead) {
+            let blk = lead[idx]
+            if blk == head && head_exits {
+                continue
+            }
+            let range = b.blocks[blk].insts
+            for k in int.widen(range.start) .. ir.end(range) {
+                if k == add_inst {
+                    continue
+                }
+                if let ir.Binary(
+                    op: ir.Add,
+                    ty: ir.U64,
+                    left: l,
+                    right: r,
+                    fail: Some(_),
+                    ..,
+                ) = b.insts[k] {
+                    let (u, w) = (ir.value_name(l), ir.value_name(r))
+                    let off = if u == at_val {
+                        bits_made(b, q.defs, w)
+                    } else if w == at_val {
+                        bits_made(b, q.defs, u)
+                    } else {
+                        None
+                    }
+                    if let Some(c) = off && c <= need {
+                        ir.push(mut extra_exact, k)
+                    }
+                }
+            }
+            if idx == 0 || blk == head {
+                continue
+            }
+            let Some(wb) = range_way(b, blk) else {
+                continue
+            }
+            let ir.Branch(condition: cb, ..) = b.blocks[blk].term else {
+                continue
+            }
+            let Some(ob) = order_when(b, q.defs, cb, wb) else {
+                continue
+            }
+            if ob.high == whole {
+                if let Some(low_b) = bits_made(b, q.defs, ob.low) {
+                    if added(low_b, step_over(ob.strict)) <= need {
+                        ir.push(mut extra_ways, (blk, wb))
+                        continue
+                    }
+                }
+            }
+            let mut off_b: Option[u64] = None
+            if ob.low == at_val {
+                off_b = Some(0)
+            } else if let Some((base_b, c_b, _)) = strided_add(b, q, ob.low) && base_b == at_val {
+                off_b = Some(c_b)
+            } else if let Some((base_b, c_b)) = constant_sum(b, q, ob.low) && base_b == at_val {
+                off_b = Some(c_b)
+            }
+            let Some(c_b) = off_b else {
+                continue
+            }
+            let mut w_b: Option[u64] = None
+            if ob.high == whole {
+                w_b = Some(0)
+            } else if q.defs[ob.high] != PR_NONE {
+                if let ir.Binary(
+                    op: ir.Sub,
+                    ty: ir.U64 | ir.I64,
+                    left: l,
+                    right: r,
+                    ..,
+                ) = b.insts[q.defs[ob.high]] {
+                    if ir.value_name(l) == whole {
+                        if let Some(
+                            sub_c,
+                        ) = bits_made(b, q.defs, ir.value_name(r)) && sub_c <= need {
+                            w_b = Some(sub_c)
+                        }
+                    }
+                }
+            }
+            if let Some(sub_c) = w_b {
+                if let Some(m1) = int.checked_add(c_b, sub_c) {
+                    if let Some(need_b) = int.checked_add(m1, step_over(ob.strict)) {
+                        if need_b <= need {
+                            ir.push(mut extra_ways, (blk, wb))
+                        }
+                    }
+                }
+            }
+        }
+        let start = b.pool[int.widen(b.edges[into].args.start) + i]
+        return Some(StridedFalling(
+            test: t,
+            way: way,
+            head: head,
+            into: into,
+            start: start,
+            less: less,
+            mul_inst: mul_inst,
+            add_inst: add_inst,
+            scale: scale,
+            whole: whole,
+            need: need,
+            lead: take lead,
+            extra_ways: take extra_ways,
+            extra_exact: take extra_exact,
+        ))
+    }
+    None
+}
+
+fn test_strided_once(b: ir.Body, q: RoomFacts, r: StridedFalling) -> Option[ir.Body] {
+    let ir.Branch(condition: c, yes: y, no: n) = b.blocks[r.test].term else {
+        return None
+    }
+    let stop = b.edges[
+        int.widen(
+            (
+                if r.way {
+                    n
+                } else {
+                    y
+                }
+            )
+                .id,
+        )
+    ]
+    let origin = b.origins[q.defs[ir.value_name(c)]]
+    let args = b.edges[r.into].args
+    let none = pk_range(0, 0)
+    let mut w = ir.dup(b)
+    let into = step_edge(mut w, ir.BlockId(id: ir.narrow(r.head)), args)
+    let enter = ir.BlockId(id: ir.narrow(list.len(w.blocks)))
+    let end = list.len(w.insts)
+    ir.push(mut w.blocks, ir.Block(params: none, insts: pk_range(end, end), term: ir.Jump(into)))
+    ir.push(mut w.raises, 0)
+    let mut names = RoomCopy(values: ir.empty_list(), places: ir.empty_list())
+    let params = b.blocks[r.head].params
+    for i in 0u64 .. int.widen(params.len) {
+        ir.push(
+            mut names.values,
+            (b.pool[int.widen(params.start) + i], b.pool[int.widen(args.start) + i]),
+        )
+    }
+    let mut cold = stop.target
+    let mut last: Option[ir.EdgeId] = None
+    for i in 0u64 .. list.len(r.lead) {
+        let left = list.len(r.lead) - 1 - i
+        let t = r.lead[left]
+        let next = if left > 0 {
+            r.lead[left - 1]
+        } else {
+            int.widen(stop.target.id)
+        }
+        let on = step_edge(mut w, stop.target, none)
+        let away_target = if left == 0 || t == r.head {
+            enter
+        } else {
+            match b.blocks[t].term {
+                ir.Branch(yes: ty_e, no: tn_e, ..) => {
+                    if int.widen::[u32, u64](b.edges[int.widen(ty_e.id)].target.id) == next {
+                        b.edges[int.widen(tn_e.id)].target
+                    } else {
+                        b.edges[int.widen(ty_e.id)].target
+                    }
+                }
+                ir.Jump(_)
+                    | ir.Switch(..)
+                    | ir.Raise(..)
+                    | ir.Return(_)
+                    | ir.Propagate
+                    | ir.Unreachable => enter,
+            }
+        }
+        let away = step_edge(mut w, away_target, none)
+        let goes = if let ir.Branch(yes: taken, ..) = b.blocks[t].term {
+            int.widen::[u32, u64](b.edges[int.widen(taken.id)].target.id) == next
+        } else {
+            true
+        }
+        let made = if goes {
+            room_copied(mut w, mut names, t, on, away)?
+        } else {
+            room_copied(mut w, mut names, t, away, on)?
+        }
+        w.blocks[int.widen(made.id)].params = none
+        match last {
+            Some(e) => {
+                w.edges[int.widen(e.id)].target = made
+            }
+            None => {
+                cold = made
+            }
+        }
+        last = Some(on)
+    }
+    let mut first_block: Option[ir.BlockId] = None
+    let mut prev_yes: Option[ir.EdgeId] = None
+    let mut less_v: Option[ir.ValueId] = None
+    if r.less != PR_NONE {
+        if let ir.Binary(right: k, ..) = b.insts[r.less] {
+            let s1 = list.len(w.insts)
+            let lv = falling_word(mut w, q.defs, ir.value_name(k), origin)
+            let yes1 = step_edge(mut w, enter, none)
+            let g1 = falling_choice(mut w, s1, ir.Le, lv, r.start, yes1, cold, origin)
+            first_block = Some(g1)
+            prev_yes = Some(yes1)
+            less_v = Some(lv)
+        }
+    }
+    let s2 = list.len(w.insts)
+    let whole_v = falling_word(mut w, q.defs, r.whole, origin)
+    let mut base0 = r.start
+    if let Some(lv) = less_v {
+        base0 = fresh_value(mut w)
+        ir.push(
+            mut w.insts,
+            ir.Binary(op: ir.Sub, ty: ir.I64, result: base0, left: r.start, right: lv, fail: None),
+        )
+        ir.push(mut w.origins, origin)
+    }
+    let mut need_v: Option[ir.ValueId] = None
+    if r.need > 0 {
+        let nv = fresh_value(mut w)
+        ir.push(mut w.insts, ir.Const(result: nv, bits: r.need))
+        ir.push(mut w.origins, origin)
+        let yes2 = step_edge(mut w, enter, none)
+        let g2 = falling_choice(mut w, s2, ir.Le, nv, whole_v, yes2, cold, origin)
+        match prev_yes {
+            Some(e) => {
+                w.edges[int.widen(e.id)].target = g2
+            }
+            None => {
+                first_block = Some(g2)
+            }
+        }
+        prev_yes = Some(yes2)
+        need_v = Some(nv)
+    }
+    let s3 = if r.need > 0 {
+        list.len(w.insts)
+    } else {
+        s2
+    }
+    let max_base = fresh_value(mut w)
+    ir.push(mut w.insts, ir.Const(result: max_base, bits: int.U64_MAX / r.scale))
+    ir.push(mut w.origins, origin)
+    let yes3 = step_edge(mut w, enter, none)
+    let g3 = falling_choice(mut w, s3, ir.Le, base0, max_base, yes3, cold, origin)
+    match prev_yes {
+        Some(e) => {
+            w.edges[int.widen(e.id)].target = g3
+        }
+        None => {
+            first_block = Some(g3)
+        }
+    }
+    prev_yes = Some(yes3)
+    let s4 = list.len(w.insts)
+    let scale_v = fresh_value(mut w)
+    ir.push(mut w.insts, ir.Const(result: scale_v, bits: r.scale))
+    ir.push(mut w.origins, origin)
+    let scaled = fresh_value(mut w)
+    ir.push(
+        mut w.insts,
+        ir.Binary(op: ir.Mul, ty: ir.I64, result: scaled, left: base0, right: scale_v, fail: None),
+    )
+    ir.push(mut w.origins, origin)
+    let mut rem = whole_v
+    if let Some(nv) = need_v {
+        rem = fresh_value(mut w)
+        ir.push(
+            mut w.insts,
+            ir.Binary(op: ir.Sub, ty: ir.I64, result: rem, left: whole_v, right: nv, fail: None),
+        )
+        ir.push(mut w.origins, origin)
+    }
+    let yes4 = step_edge(mut w, enter, none)
+    let g4 = falling_choice(mut w, s4, ir.Le, scaled, rem, yes4, cold, origin)
+    if let Some(e) = prev_yes {
+        w.edges[int.widen(e.id)].target = g4
+    }
+    let entry = first_block?
+    w.edges[r.into] = ir.Edge(target: entry, args: none)
+    rw_apply(mut w, Unchecked(inst: r.mul_inst))
+    if r.add_inst != PR_NONE {
+        rw_apply(mut w, Unchecked(inst: r.add_inst))
+    }
+    for k in r.extra_exact {
+        rw_apply(mut w, Unchecked(inst: k))
+    }
+    rw_apply(mut w, Decide(block: r.test, taken: r.way))
+    for (blk, wb) in r.extra_ways {
+        rw_apply(mut w, Decide(block: blk, taken: wb))
+    }
+    Some(take w)
+}
+
 fn falling_tests(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     if b.task_base != 0 || list.len(b.origins) != list.len(b.insts) {
         return None
@@ -4912,6 +5537,30 @@ fn falling_once(b: ir.Body, mut known: Known) -> Option[ir.Body] {
             return None
         }
         let q = room_facts(b, f, bound_defs(b, f)?)
+        let mut best: Option[StridedFalling] = None
+        for t in f.order {
+            let Some(way) = range_way(b, t) else {
+                continue
+            }
+            let ir.Branch(condition: c, ..) = b.blocks[t].term else {
+                continue
+            }
+            let Some(o) = order_when(b, q.defs, c, way) else {
+                continue
+            }
+            if let Some(cand) = strided_falling_test(b, f, q, loops, o, way, t) {
+                let better = match view best {
+                    Some(prev) => cand.need > prev.need,
+                    None => true,
+                }
+                if better {
+                    best = Some(take cand)
+                }
+            }
+        }
+        if let Some(r) = take best {
+            made = test_strided_once(b, q, r)
+        }
         // Sums go first, while the test of their word still shows that they do not wrap.
         for sums in [true, false] {
             for t in f.order {
@@ -4943,8 +5592,14 @@ fn falling_once(b: ir.Body, mut known: Known) -> Option[ir.Body] {
         return None
     }
     // What the stop cleans up must stand before the loop too.
+    let mut w = take w
     let kept = match view known.flow {
-        Some(f) => bound_defs(w, f) != None,
+        Some(f) => if bound_defs(w, f) != None {
+            let _ = drop_unused(mut w, f)
+            true
+        } else {
+            false
+        },
         None => false,
     }
     if kept {
@@ -4955,13 +5610,20 @@ fn falling_once(b: ir.Body, mut known: Known) -> Option[ir.Body] {
 }
 
 fn grouped_bounds(b: ir.Body, mut known: Known) -> Option[ir.Body] {
-    let once = falling_tests(b, mut known)
+    let first = settled_room(b, mut known)
+    let once = match view first {
+        Some(w) => falling_tests(w, mut known),
+        None => falling_tests(b, mut known),
+    }
     let mut settled = match view once {
         Some(w) => settled_room(w, mut known),
-        None => settled_room(b, mut known),
+        None => None,
     }
     if settled == None {
         settled = take once
+    }
+    if settled == None {
+        settled = take first
     }
     let mut notes = replace(mut known.notes, None)
     let out = match view settled {
