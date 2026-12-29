@@ -211,15 +211,139 @@ pub fn enqueue(mut waiting: List[Pending], take row: Pending) {
     )
 }
 
+/// Order candidate hosts to acquire leases on the cleanest, least-loaded peer first:
+/// fewer recent drain failures first, then lower observed load, then host name.
+pub fn prioritize_candidates(
+    boxes: List[String],
+    loads: Map[String, u64],
+    drain_failures: Map[String, u64],
+) -> List[String] {
+    let mut ordered = clone(boxes)
+    list.sort(
+        mut ordered,
+        fn(a: String, b: String) -> Order {
+            let fa = std.map.get_or(drain_failures, a, 0u64)
+            let fb = std.map.get_or(drain_failures, b, 0u64)
+            if fa != fb {
+                return if fa < fb {
+                    Less
+                } else {
+                    Greater
+                }
+            }
+            let la = std.map.get_or(loads, a, 0u64)
+            let lb = std.map.get_or(loads, b, 0u64)
+            if la != lb {
+                return if la < lb {
+                    Less
+                } else {
+                    Greater
+                }
+            }
+            if a < b {
+                Less
+            } else if a > b {
+                Greater
+            } else {
+                Equal
+            }
+        },
+    )
+    take ordered
+}
+
+/// Exponential cooldown after repeated drain/window failures on a box so a persistent
+/// non-pool direct SSH job does not trap the miner in a 60s re-lease loop.
+pub fn drain_backoff_ns(failures: u64) -> u64 {
+    if failures == 0 {
+        20000000000u64
+    } else if failures == 1 {
+        60000000000u64
+    } else if failures == 2 {
+        180000000000u64
+    } else {
+        300000000000u64
+    }
+}
+
+/// Bounded `(max_drain_wait_s, stuck_hog_wait_s)` for a leased shard.
+/// When an alternate unreserved cohort peer exists to rotate to, bail quickly on
+/// persistent non-pool load so the lease slot moves to a quieter host instead of stalling 5m.
+pub fn drain_budget_s(has_alternate_peer: bool) -> (u64, u64) {
+    if has_alternate_peer {
+        (90u64, 45u64)
+    } else {
+        (180u64, 90u64)
+    }
+}
+
+fn dispatch_pass(
+    waiting: List[Pending],
+    running: List[fanout.HostAssignment],
+    busy: List[String],
+    owned_leases: List[String],
+    draining_hosts: List[String],
+    leases: u64,
+    defer_product_on_draining: bool,
+) -> Option[(u64, String)] {
+    for i in 0u64 .. list.len(waiting) {
+        let row = view waiting[i]
+        let is_product = model.places.product(model.places.suite_of(row.job.workload_id))
+        if row.job.workload_id == "fleet-deploy-full" {
+            if !list.is_empty(running) {
+                continue
+            }
+            let mut available = 0u64
+            for host in row.eligible {
+                if !list.contains(busy, host)
+                    && (!defer_product_on_draining || !list.contains(draining_hosts, host)) {
+                    available += 1
+                }
+            }
+            if available < 2 {
+                continue
+            }
+        }
+        let preferred = view row.job.host
+        if list.contains(row.eligible, preferred)
+            && !list.contains(row.attempted, preferred)
+            && !list.contains(busy, preferred)
+            && (
+                !defer_product_on_draining
+                    || !is_product
+                    || !list.contains(draining_hosts, preferred)
+            )
+            && (!row.job.needs_idle_box || list.contains(owned_leases, preferred) || leases < 2) {
+            return Some((i, clone(preferred)))
+        }
+        for host in row.eligible {
+            if !list.contains(busy, host)
+                && !list.contains(row.attempted, host)
+                && (
+                    !defer_product_on_draining
+                        || !is_product
+                        || !list.contains(draining_hosts, host)
+                )
+                && (!row.job.needs_idle_box || list.contains(owned_leases, host) || leases < 2) {
+                return Some((i, clone(host)))
+            }
+        }
+    }
+    None
+}
+
 /// One timing per host. Count both active leases and in-flight requests, including
 /// those not yet visible to the picker. The picker enforces the global cap under lock.
 /// Hosts in `owned_leases` are already reserved and paused by this sweep, so any row
 /// (whole-box or pinned) can run on them without consuming an additional lease.
-pub fn dispatch_sharded(
+/// Hosts in `draining_hosts` prefer non-product workloads whose `prepare` overlaps
+/// draining before falling back to product rows.
+pub fn dispatch_for_sweep(
     waiting: List[Pending],
     running: List[fanout.HostAssignment],
     foreign_reserved: List[String],
     owned_leases: List[String],
+    draining_hosts: List[String],
 ) -> Option[(u64, String)] {
     let mut busy = clone(foreign_reserved)
     let mut leases = list.len(foreign_reserved)
@@ -239,38 +363,23 @@ pub fn dispatch_sharded(
         }
         list.push(mut busy, clone(a.host))
     }
-    for i in 0u64 .. list.len(waiting) {
-        let row = view waiting[i]
-        if row.job.workload_id == "fleet-deploy-full" {
-            if !list.is_empty(running) {
-                continue
-            }
-            let mut available = 0u64
-            for host in row.eligible {
-                if !list.contains(busy, host) {
-                    available += 1
-                }
-            }
-            if available < 2 {
-                continue
-            }
-        }
-        let preferred = view row.job.host
-        if list.contains(row.eligible, preferred)
-            && !list.contains(row.attempted, preferred)
-            && !list.contains(busy, preferred)
-            && (!row.job.needs_idle_box || list.contains(owned_leases, preferred) || leases < 2) {
-            return Some((i, clone(preferred)))
-        }
-        for host in row.eligible {
-            if !list.contains(busy, host)
-                && !list.contains(row.attempted, host)
-                && (!row.job.needs_idle_box || list.contains(owned_leases, host) || leases < 2) {
-                return Some((i, clone(host)))
-            }
+    if !list.is_empty(draining_hosts) {
+        if let Some(
+            pick,
+        ) = dispatch_pass(waiting, running, busy, owned_leases, draining_hosts, leases, true) {
+            return Some(take pick)
         }
     }
-    None
+    dispatch_pass(waiting, running, busy, owned_leases, draining_hosts, leases, false)
+}
+
+pub fn dispatch_sharded(
+    waiting: List[Pending],
+    running: List[fanout.HostAssignment],
+    foreign_reserved: List[String],
+    owned_leases: List[String],
+) -> Option[(u64, String)] {
+    dispatch_for_sweep(waiting, running, foreign_reserved, owned_leases, [])
 }
 
 pub fn dispatch(
