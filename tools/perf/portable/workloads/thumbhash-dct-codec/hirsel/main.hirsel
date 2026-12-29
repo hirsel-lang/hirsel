@@ -1,0 +1,152 @@
+fn read_input(d: Dir, path: String) -> Result[Bytes, String] waits {
+    let mut raw: Bytes = []
+    std.file.read_bounded(d, mut raw, path, 128 * 1024 * 1024) ?=> |_| "cannot read \(path)"
+    Ok(take raw)
+}
+
+fn run_verify(d: Dir, cases: List[Case], negatives: List[Negative]) -> Result[Bytes, String] waits {
+    let mut out: Bytes = list.with_capacity(20 * 1024 * 1024)
+    for c in cases {
+        let record = verify_case(c) ?=> |why| "thumbhash oracle failed: \(why)"
+        list.append(mut out, record)
+    }
+    for c in negatives {
+        list.push(mut out, verify_negative(c)?)
+    }
+    std.file.write(d, "hirsel.bin", out) ?=> |_| "cannot write hirsel.bin"
+    Ok(take out)
+}
+
+fn timed_encode(
+    tier: u8,
+    label: String,
+    passes: u64,
+    fifo: Option[String],
+    cases: List[Case],
+    d: Dir,
+    clock: Clock,
+    out: Stdout,
+) -> Result[(), String] waits {
+    let mut selected: List[Case] = []
+    let mut pass_units = 0u64
+    for c in cases {
+        if c.tier == tier {
+            pass_units += int.widen(c.width) * int.widen(c.height)
+            list.push(mut selected, clone(c))
+        }
+    }
+    let units = pass_units * passes
+    let n = list.len(selected)
+    let mut results: List[Bytes] = list.with_capacity(n)
+    for _ in 0u64 .. n {
+        list.push(mut results, [])
+    }
+    perf_ctl(d, fifo, "enable\n")?
+    let begin = host.mono_ns(clock)
+    for _ in 0u64 .. passes {
+        for i in 0u64 .. n {
+            let encoded = encode_case(selected[i]) ?=> |_| "timed encode failed"
+            results[i] = take encoded
+        }
+    }
+    let elapsed = host.mono_ns(clock) - begin
+    perf_ctl(d, fifo, "disable\n")?
+    let mut records: Bytes = list.new()
+    for buf in results {
+        put_u32(mut records, list.len(buf))
+        list.append(mut records, buf)
+    }
+    let digest = std.sha256.hex(records)
+    stdout.write(
+        out, "{\"op\":\"encode-\(label)\",\"units\":\(units),\"digest\":\"\(digest)\",\"kernel_ns\":\(elapsed)}\n",
+    )
+        ?=> |_| "stdout"
+    Ok(())
+}
+
+fn timed_decode(
+    want_alpha: bool,
+    label: String,
+    passes: u64,
+    fifo: Option[String],
+    cases: List[Case],
+    d: Dir,
+    clock: Clock,
+    out: Stdout,
+) -> Result[(), String] waits {
+    let mut selected: List[Case] = []
+    for c in cases {
+        if c.has_alpha == want_alpha {
+            list.push(mut selected, clone(c))
+        }
+    }
+    let n = list.len(selected)
+    let mut results: List[Bytes] = list.with_capacity(n)
+    let mut dims: List[(u32, u32)] = list.with_capacity(n)
+    for _ in 0u64 .. n {
+        list.push(mut results, [])
+        list.push(mut dims, (0u32, 0u32))
+    }
+    perf_ctl(d, fifo, "enable\n")?
+    let begin = host.mono_ns(clock)
+    for _ in 0u64 .. passes {
+        for i in 0u64 .. n {
+            let decoded = decode_case(selected[i]) ?=> |_| "timed decode failed"
+            let image_core.image.Raster(width: w, height: h, rgba: take rgba) = take decoded
+            dims[i] = (w, h)
+            results[i] = take rgba
+        }
+    }
+    let elapsed = host.mono_ns(clock) - begin
+    perf_ctl(d, fifo, "disable\n")?
+    let mut pass_units = 0u64
+    let mut records: Bytes = list.with_capacity(10 * 1024 * 1024)
+    for i in 0u64 .. n {
+        let (w, h) = dims[i]
+        pass_units += int.widen(w) * int.widen(h)
+        put_u32(mut records, int.widen(w))
+        put_u32(mut records, int.widen(h))
+        put_u32(mut records, list.len(results[i]))
+        list.append(mut records, results[i])
+    }
+    let units = pass_units * passes
+    let digest = std.sha256.hex(records)
+    stdout.write(
+        out, "{\"op\":\"decode-\(label)\",\"units\":\(units),\"digest\":\"\(digest)\",\"kernel_ns\":\(elapsed)}\n",
+    )
+        ?=> |_| "stdout"
+    Ok(())
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let op = word_at(argv, 0)
+    let tier = word_at(argv, 1)
+    let fifo = counted(d, argv, 2)
+    let cases = parse_corpus(read_input(d, "corpus.bin")?)?
+    if op == "verify" {
+        let negatives = parse_negative(read_input(d, "negative.bin")?)?
+        let answer = run_verify(d, cases, negatives)?
+        let digest = std.sha256.hex(answer)
+        stdout.write(
+            out, "{\"op\":\"verify\",\"units\":\(list.len(answer)),\"digest\":\"\(digest)\",\"kernel_ns\":0}\n",
+        )
+            ?=> |_| "stdout"
+        return Ok(())
+    }
+    if op == "encode" {
+        match tier {
+            "opaque" => timed_encode(TIER_OPAQUE, tier, 1, fifo, cases, d, clock, out),
+            "alpha" => timed_encode(TIER_ALPHA, tier, 1, fifo, cases, d, clock, out),
+            "lowres" => timed_encode(TIER_LOWRES, tier, 4, fifo, cases, d, clock, out),
+            _ => Error("unknown encode tier \(tier)"),
+        }
+    } else if op == "decode" {
+        match tier {
+            "opaque" => timed_decode(false, tier, 4, fifo, cases, d, clock, out),
+            "alpha" => timed_decode(true, tier, 4, fifo, cases, d, clock, out),
+            _ => Error("unknown decode tier \(tier)"),
+        }
+    } else {
+        Error("unknown op \(op)")
+    }
+}
