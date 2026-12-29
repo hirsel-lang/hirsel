@@ -3115,3 +3115,228 @@ fn frame_census_and_remarks_handle_wrapped_pointer_offsets() -> Result[(), ()] {
     }
     Ok(())
 }
+
+fn br_vector_pairs(traffic: std.json.Json, key: String) -> List[(u64, u64)] {
+    let rows = option.unwrap(std.json.field(traffic, key))
+    let mut out: List[(u64, u64)] = []
+    for i in 0u64 .. option.unwrap(std.json.array_len(rows)) {
+        let row = option.unwrap(std.json.array_get(rows, i))
+        let at = option.unwrap(std.json.as_u64(option.unwrap(std.json.array_get(row, 0))))
+        let width = option.unwrap(std.json.as_u64(option.unwrap(std.json.array_get(row, 1))))
+        ir.push(mut out, (at, width))
+    }
+    out
+}
+
+fn br_x86_frame_vectors(code: Bytes) -> (List[(u64, u64)], List[(u64, u64)]) {
+    let insns = result.unwrap(direct_check.decode(code))
+    let mut stores: List[(u64, u64)] = []
+    let mut loads: List[(u64, u64)] = []
+    for i in insns {
+        let (load, width) = match i.opcode {
+            0x0F10 | 0x0F6F => (true, 16u64),
+            0x0F11 | 0x0F7F => (false, 16),
+            0x0F7E if code[i.at] == 0xF3 => (true, 8),
+            0x0FD6 => (false, 8),
+            _ => continue,
+        }
+        let mut at = i.at
+        while code[at] != 0x0F {
+            at += 1
+        }
+        let rex = if at > i.at && code[at - 1] & 0xF0 == 0x40 {
+            code[at - 1]
+        } else {
+            0
+        }
+        let modrm = code[at + 2]
+        let mode = modrm >> 6
+        let base = modrm & 7
+        if modrm >= 0xC0 || rex & 1 != 0 {
+            continue
+        }
+        let framed = base == 5 && mode != 0
+            || base == 4 && (code[at + 3] & 7 == 4 || mode != 0 && code[at + 3] & 7 == 5)
+        if !framed {
+            continue
+        }
+        if load {
+            ir.push(mut loads, (i.at, width))
+        } else {
+            ir.push(mut stores, (i.at, width))
+        }
+    }
+    (take stores, take loads)
+}
+
+fn br_arm_frame_vectors(code: Bytes, insns: List[u64]) -> (List[(u64, u64)], List[(u64, u64)]) {
+    let mut stores: List[(u64, u64)] = []
+    let mut loads: List[(u64, u64)] = []
+    for at in insns {
+        let w = ir.word_le::[u32](code, at)
+        let quad = w & 0x800000 != 0
+        let size = w >> 30
+        if w & 0x3F0003E0 != 0x3D0003E0 && w & 0x3F300FE0 != 0x3C0003E0 || quad && size != 0 {
+            continue
+        }
+        let width = if quad {
+            16u64
+        } else {
+            1u64 << int.widen(size)
+        }
+        if w & 0x400000 != 0 {
+            ir.push(mut loads, (at, width))
+        } else {
+            ir.push(mut stores, (at, width))
+        }
+    }
+    (take stores, take loads)
+}
+
+// Vectors kept in registers and saved into call-save slots (`Homes.grown`) around a call
+// are allocator spills and reloads, not plain frame accesses, on both x86-64 and AArch64.
+@test
+fn frame_census_counts_call_saved_vectors_as_spills_on_every_target() -> Result[(), ()] {
+    let sources: List[String] = [
+        #|fn vectors(n: u64) -> u64 {
+        #|    let a: Simd[u64, 2] = simd.from([n, n + 1])
+        #|    let b: Simd[u64, 2] = simd.from([n + 2, n + 3])
+        #|    let c = simd.wrapping_add(a, b)
+        #|    let k = step(n)
+        #|    let d: Simd[u64, 2] = simd.splat(k)
+        #|    let e = simd.wrapping_add(simd.wrapping_add(a, d), simd.wrapping_add(b, c))
+        #|    let j = step(k % 5)
+        #|    let f = simd.wrapping_add(simd.wrapping_add(a, e), simd.wrapping_add(b, simd.splat(j)))
+        #|    simd.bitmask(simd.eq(f, c)) + simd.bitmask(simd.eq(simd.wrapping_add(c, d), e))
+        #|}
+        #|fn step(n: u64) -> u64 {
+        #|    if n < 2 {
+        #|        n + 1
+        #|    } else {
+        #|        step(n - 1) + step(n - 2)
+        #|    }
+        #|}
+        #|
+        ,
+        #|fn mixed(rounds: u64, seed: u64) -> u64 {
+        #|    let a: Simd[u8, 16] = simd.splat(int.truncate(seed))
+        #|    let b: Simd[u8, 16] = simd.splat(int.truncate(seed >> 8))
+        #|    let mut x: Simd[u8, 16] = simd.splat(int.truncate(seed >> 16))
+        #|    let mut total = 0u64
+        #|    for i in 0u64 .. rounds {
+        #|        x = simd.wrapping_add(simd.wrapping_add(x ^ a, b), x & a)
+        #|        if i & 1023 == 1023 {
+        #|            total = kept(total, i)
+        #|        }
+        #|    }
+        #|    total + simd.bitmask(x ^ b)
+        #|}
+        #|fn kept(total: u64, more: u64) -> u64 {
+        #|    if more == 0 {
+        #|        return total
+        #|    }
+        #|    kept(total + (more & 1), more >> 1)
+        #|}
+        #|
+        ,
+    ]
+    let mut sel_scratch = direct.selection_scratch()
+    for src in sources {
+        let bodies = cost_bodies(src)
+        let raw = bodies[0]
+        let (compiled, _) = result.unwrap(evidence.compiled_body(raw))
+        let Ok((_, x86_homes, _)) = direct.native_selection(compiled) else {
+            fail("x86 selection refused")
+        }
+        assert(!list.is_empty(x86_homes.grown), "expected call-saved vectors on x86-64")
+        let (_, arm_native) = result.unwrap(direct_aarch64.selection(compiled))
+        let arm_homes = direct_aarch64.native_homes(arm_native)
+        assert(!list.is_empty(arm_homes.grown), "expected call-saved vectors on AArch64")
+
+        for target in [member.X86_64Linux, member.Aarch64Linux, member.Aarch64Darwin] {
+            let m = result.unwrap(native.compile_target(raw, 0, target))
+            let size = list.len(m.bytes)
+            let row = result.unwrap(evidence.traffic_json(raw, m, m.bytes, 0, size, []))
+            let fast = result
+                .unwrap(evidence.fast_traffic_json(raw, m, m.bytes, 0, size, [], mut sel_scratch))
+            assert(fast == row, "fast_traffic_json diverged from traffic_json")
+            let (want_stores, want_loads) = if target == member.X86_64Linux {
+                br_x86_frame_vectors(m.bytes)
+            } else {
+                br_arm_frame_vectors(m.bytes, m.exec.insns)
+            }
+            assert(!list.is_empty(want_stores) && !list.is_empty(want_loads))
+            region g {
+                let doc = result.unwrap(std.json.parse(g, traffic_doc(row)))
+                let key = if target == member.X86_64Linux {
+                    "traffic"
+                } else {
+                    "stack_traffic"
+                }
+                let t = option.unwrap(std.json.field(doc, key))
+                assert(br_vector_pairs(t, "vector_spills") == want_stores)
+                assert(br_vector_pairs(t, "vector_reloads") == want_loads)
+                assert(list.is_empty(br_vector_pairs(t, "vector_frame_stores")))
+                assert(list.is_empty(br_vector_pairs(t, "vector_frame_loads")))
+                if target == member.X86_64Linux {
+                    let disps = census_list(t, "spill_displacements")
+                    for s in x86_homes.grown {
+                        assert(list.contains(disps, s.slot + 8))
+                    }
+                }
+            }
+        }
+    }
+    // Also verify the full standalone frame census (`fast_traffic_json`) on the frame-report fixture.
+    let fixture =
+        #|fn step(n: u64) -> u64 {
+        #|    if n < 2 {
+        #|        n + 1
+        #|    } else {
+        #|        step(n - 1) + step(n - 2)
+        #|    }
+        #|}
+        #|fn vectors(n: u64) -> u64 {
+        #|    let a: Simd[u64, 2] = simd.from([n, n + 1])
+        #|    let b: Simd[u64, 2] = simd.from([n + 2, n + 3])
+        #|    let c = simd.wrapping_add(a, b)
+        #|    let k = step(n)
+        #|    let d: Simd[u64, 2] = simd.splat(k)
+        #|    let e = simd.wrapping_add(simd.wrapping_add(a, d), simd.wrapping_add(b, c))
+        #|    let j = step(k % 5)
+        #|    let f = simd.wrapping_add(simd.wrapping_add(a, e), simd.wrapping_add(b, simd.splat(j)))
+        #|    simd.bitmask(simd.eq(f, c)) + simd.bitmask(simd.eq(simd.wrapping_add(c, d), e))
+        #|}
+        #|pub fn main() -> Result[(), Exit] {
+        #|    Error(Exit(status: int.narrow(vectors(5) % 200)))
+        #|}
+    let mut s = native.session()
+    native.configure_reports(mut s, false, true)
+    let (image, m, c) = br_compile(mut s, fixture)?
+    let Ok(rows) = standalone.frame_census(m, c, s, clone(image), true) else {
+        return Error(())
+    }
+    let mut found = false
+    for row in rows {
+        if row.0 != "guest.vectors" {
+            continue
+        }
+        found = true
+        region g {
+            let doc = result.unwrap(std.json.parse(g, traffic_doc(row.2)))
+            let t = option.unwrap(std.json.field(doc, "traffic"))
+            let off = option
+                .unwrap(std.json.as_u64(option.unwrap(std.json.field(t, "file_offset"))))
+            let len = option.unwrap(std.json.as_u64(option.unwrap(std.json.field(t, "code_bytes"))))
+            let code = ir.slice_list(image, off, off + len)
+            let (want_stores, want_loads) = br_x86_frame_vectors(code)
+            assert(list.len(want_stores) >= 5 && list.len(want_loads) >= 9)
+            assert(br_vector_pairs(t, "vector_spills") == want_stores)
+            assert(br_vector_pairs(t, "vector_reloads") == want_loads)
+            assert(list.is_empty(br_vector_pairs(t, "vector_frame_stores")))
+            assert(list.is_empty(br_vector_pairs(t, "vector_frame_loads")))
+        }
+    }
+    assert(found)
+    Ok(())
+}
