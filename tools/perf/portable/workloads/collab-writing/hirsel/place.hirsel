@@ -1,0 +1,515 @@
+type Tables: shareable + send {
+    edits: store.Table[u64, Bytes],
+    readers: store.Table[u64, Membership],
+}
+
+fn schema(mut d: store.Declare) -> Result[Tables, store.Error] {
+    let edits: store.TableDecl[u64, Bytes] = store.declare_table(mut d, "edits")?
+    let readers: store.TableDecl[u64, Membership] = store.declare_table(mut d, "readers")?
+    Ok(Tables(edits: store.finish(mut d, take edits)?, readers: store.finish(mut d, take readers)?))
+}
+
+fn edit_table(h: Tables) -> store.Table[u64, Bytes] {
+    clone(h.edits)
+}
+
+type Membership: codec + send = Direct | ViaTeam(u64, u64) | Revoked
+
+type Write: codec + send = Append(u64, Bytes) | Access(u64, Membership)
+
+fn commit(
+    mut tx: store.Tx,
+    h: Tables,
+    caller: store.Caller,
+    take change: Write,
+) -> Result[u64, ()] {
+    if caller != runner.permission_caller_for(b"desk", b"writer") {
+        return Error(())
+    }
+    match take change {
+        Access(id, take membership) => {
+            if let ViaTeam(team, _) = view membership {
+                store.put(mut tx, h.readers, team, Direct) ?=> |_| ()
+            }
+            store.put(mut tx, h.readers, id, membership) ?=> |_| ()
+            Ok(0)
+        },
+        Append(seq, take body) => {
+            if list.len(body) > MAX_EDIT || result.unwrap(store.contains(tx, h.edits, seq)) {
+                return Error(())
+            }
+            store.put(mut tx, h.edits, seq, body) ?=> |_| ()
+            let Some(raw) = store.fetch_bytes(tx, h.edits, seq) ?=> |_| () else {
+                return Error(())
+            }
+            Ok(list.len(raw))
+        },
+    }
+}
+
+type AccessImage: codec + send {
+    readable: bool,
+    checked_ms: u64,
+}
+
+fn visible(
+    tx: store.Tx,
+    h: Tables,
+    caller: store.Caller,
+    take reader: u64,
+) -> Result[runner.Answer[AccessImage], Capacity] {
+    let grant = option.unwrap(store.bound_grant(tx))
+    assert(
+        grant.caller == b"reader"
+            && caller == runner.permission_caller_for(grant.issuer, grant.caller),
+    )
+    let mut checked_ms = grant.now_ms
+    let readable = match result.unwrap(store.fetch(tx, h.readers, reader)) {
+        Some(Direct) => true,
+        Some(ViaTeam(team, last_check)) => {
+            if let Some(Direct) = result.unwrap(store.fetch(tx, h.readers, team)) {
+                checked_ms = last_check
+                true
+            } else {
+                false
+            }
+        },
+        None | Some(Revoked) => false,
+    }
+    let mut covers = runner.covers()
+    if readable {
+        result.unwrap(runner.cover(mut covers, "edits", h.edits, Included(1), Included(3)))
+    }
+    Ok(runner.Answer(value: AccessImage(readable, checked_ms), covers: take covers))
+}
+
+fn allowed(context: runner.PermissionContext, offer: runner.PermissionOffer, arg: Bytes) -> bool {
+    context.issuer == b"desk"
+        && context.session == b"proof"
+        && match offer.kind {
+            Query => context.caller == b"reader" && arg == encoded(1u64),
+            Transact => context.caller == b"writer",
+            runner.Compute | runner.Granted | Room | runner.Event => false,
+        }
+}
+
+fn register(mut reg: runner.Registry[(), Tables]) -> Result[(), runner.RegisterError] {
+    runner.on_permission(mut reg, allowed)?
+    runner.query_as(
+        mut reg,
+        visible,
+        runner.table_slot("edits", edit_table)?,
+        262144,
+        runner.DEFAULT_STEPS,
+    )?
+    runner.transact_recovered(mut reg, commit, 262144, runner.DEFAULT_STEPS)
+}
+
+fn encoded[T: codec](value: T) -> Bytes {
+    let mut body: Bytes = []
+    let codec: std.codec.Codec[T] = std.codec.of()
+    result.unwrap(std.codec.encode(codec, mut body, value))
+    take body
+}
+
+fn decoded[T: codec](body: Bytes) -> T {
+    let codec: std.codec.Codec[T] = std.codec.of()
+    result.unwrap(std.codec.decode(codec, body))
+}
+
+type Launch: send {
+    dir: Dir,
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    tel: Telemetry,
+    stream: Socket,
+    queued: Sender[()],
+    release: Receiver[()],
+}
+
+fn child(take launch: Launch) waits {
+    let Launch(
+        dir,
+        tasks,
+        clock,
+        random,
+        tel,
+        stream: take stream,
+        queued: take queued,
+        release: take release,
+    ) = take launch
+    let mut settings = store.default_settings()
+    settings.create = Some(true)
+    settings.group_bytes = Some(65536)
+    settings.pack_bytes = Some(65536)
+    settings.resident_limit = Some(25165824)
+    let db = result
+        .unwrap(store.open(
+        tasks,
+        dir,
+        clock,
+        random,
+        store.writer_opening(Directory, 67108864, settings),
+    ))
+    let image = runner.ReleaseImage(
+        digest: list.filled(32, 7u8),
+        revision: list.filled(32, 8u8),
+        target: "writing",
+    )
+    let description = result
+        .unwrap(runner
+        .decode_description(result
+        .unwrap(runner.describe_release(take image, 1048576, register, schema))))
+    if let Error(
+        why,
+    ) = runner.fixture_child(
+        take db,
+        register,
+        schema,
+        description,
+        1,
+        take stream,
+        dir,
+        tasks,
+        clock,
+        runner.head_telemetry(tel, random, 0),
+        take queued,
+        take release,
+    ) {
+        fail(runner.start_text(why))
+    }
+}
+
+type Session {
+    input: ReadHalf,
+    output: WriteHalf,
+    until: Until,
+    clock: Clock,
+    end: u64,
+    queued: Receiver[()],
+    release: Sender[()],
+}
+
+fn send(mut s: Session, take command: runner.HostCommand) -> u64 waits {
+    let body = encoded(command)
+    assert(runner.send_frame(mut s.output, body, 1048576, s.until))
+    list.len(body) + 4
+}
+
+fn receive(mut s: Session) -> runner.HostReply waits {
+    loop {
+        let reply: runner.HostReply = decoded(option
+            .unwrap(runner.read_frame(mut s.input, 1048576, s.until)))
+        if let PlaceWriteAck(_) | PlaceMailboxDepth(..) | PlaceHorizonTimeAsk(_) = view reply {
+            continue
+        }
+        return take reply
+    }
+}
+
+fn ticket(n: u64) -> runner.HubTicket {
+    ([9u8; 16], n)
+}
+
+fn request(
+    mut s: Session,
+    image: runner.Describe,
+    activation: u64,
+    n: u64,
+    take arg: Bytes,
+    watch: bool,
+) -> u64 waits {
+    let kind: runner.Kind = if watch {
+        Query
+    } else {
+        Transact
+    }
+    let member = runner.PermissionMember(
+        member: "desk",
+        executable: clone(image.digest),
+        revision: clone(image.revision),
+        release: result.unwrap(runner.described_release(image)),
+        n_place: image.n_place,
+    )
+    for entry in image.exported {
+        let op = view entry.described
+        if op.kind != kind {
+            continue
+        }
+        let offer = runner.permission_offer(
+            if watch {
+                "watch"
+            } else {
+                "write"
+            },
+            "desk",
+            "document",
+            clone(op.identity),
+            kind,
+            op.recovery,
+            entry.args_fp,
+            entry.result_fp,
+            4096,
+            op.reply_max,
+        )
+        let context = runner.PermissionContext(
+            checked: result.unwrap(runner.describe_permissions(image, member, [clone(offer)])),
+            offer: 0,
+            operation: b"0123456789abcdef",
+            issuer: b"desk",
+            caller: if watch {
+                b"reader"
+            } else {
+                b"writer"
+            },
+            session: b"proof",
+            grant: b"editor",
+            install_id: b"bench",
+            revision: clone(image.revision),
+            birth: 1,
+            activation,
+            generation: 1,
+            request: encoded(store.StreamId(t: host.wall_ms(s.clock), n)),
+            intent: list.filled(32, 1u8),
+        )
+        let caller = runner.permission_caller(context)
+        let command = runner.FrontDelivery(
+            generation: 1,
+            release: clone(image.digest),
+            caller: take caller,
+            request: if watch {
+                SubscribePermission(take context, take offer, take arg)
+            } else {
+                InvokePermission(take context, take offer, take arg)
+            },
+        )
+        let end = s.end
+        let size = send(mut s, HostAppDelivery(ticket(n), end, encoded(command)))
+        if !watch {
+            result.unwrap(channel.receive_until(s.queued, s.until))
+            result.unwrap(channel.send(s.release, ()))
+        }
+        return size
+    }
+    fail("entry absent from Place description")
+}
+
+type Seen {
+    version: u64,
+    image: AccessImage,
+    rows: List[runner.Row],
+}
+
+fn project(frame: runner.Frame, initial: bool) -> Seen {
+    let Batch(version, Holder, _, groups, _, _, _, _, _) = view frame else {
+        fail("expected a holder image")
+    }
+    assert(list.len(groups) == 1)
+    match view groups[0] {
+        Complete(
+            1,
+            raw,
+            rows,
+            _,
+        ) if initial => Seen(version, image: decoded(raw), rows: clone(rows)),
+        Delta(
+            1,
+            Some(raw),
+            rows,
+            _,
+            _,
+        ) if !initial => Seen(version, image: decoded(raw), rows: clone(rows)),
+        runner.Complete(..)
+            | runner.Delta(..) => fail("missing fresh grant on live edit or ACL change"),
+    }
+}
+
+fn acknowledged(raw: Bytes) -> (u64, u64) {
+    assert(raw[0] == 0u8)
+    let codec: std.codec.Codec[runner.FrontResult] = std.codec.of()
+    let Ok(
+        Answer(Batch(version, Holder, _, _, done, _, _, _, _)),
+    ) = std.codec.decode_at(codec, raw, 1) else {
+        fail("missing write receipt")
+    }
+    let Returned(body) = view done[0].outcome else {
+        fail("write refused")
+    }
+    let size: Result[u64, ()] = decoded(body)
+    (version, result.unwrap(size))
+}
+
+type Receipt {
+    peak_wire: u64,
+    peak_row: u64,
+    lag: u64,
+    early: u64,
+    rechecks: u64,
+    unchanged: u64,
+    revoked: bool,
+}
+
+fn drive(mut s: Session, edits: List[Bytes]) -> Receipt waits {
+    let PlaceOpened(ready) = receive(mut s) else {
+        fail("opening Place")
+    }
+    let description = result.unwrap(runner.decode_description(ready.describe))
+    let _ = send(mut s, HostStoreAccepted)
+    let _ = request(
+        mut s,
+        description,
+        ready.version,
+        1,
+        encoded((Access(1, Direct) : Write)),
+        false,
+    )
+    let PlaceCallAnswer(first, reply) = receive(mut s) else {
+        fail("grant")
+    }
+    assert(first == ticket(1) && acknowledged(reply).1 == 0)
+    let _ = request(mut s, description, ready.version, 2, encoded(1u64), true)
+    let PlacePermissionFrame(sub, frame) = receive(mut s) else {
+        fail("subscription refused")
+    }
+    let initial = project(frame, true)
+    assert(sub == ticket(2) && initial.image.readable && list.is_empty(initial.rows))
+    let mut last_check = initial.image.checked_ms
+    let mut proof = Receipt(
+        peak_wire: 0,
+        peak_row: 0,
+        lag: 0,
+        early: 0,
+        rechecks: 0,
+        unchanged: 0,
+        revoked: false,
+    )
+    for step in 0u64 .. 6 {
+        let n = step + 3
+        let change: Write = match step {
+            0 | 1 => Append(step + 1, clone(edits[step])),
+            2 => Access(1, ViaTeam(2, last_check)),
+            3 => Access(2, Revoked),
+            4 => Append(3, clone(edits[0])),
+            _ => Access(1, Revoked),
+        }
+        std.clock.sleep_ns(s.clock, 2000000)
+        let wire = request(mut s, description, ready.version, n, encoded(change), false)
+        let mut ack: Option[(u64, u64, u64)] = None
+        let mut seen: Option[Seen] = None
+        let mut at = 0u64
+        let silent = step == 2 || step == 4
+        while option.is_none(ack) || (!silent && option.is_none(seen)) {
+            let message = receive(mut s)
+            if let PlaceCallAnswer(id, raw) = view message {
+                let when = host.mono_ns(s.clock)
+                if id != ticket(n) || option.is_some(ack) {
+                    fail("unexpected terminal for \(id.1) at step \(step), status \(raw[0])")
+                }
+                let (version, size) = acknowledged(raw)
+                ack = Some((when, version, size))
+            } else if let PlacePermissionFrame(id, update) = view message {
+                assert(!silent && id == sub && option.is_none(seen))
+                seen = Some(project(update, false))
+                at = host.mono_ns(s.clock)
+            } else {
+                fail("unexpected lifecycle response")
+            }
+        }
+        let (start, version, size) = option.unwrap(ack)
+        if silent {
+            assert((size > 0) == (step == 4))
+            continue
+        }
+        let view_now = option.unwrap(take seen)
+        assert(view_now.version == version && view_now.image.checked_ms > last_check)
+        last_check = view_now.image.checked_ms
+        if step < 2 {
+            assert(view_now.image.readable && list.len(view_now.rows) == 1)
+            let row = view view_now.rows[0]
+            let Some(body) = view row.value else {
+                fail("missing accepted edit")
+            }
+            let payload: Bytes = decoded(body)
+            assert(payload == edits[step] && row.slot == 0)
+            proof.peak_row = order.max(proof.peak_row, size + list.len(row.key))
+            proof.peak_wire = order.max(proof.peak_wire, wire)
+            proof.rechecks += 1
+            if at < start {
+                proof.early += 1
+            } else {
+                proof.lag += at - start
+            }
+        } else {
+            assert(!view_now.image.readable)
+            if step == 3 {
+                assert(list.len(view_now.rows) == 2)
+                proof.unchanged += 1
+            }
+            for row in view_now.rows {
+                assert(option.is_none(row.value))
+            }
+            if step == 5 {
+                proof.revoked = list.is_empty(view_now.rows)
+            }
+        }
+    }
+    assert(proof.revoked && proof.rechecks == 2 && proof.unchanged == 1)
+    let _ = send(mut s, HostCallCancel(sub))
+    let PlaceCallAnswer(id, stopped) = receive(mut s) else {
+        fail("reader still receiving edits")
+    }
+    assert(id == sub && stopped == b"\x05")
+    take proof
+}
+
+fn place(
+    d: Dir,
+    n: Net,
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+    tel: Telemetry,
+    edits: List[Bytes],
+) -> Receipt waits {
+    let until = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 15000))
+    let (take listening, address) = result.unwrap(host.listen(n, std.net.localhost(0u16), 1u16))
+    let mut listener = take listening
+    let stream = result.unwrap(host.connect(n, address, until))
+    let (take accepted, _) = result.unwrap(host.accept(mut listener, until))
+    let (take input, take output) = net.split(take accepted)
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let dir = result.unwrap(host.mkdtemp(d, mut name))
+    let (queued, held): (Sender[()], Receiver[()]) = channel.new(1)
+    let (go, release): (Sender[()], Receiver[()]) = channel.new(1)
+    let job = task.spawn(
+        tasks,
+        bytes 134217728u64,
+        Launch(
+            dir,
+            tasks,
+            clock: c,
+            random: r,
+            tel,
+            stream: take stream,
+            queued: take queued,
+            release: take release,
+        ),
+        child,
+    )
+    let mut session = Session(
+        input: take input,
+        output: take output,
+        until,
+        clock: c,
+        end: option.unwrap(runner.lifecycle_origin(c))
+            + std.clock.deadline_after_ms(host.mono_ns(c), 12000),
+        queued: take held,
+        release: take go,
+    )
+    let proof = drive(mut session, edits)
+    drop(take session)
+    result.unwrap(task.join(take job))
+    result.unwrap(std.dir.remove_all(d, name))
+    take proof
+}

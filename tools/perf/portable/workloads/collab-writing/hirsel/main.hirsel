@@ -1,0 +1,329 @@
+const MAX_EDIT: u64 = 512
+
+type Case {
+    text: String,
+    base: u64,
+    paragraphs: u64,
+    key: String,
+    peer: String,
+}
+
+fn profile(name: String) -> Case {
+    let count = match name {
+        "100k_chars" => 1000u64,
+        "10k_short_paragraphs" => 10000u64,
+        "one_giant_paragraph" => 1u64,
+        _ => fail("unknown document"),
+    }
+    let mut text = string.with_capacity(100000)
+    for i in 0u64 .. 10000 {
+        string.push(mut text, "This line")
+        string.push(
+            mut text,
+            if i != 9999 && (i + 1) % (10000 / count) == 0 {
+                "\n"
+            } else {
+                " "
+            },
+        )
+    }
+    assert(string.byte_len(text) == 100000)
+    Case(text: take text, base: 50000, paragraphs: count, key: "x", peer: "Y")
+}
+
+fn seed(test: Case) -> crdt.Text {
+    let mut doc = crdt.new(0)
+    let mut site = crdt.Author(site: 1, counter: 0)
+    let mut ops: List[crdt.Op] = []
+    result.unwrap(crdt.insert(mut doc, mut site, mut ops, 0, test.text))
+    result
+        .unwrap(crdt.mark(
+        mut doc,
+        mut site,
+        mut ops,
+        test.base + 1,
+        test.base + 3,
+        "bold",
+        Some(b"true"),
+        None,
+    ))
+    take doc
+}
+
+fn concurrent(mut doc: crdt.Text, test: Case) -> Bytes {
+    let mut peer = crdt.Author(site: 3, counter: 0)
+    let mut ops: List[crdt.Op] = []
+    let at = test.base
+    result.unwrap(crdt.insert(mut doc, mut peer, mut ops, at + 4, test.peer))
+    result.unwrap(crdt.mark(mut doc, mut peer, mut ops, at + 1, at + 2, "bold", None, None))
+    result
+        .unwrap(crdt.mark(mut doc, mut peer, mut ops, at + 4, at + 5, "bold", Some(b"true"), None))
+    encoded(ops)
+}
+
+fn type_key(mut doc: crdt.Text, test: Case) -> List[crdt.Op] {
+    let mut site = crdt.Author(site: 2, counter: 0)
+    let mut ops: List[crdt.Op] = []
+    result.unwrap(crdt.insert(mut doc, mut site, mut ops, test.base + 6, test.key))
+    take ops
+}
+
+fn kernel_trace(test: Case, c: Clock, local: Bytes) -> (u64, u64) {
+    let mut source = seed(test)
+    let mut other = clone(source)
+    let at = test.base + 6
+    let start = host.mono_ns(c)
+    let ops = type_key(mut source, test)
+    let at16 = option.unwrap(crdt.to16(source, at))
+    let local_ns = host.mono_ns(c) - start
+    assert(encoded(ops) == local && list.len(ops) == 1)
+    let mut edits: List[crdt.Edit] = list.with_capacity(1)
+    let before = host.mono_ns(c)
+    result.unwrap(crdt.apply(mut other, mut edits, ops[0]))
+    let apply_ns = host.mono_ns(c) - before
+    let Inserted(at: pos, at16: units, text: key) = view edits[0] else {
+        fail("missing insertion")
+    }
+    assert(pos == at && units == at16 && key == test.key && crdt.verify(other))
+    (local_ns, apply_ns)
+}
+
+fn deliver(mut doc: crdt.Text, body: Bytes) -> List[crdt.Edit] {
+    let ops: List[crdt.Op] = decoded(body)
+    let mut changes: List[crdt.Edit] = []
+    for op in ops {
+        result.unwrap(crdt.apply(mut doc, mut changes, op))
+    }
+    take changes
+}
+
+fn splice(mut ed: ui_edit.edit.TextEdit, doc: crdt.Text, changes: List[crdt.Edit]) -> (u64, u64) {
+    let mut lo = string.byte_len(ed.text)
+    let mut hi = 0u64
+    let mut marks = 0u64
+    for change in changes {
+        match change {
+            Inserted(at, at16, text) => {
+                let pos = byte_at(doc, at)
+                assert(crdt.to16(doc, at) == Some(at16))
+                assert(ui_edit.edit.replace_marked(mut ed, pos, pos, text, [], EkOther))
+                lo = order.min(lo, pos)
+                hi = order.max(hi, pos + string.byte_len(text))
+            },
+            Marked(from, to, from16, to16, key) => {
+                assert(
+                    key == "bold"
+                        && crdt.to16(doc, from) == Some(from16)
+                        && crdt.to16(doc, to) == Some(to16),
+                )
+                let start = byte_at(doc, from)
+                let end = byte_at(doc, to)
+                let _ = ui_edit.rich.remove_mark(mut ed, start, end, MkBold)
+                styles(mut ed, doc, from, to)
+                lo = order.min(lo, start)
+                hi = order.max(hi, end)
+                marks += 1
+            },
+            Deleted(..) => fail("unexpected delete"),
+        }
+    }
+    assert(marks == 2 && hi > lo)
+    (lo, hi)
+}
+
+type Trace {
+    local_ns: u64,
+    peer_ns: u64,
+    local_full: u64,
+    peer_full: u64,
+    local_work: u64,
+    peer_work: u64,
+    full_work: u64,
+    edits: List[Bytes],
+    local_drawn: u64,
+    pending: u64,
+    matches: bool,
+}
+
+type Window {
+    dir: Dir,
+    full: bool,
+}
+
+fn counter(window: Option[Window], full: bool, command: String) waits {
+    let Some(w) = window else {
+        return
+    }
+    if w.full != full {
+        return
+    }
+    let mut ctl = result.unwrap(std.file.open(w.dir, "perf.ctl", Write))
+    result.unwrap(std.file.write_all(mut ctl, string.as_bytes(command)))
+    result.unwrap(std.file.close(take ctl))
+    let mut ack = result.unwrap(std.file.open(w.dir, "perf.ack", Read))
+    let mut reply: Bytes = list.with_capacity(5)
+    while list.len(reply) < 5 limit 5 {
+        assert(result.unwrap(std.file.read_into(mut ack, mut reply)) > 0)
+    }
+    result.unwrap(std.file.close(take ack))
+    assert(reply == b"ack\n\x00")
+}
+
+fn offline_input(
+    mut doc: crdt.Text,
+    mut fonts: ui_text.text.FontRegistry,
+    mut page: Page,
+    test: Case,
+) -> (List[crdt.Op], u64, List[u32]) {
+    let caret = page.edit.focus
+    let revision = page.edit.revision
+    let ops = type_key(mut doc, test)
+    assert(ui_edit.edit.insert_text(mut page.edit, test.key))
+    let SinceEdit(at, removed: 0, inserted) = ui_edit.edit.changes_since(page.edit, revision) else {
+        fail("missing typing splice")
+    }
+    assert(at == caret && inserted == string.byte_len(test.key))
+    let work = refresh(mut fonts, mut page, at, at + inserted)
+    (take ops, work, draw(mut fonts, page, caret))
+}
+
+fn exercise(test: Case, c: Clock, window: Option[Window]) -> Trace waits {
+    let mut doc = seed(test)
+    let mut reference = clone(doc)
+    let mut peer = clone(doc)
+    let remote = concurrent(mut peer, test)
+    let mut fonts = ui_text.text.registry_new()
+    let mut oracle = ui_text.text.registry_new()
+    let mut page = full_recompute(mut fonts, doc)
+    assert(list.len(page.paragraphs) == test.paragraphs && page.edit.text == test.text)
+    let caret = byte_at(doc, test.base + 6)
+    ui_edit.edit.set_selection(mut page.edit, caret, caret)
+    counter(window, false, "enable\n")
+    let start = host.mono_ns(c)
+    let (take ops, local_work, take local_draw) = offline_input(mut doc, mut fonts, mut page, test)
+    let local_drawn = host.mono_ns(c)
+    let local_ns = local_drawn - start
+    counter(window, false, "disable\n")
+    counter(window, true, "enable\n")
+    let full_start = host.mono_ns(c)
+    let fresh_ops = type_key(mut reference, test)
+    let full = full_recompute(mut oracle, reference)
+    let full_draw = draw(mut oracle, full, caret)
+    let local_full = host.mono_ns(c) - full_start
+    counter(window, true, "disable\n")
+    let pending = list.len(ops)
+    assert(pending == 1)
+    let local = encoded(ops)
+    assert(local == encoded(fresh_ops))
+    equivalent(page, full)
+    assert(local_draw == full_draw)
+    let focus = byte_at(reference, test.base)
+    counter(window, false, "enable\n")
+    let before = host.mono_ns(c)
+    let changes = deliver(mut doc, remote)
+    let (lo, hi) = splice(mut page.edit, doc, changes)
+    let peer_work = refresh(mut fonts, mut page, lo, hi)
+    let peer_draw = draw(mut fonts, page, focus)
+    let peer_ns = host.mono_ns(c) - before
+    counter(window, false, "disable\n")
+    counter(window, true, "enable\n")
+    let recompute = host.mono_ns(c)
+    let _ = deliver(mut reference, remote)
+    let complete = full_recompute(mut oracle, reference)
+    let complete_draw = draw(mut oracle, complete, focus)
+    let peer_full = host.mono_ns(c) - recompute
+    counter(window, true, "disable\n")
+    equivalent(page, complete)
+    let matches = peer_draw == complete_draw && local_draw == full_draw
+    assert(matches)
+    let _ = deliver(mut peer, local)
+    assert(list.is_empty(deliver(mut peer, local)))
+    assert(crdt.verify(doc) && crdt.verify(peer))
+    let mut converged = ui_text.text.registry_new()
+    equivalent(page, full_recompute(mut converged, peer))
+    assert(
+        list.len(page.edit.marks) == 2 && page.edit.marks[0].start == byte_at(doc, test.base + 2),
+    )
+    assert(local_work == 1 && peer_work == 1 && list.len(complete.paragraphs) == test.paragraphs)
+    assert(list.len(local) <= MAX_EDIT && list.len(remote) <= MAX_EDIT)
+    Trace(
+        local_drawn,
+        pending,
+        matches,
+        local_ns,
+        peer_ns,
+        local_full,
+        peer_full,
+        local_work,
+        peer_work,
+        full_work: list.len(complete.paragraphs),
+        edits: [take local, take remote],
+    )
+}
+
+pub fn main(
+    argv: Args,
+    out: Stdout,
+    tasks: Tasks,
+    random: Random,
+    c: Clock,
+    tel: Telemetry,
+    d: Dir,
+    n: Net,
+) -> Result[(), Exit] waits {
+    let name = args.get(argv, 0) ?=> |_| Exit(status: 2)
+    let mode = args.get(argv, 1) ?=> |_| Exit(status: 2)
+    if mode != "incremental" && mode != "full_recompute" {
+        return Error(Exit(status: 2))
+    }
+    let window = if result.is_ok(std.dir.stat(d, "perf.ctl")) {
+        Some(Window(dir: d, full: mode == "full_recompute"))
+    } else {
+        None
+    }
+    let test = profile(name)
+    let t = exercise(test, c, window)
+    let transport_start = host.mono_ns(c)
+    assert(t.local_drawn <= transport_start && t.pending == 1)
+    let receipt = place(d, n, tasks, c, random, tel, t.edits)
+    let (typed, applied) = kernel_trace(test, c, t.edits[0])
+    let payload = order.max(list.len(t.edits[0]), list.len(t.edits[1]))
+    let mut row = "{\"profile\":\"\(name)\",\"local_input_to_draw_ns\":\(t.local_ns),\"peer_edit_to_draw_ns\":\(t.peer_ns)"
+    string.push(
+        mut row, ",\"local_full_recompute_ns\":\(t.local_full),\"peer_full_recompute_ns\":\(t.peer_full)",
+    )
+    string.push(
+        mut row, ",\"paragraphs_reshaped\":\(t.local_work),\"peer_paragraphs_reshaped\":\(t.peer_work),\"full_paragraphs\":\(t.full_work)",
+    )
+    string.push(
+        mut row, ",\"network_bytes_per_edit\":\(receipt.peak_wire),\"store_bytes_per_edit\":\(receipt.peak_row),\"op_bytes\":\(payload)",
+    )
+    string.push(
+        mut row, ",\"ack_lag_sum_ns\":\(receipt.lag),\"visible_before_ack\":\(receipt.early),\"permission_recheck\":\(receipt.rechecks),\"unchanged_reruns\":\(receipt.unchanged),\"revocation\":\(receipt.revoked)",
+    )
+    let overlap = t.local_drawn - order.min(t.local_drawn, transport_start)
+    string.push(
+        mut row, ",\"local_network_overlap_ns\":\(overlap),\"pending_at_draw\":\(t.pending),\"edits\":\(list.len(t.edits)),\"equivalent\":\(t.matches)",
+    )
+    string.push(mut row, ",\"crdt_keystroke_ns\":\(typed),\"crdt_apply_ns\":\(applied)")
+    let supplied = args.get(argv, 2)
+    if let Some(raw) = supplied {
+        let paint = paint_receipt(raw, name) ?=> |_| Exit(status: 2)
+        string.push(
+            mut row, ",\"host\":\"\(paint.kind)\",\"local_input_to_paint_ns\":\(paint.local),\"peer_edit_to_paint_ns\":\(paint.peer)",
+        )
+        string.push(
+            mut row, ",\"local_host_paint_ns\":\(paint.local_host),\"peer_host_paint_ns\":\(paint.peer_host)",
+        )
+    }
+    string.push(mut row, ",\"missing_coverage\":[")
+    if option.is_none(supplied) {
+        string.push(mut row, "\"native_present\",\"web_present\",")
+    }
+    string.push(
+        mut row,
+        "\"per_view_invalidation_counters\",\"journal_amplification\",\"external_trace_corpus\"]}\n",
+    )
+    stdout.write(out, row) ?=> |_| Exit(status: 1)
+    Ok(())
+}

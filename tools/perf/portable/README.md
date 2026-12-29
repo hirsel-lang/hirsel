@@ -138,6 +138,7 @@ Workloads outside the catalog, such as your own, stay in `results/`.
 | `fanin-contention` | Matched Hirsel, Tokio 1.53.2 and Go 1.27.5 bounded fan-out/fan-in, cancellation storm, equal-deadline timer ties and four-hop reply chains at 1, 4, 16 and 64 producers |
 | `store` | Inserts, scans, point reads, and reads while other units read, with the reader local or in its own unit |
 | `network` | Wire requests over loopback |
+| [`collab-writing`](workloads/collab-writing/) | Two Fugue writers editing 100,000 characters in 1,000, 10,000 or one paragraph. Checks incremental drawing against full layout and follows accepted edits through a permission-bound live Place query. |
 | `app` | Place requests to a running server |
 | `loops` | Range and bounds checks in loops |
 | `calls` | Registers and spills across calls |
