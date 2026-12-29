@@ -1,0 +1,860 @@
+type MineKernel: plain + key =
+    MineValue(u64)
+    | MineAdd(u64, u64, bool)
+    | MineFloat(u64)
+    | MineLoop(u64, u64, u64)
+    | MineIndex(u64, u64, bool)
+    | MineAlias(u64, u64, u64)
+    | MineEffects(u64, u64, u64, bool)
+
+type MineStep: plain + key = MineXor(u64) | MineBranch(u64, u64, u64)
+
+type MineProgram: key {
+    seed: u64,
+    generator_version: u32,
+    kernel: MineKernel,
+    steps: List[MineStep],
+}
+
+type MineAnswer: plain + key {
+    outcome: DoOutcome,
+    effect_digest: Option[u64],
+}
+
+fn mine_generate(seed: u64, version: u32) -> MineProgram {
+    assert(version > 0)
+    let mut rng = do_rng(std.rand.derive(seed, int.widen(version)))
+    let a = 1 + do_range(mut rng, 127)
+    let b = 1 + do_range(mut rng, 63)
+    let n = 5 + do_range(mut rng, 17)
+    let mode = seed % 13
+    let kernel = match mode {
+        0 => MineAdd(a, b, false),
+        1 | 2 => MineAdd(int.U64_MAX - b, b + a, mode == 2),
+        3 => MineFloat((seed / 13) % 8),
+        4 => MineLoop(n, n, b),
+        5 => MineLoop(n, 2 + do_range(mut rng, n - 2), b),
+        6 | 7 | 8 | 9 => {
+            let slice = mode >= 8
+            let length = if slice {
+                2u64
+            } else {
+                4u64
+            }
+            let at = if mode % 2 == 0 {
+                do_range(mut rng, length)
+            } else {
+                length
+            }
+            MineIndex(a, at, slice)
+        },
+        10 => MineAlias(a, b, do_range(mut rng, 2)),
+        _ => MineEffects(1 + a % 4, 5 + b % 4, 9 + n % 4, mode == 12),
+    }
+    let mut steps: List[MineStep] = []
+    if mode < 6 || mode >= 11 {
+        let count = 1 + do_range(mut rng, 4)
+        for i in 0u64 .. count {
+            let mask = 1u64 << do_range(mut rng, 8)
+            let yes = do_range(mut rng, 256)
+            let no = do_range(mut rng, 256)
+            if i == 0 || do_range(mut rng, 2) == 0 {
+                list.push(mut steps, MineBranch(mask, yes, no))
+            } else {
+                list.push(mut steps, MineXor(yes))
+            }
+        }
+    }
+    MineProgram(seed: seed, generator_version: version, kernel: kernel, steps: take steps)
+}
+
+fn mine_result(value: u64) -> MineAnswer {
+    MineAnswer(outcome: DoOk(value), effect_digest: None)
+}
+
+fn mine_trap(cause: DoCause) -> MineAnswer {
+    MineAnswer(outcome: DoTrap(cause), effect_digest: None)
+}
+
+fn mine_expected_kernel(kernel: MineKernel) -> MineAnswer {
+    match kernel {
+        MineValue(x) => mine_result(x),
+        MineAdd(x, y, wrap) => {
+            let room = int.U64_MAX - x
+            if y <= room {
+                mine_result(x + y)
+            } else if wrap {
+                mine_result(y - room - 1)
+            } else {
+                mine_trap(DoOverflow)
+            }
+        },
+        MineFloat(i) => {
+            let bits: Inline[
+                u64,
+                8,
+            ] = [
+                0x8000000000000000,
+                0x0000000080000000,
+                0x7FF8000000000000,
+                0x000000007FC00000,
+                0x36B0000000000000,
+                0x47DFFFFFE0000000,
+                0x4B800000,
+                0x4B800002,
+            ]
+            mine_result(bits[i])
+        },
+        MineLoop(n, stop, delta) => {
+            let m = order.min(n, stop)
+            let even = (m + 1) / 2
+            let odd = m / 2
+            mine_result(even * (even - 1) + delta * even + odd * odd + 3 * odd)
+        },
+        MineIndex(start, at, slice) => {
+            let offset = if slice {
+                1u64
+            } else {
+                0u64
+            }
+            if at >= 4 - 2 * offset {
+                mine_trap(DoBounds)
+            } else {
+                mine_result(start + at + offset)
+            }
+        },
+        MineAlias(a, b, at) => {
+            let v = a + at
+            mine_result((v + b) * 10000 + v * 100 + a + 1 - at)
+        },
+        MineEffects(a, b, c, trap) => {
+            let trace = (a << 8) | (b << 4) | c
+            MineAnswer(
+                outcome: if trap {
+                    DoTrap(DoDivision)
+                } else {
+                    DoOk(trace + 1)
+                },
+                effect_digest: Some(trace),
+            )
+        },
+    }
+}
+
+fn mine_expected(p: MineProgram) -> MineAnswer {
+    let mut answer = mine_expected_kernel(p.kernel)
+    if let DoOk(value) = answer.outcome {
+        let mut x = value
+        for step in p.steps {
+            x ^= match step {
+                MineXor(k) => k,
+                MineBranch(mask, yes, no) => if (x & mask) == 0 {
+                    no
+                } else {
+                    yes
+                },
+            }
+        }
+        answer.outcome = DoOk(x)
+    }
+    answer
+}
+
+fn mine_semantics(p: MineProgram) -> String {
+    if let DoTrap(_) = mine_expected(p).outcome {
+        return "hirsel_only"
+    }
+    match p.kernel {
+        MineFloat(2 | 3) | MineAlias(..) | MineEffects(..) => "hirsel_only",
+        MineValue(..)
+            | MineAdd(..)
+            | MineFloat(..)
+            | MineLoop(..)
+            | MineIndex(..) => "matched_external",
+    }
+}
+
+fn mine_index(start: u64, at: u64, slice: bool) -> u64 {
+    let xs: List[u64] = [start, start + 1, start + 2, start + 3]
+    if slice {
+        let middle = list.slice(xs, 1, 3)
+        middle[at]
+    } else {
+        xs[at]
+    }
+}
+
+type MineLists {
+    left: List[u64],
+    right: List[u64],
+}
+
+fn mine_update(mut lists: MineLists, at: u64, by: u64) {
+    lists.left[at] += by
+}
+
+fn mine_alias(a: u64, b: u64, at: u64) -> u64 {
+    let xs: List[u64] = [a, a + 1]
+    let mut lists = MineLists(left: clone(xs), right: take xs)
+    mine_update(mut lists, at, b)
+    let original = view lists.right
+    let window = list.slice(original, 0, 2)
+    lists.left[at] * 10000 + window[at] * 100 + original[1 - at]
+}
+
+fn mine_heap_source(text: String, start: String, end: String) -> String {
+    let lo = option.unwrap(string.find(text, 0, start))
+    let hi = option.unwrap(string.find(text, lo, end))
+    string.from(string.slice(text, lo, hi))
+}
+
+fn mine_kernel_source(kernel: MineKernel, library: String) -> (String, String) {
+    match kernel {
+        MineValue(x) => ("", "\(x)u64"),
+        MineAdd(x, y, true) => ("", "int.wrapping_add(\(x)u64, \(y)u64)"),
+        MineAdd(_, y, false) => ("", "a + \(y)"),
+        MineFloat(i) => {
+            if i >= 6 {
+                let input = if i == 6 {
+                    16777217u64
+                } else {
+                    16777219u64
+                }
+                return (
+                    "fn round32(n: u64) -> u64 {\n    let x: f32 = float.from_int(n)\n    int.widen(float.to_bits32(x))\n}\n", "round32(\(input))",
+                )
+            }
+            let pool: Inline[u64, 6] = [1, 1, 16, 16, 8, 12]
+            if i == 1 || i == 3 {
+                let bits = do_f64_bits_pool(pool[i])
+                return (
+                    "fn narrow(x: f64, y: f64) -> u64 {\n    int.widen(float.to_bits32(float.narrow(x * y)))\n}\n", "narrow(float.from_bits64(\(bits)u64), 2.0f64)",
+                )
+            }
+            let bits = do_f32_bits_pool(pool[i])
+            let factor = if i == 5 {
+                "0.5f32"
+            } else {
+                "2.0f32"
+            }
+            (
+                "fn widen(x: f32, y: f32) -> u64 {\n    float.to_bits64(float.widen(x * y))\n}\n", "widen(float.from_bits32(\(bits)u32), \(factor))",
+            )
+        },
+        MineLoop(n, stop, delta) => {
+            let body =
+                #|fn count(n: u64, stop: u64, delta: u64) -> u64 {
+                #|    let mut total = 0u64
+                #|    for i in 0u64 .. n {
+                #|        if i >= stop { break }
+                #|        if i % 2 == 0 {
+                #|            if i == 0 { total += delta } else { total += i + delta }
+                #|        } else {
+                #|            total += i + 3
+                #|        }
+                #|    }
+                #|    total
+                #|}
+                #|
+            (body, "count(\(n), \(stop), \(delta))")
+        },
+        MineIndex(
+            start,
+            at,
+            slice,
+        ) => (
+            mine_heap_source(
+                library,
+                "fn mine_index(",
+                "type MineLists",
+            ), "mine_index(\(start), \(at), \(slice))",
+        ),
+        MineAlias(
+            a,
+            b,
+            at,
+        ) => (
+            mine_heap_source(
+                library,
+                "type MineLists",
+                "fn mine_heap_source(",
+            ), "mine_alias(\(a), \(b), \(at))",
+        ),
+        MineEffects(a, b, c, trap) => {
+            let prefix = "fn mark(mut log: u64, digit: u64) {\n    log = log * 16 + digit\n}\nfn events() -> u64 {\n    let mut log = 0u64\n    mark(mut log, \(a))\n    mark(mut log, \(b))\n    mark(mut log, \(c))\n    log\n}\n"
+            if trap {
+                let key = (a * 16 + b) * 16 + c
+                return (
+                    prefix, "{ let trace = events(); let first = 1u64 / (trace ^ \(key)u64); first + (trace + int.U64_MAX) }",
+                )
+            }
+            (prefix, "events() + 1u64")
+        },
+    }
+}
+
+fn mine_source(p: MineProgram, library: String) -> String {
+    let (prefix, expr) = mine_kernel_source(p.kernel, library)
+    let mut out = "\(prefix)fn compute() -> u64 {\n"
+    if let MineAdd(a, _, false) = p.kernel {
+        string.push(mut out, "    let a = \(a)u64\n")
+    }
+    if list.is_empty(p.steps) {
+        string.push(mut out, "    \(expr)\n}\n")
+        return take out
+    }
+    string.push(mut out, "    let mut x: u64 = \(expr)\n")
+    for step in p.steps {
+        match step {
+            MineXor(k) => string.push(mut out, "    x ^= \(k)u64\n"),
+            MineBranch(
+                mask,
+                yes,
+                no,
+            ) => string.push(
+                mut out, "    if (x & \(mask)u64) != 0 { x ^= \(yes)u64 } else { x ^= \(no)u64 }\n",
+            ),
+        }
+    }
+    string.push(mut out, "    x\n}\n")
+    take out
+}
+
+fn mine_heap(kernel: MineKernel) -> bool {
+    match kernel {
+        MineIndex(..) | MineAlias(..) => true,
+        MineValue(..) | MineAdd(..) | MineFloat(..) | MineLoop(..) | MineEffects(..) => false,
+    }
+}
+
+fn mine_host(kernel: MineKernel) -> DoOutcome {
+    let Ok(result) = isolate(
+        fn() -> u64 {
+            match kernel {
+                MineIndex(x, at, slice) => mine_index(x, at, slice),
+                MineAlias(a, b, at) => mine_alias(a, b, at),
+                MineValue(..)
+                    | MineAdd(..)
+                    | MineFloat(..)
+                    | MineLoop(..)
+                    | MineEffects(..) => fail("expected a heap kernel"),
+            }
+        },
+    ) else {
+        fail("native isolation failed")
+    }
+    match result {
+        Ok(v) => DoOk(v),
+        Error(causes) => {
+            let mut count = 0u64
+            for cause in causes {
+                let Bounds = cause.kind else {
+                    fail("unexpected native trap")
+                }
+                count += 1
+            }
+            assert(count == 1)
+            DoTrap(DoBounds)
+        },
+    }
+}
+
+fn mine_trace_source(body: String) -> String {
+    let start = option.unwrap(string.find(body, 0, "fn compute()"))
+    "\(string.slice(body, 0, start))fn compute() -> u64 { events() }\n"
+}
+
+fn mine_verify(p: MineProgram, library: String) {
+    let tag = "seed \(p.seed) v\(p.generator_version)"
+    let body = mine_source(p, library)
+    let want = mine_expected(p)
+    let heap = mine_heap(p.kernel)
+    if heap {
+        assert(mine_host(p.kernel) == want.outcome, tag)
+    }
+    assert(
+        do_eval_probe(tag, body)
+            == want.outcome, "\(tag) expected \(do_outcome_text(want.outcome))\n\(body)",
+    )
+    let _ = do_verify_native(tag, body, want.outcome, !heap, false, false, true, false)
+    if let Some(trace) = want.effect_digest {
+        let probe = mine_trace_source(body)
+        assert(do_eval_probe(tag, probe) == DoOk(trace), tag)
+        let _ = do_verify_native(tag, probe, DoOk(trace), true, false, false, false, false)
+    }
+}
+
+@test
+fn llvm_mining_gen_scalar() {
+    let seeds: List[u64] = [0u64, 1, 2, 3, 4, 5, 16, 29, 42, 55, 68, 81, 94, 91, int.U64_MAX]
+    for seed in seeds {
+        let p = mine_generate(seed, 1)
+        assert(p == mine_generate(seed, 1))
+        assert(mine_source(p, "") == mine_source(mine_generate(seed, 1), ""))
+        mine_verify(p, "")
+    }
+    assert(mine_source(mine_generate(0, 1), "") != mine_source(mine_generate(0, 2), ""))
+}
+
+@test
+fn llvm_mining_gen_effects() {
+    let seeds: List[u64] = [11u64, 12, 24, 25]
+    for seed in seeds {
+        mine_verify(mine_generate(seed, 1), "")
+    }
+}
+
+@test
+fn llvm_mining_gen_heap(d: Dir) -> Result[(), String] waits {
+    let mut library = string.new()
+    std.file.read_string(d, mut library, "llvm_mining_gen_laws.hirsel")
+        ?=> |_| "cannot read native heap kernels"
+    let seeds: List[u64] = [6u64, 7, 8, 9, 10, 23]
+    for seed in seeds {
+        mine_verify(mine_generate(seed, 1), library)
+    }
+    Ok(())
+}
+
+fn mine_elided_check(raw: List[ir.Body], opt: List[ir.Body]) -> bool {
+    add_checks(raw[0]) == 1 && add_checks(opt[0]) == 0
+}
+
+fn mine_matches(
+    body: String,
+    want: DoOutcome,
+    scalar: bool,
+    mechanism: Option[fn(List[ir.Body], List[ir.Body]) -> bool],
+) -> bool {
+    let (checked, raw) = rn_lowered(do_native_wrapper(body))
+    let opt = do_rewrite_bodies("mine", raw)
+    if let Some(test) = mechanism && !test(raw, opt) {
+        return false
+    }
+    if do_eval_probe("mine", body) != want {
+        return false
+    }
+    let (result, leaks, output, _) = do_ir_observe("raw", checked, raw)
+    if result != want || leaks != 0 || !list.is_empty(output) {
+        return false
+    }
+    let (rewritten, live, trace, _) = do_ir_observe("opt", checked, opt)
+    if rewritten != want || live != 0 || trace != output {
+        return false
+    }
+    if scalar {
+        let entry: u64 = int.widen(option.unwrap(checked.entry))
+        for release in [false, true] {
+            if do_x86_backend_run("mine", opt, entry, release) != want
+                || do_arm_backend_run("mine", opt, entry, release) != want {
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn mine_external(p: MineProgram, answer: MineAnswer) -> bool {
+    mine_semantics(p) == "matched_external" && answer.effect_digest == None
+}
+
+fn mine_preserves(
+    p: MineProgram,
+    library: String,
+    want: MineAnswer,
+    semantics: fn(MineProgram, MineAnswer) -> bool,
+    mechanism: fn(List[ir.Body], List[ir.Body]) -> bool,
+) -> bool {
+    let answer = mine_expected(p)
+    if answer != want || !semantics(p, answer) {
+        return false
+    }
+    let body = mine_source(p, library)
+    let scalar = !mine_heap(p.kernel)
+    if !scalar && mine_host(p.kernel) != want.outcome {
+        return false
+    }
+    if let Some(trace) = want.effect_digest {
+        if !mine_matches(mine_trace_source(body), DoOk(trace), true, None) {
+            return false
+        }
+    }
+    mine_matches(body, want.outcome, scalar, Some(mechanism))
+}
+
+fn mine_candidates(p: MineProgram) -> List[MineProgram] {
+    let mut candidates: List[MineProgram] = []
+    let n = list.len(p.steps)
+    for i in 0u64 .. n {
+        let mut shorter = clone(p)
+        let _ = list.remove(mut shorter.steps, i)
+        list.push(mut candidates, take shorter)
+        match p.steps[i] {
+            MineBranch(_, yes, no) => {
+                for arm in [yes, no] {
+                    let mut simple = clone(p)
+                    simple.steps[i] = MineXor(arm)
+                    list.push(mut candidates, take simple)
+                }
+            },
+            MineXor(k) => {
+                if i + 1 < n {
+                    let MineXor(next) = p.steps[i + 1] else {
+                        continue
+                    }
+                    let mut fused = clone(p)
+                    fused.steps[i] = MineXor(k ^ next)
+                    let _ = list.remove(mut fused.steps, i + 1)
+                    list.push(mut candidates, take fused)
+                }
+            },
+        }
+    }
+    if let MineLoop(n, stop, delta) = p.kernel && stop < n {
+        let mut early = clone(p)
+        early.kernel = MineLoop(stop, stop, delta)
+        list.push(mut candidates, take early)
+    }
+    if let DoOk(x) = mine_expected(p).outcome {
+        let mut literal = clone(p)
+        literal.kernel = MineValue(x)
+        literal.steps = []
+        list.push(mut candidates, take literal)
+        if let MineAdd(a, _, false) = p.kernel && a <= x {
+            let mut folded = clone(p)
+            folded.kernel = MineAdd(a, x - a, false)
+            folded.steps = []
+            list.push(mut candidates, take folded)
+        }
+        if let MineAdd(_, _, false) = p.kernel && x > 1 {
+            let mut small = clone(p)
+            small.kernel = MineAdd(1, x - 1, false)
+            small.steps = []
+            list.push(mut candidates, take small)
+        }
+    }
+    take candidates
+}
+
+fn mine_reduce(
+    p: MineProgram,
+    library: String,
+    semantics: fn(MineProgram, MineAnswer) -> bool,
+    mechanism: fn(List[ir.Body], List[ir.Body]) -> bool,
+) -> MineProgram {
+    let want = mine_expected(p)
+    assert(mine_preserves(p, library, want, semantics, mechanism))
+    let mut best = clone(p)
+    let mut length = string.byte_len(mine_source(p, library))
+    loop {
+        let mut changed = false
+        let candidates = mine_candidates(best)
+        for next in candidates {
+            let size = string.byte_len(mine_source(next, library))
+            if size < length
+                && mine_semantics(next) == mine_semantics(p)
+                && mine_preserves(next, library, want, semantics, mechanism) {
+                best = clone(next)
+                length = size
+                changed = true
+                break
+            }
+        }
+        if !changed {
+            return take best
+        }
+    }
+}
+
+type MineCause: plain + key =
+    Overflow
+    | Division
+    | Bounds
+    | Unwrap
+    | Fail
+    | Assert
+    | Capacity
+    | Other
+
+type MineOutcome: plain + key = Ok(u64) | Trap(MineCause)
+
+type MiningCase: key {
+    schema_version: u32,
+    case_id: String,
+    family: String,
+    seed: u64,
+    generator_version: u32,
+    role: String,
+    upstream_ref: Option[(String, String, String)],
+    semantics: String,
+    mechanism: String,
+    expected: MineOutcome,
+    effect_digest: Option[u64],
+    source: String,
+    peer_c: Option[String],
+    baseline: Option[(u64, u64, u64)],
+}
+
+fn mine_quote(text: String) -> String {
+    let mut out = string.new()
+    std.json.push_quoted(mut out, text)
+    take out
+}
+
+fn mine_wire(o: DoOutcome) -> MineOutcome {
+    match o {
+        DoOk(x) => Ok(x),
+        DoTrap(DoOverflow) => Trap(Overflow),
+        DoTrap(DoDivision) => Trap(Division),
+        DoTrap(DoBounds) => Trap(Bounds),
+        DoTrap(DoUnwrap) => Trap(Unwrap),
+        DoTrap(DoFail) => Trap(Fail),
+        DoTrap(DoAssert) => Trap(Assert),
+        DoTrap(DoCapacity) => Trap(Capacity),
+        DoTrap(DoOther) => Trap(Other),
+    }
+}
+
+fn mine_read(o: MineOutcome) -> DoOutcome {
+    match o {
+        Ok(x) => DoOk(x),
+        Trap(Overflow) => DoTrap(DoOverflow),
+        Trap(Division) => DoTrap(DoDivision),
+        Trap(Bounds) => DoTrap(DoBounds),
+        Trap(Unwrap) => DoTrap(DoUnwrap),
+        Trap(Fail) => DoTrap(DoFail),
+        Trap(Assert) => DoTrap(DoAssert),
+        Trap(Capacity) => DoTrap(DoCapacity),
+        Trap(Other) => DoTrap(DoOther),
+    }
+}
+
+fn mine_encode(c: MiningCase) -> String {
+    let upstream = match c.upstream_ref {
+        None => "None",
+        Some(
+            (repo, rev, digest),
+        ) => "Some((\(mine_quote(repo)), \(mine_quote(rev)), \(mine_quote(digest))))",
+    }
+    let effects = match c.effect_digest {
+        None => "None",
+        Some(x) => "Some(\(x))",
+    }
+    let peer = match c.peer_c {
+        None => "None",
+        Some(text) => "Some(\(mine_quote(text)))",
+    }
+    let baseline = match c.baseline {
+        None => "None",
+        Some((insns, ns, size)) => "Some((\(insns), \(ns), \(size)))",
+    }
+    let mut out = "mine_v1.MiningCase(\n    schema_version: \(c.schema_version),\n"
+    string.push(
+        mut out, "    case_id: \(mine_quote(c.case_id)),\n    family: \(mine_quote(c.family)),\n",
+    )
+    string.push(
+        mut out, "    role: \(mine_quote(c.role)),\n    seed: \(c.seed),\n    generator_version: \(c.generator_version),\n",
+    )
+    string.push(
+        mut out, "    semantics: \(mine_quote(c.semantics)),\n    mechanism: \(mine_quote(c.mechanism)),\n",
+    )
+    string.push(
+        mut out, "    expected: \(do_outcome_text(mine_read(c.expected))),\n    effect_digest: \(effects),\n",
+    )
+    string.push(mut out, "    upstream_ref: \(upstream),\n    source: \(mine_quote(c.source)),\n")
+    string.push(mut out, "    peer_c: \(peer),\n    baseline: \(baseline),\n)\n")
+    take out
+}
+
+fn mine_decode(text: String) -> MiningCase {
+    let w: std.data.Witness[MiningCase] = std.data.witness("mine_v1")
+    let limits = std.data.Limits(
+        input_bytes: 1048576,
+        depth: 16,
+        nodes: 256,
+        collection: 1048576,
+        decoded_bytes: 2097152,
+        comparison_bytes: 2097152,
+        diagnostics: 16,
+        validation_steps: 1048576,
+        validation_bytes: 1048576,
+    )
+    match std.data.decode(w, string.as_bytes(text), limits) {
+        Ok(take c) => {
+            assert(c.schema_version == 1 && c.generator_version > 0)
+            assert(c.role == "target" || c.role == "control")
+            assert(c.semantics == "matched_external" || c.semantics == "hirsel_only")
+            take c
+        },
+        Error(r) => {
+            let mut why = "mining case: "
+            std.data.push_report(mut why, r)
+            fail(why)
+        },
+    }
+}
+
+fn mine_baseline(body: String, want: DoOutcome, clock: Clock) -> (u64, u64, u64) {
+    let start = host.mono_ns(clock)
+    let (checked, raw) = rn_lowered(do_native_wrapper(body))
+    let opt = do_rewrite_bodies("measure", raw)
+    let mut size = 0u64
+    let mut scratch = x86_64.backend_scratch()
+    for i in 0u64 .. list.len(opt) {
+        let b = view opt[i]
+        let (take plan, _, take live) = result.unwrap(direct.native_selection(b))
+        let encoded = result
+            .unwrap(x86_64.encode_with_scratch(
+            b,
+            live,
+            take plan,
+            int.narrow(i),
+            false,
+            true,
+            mut scratch,
+        ))
+        size += encoded.sections[option.unwrap(member.code_section(encoded))].len
+    }
+    let compile_ns = host.mono_ns(clock) - start
+    let (result, leaks, output, ir_insts) = do_ir_observe("measure", checked, opt)
+    assert(result == want && leaks == 0 && list.is_empty(output))
+    (ir_insts, compile_ns, size)
+}
+
+fn mine_case(
+    p: MineProgram,
+    library: String,
+    family: String,
+    slug: String,
+    role: String,
+    mechanism: String,
+    baseline: Option[(u64, u64, u64)],
+) -> MiningCase {
+    let answer = mine_expected(p)
+    MiningCase(
+        schema_version: 1,
+        case_id: "llvm-mine/\(family)/\(slug)",
+        family: clone(family),
+        seed: p.seed,
+        generator_version: p.generator_version,
+        role: clone(role),
+        upstream_ref: None,
+        semantics: mine_semantics(p),
+        mechanism: clone(mechanism),
+        expected: mine_wire(answer.outcome),
+        effect_digest: answer.effect_digest,
+        source: mine_source(p, library),
+        peer_c: None,
+        baseline: baseline,
+    )
+}
+
+fn mine_witness(p: MineProgram, baseline: Option[(u64, u64, u64)]) -> MiningCase {
+    mine_case(p, "", "fuzzer_diff", "checked-add", "target", "checked_add_elided", baseline)
+}
+
+@test
+fn llvm_mining_gen_sample(clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let original = mine_generate(0, 1)
+    let best = mine_reduce(original, "", mine_external, mine_elided_check)
+    let body = mine_source(best, "")
+    let sample = mine_witness(best, Some(mine_baseline(body, mine_expected(best).outcome, clock)))
+    let encoded = mine_encode(sample)
+    assert(mine_decode(encoded) == sample)
+    stdout.write(out, encoded) ?=> |_| "cannot write sample"
+    Ok(())
+}
+
+@test
+fn llvm_mining_gen_replay(d: Dir) -> Result[(), String] waits {
+    let mut text = string.new()
+    std.file.read_string(d, mut text, "checked-add.hdata") ?=> |_| "cannot read reduced case"
+    let saved = mine_decode(text)
+    let p = mine_generate(saved.seed, saved.generator_version)
+    let want = mine_expected(p)
+    let best = mine_reduce(p, "", mine_external, mine_elided_check)
+    assert(best == mine_reduce(p, "", mine_external, mine_elided_check))
+    assert(mine_witness(best, saved.baseline) == saved)
+    assert(mine_encode(saved) == text)
+    assert(string.byte_len(saved.source) < string.byte_len(mine_source(p, "")))
+    assert(mine_read(saved.expected) == want.outcome && saved.effect_digest == want.effect_digest)
+    assert(mine_matches(saved.source, mine_read(saved.expected), true, Some(mine_elided_check)))
+    let DoOk(value) = mine_read(saved.expected) else {
+        fail("expected a value")
+    }
+    let mut control = clone(best)
+    control.kernel = MineValue(value)
+    control.steps = []
+    let mut negative = string.new()
+    std.file.read_string(d, mut negative, "checked-add-control.hdata") ?=> |_| "cannot read control"
+    let other = mine_decode(negative)
+    assert(
+        mine_case(
+            control,
+            "",
+            saved.family,
+            "checked-add-control",
+            "control",
+            saved.mechanism,
+            None,
+        )
+            == other,
+    )
+    assert(mine_encode(other) == negative)
+    assert(mine_matches(other.source, want.outcome, true, None))
+    assert(mine_expected(control) == want)
+    assert(!mine_preserves(control, "", want, mine_external, mine_elided_check))
+    let mut wrong = clone(best)
+    wrong.kernel = MineAdd(value, 1, false)
+    assert(mine_matches(mine_source(wrong, ""), DoOk(value + 1), true, Some(mine_elided_check)))
+    assert(!mine_preserves(wrong, "", want, mine_external, mine_elided_check))
+    assert(best == mine_reduce(best, "", mine_external, mine_elided_check))
+    Ok(())
+}
+
+fn mine_ordered_trap(p: MineProgram, answer: MineAnswer) -> bool {
+    mine_semantics(p) == "hirsel_only"
+        && answer.outcome == DoTrap(DoDivision)
+        && answer.effect_digest != None
+}
+
+fn mine_has_division(bodies: List[ir.Body]) -> bool {
+    for b in bodies {
+        for op in b.insts {
+            if let ir.Binary(op: ir.Div, ..) = op {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn mine_divides(raw: List[ir.Body], opt: List[ir.Body]) -> bool {
+    mine_has_division(raw) && mine_has_division(opt)
+}
+
+@test
+fn llvm_mining_gen_trap_reduction() {
+    let p = mine_generate(12, 1)
+    let want = mine_expected(p)
+    let best = mine_reduce(p, "", mine_ordered_trap, mine_divides)
+    assert(string.byte_len(mine_source(best, "")) < string.byte_len(mine_source(p, "")))
+    let sample = mine_case(best, "", "fuzzer_diff", "effect-order", "control", "division", None)
+    let saved = mine_decode(mine_encode(sample))
+    assert(saved == sample)
+    assert(mine_matches(saved.source, mine_read(saved.expected), true, Some(mine_divides)))
+    assert(mine_matches(
+        mine_trace_source(saved.source),
+        DoOk(option.unwrap(saved.effect_digest)),
+        true,
+        None,
+    ))
+    let MineEffects(a, b, c, true) = best.kernel else {
+        fail("missing events")
+    }
+    let mut reordered = clone(best)
+    reordered.kernel = MineEffects(b, a, c, true)
+    assert(mine_expected(reordered).effect_digest != want.effect_digest)
+    assert(mine_matches(mine_source(reordered, ""), want.outcome, true, Some(mine_divides)))
+    assert(!mine_preserves(reordered, "", want, mine_ordered_trap, mine_divides))
+}
