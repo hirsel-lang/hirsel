@@ -61,9 +61,28 @@ type HostControlRead = StaticFn[fn(mut ReadHalf, u64, bool, Clock) -> Option[Hos
 // HostFrontDelivery instead carries a connection, ticket, deadline and payload.
 const CALL_FRAME_MAX: u64 = APP_DELIVERY_MAX + 2048u64
 
+const HOST_WIRE_TIMEOUT_MS: u64 = 10000u64
+
+fn host_wire_until(clock: Clock) -> Until {
+    At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), HOST_WIRE_TIMEOUT_MS))
+}
+
 fn read_host_frame(mut input: ReadHalf, maximum: u64, clock: Clock) -> Option[Bytes] waits {
+    read_host_frame_with_timeout(mut input, maximum, clock, HOST_WIRE_TIMEOUT_MS)
+}
+
+fn read_host_frame_with_timeout(
+    mut input: ReadHalf,
+    maximum: u64,
+    clock: Clock,
+    timeout_ms: u64,
+) -> Option[Bytes] waits {
     let mut header: Bytes = list.with_capacity(4u64)
-    if !read_exact(mut input, mut header, 4u64, Never) {
+    if !read_exact(mut input, mut header, 1u64, Never) {
+        return None
+    }
+    let until = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), timeout_ms))
+    if !read_exact(mut input, mut header, 4u64, until) {
         return None
     }
     let mut c = std.cursor.new(header)
@@ -75,12 +94,12 @@ fn read_host_frame(mut input: ReadHalf, maximum: u64, clock: Clock) -> Option[By
         return None
     }
     let mut body: Bytes = list.with_capacity(4u64)
-    if !read_exact(mut input, mut body, 4u64, Never) {
+    if !read_exact(mut input, mut body, 4u64, until) {
         return None
     }
     let tag: u32 = list.word_le(body, 0u64)
     let call = tag >= 24u32 && tag <= 28u32
-    let until: Until = if call || tag == 19u32 || tag == 29u32 {
+    if call || tag == 19u32 || tag == 29u32 {
         let limit = if tag == 25u32 {
             FRONT_DELIVERY_MAX + 48u64
         } else {
@@ -91,9 +110,6 @@ fn read_host_frame(mut input: ReadHalf, maximum: u64, clock: Clock) -> Option[By
             || (tag == 29u32 && size != 12u64) {
             return None
         }
-        At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 10000u64))
-    } else {
-        Never
     }
     if !read_exact(mut input, mut body, size, until) {
         return None
@@ -129,7 +145,7 @@ fn read_reattach_control(
     }
     if replace_front && list.len(body) == 0u64 {
         // Leave the service byte for recvmsg, which takes its descriptor at the same time.
-        if let Error(_) = host.recv_ready(mut input, Never) {
+        if let Error(_) = host.recv_ready(mut input, host_wire_until(clock)) {
             return None
         }
         let Some(take stream) = ingress_place(0u64) else {
@@ -149,11 +165,11 @@ fn decode_control(body: Bytes) -> Option[HostDelivery] {
     }
 }
 
-fn send_bytes_all(mut output: WriteHalf, data: Bytes) -> bool waits {
+fn send_bytes_all(mut output: WriteHalf, data: Bytes, until: Until) -> bool waits {
     let mut offset = 0u64
     let total = list.len(data)
     while offset < total {
-        match host.send_pair(mut output, list.slice(data, offset, total), b"", Never) {
+        match host.send_pair(mut output, list.slice(data, offset, total), b"", until) {
             Ok(n) if n > 0u64 => {
                 offset += n
             },
@@ -163,7 +179,7 @@ fn send_bytes_all(mut output: WriteHalf, data: Bytes) -> bool waits {
     true
 }
 
-fn send_len_bytes(mut output: WriteHalf, data: Bytes) -> bool waits {
+fn send_len_bytes(mut output: WriteHalf, data: Bytes, until: Until) -> bool waits {
     let mut count: Bytes = list.with_capacity(4u64)
     std.codec.put_u32(mut count, int.narrow(list.len(data)))
     let mut offset = 0u64
@@ -173,7 +189,7 @@ fn send_len_bytes(mut output: WriteHalf, data: Bytes) -> bool waits {
             mut output,
             list.slice(count, std.order.min(offset, 4u64), 4u64),
             list.slice(data, int.saturating_sub(offset, 4u64), list.len(data)),
-            Never,
+            until,
         ) {
             Ok(n) if n > 0u64 => {
                 offset += n
@@ -184,17 +200,23 @@ fn send_len_bytes(mut output: WriteHalf, data: Bytes) -> bool waits {
     true
 }
 
-fn send_control_bytes(mut output: WriteHalf, width: u32, tag: u32, raw: Bytes) -> bool waits {
+fn send_control_bytes(
+    mut output: WriteHalf,
+    width: u32,
+    tag: u32,
+    raw: Bytes,
+    until: Until,
+) -> bool waits {
     let mut prefix: Bytes = list.with_capacity(8u64)
     std.codec.put_u32(mut prefix, width)
     std.codec.put_u32(mut prefix, tag)
-    send_bytes_all(mut output, prefix) && send_len_bytes(mut output, raw)
+    send_bytes_all(mut output, prefix, until) && send_len_bytes(mut output, raw, until)
 }
 
 // Streams large-payload `HostReply` variants directly from their existing `Bytes` buffers
 // so the control writer sends arbitrarily large `Describe`, `Snapshot`, `Desk` or migration
 // payloads within `HOST_WRITER_BYTES` without copying them into a contiguous frame buffer.
-fn send_control(mut output: WriteHalf, host_result: HostReply) -> bool waits {
+fn send_control_until(mut output: WriteHalf, host_result: HostReply, until: Until) -> bool waits {
     let codec: std.codec.Codec[HostReply] = std.codec.of()
     let Ok(total) = std.codec.encoded_len(codec, host_result) else {
         return false
@@ -222,28 +244,30 @@ fn send_control(mut output: WriteHalf, host_result: HostReply) -> bool waits {
             std.codec.put_u64(mut prefix, version)
             std.codec.put_u64(mut prefix, store_hi)
             std.codec.put_u64(mut prefix, store_lo)
-            if !send_bytes_all(mut output, prefix) || !send_len_bytes(mut output, release) {
+            if !send_bytes_all(mut output, prefix, until)
+                || !send_len_bytes(mut output, release, until) {
                 return false
             }
             let mut at: Bytes = list.with_capacity(16u64)
             std.codec.put_u64(mut at, ready_ns)
             std.codec.put_u64(mut at, ingress_sockets)
-            send_bytes_all(mut output, at)
-                && send_len_bytes(mut output, read)
-                && send_len_bytes(mut output, desc)
+            send_bytes_all(mut output, at, until)
+                && send_len_bytes(mut output, read, until)
+                && send_len_bytes(mut output, desc, until)
         },
         PlaceCurrent(version, read) => {
             let mut prefix: Bytes = list.with_capacity(16u64)
             std.codec.put_u32(mut prefix, width)
             std.codec.put_u32(mut prefix, 1u32)
             std.codec.put_u64(mut prefix, version)
-            send_bytes_all(mut output, prefix) && send_len_bytes(mut output, read)
+            send_bytes_all(mut output, prefix, until) && send_len_bytes(mut output, read, until)
         },
         PlaceRefused(why) => {
             let mut prefix: Bytes = list.with_capacity(8u64)
             std.codec.put_u32(mut prefix, width)
             std.codec.put_u32(mut prefix, 2u32)
-            send_bytes_all(mut output, prefix) && send_len_bytes(mut output, string.as_bytes(why))
+            send_bytes_all(mut output, prefix, until)
+                && send_len_bytes(mut output, string.as_bytes(why), until)
         },
         PlaceImported(
             hash,
@@ -252,22 +276,22 @@ fn send_control(mut output: WriteHalf, host_result: HostReply) -> bool waits {
             let mut prefix: Bytes = list.with_capacity(8u64)
             std.codec.put_u32(mut prefix, width)
             std.codec.put_u32(mut prefix, 4u32)
-            if !send_bytes_all(mut output, prefix)
-                || !send_len_bytes(mut output, hash)
-                || !send_len_bytes(mut output, digest) {
+            if !send_bytes_all(mut output, prefix, until)
+                || !send_len_bytes(mut output, hash, until)
+                || !send_len_bytes(mut output, digest, until) {
                 return false
             }
             let mut count: Bytes = list.with_capacity(4u64)
             std.codec.put_u32(mut count, int.narrow(list.len(changes)))
-            if !send_bytes_all(mut output, count) {
+            if !send_bytes_all(mut output, count, until) {
                 return false
             }
             for key in changes {
-                if !send_len_bytes(mut output, key) {
+                if !send_len_bytes(mut output, key, until) {
                     return false
                 }
             }
-            send_len_bytes(mut output, plan_digest)
+            send_len_bytes(mut output, plan_digest, until)
         },
         PlaceCallAnswer(ticket, reply) => {
             let mut prefix: Bytes = list.with_capacity(32u64)
@@ -277,17 +301,18 @@ fn send_control(mut output: WriteHalf, host_result: HostReply) -> bool waits {
                 list.push(mut prefix, ticket.0[i])
             }
             std.codec.put_u64(mut prefix, ticket.1)
-            send_bytes_all(mut output, prefix) && send_len_bytes(mut output, reply)
+            send_bytes_all(mut output, prefix, until) && send_len_bytes(mut output, reply, until)
         },
-        PlaceSnapshot(raw) => send_control_bytes(mut output, width, 15u32, raw),
-        PlaceRows(raw) => send_control_bytes(mut output, width, 18u32, raw),
+        PlaceSnapshot(raw) => send_control_bytes(mut output, width, 15u32, raw, until),
+        PlaceRows(raw) => send_control_bytes(mut output, width, 18u32, raw, until),
         PlaceDesk(ask, pin, body, note) => {
             let mut prefix: Bytes = list.with_capacity(24u64)
             std.codec.put_u32(mut prefix, width)
             std.codec.put_u32(mut prefix, 16u32)
             std.codec.put_u64(mut prefix, ask)
             std.codec.put_u64(mut prefix, pin)
-            if !send_bytes_all(mut output, prefix) || !send_len_bytes(mut output, body) {
+            if !send_bytes_all(mut output, prefix, until)
+                || !send_len_bytes(mut output, body, until) {
                 return false
             }
             let note_codec: std.codec.Codec[DeskNote] = std.codec.of()
@@ -295,28 +320,29 @@ fn send_control(mut output: WriteHalf, host_result: HostReply) -> bool waits {
             if let Error(_) = std.codec.encode(note_codec, mut encoded_note, note) {
                 return false
             }
-            send_bytes_all(mut output, encoded_note)
+            send_bytes_all(mut output, encoded_note, until)
         },
         PlaceHistory(ask, raw) => {
             let mut prefix: Bytes = list.with_capacity(16u64)
             std.codec.put_u32(mut prefix, width)
             std.codec.put_u32(mut prefix, 34u32)
             std.codec.put_u64(mut prefix, ask)
-            send_bytes_all(mut output, prefix) && send_len_bytes(mut output, raw)
+            send_bytes_all(mut output, prefix, until) && send_len_bytes(mut output, raw, until)
         },
         PlaceEventMeta(ask, raw) => {
             let mut prefix: Bytes = list.with_capacity(16u64)
             std.codec.put_u32(mut prefix, width)
             std.codec.put_u32(mut prefix, 33u32)
             std.codec.put_u64(mut prefix, ask)
-            send_bytes_all(mut output, prefix) && send_len_bytes(mut output, raw)
+            send_bytes_all(mut output, prefix, until) && send_len_bytes(mut output, raw, until)
         },
         PlaceStaged(version, description) => {
             let mut prefix: Bytes = list.with_capacity(16u64)
             std.codec.put_u32(mut prefix, width)
             std.codec.put_u32(mut prefix, 17u32)
             std.codec.put_u64(mut prefix, version)
-            send_bytes_all(mut output, prefix) && send_len_bytes(mut output, description)
+            send_bytes_all(mut output, prefix, until)
+                && send_len_bytes(mut output, description, until)
         },
         runner.PlaceExported(..)
             | runner.PlaceInstalled(..)
@@ -351,9 +377,13 @@ fn send_control(mut output: WriteHalf, host_result: HostReply) -> bool waits {
             if let Error(_) = std.codec.encode(codec, mut body, host_result) {
                 return false
             }
-            send_frame(mut output, body, 4294967295u64, Never)
+            send_frame(mut output, body, 4294967295u64, until)
         },
     }
+}
+
+fn send_control(mut output: WriteHalf, host_result: HostReply, clock: Clock) -> bool waits {
+    send_control_until(mut output, host_result, host_wire_until(clock))
 }
 
 fn host_refusal(why: store.DeployError) -> String {
@@ -1336,6 +1366,7 @@ fn start_host_control_with(
     // interleaves their answers with ordinary replies.
     let (call_writer, requests): (Sender[ControlWrite], Receiver[ControlWrite]) = channel.new(33u64)
     let work = ControlWriter(
+        clock,
         tasks: tasks,
         output: take output,
         ordinary: take responses,

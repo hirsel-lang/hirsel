@@ -1707,22 +1707,16 @@ fn await_queue_claim(
     let _ = port_send(port, wire_event(QueueClaimed(stream, epoch, take watch, take claimed)))
 }
 
-fn placed_queue(handles: Map[u64, WireQueueHandle], stream: StreamId) -> Option[u64] {
-    for (handle, q) in handles {
-        if q.stream == stream {
-            return Some(handle)
-        }
+fn placed_queue(retained: WireRetainedProgress, stream: StreamId) -> Option[u64] {
+    let Some(claims) = view retained.claims else {
+        return None
     }
-    None
+    option.copied(map.get(claims.handles_by_stream, (stream.t, stream.n)))
 }
 
-fn placement_watch(
-    handles: Map[u64, WireQueueHandle],
-    stream: StreamId,
-    epoch: u64,
-) -> Latest[bool] {
-    if let Some(handle) = placed_queue(handles, stream) {
-        let q = option.unwrap(map.get(handles, handle))
+fn placement_watch(retained: WireRetainedProgress, stream: StreamId, epoch: u64) -> Latest[bool] {
+    if let Some(handle) = placed_queue(retained, stream) {
+        let q = option.unwrap(map.get(retained.queue_handles, handle))
         if store.queue_owner_epoch(q.owner) == epoch {
             return latest.handle(q.watch)
         }
@@ -1758,7 +1752,7 @@ fn wire_resume_queue_core(
     if wire_next_handle(work.state.retained.claims) == int.U64_MAX
         || (
             map.len(work.state.retained.queue_handles) >= wants_max
-                && option.is_none(placed_queue(work.state.retained.queue_handles, claim.stream))
+                && option.is_none(placed_queue(work.state.retained, claim.stream))
         ) {
         work
             .state
@@ -1827,7 +1821,7 @@ fn wire_resume_queue_core(
         items: take items,
     )
     let (to, answer): (Sender[store.QueueResume], Receiver[store.QueueResume]) = channel.new(1u64)
-    let watch = placement_watch(work.state.retained.queue_handles, claim.stream, claim.epoch)
+    let watch = placement_watch(work.state.retained, claim.stream, claim.epoch)
     let request = wire_queue_claim_core(
         seat,
         head,
@@ -1884,38 +1878,52 @@ fn wire_install_queue(
     take watch: Latest[bool],
     take claim: store.QueueResume,
 ) {
-    let status: QueuePlacementStatus = match take claim {
+    let _ = wire_place_queue(mut work, stream, epoch, take watch, take claim)
+}
+
+fn wire_place_queue(
+    mut work: WireWork,
+    stream: StreamId,
+    epoch: u64,
+    take watch: Latest[bool],
+    take claim: store.QueueResume,
+) -> Option[u64] {
+    let (status, placed): (QueuePlacementStatus, Option[u64]) = match take claim {
         QueueReady(take owner, c, q) => {
             let mut handle = wire_next_handle(work.state.retained.claims)
             let mut reported = c
-            if let Some(old) = placed_queue(work.state.retained.queue_handles, stream) {
+            if let Some(old) = placed_queue(work.state.retained, stream) {
                 let prior = option.unwrap(map.remove(mut work.state.retained.queue_handles, old))
                 if prior.owner == owner {
                     handle = old
                     reported = prior.reported
-                } else if let Some(i) = wire_pending_cursor(work, prior.owner) {
-                    let _ = list.remove(mut work.state.requests.queue_cursors, i)
-                    wire_cursors_revoke(work.state.retained.claims)
+                } else {
+                    wire_forget_queue(mut work.state.retained.claims, old)
+                    if let Some(i) = wire_pending_cursor(work, prior.owner) {
+                        let _ = list.remove(mut work.state.requests.queue_cursors, i)
+                        wire_cursors_revoke(work.state.retained.claims)
+                    }
                 }
             }
             if handle == wire_next_handle(work.state.retained.claims) {
-                wire_handle_used(mut work.state.retained.claims)
+                wire_handle_used(mut work.state.retained.claims, stream)
             }
             map.insert(
                 mut work.state.retained.queue_handles,
                 handle,
                 WireQueueHandle(stream, owner: take owner, watch: take watch, reported),
             )
-            Owned(handle, c, q)
+            (Owned(handle, c, q), Some(handle))
         },
-        QueueFenced => OwnershipLost,
-        QueueUnavailable => HistoryMissing,
-        QueueBadCursor => InvalidCursor,
-        QueueFull => QueueFull,
-        QueueTooEarly(at) => TooEarly(at),
-        QueueCapacity(p, request, reply) => QueueCapacity(p, request, reply),
+        QueueFenced => (OwnershipLost, None),
+        QueueUnavailable => (HistoryMissing, None),
+        QueueBadCursor => (InvalidCursor, None),
+        QueueFull => (QueueFull, None),
+        QueueTooEarly(at) => (TooEarly(at), None),
+        QueueCapacity(p, request, reply) => (QueueCapacity(p, request, reply), None),
     }
     work.state.requests.queue_ready = Some(box.new(QueueReady(stream, epoch, take status)))
+    placed
 }
 
 fn wire_install_cross_queue(
@@ -1925,22 +1933,14 @@ fn wire_install_cross_queue(
     queue_id: u64,
     take claim: store.QueueResume,
 ) {
-    let watch = placement_watch(work.state.retained.queue_handles, stream, epoch)
+    let watch = placement_watch(work.state.retained, stream, epoch)
     let settled_c: Option[u64] = if let QueueReady(_, c, _) = view claim {
         c
     } else {
         None
     }
-    let was_ready = if let QueueReady(..) = view claim {
-        true
-    } else {
-        false
-    }
-    wire_install_queue(mut work, stream, epoch, take watch, take claim)
-    if was_ready {
-        if let Some(h) = placed_queue(work.state.retained.queue_handles, stream) {
-            wire_cross_installed(mut work.state.retained.claims, h, queue_id, settled_c)
-        }
+    if let Some(h) = wire_place_queue(mut work, stream, epoch, take watch, take claim) {
+        wire_cross_installed(mut work.state.retained.claims, h, queue_id, settled_c)
     }
 }
 
@@ -1976,9 +1976,17 @@ fn wire_report_cursors_core(
         return Error(1008u16)
     }
     wire_cursors_open(mut work.state.retained.claims)
+    // Build an index only for large batches. Single cursor reports use the short scan.
+    let indexed = list.len(cursors) > 8u64
+    let mut positions: Map[u64, u64] = map.new()
     if is_cross {
         let Open(caller: caller, ..) = view seat.handshake else {
             return Error(1008u16)
+        }
+        if indexed {
+            for i in 0u64 .. list.len(work.state.requests.cross_queue_cursors) {
+                map.insert(mut positions, work.state.requests.cross_queue_cursors[i].queue_id, i)
+            }
         }
         for cursor in cursors {
             let through = cursor.through
@@ -2002,15 +2010,26 @@ fn wire_report_cursors_core(
                     }
                 }
             }
-            let pending = list.position(
-                work.state.requests.cross_queue_cursors,
-                scoped fn(req: CrossQueueCursorItem) -> bool {
-                    req.queue_id == queue_id
-                },
-            )
+            let pending = if indexed {
+                option.copied(map.get(positions, queue_id))
+            } else {
+                list.position(
+                    work.state.requests.cross_queue_cursors,
+                    scoped fn(req: CrossQueueCursorItem) -> bool {
+                        req.queue_id == queue_id
+                    },
+                )
+            }
             if let Some(i) = pending {
                 work.state.requests.cross_queue_cursors[i].settled = Some(through)
             } else {
+                if indexed {
+                    map.insert(
+                        mut positions,
+                        queue_id,
+                        list.len(work.state.requests.cross_queue_cursors),
+                    )
+                }
                 list.push(
                     mut work.state.requests.cross_queue_cursors,
                     CrossQueueCursorItem(queue_id, settled: Some(through), caller: clone(caller)),
@@ -2026,6 +2045,15 @@ fn wire_report_cursors_core(
         }
         return Ok(())
     }
+    if indexed {
+        for i in 0u64 .. list.len(work.state.requests.queue_cursors) {
+            map.insert(
+                mut positions,
+                store.queue_owner_hash(work.state.requests.queue_cursors[i].owner),
+                i,
+            )
+        }
+    }
     for cursor in cursors {
         let through = cursor.through
         let (index, take request) = {
@@ -2040,7 +2068,15 @@ fn wire_report_cursors_core(
                     return Error(1008u16)
                 }
             }
-            let pending = wire_pending_cursor(work, queue.owner)
+            let pending = if indexed {
+                match option.copied(map.get(positions, store.queue_owner_hash(queue.owner))) {
+                    Some(i) if work.state.requests.queue_cursors[i].owner == queue.owner => Some(i),
+                    Some(_) => wire_pending_cursor(work, queue.owner),
+                    None => None,
+                }
+            } else {
+                wire_pending_cursor(work, queue.owner)
+            }
             let request = if option.is_none(pending) {
                 let Some(claims) = view work.state.retained.claims else {
                     return Error(1011u16)
@@ -2066,6 +2102,13 @@ fn wire_report_cursors_core(
             work.state.requests.queue_cursors[i].settled = Some(through)
         }
         if let Some(take cmd) = take request {
+            if indexed {
+                map.insert(
+                    mut positions,
+                    store.queue_owner_hash(cmd.owner),
+                    list.len(work.state.requests.queue_cursors),
+                )
+            }
             list.push(mut work.state.requests.queue_cursors, take cmd)
         }
         let _ = map.update(

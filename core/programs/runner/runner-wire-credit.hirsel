@@ -372,6 +372,7 @@ type CreditPeer: send {
 type PlaceCredit: send {
     worker: Option[(u64, core.Client[WorkerEvent])],
     requests: Deque[LeaseCommand],
+    request_index: Option[Box[LeaseIndex]],
     peers: SeatTable[u64, CreditPeer],
     // Live peers in join order. A departed epoch stays until departures are half the list.
     orders: List[u64],
@@ -418,6 +419,7 @@ fn place_credit(
     PlaceCredit(
         worker: None,
         requests: deque.new(),
+        request_index: None,
         peers: seat_table(),
         orders: list.new(),
         departed: 0u64,
@@ -520,10 +522,8 @@ fn credit_join(
     let maximum = reply_slots_max(reply_bounds)
     let window = call_window(want)
     let lease = if option.is_some(book.worker) {
-        deque.push_back(
-            mut book.requests,
-            LeaseJoin(epoch, clone(caller), want, book.limit.calls, book.caller_max),
-        )
+        let join = LeaseJoin(epoch, clone(caller), want, book.limit.calls, book.caller_max)
+        push_lease(mut book, take join)
         Some(box.new(PeerLease(held: NO_CREDIT, want)))
     } else {
         None
@@ -966,7 +966,7 @@ fn credit_finished(mut book: PlaceCredit, epoch: u64, amount: CreditAmount, maxi
     } else if credit_outstanding(book.peers.rows[i].1.window) == NO_CREDIT {
         let _ = seat_remove(mut book.peers, epoch)
         if option.is_some(book.worker) {
-            queue_lease_left(mut book.requests, epoch)
+            queue_lease_left(mut book, epoch)
         }
     } else if option.is_some(book.worker) {
         return_lease_at(mut book, i, epoch)
@@ -1010,7 +1010,7 @@ fn credit_leave(mut book: PlaceCredit, epoch: u64) {
     if credit_outstanding(peer.window) != NO_CREDIT {
         if let Some(mut lease) = peer.lease {
             lease.want = NO_WANT
-            queue_lease_want(mut book.requests, epoch, NO_WANT)
+            queue_lease_want(mut book, epoch, NO_WANT)
         }
         seat_store(mut book.peers, epoch, take peer)
     }
@@ -1338,7 +1338,7 @@ fn credit_window_update(
                 updated
             }
             set_leased_want(mut book.peers.rows[i].1, next_leased)
-            queue_lease_want(mut book.requests, epoch, next_leased)
+            queue_lease_want(mut book, epoch, next_leased)
         }
         if unused != NO_CREDIT {
             return_lease_at(mut book, i, epoch)
@@ -1369,7 +1369,7 @@ fn credit_arrived_at(mut book: PlaceCredit, i: u64, epoch: u64, amount: CreditAm
             next_want.head_bytes = 0u32
             book.peers.rows[i].1.window.want.head_bytes = 0u32
             set_leased_want(mut book.peers.rows[i].1, next_want)
-            queue_lease_want(mut book.requests, epoch, next_want)
+            queue_lease_want(mut book, epoch, next_want)
         }
     }
     true
@@ -2297,81 +2297,125 @@ fn lease_desired_want(peer: CreditPeer, limit: CreditAmount) -> WindowWant noall
     WindowWant(calls, byte_count: demand.byte_count, head_bytes)
 }
 
-fn queue_lease_want(mut requests: Deque[LeaseCommand], epoch: u64, want: WindowWant) {
-    let n = deque.len(requests)
-    for i in 0 .. n {
-        let kind: u8 = match view option.unwrap(deque.get(requests, i)) {
-            LeaseWant(e, _) if e == epoch => 1u8,
-            LeaseJoin(e, _, _, _, _) if e == epoch => 2u8,
-            runner.LeaseJoin(..)
-                | runner.LeaseWant(..)
-                | runner.LeaseReturn(..)
-                | runner.LeaseLeft(..) => 0u8,
-        }
-        if kind == 1u8 {
-            let _ = deque.set(mut requests, i, LeaseWant(epoch, want))
-            return
-        }
-        if kind == 2u8 {
-            let LeaseJoin(
-                _,
-                caller,
-                _,
-                calls,
-                caller_max,
-            ) = view option.unwrap(deque.get(requests, i)) else {
-                return
+// A Join carries the latest Want. Returns coalesce independently. Keep the FIFO
+// itself authoritative: the worker pops a prefix and puts back a blocked head.
+type LeaseIndex: send {
+    count: u64,
+    positions: Map[(u64, bool), u64],
+}
+
+fn lease_key(command: LeaseCommand) -> Option[(u64, bool)] noalloc {
+    match command {
+        LeaseJoin(e, ..) | LeaseWant(e, _) => Some((e, false)),
+        LeaseReturn(e, _) => Some((e, true)),
+        LeaseLeft(_) => None,
+    }
+}
+
+fn push_lease(mut book: PlaceCredit, take command: LeaseCommand) {
+    let n = deque.len(book.requests)
+    if let Some(mut index) = book.request_index {
+        if index.count == n {
+            if let Some(key) = lease_key(command) {
+                map.insert(mut index.positions, key, n)
             }
-            let next_join = LeaseJoin(epoch, clone(caller), want, calls, caller_max)
-            let _ = deque.set(mut requests, i, take next_join)
-            return
+            index.count += 1u64
+        } else {
+            // A prefix was drained since the last update.
+            index.count = 0u64
         }
     }
-    deque.push_back(mut requests, LeaseWant(epoch, want))
+    deque.push_back(mut book.requests, take command)
+}
+
+fn short_lease_position(requests: Deque[LeaseCommand], key: (u64, bool)) -> Option[u64] {
+    let mut i = deque.len(requests)
+    while i != 0u64 {
+        i -= 1u64
+        if lease_key(option.unwrap(deque.get(requests, i))) == Some(key) {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn pending_lease(mut book: PlaceCredit, key: (u64, bool)) -> Option[u64] {
+    let n = deque.len(book.requests)
+    if n < 8u64 {
+        book.request_index = None
+        return short_lease_position(book.requests, key)
+    }
+    if let Some(index) = view book.request_index {
+        if index.count == n {
+            return option.copied(map.get(index.positions, key))
+        }
+    }
+    let mut positions: Map[(u64, bool), u64] = map.new()
+    for i in 0u64 .. n {
+        if let Some(slot) = lease_key(option.unwrap(deque.get(book.requests, i))) {
+            map.insert(mut positions, slot, i)
+        }
+    }
+    let found = option.copied(map.get(positions, key))
+    book.request_index = Some(box.new(LeaseIndex(count: n, positions: take positions)))
+    found
+}
+
+fn queue_lease_want(mut book: PlaceCredit, epoch: u64, want: WindowWant) {
+    if let Some(i) = pending_lease(mut book, (epoch, false)) {
+        let next = if let LeaseJoin(
+            _,
+            caller,
+            _,
+            calls,
+            caller_max,
+        ) = view option.unwrap(deque.get(book.requests, i)) {
+            LeaseJoin(epoch, clone(caller), want, calls, caller_max)
+        } else {
+            LeaseWant(epoch, want)
+        }
+        let _ = deque.set(mut book.requests, i, take next)
+    } else {
+        push_lease(mut book, LeaseWant(epoch, want))
+    }
+}
+
+fn add_lease_return(mut requests: Deque[LeaseCommand], i: u64, amount: CreditAmount) {
+    let LeaseReturn(epoch, held) = view option.unwrap(deque.get(requests, i)) else {
+        fail("missing pending lease return")
+    }
+    let next = LeaseReturn(epoch, credit_add(held, amount))
+    let _ = deque.set(mut requests, i, take next)
 }
 
 fn queue_lease_return(mut requests: Deque[LeaseCommand], epoch: u64, amount: CreditAmount) {
-    let n = deque.len(requests)
-    for i in 0 .. n {
-        let prev = match view option.unwrap(deque.get(requests, i)) {
-            LeaseReturn(e, held) if e == epoch => Some(held),
-            runner.LeaseJoin(..)
-                | runner.LeaseWant(..)
-                | runner.LeaseReturn(..)
-                | runner.LeaseLeft(..) => None,
-        }
-        if let Some(held) = prev {
-            let _ = deque.set(mut requests, i, LeaseReturn(epoch, credit_add(held, amount)))
-            return
-        }
+    if let Some(i) = short_lease_position(requests, (epoch, true)) {
+        add_lease_return(mut requests, i, amount)
+    } else {
+        deque.push_back(mut requests, LeaseReturn(epoch, amount))
     }
-    deque.push_back(mut requests, LeaseReturn(epoch, amount))
 }
 
-fn queue_lease_left(mut requests: Deque[LeaseCommand], epoch: u64) {
+fn queue_lease_left(mut book: PlaceCredit, epoch: u64) {
+    book.request_index = None
     let mut had_join = false
-    let mut i = deque.len(requests)
-    while i > 0u64 {
-        i -= 1u64
-        let matched: u8 = match view option.unwrap(deque.get(requests, i)) {
-            LeaseJoin(e, _, _, _, _) if e == epoch => 2u8,
-            LeaseWant(e, _) if e == epoch => 1u8,
-            LeaseReturn(e, _) if e == epoch => 1u8,
-            LeaseLeft(e) if e == epoch => 1u8,
-            runner.LeaseJoin(..)
-                | runner.LeaseWant(..)
-                | runner.LeaseReturn(..)
-                | runner.LeaseLeft(..) => 0u8,
+    for _ in 0u64 .. deque.len(book.requests) {
+        let command = option.unwrap(deque.pop_front(mut book.requests))
+        let id = match view command {
+            LeaseJoin(e, ..) => {
+                if e == epoch {
+                    had_join = true
+                }
+                e
+            },
+            LeaseWant(e, _) | LeaseReturn(e, _) | LeaseLeft(e) => e,
         }
-        if matched != 0u8 {
-            if matched == 2u8 {
-                had_join = true
-            }
-            let _ = deque.remove(mut requests, i)
+        if id != epoch {
+            deque.push_back(mut book.requests, take command)
         }
     }
     if !had_join {
-        deque.push_back(mut requests, LeaseLeft(epoch))
+        deque.push_back(mut book.requests, LeaseLeft(epoch))
     }
 }
 
@@ -2386,13 +2430,20 @@ fn return_lease_at(mut book: PlaceCredit, i: u64, epoch: u64) {
     let release = credit_gap(current, credit_max(target, credit_outstanding(peer.window)))
     if release != NO_CREDIT {
         set_lease_held(mut book.peers.rows[i].1, credit_left(current, release))
-        queue_lease_return(mut book.requests, epoch, release)
+        if deque.len(book.requests) < 8u64 {
+            book.request_index = None
+            queue_lease_return(mut book.requests, epoch, release)
+        } else if let Some(at) = pending_lease(mut book, (epoch, true)) {
+            add_lease_return(mut book.requests, at, release)
+        } else {
+            push_lease(mut book, LeaseReturn(epoch, release))
+        }
     }
 }
 
 fn return_lease(mut book: PlaceCredit, epoch: u64) {
     let Some(i) = seat_position(book.peers, epoch) else {
-        queue_lease_left(mut book.requests, epoch)
+        queue_lease_left(mut book, epoch)
         return
     }
     return_lease_at(mut book, i, epoch)
@@ -2427,7 +2478,7 @@ fn install_lease(mut book: PlaceCredit, grant: LeaseGrant) -> bool {
             }
             if !window_want_eq(next_leased, leased) {
                 set_leased_want(mut book.peers.rows[i].1, next_leased)
-                queue_lease_want(mut book.requests, grant.epoch, next_leased)
+                queue_lease_want(mut book, grant.epoch, next_leased)
             }
         }
     }

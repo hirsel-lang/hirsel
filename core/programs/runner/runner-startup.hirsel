@@ -233,10 +233,15 @@ fn decode_serving_fields(raw: Bytes) -> Result[ServingFields, StartError] {
     Ok(take fields)
 }
 
-fn send_start_refusal(take control: Socket, problem: StartError, explicit_share: bool) waits {
+fn send_start_refusal(
+    take control: Socket,
+    problem: StartError,
+    explicit_share: bool,
+    until: Until,
+) waits {
     let (take _input, take output) = net.split(take control)
     let mut writer = take output
-    let _ = send_control(mut writer, hosted_open_refusal(problem, explicit_share))
+    let _ = send_control_until(mut writer, hosted_open_refusal(problem, explicit_share), until)
 }
 
 fn send_lifecycle_refusal(
@@ -245,7 +250,7 @@ fn send_lifecycle_refusal(
     explicit_share: bool,
 ) waits {
     if let Some(LifecycleStartup(stream: take control, ..)) = take lifecycle {
-        send_start_refusal(take control, problem, explicit_share)
+        send_start_refusal(take control, problem, explicit_share, Never)
     }
 }
 
@@ -253,9 +258,11 @@ fn send_startup_refusal(
     take startup: ServingStartup,
     problem: StartError,
     explicit_share: bool,
+    until: Until,
 ) waits {
     let ServingStartup(lifecycle: take lifecycle, ..) = take startup
-    send_lifecycle_refusal(Some(take lifecycle), problem, explicit_share)
+    let LifecycleStartup(stream: take control, ..) = take lifecycle
+    send_start_refusal(take control, problem, explicit_share, until)
 }
 
 fn send_place_startup_refusal(
@@ -263,13 +270,23 @@ fn send_place_startup_refusal(
     problem: StartError,
     explicit_share: bool,
 ) waits {
+    send_place_refusal_until(take startup, problem, explicit_share, Never)
+}
+
+fn send_place_refusal_until(
+    take startup: PlaceStartup,
+    problem: StartError,
+    explicit_share: bool,
+    until: Until,
+) waits {
     match take startup {
         InstalledStartup(take serving) => {
-            send_startup_refusal(take serving, problem, explicit_share)
+            send_startup_refusal(take serving, problem, explicit_share, until)
         },
-        LocalStartup(take lifecycle) => {
-            send_lifecycle_refusal(take lifecycle, problem, explicit_share)
-        },
+        LocalStartup(
+            Some(LifecycleStartup(stream: take stream, ..)),
+        ) => send_start_refusal(take stream, problem, explicit_share, until),
+        LocalStartup(None) => (),
     }
 }
 
@@ -279,12 +296,20 @@ fn send_entry_refusal[G: send, H: shareable + inert + send](
     explicit_share: bool,
 ) waits {
     let ServingInputs(startup: take startup, ..) = take entry
-    send_startup_refusal(take startup, problem, explicit_share)
+    send_startup_refusal(take startup, problem, explicit_share, Never)
 }
 
 fn refuse_designation(designation: places.ServingEntry, problem: StartError) waits {
+    refuse_designation_until(designation, problem, Never)
+}
+
+fn refuse_designation_until(
+    designation: places.ServingEntry,
+    problem: StartError,
+    until: Until,
+) waits {
     if let Some(take control) = lifecycle_session(designation) {
-        send_start_refusal(take control, problem, false)
+        send_start_refusal(take control, problem, false, until)
     }
 }
 
@@ -293,14 +318,24 @@ fn serving_entry[G: send, H: shareable + inert + send](
     a: Args,
     read: HostControlRead,
 ) -> Result[ServingInputs[G, H], StartError] waits {
-    let mut entry: ServingInputs[G, H] = serving_inputs(designation, read)?
+    serving_entry_until(designation, a, read, Never)
+}
+
+fn serving_entry_until[G: send, H: shareable + inert + send](
+    designation: places.ServingEntry,
+    a: Args,
+    read: HostControlRead,
+    until: Until,
+) -> Result[ServingInputs[G, H], StartError] waits {
+    let mut entry: ServingInputs[G, H] = serving_inputs_until(designation, read, until)?
     match flight_config(a) {
         Ok(flight) => {
             entry.flight = flight
             Ok(take entry)
         },
         Error(take problem) => {
-            send_entry_refusal(take entry, problem, false)
+            let ServingInputs(startup: take startup, ..) = take entry
+            send_startup_refusal(take startup, problem, false, until)
             Error(take problem)
         },
     }
@@ -310,16 +345,24 @@ fn serving_inputs[G: send, H: shareable + inert + send](
     designation: places.ServingEntry,
     read: HostControlRead,
 ) -> Result[ServingInputs[G, H], StartError] waits {
+    serving_inputs_until(designation, read, Never)
+}
+
+fn serving_inputs_until[G: send, H: shareable + inert + send](
+    designation: places.ServingEntry,
+    read: HostControlRead,
+    until: Until,
+) -> Result[ServingInputs[G, H], StartError] waits {
     let fields = match decode_serving_fields(serving_fields_view(designation)) {
         Ok(take fields) => take fields,
         Error(take problem) => {
-            refuse_designation(designation, problem)
+            refuse_designation_until(designation, problem, until)
             return Error(take problem)
         },
     }
     let Some(take front) = take_front_socket(designation) else {
         let problem: StartError = Missing("Front stream")
-        refuse_designation(designation, problem)
+        refuse_designation_until(designation, problem, until)
         return Error(take problem)
     }
     let Some(take control) = lifecycle_session(designation) else {
@@ -327,7 +370,7 @@ fn serving_inputs[G: send, H: shareable + inert + send](
     }
     let Some(scratch) = startup_scratch(designation) else {
         let problem: StartError = Missing("scratch")
-        send_start_refusal(take control, problem, false)
+        send_start_refusal(take control, problem, false, until)
         return Error(take problem)
     }
     let reader = reader_assignment(fields)
@@ -483,23 +526,24 @@ pub fn serve_installed[G: send, H: shareable + inert + send, S: send, A: send, P
     status: Latest[Status],
     errors: Stderr,
 ) -> Result[Ended, StartError] waits {
+    let clock = base.clock
     let plan = match selected_startup(a, bound_startup()) {
         Ok(take plan) => take plan,
         Error(_) => {
             let problem: StartError = Missing("startup configuration")
-            refuse_designation(designation, problem)
+            refuse_designation_until(designation, problem, host_wire_until(clock))
             return Error(take problem)
         },
     }
     let cfg = match installed_service(take base, plan, construct, take inputs) {
         Ok(take cfg) => take cfg,
         Error(take problem) => {
-            refuse_designation(designation, problem)
+            refuse_designation_until(designation, problem, host_wire_until(clock))
             return Error(take problem)
         },
     }
     serve_registration(
-        serving_entry(designation, a, read_control)?,
+        serving_entry_until(designation, a, read_control, host_wire_until(clock))?,
         take cfg,
         Some(InUnit(take stop)),
         status,
@@ -523,23 +567,24 @@ pub fn serve_installed_reattaching_front[
     status: Latest[Status],
     errors: Stderr,
 ) -> Result[Ended, StartError] waits {
+    let clock = base.clock
     let plan = match selected_startup(a, bound_startup()) {
         Ok(take plan) => take plan,
         Error(_) => {
             let problem: StartError = Missing("startup configuration")
-            refuse_designation(designation, problem)
+            refuse_designation_until(designation, problem, host_wire_until(clock))
             return Error(take problem)
         },
     }
     let cfg = match installed_service(take base, plan, construct, take inputs) {
         Ok(take cfg) => take cfg,
         Error(take problem) => {
-            refuse_designation(designation, problem)
+            refuse_designation_until(designation, problem, host_wire_until(clock))
             return Error(take problem)
         },
     }
     serve_registration(
-        serving_entry(designation, a, read_reattach_control)?,
+        serving_entry_until(designation, a, read_reattach_control, host_wire_until(clock))?,
         take cfg,
         Some(InUnit(take stop)),
         status,
@@ -556,24 +601,25 @@ pub fn serve_checked[G: send, H: shareable + inert + send, S: send, A: send, P: 
     telemetry: Option[Telemetry],
 ) -> Result[(), Exit] waits {
     let base_errors = base.errors
+    let clock = base.clock
     let plan = match selected_startup(a, bound_startup()) {
         Ok(take plan) => take plan,
         Error(_) => {
             let problem: StartError = Missing("startup configuration")
-            refuse_designation(designation, problem)
+            refuse_designation_until(designation, problem, host_wire_until(clock))
             return hosted_exit(Error(Start(take problem)), base_errors)
         },
     }
     if !checked_member_limits(plan, base.session) {
         let problem: StartError = Missing("member limits")
-        refuse_designation(designation, problem)
+        refuse_designation_until(designation, problem, host_wire_until(clock))
         return hosted_exit(Error(Start(take problem)), base_errors)
     }
     let parts = match startup_parts(plan, construct, take inputs) {
         Ok(take parts) => take parts,
         Error(_) => {
             let problem: StartError = Missing("startup provider")
-            refuse_designation(designation, problem)
+            refuse_designation_until(designation, problem, host_wire_until(clock))
             return hosted_exit(Error(Start(take problem)), base_errors)
         },
     }
@@ -589,7 +635,12 @@ pub fn serve_checked[G: send, H: shareable + inert + send, S: send, A: send, P: 
         G,
         H,
     ] = match (
-        serving_entry(designation, a, read_control) : Result[ServingInputs[G, H], StartError]
+        serving_entry_until(
+            designation,
+            a,
+            read_control,
+            host_wire_until(clock),
+        ) : Result[ServingInputs[G, H], StartError]
     ) {
         Ok(take entry) => take entry,
         Error(take why) => return hosted_exit(Error(Start(take why)), errors),
@@ -598,7 +649,13 @@ pub fn serve_checked[G: send, H: shareable + inert + send, S: send, A: send, P: 
         Ok(take status) => take status,
         Error(cap) => {
             let problem = hosting_shortage(cap)
-            send_entry_refusal(take entry, problem, option.is_some(cfg.backing.share))
+            let ServingInputs(startup: take startup, ..) = take entry
+            send_startup_refusal(
+                take startup,
+                problem,
+                option.is_some(cfg.backing.share),
+                host_wire_until(clock),
+            )
             return hosted_exit(Error(Start(take problem)), errors)
         },
     }
@@ -1064,7 +1121,7 @@ fn serve_registration[G: send, H: shareable + inert + send, S: send, A: send](
     let explicit_share = option.is_some(cfg.backing.share)
     if let Some(take problem) = serving_grant_refusal(made, cfg) {
         let err: StartError = Open(take problem)
-        send_startup_refusal(take startup, err, explicit_share)
+        send_startup_refusal(take startup, err, explicit_share, host_wire_until(cfg.clock))
         return Error(take err)
     }
     if let Some(
@@ -1074,13 +1131,13 @@ fn serve_registration[G: send, H: shareable + inert + send, S: send, A: send](
         cfg.triggers,
     ) {
         let err: StartError = Open(take problem)
-        send_startup_refusal(take startup, err, explicit_share)
+        send_startup_refusal(take startup, err, explicit_share, host_wire_until(cfg.clock))
         return Error(take err)
     }
     let n_place = option.unwrap_or(startup.fields.n_place, cfg.n_place)
     if place != cfg.place || registered_under != n_place {
         let err: StartError = Missing("installed registration")
-        send_startup_refusal(take startup, err, explicit_share)
+        send_startup_refusal(take startup, err, explicit_share, host_wire_until(cfg.clock))
         return Error(take err)
     }
     let supplied: ServingFields = clone(startup.fields)
@@ -1095,10 +1152,18 @@ fn serve_registration[G: send, H: shareable + inert + send, S: send, A: send](
                 let (take _input, take output) = net.split(take control)
                 let mut writer = take output
                 if let Some((take actual, take origin)) = open_deposed(problem) {
-                    let _ = send_control(mut writer, PlaceDeposed(actual, clone(origin)))
+                    let _ = send_control(
+                        mut writer,
+                        PlaceDeposed(actual, clone(origin)),
+                        config.clock,
+                    )
                     return Ok(Deposed(take actual, take origin))
                 }
-                let _ = send_control(mut writer, hosted_open_refusal(problem, explicit_share))
+                let _ = send_control(
+                    mut writer,
+                    hosted_open_refusal(problem, explicit_share),
+                    config.clock,
+                )
             }
             return Error(take problem)
         },
@@ -1122,10 +1187,11 @@ fn serve_registration[G: send, H: shareable + inert + send, S: send, A: send](
     ) {
         Ok(take funded) => take funded,
         Error(take problem) => {
-            send_place_startup_refusal(
+            send_place_refusal_until(
                 replace(mut config.startup, LocalStartup(None)),
                 problem,
                 explicit_share,
+                host_wire_until(config.clock),
             )
             return Error(take problem)
         },

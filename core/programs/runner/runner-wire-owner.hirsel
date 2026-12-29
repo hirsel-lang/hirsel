@@ -443,7 +443,10 @@ fn wire_row_turn[C: send](
             },
             JoinReady => None,
             HeadRetry => None,
-            ArgumentEnded(take failure) => {
+            ArgumentEnded(take failure, consumed) => {
+                if consumed {
+                    wire_grant_read(mut row)
+                }
                 if let Error(code) = wire_owner_step(mut row, WArgumentEnded(take failure)) {
                     wire_owner_refuse(mut row, code)
                 }
@@ -1109,6 +1112,13 @@ fn wire_owner_next[C: send](mut st: WireRow[C]) {
                     return wire_owner_deadline(mut st, generation)
                 }
                 wire_owner_fire(mut st, what)
+                // A backwards wall step can invalidate an auth wake. Leave the absolute
+                // expiry intact and let the next turn re-arm it from a fresh clock pair.
+                if let DueAuth = what {
+                    if option.is_none(st.turn.output.done) && !wire_owner_pull_mail(mut st) {
+                        return
+                    }
+                }
                 continue
             }
         }
@@ -1174,6 +1184,31 @@ fn wire_sooner(
     Some((at, what))
 }
 
+// Only immutable deadlines can be cached. A queue watch can be fenced between turns.
+fn wire_argument_first(mut intake: WireIntake) -> Option[(u64, u64)] {
+    if option.is_some(intake.argument_first) {
+        return intake.argument_first
+    }
+    let mut first: Option[(u64, u64)] = None
+    let mut watched = false
+    for (id, arg) in intake.arguments {
+        if let PartialQueue(..) = view arg.route {
+            watched = true
+        }
+        let at = argument_due(arg)
+        if let Some((prior, _)) = first {
+            if prior <= at {
+                continue
+            }
+        }
+        first = Some((at, id))
+    }
+    if !watched {
+        intake.argument_first = first
+    }
+    first
+}
+
 fn wire_owner_due[C: send](mut st: WireRow[C]) -> Option[(u64, WireDue)] {
     let mut first: Option[(u64, WireDue)] = None
     if let Some(at) = st.turn.due.post_retry {
@@ -1188,8 +1223,8 @@ fn wire_owner_due[C: send](mut st: WireRow[C]) -> Option[(u64, WireDue)] {
         return first
     }
     if map.len(st.turn.intake.arguments) != 0u64 {
-        for (id, arg) in st.turn.intake.arguments {
-            first = wire_sooner(first, argument_due(arg), DueArgument(id))
+        if let Some((at, id)) = wire_argument_first(mut st.turn.intake) {
+            first = wire_sooner(first, at, DueArgument(id))
         }
     }
     if st.transport.write == WriteOpen {
@@ -1252,10 +1287,14 @@ fn wire_owner_fire[C: send](mut st: WireRow[C], what: WireDue) {
         },
         DueArgument(id) => {
             if let Some(take row) = map.remove(mut st.turn.intake.arguments, id) {
+                st.turn.intake.argument_first = None
                 let offset = row.offset
                 match end_argument(take row, offset, mut st.turn.intake.draining) {
                     Ok(take failure) => {
-                        st.turn.output.done = Some(box.new(wire_event(ArgumentEnded(take failure))))
+                        st
+                            .turn
+                            .output
+                            .done = Some(box.new(wire_event(ArgumentEnded(take failure, false))))
                     },
                     Error(code) => wire_owner_refuse(mut st, code),
                 }

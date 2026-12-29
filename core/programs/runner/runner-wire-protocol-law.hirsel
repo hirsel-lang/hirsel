@@ -1999,3 +1999,239 @@ fn wire_fast_decode_matches_codec() {
         assert(result.is_err(wire_decode(truncated, NO_CREDIT, 4096u64)))
     }
 }
+
+@test
+fn wire_early_auth_wake_preserves_the_wall_expiry(tasks: Tasks) -> Result[(), String] waits {
+    let (time, mut hand) = provide.clock(100u64, 500u64)
+    let (to, _inbox): (Sender[ServeInput], Receiver[ServeInput]) = channel.new(32u64)
+    let (pub_to, _published) = publisher_channel(8u64, RowsOnly)
+    let (out, _wire): (Sender[FrontOut], Receiver[FrontOut]) = channel.new(32u64)
+    let (config, window, mut shared, pool) = isolation_law_setup(tasks, time, to)
+    let mut seats: SeatTable[u64, SessionTask[IsolationLawState, ()]] = seat_table()
+    isolation_law_seat(
+        mut seats,
+        mut shared,
+        1,
+        config,
+        window,
+        time,
+        tasks,
+        pub_to,
+        to,
+        out,
+        pool,
+        0,
+    )
+    if let Seated(_, Resident(mut row), _) = seats.rows[0].1.phase {
+        row.transport.auth_end = Some(500u64)
+        let Some((100u64, DueAuth)) = wire_owner_due(mut row) else {
+            return Error("the binding deadline was not due")
+        }
+        clock.set_wall(mut hand, 450u64)
+        wire_owner_fire(mut row, DueAuth)
+        assert(option.is_none(row.turn.output.done))
+        wire_owner_next(mut row)
+        assert(row.transport.activity == TransportIdle && row.transport.auth_end == Some(500u64))
+        let Some((50000100u64, DueAuth)) = wire_owner_due(mut row) else {
+            return Error("a backwards step changed the binding expiry")
+        }
+        clock.set_wall(mut hand, 500u64)
+        wire_owner_next(mut row)
+        let Some(event) = view row.turn.output.done else {
+            return Error("missed expiry")
+        }
+        let AuthExpired = view event.e else {
+            return Error("wrong expiry")
+        }
+    } else {
+        return Error("missing wire row")
+    }
+    Ok(())
+}
+
+@test
+fn wire_incomplete_argument_returns_exactly_one_read(tasks: Tasks) -> Result[(), String] waits {
+    let (time, _hand) = provide.clock(5000000u64, 100u64)
+    let (to, _inbox): (Sender[ServeInput], Receiver[ServeInput]) = channel.new(32u64)
+    let (pub_to, _published) = publisher_channel(8u64, RowsOnly)
+    let (out, _wire): (Sender[FrontOut], Receiver[FrontOut]) = channel.new(32u64)
+    let (config, window, mut shared, pool) = isolation_law_setup(tasks, time, to)
+    let mut seats: SeatTable[u64, SessionTask[IsolationLawState, ()]] = seat_table()
+    isolation_law_seat(
+        mut seats,
+        mut shared,
+        1,
+        config,
+        window,
+        time,
+        tasks,
+        pub_to,
+        to,
+        out,
+        pool,
+        0,
+    )
+    let (release, _returned): (Sender[CreditRelease], Receiver[CreditRelease]) = channel.new(4u64)
+    if let Seated(_, Resident(mut row), _) = seats.rows[0].1.phase {
+        row.transport.read_have = 1u64
+        row.transport.read_lent = 1u64
+        for id in 1u64 .. 3u64 {
+            let item = LocalItem(id, slot: 0, deadline_ms: 1, arg: b"a", trace: None)
+            let held = result
+                .unwrap(start_assembly(
+                PartialLocal(id),
+                LocalStart(2u32, take item),
+                0u64,
+                credit_parts(release, 1u64, id, 100u64, 100u64, None),
+            ))
+            map.insert(mut row.turn.intake.arguments, id, take held)
+            assert(wire_argument_first(mut row.turn.intake) == Some((1000000u64, id)))
+            if id == 1u64 {
+                let piece = link_law_frame(CallPiece(id, 1u32, b"b"))
+                wire_row_message(
+                    mut row.transport,
+                    mut row.turn.intake,
+                    row.work.state.retained,
+                    None,
+                    mut shared,
+                    piece,
+                    Some(list.new()),
+                )
+                assert(row.transport.read_have == 0u64 && row.transport.read_lent == 0u64)
+            } else {
+                wire_owner_fire(mut row, DueArgument(id))
+                assert(row.transport.read_have == 1u64 && row.transport.read_lent == 1u64)
+            }
+            assert(option.is_none(wire_argument_first(mut row.turn.intake)))
+            let mut effects: Deque[ServeInput] = deque.new()
+            let Waiting = wire_row_slice(mut row, mut shared, mut effects, false) else {
+                return Error("argument expiry did not settle")
+            }
+            assert(row.transport.read_have == 1u64 && row.transport.read_lent == 1u64)
+        }
+    } else {
+        return Error("missing wire row")
+    }
+    Ok(())
+}
+
+@test
+fn wire_stale_finish_discards_only_empty_holds(tasks: Tasks, time: Clock, random: Random) {
+    let (head, _requests): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(1u64)
+    let mut s = limit_session(tasks, time, random, head, 1048576u32)
+    let mut work = wire_work()
+    let stream = store.StreamId(t: 11u64, n: 7u64)
+    let tick = Tick(stream: b"s", p: 2u64, generation: 1u64)
+    let key = slot_key(tick.stream, tick.p)
+    for kind in 0u64 .. 4u64 {
+        let mut owed: List[WireOwed] = list.new()
+        if kind == 3u64 {
+            list.push(mut owed, WireOwed(generation: 2u64, reply: b"", credit: None))
+        }
+        let held = WireHeld(
+            stream,
+            p: tick.p,
+            digest: store.request_digest(b"key", b"v"),
+            forwarded: kind == 1u64,
+            queued: if kind == 2u64 {
+                1u64
+            } else {
+                0u64
+            },
+            owed: take owed,
+        )
+        map.insert(mut s.calls.held, clone(key), take held)
+        wire_finish_owed(mut s, mut work, tick, Abandoned)
+        assert(map.contains(s.calls.held, key) == (kind != 0u64))
+    }
+    map.insert(mut work.state.granted, 1u64, 21u64)
+    map.insert(mut work.state.granted, 2u64, 34u64)
+    work.state.granted_bytes = 55u64
+    wire_expired(mut s, mut work, tick)
+    wire_finish_granted(mut s, mut work, tick, Abandoned)
+    assert(work.state.granted_bytes == 34u64 && map.len(work.state.granted) == 1u64)
+    wire_finish_granted(
+        mut s,
+        mut work,
+        Tick(stream: b"other", p: 0u64, generation: 2u64),
+        Abandoned,
+    )
+    assert(work.state.granted_bytes == 0u64 && map.is_empty(work.state.granted))
+}
+
+@test
+fn wire_rejects_oversize_complete_before_materialization(
+    tasks: Tasks,
+    time: Clock,
+    random: Random,
+) {
+    let (head, _requests): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(1u64)
+    let mut s = piece_session(tasks, time, random, head)
+    let mut work = wire_work()
+    let mut item = wire_vacant_output()
+    let done = Done(stream: store.StreamId(t: 1u64, n: 2u64), p: 0u64, outcome: Returned(b"x"))
+    item
+        .frame = Batch(
+        11u64,
+        Holder,
+        0u64,
+        list.new(),
+        [take done],
+        list.new(),
+        list.new(),
+        None,
+        None,
+    )
+    for sub in 1u32 .. 3u32 {
+        let mut rows = piece_board(12000u64, 1u8)
+        rows[0].sub = sub
+        list.push(mut item.tapes, fixture_owed_group(sub, true, rows))
+    }
+    wire_enqueue(mut work.state.writes.output, take item)
+    s.seat.record_limit = PIECE_FRAME
+    let Error(1011u16) = wire_take_output(s, mut work) else {
+        fail("oversize record accepted")
+    }
+    assert(option.is_none(work.state.writes.transfer) && work.state.writes.transfers == 0u64)
+    let mut ordinary = wire_vacant_output()
+    ordinary.frame = Pong(7u64)
+    s.seat.record_limit = 0u64
+    let mut fresh = wire_work()
+    wire_enqueue(mut fresh.state.writes.output, take ordinary)
+    let Ok(Some(Pong(7u64))) = wire_take_output(s, mut fresh) else {
+        fail("record offer blocked control")
+    }
+}
+
+@test
+fn wire_pending_leases_keep_fifo_across_partial_drains() {
+    let mut book = place_credit(NO_CREDIT, 4u64, 4096u64, 4096u64)
+    for id in 1u64 .. 13u64 {
+        push_lease(mut book, LeaseJoin(id, b"caller", NO_WANT, 4u64, 2u64))
+    }
+    let want = WindowWant(calls: 2u32, byte_count: 21u64, head_bytes: 0u32)
+    queue_lease_want(mut book, 10u64, want)
+    for id in 1u64 .. 4u64 {
+        let Some(LeaseJoin(got, ..)) = deque.pop_front(mut book.requests) else {
+            fail("missing join")
+        }
+        assert(got == id)
+    }
+    queue_lease_want(mut book, 2u64, want)
+    queue_lease_want(mut book, 11u64, want)
+    queue_lease_left(mut book, 6u64)
+    for id in 4u64 .. 13u64 {
+        if id == 6u64 {
+            continue
+        }
+        let Some(LeaseJoin(got, caller, pending, _, _)) = deque.pop_front(mut book.requests) else {
+            fail("join moved")
+        }
+        assert(got == id && caller == b"caller")
+        assert(window_want_eq(pending, want) == (id == 10u64 || id == 11u64))
+    }
+    let Some(LeaseWant(2u64, updated)) = deque.pop_front(mut book.requests) else {
+        fail("want lost")
+    }
+    assert(window_want_eq(updated, want) && deque.is_empty(book.requests))
+}

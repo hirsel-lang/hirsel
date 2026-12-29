@@ -1102,11 +1102,12 @@ fn wire_take_output_seat(
         + cached_groups_size(tapes)
         + encoded_done_bytes(packed_done)
     let pieces = computed > frame_max
-    let stamps: List[(u32, u64)] = if pieces {
-        clone(instances)
-    } else {
-        list.new()
+    let complete = wire_carries_complete(pending_frame, tapes)
+    if computed > 4294967295u64
+        || (computed > seat.record_limit && (pieces || (complete && source != EventRound))) {
+        return Error(1011u16)
     }
+    let mut stamps = take instances
     let f = if work.state.retained.splice && !pieces {
         work.state.writes.packing = take tapes
         work.state.writes.encoded = take packed_done
@@ -1116,9 +1117,14 @@ fn wire_take_output_seat(
     }
     work.state.writes.sending = take marks
     if source == EventRound && option.is_some(check) {
+        let sent = if pieces {
+            clone(stamps)
+        } else {
+            replace(mut stamps, list.new())
+        }
         list.push(
             mut work.state.writes.sending,
-            WireMark(kind: EventInstances(take instances), credit: None),
+            WireMark(kind: EventInstances(take sent), credit: None),
         )
     }
     work.state.writes.check = check
@@ -1128,12 +1134,26 @@ fn wire_take_output_seat(
         .sending_reader_reset = source == ReaderReset
         && deque.len(work.state.writes.output.items) == 0u64
     work.state.writes.sending_rows = None
-    let complete = wire_carries_complete(f, work.state.writes.packing)
     work.state.writes.sending_complete = complete
+    if pieces {
+        return wire_open_transfer(mut work.state.writes, take f, take stamps, frame_max, computed)
+    }
     if let Some(_) = check {
         if let Batch(_, _, _, _, done, local, _, _, _) = f {
             let done_rows: List[Done] = if list.len(work.state.writes.encoded) != 0u64 {
-                materialize_done(clone(work.state.writes.encoded))
+                let codec: std.codec.Codec[Outcome] = std.codec.of()
+                let mut rows: List[Done] = list.with_capacity(list.len(work.state.writes.encoded))
+                for row in work.state.writes.encoded {
+                    list.push(
+                        mut rows,
+                        Done(
+                            stream: row.stream,
+                            p: row.p,
+                            outcome: result.unwrap(std.codec.decode(codec, row.raw)),
+                        ),
+                    )
+                }
+                take rows
             } else {
                 clone(done)
             }
@@ -1146,15 +1166,6 @@ fn wire_take_output_seat(
             }
         }
     }
-    if pieces {
-        return wire_open_transfer(
-            mut work.state.writes,
-            f,
-            take stamps,
-            frame_max,
-            order.min(computed, seat.record_limit),
-        )
-    }
     Ok(Some(take f))
 }
 
@@ -1164,7 +1175,7 @@ fn wire_take_output[G: send](s: WireSession[G], mut work: WireWork) -> Result[Op
 
 fn wire_open_transfer(
     mut writes: WireWriteProgress,
-    whole: Frame,
+    take whole: Frame,
     take generations: List[(u32, u64)],
     max: u64,
     bound: u64,
@@ -1173,8 +1184,17 @@ fn wire_open_transfer(
     let mut record: Bytes = list.new()
     std.codec.encode(codec, mut record, whole) ?=> |_| 1009u16
     // The staged size was judged against the record limit; a different encoding is a defect.
-    if list.len(record) != bound || bound > 4294967295u64 {
+    if list.len(record) != bound {
         return Error(1011u16)
+    }
+    if option.is_some(writes.check) {
+        if let Batch(_, _, _, _, take done, take local, _, _, _) = take whole {
+            if !list.is_empty(done) || !list.is_empty(local) {
+                writes
+                    .sending_rows = Some(box
+                    .new(WireSendingRows(done: take done, local: take local)))
+            }
+        }
     }
     writes.transfers += 1u64
     writes
@@ -1730,22 +1750,12 @@ fn wire_stage_update_with_held_core(
     let mut alone: List[OwedGroup] = list.new()
     if source != EventRound && list.len(live_complete) != 0u64 {
         let mut kept: List[OwedGroup] = list.new()
+        let mut dropped: Map[u32, ()] = map.new()
         for take group in take live_groups {
             let size = owed_group_size(group)
             if group.complete && int.saturating_add(BATCH_HEADER_BYTES, size) > record_limit {
                 let sub = group.sub
-                list.retain(
-                    mut live_complete,
-                    scoped fn(id: u32) -> bool {
-                        id != sub
-                    },
-                )
-                list.retain(
-                    mut generations,
-                    scoped fn(stamp: (u32, u64)) -> bool {
-                        stamp.0 != sub
-                    },
-                )
+                map.insert(mut dropped, sub, ())
                 wire_end_seat(
                     mut seat,
                     publisher,
@@ -1762,6 +1772,20 @@ fn wire_stage_update_with_held_core(
             } else {
                 list.push(mut kept, take group)
             }
+        }
+        if map.len(dropped) != 0u64 {
+            list.retain(
+                mut live_complete,
+                scoped fn(id: u32) -> bool {
+                    !map.contains(dropped, id)
+                },
+            )
+            list.retain(
+                mut generations,
+                scoped fn(stamp: (u32, u64)) -> bool {
+                    !map.contains(dropped, stamp.0)
+                },
+            )
         }
         live_groups = take kept
         let whole = int.saturating_add(
@@ -1970,15 +1994,24 @@ fn wire_split_stamps(
     alone: List[OwedGroup],
 ) -> List[List[(u32, u64)]] {
     let mut stamps: List[List[(u32, u64)]] = list.new()
-    for _ in alone {
+    let mut positions: Map[u32, u64] = map.new()
+    for group in alone {
+        if list.len(alone) > 8u64 && !map.contains(positions, group.sub) {
+            map.insert(mut positions, group.sub, list.len(stamps))
+        }
         list.push(mut stamps, list.new())
     }
     let mut kept = 0u64
     for index in 0u64 .. list.len(generations) {
         let (sub, generation) = generations[index]
-        let mut at = 0u64
-        while at < list.len(alone) && alone[at].sub != sub {
-            at += 1u64
+        let at = if map.len(positions) == 0u64 {
+            let mut i = 0u64
+            while i < list.len(alone) && alone[i].sub != sub {
+                i += 1u64
+            }
+            i
+        } else {
+            option.unwrap_or(option.copied(map.get(positions, sub)), list.len(alone))
         }
         if at == list.len(alone) {
             if kept != index {
@@ -2002,30 +2035,39 @@ fn wire_may_supersede(output: WireOutputQueue, replacing: List[(u32, u64)]) -> b
     false
 }
 
-fn supersedes_event(output: WireOutputQueue, replacing: List[(u32, u64)]) -> bool {
+fn wire_event_matches(output: WireOutputQueue, stamps: List[(u32, u64)], replacing: bool) -> bool {
+    let mut index: Map[u32, u64] = map.new()
     for at in 0u64 .. deque.len(output.items) {
         let queued = wire_output_at(output, at)
-        if queued.external == EventRound {
-            for (sub, generation) in queued.generations {
-                if sub_generation(replacing, sub) == Some(generation) {
-                    return true
+        if queued.external != EventRound {
+            continue
+        }
+        if list.len(stamps) <= 8u64 {
+            if wire_filter_needed(queued.generations, stamps, replacing) {
+                return true
+            }
+            continue
+        }
+        if map.len(index) == 0u64 {
+            for (sub, generation) in stamps {
+                if !map.contains(index, sub) {
+                    map.insert(mut index, sub, generation)
                 }
+            }
+        }
+        for (sub, generation) in queued.generations {
+            if (option.copied(map.get(index, sub)) == Some(generation)) == replacing {
+                return true
             }
         }
     }
     false
 }
 
+fn supersedes_event(output: WireOutputQueue, replacing: List[(u32, u64)]) -> bool {
+    wire_event_matches(output, replacing, true)
+}
+
 fn has_retired_event(output: WireOutputQueue, active: List[(u32, u64)]) -> bool {
-    for at in 0u64 .. deque.len(output.items) {
-        let item = wire_output_at(output, at)
-        if item.external == EventRound {
-            for (sub, generation) in item.generations {
-                if sub_generation(active, sub) != Some(generation) {
-                    return true
-                }
-            }
-        }
-    }
-    false
+    wire_event_matches(output, active, false)
 }

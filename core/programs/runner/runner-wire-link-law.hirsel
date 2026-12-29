@@ -245,6 +245,151 @@ fn link_law_call() -> Frame {
 }
 
 @test
+fn link_precheck_rejects_repeated_hello_and_unfunded_piece() -> Result[(), String] {
+    let hello = link_law_frame(Hello(
+        list.new(),
+        WindowWant(calls: 1u32, byte_count: 64u64, head_bytes: 0u32),
+        None,
+        1024u32,
+    ))
+    let mut credit = LinkCredit(
+        granted: CreditAmount(calls: 0u64, byte_count: 0u64),
+        spent: CreditAmount(calls: 0u64, byte_count: 0u64),
+        stated: false,
+        hello: false,
+        digest: AwaitSlots,
+        hashes: argument_hashes(),
+    )
+    if link_precheck(mut credit, hello, 4096u64) != 0u16
+        || link_precheck(mut credit, hello, 4096u64) != 1008u16 {
+        return Error("duplicate Hello was admitted")
+    }
+    let piece = link_law_frame(CallPiece(1u64, 0u32, b"x"))
+    let mut unopened = LinkCredit(
+        granted: CreditAmount(calls: 1u64, byte_count: 64u64),
+        spent: CreditAmount(calls: 0u64, byte_count: 0u64),
+        stated: true,
+        hello: false,
+        digest: ForwardOnly,
+        hashes: argument_hashes(),
+    )
+    if link_precheck(mut credit, piece, 4096u64) != 1008u16
+        || link_precheck(mut unopened, piece, 4096u64) != 1008u16 {
+        return Error("CallPiece crossed the pre-Hello link gate")
+    }
+    Ok(())
+}
+
+@test
+fn first_piece_reservation_is_fallible() -> Result[(), String] {
+    let message = piece_message(7u64, 65535u32, 0u32, b"x")
+    let bounded = bound bytes 32u64 {
+        let mut open: Option[PieceTransfer] = None
+        take_piece_message(mut open, take message, 65535u64)
+    }
+    if let Ok(Error(())) = bounded {
+        Ok(())
+    } else {
+        Error("an oversized first Piece reserved outside its byte bound")
+    }
+}
+
+@test
+fn progress_backlog_prunes_retired_handles(
+    tasks: Tasks,
+    clock: Clock,
+    random: Random,
+    sink: Telemetry,
+) -> Result[(), String] waits {
+    let mut rig = w3c_rig(tasks, clock, random, sink)
+    let stream = w3c_stream(rig, 0u32)
+    let first = ordered_law_claim(mut rig, stream, 1u64)
+    wire_install_cross_queue(
+        mut rig.work,
+        stream,
+        1u64,
+        41u64,
+        QueueReady(clone(first), None, None),
+    )
+    wire_install_cross_queue(mut rig.work, stream, 1u64, 41u64, QueueReady(take first, None, None))
+    assert(wire_cross_handle(rig.work.state.retained.claims, 41u64) == Some(1u64))
+    let next = ordered_law_claim(mut rig, stream, 2u64)
+    wire_install_cross_queue(mut rig.work, stream, 2u64, 42u64, QueueReady(take next, None, None))
+    assert(wire_cross_handle(rig.work.state.retained.claims, 41u64) == None)
+    assert(wire_cross_handle(rig.work.state.retained.claims, 42u64) == Some(2u64))
+    wire_open_backlog(mut rig.owner.seat)
+    if let Some(mut backlog) = rig.owner.seat.backlog {
+        for handle in 1u64 .. 1026u64 {
+            list.push(
+                mut backlog.progress,
+                WireQueueProgress(handle, terminal: Some(handle), sent: false),
+            )
+        }
+    }
+    result.unwrap(wire_unpark_progress(mut rig.owner, mut rig.work))
+    let Some(backlog) = view rig.owner.seat.backlog else {
+        return Error("lost live handle")
+    }
+    assert(list.len(backlog.progress) == 1u64 && backlog.progress[0].handle == 2u64)
+    w3c_close(take rig)
+    Ok(())
+}
+
+@test
+fn malformed_digest_trailer_leaves_credit_unchanged(c: Clock) -> Result[(), String] {
+    let packet = link_law_frame(single_call(
+        store.StreamId(t: 11u64, n: 7u64),
+        0u64,
+        0u32,
+        1000u32,
+        b"arg",
+    ))
+    let cost = result
+        .unwrap(wire_call_cost(
+        packet,
+        CreditAmount(calls: 1u64, byte_count: WIRE_FRAME_MAX),
+        WIRE_FRAME_MAX,
+    ))
+    let room = CreditAmount(calls: 4u64, byte_count: 4u64 * cost.byte_count)
+    let mut ledger = place_credit(room, 2u64, WIRE_SESSION_CEILING, WIRE_SESSION_CEILING)
+    credit_floor_setup(mut ledger, cost.byte_count, WIRE_SESSION_CEILING, 1000000u64)
+    assert(ledger.floor_cap != 0u64)
+    let epoch = credit_join(
+        mut ledger,
+        b"caller",
+        WindowWant(calls: 1u32, byte_count: cost.byte_count, head_bytes: 0u32),
+        one_reply_bound(DEFAULT_REPLY_MAX),
+    )
+    let _ = credit_raises(mut ledger)
+    let before = credit_available(ledger, epoch)
+    let (release, _returned): (Sender[CreditRelease], Receiver[CreditRelease]) = channel.new(1u64)
+    let index = option.unwrap(seat_position(ledger.peers, epoch))
+    let arrived = ledger.peers.rows[index].1.window.arrived
+    for n in [0u64, 32u64, 34u64] {
+        let mut trailer: Bytes = list.with_capacity(n)
+        list.fill(mut trailer, n, 0u8)
+        let result = wire_message(
+            packet,
+            trailer,
+            WIRE_FRAME_MAX,
+            42u64,
+            c,
+            epoch,
+            release,
+            None,
+            mut ledger,
+        )
+        let Error(Protocol(1007u16)) = result else {
+            return Error("malformed digest trailer did not close the protocol")
+        }
+        assert(credit_available(ledger, epoch) == before)
+        assert(ledger.peers.rows[index].1.window.arrived == arrived)
+        assert(ledger.floor_now == 0u64 && ledger.floor_waiting == 0u64 && ledger.floors == 0u64)
+    }
+    Ok(())
+}
+
+@test
 fn link_reader_keeps_read_and_call_grants(c: Clock, tasks: Tasks) -> Result[(), String] waits {
     let (grant_to, grants): (Sender[LinkGrant], Receiver[LinkGrant]) = channel.new(8u64)
     let (peer, inbound): (Sender[Bytes], Receiver[Bytes]) = channel.new(8u64)
@@ -348,5 +493,83 @@ fn link_opening_record_gives_the_dial_credential() -> Result[(), String] {
             return Error("a malformed opening record opened a session")
         }
     }
+    Ok(())
+}
+
+@test
+fn row_registration_yields_to_traffic_and_timers(clock: Clock) -> Result[(), String] waits {
+    let (
+        head,
+        requests,
+    ): (
+        core.Client[ServeToHead],
+        Inbox[ServeToHead],
+    ) = result.unwrap(conn.new(1u64, bytes 1048576u64))
+    let mut assigned: Option[Inbox[u64]] = None
+    let (fill, _unused): (core.Client[u64], Inbox[u64]) = result.unwrap(conn.new(1u64, bytes 0u64))
+    result.unwrap(conn.try_send(head, CrossRegisterRow(9u64, take fill)))
+    assert(result.unwrap(poll_row_registration(mut assigned, head, 7u64)) == None)
+    assert(option.is_none(assigned))
+    let _ = result.unwrap(conn.try_receive(requests))
+    assert(result.unwrap(poll_row_registration(mut assigned, head, 7u64)) == None)
+    let CrossRegisterRow(7u64, take reply) = result.unwrap(conn.try_receive(requests)) else {
+        return Error("missing Head registration")
+    }
+    let (to, inbox): (Sender[ServeInput], Receiver[ServeInput]) = channel.new(1u64)
+    let mut due = serve_deadlines(1u64)
+    result.unwrap(channel.try_send(to, RowNudge(6u64, Rouse)))
+    let Ok(RowNudge(6u64, Rouse)) = serve_next(inbox, clock, mut due, true) else {
+        return Error("registration delayed the existing row")
+    }
+    deadline_set(mut due, 6u64, host.mono_ns(clock))
+    let Ok(RowDue(6u64, _)) = serve_next(inbox, clock, mut due, true) else {
+        return Error("registration delayed a timer")
+    }
+    assert(result.unwrap(poll_row_registration(mut assigned, head, 7u64)) == None)
+    assert(result.is_err(conn.try_receive(requests)))
+    let mut rows: Map[u64, RootRowLease] = map.new()
+    let mut next = 99u64
+    register_session_row(mut rows, mut next, 7u64, take reply)
+    assert(result.unwrap(poll_row_registration(mut assigned, head, 7u64)) == Some(99u64))
+    assert(option.is_none(assigned) && next == 100u64 && row_worker(rows, 99u64) == 7u64)
+    Ok(())
+}
+
+@test
+fn table_charge_tolerates_concurrent_releases() {
+    let charges = table_charges(9u64, 11u64, 7u64, 10u64, 2u64, 3u64)
+    assert(
+        charges[0] == 0 && charges[1] == 4 && charges[2] == 0 && charges[3] == 8 && charges[4] == 0,
+    )
+}
+
+@test
+fn host_wire_deadlines_cover_header_tag_body_and_writes(
+    network: Net,
+    clock: Clock,
+) -> Result[(), String] waits {
+    for prefix in [b"\x08", b"\x08\x00\x00\x00\x02", b"\x08\x00\x00\x00\x02\x00\x00\x00"] {
+        let (take peer, take local) = slot_law_pair(network, clock)
+        let (take _rd, mut output) = net.split(take peer)
+        let (mut input, take _wr) = net.split(take local)
+        assert(send_bytes_all(mut output, prefix, host_wire_until(clock)))
+        assert(option.is_none(read_host_frame_with_timeout(mut input, 128u64, clock, 10u64)))
+        drop(take output)
+    }
+    let (take peer, take local) = slot_law_pair(network, clock)
+    let (take _rd, mut output) = net.split(take peer)
+    let (mut input, take _wr) = net.split(take local)
+    assert(send_control(mut output, PlaceRefused("busy"), clock))
+    let body = option.unwrap(read_host_frame(mut input, 128u64, clock))
+    let codec: std.codec.Codec[HostReply] = std.codec.of()
+    let Ok(PlaceRefused(why)) = std.codec.decode(codec, body) else {
+        return Error("timed control frame did not round trip")
+    }
+    assert(why == "busy")
+    let mut data: Bytes = list.with_capacity(16777216u64)
+    list.fill(mut data, 16777216u64, 0u8)
+    let until = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 10u64))
+    assert(!send_control_until(mut output, PlaceSnapshot(take data), until))
+    drop(take input)
     Ok(())
 }

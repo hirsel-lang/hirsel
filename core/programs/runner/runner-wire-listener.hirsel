@@ -1,11 +1,13 @@
 type WireArrival: send = Web(std.http.Exchange, Bytes) | FrontDial(SessionExchange)
 
+type AdmissionStage: key + send = FromFront | FromParking | RegisteredRow(u64)
+
 // What the Place's session task takes. RowDue never crosses a channel: the task makes it
 // from its deadline heap. RowEnded never crosses the ServeInput channel either: worker
 // completions arrive on their dedicated completed channel and drain into effects. WallDue
 // is its wall alarm reaching a binding's expiry.
 type ServeInput: send =
-    Arrived(Box[WireArrival], u64, bool)
+    Arrived(Box[WireArrival], u64, AdmissionStage)
     | AcceptEnded
     | Seat(u64)
     | RowEvent(u64, Box[WireEvent])
@@ -44,6 +46,103 @@ type ServeInput: send =
     | CrossPubClosed
     | CrossControlMsg(Box[ServeControl])
 
+// The Head is the sole allocator of row IDs. Keep one registration in flight and
+// leave the Front relay free to forward traffic for existing sessions while it waits.
+type CrossAdmissions {
+    waiting: Deque[(Box[WireArrival], u64)],
+    assigned: Option[Inbox[u64]],
+    withdrawn: bool,
+}
+
+fn arrival_session(arrival: WireArrival) -> u64 noalloc {
+    match arrival {
+        Web(exchange, _) => exchange.target.notice.session,
+        FrontDial(exchange) => exchange.target.notice.session,
+    }
+}
+
+// A departed front must never inherit a seat, nor can a later front consume its reply.
+fn withdraw_admission(mut pending: CrossAdmissions, index: u64) {
+    if index == 0u64 && option.is_some(pending.assigned) {
+        pending.withdrawn = true
+    }
+    let _ = deque.remove(mut pending.waiting, index)
+}
+
+fn cancel_admission(mut pending: CrossAdmissions, session: u64) {
+    for i in 0u64 .. deque.len(pending.waiting) {
+        if arrival_session(option.unwrap(deque.get(pending.waiting, i)).0) == session {
+            withdraw_admission(mut pending, i)
+            return
+        }
+    }
+}
+
+fn expire_admissions(mut pending: CrossAdmissions, clock: Clock, upgrade_ms: u64) {
+    if deque.is_empty(pending.waiting) {
+        return
+    }
+    let now = host.mono_ns(clock)
+    loop {
+        let until = match deque.front(pending.waiting) {
+            Some((_, at)) => std.clock.deadline_after_ms(at, upgrade_ms),
+            None => break,
+        }
+        if now < until {
+            break
+        }
+        withdraw_admission(mut pending, 0u64)
+    }
+}
+
+fn poll_row_registration(
+    mut assigned: Option[Inbox[u64]],
+    head: core.Client[ServeToHead],
+    worker: u64,
+) -> Result[Option[u64], std.wsock.Error] {
+    if option.is_none(assigned) {
+        let (
+            take reply,
+            take ids,
+        ): (core.Client[u64], Inbox[u64]) = conn.new(1u64, bytes 0u64) ?=> |_| Network(Reset)
+        match conn.try_send(head, CrossRegisterRow(worker, take reply)) {
+            Ok(()) => {
+                assigned = Some(take ids)
+            },
+            Error(Full(_)) => return Ok(None),
+            Error(Closed(_)) => return Error(Network(Reset)),
+        }
+    }
+    let Some(inbox) = view assigned else {
+        return Ok(None)
+    }
+    match conn.try_receive(inbox) {
+        Ok(id) => {
+            assigned = None
+            Ok(Some(id))
+        },
+        Error(Empty) => Ok(None),
+        Error(Closed | Capacity(..)) => Error(Network(Reset)),
+    }
+}
+
+fn table_charges(
+    before: u64,
+    owners: u64,
+    rows: u64,
+    seats: u64,
+    due: u64,
+    after: u64,
+) -> Inline[u64, 5] noalloc {
+    [
+        int.saturating_sub(before, owners),
+        int.saturating_sub(owners, rows),
+        int.saturating_sub(rows, seats),
+        int.saturating_sub(seats, due),
+        int.saturating_sub(due, after),
+    ]
+}
+
 type ServeChargeSample = (u64, Inline[u64, 5], u64, bool)
 
 type OwnerControl: send {
@@ -79,22 +178,33 @@ fn serve_next(
     inbox: Receiver[ServeInput],
     clock: Clock,
     mut due: ServeDeadlines,
-) -> Option[ServeInput] waits {
-    let Some((at, id)) = deadline_first(due) else {
-        return match channel.receive(inbox) {
-            Ok(take received) => Some(take received),
-            Error(_) => None,
+    registering: bool,
+) -> Result[ServeInput, ReceiveError] waits {
+    let first = deadline_first(due)
+    // An Inbox and a local Receiver have no shared wait. Only while registering,
+    // bound the local wait by the next registration poll as well as the first timer.
+    if registering {
+        let retry = std.clock.deadline_after_ms(host.mono_ns(clock), 1u64)
+        if let Some((at, _)) = first {
+            if retry < at {
+                return channel.receive_until(inbox, At(clock, retry))
+            }
+        } else {
+            return channel.receive_until(inbox, At(clock, retry))
         }
+    }
+    let Some((at, id)) = first else {
+        return channel.receive_until(inbox, Never)
     }
     if host.mono_ns(clock) < at {
         match channel.receive_until(inbox, At(clock, at)) {
-            Ok(take received) => return Some(take received),
+            Ok(take received) => return Ok(take received),
             Error(Empty) => {},
-            Error(Closed) => return None,
+            Error(Closed) => return Error(Closed),
         }
     }
     deadline_remove(mut due, id)
-    Some(RowDue(id, at))
+    Ok(RowDue(id, at))
 }
 
 type ServeTransport {
@@ -583,7 +693,8 @@ cold fn admit_serve_link(
 cold fn admit_serve_arrival(
     take envelope: Box[WireArrival],
     at: u64,
-    acknowledge: bool,
+    stage: AdmissionStage,
+    mut admissions: CrossAdmissions,
     front_taken: Sender[()],
     lifecycle: Option[ServeDrain],
     retiring: bool,
@@ -606,7 +717,7 @@ cold fn admit_serve_arrival(
     step_ops: ServeRowStep,
 ) -> Result[(), std.wsock.Error] waits {
     let arrival = box.unbox(take envelope)
-    if acknowledge {
+    if let FromFront = stage {
         // try_send-drop-ok: one ack in flight
         let _ = channel.try_send(front_taken, ())
     }
@@ -616,6 +727,9 @@ cold fn admit_serve_arrival(
         FrontDial(_) => LocalDial,
     }
     if retiring || serve_closing(lifecycle, time) {
+        if let RegisteredRow(id) = stage {
+            let _ = step_ops(front_fence, QueueDeparture(Left(id)), mut queues)?
+        }
         if !brief {
             if let Some(tracked) = session_owners {
                 note_admission_refusal(tracked.telemetry, transport, Some(Stopped))
@@ -624,7 +738,8 @@ cold fn admit_serve_arrival(
         return Ok(())
     }
     let count_now = serve_row_count(step_ops(front_fence, OwnersCount, mut queues)?)
-    if count_now >= limit
+    if stage == FromFront
+        && count_now >= limit
         && option.is_none(parked)
         && serve_row_flag(step_ops(front_fence, PassingHeld, mut queues)?) {
         parked = Some((take arrival, at))
@@ -640,27 +755,27 @@ cold fn admit_serve_arrival(
             }
         }
     }
-    let id = match view cross_state {
-        Some(cx) if option.is_some(cx.worker) => {
-            let (
-                take reply,
-                take assigned,
-            ): (core.Client[u64], Inbox[u64]) = conn.new(1u64, bytes 0u64) ?=> |_| Network(Reset)
-            let worker = option.unwrap(cx.worker)
-            let _ = conn.send(cx.to_head, CrossRegisterRow(worker, take reply))
-                ?=> |_| Network(Reset)
-            conn.receive(assigned) ?=> |_| Network(Reset)
-        },
-        None | Some(..) => {
+    let id = match stage {
+        RegisteredRow(id) => id,
+        FromFront | FromParking => {
+            if let Some(cx) = view cross_state {
+                if option.is_some(cx.worker) {
+                    if deque.len(admissions.waiting) < SERVE_REFUSALS {
+                        deque.push_back(mut admissions.waiting, (box.new(take arrival), at))
+                    } else if let Some(tracked) = session_owners {
+                        if !brief {
+                            note_admission_refusal(tracked.telemetry, transport, None)
+                        }
+                    }
+                    return Ok(())
+                }
+            }
             let next = serial
             serial += 1u64
             next
         },
     }
-    let front = match arrival {
-        Web(exchange, _) => exchange.target.notice.session,
-        FrontDial(exchange) => exchange.target.notice.session,
-    }
+    let front = arrival_session(arrival)
     let reservation = match session_owners {
         Some(
             tracked,
@@ -1270,16 +1385,14 @@ fn serve_rows_loop(
     } else {
         0u64
     }
-    let table_charge: Inline[
-        u64,
-        5,
-    ] = [
-        before_tables - after_owners,
-        after_owners - after_rows,
-        after_rows - after_seats,
-        after_seats - after_due,
-        after_due - after_tables,
-    ]
+    let table_charge = table_charges(
+        before_tables,
+        after_owners,
+        after_rows,
+        after_seats,
+        after_due,
+        after_tables,
+    )
     let mut wall_alarm: Option[(u64, Task[()])] = None
     // Strictly SERVE_REFUSALS (16): concurrent refusing tasks capped by start_socket_refusal.
     // No slot is freed until RowEnded drains this channel.
@@ -1304,6 +1417,7 @@ fn serve_rows_loop(
     let mut drain_cut = false
     let mut renewing: Option[Renewal] = None
     let mut parked: Option[(WireArrival, u64)] = None
+    let mut admissions = CrossAdmissions(waiting: deque.new(), assigned: None, withdrawn: false)
     let _ = step_ops(front_fence, FrontOpened, mut queues)?
     let mut link_tasks: Map[u64, LinkTasks] = map.new()
     let (
@@ -1346,9 +1460,45 @@ fn serve_rows_loop(
             }
         }
         drain_exchange_completions(completed_rx, mut queues.effects)
+        let registering = option.is_some(admissions.assigned) || !deque.is_empty(admissions.waiting)
+        if registering {
+            if retiring || serve_closing(lifecycle, time) {
+                admissions.waiting = deque.new()
+            } else {
+                expire_admissions(mut admissions, time, config.socket.upgrade_ms)
+            }
+        }
+        if option.is_some(admissions.assigned) || !deque.is_empty(admissions.waiting) {
+            let Some(cx) = view cross_state else {
+                return Error(Network(Reset))
+            }
+            if let Some(
+                id,
+            ) = poll_row_registration(
+                mut admissions.assigned,
+                cx.to_head,
+                option.unwrap(cx.worker),
+            )? {
+                let arrival = if replace(mut admissions.withdrawn, false) {
+                    None
+                } else {
+                    deque.pop_front(mut admissions.waiting)
+                }
+                if let Some((take envelope, at)) = take arrival {
+                    deque.push_back(
+                        mut queues.effects,
+                        Arrived(take envelope, at, RegisteredRow(id)),
+                    )
+                } else {
+                    // The front ended or retired after the Head accepted the request.
+                    let _ = step_ops(front_fence, QueueDeparture(Left(id)), mut queues)?
+                }
+            }
+        }
         if option.is_none(accepting) || option.is_some(parked) {
             let active_owners = serve_row_count(step_ops(front_fence, OwnersCount, mut queues)?)
             if option.is_none(accepting)
+                && !registering
                 && active_owners == 0u64
                 && deque.len(queues.effects) == 0u64
                 && !retiring
@@ -1418,7 +1568,7 @@ fn serve_rows_loop(
             }
             if active_owners < limit && option.is_none(deferred) {
                 if let Some((take waited, at)) = replace(mut parked, None) {
-                    deferred = Some(Arrived(box.new(take waited), at, false))
+                    deferred = Some(Arrived(box.new(take waited), at, FromParking))
                 }
             }
         }
@@ -1472,8 +1622,8 @@ fn serve_rows_loop(
         }
         if let Some(control) = lifecycle {
             if option.is_some(control.idle) {
-                let eligible = serve_row_count(step_ops(front_fence, OwnersCount, mut queues)?)
-                    == 0u64
+                let eligible = !registering
+                    && serve_row_count(step_ops(front_fence, OwnersCount, mut queues)?) == 0u64
                 if idle != eligible {
                     idle = eligible
                     if let Some(cx) = view cross_state {
@@ -1496,9 +1646,10 @@ fn serve_rows_loop(
                 Some(take queued) => take queued,
                 None => {
                     queues.effects = deque.new()
-                    match serve_next(inbox, time, mut queues.due) {
-                        Some(take received) => take received,
-                        None => return Ok(abandoned),
+                    match serve_next(inbox, time, mut queues.due, registering) {
+                        Ok(take received) => take received,
+                        Error(Empty) => continue,
+                        Error(Closed) => return Ok(abandoned),
                     }
                 },
             },
@@ -1657,6 +1808,7 @@ fn serve_rows_loop(
                         }
                     }
                     parked = None
+                    admissions.waiting = deque.new()
                     refusing = map.new()
                     let _ = step_ops(front_fence, WakeSeated(Gone, true), mut queues)?
                 },
@@ -1718,6 +1870,7 @@ fn serve_rows_loop(
                         lifecycle,
                         cross_state,
                         seats,
+                        mut admissions,
                         mut session_owners,
                         mut left,
                         mut ending,
@@ -1856,11 +2009,12 @@ fn serve_rows_loop(
                     },
                 },
                 LinkWriterEnded(id) => join_link_writer(mut link_tasks, id),
-                Arrived(take envelope, at, acknowledge) => {
+                Arrived(take envelope, at, stage) => {
                     admit_serve_arrival(
                         take envelope,
                         at,
-                        acknowledge,
+                        stage,
+                        mut admissions,
                         front_taken,
                         lifecycle,
                         retiring,
