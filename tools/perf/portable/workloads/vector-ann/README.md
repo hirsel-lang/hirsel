@@ -34,7 +34,7 @@ Profiles cover the full process, including setup for each maintenance pass.
 
 The portable runner uses [its own workspace pin](package/workspace.hdata).
 It loads `package/vector.hpkg`, packed from `hirsel-lang/vector` 1.0.6 at
-`3959c9a2de1023fe1e44ec2d953d9fa670bafd9d`. The same consumer inherits the
+`432310161aaf7f5612cab50d5cfabefb009b6a0c`. The same consumer inherits the
 vector root required by hybrid-search when built in the repository's
 [perf workspace](../../../hirsel.hdata).
 

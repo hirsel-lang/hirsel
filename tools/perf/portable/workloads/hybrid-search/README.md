@@ -20,9 +20,32 @@ document keys and both one-based ranks, with zero for a missing leg.
 The profiler repeats the batch as described in the vector workload.
 
 `package/hybrid.hpkg` packs `hirsel-lang/search`'s hybrid module from
-`efcbfbabb4038f6c42422564b26c19a1fa30db95`. The archive contains the same search
-package as [tantivy-bm25](../tantivy-bm25/README.md) and vector 1.0.5.
+`579b7526533e3092af85aeec9d5164b5e095229e`. The archive contains the same search
+package as [tantivy-bm25](../tantivy-bm25/README.md) and `hirsel-lang/vector`
+1.0.6 at `432310161aaf7f5612cab50d5cfabefb009b6a0c`.
 [vector-ann](../vector-ann/README.md) pins vector separately.
 The native peer uses the same Tantivy revision and locked dependencies as
 `tantivy-bm25`. An initial offline peer build needs those sources in the
 host's Cargo cache. Later setups reuse the compiled peer.
+
+From `config_epoch` 2 onward, both sides target `x86-64-v3`, and the Hirsel
+driver prebuilds the four query strings outside the timed window and moves the
+query result out of `store.Seen` without cloning it.
+
+## What the peer does not do
+
+The peer is a minimal in-memory baseline rather than a transactional index:
+
+- **No Store read transaction or snapshot:** Hirsel opens a `store.look` read
+  transaction per query, checks live-tail visibility, reads generation headers,
+  and scans encoded vector entries from the Store B-tree. The peer holds one
+  frozen in-memory Tantivy segment and one in-memory USearch view directly.
+- **No per-query tokenization or key decoding:** the peer prebuilds four
+  Tantivy `TermQuery` objects before timing and returns raw segment `doc_id`
+  values directly (`segment_ord == 0`) with no deletion/visibility filter or
+  primary-key decoding.
+- **Fixed dense fusion table and 64-bit cross-products:** the peer fuses ranks
+  into a fixed 512-entry stack array indexed by dense `doc_id` and compares
+  scores with unchecked 64-bit multiplication. `hybrid.query` supports general
+  encoded keys via a hash map and exact arbitrary-precision fraction comparison
+  when 128-bit products would overflow.
