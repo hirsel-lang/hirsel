@@ -20,6 +20,16 @@ type ChannelRing {
     receivers: u64,
 }
 
+// A plain channel has no lock, and its `ring.lock` stays zero. `Sender` and `Receiver` are not
+// `cross` (CONC-2), so both ends and every waiting ticket belong to tasks of one unit. One
+// thread at a time runs a unit's tasks and its polls, which send the notes of a bell, and no
+// task switches inside a ring operation. A unit changes threads through the release and
+// acquire of its claim, which already orders its run queue and the memory of its tasks, on
+// ARM64 too. A cancel from another thread sets the task's flag and wakes the unit. It leaves
+// the ring to the task. No channel turns from plain to shared: a value that crosses units
+// travels on a connection, which has its lock from the start. If an end became `cross` or
+// another thread sent notes, every ring operation would need the lock again.
+//
 // Compiler-pinned offsets: tail @ 48 (QUEUE_END = 6), bytes[PlainChannel] == 128 (QUEUE_ITEMS = 128).
 type PlainChannel {
     common: ChannelCommon,
@@ -226,6 +236,11 @@ pub fn hirsel_core_channel_kind(p: u64) -> u8 noalloc {
 @private_kernel
 fn unlock_ring(p: u64, owed: u64) noalloc {
     spin_unlock(channel_lock(p))
+    notify_owed(owed)
+}
+
+@private_kernel
+fn notify_owed(owed: u64) noalloc {
     if owed != 0 {
         notify_pool(owed)
     }
@@ -312,7 +327,8 @@ fn unlock_connection(p: u64, owed: u64) noalloc {
 // to spare a try that will succeed this call. On a connection it also goes to the lock for
 // a posted refund, which is drained there.
 //
-// Every change to an open channel is made under its ring lock. Reading that word as zero puts
+// The tasks that share a plain channel never run at once, so its zero lock word is right.
+// Every change to an open connection is made under its ring lock. Reading that word as zero puts
 // this call before the next change or after the last one.
 // - After: the load reads the release store of the unlock, so the change is visible. The
 //   acquire load of the depth pairs with its release store in the same way: an item
@@ -365,7 +381,6 @@ fn ring_settles(p: u64) -> bool noalloc {
 
 @private_kernel
 fn channel_wait(ctx: u64, p: u64, send: bool, data: u64, clock: u64, deadline: u64) -> u8 noalloc {
-    spin_lock(channel_lock(p))
     if rt.atomic_load8(ctx + rt.offset_of(DirectContext, cancel_flag), Acquire) == 0
         || hirsel_core_cancel_visible(ctx) == 0u8 {
         let mut result = ring_transfer(p, data, send)
@@ -384,10 +399,9 @@ fn channel_wait(ctx: u64, p: u64, send: bool, data: u64, clock: u64, deadline: u
             progress(ctx)
             owed = wake_plain(p, send, rt.borrow(DirectContext, ctx).unit_root)
         }
-        unlock_ring(p, owed)
+        notify_owed(owed)
         result
     } else {
-        spin_unlock(channel_lock(p))
         1u8
     }
 }
@@ -415,7 +429,7 @@ fn channel_finish(
         progress(ctx)
         owed = wake_plain(p, send, rt.borrow(DirectContext, ctx).unit_root)
     }
-    unlock_ring(p, owed)
+    notify_owed(owed)
     result
 }
 
@@ -433,18 +447,24 @@ fn release_channel(p: u64) noalloc {
     }
     if !done {
         progress(rt.tls_get())
-        spin_lock(channel_lock(p))
+        let connection = rt.borrow(ChannelCommon, p).rows != 0
+        if connection {
+            spin_lock(channel_lock(p))
+        }
         let last = hirsel_core_arc_decrement_for_replay(p + rt.offset_of(ChannelCommon, refs))
         let mut owed = 0
         if !last && rt.atomic_load64(p + rt.offset_of(ChannelCommon, refs), Acquire) == 1 {
             owed = channel_wake(p, false, true, 0)
-            if rt.borrow(ChannelCommon, p).rows != 0 {
+            if connection {
                 owed = owed | wake_watch(p)
             }
         }
-        unlock_ring(p, owed)
+        if connection {
+            spin_unlock(channel_lock(p))
+        }
+        notify_owed(owed)
         if last {
-            if rt.borrow(ChannelCommon, p).rows != 0 {
+            if connection {
                 discard(rt.borrow(ChannelCommon, p).rows)
             }
             hirsel_core_free(p, rt.load64(p - 16))
@@ -585,9 +605,9 @@ fn wake_plain(p: u64, send: bool, unit: u64) -> u64 noalloc {
     owed
 }
 
+// Batches and relays move items of plain channels, which have no lock.
 @private_kernel
 fn batch_lock(p: u64) noalloc {
-    spin_lock(channel_lock(p))
 }
 
 @private_kernel
@@ -597,7 +617,7 @@ fn finish_batch(p: u64, send: bool, count: u64) noalloc {
         progress(rt.tls_get())
         owed = wake_plain(p, send, 0)
     }
-    unlock_ring(p, owed)
+    notify_owed(owed)
 }
 
 @private_kernel
@@ -612,20 +632,18 @@ fn finish_relay(src: u64, dst: u64, count: u64) noalloc {
         progress(rt.tls_get())
         owed = wake_plain(src, false, 0) | wake_plain(dst, true, 0)
     }
-    spin_unlock(channel_lock(dst))
-    unlock_ring(src, owed)
+    notify_owed(owed)
 }
 
 @private_kernel
 fn try_transfer(p: u64, data: u64, send: bool) -> u8 noalloc {
-    spin_lock(channel_lock(p))
     let result = ring_transfer(p, data, send)
     let mut owed = 0
     if result == 0u8 {
         progress(rt.tls_get())
         owed = wake_plain(p, send, 0)
     }
-    unlock_ring(p, owed)
+    notify_owed(owed)
     result
 }
 
@@ -657,11 +675,11 @@ pub fn hirsel_core_receiver_close(p: u64) noalloc {
     let connection = rt.borrow(ChannelCommon, p).rows != 0
     if connection {
         lock(p + rt.offset_of(ConnChannel, transfer_lock))
+        spin_lock(channel_lock(p))
     }
-    spin_lock(channel_lock(p))
     let mut owed = 0
     rt.atomic_store64(p + rt.offset_of(ChannelCommon, open), 0, Release)
-    if rt.borrow(ChannelCommon, p).rows != 0 {
+    if connection {
         let watched = rt.borrow(ConnChannel, p).watch
         unwatch(p)
         if watched != 0 {
@@ -671,7 +689,10 @@ pub fn hirsel_core_receiver_close(p: u64) noalloc {
     } else {
         owed = channel_wake(p, true, true, 0)
     }
-    unlock_ring(p, owed)
+    if connection {
+        spin_unlock(channel_lock(p))
+    }
+    notify_owed(owed)
     if connection {
         unlock(p + rt.offset_of(ConnChannel, transfer_lock))
     }

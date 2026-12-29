@@ -722,17 +722,17 @@ static uint8_t release_race_sender(Word ctx, Word *out, Word *input) {
     memcpy(&a, input, sizeof a);
     Word sent = 0;
     for (Word i = 0; i < a.rounds; ++i) {
-        Word extra1 = hirsel_core_channel_sender(a.sender);
-        Word extra2 = hirsel_core_channel_sender(a.sender);
-        hirsel_core_sender_drop(extra1);
+        Word extra1 = hirsel_core_conn_client(a.sender);
+        Word extra2 = hirsel_core_conn_client(a.sender);
+        hirsel_core_client_drop(ctx, extra1);
         Word v = (a.id + 1) * 10000 + i + 1;
-        Transfer t = hirsel_core_send(ctx, a.sender, &v, 0);
-        hirsel_core_sender_drop(extra2);
+        Transfer t = hirsel_core_conn_send(ctx, a.sender, &v, 0, true);
+        hirsel_core_client_drop(ctx, extra2);
         assert(!t.status);
-        if (!t.kind) break;
+        if (t.kind) break;
         sent += v;
     }
-    hirsel_core_sender_drop(a.sender);
+    hirsel_core_client_drop(ctx, a.sender);
     *out = sent;
     return 0;
 }
@@ -742,22 +742,13 @@ static uint8_t release_race_receiver(Word ctx, Word *out, Word *input) {
     Word sum = 0;
     for (;;) {
         Word v = 0;
-        Transfer t = hirsel_core_receive(ctx, rx, &v, 0);
-        assert(!t.status);
-        if (!t.kind) break;
+        Pair r = hirsel_core_conn_receive(ctx, rx, &v, 0, true);
+        assert(r.first <= 1);
+        if (r.first) break;
         sum += v;
     }
-    assert(!hirsel_core_receiver_drop(ctx, rx));
+    assert(!hirsel_core_inbox_drop(ctx, rx));
     *out = sum;
-    return 0;
-}
-
-static uint8_t reverse_traffic(Word ctx, Word *out, Word *in) {
-    (void)ctx;
-    Word moved = 0;
-    for (unsigned i = 0; i < 4096; i++)
-        moved += hirsel_core_try_relay(in[0], in[1], 3);
-    *out = moved;
     return 0;
 }
 
@@ -768,18 +759,11 @@ static void opposing_relays(Word ctx) {
     Word ids[] = {0,1,2,3,4,5,6};
     assert(hirsel_core_try_send_many(a.sender, &(Batch){ids,3,3}, 8) == 3);
     assert(hirsel_core_try_send_many(b.sender, &(Batch){ids + 3,4,4}, 8) == 4);
-    Unit other = {
-        .bridge = reverse_traffic,
-        .layout = {{16, 8, 16, 0}, word},
-        .input = {16}, .output = {8},
-    };
-    Word endpoints[] = {b.receiver, a.sender};
-    UnitSpawn r = hirsel_core_spawn_unit(ctx, 10, 32768, endpoints, &other, 0);
-    assert(r.task && !r.status);
     Word sent = 0, back = 0;
-    for (unsigned i = 0; i < 4096; i++)
+    for (unsigned i = 0; i < 4096; i++) {
         sent += hirsel_core_try_relay(a.receiver, b.sender, 2);
-    join_value(ctx, r, &back);
+        back += hirsel_core_try_relay(b.receiver, a.sender, 3);
+    }
     assert(hirsel_core_channel_depth(a.receiver) == 3 + back - sent);
     Batch all = {ids, 0, 7};
     Word n = hirsel_core_try_receive_many(a.receiver, &all, 8);
@@ -981,7 +965,7 @@ static uint8_t channel_wake_and_release_laws(Word ctx, Word config, Word out) {
         .output = {8},
     };
     for (Word round = 0; round < RACE_ROUNDS; ++round) {
-        Channel ch = hirsel_core_channel_new(ctx, 4, word, 0);
+        Channel ch = hirsel_core_conn_new(ctx, 4, 4096, plain_row, 8, 0);
         assert(ch.sender && !ch.status);
         UnitSpawn rx_u = {0};
         if ((round & 1) == 0) {
@@ -990,19 +974,19 @@ static uint8_t channel_wake_and_release_laws(Word ctx, Word config, Word out) {
         }
         UnitSpawn prod[UNITS];
         for (Word u = 0; u < UNITS; ++u) {
-            RaceArg arg = {hirsel_core_channel_sender(ch.sender), u, PER_UNIT};
+            RaceArg arg = {hirsel_core_conn_client(ch.sender), u, PER_UNIT};
             prod[u] = hirsel_core_spawn_unit(ctx, 10, 32768, (Word *)&arg, &sender_u, 0);
             assert(prod[u].task && !prod[u].status);
         }
-        hirsel_core_sender_drop(ch.sender);
+        hirsel_core_client_drop(ctx, ch.sender);
         if ((round & 1) == 1) {
             for (Word i = 0; i < 4; ++i) {
                 Word v = 0;
-                Transfer t = hirsel_core_receive(ctx, ch.receiver, &v, 0);
-                assert(!t.status);
-                if (!t.kind) break;
+                Pair r = hirsel_core_conn_receive(ctx, ch.receiver, &v, 0, true);
+                assert(r.first <= 1);
+                if (r.first) break;
             }
-            assert(!hirsel_core_receiver_drop(ctx, ch.receiver));
+            assert(!hirsel_core_inbox_drop(ctx, ch.receiver));
             for (Word u = 0; u < UNITS; ++u) {
                 Word s = 0;
                 join_value(ctx, prod[u], &s);

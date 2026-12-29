@@ -36,8 +36,9 @@ extern fn hirsel_core_call_word(ctx: u64, id: u64, index: u64, site: u64) -> Rep
 extern fn hirsel_core_call_payload(ctx: u64, id: u64, field: u64, out: u64, site: u64) -> Reply noalloc
 extern fn hirsel_core_provide_clock(ctx: u64, mono: u64, wall: u64, site: u64) -> Reply noalloc
 struct WaitChannel { sender: u64, receiver: u64, available: u64, status: u8 }
-struct WaitTransfer { kind: u8, status: u8 }
-extern fn hirsel_core_channel_new(ctx: u64, n: u64, item: Value, site: u64) -> WaitChannel noalloc
-extern fn hirsel_core_receive(ctx: u64, ch: u64, data: u64, site: u64) -> WaitTransfer noalloc
-extern fn hirsel_core_send(ctx: u64, ch: u64, data: u64, site: u64) -> WaitTransfer noalloc
-extern fn hirsel_core_receiver_drop(ctx: u64, ch: u64) -> u8 noalloc
+struct WaitSend { kind: u8, status: u8 }
+struct WaitReceive { kind: u64, available: u64 }
+extern fn hirsel_core_conn_new(ctx: u64, n: u64, room: u64, cross: u64, logical: u64, site: u64) -> WaitChannel noalloc
+extern fn hirsel_core_conn_receive(ctx: u64, ch: u64, data: u64, site: u64, wait: bool) -> WaitReceive noalloc
+extern fn hirsel_core_conn_send(ctx: u64, ch: u64, data: u64, site: u64, wait: bool) -> WaitSend noalloc
+extern fn hirsel_core_inbox_drop(ctx: u64, ch: u64) -> u8 noalloc

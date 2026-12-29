@@ -74,6 +74,8 @@ extern void hirsel_core_sender_drop(Word);
 extern uint8_t hirsel_core_receiver_drop(Word, Word);
 extern Channel hirsel_core_conn_new(Word, Word, Word, const Word *, Word, Word);
 extern Transfer hirsel_core_conn_send(Word, Word, const Word *, Word, bool);
+typedef struct { Word kind, available; } Received;
+extern Received hirsel_core_conn_receive(Word, Word, Word *, Word, bool);
 extern void hirsel_core_client_drop(Word, Word);
 extern uint8_t hirsel_core_inbox_drop(Word, Word);
 extern Outcome hirsel_core_host_shared_receive(Word, Word, Word, Word);
@@ -135,6 +137,30 @@ int __wrap_pthread_join(pthread_t id, void **out) {
     int rc = __real_pthread_join(id, out);
     if (!rc) ++joined;
     return rc;
+}
+
+// A plain channel stays in one unit. These cross units.
+static Channel conn_open(Word ctx) {
+    static const Word rows[] = {8, 0, 0};
+    Channel c = hirsel_core_conn_new(ctx, 1, 0, rows, 8, 0);
+    assert(c.sender && c.receiver && !c.status);
+    return c;
+}
+
+static void conn_put(Word ctx, Channel c, Word value) {
+    Transfer r = hirsel_core_conn_send(ctx, c.sender, &value, 0, true);
+    assert(!r.kind && !r.status);
+}
+
+static Word conn_take(Word ctx, Channel c) {
+    Word value = 0;
+    assert(!hirsel_core_conn_receive(ctx, c.receiver, &value, 0, true).kind);
+    return value;
+}
+
+static void conn_close(Word ctx, Channel c) {
+    hirsel_core_client_drop(ctx, c.sender);
+    assert(!hirsel_core_inbox_drop(ctx, c.receiver));
 }
 
 static Word launch(Word ctx, Body body, Word input, Word budget) {
@@ -1116,23 +1142,34 @@ static uint8_t deadlines(Word ctx, Word config, Word out) {
 
 enum { EXCHANGES = 20000, TICKS = 200 };
 static Channel request, reply;
+static bool connected;
 static atomic_int sleeping[2];
 
-static uint8_t answer(Word ctx, Word *result, Word *input) {
+static void put(Word ctx, Channel c, Word value) {
+    if (connected) conn_put(ctx, c, value);
+    else assert(hirsel_core_send(ctx, c.sender, &value, 0).kind == 1);
+}
+
+static Word take(Word ctx, Channel c) {
     Word value;
+    if (connected) return conn_take(ctx, c);
+    assert(hirsel_core_receive(ctx, c.receiver, &value, 0).kind == 1);
+    return value;
+}
+
+static uint8_t answer(Word ctx, Word *result, Word *input) {
     for (Word i = 0; i < *input; ++i) {
-        assert(hirsel_core_receive(ctx, request.receiver, &value, 0).kind == 1 && value == i);
-        assert(hirsel_core_send(ctx, reply.sender, &value, 0).kind == 1);
+        assert(take(ctx, request) == i);
+        put(ctx, reply, i);
     }
     *result = 0;
     return 0;
 }
 
 static uint8_t ask(Word ctx, Word *result, Word *input) {
-    Word value;
     for (Word i = 0; i < *input; ++i) {
-        assert(hirsel_core_send(ctx, request.sender, &i, 0).kind == 1);
-        assert(hirsel_core_receive(ctx, reply.receiver, &value, 0).kind == 1 && value == i);
+        put(ctx, request, i);
+        assert(take(ctx, reply) == i);
     }
     *result = 0;
     return 0;
@@ -1189,6 +1226,7 @@ static uint8_t dedicated(Word ctx, Word config, Word out) {
     request = hirsel_core_channel_new(ctx, 1, words.input, 0);
     reply = hirsel_core_channel_new(ctx, 1, words.input, 0);
     assert(request.sender && reply.sender);
+    connected = false;
     int idle[3] = {getpid()};
     for (unsigned i = 0; i < 2; ++i) {
         atomic_store(&sleeping[i], 0);
@@ -1202,7 +1240,13 @@ static uint8_t dedicated(Word ctx, Word config, Word out) {
     collect(ctx, place(ctx, root, siblings, EXCHANGES));
     for (unsigned i = 0; i < 3; ++i) after += blocks(idle[i], false);
     assert(after - before < 64);
+    hirsel_core_sender_drop(request.sender);
+    hirsel_core_sender_drop(reply.sender);
+    assert(!hirsel_core_receiver_drop(ctx, request.receiver) && !hirsel_core_receiver_drop(ctx, reply.receiver));
 
+    request = conn_open(ctx);
+    reply = conn_open(ctx);
+    connected = true;
     // Both sides park for nearly every value, so one lost wake hangs here.
     for (unsigned pooled = 0; pooled < 2; ++pooled) {
         Word other = place(ctx, pooled ? 0 : root, answer, EXCHANGES);
@@ -1214,9 +1258,8 @@ static uint8_t dedicated(Word ctx, Word config, Word out) {
     Word done, hand = 0;
     assert(!drive(ctx, &done, &hand));
     for (unsigned i = 0; i < 2; ++i) collect(ctx, sleepers[i]);
-    hirsel_core_sender_drop(request.sender);
-    hirsel_core_sender_drop(reply.sender);
-    assert(!hirsel_core_receiver_drop(ctx, request.receiver) && !hirsel_core_receiver_drop(ctx, reply.receiver));
+    conn_close(ctx, request);
+    conn_close(ctx, reply);
     return 0;
 }
 
@@ -1720,9 +1763,7 @@ static uint8_t epoch_reader(Word ctx, Word *result, Word *input) {
     Word index = *input;
     for (Word r = 1; r <= EPOCHS; ++r) {
         for (Word k = 0; k < 2; ++k) {
-            Word value = 0;
-            Transfer got = hirsel_core_receive(ctx, inbox[index].receiver, &value, 0);
-            assert(!got.status && got.kind == 1 && value == 2 * r + k);
+            assert(conn_take(ctx, inbox[index]) == 2 * r + k);
         }
         atomic_store(&progress_at[index], r);
         Outcome due = hirsel_core_host_wait_until(ctx, epoch_clock, r, 0);
@@ -1755,8 +1796,7 @@ static uint8_t indexed_idle(Word ctx, Word config, Word out) {
     assert(!clock.status && clock.value && clock.written);
     epoch_clock = clock.value;
     for (Word i = 0; i < GROUPS * CHILDREN; ++i) {
-        inbox[i] = hirsel_core_channel_new(ctx, 1, words.input, 0);
-        assert(inbox[i].sender && inbox[i].receiver);
+        inbox[i] = conn_open(ctx);
         atomic_store(&progress_at[i], 0);
     }
     for (Word i = 0; i < GROUPS; ++i) tasks[i] = launch(ctx, indexed_readers, i, 65536);
@@ -1764,8 +1804,7 @@ static uint8_t indexed_idle(Word ctx, Word config, Word out) {
         for (Word k = 0; k < 2; ++k) {
             for (Word i = 0; i < GROUPS * CHILDREN; ++i) {
                 Word index = (i * 5 + r) % (GROUPS * CHILDREN), value = 2 * r + k;
-                Transfer sent = hirsel_core_send(ctx, inbox[index].sender, &value, 0);
-                assert(!sent.status && sent.kind == 1);
+                conn_put(ctx, inbox[index], value);
             }
         }
         Outcome next = hirsel_core_clock_idle(ctx, clock.written, 0);
@@ -1775,8 +1814,7 @@ static uint8_t indexed_idle(Word ctx, Word config, Word out) {
     }
     for (Word i = 0; i < GROUPS; ++i) assert(collect(ctx, tasks[i]) == i);
     for (Word i = 0; i < GROUPS * CHILDREN; ++i) {
-        hirsel_core_sender_drop(inbox[i].sender);
-        assert(!hirsel_core_receiver_drop(ctx, inbox[i].receiver));
+        conn_close(ctx, inbox[i]);
     }
     return 0;
 }
@@ -1793,7 +1831,7 @@ static atomic_uint flush_started, first_sibling_round;
 
 static uint8_t flush_peer(Word ctx, Word *result, Word *input) {
     Word i = *input, v = 0;
-    assert(hirsel_core_receive(ctx, flush_ch[i].receiver, &v, 0).kind == 1 && v == 99 + i);
+    assert((v = conn_take(ctx, flush_ch[i])) == 99 + i);
     atomic_fetch_add(&flush_started, 1);
     *result = v;
     return 0;
@@ -1802,8 +1840,8 @@ static uint8_t flush_peer(Word ctx, Word *result, Word *input) {
 static uint8_t pre_handoff_peer(Word ctx, Word *result, Word *input) {
     (void)input;
     Word v = 1;
-    assert(hirsel_core_send(ctx, pre_req.sender, &v, 0).kind == 1);
-    assert(hirsel_core_receive(ctx, pre_rep.receiver, &v, 0).kind == 1 && v == 2);
+    conn_put(ctx, pre_req, v);
+    assert((v = conn_take(ctx, pre_rep)) == 2);
     *result = 42;
     return 0;
 }
@@ -1813,10 +1851,10 @@ static uint8_t ring_relay(Word ctx, Word *result, Word *input) {
     Word total = RING_ROUNDS * RING_HOPS;
     for (Word r = 0; r < total; ++r) {
         Word v = 0;
-        assert(hirsel_core_receive(ctx, ring_ch[idx].receiver, &v, 0).kind == 1);
+        v = conn_take(ctx, ring_ch[idx]);
         assert(v == r * RING_UNITS + idx);
         Word next_v = v + 1;
-        assert(hirsel_core_send(ctx, ring_ch[(idx + 1) % RING_UNITS].sender, &next_v, 0).kind == 1);
+        conn_put(ctx, ring_ch[(idx + 1) % RING_UNITS], next_v);
     }
     *result = idx;
     return 0;
@@ -1824,8 +1862,8 @@ static uint8_t ring_relay(Word ctx, Word *result, Word *input) {
 
 static uint8_t wait_reply(Word ctx, Word *result, Word *input) {
     Word i = *input, v = i;
-    assert(hirsel_core_send(ctx, fair_ready.sender, &v, 0).kind == 1);
-    assert(hirsel_core_receive(ctx, replies[i].receiver, &v, 0).kind == 1 && v == i);
+    conn_put(ctx, fair_ready, v);
+    assert((v = conn_take(ctx, replies[i])) == i);
     *result = atomic_fetch_add(&reply_order, 1);
     return 0;
 }
@@ -1834,8 +1872,8 @@ static uint8_t fair_pong(Word ctx, Word *result, Word *input) {
     (void)input;
     for (;;) {
         Word v = 0;
-        assert(hirsel_core_receive(ctx, fair_ab.receiver, &v, 0).kind == 1);
-        assert(hirsel_core_send(ctx, fair_ba.sender, &v, 0).kind == 1);
+        v = conn_take(ctx, fair_ab);
+        conn_put(ctx, fair_ba, v);
         if (v == UINT64_MAX) break;
     }
     *result = 0;
@@ -1846,18 +1884,18 @@ static uint8_t fair_ping(Word ctx, Word *result, Word *input) {
     (void)input;
     for (Word r = 1; r <= FAIR_MAX; ++r) {
         Word v = r;
-        assert(hirsel_core_send(ctx, fair_ab.sender, &v, 0).kind == 1);
-        assert(hirsel_core_receive(ctx, fair_ba.receiver, &v, 0).kind == 1 && v == r);
+        conn_put(ctx, fair_ab, v);
+        assert((v = conn_take(ctx, fair_ba)) == r);
         if (r == 1) {
             Word go = 1;
-            assert(hirsel_core_send(ctx, fair_ready.sender, &go, 0).kind == 1);
+            conn_put(ctx, fair_ready, go);
         }
         atomic_store(&fair_ping_rounds, (unsigned)r);
         if (atomic_load(&fair_fifo_done) == FAIR_SIBLINGS) break;
     }
     Word stop = UINT64_MAX;
-    assert(hirsel_core_send(ctx, fair_ab.sender, &stop, 0).kind == 1);
-    assert(hirsel_core_receive(ctx, fair_ba.receiver, &stop, 0).kind == 1 && stop == UINT64_MAX);
+    conn_put(ctx, fair_ab, stop);
+    assert((stop = conn_take(ctx, fair_ba)) == UINT64_MAX);
     *result = 0;
     return 0;
 }
@@ -1897,23 +1935,23 @@ static void settle(Word ctx, Word task) {
 // Each channel starts with one item, so every send waits for the other side.
 static uint8_t pair_unit(Word ctx, Word *result, Word *input) {
     Word u = *input, v = 0;
-    assert(hirsel_core_receive(ctx, pair_go[u].receiver, &v, 0).kind == 1);
+    v = conn_take(ctx, pair_go[u]);
     for (Word r = 1; r <= PAIR_ROUNDS; ++r) {
         atomic_fetch_add(&pair_turns, 1);
         for (Word step = 0; step < 2; ++step) {
             if ((step ^ u) & 1) {
-                assert(hirsel_core_receive(ctx, pair_ch[u ^ 1].receiver, &v, 0).kind == 1 && v == r - 1);
+                assert((v = conn_take(ctx, pair_ch[u ^ 1])) == r - 1);
                 continue;
             }
-            assert(hirsel_core_send(ctx, pair_ch[u].sender, &r, 0).kind == 1);
+            conn_put(ctx, pair_ch[u], r);
             if (u == 0 && atomic_exchange(&third_waits, 0)) {
                 v = atomic_load(&pair_turns);
-                assert(hirsel_core_send(ctx, third_ch.sender, &v, 0).kind == 1);
+                conn_put(ctx, third_ch, v);
             }
         }
     }
     v = UINT64_MAX;
-    if (u == 0) assert(hirsel_core_send(ctx, third_ch.sender, &v, 0).kind == 1);
+    if (u == 0) conn_put(ctx, third_ch, v);
     *result = u;
     return 0;
 }
@@ -1922,7 +1960,7 @@ static uint8_t third_unit(Word ctx, Word *result, Word *input) {
     for (;;) {
         Word v = 0;
         atomic_store(&third_waits, 1);
-        assert(hirsel_core_receive(ctx, third_ch.receiver, &v, 0).kind == 1);
+        v = conn_take(ctx, third_ch);
         if (v == UINT64_MAX) break;
         unsigned waited = atomic_load(&pair_turns) - (unsigned)v;
         if (waited > atomic_load(&third_most)) atomic_store(&third_most, waited);
@@ -1940,27 +1978,24 @@ static void handoff_bound(Word ctx) {
     atomic_store(&pair_turns, 0);
     atomic_store(&third_most, 0);
     atomic_store(&third_served, 0);
-    third_ch = hirsel_core_channel_new(ctx, 1, words.input, 0);
+    third_ch = conn_open(ctx);
     for (Word i = 0; i < 4; ++i) {
         Word v = 0;
-        pair_ch[i] = hirsel_core_channel_new(ctx, 1, words.input, 0);
-        pair_go[i] = hirsel_core_channel_new(ctx, 1, words.input, 0);
-        assert(hirsel_core_send(ctx, pair_ch[i].sender, &v, 0).kind == 1);
+        pair_ch[i] = conn_open(ctx);
+        pair_go[i] = conn_open(ctx);
+        conn_put(ctx, pair_ch[i], v);
     }
     tasks[4] = launch(ctx, third_unit, 4, 4096);
     for (Word i = 0; i < 4; ++i) tasks[i] = launch(ctx, pair_unit, i, 8192);
     for (Word i = 0; i < 5; ++i) settle(ctx, tasks[i]);
     // Start them all in one turn. A worker with queued units makes no handoffs.
-    for (Word i = 0; i < 4; ++i) assert(hirsel_core_send(ctx, pair_go[i].sender, &i, 0).kind == 1);
+    for (Word i = 0; i < 4; ++i) conn_put(ctx, pair_go[i], i);
     for (Word i = 0; i < 5; ++i) assert(collect(ctx, tasks[i]) == i);
     assert(atomic_load(&third_served) > 1 && atomic_load(&third_most) <= 1 + 3 + 3 + 1);
-    hirsel_core_sender_drop(third_ch.sender);
-    assert(!hirsel_core_receiver_drop(ctx, third_ch.receiver));
+    conn_close(ctx, third_ch);
     for (Word i = 0; i < 4; ++i) {
-        hirsel_core_sender_drop(pair_ch[i].sender);
-        hirsel_core_sender_drop(pair_go[i].sender);
-        assert(!hirsel_core_receiver_drop(ctx, pair_ch[i].receiver));
-        assert(!hirsel_core_receiver_drop(ctx, pair_go[i].receiver));
+        conn_close(ctx, pair_ch[i]);
+        conn_close(ctx, pair_go[i]);
     }
 }
 
@@ -1977,7 +2012,7 @@ static uint8_t order_hold(Word ctx, Word *result, Word *input) {
 
 static uint8_t order_peer(Word ctx, Word *result, Word *input) {
     Word v = 0;
-    assert(hirsel_core_receive(ctx, order_ch[*input].receiver, &v, 0).kind == 1);
+    v = conn_take(ctx, order_ch[*input]);
     atomic_store(&order_at[*input], atomic_fetch_add(&order_started, 1));
     *result = v;
     return 0;
@@ -1985,7 +2020,7 @@ static uint8_t order_peer(Word ctx, Word *result, Word *input) {
 
 static uint8_t order_rest(Word ctx, Word *result, Word *input) {
     Word v = 0;
-    for (Word i = *input; i < HANDOFF_CAPACITY; ++i) assert(hirsel_core_send(ctx, order_ch[i].sender, &i, 0).kind == 1);
+    for (Word i = *input; i < HANDOFF_CAPACITY; ++i) conn_put(ctx, order_ch[i], i);
     atomic_store(&order_go, 1);
     while (width > 1 && atomic_load(&order_started) != HANDOFF_CAPACITY) sched_yield();
     assert(hirsel_core_receive(ctx, order_full.receiver, &v, 0).kind == 1);
@@ -2004,8 +2039,7 @@ static void handoff_order(Word ctx, Word n) {
     atomic_store(&order_started, 0);
     order_full = hirsel_core_channel_new(ctx, 1, words.input, 0);
     for (Word i = 0; i < HANDOFF_CAPACITY; ++i) {
-        order_ch[i] = hirsel_core_channel_new(ctx, 1, words.input, 0);
-        assert(order_ch[i].sender);
+        order_ch[i] = conn_open(ctx);
         peers[i] = launch(ctx, order_peer, i, 4096);
     }
     for (Word i = 0; i < HANDOFF_CAPACITY; ++i) settle(ctx, peers[i]);
@@ -2015,7 +2049,7 @@ static void handoff_order(Word ctx, Word n) {
     assert(rest.task && !rest.status);
     Word v = 0;
     assert(hirsel_core_send(ctx, order_full.sender, &v, 0).kind == 1);
-    for (Word i = 0; i < n; ++i) assert(hirsel_core_send(ctx, order_ch[i].sender, &i, 0).kind == 1);
+    for (Word i = 0; i < n; ++i) conn_put(ctx, order_ch[i], i);
     assert(hirsel_core_send(ctx, order_full.sender, &v, 0).kind == 1);
     assert(collect(ctx, rest.task) == n);
     for (Word i = 0; i < HANDOFF_CAPACITY; ++i) assert(collect(ctx, peers[i]) == i);
@@ -2026,8 +2060,7 @@ static void handoff_order(Word ctx, Word n) {
     hirsel_core_sender_drop(order_full.sender);
     assert(!hirsel_core_receiver_drop(ctx, order_full.receiver));
     for (Word i = 0; i < HANDOFF_CAPACITY; ++i) {
-        hirsel_core_sender_drop(order_ch[i].sender);
-        assert(!hirsel_core_receiver_drop(ctx, order_ch[i].receiver));
+        conn_close(ctx, order_ch[i]);
     }
 }
 
@@ -2040,24 +2073,20 @@ static uint8_t handoff_test(Word ctx, Word config, Word out) {
     // Phase 0: root thread sends a wake to a parked pool unit BEFORE the root
     // has ever yielded and been published to the pool. Must never hijack worker
     // 0's private handoffs while worker 0 is sleeping.
-    pre_req = hirsel_core_channel_new(ctx, 1, words.input, 0);
-    pre_rep = hirsel_core_channel_new(ctx, 1, words.input, 0);
-    assert(pre_req.sender && pre_rep.sender);
+    pre_req = conn_open(ctx);
+    pre_rep = conn_open(ctx);
     Word pre_peer = launch(ctx, pre_handoff_peer, 0, 4096);
     await_park(pre_peer, 0);
     Word got_pre = 0;
-    assert(hirsel_core_receive(ctx, pre_req.receiver, &got_pre, 0).kind == 1 && got_pre == 1);
+    assert((got_pre = conn_take(ctx, pre_req)) == 1);
     Word rep_pre = 2;
-    assert(hirsel_core_send(ctx, pre_rep.sender, &rep_pre, 0).kind == 1);
+    conn_put(ctx, pre_rep, rep_pre);
     assert(collect(ctx, pre_peer) == 42);
-    hirsel_core_sender_drop(pre_req.sender);
-    hirsel_core_sender_drop(pre_rep.sender);
-    assert(!hirsel_core_receiver_drop(ctx, pre_req.receiver));
-    assert(!hirsel_core_receiver_drop(ctx, pre_rep.receiver));
+    conn_close(ctx, pre_req);
+    conn_close(ctx, pre_rep);
 
     for (unsigned i = 0; i < RING_UNITS; ++i) {
-        ring_ch[i] = hirsel_core_channel_new(ctx, 1, words.input, 0);
-        assert(ring_ch[i].sender && ring_ch[i].receiver);
+        ring_ch[i] = conn_open(ctx);
     }
     Word relays[RING_UNITS];
     for (Word i = 1; i < RING_UNITS; ++i) {
@@ -2065,21 +2094,19 @@ static uint8_t handoff_test(Word ctx, Word config, Word out) {
     }
     for (Word r = 0; r < RING_ROUNDS * RING_HOPS; ++r) {
         Word v = r * RING_UNITS + 1;
-        assert(hirsel_core_send(ctx, ring_ch[1].sender, &v, 0).kind == 1);
+        conn_put(ctx, ring_ch[1], v);
         Word got = 0;
-        assert(hirsel_core_receive(ctx, ring_ch[0].receiver, &got, 0).kind == 1);
+        got = conn_take(ctx, ring_ch[0]);
         assert(got == r * RING_UNITS + RING_UNITS);
     }
     for (Word i = 1; i < RING_UNITS; ++i) assert(collect(ctx, relays[i]) == i);
     for (unsigned i = 0; i < RING_UNITS; ++i) {
-        hirsel_core_sender_drop(ring_ch[i].sender);
-        assert(!hirsel_core_receiver_drop(ctx, ring_ch[i].receiver));
+        conn_close(ctx, ring_ch[i]);
     }
 
-    fair_ab = hirsel_core_channel_new(ctx, 1, words.input, 0);
-    fair_ba = hirsel_core_channel_new(ctx, 1, words.input, 0);
-    fair_ready = hirsel_core_channel_new(ctx, 1, words.input, 0);
-    assert(fair_ab.sender && fair_ba.sender && fair_ready.sender);
+    fair_ab = conn_open(ctx);
+    fair_ba = conn_open(ctx);
+    fair_ready = conn_open(ctx);
     atomic_store(&fair_fifo_done, 0);
     atomic_store(&first_sibling_round, FAIR_MAX);
     atomic_store(&fair_ping_rounds, 0);
@@ -2096,28 +2123,26 @@ static uint8_t handoff_test(Word ctx, Word config, Word out) {
         Word callers[2];
         atomic_store(&reply_order, 0);
         for (Word i = 0; i < 2; ++i) {
-            replies[i] = hirsel_core_channel_new(ctx, 1, words.input, 0);
-            assert(replies[i].sender && replies[i].receiver);
+            replies[i] = conn_open(ctx);
             callers[i] = launch(ctx, wait_reply, i, 4096);
             Word v;
-            assert(hirsel_core_receive(ctx, fair_ready.receiver, &v, 0).kind == 1 && v == i);
+            assert((v = conn_take(ctx, fair_ready)) == i);
             await_park(callers[i], 0);
         }
         for (Word i = 0; i < 2; ++i) {
             Word v = i;
-            assert(hirsel_core_send(ctx, replies[i].sender, &v, 0).kind == 1);
+            conn_put(ctx, replies[i], v);
         }
         for (Word i = 0; i < 2; ++i) {
             assert(collect(ctx, callers[i]) == i);
-            hirsel_core_sender_drop(replies[i].sender);
-            assert(!hirsel_core_receiver_drop(ctx, replies[i].receiver));
+            conn_close(ctx, replies[i]);
         }
     }
     handoff_bound(ctx);
     Word pong = launch(ctx, fair_pong, 0, 8192);
     Word ping = launch(ctx, fair_ping, 0, 8192);
     Word go = 0;
-    assert(hirsel_core_receive(ctx, fair_ready.receiver, &go, 0).kind == 1 && go == 1);
+    assert((go = conn_take(ctx, fair_ready)) == 1);
     Word siblings[FAIR_SIBLINGS];
     for (Word i = 0; i < FAIR_SIBLINGS; ++i) {
         siblings[i] = launch(ctx, fair_sibling, i, 4096);
@@ -2130,12 +2155,9 @@ static uint8_t handoff_test(Word ctx, Word config, Word out) {
     for (Word i = 1; i < width; ++i) assert(collect(ctx, holders[i - 1]) == i);
     assert(atomic_load(&fair_fifo_done) == FAIR_SIBLINGS);
     assert(atomic_load(&fair_rounds_at_fifo) < FAIR_MAX / 2);
-    hirsel_core_sender_drop(fair_ab.sender);
-    hirsel_core_sender_drop(fair_ba.sender);
-    hirsel_core_sender_drop(fair_ready.sender);
-    assert(!hirsel_core_receiver_drop(ctx, fair_ab.receiver));
-    assert(!hirsel_core_receiver_drop(ctx, fair_ba.receiver));
-    assert(!hirsel_core_receiver_drop(ctx, fair_ready.receiver));
+    conn_close(ctx, fair_ab);
+    conn_close(ctx, fair_ba);
+    conn_close(ctx, fair_ready);
 
     handoff_order(ctx, HANDOFF_CAPACITY - 1);
     handoff_order(ctx, HANDOFF_CAPACITY);
@@ -2147,21 +2169,19 @@ static uint8_t handoff_test(Word ctx, Word config, Word out) {
         Word peers[3], n = wave == 2 ? 3 : 1;
         atomic_store(&flush_started, 0);
         for (Word i = 0; i < n; ++i) {
-            flush_ch[i] = hirsel_core_channel_new(ctx, 1, words.input, 0);
-            assert(flush_ch[i].sender && flush_ch[i].receiver);
+            flush_ch[i] = conn_open(ctx);
             peers[i] = launch(ctx, flush_peer, i, 4096);
         }
         for (Word i = 0; i < n; ++i) await_park(peers[i], 0);
         for (Word i = 0; i < n; ++i) {
             Word v = 99 + i;
-            assert(hirsel_core_send(ctx, flush_ch[i].sender, &v, 0).kind == 1);
+            conn_put(ctx, flush_ch[i], v);
         }
         if (wave == 0) hirsel_core_direct_yield(ctx);
         while (atomic_load(&flush_started) != n) sched_yield();
         for (Word i = 0; i < n; ++i) {
             assert(collect(ctx, peers[i]) == 99 + i);
-            hirsel_core_sender_drop(flush_ch[i].sender);
-            assert(!hirsel_core_receiver_drop(ctx, flush_ch[i].receiver));
+            conn_close(ctx, flush_ch[i]);
         }
     }
     return 0;
