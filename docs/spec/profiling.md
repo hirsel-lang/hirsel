@@ -898,7 +898,7 @@ cannot pass silently.
 
 `--budget-file` reads a `prof_budget_v1.BudgetFile` `.hdata` document:
 
-```hirsel
+```hdata
 prof_budget_v1.BudgetFile(
     rules: [
         "scope=pkg@1/mod/hot_*:allocs=0",
