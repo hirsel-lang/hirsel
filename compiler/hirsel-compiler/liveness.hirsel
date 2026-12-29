@@ -130,6 +130,8 @@ pkg opaque type Workspace {
     live: Live,
     slot: List[u64],
     dirty: List[u64],
+    pending: List[u64],
+    changes: u64,
     scratch: Scratch,
     plan: Plan,
 }
@@ -143,7 +145,9 @@ pkg fn workspace() -> Workspace {
         live: empty_live(),
         slot: [],
         dirty: [],
-        scratch: Scratch(now: [], succ: [], uses: [], defs: []),
+        pending: [],
+        changes: 0,
+        scratch: Scratch(now: [], uses: [], defs: [], stride: 0, occupied: [], touched: []),
         plan: Plan(
             blocks: [],
             def_pool: [],
@@ -153,6 +157,11 @@ pkg fn workspace() -> Workspace {
             pred_pool: [],
         ),
     )
+}
+
+// Each change adds at least one (block, name) pair to the solution.
+pkg fn entry_changes(ws: Workspace) -> u64 {
+    ws.changes
 }
 
 pkg fn recycle(mut ws: Workspace, take live: Live) {
@@ -188,6 +197,7 @@ pkg fn solve_decoded(
     decoded: Operands,
     mut ws: Workspace,
 ) -> Result[Live, LiveError] {
+    ws.changes = 0
     let names = ir.names(b)
     let words = words_for(names)
     let n = list.len(b.blocks)
@@ -236,51 +246,62 @@ pkg fn solve_decoded(
     ir.fill(mut rows, out_cells, 0)
     ir.clear(mut ws.scratch.now)
     ir.fill(mut ws.scratch.now, words, 0)
+    ir.clear(mut ws.scratch.occupied)
+    ws.scratch.stride = 0
+    if words > 32 && n > 1 {
+        ws.scratch.stride = words_for(words)
+        ir.fill(mut ws.scratch.occupied, n * ws.scratch.stride, 0)
+    }
     ir.clear(mut ws.dirty)
     ir.fill(mut ws.dirty, n, 0)
-    predecode(b, decoded, words, ws.slot, mut live_in, mut ws.scratch, mut ws.dirty, mut ws.plan)
+    let ordered = predecode(
+        b,
+        decoded,
+        words,
+        ws.slot,
+        mut live_in,
+        mut ws.scratch,
+        mut ws.dirty,
+        mut ws.plan,
+    )
     if list.len(ws.plan.pred_pool) > 0 {
-        let mut active = false
-        for t in 0u64 .. n {
-            if ws.plan.blocks[t].has_gen {
-                for j in ws.plan.pred_off[t] .. ws.plan.pred_off[t + 1] {
-                    ws.dirty[ws.plan.pred_pool[j]] = int.U64_MAX
-                    active = true
-                }
+        schedule(ws.plan, ordered, mut ws.dirty, mut ws.pending, mut ws.scratch.uses)
+        let mut read = 0u64
+        let mut write = 0u64
+        let mut queued = n
+        while queued > 0 {
+            let block = ws.pending[read]
+            read += 1
+            if read == n {
+                read = 0
             }
-        }
-
-        let mut passes = 0u64
-        while active {
-            active = false
-            let mut changed = false
-            for r in 0u64 .. n {
-                let block = n - 1 - r
-                if ws.dirty[block] != int.U64_MAX {
-                    continue
-                }
-                ws.dirty[block] = 0
-                if eval_block(b, words, ws.plan, block, mut live_in, mut ws.scratch) {
-                    changed = true
-                    for j in ws.plan.pred_off[block] .. ws.plan.pred_off[block + 1] {
-                        let p = ws.plan.pred_pool[j]
-                        ws.dirty[p] = int.U64_MAX
-                        if p >= block {
-                            active = true
-                        }
+            queued -= 1
+            let active = ws.dirty[block] == DIRTY
+            ws.dirty[block] = DONE
+            if !active || !eval_block(b, words, ws.plan, block, mut live_in, mut ws.scratch) {
+                continue
+            }
+            ws.changes += 1
+            if ws.changes > limit {
+                return Error(NoFixpoint)
+            }
+            for j in ws.plan.pred_off[block] .. ws.plan.pred_off[block + 1] {
+                let p = ws.plan.pred_pool[j]
+                if ws.dirty[p] == DONE {
+                    ws.pending[write] = p
+                    write += 1
+                    if write == n {
+                        write = 0
                     }
+                    queued += 1
                 }
-            }
-            if changed {
-                passes += 1
-                if passes > limit {
-                    return Error(NoFixpoint)
-                }
+                ws.dirty[p] = DIRTY
             }
         }
     }
 
     if list.len(sites) > 0 {
+        ws.scratch.stride = 0
         record_sites(b, decoded, words, ws.plan, live_in, ws.slot, mut rows, mut ws.scratch)
         let mask = tail_mask(names, words)
         for i in 0u64 .. list.len(sites) {
@@ -301,9 +322,13 @@ pkg fn solve_decoded(
 
 type Scratch {
     now: List[u64],
-    succ: List[u64],
     uses: List[u64],
-    defs: List[u64]
+    defs: List[u64],
+    // Entry words only gain bits. Index each nonempty word once and visit only
+    // the words reached by a successor when merging a wide transfer.
+    stride: u64,
+    occupied: List[u64],
+    touched: List[u64],
 }
 
 type FailEdge {
@@ -334,6 +359,64 @@ type Plan {
     pred_pool: List[u64]
 }
 
+// Acyclic paths need one backward pass, regardless of block numbering.
+// Seed the ring in DFS postorder. A changed successor marks a pending
+// predecessor dirty, or puts it back in the ring if it has already run.
+const DONE: u64 = 0
+
+const CLEAN: u64 = 1
+
+const DIRTY: u64 = 2
+
+fn schedule(
+    plan: Plan,
+    ordered: bool,
+    mut state: List[u64],
+    mut pending: List[u64],
+    mut stack: List[u64],
+) {
+    let n = list.len(plan.blocks)
+    ir.clear(mut pending)
+    list.reserve(mut pending, n)
+    if ordered {
+        list.fill_slice(mut state, 0, n, CLEAN)
+        for i in 0u64 .. n {
+            list.push(mut pending, n - 1 - i)
+        }
+    } else {
+        list.fill_slice(mut state, 0, n, DONE)
+        ir.clear(mut stack)
+        for root in 0u64 .. n {
+            if state[root] != DONE {
+                continue
+            }
+            ir.push(mut stack, root)
+            while let Some(t) = ir.pop(mut stack) {
+                if t >= n {
+                    list.push(mut pending, t - n)
+                } else if state[t] == DONE {
+                    state[t] = CLEAN
+                    ir.push(mut stack, n + t)
+                    let bp = plan.blocks[t]
+                    for i in bp.succ_start .. bp.succ_end {
+                        ir.push(mut stack, plan.succ_pool[i])
+                    }
+                    for i in bp.fail_start .. bp.fail_end {
+                        ir.push(mut stack, plan.fail_pool[i].target)
+                    }
+                }
+            }
+        }
+    }
+    for t in 0u64 .. n {
+        if plan.blocks[t].has_gen {
+            for j in plan.pred_off[t] .. plan.pred_off[t + 1] {
+                state[plan.pred_pool[j]] = DIRTY
+            }
+        }
+    }
+}
+
 fn predecode(
     b: ir.Body,
     decoded: Operands,
@@ -343,7 +426,8 @@ fn predecode(
     mut s: Scratch,
     mut stamp: List[u64],
     mut plan: Plan,
-) {
+) -> bool {
+    let mut ordered = true
     let n = list.len(b.blocks)
     ir.clear(mut plan.blocks)
     ir.clear(mut plan.def_pool)
@@ -360,6 +444,7 @@ fn predecode(
 
     for block in 0u64 .. n {
         let block_base = block * words
+        let index_base = block * s.stride
         let def_start = list.len(plan.def_pool)
         let succ_start = list.len(plan.succ_pool)
         let fail_start = list.len(plan.fail_pool)
@@ -416,6 +501,9 @@ fn predecode(
                 let name = uses[u]
                 if !has(s.now, 0, name) {
                     put(mut live_in, block_base, name)
+                    if s.stride != 0 {
+                        put(mut s.occupied, index_base, name / 64)
+                    }
                     gen_any = true
                 }
             }
@@ -434,6 +522,9 @@ fn predecode(
             let name = s.uses[u]
             if !has(s.now, 0, name) {
                 put(mut live_in, block_base, name)
+                if s.stride != 0 {
+                    put(mut s.occupied, index_base, name / 64)
+                }
                 gen_any = true
             }
         }
@@ -443,10 +534,10 @@ fn predecode(
             s.now[plan.def_pool[j] / 64] = 0
         }
 
-        ir.clear(mut s.succ)
-        ir.successors(b, block, mut s.succ)
-        for j in 0u64 .. list.len(s.succ) {
-            let t = s.succ[j]
+        ir.clear(mut s.uses)
+        ir.successors(b, block, mut s.uses)
+        for j in 0u64 .. list.len(s.uses) {
+            let t = s.uses[j]
             if stamp[t] != succ_stamp {
                 stamp[t] = succ_stamp
                 list.push(mut plan.succ_pool, t)
@@ -487,16 +578,48 @@ fn predecode(
             let bp = plan.blocks[u]
             for j in bp.succ_start .. bp.succ_end {
                 let t = plan.succ_pool[j]
+                if t < u {
+                    ordered = false
+                }
                 let at = stamp[t]
                 plan.pred_pool[at] = u
                 stamp[t] = at + 1
             }
             for j in bp.fail_start .. bp.fail_end {
                 let t = plan.fail_pool[j].target
+                if t < u {
+                    ordered = false
+                }
                 let at = stamp[t]
                 plan.pred_pool[at] = u
                 stamp[t] = at + 1
             }
+        }
+    }
+    ordered
+}
+
+fn merge_entry(mut s: Scratch, live_in: List[u64], block: u64, words: u64, first: bool) {
+    let base = block * words
+    if s.stride == 0 {
+        if first {
+            copy_row(mut s.now, 0, live_in, base, words)
+        } else {
+            join(mut s.now, live_in, base, words)
+        }
+        return
+    }
+    let start = block * s.stride
+    for i in 0u64 .. s.stride {
+        let mut bits = s.occupied[start + i]
+        while bits != 0 {
+            let w = i * 64 + int.widen(int.trailing_zeros(bits))
+            bits = bits & (bits - 1)
+            let old = s.now[w]
+            if old == 0 {
+                ir.push(mut s.touched, w)
+            }
+            s.now[w] = old | live_in[base + w]
         }
     }
 }
@@ -511,7 +634,7 @@ fn seed_succs(
     mut s: Scratch,
 ) {
     let first_t = plan.succ_pool[s_start]
-    copy_row(mut s.now, 0, live_in, first_t * words, words)
+    merge_entry(mut s, live_in, first_t, words, true)
     let first_params = b.blocks[first_t].params
     for p in 0u64 .. int.widen(first_params.len) {
         cut(mut s.now, 0, ir.value_name(ir.param(b, first_t, p)))
@@ -520,7 +643,7 @@ fn seed_succs(
         let t = plan.succ_pool[j]
         let params = b.blocks[t].params
         if params.len == 0 {
-            join(mut s.now, live_in, t * words, words)
+            merge_entry(mut s, live_in, t, words, false)
         } else {
             // Preserve param bits already live from earlier successors without copying a row.
             ir.clear(mut s.defs)
@@ -530,7 +653,7 @@ fn seed_succs(
                     ir.push(mut s.defs, name)
                 }
             }
-            join(mut s.now, live_in, t * words, words)
+            merge_entry(mut s, live_in, t, words, false)
             for p in 0u64 .. int.widen(params.len) {
                 cut(mut s.now, 0, ir.value_name(ir.param(b, t, p)))
             }
@@ -551,38 +674,49 @@ fn eval_block(
 ) -> bool {
     let bp = plan.blocks[block]
     let mut cursor = bp.def_end - bp.def_start
+    let mut end = bp.fail_end
     if bp.succ_start < bp.succ_end {
         seed_succs(b, words, plan, bp.succ_start, bp.succ_end, live_in, mut s)
-        let f_len = bp.fail_end - bp.fail_start
-        for r in 0u64 .. f_len {
-            let fe = plan.fail_pool[bp.fail_end - 1 - r]
-            for j in fe.cut .. cursor {
-                cut(mut s.now, 0, plan.def_pool[bp.def_start + j])
-            }
-            cursor = fe.cut
-            join(mut s.now, live_in, fe.target * words, words)
-        }
     } else if bp.fail_start < bp.fail_end {
-        let last = plan.fail_pool[bp.fail_end - 1]
-        copy_row(mut s.now, 0, live_in, last.target * words, words)
+        end -= 1
+        let last = plan.fail_pool[end]
+        merge_entry(mut s, live_in, last.target, words, true)
         cursor = last.cut
-        let f_len = bp.fail_end - bp.fail_start
-        for r in 1u64 .. f_len {
-            let fe = plan.fail_pool[bp.fail_end - 1 - r]
-            for j in fe.cut .. cursor {
-                cut(mut s.now, 0, plan.def_pool[bp.def_start + j])
-            }
-            cursor = fe.cut
-            join(mut s.now, live_in, fe.target * words, words)
-        }
     } else {
         return false
+    }
+    while end > bp.fail_start {
+        end -= 1
+        let fe = plan.fail_pool[end]
+        for j in fe.cut .. cursor {
+            cut(mut s.now, 0, plan.def_pool[bp.def_start + j])
+        }
+        cursor = fe.cut
+        merge_entry(mut s, live_in, fe.target, words, false)
     }
     for j in 0u64 .. cursor {
         cut(mut s.now, 0, plan.def_pool[bp.def_start + j])
     }
     let base = block * words
     let mut changed = false
+    if s.stride != 0 {
+        let start = block * s.stride
+        for i in s.touched {
+            let bits = s.now[i]
+            s.now[i] = 0
+            let old = live_in[base + i]
+            let next = old | bits
+            if next != old {
+                live_in[base + i] = next
+                if old == 0 {
+                    put(mut s.occupied, start, i)
+                }
+                changed = true
+            }
+        }
+        ir.clear(mut s.touched)
+        return changed
+    }
     for i in 0u64 .. words {
         let old = live_in[base + i]
         let next = old | s.now[i]
