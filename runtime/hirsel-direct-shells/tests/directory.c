@@ -1844,7 +1844,24 @@ static uint8_t started(Word ctx, Word cfg, Word out) {
     return 0;
 }
 
-// The path is the text the grant names, here through a link.
+static uint8_t read_root_moved(Word ctx, Word cfg, Word out) {
+    (void)out;
+    Word dir = hirsel_core_entry_grant(cfg, 0, 0);
+    root_is(ctx, dir);
+    assert(!rename("../root", "../moved"));
+    // The root is resolved once at start and does not change if moved afterwards.
+    root_is(ctx, dir);
+    return 0;
+}
+
+static uint8_t read_root_single(Word ctx, Word cfg, Word out) {
+    (void)out;
+    root_is(ctx, hirsel_core_entry_grant(cfg, 0, 0));
+    return 0;
+}
+
+// The path is the text the grant names for absolute grants, and the physical path resolved
+// once at start from the open descriptor for relative grants.
 static void launch_read_root(void) {
     char tmp[] = "read-root-XXXXXX";
     assert(mkdtemp(tmp) && !chdir(tmp) && !mkdir("root", 0700) && !mkdir("root/a", 0700) && !symlink(".", "link"));
@@ -1863,9 +1880,67 @@ static void launch_read_root(void) {
 #undef VIEW
     Word input[40] = {1048576, [3] = (Word)dirs, [4] = 4, [7] = (Word)params, [8] = 4};
     assert(!hirsel_core_os_run(input, 0, read_root));
-    assert(!unlink("root/f") && !rmdir("root/a") && !rmdir("root") && !unlink("link") && !chdir("..") && !rmdir(tmp));
-    // Each would open, or could name a second spelling of the same directory.
-    static const char *const refused[] = {".", "/tmp/", "//tmp", "/tmp/.", "/tmp/../tmp"};
+    assert(!unlink("root/f"));
+
+    // Relative grants resolve the real physical path from the open fd, ignoring PWD and symlinks.
+    assert(realpath("root", granted) && strlen(granted) < 4000);
+    assert(!symlink("root", "to-root"));
+    int base = open(".", O_RDONLY | O_DIRECTORY);
+    assert(base >= 0);
+    // Relative through symlink parent: link/root -> physical .../root.
+    {
+        char rel_rw[] = "\0view:rw:discover_cwd,read_root:link/root";
+        char rel_ro[] = "\0view:ro:read_root:link/root";
+        Word rdirs[] = {(Word)rel_rw, sizeof(rel_rw) - 1, (Word)rel_ro, sizeof(rel_ro) - 1,
+                        (Word)"root", 4, (Word)"\0view:rw:discover_cwd:root", 26};
+        Word rinput[40] = {1048576, [3] = (Word)rdirs, [4] = 4, [7] = (Word)params, [8] = 4};
+        assert(!hirsel_core_os_run(rinput, 0, read_root));
+        assert(!unlink("root/f"));
+    }
+    // Relative `.` entered through a symlink with a stale PWD -> physical .../root, even if moved.
+    assert(!chdir("to-root") && !setenv("PWD", "/nonexistent/wrong-pwd", 1));
+    {
+        char dot_rw[] = "\0view:rw:discover_cwd,read_root:.";
+        char dot_ro[] = "\0view:ro:read_root:.";
+        Word ddirs[] = {(Word)dot_rw, sizeof(dot_rw) - 1, (Word)dot_ro, sizeof(dot_ro) - 1,
+                        (Word)".", 1, (Word)"\0view:rw:discover_cwd:.", 23};
+        Word dinput[40] = {1048576, [3] = (Word)ddirs, [4] = 4, [7] = (Word)params, [8] = 4};
+        assert(!hirsel_core_os_run(dinput, 0, read_root));
+        assert(!unlink("f"));
+        Word one[] = {0, 0}, at[] = {(Word)dot_rw, sizeof(dot_rw) - 1};
+        Word minput[40] = {1048576, [3] = (Word)at, [4] = 1, [7] = (Word)one, [8] = 1};
+        assert(!hirsel_core_os_run(minput, 0, read_root_moved));
+    }
+    assert(!fchdir(base) && !rename("moved", "root") && !unlink("to-root"));
+    // Writable missing relative dir is created on pass 2 and resolves its physical path.
+    {
+        char fresh[] = "\0view:rw:read_root:created";
+        Word one[] = {0, 0}, at[] = {(Word)fresh, sizeof(fresh) - 1};
+        Word cinput[40] = {1048576, [3] = (Word)at, [4] = 1, [7] = (Word)one, [8] = 1};
+        assert(realpath(".", granted) && strlen(granted) < 4000);
+        strcat(granted, "/created");
+        assert(!hirsel_core_os_run(cinput, 0, read_root_single));
+        assert(!rmdir("created"));
+    }
+#ifndef __APPLE__
+    // Non-UTF-8 directory path on Linux is preserved verbatim at the host_io layer.
+    {
+        const char bad[] = "bad-\xff\xfe";
+        assert(!mkdir(bad, 0700));
+        assert(realpath(".", granted) && strlen(granted) < 4000);
+        strcat(granted, "/");
+        strcat(granted, bad);
+        char slot[64] = "\0view:ro:read_root:";
+        memcpy(slot + 19, bad, sizeof(bad) - 1);
+        Word one[] = {0, 0}, at[] = {(Word)slot, 19 + sizeof(bad) - 1};
+        Word binput[40] = {1048576, [3] = (Word)at, [4] = 1, [7] = (Word)one, [8] = 1};
+        assert(!hirsel_core_os_run(binput, 0, read_root_single));
+        assert(!rmdir(bad));
+    }
+#endif
+    assert(!close(base) && !rmdir("root/a") && !rmdir("root") && !unlink("link") && !chdir("..") && !rmdir(tmp));
+    // Non-plain absolute paths could name a second spelling of the same directory.
+    static const char *const refused[] = {"/tmp/", "//tmp", "/tmp/.", "/tmp/../tmp"};
     for (unsigned i = 0; i <= sizeof refused / sizeof *refused; ++i) {
         const char *path = i ? refused[i - 1] : "/";
         char slot[64] = "\0view:ro:read_root:";

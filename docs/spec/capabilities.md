@@ -168,12 +168,17 @@ A plain `Dir` grant holds `DiscoverCwd` and no other extra right. With it,
 directory, and answers `Denied` when it lies outside. `host.read_only` removes the
 right. A read-only grant holds it only when a `DirView` lists it. A served directory answers `Denied`.
 
-A view with `ReadRoot` lets `dir.root` read the absolute path it was granted by, so that one
-program serves several installations. Its path must be absolute and spelled one way: without
-`.`, `..`, `//` or a trailing `/`. The path `/` itself is allowed. The launcher opens the same
-text that the program reads.
-`--rebind-dir` changes both. No other directory grant has the right, and nothing opened below
-the view gets it. `dir.restrict` keeps it only when listed.
+A view with `ReadRoot` lets `dir.root` read the absolute path of the granted directory, so that
+one program serves several installations or learns the real directory behind a relative grant
+such as `.`. An absolute path must be spelled one way: without `.`, `..`, `//` or a trailing
+`/` (`/` itself is allowed), and `dir.root` returns that text as written. For a relative grant,
+the launcher resolves the real physical path once at start from the open directory descriptor
+(not from the grant text or `PWD`), and `dir.root` returns that path; it reflects the path at
+start and can go stale if the directory is moved afterwards. A non-UTF-8 resolved path is never
+altered: `dir.root` fails with `Other(22)`. `--rebind-dir` changes the grant and the path
+`dir.root` returns. No other directory grant has the right, nothing opened below the view gets
+it, and a served directory or an ordinary test directory answers `Denied`. `dir.restrict` keeps
+it only when listed.
 
 A view with `ReadPosixMetadata` lets `dir.posix_metadata` and
 `dir.posix_metadata_raw` read an entry's owner, group, device, inode, permission bits and the time its

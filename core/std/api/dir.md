@@ -49,7 +49,7 @@ one directory keep separate rights, even across a rename.
 | `dir.read_link(d, name, mut out)` | `host.ReadLinkData` | Appends the entire target and returns its byte count. Insufficient room gives `NoSpace` and leaves `out` unchanged. |
 | `dir.create_executable(d, name)` | `host.CreateExecutable` | A new write-only file with mode 0777 less the process umask. Its owner execute bit is verified on the descriptor. |
 | `dir.create_link(d, name, target)` | `host.CreateLink` | A new symbolic link containing the supplied bytes. |
-| `dir.root(d)` | `host.ReadRoot` | The absolute path that granted `d`, as written. |
+| `dir.root(d)` | `host.ReadRoot` | The absolute path of `d`: the grant text for an absolute grant, or the physical path resolved from the open descriptor at start for a relative grant. |
 | `dir.posix_metadata(d, path)` | `host.ReadPosixMetadata` | A `PosixMetadata` for the entry at a `String` path below `d`. |
 | `dir.posix_metadata_raw(d, path)` | `host.ReadPosixMetadata` | The same metadata at a `RawPath` below `d`. |
 | `dir.effective_uid(d)` | `host.ReadEffectiveUid` | The process's effective user ID as a `u32`, to compare with an entry's `uid`. |
@@ -77,12 +77,17 @@ program declares `Dir("/")`, which grants the whole filesystem and is
 [marked in its policy](../../../docs/spec/cli.md#embedded-policy). The call needs the
 launcher's registry, so a build refuses it beside an `Exec` or `InstalledDir` grant.
 
-`dir.root` gives the text of the grant: the path in the manifest, or the one that
-`--rebind-dir` put in its place. If a symbolic link is part of that path, it names the
-link and not its target. The last part can't be a link, because a launch refuses such a
-grant. Only a [`DirView`](../../../docs/spec/capabilities.md) that lists `ReadRoot` has the
-right. `Denied` answers a call on any other directory, on one opened below it and in a test. The text gives no access: a program still opens everything
-through `d`.
+`dir.root` gives the absolute path of `d`. For a grant written as an absolute path (in the
+manifest or via `--rebind-dir`), it returns that text as written; symbolic links earlier in the
+path stay as written, while a final symbolic link is refused at launch. For a relative grant
+such as `.`, the launcher resolves the real physical path once at start from the open directory
+descriptor (not from the grant text or `PWD`), so it reflects the path at start and can go
+stale if the directory is moved. A non-UTF-8 resolved path is never modified silently;
+`dir.root` returns `Other(22)` (`host.root` returns the raw bytes). Only a
+[`DirView`](../../../docs/spec/capabilities.md) or `InstalledDirView` that lists `ReadRoot`
+has the right. `Denied` answers a call on any other directory, on one opened below it, on a
+served directory, or on an ordinary test directory. The path gives no access: a program still
+opens everything through `d`.
 
 `PosixMetadata` holds `kind`, `size`, `modified_ns`, `changed_ns`, `uid`, `mode`, `inode`,
 `dev` and `gid` from one look at the entry. The pair `(dev, inode)` identifies the file

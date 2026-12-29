@@ -84,8 +84,11 @@ reasons are `permission denied`, `not a directory` and `cannot be opened`. A
 not started: socket directory grant `LABEL` (PATH): directory does not exist
 ```
 
-A `view:` slot that lists `read_root` needs an absolute path in UTF-8 without an empty, `.` or
-`..` part, or the start is refused with that reason. The shell copies that path into the directory's record.
+A `view:` slot that lists `read_root` accepts either a relative path or an absolute path in
+UTF-8 without an empty, `.` or `..` part; an invalid absolute path refuses the start with that
+reason. For an absolute path the shell copies the grant text into the directory's record; for a
+relative path it resolves the real physical path once at start from the opened descriptor (via
+`/proc/self/fd/N` on Linux or `F_GETPATH` on Darwin) and stores those raw bytes.
 `hirsel_core_dir_root_io` marks support for `hirsel_core_host_io(ctx, 209, dir, operand, 0,
 site)`. The operand is a destination and its room in bytes. Success returns the path's length
 in `value` and writes it only when it fits. A directory without the right gives error 2, as
