@@ -235,6 +235,15 @@ fn framed_access(rn: u8) -> bool {
     rn == aarch64.SP || rn == aarch64.FAR
 }
 
+fn framed_vector(o: machine.Op) -> bool {
+    if let machine.MovePack(dst: machine.Slot(_), ..)
+        | machine.MovePack(src: machine.Slot(_), ..) = o {
+        true
+    } else {
+        false
+    }
+}
+
 fn arm_cost(p: direct_aarch64.Plan) -> Cost {
     let mut n = no_cost()
     for b in p.blocks {
@@ -1247,8 +1256,7 @@ const MASKED: String =
     #|}
     #|
 
-// A call destroys every vector register, so a constant vector carried across one is read from
-// the frame in each round of any loop inside. No vector here outlasts a call.
+// A call destroys every vector register. No vector here outlasts one.
 @test
 fn a_loop_without_calls_keeps_its_constant_vectors_in_registers() {
     let bodies = cost_bodies(MASKED)
@@ -1261,8 +1269,7 @@ fn a_loop_without_calls_keeps_its_constant_vectors_in_registers() {
     }
     for block in p.blocks {
         for op in block.ops {
-            if let machine.MovePack(dst: machine.Slot(_), ..)
-                | machine.MovePack(src: machine.Slot(_), ..) = op {
+            if framed_vector(op) {
                 fail("x86-64 keeps a vector in the frame")
             }
         }
@@ -1272,6 +1279,98 @@ fn a_loop_without_calls_keeps_its_constant_vectors_in_registers() {
         for op in block.ops {
             if let direct_aarch64.Quad(rn: rn, ..) = op && framed_access(rn) {
                 fail("aarch64 keeps a vector in the frame")
+            }
+        }
+    }
+}
+
+fn calls_out(ops: List[machine.Op]) -> bool {
+    for o in ops {
+        if let machine.Call(..) = o {
+            return true
+        }
+    }
+    false
+}
+
+fn arm_calls_out(ops: List[direct_aarch64.Op]) -> bool {
+    for o in ops {
+        if let direct_aarch64.Call(..) = o {
+            return true
+        }
+    }
+    false
+}
+
+const RARE_CALL: String =
+    #|fn mixed(rounds: u64, seed: u64) -> u64 {
+    #|    let a: Simd[u8, 16] = simd.splat(int.truncate(seed))
+    #|    let b: Simd[u8, 16] = simd.splat(int.truncate(seed >> 8))
+    #|    let mut x: Simd[u8, 16] = simd.splat(int.truncate(seed >> 16))
+    #|    let mut total = 0u64
+    #|    for i in 0u64 .. rounds {
+    #|        x = simd.wrapping_add(simd.wrapping_add(x ^ a, b), x & a)
+    #|        if i & 1023 == 1023 {
+    #|            total = kept(total, i)
+    #|        }
+    #|    }
+    #|    total + simd.bitmask(x ^ b)
+    #|}
+    #|fn kept(total: u64, more: u64) -> u64 {
+    #|    if more == 0 { return total }
+    #|    kept(total + (more & 1), more >> 1)
+    #|}
+    #|
+
+// The call destroys every vector register, but one round in 1024 makes it: only its block may
+// store the vectors live across it and load them back, and it must do both for each of them.
+@test
+fn a_rare_call_alone_saves_the_vectors_of_its_loop() {
+    let bodies = cost_bodies(RARE_CALL)
+    let mut work = lower.no_passes()
+    let Ok(Some(take b)) = lower.compiled_body(bodies[0], mut work, still_clock) else {
+        fail("no whole vectors in \(RARE_CALL)")
+    }
+    let Ok((take p, _, _)) = direct.native_selection(b) else {
+        fail("x86 selection refused \(RARE_CALL)")
+    }
+    assert(direct_check.native_plan(b, p) == Ok(()))
+    for i in 0u64 .. list.len(p.blocks) {
+        let ops = view p.blocks[i].ops
+        let calls = calls_out(ops)
+        for j in 0u64 .. list.len(ops) {
+            if !framed_vector(ops[j]) {
+                continue
+            }
+            if !calls {
+                fail("x86-64 keeps a vector in the frame between calls")
+            }
+            let mut lost = clone(p)
+            let _ = list.remove(mut lost.blocks[i].ops, j)
+            if direct_check.native_plan(b, lost) == Ok(()) {
+                fail("the x86-64 check passed a call that loses a vector")
+            }
+        }
+    }
+    let (arm, _) = result.unwrap(direct_aarch64.selection(clone(b)))
+    assert(direct_check.arm_plan(b, arm) == Ok(()))
+    for i in 0u64 .. list.len(arm.blocks) {
+        let ops = view arm.blocks[i].ops
+        let calls = arm_calls_out(ops)
+        for j in 0u64 .. list.len(ops) {
+            let direct_aarch64.Quad(rn: rn, ..) = ops[j] else {
+                continue
+            }
+            if !framed_access(rn) {
+                continue
+            }
+            if !calls {
+                fail("aarch64 keeps a vector in the frame between calls")
+            }
+            let mut lost = clone(arm)
+            let _ = list.remove(mut lost.blocks[i].ops, j)
+            if direct_check.arm_plan(b, lost) == Ok(()) {
+                fail("the aarch64 check passed a call that loses a vector")
             }
         }
     }
