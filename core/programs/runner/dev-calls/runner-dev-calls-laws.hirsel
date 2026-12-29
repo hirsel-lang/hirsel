@@ -129,8 +129,7 @@ fn ring_keeps_the_newest_calls_within_its_count_and_byte_bounds() {
     assert(outcome(ring, Seq(2), true) == "evicted_call")
     assert(outcome(ring, Seq(6), true) == "unknown_call")
     assert(outcome(ring, Seq(3), false) == "accepted")
-    // Byte bound: each call below costs 58 fixed + 1 + 5 + 100 + 0 = 164 bytes, so a
-    // 400-byte ring holds two of them and never exceeds 400.
+    // Two 188-byte calls fit.
     let mut sized = ring_of(100, 400)
     let args = filled(100, 7u8)
     for i in 1u64 .. 5u64 {
@@ -138,11 +137,13 @@ fn ring_keeps_the_newest_calls_within_its_count_and_byte_bounds() {
         assert(retained_bytes(sized) <= 400)
     }
     assert(list.len(sized.calls) == 2 && sized.calls[0].seq == 3)
-    // The newest call stays even when it alone exceeds the byte bound.
+    // The newest call's metadata still fits.
     let mut tight = ring_of(4, 100)
     let _ = record(mut tight, Query, "q", "local", 1, true, b"", b"")
     let _ = record(mut tight, Query, "q", "local", 2, true, args, b"")
     assert(list.len(tight.calls) == 1 && tight.calls[0].seq == 2)
+    assert(option.is_none(tight.calls[0].args) && retained_bytes(tight) <= 100)
+    assert(outcome(result.unwrap(decode(encode(tight))), Last, true) == "not_captured")
     // Arguments beyond VALUE_LIMIT are listed but not kept.
     let mut big = ring_of(4, MAX_RING_BYTES)
     let huge = filled(VALUE_LIMIT + 1, 1u8)
@@ -151,6 +152,152 @@ fn ring_keeps_the_newest_calls_within_its_count_and_byte_bounds() {
     let r = receipt_for(big, 1)
     record_receipt(mut big, r)
     assert(outcome(big, Seq(1), false) == "not_captured")
+}
+
+fn check_ring_bounds(ring: Ring) {
+    let raw = encode(ring)
+    assert(list.len(raw) <= MAX_FILE_BYTES && list.len(raw) <= HEADER_BYTES + ring.byte_limit)
+    assert(list.len(raw) == HEADER_BYTES + retained_bytes(ring))
+    assert(encode(result.unwrap(decode(clone(raw)))) == raw)
+}
+
+@test
+fn whole_calls_and_receipts_fit_even_at_the_last_byte() {
+    for limit in [1u64, 87u64, 88u64, 149u64, 150u64, 211u64, 212u64, 274u64] {
+        let mut ring = ring_of(1, limit)
+        let seq = record(mut ring, Query, "q", "local", 1, true, b"", b"")
+        check_ring_bounds(ring)
+        if limit < 88 {
+            assert(list.is_empty(ring.calls) && ring.next_seq == 2)
+            assert(outcome(ring, Last, false) == "evicted_call")
+            continue
+        }
+        let receipt = receipt_for(ring, seq)
+        for count in 1u64 .. 6u64 {
+            record_receipt(mut ring, receipt)
+            check_ring_bounds(ring)
+            if 88 + 62 * count > limit {
+                assert(list.is_empty(ring.calls) && list.is_empty(ring.receipts))
+                assert(outcome(ring, Seq(seq), true) == "evicted_call")
+                assert(outcome(ring, Last, true) == "evicted_call")
+            } else if count == 1 {
+                assert(outcome(ring, Last, false) == "accepted")
+            } else {
+                assert(outcome(ring, Last, false) == "ambiguous_receipt")
+            }
+        }
+    }
+}
+
+@test
+fn interleaved_claims_survive_multi_call_eviction_in_order() {
+    let mut ring = ring_of(5, 750)
+    for i in 1u64 .. 6u64 {
+        let _ = record(mut ring, Query, "q", "local", i, true, b"", b"")
+    }
+    for seq in [5u64, 2u64, 4u64, 1u64, 5u64] {
+        let r = receipt_for(ring, seq)
+        record_receipt(mut ring, r)
+    }
+    let _ = record(mut ring, Query, "q", "local", 6, true, filled(300, 1u8), b"")
+    check_ring_bounds(ring)
+    assert(list.len(ring.calls) == 3 && ring.calls[0].seq == 4)
+    assert(
+        list.len(ring.receipts) == 3
+            && ring.receipts[0].call == 5
+            && ring.receipts[1].call == 4
+            && ring.receipts[2].call == 5,
+    )
+    assert(outcome(ring, Seq(4), false) == "accepted")
+    assert(outcome(ring, Seq(5), true) == "ambiguous_receipt")
+    assert(outcome(ring, Last, true) == "no_receipt")
+    let json = calls_json(ring)
+    assert(string.contains(json, "\"receipts\":1},{\"seq\":5,"))
+    assert(string.contains(json, "\"receipts\":2},{\"seq\":6,"))
+    assert(string.contains(json, "\"receipts\":0}]}"))
+}
+
+@test
+fn replay_distinguishes_uncaptured_values_from_empty_and_failed_returns() {
+    for size in [0u64, VALUE_LIMIT, VALUE_LIMIT + 1] {
+        let mut ring = ring_of(2, MAX_RING_BYTES)
+        let value = filled(size, 3u8)
+        let seq = record(mut ring, Query, "q", "local", 1, true, b"q", value)
+        let r = receipt_for(ring, seq)
+        if size <= VALUE_LIMIT {
+            record_receipt(mut ring, r)
+        }
+        let back = result.unwrap(decode(encode(ring)))
+        assert(back.calls[0].returned && string.contains(calls_json(back), "\"returned\":true"))
+        for latest in [false, true] {
+            if size > VALUE_LIMIT {
+                assert(outcome(back, Last, latest) == "not_captured")
+                assert(list.is_empty(back.calls[0].result))
+            } else {
+                assert(outcome(back, Last, latest) == "accepted" && back.calls[0].result == value)
+            }
+        }
+    }
+}
+
+@test
+fn text_keeps_one_line_per_call_for_every_ascii_control() {
+    let mut raw: Bytes = list.new()
+    for i in 0u8 .. 32u8 {
+        list.push(mut raw, i)
+    }
+    list.push(mut raw, 127u8)
+    let controls = result.unwrap(string.from_utf8(take raw))
+    let mut ring = ring_of(4, 2048)
+    let _ = record_detail(mut ring, Query, "é\(controls)", controls, 3, true, controls, 0, b"", b"")
+    let text = calls_text(ring)
+    let escaped =
+        "\\x00\\x01\\x02\\x03\\x04\\x05\\x06\\x07\\x08\\x09\\x0a\\x0b\\x0c\\x0d\\x0e\\x0f\\x10\\x11\\x12\\x13\\x14\\x15\\x16\\x17\\x18\\x19\\x1a\\x1b\\x1c\\x1d\\x1e\\x1f\\x7f"
+    assert(
+        text
+            == "calls session=7 lineage=1 history=on retained=1 capacity=4\n#1 query é\(escaped) caller=\(escaped) head=3 \(escaped) duration_ms=0 state=kept\n",
+    )
+}
+
+@test
+fn decode_rejects_impossible_counts_within_a_small_allocation_bound() {
+    let mut ring = ring_of(MAX_CAPACITY, MAX_RING_BYTES)
+    let _ = record(mut ring, Query, "q", "local", 1, true, b"", b"")
+    for field in [72u64, 80u64] {
+        let mut raw = encode(ring)
+        let count = if field == 72 {
+            MAX_CAPACITY
+        } else {
+            MAX_RING_BYTES / RECEIPT_FIXED
+        }
+        list.set_word_le(mut raw, field, count)
+        let decoded = bound bytes 16384u64 {
+            decode(clone(raw))
+        }
+        let Ok(Error(problem)) = decoded else {
+            fail("impossible count allocated its declared capacity or decoded")
+        }
+        assert(problem.code == "invalid_ring")
+    }
+}
+
+@test
+fn receipts_must_name_a_retained_call_even_inside_the_sequence_range() {
+    let mut ring = two_calls()
+    ring.next_seq = 6
+    ring.calls[1].seq = 4
+    ring.receipts[1].call = 4
+    let valid = result.unwrap(decode(encode(ring)))
+    assert(outcome(valid, Seq(4), false) == "accepted")
+    for seq in [0u64, 2u64, 3u64, 5u64, 6u64] {
+        let mut orphan = receipt_for(valid, 1)
+        orphan.call = seq
+        record_receipt(mut ring, orphan)
+        assert(encode(ring) == encode(valid))
+        let mut bad = clone(valid)
+        bad.receipts[0].call = seq
+        assert(code_of(decode(encode(bad))) == "invalid_ring")
+    }
 }
 
 @test
