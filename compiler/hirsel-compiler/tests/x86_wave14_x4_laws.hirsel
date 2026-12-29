@@ -170,3 +170,125 @@ fn x86_wave14_x4_laws_respect_shared_default_non_const_edge_and_live_flags() {
         }
     }
 }
+
+fn prefetch_plan(ops: List[machine.Op]) -> machine.Plan {
+    machine.Plan(
+        sites: [],
+        blocks: [
+            machine.MBlock(kind: machine.Entry, ops: [machine.Jump(to: 1)]),
+            machine.MBlock(kind: machine.Body(block: 0), ops: clone(ops)),
+        ],
+        body: [1],
+        params: [],
+        homes: [],
+        frame: 0,
+        status: 0,
+    )
+}
+
+@test
+fn x86_wave14_x4_laws_fold_address_into_prefetch_across_sib_disp_and_rex_forms() {
+    let cases: List[(u8, machine.Sum)] = [
+        // Scale 8 B-tree shape with low registers (must omit redundant 0x40 REX).
+        (machine.RAX, machine.Sum(base: machine.RDI, index: machine.RSI, shift: 3, offset: 0)),
+        // Positive disp32 (+320) with low registers (no 0x40 REX).
+        (machine.RCX, machine.Sum(base: machine.RDI, index: machine.RSI, shift: 3, offset: 320)),
+        // In-place r == index (safe when r is dead after Prefetch).
+        (machine.RSI, machine.Sum(base: machine.RDI, index: machine.RSI, shift: 3, offset: 0)),
+        // Extended base/index registers (r12, r13, r14, r15) with 0, +320, and -16 displacements.
+        (machine.R8, machine.Sum(base: machine.R12, index: machine.R13, shift: 3, offset: 0)),
+        (machine.R9, machine.Sum(base: machine.R13, index: machine.R14, shift: 2, offset: 0)),
+        (machine.R10, machine.Sum(base: machine.R14, index: machine.R15, shift: 3, offset: 320)),
+        (machine.R11, machine.Sum(base: machine.R12, index: machine.NO_REG, shift: 0, offset: 0)),
+        (machine.RAX, machine.Sum(base: machine.RBP, index: machine.NO_REG, shift: 0, offset: 0)),
+        (machine.RAX, machine.Sum(base: machine.RAX, index: machine.NO_REG, shift: 0, offset: 32)),
+        (machine.R8, machine.Sum(base: machine.R13, index: machine.R12, shift: 1, offset: -16)),
+        (machine.RAX, machine.Sum(base: machine.NO_REG, index: machine.RSI, shift: 3, offset: 64)),
+    ]
+    for (r, x) in cases {
+        let p = prefetch_plan([
+            machine.Address(dst: r, at: x),
+            machine.Term,
+            machine.Prefetch(addr: r),
+            machine.Imm(dst: r, bits: 0),
+            machine.Imm(dst: machine.RAX, bits: 0),
+            machine.Imm(dst: machine.RDX, bits: 0),
+            machine.Ret,
+        ])
+        let Ok(Some((code, end))) = x86_64.scalar_operand_for_test(p, 1, 0, true) else {
+            assert(false, "expected folded prefetch")
+            continue
+        }
+        assert(end == 3)
+        // Must decode as a single valid 0x0F18 instruction under direct_check.
+        let insns = result.unwrap(direct_check.decode(code))
+        assert(list.len(insns) == 1)
+        assert(insns[0].opcode == 0x0F18)
+        assert(insns[0].len == list.len(code))
+        // No redundant 0x40 REX prefix on low registers.
+        if (x.base == machine.NO_REG || x.base < 8) && (x.index == machine.NO_REG || x.index < 8) {
+            assert(code[0] == 0x0F)
+        }
+    }
+}
+
+@test
+fn x86_wave14_x4_laws_refuse_prefetch_fusion_for_live_clobbered_or_invalid_sums() {
+    // 1. Live address register after Prefetch must keep lea.
+    let live = prefetch_plan([
+        machine.Address(
+            dst: machine.RAX,
+            at: machine.Sum(base: machine.RDI, index: machine.RSI, shift: 3, offset: 0),
+        ),
+        machine.Prefetch(addr: machine.RAX),
+        machine.Imm(dst: machine.RDX, bits: 0),
+        machine.Ret,
+    ])
+    assert(x86_64.scalar_operand_for_test(live, 1, 0, true) == Ok(None))
+
+    // 2. Intervening clobber between Address and Prefetch must not fuse.
+    let clobbered = prefetch_plan([
+        machine.Address(
+            dst: machine.RCX,
+            at: machine.Sum(base: machine.RDI, index: machine.RSI, shift: 3, offset: 0),
+        ),
+        machine.ArithImm(op: machine.Add, dst: machine.RDI, imm: 8),
+        machine.Prefetch(addr: machine.RCX),
+        machine.Imm(dst: machine.RAX, bits: 0),
+        machine.Imm(dst: machine.RDX, bits: 0),
+        machine.Ret,
+    ])
+    assert(x86_64.scalar_operand_for_test(clobbered, 1, 0, true) == Ok(None))
+
+    // 3. Mismatched prefetch register must not fuse.
+    let mismatch = prefetch_plan([
+        machine.Address(
+            dst: machine.RCX,
+            at: machine.Sum(base: machine.RDI, index: machine.RSI, shift: 3, offset: 0),
+        ),
+        machine.Prefetch(addr: machine.RDX),
+        machine.Imm(dst: machine.RAX, bits: 0),
+        machine.Imm(dst: machine.RDX, bits: 0),
+        machine.Ret,
+    ])
+    assert(x86_64.scalar_operand_for_test(mismatch, 1, 0, true) == Ok(None))
+
+    // 4. Invalid / RIP-relative / RSP-index / out-of-range shift sums must decline cleanly.
+    let bad_sums: List[
+        machine.Sum,
+    ] = [
+        machine.Sum(base: machine.NO_REG, index: machine.NO_REG, shift: 0, offset: 16),
+        machine.Sum(base: machine.RDI, index: machine.RSP, shift: 0, offset: 0),
+        machine.Sum(base: machine.RDI, index: machine.RSI, shift: 4, offset: 0),
+    ]
+    for bad in bad_sums {
+        let p = prefetch_plan([
+            machine.Address(dst: machine.RCX, at: bad),
+            machine.Prefetch(addr: machine.RCX),
+            machine.Imm(dst: machine.RAX, bits: 0),
+            machine.Imm(dst: machine.RDX, bits: 0),
+            machine.Ret,
+        ])
+        assert(x86_64.scalar_operand_for_test(p, 1, 0, true) == Ok(None))
+    }
+}
