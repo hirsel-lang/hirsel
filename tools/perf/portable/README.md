@@ -168,6 +168,7 @@ Workloads outside the catalog, such as your own, stay in `results/`.
 | [`sqlite-engine-read`](workloads/sqlite-engine-read/README.md) | Read-only SQLite queries against SQLite 3.54.1 with separate timings for fresh and reused statements over 100,000 rows |
 | [`clickbench`](workloads/clickbench/README.md) | Ten ClickBench queries over one Parquet file with `hirsel.ai/parquet`, against DuckDB on one thread |
 | [`orderbook`](workloads/orderbook/README.md) | Matching ten million orders by price and time, as a stream and one at a time, against C++ |
+| [`http-router-match`](workloads/http-router-match/README.md) | Build HTTP route tables and dispatch method and path pairs with decoded captures against matchit 0.9.2. |
 | [`http1-head-parse`](workloads/http1-head-parse/README.md) | Request and response heads, pipelines, partial feeds and rejections against httparse 1.10.1. |
 | [`semver-req-resolve`](workloads/semver-req-resolve/README.md) | Strict SemVer parsing, sorting and package resolution against dtolnay/semver 1.0.28. |
 | [`shared-table`](workloads/shared-table/README.md) | Reading and updating one live table from one, two, four and eight cores, against Rust |
