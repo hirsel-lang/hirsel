@@ -2543,62 +2543,100 @@ fn settled_lengths(mut b: ir.Body, f: PrFlow, mut notes: Option[Asker]) -> bool 
     changed
 }
 
-// Walk back to the initializing store on every path, including subsequent turns
-// of the read's own block. The fill writes only through the element pointer.
-fn filled_length_kept(
+// Every path to the read, including the next turn of its own block, must
+// establish the same length. The slow reserve path appends to the old length.
+fn filled_length(
     b: ir.Body,
     f: PrFlow,
     s: Sums,
+    defs: List[u64],
     t: u64,
     read: u64,
-    store: u64,
     length: HeldWord,
-) -> bool {
+    reserve: bool,
+) -> Option[u64] {
     let mut held: List[HeldWord] = [length]
     let mut pending: List[(u64, u64)] = [(t, read)]
     let mut seen: List[u64] = []
+    let mut answer: Option[u64] = None
     while let Some((block, end)) = list.pop(mut pending) {
         let r = b.blocks[block].insts
         let mut i = end
+        let mut found: Option[u64] = None
         while i > int.widen(r.start) {
             i -= 1
-            if i == store {
-                break
+            if let ir.Store(address: a, value: v) = b.insts[i] {
+                if mask_field(b, a, 1) == Some(length.root) {
+                    found = bits_made(b, defs, ir.value_name(v))
+                    if found == None {
+                        let ir.Binary(
+                            op: ir.Add,
+                            ty: ir.I64 | ir.U64,
+                            left: x,
+                            right: y,
+                            ..,
+                        ) = mask_inst(b, defs, v)? else {
+                            return None
+                        }
+                        let old = bits_made(b, defs, ir.value_name(x))?
+                        let n = bits_made(b, defs, ir.value_name(y))?
+                        found = Some(int.checked_add(old, n)?)
+                    }
+                    break
+                }
             }
             if let ir.Call(call: c) = b.insts[i] {
                 let row = b.calls[int.widen(c.id)]
-                if let ir.Runtime(
-                    name,
-                ) = row.callee && ir.spelled(b, name, "fill_bytes") && row.args.len == 3 {
-                    if let ir.ByValue(
-                        ptr,
-                    ) = b.args[int.widen(row.args.start)] && s.element[ir.value_name(ptr)] {
-                        continue
+                if let ir.Runtime(name) = row.callee {
+                    if ir.spelled(b, name, "list_reserve")
+                        && row.args.len == 6
+                        && pk_arg(b, row, 0) == length.root {
+                        if !reserve {
+                            return None
+                        }
+                        let ir.ByValue(count) = b.args[int.widen(row.args.start) + 2] else {
+                            return None
+                        }
+                        let n = bits_made(b, defs, ir.value_name(count))?
+                        let old = filled_length(b, f, s, defs, block, i, length, false)?
+                        found = Some(int.checked_add(old, n)?)
+                        break
+                    }
+                    if ir.spelled(b, name, "fill_bytes") && row.args.len == 3 {
+                        if let ir.ByValue(
+                            ptr,
+                        ) = b.args[int.widen(row.args.start)] && s.element[ir.value_name(ptr)] {
+                            continue
+                        }
                     }
                 }
             }
             disturb_forward(b, s, b.insts[i], mut held)
             if list.is_empty(held) {
-                return false
+                return None
             }
         }
-        if i == store && i < end {
+        if let Some(n) = found {
+            if answer != None && answer != Some(n) {
+                return None
+            }
+            answer = Some(n)
             continue
         }
         if f.exc[block] || block == 0 || list.is_empty(f.preds[block]) {
-            return false
+            return None
         }
         for p in f.preds[block] {
             if !list.contains(seen, p) {
                 if list.len(seen) == FACT_CLIMB {
-                    return false
+                    return None
                 }
                 ir.push(mut seen, p)
                 ir.push(mut pending, (p, ir.end(b.blocks[p].insts)))
             }
         }
     }
-    true
+    answer
 }
 
 fn filled_lengths(mut b: ir.Body, f: PrFlow) -> bool {
@@ -2616,25 +2654,6 @@ fn filled_lengths(mut b: ir.Body, f: PrFlow) -> bool {
     let Some(take defs) = bound_defs(b, f) else {
         return false
     }
-    let mut stores: List[(u64, u64, u64, u64)] = []
-    for t in f.order {
-        let r = b.blocks[t].insts
-        for i in int.widen(r.start) .. ir.end(r) {
-            let ir.Store(address: a, value: v) = b.insts[i] else {
-                continue
-            }
-            let Some(h) = mask_field(b, a, 1) else {
-                continue
-            }
-            if let Some(ir.Const(bits: n, ..)) = mask_inst(b, defs, v) && list.contains(made, h) {
-                ir.push(mut stores, (h, t, i, n))
-            }
-        }
-    }
-    if list.is_empty(stores) {
-        return false
-    }
-    let dom = pr_idoms(f, list.len(b.blocks))
     let mut s = plain_sums(b)
     follow_sums(b, f, mut s)
     let mut changed = false
@@ -2647,17 +2666,16 @@ fn filled_lengths(mut b: ir.Body, f: PrFlow) -> bool {
             let Some(h) = mask_field(b, a, 1) else {
                 continue
             }
+            if !list.contains(made, h) {
+                continue
+            }
             let Some(at) = touched(b, s, a, v) else {
                 continue
             }
-            for (handle, block, store, n) in stores {
-                if h == handle
-                    && pr_dominates(dom, block, t)
-                    && (block != t || store < i)
-                    && filled_length_kept(b, f, s, t, i, store, at) {
+            if at.root == h && whole_word(at) {
+                if let Some(n) = filled_length(b, f, s, defs, t, i, at, true) {
                     b.insts[i] = ir.Const(result: v, bits: n)
                     changed = true
-                    break
                 }
             }
         }
@@ -3391,6 +3409,15 @@ fn word_between(
     let Some(o) = order else {
         return false
     }
+    if o.high == whole && o.low != x {
+        if let Some(low) = bits_made(b, q.defs, x) {
+            if let Some(end) = int.checked_add(low, room) {
+                if added(floor_at(b, f, q, o.low, t), step_over(o.strict)) >= end {
+                    return true
+                }
+            }
+        }
+    }
     let mut under = o.high
     let mut less = step_over(o.strict)
     if o.low != x {
@@ -3594,9 +3621,8 @@ fn kept_below(b: ir.Body, f: PrFlow, q: RoomFacts, x: u64, y: u64, t: u64) -> Op
     best
 }
 
-// Every entry starts with base + remaining == whole. Each turn takes half from
-// remaining and adds at most that much to base. Even unchecked word arithmetic
-// is exact here, and a positive remainder stays positive.
+// Each turn takes at most half the remaining window and advances by at
+// most that much. A nonempty initial window therefore stays nonempty.
 fn shrinking_room(
     b: ir.Body,
     f: PrFlow,
@@ -3620,12 +3646,11 @@ fn shrinking_room(
         || !pr_dominates(q.dom, q.home[whole] * 2 + 1, head * 2) {
         return false
     }
-    let Some((l, 2)) = divided_word(b, q.defs, half) else {
+    let Some((l, _)) = divided_word(b, q.defs, half) else {
         return false
     }
     let remaining = ir.value_name(l)
-    if q.home[remaining] != head
-        || room > 0 && floor_at(b, f, q, remaining, t) == 0 && floor_at(b, f, q, whole, t) == 0 {
+    if q.home[remaining] != head {
         return false
     }
     let i = pr_param_index(b, head, value_of(base))
@@ -3642,7 +3667,15 @@ fn shrinking_room(
         let at: u64 = int.widen(edge.args.start)
         let next = ir.value_name(b.pool[at + i])
         let rest = b.pool[at + j]
-        if ir.value_name(rest) == whole && bits_made(b, q.defs, next) == Some(0) {
+        let span = ir.value_name(rest)
+        if bits_made(b, q.defs, next) == Some(0)
+            && (span == whole || kept_below(b, f, q, span, whole, f.src[e]) != None)
+            && (
+                room == 0
+                    || floor_at(b, f, q, remaining, t) > 0
+                    || floor_at(b, f, q, span, f.src[e]) > 0
+                    || span == whole && floor_at(b, f, q, whole, t) > 0
+            ) {
             started = true
             continue
         }
@@ -4154,8 +4187,24 @@ fn settled_room(b: ir.Body, mut known: Known) -> Option[ir.Body] {
 fn move_differences(mut w: ir.Body, defs: List[u64], moved: List[(u64, u64, u64)]) {
     let mut gone: List[bool] = []
     ir.fill(mut gone, list.len(w.insts), false)
-    for (inst, _, _) in moved {
+    // A block's end may share its instruction index with the start of
+    // another block. Give ends separate buckets and keep the original order.
+    let mut first: List[u64] = []
+    ir.fill(mut first, list.len(w.insts) + list.len(w.blocks), PR_NONE)
+    let mut next: List[u64] = []
+    ir.fill(mut next, list.len(moved), PR_NONE)
+    let mut j = list.len(moved)
+    while j > 0 {
+        j -= 1
+        let (inst, block, before) = moved[j]
         gone[inst] = true
+        let slot = if before == ir.end(w.blocks[block].insts) {
+            list.len(w.insts) + block
+        } else {
+            before
+        }
+        next[j] = first[slot]
+        first[slot] = j
     }
     let mut insts: List[ir.Inst] = []
     let mut origins: List[ir.Origin] = []
@@ -4164,10 +4213,16 @@ fn move_differences(mut w: ir.Body, defs: List[u64], moved: List[(u64, u64, u64)
         let range = w.blocks[t].insts
         let end = ir.end(range)
         for k in int.widen(range.start) .. end + 1 {
-            for (from, block, before) in moved {
-                if block != t || before != k {
-                    continue
+            let mut row = first[
+                if k == end {
+                    list.len(w.insts) + t
+                } else {
+                    k
                 }
+            ]
+            while row != PR_NONE {
+                let from = moved[row].0
+                row = next[row]
                 let ir.Binary(
                     op: op,
                     ty: ty,
