@@ -34,6 +34,7 @@ pub fn name(text: String) -> Result[Name, Error]
 pub fn presentation_name(text: String) -> Result[Name, NameError]
 pub fn normalize_name(n: Name) -> Name
 pub fn equal_names(a: Name, b: Name) -> bool
+pub fn host_name(raw: Bytes) -> Option[String]
 pub fn checked_wire(n: Name) -> Result[View[Bytes], NameError] in n noalloc
 pub opaque type NameDecoder
 pub fn name_decoder() -> NameDecoder
@@ -107,6 +108,12 @@ before using a case-preserving name as a resolver input or map key.
   as `.`. A label byte outside letters, digits, `-` and `_` is written `\DDD`, three decimal
   digits ([RFC 1035 §5.1](https://www.rfc-editor.org/rfc/rfc1035#section-5.1)). It returns
   the bytes appended.
+- `host_name(raw)` validates and ASCII-lowercases a non-empty ASCII host name without a
+  trailing dot: total length 1 to 253 bytes, each label 1 to 63 bytes of ASCII letters,
+  digits and interior `-` (rejecting `_` and empty labels), and a final label that is
+  neither all decimal digits nor a `0x`-prefixed hexadecimal label (including `0x` alone),
+  so OS resolvers cannot reinterpret it as an IPv4 address. Callers handle IP literals,
+  wildcards and optional trailing dots separately.
 - A *host name* is a name whose labels hold only the bytes `name` accepts: ASCII letters,
   digits, `-` and `_`. The root is one. An `MX` exchange and an `SRV` target must be host
   names, on encode and on decode; anything else there is `Host`. Owners and `CNAME`
