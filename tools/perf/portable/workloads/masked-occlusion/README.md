@@ -3,7 +3,7 @@
 Run `bash hirsel-perf/run --rows masked-occlusion` in a Linux x86-64 bundle with G++, GNU Make,
 AVX2 and FMA. Select one row with e.g. `--rows masked-occlusion/boxes-frame`. Each runs on one
 thread. The driver uses the `occlusion` module of
-[hirsel.ai/math3d](https://github.com/hirsel-lang/math3d/tree/1a88d9eeda9e54cd032a2b37b07a8c5cd768d38f)
+[hirsel.ai/math3d](https://github.com/hirsel-lang/math3d/tree/d7dd4e012884f3b0cc034ee8e3bb97cb5ba1f4cc)
 at the content root in [its manifest](hirsel/hirsel.hdata).
 
 Each frame clears a 1920 × 1080 depth buffer, draws occluder triangles into it, and asks whether
@@ -30,7 +30,7 @@ The rows time the AVX2 build, with `-O3 -mavx2 -mfma` and upstream's default `QU
 `PRECISE_COVERAGE`. `-fno-strict-aliasing` is added because the source reads vectors through other
 types, and GCC 15 otherwise compiles it wrongly.
 
-The package holds four lanes in a vector where the AVX2 build holds eight. Both use fused
+Hirsel targets `x86-64-v3` for the comparison, so both hold eight lanes in a vector and use fused
 multiply-add.
 
 ## Answers
