@@ -2310,6 +2310,7 @@ hirsel fleet places-approve --group NAME --tenant-limit N --operation-limit N [-
 hirsel fleet places-limit --namespace N --tenant-limit N --limit N --operation-limit N --new-places open|closed
 hirsel fleet places-list --namespace N [--limit N] [--after KEY]
 hirsel fleet place-inspect --namespace N --birth BIRTH
+hirsel fleet place-history --namespace N --birth BIRTH --days N [--request-id HEX]
 hirsel fleet place-retire --namespace N --birth BIRTH
 ```
 
@@ -3326,26 +3327,36 @@ packs. Replaying a committed finish returns the recorded order after first claim
 ### Place history retention
 
 ```text
-place-history FLEETKEY NAMESPACE BIRTH DAYS REQUEST
+hirsel fleet place-history --namespace N --birth BIRTH --days N [--request-id HEX]
 ```
 
-An administrator sets one registered Place's history on the controller's local socket.
-`FLEETKEY` is the 64-digit hex Fleet assignment key, `NAMESPACE` the decimal namespace
-generation, `DAYS` a decimal `u32` and `REQUEST` a decimal `u64` (zero is valid for both).
-`DAYS` 0 removes the policy: new changes no longer keep their history.
-Use a fresh request for each change to a birth. The controller refuses an unknown
-birth, and a scope that is neither a group nor a registered Place, with
-`PolicyInvalidScope`.
+An administrator sets how many days one registered Place keeps its old versions, on the
+main host through the local context, like the other Place commands. How long data is kept is
+the operator's choice, so an App does not declare it. `--days 0` removes the policy: new
+changes no longer keep their history. A controller refuses an unknown birth, and a scope
+that is neither a group nor a registered Place, with `PolicyInvalidScope`.
 
-The command submits `DecideHorizonPolicy` with `FLEETKEY`, the identity scope, `Some(DAYS)`
-and the request. A controller with another Fleet key refuses with `PolicyWrongFleet` before
-it decides or records anything. The command requires a nonempty prefix with consecutive revisions from 1, verifies every
-signature against `FLEETKEY` and the exact scope, rejects repeated signed requests and
+The Place installs a decided revision at its next checkpoint, so the history holds from
+there. The answer says so in `from`, as `next-checkpoint`. No request starts a checkpoint.
+
+Without `--request-id` the command makes a 16-byte request ID. The answer names it, and after
+a lost answer `next` is the command that sends the same request again. Each new change needs
+a new ID. The same ID with the same days gives the same answer, also after later decisions.
+The same ID with other days is refused.
+
+The installed helper takes `place-history json NAMESPACE BIRTH DAYS REQUEST_ID` and reads the
+Fleet assignment key from the seed that its host pinned. A signed revision names its request
+by a `u64`, the first eight bytes of the SHA-256 of the ID in little-endian order. The helper
+submits `DecideHorizonPolicy` with the Fleet key, the identity scope, `Some(DAYS)` and that
+number. A controller with another Fleet key refuses with `PolicyWrongFleet` before it decides
+or records anything.
+
+The helper requires a nonempty prefix with consecutive revisions from 1, verifies every
+signature against the pinned key and the exact scope, rejects repeated signed requests and
 adjacent equal day counts, and requires the last revision to match `DAYS`. A submitted
 request that appears earlier in the prefix is inconsistent with replay. Equal days record
-the request against the existing prefix and sign nothing. Replay returns the original
-prefix even after later decisions. The answer proves neither the latest policy nor its
-installation on a host.
+the request against the existing prefix and sign nothing. The answer proves neither the
+latest policy nor its installation on a host.
 
 ### What this adds below userspace
 

@@ -100,7 +100,13 @@ prints the [terms](fleet.md#place-identity-and-the-registry) on which the group 
 Places, and `next` is the same command with `--approve` and their digest. That command
 approves the terms and answers `PlacesApproved` with the namespace number under `result`. If
 the terms have changed since, it exits 1 and approves nothing. `places-limit`,
-`places-list`, `place-inspect` and `place-retire` take that number as `--namespace`.
+`places-list`, `place-inspect`, `place-history` and `place-retire` take that number as `--namespace`.
+
+`hirsel fleet place-history --namespace N --birth BIRTH --days N [--request-id HEX] [--context NAME|/FILE] [--json]`
+sets for how many days the [old versions of one Place](fleet.md#place-history-retention) are
+kept; `0` keeps none. `HistorySet` exits 0 with the revision under `result`, where `from` says
+that it holds from the Place's next checkpoint. The command makes a request ID and returns it
+as `request_id`. A lost answer exits 75 and `next` repeats that request, which is safe.
 
 Execution approval uses the operator's private controller directory and its
 `fleet.sock`. Keep the enrollment and admission record outside the restore set.
