@@ -1,0 +1,271 @@
+const WAVE2_XOR3: String =
+    #|fn xor3(mut out: List[u64], a: List[u64], b: List[u64], c: List[u64]) {
+    #|    for i in 0u64 .. list.len(out) {
+    #|        out[i] = a[i] ^ b[i] ^ c[i]
+    #|    }
+    #|}
+
+fn wave2_xor_run(
+    link: layout.Link,
+    n: u64,
+    out: u64,
+    middle: u64,
+    room: u64,
+) -> (u64, List[u64], bool) {
+    let base = STACK_TOP - 8192
+    let headers: List[u64] = [HEAP + 8, base + out, n, base, n, base + middle, room, base + 640, n]
+    let mut c = cpu(
+        link.image,
+        headers,
+        [],
+        link.starts[0],
+        [HEAP, HEAP + 24, HEAP + 40, HEAP + 56],
+        1000,
+        2048,
+    )
+    for i in 0u64 .. 160 {
+        store_at(mut c, base + i * 8, 8, (i + 1) * (i + 19))
+    }
+    let mut packed = false
+    for _ in 0u64 .. FUEL {
+        if c.pc == SENTINEL {
+            break
+        }
+        let word = word_at(c.image, c.pc / 4)
+        packed = packed || word & 0xFFE0FC00 == 0x6E201C00
+        exec(mut c, word)
+    }
+    assert(c.pc == SENTINEL)
+    let status = returned(execute_cpu(mut c))[1]
+    (status, clone(list.slice(c.mem, 1024, 1184)), packed)
+}
+
+@test
+fn four_stream_vector_maps_guard_each_read_against_the_write() {
+    let raw = cost_bodies(WAVE2_XOR3)
+    let body = auto_body(raw[0])
+    assert(packs(body, machine.PackXor) >= 4, graph.print(body))
+    let ops = ymm_opcodes(encoded_v3(body))
+    assert(list.contains(ops, 0x1EF), listed(ops))
+    let slow = lane_image(raw[0])
+    let fast = lane_image(body)
+    for n in [0u64, 1u64, 7u64, 8u64, 9u64, 16u64, 33u64] {
+        for (
+            out,
+            middle,
+            safe,
+        ) in [
+            (960u64, 320u64, true),
+            (960u64, 0u64, true),
+            (960u64, 8u64, true),
+            (0u64, 320u64, false),
+            (8u64, 320u64, false),
+            (320u64, 320u64, false),
+            (328u64, 320u64, false),
+            (640u64, 320u64, false),
+            (648u64, 320u64, false),
+        ] {
+            let (status, memory, _) = wave2_xor_run(slow, n, out, middle, n)
+            let (got, actual, packed) = wave2_xor_run(fast, n, out, middle, n)
+            assert(
+                status == 0
+                    && got == status
+                    && memory == actual, "n \(n), dst \(out), src \(middle)",
+            )
+            if n >= 8 {
+                assert(packed == safe, "n \(n), dst \(out), src \(middle)")
+            }
+        }
+    }
+    let want = wave2_xor_run(slow, 33, 960, 320, 28)
+    assert(want.0 != 0 && wave2_xor_run(fast, 33, 960, 320, 28) == want)
+}
+
+@test
+fn distinct_shift_maps_keep_scalar_faults_and_overlap_order() {
+    let raw = cost_bodies(
+        "fn shift(mut dst: List[u32], src: List[u32]) {\nfor i in 0u64 .. list.len(src) { dst[i] = src[i] >> 8 }\n}\n",
+    )
+    let body = auto_body(raw[0])
+    assert(packs(body, machine.PackShrI32) >= 2, graph.print(body))
+    let slow = lane_image(raw[0])
+    let fast = lane_image(body)
+    for n in 0u64 .. 36 {
+        for dst in [16u64, 24u64, 592u64] {
+            for room in [n, n / 2] {
+                assert(run_lane_map(fast, dst, 16, room, n) == run_lane_map(slow, dst, 16, room, n))
+            }
+        }
+    }
+}
+
+@test
+fn two_read_sum_requires_both_additions_to_wrap() {
+    for term in ["int.wrapping_add(a[i], b[i])", "a[i] + b[i]"] {
+        let raw = placed_loops(
+            "fn sum(a: List[u64], b: List[u64], seed: u64) -> u64 {\nlet mut n = seed\nfor i in 0u64 .. list.len(a) { n = int.wrapping_add(n, \(term)) }\nn\n}\n",
+        )
+        let body = auto_body(raw[0])
+        let wraps = term != "a[i] + b[i]"
+        assert((packs(body, machine.PackAddI64) != 0) == wraps, graph.print(body))
+        let fast = lane_image(body)
+        let slow = lane_image(raw[0])
+        for n in [0u64, 1u64, 8u64, 17u64] {
+            for other in [32u64, 40u64, 192u64] {
+                for room in [n, n / 2] {
+                    let mut heap = list.filled(48, 1u64)
+                    heap[0] = HEAP + 32
+                    heap[1] = n
+                    heap[2] = HEAP + other
+                    heap[3] = room
+                    heap[4] = ALL
+                    let args: List[u64] = [HEAP, HEAP + 16, 7]
+                    let want = pair_result(slow, heap, args)
+                    assert(pair_result(fast, heap, args) == want)
+                    assert((want.1 == 0) == (n == 0 || wraps && room == n))
+                }
+            }
+        }
+    }
+}
+
+@test
+fn packed_refusals_preserve_canonical_nan_bits_and_quiet_code() {
+    let source = "fn canon(x: u64) -> f64 { float.from_bits64(x) }\n"
+    let raw = cost_bodies(source)
+    let quiet = auto_body(raw[0])
+    let Ok((take made, take notes)) = lower.noted_body(raw[0]) else {
+        fail("noted body refused")
+    }
+    let noted = option.unwrap_or(take made, clone(raw[0]))
+    assert(graph.print(quiet) == graph.print(noted))
+    assert(fc_code(quiet) == fc_code(noted))
+    let mut found = false
+    for d in notes.decisions {
+        if d.pass == "packed" && d.decision_id == "packed.sem2_non_nan_unproven" {
+            assert(d.outcome == "missed" && d.reason_kind == lower.SafetyLimit)
+            found = true
+        }
+    }
+    assert(found, graph.print(quiet))
+    let link = lane_image(quiet)
+    for bits in [0x7ff0000000000017u64, 0xfff8000000000034u64] {
+        assert(lane_result(link, [], [bits]) == 0x7ff8000000000000)
+    }
+    let json = ca_moves(
+        #|pub fn main(a: Args) -> Result[(), Exit] {
+        #|    let bits = float.to_bits64(float.from_bits64(args.len(a)))
+        #|    if bits == 0x7ff8000000000000 { return Error(Exit(status: 1)) }
+        #|    Ok(())
+        #|}
+        ,
+        [],
+    )
+    assert(
+        ca_has_decision(json, "main", "packed.sem2_non_nan_unproven", "direct_check", "packed"),
+        ca_decision_summary(json),
+    )
+}
+
+@test
+fn masked_u64_float_conversion_only_uses_signed_input_below_the_sign_bit() {
+    for mask in [0x001fffffffffffffu64, 0x7fffffffffffffffu64, 0x8000000000000000u64, ALL] {
+        let raw = cost_bodies("fn f(n: u64) -> f64 { float.from_int(n & \(mask)u64) }\n")
+        let mut found = false
+        for k in 0u64 .. list.len(raw[0].insts) {
+            if let Some((op, true)) = machine.inline_float(raw[0], k) {
+                if op == machine.FFromI64 || op == machine.FFromU64 {
+                    assert(
+                        (op == machine.FFromI64) == (mask < 0x8000000000000000),
+                        graph.print(raw[0]),
+                    )
+                    found = true
+                }
+            }
+        }
+        assert(found)
+        let link = lane_image(auto_body(raw[0]))
+        for x in [0u64, 1u64, 0x8000000000000000u64, ALL] {
+            let want: f64 = float.from_int(x & mask)
+            assert(lane_result(link, [], [x]) == float.to_bits64(want))
+        }
+    }
+}
+
+@test
+fn byte_prefix_stops_at_the_first_delimiter_or_the_original_fault() {
+    let source =
+        #|fn find(xs: Bytes, start: u64, stop: u64, key: u8) -> u64 {
+        #|    let mut i = start
+        #|    while i < stop {
+        #|        let x = xs[i]
+        #|        if x == key || x == 9 || x == 32 { return i }
+        #|        i += 1
+        #|    }
+        #|    i
+        #|}
+        #|fn has(xs: Bytes, key: u8) -> bool {
+        #|    for x in xs { if x == key { return true } }
+        #|    false
+        #|}
+        #|fn mismatch(xs: Bytes, ys: Bytes, end: u64) -> u64 {
+        #|    for i in 0u64 .. end { if xs[i] != ys[i] { return i } }
+        #|    end
+        #|}
+    let raw = placed_loops(source)
+    for k in 0u64 .. 3 {
+        let body = auto_body(raw[k])
+        assert(packs(body, machine.PackMaskI8) > 0, "scan \(k)\n\(graph.print(body))")
+        let slow = lane_image(raw[k])
+        let fast = lane_image(body)
+        for n in [0u64, 1u64, 2u64, 15u64, 16u64, 17u64, 31u64, 32u64, 33u64, 67u64] {
+            for pos in [0u64, 1u64, 15u64, 16u64, 31u64, 32u64, 66u64, 68u64] {
+                let mut data: Bytes = list.filled(160, 65u8)
+                data[3 + pos] = 44
+                if k == 0 {
+                    data[4 + pos] = 9
+                }
+                let heap: List[u64] = [native.STATE - 157, n, native.STATE - 80, n]
+                for end in [n, 83u64] {
+                    let args: List[u64] = if k == 0 {
+                        [HEAP, 0, end, 44]
+                    } else if k == 1 {
+                        [HEAP, 44]
+                    } else {
+                        [HEAP, HEAP + 16, end]
+                    }
+                    let want = pair_load(slow, heap, data, args)
+                    let got = pair_load(fast, heap, data, args)
+                    assert(want == got, "scan \(k), length \(n), hit \(pos), stop \(end)")
+                    if k == 1 {
+                        assert(got.1 == 0 && (got.0 == 1) == (pos < n))
+                    } else if pos < n {
+                        assert(got.1 == 0 && got.0 == pos)
+                    } else if end > n {
+                        assert(got.1 == int.widen(direct.cause_code(ir.Bounds)))
+                    } else {
+                        assert(got.1 == 0 && got.0 == n)
+                    }
+                }
+                if k == 0 {
+                    for start in [1u64, 3u64, 17u64, 71u64] {
+                        let args: List[u64] = [HEAP, start, n, 44]
+                        assert(
+                            pair_load(slow, heap, data, args) == pair_load(fast, heap, data, args),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@test
+fn byte_prefix_rejects_conditional_effects_and_skipped_checks() {
+    for step in ["out[i] = x", "let _ = 200u8 / x", "if xs[i + 1] == key { return i }"] {
+        let raw = placed_loops(
+            "fn find(xs: Bytes, mut out: Bytes, key: u8) -> u64 {\nfor i in 0u64 .. list.len(xs) {\nlet x = xs[i]\n\(step)\nif x == key { return i }\n}\nlist.len(xs)\n}\n",
+        )
+        assert(packs(auto_body(raw[0]), machine.PackMaskI8) == 0)
+    }
+}

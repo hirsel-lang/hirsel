@@ -12,6 +12,35 @@ const PK_EARLY_CUTOFF: u64 = 32
 
 const PK_EARLY_STRIDE: u64 = 4294967296
 
+fn note_packed_refusal(
+    mut notes: Option[Asker],
+    reason: String,
+    reason_kind: ReasonKind,
+    detail: String,
+    decision_id: String,
+    mechanism: String,
+) {
+    if option.is_none(view notes) {
+        return
+    }
+    note_decision(
+        mut notes,
+        0,
+        "direct_check",
+        "missed",
+        "packed",
+        reason,
+        reason_kind,
+        evidence_detail(detail),
+        0,
+        0,
+        0,
+        "preserve scalar lowering unless the packed proof named here is established",
+        decision_id,
+        mechanism,
+    )
+}
+
 // An operation, its operands and the block it stands in; `PackOnes` for any constant.
 type PkKey: plain + key {
     op: machine.PackOp,
@@ -82,39 +111,78 @@ pkg fn whole_vectors(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     if !any && list.len(b.calls) >= 4 && list.len(b.addresses) >= 12 {
         if let Some(take lanes) = pk_adjacent_stores(b) {
             let mut fresh = nothing_known()
-            return pk_whole(lanes, mut fresh, true, any_canon)
+            return pk_whole(lanes, mut fresh, true, any_canon, mut known.notes)
         }
     }
-    pk_whole(b, mut known, any, any_canon)
+    let mut notes = replace(mut known.notes, None)
+    let out = pk_whole(b, mut known, any, any_canon, mut notes)
+    known.notes = take notes
+    out
 }
 
-fn pk_whole(b: ir.Body, mut known: Known, any: bool, any_canon: bool) -> Option[ir.Body] {
+fn pk_whole(
+    b: ir.Body,
+    mut known: Known,
+    any: bool,
+    any_canon: bool,
+    mut notes: Option[Asker],
+) -> Option[ir.Body] {
     if !any && !pk_copy_candidate(b) {
         if !any_canon {
+            note_packed_refusal(
+                mut notes,
+                "packed_no_candidate",
+                Unsupported,
+                "no packed operation or adjacent copy candidate",
+                "packed.no_candidate",
+                "packed_vectors",
+            )
             return None
         }
-        return pk_scalar_only(b)
+        return pk_scalar_only(b, mut notes)
     }
-    let mut p = pk_facts(b, mut known)?
+    let Some(mut p) = pk_facts(b, mut known) else {
+        note_packed_refusal(
+            mut notes,
+            "packed_flow_unavailable",
+            UnavailableData,
+            "packed flow facts were unavailable",
+            "packed.flow_unavailable",
+            "packed_vectors",
+        )
+        return None
+    }
     if any {
         pk_params(b, mut p)
     }
-    let mut w = ir.dup(b)
+    let mut w = if any {
+        ir.dup(b)
+    } else {
+        ir.empty()
+    }
     for t in clone(p.flow.order) {
-        pk_block(b, mut w, mut p, t)
+        pk_block(b, mut w, mut p, t, any)
     }
     if !any && list.is_empty(p.wide_block) {
         if !any_canon {
+            note_packed_refusal(
+                mut notes,
+                "packed_no_wide_blocks",
+                Profitability,
+                "copy candidate produced no wide blocks",
+                "packed.no_wide_blocks",
+                "packed_vectors",
+            )
             return None
         }
-        return pk_scalar_only(b)
+        return pk_scalar_only(b, mut notes)
     }
     pk_build(b, mut w, p)
-    let _ = pk_canonical(mut w, any_canon, p.depth)
+    let _ = pk_canonical(mut w, any_canon, p.depth, mut notes)
     pk_elide_masks(mut w)
     pk_plain_lookups(mut w)
     if any_canon {
-        let _ = pk_elide_canonical(mut w)
+        let _ = pk_elide_canonical(mut w, mut notes)
     }
     pk_unused(mut w)
     if pk_unread_homes(mut w) {
@@ -252,13 +320,13 @@ fn pk_adjacent_stores(b: ir.Body) -> Option[ir.Body] {
     Some(take w)
 }
 
-fn pk_scalar_only(b: ir.Body) -> Option[ir.Body] {
+fn pk_scalar_only(b: ir.Body, mut notes: Option[Asker]) -> Option[ir.Body] {
     if !single_words(b) {
         return None
     }
     let mut w = ir.dup(b)
-    let changed = pk_canonical(mut w, true, [])
-    if !pk_elide_canonical(mut w) && !changed {
+    let changed = pk_canonical(mut w, true, [], mut notes)
+    if !pk_elide_canonical(mut w, mut notes) && !changed {
         return None
     }
     pk_unused(mut w)
@@ -1089,6 +1157,9 @@ fn pk_load(b: ir.Body, mut w: ir.Body, mut p: Pk, lo: u64, hi: u64) -> Option[u6
         return None
     }
     let t = p.block[lo]
+    if list.is_empty(w.blocks) {
+        w = ir.dup(b)
+    }
     if let Some(have) = pk_stored(b, mut w, mut p, x, y, t, k0, k1) {
         pk_holds_pair(mut p, have, lo, hi)
         return Some(have)
@@ -1250,6 +1321,9 @@ fn pk_copy_load(
     k0: u64,
 ) -> Option[u64] {
     if let (Some(x), Some(y)) = (pk_const_of(p.consts, lo), pk_const_of(p.consts, hi)) {
+        if list.is_empty(w.blocks) {
+            w = ir.dup(b)
+        }
         return Some(pk_bits(b, mut w, mut p, x, y, t))
     }
     // Besides this store, only vector operations on the same pair may read either word.
@@ -1352,7 +1426,7 @@ fn pk_track_inst(b: ir.Body, mut p: Pk, k: u64, inst: ir.Inst) {
     }
 }
 
-fn pk_block(b: ir.Body, mut w: ir.Body, mut p: Pk, t: u64) {
+fn pk_block(b: ir.Body, mut w: ir.Body, mut p: Pk, t: u64, any: bool) {
     p.slot_epoch += 1
     p.writes_seen += 1
     let r = b.blocks[t].insts
@@ -1397,10 +1471,17 @@ fn pk_block(b: ir.Body, mut w: ir.Body, mut p: Pk, t: u64) {
         } else if pk_fences(b, p, inst) {
             stored = None
         }
-        let next = pk_inst(b, mut w, mut p, inst, t)
+        // Copy-only pairs retain their scalar names and all original edge arguments.
+        let next = if any {
+            pk_inst(b, mut w, mut p, inst, t)
+        } else {
+            inst
+        }
         p.out[k] = Some(next)
     }
-    pk_term(b, mut w, mut p, t)
+    if any {
+        pk_term(b, mut w, mut p, t)
+    }
 }
 
 // Whether a store cannot move down past `inst`.
@@ -3153,7 +3234,7 @@ fn pk_exact(w: ir.Body, show: List[u8], f: PkMags) -> PkExact {
     e
 }
 
-fn pk_canonical(mut w: ir.Body, scalar: bool, depth: List[u64]) -> bool {
+fn pk_canonical(mut w: ir.Body, scalar: bool, depth: List[u64], mut notes: Option[Asker]) -> bool {
     let mut math = false
     let mut sites: List[(u64, bool)] = []
     for k in 0u64 .. list.len(w.insts) {
@@ -3174,6 +3255,16 @@ fn pk_canonical(mut w: ir.Body, scalar: bool, depth: List[u64]) -> bool {
     }
     let mut exits: List[PkExit] = []
     let show = pk_nan_demand(w, depth, mut exits)
+    if !list.is_empty(exits) {
+        note_packed_refusal(
+            mut notes,
+            "sem2_nan_exit_demand",
+            SafetyLimit,
+            "a loop exit can expose noncanonical NaN bits at a store or call",
+            "packed.sem2_exit_demand",
+            "sem2_canonical",
+        )
+    }
     let bounds = pk_magnitudes(w)
     let exact = pk_exact(w, show, bounds)
     let mags = view bounds.at
@@ -3197,6 +3288,15 @@ fn pk_canonical(mut w: ir.Body, scalar: bool, depth: List[u64]) -> bool {
                 to[dst] = src
                 gone[k] = true
                 changed = true
+            } else {
+                note_packed_refusal(
+                    mut notes,
+                    "sem2_canonical_required",
+                    SafetyLimit,
+                    "observable NaN bits remain possible at canonicalization site",
+                    "packed.sem2_canonical_kept",
+                    "sem2_canonical",
+                )
             }
         }
         if changed {
@@ -3243,6 +3343,14 @@ fn pk_canonical(mut w: ir.Body, scalar: bool, depth: List[u64]) -> bool {
             let raw = fresh_value(mut w)
             w.packed.len += 1
             w.pool[at] = raw
+            note_packed_refusal(
+                mut notes,
+                "sem2_normalize_inserted",
+                SafetyLimit,
+                "packed arithmetic can expose a noncanonical NaN",
+                "packed.sem2_normalize_inserted",
+                "sem2_canonical",
+            )
             ir.push(mut insts, pk_normalize(mut w, raw, result, wide))
             ir.push(mut origins, w.origins[k])
         }
@@ -5434,7 +5542,7 @@ fn pk_bounds_at(
 
 // Elides scalar `f32_canonical` / `f64_canonical` calls whose input is provably non-NaN
 // (and zero-extended to 32 bits for `f32_canonical`).
-fn pk_elide_canonical(mut w: ir.Body) -> bool {
+fn pk_elide_canonical(mut w: ir.Body, mut notes: Option[Asker]) -> bool {
     let mut sites: List[(u64, bool)] = ir.empty_list()
     for k in 0u64 .. list.len(w.insts) {
         if let Some((machine.FCanonical, wide)) = machine.inline_float(w, k) {
@@ -5445,6 +5553,14 @@ fn pk_elide_canonical(mut w: ir.Body) -> bool {
         return false
     }
     let Some(flow) = pr_flow(pr_exits(w)) else {
+        note_packed_refusal(
+            mut notes,
+            "sem2_cfg_or_ssa_unsupported",
+            UnavailableData,
+            "canonical elision has no valid exit flow",
+            "packed.sem2_elide_abort",
+            "sem2_canonical",
+        )
         return false
     }
     let nvals: u64 = int.widen(w.values)
@@ -5479,6 +5595,14 @@ fn pk_elide_canonical(mut w: ir.Body) -> bool {
             for d in defs {
                 if d < nvals {
                     if def_block[d] != PR_NONE {
+                        note_packed_refusal(
+                            mut notes,
+                            "sem2_cfg_or_ssa_unsupported",
+                            UnavailableData,
+                            "canonical elision found a duplicate SSA definition",
+                            "packed.sem2_elide_abort",
+                            "sem2_canonical",
+                        )
                         return false
                     }
                     def_block[d] = t
@@ -5534,6 +5658,14 @@ fn pk_elide_canonical(mut w: ir.Body) -> bool {
                             joined.max_u > bounds[name].max_u
                                 || (joined.may_one & ~bounds[name].may_one) != 0
                         ) {
+                        note_packed_refusal(
+                            mut notes,
+                            "sem2_bound_widened",
+                            Profitability,
+                            "scalar canonical bound widened after two iterations",
+                            "packed.sem2_bound_widened",
+                            "sem2_canonical",
+                        )
                         joined = pk_top_bound()
                     }
                     if joined.may_one != bounds[name].may_one
@@ -5559,6 +5691,14 @@ fn pk_elide_canonical(mut w: ir.Body) -> bool {
         }
     }
     if !converged {
+        note_packed_refusal(
+            mut notes,
+            "sem2_bound_widened",
+            Profitability,
+            "scalar canonical bounds did not converge",
+            "packed.sem2_bound_widened",
+            "sem2_canonical",
+        )
         for i in 0u64 .. nvals {
             bounds[i] = pk_top_bound()
         }
@@ -5649,6 +5789,15 @@ fn pk_elide_canonical(mut w: ir.Body) -> bool {
             to[dst] = arg
             gone[k] = true
             any = true
+        } else {
+            note_packed_refusal(
+                mut notes,
+                "sem2_non_nan_unproven",
+                SafetyLimit,
+                "scalar canonical input is not proven non-NaN",
+                "packed.sem2_non_nan_unproven",
+                "sem2_canonical",
+            )
         }
     }
     if any {
