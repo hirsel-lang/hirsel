@@ -198,6 +198,7 @@ Workloads outside the catalog, such as your own, stay in `results/`.
 | [Flex layout](workloads/flex-layout/) | Full layout and root width changes at two nesting depths against Yoga |
 | [`git-line-diff`](workloads/git-line-diff/README.md) | Myers and Histogram line comparison with `hirsel.ai/git` on short, source-like, large and repeat-heavy inputs against a C twin |
 | [`git-pack-delta`](workloads/git-pack-delta/README.md) | Git pack delta application on small and large objects and 16-hop chains against gitoxide 0.62.0 |
+| [`hbat-syntax-render-startup`](workloads/hbat-syntax-render-startup/README.md) | 501 fresh numbered CLI launches and 12 MiB of seven-language ANSI rendering with `hbat` and bat 0.27.0 |
 | [`hfd-walk-startup`](workloads/hfd-walk-startup/README.md) | First-byte and exit latency over 501 launches, full 16,384-file walks and filtered emission with `hfd` against `fd 10.5.2` on one core |
 | [`hgrep-dir-search`](workloads/hgrep-dir-search/README.md) | Cold-start recursive directory search, `.gitignore` pruning, buffered I/O, line/word/regex/glob/JSON reporting with pinned `hirsel-lang/hgrep` against `ripgrep 16.0.0` (`--threads 1`, `x86-64-v3`) |
 | [`hfzf-fuzzy-filter-startup`](workloads/hfzf-fuzzy-filter-startup/README.md) | Cold filtering of 64 path lists and warm top-eight ranking over 200,000 paths and symbols with `hfzf` and skim 5.9.0, using 32 queries in each case mode |
