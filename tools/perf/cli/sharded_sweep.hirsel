@@ -5,6 +5,8 @@ type Publication {
     out: String,
     expected: List[String],
     snapshot: mine.shard.Snapshot,
+    seed: mine.shard.Seed,
+    began: u64,
 }
 
 type ProbeRequest: send {
@@ -141,6 +143,14 @@ fn sweep(
     let stage = "\(out).staging.\(began)"
     std.dir.create_dir(env.data, stage) ?=> |_| Unavailable("cannot create \(stage)")
     let payload = "mine-shard-\(began)"
+    let owner = "\(mine.fanout.MINER)\(payload)-"
+    let mut listener = task.spawn(
+        env.tasks,
+        bytes 16777216,
+        clone(env),
+        clone(owner),
+        release_on_stop,
+    )
     let result = stage_sweep(
         env,
         plan,
@@ -156,11 +166,17 @@ fn sweep(
         began,
         payload,
     )
+    let released = release_sweep(env, owner)
+    task.cancel(mut listener)
+    let _ = task.join(take listener)
     // On success the stage now names the old snapshot. On failure it is only our partial copy.
-    let _ = core.host.remove_tree(env.data, stage)
+    if let Error(e) = core.host.remove_tree(env.data, stage) {
+        string.push(mut info, "snapshot cleanup \(stage): \(host.durable.io_text(e))\n")
+    }
     for box in cohort.hosts {
         clear_remote(env, box, payload)
     }
+    released ?=> |why| Unavailable(clone(why))
     let mut report = result?
     string.push(mut report.text, info)
     Ok(take report)
@@ -182,7 +198,7 @@ fn stage_sweep(
     payload: String,
 ) -> Result[Report, Fail] waits {
     let d = std.dir.narrow(env.data, stage) ?=> |_| Unavailable("cannot open \(stage)")
-    mine.shard.seed(env.data, out, d) ?=> |why| Unavailable(clone(why))
+    let seed = mine.shard.seed(env.data, out, d) ?=> |why| Unavailable(clone(why))
     let staged = "\(data_root(path))\(stage)"
     let kept = kept_inputs(env, staged)?
     let mut expected: List[String] = []
@@ -264,7 +280,15 @@ fn stage_sweep(
         }
         let mut why = ""
         let key = if portable_workload(w) {
-            let k = portable_key([clone(cohort.cpu.kit)], digests, w.id)
+            let revision = if model.places.product(w.family) {
+                clone(cohort.cpu.product_kit)
+            } else {
+                clone(cohort.cpu.kit)
+            }
+            let k = portable_key([clone(revision)], digests, w.id)
+            if revision == "" {
+                why = "missing full product kit"
+            }
             if option.is_none(k) {
                 why = clone(unstaged)
             }
@@ -348,12 +372,13 @@ fn stage_sweep(
     )
     mine.shard.validate(expected, snapshot) ?=> |why| Unavailable(clone(why))
     verify_disk(d, snapshot)?
-    put(d, "shards.json", model.measurement.json(snapshot))?
     let publication = Publication(
         stage: clone(stage),
         out: clone(out),
         expected: take expected,
         snapshot: take snapshot,
+        seed: take seed,
+        began: began,
     )
     let mut report = publish_mine(env, path, d, live, merged, Some(take publication))?
     string.push(
@@ -543,8 +568,12 @@ fn run_rows(
                 cpu_model: clone(m.model),
                 load: m.load,
                 hybrid: m.topo.kind == mine.pcore.HybridIntel,
-                scratch: "mine-\(now)-\(w.id)",
-                kit: clone(m.kit),
+                scratch: "\(payload)-\(now)-\(w.id)",
+                kit: if model.places.product(w.family) {
+                    clone(m.full)
+                } else {
+                    clone(m.kit)
+                },
                 base: clone(m.base),
                 timing_box: w.needs_idle_box,
                 pin: pins(m, chosen.cpu_id, w.needs_idle_box || model.places.product(w.family)),

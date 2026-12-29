@@ -8,6 +8,7 @@ pub type Fingerprint: codec + key + send {
     line_bytes: u64,
     kit: String,
     base: String,
+    product_kit: String,
 }
 
 pub type Probe {
@@ -191,19 +192,89 @@ pub fn validate(expected: List[String], snapshot: Snapshot) -> Result[(), String
     Ok(())
 }
 
+// External producers (opt records, coverage ledgers, deltas) can finish while the sweep is
+// running. Track file identity and modification time on both sides of the initial copy.
+pub type Seed {
+    prior: Map[String, (u64, u64, i64)],
+    staged: Map[String, (u64, u64, i64)],
+    exists: bool,
+}
+
+fn inventory(d: Dir) -> Result[Map[String, (u64, u64, i64)], String] waits {
+    let mut files: Map[String, (u64, u64, i64)] = map.new()
+    let mut walk = std.dir.walk(d, None)
+    while let Some(entry) = std.dir.next(mut walk) ?=> |e| "cannot inspect \(e.path)" {
+        match entry.kind {
+            Directory => continue,
+            Symlink | Other => return Error("unexpected snapshot entry \(entry.name)"),
+            File => {
+                let stat = core.host.stat(d, entry.name) ?=> |_| "cannot stat \(entry.name)"
+                map.put(mut files, clone(entry.name), (stat.inode, stat.size, stat.modified_ns))
+            },
+        }
+    }
+    Ok(take files)
+}
+
+fn merge_updates(src: Dir, dst: Dir, baseline: Seed) -> Result[(), String] waits {
+    let current = inventory(src)?
+    let staged = inventory(dst)?
+    let mut buf: Bytes = list.with_capacity(65536)
+    for (name, _) in baseline.prior {
+        if !map.contains(current, name) {
+            return Error("snapshot input removed during sweep: \(name)")
+        }
+    }
+    for (name, _) in current {
+        if map.get(current, name) == map.get(baseline.prior, name) {
+            continue
+        }
+        if map.get(staged, name) != map.get(baseline.staged, name) {
+            return Error("conflicting snapshot writers for \(name)")
+        }
+        if let Some((parent, _)) = string.rsplit_once(name, "/") {
+            let _ = std.dir.create_dir_all(dst, string.from(parent)) ?=> |_| "cannot stage \(name)"
+        }
+        let mut input = std.file.open(src, name, Read) ?=> |_| "cannot read \(name)"
+        let mut output = std.file.open(dst, name, Write) ?=> |_| "cannot merge \(name)"
+        loop {
+            list.clear(mut buf)
+            let n = std.file.read_into(mut input, mut buf) ?=> |_| "cannot copy \(name)"
+            if n == 0 {
+                break
+            }
+            std.file.write_all(mut output, buf) ?=> |_| "cannot write \(name)"
+        }
+        core.host.sync(mut output) ?=> |_| "cannot sync \(name)"
+    }
+    let after = inventory(src)?
+    for (name, _) in current {
+        if map.get(after, name) != map.get(current, name) {
+            return Error("snapshot input changed during final merge")
+        }
+    }
+    if map.len(after) != map.len(current) {
+        return Error("snapshot changed during final merge")
+    }
+    Ok(())
+}
+
 // The output is a directory, not a series of individually published files. Seed the staging
 // tree with every prior artifact, including independent LLVM, ablation and liveness receipts.
 // All new writers share that tree. Never follow links out of the snapshot.
-pub fn seed(root: Dir, path: String, stage: Dir) -> Result[(), String] waits {
+pub fn seed(root: Dir, path: String, stage: Dir) -> Result[Seed, String] waits {
     match std.dir.narrow(root, path) {
-        Error(NotFound) => Ok(()),
-        Error(Denied | Exists | Closed | Other(..) | NoSpace) => Error("cannot open prior snapshot \(path)"),
+        Error(NotFound) => Ok(Seed(prior: map.new(), staged: map.new(), exists: false)),
+        Error(
+            Denied | Exists | Closed | Other(..) | NoSpace,
+        ) => Error("cannot open prior snapshot \(path)"),
         Ok(src) => {
+            let prior = inventory(src)?
             let limits = std.dir.CopyLimits(entries: 262144, bytes: 17179869184, links: Error)
             let mut buf: Bytes = list.with_capacity(65536)
             let _ = std.dir.copy_tree(src, stage, limits, mut buf)
                 ?=> |_| "cannot stage prior snapshot \(path)"
-            Ok(())
+            Ok(Seed(prior: take prior, staged: inventory(stage)?, exists: true))
         },
     }
 }
@@ -214,21 +285,28 @@ pub fn publish(
     path: String,
     expected: List[String],
     snapshot: Snapshot,
+    baseline: Seed,
 ) -> Result[(), String] waits {
     validate(expected, snapshot)?
-    core.host.sync_dir_at(root, stage) ?=> |_| "cannot sync staged snapshot"
-    match core.host.exchange_dir(root, stage, path) {
-        Ok(()) => Ok(()),
-        Error(
-            NotFound,
-        ) => { core.host.rename_dir(root, stage, path)
-            ?=> |_| "cannot publish first snapshot \(path)"
- Ok(()) },
-        Error(Denied | Exists | Closed | Other(..) | NoSpace) => Error("cannot atomically exchange snapshot \(path)"),
+    let dst = std.dir.narrow(root, stage) ?=> |_| "missing snapshot stage"
+    if baseline.exists {
+        let src = std.dir.narrow(root, path) ?=> |_| "lost prior snapshot"
+        merge_updates(src, dst, baseline)?
     }
+    core.host.sync_dir(dst) ?=> |_| "cannot sync staged snapshot"
+    if baseline.exists {
+        core.host.exchange_dir(root, stage, path)
+            ?=> |_| "cannot atomically exchange snapshot \(path)"
+    } else {
+        core.host.rename_dir(root, stage, path) ?=> |_| "cannot publish first snapshot \(path)"
+    }
+    Ok(())
 }
 
 /// Start exactly one remote operation per host (probe or upload), with results in host order.
-pub fn run_hosts[R: send](hosts: List[String], start: scoped fn(take String) -> Task[R] waits) -> List[R] waits {
+pub fn run_hosts[R: send](
+    hosts: List[String],
+    start: scoped fn(take String) -> Task[R] waits,
+) -> List[R] waits {
     std.task.map(order.max(1u64, list.len(hosts)), clone(hosts), start)
 }
