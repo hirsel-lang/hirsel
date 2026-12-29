@@ -1,7 +1,7 @@
 # DNS server
 
 Measures an authoritative server for one name with an A, an AAAA and a TXT record, over UDP and TCP.
-The Hirsel server uses [`hirsel.ai/dns`](https://github.com/hirsel-lang/dns/tree/0a4c57492eff8bb400c60c2cfa5656dd1e5d7780)
+The Hirsel server uses [`hirsel.ai/dns`](https://github.com/hirsel-lang/dns/tree/3255325dfab3fd88964909028822b128558be923)
 and has a task for each transport. The C server in `peer.c` has its own codec, takes up to
 64 datagrams with one `recvmmsg` and answers them with one `sendmmsg`.
 
