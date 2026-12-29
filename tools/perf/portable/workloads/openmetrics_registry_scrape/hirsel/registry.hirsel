@@ -1,0 +1,208 @@
+const EVENTS: u64 = 2000000
+
+type Batch: shareable + cross {
+    events: Bytes,
+}
+
+type Input {
+    batch: Shared[Batch],
+    names: List[String],
+    labels: List[List[(String, String)]],
+}
+
+fn input(take batch: Shared[Batch]) -> Input {
+    let mut names: List[String] = []
+    let mut labels: List[List[(String, String)]] = []
+    for i in 0u64 .. 64 {
+        list.push(mut names, "http_\(100 + i)")
+    }
+    for id in 0u64 .. 2048 {
+        list.push(mut labels, [("route", "r\(10000 + id)"), ("zone", "z\(id % 5)")])
+    }
+    Input(batch: take batch, names: take names, labels: take labels)
+}
+
+fn register(data: Input) -> metrics.registry.Registry {
+    let mut r = metrics.registry.new()
+    let help = "HTTP telemetry."
+    for i in 0u64 .. 64 {
+        let name = data.names[i]
+        if i % 3 == 0 {
+            result.unwrap(metrics.registry.register_counter(mut r, name, help, None))
+        } else if i % 3 == 1 {
+            result.unwrap(metrics.registry.register_gauge(mut r, name, help, None))
+        } else {
+            result
+                .unwrap(metrics.registry.register_histogram(
+                mut r,
+                name,
+                help,
+                None,
+                metrics.registry.http_buckets(),
+            ))
+        }
+    }
+    take r
+}
+
+fn replay(mut r: metrics.registry.Registry, data: Input, lo: u64, hi: u64) {
+    for i in lo .. hi {
+        let id: u64 = int.widen(list.word_le::[u16](data.batch.events, i * 4))
+        let x: f64 = float.from_int(list.word_le::[u16](data.batch.events, i * 4 + 2))
+        let family = id / 32
+        let name = data.names[family]
+        let labels = data.labels[id]
+        if family % 3 == 2 {
+            result.unwrap(metrics.registry.observe(mut r, name, labels, x / 1024.0))
+        } else {
+            let delta = if family % 3 == 0 {
+                x
+            } else {
+                x - 8.0
+            }
+            result.unwrap(metrics.registry.inc(mut r, name, labels, delta))
+        }
+    }
+}
+
+fn totals(mut r: metrics.registry.Registry, data: Input) -> List[f64] {
+    let families = metrics.registry.families(mut r)
+    let bounds = metrics.registry.http_buckets()
+    let mut values: List[f64] = []
+    if list.len(families) != 64 {
+        fail("missing family")
+    }
+    for i in 0u64 .. 64 {
+        let f = families[i]
+        if f.name != data.names[i] || list.len(f.points) != 32 {
+            fail("missing series")
+        }
+        for j in 0u64 .. 32 {
+            let p = f.points[j]
+            if p.labels != data.labels[i * 32 + j] {
+                fail("wrong label set")
+            }
+            match p.reading {
+                Total(c) => {
+                    if i % 3 != 0 {
+                        fail("unexpected counter")
+                    }
+                    list.push(mut values, c.value)
+                },
+                Level(g) => {
+                    if i % 3 != 1 {
+                        fail("unexpected gauge")
+                    }
+                    list.push(mut values, g.value)
+                },
+                Distribution(h) => {
+                    if i % 3 != 2 || list.len(h.buckets) != 12 {
+                        fail("wrong histogram")
+                    }
+                    for k in 0u64 .. 12 {
+                        let upper = if k == 11 {
+                            float.from_bits64(0x7ff0000000000000)
+                        } else {
+                            bounds[k]
+                        }
+                        if !float.eq(h.buckets[k].upper, upper) {
+                            fail("wrong bound")
+                        }
+                        list.push(mut values, float.from_int(h.buckets[k].cumulative))
+                    }
+                    list.push(mut values, float.from_int(h.count))
+                    list.push(mut values, option.unwrap(h.sum))
+                },
+                Untyped(_) => fail("unknown reading"),
+            }
+        }
+    }
+    take values
+}
+
+fn worker(
+    take batch: Shared[Batch],
+    lo: u64,
+    hi: u64,
+    take ready: Client[Client[u64]],
+) -> List[f64] waits {
+    let data = input(take batch)
+    let mut r = register(data)
+    let (release, start) = result.unwrap(conn.new::[u64](1, bytes 0))
+    result.unwrap(conn.send(ready, take release))
+    let _ = result.unwrap(conn.receive(start))
+    replay(mut r, data, lo, hi)
+    totals(mut r, data)
+}
+
+fn updates(
+    t: Tasks,
+    c: Cores,
+    batch: Shared[Batch],
+    n: u64,
+    d: Dir,
+    clock: Clock,
+    timing: bool,
+    fifo: Option[(String, String)],
+) -> Result[(u64, List[f64]), String] waits {
+    let (ready, inbox) = result.unwrap(conn.new::[Client[u64]](n, bytes 0))
+    let mut go: List[Client[u64]] = []
+    let width = EVENTS / n
+    let mut jobs: List[Task[List[f64]]] = []
+    for i in 1u64 .. n {
+        list.push(
+            mut jobs,
+            task.spawn_unit_on(
+                t,
+                c,
+                bytes 33554432,
+                shared.share(batch),
+                i * width,
+                (i + 1) * width,
+                conn.client(ready),
+                worker,
+            ),
+        )
+    }
+    drop(take ready)
+    let data = input(shared.share(batch))
+    let mut r = register(data)
+    for i in 1u64 .. n {
+        list.push(mut go, result.unwrap(conn.receive(inbox)))
+    }
+    toggle(d, fifo, "enable\n")?
+    let start = if timing {
+        host.mono_ns(clock)
+    } else {
+        0u64
+    }
+    for release in go {
+        result.unwrap(conn.send(release, 1))
+    }
+    replay(mut r, data, 0, width)
+    let mut sum = totals(mut r, data)
+    while let Some(take job) = list.pop(mut jobs) {
+        let part = result.unwrap(task.join(take job))
+        if list.len(sum) != list.len(part) {
+            fail("incomplete worker")
+        }
+        for i in 0u64 .. list.len(sum) {
+            sum[i] = sum[i] + part[i]
+        }
+    }
+    let ns = if timing {
+        host.mono_ns(clock) - start
+    } else {
+        0u64
+    }
+    toggle(d, fifo, "disable\n")?
+    Ok((ns, take sum))
+}
+
+fn digest(values: List[f64]) -> String {
+    let mut raw: Bytes = list.with_capacity(8 * list.len(values))
+    for value in values {
+        list.put_word_le(mut raw, float.to_bits64(value))
+    }
+    std.sha256.hex(raw)
+}

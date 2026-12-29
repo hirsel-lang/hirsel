@@ -1,0 +1,193 @@
+"""Adapter for the two pinned client_python parsers. Run with python3 -IB."""
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import time
+
+os.chdir(sys.argv.pop(1))
+sys.path.insert(0, str(Path("client_python").resolve()))
+from prometheus_client.openmetrics.parser import text_string_to_metric_families as openmetrics
+from prometheus_client.parser import text_string_to_metric_families as prometheus
+
+ROOT = Path(__file__).resolve().parent
+ROWS = ("update-1", "update-4", "update-8", "encode-open", "encode-prom", "parse")
+BOUNDS = (.005, .01, .025, .05, .1, .25, .5, 1., 2.5, 5., 10., float("inf"))
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def parse(text, om):
+    return list((openmetrics if om else prometheus)(text))
+
+
+def canonical(families):
+    result = []
+    for family in families:
+        points = []
+        for s in family.samples:
+            require(s.exemplar is None and s.native_histogram is None, "unexpected sample extension")
+            labels = sorted((k, float(v).hex() if k == "le" else v) for k, v in s.labels.items())
+            ts = s.timestamp
+            if ts is not None:
+                ts = (ts.sec, ts.nsec) if hasattr(ts, "nsec") else float(ts).hex()
+            points.append((s.name, labels, float(s.value).hex(), ts))
+        result.append((family.name, family.type, family.documentation, family.unit, sorted(points)))
+    return sorted(result)
+
+
+def sha(records):
+    return hashlib.sha256(json.dumps(records, separators=(",", ":")).encode()).hexdigest()
+
+
+def totals(families):
+    # Project the *peer* scrape into the fixed event schema. Require every key exactly once.
+    readings = {}
+    for family in families:
+        for s in family.samples:
+            labels = dict(s.labels)
+            bound = float(labels.pop("le")) if "le" in labels else None
+            key = (s.name, tuple(sorted(labels.items())), bound)
+            require(key not in readings, f"duplicate {key}")
+            readings[key] = s.value
+    wire = bytearray()
+    for i in range(2048):
+        name = f"http_{100 + i // 32}"
+        labels = (("route", f"r{10000 + i}"), ("zone", f"z{i % 5}"))
+        kind = i // 32 % 3
+        if kind == 2:
+            fields = [("_bucket", b) for b in BOUNDS] + [("_count", None), ("_sum", None)]
+        else:
+            fields = [("_total" if kind == 0 else "", None)]
+        for suffix, bound in fields:
+            wire.extend(struct.pack("<d", readings.pop((name + suffix, labels, bound))))
+    require(not readings, "unexpected readings")
+    return hashlib.sha256(wire).hexdigest()
+
+
+def vectors():
+    cases = {}
+    for name in ("simple_counter", "simple_gauge", "simple_histogram", "bad_metric_names_0",
+                 "bad_invalid_labels_0", "bad_histograms_9", "bad_no_eof",
+                 "bad_repeated_metadata_1", "counter_exemplars"):
+        d = Path("OpenMetrics/tests/testdata/parsers", name)
+        meta = json.loads((d / "test.json").read_bytes())
+        cases[name] = ((d / "metrics").read_bytes(), meta["shouldParse"])
+    cases["duplicate_type"] = (b"# TYPE a gauge\n# TYPE a gauge\na 1\n# EOF\n", False)
+    expected = {}
+    for name, (raw, good) in cases.items():
+        Path(name + ".om").write_bytes(raw)
+        try:
+            fs = parse(raw.decode(), True)
+        except ValueError:
+            require(not good, f"peer rejected {name}")
+            expected[name] = b"rejected"
+        else:
+            require(good, f"peer accepted {name}")
+            if name == "counter_exemplars":
+                e = fs[0].samples[0].exemplar
+                require(e.labels == {"a": "b"} and e.value == .5, "lost exemplar")
+                # Valid upstream, outside the Hirsel snapshot model. Never count as a bad input.
+                expected[name] = b"unsupported"
+            else:
+                expected[name] = canonical(fs)
+    stream = io.BytesIO(subprocess.check_output(["./hirsel", "vectors"]))
+    while stream.tell() < len(stream.getbuffer()):
+        name, size = stream.readline().decode().split()
+        answer = stream.read(int(size))
+        want = expected.pop(name)
+        if want in (b"rejected", b"unsupported"):
+            require(answer == b"rejected", f"unexpected acceptance of {name}")
+        else:
+            require(canonical(parse(answer.decode(), True)) == want, f"wrong {name}")
+    require(not expected, f"missing verdicts {expected.keys()}")
+    print("3 good, 6 bad matched. Valid counter_exemplars unsupported by Hirsel.")
+
+
+def toggle(fifo, command):
+    if fifo:
+        with open(fifo[0], "wb", buffering=0) as ctl:
+            ctl.write(command)
+        with open(fifo[1], "rb") as ack:
+            require(ack.read(5) == b"ack\n\0", "perf acknowledgement")
+
+
+def run(side, row, timed, fifo):
+    if side == "python":
+        require(row == "parse", "parser row required")
+        docs = [Path(f"scrape-{i}").read_bytes().decode() for i in range(4)]
+        toggle(fifo, b"enable\n")
+        start = time.monotonic_ns() if timed else 0
+        parsed = [parse(doc, i < 2) for i, doc in enumerate(docs)]
+        ns = time.monotonic_ns() - start if timed else 0
+        toggle(fifo, b"disable\n")
+        return ns, sha([canonical(fs) for fs in parsed])
+    require(side in ("hirsel", "rust") and row in ROWS, "unknown engine or row")
+    binary = "./peer" if side == "rust" else "./hirsel"
+    cmd = [binary, row, "time" if timed else "check", *fifo]
+    stream = io.BytesIO(subprocess.check_output(cmd))
+    ns = int(stream.readline())
+    if row == "parse":
+        docs = []
+        for i in range(4):
+            length = int(stream.readline())
+            data = stream.read(length)
+            require(len(data) == length, "short scrape")
+            docs.append(canonical(parse(data.decode(), i < 2)))
+        require(not stream.read(), "trailing parse output")
+        answer = sha(docs)
+    elif row.startswith("update-") and side == "hirsel":
+        answer = stream.read().decode().strip()
+    else:
+        wire = stream.read().decode()
+        om = row != "encode-prom"
+        require(wire.endswith("# EOF\n") == om, "wrong format terminator")
+        fs = parse(wire, om)
+        answer = totals(fs) if row.startswith("update-") else sha(canonical(fs))
+    return ns, answer
+
+
+def peer(row):
+    return "python" if row == "parse" else "rust"
+
+
+def main(args):
+    if args == ["answers"]:
+        for row in ROWS:
+            print(row, run(peer(row), row, False, [])[1])
+        return
+    answers = dict(line.split() for line in (ROOT / "answers.txt").read_text().splitlines())
+    if args == ["check"]:
+        vectors()
+        for row in ROWS:
+            for side in (peer(row), "hirsel"):
+                ns, answer = run(side, row, False, [])
+                require(ns == 0 and answers[row] == answer, f"{side} {row}: {answer}")
+            print(row, answer)
+        return
+    side, row, *fifo = args
+    require(len(fifo) in (0, 2), "expected both perf FIFOs")
+    require(side in ("hirsel", peer(row)), "wrong engine")
+    width = int(row[-1]) if row.startswith("update-") else 1
+    allowed = sorted(os.sched_getaffinity(0))
+    cores = {}
+    for cpu in allowed:
+        siblings = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list")
+        cores.setdefault(siblings.read_text().strip(), cpu)
+    require(len(allowed) >= width, "not enough logical CPUs")
+    chosen = list(cores.values()) + [cpu for cpu in allowed if cpu not in cores.values()]
+    os.sched_setaffinity(0, chosen[:width])
+    ns, answer = run(side, row, True, fifo)
+    require(ns > 0 and answer == answers[row], f"{side} {row}: {answer}")
+    print(json.dumps({"row": row, "sha256": answer, "kernel_ns": ns}))
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

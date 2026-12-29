@@ -1,0 +1,133 @@
+fn read_text(d: Dir, path: String) -> Result[String, String] waits {
+    let mut text = string.new()
+    std.file.read_string_bounded(d, mut text, path, 1048576) ?=> |_| "cannot read \(path)"
+    Ok(take text)
+}
+
+fn parse(text: String, open: bool) -> Result[List[metrics.registry.MetricFamily], String] {
+    let parsed = if open {
+        metrics.expfmt.parse_openmetrics(text)
+    } else {
+        metrics.expfmt.parse_text(text)
+    }
+    Ok(parsed ?=> |e| "scrape refused at line \(e.line)")
+}
+
+fn encode(families: List[metrics.registry.MetricFamily], open: bool) -> String {
+    if open {
+        metrics.expfmt.encode_openmetrics(families)
+    } else {
+        metrics.expfmt.encode_prometheus(families)
+    }
+}
+
+fn vectors(d: Dir, out: Stdout) -> Result[(), String] waits {
+    for name in [
+        "simple_counter",
+        "simple_gauge",
+        "simple_histogram",
+        "bad_metric_names_0",
+        "bad_invalid_labels_0",
+        "bad_histograms_9",
+        "bad_no_eof",
+        "bad_repeated_metadata_1",
+        "duplicate_type",
+        "counter_exemplars",
+    ] {
+        let wire = read_text(d, "\(name).om")?
+        let answer = match metrics.expfmt.parse_openmetrics(wire) {
+            Ok(fs) => metrics.expfmt.encode_openmetrics(fs),
+            Error(_) => "rejected",
+        }
+        stdout.write(out, "\(name) \(string.byte_len(answer))\n\(answer)") ?=> |_| "vector output"
+    }
+    Ok(())
+}
+
+pub fn main(
+    argv: Args,
+    t: Tasks,
+    c: Cores,
+    d: Dir,
+    clock: Clock,
+    out: Stdout,
+) -> Result[(), String] waits {
+    let Some(row) = args.get(argv, 0) else {
+        return Error("missing row")
+    }
+    if row == "vectors" {
+        return vectors(d, out)
+    }
+    let timing = args.get(argv, 1) == Some("time")
+    let mut fifo: Option[(String, String)] = None
+    if let Some(ctl) = args.get(argv, 2) {
+        let Some(ack) = args.get(argv, 3) else {
+            return Error("missing perf acknowledgement")
+        }
+        fifo = Some((clone(ctl), clone(ack)))
+    }
+    if row == "parse" {
+        let mut texts: List[String] = []
+        for i in 0u64 .. 4 {
+            list.push(mut texts, read_text(d, "scrape-\(i)")?)
+        }
+        let mut parsed: List[List[metrics.registry.MetricFamily]] = []
+        toggle(d, fifo, "enable\n")?
+        let start = if timing {
+            host.mono_ns(clock)
+        } else {
+            0u64
+        }
+        for i in 0u64 .. 4 {
+            list.push(mut parsed, parse(texts[i], i < 2)?)
+        }
+        let ns = if timing {
+            host.mono_ns(clock) - start
+        } else {
+            0u64
+        }
+        toggle(d, fifo, "disable\n")?
+        stdout.write(out, "\(ns)\n") ?=> |_| "parse time"
+        for i in 0u64 .. 4 {
+            let text = encode(parsed[i], i < 2)
+            stdout.write(out, "\(string.byte_len(text))\n\(text)") ?=> |_| "parse output"
+        }
+        return Ok(())
+    }
+    let mut raw: Bytes = []
+    std.file.read_bounded(d, mut raw, "events.bin", EVENTS * 4) ?=> |_| "event input"
+    if list.len(raw) != EVENTS * 4 {
+        return Error("short event stream")
+    }
+    let batch = shared.new(Batch(events: take raw))
+    let n = match row {
+        "update-1" => 1u64,
+        "update-4" => 4u64,
+        "update-8" => 8u64,
+        "encode-open" | "encode-prom" => 0u64,
+        _ => return Error("unknown row"),
+    }
+    if n > 0 {
+        let (ns, values) = updates(t, c, batch, n, d, clock, timing, fifo)?
+        stdout.write(out, "\(ns)\n\(digest(values))\n") ?=> |_| "update output"
+    } else {
+        let data = input(take batch)
+        let mut r = register(data)
+        replay(mut r, data, 0, EVENTS)
+        toggle(d, fifo, "enable\n")?
+        let start = if timing {
+            host.mono_ns(clock)
+        } else {
+            0u64
+        }
+        let text = encode(metrics.registry.families(mut r), row == "encode-open")
+        let ns = if timing {
+            host.mono_ns(clock) - start
+        } else {
+            0u64
+        }
+        toggle(d, fifo, "disable\n")?
+        stdout.write(out, "\(ns)\n\(text)") ?=> |_| "scrape output"
+    }
+    Ok(())
+}
