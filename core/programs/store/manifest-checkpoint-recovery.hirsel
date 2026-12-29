@@ -52,6 +52,7 @@ type PackPoolMsg: send =
         bulk_limit: u64,
         bulk_after: u64,
         index: bool,
+        allow_bulk: bool,
         buf: Bytes,
         reply: Sender[Result[PoolReadOutcome, store.Error]],
     )
@@ -61,12 +62,14 @@ type PackPoolMsg: send =
         width: u64,
         digest: Inline[u8, 32],
         bulk_after: u64,
+        allow_bulk: bool,
         head: Bytes,
         payload: Bytes,
         reply: Sender[Result[PoolReadOutcome, store.Error]],
     )
     | PoolReadWholeReq(
         seq: u64,
+        expected_size: u64,
         buf: Bytes,
         chunk: Bytes,
         reply: Sender[Result[Bytes, store.Error]],
@@ -256,12 +259,16 @@ fn reader_bulk_params(indexed: IndexedCheckpointReader, index: bool) -> (u64, u6
 }
 
 fn pack_pool_want_bulk(
+    allow_bulk: bool,
     index: bool,
     bulk_limit: u64,
     bulk_after: u64,
     size: u64,
     reads: u64,
 ) -> bool noalloc {
+    if !allow_bulk {
+        return false
+    }
     let tiny = if index {
         CHECKPOINT_INDEX_TINY_LIMIT
     } else {
@@ -278,6 +285,7 @@ fn pack_pool_read(
     bulk_limit: u64,
     bulk_after: u64,
     index: bool,
+    allow_bulk: bool,
     take buf: Bytes,
     inline_bulk_limit: u64,
 ) -> Result[PoolReadOutcome, store.Error] waits {
@@ -286,8 +294,8 @@ fn pack_pool_read(
         pool_return_pack(mut pool, seq, take pack)
         return Error(format.disk_fault(paged_pack_path(seq)?, offset, Truncated))
     }
-    if pack_pool_want_bulk(index, bulk_limit, bulk_after, pack.size, pack.reads) {
-        if pack.size > inline_bulk_limit {
+    if pack_pool_want_bulk(allow_bulk, index, bulk_limit, bulk_after, pack.size, pack.reads) {
+        if inline_bulk_limit == 0u64 || pack.size > inline_bulk_limit {
             let size = pack.size
             pool_return_pack(mut pool, seq, take pack)
             return Ok(PoolNeedWhole(size, take buf))
@@ -324,6 +332,7 @@ fn pack_pool_read_split(
     width: u64,
     digest: Inline[u8, 32],
     bulk_after: u64,
+    allow_bulk: bool,
     take head: Bytes,
     take payload: Bytes,
     inline_bulk_limit: u64,
@@ -334,8 +343,15 @@ fn pack_pool_read_split(
         pool_return_pack(mut pool, seq, take pack)
         return Error(format.disk_fault(paged_pack_path(seq)?, offset, Truncated))
     }
-    if pack_pool_want_bulk(false, CHECKPOINT_PACK_BULK_LIMIT, bulk_after, pack.size, pack.reads) {
-        if pack.size > inline_bulk_limit {
+    if pack_pool_want_bulk(
+        allow_bulk,
+        false,
+        CHECKPOINT_PACK_BULK_LIMIT,
+        bulk_after,
+        pack.size,
+        pack.reads,
+    ) {
+        if inline_bulk_limit == 0u64 || pack.size > inline_bulk_limit {
             let size = pack.size
             pool_return_pack(mut pool, seq, take pack)
             return Ok(PoolNeedWholeSplit(size, take head, take payload))
@@ -391,10 +407,16 @@ fn pack_pool_read_split(
 fn pack_pool_read_whole(
     mut pool: CheckpointPackPool,
     seq: u64,
+    expected_size: u64,
     take buf: Bytes,
     take chunk: Bytes,
 ) -> Result[Bytes, store.Error] waits {
     let mut pack = pool_take_pack(mut pool, seq, 0)?
+    if pack.size != expected_size {
+        let actual_size = pack.size
+        pool_return_pack(mut pool, seq, take pack)
+        return Error(format.disk_fault(paged_pack_path(seq)?, actual_size, Truncated))
+    }
     let mut whole = take buf
     let mut scratch = take chunk
     let read = read_into_buffer_chunked_seq(mut pack.file, seq, pack.size, mut whole, mut scratch)
@@ -411,6 +433,11 @@ fn pack_pool_read_whole(
     }
 }
 
+// Whole-pack buffers are published into the generation-shared
+// `CheckpointReadCache` and remain charged to their allocating task until
+// generation retirement (MEM-23). Passing `inline_bulk_limit = 0` keeps every
+// caller-retained buffer on the caller's payer so the fixed-budget actor task
+// only holds bounded O(1) state (its open FD map and single scratch buffer).
 fn pack_pool_actor_loop(take init: PackPoolActorInit) waits {
     let PackPoolActorInit(pool: mut pool, inbox: rx) = take init
     loop forever {
@@ -426,6 +453,7 @@ fn pack_pool_actor_loop(take init: PackPoolActorInit) waits {
                 bulk_limit,
                 bulk_after,
                 index,
+                allow_bulk,
                 buf: take buf,
                 reply,
             ) => {
@@ -437,8 +465,9 @@ fn pack_pool_actor_loop(take init: PackPoolActorInit) waits {
                     bulk_limit,
                     bulk_after,
                     index,
+                    allow_bulk,
                     take buf,
-                    CHECKPOINT_INDEX_TINY_LIMIT,
+                    0u64,
                 )
                 let _ = channel.send(reply, take res)
             },
@@ -448,6 +477,7 @@ fn pack_pool_actor_loop(take init: PackPoolActorInit) waits {
                 width,
                 digest,
                 bulk_after,
+                allow_bulk,
                 head: take head,
                 payload: take payload,
                 reply,
@@ -459,14 +489,15 @@ fn pack_pool_actor_loop(take init: PackPoolActorInit) waits {
                     width,
                     digest,
                     bulk_after,
+                    allow_bulk,
                     take head,
                     take payload,
-                    CHECKPOINT_INDEX_TINY_LIMIT,
+                    0u64,
                 )
                 let _ = channel.send(reply, take res)
             },
-            PoolReadWholeReq(seq, buf: take buf, chunk: take chunk, reply) => {
-                let res = pack_pool_read_whole(mut pool, seq, take buf, take chunk)
+            PoolReadWholeReq(seq, expected_size, buf: take buf, chunk: take chunk, reply) => {
+                let res = pack_pool_read_whole(mut pool, seq, expected_size, take buf, take chunk)
                 let _ = channel.send(reply, take res)
             },
             PoolCloseReq(reply) => {
@@ -562,38 +593,50 @@ fn pool_client_read_whole(
     seq: u64,
     size: u64,
 ) -> Result[Option[Result[Bytes, store.Error]], store.Error] waits {
-    let whole_alloc: Result[(Bytes, Bytes), store.Error] = match disk_read_buffer(size) {
-        Ok(take whole_buf) => if size > CHECKPOINT_BULK_CHUNK_BYTES {
-            match disk_read_buffer(CHECKPOINT_BULK_CHUNK_BYTES) {
-                Ok(take chunk_buf) => Ok((take whole_buf, take chunk_buf)),
+    let whole_alloc: Result[
+        (Bytes, Bytes, Sender[Result[Bytes, store.Error]], Receiver[Result[Bytes, store.Error]]),
+        store.Error,
+    ] = match disk_read_buffer(size) {
+        Ok(take whole_buf) => {
+            let chunk_res: Result[Bytes, store.Error] = if size > CHECKPOINT_BULK_CHUNK_BYTES {
+                disk_read_buffer(CHECKPOINT_BULK_CHUNK_BYTES)
+            } else {
+                Ok(list.new())
+            }
+            match take chunk_res {
+                Ok(
+                    take chunk_buf,
+                ) => match disk_allocation(
+                    fn() -> Result[
+                        (Sender[Result[Bytes, store.Error]], Receiver[Result[Bytes, store.Error]]),
+                        store.Error,
+                    ] {
+                        Ok(channel.new(1))
+                    },
+                ) {
+                    Ok(
+                        (take w_tx, take w_rx),
+                    ) => Ok((take whole_buf, take chunk_buf, take w_tx, take w_rx)),
+                    Error(take e) => Error(take e),
+                },
                 Error(take e) => Error(take e),
             }
-        } else {
-            Ok((take whole_buf, list.new()))
         },
         Error(take e) => Error(take e),
     }
     match take whole_alloc {
-        Ok((take whole_buf, take chunk_buf)) => {
-            let (
-                w_tx,
-                w_rx,
-            ): (
-                Sender[Result[Bytes, store.Error]],
-                Receiver[Result[Bytes, store.Error]],
-            ) = disk_allocation(
-                fn() -> Result[
-                    (Sender[Result[Bytes, store.Error]], Receiver[Result[Bytes, store.Error]]),
-                    store.Error,
-                ] {
-                    Ok(channel.new(1))
-                },
-            )?
+        Ok((take whole_buf, take chunk_buf, take w_tx, take w_rx)) => {
             if let Error(
                 _,
             ) = channel.send(
                 client.tx,
-                PoolReadWholeReq(seq, buf: take whole_buf, chunk: take chunk_buf, reply: take w_tx),
+                PoolReadWholeReq(
+                    seq,
+                    expected_size: size,
+                    buf: take whole_buf,
+                    chunk: take chunk_buf,
+                    reply: take w_tx,
+                ),
             ) {
                 return Ok(None)
             }
@@ -650,6 +693,7 @@ fn pool_client_read(
             bulk_limit,
             bulk_after,
             index,
+            allow_bulk: true,
             buf: take buf,
             reply: take reply_tx,
         ),
@@ -700,6 +744,7 @@ fn pool_client_read(
                     bulk_limit: 0,
                     bulk_after: 0,
                     index,
+                    allow_bulk: false,
                     buf: take orig_buf,
                     reply: take r_tx,
                 ),
@@ -751,6 +796,7 @@ fn pool_client_read_split(
             width,
             digest,
             bulk_after,
+            allow_bulk: true,
             head: take head,
             payload: take payload,
             reply: take reply_tx,
@@ -808,6 +854,7 @@ fn pool_client_read_split(
                     width,
                     digest,
                     bulk_after: 0,
+                    allow_bulk: false,
                     head: take orig_head,
                     payload: take orig_payload,
                     reply: take r_tx,
@@ -1812,6 +1859,7 @@ fn reader_extent(
                 bulk_limit,
                 bulk_after,
                 index,
+                true,
                 take buf,
                 CHECKPOINT_PACK_BULK_LIMIT,
             )?
@@ -2046,18 +2094,29 @@ fn reader_page_split(
         DirectPackPool(mut pool) => {
             let head = disk_read_buffer(16)?
             let payload = disk_read_buffer(width)?
-            let outcome = pack_pool_read_split(
+            match pack_pool_read_split(
                 mut pool,
                 place.pack,
                 place.offset,
                 width,
                 frame.digest,
                 bulk_after,
+                true,
                 take head,
                 take payload,
                 CHECKPOINT_PACK_BULK_LIMIT,
-            )?
-            pooled_outcome = Some(take outcome)
+            ) {
+                Ok(take outcome) => {
+                    pooled_outcome = Some(take outcome)
+                },
+                Error(take e) => {
+                    if let Full(Allocation(_)) = view e {
+                        return Ok(None)
+                    } else {
+                        return Error(take e)
+                    }
+                },
+            }
         },
         SharedPackPool(client) => {
             let head = disk_read_buffer(16)?

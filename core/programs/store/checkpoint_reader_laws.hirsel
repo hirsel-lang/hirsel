@@ -1416,3 +1416,144 @@ fn checkpoint_pack_pool_reuses_and_closes_deterministically(
     std.dir.remove_all(d, parent) ?=> Io
     Ok(())
 }
+
+// Class-level law for CheckpointPackPoolActor payer isolation and tight-budget
+// degradation:
+// 1. Whole-pack buffers published into CheckpointReadCache must charge the
+//    caller's payer, never the fixed-budget (128 KiB) pack-pool actor task.
+//    Scanning > 3x the actor budget worth of tiny packs (<= 32 KiB each) plus
+//    subsequent cold split reads must never exhaust the actor's budget.
+// 2. When a caller reads a tiny pack through SharedPackPool under a tight
+//    `bound bytes` that refuses whole-pack allocation, the pool client must
+//    degrade cleanly to a slice/split read (`allow_bulk: false`) rather than
+//    failing the read or re-requesting `PoolNeedWhole`.
+@test
+fn checkpoint_pack_pool_actor_payer_and_tight_budget_fallback(
+    d: Dir,
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+) -> Result[(), Error] waits {
+    let mut dir_name = string.with_capacity(64)
+    let dir = std.dir.create_temp(d, mut dir_name) ?=> Io
+    let mut options = csim_publication_options()
+    // Packs capped at CHECKPOINT_PACK_TINY_LIMIT (32 KiB) so every data pack
+    // qualifies for tiny-pack bulk caching into CheckpointReadCache.
+    options.pack_bytes = 32768u64
+    options.checkpoint_bytes = 8388608u64
+    options.resident_limit = 16777216u64
+
+    let rows_count = 1024u64
+    let mut db = open_funded(tasks, dir, c, r, clone(options))?
+    let _ = law_table(mut db, "tiny_packs", std.codec.key_u64(), std.codec.of_bytes())?
+    let tbl = table(mut db, "tiny_packs", std.codec.key_u64(), std.codec.of_bytes())?
+    adm_fill(mut db, tbl, rows_count, ADM_HOT_VALUE, 83u8)?
+    close(take db)?
+
+    // Verify the checkpoint actually produced multiple tiny packs totaling well
+    // over PACK_POOL_ACTOR_BUDGET (128 KiB), so inline actor allocation would
+    // deterministically exhaust the actor's payer.
+    let mut entries: List[std.dir.Entry] = list.new()
+    std.dir.list(dir, mut entries, None) ?=> |_| Missing("pack pool payer law: dir list failed")
+    let mut pack_count = 0u64
+    let mut tiny_pack_bytes = 0u64
+    let mut max_tiny_pack = 0u64
+    for entry in entries {
+        if string.starts_with(entry.name, "p-") {
+            let info = host.stat(dir, entry.name) ?=> Io
+            pack_count += 1
+            if info.size <= 49152u64 {
+                tiny_pack_bytes += info.size
+                if info.size > max_tiny_pack {
+                    max_tiny_pack = info.size
+                }
+            }
+        }
+    }
+    if pack_count < 8 || tiny_pack_bytes <= 262144u64 {
+        fail(
+            "pack pool payer law: expected >= 8 packs and > 256 KiB of tiny packs, got \(pack_count) packs / \(tiny_pack_bytes) bytes",
+        )
+    }
+
+    // Phase 1: lazy reopen and full scan through SharedPackPool (actor).
+    let mut reopen = clone(options)
+    reopen.create = false
+    let mut db1 = open_funded(tasks, dir, c, r, clone(reopen))?
+    if !has_lazy_checkpoint(db1) {
+        fail("pack pool payer law: first reopen did not stay lazy")
+    }
+    let tbl1 = table(mut db1, "tiny_packs", std.codec.key_u64(), std.codec.of_bytes())?
+    let rd1 = reader(db1)?
+    let snap1 = snapshot(db1)
+    let mut cur = scan(rd1, snap1, tbl1, Unbounded, Unbounded)?
+    let mut seen = 0u64
+    loop forever {
+        match next(rd1, mut cur)? {
+            Some((k, v)) => {
+                if k != seen || v != adm_value(k, ADM_HOT_VALUE, 83u8) {
+                    fail("pack pool payer law: scan mismatch at key \(k) (expected \(seen))")
+                }
+                seen += 1
+            },
+            None => break,
+        }
+    }
+    if seen != rows_count {
+        fail("pack pool payer law: scan saw \(seen) rows, expected \(rows_count)")
+    }
+    // Second reader confirms the actor and shared cache stay healthy after
+    // caching > 2x the actor's entire 128 KiB budget.
+    let rd2 = reader(db1)?
+    for i in 0u64 .. 16 {
+        let key = i * 64
+        if get(rd2, snap1, tbl1, key)? != Some(adm_value(key, ADM_HOT_VALUE, 83u8)) {
+            fail("pack pool payer law: post-scan get mismatch at \(key)")
+        }
+    }
+    drop(take rd2)
+    drop(take cur)
+    drop(take rd1)
+    drop(take snap1)
+    close(take db1)?
+
+    // Phase 2: fresh cold lazy reopen, then point-read a tiny pack under a
+    // tight caller `bound bytes` smaller than the pack size so whole-pack
+    // allocation is refused and `pool_client_read*` must retry with
+    // `allow_bulk: false`.
+    let mut db2 = open_funded(tasks, dir, c, r, reopen)?
+    if !has_lazy_checkpoint(db2) {
+        fail("pack pool payer law: second reopen did not stay lazy")
+    }
+    let tbl2 = table(mut db2, "tiny_packs", std.codec.key_u64(), std.codec.of_bytes())?
+    let rd_tight = reader(db2)?
+    let snap_tight = snapshot(db2)
+    // First warm the index with an unbounded get on key 0, then point-read a
+    // key in a different cold tiny pack under a bound strictly smaller than
+    // `max_tiny_pack` (24 KiB < ~32 KiB pack, ample for one 4 KiB page read).
+    if get(rd_tight, snap_tight, tbl2, 0u64)? != Some(adm_value(0u64, ADM_HOT_VALUE, 83u8)) {
+        fail("pack pool payer law: warm index get failed")
+    }
+    let tight_limit = order.min(24576u64, int.saturating_sub(max_tiny_pack, 2048u64))
+    let tight_key = rows_count - 1
+    let bounded = bound bytes tight_limit {
+        get(rd_tight, snap_tight, tbl2, tight_key)
+    }
+    match take bounded {
+        Ok(Ok(Some(v))) => {
+            if v != adm_value(tight_key, ADM_HOT_VALUE, 83u8) {
+                fail("pack pool payer law: tight-budget get returned wrong value")
+            }
+        },
+        Ok(Ok(None)) => fail("pack pool payer law: tight-budget get missed existing key"),
+        Ok(
+            Error(_),
+        ) => fail("pack pool payer law: tight-budget get failed instead of falling back"),
+        Error(_) => fail("pack pool payer law: tight-budget get hit outer Capacity trap"),
+    }
+    drop(take rd_tight)
+    drop(take snap_tight)
+    close(take db2)?
+    std.dir.remove_all(d, dir_name) ?=> Io
+    Ok(())
+}
