@@ -1350,6 +1350,7 @@ fn inst_place(b: ir.Body, k: u64) -> u32 {
 // parallel arguments and captured task words still need stable homes.
 fn remake_constants(
     b: ir.Body,
+    edge_immediates: bool,
     weight: List[u64],
     consts: Consts,
     mut f: frame.Frame,
@@ -1494,7 +1495,24 @@ fn remake_constants(
         }
     }
     for t in 0u64 .. list.len(b.blocks) {
-        ir.terminator_uses(b, t, mut uses)
+        if edge_immediates {
+            terminator_reads(b, t, mut uses)
+        } else {
+            ir.terminator_uses(b, t, mut uses)
+        }
+    }
+    if edge_immediates {
+        for edge in b.edges {
+            for i in int.widen(edge.args.start) .. ir.end(edge.args) {
+                let x = ir.value_name(b.pool[i])
+                if edge.args.len != 1
+                    || !remade[x]
+                    || !m.rebuild[x]
+                    || const_of(consts, x) == Some(4294967295) {
+                    ir.push(mut uses, x)
+                }
+            }
+        }
     }
     for x in uses {
         if m.rebuild[x] && option.is_some(view notes) && const_inst[x] < list.len(b.insts) {
@@ -2258,6 +2276,53 @@ pkg fn native_selection_noted(
     Ok(take out)
 }
 
+// Single-word edges have no parallel copy cycle. Keep the existing edge
+// reloads, then write the literal directly into the incoming parameter.
+fn immediate_edges(b: ir.Body, h: Homes, consts: Consts) -> List[(u64, u64)] {
+    let mut out: List[(u64, u64)] = ir.empty_list()
+    for e in 0u64 .. list.len(b.edges) {
+        let args = b.edges[e].args
+        if args.len == 1 {
+            let x = ir.value_name(b.pool[int.widen(args.start)])
+            if h.locs[x] == machine.Reg(machine.R10) {
+                if let Some(bits) = const_of(consts, x) {
+                    ir.push(mut out, (e, bits))
+                }
+            }
+        }
+    }
+    take out
+}
+
+fn write_immediates(b: ir.Body, h: Homes, edges: List[(u64, u64)], mut p: machine.Plan) {
+    let mut at = 0u64
+    for i in 1 + list.len(b.blocks) .. list.len(p.blocks) {
+        if at == list.len(edges) {
+            break
+        }
+        let machine.Edge(edge: e) = p.blocks[i].kind else {
+            continue
+        }
+        let (next, bits) = edges[at]
+        if e != next {
+            continue
+        }
+        let edge = b.edges[e]
+        let x = ir.value_name(b.pool[int.widen(edge.args.start)])
+        let t: u64 = int.widen(edge.target.id)
+        let dst = p.homes[int.widen(p.params[t].start)]
+        let r = data_reg(dst)
+        let mut ops: List[machine.Op] = ir.empty_list()
+        get_words(h, h.loads.edges, e, mut ops)
+        ir.push(mut ops, machine.Imm(dst: r, bits: bits))
+        ir.push(mut ops, machine.Expect(loc: machine.Reg(r), name: x))
+        transfer(mut ops, dst, machine.Reg(r))
+        ir.push(mut ops, machine.Jump(to: p.body[t]))
+        p.blocks[i].ops = take ops
+        at += 1
+    }
+}
+
 fn native_selection_noted_with(
     b: ir.Body,
     registers: bool,
@@ -2291,12 +2356,22 @@ fn native_selection_noted_with(
         take alloc,
         take live,
         take consts,
-    ) = allocate_with_scratch(b, regs, registers, X86Native, [], mut notes, mut scratch)?
+    ) = allocate_with_scratch(
+        b,
+        regs,
+        registers,
+        X86Native,
+        [],
+        b.task_base == 0,
+        mut notes,
+        mut scratch,
+    )?
     scratch.regs = take regs
     let mut h = take alloc
     let saved = native_saves(h)
     h.frame = align16(h.frame + list.len(saved) * 8)
-    let p = plan_noted(
+    let edges = immediate_edges(b, h, consts)
+    let mut p = plan_noted(
         b,
         h,
         X86Native,
@@ -2306,6 +2381,7 @@ fn native_selection_noted_with(
         take consts,
         mut notes,
     )?
+    write_immediates(b, h, edges, mut p)
     Ok((take p, take h, take live))
 }
 
@@ -2898,7 +2974,7 @@ pkg fn allocation_noted(
         take homes,
         take live,
         _,
-    ) = allocate_with_scratch(b, regs, coalesce, convention, folded, mut notes, mut scratch)?
+    ) = allocate_with_scratch(b, regs, coalesce, convention, folded, false, mut notes, mut scratch)?
     Ok((take homes, take live))
 }
 
@@ -2908,6 +2984,7 @@ fn allocate_with_scratch(
     coalesce: bool,
     convention: Convention,
     folded: List[bool],
+    edge_immediates: bool,
     mut notes: Option[List[lower.DecisionNote]],
     mut scratch: SelectionScratch,
 ) -> Result[(Homes, liveness.Live, Consts), SelectError] {
@@ -2943,7 +3020,7 @@ fn allocate_with_scratch(
     if arm {
         limits.remade = clone(folded)
     } else {
-        remake_constants(b, weight, consts, mut f, mut live, mut limits, mut notes)
+        remake_constants(b, edge_immediates, weight, consts, mut f, mut live, mut limits, mut notes)
     }
     // A guarded return leaves before anything is saved.
     if let Some(_) = entry_guard(b, live) {
