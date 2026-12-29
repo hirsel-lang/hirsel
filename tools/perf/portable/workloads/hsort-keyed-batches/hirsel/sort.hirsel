@@ -39,7 +39,7 @@ fn field_end(b: Bytes, start: u64, sep: Option[u8]) -> u64 noalloc {
     i
 }
 
-fn key_part(b: Bytes, o: Options) -> View[Bytes] in b noalloc {
+fn key_bounds(b: Bytes, o: Options) -> (u64, u64) noalloc {
     let n = list.len(b)
     let mut lo = 0u64
     let mut field = 1u64
@@ -53,16 +53,21 @@ fn key_part(b: Bytes, o: Options) -> View[Bytes] in b noalloc {
         field += 1
     }
     if o.last == 0 {
-        return list.slice(b, lo, n)
+        return (lo, n)
     }
     if o.last < o.first {
-        return list.slice(b, lo, lo)
+        return (lo, lo)
     }
     let mut hi = field_end(b, lo, o.separator)
     while field < o.last && hi < n {
         hi = field_end(b, hi + skip, o.separator)
         field += 1
     }
+    (lo, hi)
+}
+
+fn key_part(b: Bytes, o: Options) -> View[Bytes] in b noalloc {
+    let (lo, hi) = key_bounds(b, o)
     list.slice(b, lo, hi)
 }
 
@@ -242,23 +247,25 @@ fn primary[T: integer + cross](data: Bytes, a: Row[T], b: Row[T], o: Options) ->
 }
 
 fn compare[T: integer + cross](data: Bytes, a: Row[T], b: Row[T], o: Options) -> Order noalloc {
-    let mut cmp = primary(data, a, b, o)
+    let cmp = primary(data, a, b, o)
     if cmp == Equal {
-        if o.unique {
-            return order.compare(a.lo, b.lo)
-        }
-        if o.numeric || o.first != 1 || o.last != 0 {
-            cmp = list.compare_bytes(
-                list.slice(data, int.narrow(a.lo), int.narrow(a.hi)),
-                list.slice(data, int.narrow(b.lo), int.narrow(b.hi)),
-            )
-        }
+        return break_tie(data, a, b, o)
     }
     if o.reverse {
         order.reverse(cmp)
     } else {
         cmp
     }
+}
+
+fn break_tie[T: integer + cross](data: Bytes, a: Row[T], b: Row[T], o: Options) -> Order noalloc {
+    if o.unique {
+        return order.compare(a.lo, b.lo)
+    }
+    if !o.numeric && o.first == 1 && o.last == 0 {
+        return Equal
+    }
+    compare_suffix(data, a, b, 0, o.reverse)
 }
 
 fn compare_suffix[T: integer + cross](
@@ -279,11 +286,11 @@ fn compare_suffix[T: integer + cross](
     }
 }
 
-fn insertion_sort_rows[T: integer + cross](
-    mut rows: List[Row[T]],
+fn insertion_sort_rows[R: plain](
+    mut rows: List[R],
     lo: u64,
     hi: u64,
-    before: scoped fn(Row[T], Row[T]) -> Order,
+    before: scoped fn(R, R) -> Order,
 ) {
     if hi - lo < 2 {
         return
@@ -305,11 +312,11 @@ fn insertion_sort_rows[T: integer + cross](
     }
 }
 
-fn partition_equal_rows[T: integer + cross](
-    mut rows: List[Row[T]],
+fn partition_equal_rows[R: plain](
+    mut rows: List[R],
     a: u64,
     hi: u64,
-    before: scoped fn(Row[T], Row[T]) -> Order,
+    before: scoped fn(R, R) -> Order,
 ) -> u64 {
     let pivot = rows[hi]
     let mut store = a
@@ -323,12 +330,12 @@ fn partition_equal_rows[T: integer + cross](
     store
 }
 
-fn partition_rows[T: integer + cross](
-    mut rows: List[Row[T]],
+fn partition_rows[R: plain](
+    mut rows: List[R],
     lo: u64,
     a: u64,
     b: u64,
-    before: scoped fn(Row[T], Row[T]) -> Order,
+    before: scoped fn(R, R) -> Order,
 ) -> (u64, bool) {
     let mid = a + (b - a) / 2
     let hi = b - 1
@@ -356,13 +363,13 @@ fn partition_rows[T: integer + cross](
     (store, false)
 }
 
-fn sort_range_rows[T: integer + cross](
-    mut rows: List[Row[T]],
+fn sort_range_rows[R: plain](
+    mut rows: List[R],
     lo: u64,
     start: u64,
     end: u64,
     limit: u64,
-    before: scoped fn(Row[T], Row[T]) -> Order,
+    before: scoped fn(R, R) -> Order,
 ) {
     let mut a = start
     let mut b = end
@@ -373,10 +380,10 @@ fn sort_range_rows[T: integer + cross](
                 mut rows,
                 a,
                 b,
-                scoped fn(items: List[Row[T]], i: u64, j: u64) -> Order {
+                scoped fn(items: List[R], i: u64, j: u64) -> Order {
                     before(items[i], items[j])
                 },
-                fn(mut items: List[Row[T]], i: u64, j: u64) {
+                fn(mut items: List[R], i: u64, j: u64) {
                     list.swap(mut items, i, j)
                 },
             )
@@ -399,12 +406,7 @@ fn sort_range_rows[T: integer + cross](
     insertion_sort_rows(mut rows, a, b, before)
 }
 
-fn sort_slice[T: integer + cross](
-    mut rows: List[Row[T]],
-    lo: u64,
-    hi: u64,
-    before: scoped fn(Row[T], Row[T]) -> Order,
-) {
+fn sort_slice[R: plain](mut rows: List[R], lo: u64, hi: u64, before: scoped fn(R, R) -> Order) {
     let n = hi - lo
     if n <= 16 {
         insertion_sort_rows(mut rows, lo, hi, before)
@@ -880,6 +882,67 @@ fn shared_prefix(data: Bytes, a: u64, b: u64, limit: u64) -> u64 noalloc {
     at
 }
 
+type FieldRow[T: integer + cross]: plain {
+    row: Row[T],
+    first: T,
+    last: T,
+}
+
+// Comparison sorting revisits a key on every prefix tie. Keep the two field
+// boundaries with the row until the run is sorted.
+fn field_run[T: integer + cross](
+    data: Bytes,
+    start: u64,
+    end: u64,
+    count: u64,
+    o: Options,
+) -> List[Row[T]] {
+    let mut fields: List[FieldRow[T]] = list.with_capacity(count)
+    let mut lo = start
+    while lo < end {
+        let hi = match list.find_byte(data, lo, end, 10) {
+            Some(pos) => pos,
+            None => end
+        }
+        let line = list.slice(data, lo, hi)
+        let (first, last) = key_bounds(line, o)
+        let key = prefix(list.slice(line, first, last))
+        let row: Row[T] = Row(prefix: key, lo: int.narrow(lo), hi: int.narrow(hi))
+        list.push(
+            mut fields,
+            FieldRow(row, first: int.narrow(lo + first), last: int.narrow(lo + last)),
+        )
+        lo = hi + 1
+    }
+    sort_slice(
+        mut fields,
+        0,
+        list.len(fields),
+        scoped fn(a: FieldRow[T], b: FieldRow[T]) -> Order {
+            let mut cmp = order.compare(a.row.prefix, b.row.prefix)
+            if cmp == Equal {
+                cmp = list.compare_bytes(
+                    list.slice(data, int.narrow(a.first), int.narrow(a.last)),
+                    list.slice(data, int.narrow(b.first), int.narrow(b.last)),
+                )
+                if cmp == Equal {
+                    return break_tie(data, a.row, b.row, o)
+                }
+            }
+            if o.reverse {
+                order.reverse(cmp)
+            } else {
+                cmp
+            }
+        },
+    )
+    let mut rows: List[Row[T]] = list.with_capacity(list.len(fields))
+    for f in fields {
+        list.push(mut rows, f.row)
+    }
+    take rows
+}
+
 fn run[T: integer + cross](
     data: Bytes,
     start: u64,
@@ -887,6 +950,9 @@ fn run[T: integer + cross](
     count: u64,
     o: Options,
 ) -> List[Row[T]] {
+    if count <= 128 && !o.numeric && (o.first != 1 || o.last != 0) {
+        return field_run::[T](data, start, end, count, o)
+    }
     let mut rows: List[Row[T]] = list.with_capacity(count)
     let mut lo = start
     let lexical = !o.numeric && o.first == 1 && o.last == 0
