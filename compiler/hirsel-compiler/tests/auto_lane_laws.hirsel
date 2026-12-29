@@ -620,6 +620,132 @@ fn float_maps_match_scalar_bits_across_tails_aliases_and_faults() {
     }
 }
 
+const F32_COLUMNS: String =
+    #|fn add(mut y: List[f32], x: List[f32]) {
+    #|    for i in 0u64 .. 64 {
+    #|        y[i] += x[i]
+    #|    }
+    #|}
+    #|
+
+@test
+fn f32_columns_pair_halves_and_batch_nan_checks_before_store() {
+    let b = auto_body(cost_bodies(F32_COLUMNS)[0])
+    let adds = packs(b, machine.PackAddF32)
+    assert(adds >= 4 && packs(b, machine.PackCanonicalF32) == adds, graph.print(b))
+    let m = encoded_v3(b)
+    let turns = vex_turns(m)
+    for turn in view turns {
+        let n = times(turn, 0x10158)
+        if n != 0 {
+            assert(n * 2 == adds, listed(turn))
+            assert(times(turn, 0x101C2) == (n + 1) / 2, listed(turn))
+            assert(times(turn, 0x1020E) == 1, listed(turn))
+            return
+        }
+    }
+    let mut report = "no YMM add loop"
+    for turn in view turns {
+        string.push(mut report, "\n\(listed(turn))")
+    }
+    fail(report)
+}
+
+@test
+fn f32_columns_keep_canonical_bits_at_every_store() {
+    let rows: List[
+        (u32, u32, u32),
+    ] = [
+        (0x7f800017, 0x3f800000, 0x7fc00000),
+        (0x3f800000, 0xffc00034, 0x7fc00000),
+        (0x7f800000, 0xff800000, 0x7fc00000),
+        (0xff800000, 0x7f800000, 0x7fc00000),
+        (0x80000000, 0x80000000, 0x80000000),
+        (0x80000000, 0, 0),
+        (1, 1, 2),
+        (0x7f7fffff, 0x7f7fffff, 0x7f800000),
+    ]
+    let link = lane_image(auto_body(cost_bodies(F32_COLUMNS)[0]))
+    let y = STACK_TOP - 8192
+    let x = y + 512
+    let headers: List[u64] = [HEAP + 8, y, 64, x, 64]
+    let mut c = cpu(link.image, headers, [], link.starts[0], [HEAP, HEAP + 24], 1000, 2048)
+    let mut dst = list.filled(64, 0.0f32)
+    let mut src = list.filled(64, 0.0f32)
+    for i in 0u64 .. 64 {
+        let (a, b, _) = rows[i % list.len(rows)]
+        store_at(mut c, y + 4 * i, 4, int.widen(a))
+        store_at(mut c, x + 4 * i, 4, int.widen(b))
+        dst[i] = float.from_bits32(a)
+        src[i] = float.from_bits32(b)
+    }
+    assert(float.to_bits32(dst[0]) == 0x7fc00000)
+    assert(float.to_bits32(src[1]) == 0x7fc00000)
+    assert(returned(execute_cpu(mut c))[1] == 0)
+    for i in 0u64 .. 64 {
+        dst[i] += src[i]
+    }
+    for i in 0u64 .. 64 {
+        let want = rows[i % list.len(rows)].2
+        assert(load_at(c, y + 4 * i, 4) == int.widen(want), "raw lane \(i)")
+        assert(float.to_bits32(dst[i]) == want, "native lane \(i)")
+    }
+}
+
+@test
+fn f32_columns_match_scalar_tails_overlaps_and_short_destinations() {
+    for n in 1u64 .. 34 {
+        let src = "fn f(mut y: List[f32], x: List[f32]) {\nfor j in 0u64 .. \(n) { y[j] += x[j] }\n}\n"
+        let raw = cost_bodies(src)
+        let b = auto_body(raw[0])
+        // Fixed trips through eight can be fully unrolled before vectorization.
+        if n > 8 {
+            assert(packs(b, machine.PackAddF32) >= 2, "no vector prefix at \(n)")
+        }
+        let slow = lane_image(raw[0])
+        let fast = lane_image(b)
+        for (room, gap) in [(n, 448u64), (n, 0u64), (n, 4u64), (n - 1, 448u64)] {
+            let want = float_lane_run(slow, 4, n, room, gap, false)
+            assert((want.0 != 0) == (room < n))
+            assert(float_lane_run(fast, 4, n, room, gap, false) == want, "length \(n) gap \(gap)")
+        }
+    }
+}
+
+fn offset_f32_result(link: layout.Link, at: u64, n: u64, distance: u64) -> (u64, List[u64]) {
+    let base = STACK_TOP - 8192
+    // The instruction model loads each vector as two aligned words.
+    let data = base + (at % 2) * 4
+    let heap: List[u64] = [HEAP + 8, base + distance, n, data, 40]
+    let mut c = cpu(link.image, heap, [], link.starts[0], [HEAP, HEAP + 24, at], 1000, 2048)
+    for i in 0u64 .. n {
+        store_at(mut c, base + distance + 4 * i, 4, 0x3f800000)
+    }
+    for i in 0u64 .. 40 {
+        store_at(mut c, data + 4 * i, 4, 0x40000000 + i * 0x10000)
+    }
+    let status = returned(execute_cpu(mut c))[1]
+    (status, clone(list.slice(c.mem, 1023, 1130)))
+}
+
+@test
+fn f32_columns_offset_reads_keep_their_bounds_checks() {
+    let src =
+        "fn update(xs: List[f32], mut y: List[f32], at: u64) {\nfor j in 0u64 .. list.len(y) { y[j] += xs[at + j] }\n}\n"
+    let raw = cost_bodies(src)
+    let b = auto_body(raw[0])
+    assert(packs(b, machine.PackAddF32) == 2, graph.print(b))
+    let fast = lane_image(b)
+    let slow = lane_image(raw[0])
+    for at in [0u64, 7u64, 8u64, 32u64, ALL] {
+        for distance in [32u64, 40u64, 448u64] {
+            let want = offset_f32_result(slow, at, 33, distance)
+            assert((want.0 != 0) == (at > 7))
+            assert(offset_f32_result(fast, at, 33, distance) == want)
+        }
+    }
+}
+
 fn three_float_lane_run(
     link: layout.Link,
     n: u64,
