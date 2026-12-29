@@ -2930,6 +2930,8 @@ type Pick {
     // The copy each word goes to, and where every other word goes.
     keys: List[(u64, u64)],
     otherwise: u64,
+    // When the choice changes on each turn, its incoming edges name the copies.
+    routes: List[(u64, u64)],
     entry: bool,
     size: u64
 }
@@ -3004,6 +3006,9 @@ fn loop_pick(b: ir.Body, f: PrFlow, q: Turning, mut s: Option[Sums]) -> Option[P
             continue
         }
         if !same_each_turn(b, f, q, u, mut s, ir.value_name(v), 0) {
+            if let Some(take p) = state_pick(b, f, q, all, t, v) {
+                return Some(take p)
+            }
             continue
         }
         let Some(take mut pick) = pick_arms(b, f, q, all, t, v) else {
@@ -3020,6 +3025,85 @@ fn loop_pick(b: ir.Body, f: PrFlow, q: Turning, mut s: Option[Sums]) -> Option[P
         }
     }
     best
+}
+
+fn state_pick(
+    b: ir.Body,
+    f: PrFlow,
+    q: Turning,
+    all: Turning,
+    t: u64,
+    v: ir.ValueId,
+) -> Option[Pick] {
+    let ir.Switch(arms: arms, otherwise: other, ..) = b.blocks[t].term else {
+        return None
+    }
+    let index = pr_param_index(b, q.head, v)
+    if index == PR_NONE
+        || !settled_early(f, q, t)
+        || list.len(q.into) + list.len(q.back) > PICK_LOOP
+        || int.widen(arms.len) > PICK_ARMS {
+        return None
+    }
+    for x in all.blocks {
+        if f.exc[x] || !list.is_empty(b.raises) && b.raises[x] != 0 {
+            return None
+        }
+        if let ir.Raise(..) = b.blocks[x].term {
+            return None
+        }
+        let span = b.blocks[x].insts
+        for i in int.widen(span.start) .. ir.end(span) {
+            if let Some(to) = ir.fail_of(b, b.insts[i]) {
+                let exit = b.blocks[int.widen(to.id)]
+                if !step_tick(b, i) || exit.insts.len != 0 || exit.term != ir.Propagate {
+                    return None
+                }
+            }
+        }
+    }
+    let mut pick = empty_pick(all, t, v)
+    let def = made_at(b)
+    for edges in [clone(q.into), clone(q.back)] {
+        for e in edges {
+            let args = b.edges[e].args
+            if args.len != b.blocks[q.head].params.len {
+                return None
+            }
+            let key = bits_made(b, def, ir.value_name(b.pool[int.widen(args.start) + index]))?
+            let mut edge = other
+            for i in int.widen(arms.start) .. ir.end(arms) {
+                if b.arms[i].key == key {
+                    edge = b.arms[i].edge
+                    break
+                }
+            }
+            let mut arm = PR_NONE
+            for i in 0u64 .. list.len(pick.arms) {
+                if pick.arms[i].edge == edge {
+                    arm = i
+                }
+            }
+            if arm == PR_NONE {
+                arm = list.len(pick.arms)
+                if arm == PICK_ARMS || !q.inside[int.widen(b.edges[int.widen(edge.id)].target.id)] {
+                    return None
+                }
+                ir.push(mut pick.arms, PickArm(edge: edge, key: None, keep: []))
+            }
+            ir.push(mut pick.routes, (e, arm))
+        }
+    }
+    if list.len(pick.arms) < 2 {
+        return None
+    }
+    for i in 0u64 .. list.len(pick.arms) {
+        keep_arm(b, q, mut pick, i)
+    }
+    if pick.size > PICK_COPIES {
+        return None
+    }
+    Some(take pick)
 }
 
 fn inst_cost(inst: ir.Inst) -> u64 {
@@ -3375,6 +3459,20 @@ fn unwritten(b: ir.Body, f: PrFlow, q: Turning, mut s: Option[Sums], a: ir.Addre
     true
 }
 
+fn empty_pick(all: Turning, t: u64, v: ir.ValueId) -> Pick {
+    Pick(
+        all: clone(all),
+        at: t,
+        value: v,
+        arms: [],
+        keys: [],
+        otherwise: PR_NONE,
+        routes: [],
+        entry: true,
+        size: 0,
+    )
+}
+
 fn pick_arms(
     b: ir.Body,
     f: PrFlow,
@@ -3399,16 +3497,7 @@ fn pick_arms(
     }
     // A word whose arm leaves never gets to a way back that runs the choice first.
     let always = settled_early(f, q, t)
-    let mut pick = Pick(
-        all: clone(all),
-        at: t,
-        value: v,
-        arms: [],
-        keys: [],
-        otherwise: PR_NONE,
-        entry: true,
-        size: 0,
-    )
+    let mut pick = empty_pick(all, t, v)
     for (key, e) in rows {
         let edge = b.edges[int.widen(e.id)]
         if !q.inside[int.widen(edge.target.id)] {
@@ -3592,6 +3681,30 @@ fn copy_picked(b: ir.Body, f: PrFlow, q: Turning, pick: Pick, mut w: ir.Body) {
     let u = turn_defs(b, pick.all, None)
     let made = list.len(w.edges)
     let mut heads: List[u64] = []
+    if !list.is_empty(pick.routes) {
+        let mut next = list.len(w.blocks)
+        for arm in view pick.arms {
+            ir.push(mut heads, next)
+            for t in pick.all.blocks {
+                if arm.keep[t] {
+                    next += 1
+                }
+            }
+        }
+        for (e, arm) in pick.routes {
+            w.edges[e].target = ir.BlockId(id: ir.narrow(heads[arm]))
+        }
+        for i in 0u64 .. list.len(pick.arms) {
+            copy_arm(b, q, u, pick, i, mut w)
+        }
+        for e in 0u64 .. made {
+            if int.widen(w.edges[e].target.id) == q.head {
+                return
+            }
+        }
+        finish_picked_head(b, q, mut w)
+        return
+    }
     let mut separate = false
     for i in 0u64 .. list.len(pick.arms) {
         ir.push(mut heads, list.len(w.blocks))
@@ -3647,7 +3760,11 @@ fn copy_picked(b: ir.Body, f: PrFlow, q: Turning, pick: Pick, mut w: ir.Body) {
             w.edges[e].target = ir.BlockId(id: ir.narrow(at))
         }
     }
-    // Only a copy that is done comes back to the head.
+    finish_picked_head(b, q, mut w)
+}
+
+// Only a copy that is done comes back to the head.
+fn finish_picked_head(b: ir.Body, q: Turning, mut w: ir.Body) {
     if let ir.Branch(yes: y, no: n, ..) = b.blocks[q.head].term {
         let yes_stays = q.inside[int.widen(b.edges[int.widen(y.id)].target.id)]
         let no_stays = q.inside[int.widen(b.edges[int.widen(n.id)].target.id)]
@@ -3675,6 +3792,10 @@ fn copy_arm(b: ir.Body, q: Turning, u: Turned, pick: Pick, arm: u64, mut w: ir.B
             k.block[t] = next
             next += 1
         }
+    }
+    if !list.is_empty(pick.routes) {
+        // arm_edge follows the redirected edge instead of looping to this same copy.
+        k.block[q.head] = q.head
     }
     for v in 0u64 .. int.widen(b.values) {
         if u.within[v] {
@@ -3868,6 +3989,7 @@ fn loop_room(b: ir.Body, f: PrFlow, q: Turning) -> Option[Room] {
                 arms: [PickArm(edge: apart, key: None, keep: ir.empty_list())],
                 keys: ir.empty_list(),
                 otherwise: 0,
+                routes: [],
                 entry: false,
                 size: 0,
             )
@@ -4131,6 +4253,7 @@ fn room_for_index(b: ir.Body, f: PrFlow, q: Turning, u: Turned) -> Option[Room] 
                 arms: [PickArm(edge: edge, key: None, keep: [])],
                 keys: [],
                 otherwise: 0,
+                routes: [],
                 entry: false,
                 size: 0,
             )
