@@ -156,6 +156,8 @@ pub fn retry(mut out: EventBuf, milliseconds: u64) -> Result[(), SseError] {
     Ok(())
 }
 
+type Phase: send = Open | SkipLf | StreamData | Stopped
+
 pub opaque type Decoder: send {
     max_bytes: u64,
     line: Bytes,
@@ -166,8 +168,7 @@ pub opaque type Decoder: send {
     id_changed: bool,
     retry: Option[u64],
     first_line: bool,
-    skip_lf: bool,
-    stopped: bool,
+    phase: Phase,
     line_ascii: bool,
     comment_bytes: u64,
     data_line_len: u64
@@ -185,8 +186,7 @@ pub fn decoder(max_bytes: u64) -> Decoder noalloc {
         id_changed: false,
         retry: None,
         first_line: true,
-        skip_lf: false,
-        stopped: false,
+        phase: Open,
         line_ascii: true,
         comment_bytes: 0,
         data_line_len: 0,
@@ -306,19 +306,9 @@ fn decode_line(mut d: Decoder, raw: Bytes, ascii: bool) -> Result[(), SseError] 
     Ok(())
 }
 
-fn buffer_partial_line(
-    mut d: Decoder,
-    input: Bytes,
-    consumed: u64,
-    seg_end: u64,
-    buffered: u64,
-    segment_ascii: bool,
-) {
+fn start_streamed_data(mut d: Decoder, input: Bytes, consumed: u64, seg_end: u64) -> bool {
     let seg_len = seg_end - consumed
-    if buffered == 0
-        && segment_ascii
-        && seg_len >= 6
-        && d.max_bytes > 0
+    if d.max_bytes > 0
         && list.len(d.data) < d.max_bytes
         && list.word_le::[u32](input, consumed) == 0x61746164
         && input[consumed + 4] == b':' {
@@ -331,11 +321,11 @@ fn buffer_partial_line(
             d.first_line = false
             let _ = list.append(mut d.data, list.slice(input, val_start, seg_end))
             d.data_line_len = seg_len
-            return
+            d.phase = StreamData
+            return true
         }
     }
-    let _ = list.append(mut d.line, list.slice(input, consumed, seg_end))
-    d.line_ascii = d.line_ascii && segment_ascii
+    false
 }
 
 fn finish_streamed_data(
@@ -379,6 +369,7 @@ fn finish_streamed_data(
         take r
     }
     d.data_line_len = 0
+    d.phase = Open
     let next = advance_eol(mut d, input, seg_end, end)
     if let Error(e) = res {
         return Error((e, next))
@@ -390,7 +381,7 @@ fn finish_streamed_data(
 fn advance_eol(mut d: Decoder, input: Bytes, at: u64, end: u64) -> u64 noalloc {
     let next = at + 1
     if input[at] == b'\r' && next == end {
-        d.skip_lf = true
+        d.phase = SkipLf
     } else if input[at] == b'\r' && input[next] == b'\n' {
         return next + 1
     }
@@ -404,28 +395,29 @@ pub fn feed[E](
     input: Bytes,
     on_event: scoped fn(Bytes, Bytes, Bytes) -> FeedControl[E],
 ) -> Result[FeedProgress, FeedError[E]] {
-    if d.stopped {
-        return Error(Decode(TooLarge, 0))
-    }
     let end = list.len(input)
     let mut consumed: u64 = 0
-    if consumed < end && d.skip_lf {
-        d.skip_lf = false
-        if input[consumed] == b'\n' {
-            consumed += 1
-        }
-    }
-    if consumed < end && d.data_line_len != 0 {
-        match finish_streamed_data(mut d, input, consumed, end) {
-            Ok(None) => return Ok(Consumed(end)),
-            Ok(Some(next)) => {
-                consumed = next
-            },
-            Error((e, at)) => {
-                d.stopped = true
-                return Error(Decode(e, at))
-            },
-        }
+    match d.phase {
+        Open => (),
+        SkipLf => if end != 0 {
+            d.phase = Open
+            if input[0] == b'\n' {
+                consumed = 1
+            }
+        },
+        StreamData => if end != 0 {
+            match finish_streamed_data(mut d, input, 0, end) {
+                Ok(None) => return Ok(Consumed(end)),
+                Ok(Some(next)) => {
+                    consumed = next
+                },
+                Error((e, at)) => {
+                    d.phase = Stopped
+                    return Error(Decode(e, at))
+                },
+            }
+        },
+        Stopped => return Error(Decode(TooLarge, 0)),
     }
     while consumed < end {
         let buffered = list.len(d.line)
@@ -433,7 +425,7 @@ pub fn feed[E](
             d.first_line = false
             let seg_end = option.unwrap_or(list.find_byte2(input, consumed, end, b'\r', b'\n'), end)
             if seg_end - consumed > d.max_bytes - d.comment_bytes {
-                d.stopped = true
+                d.phase = Stopped
                 return Error(Decode(TooLarge, consumed + (d.max_bytes - d.comment_bytes)))
             }
             if seg_end == end {
@@ -458,11 +450,19 @@ pub fn feed[E](
         }
         let (seg_end, segment_ascii) = scan_line(input, consumed)
         if seg_end - consumed > d.max_bytes - buffered {
-            d.stopped = true
+            d.phase = Stopped
             return Error(Decode(TooLarge, consumed + (d.max_bytes - buffered)))
         }
         if seg_end == end {
-            buffer_partial_line(mut d, input, consumed, seg_end, buffered, segment_ascii)
+            if buffered == 0
+                && segment_ascii
+                && seg_end - consumed >= 6
+                && input[consumed] == b'd'
+                && start_streamed_data(mut d, input, consumed, seg_end) {
+                return Ok(Consumed(end))
+            }
+            let _ = list.append(mut d.line, list.slice(input, consumed, seg_end))
+            d.line_ascii = d.line_ascii && segment_ascii
             return Ok(Consumed(end))
         }
         let result = if buffered == 0 {
@@ -478,7 +478,7 @@ pub fn feed[E](
         }
         consumed = advance_eol(mut d, input, seg_end, end)
         if let Error(e) = result {
-            d.stopped = true
+            d.phase = Stopped
             return Error(Decode(e, consumed))
         }
     }
@@ -494,7 +494,7 @@ pub fn finish(mut d: Decoder) {
     d.id_changed = false
     d.comment_bytes = 0
     d.data_line_len = 0
-    d.stopped = true
+    d.phase = Stopped
 }
 
 /// What a streamed response's head adds for an event stream (http.md §2):
