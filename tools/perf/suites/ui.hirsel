@@ -1,7 +1,12 @@
 pub const ROUTE: String = "suites/ui"
 
+const BENCH_PIN: String = "fe8b9b6911f91f72ae5cba329dd35ce7a7db6025"
+
+const INTER: String = "40d692fce188e4471e2b3cba937be967878f631ad3ebbbdcd587687c7ebe0c82"
+
 type Case: key {
     name: String,
+    gpu: bool,
     inputs: runners.ui.Inputs
 }
 
@@ -67,6 +72,7 @@ fn cases() -> List[Case] {
             mut out,
             Case(
                 name: clone(name),
+                gpu: false,
                 inputs: runners.ui.Inputs(
                     width: w,
                     height: h,
@@ -89,6 +95,7 @@ fn cases() -> List[Case] {
             list.push(
                 mut out,
                 Case(
+                    gpu: true,
                     name: "gpui.submitted.\(action)-\(size)",
                     inputs: runners.ui.Inputs(
                         width: 1280,
@@ -104,6 +111,96 @@ fn cases() -> List[Case] {
             )
         }
     }
+    for name in [
+        "bamboui.dashboard.idle",
+        "bamboui.dashboard.fixed",
+        "bamboui.dashboard.reflow",
+        "bamboui.deep_tree.idle",
+        "bamboui.deep_tree.fixed",
+        "bamboui.deep_tree.reflow",
+        "inbox.blur.local",
+        "inbox.blur.distant",
+    ] {
+        let blur = string.starts_with(name, "inbox.blur.")
+        for gpu in [false, true] {
+            list.push(
+                mut out,
+                Case(
+                    name: clone(name),
+                    gpu: gpu,
+                    inputs: runners.ui.Inputs(
+                        width: if blur {
+                            1100
+                        } else {
+                            1080
+                        },
+                        height: if blur {
+                            720
+                        } else {
+                            760
+                        },
+                        scale: 1,
+                        fonts: [INTER, INTER],
+                        warmup: if string.ends_with(name, ".idle") {
+                            0
+                        } else {
+                            4
+                        },
+                        samples: 120,
+                        ops: 1,
+                        growing: false,
+                    ),
+                ),
+            )
+        }
+    }
+    out
+}
+
+fn experiment(name: String) -> bool {
+    string.starts_with(name, "bamboui.") || string.starts_with(name, "inbox.blur.")
+}
+
+fn measurements(name: String, gpu: bool) -> List[model.wire.MetricDecl] {
+    let mut out: List[model.wire.MetricDecl] = []
+    for key in [
+        "rebuilt_nodes",
+        "layout_nodes",
+        "compose_nodes",
+        "painted_nodes",
+        "shaped_glyphs",
+        "sent_records",
+    ] {
+        list.push(mut out, runners.decl.tally(key))
+    }
+    for key in ["rss_bytes", "pss_bytes", "anonymous_bytes", "file_backed_bytes"] {
+        list.push(mut out, runners.decl.optional(runners.decl.size(key)))
+    }
+    for key in ["startup_to_build_entry_ns", "main_to_build_entry_ns"] {
+        list.push(mut out, runners.decl.optional(runners.decl.wall_ns(key)))
+    }
+    if gpu {
+        list.push(
+            mut out,
+            runners.decl.optional(runners.decl.wall_ns("startup_to_first_submit_ns")),
+        )
+    }
+    if string.ends_with(name, ".idle") {
+        let mut cpu = runners.decl.wall_ns("idle_cpu_ns")
+        cpu.zero = true
+        list.push(mut out, runners.decl.optional(take cpu))
+        list.push(mut out, runners.decl.optional(runners.decl.wall_ns("idle_window_ns")))
+        list.push(mut out, runners.decl.optional(runners.decl.tally("idle_wakeups")))
+        list.push(mut out, runners.decl.optional(runners.decl.tally("idle_preemptions")))
+    }
+    if string.starts_with(name, "inbox.blur.") {
+        for key in ["blur_copied_bytes", "blur_scratch_bytes"] {
+            let mut d = runners.decl.size(key)
+            d.zero = true
+            list.push(mut out, take d)
+        }
+        list.push(mut out, runners.decl.tally("blur_filtered_pixels"))
+    }
     out
 }
 
@@ -112,6 +209,11 @@ fn row(group: String, name: String, paired: bool) -> model.catalog.Row {
     if group == "gpu" {
         list.push(mut metrics, runners.decl.tally("held_back"))
         list.push(mut metrics, runners.decl.optional(runners.decl.wall_ns("gpu_median_ns")))
+    }
+    if experiment(name) {
+        for take m in measurements(name, group == "gpu") {
+            list.push(mut metrics, take m)
+        }
     }
     if paired {
         list.push(mut metrics, runners.decl.optional(runners.decl.wall_ns("peer_ns")))
@@ -140,7 +242,7 @@ fn row(group: String, name: String, paired: bool) -> model.catalog.Row {
     )
     let r = runners.decl.row(f, "ui/\(group)/\(name)", take metrics)
     if group == "cpu" {
-        r
+        take r
     } else {
         runners.decl.receipt(take r)
     }
@@ -149,9 +251,9 @@ fn row(group: String, name: String, paired: bool) -> model.catalog.Row {
 pub fn rows() -> List[model.catalog.Row] {
     let mut out: List[model.catalog.Row] = []
     for c in cases() {
-        let gpu = c.inputs.growing
+        let gpu = c.gpu
         let paired = string.starts_with(c.name, "rune.")
-            || (gpu && !string.contains(c.name, ".refresh-"))
+            || (c.inputs.growing && !string.contains(c.name, ".refresh-"))
         list.push(
             mut out,
             row(
@@ -206,6 +308,171 @@ fn paired(mut x: Reading, peer: String, ns: u64, rev: String) -> Result[(), Stri
     Ok(())
 }
 
+type Observation {
+    values: List[(String, u64)],
+    drivers: String,
+    blur_model: Option[String]
+}
+
+fn observed(line: String) -> Result[(runners.ui.Record, Observation), String] {
+    region region_data {
+        let Ok(doc) = std.json.parse(region_data, line) else {
+            return Error("invalid UI record")
+        }
+        let Obj(fields) = doc else {
+            return Error("expected UI object")
+        }
+        let Some(info) = std.json.field(doc, "observed") else {
+            return Error("missing observations")
+        }
+        let index = std.json.index(fields)
+        let mut base = string.from("{")
+        let mut first = true
+        for i in 0 .. seq.len(fields) {
+            let Some((key, v)) = std.json.shown(index, i) else {
+                return Error("invalid UI field")
+            }
+            if key == "observed" {
+                continue
+            }
+            if !first {
+                string.push(mut base, ",")
+            }
+            first = false
+            std.json.push_quoted(mut base, key)
+            string.push(mut base, ":")
+            std.json.push_json(mut base, v)
+        }
+        string.push(mut base, "}")
+        let r = runners.ui.decode(base)?
+        if !experiment(r.workload) {
+            return Error("unexpected observations")
+        }
+        let gpu = r.boundary == runners.ui.GPU
+        let idle = string.ends_with(r.workload, ".idle")
+        let frame = if idle {
+            0u64
+        } else {
+            124u64
+        }
+        if (!gpu && option.is_some(std.json.field(info, "startup_to_first_submit_ns")))
+            || (list.is_empty(r.gpu_ns) != list.contains(r.unavailable, "gpu_ns"))
+            || json.u64_at(info, "scene_frame") != Some(frame)
+            || option.is_some(std.json.field(info, "startup_to_first_present_ns"))
+            || !list.contains(r.unavailable, "startup_to_first_present_ns") {
+            return Error("wrong final frame or unsupported offscreen presentation")
+        }
+        if !idle {
+            let Some(clock) = std.json.field(info, "host_clock") else {
+                return Error("missing host clock")
+            }
+            let Some(input) = json.u64_at(clock, "local_input_ns") else {
+                return Error("missing local input")
+            }
+            let Some(draw) = json.u64_at(clock, "local_draw_ns") else {
+                return Error("missing local draw")
+            }
+            if input >= draw
+                || json.text_at(clock, "profile") != Some(clone(r.workload))
+                || json.u64_at(clock, "local_frame") != Some(frame)
+                || json.text_at(clock, "source") != Some("ui_bench")
+                || json.text_at(clock, "host") != Some("native")
+                || option.is_some(std.json.field(clock, "local_present_ns")) {
+                return Error("wrong host clock")
+            }
+        }
+        let Ok(mapped) = std.json.array_field(info, "mapped_drivers") else {
+            return Error("missing driver list")
+        }
+        let mut drivers = string.new()
+        std.json.push_json(mut drivers, mapped)
+        let blur_model = json.text_at(info, "blur_model")
+        if string.starts_with(r.workload, "inbox.blur.") && option.is_none(blur_model) {
+            return Error("blur counters lack provenance")
+        }
+        let Some(work) = std.json.field(doc, "work") else {
+            return Error("missing work")
+        }
+        let mut values: List[(String, u64)] = []
+        for m in measurements(r.workload, gpu) {
+            let source = if list.contains(
+                ["layout_nodes", "compose_nodes", "painted_nodes", "shaped_glyphs", "sent_records"],
+                m.name,
+            ) {
+                view work
+            } else {
+                view info
+            }
+            if let Some(value) = json.u64_at(source, m.name) {
+                list.push(mut values, (clone(m.name), value))
+            } else if m.required
+                || (
+                    !list.contains(r.unavailable, m.name)
+                        && !(
+                            m.name == "main_to_build_entry_ns"
+                                && list.contains(r.unavailable, "startup_to_build_entry_ns")
+                        )
+                ) {
+                return Error("missing \(m.name)")
+            }
+        }
+        Ok((
+            take r,
+            Observation(values: take values, drivers: take drivers, blur_model: take blur_model),
+        ))
+    }
+}
+
+fn fixed_sample(r: runners.ui.Record, c: Case) -> Result[u64, String] {
+    let seed = if string.starts_with(c.name, "bamboui.") {
+        0x5EED1234u64
+    } else {
+        1u64
+    }
+    let frames = if string.ends_with(c.name, ".idle") {
+        0u64
+    } else {
+        c.inputs.samples
+    }
+    if r.schema != "hirsel.ui.bench/3"
+        || r.version != 1
+        || r.seed != seed
+        || r.inputs != c.inputs
+        || r.clock != runners.ui.CLOCK
+        || r.work.frames != frames
+        || !list.is_empty(r.faults)
+        || r.boundary
+            != (
+                if c.gpu {
+                    runners.ui.GPU
+                } else {
+                    runners.ui.CPU
+                }
+            )
+        || string.is_empty(r.renderer)
+        || (r.renderer == "none") == c.gpu
+        || r.origin.profile != "release"
+        || !model.wire.is_commit(r.origin.revision)
+        || !model.wire.is_commit(r.origin.toolchain)
+        || string.is_empty(string.trim(r.origin.host))
+        || !model.wire.is_hex(r.picture, 64)
+        || list.len(r.ns) != c.inputs.samples
+        || list.len(r.frame) != c.inputs.samples
+        || list.contains(r.ns, 0u64)
+        || list.len(r.gpu_ns) > frames
+        || list.contains(r.gpu_ns, 0u64)
+        || r.held_back > frames
+        || (!c.gpu && (r.held_back != 0 || !list.is_empty(r.gpu_ns))) {
+        return Error("invalid \(r.workload) fixed-size frame observations")
+    }
+    for i in 0 .. c.inputs.samples {
+        if r.frame[i] != c.inputs.warmup + i {
+            return Error("wrong frame sequence")
+        }
+    }
+    Ok(runners.ui.median(r.ns))
+}
+
 pub fn read(
     raw: String,
     peers: String,
@@ -216,11 +483,29 @@ pub fn read(
         return Error("incomplete UI JSONL")
     }
     let mut records: List[runners.ui.Record] = []
+    let mut observations: List[Option[Observation]] = []
     let mut at = 0u64
     while let Some((line, next)) = string.next_line(raw, at) {
-        let r = runners.ui.decode(line)?
+        let r = match runners.ui.decode(line) {
+            Ok(take base) => {
+                if experiment(base.workload) {
+                    return Error("missing host observations")
+                }
+                list.push(mut observations, None)
+                take base
+            },
+            Error(_) => {
+                let (take base, take detail) = observed(line)?
+                list.push(mut observations, Some(take detail))
+                take base
+            },
+        }
         if (!string.is_empty(host) && r.origin.host != host)
-            || (!string.is_empty(commit) && r.origin.revision != runners.ui.PIN)
+            || (
+                !string.is_empty(commit)
+                    && r.origin.revision != BENCH_PIN
+                    && (r.origin.revision != runners.ui.PIN || experiment(r.workload))
+            )
             || (!string.is_empty(commit) && r.origin.toolchain != commit)
             || (!list.is_empty(records) && r.origin != records[0].origin) {
             return Error("UI host or toolchain mismatch")
@@ -243,7 +528,7 @@ pub fn read(
         let mut first = 0u64
         for i in 0 .. list.len(records) {
             let r = records[i]
-            if r.workload != c.name {
+            if r.workload != c.name || (r.boundary == runners.ui.GPU) != c.gpu {
                 continue
             }
             if list.is_empty(times) {
@@ -258,7 +543,17 @@ pub fn read(
                 || list.contains(rounds, r.ns) {
                 return Error("duplicate or inconsistent \(c.name) rounds")
             }
-            list.push(mut times, runners.ui.sample(r, c.inputs)?)
+            if let Some(info) = observations[i] {
+                let Some(before) = observations[first] else {
+                    return Error("mixed observations")
+                }
+                if info.drivers != before.drivers || info.blur_model != before.blur_model {
+                    return Error("changed drivers or blur accounting")
+                }
+                list.push(mut times, fixed_sample(r, c)?)
+            } else {
+                list.push(mut times, runners.ui.sample(r, c.inputs)?)
+            }
             list.push(mut rounds, clone(r.ns))
             seen += 1
         }
@@ -266,7 +561,7 @@ pub fn read(
             continue
         }
         let r = records[first]
-        let group = if c.inputs.growing {
+        let group = if c.gpu {
             "gpu"
         } else {
             "cpu"
@@ -282,11 +577,11 @@ pub fn read(
             mut x.pins,
             model.wire.Pin(name: "fonts", value: "\(r.inputs.fonts[0])/\(r.inputs.fonts[1])"),
         )
-        if c.inputs.growing {
+        if c.gpu {
             let mut held = 0u64
             let mut gpu: List[u64] = []
             for item in records {
-                if item.workload == c.name {
+                if item.workload == c.name && item.boundary == runners.ui.GPU {
                     held += item.held_back
                     list.append(mut gpu, item.gpu_ns)
                 }
@@ -299,10 +594,41 @@ pub fn read(
                 )
             }
         }
+        x.pins[0].value = clone(r.origin.revision)
+        if let Some(info) = observations[first] {
+            list.push(
+                mut x.pins,
+                model.wire.Pin(name: "mapped_drivers", value: clone(info.drivers)),
+            )
+            if let Some(label) = info.blur_model {
+                list.push(mut x.pins, model.wire.Pin(name: "blur_model", value: clone(label)))
+            }
+            for m in measurements(c.name, c.gpu) {
+                let mut values: List[u64] = []
+                for i in 0 .. list.len(records) {
+                    if records[i].workload != c.name || records[i].boundary != r.boundary {
+                        continue
+                    }
+                    if let Some(o) = observations[i] {
+                        for (name, value) in o.values {
+                            if m.name == name {
+                                list.push(mut values, value)
+                            }
+                        }
+                    }
+                }
+                if !list.is_empty(values) {
+                    list.push(mut x.metrics, runners.decl.whole(m.name, runners.ui.median(values)))
+                }
+            }
+        }
         let mut found = false
         for p in others {
             if p.workload != c.name {
                 continue
+            }
+            if experiment(c.name) {
+                return Error("build-entry clocks cannot be paired with frame samples")
             }
             if found {
                 return Error("duplicate peer for \(c.name)")
