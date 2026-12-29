@@ -6,11 +6,18 @@ export class Malformed extends Error {
 const utf8 = new TextDecoder('utf-8', {fatal: true, ignoreBOM: true});
 const text = new TextEncoder();
 const bad = m => { throw new TypeError(m); }, oor = m => { throw new RangeError(m); }, mf = m => { throw new Malformed(m); };
-function stringBytes(value) {
-  if (typeof value !== 'string') bad('expected String');
-  const bytes = text.encode(value);
-  if (utf8.decode(bytes) !== value) bad('unpaired surrogate');
-  return bytes;
+function writeString(v, w, key) {
+  if (typeof v !== 'string') bad('expected String');
+  w.fit?.(v.length + 4);
+  if (!key && v.length <= 64 && !/[^\x00-\x7f]/.test(v)) {
+    w.u32(v.length);
+    const at = w.reserve(v.length);
+    for (let i = 0; i < v.length; i++) w.bytes[at + i] = v.charCodeAt(i);
+    return;
+  }
+  const bytes = text.encode(v);
+  if (utf8.decode(bytes) !== v) bad('unpaired surrogate');
+  writeBytes(bytes, w, key);
 }
 class Reader {
   reset(bytes) {
@@ -24,12 +31,13 @@ class Reader {
   byte() { return this.bytes[this.take(1)] ^ (this.inverted ? 255 : 0); }
   done() { if (this.at !== byteLength.call(this.bytes)) mf('trailing bytes'); }
 }
+const empty = new Uint8Array();
 class Writer {
-  constructor() { this.bytes = new Uint8Array(64); this.view = new DataView(this.bytes.buffer); this.size = 0; this.inverted = false; }
+  constructor() { this.bytes = empty; this.view = null; this.size = 0; this.inverted = false; }
   reserve(n) {
     const at = this.size, end = at + n;
     if (end > this.bytes.length) {
-      const b = new Uint8Array(Math.max(end, this.bytes.length * 2));
+      const b = new Uint8Array(Math.max(64, end, this.bytes.length * 2));
       b.set(this.bytes.subarray(0, at));
       this.bytes = b; this.view = new DataView(b.buffer);
     }
@@ -40,7 +48,6 @@ class Writer {
   u32(n) { const at = this.reserve(4), b = this.bytes, v = this.inverted ? ~n : n; b[at] = v; b[at + 1] = v >>> 8; b[at + 2] = v >>> 16; b[at + 3] = v >>> 24; }
   u64(v) { const at = this.reserve(8); this.view.setBigUint64(at, v, true); }
   scalar(w, set, v, le) { const at = this.reserve(w); set.call(this.view, at, v, le); }
-  string(v, key) { writeBytes(stringBytes(v), this, key); }
   identity(s) { return keyString(this.bytes.subarray(s, this.size)); }
   byte(n) { this.scalar(1, dataView.setUint8, this.inverted ? ~n : n); }
 }
@@ -51,6 +58,20 @@ const typedGet = name => Object.getOwnPropertyDescriptor(typedArray, name).get;
 const byteBuffer = typedGet('buffer'), byteOffset = typedGet('byteOffset'), byteLength = typedGet('byteLength');
 const arrayBufferLength = Object.getOwnPropertyDescriptor(ArrayBuffer.prototype, 'byteLength').get;
 
+export function ownedLength(bytes, message) {
+  if (message) {
+    if (!(bytes instanceof Uint8Array)) bad(message);
+    arrayBufferLength.call(byteBuffer.call(bytes));
+  }
+  return byteLength.call(bytes);
+}
+
+export function snapshot(source) {
+  if (source instanceof Uint8Array) return new Uint8Array(stableSpan(source));
+  arrayBufferLength.call(source);
+  return new Uint8Array(new Uint8Array(source));
+}
+
 export function stableSpan(bytes) {
   const buffer = byteBuffer.call(bytes);
   // The intrinsic getter accepts normal ArrayBuffers from any realm and
@@ -60,18 +81,22 @@ export function stableSpan(bytes) {
 }
 
 // A compute call's arguments, held whole before the guest is asked for room.
-class BoundedWriter extends Writer {
-  constructor(maxBytes, maxNodes, maxDepth) { super(); this.maxBytes = maxBytes; this.remaining = maxNodes; this.maxDepth = maxDepth; this.depth = 0; }
-  enter() { if (--this.remaining < 0 || ++this.depth > this.maxDepth) oor('compute codec traversal limit'); }
-  leave() { this.depth--; }
+export class BoundedWriter extends Writer {
+  constructor({maxBytes, maxNodes, maxDepth}) {
+    super();
+    if (![maxBytes, maxNodes, maxDepth].every(n => Number.isSafeInteger(n) && n >= 0))
+      oor('invalid compute codec limit');
+    this.remaining = this.depth = 0;
+    this.maxBytes = maxBytes; this.maxNodes = maxNodes; this.maxDepth = maxDepth;
+  }
+  trim() {
+    const keep = this.bytes.length <= 65536;
+    this.bytes = keep ? this.bytes : empty;
+    this.view = keep ? this.view : null;
+  }
   fit(n) { if (n > this.maxBytes - this.size) oor('compute wire size limit'); }
   reserve(n) { this.fit(n); return super.reserve(n); }
   put(b) { super.put(stableSpan(b)); }
-  string(v, key) { if (typeof v === 'string') this.fit(v.length + 4); super.string(v, key); }
-  writeInto(b) {
-    if (!(b instanceof Uint8Array) || b.byteLength !== this.size) bad('expected the measured frame destination');
-    b.set(this.bytes.subarray(0, this.size));
-  }
 }
 
 function checkInt(v, min, max) { if (!Number.isInteger(v)) bad('expected integer'); if (v < min || v > max) oor('integer out of range'); }
@@ -129,13 +154,16 @@ function copySmall(b, at, n) {
   for (let i = 0; i < n; i++) out[i] = b[at + i];
   return out;
 }
-function readBytes(r, key, borrow = false) {
-  if (!key) {
-    const n = r.count(), at = r.take(n);
-    if (!borrow && n <= 64) return copySmall(r.bytes, at, n);
-    const b = r.bytes.subarray(at, r.at);
-    return borrow ? b : new Uint8Array(b);
-  }
+function readSpan(r) {
+  const at = r.take(r.count());
+  return r.bytes.subarray(at, r.at);
+}
+function readBytes(r) {
+  if (r.borrow) return readSpan(r);
+  const n = r.count(), at = r.take(n);
+  return n <= 64 ? copySmall(r.bytes, at, n) : new Uint8Array(r.bytes.subarray(at, r.at));
+}
+function readKey(r) {
   const b = [];
   for (;;) {
     const x = r.byte();
@@ -165,7 +193,7 @@ function namedPayload(fields) {
   }
   return true;
 }
-function compileReader(root, defs, key, bounded = false, borrow = false) {
+function compileReader(root, defs, key, bounded = false) {
   const rs = [];
   function record(fields) {
     const fs = fields.map(f => [f.name, compile(f.type)]);
@@ -190,7 +218,10 @@ function compileReader(root, defs, key, bounded = false, borrow = false) {
   }
   function compile(t) {
     const read = node(t);
-    return bounded ? r => { if (--r.remaining < 0 || ++r.depth > r.maxDepth) mf('compute codec traversal limit'); try { return read(r); } finally { r.depth--; } } : read;
+    return bounded ? r => {
+      if (--r.remaining < 0 || ++r.depth > r.maxDepth) mf('compute codec traversal limit');
+      const v = read(r); r.depth--; return v;
+    } : read;
   }
   function node(t) {
     const op = t[0]; if (integers[op]) return integers[op].reader(key);
@@ -200,9 +231,9 @@ function compileReader(root, defs, key, bounded = false, borrow = false) {
       case 2: return readChar;
       case 11: return readF32;
       case 12: return readF64;
-      case 13: return r => decodeString(readBytes(r, key, true));
+      case 13: return r => decodeString(key ? readKey(r) : readSpan(r));
       case 14: {
-        if (t[1][0] === 3) return r => readBytes(r, key, borrow);
+        if (t[1][0] === 3) return key ? readKey : readBytes;
         const it = compile(t[1]);
         return r => { const n = r.count(), o = []; for (let j = 0; j < n; j++) o.push(it(r)); return o; };
       }
@@ -278,7 +309,13 @@ function compileWriter(root, defs, key, bounded = false) {
     }
     return ws[i] = fn;
   }
-  function compile(t) { const fn = node(t); return bounded ? (v, w) => { w.enter(); try { fn(v, w); } finally { w.leave(); } } : fn; }
+  function compile(t) {
+    const fn = node(t);
+    return bounded ? (v, w) => {
+      if (--w.remaining < 0 || ++w.depth > w.maxDepth) oor('compute codec traversal limit');
+      fn(v, w); w.depth--;
+    } : fn;
+  }
   function node(t) {
     const op = t[0]; if (integers[op]) return integers[op].writer(key);
     switch (op) {
@@ -287,7 +324,7 @@ function compileWriter(root, defs, key, bounded = false) {
       case 2: return writeChar;
       case 11: return writeF32;
       case 12: return writeF64;
-      case 13: return (v, w) => w.string(v, key);
+      case 13: return (v, w) => writeString(v, w, key);
       case 14: {
         if (t[1][0] === 3) return (v, w) => writeBytes(v, w, key);
         const it = compile(t[1]);
@@ -339,12 +376,12 @@ function encodeValue(writeFn, value) {
   }
 }
 let spareReader;
-function decodeValue(bytes, read, remaining, maxDepth) {
+function decodeValue(bytes, read, remaining, maxDepth, borrow) {
   const r = spareReader ?? new Reader();
   spareReader = undefined;
   try {
     r.reset(bytes);
-    r.remaining = remaining; r.maxDepth = maxDepth; r.depth = 0;
+    r.borrow = borrow; r.remaining = remaining; r.maxDepth = maxDepth; r.depth = 0;
     const value = read(r); r.done(); return value;
   } finally {
     r.bytes = r.scalarView = undefined;
@@ -359,25 +396,38 @@ export function makeCodec(root, definitions = [], key = false) {
     decode(bytes) { return decodeValue(bytes, read); }
   });
 }
-// A borrowing decoder returns byte fields as views into its input.
-export function boundedDecoder({root, definitions}, {maxNodes, maxDepth}, borrow = false) {
-  const read = compileReader(root, definitions, false, true, borrow);
-  return bytes => decodeValue(bytes, read, maxNodes, maxDepth);
+export function boundedDecoder({root, definitions}, {maxNodes, maxDepth}) {
+  const read = compileReader(root, definitions, false, true);
+  return (bytes, borrow) => decodeValue(bytes, read, maxNodes, maxDepth, borrow);
 }
 export function planValue(root, definitions, value, limits) {
-  return planArguments([{root, definitions}], [value], limits);
+  const w = new BoundedWriter(limits);
+  prepareArguments([{root, definitions}])([value], w);
+  return Object.freeze({size: w.size, writeInto(b) {
+    if (!(b instanceof Uint8Array) || b.byteLength !== w.size) bad('expected the measured frame destination');
+    b.set(w.bytes.subarray(0, w.size));
+  }});
 }
-export function planArguments(parameters, values, {maxBytes, maxNodes, maxDepth}) {
-  if (parameters.length !== values.length) throw new TypeError('compute argument count');
-  if (![maxBytes, maxNodes, maxDepth].every(n => Number.isSafeInteger(n) && n >= 0)) {
-    throw new RangeError('invalid compute codec limit');
-  }
-  const plan = new BoundedWriter(maxBytes, maxNodes, maxDepth);
-  parameters.forEach(({root, definitions}, i) => compileWriter(root, definitions, false, true)(values[i], plan));
-  return Object.freeze({size: plan.size, writeInto: bytes => plan.writeInto(bytes)});
+export function prepareArguments(parameters) {
+  const n = parameters.length;
+  const writers = parameters.map(({root, definitions}) => compileWriter(root, definitions, false, true));
+  return (values, w) => {
+    if (n !== values.length) bad('compute argument count');
+    w.size = w.depth = 0;
+    w.remaining = w.maxNodes;
+    for (let i = 0; i < n; i++) writers[i](values[i], w);
+  };
 }
-export const values = Object.freeze(Object.fromEntries(['unit','bool','char','u8','u16','u32','u64','i8','i16','i32','i64','f32','f64','string'].map((name,op) => [name,makeCodec([op])]).concat([['bytes',makeCodec([14,[3]])]])));
-export const keys = Object.freeze(Object.fromEntries(['bool','u8','u16','u32','u64','i8','i16','i32','i64','string'].map(name => [name,makeCodec([{bool:1,u8:3,u16:4,u32:5,u64:6,i8:7,i16:8,i32:9,i64:10,string:13}[name]],[],true)]).concat([['bytes',makeCodec([14,[3]],[],true)]])));
+function scalars(key) {
+  const result = {};
+  'unit bool char u8 u16 u32 u64 i8 i16 i32 i64 f32 f64 string'.split(' ').forEach((name, op) => {
+    if (!key || op === 1 || integers[op] || op === 13) result[name] = makeCodec([op], [], key);
+  });
+  result.bytes = makeCodec([14,[3]], [], key);
+  return Object.freeze(result);
+}
+export const values = scalars(false);
+export const keys = scalars(true);
 export const frameDefinitions = [{"arguments":[],"body":[{"fields":[[14,[19,1]],[19,3],[16,[19,4]],[5]],"name":"Hello","removed":false},{"fields":[[14,[19,6]],[14,[19,12]]],"name":"Call","removed":false},{"fields":[[5],[5],[14,[3]],[16,[14,[3]]],[16,[19,13]],[16,[19,9]]],"name":"Subscribe","removed":false},{"fields":[[5]],"name":"Unsubscribe","removed":false},{"fields":[[19,14],[6],[19,15],[5],[6],[14,[3]],[13],[6],[6],[6],[19,5],[5],[19,16]],"name":"Welcome","removed":false},{"fields":[[19,17]],"name":"Placed","removed":false},{"fields":[[6],[19,18],[6],[14,[19,19]],[14,[19,25]],[14,[19,32]],[14,[19,33]],[16,[19,15]],[16,[19,35]]],"name":"Batch","removed":false},{"fields":[[5],[19,26]],"name":"Ended","removed":false},{"fields":[[6],[19,18],[6],[14,[19,25]],[14,[19,32]],[14,[19,33]]],"name":"Reset","removed":false},{"fields":[[5],[16,[14,[3]]]],"name":"Set","removed":false},{"fields":[[5],[16,[5]],[14,[3]]],"name":"Send","removed":false},{"fields":[[14,[19,36]]],"name":"Live","removed":false},{"fields":[[6],[19,3],[6],[6],[14,[19,12]]],"name":"Window","removed":false},{"fields":[[6],[19,15]],"name":"Credit","removed":false},{"fields":[[6],[5],[5]],"name":"WindowRefused","removed":false},{"fields":[[6],[6]],"name":"SubjectTooLong","removed":false},{"fields":[[6]],"name":"SendCredit","removed":false},{"fields":[[6]],"name":"Ping","removed":false},{"fields":[[6]],"name":"Pong","removed":false},{"fields":[[19,8]],"name":"Latest","removed":false},{"fields":[[19,8],[16,[18,[[6],[14,[3]]]]]],"name":"LatestPosition","removed":false},{"fields":[[19,30]],"name":"RefusedOpen","removed":false},{"fields":[[19,39]],"name":"QueueResume","removed":false},{"fields":[[19,8],[6],[19,42]],"name":"QueueReady","removed":false},{"fields":[[6],[5],[14,[3]]],"name":"CallPiece","removed":false},{"fields":[[6]],"name":"Revoked","removed":false},{"fields":[[6],[5],[5],[14,[3]]],"name":"Piece","removed":false}],"kind":1,"name":"runner.runner.Frame"},{"arguments":[],"body":[{"name":"identity","removed":false,"type":[14,[3]]},{"name":"args_fp","removed":false,"type":[6]},{"name":"result_fp","removed":false,"type":[6]},{"name":"recovery","removed":false,"type":[16,[19,2]]}],"kind":0,"name":"runner.runner.Want"},{"arguments":[],"body":[{"fields":[],"name":"Recovered","removed":false},{"fields":[],"name":"Unrecovered","removed":false},{"fields":[],"name":"Participating","removed":false}],"kind":1,"name":"runner.runner.Recovery"},{"arguments":[],"body":[{"name":"calls","removed":false,"type":[5]},{"name":"byte_count","removed":false,"type":[6]},{"name":"head_bytes","removed":false,"type":[5]}],"kind":0,"name":"runner.runner.WindowWant"},{"arguments":[],"body":[{"name":"store","removed":false,"type":[19,5]},{"name":"branch","removed":false,"type":[5]},{"name":"version","removed":false,"type":[6]}],"kind":0,"name":"store.store.Position"},{"arguments":[],"body":[{"name":"hi","removed":false,"type":[6]},{"name":"lo","removed":false,"type":[6]}],"kind":0,"name":"store.store.StoreId"},{"arguments":[],"body":[{"fields":[[5],[19,7]],"name":"StreamStart","removed":false},{"fields":[[5],[19,10]],"name":"LocalStart","removed":false},{"fields":[[5],[19,11]],"name":"NumberedStart","removed":false},{"fields":[[5],[19,11]],"name":"OnceStart","removed":false}],"kind":1,"name":"runner.runner.CallStart"},{"arguments":[],"body":[{"name":"stream","removed":false,"type":[19,8]},{"name":"p","removed":false,"type":[6]},{"name":"slot","removed":false,"type":[5]},{"name":"deadline_ms","removed":false,"type":[5]},{"name":"arg","removed":false,"type":[14,[3]]},{"name":"trace","removed":false,"type":[16,[19,9]]}],"kind":0,"name":"runner.runner.CallItem"},{"arguments":[],"body":[{"name":"t","removed":false,"type":[6]},{"name":"n","removed":false,"type":[6]}],"kind":0,"name":"store.store.StreamId"},{"arguments":[],"body":[18,[[3],[3],[3],[3],[3],[3],[3],[3],[3],[3],[3],[3],[3],[3],[3],[3],[3],[3],[3],[3],[3],[3],[3],[3],[3]]],"kind":2,"name":"std.telemetry.Context"},{"arguments":[],"body":[{"name":"id","removed":false,"type":[6]},{"name":"slot","removed":false,"type":[5]},{"name":"deadline_ms","removed":false,"type":[5]},{"name":"arg","removed":false,"type":[14,[3]]},{"name":"trace","removed":false,"type":[16,[19,9]]}],"kind":0,"name":"runner.runner.LocalItem"},{"arguments":[],"body":[{"name":"handle","removed":false,"type":[6]},{"name":"epoch","removed":false,"type":[6]},{"name":"key","removed":false,"type":[14,[3]]},{"name":"position","removed":false,"type":[6]},{"name":"slot","removed":false,"type":[5]},{"name":"deadline_ms","removed":false,"type":[5]},{"name":"arg","removed":false,"type":[14,[3]]},{"name":"trace","removed":false,"type":[16,[19,9]]}],"kind":0,"name":"runner.runner.QueueCallItem"},{"arguments":[],"body":[{"name":"handle","removed":false,"type":[6]},{"name":"epoch","removed":false,"type":[6]},{"name":"through","removed":false,"type":[6]}],"kind":0,"name":"runner.runner.SettledCursor"},{"arguments":[],"body":[{"fields":[],"name":"Primary","removed":false},{"fields":[[19,4]],"name":"AtLeast","removed":false},{"fields":[[6]],"name":"BoundedStale","removed":false}],"kind":1,"name":"runner.runner.Freshness"},{"arguments":[],"body":[{"name":"issuer","removed":false,"type":[3]},{"name":"subject","removed":false,"type":[14,[3]]}],"kind":0,"name":"store.store.Caller"},{"arguments":[],"body":[{"name":"calls","removed":false,"type":[6]},{"name":"byte_count","removed":false,"type":[6]},{"name":"share_calls","removed":false,"type":[5]},{"name":"share_bytes","removed":false,"type":[6]}],"kind":0,"name":"runner.runner.CallCredit"},{"arguments":[],"body":[{"name":"item_bytes","removed":false,"type":[5]},{"name":"positions","removed":false,"type":[5]},{"name":"retained_bytes","removed":false,"type":[6]}],"kind":0,"name":"runner.runner.QueueLimits"},{"arguments":[],"body":[{"fields":[[5]],"name":"Ready","removed":false},{"fields":[[5],[14,[3]]],"name":"Resolve","removed":false},{"fields":[],"name":"Gone","removed":false}],"kind":1,"name":"runner.runner.Entry"},{"arguments":[],"body":[{"fields":[],"name":"Holder","removed":false},{"fields":[],"name":"Reader","removed":false}],"kind":1,"name":"runner.runner.Server"},{"arguments":[],"body":[{"fields":[[5],[14,[3]],[14,[19,20]],[14,[19,21]]],"name":"Complete","removed":false},{"fields":[[5],[16,[14,[3]]],[14,[19,20]],[14,[19,24]],[14,[19,21]]],"name":"Delta","removed":false}],"kind":1,"name":"runner.runner.Group"},{"arguments":[],"body":[{"name":"slot","removed":false,"type":[4]},{"name":"key","removed":false,"type":[14,[3]]},{"name":"value","removed":false,"type":[16,[14,[3]]]}],"kind":0,"name":"runner.runner.Row"},{"arguments":[],"body":[{"name":"slot","removed":false,"type":[4]},{"name":"cover","removed":false,"type":[19,22]}],"kind":0,"name":"runner.runner.SlotCover"},{"arguments":[],"body":[{"fields":[],"name":"Opaque","removed":false},{"fields":[[14,[19,23]],[16,[6]]],"name":"Covered","removed":false}],"kind":1,"name":"runner.runner.Coverage"},{"arguments":[],"body":[{"name":"lo","removed":false,"type":[16,[14,[3]]]},{"name":"hi","removed":false,"type":[16,[14,[3]]]}],"kind":0,"name":"runner.runner.KeySpan"},{"arguments":[],"body":[{"name":"order","removed":false,"type":[5]},{"name":"payload","removed":false,"type":[14,[3]]}],"kind":0,"name":"runner.runner.GroupEvent"},{"arguments":[],"body":[{"name":"stream","removed":false,"type":[19,8]},{"name":"p","removed":false,"type":[6]},{"name":"outcome","removed":false,"type":[19,26]}],"kind":0,"name":"runner.runner.Done"},{"arguments":[],"body":[{"fields":[[14,[3]]],"name":"Returned","removed":false},{"fields":[[19,27]],"name":"Failed","removed":false},{"fields":[[19,30]],"name":"Refused","removed":false},{"fields":[],"name":"Abandoned","removed":false},{"fields":[],"name":"InDoubt","removed":false}],"kind":1,"name":"runner.runner.Outcome"},{"arguments":[],"body":[{"fields":[[5]],"name":"Raised","removed":false},{"fields":[[19,28]],"name":"OutOfBytes","removed":false},{"fields":[[6]],"name":"OutOfTime","removed":false},{"fields":[],"name":"Gone","removed":false},{"fields":[[13]],"name":"Conflict","removed":false},{"fields":[[19,29]],"name":"ReplyMax","removed":false}],"kind":1,"name":"runner.runner.Fault"},{"arguments":[],"body":[{"name":"requested","removed":false,"type":[6]},{"name":"available","removed":false,"type":[6]}],"kind":0,"name":"runner.runner.Room"},{"arguments":[],"body":[{"name":"reply_max","removed":false,"type":[6]},{"name":"size","removed":false,"type":[6]}],"kind":0,"name":"runner.runner.ReplyOver"},{"arguments":[],"body":[{"fields":[],"name":"NoEntry","removed":false},{"fields":[[19,31]],"name":"Malformed","removed":false},{"fields":[],"name":"Overloaded","removed":false},{"fields":[],"name":"Deadline","removed":false},{"fields":[[19,28]],"name":"Budget","removed":false},{"fields":[],"name":"NotAllowed","removed":false},{"fields":[],"name":"RequestMismatch","removed":false},{"fields":[],"name":"HistoryUnavailable","removed":false},{"fields":[[6]],"name":"StreamFuture","removed":false},{"fields":[[19,4]],"name":"Behind","removed":false},{"fields":[{"name":"limit","type":[5]}],"name":"RoomMembershipQuota","removed":false}],"kind":1,"name":"runner.runner.Refusal"},{"arguments":[],"body":[{"name":"kind","removed":false,"type":[5]},{"name":"at","removed":false,"type":[6]}],"kind":0,"name":"runner.runner.Bad"},{"arguments":[],"body":[{"name":"id","removed":false,"type":[6]},{"name":"outcome","removed":false,"type":[19,26]}],"kind":0,"name":"runner.runner.LocalDone"},{"arguments":[],"body":[{"name":"send_id","removed":false,"type":[6]},{"name":"handle","removed":false,"type":[6]},{"name":"epoch","removed":false,"type":[6]},{"name":"position","removed":false,"type":[6]},{"name":"result","removed":false,"type":[19,34]}],"kind":0,"name":"runner.runner.QueueReply"},{"arguments":[],"body":[{"fields":[[19,26]],"name":"Decided","removed":false},{"fields":[[19,26]],"name":"OnceDecided","removed":false},{"fields":[[19,26]],"name":"RetryNumbered","removed":false},{"fields":[[19,26]],"name":"RetryOnce","removed":false},{"fields":[[6]],"name":"Settled","removed":false}],"kind":1,"name":"runner.runner.QueueResult"},{"arguments":[],"body":[{"name":"advances","removed":false,"type":[14,[18,[[6],[16,[6]]]]]},{"name":"due","removed":false,"type":[14,[5]]}],"kind":0,"name":"runner.runner.Round"},{"arguments":[],"body":[{"fields":[[5],[19,37]],"name":"Waiting","removed":false},{"fields":[[5],[16,[5]],[19,38]],"name":"Complete","removed":false},{"fields":[[5],[19,38]],"name":"Delta","removed":false}],"kind":1,"name":"runner.runner.Part"},{"arguments":[],"body":[{"fields":[],"name":"RoomSeats","removed":false},{"fields":[],"name":"RosterBytes","removed":false},{"fields":[],"name":"PeerIds","removed":false},{"fields":[],"name":"AdmissionIds","removed":false}],"kind":1,"name":"runner.runner.RoomFullReason"},{"arguments":[],"body":[{"name":"incarnation","removed":false,"type":[18,[[6],[6]]]},{"name":"revision","removed":false,"type":[6]},{"name":"snapshot","removed":false,"type":[1]},{"name":"joined","removed":false,"type":[14,[18,[[5],[19,14]]]]},{"name":"states","removed":false,"type":[14,[18,[[5],[16,[14,[3]]]]]]},{"name":"msgs","removed":false,"type":[14,[18,[[5],[1],[14,[3]]]]]},{"name":"left","removed":false,"type":[14,[5]]},{"name":"gap","removed":false,"type":[5]},{"name":"lost","removed":false,"type":[5]}],"kind":0,"name":"runner.runner.RoomUpdate"},{"arguments":[],"body":[{"name":"history","removed":false,"type":[19,5]},{"name":"branch","removed":false,"type":[5]},{"name":"stream","removed":false,"type":[19,8]},{"name":"binding","removed":false,"type":[19,40]},{"name":"epoch","removed":false,"type":[6]},{"name":"settled","removed":false,"type":[16,[6]]},{"name":"allocated","removed":false,"type":[16,[6]]},{"name":"genesis","removed":false,"type":[1]},{"name":"pending","removed":false,"type":[14,[19,41]]}],"kind":0,"name":"runner.runner.ResumeQueue"},{"arguments":[],"body":[{"name":"generation","removed":false,"type":[18,[[3],[3],[3],[3],[3],[3],[3],[3],[3],[3],[3],[3],[3],[3],[3],[3]]]},{"name":"token","removed":false,"type":[18,[[3],[3],[3],[3],[3],[3],[3],[3],[3],[3],[3],[3],[3],[3],[3],[3]]]}],"kind":0,"name":"store.store.QueueBinding"},{"arguments":[],"body":[{"name":"slot","removed":false,"type":[5]},{"name":"argument_bytes","removed":false,"type":[5]},{"name":"request_bytes","removed":false,"type":[6]}],"kind":0,"name":"runner.runner.QueuePendingSize"},{"arguments":[],"body":[{"fields":[[6],[16,[6]],[16,[6]]],"name":"Owned","removed":false},{"fields":[],"name":"OwnershipLost","removed":false},{"fields":[],"name":"HistoryMissing","removed":false},{"fields":[],"name":"InvalidCursor","removed":false},{"fields":[],"name":"QueueFull","removed":false},{"fields":[[6]],"name":"TooEarly","removed":false},{"fields":[[6],[6],[6]],"name":"QueueCapacity","removed":false}],"kind":1,"name":"runner.runner.QueuePlacementStatus"}];
 export const Frame = makeCodec([19,0], frameDefinitions);
 export const Want = makeCodec([19,1], frameDefinitions);

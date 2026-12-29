@@ -11,10 +11,16 @@ export interface CodecLimits {maxBytes: number; maxNodes: number; maxDepth: numb
 /** @internal */
 export interface WirePlan {readonly size: number; writeInto(bytes: Uint8Array): void}
 /** @internal */
-export function boundedDecoder(descriptor: CodecDescriptor, limits: Pick<CodecLimits, 'maxNodes' | 'maxDepth'>,
-  borrow?: boolean): (bytes: Uint8Array) => unknown;
+export function boundedDecoder(descriptor: CodecDescriptor, limits: Pick<CodecLimits, 'maxNodes' | 'maxDepth'>):
+  (bytes: Uint8Array, borrow?: boolean) => unknown;
 /** @internal */
-export function planArguments(parameters: CodecDescriptor[], values: unknown[], limits: CodecLimits): WirePlan;
+export class BoundedWriter { constructor(limits: CodecLimits); readonly size: number; readonly bytes: Uint8Array; trim(): void }
+/** @internal */
+export function prepareArguments(parameters: CodecDescriptor[]): (values: unknown[], writer: BoundedWriter) => void;
+/** @internal */
+export function ownedLength(bytes: Uint8Array, message?: string): number;
+/** @internal */
+export function snapshot(source: ArrayBuffer | Uint8Array): Uint8Array<ArrayBuffer>;
 /** @internal */
 export function stableSpan(bytes: Uint8Array): Uint8Array<ArrayBuffer>;
 type Scalars = {unit: undefined; bool: boolean; char: string; u8: number; u16: number; u32: number; u64: bigint; i8: number; i16: number; i32: number; i64: bigint; f32: number; f64: number; string: string; bytes: Uint8Array};
