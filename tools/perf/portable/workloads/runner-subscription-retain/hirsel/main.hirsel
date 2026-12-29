@@ -1,0 +1,261 @@
+fn perf_ctl(d: Dir, dir: Option[String], command: String) -> Result[(), String] waits {
+    let Some(at) = dir else {
+        return Ok(())
+    }
+    let mut ctl = std.file.open(d, "\(at)/perf.ctl", Write) ?=> |_| "cannot open perf.ctl"
+    std.file.write_all(mut ctl, string.as_bytes(command)) ?=> |_| "cannot write perf.ctl"
+    std.file.close(take ctl) ?=> |_| "cannot close perf.ctl"
+    let mut ack = std.file.open(d, "\(at)/perf.ack", Read) ?=> |_| "cannot open perf.ack"
+    let mut got: Bytes = list.with_capacity(5u64)
+    while list.len(got) < 5u64 limit 5u64 {
+        let n = std.file.read_into(mut ack, mut got) ?=> |_| "cannot read perf.ack"
+        if n == 0u64 {
+            return Error("perf.ack closed")
+        }
+    }
+    std.file.close(take ack) ?=> |_| "cannot close perf.ack"
+    if got != b"ack\n\x00" {
+        return Error("perf did not acknowledge")
+    }
+    Ok(())
+}
+
+fn counted(d: Dir, argv: Args, at: u64) -> Option[String] waits {
+    let Some(dir) = args.get(argv, at) else {
+        return None
+    }
+    if result.is_ok(std.dir.stat(d, "\(dir)/perf.ctl")) {
+        Some(clone(dir))
+    } else {
+        None
+    }
+}
+
+fn word_at(argv: Args, at: u64) -> String {
+    match args.get(argv, at) {
+        Some(text) => clone(text),
+        None => "",
+    }
+}
+
+fn parse_u64_arg(s: String, fallback: u64) -> Result[u64, String] {
+    if string.is_empty(s) {
+        return Ok(fallback)
+    }
+    let v = std.int.parse_uint(s, 10) ?=> |_| "invalid integer arg \(s)"
+    Ok(v)
+}
+
+fn generate_all(d: Dir) -> Result[(), String] waits {
+    let mut all: List[String] = ["n0-empty"]
+    for name in case_names() {
+        list.push(mut all, clone(name))
+    }
+    for name in all {
+        let (n_subs, pattern) = case_spec(name)?
+        let f = build_fixture(n_subs, pattern)
+        let raw = encode_fixture(f)
+        std.file.write(d, "\(name).bin", raw) ?=> |_| "cannot write \(name).bin"
+    }
+    Ok(())
+}
+
+fn check_one(d: Dir, out: Stdout, name: String) -> Result[(), String] waits {
+    let mut raw: Bytes = list.new()
+    std.file.read(d, mut raw, "\(name).bin") ?=> |_| "cannot read \(name).bin"
+    let in_digest = std.sha256.hex(raw)
+    let f = decode_fixture(raw)?
+    let want = oracle_partition(f)
+
+    let mut c_scoped = clone_content(f.content)
+    let mut m_scoped = seed_generations_map(f.refused)
+    retain_scoped(mut c_scoped, mut m_scoped)
+    let rg_scoped = collect_refused_gens(f.refused, m_scoped)
+    verify_against_oracle(c_scoped, rg_scoped, want)?
+    let d_scoped = digest_output(c_scoped, rg_scoped)
+
+    let mut c_loop = clone_content(f.content)
+    let mut m_loop = seed_generations_map(f.refused)
+    retain_loop(mut c_loop, mut m_loop)
+    let rg_loop = collect_refused_gens(f.refused, m_loop)
+    verify_against_oracle(c_loop, rg_loop, want)?
+    let d_loop = digest_output(c_loop, rg_loop)
+    if d_scoped != d_loop {
+        return Error("\(name): scoped vs loop digest mismatch")
+    }
+
+    if list.len(f.refused) > 0u64 && f.n_subs > 0u64 {
+        let absent_sub = sub_id(absent_stamp_index(f.n_subs))
+        let mut saw_absent = false
+        for rg in rg_scoped {
+            if rg.0 == absent_sub {
+                if rg.1 != 0u64 {
+                    return Error("\(name): absent stamp did not yield 0")
+                }
+                saw_absent = true
+            } else if rg.1 == 0u64 {
+                return Error("\(name): present stamp yielded 0")
+            }
+        }
+        if !saw_absent {
+            return Error("\(name): absent stamp was not refused")
+        }
+    }
+
+    stdout.write(
+        out, "\(name) \(f.n_subs) \(list.len(c_scoped.rows)) \(list.len(c_scoped.stamps)) \(list.len(c_scoped.due)) \(list.len(f.refused)) \(in_digest) \(d_scoped)\n",
+    )
+        ?=> |_| "stdout"
+    Ok(())
+}
+
+fn check_all(d: Dir, out: Stdout) -> Result[(), String] waits {
+    check_one(d, out, "n0-empty")?
+    for name in case_names() {
+        check_one(d, out, name)?
+    }
+    Ok(())
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let mode = word_at(argv, 0u64)
+    if mode == "generate" {
+        return generate_all(d)
+    }
+    if mode == "check" {
+        return check_all(d, out)
+    }
+    if mode != "run"
+        && mode != "run-loop"
+        && mode != "run-probe"
+        && mode != "run-callback"
+        && mode != "run-callback-loop" {
+        return Error(
+            "expected generate, check, run, run-loop, run-probe, run-callback or run-callback-loop",
+        )
+    }
+    let name = word_at(argv, 1u64)
+    let rounds = parse_u64_arg(word_at(argv, 2u64), 1u64)?
+    if rounds == 0u64 {
+        return Error("rounds must be >= 1")
+    }
+    let dir = counted(d, argv, 3u64)
+    let mut raw: Bytes = list.new()
+    std.file.read(d, mut raw, "\(name).bin") ?=> |_| "cannot read \(name).bin"
+    let input_digest = std.sha256.hex(raw)
+    let fixture = decode_fixture(raw)?
+    let rows_per_batch = list.len(fixture.content.rows)
+    let total_rows = rows_per_batch * rounds
+    let total_items = (
+        list.len(fixture.content.rows)
+            + list.len(fixture.content.stamps)
+            + list.len(fixture.content.due)
+    )
+        * rounds
+
+    if mode == "run" || mode == "run-loop" {
+        let mut contents: List[Content] = list.with_capacity(rounds)
+        let mut maps: List[Map[u32, u64]] = list.with_capacity(rounds)
+        for _ in 0u64 .. rounds {
+            list.push(mut contents, clone_content(fixture.content))
+            list.push(mut maps, seed_generations_map(fixture.refused))
+        }
+        perf_ctl(d, dir, "enable\n")?
+        let start = host.mono_ns(clock)
+        if mode == "run" {
+            for r in 0u64 .. rounds {
+                retain_scoped(mut contents[r], mut maps[r])
+            }
+        } else {
+            for r in 0u64 .. rounds {
+                retain_loop(mut contents[r], mut maps[r])
+            }
+        }
+        let ns = host.mono_ns(clock) - start
+        perf_ctl(d, dir, "disable\n")?
+
+        let rows_kept = list.len(contents[0u64].rows)
+        let stamps_kept = list.len(contents[0u64].stamps)
+        let due_kept = list.len(contents[0u64].due)
+        let mut checksum = 0u64
+        for r in 0u64 .. rounds {
+            if list.len(contents[r].rows) != rows_kept
+                || list.len(contents[r].stamps) != stamps_kept
+                || list.len(contents[r].due) != due_kept {
+                return Error("inconsistent round lengths")
+            }
+            checksum = int.wrapping_add(
+                checksum,
+                list.len(contents[r].rows)
+                    + list.len(contents[r].stamps)
+                    + list.len(contents[r].due),
+            )
+        }
+        let rg = collect_refused_gens(fixture.refused, maps[0u64])
+        let output_digest = digest_output(contents[0u64], rg)
+        stdout.write(
+            out, "{\"case\":\"\(name)\",\"mode\":\"\(mode)\",\"rounds\":\(rounds),\"subs\":\(fixture.n_subs),\"rows\":\(total_rows),\"items\":\(total_items),\"rows_kept\":\(rows_kept),\"stamps_kept\":\(stamps_kept),\"due_kept\":\(due_kept),\"refused_count\":\(list.len(fixture.refused)),\"checksum\":\(checksum),\"input_digest\":\"\(input_digest)\",\"output_digest\":\"\(output_digest)\",\"kernel_ns\":\(ns)}\n",
+        )
+            ?=> |_| "stdout"
+        return Ok(())
+    }
+
+    if mode == "run-probe" {
+        let mut contents: List[Content] = list.with_capacity(rounds)
+        let mut maps: List[Map[u32, u64]] = list.with_capacity(rounds)
+        for _ in 0u64 .. rounds {
+            list.push(mut contents, clone_content(fixture.content))
+            list.push(mut maps, seed_generations_map(fixture.refused))
+        }
+        let mut acc = 0u64
+        perf_ctl(d, dir, "enable\n")?
+        let start = host.mono_ns(clock)
+        for r in 0u64 .. rounds {
+            acc = int.wrapping_add(acc, probe_only(contents[r], mut maps[r]))
+        }
+        let ns = host.mono_ns(clock) - start
+        perf_ctl(d, dir, "disable\n")?
+        stdout.write(
+            out, "{\"case\":\"\(name)\",\"mode\":\"\(mode)\",\"rounds\":\(rounds),\"rows\":\(total_rows),\"items\":\(total_items),\"acc\":\(acc),\"kernel_ns\":\(ns)}\n",
+        )
+            ?=> |_| "stdout"
+        return Ok(())
+    }
+
+    let mask = build_refused_mask(fixture.n_subs, fixture.refused)
+    let mut contents: List[Content] = list.with_capacity(rounds)
+    let mut gen_tables: List[List[u64]] = list.with_capacity(rounds)
+    for _ in 0u64 .. rounds {
+        list.push(mut contents, clone_content(fixture.content))
+        let mut gt: List[u64] = list.with_capacity(fixture.n_subs)
+        for _ in 0u64 .. fixture.n_subs {
+            list.push(mut gt, 0u64)
+        }
+        list.push(mut gen_tables, take gt)
+    }
+    perf_ctl(d, dir, "enable\n")?
+    let start = host.mono_ns(clock)
+    if mode == "run-callback" {
+        for r in 0u64 .. rounds {
+            callback_only_scoped(mut contents[r], mask, mut gen_tables[r])
+        }
+    } else {
+        for r in 0u64 .. rounds {
+            callback_only_loop(mut contents[r], mask, mut gen_tables[r])
+        }
+    }
+    let ns = host.mono_ns(clock) - start
+    perf_ctl(d, dir, "disable\n")?
+    let mut checksum = 0u64
+    for r in 0u64 .. rounds {
+        checksum = int.wrapping_add(
+            checksum,
+            list.len(contents[r].rows) + list.len(contents[r].stamps) + list.len(contents[r].due),
+        )
+    }
+    stdout.write(
+        out, "{\"case\":\"\(name)\",\"mode\":\"\(mode)\",\"rounds\":\(rounds),\"rows\":\(total_rows),\"items\":\(total_items),\"rows_kept\":\(list.len(contents[0u64].rows)),\"stamps_kept\":\(list.len(contents[0u64].stamps)),\"due_kept\":\(list.len(contents[0u64].due)),\"checksum\":\(checksum),\"kernel_ns\":\(ns)}\n",
+    )
+        ?=> |_| "stdout"
+    Ok(())
+}
