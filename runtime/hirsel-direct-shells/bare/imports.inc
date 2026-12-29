@@ -111,3 +111,5 @@ extern fn hirsel_core_socket_index(ctx: u64) -> u64 noalloc
 extern fn hirsel_core_provider_locked(ctx: u64, handle: u64) -> u64 noalloc
 extern fn hirsel_core_provider_pin(ctx: u64, handle: u64) -> u64 noalloc
 extern fn hirsel_core_provider_unpin(p: u64) noalloc
+
+extern fn hirsel_core_process_query(ctx: u64, op: u8, id: u64, buf: u64, site: u64) -> Outcome noalloc

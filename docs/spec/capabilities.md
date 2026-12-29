@@ -148,7 +148,7 @@ The launcher binds each directory separately, including the read-only installati
 `DirView(path: "out", read_only: false, rights: [CreateLink])` in a manifest grants a
 view that holds exactly the listed rights. The choices are `ReadLinkData`,
 `ClassifyExecutable`, `CreateExecutable`, `CreateLink`, `DiscoverCwd`, `ReadRoot`,
-`ReadPosixMetadata`, `ReadEffectiveUid` and `SetMode`. An unknown or repeated
+`ReadPosixMetadata`, `ReadEffectiveUid`, `SetMode` and `ReadHostProcesses`. An unknown or repeated
 choice fails checking. A read-only view rejects `SetMode` and either create right. No
 command-line grant carries a create right. Any holder of a directory can make a view
 with `dir.restrict`. It keeps the same root and access mode. A request for a right
@@ -198,6 +198,23 @@ A view with `ReadEffectiveUid` lets `dir.effective_uid` read the process's effec
 which a program compares with an entry's `uid`. No other directory grant has the right. It
 passes to directories opened below the view, `dir.restrict` keeps it only when listed, and a
 served directory or a directory in a test answers `Denied`.
+
+A view with `ReadHostProcesses` allows two observations, including on a read-only view.
+Grant it explicitly with `DirView(path: ".", read_only: true, rights: [ReadHostProcesses])`.
+The shorthand `ReadOnlyDirView` leaves it out. A restricted view keeps it only when listed.
+Without it both operations return `Denied`.
+
+* `host.host_name(d: Dir) -> Result[String, IoError]` returns the host name. Invalid UTF-8
+  returns `Other(92)`. Never use the host name to guess a commit identity.
+* `host.process_runs(d: Dir, id: u32) -> Result[bool, IoError]` checks for a process with
+  signal zero. Permission denied counts as running. A missing process returns `false`.
+  Zero and IDs greater than 2147483647 return `Denied` before any system call. An ID can be
+  reused, so `true` does not prove that the same program is still running.
+
+A served directory answers `HostName` by filling its buffer and replying `Count`, and
+`ProcessRuns` with `Running`. A simulated mount defaults to the name `sim` with ID 1 running.
+Use `std.sim.fs.set_host_processes` to supply other bytes and IDs before mounting.
+The Windows file provider denies both operations.
 
 A writable view with `SetMode` lets a program choose permission bits from 0 to 0777.
 `file.create_mode` creates a file exclusively with the given bits, less the process umask, and
@@ -385,6 +402,11 @@ File reads preserve the existing prefix. `host.read` and `host.read_at` append i
 capacity and return the count. With no spare capacity they return `Error(NoSpace)`
 before issue, even at EOF, and the cursor and buffer are unchanged. With room available, `Ok(0)` means EOF. Clear the buffer to reuse
 its storage, or reserve more space to continue appending.
+
+`host.process_id(p: Process) -> u32` returns the calling process's ID. A provided
+`Process` has the virtual ID 1. Looking up another ID requires `ReadHostProcesses`.
+Recording captures the own ID, host name and process query results. Replay uses those
+answers even if the host or the running processes have changed.
 
 A live `Process` allows `host.stops(p) -> Stops`. Before the first call,
 a program granted Process catches one SIGINT or SIGTERM at startup. A second

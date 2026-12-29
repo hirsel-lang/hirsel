@@ -53,6 +53,8 @@ one directory keep separate rights, even across a rename.
 | `dir.posix_metadata(d, path)` | `host.ReadPosixMetadata` | A `PosixMetadata` for the entry at a `String` path below `d`. |
 | `dir.posix_metadata_raw(d, path)` | `host.ReadPosixMetadata` | The same metadata at a `RawPath` below `d`. |
 | `dir.effective_uid(d)` | `host.ReadEffectiveUid` | The process's effective user ID as a `u32`, to compare with an entry's `uid`. |
+| `host.host_name(d)` | `host.ReadHostProcesses` | The UTF-8 host name. Invalid bytes fail. Never use it to guess a commit identity. |
+| `host.process_runs(d, id)` | `host.ReadHostProcesses` | Checks a positive process ID with signal zero. IDs can be reused. |
 | `file.create_mode(d, name, mode)` | `host.SetMode` | A new file with chosen permission bits, open for writing ([file](file.md)). An execute bit also needs `host.CreateExecutable`. |
 | `dir.cwd_relative(d)` | `host.DiscoverCwd` | The working directory's names below `d`, outermost first, or `[]` when it is `d`. |
 

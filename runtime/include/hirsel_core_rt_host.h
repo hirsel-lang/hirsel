@@ -89,7 +89,9 @@ HirselCoreHostOutcome hirsel_core_host_op(HirselCoreContext *, uint8_t op, uint6
    92 SetTimes takes a name and [access tag, ns, modified tag, ns]. Tags 0 leave, 1 now, 2 exact.
    93 HardLink takes the source name and [destination Dir, destination name pointer].
    97 MkdirMode takes a relative path and the exact mode through 03777 in place of
-   data. Requires SetMode. Existing names return Exists without a mode change. */
+   data. Requires SetMode. Existing names return Exists without a mode change.
+   100 HostName takes an append buffer in name. 101 ProcessRuns takes a scalar process
+   ID in name. Both require ReadHostProcesses (1024) and take NULL data. */
 HirselCoreHostOutcome hirsel_core_host_dir_entry(HirselCoreContext *, uint8_t op, uint64_t handle, const HirselCoreBuffer *name, HirselCoreBuffer *data, uint64_t site);
 HirselCoreHostOutcome hirsel_core_host_dir_restrict(HirselCoreContext *, uint64_t dir, uint64_t subset, uint64_t site);
 /* Live only. The physical working directory relative to dir, as raw components
@@ -97,6 +99,7 @@ HirselCoreHostOutcome hirsel_core_host_dir_restrict(HirselCoreContext *, uint64_
    written when it exceeds cap. Denied without DiscoverCwd (16), or when the
    working directory is not verifiably dir or below it. */
 HirselCoreHostOutcome hirsel_core_host_dir_cwd_relative(HirselCoreContext *, uint64_t dir, uint8_t *buf, uint64_t cap, uint64_t site);
+/* 99 ProcessId takes a Process and no operand. */
 HirselCoreHostOutcome hirsel_core_host_io(HirselCoreContext *, uint8_t op, uint64_t handle, HirselCoreBuffer *operand, uint8_t mode, uint64_t site);
 HirselCoreHostOutcome hirsel_core_host_clock(HirselCoreContext *, uint8_t op, uint64_t handle, HirselCoreBuffer *operand, uint8_t mode, uint64_t site);
 typedef struct { HirselCoreHostOutcome outcome; uint64_t inode; } HirselCoreStatOutcome;
