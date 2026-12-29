@@ -24,6 +24,34 @@ type Memory: codec {
     pool_current: u64,
     pool_file: u64,
     pool_limit: u64,
+    pool_anon_cg: u64,
+    pool_kernel: u64,
+    pool_kernel_stack: u64,
+    pool_pagetables: u64,
+    pool_slab: u64,
+    pool_sock: u64,
+}
+
+type PoolBreakdown: codec {
+    held: u64,
+    stacks: u64,
+    tables: u64,
+    kernel: u64,
+    task_stacks: u64,
+    os_stacks: u64,
+    task_stack_count: u64,
+    os_stack_count: u64,
+    plan_data: u64,
+    plan_data_count: u64,
+    other_anon: u64,
+    smaps_anon: u64,
+    anon_cg: u64,
+    kernel_stack: u64,
+    pagetables: u64,
+    slab: u64,
+    sock: u64,
+    text_size: u64,
+    text_pss: u64,
 }
 
 type Counts: codec {
@@ -122,6 +150,12 @@ fn census(h: Host, group: Dir, path: String, mut m: Memory) -> Result[(), String
             let stat = load(group, "memory.stat")?
             m.pool_file += counter(stat, "inactive_file")? + counter(stat, "active_file")?
             m.pool_limit += number(load(group, "memory.max")?)?
+            m.pool_anon_cg += counter(stat, "anon")?
+            m.pool_kernel += counter(stat, "kernel")?
+            m.pool_kernel_stack += counter(stat, "kernel_stack")?
+            m.pool_pagetables += counter(stat, "pagetables")?
+            m.pool_slab += counter(stat, "slab")?
+            m.pool_sock += counter(stat, "sock")?
         }
         list.push(mut m.processes, Process(pid, name: take name, path: clone(path), pss, anon, fds))
     }
@@ -153,12 +187,116 @@ fn memory(h: Host) -> Result[Memory, String] waits {
         pool_current: 0,
         pool_file: 0,
         pool_limit: 0,
+        pool_anon_cg: 0,
+        pool_kernel: 0,
+        pool_kernel_stack: 0,
+        pool_pagetables: 0,
+        pool_slab: 0,
+        pool_sock: 0,
     )
     census(h, h.group, "", mut m)?
     if list.is_empty(m.processes) {
         return Error("empty host cgroup")
     }
     Ok(take m)
+}
+
+fn pack_breakdown(h: Host, m: Memory) -> Result[PoolBreakdown, String] waits {
+    let program =
+        #|function flush() {
+        #|    if (!has) return
+        #|    smaps_anon += cur_anon
+        #|    if (cur_name == "[stack]") {
+        #|        os_stacks += cur_anon; os_stack_count++
+        #|    } else if (cur_backing == "anon" && cur_mode == "rw-p" && prev_end == cur_start && prev_mode == "---p" && prev_size == 64) {
+        #|        task_stacks += cur_anon; task_stack_count++
+        #|    } else if (cur_backing == "anon" && cur_mode == "rw-p" && prev_end == cur_start && prev_mode == "---p" && prev_size == 4) {
+        #|        os_stacks += cur_anon; os_stack_count++
+        #|    } else if (cur_backing == "anon" && cur_mode == "r--p" && cur_size >= 64) {
+        #|        plan_data += cur_anon; plan_data_count++
+        #|    } else if (cur_backing == "file" && cur_mode == "r-xs") {
+        #|        text_size += cur_size; text_pss += cur_pss
+        #|    }
+        #|    prev_end = cur_end; prev_mode = cur_mode; prev_size = cur_size
+        #|}
+        #|/^[0-9a-f]+-[0-9a-f]+ / {
+        #|    flush()
+        #|    has = 1
+        #|    split($1, a, "-")
+        #|    cur_start = a[1]; cur_end = a[2]
+        #|    cur_mode = $2
+        #|    cur_backing = ($5 == 0 ? "anon" : "file")
+        #|    cur_name = ($6 != "" ? $6 : "")
+        #|    cur_size = 0; cur_pss = 0; cur_anon = 0
+        #|}
+        #|/^Size:/ { cur_size = $2 }
+        #|/^Pss:/ { cur_pss = $2 }
+        #|/^Anonymous:/ { cur_anon = $2 }
+        #|END {
+        #|    flush()
+        #|    print "task_stacks: " task_stacks * 1024
+        #|    print "os_stacks: " os_stacks * 1024
+        #|    print "task_stack_count: " task_stack_count
+        #|    print "os_stack_count: " os_stack_count
+        #|    print "plan_data: " plan_data * 1024
+        #|    print "plan_data_count: " plan_data_count
+        #|    print "smaps_anon: " smaps_anon * 1024
+        #|    print "text_size: " text_size * 1024
+        #|    print "text_pss: " text_pss * 1024
+        #|}
+    let mut pid = 0u64
+    for p in m.processes {
+        if p.name == "pack-worker" {
+            pid = p.pid
+        }
+    }
+    if pid == 0 {
+        return Error("missing pack-worker for breakdown")
+    }
+    let (_, take raw) = command(h, "/usr/bin/awk", [clone(program), "/proc/\(pid)/smaps"])?
+    let task_stacks = counter(raw, "task_stacks:")?
+    let os_stacks = counter(raw, "os_stacks:")?
+    let task_stack_count = counter(raw, "task_stack_count:")?
+    let os_stack_count = counter(raw, "os_stack_count:")?
+    let plan_data = counter(raw, "plan_data:")?
+    let plan_data_count = counter(raw, "plan_data_count:")?
+    let smaps_anon = counter(raw, "smaps_anon:")?
+    let text_size = counter(raw, "text_size:")?
+    let text_pss = counter(raw, "text_pss:")?
+    let held = m.pool_current - m.pool_file
+    let stacks = task_stacks + os_stacks
+    let kernel = m.pool_kernel
+    let tables = if held > stacks + kernel {
+        held - stacks - kernel
+    } else {
+        0u64
+    }
+    let other_anon = if smaps_anon > stacks + plan_data {
+        smaps_anon - stacks - plan_data
+    } else {
+        0u64
+    }
+    Ok(PoolBreakdown(
+        held,
+        stacks,
+        tables,
+        kernel,
+        task_stacks,
+        os_stacks,
+        task_stack_count,
+        os_stack_count,
+        plan_data,
+        plan_data_count,
+        other_anon,
+        smaps_anon,
+        anon_cg: m.pool_anon_cg,
+        kernel_stack: m.pool_kernel_stack,
+        pagetables: m.pool_pagetables,
+        slab: m.pool_slab,
+        sock: m.pool_sock,
+        text_size,
+        text_pss,
+    ))
 }
 
 // Group the packed worker's mappings without recording addresses or file names.

@@ -74,15 +74,27 @@ fixed cost before extrapolating. PSS apportions shared pages, including mapped
 files. The cgroup charges pages to their owner and also counts kernel memory and
 unmapped cache. Compare the sum of Pss_Anon with anon at the same cut.
 
-The separate 128 MiB probe climbs one correct write at a time. Its clients and
-counters are kept in `pool.calls` separately from the fixed-size row. The first
-start without an answer in 10 s ends the climb. The probe then asks for eight
-more Places at once. Each must wait as `Starting`, and the same worker must
-still serve every Place that was open. The first may open late, when the pool's use has settled. `pool.places` is the number it holds and
-`pool.held` its memory.current less active_file and inactive_file. `pool.per_place` is
-what one more idle Place added to it. The probe fails when that is more than `pool.beside`,
-which the host asks for beside `n_place`; then raise `slot_memory` in
-`runtime/hirsel-serving-linux/packed.hirsel`.
+The separate 128 MiB probes (`pool` for small calls and `pool-deep` for one
+deep-stack call near the 7.5 MiB task stack limit) climb one correct write at a
+time. Their clients and counters are kept in `pool.calls` / `pool_deep.calls`
+separately from the fixed-size row. The first start without an answer in 10 s
+ends the climb. Each probe then asks for eight more Places at once. Each must
+wait as `Starting`, and the same worker must still serve every Place that was
+open. The first may open late, when the pool's use has settled. `pool.places` is
+the number it holds and `pool.held` its memory.current less active_file and
+inactive_file. `pool.per_place` is what one more idle Place added to it. A probe
+fails when that is more than `pool.beside`, which the host asks for beside
+`n_place`; then raise `slot_memory` in
+`runtime/hirsel-serving-linux/packed.hirsel`. Because an idle task stack keeps
+the pages touched by a deep-stack call, `pool-deep` sets `slot_memory` (10 MiB).
+
+The driver also supports standalone per-slot memory breakdown cases (measuring
+`memory.current` less file cache across 32 additional Places, split into stacks,
+runtime tables including `plan.size`, and kernel memory): `never-called`,
+`idle-small`, `idle-deep` (~4 MiB stack), `idle-deep-7m` (~7 MiB stack), `busy`,
+`stopped-woken`, `stopped-woken-same`, and `large-module` (run `prepare-large`
+first to populate the object cache for `actor_large`).
+
 `regions.txt` groups the largest active worker's mappings by backing, mode and
 size. Its per-mapping PSS figures lose more precision to rounding than the
 rollup used for the fits. The independent 4 GiB class supplies

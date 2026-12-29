@@ -1,0 +1,591 @@
+type SlotPoint: codec {
+    places: u64,
+    tasks: u64,
+    fds: u64,
+    worker_pid: u64,
+    calls: u64,
+    breakdown: PoolBreakdown,
+}
+
+type SlotSlope: codec {
+    from_places: u64,
+    to_places: u64,
+    delta_places: u64,
+    held_per_place: f64,
+    stacks_per_place: f64,
+    task_stacks_per_place: f64,
+    os_stacks_per_place: f64,
+    tables_per_place: f64,
+    plan_data_per_place: f64,
+    other_anon_per_place: f64,
+    kernel_per_place: f64,
+    kernel_stack_per_place: f64,
+    pagetables_per_place: f64,
+    slab_per_place: f64,
+    sock_per_place: f64,
+    held_minus_plan_per_place: f64,
+}
+
+type BusyResult: send {
+    socket: Option[std.wsock.Connected],
+    expected: u64,
+    calls: u64,
+    problem: String,
+}
+
+fn diff_per(a: u64, b: u64, dn: f64) -> f64 {
+    let af: f64 = float.from_int(a)
+    let bf: f64 = float.from_int(b)
+    (bf - af) / dn
+}
+
+fn slope(a: SlotPoint, b: SlotPoint) -> Result[SlotSlope, String] {
+    if b.places <= a.places {
+        return Error("non-increasing places for slope")
+    }
+    let delta = b.places - a.places
+    let dn: f64 = float.from_int(delta)
+    let ba = view a.breakdown
+    let bb = view b.breakdown
+    let held_pp = diff_per(ba.held, bb.held, dn)
+    let plan_pp = diff_per(ba.plan_data, bb.plan_data, dn)
+    Ok(SlotSlope(
+        from_places: a.places,
+        to_places: b.places,
+        delta_places: delta,
+        held_per_place: held_pp,
+        stacks_per_place: diff_per(ba.stacks, bb.stacks, dn),
+        task_stacks_per_place: diff_per(ba.task_stacks, bb.task_stacks, dn),
+        os_stacks_per_place: diff_per(ba.os_stacks, bb.os_stacks, dn),
+        tables_per_place: diff_per(ba.tables, bb.tables, dn),
+        plan_data_per_place: plan_pp,
+        other_anon_per_place: diff_per(ba.other_anon, bb.other_anon, dn),
+        kernel_per_place: diff_per(ba.kernel, bb.kernel, dn),
+        kernel_stack_per_place: diff_per(ba.kernel_stack, bb.kernel_stack, dn),
+        pagetables_per_place: diff_per(ba.pagetables, bb.pagetables, dn),
+        slab_per_place: diff_per(ba.slab, bb.slab, dn),
+        sock_per_place: diff_per(ba.sock, bb.sock, dn),
+        held_minus_plan_per_place: held_pp - plan_pp,
+    ))
+}
+
+fn open_only_visit(take c: Client, id: u64, start: u64) -> Receipt waits {
+    let mut r = Receipt(
+        key: "",
+        socket: None,
+        opened: 0,
+        sent: 0,
+        acknowledged: 0,
+        late: 0,
+        last: 0,
+        planned_ns: 0,
+        send_ns: 0,
+        problem: "",
+    )
+    match open(c, id, start + LIMIT_NS) {
+        Ok((take key, take sock)) => {
+            r.key = take key
+            r.opened = 1
+            r.last = host.mono_ns(c.clk)
+            r.socket = Some(take sock)
+        },
+        Error(why) => {
+            r.problem = "key \(id): \(why)"
+        },
+    }
+    take r
+}
+
+fn deep_session(
+    c: Client,
+    id: u64,
+    depth: u32,
+    previous: u64,
+    start: u64,
+    mut r: Receipt,
+) -> Result[(), String] waits {
+    let (take key, mut socket) = open(c, id, start + LIMIT_NS)?
+    r.key = take key
+    r.opened = 1
+    let sent = host.mono_ns(c.clk)
+    let count = write_deep(mut socket, c.clk, id, depth, 1, sent + LIMIT_NS, mut r)?
+    r.last = host.mono_ns(c.clk)
+    if count != previous + 1 {
+        return Error("key \(id) expected \(previous+1) got \(count)")
+    }
+    r.acknowledged += 1
+    let Credit(1, _) = receive(mut socket, c.clk, At(c.clk, sent + LIMIT_NS))? else {
+        return Error("credit")
+    }
+    r.socket = Some(take socket)
+    Ok(())
+}
+
+fn visit_deep(take c: Client, id: u64, depth: u32, previous: u64, start: u64) -> Receipt waits {
+    let mut r = Receipt(
+        key: "",
+        socket: None,
+        opened: 0,
+        sent: 0,
+        acknowledged: 0,
+        late: 0,
+        last: 0,
+        planned_ns: 0,
+        send_ns: 0,
+        problem: "",
+    )
+    if let Error(why) = deep_session(c, id, depth, previous, start, mut r) {
+        r.problem = "key \(id): \(why)"
+    }
+    take r
+}
+
+fn busy_worker(
+    take c: Client,
+    id: u64,
+    take socket: std.wsock.Connected,
+    expected: u64,
+    until_ns: u64,
+) -> BusyResult waits {
+    let mut s = take socket
+    let mut exp = expected
+    let mut seq = expected + 100u64
+    let mut calls = 0u64
+    let mut dummy = Receipt(
+        key: "",
+        socket: None,
+        opened: 0,
+        sent: 0,
+        acknowledged: 0,
+        late: 0,
+        last: 0,
+        planned_ns: 0,
+        send_ns: 0,
+        problem: "",
+    )
+    while host.mono_ns(c.clk) < until_ns {
+        let sent = host.mono_ns(c.clk)
+        match write_count(mut s, c.clk, id, seq, sent + LIMIT_NS, mut dummy) {
+            Ok(count) => {
+                if count != exp + 1 {
+                    return BusyResult(
+                        socket: Some(take s),
+                        expected: exp,
+                        calls,
+                        problem: "key \(id) busy expected \(exp+1) got \(count)",
+                    )
+                }
+                exp = count
+                seq += 1
+                calls += 1
+                let got = receive(mut s, c.clk, At(c.clk, sent + LIMIT_NS))
+                match got {
+                    Ok(frame) => {
+                        let Credit(1, _) = view frame else {
+                            return BusyResult(
+                                socket: Some(take s),
+                                expected: exp,
+                                calls,
+                                problem: "key \(id) busy missing credit",
+                            )
+                        }
+                    },
+                    Error(why) => {
+                        return BusyResult(
+                            socket: Some(take s),
+                            expected: exp,
+                            calls,
+                            problem: "key \(id) busy credit: \(why)",
+                        )
+                    },
+                }
+            },
+            Error(why) => {
+                return BusyResult(
+                    socket: Some(take s),
+                    expected: exp,
+                    calls,
+                    problem: "key \(id) busy write: \(why)",
+                )
+            },
+        }
+    }
+    BusyResult(socket: Some(take s), expected: exp, calls, problem: "")
+}
+
+fn record_point(
+    h: Host,
+    phase: String,
+    keys: List[String],
+    recent: u64,
+    wakes: bool,
+    calls: u64,
+) -> Result[SlotPoint, String] waits {
+    let pt = sample(h, phase, keys, recent, wakes)?
+    let live = pt.count.active + pt.count.idle
+    if live != list.len(keys) || pt.count.evicted != 0 || pt.count.parked != 0 {
+        return Error("incomplete slot cohort at \(phase): live=\(live) expected=\(list.len(keys))")
+    }
+    let bd = pack_breakdown(h, pt.memory)?
+    let pid = pool_worker(pt.memory)?
+    Ok(SlotPoint(
+        places: live,
+        tasks: pt.memory.pool_tasks,
+        fds: pt.memory.pool_fds,
+        worker_pid: pid,
+        calls,
+        breakdown: take bd,
+    ))
+}
+
+fn open_batch(
+    c: Client,
+    t: Tasks,
+    mut keys: List[String],
+    mut sessions: List[std.wsock.Connected],
+    mut expected: List[u64],
+    from: u64,
+    to: u64,
+    mode: String,
+    depth: u32,
+) -> Result[(), String] waits {
+    let mut first = from
+    while first < to {
+        let end = order.min(first + 4, to)
+        let start = host.mono_ns(c.clk)
+        let mut jobs: List[Task[Receipt]] = []
+        for offset in 0u64 .. end - first {
+            let i = end - 1 - offset
+            let prev = if i < list.len(expected) {
+                expected[i]
+            } else {
+                0u64
+            }
+            if mode == "open-only" {
+                list.push(
+                    mut jobs,
+                    task.spawn(t, bytes 16777216, clone(c), i, start, open_only_visit),
+                )
+            } else if mode == "deep" {
+                list.push(
+                    mut jobs,
+                    task.spawn(t, bytes 16777216, clone(c), i, depth, prev, start, visit_deep),
+                )
+            } else {
+                list.push(
+                    mut jobs,
+                    task.spawn(t, bytes 16777216, clone(c), i, prev, 1u64, start, visit),
+                )
+            }
+        }
+        let mut problem = ""
+        while let Some(take job) = list.pop(mut jobs) {
+            let mut r = task.join(take job) ?=> |_| "slot client task failed"
+            if r.problem != "" {
+                problem = clone(r.problem)
+            } else if problem == "" {
+                let sock = option.unwrap(replace(mut r.socket, None))
+                if first < list.len(sessions) {
+                    let old = replace(mut sessions[first], take sock)
+                    close_session(c, take old)?
+                } else {
+                    list.push(mut sessions, take sock)
+                }
+                let inc = if mode == "open-only" {
+                    0u64
+                } else {
+                    1u64
+                }
+                if first == list.len(keys) {
+                    list.push(mut keys, clone(r.key))
+                    list.push(mut expected, inc)
+                } else {
+                    if r.key != keys[first] {
+                        return Error("birth changed for \(first)")
+                    }
+                    expected[first] += inc
+                }
+            }
+            first += 1
+        }
+        if problem != "" {
+            return Error(take problem)
+        }
+    }
+    Ok(())
+}
+
+fn close_all(c: Client, mut sessions: List[std.wsock.Connected]) -> Result[(), String] waits {
+    while let Some(take s) = list.pop(mut sessions) {
+        close_session(c, take s)?
+    }
+    Ok(())
+}
+
+fn wait_cold(h: Host, keys: List[String], keep_anchor: bool) -> Result[(), String] waits {
+    let deadline = host.mono_ns(h.clk) + 60000000000u64
+    let mut at = host.mono_ns(h.clk) + h.idle_ms * 1000000
+    while at <= deadline {
+        host.sleep_until(h.clk, at)
+        let seen = report(h)?
+        let mut cold = 0u64
+        let mut anchor_serving = !keep_anchor
+        for i in 0u64 .. list.len(keys) {
+            let Some(st) = map.get(seen, keys[i]) else {
+                return Error("missing key \(keys[i]) while draining")
+            }
+            if keep_anchor && i == 0 {
+                anchor_serving = st == "Serving"
+            } else if st == "Cold" {
+                cold += 1
+            }
+        }
+        let target_cold = if keep_anchor {
+            list.len(keys) - 1
+        } else {
+            list.len(keys)
+        }
+        if cold == target_cold && anchor_serving {
+            let m = memory(h)?
+            if keep_anchor || m.workers == 0 {
+                return Ok(())
+            }
+        }
+        at = host.mono_ns(h.clk) + 250000000
+    }
+    Error("places did not stop to Cold in time")
+}
+
+fn emit_slot_result(
+    h: Host,
+    case_name: String,
+    points: List[SlotPoint],
+    s_wide: SlotSlope,
+    s_all: Option[SlotSlope],
+) -> Result[(), String] waits {
+    let all_json = match s_all {
+        Some(v) => as_json(v),
+        None => "null",
+    }
+    let out = "{\"case\":\(std.json.quote(case_name)),\"box\":\(std.json.quote(h.box_name)),\"commit\":\(std.json.quote(h.commit)),\"kit\":\(std.json.quote(h.kit)),\"idle_ms\":\(h.idle_ms),\"slope\":\(as_json(s_wide)),\"slope_from_1\":\(all_json),\"points\":\(as_json(points))}"
+    let _ = stdout.write_line(h.log, out)
+    Ok(())
+}
+
+fn run_idle_case(
+    h: Host,
+    c: Client,
+    t: Tasks,
+    hub: String,
+    actor: String,
+    mode: String,
+    depth: u32,
+) -> Result[(), String] waits {
+    deploy(h, hub, actor)?
+    let mut keys: List[String] = []
+    let mut sessions: List[std.wsock.Connected] = []
+    let mut expected: List[u64] = []
+    let mut points: List[SlotPoint] = []
+    let levels: List[u64] = [1, 8, 24, 40]
+    for n in levels {
+        let prev = list.len(keys)
+        open_batch(c, t, mut keys, mut sessions, mut expected, prev, n, mode, depth)?
+        close_all(c, mut sessions)?
+        host.sleep_until(h.clk, host.mono_ns(h.clk) + 350000000)
+        list.push(mut points, record_point(h, h.row, keys, 0, false, 0)?)
+    }
+    let s_wide = slope(points[1], points[3])?
+    let s_all = slope(points[0], points[3])?
+    emit_slot_result(h, h.row, points, s_wide, Some(s_all))
+}
+
+fn run_busy_case(
+    h: Host,
+    c: Client,
+    t: Tasks,
+    hub: String,
+    actor: String,
+) -> Result[(), String] waits {
+    deploy(h, hub, actor)?
+    let mut keys: List[String] = []
+    let mut sessions: List[std.wsock.Connected] = []
+    let mut expected: List[u64] = []
+    let mut points: List[SlotPoint] = []
+    let levels: List[u64] = [1, 8, 24, 40]
+    for n in levels {
+        let prev = list.len(keys)
+        open_batch(c, t, mut keys, mut sessions, mut expected, prev, n, "small", 0u32)?
+        let burst_start = host.mono_ns(c.clk)
+        let burst_end = burst_start + 2500000000u64
+        let mut jobs: List[Task[BusyResult]] = []
+        let mut idx = 0u64
+        while list.len(sessions) > 0 {
+            let sock = list.remove(mut sessions, 0)
+            let exp = expected[idx]
+            list.push(
+                mut jobs,
+                task.spawn(t, bytes 2097152, clone(c), idx, take sock, exp, burst_end, busy_worker),
+            )
+            idx += 1
+        }
+        host.sleep_until(h.clk, burst_start + 700000000u64)
+        let mut pt = record_point(h, "busy", keys, n, false, 0)?
+        let mut total_calls = 0u64
+        let mut problem = ""
+        let mut j = 0u64
+        while list.len(jobs) > 0 {
+            let job = list.remove(mut jobs, 0)
+            let mut res = task.join(take job) ?=> |_| "busy worker join failed"
+            if res.problem != "" && problem == "" {
+                problem = clone(res.problem)
+            }
+            if res.calls == 0 && problem == "" {
+                problem = "key \(j) completed 0 busy calls"
+            }
+            total_calls += res.calls
+            expected[j] = res.expected
+            list.push(mut sessions, option.unwrap(replace(mut res.socket, None)))
+            j += 1
+        }
+        if problem != "" {
+            return Error(take problem)
+        }
+        pt.calls = total_calls
+        list.push(mut points, take pt)
+    }
+    close_all(c, mut sessions)?
+    let s_wide = slope(points[1], points[3])?
+    let s_all = slope(points[0], points[3])?
+    emit_slot_result(h, "busy", points, s_wide, Some(s_all))
+}
+
+fn run_stopped_woken_case(
+    h: Host,
+    c: Client,
+    t: Tasks,
+    hub: String,
+    actor: String,
+    same_worker: bool,
+) -> Result[(), String] waits {
+    deploy(h, hub, actor)?
+    let mut keys: List[String] = []
+    let mut sessions: List[std.wsock.Connected] = []
+    let mut expected: List[u64] = []
+    let total = if same_worker {
+        41u64
+    } else {
+        40u64
+    }
+    open_batch(c, t, mut keys, mut sessions, mut expected, 0, total, "small", 0u32)?
+    let mut anchor: Option[std.wsock.Connected] = None
+    let mut anchor_pid = 0u64
+    if same_worker {
+        anchor = Some(list.remove(mut sessions, 0))
+        let m0 = memory(h)?
+        anchor_pid = pool_worker(m0)?
+    }
+    close_all(c, mut sessions)?
+    wait_cold(h, keys, same_worker)?
+    let start_idx = if same_worker {
+        1u64
+    } else {
+        0u64
+    }
+    let mut points: List[SlotPoint] = []
+    let levels: List[u64] = [8, 40]
+    for n in levels {
+        let mut wake_keys: List[String] = []
+        if same_worker {
+            list.push(mut wake_keys, clone(keys[0]))
+        }
+        let mut wake_sessions: List[std.wsock.Connected] = []
+        let mut first = 0u64
+        while first < n {
+            let end = order.min(first + 4, n)
+            let start = host.mono_ns(c.clk)
+            let mut jobs: List[Task[Receipt]] = []
+            for offset in 0u64 .. end - first {
+                let idx = start_idx + end - 1 - offset
+                let prev = expected[idx]
+                list.push(
+                    mut jobs,
+                    task.spawn(t, bytes 16777216, clone(c), idx, prev, 1u64, start, visit),
+                )
+            }
+            let mut problem = ""
+            while let Some(take job) = list.pop(mut jobs) {
+                let mut r = task.join(take job) ?=> |_| "wake task failed"
+                let idx = start_idx + first
+                if r.problem != "" {
+                    problem = clone(r.problem)
+                } else if problem == "" {
+                    if r.key != keys[idx] {
+                        return Error("birth changed on wake \(idx)")
+                    }
+                    expected[idx] += 1
+                    list.push(mut wake_keys, clone(r.key))
+                    list.push(mut wake_sessions, option.unwrap(replace(mut r.socket, None)))
+                }
+                first += 1
+            }
+            if problem != "" {
+                return Error(take problem)
+            }
+        }
+        close_all(c, mut wake_sessions)?
+        host.sleep_until(h.clk, host.mono_ns(h.clk) + 350000000)
+        // Only check keys that are awake; remaining keys stay Cold.
+        let seen = report(h)?
+        let mut serving = 0u64
+        for wk in wake_keys {
+            if map.get(seen, wk) == Some("Serving") {
+                serving += 1
+            }
+        }
+        if serving != list.len(wake_keys) {
+            return Error(
+                "woken cohort mismatch: serving=\(serving) expected=\(list.len(wake_keys))",
+            )
+        }
+        let m = memory(h)?
+        let pid = pool_worker(m)?
+        if same_worker && pid != anchor_pid {
+            return Error("same-worker test changed pack-worker PID from \(anchor_pid) to \(pid)")
+        }
+        let bd = pack_breakdown(h, m)?
+        list.push(
+            mut points,
+            SlotPoint(
+                places: serving,
+                tasks: m.pool_tasks,
+                fds: m.pool_fds,
+                worker_pid: pid,
+                calls: n,
+                breakdown: take bd,
+            ),
+        )
+        if n == 8 {
+            wait_cold(h, keys, same_worker)?
+        }
+    }
+    if let Some(take sock) = take anchor {
+        close_session(c, take sock)?
+    }
+    let s_wide = slope(points[0], points[1])?
+    emit_slot_result(h, h.row, points, s_wide, None)
+}
+
+fn slot_case(h: Host, c: Client, t: Tasks, hub: String, actor: String) -> Result[(), String] waits {
+    match h.row {
+        "never-called" => run_idle_case(h, c, t, hub, actor, "open-only", 0u32),
+        "idle-small" => run_idle_case(h, c, t, hub, actor, "small", 0u32),
+        "idle-deep-512k" => run_idle_case(h, c, t, hub, actor, "deep", 128u32),
+        "idle-deep" => run_idle_case(h, c, t, hub, actor, "deep", 512u32),
+        "idle-deep-7m" => run_idle_case(h, c, t, hub, actor, "deep", 896u32),
+        "busy" => run_busy_case(h, c, t, hub, actor),
+        "stopped-woken" => run_stopped_woken_case(h, c, t, hub, actor, false),
+        "stopped-woken-same" => run_stopped_woken_case(h, c, t, hub, actor, true),
+        "large-module" => run_idle_case(h, c, t, hub, actor, "small", 0u32),
+        _ => Error("unknown slot case \(h.row)"),
+    }
+}
