@@ -419,3 +419,1184 @@ fn formatted_wide_shuffle_counts_lanes_without_waiving_the_statement_limit(
     assert(result.is_err(veins.inspect(b.id, bloated, repro.twin, b)))
     Ok(())
 }
+
+type MakeLine {
+    line: u64,
+    text: String,
+}
+
+type MakeVar {
+    name: String,
+    value: String,
+}
+
+type MakeTarget {
+    name: String,
+    prereqs: List[String],
+    recipes: List[MakeLine],
+}
+
+type CrateEdge {
+    crate_name: String,
+    deps: List[String],
+    is_proc_macro: bool,
+}
+
+type ParsedMakefile {
+    vars: List[MakeVar],
+    opt_vars: List[String],
+    targets: List[MakeTarget],
+    all_recipes: List[MakeLine],
+    has_unopt_bash_lib: bool,
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'_'
+}
+
+fn is_make_var_byte(b: u8) -> bool {
+    is_ident_byte(b) || b == b'-' || b == b'.'
+}
+
+fn is_ws_byte(b: u8) -> bool {
+    b == b' ' || b == b'\t' || b == b'\r' || b == b'\n'
+}
+
+fn strip_outer_quotes(s: String) -> String {
+    let bs = string.as_bytes(s)
+    let mut lo = 0u64
+    let mut hi = list.len(bs)
+    while lo < hi && (bs[lo] == b'"' || bs[lo] == b'\'' || bs[lo] == b'@') {
+        lo += 1
+    }
+    while hi > lo
+        && (bs[hi - 1] == b'"' || bs[hi - 1] == b'\'' || bs[hi - 1] == b';' || bs[hi - 1] == b',') {
+        hi -= 1
+    }
+    string.from(string.slice(s, lo, hi))
+}
+
+fn split_ws_tokens(s: String) -> List[String] {
+    let bs = string.as_bytes(s)
+    let n = list.len(bs)
+    let mut out: List[String] = []
+    let mut i = 0u64
+    while i < n {
+        while i < n && is_ws_byte(bs[i]) {
+            i += 1
+        }
+        let start = i
+        while i < n && !is_ws_byte(bs[i]) {
+            i += 1
+        }
+        if i > start {
+            list.push(mut out, string.from(string.slice(s, start, i)))
+        }
+    }
+    out
+}
+
+fn split_shell_statements(s: String) -> List[String] {
+    let bs = string.as_bytes(s)
+    let n = list.len(bs)
+    let mut out: List[String] = []
+    let mut start = 0u64
+    let mut i = 0u64
+    let mut in_single = false
+    let mut in_double = false
+    while i < n {
+        let b = bs[i]
+        if b == b'\\' && !in_single && i + 1 < n {
+            i += 2
+            continue
+        }
+        if b == b'\'' && !in_double {
+            in_single = !in_single
+            i += 1
+            continue
+        }
+        if b == b'"' && !in_single {
+            in_double = !in_double
+            i += 1
+            continue
+        }
+        if !in_single && !in_double {
+            if b == b';' {
+                let piece = string.trim(string.slice(s, start, i))
+                if piece != "" {
+                    list.push(mut out, string.from(piece))
+                }
+                i += 1
+                start = i
+                continue
+            }
+            if (b == b'&' || b == b'|') && i + 1 < n && bs[i + 1] == b {
+                let piece = string.trim(string.slice(s, start, i))
+                if piece != "" {
+                    list.push(mut out, string.from(piece))
+                }
+                i += 2
+                start = i
+                continue
+            }
+        }
+        i += 1
+    }
+    if start < n {
+        let piece = string.trim(string.slice(s, start, n))
+        if piece != "" {
+            list.push(mut out, string.from(piece))
+        }
+    }
+    out
+}
+
+fn join_makefile_lines(text: String) -> List[MakeLine] {
+    let mut out: List[MakeLine] = []
+    let mut buf = string.new()
+    let mut start_line = 1u64
+    let mut lineno = 0u64
+    let mut at = 0u64
+    while let Some((raw, next)) = string.next_line(text, at) {
+        at = next
+        lineno += 1
+        let line = match string.strip_suffix(raw, "\r") {
+            Some(s) => s,
+            None => raw,
+        }
+        if string.is_empty(buf) {
+            start_line = lineno
+        }
+        if let Some(prefix) = string.strip_suffix(line, "\\") {
+            string.push(mut buf, prefix)
+            string.push(mut buf, " ")
+        } else {
+            string.push(mut buf, line)
+            list.push(mut out, MakeLine(line: start_line, text: take buf))
+            buf = string.new()
+        }
+    }
+    if !string.is_empty(buf) {
+        list.push(mut out, MakeLine(line: start_line, text: take buf))
+    }
+    out
+}
+
+fn parse_make_assignment(trimmed: String) -> Option[MakeVar] {
+    let mut s = string.from(trimmed)
+    if let Some(rest) = string.strip_prefix(s, "export ") {
+        s = string.from(string.trim(rest))
+    } else if let Some(rest) = string.strip_prefix(s, "override ") {
+        s = string.from(string.trim(rest))
+    }
+    let bs = string.as_bytes(s)
+    let n = list.len(bs)
+    let mut i = 0u64
+    while i < n && is_make_var_byte(bs[i]) {
+        i += 1
+    }
+    if i == 0 {
+        return None
+    }
+    let name = string.from(string.slice(s, 0, i))
+    while i < n && (bs[i] == b' ' || bs[i] == b'\t') {
+        i += 1
+    }
+    if i >= n {
+        return None
+    }
+    let mut rhs_start = n
+    if bs[i] == b'=' {
+        rhs_start = i + 1
+    } else if i + 1 < n && (bs[i] == b':' || bs[i] == b'?' || bs[i] == b'+') && bs[i + 1] == b'=' {
+        rhs_start = i + 2
+    } else if i + 2 < n && bs[i] == b':' && bs[i + 1] == b':' && bs[i + 2] == b'=' {
+        rhs_start = i + 3
+    } else {
+        return None
+    }
+    let val = string.from(string.trim(string.slice(s, rhs_start, n)))
+    Some(MakeVar(name: take name, value: take val))
+}
+
+fn parse_rule_header(line: String) -> Option[(List[String], List[String])] {
+    let bs = string.as_bytes(line)
+    let n = list.len(bs)
+    let mut colon = n
+    let mut i = 0u64
+    while i < n {
+        let b = bs[i]
+        if b == b'#' {
+            break
+        }
+        if b == b'=' {
+            return None
+        }
+        if b == b':' {
+            if i + 1 < n && (bs[i + 1] == b'=' || bs[i + 1] == b':') {
+                return None
+            }
+            colon = i
+            break
+        }
+        i += 1
+    }
+    if colon == n {
+        return None
+    }
+    let lhs = string.trim(string.slice(line, 0, colon))
+    if lhs == "" || string.starts_with(lhs, ".") {
+        return None
+    }
+    if string.starts_with(lhs, "if")
+        || string.starts_with(lhs, "else")
+        || string.starts_with(lhs, "endif")
+        || string.starts_with(lhs, "include ")
+        || string.starts_with(lhs, "-include ")
+        || string.starts_with(lhs, "define ")
+        || string.starts_with(lhs, "endef") {
+        return None
+    }
+    let rhs_raw = string.slice(line, colon + 1, n)
+    let rhs_clean = match string.split_once(rhs_raw, "#") {
+        Some((before, _)) => before,
+        None => rhs_raw,
+    }
+    let tnames = split_ws_tokens(string.from(lhs))
+    if list.is_empty(tnames) {
+        return None
+    }
+    let mut prereqs: List[String] = []
+    for tok in split_ws_tokens(string.from(rhs_clean)) {
+        if tok != "|" {
+            list.push(mut prereqs, clone(tok))
+        }
+    }
+    Some((tnames, prereqs))
+}
+
+fn expand_make_vars(s: String, vars: List[MakeVar]) -> String {
+    let mut cur = clone(s)
+    for _ in 0u64 .. 5 {
+        let mut changed = false
+        for mv in vars {
+            let pat_paren = "$(\(mv.name))"
+            if string.contains(cur, pat_paren) {
+                let mut next = string.new()
+                string.push_replaced(mut next, cur, pat_paren, mv.value)
+                cur = take next
+                changed = true
+            }
+            let pat_brace = "${\(mv.name)}"
+            if string.contains(cur, pat_brace) {
+                let mut next = string.new()
+                string.push_replaced(mut next, cur, pat_brace, mv.value)
+                cur = take next
+                changed = true
+            }
+        }
+        if !changed {
+            break
+        }
+    }
+    cur
+}
+
+fn has_rustc_opt_flag(expanded: String) -> bool {
+    for raw_tok in split_ws_tokens(expanded) {
+        let tok = strip_outer_quotes(raw_tok)
+        if string.contains(tok, "opt-level=3")
+            || string.contains(tok, "opt-level=2")
+            || string.contains(tok, "opt-level=s")
+            || string.contains(tok, "opt-level=z")
+            || tok == "-O"
+            || tok == "-O3"
+            || tok == "-O2"
+            || tok == "-Os" {
+            return true
+        }
+    }
+    false
+}
+
+fn has_cc_opt_flag(expanded: String) -> bool {
+    for raw_tok in split_ws_tokens(expanded) {
+        let tok = strip_outer_quotes(raw_tok)
+        if tok == "-O"
+            || tok == "-O1"
+            || tok == "-O2"
+            || tok == "-O3"
+            || tok == "-Os"
+            || tok == "-Ofast" {
+            return true
+        }
+    }
+    false
+}
+
+fn has_cargo_opt_flag(expanded: String) -> bool {
+    for raw_tok in split_ws_tokens(expanded) {
+        let tok = strip_outer_quotes(raw_tok)
+        if tok == "--release" || tok == "--profile" || string.starts_with(tok, "--profile=") {
+            return true
+        }
+    }
+    false
+}
+
+fn has_any_opt_flag(expanded: String) -> bool {
+    has_rustc_opt_flag(expanded) || has_cc_opt_flag(expanded) || has_cargo_opt_flag(expanded)
+}
+
+fn contains_dollar_var(raw: String, name: String) -> bool {
+    let pat = "$$\(name)"
+    let pat_len = string.byte_len(pat)
+    let bs = string.as_bytes(raw)
+    let n = list.len(bs)
+    let mut at = 0u64
+    while let Some(pos) = string.find(raw, at, pat) {
+        let after = pos + pat_len
+        if after >= n || !is_ident_byte(bs[after]) {
+            return true
+        }
+        at = pos + 1
+    }
+    false
+}
+
+fn references_opt_var(raw: String, opt_vars: List[String]) -> bool {
+    for v in opt_vars {
+        if string.contains(raw, "$(\(v))")
+            || string.contains(raw, "${\(v)}")
+            || string.contains(raw, "$${\(v)}")
+            || string.contains(raw, "$${\(v)[@]}")
+            || contains_dollar_var(raw, v) {
+            return true
+        }
+    }
+    false
+}
+
+fn scan_bash_opt_vars(recipe: String, vars: List[MakeVar], mut opt_vars: List[String]) {
+    for stmt in split_shell_statements(recipe) {
+        let mut s = string.from(string.trim(stmt))
+        if let Some(rest) = string.strip_prefix(s, "local ") {
+            s = string.from(string.trim(rest))
+        }
+        let bs = string.as_bytes(s)
+        let n = list.len(bs)
+        let mut i = 0u64
+        while i < n && is_ident_byte(bs[i]) {
+            i += 1
+        }
+        if i == 0 || i >= n || bs[i] != b'=' {
+            continue
+        }
+        let name = string.from(string.slice(s, 0, i))
+        let rhs = string.slice(s, i + 1, n)
+        let exp = expand_make_vars(string.from(rhs), vars)
+        if has_any_opt_flag(exp) || references_opt_var(string.from(rhs), opt_vars) {
+            if !list.contains(opt_vars, name) {
+                list.push(mut opt_vars, take name)
+            }
+        }
+    }
+}
+
+fn strip_cmd_prefixes(tok: String) -> String {
+    let bs = string.as_bytes(tok)
+    let n = list.len(bs)
+    let mut i = 0u64
+    while i < n && (bs[i] == b'@' || bs[i] == b'-' || bs[i] == b'+' || bs[i] == b'(') {
+        i += 1
+    }
+    string.from(string.slice(tok, i, n))
+}
+
+fn is_env_assignment_tok(tok: String) -> bool {
+    let bs = string.as_bytes(tok)
+    let n = list.len(bs)
+    let mut i = 0u64
+    while i < n && is_ident_byte(bs[i]) {
+        i += 1
+    }
+    i > 0 && i < n && bs[i] == b'='
+}
+
+fn extract_command_tokens(stmt: String) -> List[String] {
+    let raw_toks = split_ws_tokens(stmt)
+    let n = list.len(raw_toks)
+    let mut i = 0u64
+    while i < n {
+        let cleaned = strip_cmd_prefixes(raw_toks[i])
+        if cleaned == ""
+            || cleaned == "then"
+            || cleaned == "do"
+            || cleaned == "else"
+            || cleaned == "if"
+            || cleaned == "!"
+            || cleaned == "env"
+            || is_env_assignment_tok(cleaned) {
+            i += 1
+            continue
+        }
+        let mut out: List[String] = [take cleaned]
+        let mut j = i + 1
+        while j < n {
+            list.push(mut out, clone(raw_toks[j]))
+            j += 1
+        }
+        return out
+    }
+    []
+}
+
+fn normalize_crate_name(s: String) -> String {
+    let mut out = string.new()
+    string.push_replaced(mut out, s, "-", "_")
+    out
+}
+
+fn parse_makefile(text: String) -> ParsedMakefile {
+    let joined = join_makefile_lines(text)
+    let mut vars: List[MakeVar] = []
+    let mut targets: List[MakeTarget] = []
+    let mut all_recipes: List[MakeLine] = []
+    let mut current_targets: List[String] = []
+    for ml in joined {
+        if string.starts_with(ml.text, "\t") {
+            list.push(mut all_recipes, clone(ml))
+            for ct in current_targets {
+                let mut k = 0u64
+                while k < list.len(targets) {
+                    if targets[k].name == ct {
+                        list.push(mut targets[k].recipes, clone(ml))
+                    }
+                    k += 1
+                }
+            }
+            continue
+        }
+        let trimmed = string.trim(ml.text)
+        if trimmed == "" || string.starts_with(trimmed, "#") {
+            continue
+        }
+        if let Some(mv) = parse_make_assignment(string.from(trimmed)) {
+            list.push(mut vars, take mv)
+            current_targets = []
+            continue
+        }
+        if let Some((tnames, prereqs)) = parse_rule_header(ml.text) {
+            for tname in tnames {
+                let mut found = false
+                let mut k = 0u64
+                while k < list.len(targets) {
+                    if targets[k].name == tname {
+                        for p in prereqs {
+                            list.push(mut targets[k].prereqs, clone(p))
+                        }
+                        found = true
+                        break
+                    }
+                    k += 1
+                }
+                if !found {
+                    list.push(
+                        mut targets,
+                        MakeTarget(name: clone(tname), prereqs: clone(prereqs), recipes: []),
+                    )
+                }
+            }
+            current_targets = tnames
+        } else {
+            current_targets = []
+        }
+    }
+    let mut opt_vars: List[String] = []
+    for _ in 0u64 .. 3 {
+        for mv in vars {
+            let exp = expand_make_vars(mv.value, vars)
+            if has_any_opt_flag(exp) || references_opt_var(mv.value, opt_vars) {
+                if !list.contains(opt_vars, mv.name) {
+                    list.push(mut opt_vars, clone(mv.name))
+                }
+            }
+        }
+        for rec in all_recipes {
+            scan_bash_opt_vars(rec.text, vars, mut opt_vars)
+        }
+    }
+    let mut has_unopt_bash_lib = false
+    let mut in_lib_fn = false
+    for rec in all_recipes {
+        let trimmed = string.trim(rec.text)
+        if string.starts_with(trimmed, "lib()") {
+            in_lib_fn = true
+        } else if in_lib_fn && trimmed == "}" {
+            in_lib_fn = false
+        }
+        if in_lib_fn {
+            for stmt in split_shell_statements(rec.text) {
+                let exp = expand_make_vars(stmt, vars)
+                let toks = extract_command_tokens(exp)
+                if !list.is_empty(toks) && toks[0] == "rustc" && string.contains(stmt, "\"$$@\"") {
+                    if !has_rustc_opt_flag(exp) && !references_opt_var(stmt, opt_vars) {
+                        has_unopt_bash_lib = true
+                    }
+                }
+            }
+        }
+    }
+    ParsedMakefile(
+        vars: take vars,
+        opt_vars: take opt_vars,
+        targets: take targets,
+        all_recipes: take all_recipes,
+        has_unopt_bash_lib: has_unopt_bash_lib,
+    )
+}
+
+fn target_index(targets: List[MakeTarget], name: String) -> Option[u64] {
+    let mut i = 0u64
+    while i < list.len(targets) {
+        if targets[i].name == name {
+            return Some(i)
+        }
+        i += 1
+    }
+    None
+}
+
+fn reachable_targets(targets: List[MakeTarget], roots: List[String]) -> List[String] {
+    let mut visited: List[String] = []
+    let mut queue: List[String] = []
+    for r in roots {
+        if option.is_some(target_index(targets, r)) && !list.contains(queue, r) {
+            list.push(mut queue, clone(r))
+        }
+    }
+    let mut head = 0u64
+    while head < list.len(queue) {
+        let cur = clone(queue[head])
+        head += 1
+        if list.contains(visited, cur) {
+            continue
+        }
+        list.push(mut visited, clone(cur))
+        let Some(idx) = target_index(targets, cur) else {
+            continue
+        }
+        for p in targets[idx].prereqs {
+            for cand in targets {
+                if p == cand.name || string.ends_with(p, "/\(cand.name)") {
+                    if !list.contains(visited, cand.name) && !list.contains(queue, cand.name) {
+                        list.push(mut queue, clone(cand.name))
+                    }
+                }
+            }
+        }
+        for rec in targets[idx].recipes {
+            if string.contains(rec.text, "$(MAKE)") || string.contains(rec.text, "${MAKE}") {
+                for stmt in split_shell_statements(rec.text) {
+                    if !string.contains(stmt, "$(MAKE)") && !string.contains(stmt, "${MAKE}") {
+                        continue
+                    }
+                    let mut seen_make = false
+                    for raw_tok in split_ws_tokens(stmt) {
+                        let tok = strip_outer_quotes(raw_tok)
+                        if tok == "$(MAKE)" || tok == "${MAKE}" {
+                            seen_make = true
+                            continue
+                        }
+                        if seen_make && option.is_some(target_index(targets, tok)) {
+                            if !list.contains(visited, tok) && !list.contains(queue, tok) {
+                                list.push(mut queue, take tok)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    visited
+}
+
+fn is_rustc_version_probe(toks: List[String]) -> bool {
+    for tok in toks {
+        let t = strip_outer_quotes(tok)
+        if t == "-Vv" || t == "-V" || t == "--version" || t == "-vV" {
+            return true
+        }
+    }
+    false
+}
+
+fn is_rustc_build_script(toks: List[String]) -> bool {
+    let mut i = 1u64
+    while i < list.len(toks) {
+        let t = strip_outer_quotes(toks[i])
+        if string.ends_with(t, "/build.rs")
+            || t == "build.rs"
+            || string.ends_with(t, "/$$build")
+            || string.ends_with(t, "/$$script") {
+            return true
+        }
+        if t == "-o" && i + 1 < list.len(toks) {
+            let out_name = strip_outer_quotes(toks[i + 1])
+            if string.ends_with(out_name, "build_script")
+                || string.ends_with(out_name, "/build")
+                || string.ends_with(out_name, "-build") {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+fn is_proc_macro_toks(toks: List[String]) -> bool {
+    let mut i = 1u64
+    while i < list.len(toks) {
+        let t = strip_outer_quotes(toks[i])
+        if t == "--crate-type=proc-macro" {
+            return true
+        }
+        if t == "--crate-type" && i + 1 < list.len(toks) {
+            if strip_outer_quotes(toks[i + 1]) == "proc-macro" {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+fn rustc_crate_name(toks: List[String]) -> Option[String] {
+    let mut i = 1u64
+    while i < list.len(toks) {
+        let t = strip_outer_quotes(toks[i])
+        if let Some(rest) = string.strip_prefix(t, "--crate-name=") {
+            return Some(normalize_crate_name(string.from(rest)))
+        }
+        if t == "--crate-name" && i + 1 < list.len(toks) {
+            return Some(normalize_crate_name(strip_outer_quotes(toks[i + 1])))
+        }
+        i += 1
+    }
+    None
+}
+
+fn rustc_extern_deps(toks: List[String]) -> List[String] {
+    let mut deps: List[String] = []
+    let mut i = 1u64
+    while i < list.len(toks) {
+        let t = strip_outer_quotes(toks[i])
+        let mut spec = string.new()
+        if let Some(rest) = string.strip_prefix(t, "--extern=") {
+            spec = string.from(rest)
+        } else if t == "--extern" && i + 1 < list.len(toks) {
+            spec = strip_outer_quotes(toks[i + 1])
+            i += 1
+        }
+        if spec != "" {
+            let dep_name = match string.split_once(spec, "=") {
+                Some((lhs, _)) => string.from(lhs),
+                None => spec,
+            }
+            let norm = normalize_crate_name(dep_name)
+            if norm != "proc_macro" && !list.contains(deps, norm) {
+                list.push(mut deps, take norm)
+            }
+        }
+        i += 1
+    }
+    deps
+}
+
+fn is_peer_binary_rustc(toks: List[String]) -> bool {
+    let mut i = 1u64
+    while i < list.len(toks) {
+        let t = strip_outer_quotes(toks[i])
+        if string.ends_with(t, "peer.rs") {
+            return true
+        }
+        if t == "-o" && i + 1 < list.len(toks) {
+            let out_name = strip_outer_quotes(toks[i + 1])
+            if out_name == "peer" || string.ends_with(out_name, "/peer") {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+fn split_bash_call_args(stmt: String) -> List[String] {
+    let bs = string.as_bytes(stmt)
+    let n = list.len(bs)
+    let mut out: List[String] = []
+    let mut i = 0u64
+    while i < n {
+        while i < n && is_ws_byte(bs[i]) {
+            i += 1
+        }
+        if i >= n {
+            break
+        }
+        let mut tok = string.new()
+        let mut in_single = false
+        let mut in_double = false
+        while i < n {
+            let b = bs[i]
+            if b == b'\'' && !in_double {
+                in_single = !in_single
+                i += 1
+                continue
+            }
+            if b == b'"' && !in_single {
+                in_double = !in_double
+                i += 1
+                continue
+            }
+            if !in_single && !in_double && is_ws_byte(b) {
+                break
+            }
+            string.push(mut tok, string.slice(stmt, i, i + 1))
+            i += 1
+        }
+        list.push(mut out, take tok)
+    }
+    out
+}
+
+fn collect_crate_graph(parsed: ParsedMakefile) -> (bool, List[String]) {
+    let mut has_proc_macro = false
+    let mut edges: List[CrateEdge] = []
+    let mut runtime_crates: List[String] = []
+    let mut in_lib_fn = false
+    for rec in parsed.all_recipes {
+        let trimmed = string.trim(rec.text)
+        if string.starts_with(trimmed, "lib()") {
+            in_lib_fn = true
+        } else if in_lib_fn && trimmed == "}" {
+            in_lib_fn = false
+        }
+        for stmt in split_shell_statements(rec.text) {
+            let exp = expand_make_vars(stmt, parsed.vars)
+            let toks = extract_command_tokens(exp)
+            if list.is_empty(toks) {
+                continue
+            }
+            if toks[0] == "rustc" {
+                let pm = is_proc_macro_toks(toks)
+                if pm {
+                    has_proc_macro = true
+                }
+                let deps = rustc_extern_deps(toks)
+                if is_peer_binary_rustc(toks) {
+                    for d in deps {
+                        if !list.contains(runtime_crates, d) {
+                            list.push(mut runtime_crates, clone(d))
+                        }
+                    }
+                } else if let Some(cname) = rustc_crate_name(toks) {
+                    list.push(
+                        mut edges,
+                        CrateEdge(crate_name: take cname, deps: take deps, is_proc_macro: pm),
+                    )
+                }
+            } else if toks[0] == "lib" && !in_lib_fn && parsed.has_unopt_bash_lib {
+                let args = split_bash_call_args(exp)
+                let mut cmd_idx = 0u64
+                while cmd_idx < list.len(args) && args[cmd_idx] != "lib" {
+                    cmd_idx += 1
+                }
+                if cmd_idx + 1 < list.len(args) {
+                    let cname = normalize_crate_name(clone(args[cmd_idx + 1]))
+                    let pm = string.contains(exp, "proc-macro")
+                        || string.contains(stmt, "suffix=so")
+                    if pm {
+                        has_proc_macro = true
+                    }
+                    let mut deps = rustc_extern_deps(toks)
+                    if cmd_idx + 3 < list.len(args) {
+                        for d in split_ws_tokens(args[cmd_idx + 3]) {
+                            let norm = normalize_crate_name(d)
+                            if norm != "" && !list.contains(deps, norm) {
+                                list.push(mut deps, take norm)
+                            }
+                        }
+                    }
+                    list.push(
+                        mut edges,
+                        CrateEdge(crate_name: take cname, deps: take deps, is_proc_macro: pm),
+                    )
+                }
+            }
+        }
+    }
+    // Propagate runtime reachability backward from peer binary, stopping at proc-macros.
+    let mut changed = true
+    while changed {
+        changed = false
+        for e in edges {
+            if e.is_proc_macro {
+                continue
+            }
+            if list.contains(runtime_crates, e.crate_name) {
+                for d in e.deps {
+                    if !list.contains(runtime_crates, d) {
+                        list.push(mut runtime_crates, clone(d))
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+    (has_proc_macro, runtime_crates)
+}
+
+fn is_cc_compiler(cmd: String) -> bool {
+    cmd == "cc"
+        || cmd == "clang"
+        || cmd == "gcc"
+        || cmd == "c++"
+        || cmd == "g++"
+        || cmd == "clang++"
+        || cmd == "$(CC)"
+        || cmd == "$(CXX)"
+        || cmd == "${CC}"
+        || cmd == "${CXX}"
+}
+
+fn is_cc_version_probe(toks: List[String]) -> bool {
+    for tok in toks {
+        let t = strip_outer_quotes(tok)
+        if t == "--version"
+            || t == "-v"
+            || t == "-dumpversion"
+            || string.starts_with(t, "-print-") {
+            return true
+        }
+    }
+    false
+}
+
+fn audit_optimization_flags(workload_id: String, parsed: ParsedMakefile) -> Result[(), String] {
+    let (has_proc_macro, runtime_crates) = collect_crate_graph(parsed)
+    let mut in_lib_fn = false
+    for rec in parsed.all_recipes {
+        let trimmed = string.trim(rec.text)
+        if string.starts_with(trimmed, "lib()") {
+            in_lib_fn = true
+        } else if in_lib_fn && trimmed == "}" {
+            in_lib_fn = false
+        }
+        for stmt in split_shell_statements(rec.text) {
+            let trimmed_stmt = string.trim(stmt)
+            if trimmed_stmt == "" || string.starts_with(trimmed_stmt, "#") {
+                continue
+            }
+            let exp = expand_make_vars(stmt, parsed.vars)
+            let toks = extract_command_tokens(exp)
+            if list.is_empty(toks) {
+                continue
+            }
+            let cmd = clone(toks[0])
+            if cmd == "rustc" {
+                if is_rustc_version_probe(toks)
+                    || is_rustc_build_script(toks)
+                    || is_proc_macro_toks(toks) {
+                    continue
+                }
+                if has_rustc_opt_flag(exp) || references_opt_var(stmt, parsed.opt_vars) {
+                    continue
+                }
+                if in_lib_fn && parsed.has_unopt_bash_lib && string.contains(stmt, "\"$$@\"") {
+                    continue
+                }
+                if has_proc_macro {
+                    if let Some(cname) = rustc_crate_name(toks) {
+                        if !list.contains(runtime_crates, cname) {
+                            continue
+                        }
+                    }
+                }
+                return Error(
+                    "\(workload_id)/Makefile:\(rec.line): unoptimized rustc compilation missing -C opt-level=3 / -O: \(trimmed_stmt)",
+                )
+            } else if cmd == "lib" && !in_lib_fn && parsed.has_unopt_bash_lib {
+                if string.contains(exp, "proc-macro") || string.contains(stmt, "suffix=so") {
+                    continue
+                }
+                if has_rustc_opt_flag(exp) || references_opt_var(stmt, parsed.opt_vars) {
+                    continue
+                }
+                let args = split_bash_call_args(exp)
+                let mut cmd_idx = 0u64
+                while cmd_idx < list.len(args) && args[cmd_idx] != "lib" {
+                    cmd_idx += 1
+                }
+                if has_proc_macro && cmd_idx + 1 < list.len(args) {
+                    let cname = normalize_crate_name(clone(args[cmd_idx + 1]))
+                    if !list.contains(runtime_crates, cname) {
+                        continue
+                    }
+                }
+                return Error(
+                    "\(workload_id)/Makefile:\(rec.line): unoptimized lib() crate build missing opt flags: \(trimmed_stmt)",
+                )
+            } else if cmd == "cargo" && list.len(toks) >= 2 {
+                let sub = strip_outer_quotes(toks[1])
+                if (sub == "build" || sub == "rustc")
+                    && !has_cargo_opt_flag(exp)
+                    && !references_opt_var(stmt, parsed.opt_vars) {
+                    return Error(
+                        "\(workload_id)/Makefile:\(rec.line): unoptimized cargo \(sub) missing --release/--profile: \(trimmed_stmt)",
+                    )
+                }
+            } else if is_cc_compiler(cmd) {
+                if is_cc_version_probe(toks) {
+                    continue
+                }
+                if !has_cc_opt_flag(exp) && !references_opt_var(stmt, parsed.opt_vars) {
+                    return Error(
+                        "\(workload_id)/Makefile:\(rec.line): unoptimized C/C++ peer compilation missing -O2/-O3: \(trimmed_stmt)",
+                    )
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn closure_expanded_text(parsed: ParsedMakefile, names: List[String]) -> String {
+    let mut out = string.new()
+    for tname in names {
+        let Some(idx) = target_index(parsed.targets, tname) else {
+            continue
+        }
+        for p in parsed.targets[idx].prereqs {
+            string.push(mut out, expand_make_vars(p, parsed.vars))
+            string.push(mut out, " ")
+        }
+        string.push(mut out, "\n")
+        for rec in parsed.targets[idx].recipes {
+            string.push(mut out, expand_make_vars(rec.text, parsed.vars))
+            string.push(mut out, "\n")
+        }
+    }
+    out
+}
+
+fn text_has_upstream_build_token(expanded: String) -> bool {
+    for raw_tok in split_ws_tokens(expanded) {
+        let tok = strip_outer_quotes(raw_tok)
+        if tok == "cargo"
+            || tok == "cmake"
+            || tok == "tar"
+            || tok == "unzip"
+            || tok == "git"
+            || tok == "meson"
+            || tok == "ninja"
+            || tok == "configure"
+            || tok == "./configure"
+            || tok == "--extern"
+            || string.starts_with(tok, "--extern=")
+            || (string.starts_with(tok, "-l") && string.byte_len(tok) > 2)
+            || (string.starts_with(tok, "-I") && string.byte_len(tok) > 2)
+            || string.ends_with(tok, ".rlib")
+            || string.ends_with(tok, ".a")
+            || string.ends_with(tok, ".so") {
+            return true
+        }
+    }
+    false
+}
+
+fn text_has_external_link_token(expanded: String) -> bool {
+    for raw_tok in split_ws_tokens(expanded) {
+        let tok = strip_outer_quotes(raw_tok)
+        if tok == "cargo"
+            || tok == "--extern"
+            || string.starts_with(tok, "--extern=")
+            || (string.starts_with(tok, "-l") && string.byte_len(tok) > 2)
+            || string.ends_with(tok, ".rlib")
+            || string.ends_with(tok, ".a")
+            || string.ends_with(tok, ".so") {
+            return true
+        }
+    }
+    false
+}
+
+fn closure_compiles_peer_rs_via_rustc(parsed: ParsedMakefile, names: List[String]) -> bool {
+    for tname in names {
+        let Some(idx) = target_index(parsed.targets, tname) else {
+            continue
+        }
+        for rec in parsed.targets[idx].recipes {
+            for stmt in split_shell_statements(rec.text) {
+                let exp = expand_make_vars(stmt, parsed.vars)
+                let toks = extract_command_tokens(exp)
+                if !list.is_empty(toks) && toks[0] == "rustc" && is_peer_binary_rustc(toks) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+fn audit_sources_pin_usage(workload_id: String, parsed: ParsedMakefile) -> Result[(), String] {
+    let mut peer_roots: List[String] = []
+    if option.is_some(target_index(parsed.targets, "peer")) {
+        list.push(mut peer_roots, "peer")
+    } else if option.is_some(target_index(parsed.targets, "all")) {
+        list.push(mut peer_roots, "all")
+    } else if !list.is_empty(parsed.targets) {
+        list.push(mut peer_roots, clone(parsed.targets[0].name))
+    } else {
+        return Error(
+            "\(workload_id)/Makefile: directory has sources.sha256 but Makefile defines no peer target",
+        )
+    }
+    let peer_clos = reachable_targets(parsed.targets, peer_roots)
+    let peer_text = closure_expanded_text(parsed, peer_clos)
+    let has_upstream = text_has_upstream_build_token(peer_text)
+    let compiles_peer_rs = closure_compiles_peer_rs_via_rustc(parsed, peer_clos)
+    let links_external = text_has_external_link_token(peer_text)
+    if has_upstream && (!compiles_peer_rs || links_external) {
+        return Ok(())
+    }
+    // Allow CLI-harness pattern where `check` builds a pinned upstream binary from
+    // `sources.sha256` and invokes it alongside `./peer` (e.g. hcsv-query-startup).
+    if let Some(check_idx) = target_index(parsed.targets, "check") {
+        let check_clos = reachable_targets(parsed.targets, ["check"])
+        let mut check_recipes = string.new()
+        for rec in parsed.targets[check_idx].recipes {
+            string.push(mut check_recipes, expand_make_vars(rec.text, parsed.vars))
+            string.push(mut check_recipes, "\n")
+        }
+        let ignored: List[
+            String,
+        ] = ["check", "corpus", "hirsel", "fixtures", "inputs", "subject", "driver", "oracle"]
+        for tname in check_clos {
+            if list.contains(peer_clos, tname) || list.contains(ignored, tname) {
+                continue
+            }
+            let sub_clos = reachable_targets(parsed.targets, [clone(tname)])
+            let sub_text = closure_expanded_text(parsed, sub_clos)
+            if string.contains(sub_text, "sources.sha256")
+                && text_has_upstream_build_token(sub_text)
+                && string.contains(check_recipes, tname) {
+                return Ok(())
+            }
+        }
+    }
+    Error(
+        "\(workload_id)/Makefile: directory has sources.sha256 but peer target builds an isolated stub without unpacking/building/linking upstream sources",
+    )
+}
+
+fn audit_peer_makefile(
+    workload_id: String,
+    text: String,
+    has_sources_sha256: bool,
+) -> Result[(), String] {
+    let parsed = parse_makefile(text)
+    audit_optimization_flags(workload_id, parsed)?
+    if has_sources_sha256 {
+        audit_sources_pin_usage(workload_id, parsed)?
+    }
+    Ok(())
+}
+
+@test
+fn peer_makefile_fairness_rejects_unoptimized_and_stub_makefiles() {
+    // 1a. Unoptimized rlib rustc call with line continuation (std_http_date_codec escape).
+    let unopt_rlib =
+        "opt := -C opt-level=3 -C codegen-units=1 -C target-cpu=x86-64-v3\npeer: $(root)peer.rs $(root)sources.sha256\n\ttar -xzf httpdate.tar.gz\n\trustc --edition 2021 --crate-name httpdate --crate-type rlib --cap-lints allow \\\n\t    httpdate/src/lib.rs -o build/libhttpdate.rlib\n\trustc --edition 2021 $(opt) -C lto=fat --extern httpdate=build/libhttpdate.rlib peer.rs -o peer\n"
+    assert(result.is_err(audit_peer_makefile("bad_rlib", unopt_rlib, true)))
+
+    // 1b. Unoptimized direct peer.rs rustc call.
+    let unopt_peer = "peer: peer.rs\n\trustc --edition 2021 peer.rs -o peer\n"
+    assert(result.is_err(audit_peer_makefile("bad_peer", unopt_peer, false)))
+
+    // 1c. Unoptimized cargo build missing --release.
+    let unopt_cargo = "peer:\n\tcargo build --locked --bin peer\n"
+    assert(result.is_err(audit_peer_makefile("bad_cargo", unopt_cargo, true)))
+
+    // 1d. Unoptimized C peer compilation missing -O2/-O3.
+    let unopt_cc = "peer:\n\tcc -std=c11 peer.c -o peer\n"
+    assert(result.is_err(audit_peer_makefile("bad_cc", unopt_cc, false)))
+
+    // 1e. Unoptimized bash lib() runtime crate call fails while optimized call succeeds.
+    let unopt_bash_lib =
+        "flags := -C opt-level=3 -C lto=fat\npeer: $(root)sources.sha256\n\ttar -xzf foo.tar.gz\n\tlib() {\n\t    rustc --edition 2021 --crate-name \"$$1\" --crate-type rlib \"$$@\" \"$$1/src/lib.rs\" -o \"lib$$1.rlib\"\n\t}\n\tlib foo '' ''\n\trustc --edition 2021 $(flags) --extern foo=libfoo.rlib peer.rs -o peer\n"
+    assert(result.is_err(audit_peer_makefile("bad_bash_lib", unopt_bash_lib, true)))
+    let ok_bash_lib =
+        "flags := -C opt-level=3 -C lto=fat\npeer: $(root)sources.sha256\n\ttar -xzf foo.tar.gz\n\tlib() {\n\t    rustc --edition 2021 --crate-name \"$$1\" --crate-type rlib \"$$@\" \"$$1/src/lib.rs\" -o \"lib$$1.rlib\"\n\t}\n\tlib foo '' '' $(flags)\n\trustc --edition 2021 $(flags) --extern foo=libfoo.rlib peer.rs -o peer\n"
+    assert(result.is_ok(audit_peer_makefile("ok_bash_lib", ok_bash_lib, true)))
+
+    // 2a. Isolated stub peer.rs with sources.sha256 and disconnected decoy upstream target
+    //     (aws-sigv4-canonical-sign escape).
+    let decoy_stub =
+        "flags := -C opt-level=3 -C lto=fat -C codegen-units=1 -C target-cpu=x86-64-v3\npeer:\n\trustc --edition 2021 $(flags) \"$(root)peer.rs\" -o peer\n\t\"$(root)peer\" check > \"$(root)peer.answers\"\ncheck: peer\n\t\"$(root)peer\" check > peer.answers\naws-c-auth:\n\tsha256sum -c \"$(root)sources.sha256\"\n\ttar -xzf aws.tar.gz\n\tcmake -S src -B build -DCMAKE_BUILD_TYPE=Release\n"
+    assert(result.is_err(audit_peer_makefile("bad_decoy_stub", decoy_stub, true)))
+
+    // 2b. Stub peer.rs that verifies sources.sha256 and unpacks tarball in peer:
+    //     yet compiles isolated peer.rs with zero --extern / library linkage.
+    let unpack_only_stub =
+        "opt := -C opt-level=3 -C lto=fat\npeer: $(root)sources.sha256\n\tsha256sum --quiet -c \"$(root)sources.sha256\"\n\ttar -xzf upstream.tar.gz\n\trustc --edition 2021 $(opt) \"$(root)peer.rs\" -o peer\n"
+    assert(result.is_err(audit_peer_makefile("bad_unpack_only", unpack_only_stub, true)))
+
+    // 3a. Clean optimized rustc peer linking upstream rlib from sources.sha256.
+    let clean_rlib =
+        "opt := -C opt-level=3 -C codegen-units=1 -C target-cpu=x86-64-v3\npeer: $(root)peer.rs $(root)sources.sha256\n\tsha256sum --quiet -c \"$(root)sources.sha256\"\n\ttar -xzf httpdate.tar.gz\n\trustc --edition 2021 $(opt) -C embed-bitcode=yes --crate-name httpdate --crate-type rlib \\\n\t    httpdate/src/lib.rs -o build/libhttpdate.rlib\n\trustc --edition 2021 $(opt) -C lto=fat --extern httpdate=build/libhttpdate.rlib peer.rs -o peer\n"
+    assert(result.is_ok(audit_peer_makefile("clean_rlib", clean_rlib, true)))
+
+    // 3b. Clean proc-macro host dep stays allowed, while dropping $(opt) on runtime crate fails.
+    let clean_macro =
+        "opt := -C opt-level=3 -C target-cpu=x86-64-v3\npeer: $(root)sources.sha256\n\ttar -xzf upstream.tar.gz\n\trustc --edition 2021 --crate-type rlib --crate-name syn syn/src/lib.rs\n\trustc --edition 2021 --crate-type proc-macro --crate-name derive --extern proc_macro --extern syn=libsyn.rlib derive/src/lib.rs\n\trustc --edition 2021 $(opt) --crate-type rlib --crate-name core_lib --extern derive=libderive.so core/src/lib.rs\n\trustc --edition 2021 $(opt) --extern core_lib=libcore_lib.rlib peer.rs -o peer\n"
+    assert(result.is_ok(audit_peer_makefile("clean_macro", clean_macro, true)))
+    let bad_macro_runtime =
+        "opt := -C opt-level=3 -C target-cpu=x86-64-v3\npeer: $(root)sources.sha256\n\ttar -xzf upstream.tar.gz\n\trustc --edition 2021 --crate-type rlib --crate-name syn syn/src/lib.rs\n\trustc --edition 2021 --crate-type proc-macro --crate-name derive --extern proc_macro --extern syn=libsyn.rlib derive/src/lib.rs\n\trustc --edition 2021 --crate-type rlib --crate-name core_lib --extern derive=libderive.so core/src/lib.rs\n\trustc --edition 2021 $(opt) --extern core_lib=libcore_lib.rlib peer.rs -o peer\n"
+    assert(result.is_err(audit_peer_makefile("bad_macro_runtime", bad_macro_runtime, true)))
+
+    // 3c. Clean cargo release peer with sources.sha256.
+    let clean_cargo = "peer:\n\tcargo build --release --locked --bin peer\n"
+    assert(result.is_ok(audit_peer_makefile("clean_cargo", clean_cargo, true)))
+}
+
+@test
+fn portable_workload_makefiles_enforce_peer_fairness(root: Dir) -> Result[(), String] waits {
+    let base = "tools/perf/portable/workloads"
+    let mut entries: List[std.dir.Entry] = []
+    std.dir.list(root, mut entries, Some(clone(base))) ?=> |_| "cannot list portable workloads"
+    let mut audited = 0u64
+    let mut failures: List[String] = []
+    for e in entries {
+        let Directory = e.kind else {
+            continue
+        }
+        let mk_path = "\(base)/\(e.name)/Makefile"
+        if result.is_err(std.dir.stat(root, clone(mk_path))) {
+            continue
+        }
+        let mut text = string.new()
+        std.file.read_string(root, mut text, clone(mk_path)) ?=> |_| "cannot read \(mk_path)"
+        let has_sources = result.is_ok(std.dir.stat(root, "\(base)/\(e.name)/sources.sha256"))
+        audited += 1
+        if let Error(msg) = audit_peer_makefile(e.name, text, has_sources) {
+            list.push(mut failures, take msg)
+        }
+    }
+    assert(audited >= 150u64)
+    if !list.is_empty(failures) {
+        let mut report = string.new()
+        string.join(mut report, failures, "\n")
+        return Error("peer Makefile fairness violations:\n\(report)")
+    }
+    Ok(())
+}
