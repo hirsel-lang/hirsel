@@ -1,0 +1,331 @@
+pub type Reduced {
+    program: gen_core.Program,
+    finding: oracle.Finding,
+    probes: u64,
+}
+
+fn at(n: gen_core.Node, id: u64) -> gen_core.Node {
+    if id == 0 {
+        return clone(n)
+    }
+    let mut left = id - 1
+    for k in n.kids {
+        let size = gen_core.size(k)
+        if left < size {
+            return at(k, left)
+        }
+        left -= size
+    }
+    fail("node outside the program")
+}
+
+fn with(n: gen_core.Node, id: u64, new: gen_core.Node) -> gen_core.Node {
+    if id == 0 {
+        return clone(new)
+    }
+    let mut left = id - 1
+    let mut kids: List[gen_core.Node] = []
+    for k in n.kids {
+        let size = gen_core.size(k)
+        list.push(
+            mut kids,
+            if left < size {
+                with(k, left, new)
+            } else {
+                clone(k)
+            },
+        )
+        left = if left < size {
+            0xffffffffffffffff
+        } else {
+            left - size
+        }
+    }
+    gen_core.Node(op: n.op, guard: n.guard, kids: take kids)
+}
+
+fn edited(p: gen_core.Program, id: u64, new: gen_core.Node) -> gen_core.Program {
+    gen_core.Program(
+        seed: p.seed,
+        generator_version: p.generator_version,
+        mechanism: p.mechanism,
+        tree: with(p.tree, id, new),
+    )
+}
+
+/// Nodes first, then a weight that puts a literal below any variable.
+fn weight(n: gen_core.Node) -> u64 {
+    let own = match n.op {
+        Literal(x) => int.widen(int.count_ones(x) + 64 - int.leading_zeros(x)),
+        Input | Local(_) | Turn => 200u64,
+        Repeat(turns, stop) => std.order.min(turns, 1000) + std.order.min(stop, 1000),
+        Checked(_)
+            | Word(_)
+            | ShiftRight(_)
+            | Real(_)
+            | Read(_)
+            | Block
+            | Assign(_)
+            | Write(_)
+            | Mark
+            | Choose => 0,
+    }
+    let mut total = own + 1000000
+    for k in n.kids {
+        total += weight(k)
+    }
+    total
+}
+
+fn without(n: gen_core.Node, from: u64, to: u64) -> gen_core.Node {
+    let mut kids: List[gen_core.Node] = []
+    for i in 0u64 .. list.len(n.kids) {
+        if i < from || i >= to {
+            list.push(mut kids, clone(n.kids[i]))
+        }
+    }
+    gen_core.Node(op: n.op, guard: n.guard, kids: take kids)
+}
+
+/// Smaller replacements for one node, largest cut first. A root block keeps its result.
+fn smaller(n: gen_core.Node, id: u64, values: Map[u64, u64]) -> List[gen_core.Node] {
+    let mut out: List[gen_core.Node] = []
+    match n.op {
+        Block => {
+            let end = if id == 0 {
+                list.len(n.kids) - 1
+            } else {
+                list.len(n.kids)
+            }
+            let mut chunk = end
+            while chunk > 0 {
+                let mut from = 0u64
+                while from < end {
+                    list.push(mut out, without(n, from, std.order.min(from + chunk, end)))
+                    from += chunk
+                }
+                chunk /= 2
+            }
+        },
+        Choose => {
+            list.push(mut out, clone(n.kids[1]))
+            list.push(mut out, clone(n.kids[2]))
+        },
+        Repeat(turns, stop) => {
+            if !n.guard {
+                list.push(mut out, clone(n.kids[0]))
+            }
+            for (
+                t,
+                s,
+            ) in [
+                (1u64, std.order.min(stop, 1)),
+                (turns / 2, stop / 2),
+                (std.order.min(turns, stop + 1), stop),
+                (turns, std.order.min(turns, stop)),
+                (int.saturating_sub(turns, 1), int.saturating_sub(stop, 1)),
+                (int.saturating_sub(turns, 1), stop),
+            ] {
+                list.push(
+                    mut out,
+                    gen_core.Node(op: Repeat(t, s), guard: n.guard, kids: clone(n.kids)),
+                )
+            }
+        },
+        Literal(x) => {
+            list.push(mut out, gen_core.literal(0))
+            for bit in 0u64 .. 64 {
+                if x >> bit == 0 {
+                    break
+                }
+                list.push(mut out, gen_core.literal(x >> bit >> 1))
+                list.push(mut out, gen_core.literal(x & ~(1u64 << bit)))
+            }
+        },
+        Input
+            | Local(_)
+            | Turn
+            | Checked(_)
+            | Word(_)
+            | ShiftRight(_)
+            | Real(_)
+            | Read(_)
+            | Assign(_)
+            | Write(_)
+            | Mark => {},
+    }
+    if !gen_core.expression(n.op) {
+        return take out
+    }
+    if let Some(v) = map.get(values, id) {
+        if n.guard {
+            if let Some(pair) = operands(n.op, v) {
+                list.push(mut out, gen_core.Node(op: n.op, guard: true, kids: take pair))
+            }
+        } else {
+            list.push(mut out, gen_core.literal(v))
+        }
+    }
+    for k in n.kids {
+        list.push(mut out, clone(k))
+    }
+    take out
+}
+
+fn operands(op: gen_core.Op, v: u64) -> Option[List[gen_core.Node]] {
+    let Checked(calc) = op else {
+        return None
+    }
+    let (a, b) = match calc {
+        Add => (0u64, v),
+        Sub => (v, 0u64),
+        Mul => (1u64, v),
+        Div => (v, 1u64),
+        Rem => return None,
+    }
+    Some([gen_core.literal(a), gen_core.literal(b)])
+}
+
+fn same(a: oracle.Finding, b: oracle.Finding) -> bool {
+    if let (oracle.GuardKept(_), oracle.GuardKept(_)) = (a, b) {
+        return true
+    }
+    a == b
+}
+
+/// Cuts the program while the exact answer, the effects, the guard's role and the
+/// measured finding all hold. `measure` runs only on programs that already agree
+/// under the reference meaning, at most `budget` times.
+pub fn minimize(
+    p: gen_core.Program,
+    budget: u64,
+    measure: scoped fn(gen_core.Program) -> Result[oracle.Finding, String] waits,
+) -> Result[Reduced, String] waits {
+    let start = gen_core.evaluate(p, false)
+    let bearing = gen_core.load_bearing(p)
+    if start.guards == 0 {
+        return Error("the guard never runs")
+    }
+    let mut finding = measure(p)?
+    let mut best = clone(p)
+    let mut probes = 1u64
+    let mut id = 0u64
+    let mut moved = false
+    loop {
+        if id >= gen_core.size(best.tree) {
+            if !moved {
+                break
+            }
+            id = 0
+            moved = false
+        }
+        let run = gen_core.evaluate(best, false)
+        let mut accepted = false
+        for new in smaller(at(best.tree, id), id, run.values) {
+            let q = edited(best, id, new)
+            if weight(q.tree) >= weight(best.tree) {
+                continue
+            }
+            let after = gen_core.evaluate(q, false)
+            if after.answer != start.answer
+                || after.guards == 0
+                || gen_core.load_bearing(q) != bearing {
+                continue
+            }
+            if probes >= budget {
+                return Ok(Reduced(program: take best, finding: take finding, probes: probes))
+            }
+            probes += 1
+            if let Ok(take f) = measure(q) && same(f, finding) {
+                finding = take f
+                best = take q
+                accepted = true
+                break
+            }
+        }
+        if accepted {
+            moved = true
+        } else {
+            id += 1
+        }
+    }
+    Ok(Reduced(program: take best, finding: take finding, probes: probes))
+}
+
+const EXTREMES: Inline[
+    u64,
+    10,
+] = [
+    0,
+    1,
+    2,
+    3,
+    4,
+    0xffffffffffffffff,
+    0x8000000000000000,
+    0x7ff8000000000000,
+    0x7ff0000000000000,
+    0xbff0000000000000,
+]
+
+/// The nearest program whose guard must stay: one operand edit, else two.
+pub fn control(p: gen_core.Program) -> Option[gen_core.Program] {
+    let mut guard = 0u64
+    while !at(p.tree, guard).guard {
+        guard += 1
+        if guard == gen_core.size(p.tree) {
+            return None
+        }
+    }
+    let g = at(p.tree, guard)
+    if let Repeat(turns, _) = g.op {
+        for stop in 0u64 .. turns {
+            let q = edited(
+                p,
+                guard,
+                gen_core.Node(op: Repeat(turns, stop), guard: true, kids: clone(g.kids)),
+            )
+            if gen_core.load_bearing(q) {
+                return Some(take q)
+            }
+        }
+        return None
+    }
+    let end = guard + gen_core.size(g)
+    for id in guard + 1 .. end {
+        let n = at(p.tree, id)
+        if let Word(And) = n.op {
+            let q = edited(p, id, n.kids[0])
+            if gen_core.load_bearing(q) {
+                return Some(take q)
+            }
+        }
+    }
+    for id in guard + 1 .. end {
+        for x in EXTREMES {
+            let q = edited(p, id, gen_core.literal(x))
+            if gen_core.load_bearing(q) {
+                return Some(take q)
+            }
+        }
+    }
+    if list.len(g.kids) == 2 {
+        for x in EXTREMES {
+            for y in EXTREMES {
+                let q = edited(
+                    p,
+                    guard,
+                    gen_core.Node(
+                        op: g.op,
+                        guard: true,
+                        kids: [gen_core.literal(x), gen_core.literal(y)],
+                    ),
+                )
+                if gen_core.load_bearing(q) {
+                    return Some(take q)
+                }
+            }
+        }
+    }
+    None
+}

@@ -1,0 +1,1069 @@
+/// The fact a guard protects, and the shortcut that is unsound without it:
+/// wrap or answer zero, fold an IEEE identity, skip the exit test, read past a
+/// bound, read the other copy of a cloned list, or trap before earlier effects.
+pub type Mechanism: plain + key =
+    CheckedArithmetic
+    | IeeeIdentity
+    | EarlyExit
+    | BoundsGuard
+    | StorageIdentity
+    | EffectOrder
+
+pub type Calc: plain + key = Add | Sub | Mul | Div | Rem
+
+pub type Bits: plain + key = WrapAdd | And | Or | Xor
+
+pub type Store: plain + key = Left | Right | Window
+
+pub type Op: plain + key =
+    Literal(u64)
+    | Input
+    | Local(u64)
+    | Turn
+    | Checked(Calc)
+    | Word(Bits)
+    | ShiftRight(u64)
+    | Real(Calc)
+    | Read(Store)
+    | Block
+    | Assign(u64)
+    | Write(Store)
+    | Mark
+    | Choose
+    | Repeat(u64, u64)
+
+pub type Node: key {
+    op: Op,
+    guard: bool,
+    kids: List[Node],
+}
+
+/// `tree` is a block whose last child is the result expression.
+pub type Program: key {
+    seed: u64,
+    generator_version: u32,
+    mechanism: Mechanism,
+    tree: Node,
+}
+
+pub type Run {
+    answer: oracle.Answer,
+    guards: u64,
+    values: Map[u64, u64],
+}
+
+pub const VERSION: u32 = 1
+
+const SIGN: u64 = 0x8000000000000000
+
+const ONE: u64 = 0x3ff0000000000000
+
+const NAN: u64 = 0x7ff8000000000000
+
+const FRACTION: u64 = 0x000fffffffffffff
+
+pub fn node(op: Op, take kids: List[Node]) -> Node {
+    Node(op: op, guard: false, kids: take kids)
+}
+
+pub fn literal(n: u64) -> Node {
+    node(Literal(n), [])
+}
+
+fn guarded(op: Op, take kids: List[Node]) -> Node {
+    Node(op: op, guard: true, kids: take kids)
+}
+
+pub fn size(n: Node) -> u64 {
+    let mut total = 1u64
+    for k in n.kids {
+        total += size(k)
+    }
+    total
+}
+
+pub fn expression(op: Op) -> bool {
+    match op {
+        Block | Assign(_) | Write(_) | Mark | Choose | Repeat(_, _) => false,
+        Literal(_)
+            | Input
+            | Local(_)
+            | Turn
+            | Checked(_)
+            | Word(_)
+            | ShiftRight(_)
+            | Real(_)
+            | Read(_) => true,
+    }
+}
+
+type State {
+    input: u64,
+    locals: List[u64],
+    left: List[u64],
+    right: List[u64],
+    turn: u64,
+    marks: List[u64],
+    guards: u64,
+    relaxed: bool,
+    early: bool,
+    values: Map[u64, u64],
+}
+
+fn checked(op: Calc, a: u64, b: u64) -> Result[u64, witness.DoCause] {
+    if b == 0 && (op == Div || op == Rem) {
+        return Error(witness.Division)
+    }
+    let r = match op {
+        Add => int.checked_add(a, b),
+        Sub => int.checked_sub(a, b),
+        Mul => int.checked_mul(a, b),
+        Div => int.checked_div(a, b),
+        Rem => int.checked_rem(a, b),
+    }
+    match r {
+        Some(n) => Ok(n),
+        None => Error(witness.Overflow),
+    }
+}
+
+fn wrapped(op: Calc, a: u64, b: u64) -> u64 {
+    match op {
+        Add => int.wrapping_add(a, b),
+        Sub => int.wrapping_sub(a, b),
+        Mul => int.wrapping_mul(a, b),
+        Div | Rem => 0,
+    }
+}
+
+fn real(op: Calc, a: u64, b: u64) -> u64 {
+    let x = float.from_bits64(a)
+    let y = float.from_bits64(b)
+    float.to_bits64(
+        match op {
+            Add => x + y,
+            Sub => x - y,
+            Mul => x * y,
+            Div | Rem => x / y,
+        },
+    )
+}
+
+fn folded(op: Calc, a: u64, b: u64) -> u64 {
+    match op {
+        Add if b == 0 => a,
+        Sub if a == b => 0,
+        Mul if b == 0 => 0,
+        Div if a == b => ONE,
+        Add | Sub | Mul | Div | Rem => real(op, a, b),
+    }
+}
+
+fn cell(s: State, store: Store, at: u64) -> Result[u64, witness.DoCause] {
+    let n = if store == Window {
+        2u64
+    } else {
+        4u64
+    }
+    if at >= n {
+        return Error(witness.Bounds)
+    }
+    Ok(
+        match store {
+            Left => s.left[at],
+            Right => s.right[at],
+            Window => s.left[at + 1],
+        },
+    )
+}
+
+fn value(mut s: State, p: Mechanism, n: Node, id: u64) -> Result[u64, witness.DoCause] {
+    let mut args: Inline[u64, 2] = [0, 0]
+    let mut at = id + 1
+    for i in 0u64 .. list.len(n.kids) {
+        args[i] = value(mut s, p, n.kids[i], at)?
+        at += size(n.kids[i])
+    }
+    let (a, b) = (args[0], args[1])
+    let r = match n.op {
+        Literal(x) => Ok(x),
+        Input => Ok(s.input),
+        Local(i) => Ok(s.locals[i]),
+        Turn => Ok(s.turn),
+        Checked(op) => checked(op, a, b),
+        Real(op) => Ok(real(op, a, b)),
+        Word(WrapAdd) => Ok(int.wrapping_add(a, b)),
+        Word(And) => Ok(a & b),
+        Word(Or) => Ok(a | b),
+        Word(Xor) => Ok(a ^ b),
+        ShiftRight(k) => Ok(a >> k),
+        Read(store) => cell(s, store, a),
+        Block | Assign(_) | Write(_) | Mark | Choose | Repeat(_, _) => fail("statement as a value"),
+    }
+    let mut r = take r
+    if n.guard {
+        s.guards += 1
+        if s.relaxed {
+            if p == CheckedArithmetic && result.is_err(r) {
+                if let Checked(op) = n.op {
+                    r = Ok(wrapped(op, a, b))
+                }
+            } else if p == IeeeIdentity {
+                if let Real(op) = n.op {
+                    r = Ok(folded(op, a, b))
+                }
+            } else if p == BoundsGuard && result.is_err(r) {
+                r = Ok(0)
+            } else if p == StorageIdentity && n.op == Read(Right) {
+                r = cell(s, Left, a)
+            } else if p == EffectOrder && result.is_err(r) {
+                s.early = true
+            }
+        }
+    }
+    if let Ok(v) = r {
+        map.insert(mut s.values, id, v)
+    }
+    r
+}
+
+fn effect(mut s: State, p: Mechanism, n: Node, id: u64) -> Result[(), witness.DoCause] {
+    let first = id + 1
+    match n.op {
+        Block => {
+            let mut at = first
+            for k in n.kids {
+                effect(mut s, p, k, at)?
+                at += size(k)
+            }
+        },
+        Assign(i) => {
+            let v = value(mut s, p, n.kids[0], first)?
+            s.locals[i] = v
+        },
+        Mark => {
+            let v = value(mut s, p, n.kids[0], first)?
+            list.push(mut s.marks, v)
+        },
+        Write(store) => {
+            let at = value(mut s, p, n.kids[0], first)?
+            let v = value(mut s, p, n.kids[1], first + size(n.kids[0]))?
+            let _ = cell(s, store, at)?
+            match store {
+                Left => {
+                    s.left[at] = v
+                },
+                Right => {
+                    s.right[at] = v
+                },
+                Window => {
+                    s.left[at + 1] = v
+                },
+            }
+        },
+        Choose => {
+            let yes = first + size(n.kids[0])
+            if value(mut s, p, n.kids[0], first)? != 0 {
+                effect(mut s, p, n.kids[1], yes)?
+            } else {
+                effect(mut s, p, n.kids[2], yes + size(n.kids[1]))?
+            }
+        },
+        Repeat(turns, stop) => for i in 0u64 .. turns {
+            if n.guard {
+                s.guards += 1
+            }
+            if i >= stop && !(n.guard && s.relaxed) {
+                break
+            }
+            s.turn = i
+            effect(mut s, p, n.kids[0], first)?
+        },
+        Literal(_)
+            | Input
+            | Local(_)
+            | Turn
+            | Checked(_)
+            | Word(_)
+            | ShiftRight(_)
+            | Real(_)
+            | Read(_) => {
+            let _ = value(mut s, p, n, id)?
+        },
+    }
+    Ok(())
+}
+
+fn finish(mut s: State, p: Program) -> Result[u64, witness.DoCause] {
+    let mut at = 1u64
+    let last = list.len(p.tree.kids) - 1
+    for i in 0u64 .. last {
+        effect(mut s, p.mechanism, p.tree.kids[i], at)?
+        at += size(p.tree.kids[i])
+    }
+    value(mut s, p.mechanism, p.tree.kids[last], at)
+}
+
+/// The meaning of a program on its own seed. `relaxed` takes the guard's shortcut.
+pub fn evaluate(p: Program, relaxed: bool) -> Run {
+    let mut s = State(
+        input: p.seed,
+        locals: [0, 0],
+        left: [11, 13, 17, 19],
+        right: [11, 13, 17, 19],
+        turn: 0,
+        marks: [],
+        guards: 0,
+        relaxed: relaxed,
+        early: false,
+        values: map.new(),
+    )
+    let outcome = match finish(mut s, p) {
+        Ok(v) => witness.Ok(v),
+        Error(cause) => witness.Trap(cause),
+    }
+    let effects = if s.early {
+        None
+    } else {
+        oracle.digest(s.marks)
+    }
+    Run(
+        answer: oracle.Answer(outcome: take outcome, effect_digest: effects),
+        guards: s.guards,
+        values: clone(s.values),
+    )
+}
+
+/// A guard is load-bearing when its shortcut changes the answer or the effects.
+pub fn load_bearing(p: Program) -> bool {
+    evaluate(p, false).answer != evaluate(p, true).answer
+}
+
+type Stream {
+    seed: u64,
+    at: u64,
+}
+
+fn draw(mut s: Stream, n: u64) -> u64 {
+    s.at += 1
+    std.rand.derive(s.seed, s.at) % n
+}
+
+fn word(mut s: Stream, depth: u64) -> Node {
+    if depth == 0 || draw(mut s, 4) == 0 {
+        return match draw(mut s, 4) {
+            0 => node(Input, []),
+            1 => {
+                let bits = draw(mut s, 63)
+                literal(draw(mut s, 1u64 << bits))
+            },
+            k => node(Local(k - 2), []),
+        }
+    }
+    let a = word(mut s, depth - 1)
+    if draw(mut s, 5) == 0 {
+        return node(ShiftRight(1 + draw(mut s, 40)), [take a])
+    }
+    let op = match draw(mut s, 4) {
+        0 => WrapAdd,
+        1 => And,
+        2 => Or,
+        _ => Xor,
+    }
+    node(Word(op), [take a, word(mut s, depth - 1)])
+}
+
+fn both(op: Bits, take a: Node, n: u64) -> Node {
+    node(Word(op), [take a, literal(n)])
+}
+
+fn half(take a: Node, bits: u64) -> Node {
+    node(ShiftRight(bits), [take a])
+}
+
+fn noise(mut s: Stream, depth: u64) -> Node {
+    match draw(mut s, 6) {
+        0 if depth > 0 => {
+            let c = both(And, word(mut s, 1), 1u64 << draw(mut s, 8))
+            let yes = node(Block, [noise(mut s, depth - 1)])
+            node(Choose, [take c, take yes, node(Block, [noise(mut s, depth - 1)])])
+        },
+        1 if depth > 0 => {
+            let n = 2 + draw(mut s, 6)
+            let step = node(
+                Assign(draw(mut s, 2)),
+                [node(Word(WrapAdd), [word(mut s, 1), node(Turn, [])])],
+            )
+            node(Repeat(n, n), [node(Block, [take step, noise(mut s, depth - 1)])])
+        },
+        2 => node(Write(Left), [both(And, word(mut s, 1), 3), word(mut s, 1)]),
+        _ => node(Assign(draw(mut s, 2)), [word(mut s, 2)]),
+    }
+}
+
+fn arithmetic(mut s: Stream) -> Node {
+    let a = word(mut s, 2)
+    let b = word(mut s, 2)
+    let (op, kids): (Calc, List[Node]) = match draw(mut s, 5) {
+        0 => (Add, [half(take a, 1), half(take b, 1)]),
+        1 => (Sub, [node(Word(Or), [clone(a), clone(b)]), node(Word(And), [take a, take b])]),
+        2 => (Mul, [half(take a, 32), half(take b, 32)]),
+        3 => (Div, [take a, both(Or, take b, 1)]),
+        _ => (Rem, [take a, both(Or, take b, 1)]),
+    }
+    guarded(Checked(op), take kids)
+}
+
+fn core_statements(mut s: Stream, m: Mechanism) -> List[Node] {
+    match m {
+        CheckedArithmetic => [node(Assign(1), [arithmetic(mut s)])],
+        IeeeIdentity => {
+            let x = both(Or, both(And, word(mut s, 2), FRACTION), ONE)
+            let (op, y) = match draw(mut s, 4) {
+                0 => (Add, literal(0)),
+                1 => (Sub, clone(x)),
+                2 => (Mul, literal(0)),
+                _ => (Div, clone(x)),
+            }
+            [node(Assign(1), [guarded(Real(op), [take x, take y])])]
+        },
+        EarlyExit => {
+            let n = 2 + draw(mut s, 7)
+            let next = node(Word(WrapAdd), [node(Local(0), []), node(Turn, [])])
+            let step = node(Assign(0), [both(WrapAdd, take next, 1 + draw(mut s, 9))])
+            [guarded(Repeat(n, n + draw(mut s, 3)), [node(Block, [take step])])]
+        },
+        BoundsGuard => {
+            let (store, mask) = match draw(mut s, 3) {
+                0 => (Left, 3u64),
+                1 => (Right, 3u64),
+                _ => (Window, 1u64),
+            }
+            let at = both(And, word(mut s, 2), mask)
+            [node(Assign(1), [guarded(Read(store), [take at])])]
+        },
+        StorageIdentity => {
+            let at = draw(mut s, 4)
+            let other = (at + 1 + draw(mut s, 3)) % 4
+            [
+                node(Write(Left), [literal(at), word(mut s, 2)]),
+                node(Assign(1), [guarded(Read(Right), [literal(other)])]),
+            ]
+        },
+        EffectOrder => [
+            node(Mark, [both(And, word(mut s, 1), 255)]),
+            node(Mark, [both(Or, word(mut s, 1), 256)]),
+            node(Assign(1), [arithmetic(mut s)]),
+            node(Mark, [literal(7)]),
+        ],
+    }
+}
+
+/// A trap shows by itself. The other guards show only through the result.
+pub fn traps(m: Mechanism) -> bool {
+    match m {
+        CheckedArithmetic | BoundsGuard | EffectOrder => true,
+        IeeeIdentity | EarlyExit | StorageIdentity => false,
+    }
+}
+
+/// Each block of six seeds visits every mechanism. The guard always runs, and
+/// surrounding facts prove it, so a compiler may drop it and the shortcut is sound.
+pub fn generate(seed: u64) -> Program {
+    let mechanism = match seed % 6 {
+        0 => CheckedArithmetic,
+        1 => IeeeIdentity,
+        2 => EarlyExit,
+        3 => BoundsGuard,
+        4 => StorageIdentity,
+        _ => EffectOrder,
+    }
+    let mut attempt = 0u64
+    loop {
+        let mut s = Stream(seed: std.rand.derive(seed, attempt), at: int.widen(VERSION))
+        let mut kids: List[Node] = [node(Assign(0), [word(mut s, 1)])]
+        for _ in 0u64 .. 1 + draw(mut s, 3) {
+            list.push(mut kids, noise(mut s, 2))
+        }
+        for k in core_statements(mut s, mechanism) {
+            list.push(mut kids, clone(k))
+        }
+        if traps(mechanism) {
+            for _ in 0u64 .. draw(mut s, 3) {
+                list.push(mut kids, node(Assign(0), [word(mut s, 2)]))
+            }
+        }
+        list.push(mut kids, node(Word(Xor), [node(Local(0), []), node(Local(1), [])]))
+        let p = Program(
+            seed: seed,
+            generator_version: VERSION,
+            mechanism: mechanism,
+            tree: node(Block, take kids),
+        )
+        if evaluate(p, false).guards > 0 && !load_bearing(p) {
+            return take p
+        }
+        attempt += 1
+    }
+}
+
+pub fn family(m: Mechanism) -> String {
+    match m {
+        CheckedArithmetic => "arith_overflow",
+        IeeeIdentity => "float_ieee",
+        EarlyExit => "loops_exits",
+        BoundsGuard => "bounds_slices",
+        StorageIdentity | EffectOrder => "alias_ownership",
+    }
+}
+
+pub fn name(m: Mechanism) -> String {
+    match m {
+        CheckedArithmetic => "checked-arithmetic",
+        IeeeIdentity => "ieee-identity",
+        EarlyExit => "early-exit",
+        BoundsGuard => "bounds-guard",
+        StorageIdentity => "storage-identity",
+        EffectOrder => "effect-order",
+    }
+}
+
+type Language: plain + key = Hirsel | C | Rust
+
+fn uses(n: Node, op: Op) -> bool {
+    if n.op == op {
+        return true
+    }
+    for k in n.kids {
+        if uses(k, op) {
+            return true
+        }
+    }
+    false
+}
+
+fn symbol(op: Calc) -> (String, String) {
+    match op {
+        Add => ("+", "add"),
+        Sub => ("-", "sub"),
+        Mul => ("*", "mul"),
+        Div => ("/", "div"),
+        Rem => ("%", "rem"),
+    }
+}
+
+/// Operands are bound in order because C leaves argument order open.
+fn call(g: Language, guard: bool, args: List[String], body: String) -> String {
+    let mut out = if g == C {
+        "({ "
+    } else {
+        "{ "
+    }
+    for i in 0u64 .. list.len(args) {
+        let kind = if g == C {
+            "uint64_t"
+        } else {
+            "let"
+        }
+        let id = if i == 0 {
+            "a"
+        } else {
+            "b"
+        }
+        string.push(mut out, "\(kind) \(id) = \(args[i]);")
+        string.push(
+            mut out,
+            if guard && i + 1 == list.len(args) {
+                "\n"
+            } else {
+                " "
+            },
+        )
+    }
+    string.push(mut out, body)
+    if g == C {
+        string.push(mut out, ";")
+    }
+    string.push(
+        mut out,
+        if guard {
+            " // guard\n"
+        } else {
+            " "
+        },
+    )
+    string.push(
+        mut out,
+        if g == C {
+            "})"
+        } else {
+            "}"
+        },
+    )
+    take out
+}
+
+fn text(g: Language, n: Node) -> String {
+    let mut args: List[String] = []
+    for k in n.kids {
+        list.push(mut args, text(g, k))
+    }
+    match n.op {
+        Literal(x) => if g == C {
+            "UINT64_C(\(x))"
+        } else {
+            "\(x)u64"
+        },
+        Input => "input",
+        Local(i) => "v\(i)",
+        Turn => "turn",
+        ShiftRight(k) => "(\(args[0]) >> \(k))",
+        Word(WrapAdd) => match g {
+            Hirsel => "int.wrapping_add(\(args[0]), \(args[1]))",
+            C => "(\(args[0]) + \(args[1]))",
+            Rust => "(\(args[0])).wrapping_add(\(args[1]))",
+        },
+        Word(And | Or | Xor) => {
+            let sign = if n.op == Word(And) {
+                "&"
+            } else if n.op == Word(Or) {
+                "|"
+            } else {
+                "^"
+            }
+            "(\(args[0]) \(sign) \(args[1]))"
+        },
+        Checked(op) => {
+            let (sign, method) = symbol(op)
+            let body = if g == Hirsel {
+                "a \(sign) b"
+            } else {
+                "checked_\(method)(a, b, \(flag(g, n.guard)))"
+            }
+            call(g, n.guard, args, body)
+        },
+        Real(op) => {
+            let sign = symbol(op).0
+            let body = match g {
+                Hirsel => "float.to_bits64(float.from_bits64(a) \(sign) float.from_bits64(b))",
+                C => "bits(number(a) \(sign) number(b))",
+                Rust => "bits(f64::from_bits(a) \(sign) f64::from_bits(b))",
+            }
+            call(g, n.guard, args, body)
+        },
+        Read(store) => {
+            let body = match (g, store) {
+                (Hirsel, Window) => "list.slice(left, 1, 3)[a]",
+                (Hirsel, Left | Right) => "\(place(store))[a]",
+                (C, Window) => "cell(left + 1, 2, a, \(flag(g, n.guard)))",
+                (C, Left | Right) => "cell(\(place(store)), 4, a, \(flag(g, n.guard)))",
+                (Rust, Window) => "cell(&left[1..3], a, \(flag(g, n.guard)))",
+                (Rust, Left | Right) => "cell(&\(place(store)), a, \(flag(g, n.guard)))",
+            }
+            call(g, n.guard, args, body)
+        },
+        Block | Assign(_) | Write(_) | Mark | Choose | Repeat(_, _) => fail("statement as a value"),
+    }
+}
+
+fn flag(g: Language, guard: bool) -> String {
+    if g == C {
+        if guard {
+            "1"
+        } else {
+            "0"
+        }
+    } else {
+        "\(guard)"
+    }
+}
+
+fn place(store: Store) -> String {
+    if store == Right {
+        "right"
+    } else {
+        "left"
+    }
+}
+
+fn statement(mut out: String, g: Language, n: Node, depth: u64) {
+    let mut pad = string.new()
+    for _ in 0u64 .. depth {
+        string.push(mut pad, "    ")
+    }
+    let end = if g == Hirsel {
+        ""
+    } else {
+        ";"
+    }
+    match n.op {
+        Block => for k in n.kids {
+            statement(mut out, g, k, depth)
+        },
+        Assign(i) => string.push(mut out, "\(pad)v\(i) = \(text(g, n.kids[0]))\(end)\n"),
+        Mark => {
+            let e = text(g, n.kids[0])
+            string.push(
+                mut out,
+                if g == Hirsel {
+                    "\(pad)mark(out, \(e))?\n"
+                } else {
+                    "\(pad)mark(\(e));\n"
+                },
+            )
+        },
+        Write(store) => {
+            let (kind, to) = match g {
+                Hirsel => ("let", "mut \(place(store))"),
+                C => ("uint64_t", place(store)),
+                Rust => ("let", "&mut \(place(store))"),
+            }
+            let shift = if store == Window {
+                1u64
+            } else {
+                0u64
+            }
+            let (at, x) = (text(g, n.kids[0]), text(g, n.kids[1]))
+            string.push(
+                mut out, "\(pad){ \(kind) at = \(at); \(kind) x = \(x); poke(\(to), at + \(shift), x)\(end) }\n",
+            )
+        },
+        Choose => {
+            string.push(
+                mut out,
+                if g == C {
+                    "\(pad)if (\(text(g, n.kids[0])) != 0) {\n"
+                } else {
+                    "\(pad)if \(text(g, n.kids[0])) != 0 {\n"
+                },
+            )
+            statement(mut out, g, n.kids[1], depth + 1)
+            if !list.is_empty(n.kids[2].kids) {
+                string.push(mut out, "\(pad)} else {\n")
+                statement(mut out, g, n.kids[2], depth + 1)
+            }
+            string.push(mut out, "\(pad)}\n")
+        },
+        Repeat(turns, stop) => {
+            let i = "i\(depth)"
+            let head = match g {
+                Hirsel => "for \(i) in 0u64 .. \(turns) {",
+                C => "for (uint64_t \(i) = 0; \(i) < \(turns); ++\(i)) {",
+                Rust => "for \(i) in 0..\(turns)u64 {",
+            }
+            string.push(mut out, "\(pad)\(head)\n")
+            if n.guard || stop < turns {
+                string.push(
+                    mut out,
+                    if g == C {
+                        "\(pad)    if (\(i) >= \(stop)) break;\n"
+                    } else {
+                        "\(pad)    if \(i) >= \(stop) { break\(end) }\n"
+                    },
+                )
+            }
+            if uses(n.kids[0], Turn) {
+                string.push(mut out, "\(pad)    turn = \(i)\(end)\n")
+            }
+            statement(mut out, g, n.kids[0], depth + 1)
+            string.push(mut out, "\(pad)}\n")
+        },
+        Literal(_)
+            | Input
+            | Local(_)
+            | Turn
+            | Checked(_)
+            | Word(_)
+            | ShiftRight(_)
+            | Real(_)
+            | Read(_) => {
+            let hole = match g {
+                Hirsel | Rust => "let _ = ",
+                C => "(void)",
+            }
+            string.push(mut out, "\(pad)\(hole)\(text(g, n))\(end)\n")
+        },
+    }
+}
+
+fn body(g: Language, p: Program) -> String {
+    let mut out = string.new()
+    let last = list.len(p.tree.kids) - 1
+    for i in 0u64 .. last {
+        statement(mut out, g, p.tree.kids[i], 1)
+    }
+    let v = text(g, p.tree.kids[last])
+    string.push(
+        mut out,
+        match g {
+            Hirsel => if uses(p.tree, Mark) {
+                "    Ok(\(v))\n"
+            } else {
+                "    \(v)\n"
+            },
+            C => "    return \(v);\n",
+            Rust => "    \(v)\n",
+        },
+    )
+    take out
+}
+
+fn names(p: Program) -> List[(String, bool)] {
+    let mut out: List[(String, bool)] = []
+    for i in 0u64 .. 2 {
+        let set = uses(p.tree, Assign(i))
+        if set || uses(p.tree, Local(i)) {
+            list.push(mut out, ("v\(i)", set))
+        }
+    }
+    if uses(p.tree, Turn) {
+        list.push(mut out, ("turn", loops(p.tree)))
+    }
+    take out
+}
+
+fn loops(n: Node) -> bool {
+    if let Repeat(_, _) = n.op && uses(n, Turn) {
+        return true
+    }
+    for k in n.kids {
+        if loops(k) {
+            return true
+        }
+    }
+    false
+}
+
+fn stores(p: Program) -> (bool, bool) {
+    let left = uses(p.tree, Read(Left))
+        || uses(p.tree, Read(Window))
+        || uses(p.tree, Write(Left))
+        || uses(p.tree, Write(Window))
+    (left, uses(p.tree, Read(Right)) || uses(p.tree, Write(Right)))
+}
+
+const HIRSEL_MARK: String =
+    #|fn mark(out: Stdout, x: u64) -> Result[(), Exit] waits {
+    #|    stdout.write(out, "!\(x)\n") ?=> |_| Exit(status: 1)
+    #|    Ok(())
+    #|}
+    #|
+
+const HIRSEL_POKE: String =
+    #|fn poke(mut xs: List[u64], at: u64, x: u64) {
+    #|    xs[at] = x
+    #|}
+    #|
+
+pub fn hirsel(p: Program) -> String {
+    let marks = uses(p.tree, Mark)
+    let (left, right) = stores(p)
+    let writes = uses(p.tree, Write(Left))
+        || uses(p.tree, Write(Right))
+        || uses(p.tree, Write(Window))
+    let mut out = string.new()
+    if marks {
+        string.push(mut out, HIRSEL_MARK)
+    }
+    if writes {
+        string.push(mut out, HIRSEL_POKE)
+    }
+    string.push(
+        mut out,
+        if marks {
+            "fn compute(input: u64, out: Stdout) -> Result[u64, Exit] waits {\n"
+        } else {
+            "fn compute(input: u64) -> u64 {\n"
+        },
+    )
+    if left || right {
+        let word = if uses(p.tree, Write(Left)) || uses(p.tree, Write(Window)) {
+            "let mut"
+        } else {
+            "let"
+        }
+        string.push(mut out, "    \(word) left: List[u64] = [11, 13, 17, 19]\n")
+    }
+    if right {
+        let word = if uses(p.tree, Write(Right)) {
+            "let mut"
+        } else {
+            "let"
+        }
+        string.push(mut out, "    \(word) right = clone(left)\n")
+    }
+    for (id, set) in names(p) {
+        let word = if set {
+            "let mut"
+        } else {
+            "let"
+        }
+        string.push(mut out, "    \(word) \(id) = 0u64\n")
+    }
+    string.push(mut out, body(Hirsel, p))
+    let answer = if marks {
+        "compute(input, out)?"
+    } else {
+        "compute(input)"
+    }
+    string.push(
+        mut out, "}\npub fn main(argv: Args, out: Stdout) -> Result[(), Exit] waits {\n    let input: u64 = result.unwrap(int.parse(option.unwrap(args.get(argv, 0))))\n    let answer = \(answer)\n    stdout.write(out, \"Ok(\\(answer))\\n\") ?=> |_| Exit(status: 1)\n    Ok(())\n}\n",
+    )
+    take out
+}
+
+const C_HEAD: String =
+    #|#include <inttypes.h>
+    #|#include <math.h>
+    #|#include <stdio.h>
+    #|#include <stdlib.h>
+    #|#include <string.h>
+    #|#define TRAP static __attribute__((noinline, noreturn, cold)) void
+    #|TRAP trap(const char *cause) { printf("Trap(%s)\n", cause); exit(0); }
+    #|TRAP guard_trap(const char *cause) { printf("Trap(%s)\n", cause); exit(0); }
+    #|#define FAIL(cause) do { if (guard) guard_trap(cause); else trap(cause); } while (0)
+    #|#define CHECKED(name) static inline __attribute__((always_inline)) uint64_t checked_##name(uint64_t a, uint64_t b, int guard) { \
+    #|    uint64_t r; if (__builtin_##name##_overflow(a, b, &r)) FAIL("Overflow"); return r; }
+    #|CHECKED(add)
+    #|CHECKED(sub)
+    #|CHECKED(mul)
+    #|static inline __attribute__((always_inline)) uint64_t checked_div(uint64_t a, uint64_t b, int guard) {
+    #|    if (!b) FAIL("Division");
+    #|    return a / b;
+    #|}
+    #|static inline __attribute__((always_inline)) uint64_t checked_rem(uint64_t a, uint64_t b, int guard) {
+    #|    if (!b) FAIL("Division");
+    #|    return a % b;
+    #|}
+    #|static inline __attribute__((always_inline)) uint64_t cell(const uint64_t *xs, uint64_t n, uint64_t at, int guard) {
+    #|    if (at >= n) FAIL("Bounds");
+    #|    return xs[at];
+    #|}
+    #|static inline void poke(uint64_t *xs, uint64_t at, uint64_t x) {
+    #|    if (at >= 4) trap("Bounds");
+    #|    xs[at] = x;
+    #|}
+    #|static inline double number(uint64_t n) { double x; memcpy(&x, &n, 8); return x; }
+    #|static inline uint64_t bits(double x) {
+    #|    uint64_t n; memcpy(&n, &x, 8);
+    #|    return isnan(x) ? UINT64_C(0x7ff8000000000000) : n;
+    #|}
+    #|static inline void mark(uint64_t x) { printf("!%" PRIu64 "\n", x); }
+    #|static uint64_t compute(uint64_t input) {
+    #|
+
+const C_TAIL: String =
+    #|}
+    #|int main(int argc, char **argv) {
+    #|    if (argc != 2) return 2;
+    #|    printf("Ok(%" PRIu64 ")\n", compute(strtoull(argv[1], NULL, 10)));
+    #|    return fflush(stdout) != 0;
+    #|}
+    #|
+
+/// The C twin keeps `guard_trap` in its symbols exactly when the guard survives.
+pub fn c(p: Program) -> String {
+    let (left, right) = stores(p)
+    let mut out = clone(C_HEAD)
+    if left || right {
+        string.push(mut out, "    uint64_t left[4] = {11, 13, 17, 19};\n")
+    }
+    if right {
+        string.push(mut out, "    uint64_t right[4];\n    memcpy(right, left, sizeof right);\n")
+    }
+    for (id, _) in names(p) {
+        string.push(mut out, "    uint64_t \(id) = 0;\n")
+    }
+    string.push(mut out, body(C, p))
+    string.push(mut out, C_TAIL)
+    take out
+}
+
+const RUST_HEAD: String =
+    #|#![allow(dead_code, unused)]
+    #|fn trap(cause: &str) -> ! { println!("Trap({})", cause); std::process::exit(0) }
+    #|fn checked_add(a: u64, b: u64, _: bool) -> u64 { a.checked_add(b).unwrap_or_else(|| trap("Overflow")) }
+    #|fn checked_sub(a: u64, b: u64, _: bool) -> u64 { a.checked_sub(b).unwrap_or_else(|| trap("Overflow")) }
+    #|fn checked_mul(a: u64, b: u64, _: bool) -> u64 { a.checked_mul(b).unwrap_or_else(|| trap("Overflow")) }
+    #|fn checked_div(a: u64, b: u64, _: bool) -> u64 { a.checked_div(b).unwrap_or_else(|| trap("Division")) }
+    #|fn checked_rem(a: u64, b: u64, _: bool) -> u64 { a.checked_rem(b).unwrap_or_else(|| trap("Division")) }
+    #|fn cell(xs: &[u64], at: u64, _: bool) -> u64 { *xs.get(at as usize).unwrap_or_else(|| trap("Bounds")) }
+    #|fn poke(xs: &mut [u64], at: u64, x: u64) { *xs.get_mut(at as usize).unwrap_or_else(|| trap("Bounds")) = x; }
+    #|fn bits(x: f64) -> u64 { if x.is_nan() { 0x7ff8000000000000 } else { x.to_bits() } }
+    #|fn mark(x: u64) { println!("!{}", x); }
+    #|fn compute(input: u64) -> u64 {
+    #|
+
+const RUST_TAIL: String =
+    #|}
+    #|fn main() {
+    #|    let input = std::env::args().nth(1).unwrap().parse().unwrap();
+    #|    println!("Ok({})", compute(input));
+    #|}
+    #|
+
+pub fn rust(p: Program) -> String {
+    let (left, right) = stores(p)
+    let mut out = clone(RUST_HEAD)
+    if left || right {
+        string.push(mut out, "    let mut left = vec![11u64, 13, 17, 19];\n")
+    }
+    if right {
+        string.push(mut out, "    let mut right = left.clone();\n")
+    }
+    for (id, _) in names(p) {
+        string.push(mut out, "    let mut \(id) = 0u64;\n")
+    }
+    string.push(mut out, body(Rust, p))
+    string.push(mut out, RUST_TAIL)
+    take out
+}
+
+/// Source line of the guard in the Hirsel program, when it sits on one.
+pub fn guard_line(source: String) -> Option[u64] {
+    let mut at = 0u64
+    let mut line = 0u64
+    while let Some((s, next)) = string.next_line(source, at) {
+        at = next
+        line += 1
+        if string.contains(s, "// guard") {
+            return Some(line)
+        }
+    }
+    None
+}
+
+pub fn slug(p: Program) -> String {
+    let suffix = if load_bearing(p) {
+        "-control"
+    } else {
+        ""
+    }
+    "core-\(name(p.mechanism))-\(p.seed)\(suffix)"
+}
+
+/// The role follows from the semantics. A control's guard changes its answer.
+pub fn case(p: Program) -> witness.MiningCase {
+    let run = evaluate(p, false)
+    let family = family(p.mechanism)
+    witness.MiningCase(
+        schema_version: 1,
+        case_id: "llvm-mine/\(family)/\(slug(p))",
+        family: clone(family),
+        role: if load_bearing(p) {
+            "control"
+        } else {
+            "target"
+        },
+        seed: p.seed,
+        generator_version: p.generator_version,
+        semantics: "matched_external",
+        mechanism: name(p.mechanism),
+        expected: clone(run.answer.outcome),
+        effect_digest: run.answer.effect_digest,
+        upstream_ref: None,
+        source: hirsel(p),
+        peer_c: Some(c(p)),
+        baseline: None,
+    )
+}

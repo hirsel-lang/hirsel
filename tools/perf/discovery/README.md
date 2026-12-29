@@ -35,6 +35,30 @@ For the paired vein seeds, the replay seed is the iteration argument.
 The peer must match that argument, the exact source pair, oracle, kit and
 flags. A control never contributes a positive verdict.
 
+## Mining and replaying cases
+
+The [differential driver](differential/main.hirsel) builds each program with
+Hirsel, Clang, GCC and Rust, and compares their answers and effects with the
+[reference meaning](gen_core.hirsel). Run it from a scratch directory. It reads
+and writes `cases/` there, so copy accepted files here yourself.
+
+```sh
+"$HIRSEL" build tools/perf/discovery/differential --release --grant Exec=host -o DIR/differential
+cd DIR
+./differential "$HIRSEL" "$(command -v rustc)" mine 0 48
+./differential "$HIRSEL" "$(command -v rustc)" replay bounds_slices arith_overflow
+./differential "$HIRSEL" "$(command -v rustc)" ingest memory.jsonl
+```
+
+`mine` reports a disagreement between engines, or a trapping guard that Clang
+removes and Hirsel still branches on. It then [reduces](reduce.hirsel) the program
+while its answer, effects and finding hold, and pairs it with a control whose guard
+must stay. A kept guard is a lead, not a measured gain, so its status is Unknown.
+
+`ingest` accepts a scout's `cases.jsonl`. A row holds a fragment and a prose control,
+so [swarm.hirsel](swarm.hirsel) supplies the rest of both programs and their answers.
+It lists any row it has no program for as deferred.
+
 ## Reading the result
 
 Join `coverage.mechanism_queue[].case_ids` to `coverage.ledger[].case_id`.

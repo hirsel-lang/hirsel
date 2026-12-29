@@ -1,0 +1,335 @@
+type Machine {
+    root: Dir,
+    clock: Clock,
+    exec: HostExec,
+    hirsel: String,
+    rustc: String,
+}
+
+type Ran {
+    code: u8,
+    out: String,
+    err: String,
+}
+
+const PACKAGE: String =
+    #|pkg_v1.Package(
+    #|    name: "local/witness",
+    #|    version: "1.0.0",
+    #|    min_hirsel: "0.6.0",
+    #|    charge: ChargeV1,
+    #|    dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))],
+    #|    sources: [("main.hirsel", "main")],
+    #|    program: Some(Program(module: Some("main"), grants: Some([Args, Stdout]))),
+    #|)
+    #|
+
+const WORK: String = "work"
+
+fn drain(mut stream: ReadHalf, until: Until) -> Result[String, String] waits {
+    let mut buf: Bytes = []
+    loop {
+        list.reserve(mut buf, 65536)
+        let n = host.recv_bounded(mut stream, mut buf, 65536, until)
+            ?=> |_| "read failed or timed out"
+        if n == 0 {
+            break
+        }
+        if list.len(buf) > 67108864 {
+            return Error("oversized output")
+        }
+    }
+    let text = string.from_utf8(take buf) ?=> |_| "output is not UTF-8"
+    Ok(take text)
+}
+
+fn run(h: Machine, program: String, argv: List[String]) -> Result[Ran, String] waits {
+    let mut args: List[Bytes] = []
+    for arg in argv {
+        list.push(mut args, string.into_bytes(clone(arg)))
+    }
+    let spec = HostCommand(
+        args: take args,
+        inherit_env: true,
+        set: [("LC_ALL", b"C")],
+        remove: [],
+        cwd: WORK,
+        stdin: Null,
+        stdout: Pipe,
+        stderr: Pipe,
+        foreground: false,
+    )
+    let until: Until = At(h.clock, host.mono_ns(h.clock) + 120000000000)
+    let Spawned(
+        take child,
+        _,
+        Some(take out),
+        Some(take err),
+    ) = exec.host_path(h.exec, program, spec) ?=> |_| "cannot spawn \(program)" else {
+        return Error("missing output pipe")
+    }
+    let mut child = take child
+    let mut out = take out
+    let mut err = take err
+    let text = drain(mut out, until)?
+    let errors = drain(mut err, until)?
+    let Exited(code) = exec.wait(mut child, until) ?=> |_| "wait failed or timed out" else {
+        return Error("\(program) was killed by a signal")
+    }
+    Ok(Ran(code: code, out: take text, err: take errors))
+}
+
+fn tool(h: Machine, program: String, argv: List[String]) -> Result[String, String] waits {
+    let done = run(h, program, argv)?
+    if done.code != 0 {
+        return Error("\(program) exited \(done.code): \(done.err)\(done.out)")
+    }
+    Ok(clone(done.out))
+}
+
+fn save(h: Machine, path: String, text: String) -> Result[(), String] waits {
+    std.file.write(h.root, path, string.as_bytes(text)) ?=> |_| "cannot write \(path)"
+    Ok(())
+}
+
+fn reading(
+    h: Machine,
+    engine: discovery.oracle.Engine,
+    image: String,
+    seed: u64,
+) -> Result[discovery.oracle.Reading, String] waits {
+    let done = run(h, "./\(image)", ["\(seed)"])?
+    let answer = discovery.oracle.observe(done.code, done.out, done.err)?
+    Ok(discovery.oracle.Reading(engine: engine, answer: take answer))
+}
+
+fn hirsel(h: Machine, source: String, seed: u64) -> Result[discovery.oracle.Reading, String] waits {
+    save(h, "\(WORK)/hirsel.hdata", PACKAGE)?
+    save(h, "\(WORK)/main.hirsel", source)?
+    let _ = tool(h, h.hirsel, ["build", ".", "--release", "--json", "-o", "hirsel-image"])?
+    reading(h, Hirsel, "hirsel-image", seed)
+}
+
+fn c(
+    h: Machine,
+    source: String,
+    seed: u64,
+) -> Result[List[discovery.oracle.Reading], String] waits {
+    save(h, "\(WORK)/twin.c", source)?
+    let mut out: List[discovery.oracle.Reading] = []
+    for (engine, name) in [(discovery.oracle.Clang, "clang"), (discovery.oracle.Gcc, "gcc")] {
+        let _ = tool(
+            h, "/usr/bin/\(name)",
+            ["-std=gnu11", "-O3", "-ffp-contract=off", "twin.c", "-o", "\(name)-image", "-lm"],
+        )?
+        list.push(mut out, reading(h, engine, "\(name)-image", seed)?)
+    }
+    Ok(take out)
+}
+
+/// Four engines on one program, then the guard where Clang proved it away.
+fn measure(
+    h: Machine,
+    p: discovery.gen_core.Program,
+) -> Result[discovery.oracle.Finding, String] waits {
+    let source = discovery.gen_core.hirsel(p)
+    let mut readings: List[discovery.oracle.Reading] = [hirsel(h, source, p.seed)?]
+    for r in c(h, discovery.gen_core.c(p), p.seed)? {
+        list.push(mut readings, clone(r))
+    }
+    save(h, "\(WORK)/twin.rs", discovery.gen_core.rust(p))?
+    let _ = tool(h, h.rustc, ["--edition=2021", "-Copt-level=3", "twin.rs", "-o", "rust-image"])?
+    list.push(mut readings, reading(h, Rust, "rust-image", p.seed)?)
+    let verdict = discovery.oracle.compare(discovery.gen_core.evaluate(p, false).answer, readings)
+    if verdict != discovery.oracle.Agreement || !discovery.gen_core.traps(p.mechanism) {
+        return Ok(take verdict)
+    }
+    if string.contains(tool(h, "/usr/bin/nm", ["clang-image"])?, "guard_trap") {
+        return Ok(take verdict)
+    }
+    let Some(line) = discovery.gen_core.guard_line(source) else {
+        return Ok(take verdict)
+    }
+    let listing = tool(
+        h,
+        "/usr/bin/objdump",
+        ["-d", "-j", ".text.hirsel", "-l", "--no-show-raw-insn", "-Mintel", "hirsel-image"],
+    )?
+    let kept = discovery.oracle.branches(listing, "main.hirsel", line)
+    Ok(
+        if kept == 0 {
+            take verdict
+        } else {
+            GuardKept(kept)
+        },
+    )
+}
+
+fn emit(h: Machine, p: discovery.gen_core.Program) -> Result[String, String] waits {
+    let case = discovery.gen_core.case(p)
+    let _ = std.dir.create_dir_all(h.root, "cases/\(case.family)")
+        ?=> |_| "cannot create the case directory"
+    let path = "cases/\(case.family)/\(discovery.gen_core.slug(p)).hdata"
+    save(h, path, discovery.oracle.hdata(case))?
+    Ok(take path)
+}
+
+fn say(out: Stdout, text: String) -> Result[(), String] waits {
+    stdout.write(out, "\(text)\n") ?=> |_| "cannot write output"
+    Ok(())
+}
+
+fn mine(h: Machine, out: Stdout, from: u64, to: u64) -> Result[(), String] waits {
+    for seed in from .. to {
+        let p = discovery.gen_core.generate(seed)
+        let name = discovery.gen_core.name(p.mechanism)
+        let finding = match measure(h, p) {
+            Ok(take f) => take f,
+            Error(why) => {
+                say(out, "\(seed)\t\(name)\tfailed: \(why)")?
+                continue
+            },
+        }
+        say(out, "\(seed)\t\(name)\t\(discovery.gen_core.size(p.tree)) nodes\t\(shown(finding))")?
+        if finding == discovery.oracle.Agreement {
+            continue
+        }
+        let probe = scoped fn(
+            q: discovery.gen_core.Program,
+        ) -> Result[discovery.oracle.Finding, String] waits {
+            measure(h, q)
+        }
+        let least = discovery.reduce.minimize(p, 150, probe)?
+        let path = emit(h, least.program)?
+        say(
+            out, "\t\(discovery.gen_core.size(least.program.tree)) nodes after \(least.probes) probes\t\(shown(least.finding))\t\(path)",
+        )?
+        let Some(q) = discovery.reduce.control(least.program) else {
+            say(out, "\tno control")?
+            continue
+        }
+        say(out, "\tcontrol\t\(shown(measure(h, q)?))\t\(emit(h, q)?)")?
+    }
+    Ok(())
+}
+
+fn shown(f: discovery.oracle.Finding) -> String {
+    match f {
+        Agreement => "agreement",
+        GuardKept(n) => "guard kept: \(n) branches in Hirsel, none in Clang",
+        Disagreement(wrong) => {
+            let mut text = "disagreement:"
+            for (engine, fault) in wrong {
+                let who = match engine {
+                    Hirsel => "Hirsel",
+                    Clang => "Clang",
+                    Gcc => "GCC",
+                    Rust => "Rust",
+                }
+                let what = match fault {
+                    WrongValue => "value",
+                    WrongEffects => "effects",
+                    WrongTrap(o) => discovery.witness.oracle(o),
+                }
+                string.push(mut text, " \(who) \(what)")
+            }
+            take text
+        },
+    }
+}
+
+fn replay(h: Machine, out: Stdout, family: String) -> Result[(), String] waits {
+    let d = std.dir.narrow(h.root, "cases/\(family)") ?=> |_| "no cases for \(family)"
+    let mut entries: List[std.dir.Entry] = []
+    std.dir.list(d, mut entries, None) ?=> |_| "cannot list \(family)"
+    let mut failed = 0u64
+    for e in entries {
+        let Some(slug) = string.strip_suffix(e.name, ".hdata") else {
+            continue
+        }
+        let mut raw = string.new()
+        std.file.read_string_bounded(d, mut raw, e.name, 1048576) ?=> |_| "cannot read \(slug)"
+        let case = discovery.witness.decode(raw, family, slug)?
+        let line = match agrees(h, case) {
+            Ok(f) => {
+                if f != discovery.oracle.Agreement {
+                    failed += 1
+                }
+                shown(f)
+            },
+            Error(why) => {
+                failed += 1
+                "failed: \(why)"
+            },
+        }
+        say(out, "\(family)/\(slug)\t\(discovery.witness.oracle(case.expected))\t\(line)")?
+    }
+    if failed != 0 {
+        return Error("\(failed) cases of \(family) did not replay")
+    }
+    Ok(())
+}
+
+fn ingest(h: Machine, out: Stdout, path: String) -> Result[(), String] waits {
+    let mut raw = string.new()
+    std.file.read_string_bounded(h.root, mut raw, path, 4194304) ?=> |_| "cannot read \(path)"
+    let found = discovery.swarm.ingest(raw)?
+    for case in found.cases {
+        let _ = std.dir.create_dir_all(h.root, "cases/\(case.family)")
+            ?=> |_| "cannot create the case directory"
+        let file = "cases/\(string.slice(case.case_id, 10, string.byte_len(case.case_id))).hdata"
+        save(h, file, discovery.oracle.hdata(case))?
+        say(out, file)?
+    }
+    for id in found.deferred {
+        say(out, "deferred \(id)")?
+    }
+    Ok(())
+}
+
+fn agrees(
+    h: Machine,
+    case: discovery.witness.MiningCase,
+) -> Result[discovery.oracle.Finding, String] waits {
+    let mut readings: List[discovery.oracle.Reading] = [hirsel(h, case.source, case.seed)?]
+    if let Some(source) = case.peer_c {
+        for r in c(h, source, case.seed)? {
+            list.push(mut readings, clone(r))
+        }
+    }
+    let want = discovery.oracle.Answer(
+        outcome: clone(case.expected),
+        effect_digest: case.effect_digest,
+    )
+    Ok(discovery.oracle.compare(want, readings))
+}
+
+const USAGE: String =
+    "usage: differential HIRSEL RUSTC mine FROM TO | replay FAMILY... | ingest CASES.jsonl, in a scratch directory holding cases/"
+
+pub fn main(argv: Args, c: Clock, root: Dir, x: HostExec, out: Stdout) -> Result[(), String] waits {
+    let mut words: List[String] = []
+    for i in 0u64 .. args.len(argv) {
+        list.push(mut words, string.from(option.unwrap(args.get(argv, i))))
+    }
+    if list.len(words) < 4 {
+        return Error(USAGE)
+    }
+    let _ = std.dir.create_dir_all(root, WORK) ?=> |_| "cannot create the work directory"
+    let h = Machine(root: root, clock: c, exec: x, hirsel: clone(words[0]), rustc: clone(words[1]))
+    if words[2] == "replay" {
+        for i in 3u64 .. list.len(words) {
+            replay(h, out, words[i])?
+        }
+        return Ok(())
+    }
+    if words[2] == "ingest" {
+        return ingest(h, out, words[3])
+    }
+    if words[2] != "mine" || list.len(words) != 5 {
+        return Error(USAGE)
+    }
+    let from: u64 = int.parse(words[3]) ?=> |_| USAGE
+    let to: u64 = int.parse(words[4]) ?=> |_| USAGE
+    mine(h, out, from, to)
+}

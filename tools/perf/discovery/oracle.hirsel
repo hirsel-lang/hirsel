@@ -1,0 +1,208 @@
+pub type Answer: key {
+    outcome: witness.DoOutcome,
+    effect_digest: Option[u64],
+}
+
+pub type Engine: plain + key = Hirsel | Clang | Gcc | Rust
+
+pub type Reading: key {
+    engine: Engine,
+    answer: Answer,
+}
+
+pub type Fault: key = WrongValue | WrongTrap(witness.DoOutcome) | WrongEffects
+
+pub type Finding: key = Agreement | GuardKept(u64) | Disagreement(List[(Engine, Fault)])
+
+/// Marks in the order they became visible. A run without marks has no digest.
+pub fn digest(marks: List[u64]) -> Option[u64] {
+    if list.is_empty(marks) {
+        return None
+    }
+    let mut d = 0xcbf29ce484222325u64
+    for m in marks {
+        d = int.wrapping_mul(d ^ m, 0x100000001b3)
+    }
+    Some(d)
+}
+
+pub fn cause(name: String) -> Option[witness.DoCause] {
+    Some(
+        match name {
+            "Overflow" => witness.Overflow,
+            "Division" => witness.Division,
+            "Bounds" => witness.Bounds,
+            "Unwrap" => witness.Unwrap,
+            "Fail" => witness.Fail,
+            "Assert" => witness.Assert,
+            "Capacity" => witness.Capacity,
+            "Other" => witness.Other,
+            _ => return None,
+        },
+    )
+}
+
+fn outcome(text: String) -> Option[witness.DoOutcome] {
+    if let Ok(n) = int.parse::[u64](text) {
+        return Some(witness.Ok(n))
+    }
+    let body = string.strip_suffix(text, ")")?
+    if let Some(n) = string.strip_prefix(body, "Ok(") {
+        return match int.parse::[u64](n) {
+            Ok(v) => Some(witness.Ok(v)),
+            Error(_) => None,
+        }
+    }
+    Some(witness.Trap(cause(string.strip_prefix(body, "Trap(")?)?))
+}
+
+/// Read one finished process. Each `!N` line is an effect. The last line is `N`,
+/// `Ok(N)` or `Trap(Cause)`, optionally followed by a tab and a digest or `-`.
+/// A Hirsel trap instead exits 101 and names its cause first on stderr.
+pub fn observe(code: u8, out: String, err: String) -> Result[Answer, String] {
+    let mut marks: List[u64] = []
+    let mut last: Option[(witness.DoOutcome, Option[u64])] = None
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(out, at) {
+        at = next
+        if option.is_some(last) {
+            return Error("output after the answer")
+        }
+        if let Some(n) = string.strip_prefix(line, "!") {
+            list.push(mut marks, int.parse(n) ?=> |_| "invalid effect")
+            continue
+        }
+        let (head, tail) = match string.split_once(line, "\t") {
+            Some((a, b)) => (a, b),
+            None => (line, "-"),
+        }
+        let Some(o) = outcome(head) else {
+            return Error("invalid answer")
+        }
+        let stated = if tail == "-" {
+            None
+        } else {
+            Some(int.parse::[u64](tail) ?=> |_| "invalid digest")
+        }
+        last = Some((take o, stated))
+    }
+    let effects = digest(marks)
+    if code == 101 && last == None {
+        let Some((name, _)) = string.split_once(err, " at ") else {
+            return Error("trap without a cause")
+        }
+        let Some(c) = cause(name) else {
+            return Error("unknown trap cause")
+        }
+        return Ok(Answer(outcome: witness.Trap(take c), effect_digest: effects))
+    }
+    let Some((take o, stated)) = last else {
+        return Error("missing answer")
+    }
+    if code != 0 || (option.is_some(stated) && option.is_some(effects)) {
+        return Error("ambiguous termination or effects")
+    }
+    Ok(Answer(
+        outcome: take o,
+        effect_digest: if option.is_some(stated) {
+            stated
+        } else {
+            effects
+        },
+    ))
+}
+
+pub fn compare(want: Answer, readings: List[Reading]) -> Finding {
+    let mut wrong: List[(Engine, Fault)] = []
+    for r in readings {
+        if r.answer == want {
+            continue
+        }
+        let fault = if r.answer.outcome == want.outcome {
+            WrongEffects
+        } else {
+            match (want.outcome, r.answer.outcome) {
+                (witness.Ok(_), witness.Ok(_)) => WrongValue,
+                (witness.Ok(_), witness.Trap(_))
+                    | (witness.Trap(_), _) => WrongTrap(clone(r.answer.outcome)),
+            }
+        }
+        list.push(mut wrong, (r.engine, take fault))
+    }
+    if list.is_empty(wrong) {
+        Agreement
+    } else {
+        Disagreement(take wrong)
+    }
+}
+
+/// Conditional branches that `objdump -d -l -Mintel --no-show-raw-insn` puts on one source line.
+pub fn branches(listing: String, file: String, line: u64) -> u64 {
+    let site = "\(file):\(line)"
+    let mut active = false
+    let mut count = 0u64
+    let mut at = 0u64
+    while let Some((text, next)) = string.next_line(listing, at) {
+        at = next
+        if !string.starts_with(text, " ") {
+            let place = match string.split_once(text, " (discriminator") {
+                Some((head, _)) => head,
+                None => text,
+            }
+            active = string.ends_with(place, site)
+        } else if let Some((_, op)) = string.split_once(text, ":\t") && active {
+            if string.starts_with(op, "j") && !string.starts_with(op, "jmp") {
+                count += 1
+            }
+        }
+    }
+    count
+}
+
+fn quoted(s: String) -> String {
+    let mut out = string.new()
+    std.json.push_quoted(mut out, s)
+    take out
+}
+
+pub fn hdata(c: witness.MiningCase) -> String {
+    let digest = match c.effect_digest {
+        Some(n) => "Some(\(n))",
+        None => "None",
+    }
+    let upstream = match c.upstream_ref {
+        Some((repo, rev, blob)) => "Some((\(quoted(repo)), \(quoted(rev)), \(quoted(blob))))",
+        None => "None",
+    }
+    let peer = match c.peer_c {
+        Some(text) => "Some(\(quoted(text)))",
+        None => "None",
+    }
+    let baseline = match c.baseline {
+        Some((instructions, ns, size)) => "Some((\(instructions), \(ns), \(size)))",
+        None => "None",
+    }
+    let mut out = "mine_v1.MiningCase(\n    schema_version: \(c.schema_version),\n"
+    for (
+        name,
+        value,
+    ) in [
+        ("case_id", quoted(c.case_id)),
+        ("family", quoted(c.family)),
+        ("role", quoted(c.role)),
+        ("seed", "\(c.seed)"),
+        ("generator_version", "\(c.generator_version)"),
+        ("semantics", quoted(c.semantics)),
+        ("mechanism", quoted(c.mechanism)),
+        ("expected", witness.oracle(c.expected)),
+        ("effect_digest", take digest),
+        ("upstream_ref", take upstream),
+        ("source", quoted(c.source)),
+        ("peer_c", take peer),
+        ("baseline", take baseline),
+    ] {
+        string.push(mut out, "    \(name): \(value),\n")
+    }
+    string.push(mut out, ")\n")
+    take out
+}
