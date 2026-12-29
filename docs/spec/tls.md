@@ -631,6 +631,7 @@ most once:
 | `sframe_import(<dir>)` | `schedule.import_sframe`, with the secret as an RFC 9605 base key. `<dir>` is `receive`, or `send,<kid>,<bits>`, which names the KIDs the holder may seal (TLS-8, SFrame schedules) |
 | `mtls_client_id(<patterns>)` | `tls.connect_presenting`, `tls.connect_presenting_profiled` or `tls.connect_over_presenting` with the secret as the client's private key, to a server one of the patterns covers ([TLS-1](#tls-1-client-handshake), client certificates) |
 | `store_restore` | `hse1.open` and `hse1.recipient` with the secret as the ML-KEM-1024 key of one recipient of a sealed object ([HSE1](core-crypto.md#hse1-sealed-objects)). This use is exclusive. |
+| `kernel(<package>/<module>.<fn>)` | lets that `secret fn` read the secret |
 
 Two more uses, `stdout_plain` and `host_stdin(<role>)`, give the bytes away in plaintext. A
 secret has them only where a [SECRET-7](secret.md#secret-7-plaintext-delivery) rule of the
@@ -642,8 +643,9 @@ IP literal. It must be written explicitly. Program review and audit label the us
 in either order. Only a universal pattern of the same use covers it in `unwrap`.
 Every element of the list must be valid even when another element is `*`.
 
-`mac` includes `verify`, so the two are not written together, and `aead(<alg>)` includes
-`open(<alg>)` for the same `<alg>`, so neither are those. A holder's authority over a secret's bytes is every use it holds on
+`mac` includes `verify`, so the two are not written together, and `aead` includes `open`
+by kind alone. A policy cannot combine any `aead(<alg>)` with any `open(<alg>)`, even
+when their algorithm parameters differ. A holder's authority over a secret's bytes is every use it holds on
 them, in one policy or over several designations. `mac` with `kdf` reads the child of
 `derive_hmac_sha256(s, "", data, …)` as the tag `hmac_sha256(s, data)`, and `digest` with
 `kdf` reads long-key HMAC children (the long-key rules, below). Each half alone reaches part of
@@ -666,9 +668,10 @@ grant or a secret right of another length does not start the run (exit 103), and
 only inside `tls_send(...)` or `mtls_client_id(...)` and a use word only outside it, so `tls_send(mac)` sends to
 the host `mac` and permits no MAC. A policy with no use, a word given twice, an unknown
 word or a malformed pattern list is `Invalid`. The canonical text, which recordings and
-diagnostics print, writes `tls_send` first, then `tls_serve`, then `mac` or `verify`, `kdf`, `digest`, the `sign` uses in the
+diagnostics print, writes `tls_send` first, then `tls_serve`, `mac` or `verify`, `kdf`, `digest`, the `sign` uses in the
 order above, the `seed` uses in the order above, the `aead` and `open` uses with their algorithms in the order above, `wrap`, `srtp_import(<dir>)`,
-`traffic_import(<dir>)`, `quic_early_import(<dir>)`, `sframe_import(<dir>)` and `mtls_client_id(<patterns>)`, with each pattern as TLS-3 prints it. The canonical
+`traffic_import(<dir>)`, `quic_early_import(<dir>)`, `sframe_import(<dir>)`, `mtls_client_id(<patterns>)`,
+`stdout_plain`, `host_stdin(<role>)` and `kernel(<package>/<module>.<fn>)`, with each pattern as TLS-3 prints it. The canonical
 text of a policy that holds `store_restore` is that one word.
 
 **Ingestion.** A secret's bytes enter the run in one of three ways:

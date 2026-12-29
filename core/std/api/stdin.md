@@ -11,6 +11,9 @@ pub type StdinError = Aborted | TimedOut | Other(u32) | NoSpace
 pub fn read(i: Stdin, mut buf: Bytes, until: Until) -> Result[u64, StdinError] waits
 pub fn try_read(i: Stdin, mut buf: Bytes) -> Result[Option[u64], StdinError] waits
 pub fn is_terminal(i: Stdin) -> bool
+pub type KeyBytes { len: u64, bytes: Inline[u8, 32] }
+pub type KeyReadError = NotTerminal | Busy | Eof | Aborted | TimedOut | Other(u32)
+pub fn read_key(i: Stdin, until: Until) -> Result[KeyBytes, KeyReadError] waits
 pub type SecretReadError = NotTerminal | Busy | Empty | TooLong | Eof | Aborted | TimedOut | Policy(SecretError) | Other(u32)
 pub fn read_secret(i: Stdin, uses: String, until: Until) -> Result[Secret[Bytes], SecretReadError] waits
 ```
@@ -151,6 +154,30 @@ are used. There is no `stdin.size`, and the run never opens `/dev/tty`.
 | **Virtual size** | a constructor that drops the size, or a query that queues on the port | `provide.stdout(64, Some(TermSize(cols: 100, rows: 30)))` answers that size, a zero dimension answers `None` on a terminal, and `None` answers `None`; no port sees a call. Covered in `core/core/tests/provide.hirsel`. |
 
 
+## Reading one key
+
+`stdin.read_key(i, until)` returns the first `len` bytes of `bytes`, zeroing the unused
+tail. It reads a byte, one UTF-8 character, or a terminal escape sequence. The program
+interprets those bytes. A pipe or redirected file gives `NotTerminal` without consuming
+input, so the caller can fall back to reading a line.
+
+A lone ESC waits up to 30 ms. ESC followed by `[` (CSI) or `O` (SS3) collects through
+the first final byte in 0x40–0x7e, with the same gap between bytes. At the 32-byte bound
+the call returns the prefix and leaves the rest in the input stream. A later `read_key`
+starts a new key, and a later `read` sees the same remaining bytes after the terminal's
+line discipline is restored.
+
+A competing prompt or active stdin reader gives `Busy`. End of input before a byte gives
+`Eof`, cancellation during the wait gives `Aborted`, and the deadline gives `TimedOut`.
+On Linux and macOS an unfinished prefix survives cancellation or timeout for the next key
+or stream read. `Other(code)` carries a host error.
+
+The host saves the terminal modes, turns off line input and echo, and keeps signal keys
+working. The saved modes are restored on return, cancellation, timeout, a trap or step
+limit, and before `host.end_by`. A held stop restores the modes and aborts the read while
+the signal remains available to `host.next_stop`. Ctrl-Z restores before suspension and
+the pending read resumes on continue. `SIGKILL` cannot be caught to restore terminal modes.
+
 ## Secret input
 
 ```
@@ -169,8 +196,7 @@ prompt, so a program parses `--help`, `--no-input` or `--token-file` before it d
 prompt.
 
 - **Policy first.** `uses` is a policy in canonical spelling, as for `secret.seal`. A
-  policy that does not parse is `Policy(Invalid)`, and so is one with `redact(<max>)`
-  whose `<max>` is below the 1024-byte line limit. The call then admits the charge below,
+  policy that does not parse is `Policy(Invalid)`. The call then admits the charge below,
   and a refusal is `Policy(Capacity(c))`, a value as for `seal`. Both are decided before
   the terminal is touched, have no host effect and pass no replay point.
 - **A terminal, checked live.** The provider asks the descriptor for its modes
