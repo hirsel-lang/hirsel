@@ -8192,3 +8192,230 @@ fn loaded_nan_run(
     }
     (take kept, vm.status)
 }
+
+@test
+fn wide_call_writes_the_enclosing_argument_payload() {
+    let src =
+        #|type Kind = Rule(u64) | Code(u64, u64, u64, u64)
+        #|
+        #|type Event = Start(Kind) | End(Kind)
+        #|
+        #|fn block_kind(i: u64) -> Kind {
+        #|    if (i & 7) == 0 { return block_kind(i ^ 1) }
+        #|    if (i & 7) == 1 { return Rule(i) }
+        #|    Code(i, i ^ 5, i ^ 10, i ^ 9)
+        #|}
+        #|
+        #|fn hash(sum: u64, event: Event) -> u64 {
+        #|    match event {
+        #|        Start(Rule(a)) => hash(sum, End(Rule(a ^ 1))),
+        #|        End(Rule(a)) => int.wrapping_mul(sum, 31) ^ a,
+        #|        Start(Code(a, b, c, d)) => int.wrapping_mul(sum ^ a ^ b, 31) ^ int.wrapping_mul(c, 7) ^ d,
+        #|        End(Code(d, a, b, c)) => int.wrapping_mul(sum ^ a ^ b, 31) ^ int.wrapping_mul(c, 7) ^ d,
+        #|    }
+        #|}
+        #|
+        #|pub fn main(argv: Args, out: Stdout) -> Result[(), Exit] waits {
+        #|    let mut sum = 0u64
+        #|    for i in 0u64 .. result.unwrap(int.parse(option.unwrap(args.get(argv, 0)))) {
+        #|        sum = hash(hash(sum, Start(block_kind(i))), End(block_kind(i ^ 3)))
+        #|    }
+        #|    stdout.write(out, "\(sum)\n") ?=> |_| Exit(status: 1)
+        #|    Ok(())
+        #|}
+        #|
+    let (m, _, bodies, _) = fc_lower(src, fc_trace())
+    let b = view bodies[wf_fn_index(m, "main")]
+    let mut forwarded = 0u64
+    for k in 0u64 .. list.len(b.insts) {
+        let ir.Call(call: c) = b.insts[k] else {
+            continue
+        }
+        let producer = b.calls[int.widen(c.id)]
+        if producer.callee != ir.Direct(0) {
+            continue
+        }
+        // Only the consumer's address formation separates the two calls.
+        let ir.Call(call: next) = b.insts[k + 2] else {
+            fail(graph.print(b))
+        }
+        let consumer = b.calls[int.widen(next.id)]
+        assert(consumer.callee == ir.Direct(1))
+        assert(first_argument_slot(b, producer) + 1 == first_argument_slot(b, consumer))
+        forwarded += 1
+    }
+    assert(forwarded == 2)
+    wf_verify_direct(b)
+}
+
+fn first_argument_slot(b: ir.Body, call: ir.CallRow) -> u32 {
+    let ir.ByAddress(a) = b.args[int.widen(call.args.start)] else {
+        fail("expected an address")
+    }
+    let row = b.addresses[int.widen(a.id)]
+    let ir.SlotBase(s) = row.base else {
+        fail("expected a frame slot")
+    }
+    assert(row.steps.len == 0)
+    s.id
+}
+
+// Slots 6..3 hold the tag and three payload words. Slots 2..0 stage the
+// call's result. The consumer takes the enclosing argument through field zero.
+fn enclosing_argument_copy() -> String {
+    let text = swap(wf_slot_copy(), "values 4", "values 5")
+    let rows = swap(text, "addr a7 = s9", "addr a7 = s6\naddr a8 = v4 field 0")
+    swap(rows, "  drop a7", "  v4 = locate a7\n  address a8\n  call f2 (&a8)")
+}
+
+@test
+fn enclosing_argument_keeps_aliases_and_intervening_drops_visible() {
+    let text = enclosing_argument_copy()
+    let mut ok = rv_finish(load(text))
+    fc_try(mut ok, 3, [(0, 3), (3, 4)], lower.Applied, "")
+    assert(first_argument_slot(ok, ok.calls[0]) + 1 == 3)
+    wf_verify_direct(ok)
+    let extra = swap(text, "b0(v0):", "addr a9 = s6\nb0(v0):\n  address a9")
+    let mut alias = rv_finish(load(swap(extra, "(&a0)", "(&a0, &a9)")))
+    fc_try(
+        mut alias,
+        3,
+        [(0, 3), (3, 4)],
+        lower.Missed(lower.SlotOverlap),
+        "slot_aliased_by_call_arg",
+    )
+    let located = swap(extra, "values 5", "values 6")
+    let mut lent = rv_finish(load(swap(
+        located,
+        "call f0 (&a0)",
+        "v5 = locate a9\n  call f0 (&a0, v5)",
+    )))
+    fc_try(mut lent, 3, [(0, 3), (3, 4)], lower.Missed(lower.SlotOverlap), "slot_located_alias")
+    let observed = swap(located, "a9 = s6", "a9 = s5")
+    let read = swap(observed, "  address a4", "  v5 = read a9\n  address a4")
+    let mut live = rv_finish(load(swap(read, "  return\n", "  return v5\n")))
+    fc_try(
+        mut live,
+        3,
+        [(0, 3), (3, 4)],
+        lower.Missed(lower.ClobberedDestination),
+        "clobbered_destination",
+    )
+    for (slot, operation) in [("s6", "drop a9"), ("s5", "store a9, v0")] {
+        let target = swap(extra, "a9 = s6", "a9 = \(slot)")
+        let mut changed = rv_finish(load(swap(
+            target,
+            "  address a4", "  \(operation)\n  address a4",
+        )))
+        fc_try(
+            mut changed,
+            3,
+            [(0, 3), (3, 4)],
+            lower.Missed(lower.ClobberedDestination),
+            "clobbered_destination",
+        )
+    }
+}
+
+@test
+fn partial_result_on_raise_preserves_the_old_payload() {
+    let callee = rv_finish(load(
+        #|graph v1
+        #|values 2
+        #|addr a0 = v0 field 0
+        #|b0(v0):
+        #|  v1 = const 99
+        #|  address a0
+        #|  store a0, v1
+        #|  raise bounds
+        #|
+        ,
+    ))
+    let text = swap(enclosing_argument_copy(), "values 5", "values 6")
+    let rows = swap(
+        text,
+        "b0(v0):",
+        "addr a9 = s5\naddr a10 = s5\nb0(v0):\n  address a9\n  store a9, v0",
+    )
+    let normal = swap(rows, "  return\n", "  return v0\n")
+    let mut b = rv_finish(load(swap(
+        normal,
+        "  propagate",
+        "  address a10\n  v5 = read a10\n  return v5",
+    )))
+    fc_try(
+        mut b,
+        3,
+        [(0, 3), (3, 4)],
+        lower.Missed(lower.UnsafeFailurePath),
+        "fail_path_observes_dst",
+    )
+    wf_verify_direct(b)
+    let mut vm = rn_vm()
+    assert(rn_body(mut vm, [callee, b], 1, [10]) == Some([10]))
+    let cleanup = swap(normal, "  propagate", "  address a10\n  drop a10\n  propagate")
+    let mut released = rv_finish(load(cleanup))
+    fc_try(
+        mut released,
+        3,
+        [(0, 3), (3, 4)],
+        lower.Missed(lower.UnsafeFailurePath),
+        "fail_path_observes_dst",
+    )
+}
+
+// The Markdown walker evaluates another argument after constructing each
+// event, and a scoped callback consumes the event.
+@test
+fn markdown_block_events_keep_both_payloads_in_place() {
+    let src =
+        #|type Kind = Rule | Code(u64, u64, u64, u64)
+        #|type Event = Start(Kind) | End(Kind)
+        #|type Span { start: u64, end: u64 }
+        #|fn block_kind(id: u64) -> Kind {
+        #|    if id == 0 { return block_kind(1) }
+        #|    if id == 1 { return Rule }
+        #|    Code(id, id + 1, id + 2, id + 3)
+        #|}
+        #|fn block_span(id: u64) -> Span {
+        #|    Span(start: id, end: id + 1)
+        #|}
+        #|fn walk(text: Bytes, id: u64, visit: scoped fn(Bytes, Event, Span)) {
+        #|    visit(text, Start(block_kind(id)), block_span(id))
+        #|    visit(text, End(block_kind(id)), block_span(id))
+        #|}
+        #|fn main() -> i64 {
+        #|    let mut n = 0u64
+        #|    walk(b"a", 7, scoped fn(_: Bytes, event: Event, span: Span) {
+        #|        n += match event {
+        #|            Start(Code(a, _, _, _)) => a + span.start,
+        #|            End(Code(_, _, _, d)) => d + span.end,
+        #|            Start(Rule) | End(Rule) => 0u64,
+        #|        }
+        #|    })
+        #|    int.narrow(n)
+        #|}
+        #|
+    let (m, c, bodies, _) = fc_lower(src, fc_trace())
+    let b = view bodies[wf_fn_index(m, "walk")]
+    let mut placed = 0u64
+    for k in 0u64 .. list.len(b.insts) {
+        let ir.Call(call: c) = b.insts[k] else {
+            continue
+        }
+        let call = b.calls[int.widen(c.id)]
+        if call.callee != ir.Direct(0) {
+            continue
+        }
+        let ir.Store(address: tag, ..) = b.insts[k - 2] else {
+            fail(graph.print(b))
+        }
+        let ir.SlotBase(slot) = b.addresses[int.widen(tag.id)].base else {
+            fail(graph.print(b))
+        }
+        assert(first_argument_slot(b, call) + 1 == slot.id, graph.print(b))
+        placed += 1
+    }
+    assert(placed == 2)
+    assert(rn_start(c, bodies).result == Some([32]))
+}

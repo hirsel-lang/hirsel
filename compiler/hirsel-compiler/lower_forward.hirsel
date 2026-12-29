@@ -86,6 +86,7 @@ type BodyInfo {
     slot_low: List[u64],
     derived: List[ForwardSpan],
     located: List[ForwardSpan],
+    locate_inst: List[u64],
     max_located_slot: u64,
     // The addresses only a locate that nothing reads names. They reach no memory.
     unread: List[bool]
@@ -598,6 +599,7 @@ fn analyze(b: ir.Body, out: u32, groups: List[(u32, u32)]) -> BodyInfo {
         slot_low: [],
         derived: [],
         located: [],
+        locate_inst: [],
         max_located_slot: 0,
         unread: ir.empty_list(),
     )
@@ -622,7 +624,7 @@ fn analyze(b: ir.Body, out: u32, groups: List[(u32, u32)]) -> BodyInfo {
         }
     }
     let mut derived: List[(ir.AddressId, ForwardSpan)] = []
-    let mut located: List[(ir.AddressId, ForwardSpan)] = []
+    let mut located: List[(ir.AddressId, ForwardSpan, u64)] = []
     let mut named: List[(ir.AddressId, ir.ValueId)] = []
     let mut out_edge_params: List[u64] = []
     for t in 0u64 .. nb {
@@ -689,7 +691,7 @@ fn analyze(b: ir.Body, out: u32, groups: List[(u32, u32)]) -> BodyInfo {
                     count_addr_use(b, mut info, a, out, false)
                     ir.push(mut named, (a, v))
                     if let Some(span) = forward_span(b, info.slot_low, a, false) {
-                        ir.push(mut located, (a, span))
+                        ir.push(mut located, (a, span, k))
                         info.max_located_slot = more(info.max_located_slot, span.hi)
                     }
                 }
@@ -783,9 +785,10 @@ fn analyze(b: ir.Body, out: u32, groups: List[(u32, u32)]) -> BodyInfo {
             ir.push(mut info.derived, span)
         }
     }
-    for (a, span) in located {
+    for (a, span, k) in located {
         if !info.unread[int.widen(a.id)] {
             ir.push(mut info.located, span)
+            ir.push(mut info.locate_inst, k)
         }
     }
     info
@@ -862,6 +865,81 @@ fn forward_intersects(spans: List[ForwardSpan], lo: u64, hi: u64) -> bool {
         }
     }
     false
+}
+
+// A wide argument can be built as a tag followed by a call's result. Its
+// sole address may be passed to the next call or read back word by word
+// for a scoped callback. In both cases the pointer dies where it is formed.
+// Keep the full spans for temporary removal, drops and the failure walk.
+fn payload_consumer(b: ir.Body, info: BodyInfo, block: u64, start: u64, lo: u64, hi: u64) -> bool {
+    if b.packed.len != 0
+        || !list.is_empty(b.slot_words)
+        || hi + 1 >= list.len(info.slot_low)
+        || info.slot_low[hi + 1] != lo {
+        return false
+    }
+    let mut at = NO_INDEX
+    for i in 0u64 .. list.len(info.located) {
+        let span = info.located[i]
+        if span.lo <= hi && lo <= span.hi {
+            if at != NO_INDEX {
+                return false
+            }
+            at = info.locate_inst[i]
+        }
+    }
+    if at == NO_INDEX {
+        return false
+    }
+    let ir.Locate(result: v, address: a) = b.insts[at] else {
+        return false
+    }
+    if addr_slot(b, a) != Some(ir.narrow(hi + 1))
+        || info.addr_defs[int.widen(a.id)] != 1
+        || info.addr_uses[int.widen(a.id)] != 1 {
+        return false
+    }
+    let stop = ir.end(b.blocks[info.inst_block[at]].insts)
+    let uses = info.val_uses[ir.value_name(v)]
+    if uses == 0 || uses > hi + 2 - lo || at + 2 * uses >= stop {
+        return false
+    }
+    // A read-only expansion can follow evaluation of other arguments in
+    // another block. Each read is adjacent, so the existing touch checks
+    // on Locate also cover every read, including on an unwind path.
+    for field in 0u64 .. uses {
+        let k = at + 1 + 2 * field
+        let ir.Place(address: arg, fail: None) = b.insts[k] else {
+            return false
+        }
+        if addr_out_field(b, arg, v.id) != Some(ir.narrow(field))
+            || info.addr_defs[int.widen(arg.id)] != 1
+            || info.addr_uses[int.widen(arg.id)] != 1 {
+            return false
+        }
+        if let ir.Read(address: src, ..) = b.insts[k + 1] && src == arg {
+            continue
+        }
+        // A by-address argument is allowed only after the entire result
+        // has been stored, in that same block.
+        if uses != 1 || info.inst_block[at] != block || at < start {
+            return false
+        }
+        let ir.Call(call: c) = b.insts[k + 1] else {
+            return false
+        }
+        let call = b.calls[int.widen(c.id)]
+        let ir.Direct(..) = call.callee else {
+            return false
+        }
+        for i in int.widen(call.args.start) .. ir.end(call.args) {
+            if b.args[i] == ir.ByAddress(arg) {
+                return true
+            }
+        }
+        return false
+    }
+    true
 }
 
 // Removing slots between a base and its field would change the field offset.
@@ -2381,6 +2459,10 @@ fn try_candidate(
     }
     let tmp_hi: u64 = int.widen(base_slot)
     let tmp_lo = tmp_hi + 1 - n
+    let mut st_max = 0u64
+    for st in store_insts {
+        st_max = more(st_max, st)
+    }
     match dst {
         DstOut(offset: offset) => {
             if !info.out_ok || info.out_escaped {
@@ -2392,12 +2474,6 @@ fn try_candidate(
                 }
                 if ret_vals.len != 0 {
                     return refuse_forward(mut log, Some(ObservedOutput), "out_not_void_return")
-                }
-                let mut st_max = 0u64
-                for j in 0u64 .. n {
-                    if store_insts[j] > st_max {
-                        st_max = store_insts[j]
-                    }
                 }
                 for m in st_max + 1 .. ir.end(b.blocks[cur_blk].insts) {
                     if ir.fail_of(b, b.insts[m]) != None {
@@ -2457,7 +2533,8 @@ fn try_candidate(
             if !(dst_hi < tmp_lo || tmp_hi < dst_lo) {
                 return refuse_forward(mut log, Some(SlotOverlap), "slot_overlaps_tmp")
             }
-            if forward_intersects(info.located, dst_lo, dst_hi) {
+            if forward_intersects(info.located, dst_lo, dst_hi)
+                && !payload_consumer(b, info, cur_blk, st_max + 1, dst_lo, dst_hi) {
                 return refuse_forward(mut log, Some(SlotOverlap), "slot_located_alias")
             }
             let arg_start: u64 = int.widen(row.args.start)
@@ -2502,12 +2579,6 @@ fn try_candidate(
             return refuse_forward(mut log, Some(UnsafeFailurePath), "store_does_not_postdom")
         }
         ir.push(mut walk_blks, cur_blk)
-    }
-    let mut st_max = 0u64
-    for j in 0u64 .. list.len(store_insts) {
-        if store_insts[j] > st_max {
-            st_max = store_insts[j]
-        }
     }
     for bi in 0u64 .. list.len(walk_blks) {
         let ub = walk_blks[bi]
