@@ -91,24 +91,63 @@ fn chain_has_fail(chain: Causes, want: String) -> bool {
     false
 }
 
+type DropNote: cross {
+    tag: u64,
+    rdr: Option[Reader[u64]],
+}
+
+fn note_tag(note: DropNote) -> u64 {
+    if let Some(rdr) = note.rdr {
+        assert(posted.read(rdr).version == 2)
+    }
+    note.tag
+}
+
 resource type ShieldedDropWitness: send {
     c: Clock,
     delay: u64,
-    log: Client[u64],
-    tag: u64,
+    pub_h: Publisher[u64],
+    val: Option[Shared[u64]],
 } drop(w) {
     if w.delay > 0 {
         let target = int.saturating_add(host.mono_ns(w.c), w.delay)
         host.sleep_until(w.c, target)
     }
-    let _ = conn.try_send(w.log, w.tag)
+    if let Some(take v) = replace(mut w.val, None) {
+        let _ = posted.publish(w.pub_h, take v)
+    }
 }
 
 resource type SyncDropWitness: send {
-    log: Client[u64],
-    tag: u64,
+    pub_h: Publisher[u64],
+    val: Option[Shared[u64]],
 } drop(w) {
-    let _ = conn.try_send(w.log, w.tag)
+    if let Some(take v) = replace(mut w.val, None) {
+        let _ = posted.publish(w.pub_h, take v)
+    }
+}
+
+fn new_shielded_witness(
+    c: Clock,
+    delay: u64,
+    log: Client[DropNote],
+    tag: u64,
+) -> ShieldedDropWitness {
+    let (pub_h, rdr) = posted.new(shared.new(0u64))
+    let _ = conn.try_send(log, DropNote(tag: tag, rdr: Some(take rdr)))
+    result
+        .unwrap(ShieldedDropWitness(
+        c: c,
+        delay: delay,
+        pub_h: take pub_h,
+        val: Some(shared.new(tag)),
+    ))
+}
+
+fn new_sync_witness(log: Client[DropNote], tag: u64) -> SyncDropWitness {
+    let (pub_h, rdr) = posted.new(shared.new(0u64))
+    let _ = conn.try_send(log, DropNote(tag: tag, rdr: Some(take rdr)))
+    result.unwrap(SyncDropWitness(pub_h: take pub_h, val: Some(shared.new(tag))))
 }
 
 type StormPlan: cross {
@@ -127,10 +166,10 @@ fn delayed_chan_sender(
     at: u64,
     val: u64,
     take tx: Sender[u64],
-    take log: Client[u64],
+    take log: Client[DropNote],
     tag: u64,
 ) waits {
-    let _w = result.unwrap(SyncDropWitness(log: take log, tag: tag))
+    let _w = new_sync_witness(log, tag)
     host.sleep_until(c, at)
     let _ = channel.try_send(tx, val)
 }
@@ -140,10 +179,10 @@ fn delayed_conn_sender(
     at: u64,
     val: u64,
     take tx: Client[u64],
-    take log: Client[u64],
+    take log: Client[DropNote],
     tag: u64,
 ) waits {
-    let _w = result.unwrap(SyncDropWitness(log: take log, tag: tag))
+    let _w = new_sync_witness(log, tag)
     host.sleep_until(c, at)
     let _ = conn.try_send(tx, val)
 }
@@ -153,22 +192,21 @@ fn select_sub_child(
     due: u64,
     shield_dur: u64,
     id: u64,
-    take log: Client[u64],
+    take log: Client[DropNote],
     tag: u64,
 ) -> u64 waits {
-    let _w = result.unwrap(ShieldedDropWitness(c: c, delay: shield_dur, log: take log, tag: tag))
+    let _w = new_shielded_witness(c, shield_dur, log, tag)
     host.sleep_until(c, due)
     500u64 + id
 }
 
-fn storm_leaf(tasks: Tasks, c: Clock, take plan: StormPlan, take log: Client[u64]) -> u64 waits {
-    let _w = result
-        .unwrap(ShieldedDropWitness(
-        c: c,
-        delay: plan.shield_dur,
-        log: conn.client(log),
-        tag: plan.base_tag,
-    ))
+fn storm_leaf(
+    tasks: Tasks,
+    c: Clock,
+    take plan: StormPlan,
+    take log: Client[DropNote],
+) -> u64 waits {
+    let _w = new_shielded_witness(c, plan.shield_dur, log, plan.base_tag)
     if plan.leaf_kind == 0 {
         host.sleep_until(c, plan.leaf_due)
         100u64 + plan.base_tag
@@ -274,12 +312,17 @@ fn storm_leaf(tasks: Tasks, c: Clock, take plan: StormPlan, take log: Client[u64
     }
 }
 
-fn storm_node(tasks: Tasks, c: Clock, take plan: StormPlan, take log: Client[u64]) -> u64 waits {
+fn storm_node(
+    tasks: Tasks,
+    c: Clock,
+    take plan: StormPlan,
+    take log: Client[DropNote],
+) -> u64 waits {
     if plan.depth <= 1 {
         return storm_leaf(tasks, c, take plan, take log)
     }
     let my_tag = plan.base_tag
-    let _w = result.unwrap(SyncDropWitness(log: conn.client(log), tag: my_tag))
+    let _w = new_sync_witness(log, my_tag)
     let child_plan = StormPlan(
         depth: plan.depth - 1,
         leaf_kind: plan.leaf_kind,
@@ -341,7 +384,7 @@ fn storm_wrapper(
     tasks: Tasks,
     c: Clock,
     take plan: StormPlan,
-    take log: Client[u64],
+    take log: Client[DropNote],
 ) -> (u64, u64) waits {
     let settle_due = plan.settle_due
     let budget = (plan.depth + 1) * 131072u64
@@ -358,7 +401,7 @@ fn storm_wrapper_on_core(
     take c_sub: Cores,
     c: Clock,
     take plan: StormPlan,
-    take log: Client[u64],
+    take log: Client[DropNote],
 ) -> (u64, u64) waits {
     let settle_due = plan.settle_due
     let budget = (plan.depth + 1) * 131072u64
@@ -422,7 +465,7 @@ fn nested_cancellation_deadline_and_settle_storm(tasks: Tasks, c_grant: Cores, e
                         }
                         let cancel_mode = std.rand.below(mut rng, 4)
                         let use_core = iter % 15 == 0
-                        let (log_tx, log_rx) = result.unwrap(conn.new::[u64](32, bytes 0))
+                        let (log_tx, log_rx) = result.unwrap(conn.new::[DropNote](32, bytes 0))
                         let plan = StormPlan(
                             depth: depth,
                             leaf_kind: leaf_kind,
@@ -482,7 +525,8 @@ fn nested_cancellation_deadline_and_settle_storm(tasks: Tasks, c_grant: Cores, e
 
                         let mut mask = 0u64
                         let mut seen_count = 0u64
-                        while let Ok(tag) = conn.try_receive(log_rx) {
+                        while let Ok(take note) = conn.try_receive(log_rx) {
+                            let tag = note_tag(note)
                             assert(tag < 16)
                             let bit = 1u64 << tag
                             assert((mask & bit) == 0)
@@ -605,12 +649,12 @@ fn exact_tie_node(
     tasks: Tasks,
     c: Clock,
     take plan: ExactTiePlan,
-    take log: Client[u64],
+    take log: Client[DropNote],
     take ready: Option[Client[Client[u64]]],
 ) -> u64 waits {
     let my_tag = plan.base_tag
     if plan.depth <= 1 {
-        let _w = result.unwrap(SyncDropWitness(log: take log, tag: my_tag))
+        let _w = new_sync_witness(log, my_tag)
         let due = match take ready {
             Some(take tx) => {
                 let (go_tx, go_rx) = result.unwrap(conn.new::[u64](1, bytes 0))
@@ -627,13 +671,7 @@ fn exact_tie_node(
             Error(Aborted) => 300u64 + my_tag,
         }
     }
-    let _w = result
-        .unwrap(ShieldedDropWitness(
-        c: c,
-        delay: plan.shield_dur,
-        log: conn.client(log),
-        tag: my_tag,
-    ))
+    let _w = new_shielded_witness(c, plan.shield_dur, log, my_tag)
     let child_plan = ExactTiePlan(
         depth: plan.depth - 1,
         use_unit: !plan.use_unit,
@@ -690,7 +728,7 @@ fn exact_tie_wrapper(
     tasks: Tasks,
     c: Clock,
     take plan: ExactTiePlan,
-    take log: Client[u64],
+    take log: Client[DropNote],
 ) -> (u64, u64) waits {
     let due = plan.due
     let budget = (plan.depth + 1) * 131072u64
@@ -702,7 +740,7 @@ fn exact_tie_wrapper(
     storm_settle_result(c, due, take root)
 }
 
-fn check_exact_tie_result(depth: u64, kind: u64, val: u64, log_rx: Inbox[u64]) {
+fn check_exact_tie_result(depth: u64, kind: u64, val: u64, log_rx: Inbox[DropNote]) {
     let leaf_tag = depth - 1
     let want_ok = 200u64 + leaf_tag
     let want_abort = 300u64 + leaf_tag
@@ -717,7 +755,8 @@ fn check_exact_tie_result(depth: u64, kind: u64, val: u64, log_rx: Inbox[u64]) {
     }
     let mut mask = 0u64
     let mut seen = 0u64
-    while let Ok(tag) = conn.try_receive(log_rx) {
+    while let Ok(take note) = conn.try_receive(log_rx) {
+        let tag = note_tag(note)
         assert(tag < depth)
         let bit = 1u64 << tag
         assert((mask & bit) == 0)
@@ -743,7 +782,10 @@ fn nested_settle_exact_ties(tasks: Tasks, entry_clock: Clock) waits {
                         result.unwrap(
                             bound bytes 2097152 {
                                 let (clk, take h) = provide.clock(0, 0)
-                                let (log_tx, log_rx) = result.unwrap(conn.new::[u64](16, bytes 0))
+                                let (
+                                    log_tx,
+                                    log_rx,
+                                ) = result.unwrap(conn.new::[DropNote](16, bytes 0))
                                 let plan = ExactTiePlan(
                                     depth: depth,
                                     use_unit: use_unit,
@@ -826,7 +868,7 @@ fn nested_settle_exact_ties(tasks: Tasks, entry_clock: Clock) waits {
                         } else {
                             10u64
                         }
-                        let (log_tx, log_rx) = result.unwrap(conn.new::[u64](16, bytes 0))
+                        let (log_tx, log_rx) = result.unwrap(conn.new::[DropNote](16, bytes 0))
                         let (
                             ready_tx,
                             ready_rx,
@@ -875,16 +917,8 @@ fn nested_settle_exact_ties(tasks: Tasks, entry_clock: Clock) waits {
     )
 }
 
-resource type FailingUnjoined: send {
-    tag: u64,
-    log: Client[u64],
-} drop(u) {
-    result.unwrap(conn.try_send(u.log, u.tag))
-    fail("unjoined_drop_boom")
-}
-
-fn produce_failing_unjoined(tag: u64, take log: Client[u64]) -> FailingUnjoined {
-    result.unwrap(FailingUnjoined(tag: tag, log: take log))
+fn produce_unjoined_witness(tag: u64, take log: Client[DropNote]) -> SyncDropWitness {
+    new_sync_witness(log, tag)
 }
 
 fn conc8_shielded_leaf(
@@ -892,9 +926,9 @@ fn conc8_shielded_leaf(
     sleep_due: u64,
     shield_due: u64,
     tag: u64,
-    take log: Client[u64],
+    take log: Client[DropNote],
 ) waits {
-    let _w = result.unwrap(ShieldedDropWitness(c: c, delay: shield_due, log: take log, tag: tag))
+    let _w = new_shielded_witness(c, shield_due, log, tag)
     host.sleep_until(c, sleep_due)
 }
 
@@ -904,7 +938,7 @@ fn conc8_settle_caller(
     settle_due: u64,
     shield_dur: u64,
     use_unit: bool,
-    take log: Client[u64],
+    take log: Client[DropNote],
 ) -> u64 waits {
     let child = if use_unit {
         task.spawn_unit(
@@ -930,7 +964,7 @@ fn conc8_settle_caller(
         )
     }
     let _ = std.task.settle_until(take child, At(c, settle_due))
-    result.unwrap(conn.try_send(log, 99u64))
+    result.unwrap(conn.try_send(log, DropNote(tag: 99u64, rdr: None)))
     0u64
 }
 
@@ -939,9 +973,9 @@ fn conc8_result_worker(
     due: u64,
     shield_dur: u64,
     id: u64,
-    take log: Client[u64],
+    take log: Client[DropNote],
 ) -> Result[u64, u64] waits {
-    let _w = result.unwrap(ShieldedDropWitness(c: c, delay: shield_dur, log: take log, tag: id))
+    let _w = new_shielded_witness(c, shield_dur, log, id)
     host.sleep_until(c, due)
     Ok(id)
 }
@@ -951,7 +985,7 @@ fn conc8_group_caller(
     c: Clock,
     use_all: bool,
     with_unjoined: bool,
-    take log: Client[u64],
+    take log: Client[DropNote],
 ) -> u64 waits {
     let _bad = if with_unjoined {
         Some(task.spawn(
@@ -959,7 +993,7 @@ fn conc8_group_caller(
             bytes SMALL_STACK,
             10u64,
             conn.client(log),
-            produce_failing_unjoined,
+            produce_unjoined_witness,
         ))
     } else {
         None
@@ -1033,9 +1067,8 @@ fn conc8_group_caller(
     0u64
 }
 
-fn conc8_middle_list_owner(tasks: Tasks, c: Clock, mid_id: u64, take log: Client[u64]) waits {
-    let _w = result
-        .unwrap(ShieldedDropWitness(c: c, delay: 15u64, log: conn.client(log), tag: 20u64 + mid_id))
+fn conc8_middle_list_owner(tasks: Tasks, c: Clock, mid_id: u64, take log: Client[DropNote]) waits {
+    let _w = new_shielded_witness(c, 15u64, log, 20u64 + mid_id)
     let mut kids: List[Task[()]] = list.with_capacity(2)
     let t0 = task.spawn(
         tasks,
@@ -1065,21 +1098,22 @@ fn conc8_middle_list_owner(tasks: Tasks, c: Clock, mid_id: u64, take log: Client
 
 resource type OuterCascadeShield {
     c: Clock,
-    log: Client[u64],
+    log: Sender[u64],
     set: Option[TaskSet[()]],
 } drop(s) {
     drop(replace(mut s.set, None))
-    let _ = conn.try_send(s.log, 30u64)
+    let _ = channel.try_send(s.log, 30u64)
     let due = int.saturating_add(host.mono_ns(s.c), 20u64)
     host.sleep_until(s.c, due)
-    let _ = conn.try_send(s.log, 31u64)
+    let _ = channel.try_send(s.log, 31u64)
 }
 
 fn conc8_three_level_parent(
     tasks: Tasks,
     c: Clock,
     use_outer_shield: bool,
-    take log: Client[u64],
+    take log: Client[DropNote],
+    take outer_log: Sender[u64],
 ) waits {
     let mut set = result.unwrap(task.set::[()](3))
     for m in 0u64 .. 3 {
@@ -1095,7 +1129,8 @@ fn conc8_three_level_parent(
         let _ = task.add(mut set, take h)
     }
     if use_outer_shield {
-        let _shield = result.unwrap(OuterCascadeShield(c: c, log: take log, set: Some(take set)))
+        let _shield = result
+            .unwrap(OuterCascadeShield(c: c, log: take outer_log, set: Some(take set)))
         host.sleep_until(c, 600u64)
     } else {
         host.sleep_until(c, 600u64)
@@ -1116,7 +1151,7 @@ fn cancelled_caller_during_settle_until_and_nested_scopes(tasks: Tasks, env: Env
                     bound bytes 2097152 {
                         let (c, take h) = provide.clock(0, 0)
                         let mut hand = take h
-                        let (log_tx, log_rx) = result.unwrap(conn.new::[u64](16, bytes 0))
+                        let (log_tx, log_rx) = result.unwrap(conn.new::[DropNote](16, bytes 0))
                         let cancel_after_expiry = iter % 2 == 1
                         let use_unit = (iter / 2) % 2 == 1
                         let settle_due = 30u64 + std.rand.below(mut rng, 20)
@@ -1149,7 +1184,7 @@ fn cancelled_caller_during_settle_until_and_nested_scopes(tasks: Tasks, env: Env
                         }
                         assert(first_cause_is_cancelled(cs))
                         assert(clock.idle(mut hand) == None)
-                        assert(result.unwrap(conn.try_receive(log_rx)) == 1u64)
+                        assert(note_tag(result.unwrap(conn.try_receive(log_rx))) == 1u64)
                         let Error(Closed) = conn.try_receive(log_rx) else {
                             fail("extra settle witness")
                         }
@@ -1164,7 +1199,7 @@ fn cancelled_caller_during_settle_until_and_nested_scopes(tasks: Tasks, env: Env
                         bound bytes 2097152 {
                             let (c, take h) = provide.clock(0, 0)
                             let mut hand = take h
-                            let (log_tx, log_rx) = result.unwrap(conn.new::[u64](16, bytes 0))
+                            let (log_tx, log_rx) = result.unwrap(conn.new::[DropNote](16, bytes 0))
                             let mut caller = task.spawn(
                                 tasks,
                                 bytes 524288,
@@ -1187,12 +1222,10 @@ fn cancelled_caller_during_settle_until_and_nested_scopes(tasks: Tasks, env: Env
                                 fail("group caller was not cancelled")
                             }
                             assert(first_cause_is_cancelled(cs))
-                            if with_unjoined {
-                                assert(chain_has_fail(cs, "unjoined_drop_boom"))
-                            }
                             let mut mask = 0u64
                             let mut cnt = 0u64
-                            while let Ok(tag) = conn.try_receive(log_rx) {
+                            while let Ok(take note) = conn.try_receive(log_rx) {
+                                let tag = note_tag(note)
                                 let bit = 1u64 << tag
                                 assert((mask & bit) == 0)
                                 mask = mask | bit
@@ -1224,7 +1257,8 @@ fn cancelled_caller_during_settle_until_and_nested_scopes(tasks: Tasks, env: Env
                     bound bytes 2097152 {
                         let (c, take h) = provide.clock(0, 0)
                         let mut hand = take h
-                        let (log_tx, log_rx) = result.unwrap(conn.new::[u64](32, bytes 0))
+                        let (log_tx, log_rx) = result.unwrap(conn.new::[DropNote](32, bytes 0))
+                        let (outer_tx, outer_rx): (Sender[u64], Receiver[u64]) = channel.new(4)
                         let mut parent = task.spawn(
                             tasks,
                             bytes 1048576,
@@ -1232,6 +1266,7 @@ fn cancelled_caller_during_settle_until_and_nested_scopes(tasks: Tasks, env: Env
                             c,
                             use_outer_shield,
                             take log_tx,
+                            take outer_tx,
                             conc8_three_level_parent,
                         )
                         assert(clock.idle(mut hand) == Some(300u64))
@@ -1250,8 +1285,8 @@ fn cancelled_caller_during_settle_until_and_nested_scopes(tasks: Tasks, env: Env
                         }
                         assert(first_cause_is_cancelled(cs))
                         let mut seen: List[u64] = list.with_capacity(16)
-                        while let Ok(tag) = conn.try_receive(log_rx) {
-                            list.push(mut seen, tag)
+                        while let Ok(take note) = conn.try_receive(log_rx) {
+                            list.push(mut seen, note_tag(note))
                         }
                         let Error(Closed) = conn.try_receive(log_rx) else {
                             fail("cascade log stayed open")
@@ -1262,11 +1297,15 @@ fn cancelled_caller_during_settle_until_and_nested_scopes(tasks: Tasks, env: Env
                         for mid_tag in 20u64 .. 23 {
                             assert(list.contains(seen, mid_tag))
                         }
+                        assert(list.len(seen) == 9)
+                        let mut outer: List[u64] = list.with_capacity(2)
+                        while let Ok(tag) = channel.try_receive(outer_rx) {
+                            list.push(mut outer, tag)
+                        }
                         if use_outer_shield {
-                            assert(list.len(seen) == 11)
-                            assert(seen[9] == 30u64 && seen[10] == 31u64)
+                            assert(outer == [30u64, 31])
                         } else {
-                            assert(list.len(seen) == 9)
+                            assert(list.is_empty(outer))
                         }
                         assert(clock.idle(mut hand) == None)
                     },

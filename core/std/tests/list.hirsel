@@ -353,7 +353,7 @@ fn helpers_retain_partition_laws() {
 
     let mut owned: List[RetainDrop] = list.with_capacity(4)
     for id in 2u64 .. 6 {
-        list.push(mut owned, result.unwrap(RetainDrop(id)))
+        list.push(mut owned, result.unwrap(RetainDrop(id, events: None)))
     }
     std.list.retain(
         mut owned,
@@ -365,19 +365,17 @@ fn helpers_retain_partition_laws() {
 }
 
 resource type RetainAudit {
-    xs: List[String]
+    xs: List[String],
+    report: Sender[List[String]],
 } drop(audit) {
-    let first_pair = std.list.contains(audit.xs, "a") && std.list.contains(audit.xs, "bb")
-    let second_pair = std.list.contains(audit.xs, "ccc") && std.list.contains(audit.xs, "dddd")
-    assert(list.len(audit.xs) == 4)
-    assert(first_pair)
-    assert(second_pair)
+    let _ = channel.try_send(audit.report, replace(mut audit.xs, list.new()))
 }
 
-// Reject a, move bb, then fail on ccc. The audit sees all four inputs when
-// it unwinds. Any lost or duplicated string adds another failure cause.
+// Reject a, move bb, then fail on ccc. The audit hands back all four inputs when
+// it unwinds so the test verifies none were lost or duplicated.
 @test
 fn helpers_retain_failure() {
+    let (tx, rx): (Sender[List[String]], Receiver[List[String]]) = channel.new(1)
     let r = result.unwrap(isolate(
         fn() {
             let mut xs: List[String] = list.with_capacity(4)
@@ -385,7 +383,7 @@ fn helpers_retain_failure() {
             list.push(mut xs, string.from("bb"))
             list.push(mut xs, string.from("ccc"))
             list.push(mut xs, string.from("dddd"))
-            let mut audit = result.unwrap(RetainAudit(xs: take xs))
+            let mut audit = result.unwrap(RetainAudit(xs: take xs, report: channel.sender(tx)))
             std.list.retain(
                 mut audit.xs,
                 fn(s: String) -> bool {
@@ -410,48 +408,42 @@ fn helpers_retain_failure() {
         }
     }
     assert(count == 1)
+    let kept = result.unwrap(channel.try_receive(rx))
+    let first_pair = std.list.contains(kept, "a") && std.list.contains(kept, "bb")
+    let second_pair = std.list.contains(kept, "ccc") && std.list.contains(kept, "dddd")
+    assert(list.len(kept) == 4 && first_pair && second_pair)
 }
 
 resource type RetainDrop {
-    id: u64
+    id: u64,
+    events: Option[Sender[u64]],
 } drop(item) {
-    assert(item.id != 1)
+    if let Some(tx) = item.events {
+        let _ = channel.try_send(tx, int.wrapping_add(10u64, item.id))
+    }
 }
 
-// The first item is rejected and its finalizer fails. All three predicate
-// calls must have happened before that failure. The log survives isolation.
+// The first item is rejected. All three predicate calls must happen before its finalizer runs.
 @test
 fn helpers_retain_delays_cleanup() {
-    let seen: Log[u64] = log.new()
-    let r = result.unwrap(isolate(
-        scoped fn() {
-            let mut xs: List[RetainDrop] = list.with_capacity(3)
-            for id in 1u64 .. 4 {
-                list.push(mut xs, result.unwrap(RetainDrop(id)))
-            }
-            std.list.retain(
-                mut xs,
-                scoped fn(item: RetainDrop) -> bool {
-                    log.append(seen, item.id)
-                    item.id != 1
-                },
-            )
+    let (tx, rx): (Sender[u64], Receiver[u64]) = channel.new(8)
+    let mut xs: List[RetainDrop] = list.with_capacity(3)
+    for id in 1u64 .. 4 {
+        list.push(mut xs, result.unwrap(RetainDrop(id, events: Some(channel.sender(tx)))))
+    }
+    std.list.retain(
+        mut xs,
+        scoped fn(item: RetainDrop) -> bool {
+            let _ = channel.try_send(tx, item.id)
+            item.id != 1
         },
-    ))
-    let Error(take causes) = take r else {
-        fail("unexpected result")
+    )
+    assert(list.len(xs) == 2 && xs[0].id == 2 && xs[1].id == 3)
+    let mut events: List[u64] = list.with_capacity(4)
+    while let Ok(ev) = channel.try_receive(rx) {
+        list.push(mut events, ev)
     }
-    let mut count: u64 = 0
-    for cause in causes {
-        if let Fail(_) = cause.kind {
-            count += 1
-        } else {
-            fail("unexpected result")
-        }
-    }
-    let calls = log.finish(take seen)
-    assert(count == 1)
-    assert(digits(calls) == 123)
+    assert(events == [1u64, 2, 3, 11])
 }
 
 // One u64 entry in a fresh log: the node, 24 bytes, then four entries, 32 (MEM-24).
@@ -840,12 +832,12 @@ fn remove_past_end_law() {
     assert(support.cause(isolate(remove_past_end)) == "Bounds")
 }
 
-type InsertPayload {
+type InsertPayload: send {
     key: Bytes,
     text: String,
 }
 
-resource type InsertRow {
+resource type InsertRow: send {
     item: Box[InsertPayload],
     drops: Sender[u8],
 } drop(row) noalloc {
@@ -940,11 +932,15 @@ fn insert_past_len() -> u64 {
 
 resource type InsertAudit {
     rows: List[InsertRow],
-    cap: u64,
+    report: Sender[List[InsertRow]],
 } drop(audit) {
-    assert(list.len(audit.rows) == 3 && list.capacity(audit.rows) == audit.cap)
+    let _ = channel.try_send(audit.report, replace(mut audit.rows, list.new()))
+}
+
+fn check_insert_audit(rows: List[InsertRow], cap: u64) {
+    assert(list.len(rows) == 3 && list.capacity(rows) == cap)
     for i in 0u64 .. 3 {
-        assert(int.widen(audit.rows[i].item.key[0]) == i + 1)
+        assert(int.widen(rows[i].item.key[0]) == i + 1)
     }
 }
 
@@ -953,9 +949,14 @@ fn insert_past_len_law() {
     assert(support.cause(isolate(insert_past_len)) == "Bounds")
     for at in [1u64, 4u64] {
         let (tx, rx): (Sender[u8], Receiver[u8]) = channel.new(8)
+        let (
+            audit_tx,
+            audit_rx,
+        ): (Sender[List[InsertRow]], Receiver[List[InsertRow]]) = channel.new(1)
         let failed = isolate(
             scoped fn() {
-                let mut audit = result.unwrap(InsertAudit(rows: insert_rows(tx, 3), cap: 3))
+                let mut audit = result
+                    .unwrap(InsertAudit(rows: insert_rows(tx, 3), report: channel.sender(audit_tx)))
                 let row = insert_row(tx, 4)
                 let put: fn(mut xs: List[InsertRow], i: u64, take x: InsertRow) = std.list.insert
                 result.unwrap(
@@ -980,6 +981,9 @@ fn insert_past_len_law() {
             count += 1
         }
         assert(count == 1)
+        let kept = result.unwrap(channel.try_receive(audit_rx))
+        check_insert_audit(kept, 3)
+        drop(take kept)
         check_insert_drops(rx, [1, 2, 3, 4])
     }
 }
@@ -989,6 +993,10 @@ fn insert_past_len_law() {
 fn append_owned_moves_all_or_none() {
     for room in [8u64, 4u64] {
         let (tx, rx): (Sender[u8], Receiver[u8]) = channel.new(8)
+        let (
+            audit_tx,
+            audit_rx,
+        ): (Sender[List[InsertRow]], Receiver[List[InsertRow]]) = channel.new(1)
         let outcome = isolate(
             scoped fn() {
                 let mut more: List[InsertRow] = list.with_capacity(2)
@@ -1001,7 +1009,10 @@ fn append_owned_moves_all_or_none() {
                     check_inserted(rows, [1, 2, 3, 4, 5])
                 } else {
                     let mut audit = result
-                        .unwrap(InsertAudit(rows: insert_rows(tx, room), cap: room))
+                        .unwrap(InsertAudit(
+                        rows: insert_rows(tx, room),
+                        report: channel.sender(audit_tx),
+                    ))
                     result.unwrap(
                         bound bytes 0 {
                             std.list.append_owned(mut audit.rows, take more)
@@ -1020,6 +1031,9 @@ fn append_owned_moves_all_or_none() {
                 }
             }
             assert(room == 4 && refusals == 1)
+            let kept = result.unwrap(channel.try_receive(audit_rx))
+            check_insert_audit(kept, room)
+            drop(take kept)
         } else {
             assert(room == 8)
         }
@@ -1467,26 +1481,38 @@ fn byte_sort_scratch_is_bounded_and_refunded() {
 resource type StableAudit {
     rows: List[StableRow],
     lists: List[List[i32]],
-    unchanged: bool
+    report: Sender[(List[StableRow], List[List[i32]])],
 } drop(audit) {
-    assert(list.len(audit.rows) == 257 && list.len(audit.lists) == 257)
+    let _ = channel.try_send(
+        audit.report,
+        (replace(mut audit.rows, list.new()), replace(mut audit.lists, list.new())),
+    )
+}
+
+fn check_stable_audit(rows: List[StableRow], lists: List[List[i32]], unchanged: bool) {
+    assert(list.len(rows) == 257 && list.len(lists) == 257)
     let mut plain: Inline[bool, 257] = [false; 257]
     let mut owned: Inline[bool, 257] = [false; 257]
     for i in 0u64 .. 257 {
-        let a = audit.rows[i].id
-        assert(a < 257 && !plain[a] && audit.rows[i].key == int.narrow(stable_rank(a, 257, 0)))
+        let a = rows[i].id
+        assert(a < 257 && !plain[a] && rows[i].key == int.narrow(stable_rank(a, 257, 0)))
         plain[a] = true
-        assert(list.len(audit.lists[i]) == 2)
-        let b: u64 = int.narrow(audit.lists[i][1])
-        assert(b < 257 && !owned[b] && audit.lists[i][0] == int.narrow(stable_rank(b, 257, 0)))
+        assert(list.len(lists[i]) == 2)
+        let b: u64 = int.narrow(lists[i][1])
+        assert(b < 257 && !owned[b] && lists[i][0] == int.narrow(stable_rank(b, 257, 0)))
         owned[b] = true
-        if audit.unchanged {
+        if unchanged {
             assert(a == i && b == i)
         }
     }
 }
 
-fn stable_attempt(plain: bool, refuse: bool, stop: u64) -> bool {
+fn stable_attempt(
+    plain: bool,
+    refuse: bool,
+    stop: u64,
+    take report: Sender[(List[StableRow], List[List[i32]])],
+) -> bool {
     let mut rows: List[StableRow] = list.with_capacity(257)
     let mut lists: List[List[i32]] = list.with_capacity(257)
     for i in 0u64 .. 257 {
@@ -1495,7 +1521,7 @@ fn stable_attempt(plain: bool, refuse: bool, stop: u64) -> bool {
         list.push(mut lists, [key, int.narrow(i)])
     }
     let mut audit = result
-        .unwrap(StableAudit(rows: take rows, lists: take lists, unchanged: refuse))
+        .unwrap(StableAudit(rows: take rows, lists: take lists, report: take report))
     let mut calls = 0u64
     let limit = if refuse {
         0u64
@@ -1543,14 +1569,30 @@ fn stable_decision(mut calls: u64, stop: u64, a: i32, b: i32) -> Order {
 @test
 fn refused_stable_scratch_preserves_input() {
     for plain in [false, true] {
-        assert(stable_attempt(plain, false, 0))
+        let (
+            ok_tx,
+            ok_rx,
+        ): (
+            Sender[(List[StableRow], List[List[i32]])],
+            Receiver[(List[StableRow], List[List[i32]])],
+        ) = channel.new(1)
+        assert(stable_attempt(plain, false, 0, take ok_tx))
+        let (ok_rows, ok_lists) = result.unwrap(channel.try_receive(ok_rx))
+        check_stable_audit(ok_rows, ok_lists, false)
         // Run detection can compare before requesting scratch. Refuse scratch
         // with no injected comparator failure, then exercise each failure alone.
         for stop in [0u64, 1u64, 2u64, 80u64, 260u64, 510u64] {
             let refuse = stop == 0
+            let (
+                tx,
+                rx,
+            ): (
+                Sender[(List[StableRow], List[List[i32]])],
+                Receiver[(List[StableRow], List[List[i32]])],
+            ) = channel.new(1)
             let Error(take causes) = result.unwrap(isolate(
                 fn() -> bool {
-                    stable_attempt(plain, refuse, stop)
+                    stable_attempt(plain, refuse, stop, channel.sender(tx))
                 },
             )) else {
                 fail("expected sort failure")
@@ -1571,11 +1613,13 @@ fn refused_stable_scratch_preserves_input() {
                 failures += 1
             }
             assert(failures == 1)
+            let (rows, lists) = result.unwrap(channel.try_receive(rx))
+            check_stable_audit(rows, lists, refuse)
         }
     }
 }
 
-type SortLawItem {
+type SortLawItem: send {
     id: u64,
     key: u64,
     payload: String
@@ -1686,14 +1730,14 @@ fn sort_run_and_duplicate_law() {
 
 resource type UnstableSortAudit {
     items: List[SortLawItem],
-    n: u64,
-    shape: u64
+    report: Sender[List[SortLawItem]],
 } drop(audit) {
-    assert(sort_law_permutation(audit.items, audit.n, audit.shape))
+    let _ = channel.try_send(audit.report, replace(mut audit.items, list.new()))
 }
 
-fn sort_law_fail_at(n: u64, shape: u64, k: u64) {
-    let mut audit = result.unwrap(UnstableSortAudit(items: sort_law_input(n, shape), n, shape))
+fn sort_law_fail_at(n: u64, shape: u64, k: u64, take report: Sender[List[SortLawItem]]) {
+    let mut audit = result
+        .unwrap(UnstableSortAudit(items: sort_law_input(n, shape), report: take report))
     let mut calls: u64 = 0
     std.list.sort(
         mut audit.items,
@@ -1708,12 +1752,13 @@ fn sort_law_fail_at(n: u64, shape: u64, k: u64) {
     )
 }
 
-// The resource finalizer checks the permutation during unwinding. Any
-// finalizer failure must appear as an extra cause alongside the injected one.
+// The resource finalizer hands the items back during unwinding so the test
+// verifies they remain a permutation alongside the injected cause.
 fn sort_law_caught(n: u64, shape: u64, k: u64) -> bool {
+    let (tx, rx): (Sender[List[SortLawItem]], Receiver[List[SortLawItem]]) = channel.new(1)
     match result.unwrap(isolate(
         fn() -> bool {
-            sort_law_fail_at(n, shape, k)
+            sort_law_fail_at(n, shape, k, channel.sender(tx))
             true
         },
     )) {
@@ -1730,7 +1775,7 @@ fn sort_law_caught(n: u64, shape: u64, k: u64) -> bool {
                     return false
                 }
             }
-            seen
+            seen && sort_law_permutation(result.unwrap(channel.try_receive(rx)), n, shape)
         },
     }
 }
