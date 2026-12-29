@@ -454,6 +454,135 @@ fn trigger_key_limits() -> Result[(), ()] {
     Ok(())
 }
 
+type EntryBeforeLimits: codec + send {
+    path: Bytes,
+    schema: Bytes,
+    granted: bool
+}
+
+type CatalogBeforeLimits: codec + send =
+    Origins(List[Origin])
+    | Def(EntryBeforeLimits)
+    | Stamp(Bytes)
+
+fn emit_before_limits(
+    row: CatalogBeforeLimits,
+    out: std.codec.Sink,
+) -> Result[(), std.codec.EncodeError] {
+    std.codec.emit_with(row, std.codec.of(), out)
+}
+
+fn take_before_limits(
+    raw: Bytes,
+    mut at: u64,
+) -> Result[CatalogBeforeLimits, std.codec.DecodeError] {
+    let codec: std.codec.Codec[CatalogBeforeLimits] = std.codec.of()
+    std.codec.take_with(raw, mut at, codec)
+}
+
+fn schema_before_limits(
+    mut s: std.codec.Schema,
+    _codec: std.codec.Codec[CatalogBeforeLimits],
+) -> Result[(), std.codec.EncodeError] {
+    std.codec.define(mut s, "runner.triggers.CatalogEntry", 0)?
+    if std.codec.sum(mut s, 3)? {
+        return Ok(())
+    }
+    std.codec.variant(mut s, "Origins", 1)?
+    std.codec.schema_list(mut s, (std.codec.of() : std.codec.Codec[Origin]))?
+    std.codec.variant(mut s, "Def", 1)?
+    std.codec.define(mut s, "runner.triggers.EntryDef", 0)?
+    if !std.codec.record(mut s, 3)? {
+        std.codec.field(mut s, "path")?
+        std.codec.schema_of(mut s, std.codec.of_bytes())?
+        std.codec.field(mut s, "schema")?
+        std.codec.schema_of(mut s, std.codec.of_bytes())?
+        std.codec.field(mut s, "granted")?
+        std.codec.schema_bool(mut s)
+        std.codec.close(mut s)
+    }
+    std.codec.variant(mut s, "Stamp", 1)?
+    std.codec.schema_of(mut s, std.codec.of_bytes())?
+    std.codec.close(mut s)
+    Ok(())
+}
+
+fn catalog_before_limits(
+    mut d: store.Declare,
+) -> Result[store.Table[CatalogSlot, CatalogBeforeLimits], store.Error] {
+    let old = std.codec.make(emit_before_limits, take_before_limits, schema_before_limits, 8)
+    let key: std.codec.Key[CatalogSlot] = std.codec.key_of()
+    let decl = store.declare_table_with(mut d, defs_name(), key, old)?
+    store.finish(mut d, take decl)
+}
+
+@test
+fn migrate_catalog_slot_argument_limits(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), store.Error] waits {
+    let dir = law_directory(d)
+    let mut db = store.open(tasks, dir, c, r, law_options())?
+    let defs = store.bind_declaration(mut db, Migrate, catalog_before_limits)?
+    let (_, original) = store.table_identity(defs)
+    let target: Entry[u64] = result.unwrap(granted(sample_granted))
+    let old: CatalogBeforeLimits = Def(EntryBeforeLimits(
+        path: clone(target.ref.meta.path),
+        schema: clone(target.ref.meta.schema),
+        granted: true,
+    ))
+    let saved = store.run(
+        mut db,
+        None,
+        (defs, store.copy_env(old)),
+        fn(mut tx, e) -> Result[(), store.Error] {
+            store.put(mut tx, e.0, CatalogSlot(number: 128), e.1)?
+            store.put(mut tx, e.0, CatalogSlot(number: 129), Stamp(b"revision"))
+        },
+    )?
+    let Committed(receipt) = saved else {
+        fail("could not save the trigger catalog")
+    }
+    store.durable(mut db, receipt.ticket)?
+    store.close(take db)?
+    let mut upgraded = store.open(tasks, dir, c, r, law_options())?
+    let tables = store.bind_declaration(mut upgraded, Migrate, declare_tables)?
+    let (_, migrated) = store.table_identity(tables.defs)
+    assert(migrated == original)
+    let larger: Entry[u64] = result.unwrap(granted_with_argument_max(sample_granted, 65536))
+    let added = done(store.run(
+        mut upgraded,
+        None,
+        (tables, store.copy_env(larger)),
+        fn(mut tx, e) -> Result[u32, Error] {
+            intern_destination(mut tx, e.0, e.1)
+        },
+    ))
+    store.durable(mut upgraded, added.ticket)?
+    let version = store.version(store.snapshot(upgraded))
+    store.close(take upgraded)?
+    let (take current, t) = store.open_bound(tasks, dir, c, r, law_options(), declare_tables)?
+    let reader = store.reader(current)?
+    let snap = store.snapshot(current)
+    assert(store.version(snap) == version)
+    let Some(Def(def)) = store.get(reader, snap, t.defs, CatalogSlot(number: 128))? else {
+        fail("lost the old trigger definition")
+    }
+    assert(def == target.ref.meta && def.argument_max == runner.DEFAULT_GRANTED_ARGUMENT_MAX)
+    assert(store.get(reader, snap, t.defs, CatalogSlot(number: 129))? == Some(Stamp(b"revision")))
+    let explicit: CatalogEntry = Def(clone(larger.ref.meta))
+    let mut expected: Bytes = list.new()
+    result.unwrap(std.codec.encode(std.codec.of(), mut expected, old))
+    result.unwrap(std.codec.encode(std.codec.of_u64(), mut expected, 65536))
+    let mut encoded: Bytes = list.new()
+    result.unwrap(std.codec.encode(std.codec.of(), mut encoded, explicit))
+    assert(encoded == expected)
+    assert(store.get(reader, snap, t.defs, CatalogSlot(number: added.value))? == Some(explicit))
+    store.close(take current)
+}
+
 @test
 fn migrate_trigger_rows(
     d: Dir,
@@ -525,6 +654,7 @@ fn migrate_trigger_rows(
         let p = option.unwrap(pending_at(reader, snap, t, id)?)
         assert(pending_id(p) == id && due_time(p) == 1000000000 + i)
         assert(is_granted(p) && entry_path(p) == b"runner@1/triggers/measure_sample")
+        assert(p.def.argument_max == runner.DEFAULT_GRANTED_ARGUMENT_MAX)
         assert(argument_schema(p) == b"\x03\x00\x00\x00\x00\x06")
         assert(result.unwrap(std.codec.decode(std.codec.of_u64(), argument(p))) == i)
         assert(store.get(reader, snap, t.rows, key)? == Some(raw))
