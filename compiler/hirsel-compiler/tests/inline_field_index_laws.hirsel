@@ -1,0 +1,186 @@
+fn inline_field_load(text: String, name: String, width: u8) {
+    let (m, _, bodies) = wf_lower(text)
+    let b = view bodies[wf_fn_index(m, name)]
+    wf_verify_direct(b)
+    let (slots, _, stores) = wf_stats(b)
+    let mut loads = 0u64
+    for inst in b.insts {
+        if let ir.Read(address: a, ..) = inst && direct.access(b, a).0 == width {
+            loads += 1
+        }
+    }
+    assert(
+        slots == 0 && stores == 0 && loads == 1 && !calls_runtime(b, "move_bytes"),
+        graph.print(b),
+    )
+}
+
+@test
+fn inline_field_index_reads_one_scalar_from_the_packed_row() {
+    let text =
+        #|type Row { id: u64, cells: Inline[u32, 13], tail: u32 }
+        #|fn cell(rows: List[Row], i: u64, j: u64) -> u32 { rows[i].cells[j] }
+        #|fn main() -> u64 {
+        #|    let mut rows: List[Row] = [Row(id: 1, cells: [3; 13], tail: 4), Row(id: 5, cells: [6; 13], tail: 7)]
+        #|    rows[1].cells[12] = 39
+        #|    int.widen(cell(rows, 0, 0) + cell(rows, 1, 12))
+        #|}
+        #|
+    inline_field_load(text, "cell", 4)
+    assert(rn_gave(text, 42, ""))
+}
+
+@test
+fn inline_field_index_projects_records_and_nested_arrays_by_their_packed_stride() {
+    let text =
+        #|type Pair { lo: u16, hi: u16 }
+        #|type Inner { pairs: Inline[Pair, 3], grid: Inline[Inline[u16, 5], 2] }
+        #|type Row { tag: u32, inner: Inner, tail: u16 }
+        #|fn high(rows: List[Row], i: u64, j: u64) -> u16 { rows[i].inner.pairs[j].hi }
+        #|fn grid(rows: List[Row], i: u64, j: u64) -> u16 { rows[0].inner.grid[i][j] }
+        #|fn lent(row: Row, i: u64) -> u16 { row.inner.grid[1][i] }
+        #|fn frame(rows: Inline[Row, 2], i: u64, j: u64) -> u16 { rows[i].inner.pairs[j].lo }
+        #|fn main() -> u64 {
+        #|    let pairs: Inline[Pair, 3] = [Pair(lo: 1, hi: 2), Pair(lo: 3, hi: 4), Pair(lo: 5, hi: 13)]
+        #|    let row = Row(tag: 9, inner: Inner(pairs, grid: [[7; 5], [12; 5]]), tail: 10)
+        #|    let rows: List[Row] = [row, row]
+        #|    int.widen(high(rows, 1, 2) + grid(rows, 1, 4) + lent(rows[1], 0) + frame([row, row], 1, 2))
+        #|}
+        #|
+    inline_field_load(text, "high", 2)
+    inline_field_load(text, "grid", 2)
+    assert(rn_gave(text, 42, ""))
+}
+
+@test
+fn inline_field_index_handles_narrow_tails_and_unpacked_rows() {
+    let text =
+        #|type Kind: key = One | Two | Three
+        #|type Narrow { tag: u8, bytes: Inline[u8, 11], signed: Inline[i16, 5], flags: Inline[bool, 3], kinds: Inline[Kind, 3] }
+        #|type Wide { name: String, pair: (u8, Inline[u32, 3]) }
+        #|fn last(rows: List[Narrow], i: u64) -> u8 { rows[0].bytes[i] }
+        #|fn check_row(rows: List[Narrow], i: u64) -> bool {
+        #|    rows[0].signed[i + 2] == -17 && rows[0].flags[i] && rows[0].kinds[i] == Three
+        #|}
+        #|fn unpacked(rows: List[Wide], i: u64) -> u32 { rows[0].pair.1[i] }
+        #|fn main() -> u64 {
+        #|    let mut row = Narrow(tag: 2, bytes: [0; 11], signed: [-17; 5], flags: [false, false, true], kinds: [One, Two, Three])
+        #|    row.bytes[10] = 21
+        #|    let rows: List[Narrow] = [row]
+        #|    let wide: List[Wide] = [Wide(name: "row", pair: (3, [0, 1, 21]))]
+        #|    if !check_row(rows, 2) { return 1 }
+        #|    int.widen(last(rows, 10)) + int.widen(unpacked(wide, 2))
+        #|}
+        #|
+    inline_field_load(text, "last", 1)
+    assert(rn_gave(text, 42, ""))
+}
+
+@test
+fn inline_field_index_keeps_each_bounds_check_before_the_next_effect() {
+    let text =
+        #|type Row { cells: Inline[u32, 13], tail: u32 }
+        #|fn index(out: Stdout, label: String, n: u64) -> u64 waits { mark(out, label); n }
+        #|fn main(out: Stdout) -> u64 waits {
+        #|    let rows: List[Row] = [Row(cells: [42; 13], tail: 1)]
+        #|    let v = rows[index(out, "a", OUTER)].cells[index(out, "b", INNER)]
+        #|    mark(out, "c")
+        #|    int.widen(v)
+        #|}
+        #|
+    let code = "\(rn_note())\(text)"
+    for (
+        outer,
+        inner,
+        output,
+    ) in [("1", "13", "a"), ("0", "13", "ab"), ("0", "18446744073709551615", "ab")] {
+        let ran = rn_run(swap(swap(code, "OUTER", outer), "INNER", inner))
+        assert(ran.result == None && ran.out == output && ran.leaked == 0)
+    }
+    assert(rn_gave(swap(swap(code, "OUTER", "0"), "INNER", "12"), 42, "abc"))
+}
+
+@test
+fn inline_field_index_refuses_a_stale_row_and_keeps_a_snapshot_across_growth() {
+    let text =
+        #|type Row { cells: Inline[u32, 13], tag: u32 }
+        #|fn replace(mut rows: List[Row]) -> u64 {
+        #|    rows[0].cells[12] = 99
+        #|    for i in 0u32 .. 32 { list.push(mut rows, Row(cells: [i; 13], tag: i)) }
+        #|    12
+        #|}
+        #|fn before(mut rows: List[Row]) -> u32 { rows[0].cells[replace(mut rows)] }
+        #|fn main() -> u64 {
+        #|    let mut rows: List[Row] = [Row(cells: [21; 13], tag: 1)]
+        #|    let old = before(mut rows)
+        #|    if rows[0].cells[12] != 99 || list.len(rows) != 33 { return 1 }
+        #|    rows[0].cells[12] = 21
+        #|    let alias = clone(rows)
+        #|    let again = before(mut rows)
+        #|    if alias[0].cells[12] != 21 || rows[0].cells[12] != 99 { return 2 }
+        #|    int.widen(old + again)
+        #|}
+        #|
+    let saved = swap(
+        text,
+        "rows[0].cells[replace(mut rows)]",
+        "let cells = rows[0].cells; cells[replace(mut rows)]",
+    )
+    if let Error(
+        why,
+    ) = own9_twins(text, saved, "`rows[0].cells` is reserved until its index is evaluated") {
+        fail(why)
+    }
+    assert(rn_gave(saved, 42, ""))
+}
+
+@test
+fn inline_field_index_keeps_owned_elements_alive_after_the_row_drops() {
+    let text =
+        #|type Row { names: Inline[String, 2], lists: Inline[List[u64], 2] }
+        #|fn select(mut rows: List[Row], i: u64) -> u64 {
+        #|    let name = clone(rows[0].names[i])
+        #|    let values = clone(rows[0].lists[i])
+        #|    list.clear(mut rows)
+        #|    if name != "a name that lives in a heap allocation" { return 1 }
+        #|    values[1]
+        #|}
+        #|fn main() -> u64 {
+        #|    let mut name = "a name that lives in a heap "
+        #|    string.push(mut name, "allocation")
+        #|    let mut rows: List[Row] = [Row(names: ["short", take name], lists: [[3], [4, 42]])]
+        #|    select(mut rows, 1)
+        #|}
+        #|
+    assert(rn_gave(text, 42, ""))
+}
+
+@test
+fn inline_field_index_reads_words_and_lanes_without_staging_the_array() {
+    let text =
+        #|type Row { bytes: Inline[u8, 19], tag: u32, values: Inline[u32, 13], tail: u32 }
+        #|fn word(rows: List[Row], i: u64) -> u16 { inline.word_le(rows[0].bytes, i) }
+        #|fn replace(mut rows: List[Row]) -> u64 {
+        #|    rows[0].bytes[17] = 9
+        #|    list.clear(mut rows)
+        #|    17
+        #|}
+        #|fn before(mut rows: List[Row]) -> u16 { inline.word_le(rows[0].bytes, replace(mut rows)) }
+        #|fn lanes(rows: List[Row], i: u64) -> u32 {
+        #|    let v: Simd[u32, 4] = inline.lanes(rows[0].values, i)
+        #|    simd.extract(v, 3)
+        #|}
+        #|fn main() -> u64 {
+        #|    let mut rows: List[Row] = [Row(bytes: [0; 19], tag: 3, values: [9; 13], tail: 1)]
+        #|    inline.set_word_le(mut rows[0].bytes, 17, 42u16)
+        #|    if word(rows, 17) != 42 { return 1 }
+        #|    int.widen(before(mut rows))
+        #|}
+        #|
+    inline_field_load(text, "word", 2)
+    let (m, _, bodies) = wf_lower(text)
+    let b = view bodies[wf_fn_index(m, "lanes")]
+    wf_verify_direct(b)
+    assert(rn_slots(b) < 7 && !calls_runtime(b, "move_bytes"), graph.print(b))
+    assert(rn_gave(text, 42, ""))
+}

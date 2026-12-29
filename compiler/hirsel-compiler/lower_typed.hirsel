@@ -621,6 +621,7 @@ fn typed_locate(
     headers: Map[u32, ir.ValueId],
     origins: Map[u32, u32],
     projected: bool,
+    reading: bool,
 ) -> Result[TypedPlace, String] {
     let k: u64 = int.widen(addr.base_id)
     let t = typed_type(rows, addr.ty)
@@ -804,8 +805,19 @@ fn typed_locate(
                         p.ty = el
                         continue
                     }
+                    if let Some(mut row) = p.row && reading && row.home == None {
+                        if let Some(
+                            stride,
+                        ) = typed_row_stride(m, c, row.ty, int.widen(p.at), el, n) {
+                            // Keep the first element's lane numbers relative to the shifted base.
+                            row.ptr = inline_element(mut l, row.ptr, vs[int.widen(idx)], stride, n)
+                            p.base = ir.ValueBase(row.ptr)
+                            p.ty = el
+                            continue
+                        }
+                    }
                 }
-                if packed == 0 || !typed_row_elements(m, c, mut l, mut p) {
+                if packed == 0 || !typed_row_elements(m, c, mut l, mut p, reading) {
                     typed_load_row(m, c, mut l, mut p)?
                 }
                 let kept = match p.row {
@@ -899,6 +911,27 @@ fn typed_locate(
     }
     p.ty = t
     if !projected {
+        if reading && row_unloaded(p) {
+            if let Some((item, _)) = types.inline_parts(c.tys, t) {
+                if types.inline_packed_width(item) != 0
+                    && typed_row_elements(m, c, mut l, mut p, true) {
+                    return Ok(p)
+                }
+            } else if typed_width(m, c, t) == 1 {
+                let Some(row) = p.row else {
+                    return Error("missing packed row")
+                }
+                let Some(layout) = data_schema.list_packing(m, c, row.ty) else {
+                    return Error("missing packed row")
+                }
+                let lane = layout.lanes[int.widen(p.at)]
+                p.base = ir.ValueBase(typed_row_at(mut l, row.ptr, lane.offset))
+                p.at = 0
+                p.packed = lane_scalar(lane)
+                p.row = None
+                return Ok(p)
+            }
+        }
         typed_load_row(m, c, mut l, mut p)?
     }
     Ok(p)
@@ -942,17 +975,57 @@ fn typed_row_at(mut l: Lower, ptr: ir.ValueId, offset: u64) -> ir.ValueId {
     wrap(mut l, ir.Add, ptr, step)
 }
 
-// Names the packed elements of an inline array in a lent row where they lie.
+// Relative to the first element, every corresponding lane must move by the same
+// stride. Padding can widen one repetition without widening its neighbours.
+fn typed_row_stride(
+    m: source.syntax.Module,
+    c: check.Checked,
+    row: u32,
+    first: u64,
+    el: u32,
+    n: u64,
+) -> Option[u64] {
+    let layout = data_schema.list_packing(m, c, row)?
+    let width = words(m, c, el)
+    if width == 0 || n == 0 || first + n * width > list.len(layout.lanes) {
+        return None
+    }
+    if n == 1 {
+        return Some(0)
+    }
+    // A subscript or lane read of an inner array never consumes the padding of its tail.
+    let packed = if let Some((item, _)) = types.inline_parts(c.tys, el) {
+        types.inline_packed_width(item) != 0
+    } else {
+        false
+    }
+    let stride = layout.lanes[first + width].offset - layout.lanes[first].offset
+    for i in 1u64 .. n {
+        for j in 0u64 .. width {
+            let a = layout.lanes[first + j]
+            let b = layout.lanes[first + i * width + j]
+            if b.offset != a.offset + i * stride
+                || b.ty != a.ty
+                || b.width != a.width && !(packed && j + 1 == width) {
+                return None
+            }
+        }
+    }
+    Some(stride)
+}
+
+// Only an element access may use a partial last word in place.
 fn typed_row_elements(
     m: source.syntax.Module,
     c: check.Checked,
     mut l: Lower,
     mut p: TypedPlace,
+    reading: bool,
 ) -> bool {
     let Some(row) = p.row else {
         return false
     }
-    if !row.lent || row.home != None {
+    if !row.lent && !reading || row.home != None {
         return false
     }
     let Some(offset) = row_elements(m, c, row.ty, int.widen(p.at), p.ty) else {
@@ -1487,6 +1560,7 @@ fn typed_memory(
     mut vs: List[ir.ValueId],
     slots: List[u32],
     projected: List[bool],
+    reading: List[bool],
     mut places: List[TypedPlace],
     headers: Map[u32, ir.ValueId],
     mut origins: Map[u32, u32],
@@ -1714,6 +1788,7 @@ fn typed_memory(
                 headers,
                 origins,
                 k < list.len(projected) && projected[k],
+                k < list.len(reading) && reading[k],
             )?
             places[k] = p
         },
@@ -3250,7 +3325,10 @@ fn typed_narrow_edge(
 // that holds the address and nothing reads. Such a place needs no copy of its own: a packed
 // row loads the field alone. Any other row has one copy all its parts share. A place used by one
 // call alone needs none either: the call copies the row if its callee cannot use it packed.
-fn typed_projected(f: source.closed_ops.TypedBody) -> List[bool] {
+fn typed_projected(
+    f: source.closed_ops.TypedBody,
+    c: Option[View[check.Checked]],
+) -> (List[bool], List[bool]) {
     let mut projected: List[bool] = ir.empty_list()
     let mut indexed = false
     for addr in f.addresses {
@@ -3261,7 +3339,7 @@ fn typed_projected(f: source.closed_ops.TypedBody) -> List[bool] {
         }
     }
     if !indexed {
-        return ir.empty_list()
+        return (ir.empty_list(), ir.empty_list())
     }
     // The last address taken from each address, and from each value that holds one.
     let mut uses: List[u32] = ir.empty_list()
@@ -3274,6 +3352,8 @@ fn typed_projected(f: source.closed_ops.TypedBody) -> List[bool] {
     ir.fill(mut calls, list.len(f.addresses), 0)
     ir.fill(mut repacks, list.len(f.addresses), 0)
     ir.fill(mut projected, list.len(f.addresses), false)
+    let mut reading: List[bool] = ir.empty_list()
+    ir.fill(mut reading, list.len(f.addresses), false)
     ir.fill(mut uses, list.len(f.addresses), 0)
     ir.fill(mut next, list.len(f.addresses), check.NONE)
     ir.fill(mut held, list.len(f.addresses), check.NONE)
@@ -3294,14 +3374,22 @@ fn typed_projected(f: source.closed_ops.TypedBody) -> List[bool] {
     for b in f.blocks {
         for inst in b.insts {
             match inst {
-                Load(_, at, _)
-                    | Store(at, _)
+                Load(_, at, _) => {
+                    uses[int.widen(at)] += 1
+                    if let ValueSlot(_) = f.addresses[int.widen(at)].ty {
+                        reading[int.widen(at)] = true
+                    }
+                },
+                TagRead(_, at) => {
+                    uses[int.widen(at)] += 1
+                    reading[int.widen(at)] = true
+                },
+                Store(at, _)
                     | Create(_, _, _, _, SiteLent(at), _, _, _, _)
                     | ChargeEnter(at, _, _, _, _)
                     | ChargeLive(at, _)
                     | ChargeRefund(at)
                     | Grow(_, _, at, _, _, _, _, _)
-                    | TagRead(_, at)
                     | TagWrite(at, _)
                     | Drop(at, _, _)
                     | Promote(at)
@@ -3340,9 +3428,26 @@ fn typed_projected(f: source.closed_ops.TypedBody) -> List[bool] {
                             | CarrierStaticWindow(..) => {},
                     }
                 },
-                Call(callee, _, args, _, _) => {
+                Call(callee, site, args, _, _) => {
                     if let ClosureCall(at) = callee {
                         uses[int.widen(at)] += 1
+                    }
+                    if let PrimitiveCall(
+                        code,
+                        _,
+                    ) = callee && code == closed.NATIVE_MEMBER
+                        && !list.is_empty(args)
+                        && args[0].is_place {
+                        if let Some(checked) = c && site != check.NONE {
+                            let i: u64 = int.widen(site)
+                            if checked.kind[i] == check.INLINE_WORD && list.len(args) == 2
+                                || checked.kind[i] == check.LANES_CALL
+                                    && types.simd_parts(checked.tys, checked.types[i]) != None {
+                                let at: u64 = int.widen(args[0].id)
+                                reading[at] = true
+                                lent = lent || held[at] != check.NONE
+                            }
+                        }
                     }
                     for a in args {
                         if a.is_place {
@@ -3431,6 +3536,17 @@ fn typed_projected(f: source.closed_ops.TypedBody) -> List[bool] {
             continue
         }
         if uses[k] != 1 {
+            // A member can take the original place back from an Address. Its unused
+            // pointer is not a second reader, but a pointer used as a word is.
+            if reading[k] && uses[k] == 2 && held[k] != check.NONE {
+                if let Some(some) = view read {
+                    let v: u64 = int.widen(held[k])
+                    if held_uses[v] == 0 && !some[v] {
+                        continue
+                    }
+                }
+            }
+            reading[k] = false
             continue
         }
         let to = if held[k] == check.NONE {
@@ -3449,6 +3565,8 @@ fn typed_projected(f: source.closed_ops.TypedBody) -> List[bool] {
             continue
         }
         let to: u64 = int.widen(to)
+        // A snapshot, write, escaping address or second use ends the chain.
+        reading[k] = reading[to]
         projected[k] = if list.is_empty(f.addresses[to].steps) {
             projected[to]
         } else if let FieldStep(_) | VariantFieldStep(..) = f.addresses[to].steps[0] {
@@ -3457,7 +3575,7 @@ fn typed_projected(f: source.closed_ops.TypedBody) -> List[bool] {
             false
         }
     }
-    take projected
+    (take projected, take reading)
 }
 
 // The values of `f` read as words, or nothing when an instruction outside this list may read any.
@@ -3781,7 +3899,7 @@ fn project_typed(
     }
     let mut places: List[TypedPlace] = ir.empty_list()
     let mut origins: Map[u32, u32] = map.new()
-    let mut projected = typed_projected(f)
+    let (take mut projected, take reading) = typed_projected(f, c)
     let mut refund_frames: Map[u32, (bool, Option[ir.ValueId])] = map.new()
     let mut unwraps: Map[u32, u32] = map.new()
     let mut read: Option[List[bool]] = None
@@ -4182,6 +4300,7 @@ fn project_typed(
                             mut vs,
                             slots,
                             projected,
+                            reading,
                             mut places,
                             headers,
                             mut origins,
@@ -4726,7 +4845,7 @@ fn typed_lends_frame(
             return true
         }
     }
-    let projected = typed_projected(native.body)
+    let (projected, _) = typed_projected(native.body, None)
     for b in native.body.blocks {
         for inst in b.insts {
             let Call(callee, site, args, _, _) = inst else {
