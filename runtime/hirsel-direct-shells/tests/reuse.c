@@ -402,6 +402,75 @@ static void idle_stack(Context *ctx, bool wired) {
     }
 }
 
+static void idle_slabs(Context *ctx) {
+    enum { CacheCap = 1280, BoundSlabs = 16, RunLen = 75, MaxSlabs = 1600, MaxBlocks = MaxSlabs * 4 };
+    Word page = (Word)sysconf(_SC_PAGESIZE);
+    void **ptrs = malloc(MaxBlocks * sizeof *ptrs);
+    Word *bases = malloc(MaxSlabs * sizeof *bases);
+    Word *first = malloc(MaxSlabs * sizeof *first);
+    Word *count = malloc(MaxSlabs * sizeof *count);
+    assert(ptrs && bases && first && count);
+    Word n_blocks = 0, n_slabs = 0, run_start = 0;
+    for (;;) {
+        assert(n_blocks < MaxBlocks);
+        void *p = hirsel_core_alloc(ctx, NULL, 4096, 16, 0, false, 0).pointer;
+        assert(p);
+        memset(p, 0x5a, 64);
+        Word addr = (Word)p;
+        if (n_slabs > 0 && addr >= bases[n_slabs - 1] && addr < bases[n_slabs - 1] + 16384) {
+            ++count[n_slabs - 1];
+        } else {
+            assert(n_slabs < MaxSlabs);
+            bases[n_slabs] = addr & ~(page - 1);
+            first[n_slabs] = n_blocks;
+            count[n_slabs] = 1;
+            ++n_slabs;
+            if (n_slabs >= CacheCap + RunLen + 2) {
+                Word cand = n_slabs - 1 - RunLen;
+                bool ok = bases[cand] != bases[cand - 1] + 16384
+                    && bases[cand] + 16384 != bases[cand - 1];
+                for (Word s = cand + 1; ok && s < cand + RunLen; ++s) {
+                    if (bases[s] != bases[s - 1] + 16384) ok = false;
+                }
+                if (ok) {
+                    run_start = cand;
+                    ptrs[n_blocks++] = p;
+                    break;
+                }
+            }
+        }
+        ptrs[n_blocks++] = p;
+    }
+    assert(run_start >= CacheCap + 1);
+    Word cross[] = {8, 0, 0}, value = 0;
+    HirselCoreChannelNew c = hirsel_core_conn_new(ctx, 1, 0, cross, 8, 0);
+    assert(c.sender && !c.status);
+    Word until = nanos(CLOCK_MONOTONIC) + 1500000000;
+    assert(hirsel_core_conn_receive_until(ctx, c.receiver, &value, 1, 0, until, 0).kind == 3);
+    for (Word s = 0; s < run_start + RunLen; ++s) {
+        for (Word k = 0; k < count[s]; ++k) hirsel_core_free(ptrs[first[s] + k], 0);
+    }
+    Word still_mapped = 0;
+    for (Word s = run_start; s < run_start + RunLen; ++s) {
+        if (mapped((void *)bases[s])) ++still_mapped;
+    }
+    assert(still_mapped <= BoundSlabs);
+    until = nanos(CLOCK_MONOTONIC) + 1500000000;
+    assert(hirsel_core_conn_receive_until(ctx, c.receiver, &value, 1, 0, until, 0).kind == 3);
+    for (Word s = run_start; s < run_start + RunLen; ++s) {
+        assert(!mapped((void *)bases[s]));
+    }
+    for (Word k = 0; k < count[n_slabs - 1]; ++k) {
+        hirsel_core_free(ptrs[first[n_slabs - 1] + k], 0);
+    }
+    hirsel_core_client_drop(ctx, c.sender);
+    assert(!hirsel_core_inbox_drop(ctx, c.receiver));
+    free(count);
+    free(first);
+    free(bases);
+    free(ptrs);
+}
+
 static void live_stacks(Context *ctx) {
     HirselCoreTask *tasks[Live];
     HirselCoreValueLayout word = {8, 8, 8, NULL};
@@ -1206,6 +1275,7 @@ static uint8_t exercise(Context *ctx, const HirselCoreProcessConfig *cfg, Hirsel
     port_limits(ctx);
     idle_stack(ctx, false);
     idle_stack(ctx, true);
+    idle_slabs(ctx);
     stack_isolation(ctx);
     batch_stack_isolation(ctx);
     concurrent_spawn_reuse(ctx);
