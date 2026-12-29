@@ -3,7 +3,7 @@
 Run `bash hirsel-perf/run --rows joint-palette` in a Linux x86-64 bundle with G++, GNU Make,
 GNU objdump and AVX2. Select one row with e.g. `--rows joint-palette/rig-64`. Each runs on one
 thread. The driver uses `local_to_model` from
-[hirsel.ai/math3d](https://github.com/hirsel-lang/math3d/tree/56fcd36f62b9ed2fe3c09ecff5299708e161c51b)
+[hirsel.ai/anim](https://github.com/hirsel-lang/anim/tree/b6c776a0bfe6bd7a56fb840997831f85caeaaa3c)
 at the content root in [its manifest](hirsel/hirsel.hdata).
 
 A row turns local translations, rotations and scales into one model matrix per joint, parents
