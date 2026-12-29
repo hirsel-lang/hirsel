@@ -228,8 +228,11 @@ guest's exit code. `prof run --json` uses
 [structured execution](cli.md#structured-execution): guest output goes to file
 descriptors 3 and 4, and standard output carries one document whose `result` has
 the `build` report and the `guest` exit code or signal. An unsuccessful guest
-exit then gives command status 1, and an invalid request gives status 2. The
-command writes the profile after the guest exits.
+exit then gives command status 1, and an invalid request gives status 2. When
+`--budget` or `--budget-file` is given, the command always returns only `0`, `1`,
+`2` or `3` as described in [budget gates](#budget-gates), and reports the guest's
+own exit code or signal in the report. The command writes the profile after the
+guest exits.
 
 The profiler opens perf events before releasing the child to exec.
 Linux enables the events at exec.
@@ -874,6 +877,61 @@ unavailable metrics in `mem_absent_metrics`. Their budget table is null.
 `hirsel prof attach` refuses memory sampling. Retained bytes can only be attributed to
 allocations that were sampled when they were made, so an attached capture
 would miss everything the process allocated before it.
+
+### Budget gates
+
+`hirsel prof` enforces machine-checked allocation, memory and hidden-copy
+budgets as a CI gate:
+
+```sh
+hirsel prof run PACKAGE --budget RULE [--budget RULE ...] [--budget-file FILE.hdata] [--json] [-- ARGS...]
+hirsel prof exec BINARY --budget RULE [--budget RULE ...] [--budget-file FILE.hdata] [--json] [-- ARGS...]
+hirsel prof budget FILE.hprof|BINARY --budget RULE [--budget RULE ...] [--budget-file FILE.hdata] [--json]
+```
+
+Each rule has the form `[scope=DEF_GLOB:]METRIC=MAX`. `=` means "at most" (no
+`<=` form, because `<` is a shell redirect). Byte limits accept 1024-based `K`,
+`M` and `G` suffixes; numeric overflow is an invalid rule. `DEF_GLOB` matches
+definition paths as `prof top` prints them, splitting the rule at its last `:`.
+A scope glob that matches no function is an invalid rule (exit `2`), so a typo
+cannot pass silently.
+
+`--budget-file` reads a `prof_budget_v1.BudgetFile` `.hdata` document:
+
+```hirsel
+prof_budget_v1.BudgetFile(
+    rules: [
+        "scope=pkg@1/mod/hot_*:allocs=0",
+        "avoidable-copies=0",
+    ],
+)
+```
+
+Supported metrics:
+
+| Metric | Source | Notes |
+|---|---|---|
+| `allocs` | Exact `MemAllocAggRow` / process totals | Auto-enables `--mem=exact` on `prof run`/`prof exec`. |
+| `alloc-bytes` | Exact allocated bytes | Auto-enables `--mem=exact`. |
+| `peak-bytes` | Peak `retained_bytes` from `PeakSnapshotRow` | Whole-program only; scoped `peak-bytes` is refused as invalid because the capture records per-callsite live bytes only at the whole program's peak. |
+| `live-end-bytes` | Unfreed bytes at exit (`PeakCallsiteRow`) | Auto-enables `--mem=exact`. |
+| `avoidable-copies` | `direct_copy`, `direct_value`, `direct_result` with outcome `avoidable`, `oversized`, or `missed` | On `.hprof`, counts sites observed while running (`basis: "sampled"` or `"counted"`); on a binary or remarks JSON, counts matching static sites (`basis: "static"`). |
+| `copy-bytes` | Sum of `copied_bytes` across matching non-`required` copy rows | Weighted by execution counts when `--count` observations exist, otherwise summed across observed (`.hprof`) or static (`BINARY`) sites. |
+| `refused-bounds` | `BudgetScopeRow` refusals | Checked only when a rule names it; requires diagnostic runtime budget rows. |
+
+When any budget rule is given, the command's exit status is one of:
+
+- `0`: target succeeded (`exit 0`) and all budget rules passed.
+- `1`: target process exited non-zero or was killed by a signal. The budget is still evaluated and printed, with the guest's own exit code or signal in the report.
+- `2`: invalid rule, conflicting `--mem` or `--tasks`, unmatched scope, missing compiler remarks, missing or inexact memory capture, lost/denied/empty CPU sampling on copy rules, or unsupported platform/runtime. Every error names what is missing and what to do next.
+- `3`: target succeeded (`exit 0`), one or more budgets were exceeded; the report lists failing rules and the top offending source sites.
+
+Exactness and soundness guarantees:
+
+- Any memory metric (`allocs`, `alloc-bytes`, `peak-bytes`, `live-end-bytes`, `refused-bounds`) automatically enables `--mem=exact` on `prof run` and `prof exec`. An explicit conflicting `--mem` (`--mem`, `--mem=sampled`, `--set host.prof.mem_rate=N` with `N > 1`, or `--tasks`) is refused (exit `2`) instead of being overridden silently.
+- Offline `prof budget FILE.hprof` refuses sampled memory captures (`host.prof.mem_rate > 1`), captures with `mem_records_lost > 0` or `mem_complete != 1`, and captures missing `compiler_remarks` when a copy metric is requested (exit `2`).
+- Allocation stacks stop at 64 frames, and foreign/guest boundaries or missing callsites can drop enclosing frames. For scoped `allocs`, `alloc-bytes` and `live-end-bytes`, if attributed allocations already exceed the limit, the gate fails with exit `3`. If attributed allocations fit within the limit but adding in-doubt allocations (64-frame-capped, boundary-cut, unattributed, or truncated/failed unwinds) could exceed the limit, the gate exits `2` (`InexactCapture`) and reports how many allocations are in doubt rather than passing.
+- Copy verdicts on a capture always report their `basis` (`"static"`, `"sampled"`, or `"counted"`) and `unobserved_sites` (matching avoidable copy sites in scope that had no dynamic observation). A sampled value is never called `"exact"`. If CPU sampling had no samples, was denied or disabled, or lost/evicted samples (and the sites were not counted with `--count`), the gate exits `2` rather than passing.
 
 ### Memory points
 

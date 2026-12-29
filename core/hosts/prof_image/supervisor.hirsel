@@ -2,11 +2,19 @@ pub type Command =
     Rings(RingsQuery)
     | Capture(CaptureCommand)
     | Query(QuerySpec)
+    | Budget(BudgetSpec)
     | Export(ExportSpec)
     | Timeline(TimelineSpec)
     | Memory(MemoryCommand)
     | Symbolize(SymbolizeCommand)
     | Snapshot(SnapshotCommand)
+
+pub type BudgetSpec {
+    input: Bytes,
+    rules: List[String],
+    budget_file: Option[Bytes],
+    json: bool,
+}
 
 pub type RingsQuery {
     args: List[String]
@@ -119,6 +127,10 @@ pub type CaptureCommand {
     tasks: bool,
     meta: List[hprof_format.MetaEntry],
     counts: List[String],
+    budgets: List[String],
+    budget_file: Option[Bytes],
+    mem_explicit: Option[MemSampling],
+    mem_rate_explicit: u64,
 }
 
 const DEFAULT_HZ: u64 = 997
@@ -146,7 +158,57 @@ fn capture(take target: CaptureTarget) -> CaptureCommand {
         tasks: false,
         meta: [],
         counts: [],
+        budgets: [],
+        budget_file: None,
+        mem_explicit: None,
+        mem_rate_explicit: 0,
     )
+}
+
+pub fn has_budget(r: CaptureCommand) -> bool noalloc {
+    !list.is_empty(r.budgets) || option.is_some(r.budget_file)
+}
+
+pub fn resolve_capture_budgets(
+    mut r: CaptureCommand,
+    file_rules: List[prof_budget.Rule],
+) -> Result[List[prof_budget.Rule], String] {
+    let mut rules = match prof_budget.parse_rules(r.budgets) {
+        Ok(rs) => rs,
+        Error(e) => return Error(prof_budget.error_message(e)),
+    }
+    for fr in file_rules {
+        list.push(mut rules, clone(fr))
+    }
+    if list.is_empty(rules) {
+        return Error(
+            "budget requires at least one rule; add rules to --budget-file or pass --budget RULE",
+        )
+    }
+    if prof_budget.needs_exact_mem(rules) {
+        if let Some(MemSampled(_)) = r.mem_explicit {
+            return Error(
+                "memory budget rules require --mem=exact, which conflicts with --mem=sampled; omit --mem or pass --mem=exact",
+            )
+        }
+        if r.mem_rate_explicit > 1 {
+            return Error(
+                "memory budget rules require exact memory capture (rate 1), which conflicts with host.prof.mem_rate=\(r.mem_rate_explicit); remove host.prof.mem_rate or set it to 1",
+            )
+        }
+        if r.tasks {
+            return Error(
+                "memory budget rules require --mem=exact, which conflicts with --tasks; run memory budgets without --tasks",
+            )
+        }
+        if let Rolling(..) = r.target {
+            return Error(
+                "memory budget rules require --mem=exact, which conflicts with rolling captures; omit host.prof.recorder_bytes",
+            )
+        }
+        r.memory = MemExact
+    }
+    Ok(take rules)
 }
 
 pub fn rate(m: MemSampling) -> u64 {
@@ -380,6 +442,30 @@ pub fn parse(words: List[String]) -> Result[Command, String] {
             } else {
                 MemSampled(524288)
             }
+            r.mem_explicit = Some(r.memory)
+            continue
+        }
+        if string.starts_with(w, "--budget=") {
+            if op == "attach" {
+                return Error(
+                    "budget checks require prof run, prof exec or prof budget; prof attach cannot guarantee exact memory capture",
+                )
+            }
+            let rule = option.unwrap(string.strip_prefix(w, "--budget="))
+            list.push(mut r.budgets, clone(rule))
+            continue
+        }
+        if string.starts_with(w, "--budget-file=") {
+            if op == "attach" {
+                return Error(
+                    "budget checks require prof run, prof exec or prof budget; prof attach cannot guarantee exact memory capture",
+                )
+            }
+            let path = option.unwrap(string.strip_prefix(w, "--budget-file="))
+            if string.is_empty(path) || option.is_some(r.budget_file) {
+                return Error("expected one --budget-file path")
+            }
+            r.budget_file = Some(clone(string.as_bytes(path)))
             continue
         }
         if w == "--" {
@@ -453,6 +539,23 @@ pub fn parse(words: List[String]) -> Result[Command, String] {
                 list.push(mut build.arguments, clone(value))
             } else if w == "--count" && (op == "run" || op == "exec") {
                 list.push(mut r.counts, clone(value))
+            } else if w == "--budget" {
+                if op == "attach" {
+                    return Error(
+                        "budget checks require prof run, prof exec or prof budget; prof attach cannot guarantee exact memory capture",
+                    )
+                }
+                list.push(mut r.budgets, clone(value))
+            } else if w == "--budget-file" {
+                if op == "attach" {
+                    return Error(
+                        "budget checks require prof run, prof exec or prof budget; prof attach cannot guarantee exact memory capture",
+                    )
+                }
+                if string.is_empty(value) || option.is_some(r.budget_file) {
+                    return Error("expected one --budget-file path")
+                }
+                r.budget_file = Some(clone(string.as_bytes(value)))
             } else if w == "--debug" {
                 if string.is_empty(value) || !list.is_empty(r.run_debug) {
                     return Error("expected one debug file")
@@ -584,6 +687,10 @@ pub fn parse(words: List[String]) -> Result[Command, String] {
             },
         )
     }
+    r.mem_rate_explicit = mem_rate
+    if !list.is_empty(r.budgets) {
+        let _ = resolve_capture_budgets(mut r, [])?
+    }
     if mem_rate != 0 {
         match r.memory {
             MemDisabled => return Error("host.prof.mem_rate requires --mem"),
@@ -594,7 +701,7 @@ pub fn parse(words: List[String]) -> Result[Command, String] {
             supervisor.MemExact => {},
         }
     }
-    if list.is_empty(r.output) {
+    if list.is_empty(r.output) && !(op == "exec" && has_budget(r)) {
         return Error("missing profile output path")
     }
     Ok(Capture(take r))
@@ -982,10 +1089,74 @@ pub fn parse_timeline_spec(
     ))
 }
 
+pub fn parse_budget_spec(input: String, args: List[String]) -> Result[BudgetSpec, String] {
+    if string.is_empty(input) {
+        return Error(
+            "usage: hirsel prof budget <FILE.hprof|BINARY> --budget RULE [--budget-file FILE.hdata] [--json]",
+        )
+    }
+    let mut rules: List[String] = []
+    let mut budget_file: Option[Bytes] = None
+    let mut json = false
+    let mut i = 0u64
+    while i < list.len(args) {
+        let w = view args[i]
+        i += 1
+        if w == "--json" {
+            json = true
+            continue
+        }
+        if let Some(rule) = string.strip_prefix(w, "--budget=") {
+            list.push(mut rules, clone(rule))
+            continue
+        }
+        if let Some(path) = string.strip_prefix(w, "--budget-file=") {
+            if string.is_empty(path) || option.is_some(budget_file) {
+                return Error("expected one --budget-file path")
+            }
+            budget_file = Some(clone(string.as_bytes(path)))
+            continue
+        }
+        if w == "--budget" || w == "--budget-file" {
+            if i >= list.len(args) {
+                return Error("missing value for \(w)")
+            }
+            let value = view args[i]
+            i += 1
+            if w == "--budget" {
+                list.push(mut rules, clone(value))
+            } else {
+                if string.is_empty(value) || option.is_some(budget_file) {
+                    return Error("expected one --budget-file path")
+                }
+                budget_file = Some(clone(string.as_bytes(value)))
+            }
+            continue
+        }
+        if string.starts_with(w, "-") {
+            return Error("\(w) is not applicable to budget")
+        }
+        return Error("unexpected argument to budget")
+    }
+    if list.is_empty(rules) && option.is_none(budget_file) {
+        return Error("prof budget requires --budget RULE or --budget-file FILE.hdata")
+    }
+    if let Error(e) = prof_budget.parse_rules(rules) {
+        return Error(prof_budget.error_message(e))
+    }
+    Ok(BudgetSpec(
+        input: clone(string.as_bytes(input)),
+        rules: take rules,
+        budget_file: take budget_file,
+        json: json,
+    ))
+}
+
 fn offline(words: List[String]) -> Result[Command, String] {
     let op = view words[0]
     let rest = list.slice(words, 2, list.len(words))
     match op {
+        "budget" => Ok(Budget(parse_budget_spec(words[1], rest)?)),
         "symbolize" => {
             if list.len(words) != 3 || string.is_empty(words[1]) || string.is_empty(words[2]) {
                 return Error("usage: hirsel prof symbolize PANIC-LOG IMAGE")
@@ -1132,6 +1303,7 @@ pub fn plan_at(command: Command, ceiling: Option[String]) -> Result[Bytes, Strin
                 }
                 (clone(q.input), take path, clone(q.output))
             },
+            Budget(x) => (clone(x.input), option.unwrap_or(clone(x.budget_file), []), []),
             Export(x) => (clone(x.input), [], clone(x.output)),
             Timeline(t) => (clone(t.input), [], clone(t.output)),
             Memory(m) => (clone(m.input), [], []),
@@ -1218,6 +1390,13 @@ pub fn plan_at(command: Command, ceiling: Option[String]) -> Result[Bytes, Strin
         | (
             if let Rolling(..) = r.target {
                 64u64
+            } else {
+                0u64
+            }
+        )
+        | (
+            if has_budget(r) {
+                128u64
             } else {
                 0u64
             }

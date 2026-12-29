@@ -1,0 +1,1705 @@
+pub type Metric: codec + key =
+    Allocs
+    | AllocBytes
+    | PeakBytes
+    | LiveEndBytes
+    | AvoidableCopies
+    | CopyBytes
+    | RefusedBounds
+
+pub type Rule: codec {
+    scope: Option[String],
+    metric: Metric,
+    limit: u64,
+}
+
+pub type BudgetFile: codec {
+    rules: List[String],
+}
+
+pub type Offender: codec {
+    file: String,
+    line: u32,
+    col: u32,
+    def_path: String,
+    kind: String,
+    outcome: Option[String],
+    observed: u64,
+    bytes: u64,
+    reason: Option[String],
+}
+
+pub type RuleVerdict: codec {
+    rule: Rule,
+    actual: u64,
+    passed: bool,
+    basis: String,
+    unobserved_sites: Option[u64],
+    offenders: List[Offender],
+}
+
+pub type BudgetReport: codec {
+    passed: bool,
+    exact_mem: bool,
+    has_remarks: bool,
+    verdicts: List[RuleVerdict],
+}
+
+pub type BudgetError: key =
+    InvalidRule(String)
+    | InexactCapture(String)
+    | MissingRemarks
+    | MissingMemCapture
+
+const MAX_OFFENDERS: u64 = 10
+
+const STACK_DEPTH_CAP: u64 = 64
+
+pub fn metric_name(m: Metric) -> String {
+    match m {
+        Allocs => "allocs",
+        AllocBytes => "alloc-bytes",
+        PeakBytes => "peak-bytes",
+        LiveEndBytes => "live-end-bytes",
+        AvoidableCopies => "avoidable-copies",
+        CopyBytes => "copy-bytes",
+        RefusedBounds => "refused-bounds",
+    }
+}
+
+pub fn is_memory_metric(m: Metric) -> bool noalloc {
+    match m {
+        Allocs | AllocBytes | PeakBytes | LiveEndBytes | RefusedBounds => true,
+        AvoidableCopies | CopyBytes => false,
+    }
+}
+
+pub fn is_copy_metric(m: Metric) -> bool noalloc {
+    match m {
+        AvoidableCopies | CopyBytes => true,
+        Allocs | AllocBytes | PeakBytes | LiveEndBytes | RefusedBounds => false,
+    }
+}
+
+pub fn needs_exact_mem(rules: List[Rule]) -> bool noalloc {
+    for r in rules {
+        if is_memory_metric(r.metric) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn needs_remarks(rules: List[Rule]) -> bool noalloc {
+    for r in rules {
+        if is_copy_metric(r.metric) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn format_rule(r: Rule) -> String {
+    let metric = metric_name(r.metric)
+    match r.scope {
+        Some(glob) => "scope=\(glob):\(metric)=\(r.limit)",
+        None => "\(metric)=\(r.limit)",
+    }
+}
+
+pub fn error_message(e: BudgetError) -> String {
+    match e {
+        InvalidRule(msg) => clone(msg),
+        InexactCapture(msg) => clone(msg),
+        MissingRemarks =>
+            "compiler remarks are missing, so copy budgets cannot be checked; rerun with `hirsel prof run`, or build with `hirsel build --prof-markers` and pass `--debug` or the built binary",
+        MissingMemCapture =>
+            "memory capture is missing, so allocation and memory budgets cannot be checked; rerun on Linux x86_64 with `hirsel prof run --mem=exact` (or pass `--budget` to `hirsel prof run`)",
+    }
+}
+
+fn parse_metric(name: String) -> Result[Metric, BudgetError] {
+    match name {
+        "allocs" => Ok(Allocs),
+        "alloc-bytes" => Ok(AllocBytes),
+        "peak-bytes" => Ok(PeakBytes),
+        "live-end-bytes" => Ok(LiveEndBytes),
+        "avoidable-copies" => Ok(AvoidableCopies),
+        "copy-bytes" => Ok(CopyBytes),
+        "refused-bounds" => Ok(RefusedBounds),
+        _ => if string.ends_with(name, "<") {
+            Error(InvalidRule("use '=' for at-most limits instead of '<=' (for example, allocs=0)"))
+        } else {
+            Error(InvalidRule(
+                "unknown budget metric '\(name)'; use one of allocs, alloc-bytes, peak-bytes, live-end-bytes, avoidable-copies, copy-bytes, refused-bounds",
+            ))
+        },
+    }
+}
+
+fn parse_limit(raw: String) -> Result[u64, BudgetError] {
+    let n = string.byte_len(raw)
+    if n == 0 {
+        return Error(InvalidRule(
+            "missing limit in budget rule; pass a non-negative integer (optionally with K, M or G suffix)",
+        ))
+    }
+    let raw_bytes = string.as_bytes(raw)
+    let last = raw_bytes[n - 1]
+    let (digits, mult): (String, u64) = if last == b'K' {
+        (clone(string.slice(raw, 0, n - 1)), 1024u64)
+    } else if last == b'M' {
+        (clone(string.slice(raw, 0, n - 1)), 1048576u64)
+    } else if last == b'G' {
+        (clone(string.slice(raw, 0, n - 1)), 1073741824u64)
+    } else {
+        (clone(raw), 1u64)
+    }
+    if string.is_empty(digits) {
+        return Error(InvalidRule(
+            "invalid budget limit '\(raw)'; expected digits before unit suffix",
+        ))
+    }
+    let db = string.as_bytes(digits)
+    for i in 0u64 .. list.len(db) {
+        if !std.int.is_ascii_digit(db[i]) {
+            return Error(InvalidRule(
+                "invalid budget limit '\(raw)'; expected a non-negative integer with optional K, M or G suffix",
+            ))
+        }
+    }
+    let Ok(base) = int.parse_uint(digits, 10) else {
+        return Error(InvalidRule(
+            "budget limit '\(raw)' overflows u64; pass a smaller non-negative limit",
+        ))
+    }
+    let Some(scaled) = int.checked_mul(base, mult) else {
+        return Error(InvalidRule(
+            "budget limit '\(raw)' overflows u64; pass a smaller non-negative limit",
+        ))
+    }
+    Ok(scaled)
+}
+
+pub fn parse_rule(text: String) -> Result[Rule, BudgetError] {
+    if string.is_empty(text) {
+        return Error(InvalidRule("empty budget rule; expected [scope=GLOB:]METRIC=MAX"))
+    }
+    let (scope, body): (Option[String], String) = match string.rsplit_once(text, ":") {
+        Some((prefix, rest)) => {
+            let Some(glob) = string.strip_prefix(prefix, "scope=") else {
+                return Error(InvalidRule(
+                    "invalid budget scope prefix '\(prefix)' in '\(text)'; expected scope=GLOB:METRIC=MAX",
+                ))
+            }
+            if string.is_empty(glob) {
+                return Error(InvalidRule(
+                    "empty scope glob in budget rule '\(text)'; pass a function glob such as scope=pkg/hot:allocs=0",
+                ))
+            }
+            (Some(clone(glob)), clone(rest))
+        },
+        None => {
+            if string.starts_with(text, "scope=") {
+                return Error(InvalidRule(
+                    "missing ':METRIC=MAX' after scope in '\(text)'; expected scope=GLOB:METRIC=MAX",
+                ))
+            }
+            (None, clone(text))
+        },
+    }
+    let Some((metric_text, limit_text)) = string.split_once(body, "=") else {
+        return Error(InvalidRule(
+            "budget rule '\(text)' is missing '='; expected [scope=GLOB:]METRIC=MAX",
+        ))
+    }
+    let metric = parse_metric(metric_text)?
+    let limit = parse_limit(limit_text)?
+    if metric == PeakBytes && option.is_some(scope) {
+        return Error(InvalidRule(
+            "scoped peak-bytes is not supported: captures record live bytes at the whole program's peak, not each scope's own peak. Use unscoped peak-bytes=MAX, or scoped alloc-bytes or live-end-bytes instead",
+        ))
+    }
+    Ok(Rule(scope: take scope, metric: metric, limit: limit))
+}
+
+pub fn parse_rules(texts: List[String]) -> Result[List[Rule], BudgetError] {
+    let mut out: List[Rule] = list.with_capacity(list.len(texts))
+    for t in texts {
+        list.push(mut out, parse_rule(t)?)
+    }
+    Ok(take out)
+}
+
+pub fn parse_budget_file(raw: Bytes) -> Result[List[Rule], BudgetError] {
+    let n = list.len(raw)
+    let limits = std.data.Limits(
+        input_bytes: if n > 0 {
+            n
+        } else {
+            1
+        },
+        depth: 16,
+        nodes: 65536,
+        collection: 16384,
+        decoded_bytes: 1048576,
+        comparison_bytes: 1048576,
+        diagnostics: 4096,
+        validation_steps: 262144,
+        validation_bytes: 1048576,
+    )
+    let witness: std.data.Witness[BudgetFile] = std.data.witness("prof_budget_v1")
+    let doc = match std.data.decode(witness, raw, limits) {
+        Ok(b) => b,
+        Error(report) => {
+            let mut why = "invalid --budget-file: "
+            std.data.push_report(mut why, report)
+            string.push(mut why, "; expected prof_budget_v1.BudgetFile(rules: [\"...\"])")
+            return Error(InvalidRule(take why))
+        },
+    }
+    if list.is_empty(doc.rules) {
+        return Error(InvalidRule(
+            "budget file has no rules; add at least one rule to BudgetFile.rules",
+        ))
+    }
+    parse_rules(doc.rules)
+}
+
+fn meta_u64_budget(p: hprof_format.Hprof, key: String) -> Result[Option[u64], BudgetError] {
+    match hprof_format.meta_u64(p, key) {
+        Ok(v) => Ok(v),
+        Error(msg) => Error(InexactCapture(msg)),
+    }
+}
+
+fn checked_add_budget(a: u64, b: u64, what: String) -> Result[u64, BudgetError] {
+    match int.checked_add(a, b) {
+        Some(v) => Ok(v),
+        None => Error(InexactCapture("\(what) exceeds u64")),
+    }
+}
+
+fn checked_mul_budget(a: u64, b: u64, what: String) -> Result[u64, BudgetError] {
+    match int.checked_mul(a, b) {
+        Some(v) => Ok(v),
+        None => Error(InexactCapture("\(what) exceeds u64")),
+    }
+}
+
+fn function_matches_scope(f: hprof_format.FunctionRow, glob: String) -> bool {
+    if let Some(dp) = view f.def_path {
+        if prof_query.glob_match(glob, dp) {
+            return true
+        }
+    }
+    if !string.is_empty(f.name) && prof_query.glob_match(glob, f.name) {
+        return true
+    }
+    !string.is_empty(f.instance_label) && prof_query.glob_match(glob, f.instance_label)
+}
+
+fn profile_has_scope(p: hprof_format.Hprof, glob: String) -> bool {
+    for f in p.functions {
+        if function_matches_scope(f, glob) {
+            return true
+        }
+    }
+    false
+}
+
+fn static_has_scope(
+    remarks: List[image.SourceRemark],
+    known_functions: List[String],
+    glob: String,
+) -> bool {
+    for r in remarks {
+        if prof_query.glob_match(glob, r.def_path)
+            || (!string.is_empty(r.instance) && prof_query.glob_match(glob, r.instance)) {
+            return true
+        }
+    }
+    for name in known_functions {
+        if prof_query.glob_match(glob, name) {
+            return true
+        }
+    }
+    false
+}
+
+type StackStatus {
+    matched: bool,
+    has_named_frame: bool,
+    depth: u64,
+}
+
+fn inspect_callsite(p: hprof_format.Hprof, callsite_id: u64, glob: String) -> StackStatus {
+    let mut cur: Option[u64] = Some(callsite_id)
+    let mut depth = 0u64
+    let mut matched = false
+    let mut has_named = false
+    while let Some(cid) = cur {
+        if depth >= 256 {
+            break
+        }
+        let Some(cs) = prof_export.callsite_row(p, cid) else {
+            break
+        }
+        depth += 1
+        if let Some(fr) = prof_export.frame_row(p, cs.frame_id) {
+            if let Some(fid) = fr.function_id {
+                if let Some(f) = prof_export.function_row(p, fid) {
+                    let named = option.is_some(f.def_path)
+                        || (!string.is_empty(f.name) && f.name != "<unknown>" && f.name != "?")
+                    if named {
+                        has_named = true
+                    }
+                    if function_matches_scope(f, glob) {
+                        matched = true
+                    }
+                }
+            }
+        }
+        cur = cs.parent_id
+    }
+    StackStatus(matched: matched, has_named_frame: has_named, depth: depth)
+}
+
+fn verify_exact_memory_capture(
+    p: hprof_format.Hprof,
+    rules: List[Rule],
+) -> Result[(), BudgetError] {
+    let Some(mode) = hprof_format.meta_get(p, "mem_mode") else {
+        return Error(MissingMemCapture)
+    }
+    if mode != "exact" {
+        return Error(InexactCapture(
+            "memory capture is sampled (mem_mode=\(mode)); rerun with `hirsel prof run --mem=exact` (or pass `--budget` directly to `hirsel prof run`)",
+        ))
+    }
+    if let Some(rate) = meta_u64_budget(p, "host.prof.mem_rate")? {
+        if rate > 1 {
+            return Error(InexactCapture(
+                "memory capture used sampling rate \(rate) (host.prof.mem_rate=\(rate)); rerun with `--mem=exact` (rate 1)",
+            ))
+        }
+    }
+    if meta_u64_budget(p, "mem_target_sampled")? == Some(1) {
+        return Error(InexactCapture(
+            "memory capture was sampled in the target; rerun with `--mem=exact`",
+        ))
+    }
+    let lost = option.unwrap_or(meta_u64_budget(p, "mem_records_lost")?, 0)
+    if lost != 0 {
+        return Error(InexactCapture(
+            "memory capture lost \(lost) memory record(s) (mem_records_lost=\(lost)); rerun to obtain a complete capture without dropped records",
+        ))
+    }
+    let unmatched = option.unwrap_or(meta_u64_budget(p, "mem_unmatched")?, 0)
+    if unmatched != 0 {
+        return Error(InexactCapture(
+            "memory capture has \(unmatched) unmatched allocation event(s) (mem_unmatched=\(unmatched)); rerun to obtain a complete capture",
+        ))
+    }
+    let complete = meta_u64_budget(p, "mem_complete")?
+    let state_lost = option.unwrap_or(meta_u64_budget(p, "mem_state_lost")?, 0)
+    if state_lost != 0 && option.is_none(complete) {
+        return Error(InexactCapture(
+            "memory capture lost track of \(state_lost) allocation(s) (mem_state_lost=\(state_lost)); rerun to obtain a complete capture",
+        ))
+    }
+    if complete == Some(0) || meta_u64_budget(p, "mem_callsites_exact")? == Some(0) {
+        return Error(InexactCapture(
+            "memory capture stopped before the end of the program's memory records; rerun without cutting the capture early",
+        ))
+    }
+    let mut need_peak = false
+    let mut need_end = false
+    let mut need_bounds = false
+    for r in rules {
+        match r.metric {
+            PeakBytes => {
+                need_peak = true
+            },
+            LiveEndBytes => {
+                need_end = true
+            },
+            RefusedBounds => {
+                need_bounds = true
+            },
+            Allocs | AllocBytes | AvoidableCopies | CopyBytes => {},
+        }
+    }
+    if need_peak && meta_u64_budget(p, "peak_live_bytes_estimated")? == Some(1) {
+        return Error(InexactCapture(
+            "peak-bytes in this capture was estimated rather than exact; rerun with `--mem=exact`",
+        ))
+    }
+    if need_end && meta_u64_budget(p, "live_bytes_estimated")? == Some(1) {
+        return Error(InexactCapture(
+            "live-end-bytes in this capture was estimated rather than exact; rerun with `--mem=exact`",
+        ))
+    }
+    if need_bounds && option.is_some(hprof_format.meta_get(p, "mem_absent_metrics")) {
+        return Error(InexactCapture(
+            "refused-bounds is unavailable in this capture because budget scope metrics were not recorded; capture on Linux x86_64 with `hirsel prof run --mem=exact`",
+        ))
+    }
+    Ok(())
+}
+
+fn callsite_offender(
+    p: hprof_format.Hprof,
+    callsite_id: u64,
+    kind: String,
+    observed: u64,
+    byte_count: u64,
+    reason: Option[String],
+) -> Offender {
+    let (def_o, file_o, line_o) = prof_query.callsite_site(p, callsite_id)
+    Offender(
+        file: option.unwrap_or(file_o, ""),
+        line: option.unwrap_or(line_o, 0),
+        col: 0,
+        def_path: option.unwrap_or(def_o, "<unknown>"),
+        kind: clone(kind),
+        outcome: None,
+        observed: observed,
+        bytes: byte_count,
+        reason: clone(reason),
+    )
+}
+
+fn sort_top_offenders(mut items: List[Offender], by_bytes: bool) {
+    std.list.sort_stable(
+        mut items,
+        scoped fn(a: Offender, b: Offender) -> Order {
+            let primary = if by_bytes {
+                std.order.then(
+                    order.compare(b.bytes, a.bytes),
+                    order.compare(b.observed, a.observed),
+                )
+            } else {
+                std.order.then(
+                    order.compare(b.observed, a.observed),
+                    order.compare(b.bytes, a.bytes),
+                )
+            }
+            if primary != Equal {
+                return primary
+            }
+            std.order.then(
+                order.compare(a.file, b.file),
+                std.order.then(
+                    order.compare(a.line, b.line),
+                    std.order.then(
+                        order.compare(a.col, b.col),
+                        order.compare(a.def_path, b.def_path),
+                    ),
+                ),
+            )
+        },
+    )
+    if list.len(items) > MAX_OFFENDERS {
+        list.truncate(mut items, MAX_OFFENDERS)
+    }
+}
+
+fn eval_alloc_rule(
+    p: hprof_format.Hprof,
+    apart: Map[u64, ()],
+    meta_incomplete: u64,
+    rule: Rule,
+) -> Result[RuleVerdict, BudgetError] {
+    let by_bytes = rule.metric == AllocBytes
+    let mut attr_count = 0u64
+    let mut attr_bytes = 0u64
+    let mut apart_count = 0u64
+    let mut apart_bytes = 0u64
+    let mut nosite_count = 0u64
+    let mut nosite_bytes = 0u64
+    let mut deep_count = 0u64
+    let mut deep_bytes = 0u64
+    let mut unmatched_count = 0u64
+    let mut unmatched_bytes = 0u64
+    let mut offenders: List[Offender] = []
+
+    for a in p.mem_alloc_agg {
+        let matched = match rule.scope {
+            None => true,
+            Some(glob) => {
+                let st = inspect_callsite(p, a.callsite_id, glob)
+                if st.matched {
+                    true
+                } else {
+                    unmatched_count = checked_add_budget(
+                        unmatched_count,
+                        a.observed_count,
+                        "allocation count",
+                    )?
+                    unmatched_bytes = checked_add_budget(
+                        unmatched_bytes,
+                        a.observed_bytes,
+                        "allocation bytes",
+                    )?
+                    if map.contains(apart, a.callsite_id) {
+                        apart_count = checked_add_budget(
+                            apart_count,
+                            a.observed_count,
+                            "in-doubt allocation count",
+                        )?
+                        apart_bytes = checked_add_budget(
+                            apart_bytes,
+                            a.observed_bytes,
+                            "in-doubt allocation bytes",
+                        )?
+                    } else if st.depth == 0 || !st.has_named_frame {
+                        nosite_count = checked_add_budget(
+                            nosite_count,
+                            a.observed_count,
+                            "in-doubt allocation count",
+                        )?
+                        nosite_bytes = checked_add_budget(
+                            nosite_bytes,
+                            a.observed_bytes,
+                            "in-doubt allocation bytes",
+                        )?
+                    } else if st.depth >= STACK_DEPTH_CAP {
+                        deep_count = checked_add_budget(
+                            deep_count,
+                            a.observed_count,
+                            "in-doubt allocation count",
+                        )?
+                        deep_bytes = checked_add_budget(
+                            deep_bytes,
+                            a.observed_bytes,
+                            "in-doubt allocation bytes",
+                        )?
+                    }
+                    false
+                }
+            },
+        }
+        if matched {
+            attr_count = checked_add_budget(attr_count, a.observed_count, "allocation count")?
+            attr_bytes = checked_add_budget(attr_bytes, a.observed_bytes, "allocation bytes")?
+            if a.observed_count > 0 || a.observed_bytes > 0 {
+                list.push(
+                    mut offenders,
+                    callsite_offender(
+                        p,
+                        a.callsite_id,
+                        clone(a.allocation_kind),
+                        a.observed_count,
+                        a.observed_bytes,
+                        None,
+                    ),
+                )
+            }
+        }
+    }
+
+    let actual = if by_bytes {
+        attr_bytes
+    } else {
+        attr_count
+    }
+    if actual > rule.limit {
+        sort_top_offenders(mut offenders, by_bytes)
+        return Ok(RuleVerdict(
+            rule: clone(rule),
+            actual: actual,
+            passed: false,
+            basis: "exact",
+            unobserved_sites: None,
+            offenders: take offenders,
+        ))
+    }
+
+    if let Some(glob) = view rule.scope {
+        let row_doubt_count = checked_add_budget(
+            apart_count,
+            checked_add_budget(nosite_count, deep_count, "in-doubt allocation count")?,
+            "in-doubt allocation count",
+        )?
+        let row_doubt_bytes = checked_add_budget(
+            apart_bytes,
+            checked_add_budget(nosite_bytes, deep_bytes, "in-doubt allocation bytes")?,
+            "in-doubt allocation bytes",
+        )?
+        let total_doubt_count = checked_add_budget(
+            apart_count,
+            std.order.max(
+                checked_add_budget(nosite_count, deep_count, "in-doubt allocation count")?,
+                meta_incomplete,
+            ),
+            "in-doubt allocation count",
+        )?
+        if !by_bytes {
+            if total_doubt_count > 0 && int.saturating_add(actual, total_doubt_count) > rule.limit {
+                return Error(InexactCapture(
+                    "cannot prove \(format_rule(rule)): \(actual) attributed allocation(s) fit within \(rule.limit), but \(total_doubt_count) allocation(s) have incomplete, 64-frame-capped, or missing callsite stacks that could belong to scope '\(glob)'; inspect `hirsel prof peak-mem` or reduce call depth",
+                ))
+            }
+        } else {
+            if row_doubt_count > 0 && int.saturating_add(actual, row_doubt_bytes) > rule.limit {
+                return Error(InexactCapture(
+                    "cannot prove \(format_rule(rule)): \(actual) attributed bytes fit within \(rule.limit), but \(row_doubt_count) allocation(s) (\(row_doubt_bytes) bytes) have incomplete, 64-frame-capped, or missing callsite stacks that could belong to scope '\(glob)'; inspect `hirsel prof peak-mem` or reduce call depth",
+                ))
+            }
+            if meta_incomplete > 0 && int.saturating_add(actual, unmatched_bytes) > rule.limit {
+                return Error(InexactCapture(
+                    "cannot prove \(format_rule(rule)): \(actual) attributed bytes fit within \(rule.limit), but \(meta_incomplete) allocation(s) had truncated or failed stack unwinds (up to \(unmatched_bytes) unattributed bytes could belong to scope '\(glob)'); inspect `hirsel prof peak-mem` or reduce call depth",
+                ))
+            }
+        }
+    }
+
+    Ok(RuleVerdict(
+        rule: clone(rule),
+        actual: actual,
+        passed: true,
+        basis: "exact",
+        unobserved_sites: None,
+        offenders: [],
+    ))
+}
+
+fn snapshot_has_callsites(p: hprof_format.Hprof, snapshot_id: u64) -> bool {
+    for c in p.peak_callsites {
+        if c.snapshot_id == snapshot_id {
+            return true
+        }
+    }
+    false
+}
+
+fn eval_peak_bytes_rule(p: hprof_format.Hprof, rule: Rule) -> Result[RuleVerdict, BudgetError] {
+    if option.is_some(rule.scope) {
+        return Error(InvalidRule(
+            "scoped peak-bytes is not supported: captures record live bytes at the whole program's peak, not each scope's own peak. Use unscoped peak-bytes=MAX, or scoped alloc-bytes or live-end-bytes instead",
+        ))
+    }
+    let mut best_id: Option[u64] = None
+    let mut best_bytes = 0u64
+    let mut best_backed = false
+    for s in p.peak_snapshots {
+        if s.metric == "retained_bytes" && option.is_none(s.scope_id) {
+            let backed = snapshot_has_callsites(p, s.id)
+            if option.is_none(best_id)
+                || s.total_bytes > best_bytes
+                || (s.total_bytes == best_bytes && backed && !best_backed) {
+                best_id = Some(s.id)
+                best_bytes = s.total_bytes
+                best_backed = backed
+            }
+        }
+    }
+    let meta_peak = option.unwrap_or(meta_u64_budget(p, "peak_live_bytes")?, 0)
+    let actual = std.order.max(best_bytes, meta_peak)
+    if actual <= rule.limit {
+        return Ok(RuleVerdict(
+            rule: clone(rule),
+            actual: actual,
+            passed: true,
+            basis: "exact",
+            unobserved_sites: None,
+            offenders: [],
+        ))
+    }
+    let mut offenders: List[Offender] = []
+    let target_snap = match best_id {
+        Some(id) => Some(id),
+        None => prof_query.peak_snapshot(p),
+    }
+    if let Some(sid) = target_snap {
+        for r in p.peak_callsites {
+            if r.snapshot_id == sid && (r.live_bytes > 0 || r.live_count > 0) {
+                list.push(
+                    mut offenders,
+                    callsite_offender(
+                        p,
+                        r.callsite_id,
+                        "live_at_peak",
+                        r.live_count,
+                        r.live_bytes,
+                        None,
+                    ),
+                )
+            }
+        }
+    }
+    sort_top_offenders(mut offenders, true)
+    Ok(RuleVerdict(
+        rule: clone(rule),
+        actual: actual,
+        passed: false,
+        basis: "exact",
+        unobserved_sites: None,
+        offenders: take offenders,
+    ))
+}
+
+fn find_end_snapshot(p: hprof_format.Hprof) -> Option[(u64, u64)] {
+    let mut best: Option[(u64, u64, u64)] = None
+    for s in p.peak_snapshots {
+        if s.metric != "retained_bytes" || option.is_some(s.scope_id) {
+            continue
+        }
+        let backed = snapshot_has_callsites(p, s.id)
+        if !backed && s.total_bytes != 0 {
+            continue
+        }
+        match best {
+            None => {
+                best = Some((s.id, s.ts_ns, s.total_bytes))
+            },
+            Some((bid, bts, _)) => {
+                if s.ts_ns > bts || (s.ts_ns == bts && s.id > bid) {
+                    best = Some((s.id, s.ts_ns, s.total_bytes))
+                }
+            },
+        }
+    }
+    match best {
+        Some((id, _, total)) => Some((id, total)),
+        None => None,
+    }
+}
+
+fn eval_live_end_rule(
+    p: hprof_format.Hprof,
+    apart: Map[u64, ()],
+    meta_incomplete: u64,
+    rule: Rule,
+) -> Result[RuleVerdict, BudgetError] {
+    let meta_live = meta_u64_budget(p, "live_bytes")?
+    if meta_live == Some(0) {
+        return Ok(RuleVerdict(
+            rule: clone(rule),
+            actual: 0,
+            passed: true,
+            basis: "exact",
+            unobserved_sites: None,
+            offenders: [],
+        ))
+    }
+    let end_snap = find_end_snapshot(p)
+    match rule.scope {
+        None => {
+            let actual = match end_snap {
+                Some((_, total)) => total,
+                None => option.unwrap_or(meta_live, 0),
+            }
+            if actual <= rule.limit {
+                return Ok(RuleVerdict(
+                    rule: clone(rule),
+                    actual: actual,
+                    passed: true,
+                    basis: "exact",
+                    unobserved_sites: None,
+                    offenders: [],
+                ))
+            }
+            let mut offenders: List[Offender] = []
+            if let Some((sid, _)) = end_snap {
+                for r in p.peak_callsites {
+                    if r.snapshot_id == sid && (r.live_bytes > 0 || r.live_count > 0) {
+                        list.push(
+                            mut offenders,
+                            callsite_offender(
+                                p,
+                                r.callsite_id,
+                                "live_at_end",
+                                r.live_count,
+                                r.live_bytes,
+                                None,
+                            ),
+                        )
+                    }
+                }
+            }
+            sort_top_offenders(mut offenders, true)
+            Ok(RuleVerdict(
+                rule: clone(rule),
+                actual: actual,
+                passed: false,
+                basis: "exact",
+                unobserved_sites: None,
+                offenders: take offenders,
+            ))
+        },
+        Some(glob) => {
+            let Some((sid, snap_total)) = end_snap else {
+                let live_total = option.unwrap_or(meta_live, 0)
+                if live_total <= rule.limit {
+                    return Ok(RuleVerdict(
+                        rule: clone(rule),
+                        actual: 0,
+                        passed: true,
+                        basis: "exact",
+                        unobserved_sites: None,
+                        offenders: [],
+                    ))
+                }
+                return Error(InexactCapture(
+                    "cannot prove \(format_rule(rule)): \(live_total) live bytes remain at exit without per-callsite end snapshot rows; inspect `hirsel prof peak-mem` or use unscoped live-end-bytes",
+                ))
+            }
+            let mut attr_bytes = 0u64
+            let mut doubt_count = 0u64
+            let mut doubt_bytes = 0u64
+            let mut unmatched_count = 0u64
+            let mut unmatched_bytes = 0u64
+            let mut offenders: List[Offender] = []
+            for r in p.peak_callsites {
+                if r.snapshot_id != sid {
+                    continue
+                }
+                let st = inspect_callsite(p, r.callsite_id, glob)
+                if st.matched {
+                    attr_bytes = checked_add_budget(attr_bytes, r.live_bytes, "live-end bytes")?
+                    if r.live_bytes > 0 || r.live_count > 0 {
+                        list.push(
+                            mut offenders,
+                            callsite_offender(
+                                p,
+                                r.callsite_id,
+                                "live_at_end",
+                                r.live_count,
+                                r.live_bytes,
+                                None,
+                            ),
+                        )
+                    }
+                } else {
+                    unmatched_count = checked_add_budget(
+                        unmatched_count,
+                        r.live_count,
+                        "live-end count",
+                    )?
+                    unmatched_bytes = checked_add_budget(
+                        unmatched_bytes,
+                        r.live_bytes,
+                        "live-end bytes",
+                    )?
+                    if map.contains(apart, r.callsite_id)
+                        || st.depth == 0
+                        || !st.has_named_frame
+                        || st.depth >= STACK_DEPTH_CAP {
+                        doubt_count = checked_add_budget(
+                            doubt_count,
+                            r.live_count,
+                            "in-doubt live-end count",
+                        )?
+                        doubt_bytes = checked_add_budget(
+                            doubt_bytes,
+                            r.live_bytes,
+                            "in-doubt live-end bytes",
+                        )?
+                    }
+                }
+            }
+            if attr_bytes > rule.limit {
+                sort_top_offenders(mut offenders, true)
+                return Ok(RuleVerdict(
+                    rule: clone(rule),
+                    actual: attr_bytes,
+                    passed: false,
+                    basis: "exact",
+                    unobserved_sites: None,
+                    offenders: take offenders,
+                ))
+            }
+            let unattributed_snap = int.saturating_sub(
+                snap_total,
+                int.saturating_add(attr_bytes, unmatched_bytes),
+            )
+            if unattributed_snap > 0
+                && int.saturating_add(attr_bytes, unattributed_snap) > rule.limit {
+                return Error(InexactCapture(
+                    "cannot prove \(format_rule(rule)): \(unattributed_snap) live bytes at exit have no callsite row; use unscoped live-end-bytes or rerun with `--mem=exact`",
+                ))
+            }
+            if doubt_count > 0 && int.saturating_add(attr_bytes, doubt_bytes) > rule.limit {
+                return Error(InexactCapture(
+                    "cannot prove \(format_rule(rule)): \(attr_bytes) attributed live-end bytes fit within \(rule.limit), but \(doubt_count) live allocation(s) (\(doubt_bytes) bytes) have incomplete, 64-frame-capped, or missing callsite stacks that could belong to scope '\(glob)'; inspect `hirsel prof peak-mem` or reduce call depth",
+                ))
+            }
+            if meta_incomplete > 0 && int.saturating_add(attr_bytes, unmatched_bytes) > rule.limit {
+                return Error(InexactCapture(
+                    "cannot prove \(format_rule(rule)): \(attr_bytes) attributed live-end bytes fit within \(rule.limit), but \(meta_incomplete) allocation(s) had truncated or failed stack unwinds (up to \(unmatched_bytes) unattributed live bytes could belong to scope '\(glob)'); inspect `hirsel prof peak-mem` or reduce call depth",
+                ))
+            }
+            Ok(RuleVerdict(
+                rule: clone(rule),
+                actual: attr_bytes,
+                passed: true,
+                basis: "exact",
+                unobserved_sites: None,
+                offenders: [],
+            ))
+        },
+    }
+}
+
+fn bound_offender(p: hprof_format.Hprof, b: hprof_format.BudgetScopeRow) -> Offender {
+    let peak = option.unwrap_or(b.peak_val, 0)
+    let detail = match (b.limit_val, b.peak_val) {
+        (Some(lim), Some(pk)) => "bound \(b.scope_kind) limit \(lim) refused (peak \(pk))",
+        (Some(lim), None) => "bound \(b.scope_kind) limit \(lim) refused",
+        (None, Some(_)) | (None, None) => "bound \(b.scope_kind) scope \(b.scope_id) refused",
+    }
+    let count = if b.refused {
+        1u64
+    } else {
+        0u64
+    }
+    match b.callsite_id {
+        Some(cid) => callsite_offender(p, cid, clone(b.scope_kind), count, peak, Some(detail)),
+        None => Offender(
+            file: "",
+            line: 0,
+            col: 0,
+            def_path: "budget_scope:\(b.scope_id)",
+            kind: clone(b.scope_kind),
+            outcome: Some("refused"),
+            observed: count,
+            bytes: peak,
+            reason: Some(detail),
+        ),
+    }
+}
+
+fn eval_refused_bounds_rule(
+    p: hprof_format.Hprof,
+    apart: Map[u64, ()],
+    rule: Rule,
+) -> Result[RuleVerdict, BudgetError] {
+    let meta_refusals = option.unwrap_or(meta_u64_budget(p, "budget_refusals")?, 0)
+    match rule.scope {
+        None => {
+            let mut row_refusals = 0u64
+            let mut offenders: List[Offender] = []
+            for b in p.budget_scopes {
+                if b.refused {
+                    row_refusals = checked_add_budget(row_refusals, 1, "refused bounds")?
+                    list.push(mut offenders, bound_offender(p, b))
+                }
+            }
+            let actual = std.order.max(row_refusals, meta_refusals)
+            if actual <= rule.limit {
+                return Ok(RuleVerdict(
+                    rule: clone(rule),
+                    actual: actual,
+                    passed: true,
+                    basis: "exact",
+                    unobserved_sites: None,
+                    offenders: [],
+                ))
+            }
+            sort_top_offenders(mut offenders, false)
+            Ok(RuleVerdict(
+                rule: clone(rule),
+                actual: actual,
+                passed: false,
+                basis: "exact",
+                unobserved_sites: None,
+                offenders: take offenders,
+            ))
+        },
+        Some(glob) => {
+            let mut attr = 0u64
+            let mut doubt = 0u64
+            let mut row_total = 0u64
+            let mut offenders: List[Offender] = []
+            for b in p.budget_scopes {
+                if !b.refused {
+                    continue
+                }
+                row_total = checked_add_budget(row_total, 1, "refused bounds")?
+                match b.callsite_id {
+                    Some(cid) => {
+                        let st = inspect_callsite(p, cid, glob)
+                        if st.matched {
+                            attr = checked_add_budget(attr, 1, "refused bounds")?
+                            list.push(mut offenders, bound_offender(p, b))
+                        } else if map.contains(apart, cid)
+                            || st.depth == 0
+                            || !st.has_named_frame
+                            || st.depth >= STACK_DEPTH_CAP {
+                            doubt = checked_add_budget(doubt, 1, "in-doubt refused bounds")?
+                        }
+                    },
+                    None => {
+                        doubt = checked_add_budget(doubt, 1, "in-doubt refused bounds")?
+                    },
+                }
+            }
+            if meta_refusals > row_total {
+                doubt = checked_add_budget(
+                    doubt,
+                    meta_refusals - row_total,
+                    "in-doubt refused bounds",
+                )?
+            }
+            if attr > rule.limit {
+                sort_top_offenders(mut offenders, false)
+                return Ok(RuleVerdict(
+                    rule: clone(rule),
+                    actual: attr,
+                    passed: false,
+                    basis: "exact",
+                    unobserved_sites: None,
+                    offenders: take offenders,
+                ))
+            }
+            if doubt > 0 && int.saturating_add(attr, doubt) > rule.limit {
+                return Error(InexactCapture(
+                    "cannot prove \(format_rule(rule)): \(doubt) refused bound(s) have no callsite or incomplete stacks and could belong to scope '\(glob)'; use unscoped refused-bounds=\(rule.limit) instead",
+                ))
+            }
+            Ok(RuleVerdict(
+                rule: clone(rule),
+                actual: attr,
+                passed: true,
+                basis: "exact",
+                unobserved_sites: None,
+                offenders: [],
+            ))
+        },
+    }
+}
+
+fn is_copy_kind(kind: String) -> bool noalloc {
+    kind == "direct_copy" || kind == "direct_value" || kind == "direct_result"
+}
+
+fn is_avoidable_outcome(outcome: String) -> bool noalloc {
+    outcome == "avoidable" || outcome == "oversized" || outcome == "missed"
+}
+
+fn known_amount(a: image.Amount) -> Option[u64] noalloc {
+    if let Known(n) = a {
+        Some(n)
+    } else {
+        None
+    }
+}
+
+fn cost_row_matches_scope(row: prof_query.CostRow, scope: Option[String]) -> bool {
+    let Some(glob) = view scope else {
+        return true
+    }
+    for site in row.sites {
+        if prof_query.glob_match(glob, site.definition) {
+            return true
+        }
+    }
+    false
+}
+
+fn cost_row_def_path(row: prof_query.CostRow) -> String {
+    if list.is_empty(row.sites) {
+        "<unknown>"
+    } else {
+        clone(row.sites[0].definition)
+    }
+}
+
+fn cpu_sampling_inexact_reason(
+    p: hprof_format.Hprof,
+    has_matching: bool,
+) -> Result[Option[String], BudgetError] {
+    let status = match hprof_format.meta_get(p, "cpu_status") {
+        Some(raw) => hprof_format.parse_cpu_status(raw),
+        None => None,
+    }
+    match status {
+        Some(
+            hprof_format.CpuUnavailable,
+        ) => return Ok(Some(
+            "CPU sampling was denied during this capture, so unobserved copy sites cannot be proven cold; enable perf_event_open or run `hirsel prof budget BINARY` for a static check",
+        )),
+        Some(
+            hprof_format.CpuDisabled,
+        ) => return Ok(Some(
+            "CPU sampling was disabled (--no-cpu) and copy sites were not counted, so copy budgets cannot be proven on this capture; rerun without `--no-cpu`, pass `--count FILE:LINE`, or run `hirsel prof budget BINARY`",
+        )),
+        Some(
+            hprof_format.CpuEmpty,
+        ) => return Ok(Some(
+            "the capture recorded 0 CPU samples, so runtime copy observation cannot prove the rule; run a longer workload, pass `--count FILE:LINE`, or run `hirsel prof budget BINARY`",
+        )),
+        Some(
+            hprof_format.CpuPartial,
+        ) => return Ok(Some(
+            "CPU sampling was partial (samples were lost or interrupted), so unobserved copy sites cannot be proven cold; rerun with less load or lower host.prof.cpu_hz",
+        )),
+        Some(hprof_format.CpuSampled) | None => {},
+    }
+    if hprof_format.meta_get(p, "cpu_enabled") == Some("0") {
+        return Ok(Some(
+            "CPU sampling was disabled (--no-cpu) and copy sites were not counted; rerun without `--no-cpu`, pass `--count FILE:LINE`, or run `hirsel prof budget BINARY`",
+        ))
+    }
+    let total = option.unwrap_or(meta_u64_budget(p, "samples_total")?, 0)
+    if total == 0 {
+        return Ok(Some(
+            "the capture recorded 0 CPU samples, so runtime copy observation cannot prove the rule; run a longer workload, pass `--count FILE:LINE`, or run `hirsel prof budget BINARY`",
+        ))
+    }
+    let lost = option.unwrap_or(meta_u64_budget(p, "samples_lost")?, 0)
+    if lost != 0 {
+        return Ok(Some(
+            "the capture lost \(lost) CPU sample(s) (samples_lost=\(lost)), so unobserved copy sites cannot be proven cold; rerun on a quieter host or lower host.prof.cpu_hz",
+        ))
+    }
+    let evicted = option.unwrap_or(meta_u64_budget(p, "cpu_samples_evicted")?, 0)
+    if evicted != 0 {
+        return Ok(Some(
+            "the capture evicted \(evicted) CPU sample(s) (cpu_samples_evicted=\(evicted)), so unobserved copy sites cannot be proven cold; increase host.prof.recorder_bytes or rerun",
+        ))
+    }
+    if has_matching && list.is_empty(p.code.bases) {
+        return Ok(Some(
+            "the capture lacks code-base mappings needed to join CPU samples to copy remarks; rerun with `hirsel prof run` or run `hirsel prof budget BINARY`",
+        ))
+    }
+    Ok(None)
+}
+
+fn eval_copy_rule_dynamic(
+    p: hprof_format.Hprof,
+    costs: prof_query.CostsResult,
+    rule: Rule,
+) -> Result[RuleVerdict, BudgetError] {
+    let want_bytes = rule.metric == CopyBytes
+    let mut matching_indices: List[u64] = []
+    for i in 0u64 .. list.len(costs.rows.rows) {
+        let row = view costs.rows.rows[i]
+        if !is_copy_kind(row.kind) {
+            continue
+        }
+        let kind_match = if want_bytes {
+            row.outcome != "required"
+        } else {
+            is_avoidable_outcome(row.outcome)
+        }
+        if kind_match && cost_row_matches_scope(row, rule.scope) {
+            list.push(mut matching_indices, i)
+        }
+    }
+
+    let mut all_counted = !list.is_empty(matching_indices)
+    for idx in matching_indices {
+        let row = view costs.rows.rows[idx]
+        match view row.observed {
+            Some(obs) if option.is_some(obs.executions) && obs.unmapped_sites == 0 => {},
+            None | Some(..) => {
+                all_counted = false
+                break
+            },
+        }
+    }
+
+    let basis = if all_counted {
+        "counted"
+    } else {
+        "sampled"
+    }
+    let mut actual = 0u64
+    let mut unobserved = 0u64
+    let mut unknown_size_observed = 0u64
+    let mut offenders: List[Offender] = []
+
+    for idx in matching_indices {
+        let row = view costs.rows.rows[idx]
+        let (
+            is_obs,
+            obs_count,
+            bytes_val,
+            unknown_sz,
+        ): (bool, u64, u64, bool) = match view row.observed {
+            None => (false, 0u64, 0u64, false),
+            Some(obs) => match obs.executions {
+                Some(execs) => {
+                    if execs == 0 {
+                        (false, 0u64, 0u64, false)
+                    } else {
+                        match obs.copied_bytes {
+                            Some(cb) => (true, execs, cb, false),
+                            None => match known_amount(row.cost.copied_bytes) {
+                                Some(
+                                    sz,
+                                ) => (
+                                    true,
+                                    execs,
+                                    checked_mul_budget(execs, sz, "copied bytes")?,
+                                    false,
+                                ),
+                                None => (true, execs, 0u64, true),
+                            },
+                        }
+                    }
+                },
+                None => {
+                    let samples = if row.kind == "direct_result" {
+                        obs.own.samples
+                    } else {
+                        obs.with_callees.samples
+                    }
+                    if samples == 0 {
+                        (false, 0u64, 0u64, false)
+                    } else {
+                        match known_amount(row.cost.copied_bytes) {
+                            Some(
+                                sz,
+                            ) => (
+                                true,
+                                samples,
+                                checked_mul_budget(row.static_count, sz, "copied bytes")?,
+                                false,
+                            ),
+                            None => (true, samples, 0u64, true),
+                        }
+                    }
+                },
+            },
+        }
+        if !is_obs {
+            unobserved += 1
+            continue
+        }
+        if unknown_sz {
+            unknown_size_observed += 1
+        }
+        if want_bytes {
+            actual = checked_add_budget(actual, bytes_val, "copied bytes")?
+        } else {
+            actual = checked_add_budget(actual, row.static_count, "avoidable copy count")?
+        }
+        list.push(
+            mut offenders,
+            Offender(
+                file: clone(row.file),
+                line: row.line,
+                col: row.col,
+                def_path: cost_row_def_path(row),
+                kind: clone(row.kind),
+                outcome: Some(clone(row.outcome)),
+                observed: obs_count,
+                bytes: bytes_val,
+                reason: clone(row.reason),
+            ),
+        )
+    }
+
+    if actual > rule.limit {
+        sort_top_offenders(mut offenders, want_bytes)
+        return Ok(RuleVerdict(
+            rule: clone(rule),
+            actual: actual,
+            passed: false,
+            basis: basis,
+            unobserved_sites: Some(unobserved),
+            offenders: take offenders,
+        ))
+    }
+
+    if !all_counted {
+        if let Some(why) = cpu_sampling_inexact_reason(p, !list.is_empty(matching_indices))? {
+            return Error(InexactCapture(why))
+        }
+    }
+    if want_bytes && unknown_size_observed > 0 {
+        return Error(InexactCapture(
+            "cannot prove \(format_rule(rule)): \(unknown_size_observed) observed copy site(s) have a dynamic/unknown copy size; fix the copy or inspect `hirsel prof costs`",
+        ))
+    }
+
+    Ok(RuleVerdict(
+        rule: clone(rule),
+        actual: actual,
+        passed: true,
+        basis: basis,
+        unobserved_sites: Some(unobserved),
+        offenders: [],
+    ))
+}
+
+fn eval_copy_rule_static(
+    costs: prof_query.CostsResult,
+    rule: Rule,
+) -> Result[RuleVerdict, BudgetError] {
+    let want_bytes = rule.metric == CopyBytes
+    let mut actual = 0u64
+    let mut unknown_size = 0u64
+    let mut offenders: List[Offender] = []
+
+    for row in costs.rows.rows {
+        if !is_copy_kind(row.kind) {
+            continue
+        }
+        let kind_match = if want_bytes {
+            row.outcome != "required"
+        } else {
+            is_avoidable_outcome(row.outcome)
+        }
+        if !kind_match || !cost_row_matches_scope(row, rule.scope) {
+            continue
+        }
+        let bytes_val = match known_amount(row.cost.copied_bytes) {
+            Some(sz) => checked_mul_budget(row.static_count, sz, "copied bytes")?,
+            None => {
+                unknown_size += 1
+                0u64
+            },
+        }
+        if want_bytes {
+            actual = checked_add_budget(actual, bytes_val, "copied bytes")?
+        } else {
+            actual = checked_add_budget(actual, row.static_count, "avoidable copy count")?
+        }
+        list.push(
+            mut offenders,
+            Offender(
+                file: clone(row.file),
+                line: row.line,
+                col: row.col,
+                def_path: cost_row_def_path(row),
+                kind: clone(row.kind),
+                outcome: Some(clone(row.outcome)),
+                observed: row.static_count,
+                bytes: bytes_val,
+                reason: clone(row.reason),
+            ),
+        )
+    }
+
+    if actual > rule.limit {
+        sort_top_offenders(mut offenders, want_bytes)
+        return Ok(RuleVerdict(
+            rule: clone(rule),
+            actual: actual,
+            passed: false,
+            basis: "static",
+            unobserved_sites: None,
+            offenders: take offenders,
+        ))
+    }
+    if want_bytes && unknown_size > 0 {
+        return Error(InexactCapture(
+            "cannot prove \(format_rule(rule)): \(unknown_size) matching copy site(s) have a dynamic/unknown copy size; fix the copy or inspect `hirsel prof costs`",
+        ))
+    }
+    Ok(RuleVerdict(
+        rule: clone(rule),
+        actual: actual,
+        passed: true,
+        basis: "static",
+        unobserved_sites: None,
+        offenders: [],
+    ))
+}
+
+pub fn evaluate(p: hprof_format.Hprof, rules: List[Rule]) -> Result[BudgetReport, BudgetError] {
+    if list.is_empty(rules) {
+        return Error(InvalidRule(
+            "budget requires at least one rule; pass --budget RULE or --budget-file FILE.hdata",
+        ))
+    }
+    for r in rules {
+        if r.metric == PeakBytes && option.is_some(r.scope) {
+            return Error(InvalidRule(
+                "scoped peak-bytes is not supported: captures record live bytes at the whole program's peak, not each scope's own peak. Use unscoped peak-bytes=MAX, or scoped alloc-bytes or live-end-bytes instead",
+            ))
+        }
+    }
+
+    let need_mem = needs_exact_mem(rules)
+    let need_copy = needs_remarks(rules)
+    let has_remarks = !list.is_empty(p.codegen_remarks)
+        && hprof_format.meta_get(p, "compiler_remarks") != Some("missing")
+    let exact_mem = hprof_format.meta_get(p, "mem_mode") == Some("exact")
+
+    if need_mem {
+        verify_exact_memory_capture(p, rules)?
+    }
+    if need_copy && !has_remarks {
+        return Error(MissingRemarks)
+    }
+
+    for r in rules {
+        if let Some(glob) = view r.scope {
+            if !profile_has_scope(p, glob) {
+                return Error(InvalidRule(
+                    "budget scope '\(glob)' matched no function in the profile; check function paths with `hirsel prof top` or `hirsel prof costs`",
+                ))
+            }
+        }
+    }
+
+    let apart = if need_mem {
+        prof_query.apart_sites(p)
+    } else {
+        map.new()
+    }
+    let meta_incomplete = if need_mem {
+        let cut = option.unwrap_or(meta_u64_budget(p, "mem_stacks_truncated")?, 0)
+        let failed = option.unwrap_or(meta_u64_budget(p, "mem_unwind_failed")?, 0)
+        checked_add_budget(cut, failed, "incomplete memory stack count")?
+    } else {
+        0u64
+    }
+    let costs_opt: Option[prof_query.CostsResult] = if need_copy {
+        match prof_query.costs_for_budget(p) {
+            Ok(c) => Some(take c),
+            Error(msg) => return Error(InexactCapture(msg)),
+        }
+    } else {
+        None
+    }
+
+    let mut verdicts: List[RuleVerdict] = list.with_capacity(list.len(rules))
+    let mut all_passed = true
+    for r in rules {
+        let v = match r.metric {
+            Allocs | AllocBytes => eval_alloc_rule(p, apart, meta_incomplete, r)?,
+            PeakBytes => eval_peak_bytes_rule(p, r)?,
+            LiveEndBytes => eval_live_end_rule(p, apart, meta_incomplete, r)?,
+            RefusedBounds => eval_refused_bounds_rule(p, apart, r)?,
+            AvoidableCopies | CopyBytes => {
+                let Some(costs) = view costs_opt else {
+                    return Error(MissingRemarks)
+                }
+                eval_copy_rule_dynamic(p, costs, r)?
+            },
+        }
+        if !v.passed {
+            all_passed = false
+        }
+        list.push(mut verdicts, take v)
+    }
+
+    Ok(BudgetReport(
+        passed: all_passed,
+        exact_mem: exact_mem,
+        has_remarks: has_remarks,
+        verdicts: take verdicts,
+    ))
+}
+
+pub fn evaluate_static(
+    remarks: List[image.SourceRemark],
+    rules: List[Rule],
+) -> Result[BudgetReport, BudgetError] {
+    evaluate_static_with_functions(remarks, [], rules)
+}
+
+pub fn evaluate_static_with_functions(
+    remarks: List[image.SourceRemark],
+    known_functions: List[String],
+    rules: List[Rule],
+) -> Result[BudgetReport, BudgetError] {
+    if list.is_empty(rules) {
+        return Error(InvalidRule(
+            "budget requires at least one rule; pass --budget RULE or --budget-file FILE.hdata",
+        ))
+    }
+    for r in rules {
+        if r.metric == PeakBytes && option.is_some(r.scope) {
+            return Error(InvalidRule(
+                "scoped peak-bytes is not supported: captures record live bytes at the whole program's peak, not each scope's own peak. Use unscoped peak-bytes=MAX, or scoped alloc-bytes or live-end-bytes instead",
+            ))
+        }
+    }
+    if needs_exact_mem(rules) {
+        return Error(MissingMemCapture)
+    }
+    for r in rules {
+        if let Some(glob) = view r.scope {
+            if !static_has_scope(remarks, known_functions, glob) {
+                return Error(InvalidRule(
+                    "budget scope '\(glob)' matched no function in the binary or remarks; check function paths with `hirsel prof costs`",
+                ))
+            }
+        }
+    }
+    let costs = match prof_query.static_costs_for_budget(remarks) {
+        Ok(c) => c,
+        Error(msg) => return Error(InexactCapture(msg)),
+    }
+    let mut verdicts: List[RuleVerdict] = list.with_capacity(list.len(rules))
+    let mut all_passed = true
+    for r in rules {
+        let v = eval_copy_rule_static(costs, r)?
+        if !v.passed {
+            all_passed = false
+        }
+        list.push(mut verdicts, take v)
+    }
+    Ok(BudgetReport(
+        passed: all_passed,
+        exact_mem: false,
+        has_remarks: true,
+        verdicts: take verdicts,
+    ))
+}
+
+pub fn write_report_json(mut b: std.json.Builder, report: BudgetReport) {
+    std.json.begin_object(mut b)
+    std.json.builder_field_bool(mut b, "passed", report.passed)
+    std.json.builder_field_bool(mut b, "exact_mem", report.exact_mem)
+    std.json.builder_field_bool(mut b, "has_remarks", report.has_remarks)
+    std.json.builder_field_array(mut b, "verdicts")
+    for v in report.verdicts {
+        std.json.begin_object(mut b)
+        std.json.builder_field_object(mut b, "rule")
+        std.json.builder_field_opt_str(mut b, "scope", v.rule.scope)
+        std.json.builder_field_str(mut b, "metric", metric_name(v.rule.metric))
+        std.json.builder_field_u64(mut b, "limit", v.rule.limit)
+        std.json.end_object(mut b)
+        std.json.builder_field_u64(mut b, "actual", v.actual)
+        std.json.builder_field_bool(mut b, "passed", v.passed)
+        std.json.builder_field_str(mut b, "basis", v.basis)
+        std.json.builder_field_opt_u64(mut b, "unobserved_sites", v.unobserved_sites)
+        std.json.builder_field_array(mut b, "offenders")
+        for o in v.offenders {
+            std.json.begin_object(mut b)
+            std.json.builder_field_str(mut b, "file", o.file)
+            std.json.builder_field_u64(mut b, "line", int.widen(o.line))
+            std.json.builder_field_u64(mut b, "col", int.widen(o.col))
+            std.json.builder_field_str(mut b, "def_path", o.def_path)
+            std.json.builder_field_str(mut b, "kind", o.kind)
+            std.json.builder_field_opt_str(mut b, "outcome", o.outcome)
+            std.json.builder_field_u64(mut b, "observed", o.observed)
+            std.json.builder_field_u64(mut b, "bytes", o.bytes)
+            std.json.builder_field_opt_str(mut b, "reason", o.reason)
+            std.json.end_object(mut b)
+        }
+        std.json.end_array(mut b)
+        std.json.end_object(mut b)
+    }
+    std.json.end_array(mut b)
+    std.json.end_object(mut b)
+}
+
+pub fn report_json_value(report: BudgetReport) -> String {
+    let mut b = std.json.builder()
+    write_report_json(mut b, report)
+    std.json.finish_builder(take b)
+}
+
+pub fn report_json(
+    report: BudgetReport,
+    guest_status: Option[u64],
+    saved: Option[String],
+) -> String {
+    let mut b = std.json.builder()
+    std.json.begin_object(mut b)
+    std.json.builder_field_bool(mut b, "passed", report.passed)
+    std.json.builder_field_bool(mut b, "exact_mem", report.exact_mem)
+    std.json.builder_field_bool(mut b, "has_remarks", report.has_remarks)
+    if let Some(raw) = guest_status {
+        let sig = raw & 127
+        let code = (raw >> 8) & 255
+        std.json.builder_field_object(mut b, "guest")
+        if sig == 0 {
+            std.json.builder_field_opt_u64(mut b, "exit", Some(code))
+            std.json.builder_field_opt_u64(mut b, "signal", None)
+        } else {
+            std.json.builder_field_opt_u64(mut b, "exit", None)
+            std.json.builder_field_opt_u64(mut b, "signal", Some(sig))
+        }
+        std.json.end_object(mut b)
+    }
+    if let Some(path) = view saved {
+        std.json.builder_field_str(mut b, "profile", path)
+    }
+    std.json.builder_field_array(mut b, "verdicts")
+    for v in report.verdicts {
+        std.json.begin_object(mut b)
+        std.json.builder_field_object(mut b, "rule")
+        std.json.builder_field_opt_str(mut b, "scope", v.rule.scope)
+        std.json.builder_field_str(mut b, "metric", metric_name(v.rule.metric))
+        std.json.builder_field_u64(mut b, "limit", v.rule.limit)
+        std.json.end_object(mut b)
+        std.json.builder_field_u64(mut b, "actual", v.actual)
+        std.json.builder_field_bool(mut b, "passed", v.passed)
+        std.json.builder_field_str(mut b, "basis", v.basis)
+        std.json.builder_field_opt_u64(mut b, "unobserved_sites", v.unobserved_sites)
+        std.json.builder_field_array(mut b, "offenders")
+        for o in v.offenders {
+            std.json.begin_object(mut b)
+            std.json.builder_field_str(mut b, "file", o.file)
+            std.json.builder_field_u64(mut b, "line", int.widen(o.line))
+            std.json.builder_field_u64(mut b, "col", int.widen(o.col))
+            std.json.builder_field_str(mut b, "def_path", o.def_path)
+            std.json.builder_field_str(mut b, "kind", o.kind)
+            std.json.builder_field_opt_str(mut b, "outcome", o.outcome)
+            std.json.builder_field_u64(mut b, "observed", o.observed)
+            std.json.builder_field_u64(mut b, "bytes", o.bytes)
+            std.json.builder_field_opt_str(mut b, "reason", o.reason)
+            std.json.end_object(mut b)
+        }
+        std.json.end_array(mut b)
+        std.json.end_object(mut b)
+    }
+    std.json.end_array(mut b)
+    std.json.end_object(mut b)
+    let mut out = std.json.finish_builder(take b)
+    string.push_char(mut out, '\n')
+    take out
+}
+
+pub fn report_text(report: BudgetReport, guest_status: Option[u64]) -> String {
+    let mut out = string.new()
+    if let Some(raw) = guest_status {
+        let sig = raw & 127
+        let code = (raw >> 8) & 255
+        if sig != 0 {
+            string.push(mut out, "GUEST FAIL  killed by signal \(sig)\n")
+        } else if code != 0 {
+            string.push(mut out, "GUEST FAIL  exited with status \(code)\n")
+        }
+    }
+    for v in report.verdicts {
+        let tag = if v.passed {
+            "PASS"
+        } else {
+            "FAIL"
+        }
+        string.push(
+            mut out, "\(tag)  \(format_rule(v.rule))  actual=\(v.actual) limit=\(v.rule.limit) basis=\(v.basis)",
+        )
+        if let Some(unobs) = v.unobserved_sites {
+            string.push(mut out, " unobserved_sites=\(unobs)")
+        }
+        string.push_char(mut out, '\n')
+        for o in v.offenders {
+            string.push(mut out, "  ")
+            if !string.is_empty(o.file) {
+                string.push(mut out, "\(o.file):\(o.line)")
+                if o.col != 0 {
+                    string.push(mut out, ":\(o.col)")
+                }
+                string.push(mut out, "  ")
+            }
+            string.push(mut out, o.def_path)
+            if !string.is_empty(o.kind) {
+                string.push(mut out, "  [\(o.kind)")
+                if let Some(oc) = view o.outcome {
+                    string.push(mut out, "/\(oc)")
+                }
+                string.push(mut out, "]")
+            }
+            string.push(mut out, "  observed=\(o.observed) bytes=\(o.bytes)")
+            if let Some(why) = view o.reason {
+                string.push(mut out, "  (\(why))")
+            }
+            string.push_char(mut out, '\n')
+        }
+    }
+    take out
+}

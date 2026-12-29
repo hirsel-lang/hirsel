@@ -722,6 +722,7 @@ fn materialize_hprof_costs(
     sampled: CostHits,
     allocated: CostHits,
     context: RemarksDynamicContext,
+    copy_only: bool,
 ) -> Result[List[CostRow], String] {
     let mut rows: List[CostRow] = list.with_capacity(list.len(winners))
     let mut need_pos: Map[(u32, u32), ()] = map.new()
@@ -774,6 +775,9 @@ fn materialize_hprof_costs(
     if !map.is_empty(need_pos) {
         for idx in 0u64 .. list.len(p.codegen_remarks) {
             let r = view p.codegen_remarks[idx]
+            if copy_only && !is_copy_remark_kind(r.kind) {
+                continue
+            }
             if !map.contains(need_pos, (r.line, r.col)) {
                 continue
             }
@@ -900,6 +904,7 @@ fn materialize_static_costs(
     remarks: List[image.SourceRemark],
     table: CostTable,
     winners: List[u64],
+    copy_only: bool,
 ) -> Result[List[CostRow], String] {
     let mut rows: List[CostRow] = list.with_capacity(list.len(winners))
     let mut need_pos: Map[(u32, u32), ()] = map.new()
@@ -951,6 +956,9 @@ fn materialize_static_costs(
     if !map.is_empty(need_pos) {
         for idx in 0u64 .. list.len(remarks) {
             let r = view remarks[idx]
+            if copy_only && !is_copy_remark_kind(r.kind) {
+                continue
+            }
             if !map.contains(need_pos, (r.line, r.col)) {
                 continue
             }
@@ -990,6 +998,10 @@ fn materialize_static_costs(
     Ok(take rows)
 }
 
+fn is_copy_remark_kind(kind: String) -> bool noalloc {
+    kind == "direct_copy" || kind == "direct_value" || kind == "direct_result"
+}
+
 /// The source costs a capture carries, with what it observed at each one's instructions.
 pub fn query_costs(p: hprof_format.Hprof, limit: u64) -> Result[CostsResult, String] {
     filtered_costs(p, limit, "*")
@@ -1004,7 +1016,12 @@ pub fn filtered_costs(
         return Error("--limit must be positive")
     }
     let mut ctx = query_context(p)?
-    costs_for(p, limit, mut ctx, true, filter)
+    costs_for_with(p, limit, mut ctx, true, filter, false)
+}
+
+pub fn costs_for_budget(p: hprof_format.Hprof) -> Result[CostsResult, String] {
+    let mut ctx = query_context(p)?
+    costs_for_with(p, int.U64_MAX, mut ctx, false, "*", true)
 }
 
 fn costs_for(
@@ -1013,6 +1030,17 @@ fn costs_for(
     mut ctx: QueryContext,
     include_misses: bool,
     filter: String,
+) -> Result[CostsResult, String] {
+    costs_for_with(p, limit, mut ctx, include_misses, filter, false)
+}
+
+fn costs_for_with(
+    p: hprof_format.Hprof,
+    limit: u64,
+    mut ctx: QueryContext,
+    include_misses: bool,
+    filter: String,
+    copy_only: bool,
 ) -> Result[CostsResult, String] {
     let context = context_for(p, ctx.quality)?
     let misses = if include_misses {
@@ -1037,7 +1065,7 @@ fn costs_for(
         }
     }
     let mut heap: Map[u64, (u64, u64)] = map.new()
-    if has_bases {
+    if has_bases && !copy_only {
         for a in p.mem_alloc_agg {
             add_weight(mut heap, a.callsite_id, a.observed_count, a.observed_bytes)?
         }
@@ -1046,7 +1074,7 @@ fn costs_for(
     if has_bases {
         let mut seen_cs: Map[u64, ()] = map.new()
         collect_stack_pcs(p, bases, cpu, mut seen_cs, mut active_pcs)
-        if memory_recorded && map.len(heap) > 0 {
+        if !copy_only && memory_recorded && map.len(heap) > 0 {
             collect_stack_pcs(p, bases, heap, mut seen_cs, mut active_pcs)
         }
         sort_unique_u64(mut active_pcs)
@@ -1055,6 +1083,9 @@ fn costs_for(
     let mut spans: List[CostSpan] = list.new()
     for idx in 0u64 .. list.len(p.codegen_remarks) {
         let r = view p.codegen_remarks[idx]
+        if copy_only && !is_copy_remark_kind(r.kind) {
+            continue
+        }
         let parsed = remark_details(mut ctx.remarks, r.details)?
         let Some(cost) = view parsed.cost else {
             continue
@@ -1232,13 +1263,18 @@ fn costs_for(
         sampled,
         allocated,
         context,
+        copy_only,
     )?
     Ok(CostsResult(
         misses: take misses,
         outcomes: take outcomes,
         dynamic_context: Some(take context),
         memory_recorded: memory_recorded,
-        incomplete_allocations: memory_incomplete(p, ctx)?,
+        incomplete_allocations: if copy_only {
+            0u64
+        } else {
+            memory_incomplete(p, ctx)?
+        },
         warnings: clone(ctx.quality.warnings),
         unclaimed_by_function: prof_export.capped(take unclaimed, limit),
         rows: prof_export.Table(rows: take rows, limit: limit, total: total_rows),
@@ -1253,18 +1289,39 @@ pub fn query_costs_static(
     filtered_static_costs(remarks, limit, "*")
 }
 
+pub fn static_costs_for_budget(remarks: List[image.SourceRemark]) -> Result[CostsResult, String] {
+    static_costs_with(remarks, int.U64_MAX, "*", false, true)
+}
+
 pub fn filtered_static_costs(
     remarks: List[image.SourceRemark],
     limit: u64,
     filter: String,
 ) -> Result[CostsResult, String] {
+    static_costs_with(remarks, limit, filter, true, false)
+}
+
+fn static_costs_with(
+    remarks: List[image.SourceRemark],
+    limit: u64,
+    filter: String,
+    include_misses: bool,
+    copy_only: bool,
+) -> Result[CostsResult, String] {
     if limit == 0 {
         return Error("--limit must be positive")
     }
-    let misses = static_misses(remarks, limit)?
+    let misses = if include_misses {
+        static_misses(remarks, limit)?
+    } else {
+        empty_misses(false, limit)
+    }
     let mut t = CostTable(index: map.new(), rows: list.new())
     for idx in 0u64 .. list.len(remarks) {
         let r = view remarks[idx]
+        if copy_only && !is_copy_remark_kind(r.kind) {
+            continue
+        }
         let parsed = image.validate_direct_remark(r)?
         let Some(cost) = view parsed.cost else {
             continue
@@ -1368,7 +1425,7 @@ pub fn filtered_static_costs(
     if limit < total_rows {
         list.truncate(mut matched_ids, limit)
     }
-    let rows = materialize_static_costs(remarks, t, matched_ids)?
+    let rows = materialize_static_costs(remarks, t, matched_ids, copy_only)?
     Ok(CostsResult(
         misses: take misses,
         outcomes: take outcomes,

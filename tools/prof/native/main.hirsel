@@ -1,6 +1,12 @@
 // The signal that ended the last step, or 0, then the name of that step.
 const ended_step: Inline[u64, 3] = [0, 0, 0]
 
+const last_invoke_exit: Inline[u64, 1] = [0]
+
+const budget_name: Inline[u64, 1] = [0x746567647562]
+
+const check_format: Inline[u64, 2] = [0x6c253d6b63656863, 0x75]
+
 // Runs `exe` to its end with the environment `envp`. An `envp` of 0 runs the confined reader.
 @private_kernel
 fn invoke(envp: u64, input: u64, exe: u64, dir: u64, argv: u64, output: u64) -> u64 noalloc {
@@ -21,6 +27,7 @@ fn invoke_scoped(
     rt.zero(buf, 16)
     let ended = rt.global(ended_step)
     rt.store64(ended, 0)
+    rt.store64(rt.global(last_invoke_exit), 0)
     let pid = prof_fork()
     let mut rc = pid
     if pid == 0 {
@@ -50,7 +57,8 @@ fn invoke_scoped(
         } else if rt.load32(buf) == 0 {
             0
         } else {
-            let signal = rt.load32(buf) & 127
+            let raw = rt.u64(rt.load32(buf))
+            let signal = raw & 127
             if signal != 0 {
                 let name = rt.load64(argv + 8)
                 let n = c.strlen(name)
@@ -65,6 +73,8 @@ fn invoke_scoped(
                     },
                 )
                 rt.store64(ended, signal)
+            } else {
+                rt.store64(rt.global(last_invoke_exit), raw >> 8)
             }
             0 - 125
         }
@@ -201,9 +211,46 @@ const result_format: Inline[u64, 2] = [0x253d746c75736572, 0x756c]
 const next_format: u64 = 0x756c252c
 
 @private_kernel
+fn find_budget_file(argv: u64, argc: u64, skip: u64) -> u64 noalloc {
+    let mut found = 0
+    if skip < argc {
+        let op = rt.load64(argv + 8 * skip)
+        let on = c.strlen(op)
+        if (on == 3 && rt.load32(op) == 0x6e7572) || (on == 4 && rt.load32(op) == 0x63657865) {
+            let mut i = skip + 1
+            while i < argc && found == 0 {
+                let word = rt.load64(argv + 8 * i)
+                let n = c.strlen(word)
+                if n == 2 && rt.load16(word) == 0x2d2d {
+                    i = argc
+                } else if n == 13
+                    && rt.load64(word) == 0x7465676475622d2d
+                    && rt.load32(word + 8) == 0x6c69662d
+                    && rt.load8(word + 12) == 101 {
+                    if i + 1 < argc {
+                        let next = rt.load64(argv + 8 * (i + 1))
+                        if rt.load8(next) != 0 {
+                            found = next
+                        }
+                    }
+                    i = i + 1
+                } else if n > 14
+                    && rt.load64(word) == 0x7465676475622d2d
+                    && rt.load32(word + 8) == 0x6c69662d
+                    && rt.load16(word + 12) == 0x3d65 {
+                    found = word + 14
+                }
+                i = i + 1
+            }
+        }
+    }
+    found
+}
+
+@private_kernel
 fn respond(exe: u64, limits: u64, args: u64, status: u64, rc: u64) -> u64 noalloc {
     let run = rt.borrow_mut(RunStatus, status)
-    let word = rt.stack_alloc(104, 8)
+    let word = rt.stack_alloc(128, 8)
     let stage = rt.u64(run.stage)
     let errno = if rc == 0 {
         0
@@ -213,16 +260,30 @@ fn respond(exe: u64, limits: u64, args: u64, status: u64, rc: u64) -> u64 noallo
     let mut n = c.snprintf(word, 32, rt.global(result_format), stage)
     n = n + c.snprintf(word + n, 24, rt.global(next_format), errno)
     n = n + c.snprintf(word + n, 24, rt.global(next_format), rt.u64(run.wait_status))
-    let _ = c.snprintf(word + n, 24, rt.global(next_format), run.published)
+    n = n + c.snprintf(word + n, 24, rt.global(next_format), run.published)
+    if run.has_budget != 0 {
+        let _ = c.snprintf(word + n, 24, rt.global(next_format), run.budget_rc)
+    }
     rt.store64(args + 8, word)
     let mut failed = rt.syscall(8, run.reply, 0, 0)
     if failed == 0 {
         failed = invoke(0, run.reply, exe, limits, args, 1)
     }
-    let good = rc == 0 && rt.u64(run.wait_status) == 0
+    let guest = rt.u64(run.wait_status)
+    let good = rc == 0 && guest == 0 && (run.has_budget == 0 || run.budget_rc == 0)
     run.wait_status = rt.u32(
         if good {
             0
+        } else if run.has_budget != 0 && stage == 6 && rc == 0 && guest == 0 {
+            if run.budget_rc == 3 {
+                3 << 8
+            } else if run.budget_rc == 2 {
+                2 << 8
+            } else {
+                1 << 8
+            }
+        } else if run.has_budget != 0 && stage == 8 {
+            2 << 8
         } else if stage > 1 && stage != 6 && stage != 8 {
             2 << 8
         } else {
@@ -533,6 +594,7 @@ fn supervise(
     buf: u64,
     status: u64,
     report_fd: u64,
+    budget_fd: u64,
 ) -> u64 noalloc {
     let header = rt.borrow(PlanHeader, plan)
     let run = rt.borrow_mut(RunStatus, status)
@@ -593,7 +655,13 @@ fn supervise(
                 rc = dir
                 if rt.sys_errno(dir) == 0 {
                     rc = 0
-                    if mode == 3 {
+                    if budget_fd != 0 {
+                        rc = rt.syscall(8, budget_fd, 0, 0)
+                        if rc == 0 {
+                            rc = snapshot(budget_fd, dir, rt.global(budget_name), buf)
+                        }
+                    }
+                    if rc == 0 && mode == 3 {
                         rc = if cli == 0 {
                             0 - 22
                         } else {
@@ -785,8 +853,9 @@ fn supervise(
                         rc = stage_aux(exe, dir, buf, aux_count_slot)
                     }
                     if rc == 0 && !refused {
+                        let budgeted = (plan_flags(plan) & 128) != 0
                         rt.store64(args + 8, paths + 144)
-                        if rt.load8(output) == 0 {
+                        if rt.load8(output) == 0 && !budgeted {
                             rc = invoke(0, 0, exe, dir, args, 1)
                         } else {
                             let result = rt.syscall(319, paths, 1)
@@ -800,16 +869,77 @@ fn supervise(
                                     0
                                 }
                                 rc = finish_reader(exe, dir, args, result, root)
-                                if rc == 0 {
+                                if rc == 0 && rt.load8(output) != 0 {
                                     rc = publish(result, output, buf)
                                 }
-                                if rc == 0 && run.reply == 0 {
+                                if rc == 0
+                                    && run.reply == 0
+                                    && rt.load8(output) != 0
+                                    && (!budgeted || report_fd == 1) {
                                     let saved = rt.stack_alloc(48, 8)
                                     rt.store64(saved, 0x3d6465766173)
                                     rt.store64(saved + 40, 0x756c25)
                                     let _ = c.snprintf(saved + 6, 32, saved + 40, run.published)
                                     rt.store64(args + 8, saved)
                                     rc = invoke(0, 0, exe, dir, args, report_fd)
+                                }
+                                if rc == 0 && budgeted {
+                                    let guest_raw = rt.u64(run.wait_status)
+                                    let check_arg = rt.stack_alloc(32, 8)
+                                    let _ = c.snprintf(
+                                        check_arg,
+                                        32,
+                                        rt.global(check_format),
+                                        guest_raw,
+                                    )
+                                    rt.store64(args + 8, check_arg)
+                                    rc = rt.syscall(8, result, 0, 0)
+                                    if rc == 0 {
+                                        if run.reply != 0 {
+                                            let bout = rt.syscall(319, paths, 1)
+                                            rc = bout
+                                            if rt.sys_errno(bout) == 0 {
+                                                let chk = invoke(0, result, exe, dir, args, bout)
+                                                let brc = rt.load64(rt.global(last_invoke_exit))
+                                                let nul = rt.stack_alloc(8, 8)
+                                                rt.store8(nul, 0)
+                                                let wr = hirsel_core_prof_write(run.reply, nul, 1)
+                                                let sk = rt.syscall(8, bout, 0, 0)
+                                                let tr = if wr == 0 && sk == 0 {
+                                                    transfer(bout, run.reply, buf)
+                                                } else {
+                                                    0 - 5
+                                                }
+                                                close_file(bout)
+                                                if tr != 0 {
+                                                    rc = tr
+                                                } else if chk == 0 {
+                                                    run.budget_rc = 0
+                                                    rc = 0
+                                                } else if chk == 0 - 125 && (brc == 2 || brc == 3) {
+                                                    run.budget_rc = brc
+                                                    rc = 0
+                                                } else {
+                                                    rc = chk
+                                                }
+                                            }
+                                        } else {
+                                            let chk = invoke(0, result, exe, dir, args, report_fd)
+                                            let brc = rt.load64(rt.global(last_invoke_exit))
+                                            if guest_raw != 0 {
+                                                run.wait_status = rt.u32(1 << 8)
+                                                rc = 0
+                                            } else if chk == 0 {
+                                                run.wait_status = rt.u32(0)
+                                                rc = 0
+                                            } else if chk == 0 - 125 && brc == 3 {
+                                                run.wait_status = rt.u32(3 << 8)
+                                                rc = 0
+                                            } else {
+                                                rc = chk
+                                            }
+                                        }
+                                    }
                                 }
                                 close_file(result)
                             }
@@ -827,6 +957,7 @@ fn supervise(
                     let cmdline = rt.syscall(263, dir, paths + 192, 0)
                     let events = rt.syscall(263, dir, paths + 160, 0)
                     let flight_file = rt.syscall(263, dir, paths + 176, 0)
+                    let removed_budget = rt.syscall(263, dir, rt.global(budget_name), 0)
                     if mode == 3 {
                         remove_build_debug(dir, buf)
                     }
@@ -892,14 +1023,34 @@ fn dispatch(argc: u64, argv: u64, envp: u64, buf: u64, status: u64) -> u64 noall
                 rc = reply
             }
         }
+        let bf_path = find_budget_file(argv, argc, skip)
+        let mut budget_fd = 0
         if rt.sys_errno(planfd) == 0 && rt.sys_errno(rc) == 0 {
-            rc = if rt.u64(run.stage) != 0 {
-                0 - 125
-            } else {
-                invoke(0, 0, exe, limits, args, planfd)
+            if bf_path != 0 {
+                let opened_bf = open_file(0 - 100, bf_path)
+                if rt.sys_errno(opened_bf) != 0 {
+                    rc = opened_bf
+                    if rt.u64(run.stage) == 0 {
+                        set_stage(status, 7)
+                    }
+                } else {
+                    budget_fd = opened_bf
+                }
             }
-            if rc != 0 && rt.u64(run.stage) == 0 {
-                set_stage(status, 7)
+            if rt.sys_errno(rc) == 0 {
+                rc = if rt.u64(run.stage) != 0 {
+                    0 - 125
+                } else {
+                    invoke(0, budget_fd, exe, limits, args, planfd)
+                }
+                if rc != 0 && rt.u64(run.stage) == 0 {
+                    set_stage(status, 7)
+                }
+                if rc != 0 && run.reply != 0 && budget_fd != 0 && rt.u64(run.stage) == 7 {
+                    if rt.syscall(8, budget_fd, 0, 0) == 0 {
+                        let _ = transfer(budget_fd, run.reply, buf)
+                    }
+                }
             }
             if rc == 0 {
                 let size = rt.syscall(8, planfd, 0, 2)
@@ -908,6 +1059,9 @@ fn dispatch(argc: u64, argv: u64, envp: u64, buf: u64, status: u64) -> u64 noall
                     let plan = rt.syscall(9, 0, size, 3, 2, planfd, 0)
                     if rt.sys_errno(plan) == 0
                         && rt.borrow(PlanHeader, plan).magic == 0x4850524f46000001 {
+                        if (plan_flags(plan) & 128) != 0 {
+                            run.has_budget = 1
+                        }
                         let report_fd = if exec_json {
                             rt.syscall(72, 1, 1030, 3)
                         } else {
@@ -929,6 +1083,7 @@ fn dispatch(argc: u64, argv: u64, envp: u64, buf: u64, status: u64) -> u64 noall
                                     buf,
                                     status,
                                     report_fd,
+                                    budget_fd,
                                 )
                             }
                             if exec_json {
@@ -938,6 +1093,9 @@ fn dispatch(argc: u64, argv: u64, envp: u64, buf: u64, status: u64) -> u64 noall
                         }
                     }
                 }
+            }
+            if budget_fd != 0 {
+                close_file(budget_fd)
             }
             close_file(planfd)
         }
@@ -1043,38 +1201,42 @@ pub fn hirsel_core_prof_main(argc: u64, argv: u64, envp: u64) -> u64 noalloc {
         }
     }
     if rc != 0 {
-        if rc != 0 - 125 {
-            let msg = rt.stack_alloc(192, 8)
-            let fmt = rt.stack_alloc(48, 8)
-            rt.store64(fmt, 0x203a6c6573726968)
-            rt.store64(fmt + 8, 0x72656c69666f7270)
-            rt.store64(fmt + 16, 0x2064656c69616620)
-            rt.store64(fmt + 24, 0x25206f6e72726528)
-            rt.store64(fmt + 32, 0x000a29756c)
-            let n = c.snprintf(
-                msg,
-                192,
-                if rt.u64(run.stage) == 11 {
-                    rt.global(attach_denied_format)
-                } else if rt.u64(run.stage) == 8 {
-                    rt.global(denied_format)
-                } else if rt.u64(run.stage) == 10 {
-                    rt.global(recording_format)
-                } else if rc == 0 - 105 {
-                    rt.global(crowded_format)
-                } else {
-                    fmt
-                },
-                0 - rc,
-            )
-            if n < 192 {
-                let wrote = hirsel_core_prof_write(2, msg, n)
-            }
-        }
-        if rt.u64(run.stage) == 9 {
-            70
+        if rc == 0 - 126 {
+            3
         } else {
-            2
+            if rc != 0 - 125 {
+                let msg = rt.stack_alloc(192, 8)
+                let fmt = rt.stack_alloc(48, 8)
+                rt.store64(fmt, 0x203a6c6573726968)
+                rt.store64(fmt + 8, 0x72656c69666f7270)
+                rt.store64(fmt + 16, 0x2064656c69616620)
+                rt.store64(fmt + 24, 0x25206f6e72726528)
+                rt.store64(fmt + 32, 0x000a29756c)
+                let n = c.snprintf(
+                    msg,
+                    192,
+                    if rt.u64(run.stage) == 11 {
+                        rt.global(attach_denied_format)
+                    } else if rt.u64(run.stage) == 8 {
+                        rt.global(denied_format)
+                    } else if rt.u64(run.stage) == 10 {
+                        rt.global(recording_format)
+                    } else if rc == 0 - 105 {
+                        rt.global(crowded_format)
+                    } else {
+                        fmt
+                    },
+                    0 - rc,
+                )
+                if n < 192 {
+                    let wrote = hirsel_core_prof_write(2, msg, n)
+                }
+            }
+            if rt.u64(run.stage) == 9 {
+                70
+            } else {
+                2
+            }
         }
     } else {
         let raw = rt.u64(run.wait_status)
@@ -1744,6 +1906,9 @@ fn offline_reader(
             rt.store64(args + 8, tag)
             if rt.load8(output) == 0 {
                 rc = invoke_scoped(0, 0, exe, dir, args, 1, other)
+                if rc == 0 - 125 && rt.load64(rt.global(last_invoke_exit)) == 3 {
+                    rc = 0 - 126
+                }
             } else {
                 let result = rt.syscall(319, tag, 1)
                 rc = result

@@ -2210,3 +2210,186 @@ fn export_timeline_view_and_memory_options_are_checked_before_opening_files(task
     let _ = take d
     result.unwrap(task.join(take server))
 }
+
+@test
+fn budget_rule_parsing_overflow_files_and_supervisor_contracts() {
+    // 1. Valid rules, 1024-based K/M/G multipliers, and last-colon split.
+    let r0 = result.unwrap(prof_budget.parse_rule("allocs=0"))
+    assert(r0.scope == None && r0.metric == prof_budget.Allocs && r0.limit == 0)
+    let r1 = result.unwrap(prof_budget.parse_rule("peak-bytes=64K"))
+    assert(r1.scope == None && r1.metric == prof_budget.PeakBytes && r1.limit == 65536)
+    let r2 = result.unwrap(prof_budget.parse_rule("alloc-bytes=2M"))
+    assert(r2.metric == prof_budget.AllocBytes && r2.limit == 2097152)
+    let r3 = result.unwrap(prof_budget.parse_rule("live-end-bytes=1G"))
+    assert(r3.metric == prof_budget.LiveEndBytes && r3.limit == 1073741824)
+    let r4 = result.unwrap(prof_budget.parse_rule("scope=pkg@1/mod/hot_*:avoidable-copies=0"))
+    assert(
+        r4.scope == Some("pkg@1/mod/hot_*")
+            && r4.metric == prof_budget.AvoidableCopies
+            && r4.limit == 0,
+    )
+    let r5 = result.unwrap(prof_budget.parse_rule("scope=pkg:sub/fn:copy-bytes=4K"))
+    assert(r5.scope == Some("pkg:sub/fn") && r5.metric == prof_budget.CopyBytes && r5.limit == 4096)
+    let r6 = result.unwrap(prof_budget.parse_rule("refused-bounds=0"))
+    assert(r6.metric == prof_budget.RefusedBounds && r6.limit == 0)
+
+    // 2. Invalid rules: <=, overflow (raw & multiplier), scoped peak-bytes, empty scope, unknown metric.
+    for bad in [
+        "allocs<=0",
+        "allocs=18446744073709551616",
+        "alloc-bytes=18014398509481984K",
+        "alloc-bytes=17179869184G",
+        "scope=pkg@1/m/f:peak-bytes=64K",
+        "scope=:allocs=0",
+        "scope=pkg@1/m/f:bogus=1",
+        "allocs=",
+        "allocs=10T",
+        "bogus=0",
+    ] {
+        let Error(prof_budget.InvalidRule(msg)) = prof_budget.parse_rule(bad) else {
+            fail("expected InvalidRule for \(bad)")
+        }
+        assert(!string.is_empty(msg))
+    }
+
+    // 3. BudgetFile (.hdata) parsing and refusal.
+    let valid_hdata =
+        b"prof_budget_v1.BudgetFile(\n    rules: [\n        \"scope=pkg@1/m/hot:allocs=0\",\n        \"avoidable-copies=0\",\n    ],\n)\n"
+    let parsed_file = result.unwrap(prof_budget.parse_budget_file(valid_hdata))
+    assert(list.len(parsed_file) == 2)
+    assert(
+        parsed_file[0].scope == Some("pkg@1/m/hot") && parsed_file[0].metric == prof_budget.Allocs,
+    )
+    assert(parsed_file[1].scope == None && parsed_file[1].metric == prof_budget.AvoidableCopies)
+    let Error(
+        prof_budget.InvalidRule(_),
+    ) = prof_budget.parse_budget_file(b"prof_budget_v1.BudgetFile(rules: [])") else {
+        fail("expected empty BudgetFile to fail")
+    }
+    let Error(
+        prof_budget.InvalidRule(_),
+    ) = prof_budget.parse_budget_file(b"not_budget.Wrong(rules: [\"allocs=0\"])") else {
+        fail("expected wrong root type in BudgetFile to fail")
+    }
+
+    // 4. Supervisor: auto-enables --mem=exact for memory metrics, refuses conflicting --mem / rate / --tasks / attach,
+    //    allows `exec` without --out when --budget is set, and sets PlanHeader flag bit 128.
+    let Capture(
+        run_mem,
+    ) = result.unwrap(supervisor.parse(["run", "app", "--budget", "allocs=0"])) else {
+        fail("expected Capture")
+    }
+    assert(run_mem.memory == supervisor.MemExact && supervisor.has_budget(run_mem))
+    let plan_bytes = result.unwrap(supervisor.plan(supervisor.Capture(clone(run_mem))))
+    // PlanHeader.flags is word index 7 (byte offset 56).
+    let flags = option.unwrap(object.word_at(plan_bytes, 56, U64Le))
+    assert((flags & 128u64) != 0u64)
+
+    let Capture(
+        run_copy,
+    ) = result.unwrap(supervisor.parse(["run", "app", "--budget", "avoidable-copies=0"])) else {
+        fail("expected Capture")
+    }
+    assert(run_copy.memory == supervisor.MemDisabled && supervisor.has_budget(run_copy))
+
+    let Capture(
+        exec_no_out,
+    ) = result.unwrap(supervisor.parse(["exec", "./app", "--budget", "allocs=0"])) else {
+        fail("expected Capture")
+    }
+    assert(list.is_empty(exec_no_out.output) && exec_no_out.memory == supervisor.MemExact)
+
+    let bad_cmds: List[
+        List[String],
+    ] = [
+        ["run", "app", "--mem", "--budget", "allocs=0"],
+        ["run", "app", "--mem=sampled", "--budget", "allocs=0"],
+        ["run", "app", "--set", "host.prof.mem_rate=64", "--budget", "allocs=0"],
+        ["run", "app", "--tasks", "--budget", "allocs=0"],
+        ["attach", "42", "--budget", "allocs=0"],
+        ["budget", "out.hprof"],
+    ]
+    for bad_cmd in bad_cmds {
+        assert(result.is_err(supervisor.parse(bad_cmd)))
+    }
+
+    // 5. saved_budget_reply: pass (0), breach (3), budget error (2), perf denied (2), and guest exits 3 (1 with evaluated budget).
+    let pass_budget = "{\"passed\":true,\"exact_mem\":true,\"has_remarks\":true,\"verdicts\":[]}"
+    let fail_budget = "{\"passed\":false,\"exact_mem\":true,\"has_remarks\":true,\"verdicts\":[]}"
+    let r_pass = result
+        .unwrap(supervisor.saved_budget_reply(
+        Some("/tmp/p.hprof"),
+        "6,0,0,0,0",
+        None,
+        "",
+        Some(clone(pass_budget)),
+    ))
+    region r {
+        let doc = result.unwrap(std.json.parse(r, r_pass))
+        assert(result.unwrap(std.json.u64_field(doc, "exit")) == 0)
+        assert(option.is_some(std.json.pointer(doc, "/result/budget/passed")))
+    }
+    let r_breach = result
+        .unwrap(supervisor.saved_budget_reply(
+        Some("/tmp/p.hprof"),
+        "6,0,0,0,3",
+        None,
+        "",
+        Some(clone(fail_budget)),
+    ))
+    region r {
+        let doc = result.unwrap(std.json.parse(r, r_breach))
+        assert(result.unwrap(std.json.u64_field(doc, "exit")) == 3)
+        assert(
+            result
+                .unwrap(std.json.text_field(
+                result.unwrap(std.json.object_field(doc, "error")),
+                "code",
+            ))
+                == "budget_exceeded",
+        )
+        assert(option.is_some(std.json.pointer(doc, "/result/budget/passed")))
+    }
+    let r_guest3 = result
+        .unwrap(supervisor.saved_budget_reply(
+        Some("/tmp/p.hprof"),
+        "6,0,768,0,0",
+        None,
+        "",
+        Some(clone(pass_budget)),
+    ))
+    region r {
+        let doc = result.unwrap(std.json.parse(r, r_guest3))
+        assert(result.unwrap(std.json.u64_field(doc, "exit")) == 1)
+        assert(
+            std.json.as_u64(option.unwrap(std.json.pointer(doc, "/result/guest/exit"))) == Some(3),
+        )
+        assert(option.is_some(std.json.pointer(doc, "/result/budget/passed")))
+    }
+    let r_err = result
+        .unwrap(supervisor.saved_budget_reply(
+        Some("/tmp/p.hprof"),
+        "6,0,0,0,2",
+        None,
+        "",
+        Some("budget scope 'x' matched no function"),
+    ))
+    region r {
+        let doc = result.unwrap(std.json.parse(r, r_err))
+        assert(result.unwrap(std.json.u64_field(doc, "exit")) == 2)
+        assert(
+            result
+                .unwrap(std.json.text_field(
+                result.unwrap(std.json.object_field(doc, "error")),
+                "code",
+            ))
+                == "budget_error",
+        )
+    }
+    let r_denied = result
+        .unwrap(supervisor.saved_budget_reply(Some("/tmp/p.hprof"), "8,13,0,0,0", None, "", None))
+    region r {
+        let doc = result.unwrap(std.json.parse(r, r_denied))
+        assert(result.unwrap(std.json.u64_field(doc, "exit")) == 2)
+    }
+}

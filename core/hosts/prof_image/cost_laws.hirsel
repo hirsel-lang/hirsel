@@ -3038,3 +3038,268 @@ fn limited_and_selected_decision_queries_fit_without_materializing_unselected_ro
     }
     assert(result.unwrap(costs_fits))
 }
+
+fn budget_copy_profile(hot_outcome: String, counted: Option[u64]) -> hprof_format.Hprof {
+    let mut b = prof_import.new_builder(100)
+    let mapping = result
+        .unwrap(prof_import.add_mapping(mut b, 0x400000, 0x410000, 0, "/app/bin", None, None, 0))
+    let thr = prof_import.intern_thread(mut b, 1, "main", 0)
+    let hot = prof_import.intern_function(mut b, Some("app/hot"), "app/hot", "hot", "hirsel")
+    let cold = prof_import.intern_function(mut b, Some("app/cold"), "app/cold", "cold", "hirsel")
+    let f_hot = prof_import.intern_frame(
+        mut b,
+        Some(mapping),
+        Some(0x1000),
+        Some(hot),
+        Some("src/hot.hirsel"),
+        Some(25),
+        Some(9),
+        false,
+    )
+    let cs_hot = prof_import.intern_callsite(mut b, None, f_hot)
+    list.push(
+        mut b.hprof.cpu_samples,
+        hprof_format.CpuSampleRow(
+            id: 1,
+            ts_ns: 1000,
+            thread_id: thr,
+            cpu: Some(0),
+            task_id: None,
+            callsite_id: cs_hot,
+            raw_pc: 0x401000,
+            event: "cycles",
+            period: 100,
+            stack_root: "host",
+            unwind_status: "ok",
+            class: hprof_format.UserClass,
+            evidence: hprof_format.ModeEvidence,
+        ),
+    )
+    let hot_details = "{\"scope\":\"static\",\"reason\":\"source_unchanged_while_used\",\"emitted\":[4198400,4198416],\(copy_of("400", "8"))}"
+    let cold_details = "{\"scope\":\"static\",\"reason\":\"source_unchanged_while_used\",\"emitted\":[4198500,4198516],\(copy_of("128", "8"))}"
+    let req_details = "{\"scope\":\"static\",\"reason\":\"source_mutated_later\",\"emitted\":[4198420,4198436],\(copy_of("400", "400"))}"
+    b
+        .hprof
+        .codegen_remarks = [
+        hprof_format.CodegenRemarkRow(
+            function_id: hot,
+            file: "src/hot.hirsel",
+            line: 25,
+            col: 9,
+            kind: "direct_copy",
+            outcome: clone(hot_outcome),
+            evidence_level: "source_remark",
+            count: 1,
+            details: hot_details,
+        ),
+        hprof_format.CodegenRemarkRow(
+            function_id: cold,
+            file: "src/cold.hirsel",
+            line: 40,
+            col: 5,
+            kind: "direct_copy",
+            outcome: "avoidable",
+            evidence_level: "source_remark",
+            count: 1,
+            details: cold_details,
+        ),
+        hprof_format.CodegenRemarkRow(
+            function_id: hot,
+            file: "src/hot.hirsel",
+            line: 28,
+            col: 9,
+            kind: "direct_copy",
+            outcome: "required",
+            evidence_level: "source_remark",
+            count: 1,
+            details: req_details,
+        ),
+    ]
+    let mut p = result.unwrap(prof_import.finalize(take b, run_meta(1000)))
+    hprof_format.meta_set(mut p.meta, "compiler_remarks", "present", false)
+    hprof_format.meta_set(mut p.meta, "cpu_status", "complete", false)
+    hprof_format.meta_set(mut p.meta, "samples_total", "1", true)
+    hprof_format.meta_set(mut p.meta, "samples_lost", "0", true)
+    p
+        .code = hprof_format.CodeSection(
+        arch: "x86_64",
+        bases: [hprof_format.CodeBase(mapping_id: mapping, address: 0x400000)],
+        rows: [],
+        omitted: 0,
+    )
+    if let Some(n) = counted {
+        result
+            .unwrap(prof_rolling.add_execution_counts(mut p, count_bytes([(0x401000u64, n)]), 1000))
+    }
+    p
+}
+
+@test
+fn budget_copies_sampled_counted_static_missing_remarks_and_cpu_health() {
+    // 1. Spec case 1: 400 B avoidable copy observed in hot() breaches avoidable-copies=0 and copy-bytes=399,
+    //    reporting basis="sampled" and unobserved_sites=Some(1) (for cold()).
+    let p_breach = budget_copy_profile("avoidable", None)
+    let rep = result
+        .unwrap(prof_budget.evaluate(
+        p_breach,
+        [
+            result.unwrap(prof_budget.parse_rule("avoidable-copies=0")),
+            result.unwrap(prof_budget.parse_rule("copy-bytes=399")),
+        ],
+    ))
+    assert(!rep.passed && rep.has_remarks)
+    assert(
+        !rep.verdicts[0].passed
+            && rep.verdicts[0].actual == 1
+            && rep.verdicts[0].basis == "sampled"
+            && rep.verdicts[0].unobserved_sites == Some(1),
+    )
+    assert(
+        list.len(rep.verdicts[0].offenders) == 1
+            && rep.verdicts[0].offenders[0].file == "src/hot.hirsel"
+            && rep.verdicts[0].offenders[0].line == 25
+            && rep.verdicts[0].offenders[0].bytes == 400,
+    )
+    assert(
+        !rep.verdicts[1].passed
+            && rep.verdicts[1].actual == 400
+            && rep.verdicts[1].basis == "sampled"
+            && rep.verdicts[1].unobserved_sites == Some(1),
+    )
+
+    // After fixing hot() copy to required (borrowed), avoidable-copies=0 passes on observed sites while
+    // still reporting basis="sampled" and unobserved_sites=Some(1).
+    let p_fixed = budget_copy_profile("required", None)
+    let rep_fixed = result
+        .unwrap(prof_budget.evaluate(
+        p_fixed,
+        [result.unwrap(prof_budget.parse_rule("avoidable-copies=0"))],
+    ))
+    assert(
+        rep_fixed.passed
+            && rep_fixed.verdicts[0].actual == 0
+            && rep_fixed.verdicts[0].basis == "sampled"
+            && rep_fixed.verdicts[0].unobserved_sites == Some(1),
+    )
+
+    // 2. Counted copy-bytes weights by exact execution count (5 * 400 = 2000) with basis="counted".
+    let p_counted = budget_copy_profile("avoidable", Some(5))
+    let rep_counted = result
+        .unwrap(prof_budget.evaluate(
+        p_counted,
+        [
+            result.unwrap(prof_budget.parse_rule("scope=app/hot:avoidable-copies=0")),
+            result.unwrap(prof_budget.parse_rule("scope=app/hot:copy-bytes=1999")),
+        ],
+    ))
+    assert(!rep_counted.passed)
+    assert(
+        rep_counted.verdicts[0].basis == "counted"
+            && rep_counted.verdicts[0].unobserved_sites == Some(0),
+    )
+    assert(
+        !rep_counted.verdicts[1].passed
+            && rep_counted.verdicts[1].actual == 2000
+            && rep_counted.verdicts[1].basis == "counted",
+    )
+
+    // 3. Spec case 4: compiler_remarks=missing refuses as MissingRemarks.
+    let mut no_rem = clone(p_breach)
+    no_rem.codegen_remarks = []
+    hprof_format.meta_set(mut no_rem.meta, "compiler_remarks", "missing", false)
+    let Error(
+        prof_budget.MissingRemarks,
+    ) = prof_budget.evaluate(no_rem, [result.unwrap(prof_budget.parse_rule("copy-bytes=0"))]) else {
+        fail("expected MissingRemarks when compiler_remarks=missing")
+    }
+
+    // 4. Unhealthy CPU sampling (disabled / empty / lost / evicted) refuses as InexactCapture instead of passing.
+    for (
+        k,
+        v,
+        num,
+    ) in [
+        ("cpu_status", "disabled", false),
+        ("cpu_status", "unavailable", false),
+        ("cpu_status", "empty", false),
+        ("samples_total", "0", true),
+        ("samples_lost", "1", true),
+        ("cpu_samples_evicted", "1", true),
+    ] {
+        let mut bad_cpu = clone(p_fixed)
+        hprof_format.meta_set(mut bad_cpu.meta, k, v, num)
+        let Error(
+            prof_budget.InexactCapture(_),
+        ) = prof_budget.evaluate(
+            bad_cpu,
+            [result.unwrap(prof_budget.parse_rule("avoidable-copies=0"))],
+        ) else {
+            fail("expected InexactCapture when \(k)=\(v)")
+        }
+    }
+
+    // 5. Static evaluation on binary remarks: basis="static", unobserved_sites=None, scope & unmatched scope.
+    let static_remarks: List[
+        image.SourceRemark,
+    ] = [
+        image.SourceRemark(
+            def_path: "app/hot",
+            instance: "app/hot",
+            file: "src/hot.hirsel",
+            line: 25,
+            col: 9,
+            kind: "direct_copy",
+            outcome: "avoidable",
+            count: 1,
+            details: "{\"scope\":\"static\",\"reason\":\"source_unchanged_while_used\",\"emitted\":null,\(copy_of("400", "8"))}",
+        ),
+        image.SourceRemark(
+            def_path: "app/cold",
+            instance: "app/cold",
+            file: "src/cold.hirsel",
+            line: 40,
+            col: 5,
+            kind: "direct_copy",
+            outcome: "avoidable",
+            count: 1,
+            details: "{\"scope\":\"static\",\"reason\":\"source_unchanged_while_used\",\"emitted\":null,\(copy_of("128", "8"))}",
+        ),
+    ]
+    let st = result
+        .unwrap(prof_budget.evaluate_static_with_functions(
+        static_remarks,
+        ["app/hot", "app/cold", "app/clean"],
+        [
+            result.unwrap(prof_budget.parse_rule("avoidable-copies=1")),
+            result.unwrap(prof_budget.parse_rule("copy-bytes=528")),
+            result.unwrap(prof_budget.parse_rule("scope=app/clean:avoidable-copies=0")),
+        ],
+    ))
+    assert(!st.passed && !st.exact_mem && st.has_remarks)
+    assert(
+        !st.verdicts[0].passed
+            && st.verdicts[0].actual == 2
+            && st.verdicts[0].basis == "static"
+            && st.verdicts[0].unobserved_sites == None,
+    )
+    assert(st.verdicts[1].passed && st.verdicts[1].actual == 528)
+    assert(st.verdicts[2].passed && st.verdicts[2].actual == 0)
+
+    let Error(
+        prof_budget.InvalidRule(_),
+    ) = prof_budget.evaluate_static_with_functions(
+        static_remarks,
+        ["app/hot", "app/cold"],
+        [result.unwrap(prof_budget.parse_rule("scope=app/missing:avoidable-copies=0"))],
+    ) else {
+        fail("expected InvalidRule for unmatched static scope")
+    }
+    let Error(
+        prof_budget.MissingMemCapture,
+    ) = prof_budget.evaluate_static(
+        static_remarks,
+        [result.unwrap(prof_budget.parse_rule("allocs=0"))],
+    ) else {
+        fail("expected MissingMemCapture for memory metric on binary")
+    }
+}

@@ -1806,8 +1806,10 @@ hirsel audit --since origin/main --release --frozen
 ## CPU profiles
 
 ```text
-hirsel prof run PACKAGE [--package-store DIR] [--frozen] [--release] [--entry DEFINITION] [--grant KIND]... [--tasks | --mem[=exact|sampled]] [--out FILE.hprof] [--set KEY=VALUE] [--pmu LIST] [--kernel] [--debug PATH] [--json] [-- args...]
+hirsel prof run PACKAGE [--package-store DIR] [--frozen] [--release] [--entry DEFINITION] [--grant KIND]... [--tasks | --mem[=exact|sampled]] [--budget RULE]... [--budget-file FILE] [--out FILE.hprof] [--set KEY=VALUE] [--pmu LIST] [--kernel] [--debug PATH] [--json] [-- args...]
+hirsel prof exec BINARY [--library-path DIR]... [--vulkan-icd FILE]... [--tasks | --mem[=exact|sampled]] [--budget RULE]... [--budget-file FILE] [--out FILE.hprof] [--set KEY=VALUE] [--pmu LIST] [--kernel] [--debug PATH] [--json] [-- args...]
 hirsel prof attach <PID> [--duration SECS] [--set KEY=VALUE] [--pmu LIST] [--kernel] [--debug PATH] [--source-root DIR] [--out FILE.hprof]
+hirsel prof budget <FILE.hprof|BINARY> [--budget RULE]... [--budget-file FILE] [--json]
 hirsel prof replay --tape TAPE [--state DIR] [--entry DEFINITION] [--out FILE.hprof] [--json]
 hirsel prof snapshot <FILE.hprof>
 hirsel prof timeline <FILE.hprof> [--start-ns NS] [--end-ns NS] [--limit N] [--json]
@@ -1832,12 +1834,15 @@ hirsel prof export <FILE.hprof> --format pprof|folded [--mem] --out <PATH>
 
 `prof run` passes `--release`, `--entry DEFINITION`, `--package-store DIR`,
 `--frozen` and each `--grant KIND` to `hirsel build`. It applies capture options
-(`--out`, `--tasks`, `--mem`, `--pmu`,
+(`--out`, `--tasks`, `--mem`, `--budget`, `--budget-file`, `--pmu`,
 `--kernel`, `--debug`, `--json`, and `--set` for `host.prof.cpu_hz`,
 `host.prof.stack_bytes`, `host.prof.mem_rate`, `host.prof.recorder_bytes` and
 `host.prof.snapshot_after_ns`), and forwards arguments after
 `--` to the program. Use `--grant Exec=host` to explicitly approve a package's
 declared `HostExec` capability.
+With `--budget` or `--budget-file`, `prof run`, `prof exec` and `prof budget`
+act as [budget gates](profiling.md#budget-gates) returning `0` on pass, `1` on
+guest failure, `2` on invalid rule or inexact capture, and `3` on budget breach.
 The native profiler refuses `--record` as an unknown option and any other `--set` key (exit 2 with
 `unsupported profiling setting KEY=VALUE`). `prof replay` profiles one
 [sealed replay](profiling.md#tape-replay) of a recorded run and captures its tasks.
