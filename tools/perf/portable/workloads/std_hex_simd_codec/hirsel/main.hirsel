@@ -1,0 +1,432 @@
+const FIXED32_COUNT: u64 = 524288
+
+const INVALID_COUNT: u64 = 4096
+
+fn perf_ctl(d: Dir, dir: Option[String], command: String) -> Result[(), String] waits {
+    let Some(at) = dir else {
+        return Ok(())
+    }
+    let mut ctl = std.file.open(d, "\(at)/perf.ctl", Write) ?=> |_| "cannot open perf.ctl"
+    std.file.write_all(mut ctl, string.as_bytes(command)) ?=> |_| "cannot write perf.ctl"
+    std.file.close(take ctl) ?=> |_| "cannot close perf.ctl"
+    let mut ack = std.file.open(d, "\(at)/perf.ack", Read) ?=> |_| "cannot open perf.ack"
+    let mut got: Bytes = list.with_capacity(5)
+    while list.len(got) < 5 limit 5 {
+        let n = std.file.read_into(mut ack, mut got) ?=> |_| "cannot read perf.ack"
+        if n == 0 {
+            return Error("perf.ack closed")
+        }
+    }
+    std.file.close(take ack) ?=> |_| "cannot close perf.ack"
+    if got != b"ack\n\x00" {
+        return Error("perf did not acknowledge")
+    }
+    Ok(())
+}
+
+fn counted(d: Dir, argv: Args, at: u64) -> Option[String] waits {
+    let Some(dir) = args.get(argv, at) else {
+        return None
+    }
+    if result.is_ok(std.dir.stat(d, "\(dir)/perf.ctl")) {
+        Some(clone(dir))
+    } else {
+        None
+    }
+}
+
+type Span {
+    lo: u64,
+    hi: u64,
+}
+
+type Framed {
+    raw: Bytes,
+    spans: List[Span],
+    total_bytes: u64,
+}
+
+fn word32(raw: Bytes, at: u64) -> u64 {
+    int.widen(list.word_le::[u32](raw, at))
+}
+
+fn parse_framed(take raw: Bytes) -> Result[Framed, String] {
+    if list.len(raw) < 4 {
+        return Error("short framed header")
+    }
+    let count = word32(raw, 0)
+    let header_end = 4 + count * 4
+    if header_end > list.len(raw) {
+        return Error("truncated length table")
+    }
+    let mut spans: List[Span] = list.with_capacity(count)
+    let mut off = header_end
+    let mut total = 0u64
+    for i in 0 .. count {
+        let len = word32(raw, 4 + i * 4)
+        if len > list.len(raw) - off {
+            return Error("truncated framed payload")
+        }
+        list.push(mut spans, Span(lo: off, hi: off + len))
+        off += len
+        total += len
+    }
+    if off != list.len(raw) {
+        return Error("trailing framed bytes")
+    }
+    Ok(Framed(raw: take raw, spans: take spans, total_bytes: total))
+}
+
+fn build_hex_spans(raw_spans: List[Span], hex_len: u64) -> Result[List[Span], String] {
+    let mut spans: List[Span] = list.with_capacity(list.len(raw_spans))
+    let mut off = 0u64
+    for s in raw_spans {
+        let hlen = (s.hi - s.lo) * 2
+        if hlen > hex_len - off {
+            return Error("hex file shorter than framed spans")
+        }
+        list.push(mut spans, Span(lo: off, hi: off + hlen))
+        off += hlen
+    }
+    if off != hex_len {
+        return Error("hex file has trailing bytes")
+    }
+    Ok(take spans)
+}
+
+fn read_file(d: Dir, name: String) -> Result[Bytes, String] waits {
+    let mut raw: Bytes = []
+    std.file.read_bounded(d, mut raw, clone(name), 67108864) ?=> |_| "cannot read \(name)"
+    Ok(take raw)
+}
+
+fn check_tier(d: Dir, name: String, verify_alloc: bool) -> Result[(), String] waits {
+    let framed = parse_framed(read_file(d, "\(name).bin")?)?
+    let hex_bytes = read_file(d, "\(name).hex")?
+    let hspans = build_hex_spans(framed.spans, list.len(hex_bytes))?
+    let mut lower: Bytes = list.with_capacity(framed.total_bytes * 2)
+    let mut upper = string.with_capacity(framed.total_bytes * 2)
+    let mut dec: Bytes = list.with_capacity(framed.total_bytes)
+    for i in 0u64 .. list.len(framed.spans) {
+        let s = framed.spans[i]
+        let hs = hspans[i]
+        let src = list.slice(framed.raw, s.lo, s.hi)
+        let hsrc = list.slice(hex_bytes, hs.lo, hs.hi)
+        let before_l = list.len(lower)
+        std.hex.append(mut lower, src)
+        let before_u = string.byte_len(upper)
+        std.hex.encode_upper_to(mut upper, src)
+        if verify_alloc {
+            let owned_l = std.hex.encode(src)
+            if string.as_bytes(owned_l) != list.slice(lower, before_l, list.len(lower)) {
+                return Error("\(name): encode != encode_into")
+            }
+            let owned_u = std.hex.encode_upper(src)
+            if string.as_bytes(owned_u)
+                != list.slice(string.as_bytes(upper), before_u, string.byte_len(upper)) {
+                return Error("\(name): encode_upper != encode_upper_to")
+            }
+        }
+        let before_d = list.len(dec)
+        if !std.hex.decode(mut dec, hsrc) {
+            return Error("\(name): decode failed")
+        }
+        if list.slice(dec, before_d, list.len(dec)) != src {
+            return Error("\(name): decode roundtrip mismatch")
+        }
+        let Some(hview) = string.view_utf8(hsrc) else {
+            return Error("\(name): non-utf8 hex")
+        }
+        let Ok(ds) = std.hex.decode_string(hview) else {
+            return Error("\(name): decode_string failed")
+        }
+        if ds != src {
+            return Error("\(name): decode_string mismatch")
+        }
+    }
+    std.file.write(d, "hirsel.\(name).lower", lower) ?=> |_| "cannot write \(name).lower"
+    std.file.write(d, "hirsel.\(name).upper", string.as_bytes(upper))
+        ?=> |_| "cannot write \(name).upper"
+    std.file.write(d, "hirsel.\(name).dec", dec) ?=> |_| "cannot write \(name).dec"
+    Ok(())
+}
+
+fn check_all(d: Dir) -> Result[(), String] waits {
+    // 1. fixed32
+    let f_bin = read_file(d, "fixed32.bin")?
+    let f_hex_bytes = read_file(d, "fixed32.hex")?
+    if list.len(f_bin) != FIXED32_COUNT * 32 || list.len(f_hex_bytes) != FIXED32_COUNT * 64 {
+        return Error("fixed32 size mismatch")
+    }
+    let f_hex_str = string.from_utf8(clone(f_hex_bytes)) ?=> |_| "fixed32.hex not utf8"
+    let mut f_lower: Bytes = list.with_capacity(FIXED32_COUNT * 64)
+    let mut f_upper = string.with_capacity(FIXED32_COUNT * 64)
+    let mut f_dec: Bytes = list.with_capacity(FIXED32_COUNT * 32)
+    let mut dec_one: Bytes = list.with_capacity(32)
+    for i in 0u64 .. FIXED32_COUNT {
+        let src = list.slice(f_bin, i * 32, (i + 1) * 32)
+        let hsrc = list.slice(f_hex_bytes, i * 64, (i + 1) * 64)
+        let hstr = string.slice(f_hex_str, i * 64, (i + 1) * 64)
+        std.hex.append(mut f_lower, src)
+        std.hex.encode_upper_to(mut f_upper, src)
+        if i < 1024 {
+            let owned_l = std.hex.encode(src)
+            if string.as_bytes(owned_l) != list.slice(f_lower, i * 64, (i + 1) * 64) {
+                return Error("fixed32: encode != encode_into")
+            }
+            let owned_u = std.hex.encode_upper(src)
+            if string.as_bytes(owned_u)
+                != list.slice(string.as_bytes(f_upper), i * 64, (i + 1) * 64) {
+                return Error("fixed32: encode_upper != encode_upper_to")
+            }
+        }
+        let Ok(arr) = std.hex.decode_fixed32(hstr) else {
+            return Error("fixed32: decode_fixed32 failed")
+        }
+        list.clear(mut dec_one)
+        if !std.hex.decode(mut dec_one, hsrc) {
+            return Error("fixed32: decode failed")
+        }
+        if dec_one != src || bytebuf.view_inline(arr, 0, 32) != src {
+            return Error("fixed32: decode mismatch")
+        }
+        let _ = bytebuf.append_inline(mut f_dec, arr, 0, 32)
+    }
+    std.file.write(d, "hirsel.fixed32.lower", f_lower) ?=> |_| "cannot write fixed32.lower"
+    std.file.write(d, "hirsel.fixed32.upper", string.as_bytes(f_upper))
+        ?=> |_| "cannot write fixed32.upper"
+    std.file.write(d, "hirsel.fixed32.dec", f_dec) ?=> |_| "cannot write fixed32.dec"
+
+    // 2. odd & 3. bulk
+    check_tier(d, "odd", false)?
+    check_tier(d, "bulk", true)?
+
+    // 4. invalid (4,096 negative cases)
+    let invalid = parse_framed(read_file(d, "invalid.bin")?)?
+    if list.len(invalid.spans) != INVALID_COUNT {
+        return Error("invalid count mismatch")
+    }
+    let mut status: Bytes = list.with_capacity(INVALID_COUNT * 3)
+    let mut guard: Bytes = list.with_capacity(4096)
+    for s in invalid.spans {
+        let case = list.slice(invalid.raw, s.lo, s.hi)
+        list.clear(mut guard)
+        list.append(mut guard, b"keep")
+        let ok = std.hex.decode(mut guard, case)
+        if ok || guard != b"keep" {
+            return Error("invalid hex accepted or corrupted output")
+        }
+        let s_dec: u8 = if list.len(case) % 2 != 0 {
+            1
+        } else {
+            2
+        }
+        let (s_str, s_f32): (u8, u8) = match string.view_utf8(case) {
+            Some(text) => {
+                let ds: u8 = match std.hex.decode_string(text) {
+                    Ok(_) => return Error("decode_string accepted invalid hex"),
+                    Error(InvalidLength) => 1,
+                    Error(InvalidDigit) => 2,
+                }
+                let df: u8 = match std.hex.decode_fixed32(text) {
+                    Ok(_) => return Error("decode_fixed32 accepted invalid hex"),
+                    Error(InvalidLength) => 1,
+                    Error(InvalidDigit) => 2,
+                }
+                (ds, df)
+            },
+            None => (3, 3),
+        }
+        list.push(mut status, s_dec)
+        list.push(mut status, s_str)
+        list.push(mut status, s_f32)
+    }
+    std.file.write(d, "hirsel.invalid.status", status) ?=> |_| "cannot write invalid.status"
+    Ok(())
+}
+
+fn encode_lower_fixed32_pass(raw: Bytes, mut dst: Bytes) {
+    list.clear(mut dst)
+    for i in 0u64 .. FIXED32_COUNT {
+        std.hex.append(mut dst, list.slice(raw, i * 32, (i + 1) * 32))
+    }
+}
+
+fn encode_upper_fixed32_pass(raw: Bytes, mut dst: String) {
+    string.truncate(mut dst, 0)
+    for i in 0u64 .. FIXED32_COUNT {
+        std.hex.encode_upper_to(mut dst, list.slice(raw, i * 32, (i + 1) * 32))
+    }
+}
+
+fn decode_fixed32_pass(hex_str: String, mut dst: Bytes) -> Result[(), String] {
+    list.clear(mut dst)
+    for i in 0u64 .. FIXED32_COUNT {
+        let Ok(arr) = std.hex.decode_fixed32(string.slice(hex_str, i * 64, (i + 1) * 64)) else {
+            return Error("decode_fixed32 failed")
+        }
+        let _ = bytebuf.append_inline(mut dst, arr, 0, 32)
+    }
+    Ok(())
+}
+
+fn encode_lower_framed_pass(raw: Bytes, spans: List[Span], mut dst: Bytes) {
+    list.clear(mut dst)
+    for s in spans {
+        std.hex.append(mut dst, list.slice(raw, s.lo, s.hi))
+    }
+}
+
+fn encode_upper_framed_pass(raw: Bytes, spans: List[Span], mut dst: String) {
+    string.truncate(mut dst, 0)
+    for s in spans {
+        std.hex.encode_upper_to(mut dst, list.slice(raw, s.lo, s.hi))
+    }
+}
+
+fn decode_framed_pass(hex_bytes: Bytes, hspans: List[Span], mut dst: Bytes) -> Result[(), String] {
+    list.clear(mut dst)
+    for hs in hspans {
+        if !std.hex.decode(mut dst, list.slice(hex_bytes, hs.lo, hs.hi)) {
+            return Error("decode failed")
+        }
+    }
+    Ok(())
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let Some(row) = args.get(argv, 0) else {
+        return Error("missing operation")
+    }
+    if row == "check" {
+        return check_all(d)
+    }
+    let dir = counted(d, argv, 1)
+    let mut units = 0u64
+    let mut acc = 0u64
+    let mut digest = string.new()
+    let mut ns = 0u64
+
+    if row == "encode-lower-32" {
+        let iters = 16u64
+        let raw = read_file(d, "fixed32.bin")?
+        let mut dst: Bytes = list.with_capacity(FIXED32_COUNT * 64)
+        encode_lower_fixed32_pass(raw, mut dst)
+        let last = list.len(dst) - 1
+        perf_ctl(d, clone(dir), "enable\n")?
+        let begin = host.mono_ns(clock)
+        for _ in 0u64 .. iters {
+            encode_lower_fixed32_pass(raw, mut dst)
+            acc = int.wrapping_add(acc, int.wrapping_add(int.widen(dst[0]), int.widen(dst[last])))
+        }
+        ns = host.mono_ns(clock) - begin
+        perf_ctl(d, dir, "disable\n")?
+        units = FIXED32_COUNT * 32 * iters
+        digest = std.sha256.hex(dst)
+    } else if row == "encode-upper-32" {
+        let iters = 16u64
+        let raw = read_file(d, "fixed32.bin")?
+        let mut dst = string.with_capacity(FIXED32_COUNT * 64)
+        encode_upper_fixed32_pass(raw, mut dst)
+        let last = string.byte_len(dst) - 1
+        perf_ctl(d, clone(dir), "enable\n")?
+        let begin = host.mono_ns(clock)
+        for _ in 0u64 .. iters {
+            encode_upper_fixed32_pass(raw, mut dst)
+            let bs = string.as_bytes(dst)
+            acc = int.wrapping_add(acc, int.wrapping_add(int.widen(bs[0]), int.widen(bs[last])))
+        }
+        ns = host.mono_ns(clock) - begin
+        perf_ctl(d, dir, "disable\n")?
+        units = FIXED32_COUNT * 32 * iters
+        digest = std.sha256.hex(string.as_bytes(dst))
+    } else if row == "decode-fixed32" {
+        let iters = 16u64
+        let raw_hex = read_file(d, "fixed32.hex")?
+        let hex_str = string.from_utf8(take raw_hex) ?=> |_| "fixed32.hex not utf8"
+        let mut dst: Bytes = list.with_capacity(FIXED32_COUNT * 32)
+        decode_fixed32_pass(hex_str, mut dst)?
+        let last = list.len(dst) - 1
+        perf_ctl(d, clone(dir), "enable\n")?
+        let begin = host.mono_ns(clock)
+        for _ in 0u64 .. iters {
+            decode_fixed32_pass(hex_str, mut dst)?
+            acc = int.wrapping_add(acc, int.wrapping_add(int.widen(dst[0]), int.widen(dst[last])))
+        }
+        ns = host.mono_ns(clock) - begin
+        perf_ctl(d, dir, "disable\n")?
+        units = FIXED32_COUNT * 32 * iters
+        digest = std.sha256.hex(dst)
+    } else if row == "encode-lower-odd" || row == "encode-lower-bulk" {
+        let (name, iters) = if row == "encode-lower-odd" {
+            ("odd", 32u64)
+        } else {
+            ("bulk", 80u64)
+        }
+        let framed = parse_framed(read_file(d, "\(name).bin")?)?
+        let mut dst: Bytes = list.with_capacity(framed.total_bytes * 2)
+        encode_lower_framed_pass(framed.raw, framed.spans, mut dst)
+        let last = list.len(dst) - 1
+        perf_ctl(d, clone(dir), "enable\n")?
+        let begin = host.mono_ns(clock)
+        for _ in 0u64 .. iters {
+            encode_lower_framed_pass(framed.raw, framed.spans, mut dst)
+            acc = int.wrapping_add(acc, int.wrapping_add(int.widen(dst[0]), int.widen(dst[last])))
+        }
+        ns = host.mono_ns(clock) - begin
+        perf_ctl(d, dir, "disable\n")?
+        units = framed.total_bytes * iters
+        digest = std.sha256.hex(dst)
+    } else if row == "encode-upper-odd" || row == "encode-upper-bulk" {
+        let (name, iters) = if row == "encode-upper-odd" {
+            ("odd", 32u64)
+        } else {
+            ("bulk", 80u64)
+        }
+        let framed = parse_framed(read_file(d, "\(name).bin")?)?
+        let mut dst = string.with_capacity(framed.total_bytes * 2)
+        encode_upper_framed_pass(framed.raw, framed.spans, mut dst)
+        let last = string.byte_len(dst) - 1
+        perf_ctl(d, clone(dir), "enable\n")?
+        let begin = host.mono_ns(clock)
+        for _ in 0u64 .. iters {
+            encode_upper_framed_pass(framed.raw, framed.spans, mut dst)
+            let bs = string.as_bytes(dst)
+            acc = int.wrapping_add(acc, int.wrapping_add(int.widen(bs[0]), int.widen(bs[last])))
+        }
+        ns = host.mono_ns(clock) - begin
+        perf_ctl(d, dir, "disable\n")?
+        units = framed.total_bytes * iters
+        digest = std.sha256.hex(string.as_bytes(dst))
+    } else if row == "decode-odd" || row == "decode-bulk" {
+        let (name, iters) = if row == "decode-odd" {
+            ("odd", 32u64)
+        } else {
+            ("bulk", 80u64)
+        }
+        let framed = parse_framed(read_file(d, "\(name).bin")?)?
+        let hex_bytes = read_file(d, "\(name).hex")?
+        let hspans = build_hex_spans(framed.spans, list.len(hex_bytes))?
+        let mut dst: Bytes = list.with_capacity(framed.total_bytes)
+        decode_framed_pass(hex_bytes, hspans, mut dst)?
+        let last = list.len(dst) - 1
+        perf_ctl(d, clone(dir), "enable\n")?
+        let begin = host.mono_ns(clock)
+        for _ in 0u64 .. iters {
+            decode_framed_pass(hex_bytes, hspans, mut dst)?
+            acc = int.wrapping_add(acc, int.wrapping_add(int.widen(dst[0]), int.widen(dst[last])))
+        }
+        ns = host.mono_ns(clock) - begin
+        perf_ctl(d, dir, "disable\n")?
+        units = framed.total_bytes * iters
+        digest = std.sha256.hex(dst)
+    } else {
+        return Error("unknown operation: \(row)")
+    }
+
+    stdout.write(
+        out, "{\"op\":\"\(row)\",\"units\":\(units),\"checksum\":\(acc),\"digest\":\"\(digest)\",\"kernel_ns\":\(ns)}\n",
+    )
+        ?=> |_| "cannot write output"
+    Ok(())
+}
