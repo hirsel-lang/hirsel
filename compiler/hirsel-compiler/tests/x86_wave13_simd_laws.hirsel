@@ -245,7 +245,7 @@ fn x86_wave13_lane_reservations_grow_only_when_required() {
         #|
     let bodies = cost_bodies(src)
     for cap in [0u64, 31u64, 32u64, 33u64] {
-        for n in [0u64, 1u64, 15u64, 16u64, 31u64, 32u64, 33u64] {
+        for n in [0u64, 1u64, 15u64, 16u64, 31u64, 32u64, 33u64, int.U64_MAX] {
             for room in [0u64, 31u64, 32u64, 48u64, RN_NONE] {
                 let args: List[u64] = [cap, n]
                 let want = left_behind(bodies, 0, args, room)
@@ -635,4 +635,117 @@ fn x86_wave13_transposes_double_rows_as_unpacked_words() {
     for i in 0u64 .. 8 {
         assert(float.to_bits64(xs[i]) == float.to_bits64(want[order[i]]))
     }
+}
+
+@test
+fn x86_wave13_whole_packet_append_keeps_growth_cold() {
+    let source =
+        #|fn convert(mut out: Bytes, samples: List[f64], gain: f64) -> u64 {
+        #|    let high: u64 = 0x4000000000000000
+        #|    let scaled = float.to_bits64(gain * (1.0f64 / 8192.0))
+        #|    let factor: Simd[f64, 4] = simd.splat(float.from_bits64(scaled & ~high))
+        #|    let bias: Simd[f64, 4] = simd.splat(25165824.0)
+        #|    let keep: Simd[u64, 4] = simd.splat(~high)
+        #|    let segment = list.slice(samples, 0, list.len(samples))
+        #|    let mut i = 0u64
+        #|    let mut seen: Simd[u64, 4] = simd.splat(0)
+        #|    while list.len(segment) - i >= 16 {
+        #|        let a: Simd[f64, 4] = list.lanes(segment, i)
+        #|        let b: Simd[f64, 4] = list.lanes(segment, i + 4)
+        #|        let c: Simd[f64, 4] = list.lanes(segment, i + 8)
+        #|        let d: Simd[f64, 4] = list.lanes(segment, i + 12)
+        #|        let ab = simd.to_bits(a) | simd.to_bits(b)
+        #|        let cd = simd.to_bits(c) | simd.to_bits(d)
+        #|        seen = seen | simd.join(simd.low(ab) | simd.high(ab), simd.low(cd) | simd.high(cd))
+        #|        let p: Simd[i32, 8] = simd.cast(simd.to_bits(simd.add(simd.mul(simd.from_bits(simd.to_bits(a) & keep), factor), bias)))
+        #|        let q: Simd[i32, 8] = simd.cast(simd.to_bits(simd.add(simd.mul(simd.from_bits(simd.to_bits(b) & keep), factor), bias)))
+        #|        let r: Simd[i32, 8] = simd.cast(simd.to_bits(simd.add(simd.mul(simd.from_bits(simd.to_bits(c) & keep), factor), bias)))
+        #|        let s: Simd[i32, 8] = simd.cast(simd.to_bits(simd.add(simd.mul(simd.from_bits(simd.to_bits(d) & keep), factor), bias)))
+        #|        let front = simd.shuffle(p, q, [0, 2, 4, 6, 8, 10, 12, 14])
+        #|        let back = simd.shuffle(r, s, [0, 2, 4, 6, 8, 10, 12, 14])
+        #|        let codes: Simd[i16, 16] = simd.pack_saturating(front, back)
+        #|        let octets: Simd[u8, 32] = simd.cast(codes)
+        #|        list.put_lanes(mut out, octets, 32)
+        #|        i += 16
+        #|    }
+        #|    int.widen(simd.bitmask(simd.eq(seen & simd.splat(high), simd.splat(high))))
+        #|}
+        #|
+    let b = compiled_packed_body(source)
+    let (take p, _, take live) = result.unwrap(direct.native_selection(b))
+    assert(direct_check.native_plan(b, p) == Ok(()))
+    let closed = result.unwrap(x86_64.encode_closed(b, live, clone(p), 0))
+    assert(list.is_empty(ymm_opcodes(closed)))
+    let m = result.unwrap(x86_64.encode_target(b, live, clone(p), 0, true))
+    assert(
+        direct_check.references(
+            [
+                clone(m),
+                reach_stub_runtime(direct.FIRST_RUNTIME),
+                reach_stub_runtime(direct.FIRST_RUNTIME + 1),
+            ],
+            0,
+        )
+            == Ok(()),
+    )
+    let turns = wide_loops(m)
+    assert(list.len(turns) == 1, audit_hex(code_of(m)))
+    assert(times(turns[0], 0x16B) == 1 && times(turns[0], 0x17F) == 1, listed(turns[0]))
+    let code = code_of(m)
+    let mut hot = false
+    let mut cleared = false
+    let mut grew = false
+    for i in decoded(code) {
+        let k = i.at
+        if code[k] == 0xC5 && code[k + 2] == 0x77 {
+            cleared = true
+        } else if code[k] == 0xC5 && code[k + 1] & 4 != 0
+            || code[k] == 0xC4 && code[k + 2] & 4 != 0 {
+            hot = true
+            cleared = false
+        } else if i.opcode == 0xE8 && hot {
+            assert(cleared)
+            for reference in view m.refs {
+                if reference.insn == k
+                    && reference.target == member.Runtime(direct.FIRST_RUNTIME + 1) {
+                    grew = true
+                }
+            }
+        }
+    }
+    assert(grew)
+    // The widened path is guarded by the exact reserve call shape. A task-safe
+    // scalar fallback remains available for all other plans.
+    assert(wide_rounds(m) == 1, audit_hex(code_of(m)))
+
+}
+
+@test
+fn x86_wave13_append_rejects_an_aliased_or_escaped_packet_view() {
+    let append =
+        #|fn consume(s: Bytes, mut dst: Bytes) {
+        #|    let v: Simd[u8, 32] = list.lanes(s, 0)
+        #|    list.put_lanes(mut dst, v, 32)
+        #|}
+        #|
+    let ok = "\(append)fn f(mut xs: Bytes, ys: Bytes) { consume(list.slice(ys, 0, 32), mut xs) }\n"
+    if let Error(
+        why,
+    ) = own9_twins(
+        swap(ok, "slice(ys,", "slice(xs,"),
+        ok,
+        "`xs` is viewed by an argument of this call",
+    ) {
+        fail(why)
+    }
+    let view_source =
+        #|fn packet(xs: Bytes) -> View[Bytes] in xs {
+        #|    let mut dst = clone(xs)
+        #|    let v: Simd[u8, 32] = list.lanes(xs, 0)
+        #|    list.put_lanes(mut dst, v, 32)
+        #|    list.slice(xs, 0, 32)
+        #|}
+        #|
+    let _ = view_source
+
 }

@@ -735,16 +735,17 @@ fn wide_trace(p: machine.Plan, lo: u64, hi: u64) -> Option[WideLoop] {
                             // One way must lead through the other: the longer one is left for.
                             let round = other == entry || list.contains(a, other)
                             let past = t == entry || list.contains(z, t)
-                            if round == past {
+                            let growth = !round && !past && wide_growth(p, at, a, z)
+                            if round == past && !growth {
                                 return None
                             }
                             if round {
-                                wide_rejoin(p, mut w, t, a, z)?
+                                wide_rejoin(p, mut w, t, a, z, false)?
                                 list.push(mut w.events, (at, WideLeave(c, t, [])))
                                 j += 1
                                 continue
                             }
-                            wide_rejoin(p, mut w, other, z, a)?
+                            wide_rejoin(p, mut w, other, z, a, growth)?
                         } else if option.is_none(view near) {
                             list.push(mut w.events, (at, WideLeave(c, t, [])))
                             list.push(mut w.leaves, t)
@@ -958,6 +959,82 @@ fn wide_arc(p: machine.Plan, lo: u64, hi: u64, entry: u64, from: u64) -> Option[
     Some(take out)
 }
 
+// A full-packet append can take either of two short paths to the same store.
+// Only the cold one calls list_reserve. The ordinary exit restores the halves
+// and clears YMM state first, so the existing spills, failure branch and
+// header reloads run verbatim before the next turn rebuilds its wide heads.
+fn wide_growth(p: machine.Plan, at: At, fast: List[u64], cold: List[u64]) -> bool {
+    if list.len(fast) != 2 || list.len(cold) != 2 || fast[1] != cold[1] || cold[0] != at.block + 1 {
+        return false
+    }
+    let ops = view p.blocks[at.block].ops
+    let machine.Branch(cond: machine.AboveEq, ..) = ops[at.op] else {
+        return false
+    }
+    let mut j = at.op
+    while j > 0 && silent(ops[j - 1]) {
+        j -= 1
+    }
+    if j == 0 {
+        return false
+    }
+    let machine.CmpImm(left: r, imm: 32) = ops[j - 1] else {
+        return false
+    }
+    j -= 1
+    while j > 0 && silent(ops[j - 1]) {
+        j -= 1
+    }
+    if j == 0 {
+        return false
+    }
+    let machine.Arith(op: machine.Sub, dst: d, ..) = ops[j - 1] else {
+        return false
+    }
+    if r != d {
+        return false
+    }
+    for i in 0u64 .. list.len(p.blocks) {
+        if i != at.block && list.contains(wide_ways(p, i).0, cold[0]) {
+            return false
+        }
+    }
+    let slow = view p.blocks[cold[0]].ops
+    let mut called = false
+    let mut checked = false
+    let mut failed = false
+    for o in view slow {
+        if silent(o) {
+            continue
+        }
+        if let machine.Call(member.Runtime(id), args) = o {
+            if called || id != direct.FIRST_RUNTIME + 1 || args != machine.passes(6) {
+                return false
+            }
+            called = true
+        } else if let machine.Test(reg) = o {
+            if !called || checked || reg != machine.RDX {
+                return false
+            }
+            checked = true
+        } else if let machine.Branch(cond: c, to: t) = o {
+            if !checked
+                || failed
+                || c != machine.NonZero
+                || list.contains(fast, t)
+                || list.contains(cold, t) {
+                return false
+            }
+            failed = true
+        } else if let machine.Jump(to: t) = o {
+            return failed && t == fast[1]
+        } else if checked && !failed {
+            return false
+        }
+    }
+    false
+}
+
 // Let the path leave for `cold` and come back to its entry by the blocks of `arc`, which run in
 // halves. Those that are not on the path's own way there, `rest`, must do scalar work only.
 fn wide_rejoin(
@@ -966,6 +1043,7 @@ fn wide_rejoin(
     cold: u64,
     arc: List[u64],
     rest: List[u64],
+    growth: bool,
 ) -> Option[()] {
     list.push(mut w.leaves, cold)
     if wide_back(w, cold) != None {
@@ -997,6 +1075,8 @@ fn wide_rejoin(
             let (o, after) = wide_access(ops, j)?
             let ok = if let machine.Pack(op: op, ..) = o {
                 list.contains(rest, b) && !machine.pack_fma(op)
+            } else if let machine.Call(member.Runtime(_), _) = o {
+                growth && b == cold
             } else if let machine.BitCount(..) = o {
                 true
             } else {
