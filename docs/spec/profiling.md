@@ -196,34 +196,31 @@ native Linux execution and cannot be used with `--runner`, `prof run` or
 ### Run
 
 `hirsel prof run PACKAGE` builds a package and forwards arguments after
-`--` to the executable. Use `--out FILE.hprof` for the profile. An optional
-`--package-store DIR` selects the package store for both lock creation and
-the build, `--release` selects a release build, and `--entry DEFINITION`
-selects the entry definition. Grants come from the package manifest rather
-than CLI flags. The executable receives only the arguments after `--`.
+`--` to the executable. Use `--out FILE.hprof` for the profile. The profiler
+passes `--package-store DIR`, `--frozen`, `--release`, `--entry DEFINITION`
+and each `--grant KIND` to `hirsel build`. With `--frozen`, the build requires
+a current lock, leaves it unchanged and fetches no packages.
 The build passes `--no-remote-cache`: it reuses the disk caches but never waits
 for a [remote cache](cli.md#remote-cache) before the program starts.
 The native profiler accepts capture options (`--out`, `--tasks`, `--mem`, `--pmu`,
 `--kernel`, `--debug`, `--json`, and `--set` for `host.prof.cpu_hz`,
 `host.prof.stack_bytes`, `host.prof.mem_rate`, `host.prof.recorder_bytes` and
 `host.prof.snapshot_after_ns`). The last two belong to a [rolling capture](#rolling-capture).
-It refuses `--grant` and `--record` as unknown options, and any other `--set` key
-(exit 2 with `unsupported profiling setting KEY=VALUE`).
+It refuses `--record` as an unknown option, and any other `--set` key (exit 2
+with `unsupported profiling setting KEY=VALUE`).
 The executable must run natively on the profiling host.
 
-`prof run` refuses a program that takes `HostExec`. To profile one, build
-it first and invoke the profiler directly from the same working directory.
-Set `KIT` to the directory containing `hirsel`.
+For a package that declares `HostExec`, pass `--grant Exec=host` to authorize
+the build. For example, to profile a locked release build, run
 
 ```sh
-hirsel build PACKAGE --grant Exec=host --prof-markers -o APP
-"$KIT/toolchain/libexec/hirsel/prof" exec ./APP --out FILE.hprof
+hirsel prof run PACKAGE --frozen --release --grant Exec=host --out FILE.hprof
 ```
 
 With `prof run`, the executable gets the environment that [`hirsel run`](launch.md#child-environments) would
 give it, plus [`HIRSEL_PROFILE_EVENTS`](#producer-events-and-slow-event-alarms), which the
 profiler sets. The caller's variable of that name never reaches it.
-The lock and the build before it get only `HIRSEL_CACHE_DIR`, `XDG_CACHE_HOME` and `HOME`, which
+The build gets only `HIRSEL_CACHE_DIR`, `XDG_CACHE_HOME` and `HOME`, which
 select the user cache root. No variable's value is written to the profile or a report.
 
 The guest inherits standard streams by default, and the command returns the
