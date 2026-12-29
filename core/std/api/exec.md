@@ -3,7 +3,7 @@
 [API overview](../API.md). [Operations and contracts](../exec.hirsel).
 [Core launch and lifecycle](../../../docs/spec/exec.md).
 
-`run_until(mut p, clock, deadline_ns, grace_ns)` waits for a natural exit until
+`run_until(mut p, c, deadline_ns, grace_ns)` waits for a natural exit until
 the absolute monotonic deadline. If the child exits first, it returns the
 direct child's status at once with stage `Exited` and `final_sweep: None`.
 On timeout it requests group SIGTERM and sets the escalation deadline to

@@ -7,7 +7,7 @@ it runs, so that a test can crash the node while its peers keep running.
 
 ```hirsel
 pub opaque type Node
-pub fn node() -> Node
+pub fn node() -> Node noalloc
 pub fn sends_udp(mut machine: Node, n: Net, own: Ip, peer: Ip)
 pub fn connects_tcp(mut machine: Node, n: Net, own: Ip, peer: Ip)
 pub fn runs(mut machine: Node, take task: Task[()])

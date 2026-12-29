@@ -42,6 +42,11 @@ effective rights. `host.read_only(d)` removes both create rights, `host.SetMode`
 `Denied` for repeated choices or a request that exceeds the parent. Two views of
 one directory keep separate rights, even across a rename.
 
+```hirsel
+pub type DirRight = host.DirRight
+pub fn dir.restrict(d: Dir, rights: List[DirRight]) -> Result[Dir, IoError] waits
+```
+
 | Operation | Required extra right | Result |
 |---|---|---|
 | `dir.open_regular(d, name)` | None | A read-only file pinned without following a link or opening a special file for data. |
@@ -128,6 +133,7 @@ pub fn dir.open_child(d: HostDir, p: String) -> Result[HostDir, IoError] waits
 pub fn dir.open_child_raw(d: HostDir, name: RawPath) -> Result[HostDir, IoError] waits
 pub fn dir.open_regular_in(d: HostDir, name: RawPath) -> Result[HostFile, IoError] waits
 pub fn dir.entries_in(d: HostDir, at: Option[String]) -> Result[HostEntries, IoError] waits
+pub fn dir.entries_in_raw(d: HostDir, at: Option[RawPath]) -> Result[HostEntries, IoError] waits
 pub fn dir.close(take d: HostDir)
 ```
 
@@ -135,7 +141,8 @@ All paths start at the supplied handle. A path has one or more nonempty componen
 with no leading slash, NUL, `.` or `..`. No step follows symbolic links, even within
 the tree. Invalid paths, links and wrong kinds give `Denied`, absent names give
 `NotFound`. `entries_in(h, None)` lists the pinned directory itself. `Some(p)` lists
-the directory at `p`. A child inherits the parent's restrictions. `open_regular_in`
+the directory at `p`. `entries_in_raw` makes the same selection with a checked
+`RawPath` relative to the pinned directory. A child inherits the parent's restrictions. `open_regular_in`
 opens only a regular file for reading and preserves the opening view's inspection
 rights. A scoped handle cannot mint a grant or recover the granted root path.
 
@@ -232,13 +239,15 @@ pub fn host.next_entries(mut h: HostEntries, mut buf: Bytes) -> Result[u64, IoEr
 pub type Entry: send { name: String, kind: Kind }
 pub type ByteEntry: send { name: RawPath, kind: Kind }
 pub fn dir.entries(d: Dir, at: Option[String]) -> Result[HostEntries, IoError] waits
+pub fn dir.entries_raw(d: Dir, at: Option[RawPath]) -> Result[HostEntries, IoError] waits
 pub fn dir.next_entries(mut h: HostEntries, mut buf: Bytes) -> Result[u64, IoError] waits
 pub fn dir.list(d: Dir, mut out: List[Entry], at: Option[String]) -> Result[(), file.Error] waits
 pub fn dir.list_raw(d: Dir, mut out: List[ByteEntry], at: Option[RawPath]) -> Result[(), file.Error] waits
 ```
 
 A listing reads the selected directory. `None` lists the root of `d` and `Some(p)`
-lists the directory at `p`. See [Listing below a path](#listing-below-a-path).
+lists the directory at `p`. Use `dir.entries_raw` to supply a checked `RawPath`
+when the path may contain non-UTF-8 bytes. See [Listing below a path](#listing-below-a-path).
 `HostEntries` is a `send` mechanical resource, like
 `HostFile` ([logical charges](../../../docs/spec/budgets.md#mem-24-logical-charges)). Making one
 admits nothing, and its finalizer closes it.
@@ -391,8 +400,7 @@ pub fn dir.walk(d: Dir, at: Option[String]) -> Walker
 pub fn dir.next(mut w: Walker) -> Result[Option[Entry], WalkError] waits
 pub fn dir.walk_raw(d: Dir, at: Option[RawPath]) -> Walker
 pub fn dir.next_raw(mut w: Walker) -> Result[Option[ByteEntry], RawWalkError] waits
-pub fn dir.next(mut w: Walker) -> Result[Option[Entry], WalkError] waits
-pub fn dir.skip(mut w: Walker)
+pub fn dir.skip(mut w: Walker) noalloc
 ```
 
 ```hirsel

@@ -7,12 +7,12 @@
 
 ```
 pub opaque type Hmac  // inner and outer SHA-256 states
-pub fn hmac.start(key: Bytes) -> Hmac
-pub fn hmac.add(mut h: Hmac, input: Bytes, lo: u64, hi: u64)
-pub fn hmac.add_byte(mut h: Hmac, x: u8)
-pub fn hmac.finish(h: Hmac) -> Inline[u8, 32]
-pub fn hmac.sha256(key: Bytes, data: Bytes) -> Inline[u8, 32]
-pub fn hmac.equal(a: Bytes, b: Bytes) -> bool
+pub fn hmac.start(key: Bytes) -> Hmac noalloc
+pub fn hmac.add(mut h: Hmac, input: Bytes, lo: u64, hi: u64) noalloc
+pub fn hmac.add_byte(mut h: Hmac, x: u8) noalloc
+pub fn hmac.finish(h: Hmac) -> Inline[u8, 32] noalloc
+pub fn hmac.sha256(key: Bytes, data: Bytes) -> Inline[u8, 32] noalloc
+pub fn hmac.equal(a: Bytes, b: Bytes) -> bool noalloc
 ```
 
 `std.hmac` is RFC 2104 HMAC over `std.sha256`, with RFC 4231's test vectors as its
@@ -38,30 +38,30 @@ The oracle is RFC 2202.
 
 ```
 pub opaque type HmacSha1
-pub fn hmac.start_sha1(key: Bytes) -> HmacSha1
-pub fn hmac.add_sha1(mut h: HmacSha1, input: Bytes, lo: u64, hi: u64)
-pub fn hmac.add_sha1_byte(mut h: HmacSha1, x: u8)
-pub fn hmac.finish_sha1(h: HmacSha1) -> Inline[u8, 20]
-pub fn hmac.sha1(key: Bytes, data: Bytes) -> Inline[u8, 20]
+pub fn hmac.start_sha1(key: Bytes) -> HmacSha1 noalloc
+pub fn hmac.add_sha1(mut h: HmacSha1, input: Bytes, lo: u64, hi: u64) noalloc
+pub fn hmac.add_sha1_byte(mut h: HmacSha1, x: u8) noalloc
+pub fn hmac.finish_sha1(h: HmacSha1) -> Inline[u8, 20] noalloc
+pub fn hmac.sha1(key: Bytes, data: Bytes) -> Inline[u8, 20] noalloc
 ```
 
 ## Secret keys
 
 ```
 pub type MacError: codec + cross = Denied()
-pub fn secret.hmac_sha1(s: Secret[Bytes], data: Bytes) -> Result[Inline[u8, 20], MacError]
-pub fn secret.hmac_sha256(s: Secret[Bytes], data: Bytes) -> Result[Inline[u8, 32], MacError]
-pub fn secret.hmac_sha384(s: Secret[Bytes], data: Bytes) -> Result[Inline[u8, 48], MacError]
-pub fn secret.hmac_sha512(s: Secret[Bytes], data: Bytes) -> Result[Inline[u8, 64], MacError]
-pub fn secret.verify_hmac_sha1(s: Secret[Bytes], data: Bytes, tag: Bytes) -> Result[bool, MacError]
-pub fn secret.verify_hmac_sha256(s: Secret[Bytes], data: Bytes, tag: Bytes) -> Result[bool, MacError]
-pub fn secret.verify_hmac_sha384(s: Secret[Bytes], data: Bytes, tag: Bytes) -> Result[bool, MacError]
-pub fn secret.verify_hmac_sha512(s: Secret[Bytes], data: Bytes, tag: Bytes) -> Result[bool, MacError]
+pub fn secret.hmac_sha1(s: Secret[Bytes], data: Bytes) -> Result[Inline[u8, 20], MacError] noalloc
+pub fn secret.hmac_sha256(s: Secret[Bytes], data: Bytes) -> Result[Inline[u8, 32], MacError] noalloc
+pub fn secret.hmac_sha384(s: Secret[Bytes], data: Bytes) -> Result[Inline[u8, 48], MacError] noalloc
+pub fn secret.hmac_sha512(s: Secret[Bytes], data: Bytes) -> Result[Inline[u8, 64], MacError] noalloc
+pub fn secret.verify_hmac_sha1(s: Secret[Bytes], data: Bytes, tag: Bytes) -> Result[bool, MacError] noalloc
+pub fn secret.verify_hmac_sha256(s: Secret[Bytes], data: Bytes, tag: Bytes) -> Result[bool, MacError] noalloc
+pub fn secret.verify_hmac_sha384(s: Secret[Bytes], data: Bytes, tag: Bytes) -> Result[bool, MacError] noalloc
+pub fn secret.verify_hmac_sha512(s: Secret[Bytes], data: Bytes, tag: Bytes) -> Result[bool, MacError] noalloc
 
 pub type JwsMacAlg = Sha256 | Sha384 | Sha512
 pub type JwsMacError = Denied() | ShortKey()
-pub fn secret.jws_hmac_sign(s: Secret[Bytes], alg: JwsMacAlg, data: Bytes) -> Result[Inline[u8, 64], JwsMacError]
-pub fn secret.jws_hmac_verify(s: Secret[Bytes], alg: JwsMacAlg, data: Bytes, tag: Bytes) -> Result[bool, JwsMacError]
+pub fn secret.jws_hmac_sign(s: Secret[Bytes], alg: JwsMacAlg, data: Bytes) -> Result[Inline[u8, 64], JwsMacError] noalloc
+pub fn secret.jws_hmac_verify(s: Secret[Bytes], alg: JwsMacAlg, data: Bytes, tag: Bytes) -> Result[bool, JwsMacError] noalloc
 ```
 
 The runtime reads the key from run-owned memory. It compares full-length tags in

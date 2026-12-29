@@ -7,8 +7,8 @@ The [`hirsel.ai/assets`](https://github.com/hirsel-lang/assets) and [`hirsel.ai/
 
 ```hirsel
 pub type Want: key + send = Whole | From(u64) | Span(u64, u64) | Last(u64)
-pub fn range_span(want: Want, size: u64) -> Option[(u64, u64)]
-pub fn parse_range(value: Bytes) -> Option[Want]
+pub fn range_span(want: Want, size: u64) -> Option[(u64, u64)] noalloc
+pub fn parse_range(value: Bytes) -> Option[Want] noalloc
 pub fn content_range(size: u64, span: Option[(u64, u64)]) -> Bytes
 pub type ContentRange: key + send = BytesRange(u64, u64, Option[u64]) | Unsatisfied(u64)
 pub fn parse_content_range(value: Bytes) -> Option[ContentRange] noalloc

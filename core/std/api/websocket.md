@@ -95,7 +95,7 @@ pub fn endpoint(url: String) -> Result[Endpoint, Error]
 pub fn offer(host: String, target: String, take protocols: List[String], headers: List[Header], nonce: Bytes) -> Result[Offer, Error]
 pub fn offer_bearer(host: String, target: String, take protocols: List[String], headers: List[Header], nonce: Bytes, token: Bytes) -> Result[Offer, Error]
 pub fn offer_sealed(host: String, target: String, take protocols: List[String], headers: List[Header], nonce: Bytes) -> Result[Offer, Error]
-pub fn request(o: Offer) -> View[Bytes] in o
+pub fn request(o: Offer) -> View[Bytes] in o noalloc
 pub fn response(mut o: Offer, input: Bytes) -> Progress
 ```
 

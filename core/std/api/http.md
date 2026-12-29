@@ -183,11 +183,13 @@ port as a `ConnectTarget`, and `tunnel_offer(request)` admits only CONNECT.
 Accept with `upgrade.tunnel` or refuse with a non-2xx reply.
 The connection parses and routes one request at a time. A worker runs the selected handler. The connection services its body reads and owns the final write.
 
-Build `OriginPolicy` with `origin_policy(take origins, require_origin)`.
-`InvalidOrigin(index)` reports a malformed allowlist entry. `native_origin()`
-permits a missing Origin and refuses every supplied Origin.
-[`any_origin()`, `custom_origin(check)` and `granted_origin()`](http_origin.md)
-also work with `websocket_upgrade`.
+Build an `http_origin.OriginPolicy` with
+`http_origin.origin_policy(take origins, require_origin)`.
+`http_origin.InvalidOrigin(index)` reports a malformed allowlist entry.
+`http_origin.native_origin()` permits a missing Origin and refuses every supplied Origin.
+The [other origin policies](http_origin.md) also work with `websocket_upgrade`,
+including `http_origin.any_origin()`, `http_origin.custom_origin(check)` and
+`http_origin.granted_origin()`.
 
 When sizing a server with `supervisor_bytes`, `upgrade_retained` is the maximum
 previously funded connection or handler storage that one contextual session
@@ -218,8 +220,8 @@ Values of unrelated parameters are skipped.
 zero-based index in receipt order. Repeated fields retain their own positions.
 
 ```
-pub fn http.transport_peer(r: Request) -> TransportPeer
-pub fn http.source_ip(r: Request) -> Option[Ip]
+pub fn http.transport_peer(r: Request) -> TransportPeer noalloc
+pub fn http.source_ip(r: Request) -> Option[Ip] noalloc
 pub fn http.relay_fields(r: Request, mut out: List[(Bytes, Bytes)])
 ```
 

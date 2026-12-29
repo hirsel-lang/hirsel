@@ -12,7 +12,7 @@ Read non-2xx replies as ordinary HTTP responses.
 Each `Header(name, value)` has a token name. Use `Public(bytes)` for an
 ordinary field and `Protected(prefix, credential)` for a field ending in a
 `Secret[Bytes]`. For example, the public prefix for bearer authorization is
-`string.as_bytes("Bearer ")`. The credential's source must supply bytes
+`string.into_bytes("Bearer ")`. The credential's source must supply bytes
 suitable for an HTTP field value. The connection writes Host from its
 explicit authority, including a port when supplied. The body mode is
 `Fixed(length)`, `Chunked`, `ChunkedTrailers(plan)` or `Segments(list)`, a whole body given with the
@@ -246,7 +246,7 @@ pub fn proxy_challenge_basic(take p: Proxy) -> Proxy
 pub fn proxy_bypasses(p: Proxy, host: String, port: u16) -> bool noalloc
 pub fn proxy_for(policy: ProxyPolicy, host: String, port: u16, secure: bool) -> Option[(String, u16)]
 pub type RedirectHop: send { from_url: String, to_url: String, status: u16, hop: u8, same_origin: bool, https: bool }
-pub fn limits(body_max: u64) -> Limits
+pub fn limits(body_max: u64) -> Limits noalloc
 pub opaque type Pool
 pub type PoolError = Settings(LimitError) | Budget(Capacity) | PoolSize | Identity(u64) | ProxyIdentity | ProxyScheme
 pub fn pool_bytes(trust: Trust, cfg: Limits) -> Result[u64, PoolError] noalloc
@@ -273,9 +273,9 @@ pub fn fetch_guarded[G](cl: Client, req: Fetch, deadline_ns: u64, acquire: scope
 pub fn call(e: Endpoint, req: Call, deadline_ns: u64) -> Result[Response, FetchError] waits
 pub fn fetch_all(cl: Client, mut out: Bytes, req: Fetch, deadline_ns: u64) -> Result[ResponseHead, FetchError] waits
 pub fn get(cl: Client, mut out: Bytes, url: String, deadline_ns: u64) -> Result[u16, FetchError] waits
-pub fn fetch_head(r: Response) -> View[ResponseHead] in r
-pub fn fetch_url(r: Response) -> View[String] in r
-pub fn fetch_coding(r: Response) -> Option[ContentCoding]
+pub fn fetch_head(r: Response) -> View[ResponseHead] in r noalloc
+pub fn fetch_url(r: Response) -> View[String] in r noalloc
+pub fn fetch_coding(r: Response) -> Option[ContentCoding] noalloc
 pub fn fetch_read(mut r: Response, mut into: Bytes) -> Result[u64, FetchError] waits
 pub opaque type Upload: send
 pub fn upload(cl: Client, method: String, url: String, headers: List[Header], length: Option[u64], deadline_ns: u64) -> Result[Upload, FetchError] waits
@@ -562,10 +562,6 @@ let p = result.unwrap(result.unwrap(take opened))
 
 ### Open
 
-- **One owner per client.** `Client` is `send` and used through `mut`, so one task owns a
-  pool. A server whose many tasks fetch either gives each task a client or runs a client
-  task behind a channel. A shared pool would need a core primitive, and that decision
-  belongs to the concurrency spec.
 - **Encoded-bytes allowance.** The fixed 131,072-byte framing allowance refuses a
   gzip response with larger optional header fields, or with many tiny members. No server
   in common use sends one. Raising the allowance is reversible.
@@ -577,7 +573,8 @@ let p = result.unwrap(result.unwrap(take opened))
 
 ### Operator pool settings
 
-`read_pool_settings` decodes a `host_http_client.PoolSettings` document.
+`read_pool_settings` decodes a document into `http_client.PoolSettings` using
+the witness alias `"host_http_client"`.
 `bind_limits` replaces each supplied setting on the author's `Limits`. This includes
 raising or lowering `body_max`. The flat `head_max` and `fields_max` settings populate
 `Limits.request`. `pool` checks the limit ranges

@@ -3,8 +3,8 @@
 [API overview](../API.md). [Core declaration](../../core/crc64nvme.hirsel). [CRC-32C](crc32c.md).
 
 ```hirsel
-pub fn crc64nvme.update(crc: u64, input: Bytes) -> u64
-pub fn crc64nvme.combine(a: u64, b: u64, len_b: u64) -> u64
+pub fn crc64nvme.update(crc: u64, input: Bytes) -> u64 noalloc
+pub fn crc64nvme.combine(a: u64, b: u64, len_b: u64) -> u64 noalloc
 ```
 
 Pass zero to start a CRC-64/NVME checksum or pass a previous result to
@@ -16,7 +16,7 @@ is `0x9A6C9329AC4BC9B5`. The check value for `"123456789"` is
 finalized checksums `a` and `b`, each computed starting at zero. Pass the byte
 length of the second range as `len_b`. An empty second range has checksum zero
 and leaves `a` unchanged. The operation accepts the full `u64` length range and
-uses one step.
+charges 128 steps plus the call step.
 
 Neither operation allocates. Updating takes linear work and charges the call
 step plus one step per started 2 KiB, before processing the input. Native programs select

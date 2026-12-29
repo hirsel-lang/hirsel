@@ -3,10 +3,10 @@
 [API overview](../API.md). [Core declaration](../../core/crc32.hirsel). [Operations and contracts](../crc32.hirsel). [Flate](flate.md).
 
 ```
-pub fn crc32.update_bytes(crc: u32, input: Bytes) -> u32
-pub fn crc32.update(crc: u32, bytes: Bytes, lo: u64, hi: u64) -> u32
-pub fn crc32.hash(bytes: Bytes) -> u32
-pub fn crc32.combine(first: u32, second: u32, second_len: u64) -> u32
+pub fn crc32.update_bytes(crc: u32, input: Bytes) -> u32 noalloc
+pub fn crc32.update(crc: u32, input: Bytes, lo: u64, hi: u64) -> u32 noalloc
+pub fn crc32.hash(input: Bytes) -> u32 noalloc
+pub fn crc32.combine(first: u32, second: u32, second_len: u64) -> u32 noalloc
 ```
 
 `std.crc32` extends `core.crc32` for the IEEE 802.3 CRC-32 (reflected polynomial `0xEDB88320`)

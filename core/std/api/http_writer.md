@@ -9,7 +9,10 @@ producer can write the zero chunk, fields, and final CRLF, under the same
 absolute deadline and applicable stop and authorization guards. See
 [HTTP/1.1 terminal fields](../../../docs/spec/http1-trailers.md).
 
-`refusal_head` returns the HTTP/1.1 status line and upgrade fields for 426.
+`refusal_head(status)` returns the HTTP/1.1 status line for 400, 401, 403, 404,
+405, 408, 413, 414, 417, 421, 426, 429, 431, 501 and 503. For 426 it also
+includes `Upgrade: websocket` and `Sec-WebSocket-Version: 13`. Every other
+value returns the 500 Internal Server Error status line.
 `reply_error_until` takes `retry_after_s` after the status. For 429 and 503
 it emits `Retry-After` with the supplied seconds or omits it for `None`. `date_cache()` creates a per-connection cache. `append_date` writes the Date
 field for the clock's wall time and reuses its bytes until that second ends on

@@ -20,8 +20,8 @@ pub opaque type Context: codec + key + send        // trace id 16, span id 8, fl
 pub type ContextError: key = ZeroTrace | ZeroSpan
 pub opaque type Scope               // the Telemetry capability, context and four inline labels
 pub opaque type Disclosed           // run-time text, made only by `disclose`
-pub type Field = Bool(bool) | Int(i64) | Uint(u64) | Float(f64) | Label(Name) | Text(Disclosed)
-pub type Block { name: Name, first: telemetry.Cell, cells: u32 }
+pub type Field = Bool(bool) | Int(i64) | Uint(u64) | Float(f64) | Label(telemetry.Name) | Text(Disclosed)
+pub type Block { name: telemetry.Name, first: telemetry.Cell, cells: u32 }
 pub opaque type Names               // registered texts and counter blocks
 ```
 
@@ -35,27 +35,27 @@ pub fn context(trace_hi: u64, trace_lo: u64, span: u64, bits: u8) -> Result[Cont
 pub fn from_w3c(b: Inline[u8, 25]) -> Result[Context, ContextError] noalloc
 pub fn w3c(x: Context) -> Inline[u8, 25] noalloc
 pub fn trace_id(x: Context) -> (u64, u64) noalloc
-pub fn span_id(x: Context) -> SpanId noalloc
+pub fn span_id(x: Context) -> telemetry.SpanId noalloc
 pub fn flags(x: Context) -> u8 noalloc
-pub fn failed(n: Name) -> Name noalloc
+pub fn failed(n: telemetry.Name) -> telemetry.Name noalloc
 pub fn scope(t: Telemetry, at: Option[Context]) -> Scope noalloc
 pub fn sink(s: Scope) -> Telemetry noalloc
 pub fn current(s: Scope) -> Option[Context] noalloc
-pub fn with_label(s: Scope, key: Name, value: Name) -> Scope noalloc
+pub fn with_label(s: Scope, key: telemetry.Name, value: telemetry.Name) -> Scope noalloc
 pub fn disclose(s: View[String]) -> Disclosed
 pub fn names() -> Names noalloc
-pub fn name(mut r: Names, s: String) -> Name
-pub fn counter[D: key](mut r: Names, s: String) -> Counter[D]
+pub fn name(mut r: Names, s: String) -> telemetry.Name
+pub fn counter[D: key](mut r: Names, s: String) -> telemetry.Counter[D]
 pub fn texts(r: Names) -> View[List[String]] in r noalloc
 pub fn blocks(r: Names) -> View[List[Block]] in r noalloc
 pub fn cells(r: Names) -> u32 noalloc
-pub fn count[D: key](s: Scope, c: Counter[D], dim: D, n: u64) noalloc
-pub fn event(s: Scope, level: Level, id: Name, fields: View[List[Field]]) noalloc
-pub fn debug(s: Scope, id: Name) noalloc
-pub fn info(s: Scope, id: Name) noalloc
-pub fn warn(s: Scope, id: Name) noalloc
-pub fn error(s: Scope, id: Name) noalloc
-pub fn annotate(s: Scope, key: Name, value: Field) noalloc
+pub fn count[D: key](s: Scope, c: telemetry.Counter[D], dim: D, n: u64) noalloc
+pub fn event(s: Scope, level: Level, id: telemetry.Name, fields: View[List[Field]]) noalloc
+pub fn debug(s: Scope, id: telemetry.Name) noalloc
+pub fn info(s: Scope, id: telemetry.Name) noalloc
+pub fn warn(s: Scope, id: telemetry.Name) noalloc
+pub fn error(s: Scope, id: telemetry.Name) noalloc
+pub fn annotate(s: Scope, key: telemetry.Name, value: Field) noalloc
 pub fn publish_names(s: Scope, r: Names) noalloc
 ```
 

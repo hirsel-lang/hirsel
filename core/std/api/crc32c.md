@@ -3,8 +3,8 @@
 [API overview](../API.md). [Core declaration](../../core/crc32c.hirsel). [IEEE CRC-32](crc32.md). [CRC-64/NVME](crc64nvme.md).
 
 ```hirsel
-pub fn crc32c.update(crc: u32, input: Bytes) -> u32
-pub fn crc32c.combine(a: u32, b: u32, len_b: u64) -> u32
+pub fn crc32c.update(crc: u32, input: Bytes) -> u32 noalloc
+pub fn crc32c.combine(a: u32, b: u32, len_b: u64) -> u32 noalloc
 ```
 
 Pass zero to start a CRC-32C checksum, or pass a previous result to continue it.
@@ -22,6 +22,6 @@ the CRC extension when available. Other CPUs use the portable table.
 `combine` returns the checksum of two concatenated ranges from their finalized
 checksums, each computed starting at zero, and the byte length of the second
 range. An empty second range has checksum zero and leaves `a` unchanged.
-The operation accepts the full `u64` length range, allocates nothing, and uses one
-step. Set `HIRSEL_CRC=portable` before starting a native program to force the
+The operation accepts the full `u64` length range, allocates nothing and charges
+64 steps plus the call step. Set `HIRSEL_CRC=portable` before starting a native program to force the
 portable update implementation.

@@ -27,7 +27,7 @@ pub opaque type PublicKey: shareable + send
 pub opaque type PublicKeys: shareable + send
 pub opaque type HmacKey: send
 pub opaque type HmacKeys: send
-pub type Error = Malformed(Fault) | UnsupportedAlg | UnsupportedCrit | WrongKey
+pub type Error: send = Malformed(Fault) | UnsupportedAlg | UnsupportedCrit | WrongKey
     | BadSignature | Expired | NotYetValid | Mismatch(Claim) | NoKey | AmbiguousKey
     | BadKey | UnsupportedKey | PrivateKey | Denied | Sign(KeyError)
 pub fn alg_name(a: Alg) -> String noalloc

@@ -13,8 +13,8 @@ pub type Symmetry: send = Symmetric | Asymmetric
 pub type Episode: send { starts_ns: u64, ends_ns: u64, side: List[bool], open: Option[bool] }
 pub type Schedule: send { mode: Mode, symmetry: Symmetry, episodes: List[Episode] }
 pub fn schedule(mut plan: sim.world.Plan, nodes: u64, start_ns: u64, span_ns: u64) -> Schedule
-pub fn blocked(s: Schedule, from: u64, to: u64, at_ns: u64) -> bool
-pub fn healed_ns(s: Schedule) -> u64
+pub fn blocked(s: Schedule, from: u64, to: u64, at_ns: u64) -> bool noalloc
+pub fn healed_ns(s: Schedule) -> u64 noalloc
 pub fn show(s: Schedule, mut out: String)
 ```
 
@@ -48,8 +48,8 @@ failure's repro.
 pub opaque type Faults: send
 pub fn faults(take s: Schedule, take ips: List[Ip], udp: Option[Net], tcp: Option[Net]) -> Faults
 pub fn step(mut f: Faults, at_ns: u64) -> Result[(), NetError] waits
-pub fn partitioned(f: Faults, at_ns: u64) -> bool
-pub fn cuts(f: Faults) -> u64
+pub fn partitioned(f: Faults, at_ns: u64) -> bool noalloc
+pub fn cuts(f: Faults) -> u64 noalloc
 pub fn restore_all(mut f: Faults) -> Result[(), NetError] waits
 ```
 

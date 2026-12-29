@@ -67,7 +67,7 @@ is an ordinary field and is part of the key.
 ## Exploring
 
 ```hirsel
-pub type Limit = Depth | States
+pub type Limit: key = Depth | States
 pub type Coverage: key = Counts | Examples
 pub type Path: key { initial: u64, choices: List[u64] }
 pub type Stats {
@@ -76,13 +76,13 @@ pub type Stats {
 }
 pub type Outcome = Closed(Stats) | ToDepth(Stats, Limit, Path) | Failed(Failure)
 pub opaque type Failure
-pub type Kind = Violated(String) | Stuck | Unwitnessed(String) | Handler
+pub type Kind: key = Violated(String) | Stuck | Unwitnessed(String) | Handler
 pub fn explore[S: key, A](m: Model[S, A], b: Bounds, coverage: Coverage) -> Outcome
 pub fn failure_examples(f: Failure) -> View[List[Option[Path]]] in f noalloc
 pub fn witness_actions[S: key, A](m: Model[S, A], b: Bounds, goal: u64, path: Path) -> List[A]
 pub fn check[S: key, A](m: Model[S, A], b: Bounds) -> Result[(), ()]
 pub fn kind(f: Failure) -> Kind
-pub fn depth(f: Failure) -> u64
+pub fn depth(f: Failure) -> u64 noalloc
 pub fn report(f: Failure, mut out: String)
 pub fn token(f: Failure, mut out: String)
 ```
@@ -363,13 +363,13 @@ remains stable.
 ## Bag
 
 ```hirsel
-pub opaque type Bag[M: key + ordered]
-pub fn bag_new[M: key + ordered]() -> Bag[M]
+pub opaque type Bag[M: key + ordered]: key
+pub fn bag_new[M: key + ordered]() -> Bag[M] noalloc
 pub fn bag_add[M: key + ordered](mut b: Bag[M], take m: M)
 pub fn bag_remove[M: key + ordered](mut b: Bag[M], m: M) -> bool
 pub fn bag_count[M: key + ordered](b: Bag[M], m: M) -> u64
-pub fn bag_size[M: key + ordered](b: Bag[M]) -> u64
-pub fn bag_entries[M: key + ordered](b: Bag[M]) -> View[List[(M, u64)]] in b
+pub fn bag_size[M: key + ordered](b: Bag[M]) -> u64 noalloc
+pub fn bag_entries[M: key + ordered](b: Bag[M]) -> View[List[(M, u64)]] in b noalloc
 ```
 
 A `Bag` is an unordered multiset of messages for a model's network. It is stored as a list of
@@ -779,8 +779,9 @@ fn wrap_model() -> std.model.Model[u64, Act] {
 }
 ```
 
-With `Bounds(depth: 10, states: 10, step_steps: 1000, step_bytes: 4096)` this model gives
-`Closed(Stats(states: 3, edges: 3, depth: 2, witnessed: [("wrap", 1)]))`, derived by hand:
+With `Bounds(depth: 10, states: 10, step_steps: 1000, step_bytes: 4096)` and
+`Counts` coverage, this model gives
+`Closed(Stats(states: 3, edges: 3, depth: 2, witnessed: [("wrap", 1)], examples: []))`.
 
 1. State 0 is initial, at depth 0.
 2. Edge 0→1 inserts 1 at depth 1.
@@ -812,8 +813,9 @@ By hand, the reachable states are written `(sent, delivered)`, and the bag alway
 | 3 | (2,1) | Deliver(7) → (2,2); `both` +1 |
 | 4 | (2,2) | no actions, `done` |
 
-The outcome is `Closed(Stats(states: 6, edges: 6, depth: 4, witnessed: [("both", 1)]))`. A
-bag that kept a set would hold one 7 after two sends, never reach `(2,2)`, and report
+With `Counts` coverage, the outcome is
+`Closed(Stats(states: 6, edges: 6, depth: 4, witnessed: [("both", 1)], examples: []))`.
+A bag that kept a set would hold one 7 after two sends, never reach `(2,2)`, and report
 `Unwitnessed("both")`.
 
 With `done: false`, the same model reports `Failed` with kind `Stuck` at `(2,2)`, depth 4.

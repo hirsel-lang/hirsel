@@ -25,7 +25,7 @@ pub fn wall_step_at(mut c: Clocks, index: u64, at_ns: u64, delta_ms: i64)
 pub fn pause_at(mut c: Clocks, index: u64, start_ns: u64, end_ns: u64)
 pub fn reach(c: Clocks, index: u64, deadline: u64) -> Option[u64] noalloc
 pub fn repro(c: Clocks, mut out: String)
-pub fn driven(w: World) -> bool
+pub fn driven(w: World) -> bool noalloc
 pub fn drive(take c: Clocks, tasks: Tasks) waits
 pub fn drive_observed(take c: Clocks, tasks: Tasks, turn: scoped fn() -> ()) waits
 ```
@@ -153,12 +153,14 @@ their interpretation.
 ```hirsel
 pub type SwarmProfile: send = SoakProfile | FaultProfile
 pub type Swarm: send { seed: u64, profile: SwarmProfile, eio: u64, sync_unknown: u64, writes: WriteFaults, rest: RestFaults, writeback_error: u64 }
-pub fn swarm(seed: u64, kinds: List[Fault]) -> Swarm
-pub fn swarm_with_profile(seed: u64, kinds: List[Fault], profile: SwarmProfile) -> Swarm
-pub fn swarm_on(s: Swarm, f: Fault) -> bool
+pub fn swarm(seed: u64, kinds: List[Fault]) -> Swarm noalloc
+pub fn swarm_with_profile(seed: u64, kinds: List[Fault], profile: SwarmProfile) -> Swarm noalloc
+pub fn swarm_on(s: Swarm, f: Fault) -> bool noalloc
 pub fn show_swarm(s: Swarm, mut out: String)
 pub fn swarm_plan(s: Swarm, seed: u64, sites: u64) -> Plan
-pub type Liveness: send
+pub type Liveness: send {
+    budget: u64, steps: u64, at: u64, point: String, seen: set.Set[String]
+}
 pub fn liveness(budget: u64) -> Liveness
 pub fn tick(mut l: Liveness) -> Result[(), String]
 pub fn progress(mut l: Liveness, point: String)
@@ -245,8 +247,8 @@ pub type DrawPoint: key + send { provider: u64, site: u64, slot: u64, arity: u64
 pub type Observation: send { point: DrawPoint, word: u64, outcome: u64 }
 pub fn new_feedback(max_draws: u64) -> Feedback
 pub fn feedback_draws(f: Feedback) -> List[Observation]
-pub fn feedback_dropped(f: Feedback) -> u64
-pub fn script_draw_index(s: Script, max_draws: u64, provider: u64, slot: u64) -> Option[u64]
+pub fn feedback_dropped(f: Feedback) -> u64 noalloc
+pub fn script_draw_index(s: Script, max_draws: u64, provider: u64, slot: u64) -> Option[u64] noalloc
 ```
 
 Use `new_feedback` to collect `pick_observed` draws outside `campaign`,

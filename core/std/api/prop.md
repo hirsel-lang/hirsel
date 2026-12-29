@@ -20,7 +20,7 @@ fixed by its program and configuration, so its pass may be reused as any other
 ```hirsel
 pub opaque type Source
 pub type Gen[T] { draw: own fn(mut Source) -> T, show: own fn(T, mut String) }
-pub fn make[T](take draw_fn: own fn(mut Source) -> T, take show_fn: own fn(T, mut String)) -> Gen[T]
+pub fn make[T](take draw_fn: own fn(mut Source) -> T, take show_fn: own fn(T, mut String)) -> Gen[T] noalloc
 pub fn draw[T](mut s: Source, g: Gen[T]) -> T
 ```
 
@@ -68,10 +68,10 @@ Replay. When the case replays a tape, draw j reads tape value v_j:
 ### Combinators
 
 ```hirsel
-pub fn bool_() -> Gen[bool]
+pub fn bool_() -> Gen[bool] noalloc
 pub fn u64_in(lo: u64, hi: u64) -> Gen[u64]
 pub fn i64_in(lo: i64, hi: i64) -> Gen[i64]
-pub fn u8_any() -> Gen[u8]
+pub fn u8_any() -> Gen[u8] noalloc
 pub fn char_in(lo: char, hi: char) -> Gen[char]
 pub fn ascii() -> Gen[char]
 pub fn bytes_of(min: u64, max: u64) -> Gen[Bytes]
@@ -143,7 +143,7 @@ pub type Config {
     gen_steps: u64, case_steps: u64, case_bytes: u64, edge_cases: u64,
     sim_seed: Option[u64], replay: Option[String], observe_shrinks: bool
 }
-pub fn config() -> Config
+pub fn config() -> Config noalloc
 pub fn replay(take c: Config, text: String) -> Config
 pub type Outcome = Passed(u64) | GaveUp(u64, u64) | Falsified(Found)
 pub opaque type Found
@@ -165,7 +165,7 @@ attempts, discards, shrinking and replay do not count toward either total.
 ```hirsel
 pub type Case[T: send, C: send + plain]: send { value: T, index: u64, world_seed: u64, tasks: Tasks, context: C }
 pub fn check_tasks[T: send, C: send + plain](tasks: Tasks, context: C, c: Config, g: Gen[T], law: fn(take Case[T, C]) -> Result[(), String] waits) -> Result[(), ()] waits
-pub fn world_seed(sim: u64, index: u64) -> u64
+pub fn world_seed(sim: u64, index: u64) -> u64 noalloc
 ```
 
 `config()` returns these defaults:
@@ -344,7 +344,7 @@ pub type CausalityConfig {
     max_refinements: u64,
     label: Option[fn(String) -> u64]
 }
-pub fn causality_config(seed: u64) -> CausalityConfig
+pub fn causality_config(seed: u64) -> CausalityConfig noalloc
 pub type CutSample { cut: u64, hits: u64, completed: u64, requested: u64, rejected: u64 }
 pub type CausalDraw {
     draw_index: u64,
@@ -441,7 +441,7 @@ During shrinking, a candidate whose generator fails is rejected.
 ## Witnesses and law observation
 
 ```hirsel
-pub fn sometimes(label: String, cond: bool) -> bool
+pub fn sometimes(label: String, cond: bool) -> bool noalloc
 ```
 
 `sometimes` returns `cond` unchanged and costs what any call costs in every build. Under
@@ -596,7 +596,7 @@ pub opaque type Decisions: send
 pub fn recording() -> Decisions
 pub fn decide(mut trace: Decisions, name: String, ordinary: u64, arity: u64) -> Result[u64, DecisionError]
 pub fn direct(successful: Decisions, name: String, replacement: u64) -> Result[Decisions, DecisionError]
-pub fn finish_directed(trace: Decisions) -> Result[(), DecisionError]
+pub fn finish_directed(trace: Decisions) -> Result[(), DecisionError] noalloc
 ```
 
 Run the consumer with `recording()` first and require its success oracle.

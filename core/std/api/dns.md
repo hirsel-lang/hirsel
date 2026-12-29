@@ -15,8 +15,8 @@ It validates no DNSSEC: `Answer.authenticated` is the resolver's `AD` bit as sen
 
 ```
 pub opaque type RrType: key + send
-pub fn rr_type(code: u16) -> Result[RrType, Error]
-pub fn type_code(kind: RrType) -> u16
+pub fn rr_type(code: u16) -> Result[RrType, Error] noalloc
+pub fn type_code(kind: RrType) -> u16 noalloc
 pub type Name: key + send { wire: Bytes }
 pub type Rdata: send = A(u32) | Aaaa(u64, u64) | Cname(Name) | Txt(List[Bytes])
     | Mx(preference: u16, exchange: Name) | Srv(priority: u16, weight: u16, port: u16, target: Name)
@@ -33,7 +33,7 @@ pub type NameError: key + send = Text | Short | Label | NameLength | Pointer | P
 pub fn name(text: String) -> Result[Name, Error]
 pub fn presentation_name(text: String) -> Result[Name, NameError]
 pub fn normalize_name(n: Name) -> Name
-pub fn equal_names(a: Name, b: Name) -> bool
+pub fn equal_names(a: Name, b: Name) -> bool noalloc
 pub fn host_name(raw: Bytes) -> Option[String]
 pub fn checked_wire(n: Name) -> Result[View[Bytes], NameError] in n noalloc
 pub opaque type NameDecoder
@@ -51,14 +51,14 @@ pub type WireHeader: send { id: u16, rcode: Rcode, authenticated: bool, truncate
 pub type WireRecord: send { index: u64, section: Section, owner: Name, rr_type: u16, class: u16, ttl: u32 }
 pub opaque type WireAnswer: send
 pub fn decode_wire(take packet: Bytes, limits: WireLimits) -> Result[WireAnswer, Error]
-pub fn wire_header(answer: WireAnswer) -> View[WireHeader] in answer
-pub fn wire_count(answer: WireAnswer) -> u64
+pub fn wire_header(answer: WireAnswer) -> View[WireHeader] in answer noalloc
+pub fn wire_count(answer: WireAnswer) -> u64 noalloc
 pub fn wire_record(answer: WireAnswer, i: u64) -> Option[WireRecord]
-pub fn wire_data(answer: WireAnswer, i: u64) -> Option[View[Bytes]] in answer
+pub fn wire_data(answer: WireAnswer, i: u64) -> Option[View[Bytes]] in answer noalloc
 pub fn wire_name(answer: WireAnswer, i: u64, relative: u32) -> Result[(Name, u32), Error]
 
 pub type Config: send { servers: List[Addr], attempts: u8, attempt_ns: u64, udp_payload: u16, cname_chain_max: u64 }
-pub fn defaults(take servers: List[Addr]) -> Config
+pub fn defaults(take servers: List[Addr]) -> Config noalloc
 pub fn parse_resolv_conf(b: Bytes) -> Result[Config, Error]
 pub fn exchange_udp(n: Net, server: Addr, body: Bytes, mut reply: Bytes, until: Until) -> Result[u64, Error] waits
 pub fn exchange_tcp(n: Net, server: Addr, body: Bytes, mut reply: Bytes, until: Until) -> Result[u64, Error] waits

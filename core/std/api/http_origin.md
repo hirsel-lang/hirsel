@@ -27,6 +27,7 @@ IPv6 literal. Explicit ports include 443. DNS labels allow lowercase letters,
 digits and interior hyphens. The field permits one space after the colon.
 
 The policy can cross Units directly, including a custom function.
-`origin_policy_parts(policy)` returns serializable parts for `Native`, `Any`,
-`Granted` and `Listed`, or `None` for a callback. `origin_policy_from_parts`
-revalidates list entries before use.
+`origin_policy_parts(policy)` returns `Some` of the serializable `OriginPolicyParts`
+for `Native`, `Any`, `Granted` and `Listed(List[String], bool)`, or `None` for a
+callback. `Listed` carries the origins followed by the `require_origin` flag.
+`origin_policy_from_parts` revalidates list entries before use.
