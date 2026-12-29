@@ -997,7 +997,11 @@ fn emit_movdqu_copy16(
     xmm_field_op(mut a, 0x7F, 0, store.base_reg, store.offset)?
     if !dead {
         if load.swap_halves {
-            insn(mut a, b"\x66\x0f\x70\xc0\x4e")?
+            if a.v3 {
+                emit_vpshufd_swap(mut a, 0)?
+            } else {
+                insn(mut a, b"\x66\x0f\x70\xc0\x4e")?
+            }
         }
         xmm_frame_op(mut a, at, 0x7F, 0, load.low_slot)?
     }
@@ -1042,13 +1046,21 @@ fn emit_movdqu_copy32(
     xmm_field_op(mut a, 0x7F, 1, s1.base_reg, s1.offset)?
     if !dead0 {
         if l0.swap_halves {
-            insn(mut a, b"\x66\x0f\x70\xc0\x4e")?
+            if a.v3 {
+                emit_vpshufd_swap(mut a, 0)?
+            } else {
+                insn(mut a, b"\x66\x0f\x70\xc0\x4e")?
+            }
         }
         xmm_frame_op(mut a, at, 0x7F, 0, l0.low_slot)?
     }
     if !dead1 {
         if l1.swap_halves {
-            insn(mut a, b"\x66\x0f\x70\xc9\x4e")?
+            if a.v3 {
+                emit_vpshufd_swap(mut a, 1)?
+            } else {
+                insn(mut a, b"\x66\x0f\x70\xc9\x4e")?
+            }
         }
         xmm_frame_op(mut a, at, 0x7F, 1, l1.low_slot)?
     }
@@ -1073,6 +1085,11 @@ fn emit_movdqu_pair(mut a: Asm, at: At, pair: MovdquPair) -> Result[(), EncodeFa
 // moves; larger runs use a 16-byte SSE2 counted loop.
 const STRAIGHT_COPY_WORDS: u64 = 16
 
+// On x86-64-v3, keep 16-byte VEX copies straight-line up to 24 words (12 pairs) to avoid
+// loop overhead on large record clones while staying 16-byte aligned with 16-byte LoadPack/StorePack
+// call buffers (preventing 16B+16B->32B store-to-load forwarding stalls).
+const STRAIGHT_COPY_WORDS_V3: u64 = 24
+
 // Copies from this many words on move 64 bytes per round, shorter ones 32: most copy loops are
 // shorter, and each pair in a round adds to the program's size.
 const WIDE_ROUND_WORDS: u64 = 32
@@ -1080,6 +1097,17 @@ const WIDE_ROUND_WORDS: u64 = 32
 // A 16-byte load of `xmm` from [rbp + index + d] (0x6F, or 0x10 a byte shorter) or its store
 // there (0x7F or 0x11).
 fn xmm_indexed_op(mut a: Asm, opcode: u8, xmm: u8, index: u8, d: i64) -> Result[(), EncodeFault] {
+    if a.v3 && (opcode == 0x10 || opcode == 0x11 || opcode == 0x6F || opcode == 0x7F) {
+        let Some(bits) = rel32(d) else {
+            return Error(Full)
+        }
+        return vex_mem_pack(
+            mut a,
+            opcode,
+            xmm,
+            machine.Sum(base: machine.RBP, index: index, shift: 0, offset: int.truncate(bits)),
+        )
+    }
     let short = d >= -128 && d <= 127
     start(mut a)
     if opcode != 0x10 && opcode != 0x11 {
@@ -1253,6 +1281,18 @@ fn emit_shufps_swap(mut a: Asm, xmm: u8) -> Result[(), EncodeFault] {
     )
 }
 
+// Exchanges the 64-bit halves of xmm0 or xmm1 with VEX `vpshufd $0x4e`.
+fn emit_vpshufd_swap(mut a: Asm, xmm: u8) -> Result[(), EncodeFault] {
+    insn(
+        mut a,
+        if xmm == 0 {
+            b"\xc5\xf9\x70\xc0\x4e"
+        } else {
+            b"\xc5\xf9\x70\xc9\x4e"
+        },
+    )
+}
+
 // Copies pairs `from` to `end` of `run` without a loop, two at a time.
 fn emit_pairs(
     mut a: Asm,
@@ -1263,7 +1303,7 @@ fn emit_pairs(
     end: u64,
     short: bool,
 ) -> Result[bool, EncodeFault] {
-    let (load, store) = if short {
+    let (load, store) = if short || a.v3 {
         (0x10u8, 0x11u8)
     } else {
         (0x6F, 0x7F)
@@ -1282,7 +1322,9 @@ fn emit_pairs(
                 } else {
                     1
                 } {
-                if short {
+                if a.v3 {
+                    emit_vpshufd_swap(mut a, ir.narrow(x))?
+                } else if short {
                     emit_shufps_swap(mut a, ir.narrow(x))?
                 } else {
                     emit_pshufd_swap(mut a, ir.narrow(x))?
@@ -1298,8 +1340,8 @@ fn emit_pairs(
     Ok(true)
 }
 
-// Straight-line 16-byte SSE2 copy for disjoint runs up to `STRAIGHT_COPY_WORDS` words.
-// Never modifies CPU flags or requires a free GPR.
+// Straight-line 16-byte SSE2/VEX copy for disjoint runs up to `STRAIGHT_COPY_WORDS`
+// (or `STRAIGHT_COPY_WORDS_V3` on x86-64-v3). Never modifies CPU flags or requires a free GPR.
 fn copy_straight_sse2(
     mut a: Asm,
     at: At,
@@ -1308,7 +1350,12 @@ fn copy_straight_sse2(
     budget: u64,
     saw_call: bool,
 ) -> Result[Option[bool], EncodeFault] {
-    if run.n > STRAIGHT_COPY_WORDS || !copy_disjoint(run) {
+    let max_words = if a.v3 {
+        STRAIGHT_COPY_WORDS_V3
+    } else {
+        STRAIGHT_COPY_WORDS
+    }
+    if run.n > max_words || !copy_disjoint(run) {
         return Ok(None)
     }
     let both_slots = is_slot(run.src) && is_slot(run.dst)
@@ -1317,12 +1364,34 @@ fn copy_straight_sse2(
     }
     let swap = rises(run.src, run.src_step) != rises(run.dst, run.dst_step)
     let tmp_live = live & reg_bit(run.tmp) != 0
-    if both_slots && run.n == 2 && (saw_call || swap && tmp_live) {
+    if both_slots && (run.n == 2 && (saw_call || swap && tmp_live) || run.n == 3 && saw_call) {
         return Ok(None)
     }
     let mark = list.len(a.bytes)
     let marked = list.len(a.insns)
-    let mut fits = emit_pairs(mut a, at, run, swap, 0, run.n / 2, false)?
+    let mut fits = true
+    let mut first_pair = 0u64
+    // After a call, the leading two words of a stack return buffer often sit at the
+    // boundary of scalar callee writes; keep pair 0 scalar so 8B+8B->16B STLF stalls
+    // cannot trigger while remaining 16-byte-aligned pairs forward cleanly.
+    if both_slots && saw_call && run.n >= 4 {
+        first_pair = 1
+        for k in 0u64 .. 2 {
+            if let (
+                Some(ws),
+                Some(wd),
+            ) = (side_word_at(run.src, run.src_step, k), side_word_at(run.dst, run.dst_step, k)) {
+                fits = fits
+                    && emit_scalar_side(mut a, at, 0x8B, run.tmp, ws)?
+                    && emit_scalar_side(mut a, at, 0x89, run.tmp, wd)?
+            } else {
+                fits = false
+            }
+        }
+    }
+    if fits {
+        fits = emit_pairs(mut a, at, run, swap, first_pair, run.n / 2, false)?
+    }
     if fits && run.n % 2 == 1 {
         if let (
             Some(ws),
@@ -1456,8 +1525,9 @@ fn copy_rest(
     )
 }
 
-// Counted 16-byte SSE2 copy loop for disjoint runs above `STRAIGHT_COPY_WORDS`, with as many
-// pairs per round as its size and its short jump allow.
+// Counted 16-byte SSE2/VEX copy loop for disjoint runs above `STRAIGHT_COPY_WORDS`
+// (or `STRAIGHT_COPY_WORDS_V3` on x86-64-v3), with as many pairs per round as its size
+// and its short jump allow.
 fn copy_loop_sse2(
     mut a: Asm,
     at: At,
@@ -1465,7 +1535,12 @@ fn copy_loop_sse2(
     live: u64,
     budget: u64,
 ) -> Result[Option[bool], EncodeFault] {
-    if run.n <= STRAIGHT_COPY_WORDS || !copy_disjoint(run) {
+    let max_words = if a.v3 {
+        STRAIGHT_COPY_WORDS_V3
+    } else {
+        STRAIGHT_COPY_WORDS
+    }
+    if run.n <= max_words || !copy_disjoint(run) {
         return Ok(None)
     }
     let mut each = if run.n >= WIDE_ROUND_WORDS {
@@ -1594,7 +1669,11 @@ fn copy_rounds_sse2(
         }
         if swap {
             for x in 0u64 .. width {
-                emit_shufps_swap(mut a, ir.narrow(x))?
+                if a.v3 {
+                    emit_vpshufd_swap(mut a, ir.narrow(x))?
+                } else {
+                    emit_shufps_swap(mut a, ir.narrow(x))?
+                }
             }
         }
         for x in 0u64 .. width {

@@ -2110,6 +2110,311 @@ fn rises(s: Side, step: i64) -> bool {
     }
 }
 
+type CopySlotRange: key {
+    lo: u64,
+    hi: u64,
+}
+
+type CopyRunSides {
+    src: Option[CopySlotRange],
+    dst: Option[CopySlotRange],
+    n: u64,
+    swap: bool,
+}
+
+fn copy_side_range(s: Side, step: i64, n: u64) -> Option[CopySlotRange] {
+    let InSlot(start) = s else {
+        return None
+    }
+    if n < 2 {
+        return None
+    }
+    let span = (n - 1) * 8
+    if step < 0 {
+        if start < span {
+            return None
+        }
+        Some(CopySlotRange(lo: start - span, hi: start))
+    } else {
+        Some(CopySlotRange(lo: start, hi: start + span))
+    }
+}
+
+fn sum_uses_frame(x: machine.Sum) -> bool {
+    x.base == machine.NO_REG
+        || x.base == machine.RBP
+        || x.base == machine.RSP
+        || x.index == machine.RBP
+        || x.index == machine.RSP
+}
+
+fn forbid_op_slots(o: machine.Op, mut forbidden: Map[u64, bool]) {
+    if let machine.Move(dst: d, src: s) | machine.MovePack(dst: d, src: s) = o {
+        if let machine.Slot(x) = d {
+            map.insert(mut forbidden, x, true)
+            map.insert(mut forbidden, x + 8, true)
+            if x >= 8 {
+                map.insert(mut forbidden, x - 8, true)
+            }
+        }
+        if let machine.Slot(x) = s {
+            map.insert(mut forbidden, x, true)
+            map.insert(mut forbidden, x + 8, true)
+            if x >= 8 {
+                map.insert(mut forbidden, x - 8, true)
+            }
+        }
+    } else if let machine.Lea(slot: x, ..)
+        | machine.ArithSlot(slot: x, ..)
+        | machine.CmpSlot(slot: x, ..)
+        | machine.CmpSlotImm(slot: x, ..) = o {
+        map.insert(mut forbidden, x, true)
+    } else if let machine.TaskGuard(site: machine.Slot(x), ..)
+        | machine.Expect(loc: machine.Slot(x), ..)
+        | machine.Define(loc: machine.Slot(x), ..) = o {
+        map.insert(mut forbidden, x, true)
+    }
+}
+
+fn range_contains(outer: CopySlotRange, inner: CopySlotRange) -> bool {
+    inner.lo >= outer.lo && inner.hi <= outer.hi
+}
+
+fn range_disjoint(a: CopySlotRange, b: CopySlotRange) -> bool {
+    a.hi < b.lo || b.hi < a.lo
+}
+
+fn in_accepted(accepted: List[CopySlotRange], r: CopySlotRange) -> bool {
+    for a in view accepted {
+        if range_contains(a, r) {
+            return true
+        }
+    }
+    false
+}
+
+fn mirror_slot_offset(accepted: List[CopySlotRange], s: u64) -> u64 {
+    for a in view accepted {
+        if s >= a.lo && s <= a.hi {
+            return a.lo + a.hi - s
+        }
+    }
+    s
+}
+
+fn mirror_loc(accepted: List[CopySlotRange], loc: machine.Loc) -> machine.Loc {
+    match loc {
+        machine.Slot(s) => machine.Slot(mirror_slot_offset(accepted, s)),
+        machine.Reg(_) => loc,
+    }
+}
+
+// Reverses pure SSA spill-slot ranges that participate in opposite-direction `CopyRun`s
+// (for instance ascending heap/aggregate layouts copied to or from descending SSA spill
+// slots), eliminating per-vector lane shuffles on both SSE2 and AVX2.
+fn mirror_copy_slots(p: machine.Plan, exits: NativeExits) -> Option[machine.Plan] {
+    if !list.is_empty(p.sites) {
+        return None
+    }
+    let mut defined: Map[u64, bool] = map.new()
+    let mut forbidden: Map[u64, bool] = map.new()
+    map.insert(mut forbidden, p.status, true)
+    for table in view exits.tables {
+        if let Some(t) = table {
+            if let Some((_, o)) = t.input {
+                forbid_op_slots(o, mut forbidden)
+            }
+        }
+    }
+    let mut runs: List[CopyRunSides] = []
+    for blk in view p.blocks {
+        for o in view blk.ops {
+            if let machine.FrameAddress(context: false)
+                | machine.Site(..)
+                | machine.TaskSite(..)
+                | machine.TaskEntry(..)
+                | machine.TaskGuard(..)
+                | machine.StepOut(..) = o {
+                return None
+            } else if let machine.LoadAt(at: x, ..)
+                | machine.StoreAt(at: x, ..)
+                | machine.Address(at: x, ..)
+                | machine.FloatAt(at: x, ..) = o {
+                if sum_uses_frame(x) {
+                    return None
+                }
+            } else if let machine.Define(loc: machine.Slot(s), ..) = o {
+                map.insert(mut defined, s, true)
+            } else if let machine.Lea(slot: s, ..) = o {
+                map.insert(mut forbidden, s, true)
+            } else if let machine.MovePack(dst: d, src: s) = o {
+                forbid_op_slots(machine.MovePack(dst: d, src: s), mut forbidden)
+            }
+        }
+        let mut held: Option[u64] = None
+        let mut retry = 0u64
+        let mut j = 0u64
+        while j < list.len(blk.ops) {
+            let o = blk.ops[j]
+            if run_start(o) && j >= retry {
+                match copy_run(p, blk.ops, j, held) {
+                    Ok(run) => {
+                        let swap = rises(run.src, run.src_step) != rises(run.dst, run.dst_step)
+                        let sr = copy_side_range(run.src, run.src_step, run.n)
+                        let dr = copy_side_range(run.dst, run.dst_step, run.n)
+                        if sr != None || dr != None {
+                            list.push(
+                                mut runs,
+                                CopyRunSides(src: sr, dst: dr, n: run.n, swap: swap),
+                            )
+                        }
+                        held = run.held
+                        retry = run.end
+                        j = run.end
+                        continue
+                    }
+                    Error(k) => {
+                        retry = k
+                    }
+                }
+            }
+            held = r10_after(held, o, None, p.status)
+            j += 1
+        }
+    }
+    if list.is_empty(runs) {
+        return None
+    }
+    let mut candidates: List[CopySlotRange] = []
+    for run in view runs {
+        if !run.swap {
+            continue
+        }
+        for side in [run.src, run.dst] {
+            if let Some(r) = side {
+                let mut seen = false
+                for c in view candidates {
+                    if c.lo == r.lo && c.hi == r.hi {
+                        seen = true
+                        break
+                    }
+                }
+                if !seen {
+                    list.push(mut candidates, r)
+                }
+            }
+        }
+    }
+    if list.is_empty(candidates) {
+        return None
+    }
+    let mut accepted: List[CopySlotRange] = []
+    for cand in view candidates {
+        if cand.hi <= cand.lo || (cand.hi - cand.lo) % 8 != 0 {
+            continue
+        }
+        if p.status >= cand.lo && p.status <= cand.hi {
+            continue
+        }
+        let mut overlap = false
+        for a in view accepted {
+            if !range_disjoint(a, cand) {
+                overlap = true
+                break
+            }
+        }
+        if overlap {
+            continue
+        }
+        let mut safe = true
+        let mut s = cand.lo
+        while s <= cand.hi {
+            if map.get(defined, s) == None || map.get(forbidden, s) != None {
+                safe = false
+                break
+            }
+            s += 8
+        }
+        if !safe {
+            continue
+        }
+        let mut gain = 0u64
+        let mut loss = 0u64
+        for run in view runs {
+            let mut src_in = false
+            let mut dst_in = false
+            if let Some(sr) = run.src {
+                if range_contains(cand, sr) {
+                    src_in = true
+                } else if !range_disjoint(cand, sr) {
+                    safe = false
+                    break
+                }
+            }
+            if let Some(dr) = run.dst {
+                if range_contains(cand, dr) {
+                    dst_in = true
+                } else if !range_disjoint(cand, dr) {
+                    safe = false
+                    break
+                }
+            }
+            if src_in == dst_in {
+                continue
+            }
+            let mut effective_swap = run.swap
+            if let Some(sr) = run.src && !src_in && in_accepted(accepted, sr) {
+                effective_swap = !effective_swap
+            }
+            if let Some(dr) = run.dst && !dst_in && in_accepted(accepted, dr) {
+                effective_swap = !effective_swap
+            }
+            if effective_swap {
+                gain += run.n
+            } else {
+                loss += run.n
+            }
+        }
+        if safe && gain > loss {
+            list.push(mut accepted, cand)
+        }
+    }
+    if list.is_empty(accepted) {
+        return None
+    }
+    let mut q = clone(p)
+    for i in 0u64 .. list.len(q.homes) {
+        q.homes[i] = mirror_loc(accepted, q.homes[i])
+    }
+    for bi in 0u64 .. list.len(q.blocks) {
+        for oi in 0u64 .. list.len(q.blocks[bi].ops) {
+            let o = q.blocks[bi].ops[oi]
+            if let machine.Move(dst: d, src: s) = o {
+                q.blocks[bi].ops[
+                    oi
+                ] = machine.Move(dst: mirror_loc(accepted, d), src: mirror_loc(accepted, s))
+            } else if let machine.ArithSlot(op: op, dst: d, slot: s) = o {
+                q.blocks[bi].ops[
+                    oi
+                ] = machine.ArithSlot(op: op, dst: d, slot: mirror_slot_offset(accepted, s))
+            } else if let machine.CmpSlot(reg: r, slot: s, first: first) = o {
+                q.blocks[bi].ops[
+                    oi
+                ] = machine.CmpSlot(reg: r, slot: mirror_slot_offset(accepted, s), first: first)
+            } else if let machine.CmpSlotImm(slot: s, imm: imm) = o {
+                q.blocks[bi].ops[
+                    oi
+                ] = machine.CmpSlotImm(slot: mirror_slot_offset(accepted, s), imm: imm)
+            } else if let machine.Expect(loc: loc, name: name) = o {
+                q.blocks[bi].ops[oi] = machine.Expect(loc: mirror_loc(accepted, loc), name: name)
+            } else if let machine.Define(loc: loc, name: name) = o {
+                q.blocks[bi].ops[oi] = machine.Define(loc: mirror_loc(accepted, loc), name: name)
+            }
+        }
+    }
+    Some(take q)
+}
+
 const SCRATCH: Inline[
     u8,
     8,

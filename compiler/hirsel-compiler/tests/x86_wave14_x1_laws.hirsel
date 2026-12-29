@@ -496,3 +496,245 @@ fn x86_wave14_x1_direct_check_decodes_cmpb_mem_and_rejects_bad_forms() {
         }
     }
 }
+
+type X1CopyCounts {
+    vex_xmm_mov: u64,
+    vzeroupper: u64,
+    vpshufd: u64,
+    shufps: u64,
+    pshufd: u64,
+    sse_mov: u64,
+}
+
+fn x1_copy_counts(code: Bytes) -> X1CopyCounts {
+    let mut out = X1CopyCounts(
+        vex_xmm_mov: 0,
+        vzeroupper: 0,
+        vpshufd: 0,
+        shufps: 0,
+        pshufd: 0,
+        sse_mov: 0,
+    )
+    for ins in decoded(code) {
+        let i = ins.at
+        if code[i] == 0xC4
+            && code[i + 1] & 31 == 1
+            && code[i + 2] == 0x7A
+            && (code[i + 3] == 0x6F || code[i + 3] == 0x7F) {
+            out.vex_xmm_mov += 1
+        } else if code[i] == 0xC5 && code[i + 1] == 0xF8 && code[i + 2] == 0x77 {
+            out.vzeroupper += 1
+        } else if code[i] == 0xC5 && code[i + 1] == 0xF9 && code[i + 2] == 0x70 {
+            out.vpshufd += 1
+        } else if ins.opcode == 0x0FC6 {
+            out.shufps += 1
+        } else if ins.opcode == 0x0F70 {
+            out.pshufd += 1
+        } else if ins.opcode == 0x0F10
+            || ins.opcode == 0x0F11
+            || ins.opcode == 0x0F6F
+            || ins.opcode == 0x0F7F {
+            out.sse_mov += 1
+        }
+    }
+    out
+}
+
+fn x1_field_to_slot_ops(
+    n: u64,
+    slot_base: u64,
+    slot_step: i64,
+    with_define: bool,
+) -> List[machine.Op] {
+    let mut ops: List[machine.Op] = []
+    for k in 0u64 .. n {
+        let field_off: u32 = ir.narrow(32 + 8 * k)
+        let slot_off: u64 = int.narrow(
+            int.narrow::[u64, i64](slot_base) + slot_step * int.narrow::[u64, i64](k),
+        )
+        list.push(mut ops, machine.Field(base: machine.RDI, offset: field_off))
+        list.push(mut ops, machine.Load(dst: machine.RAX))
+        list.push(mut ops, machine.Move(dst: machine.Slot(slot_off), src: machine.Reg(machine.RAX)))
+        if with_define {
+            list.push(mut ops, machine.Define(loc: machine.Slot(slot_off), name: k))
+        }
+    }
+    // Keep every stored slot live past `drop_spill_stores` by copying back to [rsi + ...].
+    for k in 0u64 .. n {
+        let field_off: u32 = ir.narrow(32 + 8 * k)
+        let slot_off: u64 = int.narrow(
+            int.narrow::[u64, i64](slot_base) + slot_step * int.narrow::[u64, i64](k),
+        )
+        list.push(mut ops, machine.Move(dst: machine.Reg(machine.RAX), src: machine.Slot(slot_off)))
+        list.push(mut ops, machine.Field(base: machine.RSI, offset: field_off))
+        list.push(mut ops, machine.Store(src: machine.RAX))
+    }
+    list.push(mut ops, machine.Imm(dst: machine.RAX, bits: 0))
+    list.push(mut ops, machine.Imm(dst: machine.RDX, bits: 0))
+    list.push(mut ops, machine.Ret)
+    ops
+}
+
+@test
+fn x86_wave14_x1_list_clone_eliminates_shuffles_and_uses_vex_16b_copies() {
+    let src =
+        #|type Row {
+        #|    label: Option[String],
+        #|    fields: Inline[u64, 22],
+        #|}
+        #|fn work(n: u64) -> u64 {
+        #|    let mut rows: List[Row] = list.with_capacity(32)
+        #|    for i in 0u64 .. 32 {
+        #|        list.push(mut rows, Row(label: None, fields: [i; 22]))
+        #|    }
+        #|    let mut acc = 17u64
+        #|    for i in 0u64 .. n {
+        #|        rows[i & 31].fields[i % 22] = acc ^ i
+        #|        let next = clone(rows)
+        #|        acc = int.wrapping_mul(acc, 31) ^ next[(i + 11) & 31].fields[(i + 7) % 22]
+        #|        rows = take next
+        #|    }
+        #|    acc
+        #|}
+        #|
+    let mut raw: Bytes = list.new()
+    list.append(mut raw, string.as_bytes(src))
+    let mut m = result.unwrap(check.read(take raw, 1048576))
+    let c = result.unwrap(check.check(mut m))
+    let mut shared = lower.program(m, c)
+    let mut work = lower.no_passes()
+    let mut saw_vex_copy = false
+    let mut i = 0u64
+    while i < list.len(c.signatures) + list.len(shared.helpers) {
+        let lower.Core(
+            body: take raw_b,
+            ..,
+        ) = result.unwrap(lower.core(m, c, int.narrow(i), mut shared))
+        i += 1
+        let b = match lower.compiled_body(raw_b, mut work, still_clock) {
+            Ok(Some(take body)) => take body,
+            Ok(None) => take raw_b,
+            Error(_) => fail("lower failed on list clone fixture"),
+        }
+        let Ok((take p, _, take live)) = direct.native_selection(b) else {
+            continue
+        }
+        let base_code = code_of(result.unwrap(x86_64.encode_target(b, live, clone(p), 0, false)))
+        let base_c = x1_copy_counts(base_code)
+        assert(base_c.vex_xmm_mov == 0 && base_c.vzeroupper == 0 && base_c.vpshufd == 0)
+        assert(base_c.shufps == 0 && base_c.pshufd == 0)
+
+        let v3_code = code_of(result.unwrap(x86_64.encode_target(b, live, take p, 0, true)))
+        let v3_c = x1_copy_counts(v3_code)
+        assert(v3_c.shufps == 0 && v3_c.pshufd == 0 && v3_c.vpshufd == 0 && v3_c.vzeroupper == 0)
+        if v3_c.vex_xmm_mov > 0 {
+            assert(v3_c.sse_mov == 0)
+            saw_vex_copy = true
+        }
+    }
+    assert(saw_vex_copy)
+}
+
+@test
+fn x86_wave14_x1_vex_copy_run_sizes_and_swap_decode_cleanly() {
+    // Straight-line 16B VEX (n = 8, 17, 18, 20, 23, 24) and looped 16B VEX (n = 25, 32, 40),
+    // both same-direction (`swap = false`) and opposite-direction (`swap = true`, without
+    // Define so mirror_copy_slots does not rewrite them and vpshufd is exercised directly).
+    for n in [8u64, 17u64, 18u64, 20u64, 23u64, 24u64, 25u64, 32u64, 40u64] {
+        let frame = ((n + 8) * 8 + 15) & ~15u64
+        // Ascending slots (`step = -8`, same direction as ascending field -> swap = false)
+        let same_ops = x1_field_to_slot_ops(n, 16 + (n - 1) * 8, -8, false)
+        let same_v3 = x1_plan_bytes(clone(same_ops), frame, true)
+        let sc = x1_copy_counts(same_v3)
+        assert(sc.vex_xmm_mov > 0 && sc.vzeroupper == 0)
+        assert(sc.vpshufd == 0 && sc.shufps == 0 && sc.pshufd == 0 && sc.sse_mov == 0)
+        let same_base = x1_plan_bytes(same_ops, frame, false)
+        let sb = x1_copy_counts(same_base)
+        assert(sb.vex_xmm_mov == 0 && sb.vpshufd == 0)
+
+        // Descending slots (`step = +8`, opposite to ascending field -> swap = true)
+        let swap_ops = x1_field_to_slot_ops(n, 16, 8, false)
+        let swap_v3 = x1_plan_bytes(swap_ops, frame, true)
+        let wc = x1_copy_counts(swap_v3)
+        assert(wc.vex_xmm_mov > 0 && wc.vzeroupper == 0 && wc.vpshufd > 0)
+        assert(wc.shufps == 0 && wc.pshufd == 0 && wc.sse_mov == 0)
+    }
+
+    // Overlapping slot-to-slot shift (`Slot(24+8k) -> Slot(16+8k)`) MUST NOT widen to 16B VEX/SSE.
+    let mut overlap_ops: List[machine.Op] = []
+    for k in 0u64 .. 8 {
+        list.push(
+            mut overlap_ops,
+            machine.Move(dst: machine.Reg(machine.RAX), src: machine.Slot(24 + 8 * k)),
+        )
+        list.push(
+            mut overlap_ops,
+            machine.Move(dst: machine.Slot(16 + 8 * k), src: machine.Reg(machine.RAX)),
+        )
+    }
+    for k in 0u64 .. 8 {
+        list.push(
+            mut overlap_ops,
+            machine.Move(dst: machine.Reg(machine.RAX), src: machine.Slot(16 + 8 * k)),
+        )
+        list.push(mut overlap_ops, machine.Field(base: machine.RSI, offset: ir.narrow(8 * k)))
+        list.push(mut overlap_ops, machine.Store(src: machine.RAX))
+    }
+    list.push(mut overlap_ops, machine.Imm(dst: machine.RAX, bits: 0))
+    list.push(mut overlap_ops, machine.Imm(dst: machine.RDX, bits: 0))
+    list.push(mut overlap_ops, machine.Ret)
+    let ov = x1_copy_counts(x1_plan_bytes(overlap_ops, 160, true))
+    // Only the non-overlapping readback into [rsi+...] may widen; the overlapping shift
+    // itself cannot widen, so total vex_xmm_mov is strictly less than 16 (at most 8 for
+    // the 8-word readback: 4 loads + 4 stores).
+    assert(ov.vex_xmm_mov <= 8)
+    assert(ov.sse_mov == 0)
+}
+
+@test
+fn x86_wave14_x1_mirror_copy_slots_respects_safety_invariants() {
+    // Positive case: all 18 descending spill slots have Define and no forbidden uses ->
+    // mirror_copy_slots eliminates shuffles on both baseline and v3.
+    let good_ops = x1_field_to_slot_ops(18, 16, 8, true)
+    let good_base = x1_copy_counts(x1_plan_bytes(clone(good_ops), 256, false))
+    assert(good_base.shufps == 0 && good_base.pshufd == 0)
+    let good_v3 = x1_copy_counts(x1_plan_bytes(good_ops, 256, true))
+    assert(good_v3.vex_xmm_mov > 0 && good_v3.vpshufd == 0 && good_v3.sse_mov == 0)
+
+    // Negative case 1: Lea touches a slot in the range -> must NOT mirror.
+    let mut with_lea = x1_field_to_slot_ops(18, 16, 8, true)
+    list.insert(mut with_lea, 0, machine.Lea(dst: machine.RSI, slot: 32))
+    let lea_v3 = x1_copy_counts(x1_plan_bytes(with_lea, 256, true))
+    assert(lea_v3.vpshufd > 0)
+
+    // Negative case 2: MovePack touches a slot in the range -> must NOT mirror.
+    let mut with_pack = x1_field_to_slot_ops(18, 16, 8, true)
+    list.insert(mut with_pack, 0, machine.MovePack(dst: machine.Reg(18), src: machine.Slot(40)))
+    let pack_v3 = x1_copy_counts(x1_plan_bytes(with_pack, 256, true))
+    assert(pack_v3.vpshufd > 0)
+
+    // Negative case 3: p.status falls inside the range -> must NOT mirror.
+    let status_ops = x1_field_to_slot_ops(18, 16, 8, true)
+    let mut all_status: List[machine.Op] = [machine.Enter(bytes: 256)]
+    for o in status_ops {
+        list.push(mut all_status, o)
+    }
+    let status_plan = machine.Plan(
+        sites: [],
+        blocks: [
+            machine.MBlock(kind: machine.Entry, ops: [machine.Jump(to: 1)]),
+            machine.MBlock(kind: machine.Body(block: 0), ops: take all_status),
+        ],
+        body: [1],
+        params: [],
+        homes: [],
+        frame: 256,
+        status: 32,
+    )
+    let sb = lowered_first_body("fn f() -> u64 { 0 }\n")
+    let (_, _, slive) = result.unwrap(direct.native_selection(sb))
+    let status_code = code_of(result
+        .unwrap(x86_64.encode_target(sb, slive, take status_plan, 0, true)))
+    let status_c = x1_copy_counts(status_code)
+    assert(status_c.vpshufd > 0)
+}
