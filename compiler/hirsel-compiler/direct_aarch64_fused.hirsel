@@ -881,6 +881,37 @@ fn word_effects(op: Op) -> (u64, u64) {
     }
 }
 
+fn pure_user_dst(d: u8) -> Option[u8] {
+    if d < 28 && d != 18 {
+        Some(d)
+    } else {
+        None
+    }
+}
+
+// Only pure integer definitions with no flag or memory effect are eligible.
+fn dead_pure_dst(op: Op) -> Option[u8] {
+    if let Pool(rd: d, ..)
+        | Literal(rd: d, ..)
+        | Do(aarch64.MoveWide(rd: d, ..))
+        | Do(aarch64.ArithReg(op: aarch64.Add | aarch64.Sub, rd: d, ..))
+        | Do(aarch64.LogicReg(op: aarch64.And | aarch64.Orr | aarch64.Eor, rd: d, ..))
+        | Do(aarch64.Bitfield(op: aarch64.Sbfm | aarch64.Ubfm, rd: d, ..))
+        | Do(aarch64.RotateRight(rd: d, ..))
+        | Do(aarch64.ShiftReg(rd: d, ..))
+        | Do(aarch64.MulAdd(rd: d, ..))
+        | Do(aarch64.MulHigh(rd: d, ..)) = op {
+        return pure_user_dst(d)
+    }
+    if let Do(aarch64.ArithImm(op: aarch64.Add | aarch64.Sub, rd: d, rn: base, ..))
+        | Do(
+            aarch64.LogicImm(op: aarch64.And | aarch64.Orr | aarch64.Eor, rd: d, rn: base, ..),
+        ) = op && base < aarch64.SP {
+        return pure_user_dst(d)
+    }
+    None
+}
+
 // After address folding, compact backwards so a discarded load does not
 // keep its base alive. The forward pass consumes the surviving suffix.
 fn drop_loads(mut ops: List[Op], mut from: List[Option[u64]]) -> u64 {
@@ -896,6 +927,9 @@ fn drop_loads(mut ops: List[Op], mut from: List[Option[u64]]) -> u64 {
             if b == aarch64.FAR && j > 0 && far_page(ops[j - 1]) != None {
                 j -= 1
             }
+            continue
+        }
+        if let Some(r) = dead_pure_dst(op) && dead & reg_bit(r) != 0 {
             continue
         }
         let (reads, writes) = word_effects(op)
@@ -1096,20 +1130,51 @@ fn simplify_loads(mut ops: List[Op], mut from: List[Option[u64]]) {
 
 fn compact_frame_moves(mut ops: List[Op], mut from: List[Option[u64]]) {
     let mut at = 0u64
-    let mut held: Option[(u64, u8)] = None
+    let mut held: Inline[(u64, u8), 4] = [(0u64, 0u8); 4]
+    let mut count = 0u64
     for j in 0u64 .. list.len(ops) {
-        if let Pool(rd: d, index: n) = ops[j] && d != aarch64.ZR {
-            if let Some((index, r)) = held && n == index {
-                if r == d {
-                    continue
+        if let Pool(rd: d, index: n) = ops[j] && d < aarch64.ZR {
+            let mut source = aarch64.ZR
+            let mut keep = 0u64
+            for k in 0u64 .. count {
+                let (index, r) = held[k]
+                if index == n && (source == aarch64.ZR || r == d) {
+                    source = r
                 }
-                ops[j] = Do(aarch64.mov(d, r))
+                if r != d {
+                    held[keep] = (index, r)
+                    keep += 1
+                }
             }
-            held = Some((n, d))
-        } else if let Some((_, r)) = held {
+            if keep == 4 {
+                for k in 0u64 .. 3 {
+                    held[k] = held[k + 1]
+                }
+                keep = 3
+            }
+            held[keep] = (n, d)
+            count = keep + 1
+            if source == d {
+                continue
+            }
+            if source != aarch64.ZR {
+                ops[j] = Do(aarch64.mov(d, source))
+            }
+        } else if count != 0 {
             let (_, writes) = word_effects(ops[j])
-            if writes & reg_bit(r) != 0 {
-                held = None
+            if writes == ~0u64 {
+                count = 0
+            } else if let Literal(..) = ops[j] {
+                count = 0
+            } else if writes != 0 {
+                let mut keep = 0u64
+                for k in 0u64 .. count {
+                    if writes & reg_bit(held[k].1) == 0 {
+                        held[keep] = held[k]
+                        keep += 1
+                    }
+                }
+                count = keep
             }
         }
         if let WordAddress(base: r, offset: off) = ops[j] {

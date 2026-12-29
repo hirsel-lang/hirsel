@@ -2047,6 +2047,168 @@ fn saved_moves(mut ops: List[Op], saved: List[u8], load: bool) {
     }
 }
 
+// Unknown integer effects pin every save. Annotation operands count too, including
+// the homes consumed by edge copies after native instruction folding.
+fn csr_operands(op: Op) -> u64 {
+    if let Expect(loc: machine.Reg(r), ..) | Define(loc: machine.Reg(r), ..) = op {
+        return reg_bit(r)
+    }
+    if let Goto(toward: aarch64.IfZero(rt: r, ..) | aarch64.IfBit(rt: r, ..), ..) = op {
+        return reg_bit(r)
+    }
+    if let WordAddress(base: r, ..) | Count(addr: r, ..) | Do(aarch64.CallReg(rn: r)) = op {
+        return reg_bit(r)
+    }
+    if let Origin(..)
+        | Word(..)
+        | Term
+        | Expect(..)
+        | Define(..)
+        | Goto(..)
+        | Call(..)
+        | Site(..)
+        | TaskSite(..)
+        | Do(aarch64.Return(..)) = op {
+        return 0
+    }
+    let (reads, writes) = word_effects(op)
+    reads | writes
+}
+
+// A single cold body, with any exceptional transfers confined to its own
+// failure stubs. Each stub gives back the caller's registers before cleanup.
+fn csr_region(blocks: List[Block], incoming: List[u64], at: u64) -> bool {
+    if incoming[at] != 1 {
+        return false
+    }
+    let ops = view blocks[at].ops
+    for j in 0u64 .. list.len(ops) {
+        if let Goto(toward: way, to: to) = ops[j] {
+            if way == aarch64.Jump {
+                return j + 1 == list.len(ops) && to != at
+            }
+            if let machine.Fail(..) = blocks[to].kind && incoming[to] == 1 {
+                continue
+            }
+            return false
+        }
+        if let TaskGuard(..)
+            | TaskEntry(..)
+            | Do(aarch64.Undefined(..))
+            | Do(aarch64.Breakpoint(..)) = ops[j] {
+            return false
+        }
+    }
+    ops[list.len(ops) - 1] == Do(aarch64.Return(rn: aarch64.LR))
+}
+
+fn place_arm_saves(
+    b: ir.Body,
+    mut blocks: List[Block],
+    saved: List[u8],
+    first: u64,
+    layout: List[u64],
+) {
+    if list.is_empty(saved) || list.len(b.blocks) < 2 || b.task_base != 0 {
+        return
+    }
+    let units = (list.len(saved) + 1) / 2
+    let mut incoming: List[u64] = []
+    ir.fill(mut incoming, list.len(blocks), 0)
+    let mut uses: List[u64] = []
+    let mut seen = 0u64
+    let mut shared = 0u64
+    for i in 0u64 .. list.len(blocks) {
+        let ops = view blocks[i].ops
+        let n = list.len(ops)
+        let from = if i == 0 {
+            first + units
+        } else {
+            0u64
+        }
+        let end = if ops[n - 1] == Do(aarch64.Return(rn: aarch64.LR)) {
+            n - 3 - units
+        } else {
+            n
+        }
+        let mut touched = 0u64
+        for j in from .. end {
+            if let Goto(to: to, ..) = ops[j] {
+                incoming[to] += 1
+            }
+            touched = touched | csr_operands(ops[j])
+        }
+        shared = shared | (seen & touched)
+        seen = seen | touched
+        ir.push(mut uses, touched)
+    }
+    if seen & ~shared & (reg_bit(BUDGET) - reg_bit(19)) == 0 {
+        return
+    }
+    let mut computed: List[u64] = []
+    if list.is_empty(layout) {
+        computed = direct.block_weights(b)
+    }
+    let runs = if list.is_empty(layout) {
+        view computed
+    } else {
+        view layout
+    }
+    let mut loads: List[Op] = []
+    saved_moves(mut loads, saved, true)
+    // Keep pair members together. Working backwards leaves every earlier
+    // entry index and every original SP offset unchanged.
+    let mut unit = units
+    while unit > 0 {
+        unit -= 1
+        let mut mask = reg_bit(saved[2 * unit])
+        if 2 * unit + 1 < list.len(saved) {
+            mask = mask | reg_bit(saved[2 * unit + 1])
+        }
+        if shared & mask != 0 {
+            continue
+        }
+        for t in 1u64 .. list.len(b.blocks) {
+            let at = 1 + t
+            let ir.Jump(..) | ir.Return(..) = b.blocks[t].term else {
+                continue
+            }
+            if uses[at] & mask != mask || runs[t] >= runs[0] || !csr_region(blocks, incoming, at) {
+                continue
+            }
+            let store = list.remove(mut blocks[0].ops, first + unit)
+            let load = loads[unit]
+            for i in 1u64 .. list.len(blocks) {
+                if i == at {
+                    continue
+                }
+                let n = list.len(blocks[i].ops)
+                if blocks[i].ops[n - 1] == Do(aarch64.Return(rn: aarch64.LR)) {
+                    let mut j = n - 3
+                    while j > 0 && n - 3 - j < units {
+                        j -= 1
+                        if blocks[i].ops[j] == load {
+                            let _ = list.remove(mut blocks[i].ops, j)
+                            break
+                        }
+                    }
+                }
+            }
+            let n = list.len(blocks[at].ops)
+            for j in 0u64 .. n {
+                if let Goto(toward: way, to: to) = blocks[at].ops[j] && way != aarch64.Jump {
+                    list.insert(mut blocks[to].ops, 0, load)
+                }
+            }
+            if let Goto(toward: aarch64.Jump, ..) = blocks[at].ops[n - 1] {
+                list.insert(mut blocks[at].ops, n - 1, load)
+            }
+            list.insert(mut blocks[at].ops, 0, store)
+            break
+        }
+    }
+}
+
 // The machine plan of a body.
 pub fn select(b: ir.Body) -> Result[Plan, SelectFault] {
     let (take p, _) = select_with(b, direct.ArmOrdinary)?
@@ -2189,6 +2351,7 @@ fn select_with_noted(
     let mut ops: List[Op] = ir.empty_list()
     prologue(mut ops, frame)
     status(mut ops, s, 0)?
+    let first_save = list.len(ops)
     saved_moves(mut ops, s.saved, false)
     let mut dst: List[machine.Loc] = ir.empty_list()
     let mut src: List[machine.Loc] = ir.empty_list()
@@ -2259,6 +2422,9 @@ fn select_with_noted(
     saved_moves(mut ops, s.saved, true)
     epilogue(mut ops)
     ir.push(mut blocks, Block(kind: machine.Exit, ops: take ops))
+    if native && !list.is_empty(s.saved) && !option.is_some(direct.entry_guard(b, live)) {
+        place_arm_saves(b, mut blocks, s.saved, first_save, live.layout)
+    }
     Ok((
         Plan(
             blocks: take blocks,

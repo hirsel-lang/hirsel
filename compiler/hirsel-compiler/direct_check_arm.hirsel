@@ -31,6 +31,10 @@ const CALLER: u64 = 18446744073709551000
 
 type Arm {
     locs: u64,
+    saved: u64,
+    entry_saved: u64,
+    save_bytes: u64,
+    incoming: List[u64],
     pages: List[u64],
     words: List[u64],
     frame: u64,
@@ -52,6 +56,7 @@ type Facts {
     test: u64,
     kept: u64,
     closing: u64,
+    active: u64,
     floats: Inline[u64, 8],
     bits: Inline[u64, 8],
     quad: Option[(u8, u64, u64)],
@@ -165,6 +170,71 @@ fn index_word(mut c: Arm, off: u64) {
         c.words[at] = c.locs
         c.locs += 1
     }
+}
+
+// Save words are a fixed prefix, even on paths that never save a register.
+// Recover it independently of the selector, from the entry and cold prefixes.
+fn arm_save_regs(op: direct_aarch64.Op, load: bool) -> u64 {
+    if let direct_aarch64.Do(
+        aarch64.Pair(
+            load: l,
+            width: aarch64.X64,
+            index: aarch64.Offset,
+            rt: a,
+            rt2: b,
+            rn: base,
+            ..,
+        ),
+    ) = op && l == load
+        && base == aarch64.SP
+        && machine.arm_preserved(a)
+        && machine.arm_preserved(b) {
+        return (1u64 << int.widen(a)) | (1u64 << int.widen(b))
+    }
+    if let direct_aarch64.Do(
+        aarch64.Scaled(access: kind, size: aarch64.Double, rt: r, rn: base, ..),
+    ) = op && (kind != aarch64.Store) == load && base == aarch64.SP && machine.arm_preserved(r) {
+        return 1u64 << int.widen(r)
+    }
+    0
+}
+
+fn arm_save_layout(mut c: Arm, p: direct_aarch64.Plan) -> Result[(), CheckFault] {
+    for i in 0u64 .. list.len(p.blocks) {
+        let blk = view p.blocks[i]
+        if let machine.Exit = blk.kind {
+            // A function with no failure need never visit this block.
+            for j in 0u64 .. list.len(blk.ops) {
+                if arm_save_regs(blk.ops[j], true) & ~c.entry_saved != 0 {
+                    return Error(Shape(block: i, op: j))
+                }
+            }
+            continue
+        }
+        if i != 0 {
+            let machine.Body(..) = blk.kind else {
+                continue
+            }
+        }
+        for j in 0u64 .. list.len(blk.ops) {
+            let regs = arm_save_regs(blk.ops[j], false)
+            if i != 0 && regs == 0 {
+                break
+            }
+            if c.saved & regs != 0 {
+                return Error(Shape(block: i, op: j))
+            }
+            c.saved = c.saved | regs
+        }
+        if i == 0 {
+            c.entry_saved = c.saved
+        }
+    }
+    c.save_bytes = 8 * int.widen(int.count_ones(c.saved))
+    if c.save_bytes > c.frame || c.frame != 0 && c.frame - 8 - c.status < c.save_bytes {
+        return Error(Shape(block: 0, op: 0))
+    }
+    Ok(())
 }
 
 fn index_frame(mut c: Arm, p: direct_aarch64.Plan) {
@@ -399,6 +469,7 @@ fn arm_transfer(
     mut c: Arm,
     from: u64,
     to: u64,
+    active: u64,
     g: Group,
     s: List[u64],
     op: u64,
@@ -406,6 +477,20 @@ fn arm_transfer(
     if to >= list.len(p.blocks) {
         return Error(Shape(block: from, op: op))
     }
+    // A cold save may cross the conditional edge into a private failure stub.
+    // Other transfers must already agree with the ordinary frame.
+    if active != c.entry_saved {
+        let machine.Fail(..) = p.blocks[to].kind else {
+            return Error(Shape(block: from, op: op))
+        }
+        if active & c.entry_saved != c.entry_saved {
+            return Error(Shape(block: from, op: op))
+        }
+    }
+    if c.incoming[to] != UNKNOWN && c.incoming[to] != active {
+        return Error(Shape(block: from, op: op))
+    }
+    c.incoming[to] = active
     let src = p.blocks[from].kind
     match p.blocks[to].kind {
         machine.Body(block: t) => {
@@ -563,7 +648,7 @@ fn arm_write(
     block: u64,
     op: u64,
 ) -> Result[(), CheckFault] {
-    if !writable(r) {
+    if !writable(r) || machine.arm_preserved(r) && f.active & (1u64 << int.widen(r)) == 0 {
         return Error(Shape(block: block, op: op))
     }
     let i: u64 = int.widen(r)
@@ -661,6 +746,30 @@ fn arm_access(
     }
     if size != aarch64.Double {
         return Error(Shape(block: block, op: op))
+    }
+    if let machine.Slot(off) = at && c.frame - 8 - off < c.save_bytes {
+        if rn != aarch64.SP || !machine.arm_preserved(rt) {
+            return Error(Shape(block: block, op: op))
+        }
+        let bit = 1u64 << int.widen(rt)
+        let slot: u64 = 8 * int.widen(int.count_ones(c.saved & (bit - 1)))
+        if c.saved & bit == 0 || slot != offset {
+            return Error(Shape(block: block, op: op))
+        }
+        let caller = CALLER + int.widen(rt)
+        if a == aarch64.Store {
+            if f.active & bit != 0 || arm_reg(s, rt) != caller {
+                return Error(Shape(block: block, op: op))
+            }
+            f.active = f.active | bit
+        } else {
+            if a != aarch64.Load || f.active & bit == 0 || arm_get(c, s, at, block, op)? != caller {
+                return Error(Shape(block: block, op: op))
+            }
+            arm_write(mut s, mut f, rt, caller, block, op)?
+            f.active = f.active ^ bit
+            return Ok(())
+        }
     }
     if a != aarch64.Store {
         let tag = word_tag(c, arm_get(c, s, at, block, op)?)
@@ -1470,6 +1579,7 @@ fn arm_run(
     f.test = UNKNOWN
     f.kept = UNKNOWN
     f.closing = 0
+    f.active = c.incoming[i]
     reset_copies(mut f.copies)
     let mut defines = 0u64
     forget_floats(mut f)
@@ -1574,7 +1684,7 @@ fn arm_run(
             if fell && op == direct_aarch64.Do(probe()) {
                 unprobed = 0
                 fell = false
-                if opened != c.frame {
+                if opened != c.frame || c.save_bytes != 0 {
                     continue
                 }
             } else if opened != c.frame || unprobed >= direct_aarch64.PAGE {
@@ -1653,6 +1763,14 @@ fn arm_run(
                 arm_write(mut s, mut f, rd, out, i, j)?
             }
             direct_aarch64.Quad(..) | direct_aarch64.CopyQuad(..) | direct_aarch64.Pack(..) => {
+                if let direct_aarch64.Quad(
+                    rn: base,
+                    offset: off,
+                    ..,
+                ) = op && off < c.save_bytes
+                    && (base == aarch64.SP || base == aarch64.FAR && f.far < c.save_bytes - off) {
+                    return Error(Shape(block: i, op: j))
+                }
                 let edge = if let machine.Edge(..) = blk.kind {
                     true
                 } else {
@@ -1665,7 +1783,10 @@ fn arm_run(
                     return Error(Shape(block: i, op: j))
                 }
                 if r == aarch64.SP {
-                    if off >= c.frame || c.frame - 8 - off == c.status || saves_at(c, s, off) {
+                    if off < c.save_bytes
+                        || off >= c.frame
+                        || c.frame - 8 - off == c.status
+                        || saves_at(c, s, off) {
                         return Error(Shape(block: i, op: j))
                     }
                 } else {
@@ -1728,7 +1849,7 @@ fn arm_run(
                     if s[1] != want {
                         return Error(Status(block: i, op: j))
                     }
-                    if !gives_back(s) {
+                    if f.active != 0 || !gives_back(s) {
                         return Error(Shape(block: i, op: j))
                     }
                     match body {
@@ -1744,7 +1865,7 @@ fn arm_run(
                         None => {}
                     }
                 } else if let aarch64.Undefined(..) = insn {
-                    if !last {
+                    if !last || f.active != c.entry_saved {
                         return Error(Shape(block: i, op: j))
                     }
                 } else {
@@ -1777,7 +1898,7 @@ fn arm_run(
                         }
                     }
                 }
-                arm_transfer(b, p, mut c, i, to, g, s, j)?
+                arm_transfer(b, p, mut c, i, to, f.active, g, s, j)?
             }
             direct_aarch64.TaskSite(_) | direct_aarch64.Site(_) => {
                 if !arm_status_ok(s) || site == 0 || j + 2 != n {
@@ -1859,7 +1980,7 @@ fn arm_run(
                         g.failed = true
                     }
                 }
-                arm_transfer(b, p, mut c, i, to, g, s, j)?
+                arm_transfer(b, p, mut c, i, to, f.active, g, s, j)?
             }
             direct_aarch64.Pool(rd: rd, index: k) => {
                 if k >= list.len(p.pool) {
@@ -2099,6 +2220,10 @@ pub fn arm_plan(b: ir.Body, p: direct_aarch64.Plan) -> Result[(), CheckFault] {
     }
     let mut c = Arm(
         locs: ARM_REGS,
+        saved: 0,
+        entry_saved: 0,
+        save_bytes: 0,
+        incoming: [],
         pages: ir.empty_list(),
         words: ir.empty_list(),
         frame: p.frame,
@@ -2109,6 +2234,9 @@ pub fn arm_plan(b: ir.Body, p: direct_aarch64.Plan) -> Result[(), CheckFault] {
         dirty: ir.empty_list(),
         changed: false,
     )
+    arm_save_layout(mut c, p)?
+    ir.fill(mut c.incoming, nb, UNKNOWN)
+    c.incoming[0] = 0
     index_frame(mut c, p)
     let locs = c.locs
     let Some(cells) = int.checked_mul(nb, locs) else {
@@ -2135,6 +2263,7 @@ pub fn arm_plan(b: ir.Body, p: direct_aarch64.Plan) -> Result[(), CheckFault] {
         test: UNKNOWN,
         kept: UNKNOWN,
         closing: 0,
+        active: 0,
         floats: [UNKNOWN; 8],
         bits: [0; 8],
         quad: None,
