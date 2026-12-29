@@ -1,0 +1,143 @@
+fn boxed_roots_source() -> String {
+    #|type Roots { pad: Inline[u64, 31], child: Option[Arc[u64]], n: u64 }
+    #|type Owned { roots: Option[Box[Roots]] }
+    #|scoped type Tx { base: View[Roots], owned: Box[Owned] }
+    #|fn make(n: u64) -> Roots { Roots(pad: [n; 31], child: None, n: n) }
+    #|fn tx_roots(tx: Tx) -> View[Roots] in tx {
+    #|    match view tx.owned.roots {
+    #|        Some(held) => held,
+    #|        None => tx.base,
+    #|    }
+    #|}
+    #|
+}
+
+@test
+fn boxed_match_returns_the_payload_address_without_a_copy() {
+    let source = boxed_roots_source()
+    for arm in [
+        "held",
+        "view held",
+        "return view held",
+        "{ let r: View[Roots] = view held; r }",
+        "if held.n != 0 { held } else { tx.base }",
+    ] {
+        let (m, _, bodies) = wf_lower(swap(source, "=> held,", "=> \(arm),"))
+        let f = wf_fn_index(m, "tx_roots")
+        let b = view bodies[f]
+        assert(!vr_has_runtime_call(b, "move_bytes"), arm)
+        assert(b.blocks[0].params.len == 1 && vr_return_words(b) == 1, arm)
+        wf_verify_direct(b)
+        let mut vm = rn_vm()
+        let tx = rn_alloc(mut vm, 280)
+        let owned = rn_alloc(mut vm, 16)
+        let roots = rn_alloc(mut vm, 272)
+        rn_store(mut vm, tx + 272, owned)
+        assert(rn_body(mut vm, bodies, f, [tx]) == Some([tx]), arm)
+        rn_store(mut vm, owned, 1)
+        rn_store(mut vm, owned + 8, roots)
+        rn_store(mut vm, roots + 264, 13)
+        assert(rn_body(mut vm, bodies, f, [tx]) == Some([roots]), arm)
+        rn_free(mut vm, roots)
+        rn_free(mut vm, owned)
+        rn_free(mut vm, tx)
+    }
+}
+
+@test
+fn a_boxed_view_cannot_escape_a_local_or_outlive_a_replacement() {
+    let source = boxed_roots_source()
+    let local = swap(
+        source,
+        "match view",
+        "let local = box.new(Owned(roots: Some(box.new(make(2))))); match view",
+    )
+    assert(twins(swap(local, "tx.owned.roots", "local.roots"), local, "`local.roots` is viewed"))
+    let mixed = swap(source, "match view", "let local = box.new(make(8)); match view")
+    assert(twins(swap(mixed, "=> tx.base", "=> view local"), mixed, "`local` is viewed"))
+    let writable = swap(source, "tx: Tx", "mut tx: Tx")
+    assert(twins(
+        swap(writable, "=> held,", "=> { tx.owned.roots = None; held },"),
+        writable,
+        "`tx.owned.roots` is viewed",
+    ))
+    for mode in ["take", "mut"] {
+        assert(twins(
+            swap(source, "Some(held)", "Some(\(mode) held)"),
+            source,
+            "a pattern cannot take through a view",
+        ))
+    }
+    let live =
+        #|fn main() -> u64 {
+        #|    let base = make(9)
+        #|    let mut tx = Tx(base: view base, owned: box.new(Owned(roots: Some(box.new(make(11))))))
+        #|    let first = tx_roots(tx).n
+        #|    tx.owned.roots = Some(box.new(make(31)))
+        #|    let next = tx_roots(tx)
+        #|    first + next.n
+        #|}
+        #|
+    let good = ir.cat2(source, live)
+    assert(rn_gave(good, 42, ""))
+    assert(twins(
+        swap(good, "first + next.n", "tx.owned = box.new(Owned(roots: None)); first + next.n"),
+        good,
+        "`tx` is viewed",
+    ))
+}
+
+@test
+fn inline_optional_roots_and_nullable_views_keep_distinct_addresses() {
+    let inline = swap(boxed_roots_source(), "Option[Box[Roots]]", "Option[Roots]")
+    let optional =
+        #|fn optional(tx: Tx) -> Option[View[Roots]] in tx {
+        #|    match view tx.owned.roots { Some(held) => Some(view held), None => None }
+        #|}
+        #|
+    let (m, _, bodies) = wf_lower(ir.cat2(inline, optional))
+    let mut vm = rn_vm()
+    let tx = rn_alloc(mut vm, 280)
+    let owned = rn_alloc(mut vm, 280)
+    rn_store(mut vm, tx + 272, owned)
+    for name in ["tx_roots", "optional"] {
+        let f = wf_fn_index(m, name)
+        let b = view bodies[f]
+        assert(!vr_has_runtime_call(b, "move_bytes"), name)
+        assert(b.blocks[0].params.len == 1 && vr_return_words(b) == 1, name)
+        rn_store(mut vm, owned, 0)
+        let none = if name == "optional" {
+            0u64
+        } else {
+            tx
+        }
+        assert(rn_body(mut vm, bodies, f, [tx]) == Some([none]), name)
+        rn_store(mut vm, owned, 1)
+        assert(rn_body(mut vm, bodies, f, [tx]) == Some([owned + 8]), name)
+    }
+    rn_free(mut vm, owned)
+    rn_free(mut vm, tx)
+}
+
+@test
+fn a_view_of_a_box_keeps_its_tag_and_a_small_payload_returns_by_value() {
+    let source =
+        #|fn maybe_box(h: Option[Box[u64]]) -> Option[View[Box[u64]]] in h {
+        #|    match view h { Some(held) => Some(view held), None => None }
+        #|}
+        #|fn small(h: Option[Box[u64]]) -> View[u64] in h {
+        #|    match view h { Some(held) => held, None => fail("missing") }
+        #|}
+        #|
+    let (m, _, bodies) = wf_lower(source)
+    let mut vm = rn_vm()
+    let h = rn_alloc(mut vm, 16)
+    let payload = rn_alloc(mut vm, 8)
+    rn_store(mut vm, h, 1)
+    rn_store(mut vm, h + 8, payload)
+    rn_store(mut vm, payload, 42)
+    assert(rn_body(mut vm, bodies, wf_fn_index(m, "maybe_box"), [h]) == Some([1, payload]))
+    assert(rn_body(mut vm, bodies, wf_fn_index(m, "small"), [h]) == Some([42]))
+    rn_free(mut vm, payload)
+    rn_free(mut vm, h)
+}

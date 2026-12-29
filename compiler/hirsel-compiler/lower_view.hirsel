@@ -127,6 +127,33 @@ fn typed_as(c: check.Checked, e: source.syntax.ExprId, t: u32) -> bool {
     got == t || got == types.NEVER
 }
 
+// Native holder reads dereference a named holder at a view, arm or return boundary.
+// Its payload may outlive the call even when the slot containing the pointer does not.
+fn view_operand(
+    m: source.syntax.Module,
+    c: check.Checked,
+    e: source.syntax.ExprId,
+    want: u32,
+) -> bool {
+    if typed_as(c, e, want) {
+        return true
+    }
+    let got = type_at(c, e)
+    if !holder_read(c, got, want) || held_base(c, got) != want {
+        return false
+    }
+    let name = if let Moved(
+        mode: md,
+        operand: o,
+        ..,
+    ) = source.syntax.expr(m, e) && md == source.syntax.VIEW {
+        o
+    } else {
+        e
+    }
+    c.kind[int.widen(name.index)] == check.LOCAL && type_at(c, name) == got
+}
+
 fn view_ptr_candidate_shape(
     m: source.syntax.Module,
     c: check.Checked,
@@ -341,7 +368,7 @@ fn body_returns_view_ptr(
     }
     let body = embedded_body(m, mut p, f)
     let result = signature_of(c, mut p, f).result
-    typed_as(c, body, result) && expr_returns_view_ptr(m, c, mut p, result, body, addr, val)
+    view_operand(m, c, body, result) && expr_returns_view_ptr(m, c, mut p, result, body, addr, val)
 }
 
 fn add_pattern_outliving(
@@ -504,7 +531,8 @@ fn check_nested_returns(
             | Closure(..) => true,
         Try(..) | TryMap(..) => false,
         Return(value: Some(v), ..) => {
-            typed_as(c, v, result) && expr_returns_view_ptr(m, c, mut p, result, v, addr, val)
+            view_operand(m, c, v, result)
+                && expr_returns_view_ptr(m, c, mut p, result, v, addr, val)
         }
         Return(value: None, ..) => false,
         Break(value: ov, ..) => match ov {
@@ -633,7 +661,7 @@ fn expr_returns_view_ptr(
     let t = type_at(c, e)
     match source.syntax.expr(m, e) {
         Moved(mode: md, operand: o, ..) if md == source.syntax.VIEW => {
-            typed_as(c, o, t) && expr_returns_view_ptr(m, c, mut p, result, o, addr, val)
+            view_operand(m, c, o, t) && expr_returns_view_ptr(m, c, mut p, result, o, addr, val)
         }
         Block(stmts: stmts, tail: Some(x), ..) => {
             let mut b_addr = ir.dup(addr)
@@ -643,7 +671,7 @@ fn expr_returns_view_ptr(
                     return false
                 }
             }
-            typed_as(c, x, t) && expr_returns_view_ptr(m, c, mut p, result, x, b_addr, b_val)
+            view_operand(m, c, x, t) && expr_returns_view_ptr(m, c, mut p, result, x, b_addr, b_val)
         }
         If(condition: cond, yes: y, no: Some(n), ..) => {
             if !check_nested_returns(m, c, mut p, result, cond, addr, val) {
@@ -651,14 +679,16 @@ fn expr_returns_view_ptr(
             }
             match build_decides(m, c, cond) {
                 Some(true) => {
-                    typed_as(c, y, t) && expr_returns_view_ptr(m, c, mut p, result, y, addr, val)
+                    view_operand(m, c, y, t)
+                        && expr_returns_view_ptr(m, c, mut p, result, y, addr, val)
                 }
                 Some(false) => {
-                    typed_as(c, n, t) && expr_returns_view_ptr(m, c, mut p, result, n, addr, val)
+                    view_operand(m, c, n, t)
+                        && expr_returns_view_ptr(m, c, mut p, result, n, addr, val)
                 }
                 None => {
-                    typed_as(c, y, t)
-                        && typed_as(c, n, t)
+                    view_operand(m, c, y, t)
+                        && view_operand(m, c, n, t)
                         && expr_returns_view_ptr(m, c, mut p, result, y, addr, val)
                         && expr_returns_view_ptr(m, c, mut p, result, n, addr, val)
                 }
@@ -666,7 +696,7 @@ fn expr_returns_view_ptr(
         }
         Match(subject: x, arms: arms, ..) => {
             if let Some(kept) = compute_scalar.kept_arm(m, c, x, arms) {
-                return typed_as(c, kept, t)
+                return view_operand(m, c, kept, t)
                     && expr_returns_view_ptr(m, c, mut p, result, kept, addr, val)
             }
             if !check_nested_returns(m, c, mut p, result, x, addr, val) {
@@ -685,7 +715,7 @@ fn expr_returns_view_ptr(
                         return false
                     }
                 }
-                if !typed_as(c, a.body, t)
+                if !view_operand(m, c, a.body, t)
                     || !expr_returns_view_ptr(m, c, mut p, result, a.body, a_addr, a_val) {
                     return false
                 }
@@ -830,10 +860,20 @@ fn expr_is_outliving_addr(
     }
     match source.syntax.expr(m, e) {
         Moved(mode: md, operand: o, ..) if md == source.syntax.VIEW => {
-            typed_as(c, o, type_at(c, e))
+            view_operand(m, c, o, type_at(c, e))
                 && expr_is_outliving_addr(m, c, mut p, result, o, addr, val)
         }
-        Name(..) if c.kind[at] == check.LOCAL => has_local_id(addr, int.widen(c.target[at])),
+        Name(..) if c.kind[at] == check.LOCAL => {
+            let local: u64 = int.widen(c.target[at])
+            let t = type_at(c, e)
+            has_local_id(addr, local)
+                || has_local_id(val, local)
+                    && c.local_binding[local] == check.Immutable
+                    && !p.captured[local]
+                    && holder_read(c, t, result)
+                    && held_base(c, t) == result
+                    && held_steps_for(c, p.tasks, t, 0) != None
+        }
         Field(base: b, ..) => {
             if let Some((h, k)) = held_field(m, c, e) {
                 return held_steps_for(c, p.tasks, type_at(c, h), k) != None
