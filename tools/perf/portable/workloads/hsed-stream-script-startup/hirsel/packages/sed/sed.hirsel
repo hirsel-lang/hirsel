@@ -1,0 +1,504 @@
+pub fn version() -> String {
+    "0.1.0"
+}
+
+type Address = Any | Number(u64) | Last | Search(sd.Matcher)
+
+type Action =
+    Delete
+    | Print
+    | Quit
+    | LineNumber
+    | Block
+    | Insert(String)
+    | Append(String)
+    | Change(String)
+    | TranslateAscii(Inline[u8, 256])
+    | Translate(Map[char, char])
+    | Sub(sd.Matcher, sd.Replacement, u64, u64, bool)
+
+type Command {
+    start: Address,
+    stop: Address,
+    invert: bool,
+    active: bool,
+    jump: u64,
+    action: Action,
+}
+
+pub opaque type Program {
+    code: List[Command],
+    quiet: bool,
+    number: u64,
+    scratch: String,
+    pending: String,
+    unterminated: bool,
+    last: bool,
+}
+
+type Parser {
+    pos: u64,
+    syntax: sd.Syntax,
+    previous: String,
+    last: bool
+}
+
+fn peek(p: Parser, s: String) -> char {
+    match string.next_scalar(s, p.pos) {
+        Some((c, _)) => c,
+        None => '\0'
+    }
+}
+
+fn read(mut p: Parser, s: String) -> char {
+    let Some((c, n)) = string.next_scalar(s, p.pos) else {
+        return '\0'
+    }
+    p.pos = n
+    c
+}
+
+fn spaces(mut p: Parser, s: String) {
+    while peek(p, s) == ' ' || peek(p, s) == '\t' {
+        p.pos += 1
+    }
+}
+
+fn digit(c: char) -> bool {
+    c >= '0' && c <= '9'
+}
+
+fn number(mut p: Parser, s: String) -> Result[u64, String] {
+    let lo = p.pos
+    while digit(peek(p, s)) {
+        p.pos += 1
+    }
+    Ok(int.parse_uint(string.slice(s, lo, p.pos), 10) ?=> |_| "invalid number")
+}
+
+fn field(mut p: Parser, s: String, delim: char) -> Result[String, String] {
+    let mut t = string.new()
+    while p.pos < string.byte_len(s) {
+        let c = read(mut p, s)
+        if c == delim {
+            return Ok(take t)
+        }
+        if c == '\\' {
+            let ch = read(mut p, s)
+            if ch != delim {
+                string.push_char(mut t, '\\')
+            }
+            string.push_char(mut t, ch)
+        } else {
+            string.push_char(mut t, c)
+        }
+    }
+    Error("unterminated expression")
+}
+
+fn pattern(mut p: Parser, s: String, delim: char) -> Result[(), String] {
+    let t = field(mut p, s, delim)?
+    if !string.is_empty(t) {
+        p.previous = take t
+    }
+    if string.is_empty(p.previous) {
+        return Error("no previous regular expression")
+    }
+    Ok(())
+}
+
+fn address(mut p: Parser, s: String) -> Result[Address, String] {
+    spaces(mut p, s)
+    let c = peek(p, s)
+    if digit(c) {
+        return Ok(Number(number(mut p, s)?))
+    }
+    if c == '$' {
+        p.last = true
+        p.pos += 1
+        return Ok(Last)
+    }
+    if c == '/' || c == '\\' {
+        p.pos += 1
+        let delim = if c == '/' {
+            '/'
+        } else {
+            read(mut p, s)
+        }
+        pattern(mut p, s, delim)?
+        let fold = peek(p, s) == 'I'
+        if fold {
+            p.pos += 1
+        }
+        return Ok(Search(sd.compile(p.previous, p.syntax, fold)?))
+    }
+    Ok(Any)
+}
+
+fn substitute(mut p: Parser, s: String) -> Result[Action, String] {
+    let delim = read(mut p, s)
+    pattern(mut p, s, delim)?
+    let r = field(mut p, s, delim)?
+    let mut global = false
+    let mut fold = false
+    let mut print = false
+    let mut nth = 1u64
+    loop {
+        let c = peek(p, s)
+        if digit(c) {
+            nth = number(mut p, s)?
+            if nth == 0 {
+                return Error("zero occurrence")
+            }
+            continue
+        }
+        match c {
+            'g' => {
+                global = true
+            },
+            'I' | 'i' => {
+                fold = true
+            },
+            'p' => {
+                print = true
+            },
+            _ => break,
+        }
+        p.pos += 1
+    }
+    let m = sd.compile(p.previous, p.syntax, fold)?
+    Ok(Sub(
+        take m,
+        sd.replacement(r, p.syntax),
+        nth - 1,
+        if global {
+            0u64
+        } else {
+            1u64
+        },
+        print,
+    ))
+}
+
+fn unescape(s: String) -> String {
+    let mut text = string.new()
+    let mut i = 0u64
+    while let Some((c, n)) = string.next_scalar(s, i) {
+        i = n
+        if c == '\\' {
+            if let Some((d, end)) = string.next_scalar(s, i) {
+                i = end
+                string.push_char(
+                    mut text,
+                    match d {
+                        't' => '\t',
+                        'n' => '\n',
+                        'r' => '\r',
+                        _ => d
+                    },
+                )
+                continue
+            }
+        }
+        string.push_char(mut text, c)
+    }
+    take text
+}
+
+const BYTE_IDENTITY: Inline[u8, 256] = byte_identity()
+
+fn byte_identity() -> Inline[u8, 256] {
+    let mut table: Inline[u8, 256] = [0; 256]
+    for i in 0u64 .. 256 {
+        table[i] = int.truncate(i)
+    }
+    table
+}
+
+fn translate(mut p: Parser, s: String) -> Result[Action, String] {
+    let d = read(mut p, s)
+    let a = unescape(field(mut p, s, d)?)
+    let b = unescape(field(mut p, s, d)?)
+    let from = string.as_bytes(a)
+    let into = string.as_bytes(b)
+    if list.len(from) == list.len(into) {
+        let mut ascii = BYTE_IDENTITY
+        let mut at = 0u64
+        while at < list.len(from) && from[at] < 128 && into[at] < 128 {
+            ascii[from[at]] = into[at]
+            at += 1
+        }
+        if at == list.len(from) {
+            return Ok(TranslateAscii(ascii))
+        }
+    }
+    let mut table: Map[char, char] = map.new()
+    let mut i = 0u64
+    let mut j = 0u64
+    while let Some((c, n)) = string.next_scalar(a, i) {
+        let Some((to, k)) = string.next_scalar(b, j) else {
+            return Error("unequal y strings")
+        }
+        let _ = map.insert(mut table, c, to)
+        i = n
+        j = k
+    }
+    if j != string.byte_len(b) {
+        return Error("unequal y strings")
+    }
+    Ok(Translate(take table))
+}
+
+fn rest(mut p: Parser, s: String) -> String {
+    spaces(mut p, s)
+    if peek(p, s) == '\\' {
+        p.pos += 1
+        if peek(p, s) == '\n' {
+            p.pos += 1
+        }
+    }
+    let start = p.pos
+    while p.pos < string.byte_len(s) && peek(p, s) != '\n' {
+        let _ = read(mut p, s)
+    }
+    string.from(string.slice(s, start, p.pos))
+}
+
+pub fn compile(scripts: List[String], extended: bool, quiet: bool) -> Result[Program, String] {
+    let mut p = Parser(
+        pos: 0,
+        syntax: if extended {
+            Extended
+        } else {
+            Basic
+        },
+        previous: "",
+        last: false,
+    )
+    let mut code: List[Command] = list.new()
+    let mut blocks: List[u64] = list.new()
+    for s in scripts {
+        p.pos = 0
+        while p.pos < string.byte_len(s) {
+            spaces(mut p, s)
+            if p.pos == string.byte_len(s) {
+                break
+            }
+            let ch = peek(p, s)
+            if ch == ';' || ch == '\n' {
+                p.pos += 1
+                continue
+            }
+            if ch == '#' {
+                let _ = rest(mut p, s)
+                continue
+            }
+            if ch == '}' {
+                let Some(i) = list.pop(mut blocks) else {
+                    return Error("unexpected }")
+                }
+                let end = list.len(code)
+                code[i].jump = end
+                p.pos += 1
+                continue
+            }
+            let start = address(mut p, s)?
+            spaces(mut p, s)
+            let mut stop: Address = Any
+            if peek(p, s) == ',' {
+                p.pos += 1
+                stop = address(mut p, s)?
+                if let Any = stop {
+                    return Error("missing second address")
+                }
+            }
+            spaces(mut p, s)
+            let invert = peek(p, s) == '!'
+            if invert {
+                p.pos += 1
+            }
+            spaces(mut p, s)
+            let cmd = read(mut p, s)
+            let action: Action = match cmd {
+                'd' => Delete,
+                'p' => Print,
+                'q' => Quit,
+                '=' => LineNumber,
+                'a' => Append(rest(mut p, s)),
+                'i' => Insert(rest(mut p, s)),
+                'c' => Change(rest(mut p, s)),
+                'y' => translate(mut p, s)?,
+                's' => substitute(mut p, s)?,
+                '{' => {
+                    list.push(mut blocks, list.len(code))
+                    Block
+                },
+                _ => return Error("unknown command \(cmd)"),
+            }
+            let active = if let Number(0) = start {
+                true
+            } else {
+                false
+            }
+            list.push(
+                mut code,
+                Command(
+                    start: take start,
+                    stop: take stop,
+                    invert,
+                    active,
+                    jump: 0,
+                    action: take action,
+                ),
+            )
+        }
+    }
+    if !list.is_empty(blocks) {
+        return Error("unclosed block")
+    }
+    Ok(Program(
+        code: take code,
+        quiet,
+        number: 0,
+        scratch: "",
+        pending: "",
+        unterminated: false,
+        last: p.last,
+    ))
+}
+
+pub fn needs_last(p: Program) -> bool {
+    p.last
+}
+
+fn hit(mut a: Address, n: u64, line: String, last: bool) -> bool {
+    match a {
+        Any => true,
+        Number(i) => i == n,
+        Last => last,
+        Search(mut m) => sd.matches(mut m, line)
+    }
+}
+
+fn selected(mut c: Command, n: u64, line: String, last: bool) -> bool {
+    let started = !c.active
+    if started && !hit(mut c.start, n, line, last) {
+        return c.invert
+    }
+    c.active = match c.stop {
+        Any => false,
+        Number(i) => n < i,
+        Last => !last,
+        Search(mut m) => started || !sd.matches(mut m, line),
+    }
+    !c.invert
+}
+
+fn write(mut out: String, mut missing: bool, s: String, lf: bool) {
+    if missing {
+        string.push_char(mut out, '\n')
+    }
+    string.push(mut out, s)
+    if lf {
+        string.push_char(mut out, '\n')
+    }
+    missing = !lf
+}
+
+/// Process one pattern space without its trailing LF. Returns true on q.
+pub fn execute(mut p: Program, mut line: String, lf: bool, last: bool, mut out: String) -> bool {
+    p.number += 1
+    let mut deleted = false
+    let mut quit = false
+    let mut i = 0u64
+    while i < list.len(p.code) {
+        if !selected(mut p.code[i], p.number, line, last) {
+            let jump = p.code[i].jump
+            i = if jump == 0 {
+                i + 1
+            } else {
+                jump
+            }
+            continue
+        }
+        match p.code[i].action {
+            Delete => {
+                deleted = true
+                break
+            },
+            Quit => {
+                quit = true
+                break
+            },
+            Print => write(mut out, mut p.unterminated, line, lf),
+            LineNumber => write(mut out, mut p.unterminated, "\(p.number)", true),
+            Insert(t) => write(mut out, mut p.unterminated, t, true),
+            Append(t) => {
+                string.push(mut p.pending, t)
+                string.push_char(mut p.pending, '\n')
+            },
+            Change(t) => {
+                if !p.code[i].active || p.code[i].invert {
+                    write(mut out, mut p.unterminated, t, true)
+                }
+                deleted = true
+                break
+            },
+            TranslateAscii(table) => match string.byte_len(line) {
+                0 => {},
+                1 => {
+                    let b = table[string.as_bytes(line)[0]]
+                    string.clear(mut line)
+                    string.push_char(mut line, option.unwrap(char.from_u32(int.widen(b))))
+                },
+                _ => {
+                    let mut raw = string.into_bytes(core.replace(mut line, string.new()))
+                    for at in 0u64 .. list.len(raw) {
+                        raw[at] = table[raw[at]]
+                    }
+                    line = result.unwrap(string.from_utf8(take raw))
+                },
+            },
+            Translate(table) => {
+                string.clear(mut p.scratch)
+                let mut at = 0u64
+                while let Some((c, next)) = string.next_scalar(line, at) {
+                    string.push_char(
+                        mut p.scratch,
+                        match map.get(table, c) {
+                            Some(to) => to,
+                            None => c
+                        },
+                    )
+                    at = next
+                }
+                let next = core.replace(mut p.scratch, string.new())
+                p.scratch = core.replace(mut line, take next)
+            },
+            Sub(mut m, r, skip, limit, print) => {
+                string.clear(mut p.scratch)
+                if sd.rewrite(mut m, r, line, skip, limit, mut p.scratch) > 0 {
+                    let next = core.replace(mut p.scratch, string.new())
+                    p.scratch = core.replace(mut line, take next)
+                    if print {
+                        write(mut out, mut p.unterminated, line, lf)
+                    }
+                }
+            },
+            Block => {},
+        }
+        i += 1
+    }
+    if !deleted && !p.quiet {
+        write(mut out, mut p.unterminated, line, lf)
+    }
+    if !string.is_empty(p.pending) {
+        if p.unterminated {
+            string.push_char(mut out, '\n')
+        }
+        string.push(mut out, p.pending)
+        p.unterminated = false
+        string.clear(mut p.pending)
+    }
+    quit
+}

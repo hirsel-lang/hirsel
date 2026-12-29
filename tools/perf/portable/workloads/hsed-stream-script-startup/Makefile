@@ -1,0 +1,39 @@
+SHELL := /bin/bash
+.SHELLFLAGS := -eu -o pipefail -c
+.DELETE_ON_ERROR:
+root := $(dir $(abspath $(lastword $(MAKEFILE_LIST))))
+export PATH := $(HOME)/.cargo/bin:$(PATH)
+export LC_ALL := C.UTF-8
+export RUSTFLAGS := -C target-cpu=x86-64-v3 -C codegen-units=1
+export CARGO_PROFILE_RELEASE_LTO := fat
+rev := 3b464d115afddedf2271ff7b3d9564aa2103d752
+uutils_url := https://codeload.github.com/uutils/sed/tar.gz/$(rev)
+cache := $(HOME)/.cache/hirsel-bench-peers/hsed-stream-script-startup
+flags := -std=c++17 -O3 -march=x86-64-v3 -Wall -Wextra -Werror -pthread
+HIRSEL ?= $(HOME)/.cache/hirsel/compiler-kit/hirsel
+
+.PHONY: all peer driver check
+all: peer check
+
+peer: driver sed
+	cp sed peer
+
+sed.tar.gz:
+	mkdir -p "$(cache)"
+	if [[ -f "$(cache)/sed.tar.gz" ]]; then cp "$(cache)/sed.tar.gz" $@; else curl -fsSL --retry 3 --retry-all-errors "$(uutils_url)" -o $@; cp $@ "$(cache)/sed.tar.gz"; fi
+
+sed: sed.tar.gz
+	rm -rf sed-src
+	mkdir -p sed-src
+	tar -xzf $< -C sed-src --strip-components=1
+	cd sed-src && cargo build --release --bin sed
+	cp sed-src/target/release/sed $@
+	rm -rf sed-src
+
+driver: $(root)driver.cpp
+	$(CXX) $(flags) $< -o $@ -lcrypto
+
+check: driver peer
+	./driver generate inputs
+	sha256sum --quiet -c "$(root)corpus.sha256"
+	./driver oracle | cmp - "$(root)answers.txt"
