@@ -1,10 +1,11 @@
 # XZ decoding with LZMA2
 
-Compare [archive.xz.decode](https://github.com/hirsel-lang/archive/blob/137b90a03fa11154dee9bf072e259c1fad294432/xz.hirsel)
+Compare [archive.xz.decode](https://github.com/hirsel-lang/archive/blob/f1caab73d114709d186c75e4e416dff65ecfebfe/xz.hirsel)
 with [liblzma 5.8.5](https://github.com/tukaani-project/xz/tree/4ff438ec456af147cd881dc2e168c7d555ef5b51).
 The workload has its own lock and vendor directory because its archive revision
 adds a per-block dictionary cap. Both engines target x86-64-v3. The static
-library and C driver use `cc -O3 -DNDEBUG -march=x86-64-v3`.
+library and C driver use `cc -O3 -DNDEBUG -march=x86-64-v3`. Link-time
+optimization changed the peer's cycles by less than 1% on every row.
 
 ## Reproduce
 
@@ -69,65 +70,47 @@ of decoded output per sample. A sample with a mismatched byte fails.
 
 ## Smoke measurements on 2026-12-29
 
-The two engines used CPU 10 on the same Core i9-13900. The portable rows
-select one CPU with `taskset -c {cpu}`. These manual runs used the shared
-Hirsel kit `243a7f4e4a1d802670a5996f8b933bb875595ead`, GCC 15.2.0 and
-`setarch x86_64 -R`. One warm-up pair preceded five pairs per row. The
-first engine alternated each round. FIFO-controlled `perf stat -D -1`
-recorded user instructions and cycles with 100% P-core coverage. The Atom
-events were uncounted. All samples passed the byte checks.
+The two engines used P-core CPU 14 on the same Core i9-13900. The portable
+rows select one CPU with `taskset -c {cpu}`. These manual runs used Hirsel
+compiler `6356fe711a`, GCC 13.3.0 and `setarch x86_64 -R`. Each row has
+eleven pairs, and the first engine alternated each round. FIFO-controlled
+`perf stat -D -1` recorded user instructions, cycles and branch misses. The
+Atom events were uncounted. All samples passed the byte checks.
 
-The table reports medians per pair of streams after the library change.
-The host was shared and one-minute load ranged from 23.88 to 24.93.
-The run did not establish the mine's idle, drift and freshness requirements.
-These numbers carry no qualification or wall-time speedup claim.
+The table reports medians per pair of streams. The host was shared and the
+one-minute load ranged from 8.15 to 8.85. The run did not establish the
+mine's idle, drift and freshness requirements. These numbers carry no
+qualification or wall-time speedup claim.
 
-| Input | Engine | Instructions | Cycles | Median ms | Range ms |
-|---|---|---:|---:|---:|---:|
-| Text | Hirsel | 1,444,569,998 | 579,128,799 | 355.097 | 325.884–403.383 |
-| Text | liblzma | 781,003,769 | 450,306,580 | 266.809 | 260.752–348.063 |
-| Structured | Hirsel | 1,443,540,488 | 583,991,511 | 355.233 | 329.229–482.960 |
-| Structured | liblzma | 779,268,906 | 495,234,245 | 320.674 | 275.995–379.058 |
-| Binary | Hirsel | 1,687,819,907 | 603,990,793 | 353.873 | 330.069–449.783 |
-| Binary | liblzma | 973,549,970 | 459,016,279 | 283.436 | 266.121–305.987 |
-| Mixed | Hirsel | 1,206,256,762 | 405,552,453 | 245.958 | 229.040–264.467 |
-| Mixed | liblzma | 688,404,799 | 321,080,405 | 205.129 | 196.451–236.704 |
+| Input | Engine | Instructions | Cycles | Branch misses | Median ms | Range ms |
+|---|---|---:|---:|---:|---:|---:|
+| Text | Hirsel | 1,435,836,784 | 433,307,965 | 3,184,776 | 110.357 | 106.596–134.424 |
+| Text | liblzma | 782,547,453 | 398,461,918 | 2,712,305 | 107.150 | 96.952–131.139 |
+| Structured | Hirsel | 1,443,526,699 | 443,020,631 | 3,666,093 | 113.926 | 105.368–142.604 |
+| Structured | liblzma | 780,783,217 | 400,240,920 | 2,989,357 | 106.917 | 103.983–123.443 |
+| Binary | Hirsel | 1,902,340,507 | 446,860,881 | 1,904,321 | 115.535 | 107.552–134.012 |
+| Binary | liblzma | 974,482,032 | 437,871,735 | 1,888,751 | 115.034 | 108.897–132.299 |
+| Mixed | Hirsel | 1,334,109,399 | 318,687,925 | 1,314,042 | 83.481 | 79.222–103.784 |
+| Mixed | liblzma | 687,889,313 | 311,344,094 | 1,306,438 | 83.925 | 78.284–104.277 |
+
+Hirsel used 1.087, 1.107, 1.021 and 1.024 times the peer's cycles. Its
+previous archive revision, `137b90a03fa1`, used 1.379, 1.384, 1.354 and
+1.386 times in a separate run on the same machine.
 
 ## Range decoding
 
-On the initial [archive revision](https://github.com/hirsel-lang/archive/blob/301d0218639fe4ccf0ce997cf1846ed56afcaa09/lzma2.hirsel#L210),
-`hirsel prof exec` put 25 of 26 binary samples in `compressed`. The
-ordinary literal bit loop calculated both possible probability updates
-and selected one for every bit. Its six copies across the bit trees now
-share [one rounded update](https://github.com/hirsel-lang/archive/blob/137b90a03fa11154dee9bf072e259c1fad294432/lzma2.hirsel#L99).
-The archive law checks both transitions for every probability from 0 to
-2048. The original smoke medians were 1,564,646,553 instructions for text,
-1,564,053,016 for structured, 1,827,709,263 for binary and 1,312,143,564
-for mixed. The new build retired 7.65–8.07% fewer instructions in these runs.
+Each bit depends on the one before it, so the length of that chain sets the
+time more than the instruction count does. Liblzma decodes a bit in x86-64
+assembly. Its [bit tree](https://github.com/tukaani-project/xz/blob/4ff438ec456af147cd881dc2e168c7d555ef5b51/src/liblzma/rangecoder/range_decoder.h#L594)
+reads both possible next probabilities before the bit is known. The
+[Hirsel tree step](https://github.com/hirsel-lang/archive/blob/f1caab73d114709d186c75e4e416dff65ecfebfe/lzma2.hirsel#L180) does the same with
+conditional moves, and masks its index into one fixed table so that no bit
+needs a bounds check.
 
-For a separate profile, CPU 0 on a second machine ran the same two images
-on the digest-checked binary inputs. Ten FIFO-controlled `perf record`
-captures per engine sampled user instructions at periods between 6.0 and
-6.4 million. Of 1,653 Hirsel samples, 1,634 mapped to LZMA2 and 19 to the
-XZ container. The [literal bit loop](https://github.com/hirsel-lang/archive/blob/137b90a03fa11154dee9bf072e259c1fad294432/lzma2.hirsel#L213)
-alone accounted for 712 samples at image offsets `0x16cc0..0x16d5b`.
-Liblzma had 1,123 of 1,131 samples in `lzma_decode`. Its
-[x86-64 bit tree](https://github.com/tukaani-project/xz/blob/4ff438ec456af147cd881dc2e168c7d555ef5b51/src/liblzma/rangecoder/range_decoder.h#L594)
-unrolls successive bits and preloads both possible next probabilities.
-Hirsel still loops per bit with an indexed probability load and bounds
-check. Sampling locates the work but cannot assign the entire gap to a
-single instruction.
+Not every bit should avoid a branch. Length bits and the top two bits of a
+distance slot go the likely way often enough that
+[a branch](https://github.com/hirsel-lang/archive/blob/f1caab73d114709d186c75e4e416dff65ecfebfe/lzma2.hirsel#L128) lets the processor run
+ahead. Literals, the lower slot bits and the low distance bits do not.
 
-## For Compiler Core
-
-The mine already has the [repeated condition reduction](../../../mine/veins/x64-condition-retested/).
-The initial decoder produced `cmp`, `setae`, three conditional moves and
-a later `test` of the saved condition before the probability selection.
-The existing small program and GCC twin agreed for 1,000,003, 11,000,003
-and 21,000,003 iterations on this kit. Its Hirsel loop still materializes
-the comparison at `0x7264` and tests it again at `0x7275`.
-The revised decoder uses the same flags for all four conditional moves.
-It still loads the invariant targets 31 and 2048 from stack slots at
-`0x16d25` and `0x16d2c` in the literal loop. Those offsets refer to
-the Hirsel image with SHA-256
-`10934d98538a0cb1c04cd10af7b062543b7f9d702c2f07f5bd7e6f686641cdd1`.
+Text and structured input remain 9–11% behind. They decode more matches,
+and their branch misses are 17–23% above the peer's.
