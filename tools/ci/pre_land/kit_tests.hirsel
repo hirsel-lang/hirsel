@@ -662,6 +662,71 @@ pub fn target_job_key(pkg: String, test_file: String) -> String {
     clone(pkg)
 }
 
+fn parse_workspace_members(hdata_text: String) -> Option[List[String]] {
+    if !string.contains(hdata_text, "pkg_v1.Workspace(") {
+        return None
+    }
+    let mut members: List[String] = []
+    let mut in_members = false
+    for raw_line in split_lines_list(hdata_text) {
+        let line = clone(string.trim(raw_line))
+        if string.starts_with(line, "members:") {
+            in_members = true
+        }
+        if !in_members {
+            continue
+        }
+        let mut rest = if string.contains(line, "members:") {
+            match string.split_once(line, "members:") {
+                Some((_, after)) => clone(after),
+                None => clone(line),
+            }
+        } else {
+            clone(line)
+        }
+        let closed = string.contains(rest, "]")
+        if closed {
+            if let Some((before, _)) = string.split_once(rest, "]") {
+                rest = clone(before)
+            }
+        }
+        loop {
+            let Some((_, after_open)) = string.split_once(rest, "\"") else {
+                break
+            }
+            let Some((val, tail)) = string.split_once(after_open, "\"") else {
+                break
+            }
+            if val != "" {
+                push_unique(mut members, clone(val))
+            }
+            rest = clone(tail)
+        }
+        if closed {
+            break
+        }
+    }
+    Some(take members)
+}
+
+fn is_excluded_by_enclosing_workspace(root: Dir, pkg_dir: String) -> bool waits {
+    let mut anc_opt = parent_dir_of(pkg_dir)
+    while let Some(anc) = take anc_opt {
+        let mut raw = string.new()
+        if result.is_ok(std.file.read_string(root, mut raw, "\(anc)/hirsel.hdata")) {
+            if let Some(members) = parse_workspace_members(raw) {
+                if let Some(rel) = strip_prefix(pkg_dir, "\(anc)/") {
+                    if !contains_str(members, rel) {
+                        return true
+                    }
+                }
+            }
+        }
+        anc_opt = parent_dir_of(anc)
+    }
+    false
+}
+
 fn has_test_file(meta: PackageTestMeta, rel_path: String) -> bool {
     option.is_some(find_module(meta, rel_path))
 }
@@ -721,30 +786,33 @@ pub fn match_paths_in_repo(
                 if !is_package_search_dir(cur) {
                     break
                 }
-                if let Some(meta) = load_pkg_meta(root, mut pkg_cache, cur) {
-                    if !list.is_empty(meta.file_modules)
-                        && !meta.has_exec_grant
-                        && deps_exist_in_tree(root, cur, meta.dep_paths) {
-                        let rel_opt = strip_prefix(p, "\(cur)/")
-                        let matched_self = match rel_opt {
-                            Some(
-                                rel,
-                            ) => if has_test_file(meta, rel) && file_exists(root, "\(cur)/\(rel)") {
-                                add_target(mut out, Compiler, cur, rel)
-                                true
-                            } else {
-                                false
-                            },
-                            None => false,
-                        }
-                        if !matched_self {
-                            for (tf, _) in meta.file_modules {
-                                if file_exists(root, "\(cur)/\(tf)") {
-                                    add_target(mut out, Compiler, cur, tf)
+                if !is_excluded_by_enclosing_workspace(root, cur) {
+                    if let Some(meta) = load_pkg_meta(root, mut pkg_cache, cur) {
+                        if !list.is_empty(meta.file_modules)
+                            && !meta.has_exec_grant
+                            && deps_exist_in_tree(root, cur, meta.dep_paths) {
+                            let rel_opt = strip_prefix(p, "\(cur)/")
+                            let matched_self = match rel_opt {
+                                Some(
+                                    rel,
+                                ) => if has_test_file(meta, rel)
+                                    && file_exists(root, "\(cur)/\(rel)") {
+                                    add_target(mut out, Compiler, cur, rel)
+                                    true
+                                } else {
+                                    false
+                                },
+                                None => false,
+                            }
+                            if !matched_self {
+                                for (tf, _) in meta.file_modules {
+                                    if file_exists(root, "\(cur)/\(tf)") {
+                                        add_target(mut out, Compiler, cur, tf)
+                                    }
                                 }
                             }
+                            break
                         }
-                        break
                     }
                 }
                 cur_opt = parent_dir_of(cur)
@@ -951,7 +1019,27 @@ fn json_is_non_null(v: std.json.Json) -> bool {
     }
 }
 
-fn extract_failures_from_json_line(line: String, mut out: List[String]) -> (bool, bool) {
+fn json_item_is_timed_out(item: std.json.Json) -> bool {
+    if let Some(t) = json_get(item, "timed_out") {
+        if json_bool(t) == Some(true) {
+            return true
+        }
+    }
+    if let Some(fail_obj) = json_get(item, "failure") {
+        if let Some(kind_v) = json_get(fail_obj, "kind") {
+            if json_string(kind_v) == Some("timed_out") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn extract_failures_from_json_line(
+    line: String,
+    mut out: List[String],
+    timeouts_only: bool,
+) -> (bool, bool) {
     region r {
         let Ok(doc) = std.json.parse(r, line) else {
             return (false, false)
@@ -973,17 +1061,36 @@ fn extract_failures_from_json_line(line: String, mut out: List[String]) -> (bool
                     saw_error = true
                 }
             }
+            if let Some(summary) = json_get(res, "summary") {
+                if let Some(fc) = json_get(summary, "failed") {
+                    if json_is_nonzero_exit(fc) {
+                        saw_error = true
+                    }
+                }
+                if let Some(tc) = json_get(summary, "timed_out") {
+                    if json_is_nonzero_exit(tc) {
+                        saw_error = true
+                    }
+                }
+                if let Some(ic) = json_get(summary, "incomplete") {
+                    if json_is_nonzero_exit(ic) {
+                        saw_error = true
+                    }
+                }
+            }
             if let Some(Arr(tests)) = json_get(res, "tests") {
                 for item in tests {
                     let is_failed = match json_get(item, "passed") {
                         Some(p) => json_bool(p) == Some(false),
                         None => false,
                     }
-                    let is_timed_out = match json_get(item, "timed_out") {
-                        Some(t) => json_bool(t) == Some(true),
-                        None => false,
+                    let is_timed_out = json_item_is_timed_out(item)
+                    let want = if timeouts_only {
+                        is_timed_out
+                    } else {
+                        is_failed || is_timed_out
                     }
-                    if is_failed || is_timed_out {
+                    if want {
                         if let Some(def_v) = json_get(item, "definition") {
                             if let Some(def) = json_string(def_v) {
                                 push_unique(mut out, take def)
@@ -997,7 +1104,39 @@ fn extract_failures_from_json_line(line: String, mut out: List[String]) -> (bool
     }
 }
 
+fn extract_def_from_timeout_line(line: String) -> Option[String] {
+    let t = string.trim(line)
+    let after = if string.starts_with(t, "timeout ") {
+        let Some((_, rest)) = string.split_once(t, "timeout ") else {
+            return None
+        }
+        clone(rest)
+    } else if string.contains(t, ": timeout ") {
+        let Some((_, rest)) = string.split_once(t, ": timeout ") else {
+            return None
+        }
+        clone(rest)
+    } else {
+        return None
+    }
+    let token = match string.split_once(after, ":") {
+        Some((head, _)) => clone(string.trim(head)),
+        None => match string.split_once(after, " ") {
+            Some((head, _)) => clone(string.trim(head)),
+            None => clone(string.trim(after)),
+        },
+    }
+    if token != "" && string.contains(token, "/") {
+        Some(take token)
+    } else {
+        None
+    }
+}
+
 fn extract_def_from_fail_line(line: String) -> Option[String] {
+    if let Some(def) = extract_def_from_timeout_line(line) {
+        return Some(take def)
+    }
     let t = string.trim(line)
     let after = if string.starts_with(t, "fail executed ") {
         let Some((_, rest)) = string.split_once(t, "fail executed ") else {
@@ -1006,11 +1145,6 @@ fn extract_def_from_fail_line(line: String) -> Option[String] {
         clone(rest)
     } else if string.starts_with(t, "fail cached ") {
         let Some((_, rest)) = string.split_once(t, "fail cached ") else {
-            return None
-        }
-        clone(rest)
-    } else if string.starts_with(t, "timeout ") {
-        let Some((_, rest)) = string.split_once(t, "timeout ") else {
             return None
         }
         clone(rest)
@@ -1036,6 +1170,27 @@ fn extract_def_from_fail_line(line: String) -> Option[String] {
     }
 }
 
+pub fn extract_timeouts(output_text: String) -> List[String] {
+    let mut found: List[String] = []
+    for raw_line in split_lines_list(output_text) {
+        let line = clone(string.trim(raw_line))
+        if line == "" {
+            continue
+        }
+        if string.starts_with(line, "{") && string.contains(line, "\"command\":\"test\"") {
+            let (ok, _) = extract_failures_from_json_line(line, mut found, true)
+            if ok {
+                continue
+            }
+        }
+        if let Some(def) = extract_def_from_timeout_line(line) {
+            push_unique(mut found, take def)
+        }
+    }
+    sort_strings(mut found)
+    take found
+}
+
 pub fn extract_failures(output_text: String) -> List[String] {
     let mut found: List[String] = []
     let mut parsed_json = false
@@ -1046,7 +1201,7 @@ pub fn extract_failures(output_text: String) -> List[String] {
             continue
         }
         if string.starts_with(line, "{") && string.contains(line, "\"command\":\"test\"") {
-            let (ok, err_flag) = extract_failures_from_json_line(line, mut found)
+            let (ok, err_flag) = extract_failures_from_json_line(line, mut found, false)
             if ok {
                 parsed_json = true
                 if err_flag {
