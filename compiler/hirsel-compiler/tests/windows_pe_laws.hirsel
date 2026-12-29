@@ -11487,6 +11487,12 @@ fn windows_pe_tls_live(d: Dir) -> Result[(), String] waits {
         #|const EXPIRED: u64 = 10
         #|const CHANGES32: u64 = 11
         #|const CHANGES33: u64 = 12
+        #|const CUT: u64 = 13
+        #|
+        #|// Where a record is cut: in its header of 5 bytes, after it, and in its body of 27.
+        #|fn cuts() -> List[u64] {
+        #|    [1, 4, 5, 6, 31]
+        #|}
         #|
         #|fn srv_raw_tls13(take listener_in: Listener, take mode: u64) waits {
         #|    let mut listener = take listener_in
@@ -11648,6 +11654,23 @@ fn windows_pe_tls_live(d: Dir) -> Result[(), String] waits {
         #|            cli_fin_seen = true
         #|        }
         #|    }
+        #|    if mode == CUT {
+        #|        let mut seq = 0u64
+        #|        for cut in cuts() {
+        #|            let mut wire = enc_record(mut ap_sealer, seq, 23, b"x")
+        #|            let whole = enc_record(mut ap_sealer, seq + 1, 23, b"0123456789")
+        #|            seq += 2
+        #|            list.append(mut wire, list.slice(whole, 0, cut))
+        #|            send_all(mut w, wire)
+        #|            let head = recv_exact(mut r, 5)
+        #|            let _ = recv_exact(mut r, u16_be(head, 3))
+        #|            send_all(mut w, list.slice(whole, cut, list.len(whole)))
+        #|        }
+        #|        drop(take w)
+        #|        drop(take r)
+        #|        drop(take listener)
+        #|        return ()
+        #|    }
         #|    if mode >= EMPTIES {
         #|        let runs: List[u64] = if mode == EXPIRED { [0, 3] } else if mode == CHANGES32 { [32] } else { [32, 32, 33] }
         #|        let mut wire: Bytes = list.with_capacity(4096)
@@ -11731,6 +11754,94 @@ fn windows_pe_tls_live(d: Dir) -> Result[(), String] waits {
         #|    }
         #|    drop(take w)
         #|    drop(take r)
+        #|    drop(take l)
+        #|}
+        #|
+        #|fn cancelled_receive(take reader: ReadHalf) -> ReadHalf waits {
+        #|    let mut r = take reader
+        #|    let mut buf: Bytes = list.with_capacity(64)
+        #|    let Error(Aborted) = host.recv_bounded(mut r, mut buf, 64, Never) else { fail("cancelled receive") }
+        #|    take r
+        #|}
+        #|
+        #|// An outer record of this much data spans two inner ones.
+        #|const NESTED: u64 = 40000
+        #|
+        #|fn nested_server(take listener: Listener) waits {
+        #|    let mut l = take listener
+        #|    let (take sock, _) = result.unwrap(host.accept(mut l, Never))
+        #|    let hello = result.unwrap(tls.hello(take sock, Never))
+        #|    let (take reader, take writer, _) = result.unwrap(tls.accept(take hello, [ed_cert()], ed_key(), [], Never))
+        #|    let mut r = take reader
+        #|    let mut w = take writer
+        #|    let _ = recv_exact(mut r, 1)
+        #|    send_all(mut w, pattern(NESTED, 9))
+        #|    let _ = recv_all(mut r, 64)
+        #|    drop(take w)
+        #|    drop(take r)
+        #|    drop(take l)
+        #|}
+        #|
+        #|fn forward(take reader: ReadHalf, take writer: WriteHalf) waits {
+        #|    let mut r = take reader
+        #|    let mut w = take writer
+        #|    loop {
+        #|        let mut chunk: Bytes = list.with_capacity(4096)
+        #|        if result.unwrap(host.recv_bounded(mut r, mut chunk, 4096, Never)) == 0 {
+        #|            break
+        #|        }
+        #|        send_all(mut w, chunk)
+        #|    }
+        #|    drop(take w)
+        #|    drop(take r)
+        #|}
+        #|
+        #|// End the outer session and pass the inner one on.
+        #|fn gate(tasks: Tasks, n: Net, take listener: Listener, target: Addr) waits {
+        #|    let mut l = take listener
+        #|    let (take sock, _) = result.unwrap(host.accept(mut l, Never))
+        #|    let hello = result.unwrap(tls.hello(take sock, Never))
+        #|    let (take near_r, take near_w, _) = result.unwrap(tls.accept(take hello, [ed_cert()], ed_key(), [], Never))
+        #|    let (take far_r, take far_w) = net.split(result.unwrap(host.connect(n, target, Never)))
+        #|    let up = task.spawn(tasks, bytes 131072, take near_r, take far_w, forward)
+        #|    forward(take far_r, take near_w)
+        #|    result.unwrap(task.join(take up))
+        #|    drop(take l)
+        #|}
+        #|
+        #|// Send the last 60 bytes of every chunk to the client in pieces.
+        #|fn slow_relay(tasks: Tasks, clk: Clock, n: Net, take listener: Listener, target: Addr) waits {
+        #|    let mut l = take listener
+        #|    let (take near, _) = result.unwrap(host.accept(mut l, Never))
+        #|    let far = result.unwrap(host.connect(n, target, Never))
+        #|    let (take near_r, take near_w) = net.split(take near)
+        #|    let (take far_r, take far_w) = net.split(take far)
+        #|    let up = task.spawn(tasks, bytes 131072, take near_r, take far_w, forward)
+        #|    let mut r = take far_r
+        #|    let mut w = take near_w
+        #|    loop {
+        #|        let mut chunk: Bytes = list.with_capacity(4096)
+        #|        let size = result.unwrap(host.recv_bounded(mut r, mut chunk, 4096, Never))
+        #|        if size == 0 {
+        #|            break
+        #|        }
+        #|        let whole = if size > 60 { size - 60 } else { 0 }
+        #|        let mut at = 0u64
+        #|        while at < size {
+        #|            let end = if at < whole { whole } else if size - at > 11 { at + 11 } else { size }
+        #|            // A client that has everything closes before the sessions end.
+        #|            at = match host.send_pair(mut w, list.slice(chunk, at, end), [], Never) {
+        #|                Ok(sent) => at + sent,
+        #|                Error(_) => size,
+        #|            }
+        #|            if at >= whole {
+        #|                host.sleep_until(clk, host.mono_ns(clk) + 1000000)
+        #|            }
+        #|        }
+        #|    }
+        #|    drop(take w)
+        #|    drop(take r)
+        #|    result.unwrap(task.join(take up))
         #|    drop(take l)
         #|}
         #|
@@ -11993,6 +12104,62 @@ fn windows_pe_tls_live(d: Dir) -> Result[(), String] waits {
         #|        result.unwrap(task.join(take peer))
         #|    }
         #|    write_line(out, "tls13:without-data:empty=32:key-update=32:cipher-change=32:expired=1")
+        #|    for cancelled in [false, true] {
+        #|        let (take listener, addr) = result.unwrap(host.listen(n, home(0), 4))
+        #|        let peer = task.spawn(tasks, bytes 262144, take listener, CUT, srv_raw_tls13)
+        #|        let sock = result.unwrap(host.connect(n, addr, Never))
+        #|        let (take reader, take writer, _) = result.unwrap(tls.connect(n, take sock, "loop.test", Roots(ca_pem()), [], Never))
+        #|        let mut r = take reader
+        #|        let mut w = take writer
+        #|        for _ in cuts() {
+        #|            let mut buf: Bytes = list.with_capacity(64)
+        #|            assert(result.unwrap(host.recv_bounded(mut r, mut buf, 64, Never)) == 1)
+        #|            // The start of the next record came in the same send, so it has arrived.
+        #|            if cancelled {
+        #|                let mut stopped = task.spawn(tasks, bytes 131072, take r, cancelled_receive)
+        #|                host.sleep_until(clk, host.mono_ns(clk) + 1000000)
+        #|                task.cancel(mut stopped)
+        #|                r = result.unwrap(task.join(take stopped))
+        #|            } else {
+        #|                for _ in 0u64 .. 2 {
+        #|                    let Error(TimedOut) = host.recv_bounded(mut r, mut buf, 64, At(clk, 0)) else { fail("cut receive") }
+        #|                }
+        #|            }
+        #|            send_all(mut w, b"k")
+        #|            assert(result.unwrap(host.recv_bounded(mut r, mut buf, 64, Never)) == 10 && buf == b"x0123456789")
+        #|        }
+        #|        drop(take w)
+        #|        drop(take r)
+        #|        result.unwrap(task.join(take peer))
+        #|    }
+        #|    let (take behind, origin) = result.unwrap(host.listen(n, home(0), 4))
+        #|    let (take middle, target) = result.unwrap(host.listen(n, home(0), 4))
+        #|    let (take listener, addr) = result.unwrap(host.listen(n, home(0), 4))
+        #|    let server = task.spawn(tasks, bytes 262144, take behind, nested_server)
+        #|    let ends = task.spawn(tasks, bytes 524288, tasks, n, take middle, origin, gate)
+        #|    let relay = task.spawn(tasks, bytes 262144, tasks, clk, n, take listener, target, slow_relay)
+        #|    let sock = result.unwrap(host.connect(n, addr, Never))
+        #|    let (take r1, take w1, _) = result.unwrap(tls.connect(n, take sock, "loop.test", Roots(ca_pem()), [], Never))
+        #|    let (take reader, take writer, _) = result.unwrap(tls.connect_over(n, take r1, take w1, "loop.test", Roots(ca_pem()), [], Never))
+        #|    let mut r = take reader
+        #|    let mut w = take writer
+        #|    send_all(mut w, b"k")
+        #|    let mut got: Bytes = list.with_capacity(NESTED)
+        #|    while list.len(got) < NESTED {
+        #|        match host.recv_bounded(mut r, mut got, NESTED, At(clk, host.mono_ns(clk) + 200000)) {
+        #|            Ok(size) => assert(size > 0),
+        #|            Error(why) => {
+        #|                let TimedOut = why else { fail("nested receive") }
+        #|            },
+        #|        }
+        #|    }
+        #|    assert(got == pattern(NESTED, 9))
+        #|    drop(take w)
+        #|    drop(take r)
+        #|    result.unwrap(task.join(take server))
+        #|    result.unwrap(task.join(take ends))
+        #|    result.unwrap(task.join(take relay))
+        #|    write_line(out, "tls13:cut-record:deadline:cancelled:nested=continued")
         #|    for close in 0u64 .. 3 {
         #|        let half = close == 1
         #|        let (take listener, addr) = result.unwrap(host.listen(n, home(0), 4))
