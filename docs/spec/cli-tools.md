@@ -1172,7 +1172,7 @@ forge's public API where the forge exposes one, writes a job that runs `hirsel p
 in environment NAME (default `release`), and grants that workflow a publisher role.
 The GitHub job is `.github/workflows/hirsel-publish.yml` with `id-token: write`, and runs
 `hirsel publish --ci --source-commit "$GITHUB_SHA" --json`. It accepts
-only `workflow_dispatch` on `refs/heads/main`. The deployment environment must independently
+only `push` or `workflow_dispatch` on `refs/heads/main`. The deployment environment must independently
 restrict deployments to that branch. Other profiles trigger on tag pushes.
 The Forgejo job is `.forgejo/workflows/hirsel-publish.yml`. The SourceHut job is `.build.yml`. The
 GitLab job has `timeout: 15m`; it is written as `.gitlab-ci.yml` when that file is absent, and otherwise
@@ -1196,14 +1196,14 @@ with `registry_environment_required` before anything is submitted.
 With one registry scope, `hirsel registry ci init --dry-run --forge github --json`
 returns a v2 `plan` with outcome `Planned` and effect `none`. Its result contains
 `forge`, `scope`, `role`, `labels` (comma-separated text or null) and `requirements`.
-The requirements give the issuer, workflow, environment, event name, ref, source commit
+The requirements give the issuer, workflow, environment, event names, ref, source commit
 placeholder `$GITHUB_SHA`, per-intent audience template and built-in Preview trust
 (origin, quorum and pin digest). This offline plan neither discovers the repository
 nor verifies deployment protection, user routes or grants.
 
 `hirsel publish` and `hirsel registry publish` share the same options. For a library,
 `--ci --source-commit HEX` signs as the running GitHub Actions job. The job runs
-`hirsel publish --ci --source-commit "$GITHUB_SHA"` from `workflow_dispatch` on
+`hirsel publish --ci --source-commit "$GITHUB_SHA"` from `push` or `workflow_dispatch` on
 `refs/heads/main`, has `permissions: id-token: write`, and names the GitHub environment
 its grant names. `--ci` without a commit, or with `--key` or `--agent-key`, exits 2.
 
