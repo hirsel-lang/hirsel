@@ -1,27 +1,200 @@
 // RFC 2104 and RFC 4231.
 pub opaque type Hmac {
-    inner: sha256.Sha256,
-    outer: sha256.Sha256,
+    inner: Inline[u32, 8],
+    outer: Inline[u32, 8],
+    pending: Inline[u64, 8],
+    used: u64,
+    total: u64,
 }
+
+const SHA1_INIT: Inline[u32, 5] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0]
+
+const SHA256_INIT: Inline[
+    u32,
+    8,
+] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]
 
 const INNER_PAD: u64 = 0x3636363636363636
 
 const OUTER_PAD: u64 = 0x5c5c5c5c5c5c5c5c
 
-// XORs `key` into the RFC 2104 pads, held as little-endian words.
-fn mask(mut inner: Inline[u64, 8], mut outer: Inline[u64, 8], key: Bytes) noalloc {
+const PAD_FLIP: u64 = 0x6a6a6a6a6a6a6a6a
+
+fn flip_pad(mut pad: Inline[u64, 8]) noalloc {
+    pad[0] ^= PAD_FLIP
+    pad[1] ^= PAD_FLIP
+    pad[2] ^= PAD_FLIP
+    pad[3] ^= PAD_FLIP
+    pad[4] ^= PAD_FLIP
+    pad[5] ^= PAD_FLIP
+    pad[6] ^= PAD_FLIP
+    pad[7] ^= PAD_FLIP
+}
+
+// XORs `key` (len <= 64) into one 64-byte pad held as little-endian words.
+fn mask_one(mut pad: Inline[u64, 8], key: Bytes) noalloc {
     let n = list.len(key)
-    for i in 0 .. n / 8 {
-        let word: u64 = list.word_le(key, i * 8)
-        inner[i] ^= word
-        outer[i] ^= word
+    if n >= 8 {
+        let full = n >> 3
+        for i in 0 .. full {
+            pad[i] ^= list.word_le(key, i << 3)
+        }
+        let rem = n & 7
+        if rem != 0 {
+            pad[full] ^= list.word_le(key, n - 8) >> ((8 - rem) * 8)
+        }
+    } else {
+        for i in 0 .. n {
+            pad[0] ^= int.widen(key[i]) << (i * 8)
+        }
     }
-    for i in n / 8 * 8 .. n {
-        let shift = i % 8 * 8
-        let byte: u64 = int.widen(key[i])
-        inner[i / 8] ^= byte << shift
-        outer[i / 8] ^= byte << shift
+}
+
+fn mask_sha256(mut pad: Inline[u64, 8], key: Bytes) noalloc {
+    if list.len(key) > 64 {
+        let digest = sha256.hash(key)
+        pad[0] ^= inline.word_le(digest, 0)
+        pad[1] ^= inline.word_le(digest, 8)
+        pad[2] ^= inline.word_le(digest, 16)
+        pad[3] ^= inline.word_le(digest, 24)
+    } else {
+        mask_one(mut pad, key)
     }
+}
+
+fn mask_sha1(mut pad: Inline[u64, 8], key: Bytes) noalloc {
+    if list.len(key) > 64 {
+        let digest = sha1.hash(key)
+        pad[0] ^= inline.word_le(digest, 0)
+        pad[1] ^= inline.word_le(digest, 8)
+        let last: u32 = inline.word_le(digest, 16)
+        pad[2] ^= int.widen(last)
+    } else {
+        mask_one(mut pad, key)
+    }
+}
+
+fn put_byte(mut pending: Inline[u64, 8], at: u64, x: u8) noalloc {
+    let shift = (at & 7) * 8
+    let byte: u64 = int.widen(x)
+    pending[at >> 3] |= byte << shift
+}
+
+fn fill_zero(mut pending: Inline[u64, 8], b: Bytes, from: u64, count: u64) noalloc {
+    if count >= 8 {
+        let full = (count & 63) >> 3
+        for i in 0 .. full {
+            pending[i] = list.word_le(b, from + (i << 3))
+        }
+        let rem = count & 7
+        if rem != 0 {
+            pending[full] = list.word_le(b, from + count - 8) >> ((8 - rem) * 8)
+        }
+    } else if count >= 4 {
+        let lo: u32 = list.word_le(b, from)
+        let mut word: u64 = int.widen(lo)
+        for i in 4 .. count {
+            word |= int.widen(b[from + i]) << (i * 8)
+        }
+        pending[0] = word
+    } else {
+        for i in 0 .. count {
+            pending[0] |= int.widen(b[from + i]) << (i * 8)
+        }
+    }
+}
+
+fn fill_block(mut pending: Inline[u64, 8], used: u64, b: Bytes, from: u64, count: u64) noalloc {
+    if count < 8 {
+        for i in 0 .. count {
+            put_byte(mut pending, used + i, b[from + i])
+        }
+        return
+    }
+    let mut at = 0u64
+    let mut dest = used >> 3
+    let offset = used & 7
+    if offset != 0 {
+        let first: u64 = list.word_le(b, from)
+        pending[dest] |= first << (offset * 8)
+        at = 8 - offset
+        dest += 1
+    }
+    while count - at >= 8 {
+        pending[dest] = list.word_le(b, from + at)
+        dest += 1
+        at += 8
+    }
+    if at < count {
+        let last: u64 = list.word_le(b, from + count - 8)
+        pending[dest] = last >> ((8 - (count - at)) * 8)
+    }
+}
+
+fn pad_sha256(mut h: Inline[u32, 8], mut tail: Inline[u64, 8], used: u64, total: u64) noalloc {
+    put_byte(mut tail, used, 128)
+    if used >= 56 {
+        sha256.block(mut h, tail)
+        tail = [0; 8]
+    }
+    tail[7] = int.swap_bytes(total << 3)
+    sha256.block(mut h, tail)
+}
+
+fn finish_sha256_outer(mut outer: Inline[u32, 8], inner: Inline[u32, 8]) -> Inline[u8, 32] noalloc {
+    let out_block: Inline[
+        u64,
+        8,
+    ] = [
+        int.widen(int.swap_bytes(inner[0])) | (int.widen(int.swap_bytes(inner[1])) << 32),
+        int.widen(int.swap_bytes(inner[2])) | (int.widen(int.swap_bytes(inner[3])) << 32),
+        int.widen(int.swap_bytes(inner[4])) | (int.widen(int.swap_bytes(inner[5])) << 32),
+        int.widen(int.swap_bytes(inner[6])) | (int.widen(int.swap_bytes(inner[7])) << 32),
+        0x80,
+        0,
+        0,
+        int.swap_bytes(768u64),
+    ]
+    sha256.block(mut outer, out_block)
+    let mut out: Inline[u8, 32] = [0; 32]
+    for i in 0 .. 8u64 {
+        inline.set_word_be(mut out, i * 4, outer[i])
+    }
+    out
+}
+
+fn pad_sha1(mut h: Inline[u32, 5], mut tail: Inline[u64, 8], used: u64, total: u64) noalloc {
+    put_byte(mut tail, used, 128)
+    if used >= 56 {
+        sha1.block(mut h, tail)
+        tail = [0; 8]
+    }
+    tail[7] = int.swap_bytes(total << 3)
+    sha1.block(mut h, tail)
+}
+
+fn finish_sha1_outer(mut outer: Inline[u32, 5], inner: Inline[u32, 5]) -> Inline[u8, 20] noalloc {
+    let out_block: Inline[
+        u64,
+        8,
+    ] = [
+        int.widen(int.swap_bytes(inner[0])) | (int.widen(int.swap_bytes(inner[1])) << 32),
+        int.widen(int.swap_bytes(inner[2])) | (int.widen(int.swap_bytes(inner[3])) << 32),
+        int.widen(int.swap_bytes(inner[4])) | 0x0000008000000000,
+        0,
+        0,
+        0,
+        0,
+        int.swap_bytes(672u64),
+    ]
+    sha1.block(mut outer, out_block)
+    let mut out: Inline[u8, 20] = [0; 20]
+    inline.set_word_be(mut out, 0, outer[0])
+    inline.set_word_be(mut out, 4, outer[1])
+    inline.set_word_be(mut out, 8, outer[2])
+    inline.set_word_be(mut out, 12, outer[3])
+    inline.set_word_be(mut out, 16, outer[4])
+    out
 }
 
 fn mask_wide(mut inner: Inline[u64, 16], mut outer: Inline[u64, 16], key: Bytes) noalloc {
@@ -41,85 +214,190 @@ fn mask_wide(mut inner: Inline[u64, 16], mut outer: Inline[u64, 16], key: Bytes)
 
 /// Prepare the two SHA-256 states. Alloc: none. Cost: O(len(key)).
 pub fn start(key: Bytes) -> Hmac noalloc {
-    let mut inner: Inline[u64, 8] = [INNER_PAD; 8]
-    let mut outer: Inline[u64, 8] = [OUTER_PAD; 8]
-    if list.len(key) > 64 {
-        let digest = sha256.hash(key)
-        mask(mut inner, mut outer, bytebuf.view_inline(digest, 0, 32))
-    } else {
-        mask(mut inner, mut outer, key)
-    }
-    Hmac(inner: sha256.start_block(inner), outer: sha256.start_block(outer))
+    let mut pad: Inline[u64, 8] = [INNER_PAD; 8]
+    mask_sha256(mut pad, key)
+    let mut inner = SHA256_INIT
+    sha256.block(mut inner, pad)
+    flip_pad(mut pad)
+    let mut outer = SHA256_INIT
+    sha256.block(mut outer, pad)
+    Hmac(inner: inner, outer: outer, pending: [0; 8], used: 0, total: 64)
 }
 
 /// Append input[lo, hi), with list.slice's checked range semantics.
 /// Alloc: none. Cost: O(hi-lo).
 pub fn add(mut h: Hmac, input: Bytes, lo: u64, hi: u64) noalloc {
-    sha256.add(mut h.inner, input, lo, hi)
+    let b = list.slice(input, lo, hi)
+    let n = list.len(b)
+    if n == 0 {
+        return
+    }
+    h.total = int.wrapping_add(h.total, n)
+    let mut at: u64 = 0
+    if h.used > 0 {
+        at = order.min(n, 64 - h.used)
+        fill_block(mut h.pending, h.used, b, 0, at)
+        h.used += at
+        if h.used < 64 {
+            return
+        }
+        sha256.block(mut h.inner, h.pending)
+        h.pending = [0; 8]
+        h.used = 0
+    }
+    let rem = n - at
+    let whole = rem >> 6
+    if whole > 0 {
+        sha256.blocks(mut h.inner, b, at, whole)
+        at += whole << 6
+    }
+    let tail = n - at
+    if tail > 0 {
+        h.used = tail
+        fill_zero(mut h.pending, b, at, tail)
+    }
 }
 
 /// Append one byte. Alloc: none. Cost: O(1).
 pub fn add_byte(mut h: Hmac, x: u8) noalloc {
-    sha256.add_byte(mut h.inner, x)
+    h.total = int.wrapping_add(h.total, 1)
+    put_byte(mut h.pending, h.used, x)
+    h.used += 1
+    if h.used == 64 {
+        sha256.block(mut h.inner, h.pending)
+        h.pending = [0; 8]
+        h.used = 0
+    }
 }
 
 /// Return the current tag. Alloc: none. Cost: O(1).
 pub fn finish(h: Hmac) -> Inline[u8, 32] noalloc {
-    let digest = sha256.finish(h.inner)
+    let mut inner = h.inner
+    let mut tail = h.pending
+    pad_sha256(mut inner, mut tail, h.used, h.total)
     let mut outer = h.outer
-    sha256.add(mut outer, bytebuf.view_inline(digest, 0, 32), 0, 32)
-    sha256.finish(outer)
+    finish_sha256_outer(mut outer, inner)
 }
 
 /// Authenticate all data. Alloc: none. Cost: O(len(key) + len(data)).
 pub fn sha256(key: Bytes, data: Bytes) -> Inline[u8, 32] noalloc {
-    let mut h = start(key)
-    add(mut h, data, 0, list.len(data))
-    finish(h)
+    let mut pad: Inline[u64, 8] = [INNER_PAD; 8]
+    mask_sha256(mut pad, key)
+    let mut inner = SHA256_INIT
+    sha256.block(mut inner, pad)
+    let n = list.len(data)
+    let whole = n >> 6
+    if whole > 0 {
+        sha256.blocks(mut inner, data, 0, whole)
+    }
+    let rem = n & 63
+    let mut tail: Inline[u64, 8] = [0; 8]
+    if rem > 0 {
+        fill_zero(mut tail, data, whole << 6, rem)
+    }
+    pad_sha256(mut inner, mut tail, rem, int.wrapping_add(64, n))
+    flip_pad(mut pad)
+    let mut outer = SHA256_INIT
+    sha256.block(mut outer, pad)
+    finish_sha256_outer(mut outer, inner)
 }
 
 pub opaque type HmacSha1 {
-    inner: sha1.Sha1,
-    outer: sha1.Sha1,
+    inner: Inline[u32, 5],
+    outer: Inline[u32, 5],
+    pending: Inline[u64, 8],
+    used: u64,
+    total: u64,
 }
 
 /// Prepare the two SHA-1 states. Alloc: none. Cost: O(len(key)).
 pub fn start_sha1(key: Bytes) -> HmacSha1 noalloc {
-    let mut inner: Inline[u64, 8] = [INNER_PAD; 8]
-    let mut outer: Inline[u64, 8] = [OUTER_PAD; 8]
-    if list.len(key) > 64 {
-        let digest = sha1.hash(key)
-        mask(mut inner, mut outer, bytebuf.view_inline(digest, 0, 20))
-    } else {
-        mask(mut inner, mut outer, key)
-    }
-    HmacSha1(inner: sha1.start_block(inner), outer: sha1.start_block(outer))
+    let mut pad: Inline[u64, 8] = [INNER_PAD; 8]
+    mask_sha1(mut pad, key)
+    let mut inner = SHA1_INIT
+    sha1.block(mut inner, pad)
+    flip_pad(mut pad)
+    let mut outer = SHA1_INIT
+    sha1.block(mut outer, pad)
+    HmacSha1(inner: inner, outer: outer, pending: [0; 8], used: 0, total: 64)
 }
 
 /// Append input[lo, hi), with list.slice's checked range semantics.
 /// Alloc: none. Cost: O(hi-lo).
 pub fn add_sha1(mut h: HmacSha1, input: Bytes, lo: u64, hi: u64) noalloc {
-    sha1.add(mut h.inner, input, lo, hi)
+    let b = list.slice(input, lo, hi)
+    let n = list.len(b)
+    if n == 0 {
+        return
+    }
+    h.total = int.wrapping_add(h.total, n)
+    let mut at: u64 = 0
+    if h.used > 0 {
+        at = order.min(n, 64 - h.used)
+        fill_block(mut h.pending, h.used, b, 0, at)
+        h.used += at
+        if h.used < 64 {
+            return
+        }
+        sha1.block(mut h.inner, h.pending)
+        h.pending = [0; 8]
+        h.used = 0
+    }
+    let rem = n - at
+    let whole = rem >> 6
+    if whole > 0 {
+        sha1.compress(mut h.inner, b, at, whole)
+        at += whole << 6
+    }
+    let tail = n - at
+    if tail > 0 {
+        h.used = tail
+        fill_zero(mut h.pending, b, at, tail)
+    }
 }
 
 /// Append one byte. Alloc: none. Cost: O(1).
 pub fn add_sha1_byte(mut h: HmacSha1, x: u8) noalloc {
-    sha1.add_byte(mut h.inner, x)
+    h.total = int.wrapping_add(h.total, 1)
+    put_byte(mut h.pending, h.used, x)
+    h.used += 1
+    if h.used == 64 {
+        sha1.block(mut h.inner, h.pending)
+        h.pending = [0; 8]
+        h.used = 0
+    }
 }
 
 /// Return the current tag. Alloc: none. Cost: O(1).
 pub fn finish_sha1(h: HmacSha1) -> Inline[u8, 20] noalloc {
-    let digest = sha1.finish(h.inner)
+    let mut inner = h.inner
+    let mut tail = h.pending
+    pad_sha1(mut inner, mut tail, h.used, h.total)
     let mut outer = h.outer
-    sha1.add(mut outer, bytebuf.view_inline(digest, 0, 20), 0, 20)
-    sha1.finish(outer)
+    finish_sha1_outer(mut outer, inner)
 }
 
 /// Authenticate all data. Alloc: none. Cost: O(len(key) + len(data)).
 pub fn sha1(key: Bytes, data: Bytes) -> Inline[u8, 20] noalloc {
-    let mut h = start_sha1(key)
-    add_sha1(mut h, data, 0, list.len(data))
-    finish_sha1(h)
+    let mut pad: Inline[u64, 8] = [INNER_PAD; 8]
+    mask_sha1(mut pad, key)
+    let mut inner = SHA1_INIT
+    sha1.block(mut inner, pad)
+    let n = list.len(data)
+    let whole = n >> 6
+    if whole > 0 {
+        sha1.compress(mut inner, data, 0, whole)
+    }
+    let rem = n & 63
+    let mut tail: Inline[u64, 8] = [0; 8]
+    if rem > 0 {
+        fill_zero(mut tail, data, whole << 6, rem)
+    }
+    pad_sha1(mut inner, mut tail, rem, int.wrapping_add(64, n))
+    flip_pad(mut pad)
+    let mut outer = SHA1_INIT
+    sha1.block(mut outer, pad)
+    finish_sha1_outer(mut outer, inner)
 }
 
 pub opaque type HmacSha384 {
