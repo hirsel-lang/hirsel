@@ -13,3 +13,4 @@ extern fn hirsel_core_host_sleep_until(ctx: u64, clock: u64, at: u64, site: u64)
 extern fn hirsel_core_host_sleep_until_wall(ctx: u64, clock: u64, at: u64, site: u64) -> Reply noalloc
 extern fn hirsel_core_clock_set_wall(ctx: u64, hand: u64, wall: u64, site: u64) -> Reply noalloc
 extern fn hirsel_core_clock_idle(ctx: u64, hand: u64, site: u64) -> Reply noalloc
+extern fn hirsel_core_process_query(ctx: u64, op: u8, id: u64, buf: u64, site: u64) -> Reply noalloc
