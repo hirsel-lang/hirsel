@@ -396,8 +396,8 @@ fn x86_jump(mut code: Bytes, target: u64) {
 // move_bytes(dst, src, n): up to 64 bytes are all loaded before the first store. A longer copy
 // loads its first and last 32 bytes first, then moves 32 at a time, backwards when dst is inside src.
 // From 256 bytes it moves 64 at a time in wide registers where the processor has them, storing at
-// multiples of 32; forwards, the steps before that length is looked at are written out, so a copy of
-// 128 bytes or less pays nothing for it. A closed component has nowhere to keep the processor's answer and has the plain loop alone.
+// multiples of 32. Forward copies of at least 512 bytes group four such steps per branch.
+// A closed component has nowhere to cache a probe and keeps the plain loop.
 pkg fn move_bytes_member(closed: bool) -> Result[member.Member, String] {
     // Where the first and last 32 bytes, loaded by then, are stored.
     let tail = 0x36u64
@@ -457,42 +457,44 @@ pkg fn move_bytes_member(closed: bool) -> Result[member.Member, String] {
     x86_jump(mut code, tail)
     if !closed {
         // cmp eax, 3; mov ecx, 96; lea r8, [rdx - 32]; jne narrow
-        x86_wide_copy(
+        x86_wide_copy_start(
             mut code,
             wide,
             b"\x83\xf8\x03\xb9\x60\x00\x00\x00\x4c\x8d\x42\xe0\x0f\x85",
             narrow,
             // rcx = 128 - dst % 32; bytes 96 to 127 and 32 from rcx are loaded before either is
-            // stored; rcx += 32; r9 = rdx - 96.
-            b"\xb9\x80\x00\x00\x00\x41\x89\xf9\x41\x83\xe1\x1f\x4c\x29\xc9\xc5\xfe\x6f\x66\x60\xc5\xfe\x6f\x2c\x0e\xc5\xfe\x7f\x67\x60\xc5\xfe\x7f\x2c\x0f\x48\x83\xc1\x20\x4c\x8d\x4a\xa0",
-            // Up to r9, then vzeroupper; the last 32 to 95 bytes are left to `narrow`.
+            // stored; rcx += 32; r9 = rdx - 96; cmp rdx, 512; jae long.
+            b"\xb9\x80\x00\x00\x00\x41\x89\xf9\x41\x83\xe1\x1f\x4c\x29\xc9\xc5\xfe\x6f\x66\x60\xc5\xfe\x6f\x2c\x0e\xc5\xfe\x7f\x67\x60\xc5\xfe\x7f\x2c\x0f\x48\x83\xc1\x20\x4c\x8d\x4a\xa0\x48\x81\xfa\x00\x02\x00\x00\x73\x00",
+        )
+        let pairs = list.len(code)
+        // Up to r9, then vzeroupper; the last 32 to 95 bytes are left to `narrow`.
+        ir.put_bytes(
+            mut code,
             b"\xc5\xfe\x6f\x24\x0e\xc5\xfe\x6f\x6c\x0e\x20\xc5\xfe\x7f\x24\x0f\xc5\xfe\x7f\x6c\x0f\x20\x48\x83\xc1\x40\x4c\x39\xc9\x72\xe1\xc5\xf8\x77",
         )
+        x86_jump(mut code, narrow)
+        x86_long_copy(mut code, pairs)
         // cmp eax, 3; lea rcx, [rdx - 32]; jne narrow_back
-        x86_wide_copy(
+        x86_wide_copy_start(
             mut code,
             wide_back,
             b"\x83\xf8\x03\x48\x8d\x4a\xe0\x0f\x85",
             narrow_back,
             // rcx = rdx - (dst + rdx) % 32; the bytes past it are among the last 32.
             b"\x44\x8d\x04\x17\x41\x83\xe0\x1f\x48\x8d\x0a\x4c\x29\xc1",
-            // Down while more than 96 are left, then vzeroupper; `narrow_back` takes the rest.
+        )
+        // Down while more than 96 are left, then vzeroupper; `narrow_back` takes the rest.
+        ir.put_bytes(
+            mut code,
             b"\xc5\xfe\x6f\x64\x0e\xe0\xc5\xfe\x6f\x6c\x0e\xc0\xc5\xfe\x7f\x64\x0f\xe0\xc5\xfe\x7f\x6c\x0f\xc0\x48\x83\xe9\x40\x48\x83\xf9\x60\x77\xde\xc5\xf8\x77",
         )
+        x86_jump(mut code, narrow_back)
     }
     routine(direct.FIRST_RUNTIME + 8, take code, None)
 }
 
-// The wide loop that the branch at `from` reaches: the probe, `refuse` ending in a branch to `narrow`,
-// `start`, and `turns` from a multiple of 32, which goes on at `narrow`.
-fn x86_wide_copy(
-    mut code: Bytes,
-    from: u64,
-    refuse: Bytes,
-    narrow: u64,
-    start: Bytes,
-    turns: Bytes,
-) {
+// Pad before the probe so the loop immediately after the setup is 32-byte aligned.
+fn x86_wide_copy_start(mut code: Bytes, from: u64, refuse: Bytes, narrow: u64, start: Bytes) {
     let mut probe: Bytes = ir.empty_list()
     x86_avx2_probe(mut probe)
     ir.put_bytes(mut probe, refuse)
@@ -504,8 +506,39 @@ fn x86_wide_copy(
     ir.put_bytes(mut code, probe)
     x86_rel32(mut code, narrow)
     ir.put_bytes(mut code, start)
-    ir.put_bytes(mut code, turns)
-    x86_jump(mut code, narrow)
+}
+
+// rcx is 129..160 on entry. Bias both pointers by 128 for signed byte offsets.
+// Each round needs 256 bytes plus 96 for the pair and narrow loops, so the first
+// fits at n >= 512 and another fits while rcx <= dst + (n - 96) - 128.
+fn x86_long_copy(mut code: Bytes, pairs: u64) {
+    // rax = src + rcx + 128; rcx += dst + 128; r10 = dst + r9 - 128.
+    let start = b"\x48\x83\xe9\x80\x48\x8d\x04\x0e\x48\x01\xf9\x4e\x8d\x54\x0f\x80"
+    while (list.len(code) + list.len(start)) % 32 != 0 {
+        ir.put_byte(mut code, 0x90)
+    }
+    x86_patch_rel8(mut code, pairs - 1, list.len(code))
+    ir.put_bytes(mut code, start)
+    let again = list.len(code)
+    for offset in [0x80u8, 0xC0u8, 0u8, 0x40u8] {
+        // vmovdqu from rax to ymm4, ymm5, then from both to rcx.
+        ir.put_bytes(mut code, b"\xc5\xfe\x6f\x60")
+        ir.put_byte(mut code, offset)
+        ir.put_bytes(mut code, b"\xc5\xfe\x6f\x68")
+        ir.put_byte(mut code, offset + 32)
+        ir.put_bytes(mut code, b"\xc5\xfe\x7f\x61")
+        ir.put_byte(mut code, offset)
+        ir.put_bytes(mut code, b"\xc5\xfe\x7f\x69")
+        ir.put_byte(mut code, offset + 32)
+    }
+    // Advance both pointers, then recover the offset for the 64-byte loop.
+    ir.put_bytes(
+        mut code,
+        b"\x48\x81\xc0\x00\x01\x00\x00\x48\x81\xc1\x00\x01\x00\x00\x4c\x39\xd1\x76",
+    )
+    x86_rel8(mut code, again)
+    ir.put_bytes(mut code, b"\x48\x29\xf9\x48\x81\xe9\x80\x00\x00\x00")
+    x86_jump(mut code, pairs)
 }
 
 // fill_bytes(dst, word, n): the low byte of `word`, which all eight of its bytes equal, over n bytes.
