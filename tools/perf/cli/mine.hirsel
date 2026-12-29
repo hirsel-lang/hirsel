@@ -2320,16 +2320,18 @@ pub fn portable_scripts(
     path_prefix: String,
     root: String,
     kit_hint: String,
+    full_kit: String,
     row_id: String,
     budget: RowBudget,
 ) -> (String, String, String) {
-    portable_job_scripts(path_prefix, root, kit_hint, row_id, budget, None)
+    portable_job_scripts(path_prefix, root, kit_hint, full_kit, row_id, budget, None)
 }
 
 pub fn portable_job_scripts(
     path_prefix: String,
     root: String,
     kit_hint: String,
+    full_kit: String,
     row_id: String,
     budget: RowBudget,
     inputs: Option[SweepInputs],
@@ -2513,7 +2515,7 @@ pub fn portable_job_scripts(
     )
     let mut measure = ""
     std.string.push_replaced(mut measure, measure_template, "__PORTABLE_ROW_ARGS__", row_args)
-    let prefix = "path_prefix=\"\(path_prefix)\"\nd=\"\(root)\"\nkit_hint=\(kit_hint)\nrow_id=\(row_id)\nlimit=\(budget.limit_s)\nlock_wait=\(budget.lock_wait_s)\n\(common)\n\(PROFILER)\n"
+    let prefix = "path_prefix=\"\(path_prefix)\"\nd=\"\(root)\"\nkit_hint=\(kit_hint)\nrow_id=\(row_id)\nlimit=\(budget.limit_s)\nlock_wait=\(budget.lock_wait_s)\n\(common)\n\(profiler_script(full_kit))\n"
     ("\(prefix)\(stage_template)", "\(prefix)\(prepare)", "\(prefix)\(measure)")
 }
 
@@ -2661,6 +2663,7 @@ fn portable_stream(
     ) = portable_job_scripts(
         portable_path_prefix(), "$HOME/.cache/hirsel-scratch/\(scratch)",
         kit_word(remote_home_path(j.kit)),
+        j.full,
         portable_row_id(j.id),
         j.budget,
         j.key,
@@ -2840,12 +2843,293 @@ pub fn parse_load(raw: String) -> Option[(u64, u64)] {
 // The compiler kit holds no profiler and no product programs. This one does, and may be older.
 const FULL_KIT: String = "$HOME/.cache/hirsel/self-host/hirsel"
 
-const PROFILER: String =
-    #|prof=$h
-    #|test -x "$(dirname "$h")/toolchain/libexec/hirsel/prof" || prof="$HOME/.cache/hirsel/self-host/hirsel"
+pub type PinnedKit: key + send {
+    local_path: String,
+    remote_path: String,
+    revision: String,
+}
+
+pub type SweepKits: key + send {
+    kit: PinnedKit,
+    base: PinnedKit,
+    full: PinnedKit,
+}
+
+pub type VersionedKitPath: key + send {
+    parent_dir: String,
+    dir_name: String,
+    sha_prefix: String,
+    sha_digest: String,
+    exact_remote: String,
+}
+
+fn is_hex_len(s: String, expected_len: u64) -> bool {
+    if string.byte_len(s) != expected_len {
+        return false
+    }
+    for b in string.as_bytes(s) {
+        let digit = (b >= b'0' && b <= b'9') || (b >= b'a' && b <= b'f') || (b >= b'A' && b <= b'F')
+        if !digit {
+            return false
+        }
+    }
+    true
+}
+
+/// Parses an immutable versioned kit path under `compiler-kits/` or `self-host-kits/`
+/// so remote shard hosts can match exact `<sha>-<digest>-<ts>` paths first, then
+/// `<sha>-<digest>` (used by remote `self-host-kits/`), and finally `<sha>-*`.
+pub fn parse_versioned_kit_path(raw: String) -> Option[VersionedKitPath] {
+    let normalized = remote_home_path(raw)
+    let dir_path = if let Some(stripped) = string.strip_suffix(normalized, "/hirsel") {
+        string.from(stripped)
+    } else if let Some(stripped) = string.strip_suffix(normalized, "/") {
+        string.from(stripped)
+    } else {
+        clone(normalized)
+    }
+    let Some((parent_s, name_s)) = string.rsplit_once(dir_path, "/") else {
+        return None
+    }
+    let parent = string.from(parent_s)
+    let name = string.from(name_s)
+    let versioned_parent = parent == "compiler-kits"
+        || parent == "self-host-kits"
+        || string.ends_with(parent, "/compiler-kits")
+        || string.ends_with(parent, "/self-host-kits")
+    if !versioned_parent {
+        return None
+    }
+    let Some((sha_s, rest_s)) = string.split_once(name, "-") else {
+        return None
+    }
+    let sha_prefix = string.from(sha_s)
+    if !is_hex_len(sha_prefix, 12u64) {
+        return None
+    }
+    let rest = string.from(rest_s)
+    let digest_part = match string.split_once(rest, "-") {
+        Some((d, _)) => string.from(d),
+        None => clone(rest),
+    }
+    let sha_digest = if is_hex_len(digest_part, 8u64) {
+        "\(sha_prefix)-\(digest_part)"
+    } else {
+        ""
+    }
+    let exact_remote = "\(parent)/\(name)/hirsel"
+    Some(VersionedKitPath(
+        parent_dir: take parent,
+        dir_name: take name,
+        sha_prefix: take sha_prefix,
+        sha_digest: take sha_digest,
+        exact_remote: take exact_remote,
+    ))
+}
+
+pub fn pinned_kit_from_resolved(resolved_path: String, rev: String) -> PinnedKit {
+    PinnedKit(
+        local_path: clone(resolved_path),
+        remote_path: remote_home_path(resolved_path),
+        revision: if revision(rev) {
+            clone(rev)
+        } else {
+            ""
+        },
+    )
+}
+
+pub fn parse_pinned_local_output(
+    stdout: String,
+    fallback_local: String,
+    fallback_remote: String,
+) -> PinnedKit {
+    let lines = split_mine(string.trim(stdout), "\n")
+    let resolved = if list.len(lines) >= 1u64 {
+        string.from(string.trim(lines[0]))
+    } else {
+        ""
+    }
+    if resolved == "" {
+        return PinnedKit(
+            local_path: clone(fallback_local),
+            remote_path: clone(fallback_remote),
+            revision: "",
+        )
+    }
+    let rev = if list.len(lines) >= 2u64 {
+        string.from(string.trim(lines[1]))
+    } else {
+        ""
+    }
+    pinned_kit_from_resolved(resolved, rev)
+}
+
+/// Resolves a local kit path (e.g. `~/.cache/hirsel/compiler-kit/hirsel` or
+/// `$HOME/.cache/hirsel/self-host/hirsel`) through symlinks to its immutable versioned
+/// path and sibling `revision` at sweep start. Falls back to the normalized input path
+/// if the path does not exist locally (e.g. a remote-only kit path).
+pub fn pin_local_kit(env: RuntimeEnv, raw_path: String) -> PinnedKit waits {
+    let expanded = expand_home(env.environment, raw_path)
+    let fallback_remote = remote_home_path(expanded)
+    let quoted = shell_quote(expanded)
+    let cmd = "set -eu; p=\(quoted); if test -d \"$p\"; then p=$p/hirsel; fi; r=$(realpath -e \"$p\"); test -x \"$r\"; rev=$(head -1 \"$(dirname \"$r\")/revision\" 2>/dev/null || true); printf '%s\\n%s\\n' \"$r\" \"$rev\""
+    let argv: List[
+        String,
+    ] = [
+        string.from("HIRSEL_MAX_JOBS=1"),
+        string.from("PATH=/usr/local/bin:/usr/bin:/bin"),
+        string.from("/usr/bin/bash"),
+        string.from("-c"),
+        take cmd,
+    ]
+    match spawn_bounded(env, MCA_HIRSEL_KIT, argv, string.new(), 10u64, 65536u64) {
+        Ok(r) if host.command.clean(r) => {
+            parse_pinned_local_output(string.lossy_utf8(r.stdout.data), expanded, fallback_remote)
+        },
+        Ok(_)
+            | Error(
+                _,
+            ) => PinnedKit(
+            local_path: take expanded,
+            remote_path: take fallback_remote,
+            revision: "",
+        ),
+    }
+}
+
+/// Pins `kit`, `base`, and `FULL_KIT` atomically at sweep start so mutable symlinks are
+/// resolved at most once per distinct path and never dereferenced again mid-sweep.
+pub fn pin_sweep_kits(env: RuntimeEnv, kit_arg: String, base_arg: String) -> SweepKits waits {
+    let pinned_kit = pin_local_kit(env, kit_arg)
+    let pinned_base = if remote_home_path(kit_arg) == remote_home_path(base_arg) {
+        clone(pinned_kit)
+    } else {
+        pin_local_kit(env, base_arg)
+    }
+    let pinned_full = pin_local_kit(env, FULL_KIT)
+    SweepKits(kit: take pinned_kit, base: take pinned_base, full: take pinned_full)
+}
+
+fn upgrade_pinned_kit(initial: PinnedKit, resolved_path: String, rev: String) -> PinnedKit {
+    if option.is_some(parse_versioned_kit_path(initial.remote_path)) || resolved_path == "" {
+        if initial.revision == "" && revision(rev) {
+            let mut updated = clone(initial)
+            updated.revision = clone(rev)
+            return take updated
+        }
+        return clone(initial)
+    }
+    let remote = remote_home_path(resolved_path)
+    PinnedKit(
+        local_path: clone(initial.local_path),
+        remote_path: take remote,
+        revision: if revision(rev) {
+            clone(rev)
+        } else {
+            clone(initial.revision)
+        },
+    )
+}
+
+/// Ensures every sweep kit is pinned to an immutable versioned remote path after the
+/// initial cohort probe, even when a kit existed only on remote shard hosts at startup.
+pub fn finalize_sweep_kits(initial: SweepKits, cohort_machine: Machine) -> SweepKits {
+    SweepKits(
+        kit: upgrade_pinned_kit(initial.kit, cohort_machine.kit, cohort_machine.kit_sha),
+        base: upgrade_pinned_kit(initial.base, cohort_machine.base, cohort_machine.base_sha),
+        full: upgrade_pinned_kit(initial.full, cohort_machine.full, cohort_machine.full_sha),
+    )
+}
+
+/// Returns the immutable per-host `SweepKits` to pass on mid-sweep re-probes (`join_host`).
+/// Uses the host's already-resolved immutable paths when known, or the sweep's pinned
+/// immutable paths for a late-joining peer — never a mutable `compiler-kit` or `self-host` link.
+pub fn host_pinned_kits(
+    box: String,
+    machines: Map[String, Machine],
+    sweep_kits: SweepKits,
+) -> SweepKits {
+    let Some(m) = map.get(machines, box) else {
+        return clone(sweep_kits)
+    }
+    let kit = if m.kit != "" {
+        pinned_kit_from_resolved(m.kit, m.kit_sha)
+    } else {
+        clone(sweep_kits.kit)
+    }
+    let base = if m.base != "" {
+        pinned_kit_from_resolved(m.base, m.base_sha)
+    } else {
+        clone(sweep_kits.base)
+    }
+    let full = if m.full != "" {
+        pinned_kit_from_resolved(m.full, m.full_sha)
+    } else {
+        clone(sweep_kits.full)
+    }
+    SweepKits(kit: take kit, base: take base, full: take full)
+}
+
+fn remote_kit_call(label: String, pinned: PinnedKit) -> String {
+    let hint = remote_home_path(pinned.remote_path)
+    let (parent, digest_dir, sha_prefix) = match parse_versioned_kit_path(hint) {
+        Some(v) => (clone(v.parent_dir), clone(v.sha_digest), clone(v.sha_prefix)),
+        None => ("", "", ""),
+    }
+    "resolve_pinned_kit \(label) \(kit_word(hint)) \(kit_word(parent)) \(kit_word(digest_dir)) \(kit_word(sha_prefix)) \(kit_word(pinned.revision))\n"
+}
+
+/// Generates the remote shell fragment used by `cabinet()` to resolve pinned immutable
+/// `kit`, `base`, and `full` binaries on a shard host without dereferencing mutable symlinks.
+/// Checks the exact resolved path first, then `<parent>/<sha>-<digest>/hirsel` (for remote
+/// `self-host-kits/`), and finally `<parent>/<sha>-*/hirsel` (skipping `*.new*` staging dirs).
+pub fn remote_kit_probe_script(kits: SweepKits) -> String {
+    let helper =
+        #|resolve_pinned_kit() {
+        #|  local label=$1 hint=$2 parent=$3 digest_dir=$4 sha_prefix=$5 want_rev=$6
+        #|  local h=$hint cand rev
+        #|  if test -d "$h"; then h=$h/hirsel; fi
+        #|  if test ! -x "$h" && test -n "$parent"; then
+        #|    if test -n "$digest_dir" && test -x "$parent/$digest_dir/hirsel"; then
+        #|      h="$parent/$digest_dir/hirsel"
+        #|    elif test -n "$sha_prefix"; then
+        #|      h=""
+        #|      for cand in $(ls -1dt "$parent/$sha_prefix"-* 2>/dev/null || true); do
+        #|        case "$(basename "$cand")" in
+        #|          *.new|*.new.*) continue ;;
+        #|        esac
+        #|        test -x "$cand/hirsel" || continue
+        #|        if test -n "$want_rev" && test -r "$cand/revision"; then
+        #|          rev=$(head -1 "$cand/revision" 2>/dev/null || true)
+        #|          test "$rev" = "$want_rev" || continue
+        #|        fi
+        #|        h="$cand/hirsel"
+        #|        break
+        #|      done
+        #|    fi
+        #|  fi
+        #|  if test -n "$h" && test -x "$h"; then
+        #|    rev=$(head -1 "$(dirname "$h")/revision" 2>/dev/null || sha256sum "$h" | cut -d' ' -f1)
+        #|    echo "$label $rev $(readlink -f "$h")"
+        #|  fi
+        #|}
+    "\(helper)\n\(remote_kit_call("kit", kits.kit))\(remote_kit_call("base", kits.base))\(remote_kit_call("full", kits.full))"
+}
+
+/// Selects the profiler binary for a remote run using the pinned per-host `full` kit when
+/// the compiler kit does not bundle `toolchain/libexec/hirsel/prof`.
+pub fn profiler_script(full_kit: String) -> String {
+    let fallback = if string.is_empty(full_kit) {
+        FULL_KIT
+    } else {
+        remote_home_path(full_kit)
+    }
+    "prof=$h\ntest -x \"$(dirname \"$h\")/toolchain/libexec/hirsel/prof\" || prof=\(kit_word(fallback))"
+}
 
 /// Live topology, instantaneous usage and the resolved immutable kit paths.
-type Machine: send {
+pub type Machine: send {
     // The kit's own directory. A refresh moves the link that names it, and leaves the kit.
     kit: String,
     full: String,
@@ -2866,8 +3150,7 @@ fn cabinet(
     env: RuntimeEnv,
     box: String,
     wanted: List[String],
-    kit: String,
-    base: String,
+    kits: SweepKits,
 ) -> Result[Machine, Fail] waits {
     let topology =
         #|set -eu
@@ -2890,19 +3173,13 @@ fn cabinet(
         #|for r in "$HOME"/.rustup/toolchains/1.99.*/bin/rustc; do if test -x "$r"; then echo "input rust-1.99"; fi; done
         #|if test "$(taskset -c 0,2,4,6,8,10,12,14 nproc)" = 8; then echo "input eight-cores"; fi
         #|for r in "$HOME"/.rustup/toolchains/1.98.1-*/bin/rustc; do if test -x "$r"; then echo "input rust-1.98.1"; fi; done
-    let revisions =
-        #|for label in kit base full; do
-        #|  h=$kit
-        #|  if test "$label" = base; then h=$base; fi
-        #|  if test "$label" = full; then h=$full; fi
-        #|  if test -d "$h"; then h=$h/hirsel; fi
-        #|  if test -x "$h"; then
-        #|    revision=$(head -1 "$(dirname "$h")/revision" 2>/dev/null || sha256sum "$h" | cut -d' ' -f1)
-        #|    echo "$label $revision $(readlink -f "$h")"
-        #|  fi
-        #|done
-    let probe = "\(topology)\n\(INSTANT_LOAD_PROBE) | sed 's/^/usage /'\nkit=\(kit_word(remote_home_path(kit)))\nbase=\(kit_word(remote_home_path(base)))\nfull=\"\(FULL_KIT)\"\n\(revisions)\ncd \"\(PEERS)\" || exit 0\nfor n in \(input_words(wanted)); do if ls -d -- $n >/dev/null 2>&1; then echo \"input $n\"; fi; done"
+    let revisions = remote_kit_probe_script(kits)
+    let probe = "\(topology)\n\(INSTANT_LOAD_PROBE) | sed 's/^/usage /'\n\(revisions)cd \"\(PEERS)\" || exit 0\nfor n in \(input_words(wanted)); do if ls -d -- $n >/dev/null 2>&1; then echo \"input $n\"; fi; done"
     let raw = on_box(env, box, probe, 15)?
+    parse_cabinet_probe(box, raw)
+}
+
+pub fn parse_cabinet_probe(box: String, raw: String) -> Result[Machine, Fail] {
     let xs = split_mine(string.trim(raw), "\n")
     if list.len(xs) < 5 {
         return Error(Unavailable("incomplete CPU topology on \(box)"))
@@ -3285,6 +3562,7 @@ type MineJob: send {
     scratch: String,
     kit: String,
     base: String,
+    full: String,
     pin: String,
     // Only workloads explicitly requiring a whole idle machine request a lease.
     timing_box: bool,
@@ -3308,7 +3586,7 @@ fn job_prefix(j: MineJob, f: Fixture) -> String {
         #|set -eu
         #|revision() { head -1 "$(dirname "$1")/revision" 2>/dev/null || sha256sum "$1" | cut -d' ' -f1; }
         #|export LC_ALL=C HIRSEL_NO_RESIDENT=1 HIRSEL_CACHE_DIR="$HOME/.cache/hirsel" HIRSEL_MAX_JOBS=4
-    "\(head)\nd=$HOME/.cache/hirsel-scratch/\(j.scratch)\np=$d/inputs\nsrc=$(ls -td -- \"$p\"/\(f.root) | head -1)\nh=\(kit_word(remote_home_path(j.kit)))\na=\(kit_word(remote_home_path(j.base)))\nif test -d \"$h\"; then h=$h/hirsel; fi\nif test -d \"$a\"; then a=$a/hirsel; fi\n\(PROFILER)\n"
+    "\(head)\nd=$HOME/.cache/hirsel-scratch/\(j.scratch)\np=$d/inputs\nsrc=$(ls -td -- \"$p\"/\(f.root) | head -1)\nh=\(kit_word(remote_home_path(j.kit)))\na=\(kit_word(remote_home_path(j.base)))\nif test -d \"$h\"; then h=$h/hirsel; fi\nif test -d \"$a\"; then a=$a/hirsel; fi\n\(profiler_script(j.full))\n"
 }
 
 /// Exclusive host lock shared by `measure_cmd`, `profile_cmd`, and `portable_run` so classic

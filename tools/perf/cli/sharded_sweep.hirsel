@@ -12,8 +12,7 @@ type Publication {
 type ProbeRequest: send {
     box: String,
     inputs: List[String],
-    kit: String,
-    base: String,
+    kits: SweepKits,
 }
 
 fn idle_machine(m: Machine) -> bool {
@@ -21,7 +20,7 @@ fn idle_machine(m: Machine) -> bool {
 }
 
 fn probe_host(take env: RuntimeEnv, take req: ProbeRequest) -> Result[Machine, Fail] waits {
-    cabinet(env, req.box, req.inputs, req.kit, req.base)
+    cabinet(env, req.box, req.inputs, req.kits)
 }
 
 type Upload: send {
@@ -29,6 +28,7 @@ type Upload: send {
     archive: String,
     payload: String,
     kit: String,
+    full: String,
     revision: String,
 }
 
@@ -42,6 +42,7 @@ fn upload(take env: RuntimeEnv, take u: Upload) -> Result[List[StagedSkip], Stri
     ) = portable_scripts(
         portable_path_prefix(), "$HOME/.cache/hirsel-scratch/\(u.payload)",
         kit_word(remote_home_path(u.kit)),
+        u.full,
         "stage",
         RowBudget(limit_s: 600, lock_wait_s: 0),
     )
@@ -100,15 +101,15 @@ fn sweep(
     if list.is_empty(hosts) {
         return Error(Unavailable("no unreserved native timing hosts"))
     }
+    let initial_kits = pin_sweep_kits(env, planned.fanout.kit_path, planned.fanout.base_kit)
+    let compare = compare && initial_kits.kit.remote_path != initial_kits.base.remote_path
+    let mut planned_pinned = clone(planned)
+    planned_pinned.fanout.kit_path = clone(initial_kits.kit.remote_path)
+    planned_pinned.fanout.base_kit = clone(initial_kits.base.remote_path)
     let answers = mine.shard.run_hosts(
         hosts,
         scoped fn(take box: String) -> Task[Result[Machine, Fail]] waits {
-            let req = ProbeRequest(
-                box: take box,
-                inputs: clone(wanted),
-                kit: clone(planned.fanout.kit_path),
-                base: clone(planned.fanout.base_kit),
-            )
+            let req = ProbeRequest(box: take box, inputs: clone(wanted), kits: clone(initial_kits))
             task.spawn(env.tasks, bytes 33554432, clone(env), take req, probe_host)
         },
     )
@@ -152,9 +153,15 @@ fn sweep(
     }
     let available = mine.shard.select_cohort(probes, reserved)
     let mut cohort = available ?=> |why| Unavailable("\(info)\(why)")
-    let plan = mine.driver.shard_plan(planned, cohort, costs) ?=> |why| Invalid(clone(why))
+    let sweep_kits = finalize_sweep_kits(
+        initial_kits,
+        option.unwrap(map.get(machines, cohort.hosts[0])),
+    )
+    planned_pinned.fanout.kit_path = clone(sweep_kits.kit.remote_path)
+    planned_pinned.fanout.base_kit = clone(sweep_kits.base.remote_path)
+    let plan = mine.driver.shard_plan(planned_pinned, cohort, costs) ?=> |why| Invalid(clone(why))
     string.push(
-        mut info, "Initial P-core shards \(join_mine(cohort.hosts, ", ")) · kit \(cohort.cpu.kit)\n",
+        mut info, "Pinned kit \(sweep_kits.kit.remote_path) · full \(sweep_kits.full.remote_path)\nInitial P-core shards \(join_mine(cohort.hosts, ", ")) · kit \(cohort.cpu.kit)\n",
     )
     if plan_only {
         string.push(mut info, mine.driver.render_sweep_plan(plan))
@@ -180,6 +187,7 @@ fn sweep(
     let result = stage_sweep(
         env,
         plan,
+        sweep_kits,
         mut cohort,
         take machines,
         wanted,
@@ -214,6 +222,7 @@ fn sweep(
 fn stage_sweep(
     env: RuntimeEnv,
     plan: mine.driver.MineSweepPlan,
+    sweep_kits: SweepKits,
     mut cohort: mine.shard.Cohort,
     take initial: Map[String, Machine],
     wanted: List[String],
@@ -388,6 +397,7 @@ fn stage_sweep(
     run_rows(
         env,
         plan,
+        sweep_kits,
         mut cohort,
         mut machines,
         wanted,
@@ -446,8 +456,8 @@ fn stage_sweep(
     }
     list.sort_ordered(mut queue)
     put(d, "clean-queue.json", model.measurement.json(queue))?
-    let probes = run_compile_probes(env, staged, d, plan.fanout.kit_path, cohort.hosts, machines)
-    let mca = run_mine_mca_stage(env, d, plan.fanout.kit_path)
+    let probes = run_compile_probes(env, staged, d, cohort.hosts, machines)
+    let mca = run_mine_mca_stage(env, d, sweep_kits.kit.local_path)
     let veins = capture_open_veins(env, d, cohort.hosts, machines, cohort.cpu.kit)
     if !result.is_ok(veins) {
         put(d, "vein_capture.txt", "")?
@@ -719,6 +729,7 @@ fn join_host(take env: RuntimeEnv, take req: JoinRequest) -> ShardEvent waits {
             archive: clone(req.archive),
             payload: clone(req.payload),
             kit: clone(m.kit),
+            full: clone(m.full),
             revision: clone(m.kit_sha),
         )
         match upload(take upload_env, take u) {
@@ -797,6 +808,7 @@ fn host_needed(
 fn run_rows(
     env: RuntimeEnv,
     plan: mine.driver.MineSweepPlan,
+    sweep_kits: SweepKits,
     mut cohort: mine.shard.Cohort,
     mut machines: Map[String, Machine],
     wanted: List[String],
@@ -920,8 +932,7 @@ fn run_rows(
                     probe: ProbeRequest(
                         box: clone(box),
                         inputs: clone(wanted),
-                        kit: clone(plan.fanout.kit_path),
-                        base: clone(plan.fanout.base_kit),
+                        kits: host_pinned_kits(box, machines, sweep_kits),
                     ),
                     cpu: clone(cohort.cpu),
                     archive: if list.contains(prepared, box) {
@@ -1047,6 +1058,7 @@ fn run_rows(
                     clone(m.kit)
                 },
                 base: clone(m.base),
+                full: clone(m.full),
                 timing_box: w.needs_idle_box,
                 pin: pins(m, chosen.cpu_id, w.needs_idle_box || model.places.product(w.family)),
                 kept: kept_name(w, compare),
