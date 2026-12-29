@@ -199,7 +199,7 @@ which a program compares with an entry's `uid`. No other directory grant has the
 passes to directories opened below the view, `dir.restrict` keeps it only when listed, and a
 served directory or a directory in a test answers `Denied`.
 
-A view with `ReadVolume` lets `host.volume` query the filesystem holding the directory for
+A view with `ReadVolume` lets `dir.volume` query the filesystem holding the directory for
 its total bytes, bytes available to the caller, and whether the mount is `read_only` or
 `no_exec`. No other directory grant has the right. It passes to directories opened below the
 view and survives `host.read_only`; `dir.restrict` keeps it only when listed. A served

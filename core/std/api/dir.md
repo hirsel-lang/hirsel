@@ -60,6 +60,7 @@ pub fn dir.restrict(d: Dir, rights: List[DirRight]) -> Result[Dir, IoError] wait
 | `dir.posix_metadata(d, path)` | `host.ReadPosixMetadata` | A `PosixMetadata` for the entry at a `String` path below `d`. |
 | `dir.posix_metadata_raw(d, path)` | `host.ReadPosixMetadata` | The same metadata at a `RawPath` below `d`. |
 | `dir.effective_uid(d)` | `host.ReadEffectiveUid` | The process's effective user ID as a `u32`, to compare with an entry's `uid`. |
+| `dir.volume(d)` | `host.ReadVolume` | A `Volume` with `total_bytes`, `available_bytes`, `read_only` and `no_exec` for the filesystem holding `d`. |
 | `host.host_name(d)` | `host.ReadHostProcesses` | The UTF-8 host name. Invalid bytes fail. Never use it to guess a commit identity. |
 | `host.process_runs(d, id)` | `host.ReadHostProcesses` | Checks a positive process ID with signal zero. IDs can be reused. |
 | `file.create_mode(d, name, mode)` | `host.SetMode` | A new file with chosen permission bits, open for writing ([file](file.md)). An execute bit also needs `host.CreateExecutable`. |
@@ -114,6 +115,8 @@ right and has none of the owner, mode or change time. [`file.posix_metadata`](fi
 the same record for an open file.
 
 `dir.effective_uid` answers `Denied` without its right, and on a simulated root without `host.ReadEffectiveUid`.
+
+`dir.volume` answers `Denied` without `host.ReadVolume`, and always answers `Denied` on a served or test directory.
 
 These operations require live execution. Recording and replay refuse them.
 Standalone native objects without a directory view grant lack a view registry and refuse emission. Darwin
