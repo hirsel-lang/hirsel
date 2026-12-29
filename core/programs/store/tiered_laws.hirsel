@@ -517,6 +517,52 @@ fn test_l70_refusal_walks_the_smallest_overlap_charge() -> Result[(), Error] wai
 }
 
 @test
+fn tiered_overlay_charge_refusal_is_atomic() -> Result[(), Error] {
+    let maximum = 18446744073709551615u64
+    let key = catalog.logical_key(9, b"key")?
+    let width = 24 + list.len(key)
+    for charge in [0u64, width - 1, maximum] {
+        let mut overlay = pager.empty_replay_overlay(None)
+        pager.replay_overlay_edit(mut overlay, "journal", 72, key, 4, ReplayAbsent)?
+        option.unwrap(arc.with_unique(
+            mut overlay,
+            scoped fn(mut state: pages.ReplayOverlay) {
+                state.charged = charge
+            },
+        ))
+        let ids = overlay.ids
+        let now: pages.ReplayValue = ReplayPut(arc.new(list.filled(1, 7u8)))
+        let Error(
+            Corrupt(Fault(offset: 95, why: Malformed, ..)),
+        ) = pager.replay_overlay_edit(mut overlay, "journal", 95, key, 0, now) else {
+            fail("a replacement must fit after removing exactly its previous charge")
+        }
+        assert(overlay.charged == charge && overlay.ids == ids)
+        let Some(
+            pages.ReplayRow(base: 4, now: ReplayAbsent),
+        ) = pager.replay_overlay_at(overlay, key) else {
+            fail("an arithmetic refusal changed the old replay row")
+        }
+    }
+    let mut overlay = pager.empty_replay_overlay(None)
+    option.unwrap(arc.with_unique(
+        mut overlay,
+        scoped fn(mut state: pages.ReplayOverlay) {
+            state.charged = maximum - width
+        },
+    ))
+    pager.replay_overlay_edit(mut overlay, "journal", 72, key, 0, ReplayAbsent)?
+    assert(overlay.charged == maximum)
+    let Error(
+        Corrupt(Fault(offset: 100, why: Malformed, ..)),
+    ) = pager.replay_overlay_edit(mut overlay, "journal", 100, b"new", 0, ReplayAbsent) else {
+        fail("a new row must fit the remaining overlay budget")
+    }
+    assert(overlay.charged == maximum && option.is_none(pager.replay_overlay_at(overlay, b"new")))
+    Ok(())
+}
+
+@test
 fn test_l68_replay_overlay_table() -> Result[(), Error] {
     let mut main_overlay = pager.empty_replay_overlay(None)
     let mut logical = catalog.prefix(9)?
@@ -1004,6 +1050,34 @@ fn l68_collection_map_wire() -> Bytes {
     list.put_word_le(mut raw, 0x00000101u32)
     list.put_word_le(mut raw, 28u16)
     take raw
+}
+
+@test
+fn tiered_initial_changes_refuse_exhausted_collection_ids() -> Result[(), Error] {
+    let mut raw = l68_collection_map_wire()
+    let last = 4294967295u32
+    list.set_word_be(mut raw, 24, last)
+    let ptr = page_layout.PagePtr(pack: 8, offset: 72, len: 80, wire: 80, checksum: 19, stamp: 40)
+    page_layout.put_ptr(mut raw, 33, ptr)
+    let image = pages.page_result(page_layout.decode(take raw, CollectionMap))?
+    let mut tree = pages.new_page_tree(CollectionMap, 1024)
+    tree.root = pages.page_result(page_layout.attach(take image, [ColdPage(ptr)], list.new()))?
+    let limits = Limits(rows: 10, byte_limit: 1024, postings: 0)
+    let high = catalog.logical_key(last, b"z")?
+    for low in [
+        catalog.prefix(last - 1)?,
+        catalog.prefix(last)?,
+        catalog.logical_key(last, b"a")?,
+    ] {
+        let attempt = pager.tiered_attempt(Bounded(75), 0)
+        let Error(
+            Limit(Ids),
+        ) = tiered_initial_changes(attempt, map.new(), tree, low, high, limits) else {
+            fail("a scan reaching the final collection must refuse before reading its Cold root")
+        }
+        assert(!pager.tiered_stopped(attempt))
+    }
+    Ok(())
 }
 
 @test
@@ -1920,5 +1994,108 @@ fn test_k7_warm_hints(d: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), E
             fail("K7: a store erased the warm hint")
         }
     }
+    Ok(())
+}
+
+@test
+fn tiered_index_block_splits_match_written_bytes() -> Result[(), Error] {
+    let owner = StoreId(hi: 17, lo: 23)
+    let cap = 72
+        + 259 * 28
+        + 16
+        + format.PACK_INDEX_LIMIT
+        + 16
+        + manifest.PACK_INDEX_PREFIX
+        + 2 * 4080
+    let mut draft = pager.begin_tiered_pack(owner, 5, 4, cap)?
+    let mut frames: List[pager.TieredEmitFrame] = list.with_capacity(260)
+    let value = arc.new(list.filled(4, 17u8))
+    // The full first index has 257 rows. The next two share nearly their
+    // entire keys across the block boundary. The last frame starts a pack.
+    for i in 0u64 .. 260 {
+        let n = if i == 0 {
+            4051u64 - manifest.PACK_INDEX_PREFIX
+        } else {
+            4051u64
+        }
+        let mut key = list.filled(n, 65u8)
+        list.set_word_be(mut key, 0, 9u32)
+        let suffix: u16 = int.truncate(i)
+        list.set_word_be(mut key, n - 2, suffix)
+        let frame = manifest.PackFrame(stamp: i + 1, size: 12, body: BlobBody(arc.share(value)))
+        let place = pager.add_tiered_pack_frame(
+            mut draft,
+            frame,
+            9,
+            key,
+            scoped fn(stamp: u64) -> page_layout.LocatedFrame {
+                fail("a BLOB has no children")
+            },
+        )?
+        assert(option.is_some(place) == (i < 259))
+        list.push(
+            mut frames,
+            pager.TieredEmitFrame(
+                collection: 9,
+                stamp_in_image: i + 1,
+                key: take key,
+                frame: take frame,
+                compress: false,
+            ),
+        )
+    }
+    let (take expected, pack) = pager.finish_tiered_pack(take draft)?
+    let mut planner = pager.tiered_planner(5)
+    let mut emitted: Map[u64, page_layout.LocatedFrame] = map.new()
+    let mut packs: List[pager.TieredCutPack] = list.new()
+    pager.start_tiered_run(mut planner, take frames, 4, cap)
+    assert(!pager.plan_tiered_packs(mut planner, mut emitted, mut packs, 257)?)
+    assert(planner.index_room == format.PACK_INDEX_LIMIT)
+    assert(!pager.plan_tiered_packs(mut planner, mut emitted, mut packs, 1)?)
+    assert(planner.index_room == manifest.PACK_INDEX_PREFIX + 4080)
+    assert(pager.plan_tiered_packs(mut planner, mut emitted, mut packs, 2)?)
+    assert(list.len(packs) == 2 && packs[0u64].pack.frames == 259 && packs[1u64].pack.frames == 1)
+    let mut wire: Bytes = list.new()
+    pager.write_tiered_body(owner, packs[0u64], mut wire)?
+    assert(wire == expected && packs[0u64].pack.payload_bytes == list.len(wire))
+    let context = format.DiskContext(store: owner, role: 3, seq: 5)
+    let first = manifest.disk_frame_bytes("p-5", context, wire, pack.index)?
+    let second = manifest.disk_frame_bytes("p-5", context, wire, first.end)?
+    assert(first.kind == manifest.PACK_INDEX_KIND && second.kind == first.kind)
+    assert(second.end == list.len(wire))
+    pager.write_tiered_body(owner, packs[1u64], mut wire)?
+    assert(packs[1u64].pack.payload_bytes == list.len(wire))
+    Ok(())
+}
+
+@test
+fn tiered_planned_pages_survive_encoder_reuse() -> Result[(), Error] {
+    let page = l63_edit_leaf(1, 2, (900u64, 900u64), 40)?
+    let size = page_layout.sealed_size(page_layout.image_of(page))
+    let frame = manifest.PackFrame(stamp: 40, size, body: PageBody(take page))
+    let locate: scoped[view] fn(
+        u64,
+    ) -> page_layout.LocatedFrame = scoped fn(stamp: u64) -> page_layout.LocatedFrame {
+        fail("an inline leaf has no child")
+    }
+    let key = pager.log_key(9, 1)?
+    let mut scratch: Bytes = list.with_capacity(size)
+    let mut encoder = pager.tiered_encoder()
+    let raw = pager.plan_tiered_frame(frame, 9, key, false, mut scratch, mut encoder, locate)?
+    assert(list.capacity(scratch) >= size && raw.flags == 1)
+    let compressed = pager.plan_tiered_frame(frame, 9, key, true, mut scratch, mut encoder, locate)?
+    assert(compressed.flags == 3 && compressed.checksum == raw.checksum)
+    let (Encoded(logical), Encoded(wire)) = (view raw.wire, view compressed.wire) else {
+        fail("planned pages must own their wire payloads")
+    }
+    assert(logical == scratch && wire == encoder.out)
+    list.clear(mut scratch)
+    list.clear(mut encoder.out)
+    list.fill(mut scratch, size, 0u8)
+    list.fill(mut encoder.out, list.len(wire), 0u8)
+    let mut decoded: Bytes = list.new()
+    let mut slot = manifest.zstd_slot()
+    manifest.decode_zstd1("p-7", 72, mut slot, wire, size, mut decoded)?
+    assert(decoded == logical && list.len(decoded) == size)
     Ok(())
 }

@@ -276,11 +276,11 @@ pkg fn zstd1_wire_limit(logical: u64) -> u64 noalloc {
     logical * 9 / 10
 }
 
-fn planned_payload(mut buffer: Bytes) -> Bytes {
-    if list.capacity(buffer) == list.len(buffer) {
-        return replace(mut buffer, list.new())
-    }
-    clone(buffer)
+fn planned_payload(buffer: Bytes) -> Result[Bytes, store.Error] {
+    let mut payload: Bytes = list.new()
+    types.capacity(list.try_reserve(mut payload, list.len(buffer)))?
+    list.append(mut payload, buffer)
+    Ok(take payload)
 }
 
 // The frame's kept Zstd1 encoding; None keeps the frame Raw.
@@ -402,7 +402,7 @@ fn zstd1_kept(
                     wire,
                 )
             }
-            Ok(Some(planned_payload(mut zstd.out)))
+            Ok(Some(planned_payload(zstd.out)?))
         },
     }
 }
@@ -432,6 +432,7 @@ pkg type TieredPlanner: send {
     seq: u64,
     extent: u64,
     index_room: u64,
+    index_bytes: u64,
     payload: u64,
     open: List[PlannedTieredFrame],
     scratch: Bytes,
@@ -448,6 +449,7 @@ pkg fn tiered_planner(first_pack: u64) -> TieredPlanner {
         seq: first_pack,
         extent: 72,
         index_room: 0,
+        index_bytes: 0,
         payload: 0,
         open: list.new(),
         scratch: list.new(),
@@ -494,6 +496,18 @@ pkg fn plan_tiered_frame(
                 None => (0x0022, 1, checksum, RawValue(arc.share(body))),
             }
         },
+        PageBody(page) if !compress => {
+            let mut raw: Bytes = list.new()
+            types.capacity(list.try_reserve(mut raw, frame.size))?
+            let checksum = manifest.emit_located_page(
+                mut raw,
+                page,
+                frame.size,
+                frame.stamp,
+                locate,
+            )?
+            (0x0021, 1, checksum, Encoded(take raw))
+        },
         PageBody(page) => {
             list.clear(mut scratch)
             types.capacity(list.try_reserve(mut scratch, frame.size))?
@@ -504,14 +518,9 @@ pkg fn plan_tiered_frame(
                 frame.stamp,
                 locate,
             )?
-            let kept = if compress {
-                zstd1_kept(mut zstd, frame.stamp, scratch)?
-            } else {
-                None
-            }
-            match kept {
+            match zstd1_kept(mut zstd, frame.stamp, scratch)? {
                 Some(take encoded) => (0x0021, 3, checksum, Encoded(take encoded)),
-                None => (0x0021, 1, checksum, Encoded(planned_payload(mut scratch))),
+                None => (0x0021, 1, checksum, Encoded(planned_payload(scratch)?)),
             }
         },
     }
@@ -538,25 +547,11 @@ fn close_tiered_pack(
         return Ok(())
     }
     let index_at = 72 + 16 * total + planner.payload
-    let mut room = 0u64
-    let mut index_bytes = 0u64
-    for slot in 0 .. total {
-        let key = view planner.open[slot].key
-        let width = manifest.PACK_INDEX_ROW + list.len(key)
-        if room == 0 || width > format.PACK_INDEX_LIMIT - room {
-            room = manifest.PACK_INDEX_PREFIX + width
-            index_bytes += 16 + room
-        } else {
-            room += width
-            let common = page_layout.common_prefix(planner.open[slot - 1].key, key)
-            index_bytes += width - common
-        }
-    }
     let pack = pages.PagePack(
         class: planner.class,
         frames: int.truncate(total),
         live: planner.payload,
-        payload_bytes: index_at + index_bytes,
+        payload_bytes: index_at + planner.index_bytes,
         index: index_at,
     )
     types.capacity(list.try_reserve(mut packs, 1))?
@@ -567,6 +562,7 @@ fn close_tiered_pack(
     planner.seq = catalog.stamp_after(planner.seq)?
     planner.extent = 72
     planner.index_room = 0
+    planner.index_bytes = 0
     planner.payload = 0
     Ok(())
 }
@@ -649,6 +645,13 @@ pkg fn plan_tiered_packs(
                 stamp: planned.stamp,
             ),
         )
+        let row_width = manifest.PACK_INDEX_ROW + key_width
+        planner.index_bytes += if index_room == manifest.PACK_INDEX_PREFIX + row_width {
+            16 + index_room
+        } else {
+            let previous = view planner.open[list.len(planner.open) - 1].key
+            row_width - page_layout.common_prefix(previous, planned.key)
+        }
         list.push(mut planner.open, take planned)
         planner.extent = extent
         planner.index_room = index_room
