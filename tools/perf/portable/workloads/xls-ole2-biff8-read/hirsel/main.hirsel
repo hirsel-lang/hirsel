@@ -1,0 +1,397 @@
+const NUM_VALID: u64 = 12
+
+const NUM_BAD: u64 = 64
+
+const OLE2_REPS: u64 = 8
+
+const OPEN_REPS: u64 = 8
+
+fn perf_ctl(d: Dir, dir: Option[String], command: String) -> Result[(), String] waits {
+    let Some(at) = dir else {
+        return Ok(())
+    }
+    let mut ctl = std.file.open(d, "\(at)/perf.ctl", Write) ?=> |_| "cannot open perf.ctl"
+    std.file.write_all(mut ctl, string.as_bytes(command)) ?=> |_| "cannot write perf.ctl"
+    std.file.close(take ctl) ?=> |_| "cannot close perf.ctl"
+    let mut ack = std.file.open(d, "\(at)/perf.ack", Read) ?=> |_| "cannot open perf.ack"
+    let mut got: Bytes = list.with_capacity(5)
+    while list.len(got) < 5 limit 5 {
+        let n = std.file.read_into(mut ack, mut got) ?=> |_| "cannot read perf.ack"
+        if n == 0 {
+            return Error("perf.ack closed")
+        }
+    }
+    std.file.close(take ack) ?=> |_| "cannot close perf.ack"
+    if got != b"ack\n\x00" {
+        return Error("perf did not acknowledge")
+    }
+    Ok(())
+}
+
+fn counted(d: Dir, argv: Args, at: u64) -> Option[String] waits {
+    let Some(dir) = args.get(argv, at) else {
+        return None
+    }
+    if result.is_ok(std.dir.stat(d, "\(dir)/perf.ctl")) {
+        Some(clone(dir))
+    } else {
+        None
+    }
+}
+
+fn word_at(argv: Args, at: u64) -> String {
+    match args.get(argv, at) {
+        Some(text) => clone(text),
+        None => "",
+    }
+}
+
+fn limits() -> xls.Limits {
+    let mut c = xls.ole2.limits()
+    c.input_bytes = 268435456
+    c.stream_bytes = 268435456
+    xls.Limits(container: take c, sheets: 4096, cells: 4194304, text_bytes: 268435456)
+}
+
+fn load(d: Dir, path: String) -> Result[Bytes, String] waits {
+    let mut data: Bytes = []
+    std.file.read(d, mut data, path) ?=> |_| "cannot read \(path)"
+    Ok(take data)
+}
+
+fn put_u32(mut out: Bytes, v: u64) {
+    list.put_word_le(mut out, (int.truncate(v) : u32))
+}
+
+fn put_u64(mut out: Bytes, v: u64) {
+    list.put_word_le(mut out, v)
+}
+
+fn put_str(mut out: Bytes, s: String) {
+    let raw = string.as_bytes(s)
+    put_u32(mut out, list.len(raw))
+    list.append(mut out, raw)
+}
+
+fn sha_u32(mut h: std.sha256.Sha256, v: u64) {
+    let mut b: Bytes = list.with_capacity(4)
+    list.put_word_le(mut b, (int.truncate(v) : u32))
+    std.sha256.add(mut h, b, 0, 4)
+}
+
+fn sha_u64(mut h: std.sha256.Sha256, v: u64) {
+    let mut b: Bytes = list.with_capacity(8)
+    list.put_word_le(mut b, v)
+    std.sha256.add(mut h, b, 0, 8)
+}
+
+fn sha_str(mut h: std.sha256.Sha256, s: String) {
+    let raw = string.as_bytes(s)
+    sha_u32(mut h, list.len(raw))
+    std.sha256.add(mut h, raw, 0, list.len(raw))
+}
+
+fn emit_catalog_buf(mut out: Bytes, book: xls.Workbook) {
+    list.push(
+        mut out,
+        match xls.date_system(book) {
+            Excel1900 => 0u8,
+            Excel1904 => 1u8,
+        },
+    )
+    let ss = xls.sheets(book)
+    put_u32(mut out, list.len(ss))
+    for s in ss {
+        put_u32(mut out, s.sheet.index)
+        put_u32(mut out, s.at)
+        put_str(mut out, s.sheet.name)
+    }
+}
+
+fn emit_catalog_sha(mut h: std.sha256.Sha256, book: xls.Workbook) {
+    std.sha256.add_byte(
+        mut h,
+        match xls.date_system(book) {
+            Excel1900 => 0u8,
+            Excel1904 => 1u8,
+        },
+    )
+    let ss = xls.sheets(book)
+    sha_u32(mut h, list.len(ss))
+    for s in ss {
+        sha_u32(mut h, s.sheet.index)
+        sha_u32(mut h, s.at)
+        sha_str(mut h, s.sheet.name)
+    }
+}
+
+fn emit_cell_buf(mut out: Bytes, cell: workbook.Cell) -> Result[(), String] {
+    put_u32(mut out, cell.address.row)
+    put_u32(mut out, cell.address.column)
+    match cell.content {
+        Absent | Blank | Follower => list.push(mut out, b'_'),
+        Literal(v) => match v {
+            Numeric(n) => {
+                let Some(f) = xls.number(n) else {
+                    return Error("non-xls numeric value")
+                }
+                list.push(mut out, b'N')
+                put_u64(mut out, float.to_bits64(f))
+            },
+            Text(text) => {
+                list.push(mut out, b'S')
+                put_str(mut out, text)
+            },
+            Boolean(b) => list.push(
+                mut out,
+                if b {
+                    b'T'
+                } else {
+                    b'F'
+                },
+            ),
+            ErrorValue(text) => {
+                list.push(mut out, b'E')
+                put_str(mut out, text)
+            },
+            DateTime(_) | Duration(_) => return Error("unexpected datetime/duration"),
+        },
+        Calculated(_) => return Error("unexpected formula cell"),
+    }
+    Ok(())
+}
+
+fn emit_sheet_buf(mut out: Bytes, sheet_idx: u64, sel: workbook.Selection) -> Result[(), String] {
+    put_u32(mut out, sheet_idx)
+    put_str(mut out, sel.grid.sheet.name)
+    put_u32(mut out, sel.region.last.row)
+    put_u32(mut out, sel.region.last.column)
+    for cell in sel.cells {
+        emit_cell_buf(mut out, cell)?
+    }
+    Ok(())
+}
+
+fn emit_sheet_sha(
+    mut h: std.sha256.Sha256,
+    sheet_idx: u64,
+    sel: workbook.Selection,
+) -> Result[u64, String] {
+    let mut chunk: Bytes = list.with_capacity(65536)
+    put_u32(mut chunk, sheet_idx)
+    put_str(mut chunk, sel.grid.sheet.name)
+    put_u32(mut chunk, sel.region.last.row)
+    put_u32(mut chunk, sel.region.last.column)
+    for cell in sel.cells {
+        emit_cell_buf(mut chunk, cell)?
+        if list.len(chunk) >= 60000 {
+            std.sha256.add(mut h, chunk, 0, list.len(chunk))
+            list.clear(mut chunk)
+        }
+    }
+    if list.len(chunk) > 0 {
+        std.sha256.add(mut h, chunk, 0, list.len(chunk))
+    }
+    Ok(list.len(sel.cells))
+}
+
+fn full_area(ext: xls.Extent) -> workbook.Region {
+    match ext.region {
+        Some(r) => workbook.Region(first: workbook.Address(row: 1, column: 1), last: r.last),
+        None => workbook.Region(
+            first: workbook.Address(row: 1, column: 1),
+            last: workbook.Address(row: 1, column: 1),
+        ),
+    }
+}
+
+fn classify_negative(input: Bytes, caps: xls.Limits) -> u8 {
+    let Ok(c) = xls.ole2.open(input, caps.container) else {
+        return 1
+    }
+    let found = match xls.ole2.child(c, 0, "Workbook") {
+        Some(i) => i,
+        None => match xls.ole2.child(c, 0, "Book") {
+            Some(i) => i,
+            None => return 2,
+        },
+    }
+    let Ok(_) = xls.ole2.read(c, input, found, caps.container) else {
+        return 2
+    }
+    let mut book = match xls.open(input, caps) {
+        Ok(take b) => take b,
+        Error(Encrypted) => return 3,
+        Error(OldVariant(_)) => return 4,
+        Error(
+            xls.Container(..)
+                | xls.Records(..)
+                | xls.NoWorkbook
+                | xls.BadName(..)
+                | xls.SheetLimit(..)
+                | xls.NoSheet(..)
+                | xls.NoCells(..)
+                | xls.Region(..)
+                | xls.OutsideGrid
+                | xls.TextLimit(..)
+                | xls.NoString(..)
+                | xls.BadCell(..)
+                | xls.BadMerge(..),
+        ) => return 5,
+    }
+    let count = list.len(xls.sheets(book))
+    for s in 0u64 .. count {
+        let Ok(ext) = xls.extent(mut book, s) else {
+            return 5
+        }
+        let area = full_area(ext)
+        match xls.read(mut book, s, area, caps) {
+            Ok(_) => {},
+            Error(NoString(..)) => return 6,
+            Error(
+                xls.Container(..)
+                    | xls.Records(..)
+                    | xls.OldVariant(..)
+                    | xls.Encrypted
+                    | xls.NoWorkbook
+                    | xls.BadName(..)
+                    | xls.SheetLimit(..)
+                    | xls.NoSheet(..)
+                    | xls.NoCells(..)
+                    | xls.Region(..)
+                    | xls.OutsideGrid
+                    | xls.TextLimit(..)
+                    | xls.BadCell(..)
+                    | xls.BadMerge(..),
+            ) => return 5,
+        }
+    }
+    0
+}
+
+fn run_verify(d: Dir) -> Result[(), String] waits {
+    let caps = limits()
+    let mut verdicts: Bytes = list.with_capacity(NUM_BAD)
+    for i in 0u64 .. NUM_BAD {
+        let data = load(d, "bad-\(i).xls")?
+        let cls = classify_negative(data, caps)
+        if cls == 0 {
+            return Error("accepted bad-\(i).xls")
+        }
+        list.push(mut verdicts, cls)
+    }
+    std.file.write(d, "hirsel-rejected.bin", verdicts) ?=> |_| "write hirsel-rejected.bin"
+
+    for i in 0u64 .. NUM_VALID {
+        let data = load(d, "book-\(i).xls")?
+        let mut book = xls.open(data, caps) ?=> |_| "open book-\(i).xls"
+        let mut out: Bytes = list.with_capacity(65536)
+        emit_catalog_buf(mut out, book)
+        let count = list.len(xls.sheets(book))
+        for s in 0u64 .. count {
+            let ext = xls.extent(mut book, s) ?=> |_| "extent book-\(i) sheet \(s)"
+            let area = full_area(ext)
+            let sel = xls.read(mut book, s, area, caps) ?=> |_| "read book-\(i) sheet \(s)"
+            emit_sheet_buf(mut out, s, sel)?
+        }
+        std.file.write(d, "hirsel-grid-\(i).bin", out) ?=> |_| "write hirsel-grid-\(i).bin"
+    }
+    Ok(())
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let op = word_at(argv, 0)
+    if op == "verify" {
+        return run_verify(d)
+    }
+    let dir = counted(d, argv, 1)
+    let caps = limits()
+    let mut inputs: List[Bytes] = list.with_capacity(NUM_VALID)
+    for i in 0u64 .. NUM_VALID {
+        list.push(mut inputs, load(d, "book-\(i).xls")?)
+    }
+
+    let mut hasher = std.sha256.start()
+    let mut units = 0u64
+    let mut ns = 0u64
+
+    if op == "ole2" {
+        let mut streams: List[Bytes] = list.with_capacity(OLE2_REPS * NUM_VALID)
+        perf_ctl(d, dir, "enable\n")?
+        let begin = host.mono_ns(clock)
+        for _ in 0u64 .. OLE2_REPS {
+            for i in 0u64 .. NUM_VALID {
+                let c = xls.ole2.open(inputs[i], caps.container) ?=> |_| "ole2 open \(i)"
+                let Some(entry) = xls.ole2.child(c, 0, "Workbook") else {
+                    return Error("missing Workbook in \(i)")
+                }
+                let stream = xls.ole2.read(c, inputs[i], entry, caps.container)
+                    ?=> |_| "ole2 read \(i)"
+                list.push(mut streams, take stream)
+            }
+        }
+        ns = host.mono_ns(clock) - begin
+        perf_ctl(d, dir, "disable\n")?
+        units = OLE2_REPS * NUM_VALID
+        for i in 0u64 .. NUM_VALID {
+            sha_u32(mut hasher, list.len(streams[i]))
+            std.sha256.add(mut hasher, streams[i], 0, list.len(streams[i]))
+        }
+    } else if op == "open" {
+        let mut books: List[xls.Workbook] = list.with_capacity(OPEN_REPS * NUM_VALID)
+        perf_ctl(d, dir, "enable\n")?
+        let begin = host.mono_ns(clock)
+        for _ in 0u64 .. OPEN_REPS {
+            for i in 0u64 .. NUM_VALID {
+                let book = xls.open(inputs[i], caps) ?=> |_| "xls open \(i)"
+                list.push(mut books, take book)
+            }
+        }
+        ns = host.mono_ns(clock) - begin
+        perf_ctl(d, dir, "disable\n")?
+        units = OPEN_REPS * NUM_VALID
+        for i in 0u64 .. NUM_VALID {
+            emit_catalog_sha(mut hasher, books[i])
+        }
+    } else if op == "cells" {
+        let mut books: List[xls.Workbook] = list.with_capacity(NUM_VALID)
+        let mut total_sheets = 0u64
+        for i in 0u64 .. NUM_VALID {
+            let book = xls.open(inputs[i], caps) ?=> |_| "xls open \(i)"
+            total_sheets += list.len(xls.sheets(book))
+            list.push(mut books, take book)
+        }
+        let mut selections: List[workbook.Selection] = list.with_capacity(total_sheets)
+        perf_ctl(d, dir, "enable\n")?
+        let begin = host.mono_ns(clock)
+        for i in 0u64 .. NUM_VALID {
+            let count = list.len(xls.sheets(books[i]))
+            for s in 0u64 .. count {
+                let ext = xls.extent(mut books[i], s) ?=> |_| "extent \(i):\(s)"
+                let area = full_area(ext)
+                let sel = xls.read(mut books[i], s, area, caps) ?=> |_| "read \(i):\(s)"
+                list.push(mut selections, take sel)
+            }
+        }
+        ns = host.mono_ns(clock) - begin
+        perf_ctl(d, dir, "disable\n")?
+        let mut si = 0u64
+        for i in 0u64 .. NUM_VALID {
+            emit_catalog_sha(mut hasher, books[i])
+            let count = list.len(xls.sheets(books[i]))
+            for s in 0u64 .. count {
+                units += emit_sheet_sha(mut hasher, s, selections[si])?
+                si += 1
+            }
+        }
+    } else {
+        return Error("unknown op")
+    }
+
+    let digest = std.sha256.hex_of(std.sha256.finish(hasher))
+    stdout.write(
+        out, "{\"op\":\"\(op)\",\"units\":\(units),\"digest\":\"\(digest)\",\"kernel_ns\":\(ns)}\n",
+    )
+        ?=> |_| "stdout"
+    Ok(())
+}
