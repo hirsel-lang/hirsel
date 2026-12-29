@@ -8,9 +8,9 @@ for zlib (RFC 1950) and gzip (RFC 1952). Go splits these into `compress/flate`,
 `compress/zlib` and `compress/gzip`. Here one module and one `Format` serve all three,
 because they share every block and differ only in header and trailer.
 
-The decoder uses a 32 KiB history ring, with a bit reservoir that retains a
-partial symbol across input calls. The same engine serves whole buffers and
-push calls. Gzip header fields and header CRCs are included in the framing checks.
+Streaming calls keep a 32 KiB history ring and a bit reservoir for partial symbols.
+Whole-buffer calls read history directly from the bytes appended to the output.
+Both check gzip header fields and header CRCs.
 
 ## Whole buffers
 
@@ -20,17 +20,23 @@ pub type Error = Data(FlateError)
 pub fn flate.checked_level(value: u8) -> Option[Level] noalloc
 pub fn flate.huffman_only() -> Level noalloc
 pub fn flate.decode(mut out: Bytes, format: Format, data: Bytes, max_output: u64) -> Result[(), Error]
+pub fn flate.decode_with(mut d: Decoder, mut out: Bytes, format: Format, data: Bytes, max_output: u64) -> Result[(), Error]
 pub fn flate.encode(mut out: Bytes, format: Format, data: Bytes, level: Level)
 ```
 
-Both append to `out`. `decode` reads exactly one stream: one gzip member, one zlib stream, or one raw stream up
-to its final block. `max_output` bounds the decoded size, and passing it gives `TooLarge`. Any error leaves `out`
-at its entry length.
-That bound is the defence against decompression bombs, and a caller states it. Bytes after
+All three operations append to `out`. Both decoders read exactly one gzip member,
+one zlib stream or one raw stream up to its final block. `max_output` bounds the
+number of bytes appended. Exceeding it gives `TooLarge`, and incomplete input gives
+`Truncated`. Any error leaves `out` at its entry length. Bytes after
 the stream give `TrailingData(offset)`, where Go would ignore them. A gzip file of several
 members is decoded one member at a time with the streaming decoder. `Corrupt(offset)`
 gives the input offset of the bad unit. `Checksum` is a CRC-32 (gzip) or Adler-32 (zlib)
 mismatch, and `Header` is an invalid header or reserved flag.
+
+For many small members, create one `decoder` and call `decode_with` for each member.
+It resets the decoder to the requested format on entry, even after an error.
+Only growing `out` can allocate. On success a subsequent `decode_step` reports
+`Done` and consumes nothing until the next reset.
 
 `checked_level` accepts 0 through 9 and returns `None` for every other value.
 `encode`, `encoder`, `compact_encoder` and `reset` take the opaque `Level`, so a
@@ -53,7 +59,10 @@ The exact bytes may change between releases.
 pub type Stop = NeedInput | NeedOutput | Done
 pub type Step { consumed: u64, produced: u64, stop: Stop }
 pub fn flate.decoder(format: Format) -> Decoder
+pub fn flate.reset_decoder(mut d: Decoder, format: Format) noalloc
 pub fn flate.decode_step(mut d: Decoder, mut out: Bytes, input: Bytes, lo: u64, hi: u64) -> Result[Step, FlateError]
+pub fn flate.decode_step_bounded(mut d: Decoder, mut out: Bytes, input: Bytes, lo: u64, hi: u64, max: u64) -> Result[Step, FlateError]
+pub fn flate.next_member(mut d: Decoder) noalloc
 pub fn flate.encoder(format: Format, level: Level) -> Encoder
 pub fn flate.compact_encoder(format: Format, level: Level) -> Encoder
 pub fn flate.reset(mut e: Encoder, format: Format, requested: Level)
@@ -77,6 +86,14 @@ spare capacity is the step's window, the one exception to the
   `finish_step` returns `Done` once the final block and trailer are written, and
   `NeedOutput` until then. `flush_step` returns `Done` once everything taken so far is
   written.
+
+`decode_step_bounded` also limits the bytes appended in that call to `max`.
+If another byte is needed at that limit, it returns `TooLarge`.
+
+`reset_decoder` discards any partial stream and error, then starts a stream in
+the requested format. It keeps the window and Huffman tables without allocating.
+Matches can only refer to bytes decoded in the new stream. `next_member` resets
+to the same format after `Done` and otherwise does nothing.
 
 `reset` starts another stream on an encoder and keeps its buffers, so a caller that writes
 many short streams makes one encoder and resets it for each. Reset drops any unfinished
@@ -149,10 +166,11 @@ compress less well.
   and 6,656 B respectively. Levels 1 through 9 also use history, hash chains and match
   buffers, for totals of 266,752 B and 27,016 B. The step operations admit nothing.
   `reset` allocates code tables on first use of compression and match storage on first
-  use of a matching level. The whole-buffer operations admit their state and their
-  output, which grows by GROWTH, and on failure they clean and refund it.
+  use of a matching level. `decode` allocates tables only for dynamic blocks.
+  Whole-buffer output grows by GROWTH. A reusable decoder keeps its buffers
+  through errors and refunds them when dropped.
   Steps are O(input + output).
 - **Failures.** A refused allocation raises `Capacity`. A decoder that reports a
-  data error returns that error on every later call.
+  data error returns it on later steps until `reset_decoder` or `decode_with`.
 - **Replay.** These operations pass no replay point. A replay recomputes them from the
   bytes that reached the run.

@@ -590,6 +590,133 @@ fn push_fixed_match(mut b: BitBuf, length: u64, distance: u64) {
     }
 }
 
+fn assert_decoder_start(d: Decoder, format: Format) {
+    assert(d.format == format && option.is_none(d.fault))
+    assert(
+        if let Start = d.phase {
+            true
+        } else {
+            false
+        },
+    )
+    assert(d.bits.data == 0 && d.bits.count == 0 && d.bits.used == 0)
+    assert(d.bits.at == 0 && d.bits.offset == 0 && d.size == 0 && d.out_origin == 0)
+    assert(!d.last && d.max_distance == WINDOW && d.code_max == 0)
+    assert(d.pending == 0 && d.distance == 0)
+    assert(d.header_crc == 0 && d.crc == 0 && d.adler_a == 1 && d.adler_b == 0)
+    assert(list.len(d.window) == WINDOW && list.len(d.lengths) == LENGTHS && list.len(d.fast) == 1)
+}
+
+@test
+fn reset_decoder_at_every_input_cut_and_pending_match() {
+    let gzip =
+        b"\x1f\x8b\x08\x1e\x00\x00\x00\x00\x00\x03\x02\x00ABn\x00c\x00\xb6\xa1\xab\xa8\xa8\x00\x00\x0a\xea\x9b\x1c\x03\x00\x00\x00"
+    let zlib = b"\x08\x1d\xab\xa8\xa8\x00\x00\x02\xd3\x01\x69"
+    let dynamic =
+        b"\xed\xc1\x01\x0d\x00\x00\x00\xc2\xa0\xac\xef\x5f\xc2\x1e\x0e\x28\x00\x00\x00\xe0\xdd\x00"
+    let stored = b"\x01\x03\x00\xfc\xffxxx"
+    let fixed = b"\x73\x74\xa4\x3d\x00\x00"
+    let mut d = decoder(Raw)
+    let mut out: Bytes = list.with_capacity(4097)
+    for (
+        format,
+        wire,
+    ) in [
+        (Raw, stored),
+        (Zlib, clone(zlib)),
+        (Gzip, clone(gzip)),
+        (Raw, clone(fixed)),
+        (Raw, clone(dynamic)),
+    ] {
+        for cut in 0 .. (list.len(wire) + 1) {
+            reset_decoder(mut d, format)
+            list.clear(mut out)
+            list.push(mut out, 1)
+            let step = result.unwrap(decode_step(mut d, mut out, wire, 0, cut))
+            assert(step.consumed == cut)
+            if cut == list.len(wire) {
+                assert(step.stop == Done)
+            } else {
+                assert(step.stop == NeedInput)
+                next_member(mut d)
+                assert(d.bits.offset == cut && d.out_origin == 1)
+            }
+            reset_decoder(mut d, Gzip)
+            assert_decoder_start(d, Gzip)
+            list.clear(mut out)
+            let fresh = result.unwrap(decode_step(mut d, mut out, gzip, 0, list.len(gzip)))
+            assert(fresh.stop == Done && fresh.consumed == list.len(gzip) && out == b"xxx")
+            next_member(mut d)
+            assert_decoder_start(d, Gzip)
+        }
+    }
+    for wire in [fixed, dynamic] {
+        reset_decoder(mut d, Raw)
+        let mut piece: Bytes = list.with_capacity(7)
+        let step = result.unwrap(decode_step(mut d, mut piece, wire, 0, list.len(wire)))
+        assert(step.stop == NeedOutput && d.pending > 0 && d.distance == 1)
+        reset_decoder(mut d, Zlib)
+        assert_decoder_start(d, Zlib)
+        list.clear(mut piece)
+        let fresh = result.unwrap(decode_step(mut d, mut piece, zlib, 0, list.len(zlib)))
+        assert(fresh.stop == Done && piece == b"xxx")
+    }
+}
+
+@test
+fn decoder_history_starts_at_the_current_member() {
+    let plain = list.filled(WINDOW + 100, b'x')
+    let mut first: Bytes = []
+    encode(mut first, Gzip, plain, option.unwrap(checked_level(6)))
+    let mut d = decoder(Gzip)
+    let mut out: Bytes = list.with_capacity(list.len(plain) + 4096)
+    let split = list.len(first) - 1
+    let start = result.unwrap(decode_step(mut d, mut out, first, 0, split))
+    assert(start.stop == NeedInput && out == plain && d.window == list.filled(WINDOW, b'x'))
+    let end = result.unwrap(decode_step(mut d, mut out, first, split, split + 1))
+    assert(end.stop == Done)
+    for distance in [4u64, 5u64, 256u64, WINDOW] {
+        let mut b = bit_buf()
+        push_bits(mut b, 3, 3)
+        for byte in b"abc" {
+            push_fixed_lit(mut b, int.widen(byte))
+        }
+        push_fixed_match(mut b, 3, distance)
+        push_fixed_lit(mut b, 256)
+        let mut wire = finish_bits(mut b)
+        for padding in [0u64, 64u64] {
+            list.fill(mut wire, padding, 0)
+            reset_decoder(mut d, Raw)
+            let failure = decode_step(mut d, mut out, wire, 0, list.len(wire))
+            assert(
+                if let Error(Corrupt(3)) = failure {
+                    true
+                } else {
+                    false
+                },
+            )
+            assert(list.slice(out, list.len(plain), list.len(out)) == b"abc")
+            list.truncate(mut out, list.len(plain))
+            let whole = decode_with(mut d, mut out, Raw, wire, 4096)
+            assert(
+                if let Error(Data(Corrupt(3))) = whole {
+                    true
+                } else {
+                    false
+                },
+            )
+            assert(out == plain)
+        }
+    }
+    let mut growing: Bytes = [0]
+    let other = list.filled(WINDOW + 1, b'y')
+    let mut wire: Bytes = []
+    encode(mut wire, Raw, other, option.unwrap(checked_level(6)))
+    result.unwrap(decode_with(mut d, mut growing, Raw, wire, list.len(other)))
+    assert(growing[0] == 0 && list.slice(growing, 1, list.len(growing)) == other)
+    assert(d.window == list.filled(WINDOW, b'x'))
+}
+
 fn decode_chunked(
     fmt: Format,
     wire: Bytes,

@@ -88,7 +88,7 @@ fn alloc_dynamic(mut d: Decoder) {
     d.fast = take f
 }
 
-fn decoder_with(format: Format, one_shot: bool, out_origin: u64) -> Decoder {
+fn decoder_with(format: Format, one_shot: bool) -> Decoder {
     let mut window: Bytes = if one_shot {
         list.new()
     } else {
@@ -106,7 +106,7 @@ fn decoder_with(format: Format, one_shot: bool, out_origin: u64) -> Decoder {
         fast: list.new(),
         size: 0,
         max_distance: WINDOW,
-        out_origin: out_origin,
+        out_origin: 0,
         last: false,
         code_max: 0,
         pending: 0,
@@ -124,7 +124,26 @@ fn decoder_with(format: Format, one_shot: bool, out_origin: u64) -> Decoder {
 
 /// Start a raw, zlib or gzip decoder with an admitted window and tables.
 pub fn decoder(format: Format) -> Decoder {
-    decoder_with(format, false, 0)
+    decoder_with(format, false)
+}
+
+/// Discard any partial stream, history and fault. Keep the window and tables.
+pub fn reset_decoder(mut d: Decoder, format: Format) noalloc {
+    d.format = format
+    d.phase = Start()
+    d.fault = None()
+    d.bits = Bits(data: 0, count: 0, used: 0, at: 0, offset: 0)
+    d.size = 0
+    d.max_distance = WINDOW
+    d.out_origin = 0
+    d.last = false
+    d.code_max = 0
+    d.pending = 0
+    d.distance = 0
+    d.header_crc = 0
+    d.crc = 0
+    d.adler_a = 1
+    d.adler_b = 0
 }
 
 fn read_bits(mut b: Bits, input: Bytes, n: u64) -> Result[u64, FlateError] noalloc {
@@ -904,9 +923,6 @@ fn run(mut d: Decoder, input: Bytes, limit: u64, mut out: Bytes) -> Result[Stop,
                 },
                 Corrupt(..) | Header | Checksum | TooLarge | TrailingData(..) => {
                     d.fault = Some(error)
-                    d.window = list.new()
-                    d.lengths = list.new()
-                    d.fast = list.new()
                     return Error(error)
                 },
             },
@@ -947,41 +963,34 @@ pub fn decode_step_bounded(
     d.out_origin = start
     let base_size = d.size
     let stop = run(mut d, slice, limit, mut out)?
+    if stop == NeedOutput && max <= spare {
+        d.fault = Some(TooLarge())
+        return Error(TooLarge())
+    }
     if stop != Done {
         sync_window(mut d.window, base_size, out, start, list.len(out) - start)
     }
     let consumed = d.bits.at
     d.bits.offset += consumed
     d.bits.at = 0
-    if let NeedOutput() = stop {
-        if max <= spare {
-            return Error(TooLarge())
-        }
-    }
     Ok(Step(consumed: consumed, produced: list.len(out) - start, stop: stop))
 }
 
 /// Start another member after decode_step reaches a stream boundary.
 pub fn next_member(mut d: Decoder) noalloc {
+    if let Some(_) = d.fault {
+        return
+    }
     if let End() = d.phase {
-        d.phase = Start()
-        d.bits = Bits(data: 0, count: 0, used: 0, at: 0, offset: 0)
-        d.size = 0
-        d.max_distance = WINDOW
-        d.last = false
-        d.header_crc = 0
-        d.crc = 0
-        d.adler_a = 1
-        d.adler_b = 0
+        let format = d.format
+        reset_decoder(mut d, format)
     }
 }
 
-/// Decode one stream and append it to out, with a checked bound of max_output appended
-/// bytes. A following byte is TrailingData at its input offset. Any Error leaves out at
-/// its entry length. Work and allocation are linear.
-pub fn decode(mut out: Bytes, format: Format, data: Bytes, max_output: u64) -> Result[(), Error] {
+fn decode_whole(mut d: Decoder, mut out: Bytes, data: Bytes, max_output: u64) -> Result[(), Error] {
     let entry = list.len(out)
-    let mut d = decoder_with(format, true, entry)
+    // Keep the entire stream in out[entry..] across growth, so no ring copy is needed.
+    d.out_origin = entry
     while true {
         let room = list.capacity(out) - entry
         let limit = entry + order.min(room, max_output)
@@ -989,6 +998,8 @@ pub fn decode(mut out: Bytes, format: Format, data: Bytes, max_output: u64) -> R
             Ok(Done()) => {
                 let end = position(d.bits)
                 if end == list.len(data) {
+                    d.bits.offset = end
+                    d.bits.at = 0
                     return Ok(())
                 }
                 TrailingData(end)
@@ -1003,11 +1014,32 @@ pub fn decode(mut out: Bytes, format: Format, data: Bytes, max_output: u64) -> R
             },
             Error(error) => error,
         }
+        d.fault = Some(failure)
         list.truncate(mut out, entry)
         return Error(Data(failure))
     }
     list.truncate(mut out, entry)
     Error(Data(Truncated()))
+}
+
+/// Decode one stream and append it to out, with a checked bound of max_output appended
+/// bytes. A following byte is TrailingData at its input offset. Any Error leaves out at
+/// its entry length. Work and allocation are linear.
+pub fn decode(mut out: Bytes, format: Format, data: Bytes, max_output: u64) -> Result[(), Error] {
+    let mut d = decoder_with(format, true)
+    decode_whole(mut d, mut out, data, max_output)
+}
+
+/// As decode, resetting d first. Only growing out can allocate.
+pub fn decode_with(
+    mut d: Decoder,
+    mut out: Bytes,
+    format: Format,
+    data: Bytes,
+    max_output: u64,
+) -> Result[(), Error] {
+    reset_decoder(mut d, format)
+    decode_whole(mut d, mut out, data, max_output)
 }
 
 // Each block is scanned into literals and match records once, then written as

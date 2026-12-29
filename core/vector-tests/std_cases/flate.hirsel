@@ -86,6 +86,7 @@ fn starved_matches(format: std.flate.Format, input: Bytes, expected: Bytes) -> b
 fn differential_decode(root: Dir) -> Result[(), String] waits {
     let plain = originals(root)
     let wires = references(root)
+    let mut d = std.flate.decoder(Raw)
     for row in wires {
         let (id, original, wire) = row
         let expected = plain[original]
@@ -95,7 +96,14 @@ fn differential_decode(root: Dir) -> Result[(), String] waits {
         let mut want: Bytes = list.new()
         list.append(mut want, b"pre")
         list.append(mut want, expected)
-        if actual != want {
+        let mut reused: Bytes = list.with_capacity(list.len(want))
+        list.append(mut reused, b"pre")
+        result.unwrap(result.unwrap(
+            bound bytes 0 {
+                std.flate.decode_with(mut d, mut reused, framing(id), wire, list.len(expected))
+            },
+        ))
+        if actual != want || reused != want {
             fail("differential_decode")
         }
     }
@@ -153,57 +161,145 @@ fn malformed(data: Bytes) -> bool {
     }
 }
 
-// FAIL-5: even while the failed decoder remains live, the same limit can
-// be borrowed again. The failed whole-buffer call also refunds its output.
+// The decoder keeps its buffers through a fault and refunds them when dropped.
 fn refunds(bad_sum: Bytes, too_large: Bytes) -> bool {
+    let dynamic =
+        b"\xed\xc1\x01\x0d\x00\x00\x00\xc2\xa0\xac\xef\x5f\xc2\x1e\x0e\x28\x00\x00\x00\xe0\xdd\x00"
     result.unwrap(
         bound bytes 65536 {
-            let mut d = std.flate.decoder(Zlib())
-            let mut output: Bytes = list.new()
-            let occupied = if let Error(_) = (
+            let recovered = {
+                let mut d = std.flate.decoder(Zlib)
+                let mut output: Bytes = list.with_capacity(4096)
+                let failed = std.flate.decode_step(mut d, mut output, bad_sum, 0, list.len(bad_sum))
+                let held = result.is_err(
+                    bound bytes 65536 {
+                        true
+                    },
+                )
+                let sticky = std.flate.decode_step(mut d, mut output, bad_sum, 0, 0)
+                result.unwrap(result.unwrap(
+                    bound bytes 0 {
+                        std.flate.decode_with(mut d, mut output, Raw, dynamic, 4096)
+                    },
+                ))
+                held
+                    && output == list.filled(4096, b'a')
+                    && if let (Error(Checksum), Error(Checksum)) = (failed, sticky) {
+                        true
+                    } else {
+                        false
+                    }
+            }
+            let refunded = result.is_ok(
                 bound bytes 65536 {
                     true
-                }
-            ) {
-                true
-            } else {
-                false
-            }
-            let failed = std.flate.decode_step(mut d, mut output, bad_sum, 0, list.len(bad_sum))
-            let recover = if let Ok(true) = (
-                bound bytes 65536 {
-                    true
-                }
-            ) {
-                true
-            } else {
-                false
-            }
-            let sticky = std.flate.decode_step(mut d, mut output, bad_sum, 0, 0)
+                },
+            )
             let whole = decode_fresh(Zlib(), too_large, 99)
-            let full = if let Ok(true) = (
-                bound bytes 65536 {
-                    true
-                }
-            ) {
-                true
-            } else {
-                false
-            }
-            occupied
-                && recover
-                && full
-                && if let (
-                    Error(Checksum()),
-                    Error(Checksum()),
-                    Error(Data(TooLarge())),
-                ) = (failed, sticky, whole) {
+            recovered
+                && refunded
+                && result.is_ok(
+                    bound bytes 65536 {
+                        true
+                    },
+                )
+                && if let Error(Data(TooLarge)) = whole {
                     true
                 } else {
                     false
                 }
         },
     )
+}
+
+fn check_reusable_error(
+    mut d: std.flate.Decoder,
+    format: std.flate.Format,
+    wire: Bytes,
+    max: u64,
+    expected: std.flate.FlateError,
+) {
+    let mut out: Bytes = list.with_capacity(max + 3)
+    list.append(mut out, b"pre")
+    let Error(Data(fresh)) = std.flate.decode(mut out, format, wire, max) else {
+        fail("decode accepted invalid input")
+    }
+    assert(fresh == expected && out == b"pre")
+    let valid = b"\xab\x00\x00"
+    for streaming in [true, false] {
+        let Error(Data(error)) = result.unwrap(
+            bound bytes 0 {
+                std.flate.decode_with(mut d, mut out, format, wire, max)
+            },
+        ) else {
+            fail("decode_with accepted invalid input")
+        }
+        assert(error == fresh && out == b"pre")
+        std.flate.next_member(mut d)
+        let Error(sticky) = std.flate.decode_step(mut d, mut out, valid, 0, 3) else {
+            fail("lost decoder fault")
+        }
+        assert(sticky == expected && out == b"pre")
+        if streaming {
+            std.flate.reset_decoder(mut d, Raw)
+            let step = result.unwrap(std.flate.decode_step(mut d, mut out, valid, 0, 3))
+            assert(step.stop == Done && step.consumed == 3)
+        } else {
+            result.unwrap(std.flate.decode_with(mut d, mut out, Raw, valid, 1))
+        }
+        assert(out == b"prex")
+        list.truncate(mut out, 3)
+    }
+}
+
+@test
+fn reusable_decoder_recovers_after_each_fault() {
+    let mut d = std.flate.decoder(Raw)
+    check_reusable_error(mut d, Raw, b"\x07", 1, Corrupt(0))
+    check_reusable_error(mut d, Zlib, b"\x78\x00", 1, Header)
+    let plain = list.filled(40000, b'q')
+    let n = list.len(plain)
+    for format in [std.flate.Raw, std.flate.Zlib, std.flate.Gzip, std.flate.Raw] {
+        let mut wire: Bytes = []
+        std.flate.encode(mut wire, format, plain, option.unwrap(std.flate.checked_level(0)))
+        let end = list.len(wire)
+        let mut out: Bytes = [1]
+        result.unwrap(std.flate.decode_with(mut d, mut out, format, wire, n))
+        assert(out[0] == 1 && list.slice(out, 1, n + 1) == plain)
+        let done = result.unwrap(std.flate.decode_step(mut d, mut out, wire, 0, end))
+        assert(done.stop == Done && done.consumed == 0 && done.produced == 0)
+        std.flate.next_member(mut d)
+        list.clear(mut out)
+        let limited = std.flate.decode_step_bounded(mut d, mut out, wire, 0, end, n - 1)
+        assert(
+            if let Error(TooLarge) = limited {
+                true
+            } else {
+                false
+            },
+        )
+        let retry = std.flate.decode_step(mut d, mut out, wire, 0, end)
+        assert(
+            if let Error(TooLarge) = retry {
+                true
+            } else {
+                false
+            },
+        )
+        std.flate.reset_decoder(mut d, format)
+        list.clear(mut out)
+        let start = result.unwrap(std.flate.decode_step(mut d, mut out, wire, 0, end - 1))
+        assert(start.stop == NeedInput)
+        check_reusable_error(mut d, format, wire, n - 1, TooLarge)
+        check_reusable_error(mut d, format, list.slice(wire, 0, end - 1), n, Truncated)
+        list.push(mut wire, 0)
+        check_reusable_error(mut d, format, wire, n, TrailingData(end))
+        if format != Raw {
+            list.truncate(mut wire, end)
+            wire[end - 1] ^= 1
+            check_reusable_error(mut d, format, wire, n, Checksum)
+        }
+    }
 }
 
 fn gzip_boundary(member: Bytes) -> bool {
