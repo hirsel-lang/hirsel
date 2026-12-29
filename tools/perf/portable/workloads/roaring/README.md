@@ -2,8 +2,14 @@
 
 Run `bash hirsel-perf/run --rows roaring` in the unpacked x86-64 Linux bundle.
 GCC, GNU Make and coreutils are required. The driver uses
-[collections](https://github.com/hirsel-lang/collections/tree/90920e388852651f050f228523fd852cbf963500)
-at the root in its manifest. The peer builds the required C sources from
+[collections](https://github.com/hirsel-lang/collections/tree/d98fbc03ffa7eb4cc688d4bda8014ed3f86fc564)
+from the bundled `hirsel/collections.hpkg`. Setup pins the archive by root in
+the isolated driver before the frozen build. The shared performance workspace
+keeps its existing collections dependency. To refresh the archive, run
+`hirsel pack . --frozen -o collections.hpkg` in the collections checkout, copy
+the archive into `hirsel/` and update `--root` in `workload.json`.
+
+The peer builds the required C sources from
 [CRoaring](https://github.com/RoaringBitmap/CRoaring/tree/2c11e65facb5841e1e879e8f561076ba0eda238c)
 with GCC `-O3 -DNDEBUG` and upstream runtime SIMD selection. Run
 `./croaring isa` to see the highest eligible path. The vendored sources and
