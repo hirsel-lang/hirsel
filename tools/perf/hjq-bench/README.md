@@ -7,7 +7,7 @@ Run the same jq programs on three release binaries. The suite covers NDJSON proj
 Build from this directory. The package has its own workspace and requires the standard library only. Use a fresh directory for each run. Put regular executable files named `hjq`, `jq` and `jaq` in it. Build hjq from the revision you pass to the runner.
 
 ```sh
-export HIRSEL="$HOME/.cache/hirsel/self-host/hirsel" HIRSEL_CACHE_DIR="$HOME/.cache/hirsel"
+export HIRSEL="$HOME/.cache/hirsel/compiler-kit/hirsel" HIRSEL_CACHE_DIR="$HOME/.cache/hirsel"
 "$HIRSEL" test . --all
 "$HIRSEL" build . --release --grant Exec=host -o "$RUN/hjq-bench"
 cd "$RUN"

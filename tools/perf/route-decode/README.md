@@ -9,7 +9,7 @@ and response construction are outside this workload.
 Run from this directory on a benchmark host with the shared toolchain.
 
 ```sh
-export HIRSEL="$HOME/.cache/hirsel/self-host/hirsel" HIRSEL_CACHE_DIR="$HOME/.cache/hirsel"
+export HIRSEL="$HOME/.cache/hirsel/compiler-kit/hirsel" HIRSEL_CACHE_DIR="$HOME/.cache/hirsel"
 "$HIRSEL" test . --all --release --locked --exact local/route_decode@1/main/decoded_routes_preserve_bindings
 "$HIRSEL" build . --release --locked -o "$RUN/route-decode"
 taskset -c "$CPU" "$RUN/route-decode" > "$RUN/raw.csv"

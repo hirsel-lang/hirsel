@@ -8,7 +8,7 @@ Set `U` to the absolute path of `hirsel-public-benchmarks/bench/units` and `R` t
 
 ```sh
 set -eu
-export HIRSEL_CACHE_DIR="$HOME/.cache/hirsel" HIRSEL="$HOME/.cache/hirsel/self-host/hirsel"
+export HIRSEL_CACHE_DIR="$HOME/.cache/hirsel" HIRSEL="$HOME/.cache/hirsel/compiler-kit/hirsel"
 "$HIRSEL" test . --all --exact local/units_session@1/main/arrivals_survive_reordering_loss_and_deadlines
 mkdir -p "$R/bin" "$R/api/toolsrv" "$R/gen"
 "$HIRSEL" build . --release --grant Exec=host -o "$R/bin/units-session"

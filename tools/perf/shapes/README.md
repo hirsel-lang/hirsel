@@ -8,7 +8,7 @@ Record the benchmark commit separately when collecting the files.
 ```bash
 set -euo pipefail
 export HIRSEL_CACHE_DIR="$HOME/.cache/hirsel" HIRSEL_MAX_JOBS=8
-export HIRSEL="$HIRSEL_CACHE_DIR/self-host/hirsel"
+export HIRSEL="$HIRSEL_CACHE_DIR/compiler-kit/hirsel"
 run=$(mktemp -d "$HOME/.cache/hirsel-scratch/shapes.XXXXXXXX")
 revision=$(head -1 "$HIRSEL_CACHE_DIR/self-host/revision")
 "$HIRSEL" build tools/perf/shapes --release --locked -o "$run/shapes"

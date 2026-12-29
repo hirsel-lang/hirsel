@@ -19,7 +19,7 @@ done
 On that Linux host, start at the Hirsel repository root with the same `RUN` and an allowed CPU list in `CPUS`. The shared kit needs its sibling `revision` file. Use the existing package store and shared cache. The runner uses Git, GNU tar, grep and coreutils under `/usr/bin`.
 
 ```bash
-export HIRSEL="$HOME/.cache/hirsel/self-host/hirsel"
+export HIRSEL="$HOME/.cache/hirsel/compiler-kit/hirsel"
 export HIRSEL_CACHE_DIR="$HOME/.cache/hirsel" HIRSEL_MAX_JOBS=8
 "$HIRSEL" build tools/perf/edit-loop --release --locked --grant Exec=host -o "$RUN/edit-loop"
 cd "$RUN"

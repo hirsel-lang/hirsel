@@ -64,7 +64,7 @@ bash hirsel-perf/run --rows flate
 Run directly from a checkout against a prepared kit:
 
 ```sh
-export HIRSEL="$HOME/.cache/hirsel/self-host/hirsel"
+export HIRSEL="$HOME/.cache/hirsel/compiler-kit/hirsel"
 "$HIRSEL" run tools/perf/portable --frozen --release --dir / \
   --grant Tasks --grant Clock --grant Stdout --grant Stderr \
   --grant 'Exec=tools/perf/portable/exec.policy shell' -- \

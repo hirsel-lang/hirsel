@@ -4,7 +4,7 @@ The performance system is a pure-Hirsel portfolio miner. Build the operator from
 this checkout with the shared kit and the frozen package store.
 
 ```sh
-HIRSEL=/path/to/hirsel-self-host/hirsel
+HIRSEL=/path/to/hirsel-compiler-kit/hirsel
 WORKSPACE=/workspace
 PERF_SITE=/path/to/hirsel-perf-site
 INSTALL=/path/to/hirsel-perf-native

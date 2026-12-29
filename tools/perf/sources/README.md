@@ -14,7 +14,7 @@ and use its exact build command. Run the executable in the snapshots directory.
 ```bash
 export HIRSEL_CACHE_DIR="$HOME/.cache/hirsel"
 bin="$HOME/.cache/hirsel-scratch/perf-sources"
-"$HIRSEL_CACHE_DIR/self-host/hirsel" build tools/perf/sources --release --locked -o "$bin" \
+"$HIRSEL_CACHE_DIR/compiler-kit/hirsel" build tools/perf/sources --release --locked -o "$bin" \
     --rebind-dir tree="$PWD" --rebind-dir bench="${BENCH:?}"
 cd "${SNAPSHOTS:?}" || exit 1
 cache=source-evidence

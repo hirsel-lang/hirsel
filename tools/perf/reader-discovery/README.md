@@ -44,7 +44,7 @@ file descriptors.
 
 ```bash
 set -euo pipefail
-export HIRSEL="$HOME/.cache/hirsel/self-host/hirsel" HIRSEL_CACHE_DIR="$HOME/.cache/hirsel" HIRSEL_MAX_JOBS=8
+export HIRSEL="$HOME/.cache/hirsel/compiler-kit/hirsel" HIRSEL_CACHE_DIR="$HOME/.cache/hirsel" HIRSEL_MAX_JOBS=8
 pkg=tools/perf/reader-discovery
 "$HIRSEL" test "$pkg" --all --release --locked --test-timeout 300 -j 4 \
   --exact local/reader_discovery@1/main/ready_order_allowance_payload_and_retired_keys \

@@ -13,7 +13,7 @@ an available core. Use a release build of the compiler being measured.
 ```bash
 set -euo pipefail
 export HIRSEL_CACHE_DIR="$HOME/.cache/hirsel"
-HIRSEL="$HIRSEL_CACHE_DIR/self-host/hirsel"
+HIRSEL="$HIRSEL_CACHE_DIR/compiler-kit/hirsel"
 for shape in short-batch wide-batch; do
     "$HIRSEL" build "$shape" --release --locked -o "$RUN/$shape"
 done
