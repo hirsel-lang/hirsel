@@ -10,6 +10,7 @@ type LaneInput: plain =
     | ReadLanes2(LaneStream, LaneStream)
     | SameLanes
     | ShiftBy(u64)
+    | ByteFields(dst: LaneStream, shift: u64, mask: u64)
 
 type LaneMap: plain =
     IntegerMap(op: ir.BinaryOp, ty: ir.Int)
@@ -1108,6 +1109,87 @@ fn lane_work(
     }
 }
 
+// Recognize both bytes of the same output pair, including a checked doubling.
+fn field_target(
+    b: ir.Body,
+    s: Sums,
+    u: Turned,
+    c: Counted,
+    g: Front,
+    a: ir.AddressId,
+    part: u64,
+) -> Option[LaneStream] {
+    let dst = held_at(b, s, a)?
+    if dst.width != 1 || dst.index != PR_NONE || dst.root >= SLOT_ROOTS || dst.offset > part {
+        return None
+    }
+    let ir.Binary(
+        op: ir.Add,
+        ty: ir.I64 | ir.U64,
+        left: x,
+        right: y,
+        ..,
+    ) = lane_def(b, u, dst.root)? else {
+        return None
+    }
+    for (p, off) in [(x, y), (y, x)] {
+        let base = ir.value_name(p)
+        let i = ir.value_name(off)
+        if s.root[i] == PR_NONE
+            || s.offset[i] != part - dst.offset
+            || !steady(b, s, u, g, base, LOOP_DEPTH) {
+            continue
+        }
+        let Some(
+            ir.Binary(op: op, ty: ir.I64 | ir.U64, left: l, right: r, ..),
+        ) = lane_def(b, u, s.root[i]) else {
+            continue
+        }
+        let a = ir.value_name(l)
+        let d = ir.value_name(r)
+        if op == ir.Add && a == c.count && d == c.count
+            || op == ir.Mul
+                && (
+                    a == c.count && word_is(words_of(s), d, 2)
+                        || d == c.count && word_is(words_of(s), a, 2)
+                ) {
+            return Some(LaneStream(base: base, shift: PR_NONE, width: 1))
+        }
+    }
+    None
+}
+
+fn byte_fields(
+    b: ir.Body,
+    s: Sums,
+    u: Turned,
+    read: u64,
+    high: u64,
+    low: u64,
+    dst: LaneStream,
+) -> Option[LaneWork] {
+    let ir.Binary(op: ir.Shr, ty: ir.U8, left: x, right: by, ..) = lane_def(b, u, high)? else {
+        return None
+    }
+    let ir.Binary(op: ir.BitAnd, ty: ir.U8, left: y, right: bits, ..) = lane_def(b, u, low)? else {
+        return None
+    }
+    let k = ir.value_name(by)
+    let m = ir.value_name(bits)
+    if ir.value_name(x) != read
+        || ir.value_name(y) != read
+        || s.root[k] != PR_NONE
+        || s.root[m] != PR_NONE
+        || s.offset[k] >= 8
+        || s.offset[m] > 255 {
+        return None
+    }
+    Some(MapLanes(
+        math: IntegerMap(op: ir.Shr, ty: ir.U8),
+        input: ByteFields(dst: dst, shift: s.offset[k], mask: s.offset[m]),
+    ))
+}
+
 fn lane_plan(
     b: ir.Body,
     s: Sums,
@@ -1132,6 +1214,8 @@ fn lane_plan(
     let mut first_read: Option[(LaneStream, u64)] = None
     let mut store = PR_NONE
     let mut second: Option[LaneStream] = None
+    let mut fields: Option[LaneStream] = None
+    let mut low = PR_NONE
     for t in q.blocks {
         if !walked[t] {
             continue
@@ -1176,6 +1260,25 @@ fn lane_plan(
                     read = ir.value_name(x)
                 }
                 ir.Store(address: a, value: x) => {
+                    if let Some(dst) = fields {
+                        if low != PR_NONE || field_target(b, s, u, c, g, a, 1) != Some(dst) {
+                            return Error(MissStride)
+                        }
+                        low = ir.value_name(x)
+                        continue
+                    }
+                    if let Some(
+                        src,
+                    ) = stream && src.width == 1
+                        && read != PR_NONE
+                        && store == PR_NONE
+                        && other == None {
+                        if let Some(dst) = field_target(b, s, u, c, g, a, 0) {
+                            fields = Some(dst)
+                            store = ir.value_name(x)
+                            continue
+                        }
+                    }
                     let target = lane_source(b, s, u, c, g, a)?
                     if let Some(source_stream) = stream && store != PR_NONE {
                         if read != PR_NONE || second != None {
@@ -1238,6 +1341,14 @@ fn lane_plan(
     }
     if list.len(g.params) != 1 {
         return Error(MissStoreCarried)
+    }
+    if let Some(dst) = fields {
+        if low != PR_NONE && dst.base != place.base {
+            if let Some(work) = byte_fields(b, s, u, read, store, low, dst) {
+                return Ok((place, work))
+            }
+        }
+        return Error(MissStride)
     }
     if read == PR_NONE && steady(b, s, u, g, store, LOOP_DEPTH) {
         return Ok((place, FillLanes(value: store, second: second)))
@@ -1649,7 +1760,14 @@ fn vector_prefix(
         false
     }
     let fixed_float = float_map32 && s.root[c.limit] == PR_NONE
-    let pairs = if let CountBytePair(..) = work {
+    let expand = if let MapLanes(input: ByteFields(..), ..) = work {
+        true
+    } else {
+        false
+    }
+    let pairs = if expand {
+        1u64
+    } else if let CountBytePair(..) = work {
         8u64
     } else if let FoldLanes(input: FoldRead | FoldOffset(..), ..) = work && stream.width >= 4 {
         4u64
@@ -1694,20 +1812,30 @@ fn vector_prefix(
     let mut kind = ir.U32
     let second = match work {
         FillLanes(second: v, ..) => v,
-        MapLanes(input: ReadLanes(v) | ReadLanes2(_, v), ..) => Some(v),
+        MapLanes(input: ReadLanes(v) | ReadLanes2(_, v) | ByteFields(dst: v, ..), ..) => Some(v),
         FoldLanes(..) | CountLanes(..) | CountBytePair(..) => None,
         MapLanes(input: BroadcastLane(..) | SameLanes | ShiftBy(..), ..) => None,
     }
     if let Some(source) = second {
         other = lane_base(b, s, u, source, stride, mut g, mut w)
-        let largest = front_constant(mut w, mut g, PK_ONES / stream.width - 1)
+        let width = if expand {
+            2u64
+        } else {
+            stream.width
+        }
+        let largest = front_constant(mut w, mut g, PK_ONES / width - 1)
         let extent = front_word(mut w, mut g, ir.Mul, last, stride)
         let span = front_word(mut w, mut g, ir.Add, extent, stride)
+        let written = if expand {
+            front_word(mut w, mut g, ir.Add, span, span)
+        } else {
+            span
+        }
         let forward = front_word(mut w, mut g, ir.Sub, base, other)
         let backward = front_word(mut w, mut g, ir.Sub, other, base)
         let mut apart = PR_NONE
         front_less(mut w, mut g, last, largest, mut apart)
-        front_less(mut w, mut g, span, forward, mut apart)
+        front_less(mut w, mut g, written, forward, mut apart)
         front_less(mut w, mut g, span, backward, mut apart)
         front_test(mut w, mut g, apart)
     }
@@ -1797,6 +1925,13 @@ fn vector_prefix(
             let word = carry(b, s, u, mut g, mut w, v)
             factor = lane_broadcast(mut w, mut g, word, stream.width)
         }
+        MapLanes(input: ByteFields(shift: n, mask: m, ..), ..) => {
+            scalar = front_constant(mut w, mut g, n)
+            let hi = front_constant(mut w, mut g, 255u64 >> n)
+            let lo = front_constant(mut w, mut g, m << 8)
+            factor = lane_broadcast(mut w, mut g, hi, 2)
+            extra = lane_broadcast(mut w, mut g, lo, 2)
+        }
         MapLanes(math: IntegerMap(op: op, ..), input: ShiftBy(n)) => {
             scalar = front_constant(mut w, mut g, n)
             if stream.width == 1 {
@@ -1845,7 +1980,12 @@ fn vector_prefix(
     let offset = front_word(mut w, mut g, ir.Mul, k, stride)
     let address = front_word(mut w, mut g, ir.Add, base, offset)
     if other != PR_NONE {
-        other = front_word(mut w, mut g, ir.Add, other, offset)
+        let out_offset = if expand {
+            front_word(mut w, mut g, ir.Add, offset, offset)
+        } else {
+            offset
+        }
+        other = front_word(mut w, mut g, ir.Add, other, out_offset)
     }
     if first != PR_NONE {
         first = front_word(mut w, mut g, ir.Add, first, offset)
@@ -1888,6 +2028,33 @@ fn vector_prefix(
             CountBytePair(..) => {
                 let hit = byte_hits(mut w, mut g, x, factor, extra)
                 running[i] = lane_binary(mut w, mut g, "sub_i8", running[i], hit)
+            }
+            MapLanes(input: ByteFields(..), ..) => {
+                // Duplicate each source byte into both halves of a 16-bit lane.
+                for (
+                    out,
+                    lo,
+                    hi,
+                ) in [
+                    (0u32, 0x0303020201010000u64, 0x0707060605050404u64),
+                    (16u32, 0x0b0b0a0a09090808u64, 0x0f0f0e0e0d0d0c0cu64),
+                ] {
+                    let pick = LanePair(
+                        lo: value_of(front_constant(mut w, mut g, lo)),
+                        hi: value_of(front_constant(mut w, mut g, hi)),
+                    )
+                    let both = lane_binary(mut w, mut g, "pick_i8", x, pick)
+                    let shifted = lane_op2(
+                        mut w,
+                        mut g,
+                        "shr_i16",
+                        [both.lo, both.hi, value_of(scalar)],
+                    )
+                    let even = lane_binary(mut w, mut g, "and", shifted, factor)
+                    let odd = lane_binary(mut w, mut g, "and", both, extra)
+                    let pair = lane_binary(mut w, mut g, "or", even, odd)
+                    lane_memory(mut w, mut g, other, out, pair, true)
+                }
             }
             MapLanes(math: IntegerMap(op: op, ty: ty), input: ShiftBy(n)) => {
                 let mut out = lane_op2(
