@@ -2016,3 +2016,148 @@ fn framed_standalone_and_worker_object_wire_cache_parity_and_fail_closed() {
     assert(w_warm.compiled == 0)
     assert(list.is_empty(w_warm.fresh_pages))
 }
+
+@test
+fn scoped_planned_rows_recover_members_and_reject_scope_mismatch_or_truncation() {
+    let linux = member.X86_64Linux
+    let abi_a = cache_test_abi("planned-scope-a")
+    let abi_b = cache_test_abi("planned-scope-b")
+    let scope_a = native.member_scope_digest(false, 0, abi_a)
+    let scope_b = native.member_scope_digest(false, 0, abi_b)
+    let text =
+        #|fn helper(x: u64) -> u64 {
+        #|    if x == 0 {
+        #|        7
+        #|    } else {
+        #|        helper(x - 1) + 1
+        #|    }
+        #|}
+        #|pub fn main() -> Result[(), Exit] {
+        #|    if helper(5) != 12 {
+        #|        return Error(Exit(status: 1))
+        #|    }
+        #|    Ok(())
+        #|}
+
+    let (m_save, c_save) = parse_and_check_source(clone(text))
+    let mut s_save = native.incremental(
+        code.describe(native.body_fingerprint),
+        native.empty_members(),
+    )
+    native.set_member_abi(mut s_save, abi_a)
+    if let Error(why) = native.standalone_target(mut s_save, m_save, c_save, [], linux) {
+        fail("save standalone: \(why)")
+    }
+    let cold_link = option.unwrap(native.checked_link(s_save))
+    let cold_image = clone(cold_link.image)
+    let saved_members = native.checkpoint(s_save)
+
+    let mut main_id = check.NONE
+    for i in 0u64 .. list.len(m_save.functions) {
+        if check.spelled(m_save, m_save.functions[i].name, "main") {
+            main_id = int.narrow(i)
+            break
+        }
+    }
+    assert(main_id != check.NONE)
+    let Some((_, callees)) = map.get(s_save.inputs.slots, main_id) else {
+        fail("missing main callees")
+    }
+
+    // 1. Scoped member row decodes to the exact checked member and rejects scope mismatch,
+    //    short (<32 byte) rows, raw truncation, and canonical-body truncation.
+    let mut matched = false
+    for (_, loc) in saved_members.index {
+        let start: u64 = int.widen(loc.offset)
+        let end = start + int.widen::[u32, u64](loc.len)
+        assert(end - start >= 32)
+        let raw = ir.slice_list(saved_members.pages[int.widen(loc.page)], start, end)
+        let Some(decoded) = native.scoped_plan_code(raw, scope_a, main_id, callees, [], []) else {
+            continue
+        }
+        for item in view cold_link.members {
+            if item.header.origin == member.Function(main_id) && item == decoded {
+                matched = true
+                assert(!list.is_empty(item.bytes) && !list.is_empty(item.refs))
+                assert(option.is_none(native.scoped_plan_code(raw, scope_b, main_id, callees, [], [])))
+                assert(option.is_none(native.scoped_plan_code(
+                    ir.slice_list(raw, 0, 16),
+                    scope_a,
+                    main_id,
+                    callees,
+                    [],
+                    [],
+                )))
+                assert(option.is_none(native.scoped_plan_code(
+                    ir.slice_list(raw, 0, list.len(raw) - 1),
+                    scope_a,
+                    main_id,
+                    callees,
+                    [],
+                    [],
+                )))
+                let mut short_body: Bytes = list.new()
+                list.append(mut short_body, ir.slice_list(raw, 0, list.len(raw) - 33))
+                list.append(mut short_body, ir.slice_list(raw, list.len(raw) - 32, list.len(raw)))
+                assert(option.is_none(native.scoped_plan_code(
+                    short_body,
+                    scope_a,
+                    main_id,
+                    callees,
+                    [],
+                    [],
+                )))
+            }
+        }
+    }
+    assert(matched)
+
+    // 2. Non-resident planned_code replay succeeds on valid scoped pages, and fails closed
+    //    when a row's embedded scope stamp is corrupted or its length is truncated.
+    let saved_lowering = native.take_lowering(mut s_save)
+    let (m_ok, c_ok) = parse_and_check_source(clone(text))
+    let mut s_ok = native.incremental(code.describe(native.body_fingerprint), clone(saved_members))
+    native.set_member_abi(mut s_ok, abi_a)
+    native.resume_lowering(mut s_ok, c_ok, clone(saved_lowering))
+    if let Error(why) = native.standalone_target(mut s_ok, m_ok, c_ok, [], linux) {
+        fail("warm planned replay: \(why)")
+    }
+    assert(!list.is_empty(s_ok.inputs.checked))
+    assert(option.unwrap(native.checked_link(s_ok)).image == cold_image)
+
+    let mut bad_scope = clone(saved_members)
+    for (_, loc) in bad_scope.index {
+        let p: u64 = int.widen(loc.page)
+        let last = int.widen::[u32, u64](loc.offset) + int.widen::[u32, u64](loc.len) - 1
+        bad_scope.pages[p][last] = bad_scope.pages[p][last] ^ 0xffu8
+    }
+    let (m_bad, c_bad) = parse_and_check_source(clone(text))
+    let mut s_bad = native.incremental(code.describe(native.body_fingerprint), take bad_scope)
+    native.set_member_abi(mut s_bad, abi_a)
+    native.resume_lowering(mut s_bad, c_bad, clone(saved_lowering))
+    if let Error(why) = native.standalone_target(mut s_bad, m_bad, c_bad, [], linux) {
+        fail("corrupted scope replay: \(why)")
+    }
+    assert(s_bad.inputs.reused == 0)
+    assert(list.is_empty(s_bad.inputs.checked))
+    assert(option.unwrap(native.checked_link(s_bad)).image == cold_image)
+
+    let mut trunc_short = clone(saved_members)
+    let mut short_index: Map[Inline[u32, 8], native.MemberRef] = map.new()
+    for (k, loc) in trunc_short.index {
+        let mut r = loc
+        r.len = 16
+        ir.map_insert(mut short_index, k, r)
+    }
+    trunc_short.index = take short_index
+    let (m_short, c_short) = parse_and_check_source(clone(text))
+    let mut s_short = native.incremental(code.describe(native.body_fingerprint), take trunc_short)
+    native.set_member_abi(mut s_short, abi_a)
+    native.resume_lowering(mut s_short, c_short, take saved_lowering)
+    if let Error(why) = native.standalone_target(mut s_short, m_short, c_short, [], linux) {
+        fail("truncated planned replay: \(why)")
+    }
+    assert(s_short.inputs.reused == 0)
+    assert(list.is_empty(s_short.inputs.checked))
+    assert(option.unwrap(native.checked_link(s_short)).image == cold_image)
+}
