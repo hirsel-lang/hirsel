@@ -1,0 +1,452 @@
+const NAME_BYTES: u64 = 1048576
+
+fn perf_ctl(d: Dir, dir: Option[String], command: String) -> Result[(), String] waits {
+    let Some(at) = dir else {
+        return Ok(())
+    }
+    let mut ctl = std.file.open(d, "\(at)/perf.ctl", Write) ?=> |_| "cannot open perf.ctl"
+    std.file.write_all(mut ctl, string.as_bytes(command)) ?=> |_| "cannot write perf.ctl"
+    std.file.close(take ctl) ?=> |_| "cannot close perf.ctl"
+    let mut ack = std.file.open(d, "\(at)/perf.ack", Read) ?=> |_| "cannot open perf.ack"
+    let mut got: Bytes = list.with_capacity(5)
+    while list.len(got) < 5 limit 5 {
+        let n = std.file.read_into(mut ack, mut got) ?=> |_| "cannot read perf.ack"
+        if n == 0 {
+            return Error("perf.ack closed")
+        }
+    }
+    std.file.close(take ack) ?=> |_| "cannot close perf.ack"
+    if got != b"ack\n\x00" {
+        return Error("perf did not acknowledge")
+    }
+    Ok(())
+}
+
+fn counted(d: Dir, argv: Args, at: u64) -> Option[String] waits {
+    let Some(dir) = args.get(argv, at) else {
+        return None
+    }
+    if result.is_ok(std.dir.stat(d, "\(dir)/perf.ctl")) {
+        Some(clone(dir))
+    } else {
+        None
+    }
+}
+
+fn caps() -> archive.limits.Limits {
+    let mut lim = archive.limits.defaults()
+    lim.input_bytes = 8388608
+    lim.entry_bytes = 4194304
+    lim.total_bytes = 8388608
+    lim.entries = 8192
+    lim.depth = 8
+    lim.steps = 262144
+    take lim
+}
+
+fn reason(why: archive.limits.Error) -> String {
+    match why {
+        Truncated => "Truncated",
+        Invalid => "Invalid",
+        UnsafePath => "UnsafePath",
+        Unsupported => "Unsupported",
+        InputLimit => "InputLimit",
+        EntryLimit => "EntryLimit",
+        TotalLimit => "TotalLimit",
+        CountLimit => "CountLimit",
+        RatioLimit => "RatioLimit",
+        DepthLimit => "DepthLimit",
+        StepLimit => "StepLimit",
+        Missing
+            | NameConflict(_)
+            | Checksum
+            | Overlap
+            | UnsafeLink
+            | WindowLimit => "unexpected refusal",
+    }
+}
+
+fn mix64(h: u64, x: u64) -> u64 {
+    int.wrapping_mul(h ^ x, 1099511628211)
+}
+
+type ArchFrame {
+    target: Bytes,
+    data: Bytes,
+}
+
+fn read_file(d: Dir, path: String) -> Result[Bytes, String] waits {
+    let mut data: Bytes = []
+    std.file.read_bounded(d, mut data, path, 134217728) ?=> |_| "cannot read \(path)"
+    Ok(take data)
+}
+
+fn load_frames(d: Dir, path: String) -> Result[List[ArchFrame], String] waits {
+    let raw = read_file(d, path)?
+    if list.len(raw) < 4 {
+        return Error("short archive bundle")
+    }
+    let count: u64 = int.widen(list.word_le::[u32](raw, 0))
+    let mut at = 4u64
+    let mut out: List[ArchFrame] = list.with_capacity(count)
+    for _ in 0u64 .. count {
+        if list.len(raw) - at < 8 {
+            return Error("short frame header")
+        }
+        let tlen: u64 = int.widen(list.word_le::[u32](raw, at))
+        let alen: u64 = int.widen(list.word_le::[u32](raw, at + 4))
+        at += 8
+        if tlen + alen > list.len(raw) - at {
+            return Error("short frame body")
+        }
+        let target = clone(list.slice(raw, at, at + tlen))
+        at += tlen
+        let data = clone(list.slice(raw, at, at + alen))
+        at += alen
+        list.push(mut out, ArchFrame(target: take target, data: take data))
+    }
+    Ok(take out)
+}
+
+fn push_u32_le(mut out: Bytes, v: u64) {
+    list.push(mut out, int.narrow(v & 255))
+    list.push(mut out, int.narrow((v >> 8) & 255))
+    list.push(mut out, int.narrow((v >> 16) & 255))
+    list.push(mut out, int.narrow((v >> 24) & 255))
+}
+
+fn append_dir_manifest(arch_idx: u64, raw: Bytes, mut out: Bytes) -> Result[(), String] {
+    let spans = archive.ar.directory(raw, caps(), NAME_BYTES) ?=> |e| reason(e)
+    for s in spans {
+        if s.kind == File {
+            let body = archive.ar.member_data(raw, s) ?=> |e| reason(e)
+            let hash = std.sha256.hex(body)
+            list.append(mut out, string.as_bytes("\(arch_idx)\t"))
+            list.append(mut out, s.name)
+            list.append(
+                mut out,
+                string.as_bytes(
+                    "\t\(s.data_size)\t\(s.mode)\t\(s.uid)\t\(s.gid)\t\(s.mtime)\t\(hash)\n",
+                ),
+            )
+        }
+    }
+    Ok(())
+}
+
+fn append_read_manifest(arch_idx: u64, raw: Bytes, mut out: Bytes) -> Result[(), String] {
+    let members = archive.ar.read(raw, caps()) ?=> |e| reason(e)
+    for m in members {
+        let hash = std.sha256.hex(m.body)
+        list.append(mut out, string.as_bytes("\(arch_idx)\t"))
+        list.append(mut out, m.name)
+        list.append(
+            mut out,
+            string.as_bytes(
+                "\t\(list.len(m.body))\t\(m.mode)\t\(m.uid)\t\(m.gid)\t\(m.mtime)\t\(hash)\n",
+            ),
+        )
+    }
+    Ok(())
+}
+
+fn verdict(raw: Bytes) -> String {
+    match archive.ar.directory(raw, caps(), NAME_BYTES) {
+        Ok(_) => "accepted",
+        Error(why) => reason(why),
+    }
+}
+
+fn verdicts(frames: Bytes) -> Result[String, String] {
+    let mut text = string.new()
+    let mut at = 0u64
+    while at < list.len(frames) {
+        if list.len(frames) - at < 8 {
+            return Error("short case header")
+        }
+        let nlen: u64 = int.widen(list.word_le::[u32](frames, at))
+        let dlen: u64 = int.widen(list.word_le::[u32](frames, at + 4))
+        at += 8
+        if nlen + dlen > list.len(frames) - at {
+            return Error("short case body")
+        }
+        let id = string.from_utf8(clone(list.slice(frames, at, at + nlen))) ?=> |_| "bad case id"
+        at += nlen
+        let result = verdict(list.slice(frames, at, at + dlen))
+        string.push(mut text, "\(id)\t\(result)\n")
+        at += dlen
+    }
+    Ok(take text)
+}
+
+fn check(d: Dir) -> Result[(), String] waits {
+    let gnu = load_frames(d, "gnu.bin")?
+    let bsd = load_frames(d, "bsd.bin")?
+    let deb = load_frames(d, "deb.bin")?
+
+    let mut dir_manifest: Bytes = []
+    let mut read_manifest: Bytes = []
+    let mut h_gnu_bin: Bytes = []
+    let mut h_bsd_bin: Bytes = []
+    let mut h_deb_bin: Bytes = []
+
+    push_u32_le(mut h_gnu_bin, list.len(gnu))
+    for i in 0u64 .. list.len(gnu) {
+        let f = view gnu[i]
+        if !archive.ar.recognizes(f.data) {
+            return Error("did not recognize GNU archive")
+        }
+        append_dir_manifest(i, f.data, mut dir_manifest)?
+        append_read_manifest(i, f.data, mut read_manifest)?
+        let members = archive.ar.read(f.data, caps()) ?=> |e| reason(e)
+        let written = archive.ar.write(members, Gnu, caps()) ?=> |e| reason(e)
+        if i == 0 {
+            std.file.write(d, "gnu0_hirsel.a", written) ?=> |_| "cannot write gnu0_hirsel.a"
+        }
+        push_u32_le(mut h_gnu_bin, list.len(f.target))
+        push_u32_le(mut h_gnu_bin, list.len(written))
+        list.append(mut h_gnu_bin, f.target)
+        list.append(mut h_gnu_bin, written)
+    }
+
+    push_u32_le(mut h_bsd_bin, list.len(bsd))
+    for i in 0u64 .. list.len(bsd) {
+        let f = view bsd[i]
+        if !archive.ar.recognizes(f.data) {
+            return Error("did not recognize BSD archive")
+        }
+        append_dir_manifest(list.len(gnu) + i, f.data, mut dir_manifest)?
+        append_read_manifest(list.len(gnu) + i, f.data, mut read_manifest)?
+        let members = archive.ar.read(f.data, caps()) ?=> |e| reason(e)
+        let written = archive.ar.write(members, Bsd, caps()) ?=> |e| reason(e)
+        push_u32_le(mut h_bsd_bin, list.len(f.target))
+        push_u32_le(mut h_bsd_bin, list.len(written))
+        list.append(mut h_bsd_bin, f.target)
+        list.append(mut h_bsd_bin, written)
+    }
+
+    push_u32_le(mut h_deb_bin, list.len(deb))
+    for i in 0u64 .. list.len(deb) {
+        let f = view deb[i]
+        append_dir_manifest(list.len(gnu) + list.len(bsd) + i, f.data, mut dir_manifest)?
+        append_read_manifest(list.len(gnu) + list.len(bsd) + i, f.data, mut read_manifest)?
+        let pkg = archive.ar.deb(f.data, caps()) ?=> |e| reason(e)
+        let written = archive.ar.write_deb(take pkg, caps()) ?=> |e| reason(e)
+        if written != f.data {
+            return Error("write_deb changed archive bytes")
+        }
+        push_u32_le(mut h_deb_bin, list.len(f.target))
+        push_u32_le(mut h_deb_bin, list.len(written))
+        list.append(mut h_deb_bin, f.target)
+        list.append(mut h_deb_bin, written)
+    }
+
+    std.file.write(d, "hirsel.dir.manifest", dir_manifest) ?=> |_| "cannot save dir manifest"
+    std.file.write(d, "hirsel.read.manifest", read_manifest) ?=> |_| "cannot save read manifest"
+    std.file.write(d, "hirsel_gnu.bin", h_gnu_bin) ?=> |_| "cannot save hirsel_gnu.bin"
+    std.file.write(d, "hirsel_bsd.bin", h_bsd_bin) ?=> |_| "cannot save hirsel_bsd.bin"
+    std.file.write(d, "hirsel_deb.bin", h_deb_bin) ?=> |_| "cannot save hirsel_deb.bin"
+
+    // Cross-read peer-written GNU and BSD archives
+    let p_gnu = load_frames(d, "peer_gnu.bin")?
+    let p_bsd = load_frames(d, "peer_bsd.bin")?
+    let mut cross: Bytes = []
+    for i in 0u64 .. list.len(p_gnu) {
+        append_read_manifest(i, p_gnu[i].data, mut cross)?
+    }
+    for i in 0u64 .. list.len(p_bsd) {
+        append_read_manifest(list.len(p_gnu) + i, p_bsd[i].data, mut cross)?
+    }
+    for i in 0u64 .. list.len(deb) {
+        append_read_manifest(list.len(p_gnu) + list.len(p_bsd) + i, deb[i].data, mut cross)?
+    }
+    std.file.write(d, "cross_hirsel.manifest", cross) ?=> |_| "cannot save cross manifest"
+
+    let vtext = verdicts(read_file(d, "cases.bin")?)?
+    std.file.write(d, "hirsel.verdicts", string.as_bytes(vtext)) ?=> |_| "cannot save verdicts"
+    Ok(())
+}
+
+fn load_all(d: Dir) -> Result[List[ArchFrame], String] waits {
+    let mut all = load_frames(d, "gnu.bin")?
+    let bsd = load_frames(d, "bsd.bin")?
+    let deb = load_frames(d, "deb.bin")?
+    for f in bsd {
+        list.push(mut all, clone(f))
+    }
+    for f in deb {
+        list.push(mut all, clone(f))
+    }
+    Ok(take all)
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let Some(op) = args.get(argv, 0) else {
+        return Error("missing operation")
+    }
+    if op == "check" {
+        return check(d)
+    }
+    let dir = counted(d, argv, 1)
+    let mut units = 0u64
+    let mut digest = string.new()
+    let mut ns = 0u64
+    let lim = caps()
+
+    if op == "index" {
+        let all = load_all(d)?
+        let mut acc = 14695981039346656037u64
+        perf_ctl(d, dir, "enable\n")?
+        let begin = host.mono_ns(clock)
+        for i in 0u64 .. list.len(all) {
+            let spans = archive.ar.directory(all[i].data, lim, NAME_BYTES) ?=> |e| reason(e)
+            for s in spans {
+                if s.kind == File {
+                    let nl = list.len(s.name)
+                    acc = mix64(acc, nl)
+                    acc = mix64(acc, int.widen(s.name[0]))
+                    acc = mix64(acc, int.widen(s.name[nl - 1]))
+                    acc = mix64(acc, s.data_size)
+                    acc = mix64(acc, s.mode)
+                    acc = mix64(acc, s.uid)
+                    acc = mix64(acc, s.gid)
+                    acc = mix64(acc, s.mtime)
+                    units += 1
+                }
+            }
+        }
+        ns = host.mono_ns(clock) - begin
+        perf_ctl(d, dir, "disable\n")?
+        digest = std.sha256.hex(string.as_bytes("\(units):\(acc)"))
+    } else if op == "lookup-one" {
+        let all = load_all(d)?
+        let mut dirs: List[List[archive.ar.Span]] = list.with_capacity(list.len(all))
+        for i in 0u64 .. list.len(all) {
+            let spans = archive.ar.directory(all[i].data, lim, NAME_BYTES) ?=> |e| reason(e)
+            list.push(mut dirs, take spans)
+        }
+        let mut acc = 14695981039346656037u64
+        perf_ctl(d, dir, "enable\n")?
+        let begin = host.mono_ns(clock)
+        for i in 0u64 .. list.len(all) {
+            let Some(span) = archive.ar.find_member(dirs[i], all[i].target) else {
+                return Error("lookup target not found")
+            }
+            let body = archive.ar.member_data(all[i].data, span) ?=> |e| reason(e)
+            let sz = list.len(body)
+            let mut bsum = 0u64
+            for j in 0u64 .. sz {
+                bsum += int.widen(body[j])
+            }
+            acc = mix64(acc, sz)
+            if sz > 0 {
+                acc = mix64(acc, int.widen(body[0]))
+                acc = mix64(acc, int.widen(body[sz / 2]))
+                acc = mix64(acc, int.widen(body[sz - 1]))
+            }
+            acc = mix64(acc, bsum)
+            units += 1
+        }
+        ns = host.mono_ns(clock) - begin
+        perf_ctl(d, dir, "disable\n")?
+        digest = std.sha256.hex(string.as_bytes("\(units):\(acc)"))
+    } else if op == "lookup-all" {
+        let gnu = load_frames(d, "gnu.bin")?
+        let raw = view gnu[0].data
+        let spans = archive.ar.directory(raw, lim, NAME_BYTES) ?=> |e| reason(e)
+        let mut queries: List[Bytes] = list.with_capacity(list.len(spans))
+        for s in spans {
+            if s.kind == File {
+                list.push(mut queries, clone(s.name))
+            }
+        }
+        let mut acc = 14695981039346656037u64
+        perf_ctl(d, dir, "enable\n")?
+        let begin = host.mono_ns(clock)
+        for i in 0u64 .. list.len(queries) {
+            let Some(span) = archive.ar.find_member(spans, queries[i]) else {
+                return Error("lookup-all target missing")
+            }
+            let body = archive.ar.member_data(raw, span) ?=> |e| reason(e)
+            let sz = list.len(body)
+            acc = mix64(acc, sz)
+            if sz > 0 {
+                acc = mix64(acc, int.widen(body[0]))
+                acc = mix64(acc, int.widen(body[sz - 1]))
+            }
+            units += 1
+        }
+        ns = host.mono_ns(clock) - begin
+        perf_ctl(d, dir, "disable\n")?
+        digest = std.sha256.hex(string.as_bytes("\(units):\(acc)"))
+    } else if op == "extract" {
+        let all = load_all(d)?
+        let mut acc = 14695981039346656037u64
+        perf_ctl(d, dir, "enable\n")?
+        let begin = host.mono_ns(clock)
+        for i in 0u64 .. list.len(all) {
+            let members = archive.ar.read(all[i].data, lim) ?=> |e| reason(e)
+            for m in members {
+                let sz = list.len(m.body)
+                acc = mix64(acc, list.len(m.name))
+                acc = mix64(acc, int.widen(m.name[0]))
+                acc = mix64(acc, sz)
+                acc = mix64(acc, m.mode)
+                acc = mix64(acc, m.uid)
+                acc = mix64(acc, m.gid)
+                acc = mix64(acc, m.mtime)
+                if sz > 0 {
+                    acc = mix64(acc, int.widen(m.body[0]))
+                    acc = mix64(acc, int.widen(m.body[sz - 1]))
+                }
+                units += 1
+            }
+        }
+        ns = host.mono_ns(clock) - begin
+        perf_ctl(d, dir, "disable\n")?
+        digest = std.sha256.hex(string.as_bytes("\(units):\(acc)"))
+    } else if op == "write-gnu" || op == "write-bsd" {
+        let gnu_mode = op == "write-gnu"
+        let frames = load_frames(
+            d,
+            if gnu_mode {
+                "gnu.bin"
+            } else {
+                "bsd.bin"
+            },
+        )?
+        let mut tables: List[List[archive.ar.Member]] = list.with_capacity(list.len(frames))
+        for i in 0u64 .. list.len(frames) {
+            let members = archive.ar.read(frames[i].data, lim) ?=> |e| reason(e)
+            units += list.len(members)
+            list.push(mut tables, take members)
+        }
+        let mut outs: List[Bytes] = list.with_capacity(list.len(tables))
+        let fmt: archive.ar.Format = if gnu_mode {
+            Gnu
+        } else {
+            Bsd
+        }
+        perf_ctl(d, dir, "enable\n")?
+        let begin = host.mono_ns(clock)
+        for i in 0u64 .. list.len(tables) {
+            let wire = archive.ar.write(tables[i], fmt, lim) ?=> |e| reason(e)
+            list.push(mut outs, take wire)
+        }
+        ns = host.mono_ns(clock) - begin
+        perf_ctl(d, dir, "disable\n")?
+        let mut manifest: Bytes = []
+        for i in 0u64 .. list.len(outs) {
+            append_read_manifest(i, outs[i], mut manifest)?
+        }
+        digest = std.sha256.hex(manifest)
+    } else {
+        return Error("unknown operation")
+    }
+
+    stdout.write(
+        out, "{\"op\":\"\(op)\",\"units\":\(units),\"digest\":\"\(digest)\",\"kernel_ns\":\(ns)}\n",
+    )
+        ?=> |_| "cannot write output"
+    Ok(())
+}
