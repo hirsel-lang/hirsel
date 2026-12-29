@@ -83,6 +83,30 @@ one call and its result. Translation includes validation, allocation,
 initialization, code generation, export lookup and releasing previous
 instances. No guest instructions execute in that window.
 
+## Translation buffers
+
+The code section owns one assembler and one set of local types, operand
+types and control blocks. The translator clears the validation buffers
+between function bodies and seeds each local table from its signature.
+Initial capacities for instructions, operations and literals use the first
+8 KiB of the code section as a size estimate. Larger inputs grow the
+buffers as needed.
+
+For 256 translations of `raster.wasm`, the median fell from 2.530 ms to
+2.462 ms. The candidate was faster in all 11 pairs. The median within-pair
+ratios were **0.9767× time**, **1.0037× instructions** and **0.9847× cycles**.
+In a separate `hirsel prof exec --mem=exact --no-cpu` capture over 16
+translations, allocations fell from 711 to 519 and peak live storage grew
+from 276,352 to 281,440 bytes.
+
+The measurement used release kit `243a7f4e4a1d`, x86-64-v3 and one quiet
+Core i9-13900 P-core with ASLR disabled. Each round ran the baseline,
+four variants and both wasm3 builds. After one warmup, the 11 samples
+gave peer medians of 11.298 ms for Clang and 12.703 ms for GCC. All 84
+runs had full P-core coverage, `cpu_atom` reported `<not counted>`, and
+the input, result, memory, globals and work units agreed. All eight
+execution rows also matched both peers and the counted translation.
+
 ## Native peer
 
 [wasm3](https://github.com/wasm3/wasm3/tree/28ecb9af6d2040e474a70f7cb7f43666740141fb)
