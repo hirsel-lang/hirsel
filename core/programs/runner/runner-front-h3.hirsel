@@ -127,12 +127,13 @@ fn h3_charge(limits: EdgeH3Limits, recv_backing: u64) -> Option[u64] {
     let stop_task = charge.task(bytes[()], H3_STOP_WATCH_BYTES)?
     let change_task = charge.task(bytes[()], H3_CHANGE_WATCH_BYTES)?
     let inbox_bytes = charge.channel(bytes[H3FrontInbox], limits.inbox_cap)?
+    let lookups = charge.seq(bytes[Option[H3Lookup]], limits.inbox_cap)?
     // One lane for each open stream and as many for streams of closed connections.
     let lanes = int.checked_mul(2u64, h3_stream_slots(limits))?
     let waiting = front_lanes_charge(lanes, int.checked_mul(FRONT_WAITING_PER_LEG, lanes)?)?
     let base = 6291456u64
     let mut total = base
-    for term in [conn_total, io_task, stop_task, change_task, inbox_bytes, waiting] {
+    for term in [conn_total, io_task, stop_task, change_task, inbox_bytes, lookups, waiting] {
         total = int.checked_add(total, term)?
     }
     Some(total)
@@ -421,6 +422,13 @@ type H3SyncFault {
     retry_at: u64,
 }
 
+type H3Lookup {
+    cid: u32,
+    sid: u64,
+    serial: u64,
+    order: DirectoryOrder,
+}
+
 type H3FrontMachine {
     edge: Edge,
     routing: Option[FrontRouting],
@@ -441,6 +449,8 @@ type H3FrontMachine {
     unreported: Option[List[EdgeRowRefused]],
     next_serial: u64,
     inbox: Sender[H3FrontInbox],
+    lookups: Deque[H3Lookup],
+    lookup_retry: u64,
     send_buf: Bytes,
     send_packets: List[UdpTx],
     outputs: List[quic.Output],
@@ -1008,6 +1018,71 @@ fn h3_new_stream(
     )
 }
 
+// A single QUIC receive can open more streams than the directory can accept in one turn.
+fn h3_submit_lookup(
+    mut m: H3FrontMachine,
+    cid: u32,
+    sid: u64,
+    serial: u64,
+    take order: DirectoryOrder,
+) -> bool {
+    let Some(route) = view m.routing else {
+        return false
+    }
+    let pending = if deque.is_empty(m.lookups) {
+        match channel.try_send(route.orders, take order) {
+            Ok(()) => return true,
+            Error(Closed(_)) => return false,
+            Error(Full(take back)) => take back,
+        }
+    } else {
+        take order
+    }
+    if deque.len(m.lookups) == deque.capacity(m.lookups) {
+        return false
+    }
+    deque.push_back(mut m.lookups, H3Lookup(cid, sid, serial, order: take pending))
+    if m.lookup_retry == FRONT_NEVER_NS {
+        m.lookup_retry = int.saturating_add(host.mono_ns(m.clock), FRONT_RETRY_BACKOFF_NS)
+    }
+    true
+}
+
+fn h3_resolving(conn: H3Conn, sid: u64, serial: u64) -> bool {
+    if let Some(s) = map.get(conn.streams, sid) {
+        if let H3StreamResolving(pending) = view s.state {
+            return pending.serial == serial
+        }
+    }
+    false
+}
+
+fn h3_retry_lookups(mut m: H3FrontMachine, now: u64) waits {
+    m.lookup_retry = FRONT_NEVER_NS
+    while let Some(H3Lookup(cid, sid, serial, order: take order)) = deque.pop_front(mut m.lookups) {
+        let Some(conn) = map.get(m.conns, cid) else {
+            continue
+        }
+        if !h3_resolving(conn, sid, serial) {
+            continue
+        }
+        let Some(route) = view m.routing else {
+            continue
+        }
+        match channel.try_send(route.orders, take order) {
+            Ok(()) => (),
+            Error(Full(take back)) => {
+                deque.push_front(mut m.lookups, H3Lookup(cid, sid, serial, order: take back))
+                m.lookup_retry = int.saturating_add(now, FRONT_RETRY_BACKOFF_NS)
+                return
+            },
+            Error(Closed(_)) => {
+                let _ = h3_on_command(mut m, H3PlaceFound(serial, cid, sid, 0u64, PlaceBusy))
+            },
+        }
+    }
+}
+
 fn h3_start_resolving(
     mut m: H3FrontMachine,
     mut conn: H3Conn,
@@ -1063,7 +1138,7 @@ fn h3_start_resolving(
     m.next_field_deadline = order.min(m.next_field_deadline, at)
     if let Some(take quota) = take claim {
         let reply = PlaceReplyH3(serial, conn.id, sid, 0u64, channel.sender(m.inbox))
-        if !edge_request_slot(m.routing, take quota, take reply) {
+        if !h3_submit_lookup(mut m, conn.id, sid, serial, AdmitEdge(take quota, take reply)) {
             h3_send_leg_answer(mut conn, mut m.ep, sid, MuxLegBusy)
         }
         return
@@ -1123,7 +1198,8 @@ fn h3_dispatch(
                     route.origin,
                     channel.sender(m.inbox),
                 )
-                if request_place(route, take key, take reply) {
+                let order = ResolvePlace(take key, None, take reply)
+                if h3_submit_lookup(mut m, conn.id, sid, serial, take order) {
                     map.insert(mut conn.streams, sid, take s)
                     return
                 }
@@ -1800,15 +1876,7 @@ fn h3_on_command(mut m: H3FrontMachine, take cmd: H3FrontInbox) -> bool waits {
                 h3_keep_conn(mut m, take conn)
                 return true
             }
-            let current = match map.get(conn.streams, sid) {
-                Some(s) => if let H3StreamResolving(pending) = view s.state {
-                    pending.serial == serial
-                } else {
-                    false
-                },
-                None => false,
-            }
-            if !current {
+            if !h3_resolving(conn, sid, serial) {
                 h3_keep_conn(mut m, take conn)
                 return true
             }
@@ -2020,6 +2088,9 @@ fn h3_on_time(mut m: H3FrontMachine) -> bool waits {
     if now >= m.next_field_deadline {
         h3_expire_fields(mut m, now)
     }
+    if now >= m.lookup_retry {
+        h3_retry_lookups(mut m, now)
+    }
     let mut raw: List[quic.Event] = list.new()
     h3_expire_early(mut m, now)
     quic.timeout(mut m.ep, mut raw, now)
@@ -2204,6 +2275,8 @@ fn h3_front_machine(
         unreported: None,
         next_serial: 0u64,
         inbox: channel.sender(inbox),
+        lookups: deque.with_capacity(limits.inbox_cap),
+        lookup_retry: FRONT_NEVER_NS,
         send_buf: list.with_capacity(H3_DRIVE_BATCH * int.widen(limits.max_mtu)),
         send_packets: list.with_capacity(H3_DRIVE_BATCH),
         outputs: list.with_capacity(H3_DRIVE_BATCH + 1u64),

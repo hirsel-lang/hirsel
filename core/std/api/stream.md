@@ -37,8 +37,11 @@ event, ends the stream without the terminating chunk. For streams without an
 explicit length, the lease begins at the first response byte and covers the
 whole stream. An idle lease can end cleanly after heartbeats. If the lease
 cuts off queued or in-flight data, the connection closes without a terminating
-chunk. Stop, read failure, excess input, expiry and revocation also leave the
-body incomplete. A stop or expiry observed before the commit notification
+chunk. Stop, read failure and excess input also leave the body incomplete.
+Expiry and revocation abort ordinary streams. A managed SSE owner can send
+its final expiry event with `managed_expired`. The writer reports `EndSent`
+only after writing that event and, for chunked HTTP/1.1, the terminating
+chunk under the same deadline. A stop or expiry observed before the commit notification
 prevents the producer from starting.
 
 While a guarded head or chunk is stalled, the writer checks the guard

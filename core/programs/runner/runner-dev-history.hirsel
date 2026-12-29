@@ -178,7 +178,7 @@ type HistoryControl {
     room: u64,
 }
 
-type HistoryTransition: send = HistoryOpened(HistoryRequest, u64) | HistoryClosed(HistoryRequest)
+type HistoryTransition: send = HistoryOpened(HistoryRequest, u64) | HistoryClosed
 
 fn history_room(value: u64) -> u64 {
     match (bound bytes value {}) {
@@ -191,10 +191,14 @@ fn history_exchange_request(
     mut control: HistoryControl,
     head: Sender[HeadInput],
     asker: DeskAsker,
-    request: HistoryRequest,
+    body: Bytes,
 ) -> (HistoryResponse, Option[HistoryTransition]) waits {
     if let DeskCaller(_) = asker {
         return (history_refused(HistoryDenied), None)
+    }
+    let codec: std.codec.Codec[HistoryRequest] = std.codec.of()
+    let Ok(request) = std.codec.decode(codec, body) else {
+        return (history_refused(HistoryBadRequest), None)
     }
     let open_budget = if let HistoryOpenOp(budget) = request.op {
         Some(budget)
@@ -254,7 +258,7 @@ fn history_exchange_request(
             if let HistoryCloseOp = request.op {
                 if reply.open == request.open && reply.status == HistoryOk {
                     control.room = 0
-                    return (take reply, Some(HistoryClosed(clone(transition_request))))
+                    return (take reply, Some(HistoryClosed))
                 }
             }
             (take reply, None)
@@ -269,11 +273,7 @@ fn history_exchange(
     asker: DeskAsker,
     body: Bytes,
 ) -> HistoryResponse waits {
-    let codec: std.codec.Codec[HistoryRequest] = std.codec.of()
-    let Ok(take request) = std.codec.decode(codec, body) else {
-        return history_refused(HistoryBadRequest)
-    }
-    let (take reply, _) = history_exchange_request(mut control, head, asker, request)
+    let (take reply, _) = history_exchange_request(mut control, head, asker, body)
     take reply
 }
 
@@ -322,6 +322,40 @@ fn history_open_life(
     }
 }
 
+fn history_exchange_life(
+    mut control: HistoryControl,
+    head: Sender[HeadInput],
+    life: Sender[LifeEvent],
+    asker: DeskAsker,
+    body: Bytes,
+) -> HistoryResponse waits {
+    let (take reply, transition) = history_exchange_request(mut control, head, asker, body)
+    match take transition {
+        None => (),
+        Some(HistoryOpened(request, room)) => {
+            if !history_open_life(head, life, request, room) {
+                history_head_close(head, request)
+                control.room = 0
+                let _ = history_query_connect(head, 0, 0)
+                return history_refused(HistoryUnavailable)
+            }
+        },
+        Some(HistoryClosed) => {
+            let Ok(take next) = history_query_connect(head, 0, 0) else {
+                return history_refused(HistoryUnavailable)
+            }
+            let (done, ready): (Sender[bool], Receiver[bool]) = channel.new(1u64)
+            if let Error(_) = channel.send(life, HistoryOpen(0, 0, take next, take done)) {
+                return history_refused(HistoryUnavailable)
+            }
+            if let Ok(true) = channel.receive(ready) {} else {
+                return history_refused(HistoryUnavailable)
+            }
+        },
+    }
+    take reply
+}
+
 fn host_history(
     mut control: HistoryControl,
     head: Sender[HeadInput],
@@ -331,61 +365,12 @@ fn host_history(
     asker: DeskAsker,
     body: Bytes,
 ) -> HostReply waits {
-    let mut reply = if option.is_some(lifecycle_origin(clock)) {
+    let reply = if option.is_some(lifecycle_origin(clock)) {
         if ask <= control.last {
             history_refused(HistoryConflict)
         } else {
             control.last = ask
-            let codec: std.codec.Codec[HistoryRequest] = std.codec.of()
-            match std.codec.decode(codec, body) {
-                Error(_) => history_refused(HistoryBadRequest),
-                Ok(take request) => {
-                    let (
-                        take exchanged,
-                        transition,
-                    ) = history_exchange_request(mut control, head, asker, request)
-                    let mut answer = take exchanged
-                    if let Some(take change) = transition {
-                        match take change {
-                            HistoryOpened(request, room) => {
-                                if !history_open_life(head, life, request, room) {
-                                    history_head_close(head, request)
-                                    control.room = 0
-                                    answer = history_refused(HistoryUnavailable)
-                                }
-                            },
-                            HistoryClosed(request) => {
-                                control.room = 0
-                                let markers = history_query_connect(head, 0, 0)
-                                match take markers {
-                                    Error(_) => {
-                                        answer = history_refused(HistoryUnavailable)
-                                    },
-                                    Ok(take next) => {
-                                        let (
-                                            done,
-                                            ready,
-                                        ): (Sender[bool], Receiver[bool]) = channel.new(1u64)
-                                        if let Error(
-                                            _,
-                                        ) = channel.send(
-                                            life,
-                                            HistoryOpen(0, 0, take next, take done),
-                                        ) {
-                                            answer = history_refused(HistoryUnavailable)
-                                        } else if let Ok(true) = channel.receive(ready) {
-                                            ()
-                                        } else {
-                                            answer = history_refused(HistoryUnavailable)
-                                        }
-                                    },
-                                }
-                            },
-                        }
-                    }
-                    answer
-                },
-            }
+            history_exchange_life(mut control, head, life, asker, body)
         }
     } else {
         history_refused(HistoryDenied)
