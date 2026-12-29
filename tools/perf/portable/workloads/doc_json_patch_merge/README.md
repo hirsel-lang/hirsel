@@ -2,7 +2,7 @@
 
 Pure-Hirsel RFC 6902 JSON Patch (`doc.patched`) and RFC 7396 JSON Merge Patch
 (`doc.merged`) from
-[`hirsel-lang/doc`](https://github.com/hirsel-lang/doc/tree/51edb838086c2fcce7a1977f6059e58c927a7c3c)
+[`hirsel-lang/doc`](https://github.com/hirsel-lang/doc/tree/b5d38b074c234a25025f8a7d8046508bf352fe43)
 (`patch.hirsel`, `edit.hirsel`, `edit-remap.hirsel`, `hirsel.ai/doc@1` v1.0.5)
 against
 [`idubrov/json-patch`](https://github.com/idubrov/json-patch/tree/ca51de425bb3cedcc6f56ab06dd14ddd51c00702)
@@ -22,8 +22,8 @@ and RFC 7396 merge-patch objects plus 256 atomic-failure patch sequences
    indices.
 2. Recursive RFC 7396 merge-patch trees mixing deep key replacement, nested
    object insertion, and `null`-driven member deletion.
-3. Wide-object sparse updates stressing overlay member lookup (`member_index`,
-   `expand`, `publish_members`).
+3. Wide-object sparse updates stressing member lookup and the copying of
+   untouched members (`find_slot`, `open_slot`, `emit_node`).
 4. 256 atomic-failure RFC 6902 patch sequences (failing `test` op, missing
    parent pointer, out-of-bounds array index, move-into-descendant) verifying
    error refusal with unchanged base state.
@@ -51,29 +51,37 @@ Each row preloads parsed base documents (`Doc` / `serde_json::Value`) and
 pre-parsed patch/merge inputs before the timer, excludes JSON text parsing,
 corpus generation, canonicalization oracle hashing, and process startup, and
 emits the canonical post-patch SHA-256 digest, unit count, and kernel
-nanoseconds. The release binary and the evidence twin (`--prof-markers
---emit-evidence --json`) reproduced byte-for-byte on `bazelbox-03`, SHA-256
-`5a726a18aebd1c710af846eec142127354bedc03fdebbe8ee8a59e3f6e19a85a`.
+nanoseconds. The release binary built byte for byte the same on `bazelbox-03`
+and `bazelbox-05`, SHA-256
+`1f9e632f36a9aeff7fe0520f9730f59b49b5ec1203943b22215731e967597ef7`.
 
 ## Measured ratios and mining
 
-Measurements were collected on 2026-12-29 on `bazelbox-03`, an Intel 13th Gen
-Core i9-13900. Both engines were pinned to P-core `0` with matching `x86-64-v3`
-ISA, governor raised from `powersave` to `performance` and restored via an
-`EXIT` trap. The shared kit was `243a7f4e4a1d802670a5996f8b933bb875595ead`,
-`rustc 1.99.0 (b940084d7 2026-09-28)`, and every counter row reported `100.00%`
-on `cpu_core` with `cpu_atom` `<not counted>`. Ratios below are medians of pairs
-1 through 5, with Hirsel divided by `json-patch`.
+Measurements were collected on 2026-12-29 on `bazelbox-05`, an Intel 13th Gen
+Core i9-13900. Both engines were pinned to P-core `6` with matching `x86-64-v3`
+ISA. The box was in shared use and its governor was left as it was, so read the
+kernel times as rough. The shared kit was
+`243a7f4e4a1d802670a5996f8b933bb875595ead`, and every counter row reported
+`100.00%` on `cpu_core` with `cpu_atom` `<not counted>`. Ratios below are medians
+of pairs 1 through 5, with Hirsel divided by `json-patch`.
 
 | Row | Units | H/Peer instructions | H/Peer cycles | H/Peer branch misses | H/Peer kernel ns |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `patched` | 4,096 | 20.698x | 14.299x | 7.717x | 14.159x |
-| `merged` | 4,096 | 18.205x | 9.381x | 10.965x | 9.672x |
+| `patched` | 4,096 | 1.899x | 1.691x | 1.935x | 1.716x |
+| `merged` | 4,096 | 3.729x | 2.422x | 3.281x | 2.710x |
 
-`hirsel prof exec --pmu instructions` on the evidence twin plus paired
-disassembly isolated two new compiler veins (both with `defect_probes.hirsel`
+At revision `51edb838086c2fcce7a1977f6059e58c927a7c3c` these rows read 20.698x
+and 18.205x in instructions, and 14.299x and 9.381x in cycles. That revision
+copied every container on an operation's path and searched its names in turn.
+A draft now edits the containers it has opened in place, compares names by their
+first eight bytes, and writes the result once.
+
+`hirsel prof exec --pmu instructions` on the older revision, with paired
+disassembly, isolated two new compiler veins (both with `defect_probes.hirsel`
 probes and P-core baselines on `bazelbox-03`) and extended three existing open
-veins:
+veins. The functions named here are that revision's. Of them only `contents`
+remains in the edit path. The reduced repros do not depend on
+this package:
 
 - **New vein `x64-list-clone-element-calls`** (4.149x insns / 3.442x cycles):
   `{copy:List[String]}` (hot in `hirsel.ai/doc@1/doc/expand:121`) pre-allocates
@@ -95,7 +103,7 @@ veins:
 ## Package
 
 `package/doc.hpkg` is `hirsel.ai/doc@1` v1.0.5 packed from
-`hirsel-lang/doc` revision `51edb838086c2fcce7a1977f6059e58c927a7c3c`. Because it
+`hirsel-lang/doc` revision `b5d38b074c234a25025f8a7d8046508bf352fe43`. Because it
 declares `min_hirsel: "0.7.0"`, it is kept strictly in this workload's local
 `package/` directory (never in `core/vendor`), preserving the `<= 0.6.0`
 distribution floor (`--check-prepared`). `hirsel/laws.hirsel` declares the real
