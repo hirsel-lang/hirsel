@@ -1,0 +1,164 @@
+fn perf_ctl(d: Dir, dir: Option[String], command: String) -> Result[(), String] waits {
+    let Some(at) = dir else {
+        return Ok(())
+    }
+    let mut ctl = std.file.open(d, "\(at)/perf.ctl", Write) ?=> |_| "cannot open perf.ctl"
+    std.file.write_all(mut ctl, string.as_bytes(command)) ?=> |_| "cannot write perf.ctl"
+    std.file.close(take ctl) ?=> |_| "cannot close perf.ctl"
+    let mut ack = std.file.open(d, "\(at)/perf.ack", Read) ?=> |_| "cannot open perf.ack"
+    let mut got: Bytes = list.with_capacity(5)
+    while list.len(got) < 5 limit 5 {
+        let n = std.file.read_into(mut ack, mut got) ?=> |_| "cannot read perf.ack"
+        if n == 0 {
+            return Error("perf.ack closed")
+        }
+    }
+    std.file.close(take ack) ?=> |_| "cannot close perf.ack"
+    if got != b"ack\n\x00" {
+        return Error("perf did not acknowledge")
+    }
+    Ok(())
+}
+
+fn counted(d: Dir, argv: Args, at: u64) -> Option[String] waits {
+    let Some(dir) = args.get(argv, at) else {
+        return None
+    }
+    if result.is_ok(std.dir.stat(d, "\(dir)/perf.ctl")) {
+        Some(clone(dir))
+    } else {
+        None
+    }
+}
+
+fn word_at(argv: Args, at: u64) -> String {
+    match args.get(argv, at) {
+        Some(value) => clone(value),
+        None => ""
+    }
+}
+
+fn number(argv: Args, at: u64) -> Result[u64, String] {
+    let value = std.int.parse_uint(word_at(argv, at), 10) ?=> |_| "argument \(at) is not a number"
+    Ok(value)
+}
+
+fn verdict(c: Case, roots: std.x509_key.AnchorSet) -> u8 {
+    match std.x509_key.verify_chain(c.chain, roots, ServerName(clone(c.name)), c.now_ms) {
+        Ok(()) => 0,
+        Error(Expired) => 1,
+        Error(NotYetValid) => 2,
+        Error(NameMismatch) => 3,
+        Error(UnknownIssuer) => 4,
+        Error(Invalid) => 5,
+        Error(Absent) => 6,
+    }
+}
+
+fn category(code: u8) -> String {
+    match code {
+        0 => "accept",
+        1 => "expired",
+        2 => "not-yet-valid",
+        3 => "name-mismatch",
+        4 => "unknown-issuer",
+        5 => "invalid",
+        _ => "absent",
+    }
+}
+
+fn check_link(c: Case, anchors: List[Bytes]) -> bool {
+    let malformed = c.kind == "truncated" || c.kind == "noncanonical"
+    let Ok(take leaf) = pki.parse_certificate(c.chain[0]) else {
+        return malformed
+    }
+    let issuer = if list.len(c.chain) > 1 {
+        std.x509_key.read(c.chain[1])
+    } else {
+        std.x509_key.read(anchors[c.issuer])
+    }
+    let by: pki.Key = match issuer {
+        P256(take point) => P256Key(take point),
+        Ed25519(take key) => Ed25519Key(take key),
+        P384(..) | Invalid => return false,
+    }
+    let expected: pki.Verification = if c.kind == "bad-signature" {
+        WrongSignature
+    } else {
+        Verified
+    }
+    !malformed && pki.verify_certificate(leaf, by) == expected
+}
+
+fn check(c: Corpus, roots: std.x509_key.AnchorSet) -> Result[String, String] {
+    let mut lines = string.new()
+    let mut categories: Bytes = []
+    for i in 0u64 .. list.len(c.cases) {
+        let item = view c.cases[i]
+        if !check_link(item, c.anchors) {
+            return Error("PKI leaf signature or parse mismatch at \(i) \(item.kind)")
+        }
+        let name = category(verdict(item, roots))
+        string.push(mut lines, "\(i) \(item.kind) \(item.name) \(item.now_ms) \(name)\n")
+        list.append(mut categories, string.as_bytes(name))
+        list.push(mut categories, 0u8)
+    }
+    string.push(mut lines, "\(c.der) \(c.trust) \(c.config) \(std.sha256.hex(categories))\n")
+    Ok(take lines)
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let row = word_at(argv, 0)
+    let setup_start = host.mono_ns(clock)
+    let c = corpus(d)?
+    let setup_ns = host.mono_ns(clock) - setup_start
+    let roots = std.x509_key.anchors_from_der(c.anchors) ?=> |_| "invalid anchor"
+    if row == "check" {
+        stdout.write(out, check(c, roots)?) ?=> |_| "stdout"
+        return Ok(())
+    }
+    let rounds = number(argv, 1)?
+    if rounds == 0 || (row != "anchors" && row != "parse" && row != "verify") {
+        return Error("expected check or parse|anchors|verify ROUNDS")
+    }
+    let units = rounds
+        * if row == "anchors" {
+            list.len(c.anchors)
+        } else {
+            list.len(c.cases)
+        }
+    let mut results: Bytes = list.with_capacity(rounds * list.len(c.cases))
+    let dir = counted(d, argv, 2)
+    perf_ctl(d, dir, "enable\n")?
+    let start = host.mono_ns(clock)
+    for _ in 0u64 .. rounds {
+        if row == "anchors" {
+            let parsed = std.x509_key.anchors_from_der(c.anchors) ?=> |_| "anchor parse"
+            list.push(mut results, int.truncate(std.x509_key.anchor_count(parsed)))
+        } else if row == "parse" {
+            for item in c.cases {
+                let ok = result.is_ok(pki.parse_certificate(item.chain[0]))
+                list.push(
+                    mut results,
+                    if ok {
+                        1u8
+                    } else {
+                        0u8
+                    },
+                )
+            }
+        } else {
+            for item in c.cases {
+                list.push(mut results, verdict(item, roots))
+            }
+        }
+    }
+    let ns = host.mono_ns(clock) - start
+    perf_ctl(d, dir, "disable\n")?
+    let digest = std.sha256.hex(results)
+    stdout.write(
+        out, "{\"row\":\"\(row)\",\"rounds\":\(rounds),\"units\":\(units),\"chains\":\(list.len(c.cases)),\"anchors\":\(list.len(c.anchors)),\"digest\":\"\(digest)\",\"der\":\"\(c.der)\",\"trust\":\"\(c.trust)\",\"config\":\"\(c.config)\",\"setup_ns\":\(setup_ns),\"kernel_ns\":\(ns)}\n",
+    )
+        ?=> |_| "stdout"
+    Ok(())
+}
