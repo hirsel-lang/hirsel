@@ -181,39 +181,122 @@ fn fix_run_check_snapshot(
     Ok(take result)
 }
 
+// The complete splice failed. Find the first candidate that breaks formatting,
+// keeping all the edits of a candidate together, even across files.
+fn fix_format_failure(path: String, raw: Bytes, fixes: List[FixApplied]) -> Option[u64] {
+    let mut prefix: List[evaluator.request_fix.FixEdit] = []
+    let mut last: Option[u64] = None
+    for i in 0u64 .. list.len(fixes) {
+        let before = list.len(prefix)
+        for edit in fixes[i].edits {
+            if edit.module == path {
+                list.push(mut prefix, clone(edit))
+            }
+        }
+        if list.len(prefix) == before {
+            continue
+        }
+        if let Some(previous) = last {
+            let trial = evaluator.request_fix.splice_file(raw, list.slice(prefix, 0, before))
+            if option.is_none(new_common.format_source(trial)) {
+                return Some(previous)
+            }
+        }
+        last = Some(i)
+    }
+    last
+}
+
 fn fix_build_candidate_files(
     files: Map[String, Bytes],
     batch: evaluator.request_fix.Batch,
-) -> Result[
-    (Map[String, Bytes], List[(String, Option[Bytes], Bytes)], List[FixCandidateFile]),
-    String,
-] {
+) -> (Map[String, Bytes], List[pkg_resolve.Edit], List[FixCandidateFile], Option[String]) {
     let mut cand_files = clone(files)
-    let mut changed_list: List[(String, Option[Bytes], Bytes)] = list.new()
-    let mut candidates_meta: List[FixCandidateFile] = list.new()
+    let mut changed_list: List[pkg_resolve.Edit] = []
+    let mut candidates_meta: List[FixCandidateFile] = []
+    let mut unformattable: Option[String] = None
     for fpath in batch.paths {
-        let Some(orig_v) = map.get(files, fpath) else {
-            continue
-        }
-        let orig = clone(orig_v)
-        let Some(edits_v) = map.get(batch.files, fpath) else {
-            continue
-        }
-        let spliced = evaluator.request_fix.splice_file(orig, edits_v)
+        let orig = option.unwrap(map.get(files, fpath))
+        let edits = option.unwrap(map.get(batch.files, fpath))
+        let spliced = evaluator.request_fix.splice_file(orig, edits)
         let edited = if string.ends_with(fpath, ".hirsel") {
-            let Some(take formatted) = new_common.format_source(spliced) else {
-                return Error(ir.cat2("cannot format candidate for ", fpath))
+            match new_common.format_source(spliced) {
+                Some(take formatted) => take formatted,
+                None => {
+                    unformattable = Some(clone(fpath))
+                    take spliced
+                },
             }
-            take formatted
         } else {
             take spliced
         }
         let digest = pkg_archive.format_root_hex(std.sha256.hash(edited))
         list.push(mut candidates_meta, FixCandidateFile(module: clone(fpath), sha256: take digest))
-        list.push(mut changed_list, (clone(fpath), Some(take orig), clone(edited)))
+        list.push(mut changed_list, (clone(fpath), Some(clone(orig)), clone(edited)))
         map.insert(mut cand_files, clone(fpath), take edited)
     }
-    Ok((take cand_files, take changed_list, take candidates_meta))
+    (take cand_files, take changed_list, take candidates_meta, take unformattable)
+}
+
+fn fix_record_refusal(mut report: FixReport, a: FixApplied, reason: u32) {
+    list.push(
+        mut report.refused,
+        FixRefused(
+            rule: clone(a.rule),
+            module: clone(a.module),
+            start: a.start,
+            end: a.end,
+            reason: reason,
+        ),
+    )
+}
+
+fn fix_retry_without(
+    files: Map[String, Bytes],
+    mut fixes: List[FixApplied],
+    mut batch: evaluator.request_fix.Batch,
+    mut report: FixReport,
+    candidates: List[FixCandidateFile],
+    bad: Option[u64],
+    introduced: Option[evaluator.request_fix.FixIntroduced],
+) -> bool {
+    let reason = if option.is_some(introduced) {
+        dep_edit_core.FIX_REASON_INTRODUCED
+    } else {
+        dep_edit_core.FIX_REASON_INCONCLUSIVE
+    }
+    if let Some(i) = bad && list.len(fixes) > 1 {
+        let mut remaining: List[FixApplied] = []
+        let mut rebuilt = evaluator.request_fix.batch()
+        for j in 0u64 .. list.len(fixes) {
+            if j == i {
+                continue
+            }
+            if let Error(_) = evaluator.request_fix.accept(mut rebuilt, files, fixes[j].edits) {
+                break
+            }
+            list.push(mut remaining, clone(fixes[j]))
+        }
+        if list.len(remaining) + 1 == list.len(fixes) {
+            fix_record_refusal(mut report, fixes[i], reason)
+            fixes = take remaining
+            batch = take rebuilt
+            return true
+        }
+    }
+    for a in fixes {
+        fix_record_refusal(mut report, a, reason)
+    }
+    report
+        .rejected = Some(FixRejected(
+        round: report.rounds + 1,
+        reason: reason,
+        introduced: clone(introduced),
+        fixes: clone(fixes),
+        candidates: clone(candidates),
+    ))
+    report.converged = false
+    false
 }
 
 fn fix_check_member(
@@ -412,7 +495,10 @@ fn fix_push_diags_json(mut out: String, diags: List[check.FixDiagnostic]) {
             string.push_char(mut out, ',')
         }
         let dg = view diags[i]
-        string.push(mut out, "{\"severity\":\"error\",\"rule\":")
+        string.push(
+            mut out,
+            "{\"severity\":\"error\",\"kind\":\"refusal\",\"code\":\"check_refused\",\"rule\":",
+        )
         std.json.push_quoted(mut out, dg.rule)
         string.push(mut out, ",\"message\":")
         std.json.push_quoted(mut out, dg.message)
@@ -453,6 +539,60 @@ fn fix_format_diags_err(diags: List[check.FixDiagnostic]) -> String {
         }
     }
     take err
+}
+
+fn fix_json(dry_run: bool, current: check.FixCheckResult, report: FixReport) -> render.Output {
+    let contract = if dry_run {
+        "plan"
+    } else {
+        "execute"
+    }
+    let effect = if !dry_run && report.rounds > 0 {
+        "committed"
+    } else {
+        "none"
+    }
+    let accepted = if current.accepted {
+        "true"
+    } else {
+        "false"
+    }
+    let mut body = "{\"check\":{\"accepted\":\(accepted)},\"fix\":"
+    fix_push_report_json(mut body, report)
+    string.push_char(mut body, '}')
+    if current.accepted {
+        let kind = if dry_run {
+            "Planned"
+        } else {
+            "Fixed"
+        }
+        return render.finished("fix", contract, kind, effect, body, [], "[]")
+    }
+    let message = if list.is_empty(current.diagnostics) {
+        "package check failed"
+    } else {
+        clone(current.diagnostics[0].message)
+    }
+    let mut refusal = render.refusal_envelope(
+        "fix",
+        contract,
+        Class(Negative()),
+        "check_refused",
+        Refusal(),
+        message,
+        None,
+    )
+    refusal.effect = take effect
+    refusal.result = take body
+    if list.is_empty(current.diagnostics) {
+        return render.refused(refusal)
+    }
+    let kind = render.outcome_kind(refusal.exit, refusal.effect)
+    let (_, take error) = render.refusal_members(refusal)
+    let mut out = "{\"v\":2,\"command\":\"fix\",\"contract\":\"\(contract)\",\"exit\":1,\"exit_class\":\"negative\",\"outcome\":{\"kind\":\"\(kind)\",\"effect\":\"\(refusal.effect)\"},\"result\":\(refusal.result),\"diagnostics\":"
+    fix_push_diags_json(mut out, current.diagnostics)
+    string.push(mut out, ",\"error\":\(error),\"next\":[]}\n")
+    render.Output(status: 1, out: take out, err: "")
 }
 
 /// A refused request keeps the exit of its cause.
@@ -510,16 +650,20 @@ pub fn serve_fix(
         } else if dep_opt_has(names, "--libraries") {
             given_root = clone(opt.value)
         } else if dep_opt_has(names, "--fixture") {
-            if let Some(v) = view opt.value {
-                let name = match string.split_once(v, "=") {
-                    Some((n, _)) => clone(n),
-                    None => clone(v),
-                }
-                bad_fixture = bad_fixture
-                    || !check.valid_fixture_name(name)
-                    || list.contains(fixtures, name)
-                list.push(mut fixtures, take name)
+            let Some(v) = view opt.value else {
+                bad_fixture = true
+                continue
             }
+            let Some((raw_name, raw_dir)) = string.split_once(v, "=") else {
+                bad_fixture = true
+                continue
+            }
+            let name = clone(raw_name)
+            bad_fixture = bad_fixture
+                || !check.valid_fixture_name(name)
+                || string.is_empty(raw_dir)
+                || list.contains(fixtures, name)
+            list.push(mut fixtures, take name)
         }
     }
     let max_rounds = match dep_edit_core.fix_max_rounds(commands, request) {
@@ -752,160 +896,74 @@ pub fn serve_fix(
         // Probe the candidate files before writing anything to disk. If one
         // candidate introduces a diagnostic, isolate and skip that candidate,
         // then recheck the remaining edits instead of discarding the round.
-        let mut accepted_round = take round_applied
-        let mut accepted_batch = take batch
         let mut cand_files: Map[String, Bytes] = map.new()
-        let mut changed_list: List[pkg_resolve.Edit] = list.new()
-        let mut candidates_meta: List[FixCandidateFile] = list.new()
-        let mut next_check: check.FixCheckResult = clone(current)
-        let mut round_failed = false
+        let mut changed_list: List[pkg_resolve.Edit] = []
+        let mut candidates_meta: List[FixCandidateFile] = []
+        let mut next_check = clone(current)
         loop {
             let (
                 take planned_files,
                 take planned_changes,
                 take planned_meta,
-            ) = match fix_build_candidate_files(files, clone(accepted_batch)) {
-                Ok(take plan) => take plan,
-                Error(
-                    take why,
-                ) => return dep_edit_core.fix_error_output(cmd_name, dry_run, json, why),
-            }
-            cand_files = take planned_files
-            changed_list = take planned_changes
-            candidates_meta = take planned_meta
-            let checked = match fix_run_check_snapshot(
+                take unformattable,
+            ) = fix_build_candidate_files(files, batch)
+            let mut bad: Option[u64] = None
+            let mut introduced: Option[evaluator.request_fix.FixIntroduced] = None
+            if let Some(path) = view unformattable {
+                if let Some(raw) = map.get(files, path) {
+                    bad = fix_format_failure(path, raw, round_applied)
+                }
+            } else if let Ok(
+                take checked,
+            ) = fix_run_check_snapshot(
                 site.root,
                 std_bytes,
                 ws,
                 targets,
                 libraries,
-                clone(cand_files),
+                planned_files,
                 fixtures,
             ) {
-                Ok(take res) => take res,
-                Error(_) => {
-                    for a in clone(accepted_round) {
-                        list.push(
-                            mut report.refused,
-                            FixRefused(
-                                rule: clone(a.rule),
-                                module: clone(a.module),
-                                start: a.start,
-                                end: a.end,
-                                reason: dep_edit_core.FIX_REASON_INCONCLUSIVE,
-                            ),
-                        )
-                    }
-                    report
-                        .rejected = Some(FixRejected(
-                        round: next_round,
-                        reason: dep_edit_core.FIX_REASON_INCONCLUSIVE,
-                        introduced: None,
-                        fixes: clone(accepted_round),
-                        candidates: clone(candidates_meta),
-                    ))
-                    report.converged = false
-                    round_failed = true
+                let Some(
+                    take intro,
+                ) = evaluator.request_fix.first_introduced(
+                    issues(current.diagnostics),
+                    issues(checked.diagnostics),
+                    batch.edits,
+                ) else {
+                    cand_files = take planned_files
+                    changed_list = take planned_changes
+                    candidates_meta = take planned_meta
+                    next_check = take checked
                     break
-                },
-            }
-            if let Some(
-                take intro,
-            ) = evaluator.request_fix.first_introduced(
-                issues(clone(current.diagnostics)),
-                issues(clone(checked.diagnostics)),
-                clone(accepted_batch.edits),
-            ) {
-                let mut bad: Option[u64] = None
-                for i in 0u64 .. list.len(accepted_round) {
+                }
+                for i in 0u64 .. list.len(round_applied) {
                     if evaluator.request_fix.introduced_touches_candidate(
-                        clone(intro),
-                        clone(accepted_round[i].edits),
-                        clone(accepted_batch.edits),
+                        intro,
+                        round_applied[i].edits,
+                        batch.edits,
                     ) {
                         bad = Some(i)
                         break
                     }
                 }
-                if let Some(i) = bad {
-                    let rejected = view accepted_round[i]
-                    list.push(
-                        mut report.refused,
-                        FixRefused(
-                            rule: clone(rejected.rule),
-                            module: clone(rejected.module),
-                            start: rejected.start,
-                            end: rejected.end,
-                            reason: dep_edit_core.FIX_REASON_INTRODUCED,
-                        ),
-                    )
-                    let mut remaining: List[FixApplied] = list.new()
-                    let mut rebuilt = evaluator.request_fix.batch()
-                    let mut rebuild_ok = true
-                    for j in 0u64 .. list.len(accepted_round) {
-                        if j == i {
-                            continue
-                        }
-                        let keep = view accepted_round[j]
-                        if let Error(
-                            _,
-                        ) = evaluator.request_fix.accept(mut rebuilt, files, clone(keep.edits)) {
-                            rebuild_ok = false
-                            break
-                        }
-                        list.push(mut remaining, clone(keep))
-                    }
-                    if rebuild_ok {
-                        if list.is_empty(remaining) {
-                            report
-                                .rejected = Some(FixRejected(
-                                round: next_round,
-                                reason: dep_edit_core.FIX_REASON_INTRODUCED,
-                                introduced: Some(clone(intro)),
-                                fixes: clone(accepted_round),
-                                candidates: clone(candidates_meta),
-                            ))
-                            report.converged = false
-                            round_failed = true
-                            break
-                        }
-                        accepted_round = take remaining
-                        accepted_batch = take rebuilt
-                        continue
-                    }
-                }
-                for a in clone(accepted_round) {
-                    list.push(
-                        mut report.refused,
-                        FixRefused(
-                            rule: clone(a.rule),
-                            module: clone(a.module),
-                            start: a.start,
-                            end: a.end,
-                            reason: dep_edit_core.FIX_REASON_INTRODUCED,
-                        ),
-                    )
-                }
-                report
-                    .rejected = Some(FixRejected(
-                    round: next_round,
-                    reason: dep_edit_core.FIX_REASON_INTRODUCED,
-                    introduced: Some(take intro),
-                    fixes: clone(accepted_round),
-                    candidates: clone(candidates_meta),
-                ))
-                report.converged = false
-                round_failed = true
+                introduced = Some(take intro)
+            }
+            if !fix_retry_without(
+                files,
+                mut round_applied,
+                mut batch,
+                mut report,
+                planned_meta,
+                bad,
+                introduced,
+            ) {
                 break
             }
-            next_check = take checked
+        }
+        if option.is_some(report.rejected) {
             break
         }
-        if round_failed {
-            break
-        }
-        round_applied = take accepted_round
-        batch = take accepted_batch
 
         // Publish to disk if not --dry-run.
         if !dry_run {
@@ -924,16 +982,7 @@ pub fn serve_fix(
                 Ok(true) => {},
                 Ok(false) => {
                     for a in round_applied {
-                        list.push(
-                            mut report.refused,
-                            FixRefused(
-                                rule: clone(a.rule),
-                                module: clone(a.module),
-                                start: a.start,
-                                end: a.end,
-                                reason: dep_edit_core.FIX_REASON_STALE,
-                            ),
-                        )
+                        fix_record_refusal(mut report, a, dep_edit_core.FIX_REASON_STALE)
                     }
                     report
                         .rejected = Some(FixRejected(
@@ -976,56 +1025,7 @@ pub fn serve_fix(
 
     let accepted = current.accepted
     if json {
-        let contract = if dry_run {
-            "plan"
-        } else {
-            "execute"
-        }
-        let exit_code: u8 = if accepted {
-            0u8
-        } else {
-            1u8
-        }
-        let exit_class = if accepted {
-            "ok"
-        } else {
-            "negative"
-        }
-        let outcome_kind = if dry_run {
-            "Planned"
-        } else if accepted {
-            "Fixed"
-        } else {
-            "Refused"
-        }
-        let outcome_effect = if dry_run || report.rounds == 0 {
-            "none"
-        } else {
-            "local"
-        }
-        let mut out = string.from("{\"v\":2,\"command\":\"fix\",\"contract\":")
-        std.json.push_quoted(mut out, contract)
-        string.push(mut out, ",\"exit\":\(exit_code),\"exit_class\":")
-        std.json.push_quoted(mut out, exit_class)
-        string.push(mut out, ",\"outcome\":{\"kind\":")
-        std.json.push_quoted(mut out, outcome_kind)
-        string.push(mut out, ",\"effect\":")
-        std.json.push_quoted(mut out, outcome_effect)
-        string.push(mut out, "},\"result\":{\"check\":{\"accepted\":")
-        string.push(
-            mut out,
-            if accepted {
-                "true"
-            } else {
-                "false"
-            },
-        )
-        string.push(mut out, "},\"fix\":")
-        fix_push_report_json(mut out, report)
-        string.push(mut out, "},\"diagnostics\":")
-        fix_push_diags_json(mut out, current.diagnostics)
-        string.push(mut out, ",\"error\":null,\"next\":[]}\n")
-        return render.Output(status: exit_code, out: take out, err: "")
+        return fix_json(dry_run, current, report)
     }
 
     let text_out = fix_render_text(dry_run, report)
