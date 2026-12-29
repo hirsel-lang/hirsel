@@ -3100,7 +3100,7 @@ fn probe_rsp(mut a: Asm) -> Result[(), EncodeFault] {
     le32(mut a, 0)
 }
 
-type BmiInput = Count | LowBit | AndNot | Factor(u8) | ConstantFactor(u64)
+type BmiInput = Count | LowBit | AndNot | AndNotSlot(u64) | Factor(u8) | ConstantFactor(u64)
 
 type Bmi {
     start: u64,
@@ -3119,7 +3119,7 @@ fn bmi_opcode(mut a: Asm, input: BmiInput) -> Result[u8, EncodeFault] {
     match input {
         Count => Ok(0xf7),
         LowBit => Ok(0xf3),
-        AndNot => Ok(0xf2),
+        AndNot | AndNotSlot(_) => Ok(0xf2),
         Factor(r) => {
             if r != machine.RDX {
                 reg_op(mut a, 0x89, r, machine.RDX)?
@@ -3168,6 +3168,12 @@ fn bmi_load_op(mut a: Asm, b: Bmi, x: machine.Sum) -> Result[(), EncodeFault] {
 }
 
 fn bmi_op(mut a: Asm, b: Bmi) -> Result[(), EncodeFault] {
+    if let AndNotSlot(off) = b.input {
+        let Some(x) = pack_slot(off) else {
+            return Error(Full)
+        }
+        return bmi_load_op(mut a, b, x)
+    }
     let opcode = bmi_opcode(mut a, b.input)?
     start(mut a)
     byte(mut a, 0xc4)?
@@ -3466,6 +3472,18 @@ fn bmi_low_bit(ops: List[machine.Op], j: u64) -> Option[Bmi] {
     ))
 }
 
+fn slot_load(ops: List[machine.Op], j: u64) -> Option[(u8, u64)] {
+    if j < list.len(ops) {
+        if let machine.Move(
+            dst: machine.Reg(d),
+            src: machine.Slot(off),
+        ) = ops[j] && d < 16 && slot_disp(off) != None {
+            return Some((d, off))
+        }
+    }
+    None
+}
+
 fn bmi_and_not(p: machine.Plan, ops: List[machine.Op], j: u64) -> Option[Bmi] {
     let mut at = j
     let mut written = 0u64
@@ -3473,8 +3491,17 @@ fn bmi_and_not(p: machine.Plan, ops: List[machine.Op], j: u64) -> Option[Bmi] {
     let mut wide = true
     let mut pre_dst: Option[u8] = None
     let mut pre_src = 0u8
+    let mut pre_slot: Option[(u8, u64)] = None
     let mut tmp = 0u8
     let mut inv = 0u8
+    if let Some((sd, soff)) = slot_load(ops, at) {
+        pre_slot = Some((sd, soff))
+        written = written | reg_bit(sd)
+        at = past(ops, at + 1)
+        if at >= list.len(ops) {
+            return None
+        }
+    }
     if let machine.Imm(dst: r, bits: n) = ops[at] {
         if r >= 16 || (n != 0xFFFFFFFFFFFFFFFF && n != 0xFFFFFFFF) {
             return None
@@ -3609,19 +3636,38 @@ fn bmi_and_not(p: machine.Plan, ops: List[machine.Op], j: u64) -> Option[Bmi] {
     if at >= list.len(ops) {
         return None
     }
+    if let Some((sd, _)) = pre_slot {
+        if pre_dst != None || mask_reg == Some(sd) || tmp == sd || inv == sd {
+            return None
+        }
+    }
     let mut comp_copy: Option[u8] = None
     let mut post_dst: Option[u8] = None
     let mut post_src = 0u8
+    let mut post_slot: Option[(u8, u64)] = None
     if pre_dst == None {
         if let Some((d2, s2)) = word_move(ops, at) {
             if d2 == tmp {
                 return None
             }
             if s2 == tmp {
+                if let Some((sd, _)) = pre_slot && d2 == sd {
+                    return None
+                }
                 comp_copy = Some(d2)
                 written = written | reg_bit(d2)
                 at = past(ops, at + 1)
-            } else if reg_bit(s2) & written == 0 {
+                if pre_slot == None {
+                    if let Some((sd, soff)) = slot_load(ops, at) {
+                        if sd == tmp || sd == inv || sd == d2 || mask_reg == Some(sd) {
+                            return None
+                        }
+                        post_slot = Some((sd, soff))
+                        written = written | reg_bit(sd)
+                        at = past(ops, at + 1)
+                    }
+                }
+            } else if pre_slot == None && reg_bit(s2) & written == 0 {
                 post_dst = Some(d2)
                 post_src = s2
                 written = written | reg_bit(d2)
@@ -3629,10 +3675,48 @@ fn bmi_and_not(p: machine.Plan, ops: List[machine.Op], j: u64) -> Option[Bmi] {
             } else {
                 return None
             }
+        } else if pre_slot == None {
+            if let Some((sd, soff)) = slot_load(ops, at) {
+                if sd == tmp || sd == inv || mask_reg == Some(sd) {
+                    return None
+                }
+                post_slot = Some((sd, soff))
+                written = written | reg_bit(sd)
+                at = past(ops, at + 1)
+                if let Some((d2, s2)) = word_move(ops, at) && s2 == tmp && d2 != tmp && d2 != sd {
+                    comp_copy = Some(d2)
+                    written = written | reg_bit(d2)
+                    at = past(ops, at + 1)
+                }
+            }
         }
     }
     if at >= list.len(ops) || !flags_dead(ops, at) {
         return None
+    }
+    let comp = option.unwrap_or(comp_copy, tmp)
+    if let machine.ArithSlot(op: machine.And, dst: d, slot: off) = ops[at] {
+        if d >= 16
+            || d != comp
+            || !wide
+            || slot_disp(off) == None
+            || pre_dst != None
+            || post_dst != None
+            || pre_slot != None
+            || post_slot != None {
+            return None
+        }
+        return Some(Bmi(
+            start: at,
+            end: at + 1,
+            dead: written & ~reg_bit(d),
+            pp: 0,
+            dst: d,
+            src: 0,
+            other: inv,
+            wide: true,
+            input: AndNotSlot(off),
+        ))
     }
     let machine.Arith(op: machine.And, dst: d, src: s) = ops[at] else {
         return None
@@ -3640,7 +3724,6 @@ fn bmi_and_not(p: machine.Plan, ops: List[machine.Op], j: u64) -> Option[Bmi] {
     if d >= 16 || s >= 16 {
         return None
     }
-    let comp = option.unwrap_or(comp_copy, tmp)
     let other_op = if d == comp {
         s
     } else if s == comp {
@@ -3650,6 +3733,38 @@ fn bmi_and_not(p: machine.Plan, ops: List[machine.Op], j: u64) -> Option[Bmi] {
     }
     if other_op == tmp || comp_copy == Some(other_op) {
         return None
+    }
+    if let Some((sd, soff)) = pre_slot {
+        if other_op != sd || post_slot != None || !wide {
+            return None
+        }
+        return Some(Bmi(
+            start: at,
+            end: at + 1,
+            dead: written & ~reg_bit(d),
+            pp: 0,
+            dst: d,
+            src: 0,
+            other: inv,
+            wide: true,
+            input: AndNotSlot(soff),
+        ))
+    }
+    if let Some((sd, soff)) = post_slot {
+        if other_op != sd || !wide {
+            return None
+        }
+        return Some(Bmi(
+            start: at,
+            end: at + 1,
+            dead: written & ~reg_bit(d),
+            pp: 0,
+            dst: d,
+            src: 0,
+            other: inv,
+            wide: true,
+            input: AndNotSlot(soff),
+        ))
     }
     let keep = if pre_dst == Some(other_op) {
         pre_src
@@ -3738,7 +3853,8 @@ fn bmi(p: machine.Plan, ops: List[machine.Op], j: u64) -> Option[Bmi] {
     }
     if let machine.Imm(..)
         | machine.ArithImm(op: machine.Xor, imm: -1, ..)
-        | machine.Move(dst: machine.Reg(_), src: machine.Reg(_)) = ops[j] {
+        | machine.Move(dst: machine.Reg(_), src: machine.Reg(_))
+        | machine.Move(dst: machine.Reg(_), src: machine.Slot(_)) = ops[j] {
         if let Some(bits) = bmi_and_not(p, ops, j) {
             return Some(bits)
         }
@@ -6167,14 +6283,20 @@ fn encode_entry_with(
                                 t.other = machine.RAX
                                 t.end = j + 1
                             }
-                            if let Count = t.input {
+                            if let Count | AndNot | AndNotSlot(_) = t.input {
                                 let next = past(blk.ops, t.end)
                                 if let Some((to, from)) = word_move(blk.ops, next) {
-                                    if next < table_at
-                                        && from == t.dst
-                                        && dead_word(p, mut ins, mut scratch, i, next + 1, from) {
-                                        t.dst = to
-                                        t.end = next + 1
+                                    if next < table_at && from == t.dst {
+                                        if list.is_empty(ins) {
+                                            find_live_ins(p, mut ins, mut scratch)
+                                        }
+                                        let check_dead = (t.dead | reg_bit(from)) & ~reg_bit(to)
+                                        if live_at(p, ins, mut scratch.tail, i, next + 1)
+                                            & check_dead
+                                            == 0 {
+                                            t.dst = to
+                                            t.end = next + 1
+                                        }
                                     }
                                 }
                             }
@@ -6390,7 +6512,9 @@ fn encode_entry_with(
                     zero_regs = 0
                     continue
                 }
-                if let machine.Imm(..) | machine.LoadAt(..) = o && j != input_at {
+                if let machine.Imm(..)
+                    | machine.LoadAt(..)
+                    | machine.Address(..) = o && j != input_at {
                     if let Some(
                         end,
                     ) = scalar_operand(
