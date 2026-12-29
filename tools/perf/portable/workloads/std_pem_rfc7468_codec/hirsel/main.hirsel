@@ -1,0 +1,284 @@
+const BUNDLE_COUNT: u64 = 40
+
+const SINGLE_COUNT: u64 = 128
+
+const ENCODE_COUNT: u64 = 128
+
+const NEGATIVE_COUNT: u64 = 256
+
+type Span {
+    lo: u64,
+    hi: u64
+}
+
+type Pack {
+    raw: Bytes,
+    spans: List[Span]
+}
+
+fn perf_ctl(d: Dir, dir: Option[String], command: String) -> Result[(), String] waits {
+    let Some(at) = dir else {
+        return Ok(())
+    }
+    let mut ctl = std.file.open(d, "\(at)/perf.ctl", Write) ?=> |_| "cannot open perf.ctl"
+    std.file.write_all(mut ctl, string.as_bytes(command)) ?=> |_| "cannot write perf.ctl"
+    std.file.close(take ctl) ?=> |_| "cannot close perf.ctl"
+    let mut ack = std.file.open(d, "\(at)/perf.ack", Read) ?=> |_| "cannot open perf.ack"
+    let mut got: Bytes = list.with_capacity(5)
+    while list.len(got) < 5 limit 5 {
+        let n = std.file.read_into(mut ack, mut got) ?=> |_| "cannot read perf.ack"
+        if n == 0 {
+            return Error("perf.ack closed")
+        }
+    }
+    std.file.close(take ack) ?=> |_| "cannot close perf.ack"
+    if got != b"ack\n\x00" {
+        return Error("perf did not acknowledge")
+    }
+    Ok(())
+}
+
+fn counted(d: Dir, argv: Args, at: u64) -> Option[String] waits {
+    let Some(dir) = args.get(argv, at) else {
+        return None
+    }
+    if result.is_ok(std.dir.stat(d, "\(dir)/perf.ctl")) {
+        Some(clone(dir))
+    } else {
+        None
+    }
+}
+
+fn read_file(d: Dir, name: String, max: u64) -> Result[Bytes, String] waits {
+    let mut raw: Bytes = []
+    std.file.read_bounded(d, mut raw, clone(name), max) ?=> |_| "cannot read \(name)"
+    Ok(take raw)
+}
+
+fn word32(raw: Bytes, at: u64) -> u64 {
+    int.widen(list.word_le::[u32](raw, at))
+}
+
+fn parse_pack(take raw: Bytes) -> Result[Pack, String] {
+    if list.len(raw) < 4 {
+        return Error("short pack")
+    }
+    let count = word32(raw, 0)
+    let header = 4 + 4 * count
+    if header > list.len(raw) {
+        return Error("truncated pack")
+    }
+    let mut spans: List[Span] = list.with_capacity(count)
+    let mut off = header
+    for i in 0 .. count {
+        let n = word32(raw, 4 + 4 * i)
+        if n > list.len(raw) - off {
+            return Error("truncated item")
+        }
+        list.push(mut spans, Span(lo: off, hi: off + n))
+        off += n
+    }
+    if off != list.len(raw) {
+        return Error("trailing pack")
+    }
+    Ok(Pack(raw: take raw, spans: take spans))
+}
+
+fn append_u32(mut out: Bytes, n: u64) {
+    let at = list.len(out)
+    list.fill(mut out, 4, 0)
+    list.set_word_le::[u32](mut out, at, int.narrow::[u64, u32](n))
+}
+
+fn append_framed(mut out: Bytes, text: Bytes) {
+    append_u32(mut out, list.len(text))
+    list.append(mut out, text)
+    append_u32(mut out, 0)
+}
+
+fn label_bytes(label: std.pem.Label) -> Bytes {
+    match label {
+        Certificate => b"CERTIFICATE",
+        X509Crl => b"X509 CRL",
+        CertificateRequest => b"CERTIFICATE REQUEST",
+        Pkcs7 => b"PKCS7",
+        Cms => b"CMS",
+        PublicKey => b"PUBLIC KEY",
+        AttributeCertificate => b"ATTRIBUTE CERTIFICATE",
+    }
+}
+
+fn check(d: Dir) -> Result[(), String] waits {
+    let bundles = parse_pack(read_file(d, "bundles.pack", 67108864)?)?
+    let singles = parse_pack(read_file(d, "singles.pack", 16777216)?)?
+    let encodes = parse_pack(read_file(d, "encodes.pack", 16777216)?)?
+    let negatives = parse_pack(read_file(d, "negative.pack", 33554432)?)?
+    if list.len(bundles.spans) != BUNDLE_COUNT
+        || list.len(singles.spans) != SINGLE_COUNT
+        || list.len(encodes.spans) != ENCODE_COUNT
+        || list.len(negatives.spans) != NEGATIVE_COUNT {
+        return Error("corpus count mismatch")
+    }
+    let mut bundle_labels: Bytes = list.with_capacity(1048576)
+    let mut bundle_der: Bytes = list.with_capacity(67108864)
+    for s in bundles.spans {
+        let mut r = std.pem.reader(clone(list.slice(bundles.raw, s.lo, s.hi)))
+        let mut count = 0u64
+        while let Some(take block) = std.pem.next(mut r, 131072) ?=> |_| "bundle decode" {
+            let name = label_bytes(block.label)
+            append_u32(mut bundle_labels, list.len(name))
+            list.append(mut bundle_labels, name)
+            append_u32(mut bundle_labels, 0)
+            append_u32(mut bundle_der, list.len(block.der))
+            list.append(mut bundle_der, block.der)
+            count += 1
+        }
+        if count == 0 {
+            return Error("empty bundle")
+        }
+    }
+    let mut single_labels: Bytes = list.with_capacity(65536)
+    let mut single_der: Bytes = list.with_capacity(16777216)
+    for s in singles.spans {
+        let raw = list.slice(singles.raw, s.lo, s.hi)
+        let Ok(Some(take block)) = std.pem.parse_any(clone(raw), 131072) else {
+            return Error("single decode")
+        }
+        append_u32(mut single_labels, list.len(block.label))
+        list.append(mut single_labels, block.label)
+        append_u32(mut single_labels, 0)
+        append_u32(mut single_der, list.len(block.der))
+        list.append(mut single_der, block.der)
+    }
+    let mut encoded: Bytes = list.with_capacity(16777216)
+    for s in encodes.spans {
+        let raw = list.slice(encodes.raw, s.lo, s.hi)
+        if list.len(raw) < 1 {
+            return Error("short encode")
+        }
+        let label = match raw[0] {
+            0 => std.pem.Certificate,
+            1 => std.pem.PublicKey,
+            2 => std.pem.CertificateRequest,
+            _ => return Error("bad label")
+        }
+        std.pem.write(mut encoded, label, list.slice(raw, 1, list.len(raw)), 131072)
+            ?=> |_| "encode failed"
+    }
+    let mut status: Bytes = list.with_capacity(NEGATIVE_COUNT)
+    for s in negatives.spans {
+        let raw = list.slice(negatives.raw, s.lo, s.hi)
+        match std.pem.parse_any(clone(raw), 131072) {
+            Ok(_) => list.push(mut status, 1),
+            Error(_) => list.push(mut status, 0),
+        }
+    }
+    std.file.write(d, "hirsel.bundle.labels", bundle_labels) ?=> |_| "write bundle labels"
+    std.file.write(d, "hirsel.bundle.der", bundle_der) ?=> |_| "write bundle der"
+    std.file.write(d, "hirsel.single.labels", single_labels) ?=> |_| "write single labels"
+    std.file.write(d, "hirsel.single.der", single_der) ?=> |_| "write single der"
+    std.file.write(d, "hirsel.encode.pem", encoded) ?=> |_| "write encode"
+    std.file.write(d, "hirsel.negative.status", status) ?=> |_| "write negative"
+    Ok(())
+}
+
+fn run_bundle(pack: Pack, rounds: u64) -> (u64, u64) {
+    let mut units = 0u64
+    let mut checksum = 0u64
+    for _ in 0 .. rounds {
+        for s in pack.spans {
+            let raw = list.slice(pack.raw, s.lo, s.hi)
+            let mut r = std.pem.reader(clone(raw))
+            while let Some(take block) = result.unwrap(std.pem.next(mut r, 131072)) {
+                units += list.len(block.der)
+                checksum = int.wrapping_add(checksum, list.len(block.der) + int.widen(block.der[0]))
+            }
+        }
+    }
+    (units, checksum)
+}
+
+fn run_single(pack: Pack, rounds: u64) -> (u64, u64) {
+    let mut units = 0u64
+    let mut checksum = 0u64
+    for _ in 0 .. rounds {
+        for s in pack.spans {
+            let raw = list.slice(pack.raw, s.lo, s.hi)
+            let Ok(Some(take block)) = std.pem.parse_any(clone(raw), 131072) else {
+                continue
+            }
+            units += list.len(block.der)
+            checksum = int.wrapping_add(checksum, list.len(block.der) + int.widen(block.der[0]))
+        }
+    }
+    (units, checksum)
+}
+
+fn run_encode(pack: Pack, rounds: u64, mut outbuf: Bytes) -> (u64, u64) {
+    let mut units = 0u64
+    let mut checksum = 0u64
+    for _ in 0 .. rounds {
+        list.clear(mut outbuf)
+        for s in pack.spans {
+            let raw = list.slice(pack.raw, s.lo, s.hi)
+            let label = match raw[0] {
+                0 => std.pem.Certificate,
+                1 => std.pem.PublicKey,
+                _ => std.pem.CertificateRequest
+            }
+            let der = list.slice(raw, 1, list.len(raw))
+            let before = list.len(outbuf)
+            result.unwrap(std.pem.write(mut outbuf, label, der, 131072))
+            units += list.len(der)
+            checksum = int.wrapping_add(
+                checksum,
+                list.len(outbuf) - before + int.widen(outbuf[before]),
+            )
+        }
+    }
+    (units, checksum)
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let Some(row) = args.get(argv, 0) else {
+        return Error("missing operation")
+    }
+    if row == "check" {
+        return check(d)
+    }
+    let dir = counted(d, argv, 1)
+    let rounds = 2u64
+    let (units, checksum, ns) = if row == "decode-bundle" {
+        let p = parse_pack(read_file(d, "bundles.pack", 67108864)?)?
+        perf_ctl(d, clone(dir), "enable\n")?
+        let begin = host.mono_ns(clock)
+        let got = run_bundle(p, rounds)
+        let ns = host.mono_ns(clock) - begin
+        perf_ctl(d, dir, "disable\n")?
+        (got.0, got.1, ns)
+    } else if row == "decode-single" {
+        let p = parse_pack(read_file(d, "singles.pack", 16777216)?)?
+        perf_ctl(d, clone(dir), "enable\n")?
+        let begin = host.mono_ns(clock)
+        let got = run_single(p, rounds)
+        let ns = host.mono_ns(clock) - begin
+        perf_ctl(d, dir, "disable\n")?
+        (got.0, got.1, ns)
+    } else if row == "encode-pem" {
+        let p = parse_pack(read_file(d, "encodes.pack", 16777216)?)?
+        let mut outbuf: Bytes = list.with_capacity(16777216)
+        perf_ctl(d, clone(dir), "enable\n")?
+        let begin = host.mono_ns(clock)
+        let got = run_encode(p, rounds, mut outbuf)
+        let ns = host.mono_ns(clock) - begin
+        perf_ctl(d, dir, "disable\n")?
+        (got.0, got.1, ns)
+    } else {
+        return Error("unknown operation")
+    }
+    stdout.write(
+        out, "{\"op\":\"\(row)\",\"units\":\(units),\"checksum\":\(checksum),\"kernel_ns\":\(ns)}\n",
+    )
+        ?=> |_| "write output"
+    Ok(())
+}
