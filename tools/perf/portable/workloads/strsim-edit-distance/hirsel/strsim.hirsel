@@ -262,10 +262,8 @@ fn myers_score(state: List[(u64, u64)], long_len: u64, short_len: u64) -> u64 no
     score
 }
 
-fn levenshtein_ascii_myers_multi(long: Bytes, short: Bytes) -> u64 {
+fn ascii_masks(short: Bytes, blocks: u64) -> List[u64] {
     let short_len = list.len(short)
-    let long_len = list.len(long)
-    let blocks = (short_len + 63) / 64
     // A column consumes every mask for one byte, in block order.
     let mut peq: List[u64] = list.new()
     list.fill(mut peq, blocks * 128, 0u64)
@@ -274,6 +272,81 @@ fn levenshtein_ascii_myers_multi(long: Bytes, short: Bytes) -> u64 {
         let bit = j & 63
         let idx = int.widen(short[j]) * blocks + b
         peq[idx] = peq[idx] | (1u64 << bit)
+    }
+    take peq
+}
+
+// With equal lengths a path that leaves diagonals -30..30 costs at
+// least 62 edits to get out and back. Keep the main diagonal at bit 31
+// and leave a guard bit on both sides for adjacent transpositions.
+// If the score reaches 62, reuse the same masks for the full matrix.
+type DiagonalBand: plain {
+    vp: u64,
+    vn: u64,
+    d0: u64,
+    previous: u64,
+    score: u64,
+}
+
+fn initial_band() -> DiagonalBand noalloc {
+    DiagonalBand(vp: 0xffffffff80000000, vn: 0x7fffffff, d0: 0, previous: 0, score: 0)
+}
+
+fn band_mask(peq: List[u64], base: u64, blocks: u64, i: u64) -> u64 noalloc {
+    if i < 31 {
+        return peq[base] << (31 - i)
+    }
+    let start = i - 31
+    let word = start >> 6
+    let bit = start & 63
+    let low = peq[base + word] >> bit
+    if bit == 0 || word + 1 == blocks {
+        return low
+    }
+    low | (peq[base + word + 1] << (64 - bit))
+}
+
+fn band_step(mut band: DiagonalBand, eq: u64, transpose: bool) noalloc {
+    let vp = band.vp
+    let vn = band.vn
+    let tr = (~band.d0) & (eq << 1) & (band.previous >> 1)
+    let d0 = (int.wrapping_add(eq & vp, vp) ^ vp) | eq | vn | tr
+    let hp = vn | ~(d0 | vp)
+    let hn = vp & d0
+    // Moving the band one row cancels the left shifts of HP and HN.
+    band.vp = hn | ~((d0 >> 1) | hp) | 0x8000000000000000
+    band.vn = (d0 >> 1) & hp
+    band.score += ((~d0) >> 31) & 1
+    band.d0 = d0
+    band.previous = if transpose {
+        eq
+    } else {
+        0
+    }
+}
+
+fn ascii_blocks(long: Bytes, short: Bytes, transpose: bool) -> u64 {
+    let short_len = list.len(short)
+    let long_len = list.len(long)
+    let blocks = (short_len + 63) / 64
+    let peq = ascii_masks(short, blocks)
+    if long_len == short_len {
+        let mut band = initial_band()
+        for i in 0u64 .. long_len {
+            let base: u64 = int.widen(long[i]) * blocks
+            band_step(mut band, band_mask(peq, base, blocks, i), transpose)
+        }
+        if band.score < 62 {
+            return band.score
+        }
+    }
+    if transpose {
+        let mut state = list.filled(blocks, (0xffffffffffffffffu64, 0u64, 0u64, 0u64))
+        for i in 0u64 .. long_len {
+            let base: u64 = int.widen(long[i]) * blocks
+            osa_column(mut state, peq, base)
+        }
+        return osa_score(state, long_len, short_len)
     }
     let mut state: List[(u64, u64)] = list.new()
     list.fill(mut state, blocks, (0xffffffffffffffffu64, 0u64))
@@ -295,7 +368,13 @@ fn mask_slot(codes: View[Inline[u32, 256]], code: u32) -> u64 noalloc {
 
 // For small alphabets the slot is also the mask row. Stream columns
 // straight from UTF-8 without materializing either string as scalar IDs.
-fn levenshtein_unicode_blocks(long: String, short: String, long_len: u64, short_len: u64) -> u64 {
+fn unicode_blocks(
+    long: String,
+    short: String,
+    long_len: u64,
+    short_len: u64,
+    transpose: bool,
+) -> u64 {
     let blocks = (short_len + 63) / 64
     let mut codes: Inline[u32, 256] = [0xffff_ffff; 256]
     let mut peq: List[u64] = list.filled(256 * blocks, 0u64)
@@ -307,6 +386,9 @@ fn levenshtein_unicode_blocks(long: String, short: String, long_len: u64, short_
         let slot = mask_slot(codes, code)
         if codes[slot] != code {
             if distinct == 128 {
+                if transpose {
+                    return osa_unicode_strips(long, short, short_len)
+                }
                 return levenshtein_unicode_myers(long, short, short_len)
             }
             codes[slot] = code
@@ -316,8 +398,30 @@ fn levenshtein_unicode_blocks(long: String, short: String, long_len: u64, short_
         peq[idx] = peq[idx] | (1u64 << (j & 63))
         at = next
     }
-    let mut state = list.filled(blocks, (0xffffffffffffffffu64, 0u64))
     at = 0
+    if long_len == short_len {
+        let mut band = initial_band()
+        for i in 0u64 .. long_len {
+            let (ch, next) = option.unwrap(string.next_scalar(long, at))
+            let slot = mask_slot(codes, char.to_u32(ch))
+            band_step(mut band, band_mask(peq, slot * blocks, blocks, i), transpose)
+            at = next
+        }
+        if band.score < 62 {
+            return band.score
+        }
+        at = 0
+    }
+    if transpose {
+        let mut state = list.filled(blocks, (0xffffffffffffffffu64, 0u64, 0u64, 0u64))
+        while let Some((ch, next)) = string.next_scalar(long, at) {
+            let slot = mask_slot(codes, char.to_u32(ch))
+            osa_column(mut state, peq, slot * blocks)
+            at = next
+        }
+        return osa_score(state, long_len, short_len)
+    }
+    let mut state = list.filled(blocks, (0xffffffffffffffffu64, 0u64))
     while let Some((ch, next)) = string.next_scalar(long, at) {
         let slot = mask_slot(codes, char.to_u32(ch))
         myers_column(mut state, peq, slot * blocks)
@@ -366,7 +470,7 @@ pub fn levenshtein(a: String, b: String) -> u64 {
             if b_len <= 64 {
                 return levenshtein_ascii_myers64(ab, bb)
             }
-            return levenshtein_ascii_myers_multi(ab, bb)
+            return ascii_blocks(ab, bb, false)
         }
         if a_len <= 16 && a_len * b_len <= 64 {
             return levenshtein_ascii_tiny(bb, ab)
@@ -374,7 +478,7 @@ pub fn levenshtein(a: String, b: String) -> u64 {
         if a_len <= 64 {
             return levenshtein_ascii_myers64(bb, ab)
         }
-        return levenshtein_ascii_myers_multi(bb, ab)
+        return ascii_blocks(bb, ab, false)
     }
     let (long, short, short_len) = if a_len >= b_len {
         (a_mid, b_mid, b_len)
@@ -384,7 +488,7 @@ pub fn levenshtein(a: String, b: String) -> u64 {
     if short_len <= 64 {
         return levenshtein_scalars_myers64(long, short, max2(a_len, b_len), short_len)
     }
-    levenshtein_unicode_blocks(long, short, max2(a_len, b_len), short_len)
+    unicode_blocks(long, short, max2(a_len, b_len), short_len, false)
 }
 
 // The rows of a short string of at most 64 scalars that hold each scalar, as an
@@ -564,7 +668,7 @@ pub fn osa_distance(a: String, b: String) -> u64 {
             if b_len <= 64 {
                 return osa_ascii_hyyro64(ab, bb)
             }
-            return osa_blocks(ab, bb, 128)
+            return ascii_blocks(ab, bb, true)
         }
         if a_len <= 16 && a_len * b_len <= 48 {
             return osa_ascii_tiny(bb, ab)
@@ -572,7 +676,7 @@ pub fn osa_distance(a: String, b: String) -> u64 {
         if a_len <= 64 {
             return osa_ascii_hyyro64(bb, ab)
         }
-        return osa_blocks(bb, ab, 128)
+        return ascii_blocks(bb, ab, true)
     }
     let (long, short, short_len) = if a_len >= b_len {
         (a_mid, b_mid, b_len)
@@ -582,8 +686,7 @@ pub fn osa_distance(a: String, b: String) -> u64 {
     if short_len <= 64 {
         return osa_scalars_hyyro64(long, short, max2(a_len, b_len), short_len)
     }
-    let (long_ids, short_ids, ids) = scalar_ids(long, short, short_len)
-    osa_blocks(long_ids, short_ids, ids)
+    unicode_blocks(long, short, max2(a_len, b_len), short_len, true)
 }
 
 fn osa_scalars_hyyro64(long: String, short: String, long_len: u64, short_len: u64) -> u64 noalloc {
@@ -608,12 +711,48 @@ fn osa_scalars_hyyro64(long: String, short: String, long_len: u64, short_len: u6
     column_score(long_len, vp, vn, short_len)
 }
 
+// Each word keeps the vertical differences and the previous column's
+// D0 and Eq. Carry a possible swap across the word boundary before
+// intersecting with the next word's previous Eq.
+fn osa_column(mut state: List[(u64, u64, u64, u64)], peq: List[u64], base: u64) noalloc {
+    let blocks = list.len(state)
+    let mut hp_in = 1u64
+    let mut hn_in = 0u64
+    let mut swap_in = 0u64
+    for b in 0u64 .. blocks {
+        let (vp, vn, previous, prev_eq) = state[b]
+        let eq = peq[base + b]
+        let swap = (~previous) & eq
+        let tr = ((swap << 1) | swap_in) & prev_eq
+        let x = eq | hn_in
+        let d0 = (int.wrapping_add(x & vp, vp) ^ vp) | x | vn | tr
+        let hp = vn | ~(d0 | vp)
+        let hn = vp & d0
+        let hp_s = (hp << 1) | hp_in
+        let hn_s = (hn << 1) | hn_in
+        state[b] = (hn_s | ~(d0 | hp_s), hp_s & d0, d0, eq)
+        hp_in = hp >> 63
+        hn_in = hn >> 63
+        swap_in = swap >> 63
+    }
+}
+
+fn osa_score(state: List[(u64, u64, u64, u64)], long_len: u64, short_len: u64) -> u64 noalloc {
+    let blocks = list.len(state)
+    let mut score = long_len
+    for b in 0u64 .. blocks {
+        let (vp, vn, _, _) = state[b]
+        score = column_score(score, vp, vn, min2(64, short_len - b * 64))
+    }
+    score
+}
+
 // Hyyro's bit-parallel OSA distance over scalar ids below `ids`, one 64-row block
 // of `short` at a time. `carry` holds what each column passes down: 1 for +1, 2 for
 // -1, and 4 when a transposition may end on the next block's first row.
-fn osa_blocks[T: integer](long_ids: List[T], short_ids: List[T], ids: u64) -> u64 {
+cold fn osa_unicode_strips(long: String, short: String, short_len: u64) -> u64 {
+    let (long_ids, short_ids, ids) = scalar_ids(long, short, short_len)
     let long_len = list.len(long_ids)
-    let short_len = list.len(short_ids)
     let mut peq: List[u64] = list.new()
     list.fill(mut peq, ids, 0u64)
     let mut carry: Bytes = list.new()

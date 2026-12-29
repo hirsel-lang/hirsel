@@ -8,7 +8,7 @@ similarity functions. Suggestions exercise the same data in the untimed oracle.
 
 The [Hirsel driver](hirsel/main.hirsel) builds the unmodified `strsim.hirsel`,
 `suggest.hirsel` and `fuzzy.hirsel` from
-[hirsel-lang/strsim at 41bf81bc](https://github.com/hirsel-lang/strsim/tree/41bf81bc920b6736f7c40e4205fe7d27eeb68a3d)
+[hirsel-lang/strsim at ceb49953](https://github.com/hirsel-lang/strsim/tree/ceb499531c644fc831f0628a5d9cf43e088c9914)
 as one module. The fuzzy matcher file supplies the shared ASCII check.
 See [LICENSE](LICENSE) and [NOTICES.md](NOTICES.md).
 
@@ -55,6 +55,41 @@ keeps distances at most three and orders distinct results by distance then
 Unicode scalar order. Ties cross the eighth place. All 64 ranked results
 matched byte for byte and `best_match` agreed with the first result for all
 eight queries.
+
+## Diagonal band and streaming OSA at `ceb49953`
+
+For equal-length strings, any alignment that moves more than 30 rows
+away from the main diagonal needs at least 62 edits to leave and return.
+A single word tracks the band and its guard bits. A score below 62 is
+exact. Otherwise both metrics reuse the masks to score the full width.
+OSA now streams each column through consecutive mask words, carrying a
+possible transposition from one word to the next. Unicode patterns with
+more than 128 distinct scalars keep the strip algorithm.
+
+Times are median milliseconds over the listed passes. Ratios are median
+within-pair changes from `41bf81bc`. One warmup and five interleaved rounds
+each ran the baseline, four candidates and RapidFuzz on one quiet Core
+i9-13900 P-core. The table shows the candidate that improved both metrics.
+
+| Kernel | Passes | `41bf81bc` | `ceb49953` | RapidFuzz | Time | Instructions | Cycles |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Levenshtein | 8 | 112.194 | 85.441 | 108.050 | 0.7665× | 0.7133× | 0.7662× |
+| OSA | 4 | 84.840 | 46.157 | 61.833 | 0.5434× | 0.5454× | 0.5454× |
+
+Hirsel used `243a7f4e4a1d` and x86-64-v3 release builds with ASLR disabled.
+All 72 invocations reported 100% P-core coverage and `cpu_atom` as
+`<not counted>`. Every digest matched RapidFuzz across 131,072 Levenshtein
+and 65,536 OSA distances. The five baseline OSA samples included one
+105.390 ms outlier. The other four ranged from 84.631 to 85.008 ms.
+
+[The variable funnel shift](../../../mine/veins/x64-variable-funnel-shift/)
+isolates the window spanning two adjacent mask words. GCC 15.2 emits
+`shrd` where Hirsel uses `shrx`, a subtraction from 64, `shlx` and `or`.
+Seven interleaved pairs at each of 100, 20,000,100 and 40,000,100
+iterations gave **1.773× instructions** and **0.683× cycles** on the
+median counter slopes. Hirsel used fewer cycles despite the extra
+instructions. All three outputs matched, and changing the upper word
+in the C control changed each output.
 
 ## Unicode Levenshtein and optimal string alignment at `41bf81bc`
 
