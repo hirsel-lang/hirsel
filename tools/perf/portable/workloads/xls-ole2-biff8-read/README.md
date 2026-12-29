@@ -57,7 +57,7 @@ populated cells) and all 64 negative classifications matched byte for byte.
 ## Measurements
 
 The scored rows use six interleaved pairs, with pair 0 as warmup and pairs 1
-through 5 scored. Measurements ran on `bazelbox-04`, Linux `7.0.0-48-generic`,
+through 5 scored. Measurements ran on test host 4, Linux `7.0.0-48-generic`,
 13th Gen Intel Core i9-13900, P-core 2, with the governor changed from
 `powersave` to `performance` and restored by an exit trap. The shared kit was
 `243a7f4e4a1d802670a5996f8b933bb875595ead` (driver

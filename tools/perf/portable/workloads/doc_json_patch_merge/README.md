@@ -51,13 +51,13 @@ Each row preloads parsed base documents (`Doc` / `serde_json::Value`) and
 pre-parsed patch/merge inputs before the timer, excludes JSON text parsing,
 corpus generation, canonicalization oracle hashing, and process startup, and
 emits the canonical post-patch SHA-256 digest, unit count, and kernel
-nanoseconds. The release binary built byte for byte the same on `bazelbox-03`
-and `bazelbox-05`, SHA-256
+nanoseconds. The release binary built byte for byte the same on test host 3
+and test host 5, SHA-256
 `1f9e632f36a9aeff7fe0520f9730f59b49b5ec1203943b22215731e967597ef7`.
 
 ## Measured ratios and mining
 
-Measurements were collected on 2026-12-29 on `bazelbox-05`, an Intel 13th Gen
+Measurements were collected on 2026-12-29 on test host 5, an Intel 13th Gen
 Core i9-13900. Both engines were pinned to P-core `6` with matching `x86-64-v3`
 ISA. The box was in shared use and its governor was left as it was, so read the
 kernel times as rough. The shared kit was
@@ -78,7 +78,7 @@ first eight bytes, and writes the result once.
 
 `hirsel prof exec --pmu instructions` on the older revision, with paired
 disassembly, isolated two new compiler veins (both with `defect_probes.hirsel`
-probes and P-core baselines on `bazelbox-03`) and extended three existing open
+probes and P-core baselines on test host 3) and extended three existing open
 veins. The functions named here are that revision's. Of them only `contents`
 remains in the edit path. The reduced repros do not depend on
 this package:

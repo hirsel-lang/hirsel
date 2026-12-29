@@ -37,14 +37,14 @@ measurement run uses interleaved pairs on one pinned P-core and checks that the
 atom PMU is not counted.
 
 The release image and the evidence twin were built twice in the same output
-directory on `bazelbox-04`. The second build used `--prof-markers
+directory on test host 4. The second build used `--prof-markers
 --emit-evidence --json` and reproduced the release image byte-for-byte,
 SHA-256 `c4e332e5bed220bc21426510bade3f86af81660117d3f942db3f182dc8bc5781`.
 Normalized output digests remained identical across all five rows.
 
 ## Measured ratios and mining
 
-Measurements were collected on 2026-12-29 on `bazelbox-04`, an Intel 13th Gen
+Measurements were collected on 2026-12-29 on test host 4, an Intel 13th Gen
 Core i9-13900. The timed engines were pinned to P-core `0` from the available
 P-core set `0-15` (governor `powersave`). The shared kit was
 `243a7f4e4a1d802670a5996f8b933bb875595ead`,

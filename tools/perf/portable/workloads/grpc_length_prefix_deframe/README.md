@@ -48,17 +48,17 @@ The consumer imports `grpc.wire` from the packed public package. The copied
 
 ## Measurements on 2026-12-29
 
-The original six-pair pass used `bazelbox-03`, an Intel Core i9-13900 running
+The original six-pair pass used test host 3, an Intel Core i9-13900 running
 Linux 7.0.0-22-generic, with CPU 11 pinning and `powersave`. The five repaired
 rows (`timeouts`, `status`, `bin`, `metadata`, and `negative`) were remeasured
-with the same six alternating pairs on `bazelbox-05`, the same CPU model and
+with the same six alternating pairs on test host 5, the same CPU model and
 CPU 11 pinning. Its load average at selection was 10.30, 17.42, and 13.63.
 CPU 11 was idle in the one-second per-CPU sample before the repair pass. The
 governor was `powersave`, so all readings are marked `smoke`. Both passes used
 `perf stat` for `instructions:u` and `cycles:u` with 100% `cpu_core` counter
 coverage. `cpu_atom` was `<not counted>` for every sample. Values below are
 medians over the six pairs and are per reported unit. Unchanged rows retain
-their original `bazelbox-03` readings.
+their original test host 3 readings.
 
 | Row | Hirsel instructions | Tonic instructions | Hirsel cycles | Tonic cycles | Hirsel ns | Tonic ns |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |

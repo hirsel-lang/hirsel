@@ -58,7 +58,7 @@ and expects the fields FFmpeg reports.
 
 ## Results
 
-[Raw pairs](measurements.tsv) are from 2026-12-29 on `bazelbox-03` (Intel
+[Raw pairs](measurements.tsv) are from 2026-12-29 on test host 3 (Intel
 i9-13900, P-core `CPU=14`, Linux 7.0.0-22-generic, rustc 1.99.0, Hirsel kit
 `243a7f4e4a1d802670a5996f8b933bb875595ead`). The engine order alternates and
 pair 0 warms up. Every sample has 100.00% P-core running time and `cpu_atom`

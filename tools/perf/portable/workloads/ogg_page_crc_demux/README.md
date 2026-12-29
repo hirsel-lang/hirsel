@@ -78,7 +78,7 @@ mkdir -p "$out"
 make -C "$out" -f "$PWD/Makefile" CPU="$CPU" measure
 ```
 
-[Raw ABAB pairs](measurements.tsv) were collected on 2026-12-29 on bazelbox-03,
+[Raw ABAB pairs](measurements.tsv) were collected on 2026-12-29 on test host 3,
 an i9-13900, physical P-core CPU 14, Linux 7.0.0-22-generic, perf 7.0.14, with
 Hirsel kit `243a7f4e4a1d802670a5996f8b933bb875595ead` and clang 21.1.8. Pair 0
 warmed up; even pairs ran Hirsel first and odd pairs ran libogg first. The

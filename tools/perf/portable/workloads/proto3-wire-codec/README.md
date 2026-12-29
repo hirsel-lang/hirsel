@@ -95,7 +95,7 @@ bytes of slack for the Hirsel writer's temporary word stores. Hirsel calls
 per attempt over 128 passes. File I/O, setup, hashing, and disposal of
 successful results are outside the measured windows.
 
-The [raw readings](measurements.tsv) come from bazelbox-03 on 2026-12-29,
+The [raw readings](measurements.tsv) come from test host 3 on 2026-12-29,
 Linux 7.0.0-22, perf 7.0.14, Intel Core i9-13900, CPU 4 in
 `hirsel_perf.slice`. CPU 4 and its sibling 5 were idle before measurement.
 The rest of the machine was busy (load1 35.24), and the sibling recorded
@@ -125,7 +125,7 @@ The peer's was
 The short `hirsel prof exec` captures at 199 Hz yielded 16, 17 and 6
 samples for decode, encode and reject. They were throttled and too short
 for ranking. A separate unscored capture used the same executable on
-bazelbox-04, i9-13900 CPU 12, with the performance governor restored to
+test host 4, i9-13900 CPU 12, with the performance governor restored to
 powersave on exit. Each invocation used `perf record -D -1` with the same
 FIFO window, `-e cpu_core/cycles/u -c 3800021`. Resolve the file offsets
 from `perf script -F ip,sym,dso,dsoff` against the evidence twin's DWARF

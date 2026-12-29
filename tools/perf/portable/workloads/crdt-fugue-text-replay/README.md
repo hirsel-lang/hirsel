@@ -85,7 +85,7 @@ times. `snapshot-save` encodes the uncompressed binary snapshot 128 times
 (`crdt.save(..., Plain)` vs `encode_state_as_update_v1`). `snapshot-load`
 decodes and rebuilds the full document from the snapshot 32 times.
 
-[Raw pairs](measurements.tsv) were collected on 2026-12-29 on `bazelbox-05`,
+[Raw pairs](measurements.tsv) were collected on 2026-12-29 on test host 5,
 an Intel Core i9-13900 (`CPU=0`, Linux 7.0.0-22-generic, perf 7.0.14), Hirsel
 kit `243a7f4e4a1d802670a5996f8b933bb875595ead` and `rustc 1.99.1`. Each pair
 ran Hirsel then `y-crdt`, with pair 0 as warmup and pairs 1–5 summarized as
@@ -164,5 +164,5 @@ lookups in a 16-entry table. In Node 25.2.1 it is about 30% of an uncompressed
 tables for eight bytes at a time.
 
 Both paired 7-repeat × 3-point P-core reductions are recorded in
-[reductions.tsv](reductions.tsv) (`bazelbox-03`, `CPU=2`, 100.00% `cpu_core`,
+[reductions.tsv](reductions.tsv) (test host 3, `CPU=2`, 100.00% `cpu_core`,
 `cpu_atom` `<not counted>`).

@@ -49,7 +49,7 @@ rejection-vector digest.
 ## Measurements
 
 The scored rows use six interleaved pairs, with pair 0 as warmup and pairs 1
-through 5 scored. Measurements ran on bazelbox-05, Linux 7.0.0-22, Intel Core
+through 5 scored. Measurements ran on test host 5, Linux 7.0.0-22, Intel Core
 i9-13900, with the governor left at `powersave`. The box was shared, so each run
 took a P-core with both threads idle and counted only if the other thread stayed
 at most 2% busy. All 54 runs met that rule. The shared kit was

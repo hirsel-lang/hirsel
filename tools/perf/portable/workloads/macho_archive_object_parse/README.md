@@ -98,7 +98,7 @@ came from different hosts. Only the interleaved runs below compare speeds.
 
 ### Pinned comparison on 2026-12-29
 
-[Raw samples](measurements.tsv) were collected on bazelbox-03, Intel Core
+[Raw samples](measurements.tsv) were collected on test host 3, Intel Core
 i9-13900, Linux 7.0.0-22, perf 7.0.14, CPU 11, powersave governor. The host
 was shared (one-minute load 7.17 to 7.56). CPU 11 was idle before the run.
 Its sibling 10 was busy before collection and active for about 15% of the

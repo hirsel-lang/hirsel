@@ -1,7 +1,7 @@
 # JWT and JWS first use
 
 The seven rows of the [portable workload](../workload.json) ran on 2026-12-29
-on bazelbox-05, Intel Core i9-13900, Linux 7.0.0-22, perf 7.0.14. Both
+on test host 5, Intel Core i9-13900, Linux 7.0.0-22, perf 7.0.14. Both
 engines were pinned to CPU 10, a P-core. Its sibling 11 was idle before the
 run and spent at most 7 ticks busy during it. The host's one-minute load
 ranged from 8.4 to 8.9 on 32 logical CPUs. The governor was `powersave`.
@@ -105,7 +105,7 @@ reject	jsonwebtoken	5	2048	866527532	251054338	288767	3883	520423742
 ## Ten-digit decimal reduction
 
 The [baseline](../../../../mine/veins/x64-short-decimal-overflow/baseline.hdata)
-ran on bazelbox-03, CPU 6, with the kit `6ceb70bdeb9`. GCC 15.2.0 used
+ran on test host 3, CPU 6, with the kit `6ceb70bdeb9`. GCC 15.2.0 used
 `-O3 -march=x86-64-v3 -ffp-contract=off`. Each pair ran whole processes,
 starting with Hirsel for odd pairs and GCC for even ones. Both counters
 ran at 100% on cpu_core and cpu_atom reported `<not counted>` throughout.

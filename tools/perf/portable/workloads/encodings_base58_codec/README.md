@@ -28,7 +28,7 @@ The deterministic corpus (`SplitMix64` seed `0x42353831`, verified by [`corpus.s
 
 ## Measurements
 
-Library `79e861e`, built with Hirsel `09747eb3e85`, on an i9-13900 (`bazelbox-03`). Every sample ran on one P-core with `cpu_core` at 100% and `cpu_atom` `<not counted>`. The host was shared (load 17..22), so these are **smoke** timings; instruction counts repeat to within a few hundred. The table gives medians of the six alternating pairs in [`measurements.tsv`](measurements.tsv). `encode-large`, `decode-large` and the short rows ran at the same time on separate physical cores. The first column is the previous library, `4e85593`, as measured with Hirsel `ee5e65555f6`.
+Library `79e861e`, built with Hirsel `09747eb3e85`, on an i9-13900 (test host 3). Every sample ran on one P-core with `cpu_core` at 100% and `cpu_atom` `<not counted>`. The host was shared (load 17..22), so these are **smoke** timings; instruction counts repeat to within a few hundred. The table gives medians of the six alternating pairs in [`measurements.tsv`](measurements.tsv). `encode-large`, `decode-large` and the short rows ran at the same time on separate physical cores. The first column is the previous library, `4e85593`, as measured with Hirsel `ee5e65555f6`.
 
 | Row | `4e85593` Minsn | Hirsel Minsn / ms / Mcyc | `bs58` 0.5.1 Minsn / ms / Mcyc | `five8` 1.0.0 Minsn / ms / Mcyc |
 |---|---:|---:|---:|---:|

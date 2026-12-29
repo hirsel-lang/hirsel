@@ -32,7 +32,7 @@ Per-tier XOR summaries:
 
 ## Initial readings
 
-Measured on `bazelbox-03` (`13th Gen Intel(R) Core(TM) i9-13900`, Linux `7.0.0-22-generic`, pinned P-core `8`, `cpu_core` `100.00%` running, `cpu_atom` `<not counted>`, governor `performance`, compiler kit `243a7f4e4a1d802670a5996f8b933bb875595ead`, `clang 21.1.8`, `x86-64-v3`). Release and evidence twin (`--prof-markers --emit-evidence --json`) produced identical digests on all 6 rows. Medians of interleaved pairs 1..5 (`measurements.tsv`):
+Measured on test host 3 (`13th Gen Intel(R) Core(TM) i9-13900`, Linux `7.0.0-22-generic`, pinned P-core `8`, `cpu_core` `100.00%` running, `cpu_atom` `<not counted>`, governor `performance`, compiler kit `243a7f4e4a1d802670a5996f8b933bb875595ead`, `clang 21.1.8`, `x86-64-v3`). Release and evidence twin (`--prof-markers --emit-evidence --json`) produced identical digests on all 6 rows. Medians of interleaved pairs 1..5 (`measurements.tsv`):
 
 | Row | Units | Hirsel insn/unit | Peer insn/unit | H/Peer insn | Hirsel cyc/unit | Peer cyc/unit | H/Peer cyc | H/Peer branches |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|

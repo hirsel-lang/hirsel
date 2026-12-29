@@ -90,7 +90,7 @@ field dumps and hashes are outside the measured windows.
 * Reject appends one outcome byte per input over 128 passes. Both drivers
   check all 32,768 outcomes after disabling counters.
 
-[Raw readings](measurements.tsv) were collected on bazelbox-05 on 2026-12-29,
+[Raw readings](measurements.tsv) were collected on test host 5 on 2026-12-29,
 Linux 7.0.0-22-generic, perf 7.0.14, Intel Core i9-13900, CPU 2. It and
 its sibling 3 were idle before measurement, and the sibling was 2% busy
 during it. The governor was `performance`. All four user events ran at 100%
@@ -159,7 +159,7 @@ are from that binary.
   register and branches. GCC uses `cmpb` on memory and also unrolls the
   bounded scan. Its ratio includes both effects.
 
-[Raw reductions](reductions.tsv) were taken on bazelbox-03, CPU 4, governor
+[Raw reductions](reductions.tsv) were taken on test host 3, CPU 4, governor
 `performance`, with kit `6ceb70bdeb91ae8cd796d9d9a77a6328f0fe34a1` and
 GCC 15.2.0 `-O3 -march=x86-64-v3 -ffp-contract=off`. Each reduction uses a loop-carried rotate and add. Seven pairs alternated the
 starting arm at 10,003, 16,010,003 and 32,010,003 iterations. All 63

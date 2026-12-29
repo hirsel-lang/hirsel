@@ -99,7 +99,7 @@ until timing stops and verifies all 65,536. FIFO acknowledgements delimit
 the counter windows. Both clocks sum the kernel intervals. Startup, table
 preparation, generation, oracle traversal, hashing and teardown are excluded.
 
-[Raw pairs](measurements.tsv) were collected on 2026-12-29 on bazelbox-03,
+[Raw pairs](measurements.tsv) were collected on 2026-12-29 on test host 3,
 an i9-13900, CPU 6 with sibling 7 idle, Linux 7.0.0-22-generic, perf 7.0.14,
 Hirsel kit `243a7f4e4a1d802670a5996f8b933bb875595ead` and rustc 1.99.0
 (`b940084d7`). Each pair ran Hirsel then OxiDD. Pair 0 warmed up each row.
@@ -143,7 +143,7 @@ The `place` loop has two identifiable code generation issues.
   each unequal field at `0x146b..0x1480`. Swapping the two child values of
   the search key changed all three final checksums.
 
-[The reduction](reductions.tsv) ran on bazelbox-05, i9-13900 CPU 14, with
+[The reduction](reductions.tsv) ran on test host 5, i9-13900 CPU 14, with
 the same kit and GCC `-O3 -march=x86-64-v3 -ffp-contract=off`. All 21 pairs
 agreed, with seven repeats at 10,003, 1,010,003 and 2,010,003 searches,
 alternating which engine started each repeat. `veins.evaluate` verified

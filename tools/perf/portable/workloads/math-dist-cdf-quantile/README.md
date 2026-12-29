@@ -32,7 +32,7 @@ verification remain outside the timed interval.
 ## 29 December 2026 measurements
 
 The paired receipt in [measurements.tsv](measurements.tsv) contains seven
-interleaved pairs per row from bazelbox-05, pinned to P-core 0 on an Intel
+interleaved pairs per row from test host 5, pinned to P-core 0 on an Intel
 i9-13900. `instructions:u` and `cycles:u` were counted on `cpu_core` for every
 sample at 100.00% runtime, with `cpu_atom` not counted. Medians are reported
 here as instructions, cycles and kernel nanoseconds per batch.

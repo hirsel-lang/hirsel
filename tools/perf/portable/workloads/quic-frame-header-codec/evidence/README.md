@@ -18,7 +18,7 @@ results. The workload digest describes the staged workload before the
 results, final documentation and move of the C archive into `fixtures/`.
 The final setup reproduced both image digests and all nine binary transcripts
 and inputs. The [strict ABAB run](measurements.tsv)
-used the same prepared binaries and inputs on bazelbox-03, Linux
+used the same prepared binaries and inputs on test host 3, Linux
 7.0.0-22-generic, GCC 15.2.0 and perf 7.0.14. Both engines ran on CPU 4
 in `hirsel_perf.slice`. All 40 ABAB windows had 100% user-event coverage
 on cpu_core and zero runtime on cpu_atom. The runner requests cpu_core
@@ -52,7 +52,7 @@ measurements, with this consumer added to their origins.
 
 The portable profile selected frame decode with 2,332 cycles samples and
 2,142 instructions samples. [Longer independent profiles](profiles.tsv)
-used `hirsel prof exec` and peer `perf record` on CPU 8 of bazelbox-05.
+used `hirsel prof exec` and peer `perf record` on CPU 8 of test host 5.
 They include setup. The pass counts for headers, frame decode, frame
 encode and refusals were 1,152, 512, 640 and 81,920. Operations and sums
 matched for each pair. The table gives the top five self shares of sampled

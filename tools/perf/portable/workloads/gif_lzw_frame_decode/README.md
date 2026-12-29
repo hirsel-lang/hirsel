@@ -71,7 +71,7 @@ mkdir -p "$out"
 make -C "$out" -f "$PWD/Makefile" CPU="$CPU" measure
 ```
 
-[Raw pairs](measurements.tsv) were collected on 2026-12-29 on bazelbox-03, an
+[Raw pairs](measurements.tsv) were collected on 2026-12-29 on test host 3, an
 i9-13900, CPU 0, Linux 7.0.0-22-generic, perf 7.0.14, with Hirsel kit
 `243a7f4e4a1d802670a5996f8b933bb875595ead` and rustc 1.99.1 (`58cf8f9c3`). Each pair
 ran Hirsel then image-gif, and pair 0 warmed up. The table has the medians of pairs

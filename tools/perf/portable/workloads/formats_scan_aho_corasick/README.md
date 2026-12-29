@@ -35,7 +35,7 @@ Both engines emit byte-identical verdict files (`cmp peer.verdicts hirsel.verdic
 
 ## Measurement Receipt (`measurements.tsv`)
 
-- **Host / CPU**: `bazelbox-03`, Intel 13th Gen Core i9-13900, pinned P-core `0` (`cpu_core` 100.00% running, `cpu_atom` `<not counted>`), `performance` governor during measurement (restored to `powersave` on exit).
+- **Host / CPU**: test host 3, Intel 13th Gen Core i9-13900, pinned P-core `0` (`cpu_core` 100.00% running, `cpu_atom` `<not counted>`), `performance` governor during measurement (restored to `powersave` on exit).
 - **Toolchains**: Hirsel shared kit rev `243a7f4e4a1d802670a5996f8b933bb875595ead` (`--release --frozen --target-cpu x86-64-v3`); `rustc 1.99.0 (b940084d7 2026-09-28)` (`-C opt-level=3 -C lto=fat -C codegen-units=1 -C target-cpu=x86-64-v3`).
 - **Release / Evidence Twin SHA-256 Parity**: identical binary SHA-256 `892c2f9afbd9344473ac2b2e4a50f751ae3c63b10b923e44092ae241ce90e8f6` (and `c745450de2926bd10de8c5520be624f3e0261ffce8d95d648453e202cb7721bc` pre-`hirsel fmt`).
 

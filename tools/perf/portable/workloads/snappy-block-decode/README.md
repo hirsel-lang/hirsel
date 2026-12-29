@@ -21,7 +21,7 @@ outside each timed window.
 
 ## P-core results
 
-On 2026-12-29, `bazelbox-05` core 0 ran five interleaved pairs per row with
+On 2026-12-29, test host 5 core 0 ran five interleaved pairs per row with
 `taskset -c 0`, `performance` during timing and an exit trap restoring
 `powersave`. The kit was `/home/ops/.cache/hirsel/compiler-kit/hirsel` with
 SHA-256 `4f5223fe7624b2cebce566fb1b318c3f50caed55d088afd38cf041e00a04ae28`.

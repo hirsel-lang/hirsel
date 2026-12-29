@@ -120,7 +120,7 @@ every call, which is the open vein
 ## Profile and reduction
 
 This section describes the executable built with `6ceb70bdeb9`.
-A separate `sign-hs256 profile` run on bazelbox-04 (i9-13900, CPU 2) used
+A separate `sign-hs256 profile` run on test host 4 (i9-13900, CPU 2) used
 `perf record -F 799 -e cycles:u` and the executable's DWARF line table.
 It recorded 5,669 samples with zero lost. Of 19,066,258,523 sampled periods,
 948,191,901 (4.97%) landed on the `int.parse` call at
@@ -150,7 +150,7 @@ All 21 pairs produced equal output. The endpoint slopes were 313 versus
 A separate 2,295-sample profile of the reduction put 88.7% of sampled
 periods at `0x7240..0x729e`, the same checked digit loop.
 
-An EdDSA verification profile on bazelbox-03 (CPU 6) used that same
+An EdDSA verification profile on test host 3 (CPU 6) used that same
 executable and 256 batches at 499 Hz. Of 51,325,618,678 periods over
 8,106 samples, 47,449,810,736 (92.45%) were in `core/verify_ed`. The peer
 uses a different implementation. These samples do not isolate another

@@ -86,7 +86,7 @@ count.
 
 ## P-core measurements
 
-On 2026-12-29 at 04:16 UTC, bazelbox-04 ran the two release binaries on
+On 2026-12-29 at 04:16 UTC, test host 4 ran the two release binaries on
 CPU 0 of an i9-13900 with the performance governor. The kit was
 `243a7f4e4a1d802670a5996f8b933bb875595ead`, rustc was 1.99.0 and perf
 was 7.0.14. Both binaries targeted x86-64-v3. The run restored powersave

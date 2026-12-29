@@ -62,7 +62,7 @@ mkdir -p "$out"
 make -C "$out" -f "$PWD/Makefile" CPU="$CPU" measure
 ```
 
-[Raw pairs](measurements.tsv) were collected on 2026-12-29 on `bazelbox-05`
+[Raw pairs](measurements.tsv) were collected on 2026-12-29 on test host 5
 (Intel i9-13900, physical P-core `CPU=14`, Linux 7.0.0-22-generic, `clang++`
 21.1.8, Hirsel kit `243a7f4e4a1d802670a5996f8b933bb875595ead`, `x86-64-v3`).
 Pair 0 warmed up; pairs 1–5 alternated engine order (ABAB). Every row recorded

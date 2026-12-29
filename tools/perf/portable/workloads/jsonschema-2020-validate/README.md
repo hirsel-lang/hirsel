@@ -71,7 +71,7 @@ generation, JSON loading and parsing, and hashing are outside the window.
 | drop | Clear 1,024 previously compiled validators | Require an empty batch and hash the schema bytes |
 
 The [raw readings](measurements.tsv) were collected on 2026-12-29 on
-bazelbox-05, an Intel Core i9-13900 with Linux 7.0.0-22 and perf 7.0.14,
+test host 5, an Intel Core i9-13900 with Linux 7.0.0-22 and perf 7.0.14,
 using the shared kit `243a7f4e4a1d` and rustc 1.99.0. The binary SHA-256
 values were
 `654d9b635635838dcbf6da66a76fedb1bc19c8abc98ddf1a08f282159bf38bac` (Hirsel)
@@ -132,4 +132,4 @@ iterations on CPU 14. Both sides hash the same prefixes of length 1 through
 64. All outputs matched. Swapping the first two bytes changed the first
 output from `10174151768546910722` to `9390263466866505501`. Subtracting
 the low median from the high median gives 2.118× the cycles and
-1.729× the instructions of the C twin on bazelbox-05.
+1.729× the instructions of the C twin on test host 5.
