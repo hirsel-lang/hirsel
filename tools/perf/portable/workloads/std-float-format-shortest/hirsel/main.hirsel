@@ -1,0 +1,390 @@
+fn perf_ctl(d: Dir, dir: Option[String], command: String) -> Result[(), String] waits {
+    let Some(at) = dir else {
+        return Ok(())
+    }
+    let mut ctl = std.file.open(d, "\(at)/perf.ctl", Write) ?=> |_| "cannot open perf.ctl"
+    std.file.write_all(mut ctl, string.as_bytes(command)) ?=> |_| "cannot write perf.ctl"
+    std.file.close(take ctl) ?=> |_| "cannot close perf.ctl"
+    let mut ack = std.file.open(d, "\(at)/perf.ack", Read) ?=> |_| "cannot open perf.ack"
+    let mut got: Bytes = list.with_capacity(5)
+    while list.len(got) < 5 limit 5 {
+        let n = std.file.read_into(mut ack, mut got) ?=> |_| "cannot read perf.ack"
+        if n == 0 {
+            return Error("perf.ack closed")
+        }
+    }
+    std.file.close(take ack) ?=> |_| "cannot close perf.ack"
+    if got != b"ack\n\x00" {
+        return Error("perf did not acknowledge")
+    }
+    Ok(())
+}
+
+fn counted(d: Dir, argv: Args, at: u64) -> Option[String] waits {
+    let Some(dir) = args.get(argv, at) else {
+        return None
+    }
+    if result.is_ok(std.dir.stat(d, "\(dir)/perf.ctl")) {
+        Some(clone(dir))
+    } else {
+        None
+    }
+}
+
+fn word_at(argv: Args, at: u64) -> String {
+    match args.get(argv, at) {
+        Some(x) => clone(x),
+        None => ""
+    }
+}
+
+fn parse_u64_arg(s: String, fallback: u64) -> Result[u64, String] {
+    if string.is_empty(s) {
+        return Ok(fallback)
+    }
+    Ok(std.int.parse_uint(s, 10) ?=> |_| "invalid integer arg")
+}
+
+fn read_raw(d: Dir, path: String) -> Result[Bytes, String] waits {
+    let mut raw: Bytes = []
+    std.file.read(d, mut raw, path) ?=> |_| "cannot read corpus"
+    Ok(take raw)
+}
+
+fn decode64(raw: Bytes) -> List[u64] {
+    let count = list.len(raw) / 8u64
+    let mut out: List[u64] = list.with_capacity(count)
+    for _ in 0u64 .. count {
+        list.push(mut out, 0u64)
+    }
+    for i in 0u64 .. count {
+        let at = i * 8u64
+        let value: u64 = int.widen(raw[at])
+            | (int.widen(raw[at + 1u64]) << 8)
+            | (int.widen(raw[at + 2u64]) << 16)
+            | (int.widen(raw[at + 3u64]) << 24)
+            | (int.widen(raw[at + 4u64]) << 32)
+            | (int.widen(raw[at + 5u64]) << 40)
+            | (int.widen(raw[at + 6u64]) << 48)
+            | (int.widen(raw[at + 7u64]) << 56)
+        out[i] = value
+    }
+    out
+}
+
+fn decode32(raw: Bytes) -> List[u32] {
+    let count = list.len(raw) / 4u64
+    let mut out: List[u32] = list.with_capacity(count)
+    for _ in 0u64 .. count {
+        list.push(mut out, 0u32)
+    }
+    for i in 0u64 .. count {
+        let at = i * 4u64
+        let value: u64 = int.widen(raw[at])
+            | (int.widen(raw[at + 1u64]) << 8)
+            | (int.widen(raw[at + 2u64]) << 16)
+            | (int.widen(raw[at + 3u64]) << 24)
+        out[i] = int.truncate(value)
+    }
+    out
+}
+
+fn finite64(bits: u64) -> bool {
+    ((bits >> 52) & 0x7ffu64) != 0x7ffu64
+}
+
+fn finite32(bits: u32) -> bool {
+    ((int.widen(bits) >> 23) & 0xffu64) != 0xffu64
+}
+
+fn tuple_text(c: u64, p: i64, mut out: String) {
+    string.push_uint(mut out, c, 10, 1, '0')
+    string.push_char(mut out, ',')
+    if p < 0 {
+        string.push_char(mut out, '-')
+        string.push_uint(mut out, int.unsigned_abs(p), 10, 1, '0')
+    } else {
+        string.push_uint(mut out, int.unsigned_abs(p), 10, 1, '0')
+    }
+    string.push_char(mut out, '\n')
+}
+
+fn check64(d: Dir, out: Stdout, values: List[u64]) -> Result[(), String] waits {
+    let mut tuples = string.with_capacity(list.len(values) * 24u64)
+    let mut formats = std.sha256.start()
+    let mut jsons = std.sha256.start()
+    let mut text = string.with_capacity(512)
+    let mut roundtrip = 0u64
+    let mut specials = 0u64
+    for bits in values {
+        let x = float.from_bits64(bits)
+        let (c, p) = if finite64(bits) {
+            std.float.shortest64(x)
+        } else {
+            (0u64, 0i64)
+        }
+        tuple_text(c, p, mut tuples)
+        string.clear(mut text)
+        std.float.push_f64(mut text, x)
+        std.sha256.add(mut formats, string.as_bytes(text), 0, string.byte_len(text))
+        std.sha256.add_byte(mut formats, b'\n')
+        if finite64(bits) {
+            if bits == 0u64 && text != "0" {
+                return Error("bad +0 spelling")
+            }
+            if bits == 0x8000000000000000u64 && text != "-0" {
+                return Error("bad -0 spelling")
+            }
+            match std.float.parse64(text) {
+                Ok(v) if float.to_bits64(v) == bits => {
+                    roundtrip += 1
+                },
+                Ok(_) | Error(_) => return Error("push_f64 round-trip mismatch"),
+            }
+        } else {
+            let expected = if (bits & 0x000fffffffffffffu64) != 0u64 {
+                "NaN"
+            } else if (bits >> 63) != 0u64 {
+                "-inf"
+            } else {
+                "inf"
+            }
+            if text != expected {
+                return Error("bad special spelling")
+            }
+            specials += 1
+        }
+        string.clear(mut text)
+        std.float.push_json_f64(mut text, x)
+        if !finite64(bits) && text != "null" {
+            return Error("bad json special spelling")
+        }
+        std.sha256.add(mut jsons, string.as_bytes(text), 0, string.byte_len(text))
+        std.sha256.add_byte(mut jsons, b'\n')
+    }
+    std.file.write(d, "f64.hirsel.tuples", string.as_bytes(tuples)) ?=> |_| "cannot write tuples"
+    let tuple_digest = std.sha256.hex(string.as_bytes(tuples))
+    let format_digest = std.sha256.hex_of(std.sha256.finish(formats))
+    let json_digest = std.sha256.hex_of(std.sha256.finish(jsons))
+    stdout.write(
+        out, "f64 \(list.len(values)) \(tuple_digest) \(format_digest) \(json_digest) roundtrip=\(roundtrip) specials=\(specials)\n",
+    )
+        ?=> |_| "stdout"
+    Ok(())
+}
+
+fn check32(d: Dir, out: Stdout, values: List[u32]) -> Result[(), String] waits {
+    let mut tuples = string.with_capacity(list.len(values) * 24u64)
+    let mut formats = std.sha256.start()
+    let mut roundtrip = 0u64
+    let mut specials = 0u64
+    let mut text = string.with_capacity(512)
+    for bits in values {
+        let x = float.from_bits32(bits)
+        let (c, p) = if finite32(bits) {
+            std.float.shortest32(x)
+        } else {
+            (0u64, 0i64)
+        }
+        tuple_text(c, p, mut tuples)
+        string.clear(mut text)
+        std.float.push_f64(mut text, float.widen(x))
+        if finite32(bits) {
+            match std.float.parse64(text) {
+                Ok(v) if float.to_bits32(float.narrow(v)) == bits => {
+                    roundtrip += 1
+                },
+                Ok(_) | Error(_) => return Error("f32 round-trip mismatch"),
+            }
+        } else {
+            specials += 1
+        }
+        std.sha256.add(mut formats, string.as_bytes(text), 0, string.byte_len(text))
+        std.sha256.add_byte(mut formats, b'\n')
+    }
+    std.file.write(d, "f32.hirsel.tuples", string.as_bytes(tuples)) ?=> |_| "cannot write tuples"
+    let tuple_digest = std.sha256.hex(string.as_bytes(tuples))
+    let format_digest = std.sha256.hex_of(std.sha256.finish(formats))
+    stdout.write(
+        out, "f32 \(list.len(values)) \(tuple_digest) \(format_digest) roundtrip=\(roundtrip) specials=\(specials)\n",
+    )
+        ?=> |_| "stdout"
+    Ok(())
+}
+
+fn run64(
+    values: List[u64],
+    json: bool,
+    passes: u64,
+    d: Dir,
+    clock: Clock,
+    out: Stdout,
+    dir: Option[String],
+    name: String,
+) -> Result[(), String] waits {
+    let mut scratch = string.with_capacity(512)
+    let mut guard = 0u64
+    perf_ctl(d, dir, "enable\n")?
+    let start = host.mono_ns(clock)
+    for p in 0u64 .. passes {
+        let mut pass_guard = 0u64
+        for bits in values {
+            let x = float.from_bits64(bits)
+            if json {
+                string.clear(mut scratch)
+                std.float.push_json_f64(mut scratch, x)
+            } else {
+                string.clear(mut scratch)
+                std.float.push_f64(mut scratch, x)
+            }
+            let b = string.as_bytes(scratch)
+            let n = list.len(b)
+            if n > 0 {
+                pass_guard = int.wrapping_add(
+                    pass_guard,
+                    (n << 16) ^ (int.widen(b[0]) << 8) ^ int.widen(b[n - 1u64]),
+                )
+            }
+        }
+        guard = int.wrapping_add(int.wrapping_mul(guard, 0x9e3779b97f4a7c15u64), pass_guard ^ p)
+    }
+    let ns = host.mono_ns(clock) - start
+    perf_ctl(d, dir, "disable\n")?
+    stdout.write(
+        out, "{\"case\":\"\(name)\",\"values\":\(list.len(values) * passes),\"guard\":\(guard),\"kernel_ns\":\(ns)}\n",
+    )
+        ?=> |_| "stdout"
+    Ok(())
+}
+
+fn run_shortest64(
+    values: List[u64],
+    passes: u64,
+    d: Dir,
+    clock: Clock,
+    out: Stdout,
+    dir: Option[String],
+    name: String,
+) -> Result[(), String] waits {
+    let mut guard = 0u64
+    perf_ctl(d, dir, "enable\n")?
+    let start = host.mono_ns(clock)
+    for p in 0u64 .. passes {
+        let mut pass_guard = 0u64
+        for bits in values {
+            if finite64(bits) {
+                let (c, e) = std.float.shortest64(float.from_bits64(bits))
+                let mut item = c ^ int.unsigned_abs(e)
+                if e < 0 {
+                    item ^= 0x8000000000000000u64
+                }
+                pass_guard = int.wrapping_add(pass_guard, item)
+            }
+        }
+        guard = int.wrapping_add(int.wrapping_mul(guard, 0x9e3779b97f4a7c15u64), pass_guard ^ p)
+    }
+    let ns = host.mono_ns(clock) - start
+    perf_ctl(d, dir, "disable\n")?
+    stdout.write(
+        out, "{\"case\":\"\(name)\",\"values\":\(list.len(values) * passes),\"guard\":\(guard),\"kernel_ns\":\(ns)}\n",
+    )
+        ?=> |_| "stdout"
+    Ok(())
+}
+
+fn run_shortest32(
+    values: List[u32],
+    passes: u64,
+    d: Dir,
+    clock: Clock,
+    out: Stdout,
+    dir: Option[String],
+    name: String,
+) -> Result[(), String] waits {
+    let mut guard = 0u64
+    perf_ctl(d, dir, "enable\n")?
+    let start = host.mono_ns(clock)
+    for p in 0u64 .. passes {
+        let mut pass_guard = 0u64
+        for bits in values {
+            if finite32(bits) {
+                let (c, e) = std.float.shortest32(float.from_bits32(bits))
+                let mut item = c ^ int.unsigned_abs(e)
+                if e < 0 {
+                    item ^= 0x8000000000000000u64
+                }
+                pass_guard = int.wrapping_add(pass_guard, item)
+            }
+        }
+        guard = int.wrapping_add(int.wrapping_mul(guard, 0x9e3779b97f4a7c15u64), pass_guard ^ p)
+    }
+    let ns = host.mono_ns(clock) - start
+    perf_ctl(d, dir, "disable\n")?
+    stdout.write(
+        out, "{\"case\":\"\(name)\",\"values\":\(list.len(values) * passes),\"guard\":\(guard),\"kernel_ns\":\(ns)}\n",
+    )
+        ?=> |_| "stdout"
+    Ok(())
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let mode = word_at(argv, 0)
+    if mode == "generate" {
+        generate(d)?
+        return Ok(())
+    }
+    if mode == "check" {
+        let f64s = decode64(read_raw(d, "f64.bits")?)
+        let f32s = decode32(read_raw(d, "f32.bits")?)
+        check64(d, out, f64s)?
+        check32(d, out, f32s)?
+        return Ok(())
+    }
+    if mode != "run" {
+        return Error("expected generate, check or run")
+    }
+    let name = word_at(argv, 1)
+    let passes = parse_u64_arg(word_at(argv, 2), 1u64)?
+    let dir = counted(d, argv, 3)
+    match name {
+        "shortest64" => run_shortest64(
+            decode64(read_raw(d, "f64.bits")?),
+            passes,
+            d,
+            clock,
+            out,
+            dir,
+            name,
+        ),
+        "shortest32" => run_shortest32(
+            decode32(read_raw(d, "f32.bits")?),
+            passes,
+            d,
+            clock,
+            out,
+            dir,
+            name,
+        ),
+        "push_f64" => run64(
+            decode64(read_raw(d, "f64.bits")?),
+            false,
+            passes,
+            d,
+            clock,
+            out,
+            dir,
+            name,
+        ),
+        "push_json_f64" => run64(
+            decode64(read_raw(d, "f64.bits")?),
+            true,
+            passes,
+            d,
+            clock,
+            out,
+            dir,
+            name,
+        ),
+        _ => Error("unknown row"),
+    }
+}
