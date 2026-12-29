@@ -179,8 +179,7 @@ fn execute_with_ordinal[G: send, H: shareable + inert + send](
     if front_withdrawn(incoming.origin) {
         return refuse_admitted(mut hd, take incoming, NotAllowed)
     }
-    let mut q = take incoming
-    flight_worker(hd.ports.recorder, mut q.flight)
+    let q = take incoming
     let mut span: Option[CallSpan] = None
     let has_sink = option.is_some(hd.tel.t)
     let facts = if has_sink {
@@ -518,8 +517,7 @@ fn worker[G: send, H: shareable + inert + send](
     if is_queue_origin(q.origin) {
         return stage_queue_worker(mut hd, take q, take o, t, version)
     }
-    store.record_wait_call(hd.db, version, t, q.flight.dispatched)
-    flight_complete(mut hd.ports.recorder, q.flight, q.deadline, true, false)
+    store.record_wait_call(hd.db, version, t, q.dispatch_ns)
     let owner = latest.read(q.identity).number
     let mut request = prof.word(NO_REQUEST)
     if prof.enabled() {
@@ -657,7 +655,6 @@ fn execute_local[G: send, H: shareable + inert + send](
         arrival = request.request
     }
     let LocalRequest(
-        dispatch_ns,
         id: id,
         clock: clock,
         deadline: deadline,
@@ -667,7 +664,6 @@ fn execute_local[G: send, H: shareable + inert + send](
         arg: take arg,
         ..,
     ) = take request
-    let mut stage = flight_dispatched(Some(dispatch_ns))
     let sent_by = reply_session(hd.r, origin)
     let now = host.mono_ns(clock)
     if !closed && !fenced && option.is_none(preflight) && now < deadline {
@@ -696,7 +692,6 @@ fn execute_local[G: send, H: shareable + inert + send](
     } else if let Some(take why) = take preflight {
         (Refused(take why), None)
     } else if let Some(entry) = ordinal_entry(hd.r, ordinal) {
-        flight_worker(hd.ports.recorder, mut stage)
         let ran = match entry {
             Checked(Transact(_, s, _, adapters)) => {
                 let Some(run) = adapters.local else {
@@ -814,13 +809,6 @@ fn execute_local[G: send, H: shareable + inert + send](
     } else {
         (Failed(Gone), None)
     }
-    flight_complete(
-        mut hd.ports.recorder,
-        stage,
-        deadline,
-        option.is_some(stage.worker),
-        flight_deadline(outcome),
-    )
     if let Some(DevPreCall(before: take before, at_ms, start_ns)) = take dev_before {
         dev_record_transact(
             hd,
@@ -1000,14 +988,6 @@ fn publish_reply_with_expiry[G: send, H: shareable + inert + send](
     replayed: bool,
     expires: Option[u64],
 ) -> Result[(), store.Error] waits {
-    let deadline = flight_deadline(o)
-    flight_complete(
-        mut hd.ports.recorder,
-        q.flight,
-        q.deadline,
-        !deadline && option.is_some(q.flight.worker),
-        deadline,
-    )
     let owner = latest.read(q.identity).number
     let mut request = prof.word(NO_REQUEST)
     if prof.enabled() {
@@ -1189,7 +1169,7 @@ fn turn_route_meta(route: TurnRoute) -> CrossQueueDeliveryMeta noalloc {
 }
 
 scoped type OrderedTurn {
-    flight: FlightStages,
+    dispatch_ns: Option[u64],
     caller: View[Caller],
     stream: Option[View[Bytes]],
     stream_id: StreamId,
@@ -1221,7 +1201,7 @@ fn take_turn_origin(q: OrderedTurn, mut kept: Option[Origin]) -> Origin {
 
 fn retain_turn_request(q: OrderedTurn, mut kept: Option[Origin]) -> Request {
     Request(
-        flight: q.flight,
+        dispatch_ns: q.dispatch_ns,
         caller: clone(q.caller),
         stream: ordered_turn_stream(q),
         stream_id: q.stream_id,
@@ -1636,18 +1616,16 @@ fn stage_queue_worker[G: send, H: shareable + inert + send](
         }
     }
     let Request(
-        flight: flight,
+        dispatch_ns,
         stream: take stream,
         p: p,
         digest: digest,
-        deadline: deadline,
         origin: Ordered(take first),
         ..,
     ) = take q else {
         fail("runner: expected queue worker")
     }
-    store.record_wait_call(hd.db, version, ticket, flight.dispatched)
-    flight_complete(mut hd.ports.recorder, flight, deadline, true, false)
+    store.record_wait_call(hd.db, version, ticket, dispatch_ns)
     if !queue_call_awaited(hd.waiting, stream, p, digest) {
         let owner = clone(option.unwrap(recipient_owner(first)))
         let issue = store.queue_issue_committed(take owner, p, ticket)
@@ -1850,7 +1828,6 @@ fn stage_turn_queue_reply[G: send, H: shareable + inert + send](
     take raw: Bytes,
     ticket: store.Ticket,
     version: u64,
-    has_recorder: bool,
 ) -> Result[(), store.Error] {
     if !list.is_empty(hd.waiting) {
         let awaited = match q.stream {
@@ -1873,10 +1850,7 @@ fn stage_turn_queue_reply[G: send, H: shareable + inert + send](
             )
         }
     }
-    store.record_wait_call(hd.db, version, ticket, q.flight.dispatched)
-    if has_recorder {
-        flight_complete(mut hd.ports.recorder, q.flight, q.deadline, true, false)
-    }
+    store.record_wait_call(hd.db, version, ticket, q.dispatch_ns)
     if let Some(route) = view q.route {
         list.push(
             mut queued_batch,
@@ -1960,7 +1934,6 @@ fn run_local_in_turn[G: send, H: shareable + inert + send](
     sent_by: Option[SessionId],
     mut turn_now: Option[u64],
 ) -> Result[Outcome, store.Error] waits {
-    let mut stage = flight_dispatched(Some(q.dispatch_ns))
     let withdrawn = match front {
         Some(origin) => front_withdrawn(origin),
         None => false,
@@ -1998,7 +1971,6 @@ fn run_local_in_turn[G: send, H: shareable + inert + send](
     } else if let Some(take why) = take preflight {
         (Refused(take why), None)
     } else if let Some(slot) = slot_at(hd.r, entry.slot_index) {
-        flight_worker(hd.ports.recorder, mut stage)
         let ran = if let Transact(_, s, _, adapters) = slot {
             let Some(run) = adapters.local else {
                 return Error(Missing("unrecovered transaction"))
@@ -2054,13 +2026,6 @@ fn run_local_in_turn[G: send, H: shareable + inert + send](
     } else {
         (Failed(Gone), None)
     }
-    flight_complete(
-        mut hd.ports.recorder,
-        stage,
-        q.deadline,
-        option.is_some(stage.worker),
-        flight_deadline(outcome),
-    )
     if let Some(DevPreCall(before: take before, at_ms, start_ns)) = take dev_before {
         if let Some(ordinal) = entry_ordinal(entry) {
             let key = view hd.r.t.rows[ordinal].key
@@ -2100,7 +2065,6 @@ fn execute_cross_in_turn[G: send, H: shareable + inert + send](
     sent_by: Option[SessionId],
     entry: TurnEntry,
     mut turn_now: Option[u64],
-    has_recorder: bool,
 ) -> Result[(), store.Error] waits {
     let preflight = if entry.reply_max > int.widen(ordered.reply_max) {
         Some(Overloaded)
@@ -2108,7 +2072,6 @@ fn execute_cross_in_turn[G: send, H: shareable + inert + send](
         clone(ordered.refusal)
     }
     let admitted = current && send_admitted(entry, preflight)
-    let mut stage = flight_dispatched(Some(q.dispatch_ns))
     let now = match turn_now {
         Some(t) => t,
         None => {
@@ -2129,9 +2092,6 @@ fn execute_cross_in_turn[G: send, H: shareable + inert + send](
     } else if let Some(take why) = take preflight {
         (Refused(take why), None)
     } else if let Some(slot) = slot_at(hd.r, entry.slot_index) {
-        if has_recorder {
-            flight_worker(hd.ports.recorder, mut stage)
-        }
         let ran = if let Transact(_, s, _, adapters) = slot {
             let Some(run) = adapters.local else {
                 return Error(Missing("unrecovered transaction"))
@@ -2183,15 +2143,6 @@ fn execute_cross_in_turn[G: send, H: shareable + inert + send](
         }
     } else {
         (Failed(Gone), None)
-    }
-    if has_recorder {
-        flight_complete(
-            mut hd.ports.recorder,
-            stage,
-            q.deadline,
-            option.is_some(stage.worker),
-            flight_deadline(outcome),
-        )
     }
     if let Some(written) = ticket {
         hd.last = Some(written)
@@ -2343,10 +2294,9 @@ fn execute_local_in_turn[G: send, H: shareable + inert + send](
 fn begin_ordered_in_turn[G: send, H: shareable + inert + send](
     mut hd: Head[G, H],
     mut queued_batch: List[QueueDelivery],
-    mut q: OrderedTurn,
+    q: OrderedTurn,
     mut kept: Option[Origin],
     owner: u64,
-    has_recorder: bool,
     mut turn_span: Option[TurnCallSpan],
     authority: QueueAuthority,
     queue_verified: bool,
@@ -2502,9 +2452,6 @@ fn begin_ordered_in_turn[G: send, H: shareable + inert + send](
                 maximum,
             )
         }
-        if has_recorder {
-            flight_worker(hd.ports.recorder, mut q.flight)
-        }
         let trace = if let Some(sink) = hd.tel.t {
             facts = CallFacts(
                 entry: if entry.ordinal < 0xFFFFFFFFu64 {
@@ -2567,7 +2514,6 @@ fn begin_ordered_in_turn[G: send, H: shareable + inert + send](
                 take raw,
                 ticket,
                 version,
-                has_recorder,
             )?
             if has_sink {
                 end_turn_call(hd.tel.t, mut turn_span, facts, Returned, 0, version)
@@ -2600,7 +2546,6 @@ fn begin_ordered_in_turn[G: send, H: shareable + inert + send](
                 take raw,
                 ticket,
                 version,
-                has_recorder,
             )?
             if has_sink {
                 end_turn_call(hd.tel.t, mut turn_span, facts, Returned, 0, 0)
