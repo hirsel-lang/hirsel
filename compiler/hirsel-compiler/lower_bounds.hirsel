@@ -4209,6 +4209,363 @@ fn room_facts(b: ir.Body, f: PrFlow, take defs: List[u64]) -> RoomFacts {
     RoomFacts(defs: take defs, home: take home, dom: take dom, taken: take taken)
 }
 
+// The checked span made by a slice whose end is `base + multiple * stride + extra`.
+// `len` is the slice length and `whole` is the source list length checked against the end.
+type StrideSlice: plain {
+    stride: u64,
+    multiple: u64,
+    extra: u64,
+    base: u64,
+    end: u64,
+    len: u64,
+    whole: u64,
+    mul_inst: u64,
+}
+
+fn stride_mul_parts(b: ir.Body, defs: List[u64], v: u64) -> Option[(u64, u64)] {
+    let k = defs[v]
+    if k == PR_NONE {
+        return None
+    }
+    let ir.Binary(op: op, ty: ir.U64, left: l, right: r, ..) = b.insts[k] else {
+        return None
+    }
+    let (a, c) = (ir.value_name(l), ir.value_name(r))
+    if op == ir.Mul {
+        if let Some(n) = bits_made(b, defs, a) && n > 0 {
+            return Some((c, n))
+        }
+        if let Some(n) = bits_made(b, defs, c) && n > 0 {
+            return Some((a, n))
+        }
+    } else if op == ir.Add && a == c {
+        return Some((a, 2))
+    }
+    None
+}
+
+fn stride_multiple(b: ir.Body, defs: List[u64], v: u64, stride: u64) -> Option[u64] {
+    if v == stride {
+        return Some(1)
+    }
+    if bits_made(b, defs, v) == Some(0) {
+        return Some(0)
+    }
+    if let Some((base, n)) = stride_mul_parts(b, defs, v) && base == stride {
+        return Some(n)
+    }
+    None
+}
+
+fn stride_slice_end_guard(b: ir.Body, f: PrFlow, q: RoomFacts, end: u64) -> Option[u64] {
+    for t in f.order {
+        let ir.Branch(condition: c, yes: _, no: n) = b.blocks[t].term else {
+            continue
+        }
+        let k = q.defs[ir.value_name(c)]
+        if k == PR_NONE {
+            continue
+        }
+        let ir.Compare(op: op, ty: ir.U64, left: l, right: r, ..) = b.insts[k] else {
+            continue
+        }
+        let whole = if (op == ir.Le || op == ir.Lt) && ir.value_name(l) == end {
+            ir.value_name(r)
+        } else if (op == ir.Ge || op == ir.Gt) && ir.value_name(r) == end {
+            ir.value_name(l)
+        } else {
+            continue
+        }
+        if stops_range(b, n) && stands_before(b, q, whole, t) {
+            return Some(whole)
+        }
+    }
+    None
+}
+
+fn stride_slices(b: ir.Body, f: PrFlow, q: RoomFacts) -> List[StrideSlice] {
+    let mut out: List[StrideSlice] = []
+    for k in 0u64 .. list.len(b.insts) {
+        let ir.Binary(
+            op: ir.Mul,
+            ty: ir.U64,
+            result: product,
+            left: l,
+            right: r,
+            fail: Some(_),
+        ) = b.insts[k] else {
+            continue
+        }
+        let (stride, multiple) = if let Some(n) = bits_made(b, q.defs, ir.value_name(l)) {
+            (ir.value_name(r), n)
+        } else if let Some(n) = bits_made(b, q.defs, ir.value_name(r)) {
+            (ir.value_name(l), n)
+        } else {
+            continue
+        }
+        if multiple == 0 || q.home[stride] == PR_NONE {
+            continue
+        }
+        for j in k + 1 .. list.len(b.insts) {
+            let ir.Binary(
+                op: ir.Add,
+                ty: ir.U64,
+                result: first,
+                left: a,
+                right: c,
+                fail: Some(_),
+            ) = b.insts[j] else {
+                continue
+            }
+            let (base, found) = if ir.value_name(a) == ir.value_name(product) {
+                (ir.value_name(c), true)
+            } else if ir.value_name(c) == ir.value_name(product) {
+                (ir.value_name(a), true)
+            } else {
+                (0, false)
+            }
+            if !found
+                || q.home[ir.value_name(first)] != q.home[ir.value_name(product)]
+                || !stands_before(b, q, base, q.home[ir.value_name(first)]) {
+                continue
+            }
+            for z in 0u64 .. list.len(b.insts) {
+                let ir.Binary(
+                    op: ir.Sub,
+                    ty: ir.U64 | ir.I64,
+                    result: len,
+                    left: u,
+                    right: v,
+                    ..,
+                ) = b.insts[z] else {
+                    continue
+                }
+                if ir.value_name(u) != ir.value_name(first) || ir.value_name(v) != base {
+                    continue
+                }
+                let Some(whole) = stride_slice_end_guard(b, f, q, ir.value_name(first)) else {
+                    continue
+                }
+                ir.push(
+                    mut out,
+                    StrideSlice(
+                        stride: stride,
+                        multiple: multiple,
+                        extra: 0,
+                        base: base,
+                        end: ir.value_name(first),
+                        len: ir.value_name(len),
+                        whole: whole,
+                        mul_inst: k,
+                    ),
+                )
+            }
+            if let Some(whole) = stride_slice_end_guard(b, f, q, ir.value_name(first)) {
+                ir.push(
+                    mut out,
+                    StrideSlice(
+                        stride: stride,
+                        multiple: multiple,
+                        extra: 0,
+                        base: base,
+                        end: ir.value_name(first),
+                        len: ir.value_name(product),
+                        whole: whole,
+                        mul_inst: k,
+                    ),
+                )
+            }
+            for h in j + 1 .. list.len(b.insts) {
+                let ir.Binary(
+                    op: ir.Add,
+                    ty: ir.U64,
+                    result: end,
+                    left: x,
+                    right: y,
+                    fail: Some(_),
+                ) = b.insts[h] else {
+                    continue
+                }
+                let (extra, found_end) = if ir.value_name(x) == ir.value_name(first) {
+                    (bits_made(b, q.defs, ir.value_name(y)), true)
+                } else if ir.value_name(y) == ir.value_name(first) {
+                    (bits_made(b, q.defs, ir.value_name(x)), true)
+                } else {
+                    (None, false)
+                }
+                let Some(extra) = extra else {
+                    continue
+                }
+                if !found_end || q.home[ir.value_name(end)] != q.home[ir.value_name(first)] {
+                    continue
+                }
+                for z in 0u64 .. list.len(b.insts) {
+                    let ir.Binary(
+                        op: ir.Sub,
+                        ty: ir.U64 | ir.I64,
+                        result: len,
+                        left: u,
+                        right: v,
+                        ..,
+                    ) = b.insts[z] else {
+                        continue
+                    }
+                    if ir.value_name(u) != ir.value_name(end) || ir.value_name(v) != base {
+                        continue
+                    }
+                    let Some(whole) = stride_slice_end_guard(b, f, q, ir.value_name(end)) else {
+                        continue
+                    }
+                    ir.push(
+                        mut out,
+                        StrideSlice(
+                            stride: stride,
+                            multiple: multiple,
+                            extra: extra,
+                            base: base,
+                            end: ir.value_name(end),
+                            len: ir.value_name(len),
+                            whole: whole,
+                            mul_inst: k,
+                        ),
+                    )
+                }
+            }
+        }
+    }
+    take out
+}
+
+fn has_u64(xs: List[u64], x: u64) -> bool {
+    for y in xs {
+        if y == x {
+            return true
+        }
+    }
+    false
+}
+
+fn room_dominates(dom: List[u64], d: u64, t: u64) -> bool {
+    if d == PR_NONE || t == PR_NONE || d >= list.len(dom) || t >= list.len(dom) {
+        return false
+    }
+    pr_dominates(dom, d, t)
+}
+
+fn stride_positive(b: ir.Body, f: PrFlow, q: RoomFacts, stride: u64, from: u64) -> bool {
+    if from == PR_NONE || from >= list.len(f.tested) || from * 2 >= list.len(q.dom) {
+        return false
+    }
+    let mut at = from
+    for _ in 0u64 .. ROOM_STEPS {
+        if let Some(
+            o,
+        ) = entry_order(
+            b,
+            f,
+            q.defs,
+            at,
+        ) && bits_made(b, q.defs, o.low) == Some(0) && o.high == stride && o.strict {
+            return true
+        }
+        if at == 0 || q.dom[at * 2] == PR_NONE {
+            break
+        }
+        at = q.dom[at * 2] / 2
+    }
+    false
+}
+
+fn strided_slice_rewrites(
+    b: ir.Body,
+    f: PrFlow,
+    q: RoomFacts,
+    mut exact: List[u64],
+    mut ways: List[(u64, bool)],
+) {
+    for s in stride_slices(b, f, q) {
+        for k in 0u64 .. list.len(b.insts) {
+            let ir.Binary(result: v, fail: Some(_), ..) = b.insts[k] else {
+                continue
+            }
+            let Some(n) = stride_multiple(b, q.defs, ir.value_name(v), s.stride) else {
+                continue
+            }
+            if k == s.mul_inst
+                || n > s.multiple
+                || s.extra == 0 && n == s.multiple
+                || s.extra == 0
+                    && n < s.multiple
+                    && !stride_positive(b, f, q, s.stride, q.home[ir.value_name(v)])
+                || has_u64(exact, k) {
+                continue
+            }
+            ir.push(mut exact, k)
+        }
+        for t in f.order {
+            let Some(way) = range_way(b, t) else {
+                continue
+            }
+            let ir.Branch(condition: c, ..) = b.blocks[t].term else {
+                continue
+            }
+            let Some(o) = order_when(b, q.defs, c, way) else {
+                continue
+            }
+            if o.high != s.len || !o.strict {
+                continue
+            }
+            let Some(n) = stride_multiple(b, q.defs, o.low, s.stride) else {
+                continue
+            }
+            if n > s.multiple || s.extra == 0 && n == s.multiple {
+                continue
+            }
+            if s.extra == 0 && n < s.multiple && !stride_positive(b, f, q, s.stride, t) {
+                continue
+            }
+            let len_block = q.home[s.len]
+            if len_block == PR_NONE {
+                continue
+            }
+            if !room_dominates(q.dom, len_block * 2, t * 2 + 1) {
+                continue
+            }
+            if !list.contains(ways, (t, way)) {
+                ir.push(mut ways, (t, way))
+            }
+        }
+    }
+}
+
+fn strided_way_forbidden(
+    b: ir.Body,
+    f: PrFlow,
+    q: RoomFacts,
+    slices: List[StrideSlice],
+    t: u64,
+    way: bool,
+) -> bool {
+    let ir.Branch(condition: c, ..) = b.blocks[t].term else {
+        return false
+    }
+    let Some(o) = order_when(b, q.defs, c, way) else {
+        return false
+    }
+    for s in slices {
+        if s.extra != 0 || o.high != s.len || !o.strict {
+            continue
+        }
+        let Some(n) = stride_multiple(b, q.defs, o.low, s.stride) else {
+            continue
+        }
+        if n == s.multiple || n < s.multiple && !stride_positive(b, f, q, s.stride, t) {
+            return true
+        }
+    }
+    false
+}
+
 fn loops_around(loops: List[Turning], t: u64) -> u64 {
     let mut n = 0u64
     for q in view loops {
@@ -4286,8 +4643,10 @@ fn settled_room(b: ir.Body, mut known: Known) -> Option[ir.Body] {
         return None
     }
     let q = room_facts(b, f, take defs)
+    let slices = stride_slices(b, f, q)
     let mut exact: List[u64] = []
     let mut ways: List[(u64, bool)] = []
+    strided_slice_rewrites(b, f, q, mut exact, mut ways)
     for t in f.order {
         let range = b.blocks[t].insts
         for i in int.widen(range.start) .. ir.end(range) {
@@ -4301,7 +4660,14 @@ fn settled_room(b: ir.Body, mut known: Known) -> Option[ir.Body] {
         let ir.Branch(condition: c, ..) = b.blocks[t].term else {
             continue
         }
-        if let Some(o) = order_when(b, q.defs, c, way) && order_kept(b, f, q, o, t) {
+        if let Some(
+            o,
+        ) = order_when(
+            b,
+            q.defs,
+            c,
+            way,
+        ) && order_kept(b, f, q, o, t) && !strided_way_forbidden(b, f, q, slices, t, way) {
             ir.push(mut ways, (t, way))
         }
     }
