@@ -1122,6 +1122,186 @@ fn x86_a_copy_through_a_local_leaves_it_written_for_every_later_reader() {
     }
 }
 
+// `only_read_in` keeps every addressed local and every unaddressed spill with a reader outside the
+// range—even when `Lea` or a frame-pointer sum appears inside the range—while still dropping a
+// private sibling spill or unaddressed local beside it.
+@test
+fn x86_only_read_in_keeps_addressed_and_outside_readers_while_dropping_private_spills() {
+    // 1. Copy staged through an addressed local beside an unaddressed spill or sibling local:
+    //    `Lea` exposes only its local; a `frame_sum` (`Address` off `RBP`) exposes locals >= 32
+    //    while leaving lower spill slots private. With a trailing branch, `slots_dead_after` must
+    //    decide via `only_read_in`.
+    let from0 = CopySide(kind: COPY_R9, start: 0, step: 8)
+    let from1 = CopySide(kind: COPY_R9, start: 16, step: 8)
+    let local = CopySide(kind: COPY_SLOT, start: 32, step: 8)
+    let spill = CopySide(kind: COPY_SLOT, start: 16, step: 8)
+    let sibling = CopySide(kind: COPY_SLOT, start: 96, step: 8)
+    let to0 = CopySide(kind: COPY_FIELD, start: 0, step: 8)
+    let to1 = CopySide(kind: COPY_FIELD, start: 16, step: 8)
+    for (addr_kind, other) in [("lea", spill), ("lea", sibling), ("frame_sum", spill)] {
+        for with_branch in [false, true] {
+            let mut ops: List[machine.Op] = [
+                if addr_kind == "lea" {
+                    machine.Lea(dst: machine.RDI, slot: 40)
+                } else {
+                    machine.Address(
+                        dst: machine.RDI,
+                        at: machine.Sum(
+                            base: machine.RBP,
+                            index: machine.NO_REG,
+                            shift: 0,
+                            offset: -48,
+                        ),
+                    )
+                },
+            ]
+            for (src, mid, dst) in [(from0, local, to0), (from1, other, to1)] {
+                for k in 0u64 .. 2 {
+                    copy_ops(mut ops, src, k, true)
+                    copy_ops(mut ops, mid, k, false)
+                }
+                for k in 0u64 .. 2 {
+                    list.push(
+                        mut ops,
+                        machine.Field(base: machine.RBX, offset: int.narrow(copy_at(dst, k))),
+                    )
+                    copy_ops(mut ops, mid, k, true)
+                    list.push(mut ops, machine.Store(src: machine.RAX))
+                }
+            }
+            if with_branch {
+                list.push(mut ops, machine.Imm(dst: machine.R8, bits: 0))
+                list.push(mut ops, machine.Test(machine.R8))
+                list.push(mut ops, machine.Branch(cond: machine.NonZero, to: 1))
+            }
+            for (r, offset) in [(machine.RAX, 8i32), (machine.RDX, 0i32)] {
+                let at = machine.Sum(
+                    base: machine.RDI,
+                    index: machine.NO_REG,
+                    shift: 0,
+                    offset: offset,
+                )
+                list.push(mut ops, machine.LoadAt(dst: r, at: at, width: 8, signed: false))
+            }
+            list.push(mut ops, machine.Ret)
+            let mut blocks: List[
+                machine.MBlock,
+            ] = [machine.MBlock(kind: machine.Entry, ops: take ops)]
+            if with_branch {
+                list.push(
+                    mut blocks,
+                    machine.MBlock(
+                        kind: machine.Exit,
+                        ops: [
+                            machine.Imm(dst: machine.RAX, bits: 0),
+                            machine.Imm(dst: machine.RDX, bits: 0),
+                            machine.Ret,
+                        ],
+                    ),
+                )
+            }
+            let p = machine.Plan(
+                sites: [],
+                blocks: take blocks,
+                body: [],
+                params: [],
+                homes: [],
+                frame: 4096,
+                locals: [(32, 40), (96, 104)],
+                status: 4088,
+            )
+            let mut regs: List[u64] = list.new()
+            for r in 0u64 .. 16 {
+                list.push(mut regs, copy_reg_start(r))
+            }
+            let mut mem: Map[u64, u64] = map.new()
+            copy_exec(code_of(encoded(p, 0, 0)), mut regs, mut mem)
+            for (k, r) in [(0u64, machine.RAX), (1u64, machine.RDX)] {
+                let word0 = copy_mem(map.new(), copy_addr(from0, k))
+                let word1 = copy_mem(map.new(), copy_addr(from1, k))
+                assert(copy_mem(mem, copy_addr(to0, k)) == word0)
+                assert(copy_mem(mem, copy_addr(to1, k)) == word1)
+                assert(regs[int.widen(r)] == word0)
+                assert(option.copied(map.get(mem, copy_addr(local, k))) == Some(word0))
+                assert(map.get(mem, copy_addr(other, k)) == None)
+            }
+        }
+    }
+
+    // 2. YMM `region_keeps` -> `only_read_in` with `Lea` or `frame_sum` inside `[first, end)`:
+    //    - `lo == 40` (unaddressed spill < 128) has 4 reads outside matching the 4 `Lea` /
+    //      `frame_sum` ops inside, so over-counting them as named reads would drop its store.
+    //    - `lo == 144` (inside addressed local `(128, 256)`) has 0 reads outside and must stay kept
+    //      via `exposed(facts.shared, s)`.
+    //    - `hi == 56` (private sibling spill < 128, 0 reads outside) must be dropped in every case.
+    let b = frame_test_body()
+    let Ok((_, _, take live)) = direct.native_selection(b) else {
+        fail("frame selection")
+    }
+    for addr_kind in ["lea", "frame_sum"] {
+        for (lo, outside_reads) in [(40u64, 4u64), (144u64, 0u64)] {
+            let mut ops: List[machine.Op] = []
+            if addr_kind == "lea" {
+                for (r, slot) in [(18u8, 248u64), (19u8, 232u64)] {
+                    list.push(mut ops, machine.Lea(dst: machine.R10, slot: slot))
+                    list.push(mut ops, machine.LoadPack(dst: r))
+                }
+            } else {
+                for r in [18u8, 19u8] {
+                    let x = ymm_slot(-256i32 + 16 * int.widen::[u8, i32](r - 18))
+                    list.push(mut ops, machine.LoadAt(dst: r, at: x, width: 16, signed: false))
+                }
+            }
+            for _ in 0u64 .. 3 {
+                for (r, slot) in [(18u8, lo), (19u8, 56u64)] {
+                    list.push(mut ops, spill_store(slot, r))
+                    list.push(
+                        mut ops,
+                        machine.Pack(
+                            op: machine.PackAddI32,
+                            count: None,
+                            dst: r,
+                            left: r,
+                            right: r,
+                        ),
+                    )
+                    list.push(mut ops, spill_load(20, slot))
+                    list.push(
+                        mut ops,
+                        machine.Pack(op: machine.PackXor, count: None, dst: r, left: r, right: 20),
+                    )
+                    list.push(mut ops, spill_store(slot, r))
+                }
+            }
+            if addr_kind == "lea" {
+                for (r, slot) in [(18u8, 248u64), (19u8, 232u64)] {
+                    list.push(mut ops, machine.Lea(dst: machine.R10, slot: slot))
+                    list.push(mut ops, machine.StorePack(src: r))
+                }
+            } else {
+                for r in [18u8, 19u8] {
+                    let x = ymm_slot(-256i32 + 16 * int.widen::[u8, i32](r - 18))
+                    list.push(mut ops, machine.StoreAt(src: r, at: x, width: 16))
+                }
+            }
+            list.push(mut ops, machine.Test(machine.RDI))
+            for _ in 0u64 .. outside_reads {
+                list.push(mut ops, spill_load(22, lo))
+            }
+            let mut p = frame_plan(768, 760)
+            p.locals = [(128, 256)]
+            ir.extend(mut ops, p.blocks[1].ops)
+            p.blocks[1].ops = take ops
+            let m = result.unwrap(x86_64.encode_target(b, live, take p, 0, false))
+            assert(direct_check.references([clone(m)], 0) == Ok(()))
+            assert(x86_needs(m) == 0)
+            let found = ymm_opcodes(m)
+            assert(list.contains(found, 0x1EF) && list.contains(found, 0x77))
+            assert(kept_halves(m) == [(lo, 0u8)])
+        }
+    }
+}
+
 // Run straight code of 64-bit products and carries, read from the instruction set manual, up to
 // its return, and count the instructions that ran.
 fn row_exec(code: Bytes, mut regs: List[u64], mut mem: Map[u64, u64]) -> u64 {
