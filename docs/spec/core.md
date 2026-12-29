@@ -308,8 +308,9 @@ Outcome: failure, primary cause `Fail("assert")` at 2:3.
   A write past the window latches refusal. `remaining` gives the unused room, or zero
   after refusal. When `f` returns `Ok(r)`, the operation publishes all written bytes
   and returns `Ok(r)`, or returns `Error(ShortBuffer)` if a write was refused.
-  When `f` returns `Error(e)`, it returns `Error(Refused(e))`. The original bytes,
-  length and capacity survive either error. All tail operations are `noalloc`.
+  When `f` returns `Error(e)`, the operation returns `Error(Refused(e))` even if a
+  write was refused. The original bytes, length and capacity survive either error.
+  All tail operations are `noalloc`.
 - **Strings.** A String's length is `string.byte_len(s)`, its UTF-8 byte count, and
   `string.is_empty(s)` is `string.byte_len(s) == 0`; there is no `len`, since a String
   is not a sequence of its scalars. `string.into_bytes(take s)` transfers `s`'s owned storage unchanged, with its
@@ -600,14 +601,16 @@ Outcome: success.
   heap.
 - **Hash bank.** A `hashbank.Bank` is a shared, immutable multiset of 64-bit key hashes.
   The caller hashes its keys; the module never sees one. `hashbank.holds(bank, hash)` is
-  true for every hash the bank holds and may be true for another: a bank of at most
-  2^32 slots keeps the low 32 bits of each hash and compares those.
+  true for every hash the bank holds and may be true for another. A bank with fewer
+  than 2^32 slots keeps and compares the low 32 bits of each hash. A bank with
+  2^32 or more slots keeps all 64 bits.
   `hashbank.patch(base, removed, added)` returns the bank that holds `base`'s hashes
   without those of `removed` and with those of `added`, removals first; `base` is
   unchanged and the two share every part the patch did not edit. Each hash of `removed`
-  must be in `base`, once for each time it is listed, or the patch fails. It returns
-  `None` when the result needs rows of another width than `base` keeps (a bank passing
-  2^32 slots in either direction); the caller then builds the result from its keys.
+  must be in `base`, once for each time it is listed, or the patch fails. When the
+  result changes row width, `patch` returns `None` so the caller can rebuild from its
+  keys, with one exception. A wide bank can shrink directly to 1 through 256 flat
+  rows holding the low 32 bits of each hash, or to the empty bank at zero rows.
   `hashbank.draft(rows)` starts a bank of exactly `rows` hashes, `hashbank.add` gives it
   one and `hashbank.seal` shares it; `add` past `rows` and `seal` short of it fail.
   `hashbank.hashes(bank)` lists the hash each row keeps, in row order. The order is a
