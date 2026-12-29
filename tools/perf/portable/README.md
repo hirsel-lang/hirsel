@@ -379,7 +379,7 @@ workloads packed in it, so share it only with people who may see them.
   | `peak_rss` | The largest resident set of any one process, by GNU time |
   | `peak_memory` | The peak of the whole process tree, by its cgroup's `memory.peak`; not with `server` |
   | `lower_codegen` | Elapsed nanoseconds for the compiler walk, from the combined phase or the sum of its separate lower and codegen phases |
-  | `counter` | `path` names one of `instructions:u`, `cycles:u`, `branch-misses`, `cache-misses` and `faults` |
+  | `counter` | `path` names one of `instructions:u`, `cycles:u`, `branch-misses`, `cache-misses` and `faults:u` |
   | `section` | `path` names one size of the row's `artifact`: `total`, `text`, `rodata`, `data`, `unwind`, `symbols`, `debug`, `headers`, `padding`, `other`, `zero_fill`, `without_debug` or `companions` |
   | `output` | A number in the JSON object on the last line of stdout, at the JSON pointer `path` |
 
