@@ -1,6 +1,6 @@
 # hjq-query-eval
 
-Compares Hirsel's pure-Hirsel jq filter compiler and streaming evaluator (`hirsel-lang/hjq`, adapted from commit `214853d2fae289a9d20f5f83f9cd5bb1256fae53` advancing source pin `fa879d07c6f66e13113dc092d0be94fdaa92b5d2` for closed-enum match compatibility) against pinned `jaq` 3.2.0 (`01mf02/jaq@0ee33bbcf44aed00c91748071e5031e8a5410339`, compiled with `rustc --edition 2021 -C opt-level=3 -C lto=fat -C codegen-units=1 -C target-cpu=x86-64-v3`).
+Compares Hirsel's pure-Hirsel jq filter compiler and streaming evaluator (`hirsel-lang/hjq`, vendored from commit `4721934e5330c7930c1312a96c1076d43b8534d1`) against pinned `jaq` 3.2.0 (`01mf02/jaq@0ee33bbcf44aed00c91748071e5031e8a5410339`, compiled with `rustc --edition 2021 -C opt-level=3 -C lto=fat -C codegen-units=1 -C target-cpu=x86-64-v3`).
 
 ## Corpus
 
