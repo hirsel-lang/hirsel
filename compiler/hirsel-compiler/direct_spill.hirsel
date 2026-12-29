@@ -349,3 +349,144 @@ fn put_words(h: Homes, t: u64, at: u64, next: u64, mut ops: List[machine.Op]) ->
     }
     i
 }
+
+// A conflict can be covered by one save only if its entire lifetime is
+// local to that block. Names can be defined on both arms of a diamond.
+// Count definitions even in blocks where we cannot put a save.
+fn local_conflicts(b: ir.Body, live: liveness.Live, m: Limits) -> List[u64] {
+    let mut local: List[u64] = ir.empty_list()
+    ir.fill(mut local, live.names, UNSEEN)
+    for t in 0u64 .. list.len(b.blocks) {
+        let blk = view b.blocks[t]
+        for j in 0u64 .. int.widen(blk.params.len) {
+            local[ir.value_name(ir.param(b, t, j))] = 0
+        }
+        let insts = blk.insts
+        if insts.len == 0 {
+            continue
+        }
+        // Parameters are already written before the first Put. An early
+        // exit would bypass the Load just before the terminator.
+        let mut safe = t != 0 && blk.params.len == 0
+        for k in int.widen(insts.start) .. ir.end(insts) {
+            if m.operands.failures[k] != None || has_stub(b, k) {
+                safe = false
+                break
+            }
+        }
+        let last = (ir.end(insts) - 1) * live.words
+        for k in int.widen(insts.start) .. ir.end(insts) {
+            for y in defs_of(m.operands, k) {
+                if safe && local[y] == UNSEEN && !liveness.has(live.rows, last, y) {
+                    local[y] = t
+                } else {
+                    local[y] = 0
+                }
+            }
+        }
+    }
+    take local
+}
+
+// Borrow a live-through word's register in the one block containing
+// every conflict. Its old spill slot is free for that whole interval.
+fn split_cold_word(
+    b: ir.Body,
+    live: liveness.Live,
+    m: Limits,
+    clash: Clash,
+    regs: List[u8],
+    mut h: Homes,
+) {
+    if list.is_empty(h.unhoused)
+        || list.is_empty(live.layout)
+        || !list.is_empty(h.puts)
+        || !list.is_empty(h.loads.terms)
+        || !leaf_without_ticks(b) {
+        return
+    }
+    let local = local_conflicts(b, live, m)
+    let mut term: List[u64] = ir.empty_list()
+    let mut best = 0u64
+    let mut choice: Option[(u64, u8, u64, u64)] = None
+    for (x, why) in h.unhoused {
+        let machine.Slot(slot) = h.locs[x] else {
+            continue
+        }
+        if why != Crowded
+            || x >= int.widen(b.values)
+            || m.value[x] <= best
+            || in_range(m.wides, x) {
+            continue
+        }
+        let mut block: Inline[u64, 16] = [UNSEEN; 16]
+        let mut rcx_cross = false
+        let mut r11_shift = false
+        for w in 0u64 .. clash.words {
+            let mut bits = clash.rows[x * clash.words + w]
+            while bits != 0 {
+                let y = w * 64 + int.widen::[u32, u64](int.trailing_zeros(bits))
+                bits = bits & (bits - 1)
+                if let machine.Reg(r) = h.locs[y] && r < 16 {
+                    let i: u64 = int.widen(r)
+                    if r == machine.RCX && crosses_shift(m, y) {
+                        rcx_cross = true
+                    }
+                    if r == machine.R11 && shares_shift(m, y) {
+                        r11_shift = true
+                    }
+                    if local[y] == UNSEEN || block[i] != UNSEEN && block[i] != local[y] {
+                        block[i] = 0
+                    } else {
+                        block[i] = local[y]
+                    }
+                }
+            }
+        }
+        let blocked = shift_exclusions(m, x, rcx_cross, r11_shift)
+        for r in regs {
+            if r >= 16 || blocked & bit_of(r) != 0 {
+                continue
+            }
+            let t = block[int.widen(r)]
+            if t == 0 || t == UNSEEN || !available(m, x, r) {
+                continue
+            }
+            let cost = 2 * live.layout[t]
+            if cost + best >= m.value[x] || !liveness.has(live.entry, t * live.words, x) {
+                continue
+            }
+            let insts = b.blocks[t].insts
+            if !liveness.has(live.rows, (ir.end(insts) - 1) * live.words, x) {
+                continue
+            }
+            ir.clear(mut term)
+            ir.terminator_uses(b, t, mut term)
+            if has_u64(term, x) {
+                continue
+            }
+            let mut used = false
+            for k in int.widen(insts.start) .. ir.end(insts) {
+                if has_u64(uses_of(m.operands, k), x) || has_u64(defs_of(m.operands, k), x) {
+                    used = true
+                    break
+                }
+            }
+            if !used {
+                best = m.value[x] - cost
+                choice = Some((x, r, t, slot))
+            }
+        }
+    }
+    if let Some((x, r, t, slot)) = choice {
+        h.locs[x] = machine.Reg(r)
+        ir.push(mut h.puts, Put(block: t, at: 0, name: x, slot: slot))
+        ir.push(mut h.loads.terms, Load(at: t, name: x, slot: slot))
+        for i in 0u64 .. list.len(h.unhoused) {
+            if h.unhoused[i].0 == x {
+                let _ = list.remove(mut h.unhoused, i)
+                break
+            }
+        }
+    }
+}
