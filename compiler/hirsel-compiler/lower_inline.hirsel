@@ -272,6 +272,39 @@ fn inline_cost(b: ir.Body) -> u64 {
             ir.Jump(..) | ir.Branch(..) | ir.Switch(..) | ir.Return(..) => false,
         }
     }
+    // Propagate coldness backward across small cleanup/forwarding jumps into Raise/Propagate
+    // so trivial drop-and-propagate blocks do not inflate hot-path inline cost while keeping
+    // large error-formatting paths accurately priced.
+    let mut cold_changed = true
+    while cold_changed {
+        cold_changed = false
+        for i in 1u64 .. list.len(b.blocks) {
+            if !reached[i] || cold[i] {
+                continue
+            }
+            let block = b.blocks[i]
+            if block.insts.len > 4 {
+                continue
+            }
+            let ir.Jump(e) = block.term else {
+                continue
+            }
+            if !cold[int.widen(b.edges[int.widen(e.id)].target.id)] {
+                continue
+            }
+            let mut trivial = true
+            for k in int.widen(block.insts.start) .. ir.end(block.insts) {
+                if let ir.Call(..) = b.insts[k] && !machine.inline_call(b, k) {
+                    trivial = false
+                    break
+                }
+            }
+            if trivial {
+                cold[i] = true
+                cold_changed = true
+            }
+        }
+    }
     let n_vals: u64 = int.widen(b.values)
     let mut equiv: List[u64] = list.with_capacity(n_vals)
     for v in 0u64 .. n_vals {
@@ -479,6 +512,10 @@ fn trial_price(take body: ir.Body, cap: u64) -> Result[u64, String] {
     }
     if let Some(take w) = take simple {
         body = take w
+        let simple_cost = inline_cost(body)
+        if simple_cost <= cap {
+            return Ok(simple_cost)
+        }
     }
     if let Some(take w) = reuse_led(body, mut known) {
         body = take w
@@ -558,18 +595,81 @@ fn span_contains(m: source.syntax.Module, e: source.syntax.ExprId, pos: u32) -> 
     pos >= span.start && pos < span.start + span.len
 }
 
-fn expr_loop_depth(m: source.syntax.Module, e: source.syntax.ExprId, pos: u32) -> u64 {
-    if !span_contains(m, e, pos) {
-        return 0
+fn stmt_span_bounds(m: source.syntax.Module, s: source.syntax.Stmt) -> (u32, u32) {
+    match s {
+        Let(value: v, ..) | Eval(v) => {
+            let sp = source.syntax.expr_span(m, v)
+            (sp.start, sp.start + sp.len)
+        }
+        Assign(target: tg, value: v, ..) => {
+            let ts = source.syntax.expr_span(m, tg)
+            let vs = source.syntax.expr_span(m, v)
+            let lo = if ts.start < vs.start {
+                ts.start
+            } else {
+                vs.start
+            }
+            let te = ts.start + ts.len
+            let ve = vs.start + vs.len
+            let hi = if te > ve {
+                te
+            } else {
+                ve
+            }
+            (lo, hi)
+        }
     }
+}
+
+fn stmt_contains(m: source.syntax.Module, s: source.syntax.Stmt, pos: u32) -> bool {
+    match s {
+        Let(value: v, ..) | Eval(v) => span_contains(m, v, pos),
+        Assign(target: tg, value: v, ..) => span_contains(m, tg, pos) || span_contains(m, v, pos),
+    }
+}
+
+fn find_stmt_at(m: source.syntax.Module, r: source.syntax.Range, pos: u32) -> Option[u64] {
+    let lo_bound = check.low(r)
+    let hi_bound = check.high(r)
+    if hi_bound - lo_bound > 8 {
+        let mut lo = lo_bound
+        let mut hi = hi_bound
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            let (s_start, s_end) = stmt_span_bounds(m, m.stmts[mid])
+            if pos < s_start {
+                hi = mid
+            } else if pos >= s_end {
+                lo = mid + 1
+            } else {
+                if stmt_contains(m, m.stmts[mid], pos) {
+                    return Some(mid)
+                }
+                break
+            }
+        }
+    }
+    for i in lo_bound .. hi_bound {
+        if stmt_contains(m, m.stmts[i], pos) {
+            return Some(i)
+        }
+    }
+    None
+}
+
+// Whether `e` contains a `continue` targeting the immediately enclosing loop (ignoring nested loops).
+fn expr_has_continue(m: source.syntax.Module, e: source.syntax.ExprId) -> bool {
     match source.syntax.expr(m, e) {
+        Continue(..) => true,
         Literal(..)
             | Name(..)
             | Unit(..)
-            | Continue(..)
             | SizeOf(..)
             | Unset(..)
-            | Closure(..) => 0,
+            | Closure(..)
+            | Loop(..)
+            | While(..)
+            | For(..) => false,
         Unary(operand: x, ..)
             | Try(value: x, ..)
             | Moved(operand: x, ..)
@@ -578,110 +678,401 @@ fn expr_loop_depth(m: source.syntax.Module, e: source.syntax.ExprId, pos: u32) -
             | Repeat(value: x, ..)
             | Ascribe(value: x, ..)
             | Explicit(callee: x, ..)
-            | RegionBlock(body: x, ..) => expr_loop_depth(m, x, pos),
+            | RegionBlock(body: x, ..) => expr_has_continue(m, x),
+        Return(value: v, ..) | Break(value: v, ..) => match v {
+            Some(x) => expr_has_continue(m, x),
+            None => false,
+        },
+        Binary(left: a, right: b, ..)
+            | Index(base: a, index: b, ..)
+            | Interval(low: a, high: b, ..)
+            | Bound(size: a, body: b, ..)
+            | StepBound(size: a, body: b, ..)
+            | TryMap(value: a, mapper: b, ..) => {
+            expr_has_continue(m, a) || expr_has_continue(m, b)
+        }
+        Call(callee: f, args: r, ..) | Update(source: f, fields: r, ..) => {
+            if expr_has_continue(m, f) {
+                return true
+            }
+            for i in check.low(r) .. check.high(r) {
+                if expr_has_continue(m, m.args[i].value) {
+                    return true
+                }
+            }
+            false
+        }
+        If(condition: x, yes: y, no: n, ..) => expr_has_continue(m, x)
+            || expr_has_continue(m, y)
+            || match n {
+                Some(o) => expr_has_continue(m, o),
+                None => false,
+            },
+        Block(stmts: r, tail: tl, ..) => {
+            for i in check.low(r) .. check.high(r) {
+                if stmt_has_continue(m, m.stmts[i]) {
+                    return true
+                }
+            }
+            match tl {
+                Some(x) => expr_has_continue(m, x),
+                None => false,
+            }
+        }
+        Match(subject: s, arms: r, ..) => {
+            if expr_has_continue(m, s) {
+                return true
+            }
+            for i in check.low(r) .. check.high(r) {
+                let arm = m.arms[i]
+                if let Some(g) = arm.guard && expr_has_continue(m, g) {
+                    return true
+                }
+                if expr_has_continue(m, arm.body) {
+                    return true
+                }
+            }
+            false
+        }
+        Elements(items: r, ..) | Format(fields: r, ..) | Tuple(items: r, ..) => {
+            for i in check.low(r) .. check.high(r) {
+                if expr_has_continue(m, m.args[i].value) {
+                    return true
+                }
+            }
+            false
+        }
+    }
+}
+
+fn stmt_has_continue(m: source.syntax.Module, s: source.syntax.Stmt) -> bool {
+    match s {
+        Let(value: v, ..) | Eval(v) => expr_has_continue(m, v),
+        Assign(target: tg, value: v, ..) => expr_has_continue(m, tg) || expr_has_continue(m, v),
+    }
+}
+
+fn stmt_exits_fn(m: source.syntax.Module, c: check.Checked, s: source.syntax.Stmt) -> bool {
+    match s {
+        Let(value: v, ..) | Eval(v) => expr_exits_fn(m, c, v),
+        Assign(target: tg, value: v, ..) => expr_exits_fn(m, c, tg) || expr_exits_fn(m, c, v),
+    }
+}
+
+// Whether evaluating `e` unconditionally exits the enclosing function (returns or calls `fail`)
+// without continuing an enclosing loop.
+fn expr_exits_fn(m: source.syntax.Module, c: check.Checked, e: source.syntax.ExprId) -> bool {
+    match source.syntax.expr(m, e) {
+        Return(..) => true,
+        Call(..) => c.kind[int.widen(e.index)] == check.FAIL,
+        Entered(body: x, ..) | RegionBlock(body: x, ..) => expr_exits_fn(m, c, x),
+        If(yes: y, no: Some(o), ..) => expr_exits_fn(m, c, y) && expr_exits_fn(m, c, o),
+        Match(arms: r, ..) => {
+            if r.len == 0 {
+                return false
+            }
+            for i in check.low(r) .. check.high(r) {
+                if !expr_exits_fn(m, c, m.arms[i].body) {
+                    return false
+                }
+            }
+            true
+        }
+        Block(stmts: r, tail: tl, ..) => {
+            for i in check.low(r) .. check.high(r) {
+                if stmt_exits_fn(m, c, m.stmts[i]) {
+                    return true
+                }
+                if stmt_has_continue(m, m.stmts[i]) {
+                    return false
+                }
+            }
+            match tl {
+                Some(x) => expr_exits_fn(m, c, x),
+                None => false,
+            }
+        }
+        Literal(..)
+            | Name(..)
+            | Unit(..)
+            | Unary(..)
+            | Binary(..)
+            | Field(..)
+            | Index(..)
+            | If(..)
+            | Loop(..)
+            | While(..)
+            | For(..)
+            | Interval(..)
+            | Break(..)
+            | Continue(..)
+            | Try(..)
+            | TryMap(..)
+            | Elements(..)
+            | Repeat(..)
+            | Format(..)
+            | Tuple(..)
+            | Ascribe(..)
+            | Moved(..)
+            | Explicit(..)
+            | Closure(..)
+            | Bound(..)
+            | StepBound(..)
+            | SizeOf(..)
+            | Unset(..)
+            | Update(..) => false,
+    }
+}
+
+// Whether evaluating `e` unconditionally breaks out of the immediately enclosing loop.
+fn expr_exits_loop(m: source.syntax.Module, e: source.syntax.ExprId) -> bool {
+    match source.syntax.expr(m, e) {
+        Break(..) => true,
+        Entered(body: x, ..) | RegionBlock(body: x, ..) => expr_exits_loop(m, x),
+        If(yes: y, no: Some(o), ..) => expr_exits_loop(m, y) && expr_exits_loop(m, o),
+        Block(stmts: r, tail: tl, ..) => {
+            for i in check.low(r) .. check.high(r) {
+                if stmt_has_continue(m, m.stmts[i]) {
+                    return false
+                }
+            }
+            match tl {
+                Some(x) => expr_exits_loop(m, x),
+                None => false,
+            }
+        }
+        Literal(..)
+            | Name(..)
+            | Unit(..)
+            | Unary(..)
+            | Binary(..)
+            | Call(..)
+            | Field(..)
+            | Index(..)
+            | If(..)
+            | Return(..)
+            | Loop(..)
+            | While(..)
+            | For(..)
+            | Interval(..)
+            | Continue(..)
+            | Try(..)
+            | TryMap(..)
+            | Match(..)
+            | Elements(..)
+            | Repeat(..)
+            | Format(..)
+            | Tuple(..)
+            | Ascribe(..)
+            | Moved(..)
+            | Explicit(..)
+            | Closure(..)
+            | Bound(..)
+            | StepBound(..)
+            | SizeOf(..)
+            | Unset(..)
+            | Update(..) => false,
+    }
+}
+
+// Effective loop depth of statement `idx` inside `Block(stmts: r, tail: tl)` given enclosing `depth`.
+// Statements guaranteed to flow straight into a `return`/`fail` execute at most once per call;
+// statements guaranteed to flow straight into `break` execute at most once per outer iteration.
+fn block_stmt_depth(
+    m: source.syntax.Module,
+    c: check.Checked,
+    r: source.syntax.Range,
+    tl: Option[source.syntax.ExprId],
+    idx: u64,
+    depth: u64,
+) -> u64 {
+    if depth == 0 {
+        return 0
+    }
+    if stmt_exits_fn(m, c, m.stmts[idx]) {
+        return 0
+    }
+    let hi = check.high(r)
+    for j in idx .. hi {
+        if j > idx && stmt_exits_fn(m, c, m.stmts[j]) {
+            return 0
+        }
+        if stmt_has_continue(m, m.stmts[j]) {
+            return depth
+        }
+    }
+    if let Some(x) = tl {
+        if expr_exits_fn(m, c, x) {
+            return 0
+        }
+        if expr_exits_loop(m, x) {
+            return depth - 1
+        }
+    }
+    depth
+}
+
+fn expr_loop_depth(
+    m: source.syntax.Module,
+    c: check.Checked,
+    e: source.syntax.ExprId,
+    pos: u32,
+    depth: u64,
+) -> u64 {
+    if !span_contains(m, e, pos) {
+        return depth
+    }
+    match source.syntax.expr(m, e) {
+        Literal(..)
+            | Name(..)
+            | Unit(..)
+            | Continue(..)
+            | SizeOf(..)
+            | Unset(..)
+            | Closure(..) => depth,
+        Unary(operand: x, ..)
+            | Try(value: x, ..)
+            | Moved(operand: x, ..)
+            | Entered(body: x, ..)
+            | Field(base: x, ..)
+            | Repeat(value: x, ..)
+            | Ascribe(value: x, ..)
+            | Explicit(callee: x, ..)
+            | RegionBlock(body: x, ..) => expr_loop_depth(m, c, x, pos, depth),
         Binary(left: a, right: b, ..)
             | Index(base: a, index: b, ..)
             | Interval(low: a, high: b, ..)
             | Bound(size: a, body: b, ..)
             | StepBound(size: a, body: b, ..)
             | TryMap(value: a, mapper: b, ..) => if span_contains(m, a, pos) {
-            expr_loop_depth(m, a, pos)
+            expr_loop_depth(m, c, a, pos, depth)
         } else {
-            expr_loop_depth(m, b, pos)
+            expr_loop_depth(m, c, b, pos, depth)
         },
-        Call(callee: f, args: r, ..) | Update(source: f, fields: r, ..) => {
+        Call(callee: f, args: r, ..) => {
+            let next_depth = if c.kind[int.widen(e.index)] == check.FAIL {
+                0u64
+            } else {
+                depth
+            }
             if span_contains(m, f, pos) {
-                return expr_loop_depth(m, f, pos)
+                return expr_loop_depth(m, c, f, pos, next_depth)
             }
             for i in check.low(r) .. check.high(r) {
                 let v = m.args[i].value
                 if span_contains(m, v, pos) {
-                    return expr_loop_depth(m, v, pos)
+                    return expr_loop_depth(m, c, v, pos, next_depth)
                 }
             }
-            0
+            next_depth
+        }
+        Update(source: f, fields: r, ..) => {
+            if span_contains(m, f, pos) {
+                return expr_loop_depth(m, c, f, pos, depth)
+            }
+            for i in check.low(r) .. check.high(r) {
+                let v = m.args[i].value
+                if span_contains(m, v, pos) {
+                    return expr_loop_depth(m, c, v, pos, depth)
+                }
+            }
+            depth
         }
         If(condition: x, yes: y, no: n, ..) => if span_contains(m, x, pos) {
-            expr_loop_depth(m, x, pos)
+            expr_loop_depth(m, c, x, pos, depth)
         } else if span_contains(m, y, pos) {
-            expr_loop_depth(m, y, pos)
+            expr_loop_depth(m, c, y, pos, depth)
         } else if let Some(o) = n {
-            expr_loop_depth(m, o, pos)
+            expr_loop_depth(m, c, o, pos, depth)
         } else {
-            0
+            depth
         },
         Block(stmts: r, tail: tl, ..) => {
-            for i in check.low(r) .. check.high(r) {
+            if let Some(x) = tl && span_contains(m, x, pos) {
+                let next_depth = if depth == 0 || expr_exits_fn(m, c, x) {
+                    0u64
+                } else if expr_exits_loop(m, x) {
+                    depth - 1
+                } else {
+                    depth
+                }
+                return expr_loop_depth(m, c, x, pos, next_depth)
+            }
+            if let Some(i) = find_stmt_at(m, r, pos) {
+                let next_depth = block_stmt_depth(m, c, r, tl, i, depth)
                 match m.stmts[i] {
                     Let(value: v, ..) | Eval(v) => {
-                        if span_contains(m, v, pos) {
-                            return expr_loop_depth(m, v, pos)
-                        }
+                        return expr_loop_depth(m, c, v, pos, next_depth)
                     }
                     Assign(target: tg, value: v, ..) => {
                         if span_contains(m, tg, pos) {
-                            return expr_loop_depth(m, tg, pos)
+                            return expr_loop_depth(m, c, tg, pos, next_depth)
                         }
-                        if span_contains(m, v, pos) {
-                            return expr_loop_depth(m, v, pos)
-                        }
+                        return expr_loop_depth(m, c, v, pos, next_depth)
                     }
                 }
             }
-            if let Some(x) = tl {
-                expr_loop_depth(m, x, pos)
+            depth
+        }
+        Return(value: v, ..) => match v {
+            Some(x) => expr_loop_depth(m, c, x, pos, 0),
+            None => 0,
+        },
+        Break(value: v, ..) => {
+            let next_depth = if depth > 0 {
+                depth - 1
             } else {
                 0
             }
+            match v {
+                Some(x) => expr_loop_depth(m, c, x, pos, next_depth),
+                None => next_depth,
+            }
         }
-        Return(value: v, ..) | Break(value: v, ..) => match v {
-            Some(x) => expr_loop_depth(m, x, pos),
-            None => 0,
-        },
         Loop(body: b, limit: l, ..) => if span_contains(m, b, pos) {
-            1 + expr_loop_depth(m, b, pos)
+            expr_loop_depth(m, c, b, pos, depth + 1)
         } else if let Some(x) = l {
-            expr_loop_depth(m, x, pos)
+            expr_loop_depth(m, c, x, pos, depth)
         } else {
-            0
+            depth
         },
         While(condition: x, body: b, limit: l, ..) => if span_contains(m, b, pos) {
-            1 + expr_loop_depth(m, b, pos)
+            expr_loop_depth(m, c, b, pos, depth + 1)
         } else if span_contains(m, x, pos) {
-            expr_loop_depth(m, x, pos)
+            expr_loop_depth(m, c, x, pos, depth)
         } else if let Some(v) = l {
-            expr_loop_depth(m, v, pos)
+            expr_loop_depth(m, c, v, pos, depth)
         } else {
-            0
+            depth
         },
         For(iter: it, body: b, ..) => if span_contains(m, b, pos) {
-            1 + expr_loop_depth(m, b, pos)
+            expr_loop_depth(m, c, b, pos, depth + 1)
         } else {
-            expr_loop_depth(m, it, pos)
+            expr_loop_depth(m, c, it, pos, depth)
         },
         Match(subject: s, arms: r, ..) => {
             if span_contains(m, s, pos) {
-                return expr_loop_depth(m, s, pos)
+                return expr_loop_depth(m, c, s, pos, depth)
             }
             for i in check.low(r) .. check.high(r) {
                 let arm = m.arms[i]
                 if let Some(g) = arm.guard && span_contains(m, g, pos) {
-                    return expr_loop_depth(m, g, pos)
+                    return expr_loop_depth(m, c, g, pos, depth)
                 }
                 if span_contains(m, arm.body, pos) {
-                    return expr_loop_depth(m, arm.body, pos)
+                    return expr_loop_depth(m, c, arm.body, pos, depth)
                 }
             }
-            0
+            depth
         }
         Elements(items: r, ..) | Format(fields: r, ..) | Tuple(items: r, ..) => {
             for i in check.low(r) .. check.high(r) {
                 let v = m.args[i].value
                 if span_contains(m, v, pos) {
-                    return expr_loop_depth(m, v, pos)
+                    return expr_loop_depth(m, c, v, pos, depth)
                 }
             }
-            0
+            depth
         }
     }
 }
@@ -723,12 +1114,17 @@ fn call_depths(
         }
         Call(callee: f, args: r, ..) => {
             let k: u64 = int.widen(e.index)
-            if c.kind[k] == check.FUNCTION && int.widen::[u32, u64](c.target[k]) == target {
-                ir.push(mut found, depth)
+            let next_depth = if c.kind[k] == check.FAIL {
+                0u64
+            } else {
+                depth
             }
-            call_depths(m, c, f, target, depth, mut found)
+            if c.kind[k] == check.FUNCTION && int.widen::[u32, u64](c.target[k]) == target {
+                ir.push(mut found, next_depth)
+            }
+            call_depths(m, c, f, target, next_depth, mut found)
             for i in check.low(r) .. check.high(r) {
-                call_depths(m, c, m.args[i].value, target, depth, mut found)
+                call_depths(m, c, m.args[i].value, target, next_depth, mut found)
             }
         }
         Update(source: f, fields: r, ..) => {
@@ -746,23 +1142,41 @@ fn call_depths(
         }
         Block(stmts: r, tail: tl, ..) => {
             for i in check.low(r) .. check.high(r) {
+                let d = block_stmt_depth(m, c, r, tl, i, depth)
                 match m.stmts[i] {
                     Let(value: v, ..) | Eval(v) => {
-                        call_depths(m, c, v, target, depth, mut found)
+                        call_depths(m, c, v, target, d, mut found)
                     }
                     Assign(target: tg, value: v, ..) => {
-                        call_depths(m, c, tg, target, depth, mut found)
-                        call_depths(m, c, v, target, depth, mut found)
+                        call_depths(m, c, tg, target, d, mut found)
+                        call_depths(m, c, v, target, d, mut found)
                     }
                 }
             }
             if let Some(x) = tl {
-                call_depths(m, c, x, target, depth, mut found)
+                let d = if depth == 0 || expr_exits_fn(m, c, x) {
+                    0u64
+                } else if expr_exits_loop(m, x) {
+                    depth - 1
+                } else {
+                    depth
+                }
+                call_depths(m, c, x, target, d, mut found)
             }
         }
-        Return(value: v, ..) | Break(value: v, ..) => {
+        Return(value: v, ..) => {
             if let Some(x) = v {
-                call_depths(m, c, x, target, depth, mut found)
+                call_depths(m, c, x, target, 0, mut found)
+            }
+        }
+        Break(value: v, ..) => {
+            if let Some(x) = v {
+                let d = if depth > 0 {
+                    depth - 1
+                } else {
+                    0
+                }
+                call_depths(m, c, x, target, d, mut found)
             }
         }
         Loop(body: b, limit: l, ..) => {
@@ -800,6 +1214,138 @@ fn call_depths(
     }
 }
 
+// Counts direct calls to `target` in `e` (excluding nested closures), stopping once `count > 1`.
+fn count_calls_to(
+    m: source.syntax.Module,
+    c: check.Checked,
+    e: source.syntax.ExprId,
+    target: u64,
+    mut count: u64,
+) {
+    if count > 1 {
+        return
+    }
+    match source.syntax.expr(m, e) {
+        Literal(..)
+            | Name(..)
+            | Unit(..)
+            | Continue(..)
+            | SizeOf(..)
+            | Unset(..)
+            | Closure(..) => {}
+        Unary(operand: x, ..)
+            | Try(value: x, ..)
+            | Moved(operand: x, ..)
+            | Entered(body: x, ..)
+            | Field(base: x, ..)
+            | Repeat(value: x, ..)
+            | Ascribe(value: x, ..)
+            | Explicit(callee: x, ..)
+            | RegionBlock(body: x, ..) => count_calls_to(m, c, x, target, mut count),
+        Binary(left: a, right: b, ..)
+            | Index(base: a, index: b, ..)
+            | Interval(low: a, high: b, ..)
+            | Bound(size: a, body: b, ..)
+            | StepBound(size: a, body: b, ..)
+            | TryMap(value: a, mapper: b, ..) => {
+            count_calls_to(m, c, a, target, mut count)
+            count_calls_to(m, c, b, target, mut count)
+        }
+        Call(callee: f, args: r, ..) => {
+            let k: u64 = int.widen(e.index)
+            if c.kind[k] == check.FUNCTION && int.widen::[u32, u64](c.target[k]) == target {
+                count += 1
+                if count > 1 {
+                    return
+                }
+            }
+            count_calls_to(m, c, f, target, mut count)
+            for i in check.low(r) .. check.high(r) {
+                if count > 1 {
+                    return
+                }
+                count_calls_to(m, c, m.args[i].value, target, mut count)
+            }
+        }
+        Update(source: f, fields: r, ..) => {
+            count_calls_to(m, c, f, target, mut count)
+            for i in check.low(r) .. check.high(r) {
+                if count > 1 {
+                    return
+                }
+                count_calls_to(m, c, m.args[i].value, target, mut count)
+            }
+        }
+        If(condition: x, yes: y, no: n, ..) => {
+            count_calls_to(m, c, x, target, mut count)
+            count_calls_to(m, c, y, target, mut count)
+            if let Some(o) = n {
+                count_calls_to(m, c, o, target, mut count)
+            }
+        }
+        Block(stmts: r, tail: tl, ..) => {
+            for i in check.low(r) .. check.high(r) {
+                if count > 1 {
+                    return
+                }
+                match m.stmts[i] {
+                    Let(value: v, ..) | Eval(v) => count_calls_to(m, c, v, target, mut count),
+                    Assign(target: tg, value: v, ..) => {
+                        count_calls_to(m, c, tg, target, mut count)
+                        count_calls_to(m, c, v, target, mut count)
+                    }
+                }
+            }
+            if let Some(x) = tl {
+                count_calls_to(m, c, x, target, mut count)
+            }
+        }
+        Return(value: v, ..) | Break(value: v, ..) => {
+            if let Some(x) = v {
+                count_calls_to(m, c, x, target, mut count)
+            }
+        }
+        Loop(body: b, limit: l, ..) => {
+            if let Some(x) = l {
+                count_calls_to(m, c, x, target, mut count)
+            }
+            count_calls_to(m, c, b, target, mut count)
+        }
+        While(condition: x, body: b, limit: l, ..) => {
+            if let Some(v) = l {
+                count_calls_to(m, c, v, target, mut count)
+            }
+            count_calls_to(m, c, x, target, mut count)
+            count_calls_to(m, c, b, target, mut count)
+        }
+        For(iter: it, body: b, ..) => {
+            count_calls_to(m, c, it, target, mut count)
+            count_calls_to(m, c, b, target, mut count)
+        }
+        Match(subject: s, arms: r, ..) => {
+            count_calls_to(m, c, s, target, mut count)
+            for i in check.low(r) .. check.high(r) {
+                if count > 1 {
+                    return
+                }
+                let arm = m.arms[i]
+                if let Some(g) = arm.guard {
+                    count_calls_to(m, c, g, target, mut count)
+                }
+                count_calls_to(m, c, arm.body, target, mut count)
+            }
+        }
+        Elements(items: r, ..) | Format(fields: r, ..) | Tuple(items: r, ..) => {
+            for i in check.low(r) .. check.high(r) {
+                if count > 1 {
+                    return
+                }
+                count_calls_to(m, c, m.args[i].value, target, mut count)
+            }
+        }
+    }
+}
+
 // The compiler writes a cell operation, so a callback embedded there has no source around it.
 fn caller_body(m: source.syntax.Module, c: check.Checked, f: u64) -> Option[source.syntax.ExprId] {
     let nf = list.len(m.functions)
@@ -832,11 +1378,8 @@ fn caller_loop_depth(m: source.syntax.Module, c: check.Checked, l: Lower, target
             }
         }
     }
-    if outer != 0 {
-        return outer + inner
-    }
     let Some(body) = caller_body(m, c, l.law_caller) else {
-        return inner
+        return outer + inner
     }
     let mut site = l.at
     let mask: u64 = (1u64 << ir.INLINE_SITE) - 1
@@ -854,7 +1397,14 @@ fn caller_loop_depth(m: source.syntax.Module, c: check.Checked, l: Lower, target
     let off = int.widen::[u32, u64](site) & mask
     if off != 0 {
         let pos = source.syntax.expr_span(m, body).start + ir.narrow(off - 1)
-        return expr_loop_depth(m, body, pos) + inner
+        let root_depth = expr_loop_depth(m, c, body, pos, 0)
+        if outer != 0 {
+            return least(outer, root_depth) + inner
+        }
+        return root_depth + inner
+    }
+    if outer != 0 {
+        return outer + inner
     }
     if list.is_empty(l.exits) && l.cur == Some(0) {
         return 0
@@ -895,9 +1445,31 @@ fn moves_here(m: source.syntax.Module, c: check.Checked, mut l: Lower, target: u
     let Some(body) = caller_body(m, c, caller) else {
         return false
     }
-    let mut found: List[u64] = ir.empty_list()
-    call_depths(m, c, body, target, 0, mut found)
-    list.len(found) == 1
+    if caller < list.len(c.body_nodes) {
+        if let Some(nodes) = view c.body_nodes[caller] {
+            let mut count = 0u64
+            let mut has_closure = false
+            for idx in nodes.exprs {
+                let k: u64 = int.widen(idx)
+                if c.kind[k] == check.FUNCTION && int.widen::[u32, u64](c.target[k]) == target {
+                    if let Call(..) = source.syntax.expr(m, source.syntax.ExprId(index: idx)) {
+                        count += 1
+                    }
+                } else if !has_closure && c.kind[k] == check.CLOSURE {
+                    has_closure = true
+                }
+            }
+            if count <= 1 {
+                return count == 1
+            }
+            if !has_closure {
+                return false
+            }
+        }
+    }
+    let mut count = 0u64
+    count_calls_to(m, c, body, target, mut count)
+    count == 1
 }
 
 fn record_helper_signature(m: source.syntax.Module, c: check.Checked, f: u64) -> bool {
@@ -1126,19 +1698,17 @@ fn gives_back(m: source.syntax.Module, e: source.syntax.ExprId, pos: u32, last: 
             false
         }
         Block(stmts: r, tail: tl, ..) => {
-            for i in check.low(r) .. check.high(r) {
+            if let Some(x) = tl && span_contains(m, x, pos) {
+                return gives_back(m, x, pos, last)
+            }
+            if let Some(i) = find_stmt_at(m, r, pos) {
                 match m.stmts[i] {
                     Let(value: v, ..) | Eval(v) | Assign(value: v, ..) => {
-                        if gives_back(m, v, pos, false) {
-                            return true
-                        }
+                        return gives_back(m, v, pos, false)
                     }
                 }
             }
-            match tl {
-                Some(x) => gives_back(m, x, pos, last),
-                None => false,
-            }
+            false
         }
         Loop(body: b, ..) | While(body: b, ..) | For(body: b, ..) => gives_back(m, b, pos, false),
         Literal(..)
