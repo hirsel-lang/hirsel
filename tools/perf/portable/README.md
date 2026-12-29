@@ -191,6 +191,7 @@ Workloads outside the catalog, such as your own, stay in `results/`.
 | [Mesh vertex order](workloads/mesh-fetch/) | Vertex deduplication and vertex-fetch order with the `gfx` package against meshoptimizer |
 | [Sound](workloads/sound/) | Stereo mixer and graph against miniaudio, and spatial FIR and reverb against scalar and AVX2 references |
 | [`odiff`](workloads/odiff/) | RGBA comparison, antialiasing and complete PNG and JPEG file jobs against odiff |
+| [`image-resize`](workloads/image-resize/README.md) | Separable RGBA8 image resampling with `hirsel.ai/image_core` (`Encoded` 8-bit and `Linear` 16-bit light, reused and new plans, opaque and premultiplied alpha) against `fast_image_resize` 6.2.0 (`AVX2`, single-threaded) |
 | [`yaml-tree-drop`](workloads/yaml-tree-drop/) | YAML 1.2 Core Schema owned `Value` parse, prune, replace and recursive teardown with `hirsel.ai/yaml` against rapidyaml and an owned C++ tree |
 | [`std-float-parse`](workloads/std-float-parse/README.md) | Exact IEEE-754 decimal `f64` and `f32` parsing (`std.float.parse64` / `parse32`) across 4,000,000 frozen tokens against `fast_float` 9.0.2 |
 | [`brotli-codec`](workloads/brotli-codec/README.md) | RFC 7932 Brotli decode and encode (q1, q4, q6, `lgwin=22`) with `hirsel.ai/brotli` across four 8 MiB profiles against `google/brotli` |
