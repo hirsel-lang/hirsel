@@ -36,13 +36,11 @@ fn places_ready(rx: u64) -> bool noalloc {
     ok && same(buf, rt.global(places_word), 6)
 }
 
-// Start the harness in its directory and return once it listens. The harness
-// alone holds the write end of its stdout, so its exit ends the wait. It writes
-// nothing after the word, and the caller gets an empty file for its stdout.
+// Start a program that serves a socket in `cwd`, with `input` as its stdin. It alone holds the write
+// end of its stdout, so its exit ends the wait for the word. `fds` receives its three streams, an
+// empty file and the read end of its stdout.
 @private_kernel
-fn places_start(out: u64, exe: u64, cwd: u64, argv: u64, input: u64) -> Reply noalloc {
-    // The child's three streams, the empty file and the read end.
-    let fds = rt.stack_alloc(40, 8)
+fn places_serve(fds: u64, exe: u64, cwd: u64, argv: u64, input: u64, opts: u64) -> u64 noalloc {
     let pair = rt.stack_alloc(8, 8)
     rt.zero(fds, 40)
     let mut rc = rt.syscall(293, pair, 0x80000)
@@ -66,26 +64,40 @@ fn places_start(out: u64, exe: u64, cwd: u64, argv: u64, input: u64) -> Reply no
         }
         i = i + 1
     }
-    if rc == 0 {
+    if rc == 0 && count(input) != 0 {
         rc = write_all(rt.load64(fds), ptr(input), count(input))
     }
     if rc == 0 {
         rc = rewind_input(rt.load64(fds))
     }
     if rc == 0 {
-        let opts = rt.stack_alloc(bytes[StartOptions], 8)
-        init_start_options(opts)
         rc = os_start(exe, cwd, argv, fds, opts)
     }
     places_close(fds)
     places_close(fds + 8)
+    rc
+}
+
+// Give the caller the program's stderr and the empty file as its stdout.
+@private_kernel
+fn places_reply(out: u64, rc: u64, fds: u64) -> Reply noalloc {
+    let reply = execution(out, rc)
+    rt.store64(out + 16, rt.load64(fds + 24) | 0x100000000)
+    rt.store64(out + 24, rt.load64(fds + 16) | 0x100000000)
+    reply
+}
+
+// Start the harness in its directory and return once it listens. It writes nothing after the word.
+@private_kernel
+fn places_start(out: u64, exe: u64, cwd: u64, argv: u64, input: u64) -> Reply noalloc {
+    let fds = rt.stack_alloc(40, 8)
+    let opts = rt.stack_alloc(bytes[StartOptions], 8)
+    init_start_options(opts)
+    let rc = places_serve(fds, exe, cwd, argv, input, opts)
     let ready = !failed(rc) && places_ready(rt.load64(fds + 32))
     places_close(fds + 32)
     if ready {
-        let reply = execution(out, rc)
-        rt.store64(out + 16, rt.load64(fds + 24) | 0x100000000)
-        rt.store64(out + 24, rt.load64(fds + 16) | 0x100000000)
-        reply
+        places_reply(out, rc, fds)
     } else {
         places_close(fds + 16)
         places_close(fds + 24)
@@ -99,6 +111,56 @@ fn places_start(out: u64, exe: u64, cwd: u64, argv: u64, input: u64) -> Reply no
             }
             close_fd(rc >> 32)
             refused(out)
+        }
+    }
+}
+
+// Start the relay of a command's Places in `cwd` and keep one connected stream to it for the next
+// session program. The caller's stdout file holds the word once the stream is kept. Otherwise it is
+// empty, and the relay has ended with its reason on stderr. Two relays in one directory take turns
+// under a lock on the directory, and the socket is gone before the lock is.
+@private_kernel
+fn places_relay(
+    out: u64,
+    exe: u64,
+    cwd: u64,
+    argv: u64,
+    input: u64,
+    opts: u64,
+) -> Reply noalloc {
+    release_places()
+    let dir = raw(cwd)
+    if !vault_lock(dir) {
+        refused(out)
+    } else {
+        unlink_file(dir, rt.global(places_leaf))
+        let fds = rt.stack_alloc(40, 8)
+        let rc = places_serve(fds, exe, cwd, argv, input, opts)
+        let mut held = 0 - 13
+        if !failed(rc) && places_ready(rt.load64(fds + 32)) {
+            let sock = owned_peer(dir, rt.global(places_leaf), 0xf000)
+            if !failed(sock) {
+                held = duplicate(sock, 12)
+                close_fd(sock)
+            }
+        }
+        unlink_file(dir, rt.global(places_leaf))
+        let unlocked = rt.syscall(73, dir, 8)
+        places_close(fds + 32)
+        if failed(rc) {
+            places_close(fds + 16)
+            places_close(fds + 24)
+            execution(out, rc)
+        } else if !failed(held) && write_all(rt.load64(fds + 24), rt.global(places_word), 6) == 0 {
+            rt.store64(rt.global(held_places), held)
+            places_reply(out, rc, fds)
+        } else {
+            if !failed(held) {
+                close_fd(held)
+            }
+            // A relay that refused has ended, and this signal changes nothing.
+            let stopped = signal_child(rc, 9)
+            places_reply(out, rc, fds)
         }
     }
 }
