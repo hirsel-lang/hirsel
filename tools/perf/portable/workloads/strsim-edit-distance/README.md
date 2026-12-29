@@ -8,7 +8,7 @@ similarity functions. Suggestions exercise the same data in the untimed oracle.
 
 The [Hirsel driver](hirsel/main.hirsel) builds the unmodified `strsim.hirsel`,
 `suggest.hirsel` and `fuzzy.hirsel` from
-[hirsel-lang/strsim at 9d41a595](https://github.com/hirsel-lang/strsim/tree/9d41a5954814636d88be194a55e838627a475041)
+[hirsel-lang/strsim at 636fc7e2](https://github.com/hirsel-lang/strsim/tree/636fc7e29ebbd43d547a268362dfd57a56c6b063)
 as one module. The fuzzy matcher file supplies the shared ASCII check.
 See [LICENSE](LICENSE) and [NOTICES.md](NOTICES.md).
 
@@ -55,6 +55,21 @@ keeps distances at most three and orders distinct results by distance then
 Unicode scalar order. Ties cross the eighth place. All 64 ranked results
 matched byte for byte and `best_match` agreed with the first result for all
 eight queries.
+
+## ASCII Levenshtein at `636fc7e2`
+
+The multiword Myers loop stores masks for the same byte contiguously
+and keeps each block's two state words together. The same eight passes
+over the 16,384 pairs took 140.533 ms at `9d41a595`, 136.624 ms at
+`636fc7e2` and 107.689 ms with RapidFuzz. All three produced the same
+digest over all 131,072 distances.
+
+These are medians after one warmup and five interleaved samples per
+executable on one quiet Core i9-13900 P-core. Median within-pair changes
+were **0.9719× time**, **0.9645× instructions** and **0.9720× cycles**.
+Hirsel used `243a7f4e4a1d` and x86-64-v3 release builds. With ASLR
+disabled and driver-controlled counters, all 18 processes reported 100%
+P-core coverage and `cpu_atom` as `<not counted>`.
 
 ## Jaro–Winkler and Levenshtein at `9d41a595`
 

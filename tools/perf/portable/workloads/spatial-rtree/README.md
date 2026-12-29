@@ -26,3 +26,28 @@ some on the grid and some outside.
 Setup compares the coordinates and every ranked answer, ids and exact distances, of both engines for
 six point sets and six searches. Up to 16,384 points the answers are also compared with measuring
 every point. In a row, each pass must repeat the sum of the first.
+
+## Nearest search at `29d1955e`
+
+The search shifts four strictly farther hits at a time, down from eight.
+That cuts the scalar tail to at most three hits when distances differ.
+Hits at the same distance still compare individually in id order.
+
+The table reports time, instruction and cycle ratios against `4452ad69`.
+Each number is the median of five interleaved candidate/baseline ratios
+after one warmup pair. The two unmodified radius searches and the
+single-neighbor specialization serve as controls.
+
+| Search | Passes | Time | Instructions | Cycles |
+|---|---:|---:|---:|---:|
+| Plane 16k nearest 1 | 200 | 1.0012× | 1.0000× | 1.0013× |
+| Space 16k nearest 4 | 60 | 1.0054× | 0.9844× | 1.0058× |
+| Plane 262k nearest 16 | 40 | 1.0026× | 0.9080× | 1.0024× |
+| Space 262k nearest 64 | 8 | 0.9306× | 0.8421× | 0.9306× |
+| Plane 262k within 1 | 40 | 0.9981× | 1.0000× | 0.9981× |
+| Space 262k within 1 | 20 | 0.9988× | 1.0000× | 0.9991× |
+
+Both executables used Hirsel `243a7f4e4a1d`, x86-64-v3 release builds,
+ASLR disabled and the same quiet Core i9-13900 P-core. All 72 timed
+processes reported 100% P-core coverage and `cpu_atom` as `<not counted>`.
+The six-cloud oracle matched nanoflann on all six searches per cloud.
