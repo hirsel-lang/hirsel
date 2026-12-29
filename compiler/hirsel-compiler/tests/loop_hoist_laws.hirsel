@@ -178,6 +178,152 @@ fn loop_hoist_skips_invariant_bounds_on_zero_turns() {
 }
 
 @test
+fn loop_hoist_guards_both_packet_headers_and_the_base_sum() {
+    let src =
+        #|type Query { kind: u64, lifted: Bytes }
+        #|fn score(q: Query, code: Bytes, base: u64, start: u64, end: u64) -> u64 {
+        #|    let mut at = start
+        #|    let mut sum = 0u64
+        #|    if q.kind == 0 {
+        #|        while at < end {
+        #|            let c: Simd[u8, 32] = list.lanes(code, base + at)
+        #|            let a: Simd[u8, 32] = list.lanes(q.lifted, at)
+        #|            sum += simd.bitmask(simd.eq(a, c))
+        #|            at += 32
+        #|        }
+        #|    }
+        #|    sum
+        #|}
+        #|
+    let raw = cost_bodies(src)
+    let done = led_loops(raw)
+    assert(turns_unchecked(done[0]) && bounds_tests(done[0]) > 0, graph.print(done[0]))
+    let cases: List[
+        (u64, u64, u64, u64, u64, u64),
+    ] = [
+        (64, 65, 1, 0, 64, 0),
+        (63, 65, 1, 0, 64, PAST_END),
+        (64, 64, 1, 0, 64, PAST_END),
+        (0, 0, ~0u64, 1, 2, OVER),
+        (0, 0, ~0u64, 1, 1, 0),
+    ]
+    for (qlen, len, base, start, end, status) in cases {
+        for bodies in [clone(raw), clone(done)] {
+            let mut vm = rn_vm()
+            let data = rn_alloc_words(mut vm, [0, 0, 0, 0, 0, 0, 0, 0, 0])
+            let lifted = loop_list(mut vm, data, qlen)
+            let query = rn_alloc_words(mut vm, [0, lifted])
+            let code = loop_list(mut vm, data, len)
+            let got = rn_body(mut vm, bodies, 0, [query, code, base, start, end])
+            assert(vm.status == status)
+            if status == 0 {
+                assert(got == Some([(end - start) / 32 * 0xffffffff]))
+            } else {
+                assert(got == None)
+            }
+        }
+    }
+}
+
+@test
+fn loop_hoist_keeps_a_filled_header_across_indexed_writes() {
+    let src =
+        #|fn rows(n: u64, turns: u64, index: u64) -> List[u64] {
+        #|    let mut ids: List[u64] = list.with_capacity(n)
+        #|    list.fill(mut ids, n, 0u64)
+        #|    for i in 0u64 .. turns {
+        #|        let prior = ids[index]
+        #|        if i != 1 { ids[index] = prior + i + 1 }
+        #|    }
+        #|    take ids
+        #|}
+        #|
+    let raw = cost_bodies(src)
+    let done = led_loops(raw)
+    let cases: List[(u64, u64, u64)] = [(0, 0, 0), (0, 1, 0), (3, 5, 2), (3, 5, 3), (3, 5, ~0u64)]
+    for (n, turns, index) in cases {
+        for bodies in [clone(raw), clone(done)] {
+            let mut vm = rn_vm()
+            let got = rn_body(mut vm, bodies, 0, [n, turns, index])
+            if turns != 0 && index >= n {
+                assert(got == None && vm.status == PAST_END)
+            } else {
+                let header = option.unwrap(got)[0]
+                assert(vm.status == 0 && rn_load(vm, header + 8) == n)
+                let ptr = rn_load(vm, header)
+                for i in 0u64 .. n {
+                    assert(
+                        rn_load(vm, ptr + 8 * i)
+                            == if i == index {
+                                13
+                            } else {
+                                0
+                            },
+                    )
+                }
+            }
+        }
+    }
+    let b = view done[0]
+    let inside = loop_blocks(b)
+    let mut checked = false
+    for block in b.blocks {
+        if let ir.Return(out) = block.term && out.len == 1 {
+            let ids = b.pool[int.widen(out.start)]
+            for t in 0u64 .. list.len(b.blocks) {
+                let span = b.blocks[t].insts
+                for i in int.widen(span.start) .. ir.end(span) {
+                    if let ir.Read(
+                        address: a,
+                        ..,
+                    ) = b.insts[i] && b.addresses[int.widen(a.id)].base == ir.ValueBase(ids) {
+                        assert(!inside[t], graph.print(b))
+                        checked = true
+                    }
+                }
+            }
+        }
+    }
+    assert(checked, graph.print(b))
+}
+
+@test
+fn loop_hoist_reloads_after_growth_replacement_and_shrink() {
+    let src =
+        #|fn probe(n: u64, turns: u64, index: u64) -> u64 {
+        #|    let mut ids: List[u64] = list.with_capacity(n)
+        #|    list.fill(mut ids, n, 3u64)
+        #|    let mut total = 0u64
+        #|    for i in 0u64 .. turns {
+        #|        if i == 1 { change(mut ids) }
+        #|        total += list.len(ids) + ids[index + i]
+        #|    }
+        #|    total
+        #|}
+        #|fn change(mut other: List[u64]) {
+        #|    list.push(mut other, 17)
+        #|}
+        #|
+    for (
+        change,
+        n,
+        end,
+    ) in [
+        ("change(mut ids)", 1u64, ends(23)),
+        ("list.push(mut ids, 17)", 1u64, ends(23)),
+        ("list.fill(mut ids, 10, 17)", 1u64, ends(32)),
+        ("let _ = list.pop(mut ids)", 2u64, traps(PAST_END)),
+        ("list.truncate(mut ids, 1)", 2u64, traps(PAST_END)),
+        ("list.clear(mut ids)", 2u64, traps(PAST_END)),
+    ] {
+        let text = swap(src, "change(mut ids)", change)
+        let _ = guarded(text, false, [([], [n, 2, 0], clone(end)), ([], [0, 0, 0], ends(0))])
+    }
+    let replace = swap(src, "list.push(mut other, 17)", "other = [5u64, 11, 12]")
+    let _ = guarded(replace, false, [([], [1, 2, 0], ends(18)), ([], [1, 4, 0], traps(PAST_END))])
+}
+
+@test
 fn loop_hoist_reuses_held_and_fresh_list_lengths() {
     let src =
         #|fn read(xs: List[u64], n: u64) -> u64 {
