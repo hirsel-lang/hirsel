@@ -1,0 +1,761 @@
+// E5 Closed-World Alias & Effect Oracle laws: verifies `lower.callee_effect_of` /
+// `lower.body_callee_effects` classification, fail-closed guards, mid-end optimization
+// firing (readonly loop header retention, argmem disjoint param preservation, nocapture
+// escape prevention), and runtime soundness against clobbering, reading loop-mutated
+// promoted fields, and failing/trapping callees.
+
+fn e5_zero_clock() -> u64 {
+    0
+}
+
+fn e5_verify_compiled(b: ir.Body) {
+    let Ok(()) = ir.validate(b, ir.After) else {
+        fail("e5_verify_compiled: ir.validate failed")
+    }
+    if b.packed.len == 0 {
+        let Ok(take xp) = direct.select(b) else {
+            fail("e5_verify_compiled: x86-64 direct.select refused")
+        }
+        if direct_check.plan(b, xp) != Ok(()) {
+            fail("e5_verify_compiled: x86-64 direct_check.plan refused")
+        }
+        let Ok(_) = x86_64.encode(xp, 0, 0) else {
+            fail("e5_verify_compiled: x86_64.encode refused")
+        }
+    }
+    let Ok((take np, _, take live)) = direct.native_selection(b) else {
+        fail("e5_verify_compiled: x86-64 direct.native_selection refused")
+    }
+    if let Error(f) = direct_check.native_plan(b, np) {
+        fail("e5_verify_compiled: native_plan: \(direct_error.plan_fault_text(f, b, np))")
+    }
+    let Ok(_) = x86_64.encode_native(b, live, take np, 0) else {
+        fail("e5_verify_compiled: x86_64.encode_native refused")
+    }
+    let Ok(take ap) = direct_aarch64.select(b) else {
+        fail("e5_verify_compiled: aarch64 direct_aarch64.select refused")
+    }
+    if direct_check.arm_plan(b, ap) != Ok(()) {
+        fail("e5_verify_compiled: aarch64 direct_check.arm_plan refused")
+    }
+}
+
+fn e5_opt_body(
+    m: source.syntax.Module,
+    c: check.Checked,
+    raw: ir.Body,
+    with_effects: bool,
+) -> ir.Body {
+    let mut work = lower.no_passes()
+    let res = if with_effects {
+        let effects = lower.body_callee_effects(m, c, raw)
+        lower.compiled_body_with_effects(raw, take effects, mut work, e5_zero_clock)
+    } else {
+        lower.compiled_body(raw, mut work, e5_zero_clock)
+    }
+    let body = match res {
+        Ok(Some(take w)) => take w,
+        Ok(None) => ir.dup(raw),
+        Error(take fault) => fail("e5_opt_body: \(lower.rewrite_diagnostic(take fault))"),
+    }
+    e5_verify_compiled(body)
+    take body
+}
+
+fn e5_opt_all(
+    m: source.syntax.Module,
+    c: check.Checked,
+    bodies: List[ir.Body],
+    with_effects: bool,
+) -> List[ir.Body] {
+    let mut out: List[ir.Body] = list.with_capacity(list.len(bodies))
+    for i in 0u64 .. list.len(bodies) {
+        list.push(mut out, e5_opt_body(m, c, bodies[i], with_effects))
+    }
+    take out
+}
+
+fn e5_read_count(b: ir.Body) -> u64 {
+    let (_, reads, _) = wf_stats(b)
+    reads
+}
+
+fn e5_loop_read_count(b: ir.Body) -> u64 {
+    let nb = list.len(b.blocks)
+    let mut in_loop: List[bool] = list.new()
+    list.fill(mut in_loop, nb, false)
+    for start in 0u64 .. nb {
+        let mut seen: List[bool] = list.new()
+        list.fill(mut seen, nb, false)
+        let mut stack: List[u64] = list.new()
+        match b.blocks[start].term {
+            ir.Jump(e) => {
+                let dst: u64 = int.widen(b.edges[int.widen(e.id)].target.id)
+                list.push(mut stack, dst)
+            }
+            ir.Branch(yes: y, no: n, ..) => {
+                list.push(mut stack, int.widen(b.edges[int.widen(y.id)].target.id))
+                list.push(mut stack, int.widen(b.edges[int.widen(n.id)].target.id))
+            }
+            ir.Switch(arms: arms, otherwise: fb, ..) => {
+                list.push(mut stack, int.widen(b.edges[int.widen(fb.id)].target.id))
+                for k in int.widen(arms.start) .. ir.end(arms) {
+                    list.push(mut stack, int.widen(b.edges[int.widen(b.arms[k].edge.id)].target.id))
+                }
+            }
+            ir.Return(..) | ir.Raise(..) | ir.Propagate | ir.Unreachable => {}
+        }
+        while !list.is_empty(stack) {
+            let Some(cur) = list.pop(mut stack) else {
+                break
+            }
+            if cur == start {
+                in_loop[start] = true
+                break
+            }
+            if cur >= nb || seen[cur] {
+                continue
+            }
+            seen[cur] = true
+            match b.blocks[cur].term {
+                ir.Jump(e) => {
+                    list.push(mut stack, int.widen(b.edges[int.widen(e.id)].target.id))
+                }
+                ir.Branch(yes: y, no: n, ..) => {
+                    list.push(mut stack, int.widen(b.edges[int.widen(y.id)].target.id))
+                    list.push(mut stack, int.widen(b.edges[int.widen(n.id)].target.id))
+                }
+                ir.Switch(arms: arms, otherwise: fb, ..) => {
+                    list.push(mut stack, int.widen(b.edges[int.widen(fb.id)].target.id))
+                    for k in int.widen(arms.start) .. ir.end(arms) {
+                        list.push(
+                            mut stack,
+                            int.widen(b.edges[int.widen(b.arms[k].edge.id)].target.id),
+                        )
+                    }
+                }
+                ir.Return(..) | ir.Raise(..) | ir.Propagate | ir.Unreachable => {}
+            }
+        }
+    }
+    let mut reads = 0u64
+    for t in 0u64 .. nb {
+        if !in_loop[t] {
+            continue
+        }
+        for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            if let ir.Read(..) = b.insts[k] {
+                reads += 1
+            }
+        }
+    }
+    reads
+}
+
+fn e5_has_direct_call(b: ir.Body, target: u64) -> bool {
+    let want: u32 = ir.narrow(target)
+    for row in view b.calls {
+        if row.callee == ir.Direct(want) {
+            return true
+        }
+    }
+    false
+}
+
+fn e5_make_handle_slot(mut vm: RnVm, hdr: u64) -> u64 {
+    rn_alloc_words(mut vm, [hdr])
+}
+
+@test
+fn e5_oracle_classifies_pure_readonly_argmem_and_fails_closed_on_unsafe_callees() {
+    let src =
+        #|type Pair { a: u64, b: u64 }
+        #|type Wide3 { a: u64, b: u64, c: u64 }
+        #|scoped type ScopedWrap { xs: View[Bytes] }
+        #|
+        #|fn fold_ro(dst: Bytes, at: u64, x: u64) -> u64 noalloc {
+        #|    if at >= list.len(dst) {
+        #|        return x
+        #|    }
+        #|    fold_ro(dst, at + 1, int.wrapping_add(x, int.widen(dst[at])))
+        #|}
+        #|
+        #|fn emit_argmem(mut out: Bytes, src: Bytes, k: u64) -> u64 {
+        #|    if k < list.len(src) {
+        #|        list.push(mut out, src[k])
+        #|    }
+        #|    list.len(out)
+        #|}
+        #|
+        #|fn second_mut(src: Bytes, mut out: Bytes) -> u64 {
+        #|    if list.len(src) > 0 {
+        #|        list.push(mut out, src[0])
+        #|    }
+        #|    list.len(out)
+        #|}
+        #|
+        #|fn two_muts(a: u64, mut x: Pair, b: Bytes, mut y: Bytes) -> u64 {
+        #|    x.a = int.wrapping_add(x.a, a)
+        #|    if list.len(b) > 0 {
+        #|        list.push(mut y, b[0])
+        #|    }
+        #|    x.a
+        #|}
+        #|
+        #|fn takes_list(take xs: Bytes) -> u64 {
+        #|    list.len(xs)
+        #|}
+        #|
+        #|fn takes_scalar(take n: u64) -> u64 {
+        #|    int.wrapping_add(n, 1)
+        #|}
+        #|
+        #|fn returns_wide(x: u64) -> Wide3 {
+        #|    Wide3(a: x, b: x, c: x)
+        #|}
+        #|
+        #|fn returns_view(xs: Bytes) -> Option[View[Bytes]] in xs {
+        #|    Some(view xs)
+        #|}
+        #|
+        #|fn returns_bytes(xs: Bytes) -> Bytes {
+        #|    clone(xs)
+        #|}
+        #|
+        #|fn mut_scoped(mut w: ScopedWrap, xs: Bytes) -> u64 {
+        #|    let _ = view w
+        #|    list.len(xs)
+        #|}
+        #|
+        #|fn waits_fn(xs: Bytes) -> u64 waits {
+        #|    list.len(xs)
+        #|}
+        #|
+        #|fn cell_fn(c: Cell[u64]) -> u64 {
+        #|    cell.get(c)
+        #|}
+        #|
+        #|fn closure_fn(f: fn(u64) -> u64, x: u64) -> u64 {
+        #|    f(x)
+        #|}
+        #|
+        #|fn inc(x: u64) -> u64 {
+        #|    x + 1
+        #|}
+        #|
+        #|pub fn main() -> u64 {
+        #|    let mut b: Bytes = [1u8, 1u8, 1u8, 1u8]
+        #|    let mut p = Pair(a: 1, b: 2)
+        #|    let s: Bytes = [2u8, 2u8, 2u8, 2u8]
+        #|    let tmp: Bytes = [0u8, 0u8]
+        #|    let k = 3u64
+        #|    let w = returns_wide(1)
+        #|    let _ = returns_view(s)
+        #|    let _ = returns_bytes(s)
+        #|    let mut sw = ScopedWrap(xs: view s)
+        #|    let _ = mut_scoped(mut sw, s)
+        #|    let c = cell.new(7u64)
+        #|    let r = fold_ro(s, 0, 0)
+        #|        + emit_argmem(mut b, s, 0)
+        #|        + second_mut(s, mut b)
+        #|        + two_muts(1, mut p, s, mut b)
+        #|        + takes_list(take tmp)
+        #|        + takes_scalar(take k)
+        #|        + w.a
+        #|        + cell_fn(c)
+        #|        + closure_fn(inc, 2)
+        #|    r
+        #|}
+        #|
+    let (m, c, _) = wf_lower(src)
+
+    // Positive: pure readonly noalloc helper
+    let e_fold = lower.callee_effect_of(m, c, wf_fn_index(m, "fold_ro"))
+    assert(
+        e_fold.flags
+            == (
+                lower.EFFECT_READONLY
+                    | lower.EFFECT_ARGMEM
+                    | lower.EFFECT_NOCAPTURE
+                    | lower.EFFECT_NOALLOC
+            ),
+    )
+    assert(e_fold.expected_args == 3)
+    assert(e_fold.mut_arg_mask == 0)
+
+    // Positive: argmem with mut arg in slot 0
+    let e_emit = lower.callee_effect_of(m, c, wf_fn_index(m, "emit_argmem"))
+    assert((e_emit.flags & lower.EFFECT_READONLY) == 0)
+    assert((e_emit.flags & lower.EFFECT_ARGMEM) != 0)
+    assert((e_emit.flags & lower.EFFECT_NOCAPTURE) != 0)
+    assert(e_emit.expected_args == 3)
+    assert(e_emit.mut_arg_mask == 1)
+
+    // Positive: `by_address` orders `mut out` into IR arg slot 0 even though it is source param 1
+    let e_sec = lower.callee_effect_of(m, c, wf_fn_index(m, "second_mut"))
+    assert((e_sec.flags & lower.EFFECT_READONLY) == 0)
+    assert((e_sec.flags & lower.EFFECT_ARGMEM) != 0)
+    assert(e_sec.expected_args == 2)
+    assert(e_sec.mut_arg_mask == 1)
+
+    // Positive: two `mut` params (`x` and `y`) occupy IR arg slots 0 and 1 (bits 0 and 1 = 3)
+    let e_two = lower.callee_effect_of(m, c, wf_fn_index(m, "two_muts"))
+    assert((e_two.flags & lower.EFFECT_ARGMEM) != 0)
+    assert(e_two.expected_args == 4)
+    assert(e_two.mut_arg_mask == 3)
+
+    // Positive: pure non-owning scalar `take` is readonly & nocapture
+    let e_tscalar = lower.callee_effect_of(m, c, wf_fn_index(m, "takes_scalar"))
+    assert((e_tscalar.flags & lower.EFFECT_READONLY) != 0)
+    assert((e_tscalar.flags & lower.EFFECT_NOCAPTURE) != 0)
+
+    // Positive readonly but NOT nocapture when returning an owning `Bytes`
+    let e_rbytes = lower.callee_effect_of(m, c, wf_fn_index(m, "returns_bytes"))
+    assert((e_rbytes.flags & lower.EFFECT_READONLY) != 0)
+    assert((e_rbytes.flags & lower.EFFECT_NOCAPTURE) == 0)
+
+    // Fail-closed negative controls: MUST all return flags == 0
+    assert(lower.callee_effect_of(m, c, wf_fn_index(m, "takes_list")).flags == 0)
+    assert(lower.callee_effect_of(m, c, wf_fn_index(m, "returns_wide")).flags == 0)
+    assert(lower.callee_effect_of(m, c, wf_fn_index(m, "returns_view")).flags == 0)
+    assert(lower.callee_effect_of(m, c, wf_fn_index(m, "mut_scoped")).flags == 0)
+    assert(lower.callee_effect_of(m, c, wf_fn_index(m, "waits_fn")).flags == 0)
+    assert(lower.callee_effect_of(m, c, wf_fn_index(m, "cell_fn")).flags == 0)
+    assert(lower.callee_effect_of(m, c, wf_fn_index(m, "closure_fn")).flags == 0)
+    assert(lower.callee_effect_of(m, c, 999999).flags == 0)
+}
+
+@test
+fn e5_readonly_helper_eliminates_loop_header_reloads_and_preserves_semantics() {
+    let src =
+        #|type Cfg { salt: u64, mask: u64 }
+        #|
+        #|fn fold(cfg: Cfg, dst: Bytes, at: u64, x: u64) -> u64 noalloc {
+        #|    if at >= list.len(dst) {
+        #|        return x
+        #|    }
+        #|    let v: u64 = int.widen(dst[at]) ^ cfg.salt
+        #|    fold(cfg, dst, at + 1, int.wrapping_add(int.wrapping_mul(x, 31), v))
+        #|}
+        #|
+        #|fn run(cfg: Cfg, mut dst: Bytes, n: u64) -> u64 {
+        #|    let mut x = 1u64
+        #|    for i in 0u64 .. n {
+        #|        x = int.wrapping_mul(x ^ i ^ cfg.salt, 0x9e3779b97f4a7c15)
+        #|        let a = (x >> 60) & cfg.mask
+        #|        let b = (x >> 56) & cfg.mask
+        #|        dst[a] = int.wrapping_add(dst[b], 1)
+        #|        if i & 3 == 0 {
+        #|            x = fold(cfg, dst, a, x)
+        #|        }
+        #|        x = int.wrapping_add(x, cfg.salt + cfg.mask)
+        #|    }
+        #|    fold(cfg, dst, 0, x)
+        #|}
+        #|
+        #|pub fn main() -> i64 {
+        #|    let cfg = Cfg(salt: 17, mask: 7)
+        #|    let mut dst: Bytes = [5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8]
+        #|    let _ = run(cfg, mut dst, 16)
+        #|    0
+        #|}
+        #|
+    let (m, c, raw) = wf_lower(src)
+    let fold_id = wf_fn_index(m, "fold")
+    let run_id = wf_fn_index(m, "run")
+    assert(e5_has_direct_call(raw[run_id], fold_id))
+
+    let base_bodies = e5_opt_all(m, c, raw, false)
+    let opt_bodies = e5_opt_all(m, c, raw, true)
+
+    // E5 readonly + nocapture summary must hoist `cfg` field loads out of `run`'s loop
+    // and avoid reloading `cfg` after `fold(cfg, dst, a, x)`.
+    assert(e5_loop_read_count(opt_bodies[run_id]) < e5_loop_read_count(base_bodies[run_id]))
+
+    // Full native image must build cleanly.
+    let Ok(_) = native.image(m, c) else {
+        fail("native.image refused readonly helper program")
+    }
+
+    // Differential IR VM execution: raw vs E5-optimized must agree on return value AND memory.
+    // Both `cfg: Cfg` (2 words) and `mut dst: Bytes` are `by_address`, so IR args are
+    // `[cfg_ptr, dst_slot_ptr, n]` in source order.
+    let init: List[u8] = [1, 2, 3, 4, 5, 6, 7, 8]
+    let mut vm_raw = rn_vm()
+    let cfg_raw = rn_alloc_words(mut vm_raw, [17, 7])
+    let hdr_raw = rn_make_bytes(mut vm_raw, init)
+    let slot_raw = e5_make_handle_slot(mut vm_raw, hdr_raw)
+    let res_raw = rn_body(mut vm_raw, raw, run_id, [cfg_raw, slot_raw, 12])
+
+    let mut vm_opt = rn_vm()
+    let cfg_opt = rn_alloc_words(mut vm_opt, [17, 7])
+    let hdr_opt = rn_make_bytes(mut vm_opt, init)
+    let slot_opt = e5_make_handle_slot(mut vm_opt, hdr_opt)
+    let res_opt = rn_body(mut vm_opt, opt_bodies, run_id, [cfg_opt, slot_opt, 12])
+
+    assert(option.is_some(res_raw))
+    assert(res_raw == res_opt)
+    let buf_raw = rn_load(vm_raw, rn_load(vm_raw, slot_raw))
+    let buf_opt = rn_load(vm_opt, rn_load(vm_opt, slot_opt))
+    assert(rn_load(vm_raw, buf_raw) == rn_load(vm_opt, buf_opt))
+}
+
+@test
+fn e5_argmem_mut_helper_preserves_disjoint_plain_param_and_reloads_mutated_param() {
+    let src =
+        #|type State { sum: u64, count: u64 }
+        #|
+        #|fn record_step(mut st: State, src: Bytes, idx: u64, depth: u64) -> u64 noalloc {
+        #|    if depth > 0 {
+        #|        return record_step(mut st, src, idx, depth - 1)
+        #|    }
+        #|    let b: u64 = int.widen(src[idx % list.len(src)])
+        #|    st.sum = int.wrapping_add(st.sum, b)
+        #|    st.count = int.wrapping_add(st.count, 1)
+        #|    st.sum
+        #|}
+        #|
+        #|fn drive(mut st: State, src: Bytes, n: u64) -> u64 {
+        #|    let mut acc = 0u64
+        #|    for i in 0u64 .. n {
+        #|        let len_before = list.len(src)
+        #|        let v0: u64 = int.widen(src[i % len_before])
+        #|        let _ = record_step(mut st, src, i, 0)
+        #|        let len_after = list.len(src)
+        #|        let v1: u64 = int.widen(src[(i + 1) % len_after])
+        #|        acc = int.wrapping_add(acc, int.wrapping_add(v0 + v1, st.sum + st.count))
+        #|    }
+        #|    acc
+        #|}
+        #|
+        #|pub fn main() -> u64 {
+        #|    let mut st = State(sum: 0, count: 0)
+        #|    let src: Bytes = [3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8]
+        #|    drive(mut st, src, 10)
+        #|}
+        #|
+    let (m, c, raw) = wf_lower(src)
+    let step_id = wf_fn_index(m, "record_step")
+    let drive_id = wf_fn_index(m, "drive")
+    assert(e5_has_direct_call(raw[drive_id], step_id))
+
+    let step_eff = lower.callee_effect_of(m, c, step_id)
+    assert((step_eff.flags & lower.EFFECT_READONLY) == 0)
+    assert((step_eff.flags & lower.EFFECT_ARGMEM) != 0)
+    assert(step_eff.mut_arg_mask == 1)
+
+    let base_bodies = e5_opt_all(m, c, raw, false)
+    let opt_bodies = e5_opt_all(m, c, raw, true)
+
+    // `src` is plain (not in `mut_arg_mask`), so its header loads are preserved across `record_step`.
+    assert(e5_read_count(opt_bodies[drive_id]) < e5_read_count(base_bodies[drive_id]))
+
+    // Differential execution proves `st.sum` and `st.count` ARE reloaded after `record_step(mut st, ...)`.
+    let vals: List[u8] = [3, 5, 7, 11, 13, 17, 19, 23]
+    let mut vm_raw = rn_vm()
+    let st_raw = rn_alloc_words(mut vm_raw, [10, 2])
+    let src_raw = rn_make_bytes(mut vm_raw, vals)
+    let res_raw = rn_body(mut vm_raw, raw, drive_id, [st_raw, src_raw, 9])
+
+    let mut vm_opt = rn_vm()
+    let st_opt = rn_alloc_words(mut vm_opt, [10, 2])
+    let src_opt = rn_make_bytes(mut vm_opt, vals)
+    let res_opt = rn_body(mut vm_opt, opt_bodies, drive_id, [st_opt, src_opt, 9])
+
+    assert(option.is_some(res_raw))
+    assert(res_raw == res_opt)
+    assert(rn_load(vm_raw, st_raw) == rn_load(vm_opt, st_opt))
+    assert(rn_load(vm_raw, st_raw + 8) == rn_load(vm_opt, st_opt + 8))
+}
+
+@test
+fn e5_readonly_callee_still_flushes_loop_mutated_record_field_before_call() {
+    let src =
+        #|type Counter { count: u64, acc: u64 }
+        #|
+        #|fn observe(c: Counter, depth: u64) -> u64 noalloc {
+        #|    if depth > 0 {
+        #|        return observe(c, depth - 1)
+        #|    }
+        #|    int.wrapping_add(int.wrapping_mul(c.count, 100), c.acc)
+        #|}
+        #|
+        #|fn loop_mutate(mut c: Counter, n: u64) -> u64 {
+        #|    let mut total = 0u64
+        #|    for i in 0u64 .. n {
+        #|        c.count = int.wrapping_add(c.count, 1)
+        #|        c.acc = int.wrapping_add(c.acc, i)
+        #|        if i & 1 == 0 {
+        #|            total = int.wrapping_add(total, observe(c, 0))
+        #|        }
+        #|        c.count = int.wrapping_add(c.count, 2)
+        #|    }
+        #|    int.wrapping_add(total, c.count)
+        #|}
+        #|
+        #|pub fn main() -> u64 {
+        #|    let mut c = Counter(count: 1, acc: 5)
+        #|    loop_mutate(mut c, 10)
+        #|}
+        #|
+    let (m, c, raw) = wf_lower(src)
+    let obs_id = wf_fn_index(m, "observe")
+    let loop_id = wf_fn_index(m, "loop_mutate")
+    assert(e5_has_direct_call(raw[loop_id], obs_id))
+
+    let obs_eff = lower.callee_effect_of(m, c, obs_id)
+    assert((obs_eff.flags & lower.EFFECT_READONLY) != 0)
+    assert((obs_eff.flags & lower.EFFECT_NOCAPTURE) != 0)
+
+    let opt_bodies = e5_opt_all(m, c, raw, true)
+
+    let mut vm_raw = rn_vm()
+    let c_raw = rn_alloc_words(mut vm_raw, [1, 5])
+    let res_raw = rn_body(mut vm_raw, raw, loop_id, [c_raw, 10])
+
+    let mut vm_opt = rn_vm()
+    let c_opt = rn_alloc_words(mut vm_opt, [1, 5])
+    let res_opt = rn_body(mut vm_opt, opt_bodies, loop_id, [c_opt, 10])
+
+    // If `call_flushes_field` wrongly skipped flushing `c.count`/`c.acc` before `observe(c, 0)`,
+    // `observe` would see stale values and `res_opt` would diverge from `res_raw`.
+    assert(option.is_some(res_raw))
+    assert(res_raw == res_opt)
+    assert(rn_load(vm_raw, c_raw) == rn_load(vm_opt, c_opt))
+    assert(rn_load(vm_raw, c_raw + 8) == rn_load(vm_opt, c_opt + 8))
+}
+
+@test
+fn e5_failing_readonly_callee_flushes_on_unwind_and_blocks_unsafe_dse() {
+    let src =
+        #|type Counter { count: u64, acc: u64 }
+        #|
+        #|fn may_trap(c: Counter, xs: Bytes, idx: u64, depth: u64) -> u64 noalloc {
+        #|    if depth > 0 {
+        #|        return may_trap(c, xs, idx, depth - 1)
+        #|    }
+        #|    int.wrapping_add(c.count, int.widen(xs[idx]))
+        #|}
+        #|
+        #|fn run_with_trap(mut c: Counter, xs: Bytes, idx: u64) -> u64 {
+        #|    c.count = 11
+        #|    let r = may_trap(c, xs, idx, 0)
+        #|    c.count = 22
+        #|    r
+        #|}
+        #|
+        #|fn loop_with_trap(mut c: Counter, xs: Bytes, n: u64) -> u64 {
+        #|    let mut sum = 0u64
+        #|    for i in 0u64 .. n {
+        #|        c.count = int.wrapping_add(c.count, 3)
+        #|        sum = int.wrapping_add(sum, may_trap(c, xs, i, 0))
+        #|        c.count = int.wrapping_add(c.count, 1)
+        #|    }
+        #|    sum
+        #|}
+        #|
+        #|pub fn main() -> u64 {
+        #|    let mut c = Counter(count: 0, acc: 0)
+        #|    let xs: Bytes = [2u8, 2u8, 2u8, 2u8]
+        #|    run_with_trap(mut c, xs, 1) + loop_with_trap(mut c, xs, 4)
+        #|}
+        #|
+    let (m, c, raw) = wf_lower(src)
+    let trap_id = wf_fn_index(m, "may_trap")
+    let run_id = wf_fn_index(m, "run_with_trap")
+    let loop_id = wf_fn_index(m, "loop_with_trap")
+    assert(e5_has_direct_call(raw[run_id], trap_id))
+    assert(e5_has_direct_call(raw[loop_id], trap_id))
+
+    let trap_eff = lower.callee_effect_of(m, c, trap_id)
+    assert((trap_eff.flags & lower.EFFECT_READONLY) != 0)
+
+    let opt_bodies = e5_opt_all(m, c, raw, true)
+
+    // Case 1: In-bounds `may_trap` must observe `c.count == 11`, then caller updates to `22`.
+    let vals: List[u8] = [5, 7, 9, 13]
+    let mut vm_ok = rn_vm()
+    let c_ok = rn_alloc_words(mut vm_ok, [99, 0])
+    let xs_ok = rn_make_bytes(mut vm_ok, vals)
+    assert(rn_body(mut vm_ok, opt_bodies, run_id, [c_ok, xs_ok, 2]) == Some([20]))
+    assert(rn_load(vm_ok, c_ok) == 22)
+
+    // Case 2: Out-of-bounds `may_trap` traps; `c.count` MUST already hold `11` on unwind!
+    let mut vm_fail = rn_vm()
+    let c_fail = rn_alloc_words(mut vm_fail, [99, 0])
+    let xs_fail = rn_make_bytes(mut vm_fail, vals)
+    assert(rn_body(mut vm_fail, opt_bodies, run_id, [c_fail, xs_fail, 99]) == None)
+    assert(rn_load(vm_fail, c_fail) == 11)
+
+    // Case 3: Loop trap at i == 4 (xs.len == 4): promoted `c.count` MUST be flushed on trap!
+    let mut vm_lraw = rn_vm()
+    let cl_raw = rn_alloc_words(mut vm_lraw, [1, 0])
+    let xsl_raw = rn_make_bytes(mut vm_lraw, vals)
+    assert(rn_body(mut vm_lraw, raw, loop_id, [cl_raw, xsl_raw, 6]) == None)
+
+    let mut vm_lopt = rn_vm()
+    let cl_opt = rn_alloc_words(mut vm_lopt, [1, 0])
+    let xsl_opt = rn_make_bytes(mut vm_lopt, vals)
+    assert(rn_body(mut vm_lopt, opt_bodies, loop_id, [cl_opt, xsl_opt, 6]) == None)
+    assert(rn_load(vm_lraw, cl_raw) == rn_load(vm_lopt, cl_opt))
+}
+
+@test
+fn e5_disjoint_param_dse_and_clobber_soundness() {
+    let src =
+        #|type Box2 { a: u64, b: u64 }
+        #|
+        #|fn read_b(x: Box2, depth: u64) -> u64 noalloc {
+        #|    if depth > 0 {
+        #|        return read_b(x, depth - 1)
+        #|    }
+        #|    x.a
+        #|}
+        #|
+        #|fn write_a(mut x: Box2, depth: u64) -> u64 noalloc {
+        #|    if depth > 0 {
+        #|        return write_a(mut x, depth - 1)
+        #|    }
+        #|    x.a = int.wrapping_add(x.a, 10)
+        #|    x.a
+        #|}
+        #|
+        #|fn caller_reads_same(mut x: Box2) -> u64 {
+        #|    x.a = 41
+        #|    let got = read_b(x, 0)
+        #|    x.a = 99
+        #|    got
+        #|}
+        #|
+        #|fn caller_clobber_reloads(mut x: Box2, n: u64) -> u64 {
+        #|    let mut s = 0u64
+        #|    for i in 0u64 .. n {
+        #|        let before = x.a
+        #|        let _ = write_a(mut x, 0)
+        #|        let after = x.a
+        #|        s = int.wrapping_add(s, int.wrapping_add(before, after) + i)
+        #|    }
+        #|    s
+        #|}
+        #|
+        #|pub fn main() -> u64 {
+        #|    let mut x = Box2(a: 1, b: 2)
+        #|    caller_reads_same(mut x) + caller_clobber_reloads(mut x, 5)
+        #|}
+        #|
+    let (m, c, raw) = wf_lower(src)
+    let read_id = wf_fn_index(m, "read_b")
+    let write_id = wf_fn_index(m, "write_a")
+    let same_id = wf_fn_index(m, "caller_reads_same")
+    let clob_id = wf_fn_index(m, "caller_clobber_reloads")
+    assert(e5_has_direct_call(raw[same_id], read_id))
+    assert(e5_has_direct_call(raw[clob_id], write_id))
+
+    let opt_bodies = e5_opt_all(m, c, raw, true)
+
+    // `read_b(x, 0)` reads `x.a`, so `x.a = 41` MUST NOT be eliminated by DSE!
+    let mut vm1 = rn_vm()
+    let p1 = rn_alloc_words(mut vm1, [0, 0])
+    assert(rn_body(mut vm1, opt_bodies, same_id, [p1]) == Some([41]))
+    assert(rn_load(vm1, p1) == 99)
+
+    // `write_a(mut x, 0)` mutates `x.a`, so `after = x.a` MUST NOT reuse `before`!
+    let mut vm_raw = rn_vm()
+    let pr = rn_alloc_words(mut vm_raw, [3, 0])
+    let res_raw = rn_body(mut vm_raw, raw, clob_id, [pr, 6])
+
+    let mut vm_opt = rn_vm()
+    let po = rn_alloc_words(mut vm_opt, [3, 0])
+    let res_opt = rn_body(mut vm_opt, opt_bodies, clob_id, [po, 6])
+
+    assert(option.is_some(res_raw))
+    assert(res_raw == res_opt)
+    assert(rn_load(vm_raw, pr) == rn_load(vm_opt, po))
+}
+
+@test
+fn e5_callee_effect_change_changes_member_cache_canonical_digest() {
+    let src_ro =
+        #|type Box2 { a: u64, b: u64 }
+        #|fn helper(x: Box2, depth: u64) -> u64 {
+        #|    if depth > 0 {
+        #|        return helper(x, depth - 1)
+        #|    }
+        #|    x.a
+        #|}
+        #|fn caller(mut x: Box2) -> u64 {
+        #|    let a = x.a
+        #|    let h = helper(x, 0)
+        #|    int.wrapping_add(a + h, x.a)
+        #|}
+        #|pub fn main() -> i64 {
+        #|    let mut x = Box2(a: 10, b: 0)
+        #|    let _ = caller(mut x)
+        #|    0
+        #|}
+        #|
+    let src_cell =
+        #|type Box2 { a: u64, b: Cell[u64] }
+        #|fn helper(x: Box2, depth: u64) -> u64 {
+        #|    if depth > 0 {
+        #|        return helper(x, depth - 1)
+        #|    }
+        #|    cell.set(x.b, int.wrapping_add(cell.get(x.b), 1))
+        #|    x.a
+        #|}
+        #|fn caller(mut x: Box2) -> u64 {
+        #|    let a = x.a
+        #|    let h = helper(x, 0)
+        #|    int.wrapping_add(a + h, x.a)
+        #|}
+        #|pub fn main() -> i64 {
+        #|    let mut x = Box2(a: 10, b: cell.new(0u64))
+        #|    let _ = caller(mut x)
+        #|    0
+        #|}
+        #|
+    let (m1, c1, b1) = wf_lower(src_ro)
+    let (m2, c2, b2) = wf_lower(src_cell)
+    let h1 = wf_fn_index(m1, "helper")
+    let h2 = wf_fn_index(m2, "helper")
+    let c1_id = wf_fn_index(m1, "caller")
+    let c2_id = wf_fn_index(m2, "caller")
+    assert(e5_has_direct_call(b1[c1_id], h1))
+    assert(e5_has_direct_call(b2[c2_id], h2))
+
+    let e1 = lower.callee_effect_of(m1, c1, h1)
+    let e2 = lower.callee_effect_of(m2, c2, h2)
+    assert((e1.flags & lower.EFFECT_READONLY) != 0)
+    assert(e2.flags == 0)
+    assert(e1 != e2)
+
+    // Warm incremental compile of `src_cell` reusing `src_ro`'s `Members` cache must NOT
+    // reuse `src_ro`'s optimized `caller` member even though `caller`'s IR is identical!
+    let mut s1 = native.incremental(code.describe(revision_fingerprint), native.empty_members())
+    native.release_program(mut s1)
+    let Ok(_) = native.executable_session(mut s1, m1, c1) else {
+        fail("executable_session refused src_ro")
+    }
+    let saved_members = native.checkpoint(s1)
+
+    let mut s2_warm = native.incremental(code.describe(revision_fingerprint), take saved_members)
+    native.release_program(mut s2_warm)
+    let Ok(warm_elf) = native.executable_session(mut s2_warm, m2, c2) else {
+        fail("executable_session refused warm src_cell")
+    }
+
+    let mut s2_cold = native.one_shot()
+    native.release_program(mut s2_cold)
+    let Ok(cold_elf) = native.executable_session(mut s2_cold, m2, c2) else {
+        fail("executable_session refused cold src_cell")
+    }
+    assert(warm_elf == cold_elf)
+
+    let opt1 = e5_opt_all(m1, c1, b1, true)
+    let opt2 = e5_opt_all(m2, c2, b2, true)
+    assert(e5_read_count(opt1[c1_id]) < e5_read_count(opt2[c2_id]))
+
+    let mut vm1 = rn_vm()
+    let p1 = rn_alloc_words(mut vm1, [10, 0])
+    assert(rn_body(mut vm1, opt1, c1_id, [p1]) == Some([30]))
+}

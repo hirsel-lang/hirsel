@@ -4069,3 +4069,275 @@ fn guest_memory_body(
     close_to(m, c, mut l, 0)
     Ok(())
 }
+
+fn is_parallel_hook_fn(m: source.syntax.Module, f: source.syntax.Function) -> bool {
+    if f.visibility == source.syntax.PUBLIC || !check.native_unit(m, f.unit) {
+        return false
+    }
+    let name = check.token_text(m, f.name)
+    name == "parallel_borrow_ptr"
+        || name == "parallel_cpus"
+        || name == "clock_hook"
+        || name == "parallel_leave"
+        || name == "cpu_hook"
+        || name == "status_hook"
+        || name == "thread_hook"
+        || name == "work_hook"
+        || name == "parallel_init"
+        || name == "parallel_dispatch"
+}
+
+// Explicit allowlist of pure value-semantic data types free of interior mutability,
+// capabilities, host handles, resources, closures, and foreign/region handles.
+fn pure_data_type(
+    m: source.syntax.Module,
+    c: check.Checked,
+    t: u32,
+    allow_scoped: bool,
+    depth: u64,
+) -> bool {
+    if depth > 32 {
+        return false
+    }
+    let ti: u64 = int.widen(t)
+    if ti < types.FIRST_COMPOSITE {
+        return t == types.I64
+            || t == types.BOOL
+            || t == types.UNIT
+            || t == types.NEVER
+            || t == types.U64
+            || t == types.U8
+            || t == types.U16
+            || t == types.U32
+            || t == types.I8
+            || t == types.I16
+            || t == types.I32
+            || t == types.EXIT
+            || t == types.STRING
+            || t == types.CHAR
+            || t == types.CAPACITY
+            || t == types.F32
+            || t == types.F64
+            || t == types.FLOAT_ERROR
+    }
+    if ti >= list.len(c.tys) {
+        return false
+    }
+    match c.tys[ti] {
+        types.SimdOf(..) | types.FrozenBuffer => true,
+        types.ListOf(el)
+            | types.ColumnsOf(el)
+            | types.BoxOf(el)
+            | types.OptionOf(el)
+            | types.InlineOf(element: el, ..) => pure_data_type(m, c, el, allow_scoped, depth + 1),
+        types.OptionViewOf(payload: el, ..) => {
+            allow_scoped && pure_data_type(m, c, el, allow_scoped, depth + 1)
+        }
+        types.MapOf(k: k, v: v) => {
+            pure_data_type(m, c, k, allow_scoped, depth + 1)
+                && pure_data_type(m, c, v, allow_scoped, depth + 1)
+        }
+        types.ResultOf(ok: o, err: e) => {
+            pure_data_type(m, c, o, allow_scoped, depth + 1)
+                && pure_data_type(m, c, e, allow_scoped, depth + 1)
+        }
+        types.TupleOf(head: h, rest: r) => {
+            pure_data_type(m, c, h, allow_scoped, depth + 1)
+                && (r == types.NO_TYPE || pure_data_type(m, c, r, allow_scoped, depth + 1))
+        }
+        types.RecordOf(r) => {
+            let ri: u64 = int.widen(r)
+            if ri >= list.len(m.records) {
+                return false
+            }
+            let rec = view m.records[ri]
+            if rec.is_resource || (!allow_scoped && rec.is_scoped) {
+                return false
+            }
+            for i in check.low(rec.fields) .. check.high(rec.fields) {
+                if i >= list.len(c.field_ty)
+                    || !pure_data_type(m, c, c.field_ty[i], allow_scoped, depth + 1) {
+                    return false
+                }
+            }
+            true
+        }
+        types.SumOf(x) => {
+            let xi: u64 = int.widen(x)
+            if xi >= list.len(m.sums) {
+                return false
+            }
+            let sum = view m.sums[xi]
+            if !allow_scoped && sum.is_scoped {
+                return false
+            }
+            for v in check.low(sum.variants) .. check.high(sum.variants) {
+                let fs = m.variants[v].fields
+                for i in check.low(fs) .. check.high(fs) {
+                    if i >= list.len(c.field_ty)
+                        || !pure_data_type(m, c, c.field_ty[i], allow_scoped, depth + 1) {
+                        return false
+                    }
+                }
+            }
+            true
+        }
+        types.Fixed
+            | types.Formal(..)
+            | types.Applied(..)
+            | types.SecretOf(..)
+            | types.ServedOf(..)
+            | types.CallOf(..)
+            | types.StaticFnOf(..)
+            | types.CodeOf(..)
+            | types.ViewParamOf(..)
+            | types.SenderOf(..)
+            | types.ReceiverOf(..)
+            | types.SharedOf(..)
+            | types.RegionParam
+            | types.Stream(..)
+            | types.CompactRef(..)
+            | types.CellOf(..)
+            | types.ArcOf(..)
+            | types.RcOf(..)
+            | types.ClientOf(..)
+            | types.InboxOf(..)
+            | types.TaskOf(..)
+            | types.TaskSetOf(..)
+            | types.LatestOf(..)
+            | types.PublisherOf(..)
+            | types.ReaderOf(..)
+            | types.CallableOf(..) => false,
+    }
+}
+
+/// Closed-world effect summary for direct function `f`, derived purely from
+/// `SIGNATURE`-covered metadata and type declarations (no `CONVENTION` or lowering-order
+/// state). Fails closed (`flags == 0`) on lifted closures, generated helpers, `waits`,
+/// declarations/FFI/kernels, generics, secrets, capabilities, interior mutability,
+/// owning `take` params, and hidden `sret`/`view_out` results.
+pub fn callee_effect_of(m: source.syntax.Module, c: check.Checked, f: u64) -> CalleeEffect {
+    let empty = empty_callee_effect()
+    if f >= list.len(m.functions)
+        || f >= list.len(c.signatures)
+        || f >= list.len(c.borrow_contracts) {
+        return empty
+    }
+    let fn_decl = view m.functions[f]
+    if fn_decl.waits
+        || check.signature_only(fn_decl)
+        || fn_decl.body.index == source.syntax.NO_BODY
+        || fn_decl.secret_fn
+        || fn_decl.private_kernel
+        || fn_decl.codec_value
+        || fn_decl.test
+        || fn_decl.source_result
+        || fn_decl.generics.len > 0
+        || check.bound_bodies(m, int.widen(fn_decl.unit))
+        || data_marker(m, f)
+        || is_parallel_hook_fn(m, fn_decl) {
+        return empty
+    }
+    let sig = view c.signatures[f]
+    let np = list.len(sig.params)
+    let bc = view c.borrow_contracts[f]
+    if list.len(sig.modes) != np || list.len(bc.params) != np {
+        return empty
+    }
+    if bc.source_result || !list.is_empty(bc.results) {
+        return empty
+    }
+    // `words <= 2` and `!borrows_temp` guarantee no hidden `sret` or `view_out` buffer
+    // independently of interprocedural return-word elision (`CONVENTION`).
+    if words(m, c, sig.result) > 2
+        || borrows_temp(m, c.tys, sig.result)
+        || !pure_data_type(m, c, sig.result, false, 0) {
+        return empty
+    }
+    let mut has_mut = false
+    let mut fixed = 0u64
+    let mut value_words = 0u64
+    let mut mut_mask = 0u64
+    for k in 0u64 .. np {
+        let mode = sig.modes[k]
+        let ty = sig.params[k]
+        if mode == source.syntax.PLAIN {
+            if !pure_data_type(m, c, ty, true, 0) || !list.is_empty(bc.params[k].writes) {
+                return empty
+            }
+        } else if mode == source.syntax.MUT {
+            if !pure_data_type(m, c, ty, false, 0) || borrows_temp(m, c.tys, ty) {
+                return empty
+            }
+            has_mut = true
+        } else if mode == source.syntax.TAKE {
+            if !pure_data_type(m, c, ty, false, 0)
+                || types.owns(m, c.tys, c.field_ty, ty, 0)
+                || borrows_temp(m, c.tys, ty) {
+                return empty
+            }
+        } else {
+            return empty
+        }
+        if by_address(m, c, sig, f, k) {
+            if mode == source.syntax.MUT && fixed < 64 {
+                mut_mask = mut_mask | (1u64 << fixed)
+            }
+            fixed += 1
+        } else {
+            value_words += words(m, c, ty)
+        }
+    }
+    let mut flags = 0u8
+    if !has_mut {
+        flags = flags | EFFECT_READONLY
+    }
+    let total = fixed + value_words
+    let mut expected_args = 0u8
+    if fixed < machine.ARGS {
+        flags = flags | EFFECT_ARGMEM
+        let ir_args = if total <= machine.ARGS {
+            total
+        } else {
+            machine.ARGS
+        }
+        expected_args = ir.narrow(ir_args)
+    }
+    if !types.owns(m, c.tys, c.field_ty, sig.result, 0) && !types.static_buffer(c.tys, sig.result) {
+        flags = flags | EFFECT_NOCAPTURE
+    }
+    if fn_decl.noalloc {
+        flags = flags | EFFECT_NOALLOC
+    }
+    CalleeEffect(flags: flags, expected_args: expected_args, mut_arg_mask: mut_mask)
+}
+
+/// Computes `CalleeEffect` summaries for the distinct `ir.Direct` callees referenced in `b`.
+/// Returns an empty list when no direct callee has a non-empty summary.
+pub fn body_callee_effects(
+    m: source.syntax.Module,
+    c: check.Checked,
+    b: ir.Body,
+) -> List[(u32, CalleeEffect)] {
+    let mut out: List[(u32, CalleeEffect)] = ir.empty_list()
+    for row in view b.calls {
+        let ir.Direct(f) = row.callee else {
+            continue
+        }
+        let mut seen = false
+        for pair in view out {
+            if pair.0 == f {
+                seen = true
+                break
+            }
+        }
+        if seen {
+            continue
+        }
+        let eff = callee_effect_of(m, c, int.widen(f))
+        if eff.flags != 0 {
+            ir.push(mut out, (f, eff))
+        }
+    }
+    take out
+}
