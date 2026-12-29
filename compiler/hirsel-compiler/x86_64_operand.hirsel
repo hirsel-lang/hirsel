@@ -202,7 +202,7 @@ fn tighten_with(
     mut scratch: BackendScratch,
 ) {
     compact_jumps(mut p)
-    fold_immediates(mut p)
+    fold_immediates(mut p, mut scratch)
     // Each block's live-in set, empty once a pass has changed the plan it described.
     let mut ins = replace(mut scratch.ins, [])
     ir.clear(mut ins)
@@ -2727,32 +2727,35 @@ fn push_extend(mut out: List[machine.Op], d: u8, width: u8, signed: bool) {
     ir.push(mut out, machine.Extend(dst: d, src: d, width: width, signed: signed))
 }
 
-// Only the low half of the word `d` was just computed into is kept, so a constant operand's
-// low half serves as its immediate.
-fn low_immediate(mut out: List[machine.Op], w: Words, d: u8) {
-    let mut at = list.len(out)
-    while at > 0
-        && (
-            if let machine.Imm(dst: r, ..) = out[at - 1] {
-                r != d
-            } else {
-                silent(out[at - 1])
-            }
-        ) {
-        at -= 1
-    }
-    if at == 0 {
-        return
-    }
-    if let machine.Arith(op: op, dst: r, src: s) = out[at - 1] && r == d && s != d {
-        for i in at .. list.len(out) {
-            if let machine.Imm(dst: by, ..) = out[i] && by == s {
-                return
-            }
+// Remember the constant at its use. Only after folding masks into extensions can we see
+// which readers discard the high half, including readers of copies and later sums.
+type LowImmediate {
+    at: At,
+    src: u8,
+    imm: i32,
+}
+
+fn low_immediates(mut p: machine.Plan, pending: List[LowImmediate], mut scratch: BackendScratch) {
+    let mut ins: List[u64] = []
+    let mut n = list.len(pending)
+    while n > 0 {
+        n -= 1
+        let use = pending[n]
+        let i = use.at.block
+        let j = use.at.op
+        let machine.Arith(op: op, dst: d, ..) = p.blocks[i].ops[j] else {
+            continue
         }
-        if let Some(bits) = word_in(w, s) {
-            let imm: i32 = int.truncate(bits)
-            out[at - 1] = machine.ArithImm(op: op, dst: d, imm: imm)
+        if !half_arithmetic(p, mut ins, mut scratch, i, j, d) {
+            continue
+        }
+        p.blocks[i].ops[j] = machine.ArithImm(op: op, dst: d, imm: use.imm)
+        if use.src != d {
+            list.insert(
+                mut p.blocks[i].ops,
+                j,
+                machine.Move(dst: machine.Reg(d), src: machine.Reg(use.src)),
+            )
         }
     }
 }
@@ -3109,6 +3112,7 @@ fn fold_block(
     ops: List[machine.Op],
     mut w: Words,
     mut arrived: ArrivedWords,
+    mut pending: List[LowImmediate],
     mut out: List[machine.Op],
 ) {
     list.clear(mut out)
@@ -3245,9 +3249,6 @@ fn fold_block(
                     }
                     if let Some(width) = kept {
                         if from == d {
-                            if width == 4 {
-                                low_immediate(mut out, w, d)
-                            }
                             push_extend(mut out, d, width, false)
                         } else {
                             list.push(
@@ -3277,7 +3278,20 @@ fn fold_block(
                             folded = true
                         }
                     },
-                    None => {},
+                    None => {
+                        let at = At(block: i, op: list.len(out))
+                        if let Some(bits) = word_in(w, s) {
+                            ir.push(
+                                mut pending,
+                                LowImmediate(at: at, src: d, imm: int.truncate(bits)),
+                            )
+                        } else if let Some(bits) = word_in(w, d) && ao != machine.Sub {
+                            ir.push(
+                                mut pending,
+                                LowImmediate(at: at, src: s, imm: int.truncate(bits)),
+                            )
+                        }
+                    },
                 }
             }
             machine.Shift(op: so, dst: d) => {
@@ -3438,8 +3452,9 @@ fn fold_block(
 }
 
 // A block with a single arrival starts with the words known where control leaves for it.
-fn fold_immediates(mut p: machine.Plan) {
+fn fold_immediates(mut p: machine.Plan, mut scratch: BackendScratch) {
     let mut buffer: List[machine.Op] = []
+    let mut pending: List[LowImmediate] = []
     let mut arrived = ArrivedWords(count: arrivals(p), entry: [], saved: [])
     ir.fill(mut arrived.entry, list.len(p.blocks), int.U64_MAX)
     let mut w = Words(known: 0, bits: [0; 16], functions: 0, named: [(0u32, 0u32); 16])
@@ -3468,10 +3483,11 @@ fn fold_immediates(mut p: machine.Plan) {
             }
         }
         if constant {
-            fold_block(p, i, p.blocks[i].ops, mut w, mut arrived, mut buffer)
+            fold_block(p, i, p.blocks[i].ops, mut w, mut arrived, mut pending, mut buffer)
             buffer = replace(mut p.blocks[i].ops, take buffer)
         }
     }
+    low_immediates(mut p, pending, mut scratch)
 }
 
 fn drop_block(status: u64, ins: List[u64], i: u64, mut ops: List[machine.Op]) -> bool {
