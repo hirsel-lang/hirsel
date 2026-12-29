@@ -457,10 +457,7 @@ fn drain_mappings(root: u64) noalloc {
         }
         i = i + 1
     }
-    let mut more = true
-    while more {
-        more = give_back_block(root)
-    }
+    let released = return_blocks(root)
     let stacks = rt.borrow_mut(TaskStackCache, task_stack_cache(root))
     let mut dirty = stacks.dirty_head
     stacks.dirty_head = 0
@@ -470,10 +467,6 @@ fn drain_mappings(root: u64) noalloc {
         let next = rt.load64(mapping_link(root, 10, dirty))
         unmap(dirty, sn)
         dirty = next
-    }
-    let batch = rt.borrow(SlabPageCache, page_bin(root, 2))
-    if batch.next != batch.end {
-        unmap(batch.next, batch.end - batch.next)
     }
 }
 
@@ -515,7 +508,26 @@ fn acquire_pages(root: u64, n: u64, dirty: u64) -> u64 noalloc {
         take_mapping(root, i)
     }
     if p == 0 {
-        pages(page_bin_size(i))
+        let size = page_bin_size(i)
+        // The untouched end of a slab batch is already mapped and zero.
+        // Take whole slabs so both the buffer and the next slab can still
+        // be unmapped independently, including on 16 KiB hosts.
+        let mut fresh = 0
+        if root != 0 && i >= 2 && i <= 5 {
+            let bin = page_bin(root, 2)
+            lock(bin)
+            let batch = rt.borrow_mut(SlabPageCache, bin)
+            if size <= batch.end - batch.next {
+                fresh = batch.next
+                batch.next = fresh + size
+            }
+            unlock(bin)
+        }
+        if fresh != 0 {
+            fresh
+        } else {
+            pages(size)
+        }
     } else {
         let mut end = n
         if i == 9 && dirty == 0 {
@@ -726,8 +738,8 @@ fn release_block_pages(root: u64, p: u64, extent: u64) noalloc {
     }
 }
 
-// Unmaps the oldest kept block. With none left it forgets what was proven, so
-// the next blocks have to pay again before one is kept.
+// Unmaps the oldest kept block. With none left it forgets what was proven
+// and returns the unused end of the slab batch as well.
 @private_kernel
 fn give_back_block(root: u64) -> bool noalloc {
     let blocks = large_blocks(root)
@@ -751,10 +763,35 @@ fn give_back_block(root: u64) -> bool noalloc {
         )
     }
     unlock(blocks)
+    if p == 0 {
+        let bin = page_bin(root, 2)
+        lock(bin)
+        let batch = rt.borrow_mut(SlabPageCache, bin)
+        if batch.next != batch.end {
+            p = batch.next
+            extent = batch.end - p
+            batch.next = batch.end
+            let before = rt.atomic_fetch_add64(
+                blocks + rt.offset_of(LargeBlocks, leaving),
+                extent,
+                Relaxed,
+            )
+        }
+        unlock(bin)
+    }
     if p != 0 {
         unmap_leaving(blocks, p, extent)
     }
     p != 0
+}
+
+@private_kernel
+fn return_blocks(root: u64) -> bool noalloc {
+    let mut freed = false
+    while give_back_block(root) {
+        freed = true
+    }
+    freed
 }
 
 // The system refused a mapping. True if it is worth asking again, because this
@@ -765,10 +802,7 @@ fn reclaim_blocks() -> bool noalloc {
     if root == 0 {
         false
     } else {
-        let mut freed = false
-        while give_back_block(root) {
-            freed = true
-        }
+        let mut freed = return_blocks(root)
         if !freed
             && rt.atomic_load64(large_blocks(root) + rt.offset_of(LargeBlocks, leaving), Acquire)
                 != 0 {
@@ -816,9 +850,65 @@ fn release_pages(p: u64, n: u64) noalloc {
     }
 }
 
-// Linux keeps 1 MiB clear below every growable stack, and its search for a
-// smaller mapping tries each of those gaps in turn. Map slabs 1.25 MiB at a
-// time so the search passes over them. Slabs are still unmapped singly.
+// Linux keeps 1 MiB clear below every growable stack. A 1.25 MiB batch
+// skips those gaps. Bound the spare part by the run's cap and the unspent
+// grant of the unit opening the batch. Its tasks share a dispatcher and
+// can use the same slabs even when a single task has a tiny grant.
+@private_kernel
+fn slab_batch_size(root: u64) -> u64 noalloc {
+    let mut spare = 0
+    let unit = bound_unit()
+    if unit != 0 && rt.borrow(DirectContext, unit).root == root {
+        let payer = rt.borrow(DirectContext, unit).root_payer
+        if payer != 0 {
+            let room = rt.borrow(DirectPayer, payer).room
+            let cap = rt.borrow(LargeBlocks, large_blocks(root)).cap
+            spare = if room < cap { room } else { cap }
+        }
+    }
+    if spare >= 1310720 - 16384 {
+        1310720
+    } else {
+        16384 + (spare & (0 - 16384))
+    }
+}
+
+// A batch is optional. If the host cannot supply it, ask for just the
+// required slab through the ordinary reclaim-and-retry path.
+@private_kernel
+fn fresh_batch(root: u64, bin: u64) -> u64 noalloc {
+    let size = slab_batch_size(root)
+    let mut p = 0
+    if size > 16384 {
+        p = find_pages(size)
+        if p != 0 {
+            let held = hold(p, size)
+            if !open_pages(p, size) {
+                unmap(p, size)
+                p = 0
+            }
+        }
+    }
+    if p == 0 {
+        pages(16384)
+    } else {
+        lock(bin)
+        let batch = rt.borrow_mut(SlabPageCache, bin)
+        let spare = batch.next != batch.end
+        if !spare {
+            batch.next = p + 16384
+            batch.end = p + size
+        }
+        unlock(bin)
+        if spare {
+            unmap(p + 16384, size - 16384)
+        } else {
+            rt.atomic_store64(deep_stacks(task_stack_cache(root)), host_nanos(1) | 1, Release)
+        }
+        p
+    }
+}
+
 @private_kernel
 fn map_slab(root: u64, obs: u64) -> u64 noalloc {
     let bin = page_bin(root, 2)
@@ -850,17 +940,7 @@ fn map_slab(root: u64, obs: u64) -> u64 noalloc {
         if obs != 0 {
             observe_lifecycle(obs, rt.offset_of(LifecycleCounters, slab_batch_maps), 1)
         }
-        p = pages(1310720)
-        lock(bin)
-        let spare = batch.next != batch.end
-        if !spare {
-            batch.next = p + 16384
-            batch.end = p + 1310720
-        }
-        unlock(bin)
-        if spare {
-            unmap(p + 16384, 1310720 - 16384)
-        }
+        p = fresh_batch(root, bin)
     }
     p
 }

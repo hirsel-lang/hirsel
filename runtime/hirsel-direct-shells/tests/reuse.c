@@ -1009,6 +1009,55 @@ static Word mapped_pages(void) {
     return pages;
 }
 
+// Keep a slab and two buffers live while the address space is full. A larger
+// request needs the unused tail of the batch back. At idle even an unrelated
+// mapping must fit without having to ask the allocator to reclaim it.
+#if defined(__x86_64__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+static enum { HostPressure, GrantPressure, Idle } batch_release;
+static uint8_t batch_room(Context *ctx, const HirselCoreProcessConfig *cfg, HirselCoreMainResult *out) {
+    assert(cfg && out);
+    Word cross[] = {8, 0, 0}, value = 0;
+    HirselCoreChannelNew c = hirsel_core_conn_new(ctx, 1, 0, cross, 8, 0);
+    assert(c.sender && !c.status);
+    Word room = remaining(ctx);
+    hold(ctx, 0, 1024);
+    struct rlimit old;
+    assert(!getrlimit(RLIMIT_AS, &old));
+    struct rlimit full = {mapped_pages() * (Word)sysconf(_SC_PAGESIZE), old.rlim_max};
+    assert(!setrlimit(RLIMIT_AS, &full));
+    hold(ctx, 1, 12000);
+    hold(ctx, 2, 65536);
+    // Both buffers must fit in the batch without releasing the rest early.
+    int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+    assert(mmap(NULL, 524288, PROT_READ | PROT_WRITE, flags, -1, 0) == MAP_FAILED && errno == ENOMEM);
+    if (batch_release == HostPressure) {
+        hold(ctx, 3, 524288);
+        let_go(3, 524288);
+    } else {
+        if (batch_release == Idle) {
+            Word until = nanos(CLOCK_MONOTONIC) + 1500000000;
+            assert(hirsel_core_conn_receive_until(ctx, c.receiver, &value, 1, 0, until, 0).kind == 3);
+        } else {
+            Word left = room - 1024 - 12000 - 65536;
+            HirselCoreAllocation over = hirsel_core_alloc(ctx, NULL, 524288, 16, left + 1, false, 0);
+            assert(!over.pointer && over.capacity.available == left && over.capacity.requested == left + 1);
+        }
+        void *p = mmap(NULL, 524288, PROT_READ | PROT_WRITE, flags, -1, 0);
+        assert(p != MAP_FAILED && !munmap(p, 524288));
+    }
+    assert(!setrlimit(RLIMIT_AS, &old));
+    let_go(2, 65536);
+    hold(ctx, 2, 65536);
+    let_go(2, 65536);
+    let_go(1, 12000);
+    let_go(0, 1024);
+    assert(remaining(ctx) == room);
+    hirsel_core_client_drop(ctx, c.sender);
+    assert(!hirsel_core_inbox_drop(ctx, c.receiver));
+    return 0;
+}
+#endif
+
 // A task fills slabs. Another task frees into them while their owner waits, and
 // empties them once it has ended. No block is handed out twice, every charge
 // comes back and every slab leaves.
@@ -1192,6 +1241,13 @@ int main(int argc, char **argv) {
     HirselCoreEntryRequirement grants[] = {{.kind = 2}, {.kind = 12}};
     HirselCoreOsConfig input = {.root_limit = 32UL << 20, .grant_mask = 1UL << 2 | 1UL << 12,
                                 .parameters = grants, .parameters_len = 2};
+#if defined(__x86_64__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+    assert(!hirsel_core_os_run_with_sources(&input, NULL, NULL, batch_room));
+    batch_release = GrantPressure;
+    assert(!hirsel_core_os_run_with_sources(&input, NULL, NULL, batch_room));
+    batch_release = Idle;
+    assert(!hirsel_core_os_run_with_sources(&input, NULL, NULL, batch_room));
+#endif
     assert(!hirsel_core_os_run_with_sources(&input, NULL, NULL, exercise));
     HirselCoreOsConfig parent = {.root_limit = 32UL << 20};
     assert(!hirsel_core_os_run_with_sources(&parent, NULL, NULL, completed_reservations));
