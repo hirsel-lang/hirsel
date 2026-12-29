@@ -173,6 +173,7 @@ Workloads outside the catalog, such as your own, stay in `results/`.
 | [Flex layout](workloads/flex-layout/) | Full layout and root width changes at two nesting depths against Yoga |
 | [`git-line-diff`](workloads/git-line-diff/README.md) | Myers and Histogram line comparison with `hirsel.ai/git` on short, source-like, large and repeat-heavy inputs against a C twin |
 | [`hgrep-dir-search`](workloads/hgrep-dir-search/README.md) | Cold-start recursive directory search, `.gitignore` pruning, buffered I/O, line/word/regex/glob/JSON reporting with pinned `hirsel-lang/hgrep` against `ripgrep 16.0.0` (`--threads 1`, `x86-64-v3`) |
+| [`hwc-small-input-startup`](workloads/hwc-small-input-startup/README.md) | Cold-start process launch (first-byte and exit latency) and small-input stdin counting (`0 B`, `64 B`, `4096 B`, plus `1 MiB` streaming control) with pinned `hirsel-lang/htools` `hwc` against `uutils/coreutils 0.8.0` `wc` (`-l`, `-w`, `-c`, `LC_ALL=C`, `x86-64-v3`) |
 | `flate` | DEFLATE, zlib and gzip decompress and compress against pinned `libdeflate 1.26` and `zlib` on real Git pack objects and standard payload sizes |
 | `join-index` | Out-of-L3 (>170 MiB RSS) hash join (`Map` and 16-lane SWAR/SIMD SwissTable), mutable ordered B-tree index, and multi-level LSM-BTree with tombstones and k-way compaction against canonical native Rust and C peers |
 | [`bigint`](workloads/bigint/README.md) | Integer arithmetic, modular powers and decimal text of `hirsel.ai/bigint` from 64 to 4,096 bits against libtommath |
