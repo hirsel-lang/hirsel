@@ -33,13 +33,109 @@ fn snapshot_key(sub: LiveSub, meta: EntryMeta) -> ImageKey {
     ImageKey(entry: clone(meta.key), digest: std.sha256.hash(sub.arg))
 }
 
-fn find_snapshot(images: Images, key: ImageKey) -> Option[u64] {
+type SnapshotIndex: send {
+    by_key: Map[ImageKey, u64],
+    sizes: List[u64],
+    header: u64,
+    total: u64,
+    repeated: bool,
+}
+
+fn index_snapshots(images: Images) -> SnapshotIndex {
+    let empty = Images(format: images.format, generation: clone(images.generation), records: [])
+    let header = result.unwrap(std.codec.encoded_len(std.codec.of(), empty))
+    let mut index = SnapshotIndex(
+        by_key: map.new(),
+        sizes: list.with_capacity(list.len(images.records)),
+        header,
+        total: header,
+        repeated: false,
+    )
     for i in 0 .. list.len(images.records) {
-        if images.records[i].key == key {
-            return Some(i)
+        let record = view images.records[i]
+        let size = result.unwrap(std.codec.encoded_len(std.codec.of(), record))
+        map.insert(mut index.by_key, clone(record.key), i)
+        list.push(mut index.sizes, size)
+        index.total += size
+    }
+    index.repeated = map.len(index.by_key) != list.len(index.sizes)
+    take index
+}
+
+fn find_snapshot(images: Images, index: SnapshotIndex, key: ImageKey) -> Option[u64] {
+    if list.is_empty(images.records) {
+        return None
+    }
+    if index.repeated {
+        for i in 0 .. list.len(images.records) {
+            if index.sizes[i] != 0 && images.records[i].key == key {
+                return Some(i)
+            }
+        }
+        return None
+    }
+    option.copied(map.get(index.by_key, key))
+}
+
+fn cache_snapshot(
+    mut images: Images,
+    mut index: SnapshotIndex,
+    key: ImageKey,
+    u: ImageUpdate,
+    limit: u64,
+) -> bool {
+    let at = find_snapshot(images, index, key)
+    if u.replace {
+        if let None = u.value {
+            return false
+        }
+    } else {
+        let Some(i) = at else {
+            return false
+        }
+        if images.records[i].handle != u.handle {
+            return false
         }
     }
-    None
+    let mut next = if let Some(i) = at {
+        index.total -= index.sizes[i]
+        index.sizes[i] = 0
+        list.set(
+            mut images.records,
+            i,
+            Snapshot(key: ImageKey(entry: [], digest: [0u8; 32]), handle: 0, value: [], rows: []),
+        )
+    } else {
+        Snapshot(key: clone(key), handle: u.handle, value: [], rows: [])
+    }
+    if u.replace {
+        next.handle = u.handle
+        next.rows = []
+    }
+    if let Some(value) = u.value {
+        next.value = clone(value)
+    }
+    client.patch_snapshot(mut next.rows, u.rows)
+    if let Ok(size) = std.codec.encoded_len(std.codec.of(), next) {
+        if size <= int.saturating_sub(limit, index.header) {
+            let position = list.len(images.records)
+            if let None = map.update(
+                mut index.by_key,
+                key,
+                scoped fn(mut i: u64) {
+                    i = position
+                },
+            ) {
+                map.insert(mut index.by_key, clone(key), position)
+            }
+            index.total += size
+            list.push(mut index.sizes, size)
+            list.push(mut images.records, take next)
+            return true
+        }
+    }
+    let _ = map.remove(mut index.by_key, key)
+    option.is_some(at)
 }
 
 fn cache_updates[B: shareable + send, P: send](
@@ -47,18 +143,7 @@ fn cache_updates[B: shareable + send, P: send](
     updates: List[ImageUpdate],
 ) -> bool {
     let mut dirty = false
-    if list.is_empty(updates) {
-        return false
-    }
     if let Some(mut j) = a.journal {
-        let empty = Images(
-            format: j.images.format,
-            generation: clone(j.images.generation),
-            records: [],
-        )
-        let Ok(header) = std.codec.encoded_len(std.codec.of(), empty) else {
-            return false
-        }
         for u in updates {
             let Some(sub) = map.get(a.subscriptions.subs, u.handle) else {
                 continue
@@ -67,73 +152,58 @@ fn cache_updates[B: shareable + send, P: send](
             if meta.kind != Query {
                 continue
             }
-            let key = snapshot_key(sub, meta)
-            let at = find_snapshot(j.images, key)
-            let mut next = if u.replace {
-                let Some(value) = u.value else {
-                    continue
-                }
-                if let Some(i) = at {
-                    let _ = std.list.remove(mut j.images.records, i)
-                }
-                Snapshot(key: take key, handle: u.handle, value: clone(value), rows: [])
-            } else {
-                let Some(i) = at else {
-                    continue
-                }
-                if j.images.records[i].handle != u.handle {
-                    continue
-                }
-                std.list.remove(mut j.images.records, i)
+            if !map.contains(j.keys, u.handle) {
+                map.insert(mut j.keys, u.handle, snapshot_key(sub, meta))
             }
-            if !u.replace {
-                if let Some(value) = u.value {
-                    next.value = clone(value)
-                }
-            }
-            client.patch_snapshot(mut next.rows, u.rows)
-            dirty = true
-            let Ok(size) = std.codec.encoded_len(std.codec.of(), next) else {
-                continue
-            }
-            if size <= int.saturating_sub(a.limits.hard.byte_count, header) {
-                list.push(mut j.images.records, take next)
+            let key = option.unwrap(map.get(j.keys, u.handle))
+            if cache_snapshot(mut j.images, mut j.snapshots, key, u, a.limits.hard.byte_count) {
+                dirty = true
             }
         }
     }
     dirty
 }
 
+// Zero sizes mark replaced records. Compact once, in recency order, after the entire batch.
+fn evict_snapshots(mut images: Images, mut index: SnapshotIndex, limit: u64) {
+    let mut kept = 0u64
+    for i in 0 .. list.len(images.records) {
+        let size = index.sizes[i]
+        if size == 0 {
+            continue
+        }
+        if index.total > limit {
+            index.total -= size
+            let _ = map.remove(mut index.by_key, images.records[i].key)
+            continue
+        }
+        if kept != i {
+            list.swap(mut images.records, kept, i)
+            index.sizes[kept] = size
+            let _ = map.update(
+                mut index.by_key,
+                images.records[kept].key,
+                scoped fn(mut at: u64) {
+                    at = kept
+                },
+            )
+        }
+        kept += 1
+    }
+    list.truncate(mut images.records, kept)
+    list.truncate(mut index.sizes, kept)
+}
+
 fn write_images(mut journal: Option[Journal], limit: u64) waits {
     if let Some(mut j) = journal {
-        let Ok(total) = std.codec.encoded_len(std.codec.of(), j.images) else {
+        evict_snapshots(mut j.images, mut j.snapshots, limit)
+        if j.snapshots.total > limit {
             return
         }
-        let mut size = total
-        let mut evict = 0u64
-        while size > limit && evict < list.len(j.images.records) {
-            let Ok(n) = std.codec.encoded_len(std.codec.of(), j.images.records[evict]) else {
-                return
-            }
-            size -= n
-            evict += 1
-        }
-        if evict > 0 {
-            let old = replace(mut j.images.records, [])
-            let mut i = 0u64
-            for take item in take old {
-                if i >= evict {
-                    list.push(mut j.images.records, take item)
-                }
-                i += 1
-            }
-        }
-        if size > limit {
-            return
-        }
-        let mut raw: Bytes = list.with_capacity(size)
-        if let Ok(()) = std.codec.encode_bounded(std.codec.of(), mut raw, j.images, limit) {
-            let _ = std.file.replace(j.directory, "live.images", raw)
+        list.clear(mut j.scratch)
+        list.reserve(mut j.scratch, j.snapshots.total)
+        if let Ok(()) = std.codec.encode_bounded(std.codec.of(), mut j.scratch, j.images, limit) {
+            let _ = std.file.replace(j.directory, "live.images", j.scratch)
         }
     }
 }
@@ -152,7 +222,10 @@ fn restored_update[B: shareable + send, P: send](
         return None
     }
     let meta = view a.entries[sub.slot]
-    let Some(at) = find_snapshot(j.images, snapshot_key(sub, meta)) else {
+    let Some(key) = map.get(j.keys, handle) else {
+        return None
+    }
+    let Some(at) = find_snapshot(j.images, j.snapshots, key) else {
         return None
     }
     let snapshot = view j.images.records[at]
@@ -162,9 +235,7 @@ fn restored_update[B: shareable + send, P: send](
     if let Error(_) = validate_meta_rows(meta.row_checks, snapshot.rows) {
         return None
     }
-    let Ok(n) = std.codec.encoded_len(std.codec.of(), snapshot) else {
-        return None
-    }
+    let n = j.snapshots.sizes[at]
     let cost = Budget(byte_count: n, work: list.len(snapshot.rows) + 1u64)
     if !can_admit_frame(a, cost) {
         return None
@@ -183,6 +254,19 @@ fn restored_update[B: shareable + send, P: send](
 }
 
 fn restore_image[B: shareable + send, P: send](mut a: ActorState[B, P], h: u32) waits {
+    if let Some(mut j) = a.journal {
+        let Some(sub) = map.get(a.subscriptions.subs, h) else {
+            return
+        }
+        let meta = view a.entries[sub.slot]
+        if meta.kind != Query {
+            return
+        }
+        if map.len(j.keys) >= 2u64 * map.len(a.subscriptions.subs) {
+            j.keys = map.new()
+        }
+        map.insert(mut j.keys, h, snapshot_key(sub, meta))
+    }
     let Some((take u, cost)) = restored_update(a, h) else {
         return
     }

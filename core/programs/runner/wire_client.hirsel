@@ -133,8 +133,7 @@ type Noted {
     note: Option[Note]
 }
 
-// Takes the newest registration, then notes it. Called after each queue, so a registration
-// made before the waiter drains is seen by the note of any frame the drain missed.
+// Take the newest registration after queueing and before the next possible wait.
 fn note_out(mut n: Noted) {
     if let Some(from) = n.from {
         while let Ok(take newer) = channel.try_receive(from) {
@@ -236,7 +235,10 @@ fn read(take seed: Read) -> () waits {
     let to = channel.sender(s.to)
     let mut noted = Noted(from: replace(mut s.notes, None), note: None)
     read_frames(take s, mut noted)
-    let _ = channel.send(to, Gone)
+    if let Error(Full(take gone)) = channel.try_send(to, Gone) {
+        note_out(mut noted)
+        let _ = channel.send(to, take gone)
+    }
     note_out(mut noted)
 }
 
@@ -278,7 +280,7 @@ fn read_frames(take seed: Read, mut noted: Noted) -> () waits {
     let mut nonce = 0u64
     let mut pinged = false
     let mut sent_ns = 0u64
-    let mut ping_at = host.mono_ns(c)
+    let mut ping_at = 0u64
     // False once this task waited on its consumer with the Ping out: that Pong is not a sample.
     let mut clean = true
     let mut assembling: Option[runner.PieceTransfer] = None
@@ -288,10 +290,18 @@ fn read_frames(take seed: Read, mut noted: Noted) -> () waits {
                 return
             }
         }
-        let mut pending = true
-        while pending {
-            let now = host.mono_ns(c)
+        let mut queued = 0u64
+        loop {
+            let now = if idle_ms == NO_IDLE_MS {
+                0u64
+            } else {
+                host.mono_ns(c)
+            }
             if measures && !pinged && now >= ping_at {
+                if queued != 0 {
+                    note_out(mut noted)
+                    queued = 0
+                }
                 nonce += 1u64
                 if let Error(_) = channel.send(control, Send(Ping(nonce))) {
                     return
@@ -308,7 +318,25 @@ fn read_frames(take seed: Read, mut noted: Noted) -> () waits {
             } else {
                 At(c, idle_at)
             }
-            match std.wsock.read(mut r, until) {
+            let event = if queued == 0 {
+                std.wsock.read(mut r, until)
+            } else {
+                match std.wsock.decode_buffered(mut r) {
+                    Ok(Some(take next)) => Ok(take next),
+                    Ok(None) => {
+                        note_out(mut noted)
+                        break
+                    },
+                    Error(take why) => Error(take why),
+                }
+            }
+            if queued != 0 {
+                if let Ok(Message(_)) = view event {} else {
+                    note_out(mut noted)
+                    queued = 0
+                }
+            }
+            match take event {
                 Ok(Message(take b)) => {
                     let mut length = list.len(b)
                     let f = if runner.is_piece(b) {
@@ -368,14 +396,21 @@ fn read_frames(take seed: Read, mut noted: Noted) -> () waits {
                             Ok(()) => (),
                             Error(Full(take held)) => {
                                 clean = false
+                                if queued != 0 {
+                                    note_out(mut noted)
+                                    queued = 0
+                                }
                                 if let Error(_) = channel.send(to, take held) {
                                     return
                                 }
                             },
                             Error(Closed(_)) => return,
                         }
-                        note_out(mut noted)
-                        pending = false
+                        queued += 1
+                        if !eager || queued >= COMMAND_BURST || std.wsock.awaiting_message(r) {
+                            note_out(mut noted)
+                            break
+                        }
                     }
                 },
                 Error(Network(TimedOut)) if measures && !pinged && host.mono_ns(c) >= ping_at => (),
@@ -503,36 +538,75 @@ fn read_link(
     let _ = channel.send(control, Close)
 }
 
+fn encode_command(mut payload: Bytes, take command: Command) -> u8 {
+    list.clear(mut payload)
+    let f: runner.Frame = match take command {
+        Send(take f) => take f,
+        RoomSet(sub, take state, take done) => {
+            // try_send-drop-ok: requester-owned ack; failure means it gave up
+            let _ = channel.try_send(done, ())
+            Set(sub, clone(latest.read(state).value))
+        },
+        Control(op, p) => {
+            std.websocket.control(p, mut payload)
+            return op
+        },
+        Close => return 8u8,
+    }
+    result.unwrap(std.codec.encode(std.codec.of(), mut payload, f))
+    2u8
+}
+
 fn write_link(output: places.WireOut, from: Receiver[Command]) waits {
-    loop {
-        let b = match channel.receive(from) {
-            Ok(Send(take f)) => frame_bytes(f),
-            Ok(RoomSet(sub, take state, take done)) => {
-                // try_send-drop-ok: requester-owned ack; failure means it gave up
-                let _ = channel.try_send(done, ())
-                let f: runner.Frame = Set(sub, clone(latest.read(state).value))
-                frame_bytes(f)
-            },
-            Ok(Control(_, _)) => continue,
-            Ok(
-                wire_client.Send(..)
-                    | wire_client.RoomSet(..)
-                    | wire_client.Control(..)
-                    | wire_client.Close,
-            )
-                | Error(..) => return,
+    let mut payload: Bytes = list.new()
+    while let Ok(take command) = channel.receive(from) {
+        if let Control(..) = view command {
+            continue
         }
-        if let Error(_) = places.send_out(output, b) {
+        if encode_command(mut payload, take command) == 8u8 {
+            return
+        }
+        if let Error(_) = places.send_out(output, payload) {
             return
         }
     }
 }
 
 fn frame_bytes(f: runner.Frame) -> Bytes {
-    let codec: std.codec.Codec[runner.Frame] = std.codec.of()
     let mut b: Bytes = list.new()
-    result.unwrap(std.codec.encode(codec, mut b, f))
+    result.unwrap(std.codec.encode(std.codec.of(), mut b, f))
     take b
+}
+
+const COMMAND_BURST: u64 = 16u64
+
+fn encode_burst(
+    mut out: std.wsock.Outbound,
+    mut payload: Bytes,
+    mut encoded: Bytes,
+    from: Receiver[Command],
+    take first: Command,
+) -> bool {
+    list.clear(mut encoded)
+    let mut next = take first
+    let mut count = 0u64
+    loop {
+        let opcode = encode_command(mut payload, take next)
+        if let Error(_) = std.wsock.encode(mut out, mut encoded, true, opcode, payload) {
+            return true
+        }
+        if opcode == 8u8 {
+            return true
+        }
+        count += 1
+        if count == COMMAND_BURST || list.len(encoded) >= 16384u64 {
+            return false
+        }
+        let Ok(take queued) = channel.try_receive(from) else {
+            return false
+        }
+        next = take queued
+    }
 }
 
 fn write(take output: Outward, take from: Receiver[Command], c: Clock) -> () waits {
@@ -545,32 +619,24 @@ fn write(take output: Outward, take from: Receiver[Command], c: Clock) -> () wai
     }
     let mut w = take socket
     let mut out = take outgoing
+    let mut payload: Bytes = list.new()
+    let mut encoded: Bytes = list.new()
     loop {
-        let (opcode, take b) = match channel.receive(from) {
-            Ok(Send(take f)) => (2u8, frame_bytes(f)),
-            Ok(RoomSet(sub, take state, take done)) => {
-                // try_send-drop-ok: requester-owned ack; failure means it gave up
-                let _ = channel.try_send(done, ())
-                let f: runner.Frame = Set(sub, clone(latest.read(state).value))
-                (2u8, frame_bytes(f))
-            },
-            Ok(Control(op, p)) => {
-                let mut b: Bytes = list.new();
-                std.websocket.control(p, mut b);
-                (op, take b)
-            },
-            Ok(
-                wire_client.Send(..)
-                    | wire_client.RoomSet(..)
-                    | wire_client.Control(..)
-                    | wire_client.Close,
-            )
-                | Error(..) => (8u8, list.new()),
+        let first = match channel.receive(from) {
+            Ok(take cmd) => take cmd,
+            Error(_) => Close,
         }
-        if let Error(_) = send(mut w, mut out, opcode, b, c) {
-            return
+        let stop = encode_burst(mut out, mut payload, mut encoded, from, take first)
+        let until = deadline(c)
+        let mut cursor = 0u64
+        loop {
+            match std.wsock.flush_bytes(mut w, encoded, mut cursor, until) {
+                Ok(true) => break,
+                Ok(false) => (),
+                Error(_) => return,
+            }
         }
-        if opcode == 8u8 {
+        if stop {
             return
         }
     }

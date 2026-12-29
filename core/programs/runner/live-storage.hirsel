@@ -52,7 +52,10 @@ type Journal: send {
     lock: std.file.Lock,
     maximum: u64,
     state: Saved,
+    scratch: Bytes,
     images: Images,
+    snapshots: SnapshotIndex,
+    keys: Map[u32, ImageKey],
     authorized: bool,
     claiming: Option[u64],
     owners: Map[u64, Owner],
@@ -108,6 +111,20 @@ fn valid_saved(
         || list.len(state.deliveries) >= limits.page_slots {
         return false
     }
+    let mut tokens: Map[Bytes, u64] = map.new()
+    let mut streams: Map[(u64, u64), ()] = map.new()
+    for i in 0 .. list.len(state.queues) {
+        let q = view state.queues[i]
+        if list.len(q.token) != 16 || map.contains(tokens, q.token) || state.history == None {
+            return false
+        }
+        if map.contains(streams, (q.stream.t, q.stream.n)) {
+            return false
+        }
+        map.insert(mut streams, (q.stream.t, q.stream.n), ())
+        map.insert(mut tokens, clone(q.token), i)
+    }
+    let mut allocated: Map[u64, ()] = map.new()
     let mut size = 0u64
     let mut ids: Map[u64, ()] = map.new()
     let mut order = 0u64
@@ -145,12 +162,12 @@ fn valid_saved(
             }
         }
         if let FlightLocalSent(..) = f.state {
-            if numbered || saved_queue(state, f.queue) == None {
+            if numbered || !map.contains(tokens, f.queue) {
                 return false
             }
         }
         if let Some(call) = keyed_in_flight(f.state) {
-            let Some(at) = saved_queue(state, f.queue) else {
+            let Some(at) = option.copied(map.get(tokens, f.queue)) else {
                 return false
             }
             let q = view state.queues[at]
@@ -162,21 +179,17 @@ fn valid_saved(
                 || call.kind != FlightTransaction {
                 return false
             }
+            if map.contains(allocated, at) {
+                return false
+            }
+            map.insert(mut allocated, at, ())
         }
         order = f.order
         size += list.len(f.arg)
         map.insert(mut ids, f.intent.id, ())
     }
-    let mut tokens: Map[Bytes, ()] = map.new()
-    let mut streams: Map[(u64, u64), ()] = map.new()
-    for q in state.queues {
-        if list.len(q.token) != 16 || map.contains(tokens, q.token) || state.history == None {
-            return false
-        }
-        if map.contains(streams, (q.stream.t, q.stream.n)) {
-            return false
-        }
-        map.insert(mut streams, (q.stream.t, q.stream.n), ())
+    for i in 0 .. list.len(state.queues) {
+        let q = view state.queues[i]
         if q.epoch == 0 || (q.genesis && q.allocated != None) {
             return false
         }
@@ -194,22 +207,12 @@ fn valid_saved(
                 ) {
                 return false
             }
-            let mut found = false
-            for f in state.items {
-                if f.queue == q.token && option.is_some(keyed_in_flight(f.state)) {
-                    if found {
-                        return false
-                    }
-                    found = true
-                }
-            }
-            if !found {
+            if !map.contains(allocated, i) {
                 return false
             }
         } else if q.deadline != None {
             return false
         }
-        map.insert(mut tokens, clone(q.token), ())
     }
     true
 }
@@ -217,17 +220,19 @@ fn valid_saved(
 fn store_journal(mut j: Journal, clock: Clock) -> bool waits {
     j.state.wall = host.wall_ms(clock)
     j.state.mono = host.mono_ns(clock)
-    let Ok(size) = std.codec.encoded_len(std.codec.of(), j.state) else {
-        return false
+    list.clear(mut j.scratch)
+    let codec: std.codec.Codec[Saved] = std.codec.of()
+    match std.codec.encode_bounded(codec, mut j.scratch, j.state, j.maximum) {
+        Ok(()) => (),
+        Error(InsufficientSpace(size)) if size <= j.maximum => {
+            list.reserve(mut j.scratch, size)
+            if let Error(_) = std.codec.encode_bounded(codec, mut j.scratch, j.state, j.maximum) {
+                return false
+            }
+        },
+        Error(InsufficientSpace(_) | Unencodable(_)) => return false,
     }
-    if size > j.maximum {
-        return false
-    }
-    let mut payload: Bytes = list.with_capacity(size)
-    if let Error(_) = std.codec.encode_bounded(std.codec.of(), mut payload, j.state, size) {
-        return false
-    }
-    result.is_ok(std.file.replace(j.directory, "live.state", payload))
+    result.is_ok(std.file.replace(j.directory, "live.state", j.scratch))
 }
 
 fn open_journal(
@@ -294,7 +299,12 @@ fn open_journal(
         ) => return Error(CapabilityUnavailable(CrashDurable)),
     }
     let images = load_images(dir, state, limits.hard.byte_count)
+    let snapshots = index_snapshots(images)
+    let fresh = list.is_empty(raw)
     let mut j = Journal(
+        scratch: take raw,
+        snapshots: take snapshots,
+        keys: map.new(),
         images: take images,
         directory: dir,
         lock: take lock,
@@ -308,7 +318,7 @@ fn open_journal(
         outstanding: map.new(),
         starts: 0,
     )
-    if list.is_empty(raw) && !store_journal(mut j, clock) {
+    if fresh && !store_journal(mut j, clock) {
         return Error(CapabilityUnavailable(CrashDurable))
     }
     Ok(Some(take j))
@@ -372,14 +382,29 @@ fn save_calls[B: shareable + send, P: send](mut a: ActorState[B, P]) -> bool wai
             return false
         }
         j.state.order = a.calls.next_order
+        let mut count = 0u64
         for item in a.calls.intents {
             if a.entries[item.slot].kind == Transact {
                 j.state.high = order.max(j.state.high, item.intent.id)
-                list.push(mut j.state.items, clone(item))
+                count += 1
+            }
+        }
+        let all = count == list.len(a.calls.intents)
+        if all {
+            j.state.items = replace(mut a.calls.intents, list.new())
+        } else if count > 0 {
+            for item in a.calls.intents {
+                if a.entries[item.slot].kind == Transact {
+                    list.push(mut j.state.items, clone(item))
+                }
             }
         }
         let saved = store_journal(mut j, a.clock)
-        j.state.items = list.new()
+        if all {
+            a.calls.intents = replace(mut j.state.items, list.new())
+        } else {
+            list.clear(mut j.state.items)
+        }
         j.failed = !saved
         saved
     } else {
@@ -404,8 +429,17 @@ fn authorize_journal[B: shareable + send, P: send](
             if prior != domain {
                 return Error(SessionFenced)
             }
+            if !j.failed
+                && list.is_empty(a.calls.intents)
+                && list.is_empty(j.state.queues)
+                && list.is_empty(j.state.deliveries)
+                && j.state.order == a.calls.next_order {
+                j.authorized = true
+                return Ok(())
+            }
+        } else {
+            j.state.history = Some(clone(domain))
         }
-        j.state.history = Some(clone(domain))
         j.authorized = true
     }
     if !save_calls(mut a) {
@@ -460,14 +494,18 @@ fn stage_delivery[B: shareable + send, P: send](
 }
 
 fn replay_receipts[B: shareable + send, P: send](mut a: ActorState[B, P]) -> bool waits {
-    let deliveries = match view a.journal {
-        Some(j) => clone(j.state.deliveries),
+    let count = match view a.journal {
+        Some(j) => list.len(j.state.deliveries),
         None => return true,
     }
-    for i in 0 .. list.len(deliveries) {
-        if deliveries[i].page == 0 {
-            let unit: Unit = UnitGap(None, [], [], clone(deliveries[i].fates))
-            let cost = delivery_cost(deliveries[i])
+    for i in 0 .. count {
+        if let Some(j) = view a.journal {
+            let delivery = view j.state.deliveries[i]
+            if delivery.page != 0 {
+                continue
+            }
+            let unit: Unit = UnitGap(None, [], [], clone(delivery.fates))
+            let cost = delivery_cost(delivery)
             if !can_admit_frame(a, cost) {
                 emit_capacity_end(mut a, cost, [])
                 return false

@@ -71,15 +71,15 @@ fn end_disconnected(mut c: Client, changed: bool) {
     }
 }
 
-fn ready_head(mut c: Client, lane: u64, now: u64) -> bool {
+fn ready_head(mut c: Client, lane: u64, now: u64) -> Option[u64] {
     loop {
         load_head(mut c.lanes[lane])
         let Some(take f) = replace(mut c.lanes[lane].head, None) else {
-            return false
+            return None
         }
         if f.phase == OnWire || (f.phase == LostAfterSend && now >= f.until) {
             c.lanes[lane].head = Some(take f)
-            return false
+            return None
         }
         let amount = item_bytes(f, int.widen(c.window.frame_max))
         let result: Result[Landed, CallError] = if now >= f.until {
@@ -95,7 +95,7 @@ fn ready_head(mut c: Client, lane: u64, now: u64) -> bool {
             Error(WindowRefused(int.narrow(order.min(amount, 4294967295u64)), c.window.item_max))
         } else {
             c.lanes[lane].head = Some(take f)
-            return true
+            return Some(amount)
         }
         match take result {
             Error(take why) => reject(mut c, lane, take f, take why),
@@ -127,20 +127,17 @@ fn advance(mut c: Client) -> bool waits {
     }
     let count = list.len(c.lanes)
     let maximum: u64 = int.widen(c.window.frame_max)
+    let mut chosen: List[u64] = list.new()
     loop {
         let now = host.mono_ns(c.clock)
-        let mut chosen: List[u64] = list.new()
+        list.clear(mut chosen)
         let mut sent = wire_client.IDLE_WINDOW
         let mut want = wire_client.IDLE_WINDOW
         for offset in 0u64 .. count {
             let lane = (c.send_from + offset) % count
-            if !ready_head(mut c, lane, now) {
+            let Some(amount) = ready_head(mut c, lane, now) else {
                 continue
             }
-            let Some(f) = view c.lanes[lane].head else {
-                fail("client: ready lane has no head")
-            }
-            let amount = item_bytes(f, int.widen(c.window.frame_max))
             let total = sent.byte_count + amount
             if want.calls == 0u32
                 && int.widen(sent.calls) < c.window.grant.calls - c.window.spent_calls
@@ -175,64 +172,110 @@ fn advance(mut c: Client) -> bool waits {
     }
 }
 
-fn send_calls(mut c: Client, chosen: List[u64], now: u64, charge: runner.WindowWant) -> bool waits {
-    let mut items: List[runner.CallStart] = list.new()
+fn queue_calls(
+    mut lanes: List[Lane],
+    mut next_local: u64,
+    chosen: List[u64],
+    now: u64,
+    window: wire_client.ClientWindow,
+    to: Sender[wire_client.Command],
+) -> bool waits {
+    let mut items: List[runner.CallStart] = list.with_capacity(list.len(chosen))
+    let mut split: Option[u64] = None
     for lane in chosen {
-        let mut f = option.unwrap(replace(mut c.lanes[lane].head, None))
+        let mut f = option.unwrap(replace(mut lanes[lane].head, None))
         let slot = option.unwrap(f.slot)
         let deadline_ms: u32 = int.narrow((f.until - now + 999999u64) / 1000000u64)
-        if connection_local(f.address) {
-            c.next_local += 1u64
-            f.address = Local(c.next_local)
+        let local = connection_local(f.address)
+        let length: u32 = int.narrow(list.len(f.arg))
+        if list.len(chosen) == 1 {
+            let header = if local {
+                runner.LOCAL_ITEM_HEADER_BYTES
+            } else {
+                runner.CALL_ITEM_HEADER_BYTES
+            }
+            let first = runner.inline_capacity(header, int.widen(window.frame_max))
+            if list.len(f.arg) > first {
+                split = Some(first)
+            }
+        }
+        let arg = if option.is_some(split) {
+            list.new()
+        } else if local {
+            replace(mut f.arg, list.new())
+        } else {
+            clone(f.arg)
+        }
+        if local {
+            next_local += 1u64
+            f.address = Local(next_local)
             list.push(
                 mut items,
-                runner
-                    .inline_local(runner.LocalItem(
-                    id: c.next_local,
-                    slot,
-                    deadline_ms,
-                    arg: clone(f.arg),
-                    trace: None,
-                )),
+                LocalStart(
+                    length,
+                    runner.LocalItem(id: next_local, slot, deadline_ms, arg: take arg, trace: None),
+                ),
             )
         } else {
             let (stream, p) = match stream_position(f.address) {
                 Some(at) => at,
                 None => {
-                    let stream = c.lanes[lane].stream
-                    let p = c.lanes[lane].next_p
+                    let stream = lanes[lane].stream
+                    let p = lanes[lane].next_p
                     f.address = Learned(stream, p)
                     (stream, p)
                 },
             }
             list.push(
                 mut items,
-                runner
-                    .inline_stream(runner.CallItem(
-                    stream,
-                    p,
-                    slot,
-                    deadline_ms,
-                    arg: clone(f.arg),
-                    trace: None,
-                )),
+                StreamStart(
+                    length,
+                    runner.CallItem(stream, p, slot, deadline_ms, arg: take arg, trace: None),
+                ),
             )
         }
-        c.lanes[lane].head = Some(take f)
+        lanes[lane].head = Some(take f)
     }
+    if let Some(first) = split {
+        let Some(f) = view lanes[chosen[0]].head else {
+            fail("client: missing split call")
+        }
+        let start = option.unwrap(list.pop(mut items))
+        if !wire_client.send_split(to, take start, f.arg, first, window) {
+            return false
+        }
+    } else if let Error(Closed(take back)) = channel.send(to, Send(Call(take items, []))) {
+        let Send(Call(take starts, _)) = take back else {
+            fail("client: wrong returned command")
+        }
+        let mut i = 0u64
+        for take start in take starts {
+            if let LocalStart(_, runner.LocalItem(arg: take arg, ..)) = take start {
+                if let Some(mut f) = lanes[chosen[i]].head {
+                    f.arg = take arg
+                }
+            }
+            i += 1
+        }
+        return false
+    }
+    for lane in chosen {
+        if let Some(mut f) = lanes[lane].head {
+            f.phase = OnWire
+        }
+    }
+    true
+}
+
+fn send_calls(mut c: Client, chosen: List[u64], now: u64, charge: runner.WindowWant) -> bool waits {
     let Connected(conn, _, _) = view c.link else {
         return false
     }
-    if !wire_client.send_starts(conn.to, take items, c.window) {
+    if !queue_calls(mut c.lanes, mut c.next_local, chosen, now, c.window, conn.to) {
         return false
     }
     c.window.spent_calls += int.widen(charge.calls)
     c.window.spent_bytes += charge.byte_count
-    for lane in chosen {
-        if let Some(mut f) = c.lanes[lane].head {
-            f.phase = OnWire
-        }
-    }
     true
 }
 
@@ -243,12 +286,57 @@ fn tend(mut c: Client, visit: EventVisitor) waits {
     }
 }
 
+type LaneKey: key = ByLocal(u64) | ByStream(store.StreamId, u64)
+
+fn reply_index(lanes: List[Lane], frame: runner.Frame) -> Option[Map[LaneKey, u64]] {
+    let rows = if let Batch(_, _, _, _, done, local, _, _, _) = view frame {
+        list.len(done) + list.len(local)
+    } else if let Reset(_, _, _, done, local, _) = view frame {
+        list.len(done) + list.len(local)
+    } else {
+        0u64
+    }
+    if rows < 8 || list.len(lanes) < 8 {
+        return None
+    }
+    let mut index: Map[LaneKey, u64] = map.new()
+    for lane in 0u64 .. list.len(lanes) {
+        let Some(f) = view lanes[lane].head else {
+            continue
+        }
+        if f.phase == OnWire {
+            let key: LaneKey = match f.address {
+                Local(id) => ByLocal(id),
+                Learned(on, p) | Pinned(on, p) => ByStream(on, p),
+                NextPosition => continue,
+            }
+            if !map.contains(index, key) {
+                map.insert(mut index, key, lane)
+            }
+        }
+    }
+    Some(take index)
+}
+
 fn reply_lane(
     lanes: List[Lane],
+    index: Option[Map[LaneKey, u64]],
     id: ReplyId,
     outcome: runner.Outcome,
 ) -> Result[Option[u64], PublicationError] {
-    for lane in 0u64 .. list.len(lanes) {
+    let (first, end) = if let Some(by_id) = view index {
+        let key: LaneKey = match id {
+            LocalReply(local) => ByLocal(local),
+            StreamReply(on, p) => ByStream(on, p),
+        }
+        let Some(lane) = option.copied(map.get(by_id, key)) else {
+            return Ok(None)
+        }
+        (lane, lane + 1u64)
+    } else {
+        (0u64, list.len(lanes))
+    }
+    for lane in first .. end {
         let Some(f) = view lanes[lane].head else {
             continue
         }
@@ -313,11 +401,12 @@ fn publish_lanes(
     lanes: List[Lane],
     take frame: runner.Frame,
 ) -> Result[Publication, PublicationError] {
+    let index = reply_index(lanes, frame)
     let select: ReplyMatch = scoped fn(
         id: ReplyId,
         answer: runner.Outcome,
     ) -> Result[Option[u64], PublicationError] {
-        reply_lane(lanes, id, answer)
+        reply_lane(lanes, index, id, answer)
     }
     publish(mut images, take frame, select)
 }
