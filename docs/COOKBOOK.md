@@ -98,7 +98,7 @@ fn directory_round_trip(files: Dir) -> Result[(), ()] waits {
   }
   match write_and_read(files, b"\xff", 1) {
     Error(Read(ReadError(NotUtf8))) => {},
-    Ok(_) | Error(Setup(_) | Read(TooLarge(_) | ReadError(Io(_)))) => fail("expected NotUtf8"),
+    Ok(_) | Error(Setup(_) | Read(TooLarge(_) | ReadError(Io(_) | WrongKind(_)))) => fail("expected NotUtf8"),
   }
   if !bounded_copy(text, 256) || bounded_copy(text, 8) {
     fail("unexpected byte bound verdict")
