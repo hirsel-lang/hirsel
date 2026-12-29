@@ -1063,9 +1063,21 @@ pub fn backup_ledger_charge(
     Error(BackupIo(Exists))
 }
 
+// Error paths use this form so that the refusal in hand reaches the caller.
 pub fn backup_ledger_release(ledger: Dir, name: String) waits {
-    let _ = host.remove(ledger, name)
-    let _ = host.sync_dir(ledger)
+    let _ = backup_ledger_settle(ledger, name)
+}
+
+// A finished open reports a release that is not durable. A charge that came
+// back after a crash would count as an open failure.
+fn backup_ledger_settle(ledger: Dir, name: String) -> Result[(), BackupOpError] waits {
+    if let Error(err) = host.remove(ledger, name) {
+        if let NotFound = err {} else {
+            return Error(BackupIo(err))
+        }
+    }
+    host.sync_dir(ledger) ?=> |err| BackupIo(err)
+    Ok(())
 }
 
 fn backup_v7_open_object(
@@ -1104,11 +1116,11 @@ fn backup_v7_open_chunk(
     grant: BackupOpen,
     mut opening: hse1.Opening,
     index: u64,
-    leaves: List[Inline[u8, 48]],
+    tree: backup.BackupMerkleTree,
     mut chunk: Bytes,
     charge_name: String,
 ) -> Result[(), BackupOpError] waits {
-    let Some(proof) = backup.backup_merkle_proof_bytes(leaves, index) else {
+    let Some(proof) = backup.backup_merkle_proof_bytes(tree, index) else {
         backup_ledger_release(grant.ledger, charge_name)
         return Error(BackupRefused(Damaged))
     }
@@ -1162,13 +1174,17 @@ fn backup_open_verified[S](
         body: take body,
         ..,
     ) = take verified
+    let chunks = list.len(leaves)
+    let Some(take tree) = backup.backup_merkle_tree(take leaves) else {
+        return Error(BackupRefused(Damaged))
+    }
     let charge = backup_ledger_charge(grant.ledger, grant.random, row.header)?
     let mut opening = backup_v7_open_object(grant, manifest, ordinal, row, header, charge)?
     if list.len(body) != 0 {
         let mut i = 0u64
         for take stored in take body {
             let mut chunk = take stored
-            backup_v7_open_chunk(grant, mut opening, i, leaves, mut chunk, charge)?
+            backup_v7_open_chunk(grant, mut opening, i, tree, mut chunk, charge)?
             if let Error(err) = consume(mut state, chunk) {
                 backup_ledger_release(grant.ledger, charge)
                 return Error(err)
@@ -1189,7 +1205,7 @@ fn backup_open_verified[S](
             },
         }
         let mut at = 0u64
-        for i in 0 .. list.len(leaves) {
+        for i in 0 .. chunks {
             let Some(clen32) = backup.backup_chunk_plain_len(row.plaintext_len, i) else {
                 let _ = host.close(take bf)
                 backup_ledger_release(grant.ledger, charge)
@@ -1207,7 +1223,7 @@ fn backup_open_verified[S](
             at += wire_len
             if let Error(
                 err,
-            ) = backup_v7_open_chunk(grant, mut opening, i, leaves, mut chunk, charge) {
+            ) = backup_v7_open_chunk(grant, mut opening, i, tree, mut chunk, charge) {
                 let _ = host.close(take bf)
                 return Error(err)
             }
@@ -1219,8 +1235,7 @@ fn backup_open_verified[S](
         }
         let _ = host.close(take bf)
     }
-    backup_ledger_release(grant.ledger, charge)
-    Ok(())
+    backup_ledger_settle(grant.ledger, charge)
 }
 
 fn backup_open_table(
@@ -1502,9 +1517,17 @@ fn backup_read_stream_span(
         let obj_end = obj_start + row.plaintext_len
         if obj_end > req_start && obj_start < req_end {
             let ord32: u32 = int.truncate(ord)
-            let v4 = backup_verify_v4(source, manifest, ord32, row, 0)?
-            if !backup.backup_recipient_present(v4.recipients, my_id) {
+            let VerifiedObject(
+                header: take header,
+                recipients: take recipients,
+                leaves: take leaves,
+                ..,
+            ) = backup_verify_v4(source, manifest, ord32, row, 0)?
+            if !backup.backup_recipient_present(recipients, my_id) {
                 return Error(BackupRefused(Recipient))
+            }
+            let Some(take tree) = backup.backup_merkle_tree(take leaves) else {
+                return Error(BackupRefused(Damaged))
             }
             let charge = backup_ledger_charge(grant.ledger, grant.random, row.header)?
             let mut opening = backup_v7_open_object(
@@ -1512,7 +1535,7 @@ fn backup_read_stream_span(
                 manifest,
                 ord32,
                 row,
-                v4.header,
+                header,
                 clone(charge),
             )?
             let local_start = if req_start > obj_start {
@@ -1560,7 +1583,7 @@ fn backup_read_stream_span(
                     grant,
                     mut opening,
                     ci,
-                    v4.leaves,
+                    tree,
                     mut chunk_buf,
                     clone(charge),
                 ) {
@@ -1586,7 +1609,7 @@ fn backup_read_stream_span(
                 }
             }
             let _ = host.close(take bf)
-            backup_ledger_release(grant.ledger, charge)
+            backup_ledger_settle(grant.ledger, charge)?
         }
         obj_start = obj_end
     }

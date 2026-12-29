@@ -83,6 +83,160 @@ fn test_restore_fold_refuses_damaged_list_pack(
     close(take last)
 }
 
+fn check_restore_source_coordinates(
+    db: Db,
+    selected: RestorePoint,
+) -> Result[(), DeployError] waits {
+    assert(!transfer.deploy_result(has_runner_catalog(db))?)
+    let mut point = selected
+    point.token.capture_attempt = [0; 16]
+    for kind in [place_manifest.RESTORE_SOURCE_BACKUP, place_manifest.RESTORE_SOURCE_PLACE] {
+        point.token.boundary.source_kind = kind
+        let mut token = point.token
+        assert(
+            decode_restore_token(transfer.deploy_result(encode_restore_token(token))?)
+                == Some(token),
+        )
+        for i in 0u64 .. 16 {
+            token.capture_attempt[i] = 0x80
+            let text = transfer.deploy_result(encode_restore_token(token))?
+            let mut candidate = point
+            candidate.token = token
+            let origin = restore_origin_for(candidate, [1; 16])
+            let payload = transfer.deploy_result(manifest.restore_origin_payload(origin))?
+            let valid = kind == place_manifest.RESTORE_SOURCE_BACKUP
+            assert(option.is_some(manifest.restore_origin_from_payload(payload)) == valid)
+            assert(option.is_some(parse_restore_selector("boundary:\(text)")) == valid)
+            assert(option.is_some(parse_restore_selector("selected:0,\(text)")) == valid)
+            if valid {
+                assert(decode_restore_token(text) == Some(token))
+            } else {
+                assert(option.is_none(decode_restore_token(text)))
+            }
+            token.capture_attempt[i] = 0
+        }
+        point.activation = 7
+        let Error(
+            Store(Missing("verify release")),
+        ) = verified_point_release(
+            db,
+            point,
+            fn(_db: Db) -> Result[RestoreRelease, Error] waits {
+                Error(Missing("verify release"))
+            },
+        ) else {
+            fail("an activation without a Runner catalog bypassed the verifier")
+        }
+        let Error(
+            Store(NotCurrent(7)),
+        ) = verified_point_release(db, point, plain_restore_release) else {
+            fail("an unverified activation matched an empty catalog")
+        }
+    }
+    point.activation = 0
+    let release = verified_point_release(
+        db,
+        point,
+        fn(_db: Db) -> Result[RestoreRelease, Error] waits {
+            fail("a plain Place was required to have a release")
+        },
+    )?
+    assert(release.activation == 0)
+    Ok(())
+}
+
+@test
+fn restore_pack_failures_preserve_published_bytes(d: Dir) -> Result[(), Error] waits {
+    let source = disk_test_directory(d)
+    let target = disk_test_directory(d)
+    let parent = StoreId(hi: 1, lo: 2)
+    let child = StoreId(hi: 3, lo: 4)
+    paced_emit(source)?
+    for seq in 1u64 .. 3 {
+        let path = manifest.paged_pack_path(seq)?
+        let raw = manifest.disk_read_file(source, path, 700000)?
+        for frame in [0u64, 1u64, 5u64] {
+            let at = 72 + frame * (16 + 8 + 100000)
+            let mut broken = clone(raw)
+            broken[at + 24] ^= 1
+            manifest.disk_write_synced(source, path, broken)?
+            let Error(
+                Corrupt(fault),
+            ) = manifest.reseal_restore_pack(source, target, parent, child, seq) else {
+                fail("reseal accepted a damaged source frame")
+            }
+            let Checksum = fault.why else {
+                fail("unexpected reseal error")
+            }
+            assert(fault.offset == at)
+            assert(
+                !journal.disk_exists(target, path)? && !journal.disk_exists(target, "\(path).tmp")?,
+            )
+        }
+        manifest.disk_write_synced(source, path, raw)?
+        manifest.reseal_restore_pack(source, target, parent, child, seq)?
+        let good = manifest.disk_read_file(target, path, 700000)?
+        manifest.disk_write_synced(source, path, list.slice(raw, 0, list.len(raw) - 1))?
+        assert(result.is_err(manifest.reseal_restore_pack(source, target, parent, child, seq)))
+        assert(manifest.disk_read_file(target, path, 700000)? == good)
+        assert(!journal.disk_exists(target, "\(path).tmp")?)
+    }
+    Ok(())
+}
+
+fn check_foundation_barrier(
+    tasks: Tasks,
+    c: Clock,
+    from: Dir,
+    child: StoreId,
+    point: RestorePoint,
+    origin: manifest.RestoreOrigin,
+) -> Result[(), Error] waits {
+    let mut barrier = 0u64
+    for inject in [false, true] {
+        let mut plan = std.sim.world.plan(58071)
+        if inject {
+            std.sim.world.script(mut plan, barrier, Eio)
+        }
+        let (
+            to,
+            server,
+        ) = extent_mount(tasks, c, std.sim.fs.new(), take plan, Some(Record(scope: AllOps)))
+        let installed = restore_write_foundation(from, to, child, point, origin)
+        if inject {
+            let Error(Io(Other(5))) = installed else {
+                fail("ignored foundation barrier failure")
+            }
+            assert(!journal.disk_exists(to, manifest.MANIFEST_A)?)
+            assert(!journal.disk_exists(to, manifest.MANIFEST_B)?)
+        } else {
+            installed?
+        }
+        let disk = sim_disk_unmount(take to, take server)
+        if !inject {
+            let mut packs = 0u64
+            let mut journal_synced = false
+            let mut published = false
+            for op in std.sim.fs.served_ops(disk) {
+                if op.stop.op == "rename" && string.starts_with(op.stop.path, "/p-") {
+                    packs += 1
+                    barrier = 0
+                } else if op.stop.op == "sync" && op.stop.path == "/j-1" {
+                    journal_synced = true
+                    barrier = 0
+                } else if op.stop.op == "sync_dir" && journal_synced && !published {
+                    barrier = op.stop.index
+                } else if op.stop.op == "rename" && string.starts_with(op.stop.path, "/MANIFEST.") {
+                    assert(packs > 0 && journal_synced && barrier != 0)
+                    published = true
+                }
+            }
+            assert(published)
+        }
+    }
+    Ok(())
+}
+
 @test
 fn test_la5_backup_fresh_child(
     d: Dir,
@@ -123,6 +277,7 @@ fn test_la5_backup_fresh_child(
     let RestorePresent(branch_point) = plan_backup_restore(exported, branch_target)? else {
         fail("missing fork in stamped backup")
     }
+    check_restore_source_coordinates(db, branch_point)?
     let Past(birth) = plan_backup_restore(exported, At(other.id, 0))? else {
         fail("a time before the covered branch birth did not return Past")
     }
