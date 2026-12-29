@@ -4,7 +4,7 @@ Run `bash hirsel-perf/run --rows fft-f64` in a Linux x86-64-v3 bundle.
 Use `--rows fft-f64/forward-4800` for one length. Setup needs rustc, GNU Make,
 tar, sha256sum and curl with access to static.crates.io on a cache miss.
 
-The [driver](hirsel/hirsel.hdata) pins [hirsel.ai/math](https://github.com/hirsel-lang/math/tree/fa5fec02b091c43ca53fe1d95ca4c040567c3b24)
+The [driver](hirsel/hirsel.hdata) pins [hirsel.ai/math](https://github.com/hirsel-lang/math/tree/f3885a9320bbe51b7a0951736bed1e2057820412)
 in its own workspace and keeps the package in its own `vendor/` store.
 The [Makefile](Makefile) verifies the eight crate archives and the source revisions of [RustFFT 6.4.1](https://github.com/ejmahler/RustFFT/tree/4758ab0dd6f256c50ac8987c75c9cb96152dc2ca)
 and [realfft 3.5.1](https://github.com/HEnquist/realfft/tree/44f36c40413629566566f3165e92ad20ebb0beed).
