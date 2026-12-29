@@ -50,6 +50,79 @@ fn default_portfolio_covers_all_wave_three_workloads_and_invariants(
 }
 
 @test
+fn directory_manifests_are_complete_sorted_and_reject_duplicate_files(
+    root: Dir,
+) -> Result[(), String] waits {
+    let portfolio = manifest.load_portfolio(root)?
+    let mut files: List[std.dir.Entry] = []
+    std.dir.list(root, mut files, Some("tools/perf/mine/portfolio")) ?=> |_| "cannot list portfolio"
+    assert(list.len(files) == list.len(portfolio.workloads))
+    let mut previous = string.new()
+    for w in portfolio.workloads {
+        assert(order.compare(previous, w.id) == Less)
+        let mut raw: Bytes = []
+        std.file.read(root, mut raw, "tools/perf/mine/portfolio/\(w.id).hdata")
+            ?=> |_| "missing \(w.id).hdata"
+        assert(manifest.decode_workload(w.id, raw)? == w)
+        assert(result.is_err(manifest.decode_workload("\(w.id)-copy", raw)))
+        previous = clone(w.id)
+    }
+
+    let rows = manifest.load_candidates(root)?
+    let mut candidates: List[std.dir.Entry] = []
+    std.dir.list(root, mut candidates, Some("tools/perf/mine/candidates"))
+        ?=> |_| "cannot list candidates"
+    assert(list.len(candidates) == list.len(rows))
+    previous = ""
+    for row in rows {
+        assert(order.compare(previous, row.id) == Less)
+        let mut source = string.new()
+        std.file.read_string(root, mut source, "tools/perf/mine/candidates/\(row.id).json")
+            ?=> |_| "missing \(row.id).json"
+        assert(manifest.decode_candidate(row.id, source)? == row)
+        assert(manifest.decode_candidate(row.id, row.canonical)? == row)
+        assert(result.is_err(manifest.decode_candidate("\(row.id)_copy", source)))
+        previous = clone(row.id)
+    }
+    Ok(())
+}
+
+@test
+fn malformed_manifest_records_are_rejected() {
+    assert(result.is_err(manifest.decode_workload("broken", b"mine_v1.Workload()")))
+    assert(result.is_err(manifest.decode_candidate("broken", "{")))
+    assert(result.is_err(manifest.decode_candidate("broken", "{}")))
+    let source =
+        "{\"id\":\"x\",\"rank\":1,\"owner\":\"a\",\"state\":\"vetted\",\"target\":\"b\",\"consumer\":\"c\",\"source\":\"d\",\"peer\":{},\"oracle\":\"e\",\"timed\":\"f\"}"
+    assert(result.is_ok(manifest.decode_candidate("x", source)))
+    let Some(rest) = string.strip_prefix(source, "{") else {
+        fail("object required")
+    }
+    assert(result.is_err(manifest.decode_candidate("x", "{\"id\":\"x\",\(rest)")))
+    assert(result.is_err(manifest.decode_candidate("x", "{\"workload\":42,\(rest)")))
+}
+
+@test
+fn candidate_policy_preserves_the_queue_and_coverage_contract(
+    root: Dir,
+) -> Result[(), String] waits {
+    let mut raw = string.new()
+    std.file.read_string(root, mut raw, "tools/perf/mine/candidate-policy.json")
+        ?=> |_| "missing candidate policy"
+    region r {
+        let doc = std.json.parse(r, raw) ?=> |_| "invalid candidate policy"
+        assert(std.json.text_field(doc, "schema") == Ok("hirsel.perf.candidates/1"))
+        assert(std.json.text_field(doc, "coverage_schema") == Ok("hirsel.perf.coverage/1"))
+        let policy = std.json.object_field(doc, "policy") ?=> |_| "missing policy"
+        for key in ["selection", "lifecycle", "refill", "comparison", "delivery"] {
+            let rule = std.json.text_field(policy, key) ?=> |_| "missing policy.\(key)"
+            assert(string.trim(rule) != "")
+        }
+        Ok(())
+    }
+}
+
+@test
 fn every_portfolio_workload_has_a_coverage_axis_mapping(root: Dir) -> Result[(), String] waits {
     let p = manifest.load_portfolio(root)?
     assert(list.len(p.workloads) >= 33u64)
@@ -179,26 +252,135 @@ fn nested_pages_never_become_independent_rows(root: Dir) -> Result[(), String] w
 @test
 fn every_admitted_candidate_names_a_live_workload(root: Dir) -> Result[(), String] waits {
     let p = manifest.load_portfolio(root)?
-    let mut raw: Bytes = list.new()
-    std.file.read(root, mut raw, "tools/perf/mine/candidates.json") ?=> |_| "read candidates"
-    let text = string.from_utf8(raw) ?=> |_| "candidates are not UTF-8"
-    region r {
-        let doc = std.json.parse(r, text) ?=> |_| "candidates are not JSON"
-        let rows = std.json.array_field(doc, "candidates") ?=> |_| "no candidates"
-        for i in 0u64 .. option.unwrap(std.json.array_len(rows)) {
-            let row = option.unwrap(std.json.array_get(rows, i))
-            let id = std.json.text_field(row, "id") ?=> |_| "a candidate has no id"
-            let state = std.json.text_field(row, "state") ?=> |_| "\(id) has no state"
-            let live = match std.json.text_field(row, "workload") {
-                Ok(name) => option.is_some(manifest.find_workload(p, name)),
-                Error(_) => false,
+    let rows = manifest.load_candidates(root)?
+    for row in rows {
+        let live = match row.workload {
+            Some(name) => option.is_some(manifest.find_workload(p, name)),
+            None => false,
+        }
+        match row.state {
+            "admitted" => assert(live),
+            "vetted" | "dispatched" | "landed" => assert(!live),
+            _ => return Error("candidate has an unknown state"),
+        }
+    }
+    Ok(())
+}
+
+fn declares_test(text: String) -> bool {
+    let mut marked = false
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(text, at) {
+        at = next
+        let code = string.trim(line)
+        if code == "" || string.starts_with(code, "//") {
+            continue
+        }
+        if code == "@test" || string.starts_with(code, "@test(") {
+            marked = true
+        } else if marked && !string.starts_with(code, "@") {
+            if string.starts_with(code, "fn ")
+                || string.starts_with(code, "pub fn ")
+                || string.starts_with(code, "pkg fn ") {
+                return true
             }
-            match string.from(state) {
-                "admitted" => assert(live),
-                "vetted" | "dispatched" | "landed" => assert(!live),
-                _ => return Error("\(id) has an unknown state"),
+            marked = false
+        }
+    }
+    false
+}
+
+@test
+fn package_test_detection_ignores_comments_strings_and_unmarked_helpers() {
+    assert(!declares_test("// @test\nfn helper() { let x = \"test example\" }\n"))
+    assert(declares_test("@test\n// mode\nfn parity() {}"))
+}
+
+fn package_has_test(root: Dir, path: String) -> Result[bool, String] waits {
+    let mut metadata = string.new()
+    if result.is_ok(std.dir.stat(root, "\(path)/hirsel.hdata")) {
+        std.file.read_string(root, mut metadata, "\(path)/hirsel.hdata")
+            ?=> |_| "cannot read \(path)/hirsel.hdata"
+        if string.contains(metadata, "pkg_v1.Package(") {
+            let mut at = 0u64
+            while let Some((piece, next)) = string.next_split(metadata, at, "\"") {
+                at = next
+                if string.ends_with(piece, ".hirsel") {
+                    let mut source = string.new()
+                    std.file.read_string(root, mut source, "\(path)/\(piece)")
+                        ?=> |_| "cannot read \(path)/\(piece)"
+                    if declares_test(source) {
+                        return Ok(true)
+                    }
+                }
+            }
+            return Ok(false)
+        }
+    }
+    let mut children: List[std.dir.Entry] = []
+    std.dir.list(root, mut children, Some(clone(path))) ?=> |_| "cannot list workload \(path)"
+    for e in children {
+        if let Directory = e.kind {
+            if metadata != "" && !string.contains(metadata, "\"\(e.name)\"") {
+                continue
+            }
+            if package_has_test(root, "\(path)/\(e.name)")? {
+                return Ok(true)
             }
         }
     }
+    Ok(false)
+}
+
+@test
+fn portable_hirsel_workloads_have_a_real_package_test(root: Dir) -> Result[(), String] waits {
+    let p = manifest.load_portfolio(root)?
+    let prefix = "tools/perf/portable/workloads/"
+    for w in p.workloads {
+        let mut path = clone(w.package_or_repo)
+        if !string.starts_with(path, prefix) {
+            if !string.starts_with(w.entry, prefix) {
+                continue
+            }
+            let Some(dir) = string.strip_suffix(w.entry, "/workload.json") else {
+                return Error("missing portable package for \(w.id)")
+            }
+            path = "\(dir)/hirsel"
+        }
+        if result.is_err(std.dir.stat(root, clone(path))) {
+            let Some(parent) = string.strip_suffix(path, "/hirsel") else {
+                return Error("missing package \(path)")
+            }
+            let mut workspace = string.new()
+            std.file.read_string(root, mut workspace, "\(parent)/hirsel.hdata")
+                ?=> |_| "missing workspace for \(w.id)"
+            if !string.contains(workspace, "pkg_v1.Workspace(") {
+                return Error("missing package \(path)")
+            }
+            path = string.from(parent)
+        }
+        if !package_has_test(root, path)? {
+            return Error("\(w.id) needs a declared package test under \(path)")
+        }
+    }
+    Ok(())
+}
+
+@test
+fn formatted_wide_shuffle_counts_lanes_without_waiving_the_statement_limit(
+    root: Dir,
+) -> Result[(), String] waits {
+    let dir = std.dir.narrow(root, "tools/perf/mine/veins") ?=> |_| "missing veins"
+    let repro = veins.load(dir, "x64-avx2-byte-unpack")?
+    assert(string.contains(repro.source, "Simd[u8, 32]"))
+    assert(string.contains(repro.source, "simd.shuffle("))
+    assert(string.piece_count(string.split_lines(repro.source)) > 30)
+    let mut bloated = clone(repro.source)
+    for i in 0u64 .. 31 {
+        string.push(mut bloated, "const EXTRA_\(i): u64 = \(i)\n")
+    }
+    let mut b = clone(repro.baseline)
+    b.geometry_sha256 = std.sha256.hex(string.as_bytes("\(bloated)\x00\(repro.twin)"))
+    assert(result.is_err(veins.inspect(b.id, bloated, repro.twin, b)))
     Ok(())
 }

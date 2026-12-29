@@ -59,7 +59,9 @@ affinity and elapsed times. A failed measurement is `Unknown` even when the prev
 healthy receipt remains on disk. A withheld publication records the attempt in
 `last_shard_attempt.json` beside the sweep status.
 
-The command reads the canonical portfolio through the manifest and mirrors the live report to
+The miner loads one `mine_v1.Workload(...)` record from each
+`tools/perf/mine/portfolio/<slug>.hdata`. The slug is the workload's exact `id`.
+The command mirrors the live report to
 `/path/to/hirsel-perf-snapshots/VEINS.md`. The machine-readable report is
 `/path/to/hirsel-perf-snapshots/mine/coverage.json` with schema
 `hirsel.perf.coverage/1`. An axis is `unmeasured` when the sweep ran a workload for it
@@ -224,6 +226,19 @@ bin/hirsel-perf "$POLICY" mine --render /path/to/hirsel-perf-snapshots/mine
 bin/hirsel-perf "$POLICY" mine --render /path/to/scratch/mine \
   --bench-dir /path/to/hirsel-perf-snapshots/live
 ```
+
+## Admitting a workload
+
+Add one JSON object with its own `id`, `state`, `rank`, owner, peer and measurement
+details to `tools/perf/mine/candidates/<id>.json`. The queue schema and selection rules
+live in `tools/perf/mine/candidate-policy.json`. To admit the candidate, set its
+`state` to `admitted`, set `workload` to the live workload ID and add the matching
+`tools/perf/mine/portfolio/<slug>.hdata` record. A portable Hirsel package must
+declare a source with a real `@test` function.
+
+Each directory is the complete set of entries. Both loaders sort by filename stem
+and reject files whose ID differs from that stem. Candidate IDs and workload IDs
+can differ, including in their choice of underscores or hyphens.
 
 Forecast-only candidates do not count as measured coverage. `parquet_hybrid_pages`
 remains a page-only row under `parquet`.

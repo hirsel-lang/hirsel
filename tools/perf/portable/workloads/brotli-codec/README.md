@@ -16,7 +16,7 @@ RFC 7932 Brotli decode and encode (`lgwin = 22`, generic mode, qualities 1, 4, a
 | Profile | Description | Peer q6 ratio | Reference real-file q6 ratio |
 | --- | --- | ---: | ---: |
 | `web.bin` | HTML, CSS, and JS web bundle | 2.61x (3,209,812 B) | 3.42x (`google/brotli/js/*.js`) |
-| `json.bin` | Structured JSON API payloads | 2.86x (2,933,364 B) | 3.33x (`tools/perf/mine/candidates.json`) |
+| `json.bin` | Structured JSON API payloads | 2.86x (2,933,364 B) | 3.33x (historical snapshot of the perf candidate queue) |
 | `source.bin` | Multi-language C, Hirsel, and Python source archive | 3.30x (2,541,295 B) | 4.68x (`tools/perf/**/*.hirsel`) / 5.38x (`google/brotli/c/*/*.c`) |
 | `binary.bin` | High-entropy binary frames with 64-byte repeating headers | 1.15x (7,269,540 B) | ~1.2x framed compressed telemetry |
 
