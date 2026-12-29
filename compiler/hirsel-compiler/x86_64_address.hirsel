@@ -388,6 +388,33 @@ fn source(forms: Inline[machine.Sum, 16], r: u8) -> u8 {
     }
 }
 
+fn bare_scale(x: machine.Sum) -> bool {
+    x.base == machine.NO_REG
+        && x.index < 16
+        && x.index != machine.RSP
+        && x.shift >= 1
+        && x.shift <= 3
+}
+
+fn immediate_sum(x: machine.Sum, op: machine.ArithOp, n: i32) -> Option[machine.Sum] {
+    match op {
+        machine.Add => shifted(x, int.widen(n)),
+        machine.Sub => shifted(x, -int.widen(n)),
+        machine.Or => {
+            if !bare_scale(x) || x.offset < 0 || n < 0 {
+                return None
+            }
+            // Both constants fit below the first index bit. Disjoint bits cannot carry.
+            let span = 1i32 << int.widen(x.shift)
+            if x.offset >= span || n >= span || (x.offset & n) != 0 {
+                return None
+            }
+            shifted(x, int.widen(n))
+        }
+        machine.And | machine.Mul | machine.Xor => None,
+    }
+}
+
 // The sum register `d` holds after op `o`, over the registers as they were before it.
 fn sum_after(forms: Inline[machine.Sum, 16], o: machine.Op) -> Option[(u8, machine.Sum)] {
     match o {
@@ -397,11 +424,8 @@ fn sum_after(forms: Inline[machine.Sum, 16], o: machine.Op) -> Option[(u8, machi
         machine.Arith(op: machine.Add, dst: d, src: s) if d != s => {
             Some((d, joined_sum(forms[int.widen(d)], forms[int.widen(s)])?))
         }
-        machine.ArithImm(op: machine.Add, dst: d, imm: n) => {
-            Some((d, shifted(forms[int.widen(d)], int.widen(n))?))
-        }
-        machine.ArithImm(op: machine.Sub, dst: d, imm: n) => {
-            Some((d, shifted(forms[int.widen(d)], -int.widen(n))?))
+        machine.ArithImm(op: op, dst: d, imm: n) => {
+            Some((d, immediate_sum(forms[int.widen(d)], op, n)?))
         }
         machine.ShiftImm(op: machine.ShiftLeft, dst: d, count: n) if n <= 3 => {
             let x = forms[int.widen(d)]
@@ -452,16 +476,6 @@ fn sum_after(forms: Inline[machine.Sum, 16], o: machine.Op) -> Option[(u8, machi
                     | machine.Xor,
                 dst: _,
                 src: _,
-            )
-            | machine.ArithImm(
-                op: machine.Add
-                    | machine.Sub
-                    | machine.Mul
-                    | machine.And
-                    | machine.Or
-                    | machine.Xor,
-                dst: _,
-                imm: _,
             )
             | machine.BitCount(..)
             | machine.Prefetch(..)
@@ -1042,20 +1056,52 @@ fn scale_input(ops: List[machine.Op], j: u64, d: u8, x: machine.Sum) -> machine.
 }
 
 // A register scaled where it is and then added to is one sum of its old word.
-fn scaled_in_place(ops: List[machine.Op], j: u64) -> Option[(machine.Sum, u8, u64)] {
-    let machine.ShiftImm(op: machine.ShiftLeft, dst: d, count: n) = ops[j] else {
+fn scaled_in_place(ops: List[machine.Op], j: u64, d: u8) -> Option[(machine.Sum, u64)] {
+    if d == machine.RSP {
         return None
     }
-    let at = past(ops, j + 1)
-    if n == 0 || n > 3 || d == machine.RSP || at >= list.len(ops) {
+    let mut at = j
+    let mut input = only(d)
+    for _ in 0u64 .. 2 {
+        let machine.ArithImm(op: op, dst: r, imm: k) = ops[at] else {
+            break
+        }
+        if r != d {
+            return None
+        }
+        input = immediate_sum(input, op, k)?
+        at = past(ops, at + 1)
+        if at >= list.len(ops) {
+            return None
+        }
+    }
+    let machine.ShiftImm(op: machine.ShiftLeft, dst: r, count: n) = ops[at] else {
         return None
+    }
+    if r != d || n == 0 || n > 3 {
+        return None
+    }
+    let end = past(ops, at + 1)
+    if end >= list.len(ops) {
+        return None
+    }
+    // The shift clears the low bits even for a biased input. Apply the tag
+    // before distributing the bias. Each preceding op overwrites the flags.
+    let scale = machine.Sum(base: machine.NO_REG, index: d, shift: n, offset: 0)
+    if let machine.ArithImm(op: op, dst: to, imm: k) = ops[end] && to == d {
+        let tagged = immediate_sum(scale, op, k)?
+        let bias = int.widen::[i32, i64](input.offset) * (1i64 << int.widen(n))
+        let x = shifted(tagged, bias)?
+        if x.offset != 0 && flags_dead(ops, end) {
+            return Some((x, end))
+        }
     }
     if let machine.Arith(
         op: machine.Add,
-        dst: r,
+        dst: to,
         src: s,
-    ) = ops[at] && r == d && s != d && flags_dead(ops, at) {
-        return Some((machine.Sum(base: s, index: d, shift: n, offset: 0), d, at))
+    ) = ops[end] && at == j && to == d && s != d && flags_dead(ops, end) {
+        return Some((machine.Sum(base: s, index: d, shift: n, offset: 0), end))
     }
     None
 }
@@ -1304,8 +1350,8 @@ fn fuse_block(
                 continue
             }
         }
-        let chain = option.is_some(chain_op(o))
-        if edited && chain {
+        let chain = chain_op(o)
+        if edited && option.is_some(chain) {
             let start = list.len(out)
             if let Some(
                 (access, at, clobbered),
@@ -1318,7 +1364,7 @@ fn fuse_block(
             if list.len(out) != start {
                 ir.truncate(mut out, start)
             }
-        } else if chain {
+        } else if option.is_some(chain) {
             ir.clear(mut kept)
             if let Some(
                 (access, at, clobbered),
@@ -1353,12 +1399,16 @@ fn fuse_block(
             }
         }
         let after = sum_after(forms, o)
-        if let Some((x, d, at)) = scaled_in_place(ops, j) {
-            // A sum that reads another register does better: it leaves this one unwritten.
-            if after == None || sum_regs(option.unwrap(after).1) & reg_bit(d) != 0 {
+        // Prefer a sum over a different register so the copy can die.
+        if let Some(
+            d,
+        ) = chain && (after == None || sum_regs(option.unwrap(after).1) & reg_bit(d) != 0) {
+            if let Some((x, at)) = scaled_in_place(ops, j, d) {
                 start_edit(ops, j, mut out, mut edited)
                 for k in j + 1 .. at {
-                    list.push(mut out, ops[k])
+                    if silent(ops[k]) {
+                        list.push(mut out, ops[k])
+                    }
                 }
                 list.push(mut out, machine.Address(dst: d, at: x))
                 forget(mut forms, mut active, reg_bit(d))
@@ -1406,7 +1456,11 @@ fn fuse_block(
                 if let Some(
                     (_, x),
                 ) = after && sum_regs(x) & reg_bit(d) == 0
-                    && (x.index == machine.NO_REG || x.base != machine.NO_REG) {
+                    && (
+                        x.index == machine.NO_REG
+                            || x.base != machine.NO_REG
+                            || bare_scale(x) && x.offset != 0
+                    ) {
                     made = machine.Address(dst: d, at: x)
                     op_edited = true
                 }
@@ -2846,6 +2900,35 @@ fn scale_accesses(
     None
 }
 
+// Delay an in-place scale to its only reader, keeping the old index in d.
+fn scaled_add(p: machine.Plan, i: u64, j: u64, d: u8) -> Option[(u64, u8)] {
+    let ops = view p.blocks[i].ops
+    for k in j + 1 .. list.len(ops) {
+        let o = ops[k]
+        if silent(o) {
+            continue
+        }
+        if let machine.Arith(op: machine.Add, dst: r, src: s) = o && s == d && r != d {
+            if flags_dead(ops, k) {
+                return Some((k, r))
+            }
+            return None
+        }
+        if let machine.Move(dst: machine.Reg(_), src: machine.Reg(_))
+            | machine.ShiftImm(..)
+            | machine.Arith(..)
+            | machine.ArithImm(..)
+            | machine.Extend(..) = o {} else {
+            return None
+        }
+        let (reads, writes) = reg_effect(p, ops, k)
+        if (reads | writes) & reg_bit(d) != 0 {
+            return None
+        }
+    }
+    None
+}
+
 // When the load overwrites an index, build the updated word in the address register
 // instead. Both accesses can then use the same sum, even across a checked operation.
 fn fold_updates(
@@ -2921,6 +3004,23 @@ fn fold_updates(
                 continue
             }
             let machine.Address(dst: d, at: x) = p.blocks[i].ops[j] else {
+                continue
+            }
+            if bare_scale(x) && x.index == d && x.offset != 0 {
+                if let Some((at, r)) = scaled_add(p, i, j, d) {
+                    if list.is_empty(ins) {
+                        solve_live(p, mut ins, mut scratch, true)
+                    }
+                    if live_at(p, ins, mut scratch.tail, i, at + 1) & reg_bit(d) == 0 {
+                        let mut sum = x
+                        sum.base = r
+                        p.blocks[i].ops[j] = machine.Term
+                        p.blocks[i].ops[at] = machine.Address(dst: r, at: sum)
+                        scratch.links[i].dirty = true
+                        scratch.tail.block = int.U64_MAX
+                        changed = true
+                    }
+                }
                 continue
             }
             if sum_regs(x) & reg_bit(d) != 0 || d == machine.R10 {

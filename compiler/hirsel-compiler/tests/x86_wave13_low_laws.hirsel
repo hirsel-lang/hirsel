@@ -387,3 +387,285 @@ fn x86_wave13_low_laws_scale_the_cursor_displacement_without_losing_a_check() {
         }
     }
 }
+
+@test
+fn x86_scaled_tag_addresses_round_trip_every_gpr_and_refuse_rsp_index() {
+    for number in 0u64 .. 16 {
+        let r: u8 = int.narrow(number)
+        for shift in [1u8, 2u8, 3u8] {
+            for bare in [true, false] {
+                let base = if bare {
+                    machine.NO_REG
+                } else {
+                    r
+                }
+                let index = if bare {
+                    r
+                } else {
+                    machine.R12
+                }
+                let offset = if shift == 1 {
+                    -13i32
+                } else {
+                    7i32
+                }
+                let at = machine.Sum(base: base, index: index, shift: shift, offset: offset)
+                let p = word_sequence([machine.Address(dst: r, at: at)])
+                if index == machine.RSP {
+                    if let Ok(_) = x86_64.encode(p, 0, 0) {
+                        fail("RSP cannot be a SIB index")
+                    }
+                    continue
+                }
+                let m = encoded(p, 0, 0)
+                assert(direct_check.references([clone(m)], 0) == Ok(()), "register \(r)")
+                let want = x86_model.Address(
+                    width: 64,
+                    dst: r,
+                    base: if bare {
+                        None
+                    } else {
+                        Some(r)
+                    },
+                    index: Some((index, int.widen(shift))),
+                    offset: int.widen(offset),
+                )
+                let mut found = false
+                for insn in result.unwrap(x86_model.decode(code_of(m))) {
+                    if insn.op == want {
+                        found = true
+                    }
+                }
+                assert(found, "register \(r) shift \(shift) bare \(bare)")
+            }
+        }
+    }
+}
+
+fn tag_fusion(p: machine.Plan) -> machine.Plan {
+    let mut q = clone(p)
+    let mut ins = x86_64.live_ins(q)
+    let mut scratch = x86_64.backend_scratch()
+    x86_64.fuse_addresses_for_test(mut q, mut ins, mut scratch)
+    for o in view q.blocks[1].ops {
+        if let machine.Address(..) = o {
+            assert(list.is_empty(ins))
+        }
+    }
+    take q
+}
+
+fn scaled_tag_equivalent(p: machine.Plan, q: machine.Plan) {
+    let code = code_of(encoded(q, 0, 0))
+    for x in edge_words() {
+        let args: List[u64] = [x, 0x9e3779b97f4a7c15u64]
+        assert(bytes_leave(code, args) == x86_run(p, args), "input \(x)")
+    }
+}
+
+@test
+fn x86_scaled_tag_copies_fold_only_disjoint_low_bits_and_dead_flags() {
+    for (
+        shift,
+        offset,
+        tag,
+        fold,
+    ) in [
+        (1u8, 0i32, 1i32, true),
+        (2u8, 0i32, 1i32, true),
+        (3u8, 5i32, 2i32, true),
+        (2u8, 1i32, 1i32, false),
+        (2u8, -2i32, 1i32, false),
+        (2u8, 4i32, 1i32, false),
+        (2u8, 0i32, -1i32, false),
+        (2u8, 0i32, 4i32, false),
+        (2u8, 0i32, 0i32, false),
+        (0u8, 0i32, 1i32, false),
+        (4u8, 0i32, 1i32, false),
+    ] {
+        for flags in [true, false] {
+            let mut ops: List[
+                machine.Op,
+            ] = [
+                br_move(machine.RAX, machine.RDI),
+                machine.ShiftImm(op: machine.ShiftLeft, dst: machine.RAX, count: shift),
+            ]
+            if offset != 0 {
+                list.push(mut ops, machine.ArithImm(op: machine.Add, dst: machine.RAX, imm: offset))
+            }
+            let last = list.len(ops)
+            list.push(mut ops, machine.ArithImm(op: machine.Or, dst: machine.RAX, imm: tag))
+            if flags {
+                list.push(
+                    mut ops,
+                    machine.Select(cond: machine.Equal, dst: machine.RAX, src: machine.RSI),
+                )
+            }
+            let p = word_sequence(take ops)
+            let fused = tag_fusion(p)
+            if fold && !flags {
+                let at = machine.Sum(
+                    base: machine.NO_REG,
+                    index: machine.RDI,
+                    shift: shift,
+                    offset: offset + tag,
+                )
+                let machine.Address(dst: dst, at: got) = fused.blocks[1].ops[last] else {
+                    fail("missing tag")
+                }
+                assert(dst == machine.RAX && got == at)
+                let mut q = clone(p)
+                x86_64.tighten(mut q)
+                for block in view q.blocks {
+                    for o in view block.ops {
+                        if let machine.ShiftImm(..) | machine.ArithImm(..) | machine.Move(..) = o {
+                            fail("dead copy or tag operation")
+                        }
+                    }
+                }
+                scaled_tag_equivalent(p, q)
+            } else {
+                let machine.ArithImm(
+                    op: machine.Or,
+                    dst: dst,
+                    imm: k,
+                ) = fused.blocks[1].ops[last] else {
+                    fail("shift \(shift) offset \(offset) tag \(tag)")
+                }
+                assert(dst == machine.RAX && k == tag)
+            }
+        }
+    }
+}
+
+@test
+fn x86_scaled_tag_in_place_preserves_bias_metadata_and_wrapping() {
+    let r = machine.RDI
+    for (
+        op,
+        bias,
+        tag,
+        offset,
+    ) in [
+        (machine.Add, 0i32, 3i32, 3i32),
+        (machine.Or, 4i32, 3i32, -13i32),
+        (machine.Add, 536870912i32, 1i32, -2147483647i32),
+        (machine.Sub, -536870911i32, -3i32, 2147483647i32),
+    ] {
+        let mut ops: List[machine.Op] = []
+        if bias != 0 {
+            list.push(mut ops, machine.ArithImm(op: machine.Sub, dst: r, imm: bias))
+        }
+        list.push(mut ops, machine.ShiftImm(op: machine.ShiftLeft, dst: r, count: 2))
+        list.push(mut ops, machine.Origin(inst: 7))
+        list.push(mut ops, machine.ArithImm(op: op, dst: r, imm: tag))
+        list.push(mut ops, br_move(machine.RAX, r))
+        let p = word_sequence(take ops)
+        let q = tag_fusion(p)
+        let at = machine.Sum(base: machine.NO_REG, index: r, shift: 2, offset: offset)
+        let machine.Origin(inst: 7) = q.blocks[1].ops[0] else {
+            fail("lost origin")
+        }
+        let machine.Address(dst: dst, at: got) = q.blocks[1].ops[1] else {
+            fail("missing bias")
+        }
+        assert(dst == r && got == at)
+        scaled_tag_equivalent(p, q)
+    }
+}
+
+@test
+fn x86_scaled_tag_compact_length_combines_the_only_add_after_rotation() {
+    let r = machine.R8
+    for compact in [false, true] {
+        let mut ops: List[machine.Op] = [br_move(r, machine.RDI)]
+        if compact {
+            list.push(mut ops, machine.ArithImm(op: machine.And, dst: r, imm: 7))
+            list.push(mut ops, machine.ArithImm(op: machine.Add, dst: r, imm: 5))
+            list.push(mut ops, machine.ArithImm(op: machine.Sub, dst: r, imm: 4))
+        }
+        list.push(mut ops, machine.ShiftImm(op: machine.ShiftLeft, dst: r, count: 2))
+        if compact {
+            list.push(mut ops, machine.ArithImm(op: machine.Add, dst: r, imm: 3))
+        } else {
+            list.push(mut ops, machine.ArithImm(op: machine.Or, dst: r, imm: 1))
+        }
+        list.push(mut ops, br_move(machine.RAX, machine.RDI))
+        list.push(mut ops, machine.ShiftImm(op: machine.ShiftLeft, dst: machine.RAX, count: 13))
+        list.push(mut ops, machine.ShiftImm(op: machine.ShiftRight, dst: machine.RDI, count: 51))
+        list.push(mut ops, machine.Arith(op: machine.Or, dst: machine.RAX, src: machine.RDI))
+        list.push(mut ops, machine.Arith(op: machine.Add, dst: machine.RAX, src: r))
+        let p = word_sequence(take ops)
+        let mut q = clone(p)
+        x86_64.tighten(mut q)
+        let want = if compact {
+            machine.Sum(base: machine.RAX, index: r, shift: 2, offset: 7)
+        } else {
+            machine.Sum(base: machine.NO_REG, index: machine.RDI, shift: 2, offset: 1)
+        }
+        let mut found = false
+        for block in view q.blocks {
+            for o in view block.ops {
+                if let machine.Address(at: at, ..) = o && at == want {
+                    found = true
+                }
+                if let machine.ShiftImm(count: 2, ..)
+                    | machine.ArithImm(op: machine.Add | machine.Sub | machine.Or, ..) = o {
+                    fail("retained part of the tag chain")
+                }
+            }
+        }
+        assert(found, "compact \(compact)")
+        scaled_tag_equivalent(p, q)
+    }
+}
+
+@test
+fn x86_scaled_tag_keeps_live_intermediates_flags_aliases_and_large_biases() {
+    let r = machine.RDI
+    let shift = machine.ShiftImm(op: machine.ShiftLeft, dst: r, count: 2)
+    let tag = machine.ArithImm(op: machine.Or, dst: r, imm: 1)
+    let add = machine.Arith(op: machine.Add, dst: machine.RAX, src: r)
+    let flags = machine.Select(cond: machine.Below, dst: machine.RAX, src: machine.RSI)
+    let init = br_move(machine.RAX, machine.RSI)
+    let use = machine.Arith(op: machine.Xor, dst: machine.RAX, src: r)
+    let cases: List[
+        List[machine.Op],
+    ] = [
+        [init, shift, use, tag, add],
+        [init, shift, flags, tag, add],
+        [init, shift, tag, flags, add],
+        [init, shift, tag, use, add],
+        [init, shift, tag, br_move(r, machine.RSI), add],
+        [init, shift, tag, add, flags],
+        [init, shift, tag, add, use],
+        [init, shift, tag, machine.Arith(op: machine.Add, dst: r, src: r), add],
+        [init, machine.ArithImm(op: machine.Add, dst: r, imm: 536870912), shift, tag, add],
+        [init, machine.ArithImm(op: machine.Sub, dst: r, imm: 536870913), shift, tag, add],
+        [
+            init,
+            machine.ArithImm(op: machine.Add, dst: r, imm: 536870911),
+            shift,
+            machine.ArithImm(op: machine.Add, dst: r, imm: 4),
+            add,
+        ],
+        [
+            br_move(machine.RAX, r),
+            machine.ShiftImm(op: machine.ShiftLeft, dst: machine.RAX, count: 2),
+            br_move(r, machine.RSI),
+            machine.ArithImm(op: machine.Or, dst: machine.RAX, imm: 1),
+        ],
+        [
+            br_move(machine.RAX, r),
+            machine.ShiftImm(op: machine.ShiftLeft, dst: machine.RAX, count: 2),
+            machine.Arith(op: machine.Add, dst: machine.RAX, src: machine.RSI),
+            machine.ArithImm(op: machine.Or, dst: machine.RAX, imm: 1),
+        ],
+    ]
+    for ops in cases {
+        let p = word_sequence(clone(ops))
+        let mut q = clone(p)
+        x86_64.tighten(mut q)
+        scaled_tag_equivalent(p, q)
+    }
+}
