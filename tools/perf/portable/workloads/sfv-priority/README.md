@@ -1,6 +1,6 @@
 # HTTP Priority Structured Fields (`sfv-priority`)
 
-Measures RFC 9218 HTTP Extensible Priority field parsing (`parse_onto`), RFC 9651 Structured Field dictionary validation, and canonical wire formatting (`format` / `field_value`) in `hirsel.ai/http_wire` (`1.0.7`, commit `d515f75f9e50f72f3071fea3e574404d44fc45b7`) against `ngtcp2/sfparse` (`b9673f9c5d010955c9ce310856c22f8d1505383f`).
+Measures RFC 9218 HTTP Extensible Priority field parsing (`parse_onto`), RFC 9651 Structured Field dictionary validation, and canonical wire formatting (`format` / `field_value`) in `hirsel.ai/http_wire` (`1.0.7`, commit `68a2de9a9b632a8bf118b24fbb5fa005a057ab12`) against `ngtcp2/sfparse` (`b9673f9c5d010955c9ce310856c22f8d1505383f`).
 
 ## Corpus
 
