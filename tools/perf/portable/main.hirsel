@@ -820,6 +820,16 @@ fn sample(
     Ok(reading)
 }
 
+/// Reversing the entire sequence alternates every candidate/peer pair even
+/// with three or more engines. Warmups never change the first measured order.
+pub fn arm_index(count: u64, round: u64, offset: u64) -> u64 {
+    if round % 2 == 0 {
+        offset
+    } else {
+        count - 1 - offset
+    }
+}
+
 /// Every engine of a row in turn, sample by sample, so drift falls on all of them alike. Each
 /// engine gets its samples, or the first reason one of them could not count.
 fn measure(
@@ -829,6 +839,7 @@ fn measure(
     vars: List[(String, String)],
     mut reports: List[List[String]],
     mut left: List[Option[host.artifact.Artifact]],
+    mut peak: Option[f64],
 ) -> List[Result[List[List[f64]], (judge.Status, String)]] waits {
     let mut taken: List[List[List[f64]]] = list.new()
     let mut refused: List[Option[(judge.Status, String)]] = list.new()
@@ -840,8 +851,19 @@ fn measure(
     }
     let mut same: Option[List[String]] = None
     for k in 0u64 .. row.warmup + row.samples {
+        let round = if k < row.warmup {
+            k
+        } else {
+            k - row.warmup
+        }
+        let before = if k >= row.warmup && option.is_some(peak) {
+            others_s(env)
+        } else {
+            None
+        }
+        let started = core.host.mono_ns(env.c)
         for offset in 0u64 .. list.len(row.arms) {
-            let i = (offset + k) % list.len(row.arms)
+            let i = arm_index(list.len(row.arms), round, offset)
             if option.is_some(refused[i]) {
                 continue
             }
@@ -903,6 +925,19 @@ fn measure(
                 list.push(mut taken[i], clone(r.values))
             } else if model.places.product(workload.fill(["{product}"], vars)[0]) {
                 reports[i] = []
+            }
+        }
+        // Preserve the worst measured pair on both arms. One missing reading
+        // invalidates the load evidence for the entire row, never the instructions.
+        if k >= row.warmup && option.is_some(peak) {
+            let wall_s: f64 = std.float.from_int(core.host.mono_ns(env.c) - started) / 1e9
+            peak = match (before, others_s(env)) {
+                (
+                    Some(a),
+                    Some(b),
+                ) if wall_s
+                    > 0.0 => Some(std.float.max(option.unwrap_or(peak, 0.0), (b - a) / wall_s)),
+                (None | Some(..), None | Some(..)) => None,
             }
         }
     }
@@ -1881,15 +1916,26 @@ fn dry_run(
             continue
         }
         let mut passed: List[String] = list.new()
+        let mut instructions = ""
         for r in rows {
             let mut once = clone(r)
             once.warmup = 0u64
             once.samples = 1u64
             let mut reports: List[List[String]] = list.new()
             let mut left: List[Option[host.artifact.Artifact]] = list.new()
-            let taken = measure(env, once, work, vars, mut reports, mut left)
+            let mut untimed: Option[f64] = None
+            let taken = measure(env, once, work, vars, mut reports, mut left, mut untimed)
             let mut ok = true
             for i in 0u64 .. list.len(taken) {
+                if let Ok(xs) = taken[i] {
+                    for m in 0u64 .. list.len(r.metrics) {
+                        if r.metrics[m].source == workload.Counter("instructions:u") {
+                            string.push(
+                                mut instructions, "\(r.id) \(r.arms[i].engine) \(r.metrics[m].name) \(xs[0][m])\n",
+                            )
+                        }
+                    }
+                }
                 if let Error((status, why)) = taken[i] {
                     note(
                         env, "\(f.w.id)/\(r.id) \(r.arms[i].engine): \(judge.status_text(status)): \(why)",
@@ -1904,6 +1950,7 @@ fn dry_run(
                 all = false
             }
         }
+        save(env, work, ".instructions", instructions)?
         save(env, work, PREPARED, workload.prepared_text(dry_ran(b, f), passed))?
     }
     Ok(all)
@@ -2068,6 +2115,9 @@ fn run(env: Env, o: Options) -> Result[Option[judge.Report], String] waits {
     if o.phase == Profile {
         return profile_run(env, o, found, runs)
     }
+    if o.phase == Measure {
+        note(env, "PORTABLE_PAIR_PEAK_V1")
+    }
     let host_is = machine(env)?
     let here = judge.setting(host_is)
     let (past_runs, base_name) = past(env, o, here)?
@@ -2117,15 +2167,8 @@ fn run(env: Env, o: Options) -> Result[Option[judge.Report], String] waits {
             if option.is_none(blocked) {
                 note(env, "\(id): \(r.samples) samples of \(list.len(r.arms)) engines")
                 load = load1(env)
-                let others = others_s(env)
-                let started = core.host.mono_ns(env.c)
-                measured = measure(env, r, work, vars, mut reports, mut left)
-                let wall_s: f64 = std.float.from_int(core.host.mono_ns(env.c) - started) / 1e9
-                if let (Some(before), Some(after)) = (others, others_s(env)) {
-                    others_cpu = Some(
-                        std.float.max(after - before, 0.0) / std.float.max(wall_s, 0.01),
-                    )
-                }
+                others_cpu = Some(0.0)
+                measured = measure(env, r, work, vars, mut reports, mut left, mut others_cpu)
                 load_after = load1(env)
                 measured_at = Some(now_s(env))
             }

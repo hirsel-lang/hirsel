@@ -1220,7 +1220,7 @@ fn publish_mine(
     let mut findings: List[model.mine.JoinedFinding] = []
     let mut healthy_rows = 0u64
     for row in rows {
-        if row_is_healthy(row) {
+        if row_is_healthy(row) && clean_timing(row) {
             healthy_rows += 1u64
         }
         if let Some(receipt) = row.candidate {
@@ -1995,6 +1995,17 @@ pub fn portable_scripts(
     row_id: String,
     budget: RowBudget,
 ) -> (String, String, String) {
+    portable_job_scripts(path_prefix, root, kit_hint, row_id, budget, None)
+}
+
+pub fn portable_job_scripts(
+    path_prefix: String,
+    root: String,
+    kit_hint: String,
+    row_id: String,
+    budget: RowBudget,
+    inputs: Option[SweepInputs],
+) -> (String, String, String) {
     let row_args = portable_row_args(row_id)
     let common =
         #|set -eu
@@ -2067,7 +2078,7 @@ pub fn portable_scripts(
         #|    printf '\nPORTABLE_RESULT_JSON_END\n'
         #|    exit "$rc" ;;
         #|esac
-        #|own prepare "${runner[@]}" --phase prepare --emit-evidence__PORTABLE_ROW_ARGS__
+        #|__BUILD_PORTABLE__
         #|same_kit "$(head -1 "$kit_dir/revision")" "$kit_rev"
         #|printf '%s\n' "$kit_rev" > prepared-kit
         #|printf '%s\n' "$left" > budget
@@ -2077,6 +2088,10 @@ pub fn portable_scripts(
         #|same_kit "$kit_rev" "$(head -1 prepared-kit)"
         #|printf 'KIT_SHA %s\n' "$kit_rev"
         #|read -r left < budget
+        #|if test -f screen-portable; then
+        #|  printf 'MINE_SCREEN %s\n' "$(cat screen-portable)"
+        #|  find work/runs -name .instructions -exec sed 's/^/MINE_INSTRUCTIONS /' {} +
+        #|fi
         #|w=$(find "$d/work/runs" -type f -name whole_stack.json | sort | head -1 || true)
         #|if test -n "$w"; then
         #|  printf 'PORTABLE_WHOLE_STACK_JSON_BEGIN\n'
@@ -2088,6 +2103,8 @@ pub fn portable_scripts(
         #|  printf 'PORTABLE_LOCK_BUSY\n'
         #|  exit 75
         #|fi
+        #|measure_rc=0
+        #|own measure taskset -c "$pin" "${runner[@]}" --phase measure__PORTABLE_ROW_ARGS__ || measure_rc=$?
         #|own profile taskset -c "$pin" "${runner[@]}" --phase profile --profile-bin "$prof"__PORTABLE_ROW_ARGS__ || printf 'PORTABLE_PROFILE_FAILED\n'
         #|p=$(find "$d/work/runs" -type f -name profile.json | sort | head -1 || true)
         #|if test -n "$p"; then
@@ -2095,8 +2112,6 @@ pub fn portable_scripts(
         #|  cat "$p"
         #|  printf '\nPORTABLE_PROFILE_JSON_END\n'
         #|fi
-        #|measure_rc=0
-        #|own measure taskset -c "$pin" "${runner[@]}" --phase measure__PORTABLE_ROW_ARGS__ || measure_rc=$?
         #|flock -u 9
         #|f=$(find "$d/results" -type f -name result.json | sort | tail -1 || true)
         #|if test -n "$f"; then
@@ -2105,8 +2120,16 @@ pub fn portable_scripts(
         #|  printf '\nPORTABLE_RESULT_JSON_END\n'
         #|fi
         #|exit "$measure_rc"
+    let mut phases = ""
+    std.string.push_replaced(mut phases, prepare_template, "__PORTABLE_ROW_ARGS__", row_args)
+    let build = "own prepare \"${runner[@]}\" --phase prepare --emit-evidence\(row_args)"
     let mut prepare = ""
-    std.string.push_replaced(mut prepare, prepare_template, "__PORTABLE_ROW_ARGS__", row_args)
+    std.string.push_replaced(
+        mut prepare,
+        phases,
+        "__BUILD_PORTABLE__",
+        prepared_build(row_id, inputs, "portable", build),
+    )
     let mut measure = ""
     std.string.push_replaced(mut measure, measure_template, "__PORTABLE_ROW_ARGS__", row_args)
     let prefix = "path_prefix=\"\(path_prefix)\"\nd=\"\(root)\"\nkit_hint=\(kit_hint)\nrow_id=\(row_id)\nlimit=\(budget.limit_s)\nlock_wait=\(budget.lock_wait_s)\n\(common)\n\(PROFILER)\n"
@@ -2227,7 +2250,10 @@ fn portable_attempt(
         Error(_) if core.host.mono_ns(env.c) >= deadline => {
             Refused("no answer from its box after \(portable_reply_s(j.budget))s")
         },
-        Error(why) if why == RESERVED_PREPARED => Busy(clone(why)),
+        Error(
+            why,
+        ) if string.starts_with(why, WINDOW_UNAVAILABLE)
+            || why == RESERVED_PREPARED => Busy(clone(why)),
         Error(why) if why == transport.STDIN_CLOSED => Dropped(clone(why)),
         Error(why) => Refused(clone(why))
     }
@@ -2244,11 +2270,12 @@ fn portable_stream(
         _,
         prepare,
         measure,
-    ) = portable_scripts(
+    ) = portable_job_scripts(
         portable_path_prefix(), "$HOME/.cache/hirsel-scratch/\(scratch)",
         kit_word(remote_home_path(j.kit)),
         portable_row_id(j.id),
         j.budget,
+        j.key,
     )
     let expected = match j.key {
         Some(inputs) => clone(inputs.kit_sha),
@@ -2296,11 +2323,11 @@ fn portable_stream(
             let until = core.host.mono_ns(env.c) + (j.budget.limit_s + 60) * 1000000000u64
             timed_capture(window_env(env, j), j, "\(prefix)\(measure)", order.max(deadline, until))
         },
-        Error(_) => Error(RESERVED_PREPARED),
+        Error(why) => Error("\(WINDOW_UNAVAILABLE)\(why)"),
     }
     close_window(env, j)
     if let Error(why) = view timed {
-        if why == RESERVED_PREPARED {
+        if string.starts_with(why, WINDOW_UNAVAILABLE) || why == RESERVED_PREPARED {
             clear_remote(env, j.box, scratch)
         }
     }
@@ -2544,6 +2571,9 @@ fn cabinet(
         per_cpu: take files,
     )
     let topo = mine.pcore.parse_topology(snap) ?=> |why| Unavailable(clone(why))
+    if topo.kind == mine.pcore.HomogeneousGeneric && string.starts_with(xs[3], "GenuineIntel:") {
+        return Error(Unavailable("cannot verify the P-core mask on \(box)"))
+    }
     let first = mine.pcore.select_pcore(topo, busy) ?=> |why| Unavailable(clone(why))
     let Some((governor, line_bytes)) = map.get(classes, first.cpu_id) else {
         return Error(Unavailable("no P-core governor or cache line on \(box)"))
@@ -2969,20 +2999,25 @@ fn classic_build(j: MineJob, f: Fixture) -> String {
     if use_base {
         string.push(mut s, "revision \"$a\" > \"$d/prepared-base\"\n")
     }
+    let mut build = ""
     if j.id != "compiler" {
-        string.push(mut s, "\"$h\" build \(f.build) --release -o \"$d/plain/app\" >&2\n")
+        string.push(mut build, "\"$h\" build \(f.build) --release -o \"$d/plain/app\" >&2\n")
         if j.id == "public_crypto" && !j.compare {
             string.push(
-                mut s, "cat >\"$d/peer.c\" <<'__PEER__'\n\(mine.x25519_peer.SOURCE)\n__PEER__\ncc -O3 \"$d/peer.c\" -lcrypto -o \"$d/base/app\" >&2\n",
+                mut build, "cat >\"$d/peer.c\" <<'__PEER__'\n\(mine.x25519_peer.SOURCE)\n__PEER__\ncc -O3 \"$d/peer.c\" -lcrypto -o \"$d/base/app\" >&2\n",
             )
         }
         if use_base {
             if j.kit == j.base {
-                string.push(mut s, "cp \"$d/plain/app\" \"$d/base/app\"\n")
+                string.push(mut build, "cp \"$d/plain/app\" \"$d/base/app\"\n")
             } else {
-                string.push(mut s, "\"$a\" build \(f.build) --release -o \"$d/base/app\" >&2\n")
+                string.push(mut build, "\"$a\" build \(f.build) --release -o \"$d/base/app\" >&2\n")
             }
         }
+    }
+    if build != "" {
+        string.push(mut s, prepared_build(j.id, j.key, "classic", build))
+        string.push(mut s, "if test -f \"$d/screen-classic\"; then cat \"$d/screen-classic\"; fi\n")
     }
     take s
 }
@@ -2995,9 +3030,8 @@ fn classic_evidence(j: MineJob, f: Fixture) -> String {
     } else {
         "--prof-markers"
     }
-    string.push(
-        mut s, "cd \"$src\"\n\"$h\" build \(f.build) --release \(twin) --emit-evidence --report-phases --json -o \"$d/marked/app\" > \"$d/evidence.json\" || { head -c 700 \"$d/evidence.json\" >&2; exit 1; }\ncd \"$d\"\n",
-    )
+    let build = "cd \"$src\"\n\"$h\" build \(f.build) --release \(twin) --emit-evidence --report-phases --json -o \"$d/marked/app\" > \"$d/evidence.json\" || { head -c 700 \"$d/evidence.json\" >&2; exit 1; }\ncd \"$d\"\n"
+    string.push(mut s, prepared_build(j.id, j.key, "evidence", build))
     take s
 }
 
@@ -3047,9 +3081,13 @@ fn measure_cmd(j: MineJob, f: Fixture) -> String {
     if j.id == "http" {
         string.push(mut s, "port=$((31000+$$%8000))\n\(LISTENING)\n")
     }
-    string.push(mut s, "\(OTHERS)\nothers_begin\n")
-    for (_, arm) in schedule_arms(j.rounds) {
+    string.push(mut s, "\(OTHERS)\n: >pair-load\n")
+    for (round, arm) in schedule_arms(j.rounds) {
         let b = arm == CandidateB
+        let first = b == (round % 2 == 1)
+        if first {
+            string.push(mut s, "others_begin\n")
+        }
         let image = if b {
             "plain/app"
         } else {
@@ -3081,8 +3119,11 @@ fn measure_cmd(j: MineJob, f: Fixture) -> String {
             mut s,
             "tail -c 8192 answer\nprintf '\\n@counts\\n'\ncat counts\nprintf '\\n@ts\\n'\nawk '{printf \"%.0f\\n\",$1*100}' /proc/uptime\n",
         )
+        if !first {
+            string.push(mut s, "others_end >>pair-load\n")
+        }
     }
-    string.push(mut s, "printf '\\n@others\\n'\nothers_end\n")
+    string.push(mut s, "printf '\\n@others\\n'\ncat pair-load\n")
     // The compiler's launch would drop the shared kit from the page cache, and the server never
     // ends by itself.
     if j.id != "compiler" && j.id != "http" {
@@ -3328,8 +3369,7 @@ fn parse_timed_parts(
     let Some((timed, others_text)) = string.split_once(without_launch, "\n@others\n") else {
         return Error("missing load of the other programs")
     }
-    let others = int.parse_uint(string.trim(others_text), 10)
-        ?=> |_| "invalid load of the other programs: \(others_text)"
+    let others = pair_load_peak(others_text, rounds)?
     let blocks = split_mine(timed, "\n@sample\n")
     if list.len(blocks) != 1 + rounds * 2 {
         return Error("incomplete interleaved run")
@@ -4438,7 +4478,9 @@ fn shared_table_scaling(
     for i in 0u64 .. list.len(candidates) {
         let c = view candidates[i]
         let p = view references[i]
-        if c.digest != candidates[0].digest || p.engine != "rust" {
+        if c.digest != candidates[0].digest
+            || p.engine != "rust"
+            || option.is_none(portable_pair(c, p)) {
             continue
         }
         let (Some(ns), Some(_)) = (c.elapsed_ns, p.elapsed_ns) else {
@@ -4566,7 +4608,14 @@ pub fn portable_receipt(
     load: u64,
     now: u64,
 ) -> Result[MineReceipt, String] {
-    let (kit, rows) = mine_portable_metrics(raw, w.id)?
+    let (kit, mut rows) = mine_portable_metrics(raw, w.id)?
+    // An older runner archived from a pinned kit only measured the whole row.
+    // Its instruction and oracle observations still count, never its pooled timing.
+    if !mine.pcore.native_host(box) || !string.contains(raw, PORTABLE_PAIR_PEAK) {
+        for i in 0u64 .. list.len(rows) {
+            rows[i].others = None
+        }
+    }
     let mut candidates: List[PortableMetric] = list.new()
     let mut references: List[PortableMetric] = list.new()
     for xi in 0u64 .. list.len(rows) {
@@ -4717,6 +4766,7 @@ pub fn portable_receipt(
     let mut worst = ""
     let mut peak = 0u64
     let mut qualified_load = false
+    let mut partial_load = false
     let instruction_summary = portable_instruction_summary(clone(candidates), clone(references))
     let (instruction_rounds, instruction_median, instruction_admitted) = match instruction_summary {
         Some((n, ratio)) => (n, ratio, true),
@@ -4745,6 +4795,7 @@ pub fn portable_receipt(
         let peer = view references[i]
         let measured = portable_peak(own, peer)
         peak = order.max(peak, option.unwrap_or(measured, load))
+        partial_load = partial_load || option.unwrap_or(measured, int.U64_MAX) > MAX_OTHERS_MILLI
         if let Some(window) = measured {
             qualified_load = qualified_load || window <= MAX_OTHERS_MILLI
         }
@@ -4770,6 +4821,9 @@ pub fn portable_receipt(
         map.put(mut pairs, clone(own.row), take pair)
     }
     if worst != "" {
+        if partial_load {
+            list.push(mut r.diagnostics, PARTIAL_LOAD)
+        }
         r.case_name = "portable/\(worst)"
         timing.reason = "worst clean row \(worst) · paired cycles \(clean_text)"
     } else {
@@ -4902,7 +4956,7 @@ fn time_classic(
     marked: bool,
     mut r: RemoteRun,
 ) -> bool waits {
-    match on_box(env, j.box, own_slice(measure_cmd(j, f)), j.budget.limit_s) {
+    match on_box(env, j.box, pinned_slice(measure_cmd(j, f), "\(j.cpu)"), j.budget.limit_s) {
         Ok(take raw) => {
             r.raw = take raw
         },
@@ -4991,9 +5045,14 @@ fn remote_run(take env: RuntimeEnv, take j: MineJob) -> RemoteRun waits {
         list.push(mut r.issues, "inputs: \(why)")
         return take r
     }
-    if let Error(e) = on_box(env, j.builder, classic_build(j, f), j.budget.limit_s) {
-        list.push(mut r.issues, "build: \(fail_text(e))")
-        return take r
+    match on_box(env, j.builder, classic_build(j, f), j.budget.limit_s) {
+        Ok(digest) => if string.trim(digest) != "" {
+            list.push(mut r.issues, "MINE_SCREEN \(string.trim(digest))")
+        },
+        Error(e) => {
+            list.push(mut r.issues, "build: \(fail_text(e))")
+            return take r
+        },
     }
     let mut marked = false
     if j.id != "compiler" {
@@ -5440,6 +5499,12 @@ fn finish_mine(
                 list.push(mut r.diagnostics, fail_text(e))
             },
             Error(e) => list.push(mut r.diagnostics, "whole-stack rows: \(e)"),
+        }
+    }
+    for line in split_mine(remote.portable_raw, "\n") {
+        if string.starts_with(line, "MINE_SCREEN ")
+            || string.starts_with(line, "MINE_INSTRUCTIONS ") {
+            list.push(mut r.diagnostics, clone(line))
         }
     }
     r.inputs = sweep_inputs(d, j.id, j.key)

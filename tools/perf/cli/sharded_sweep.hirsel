@@ -14,10 +14,24 @@ type ProbeRequest: send {
     inputs: List[String],
     kit: String,
     base: String,
+    plan_only: bool,
+}
+
+fn idle_machine(m: Machine) -> bool {
+    m.load <= MAX_OTHERS_MILLI && result.is_ok(mine.pcore.idle_core(m.topo, m.busy))
 }
 
 fn probe_host(take env: RuntimeEnv, take req: ProbeRequest) -> Result[Machine, Fail] waits {
-    cabinet(env, req.box, req.inputs, req.kit, req.base)
+    let mut m = cabinet(env, req.box, req.inputs, req.kit, req.base)?
+    if !req.plan_only {
+        for delay in window_delays_s() {
+            if delay > 0 && !idle_machine(m) {
+                std.clock.sleep_ns(env.c, delay * 1000000000u64)
+                m = cabinet(env, req.box, req.inputs, req.kit, req.base)?
+            }
+        }
+    }
+    Ok(take m)
 }
 
 type Upload: send {
@@ -86,7 +100,15 @@ fn sweep(
             }
         }
     }
-    let hosts = view planned.fanout.available_hosts
+    let mut hosts: List[String] = []
+    for name in planned.fanout.available_hosts {
+        if mine.pcore.native_host(name) {
+            list.push(mut hosts, clone(name))
+        }
+    }
+    if list.is_empty(hosts) {
+        return Error(Unavailable("no unreserved native timing hosts"))
+    }
     let answers = mine.shard.run_hosts(
         hosts,
         scoped fn(take box: String) -> Task[Result[Machine, Fail]] waits {
@@ -95,6 +117,7 @@ fn sweep(
                 inputs: clone(wanted),
                 kit: clone(planned.fanout.kit_path),
                 base: clone(planned.fanout.base_kit),
+                plan_only: plan_only,
             )
             task.spawn(env.tasks, bytes 33554432, clone(env), take req, probe_host)
         },
@@ -106,8 +129,7 @@ fn sweep(
         let box = view hosts[i]
         match answers[i] {
             Ok(m) => {
-                let idle = m.load <= MAX_OTHERS_MILLI
-                    && result.is_ok(mine.pcore.idle_core(m.topo, m.busy))
+                let idle = idle_machine(m)
                 string.push(
                     mut info, "\(box) \(m.cpu.model) \(m.cpu.signature) \(m.cpu.governor) \(m.cpu.line_bytes)B · \(m.load) milli-CPUs\n",
                 )
@@ -273,6 +295,13 @@ fn stage_sweep(
     let mut rows: List[MineReceipt] = []
     let mut evidence: List[mine.shard.Row] = []
     let mut waiting: List[mine.shard.Pending] = []
+    let mut normal: List[mine.shard.Pending] = []
+    let queued: List[
+        String,
+    ] = result.unwrap_or(
+        model.measurement.decode(read_optional_file(d, "clean-queue.json", 1048576)),
+        [],
+    )
     let mut keys: Map[String, Option[SweepInputs]] = map.new()
     let mut reused = 0u64
     for a in plan.fanout.assignments {
@@ -333,8 +362,9 @@ fn stage_sweep(
                 kept_stamp(kept, name),
             )
         }
-        if why == "" {
-            if let Some(old) = reuse(d, w.id, key, env.now, force) {
+        let (prior, noisy) = prior_screen(read_optional_file(d, "\(w.id).json", 67108864), w.id)
+        if why == "" && !list.contains(queued, w.id) {
+            if let Some(old) = reuse(d, w.id, key, env.now, force, prior) {
                 if let Some(meta) = cached_shard(old, history, cohort, a.host) {
                     list.push(mut evidence, take meta)
                     list.push(mut rows, clone(old))
@@ -351,10 +381,17 @@ fn stage_sweep(
             continue
         }
         map.put(mut keys, clone(w.id), take key)
-        list.push(
-            mut waiting,
-            mine.shard.Pending(job: clone(a), eligible: take eligible, attempted: []),
-        )
+        let job = mine.shard.Pending(job: clone(a), eligible: take eligible, attempted: [])
+        if list.contains(queued, w.id) || noisy {
+            list.push(mut waiting, take job)
+        } else {
+            list.push(mut normal, take job)
+        }
+    }
+    // Preserve LPT order within both groups. The per-workload receipt is newer
+    // than a frozen coverage index and also covers newly added, unindexed rows.
+    for job in normal {
+        list.push(mut waiting, clone(job))
     }
     run_rows(
         env,
@@ -377,7 +414,30 @@ fn stage_sweep(
         let wall = std.map.get_or(ends, box, began) - std.map.get_or(starts, box, began)
         list.push(mut spans, mine.shard.Span(host: clone(box), wall_ns: wall))
     }
-    let merged = merge_prior_unrun_rows(d, rows)
+    let mut merged = merge_prior_unrun_rows(d, rows)
+    let mut queue: List[String] = []
+    for i in 0u64 .. list.len(merged) {
+        if !mine.pcore.native_host(merged[i].host) && option.is_some(merged[i].timing) {
+            merged[i].timing = None
+            merged[i].status = "non-native screen"
+            merged[i].findings = []
+            list.push(mut queue, clone(merged[i].id))
+        } else if worth_a_quiet_run(merged[i]) {
+            list.push(mut queue, clone(merged[i].id))
+        }
+    }
+    for meta in evidence {
+        if meta.status == "Unknown" && !list.contains(queue, meta.id) {
+            list.push(mut queue, clone(meta.id))
+        }
+    }
+    for id in queued {
+        if !list.contains(expected, id) && !list.contains(queue, id) {
+            list.push(mut queue, clone(id))
+        }
+    }
+    list.sort_ordered(mut queue)
+    put(d, "clean-queue.json", model.measurement.json(queue))?
     let probes = run_compile_probes(env, staged, d, plan.fanout.kit_path, cohort.hosts, machines)
     let mca = run_mine_mca_stage(env, d, plan.fanout.kit_path)
     let veins = capture_open_veins(env, d, cohort.hosts, machines, cohort.cpu.kit)
@@ -432,14 +492,16 @@ fn cached_shard(
     cohort: mine.shard.Cohort,
     assigned: String,
 ) -> Option[mine.shard.Row] {
-    if worth_a_quiet_run(row) || !list.contains(cohort.hosts, row.host) {
+    if !clean_timing(row) || !list.contains(cohort.hosts, row.host) {
         return None
     }
+    let screen = screen_signature(row)?
     for r in prior {
         if r.id == row.id
             && r.host == row.host
             && r.cpu == Some(clone(cohort.cpu))
             && r.status != "Unknown"
+            && r.detail == screen
             && r.wall_ns > 0
             && r.pinned != "" {
             let mut cached = clone(r)
@@ -464,7 +526,7 @@ fn verify_disk(d: Dir, snapshot: mine.shard.Snapshot) -> Result[(), Fail] waits 
         if meta.status == "Unknown" {
             continue
         }
-        if !row_is_healthy(row) || row.host != meta.host {
+        if !row_is_healthy(row) || !clean_timing(row) || row.host != meta.host {
             return Error(Producer("wrong host or unverified receipt for \(meta.id)"))
         }
         if let Some(c) = row.candidate {
@@ -491,9 +553,22 @@ fn record_row(
     pin: String,
     elapsed: u64,
 ) -> Result[(), Fail] waits {
-    let measured = row_is_healthy(row)
+    let measured = row_is_healthy(row) && clean_timing(row)
     let detail = if measured {
-        ""
+        option.unwrap_or(
+            screen_signature(row),
+            "native measurement without reusable build identity",
+        )
+    } else if worth_a_quiet_run(row) {
+        let reason = match row.timing {
+            Some(t) => if list.contains(row.diagnostics, PARTIAL_LOAD) {
+                PARTIAL_LOAD
+            } else {
+                clone(t.reason)
+            },
+            None => "no timing",
+        }
+        "queued for clean remeasurement: \(reason)"
     } else {
         "\(row.status) \(join_mine(row.diagnostics, ", "))"
     }
@@ -569,6 +644,7 @@ fn run_rows(
     let mut running: List[mine.fanout.HostAssignment] = []
     let mut attempts: Map[String, mine.shard.Pending] = map.new()
     let mut began: Map[String, u64] = map.new()
+    let mut screens: Map[String, MineReceipt] = map.new()
     let mut pending: TaskSet[
         RemoteRun,
     ] = task.set(list.len(cohort.hosts)) ?=> |_| Unavailable("cannot schedule mining shards")
@@ -637,6 +713,10 @@ fn run_rows(
         }
         if list.is_empty(running) {
             for missed in waiting {
+                if let Some(take screen) = map.remove(mut screens, missed.job.workload_id) {
+                    record_row(d, mut rows, mut evidence, take screen, missed.job, None, "", 0)?
+                    continue
+                }
                 unknown_row(
                     d,
                     mut rows,
@@ -660,12 +740,35 @@ fn run_rows(
                 }
                 let done = core.host.mono_ns(env.c)
                 map.put(mut ends, clone(j.box), done)
-                if run.elsewhere && list.len(retry.attempted) < list.len(retry.eligible) {
+                if run.elsewhere
+                    && !map.contains(screens, j.id)
+                    && list.len(retry.attempted) < list.len(retry.eligible) {
                     clear_remote(env, j.box, j.scratch)
                     list.push(mut waiting, clone(retry))
                     continue
                 }
-                let row = finish_mine(env, d, run, work_case(plan, j.id)?)
+                let mut row = finish_mine(env, d, run, work_case(plan, j.id)?)
+                if let Some(take screen) = map.remove(mut screens, j.id) {
+                    if !row_is_healthy(row) && row_is_healthy(screen) {
+                        row = take screen
+                        list.push(mut row.diagnostics, "clean retry unavailable on \(j.box)")
+                    } else {
+                        list.push(mut row.diagnostics, "retried after noise on \(screen.host)")
+                    }
+                } else if worth_a_quiet_run(row)
+                    && row_is_healthy(row)
+                    && (!j.portable || string.contains(run.portable_raw, PORTABLE_PAIR_PEAK)) {
+                    // One fresh attempt, never pool samples. Try an untried peer,
+                    // or reuse this host's prepared binaries after the queue drains.
+                    map.put(mut screens, clone(j.id), take row)
+                    let mut again = clone(retry)
+                    if list.len(again.attempted) == list.len(again.eligible) {
+                        again.attempted = []
+                        again.eligible = [clone(j.box)]
+                    }
+                    list.push(mut waiting, take again)
+                    continue
+                }
                 let wall = done - std.map.get_or(began, j.id, done)
                 record_row(
                     d,

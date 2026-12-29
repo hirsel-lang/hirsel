@@ -16,32 +16,40 @@ pub fn cached_receipt(
     now: u64,
     force: bool,
 ) -> Option[MineReceipt] {
+    let row: MineReceipt = result.ok(model.measurement.decode(raw))?
+    if reusable(row, id, current, now, force) {
+        return Some(take row)
+    }
+    None
+}
+
+fn reusable(row: MineReceipt, id: String, current: SweepInputs, now: u64, force: bool) -> bool {
     if force
         || !revision(current.kit_sha)
         || !model.measurement.digest(Some(clone(current.workload_source_sha)))
         || !revision(current.peer_sha) {
-        return None
+        return false
     }
-    let row: MineReceipt = result.ok(model.measurement.decode(raw))?
-    if row.id != id
+    if !clean_timing(row)
+        || row.id != id
         || row.inputs != Some(clone(current))
         || row.recorded == 0
         || row.recorded > now
         || now - row.recorded > model.bench.DAY_S {
-        return None
+        return false
     }
     if model.places.product(model.places.suite_of(id)) {
         if row.status != "paired"
             || row.case_name != model.places.selection(id)
             || mine.driver.due(id, row.recorded, now, false) {
-            return None
+            return false
         }
     } else {
         let Some(a) = row.candidate else {
-            return None
+            return false
         }
         let Some(b) = row.reference else {
-            return None
+            return false
         }
         if row.status != "measured"
             || a.workload_id != id
@@ -49,10 +57,10 @@ pub fn cached_receipt(
             || model.mine.pair_gate(a, b) != model.mine.DigestMatched
             || list.is_empty(row.rounds)
             || option.is_none(row.timing) {
-            return None
+            return false
         }
     }
-    Some(take row)
+    true
 }
 
 fn product_prefix(id: String, a: model.places.Arm) -> String {
@@ -94,19 +102,49 @@ fn sweep_inputs(d: Dir, id: String, key: Option[SweepInputs]) -> Option[SweepInp
     Some(take current)
 }
 
+/// Priority alone can be recovered from a receipt written before new optional
+/// profile fields were added. Never use a partial decode as a measurement.
+pub fn prior_screen(raw: String, id: String) -> (Option[MineReceipt], bool) {
+    let full: Option[MineReceipt] = result.ok(model.measurement.decode(raw))
+    if let Some(take row) = take full {
+        if row.id == id {
+            let retry = worth_a_quiet_run(row)
+            return (Some(take row), retry)
+        }
+        return (None, false)
+    }
+    region g {
+        if let Ok(doc) = std.json.parse(g, raw) {
+            if std.json.text_field(doc, "id") == Ok(clone(id)) {
+                if let Ok(t) = std.json.object_field(doc, "timing") {
+                    return (
+                        None,
+                        std.json.text_field(t, "cycles_qualification") == Ok("LoadContaminated")
+                            || result.unwrap_or(std.json.u64_field(t, "others_milli"), 0u64)
+                                > MAX_OTHERS_MILLI,
+                    )
+                }
+            }
+        }
+        (None, false)
+    }
+}
+
 fn reuse(
     d: Dir,
     id: String,
     key: Option[SweepInputs],
     now: u64,
     force: bool,
+    prior: Option[MineReceipt],
 ) -> Option[MineReceipt] waits {
-    if force {
-        return None
-    }
+    let row = prior?
     let current = sweep_inputs(d, id, key)?
-    let raw = result.ok(need_text(d, "\(id).json", 67108864))?
-    cached_receipt(raw, id, current, now, force)
+    if reusable(row, id, current, now, force) {
+        Some(clone(row))
+    } else {
+        None
+    }
 }
 
 fn shared_revision(revisions: List[String]) -> Option[String] {
@@ -255,4 +293,142 @@ fn classic_inputs(
         ),
         peer_sha: take peer,
     ))
+}
+
+/// Only successful, fully paired native timing evidence can skip a clean window.
+/// Instruction-only evidence still belongs in the receipt and the retry queue.
+pub fn clean_timing(row: MineReceipt) -> bool {
+    if !mine.pcore.native_host(row.host) || worth_a_quiet_run(row) {
+        return false
+    }
+    if model.places.product(model.places.suite_of(row.id)) {
+        return row.status == "paired"
+    }
+    let Some(t) = row.timing else {
+        return false
+    }
+    t.cycles_qualification == Qualified
+        && t.digests_matched
+        && t.insns_admitted
+        && t.rounds >= MIN_INTERLEAVED_ROUNDS
+        && t.median_insn_ratio > 0.0
+        && t.median_cycle_ratio > 0.0
+        && t.relative_mad <= DEFAULT_MAX_MAD
+}
+
+pub fn prepared_key(id: String, key: Option[SweepInputs], phase: String) -> Option[String] {
+    let inputs = key?
+    if !revision(inputs.kit_sha)
+        || !revision(inputs.peer_sha)
+        || !model.measurement.digest(Some(clone(inputs.workload_source_sha))) {
+        return None
+    }
+    Some(model.identity.fingerprint(
+        "prepared-v1",
+        [
+            clone(id),
+            clone(phase),
+            clone(inputs.kit_sha),
+            clone(inputs.workload_source_sha),
+            clone(inputs.peer_sha),
+        ],
+    ))
+}
+
+// One generation per workload and build mode on a builder. Never cache a timing,
+// profile or sample directory. Take a private copy before releasing the build lock.
+// Check the manifest on every hit, including the dry-run oracle and instruction
+// screen. A failed/interrupted preparation cannot become a published generation.
+pub const BUILD_CACHE: String =
+    #|set -o pipefail
+    #|pool="$HOME/.cache/hirsel-scratch/mine-prepared-v1"
+    #|mkdir -p "$pool"
+    #|slot="$pool/$slot_id"
+    #|exec 8>"$slot.lock"
+    #|flock -w 60 8
+    #|inventory() {
+    #|  (cd "$1" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0r sha256sum)
+    #|}
+    #|if test -f "$slot/key" && test "$(cat "$slot/key")" = "$identity" &&
+    #|   test -s "$slot/files" && inventory "$slot/tree" | cmp -s - "$slot/files"; then
+    #|  cp -a --reflink=auto "$slot/tree/." "$d/"
+    #|else
+    #|  __PREPARE__
+    #|  next="$slot.next"
+    #|  rm -rf -- "$next"
+    #|  mkdir -p "$next/tree"
+    #|  (cd "$d" && cp -a --parents --reflink=auto __OUTPUTS__ "$next/tree/")
+    #|  inventory "$next/tree" > "$next/files"
+    #|  test -s "$next/files"
+    #|  printf '%s\n' "$identity" > "$next/key"
+    #|  rm -rf -- "$slot"
+    #|  mv -T "$next" "$slot"
+    #|fi
+    #|sha256sum "$slot/files" | cut -d' ' -f1 > "$d/$screen"
+    #|exec 8>&-
+
+pub fn prepared_build(
+    id: String,
+    inputs: Option[SweepInputs],
+    phase: String,
+    body: String,
+) -> String {
+    let outputs = match phase {
+        "portable" => "work/runs",
+        "classic" => "plain base",
+        "evidence" => "marked evidence.json",
+        _ => return clone(body),
+    }
+    let Some(key) = prepared_key(id, inputs, "\(phase) \(body)") else {
+        return clone(body)
+    }
+    let slot = model.identity.fingerprint("prepared-slot", [clone(id), clone(phase)])
+    let mut template = ""
+    string.push_replaced(mut template, BUILD_CACHE, "__OUTPUTS__", outputs)
+    let mut out = "slot_id=\(slot)\nidentity=\(key)\nscreen=screen-\(phase)\n"
+    string.push_replaced(mut out, template, "__PREPARE__", body)
+    string.push(mut out, "\n")
+    take out
+}
+
+/// Bind the shard's reusable result to the deterministic evidence on disk.
+/// Never use a wall time, a noisy cycle count, or a revision change as proof
+/// that two executables perform the same work.
+pub fn screen_signature(row: MineReceipt) -> Option[String] {
+    let inputs = row.inputs?
+    let mut parts: List[String] = [clone(row.id), model.measurement.json(inputs)]
+    if !model.places.product(model.places.suite_of(row.id)) {
+        let own = row.candidate?
+        let peer = row.reference?
+        if model.mine.pair_gate(own, peer) != model.mine.DigestMatched {
+            return None
+        }
+        for arm in [clone(own), clone(peer)] {
+            let count = arm.instructions_median?
+            if count == 0 {
+                return None
+            }
+            list.push(mut parts, "\(count)")
+            list.push(mut parts, clone(arm.source_sha))
+            list.push(mut parts, receipt_digest(arm)?)
+        }
+        // The compiler is itself the immutable kit. Its output is the measured
+        // build, not a prebuilt workload image.
+        let mut compiled = row.id == "compiler"
+        for note in row.diagnostics {
+            if let Some(hash) = string.strip_prefix(note, "MINE_SCREEN ") {
+                if model.measurement.digest(Some(string.from(hash))) {
+                    compiled = true
+                    list.push(mut parts, string.from(hash))
+                }
+            }
+            if string.starts_with(note, "MINE_INSTRUCTIONS ") {
+                list.push(mut parts, clone(note))
+            }
+        }
+        if !compiled {
+            return None
+        }
+    }
+    Some(model.identity.fingerprint("native-abba-pair-peak-v1", parts))
 }

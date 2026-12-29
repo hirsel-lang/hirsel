@@ -3,6 +3,10 @@
 
 const PICK_BOX: String = "pick-box"
 
+const WINDOW_UNAVAILABLE: String = "no timing window: "
+
+const PORTABLE_PAIR_PEAK: String = "PORTABLE_PAIR_PEAK_V1\n"
+
 // Below the working directory that the profile gives.
 const PICK_BOX_SCRIPT: String = "tools/pick-box"
 
@@ -18,9 +22,88 @@ fn window_env(env: RuntimeEnv, j: MineJob) -> RuntimeEnv {
     take scoped_env
 }
 
-// A draining reservation is not permission to time. Never renew a lease in a retry loop.
+// Take two live snapshots. ps %cpu is a lifetime average and can miss a newly started
+// job. Count process deltas instead, including processes born during this interval.
+// Read loadavg in the shell itself so only the reader may be runnable. A CPU's SMT
+// sibling matters even when it is outside this user's allowed cpuset.
+pub const QUIET_PROBE: String =
+    #|set -eu
+    #|export LC_ALL=C
+    #|if grep -qw hypervisor /proc/cpuinfo; then exit 1; fi
+    #|allowed=$(taskset -c "$pin" awk '/^Cpus_allowed_list:/{print $2}' /proc/self/status)
+    #|read -r siblings <"/sys/devices/system/cpu/cpu$cpu/topology/thread_siblings_list"
+    #|hz=$(getconf CLK_TCK)
+    #|snapshot() {
+    #|  awk 'BEGIN {
+    #|    for (i=1; i<ARGC; i++) {
+    #|      file=ARGV[i]
+    #|      if ((getline line <file) > 0) {
+    #|        sub(/^.*\) /,"",line); split(line,f)
+    #|        print file,f[20],f[12]+f[13]
+    #|      }
+    #|      close(file)
+    #|    }
+    #|    exit
+    #|  }' /proc/[0-9]*/stat
+    #|  awk '/^cpu/ { print $1,0,$2+$3+$4+$7+$8+$9 }' /proc/stat
+    #|  awk '{print "uptime",0,$1}' /proc/uptime
+    #|}
+    #|before=$(snapshot)
+    #|sleep 0.5
+    #|after=$(snapshot)
+    #|read -r load _ _ running _ < /proc/loadavg
+    #|printf '%s\n%s\n' "$before" "$after" | awk -v hz="$hz" -v pin="$allowed" -v s="$siblings" -v loadone="$load" -v r="$running" '
+    #|  BEGIN {
+    #|    n=split(s,ranges,",")
+    #|    for (i=1; i<=n; i++) {
+    #|      m=split(ranges[i],a,"-")
+    #|      for (c=a[1]+0; c<=(m==2?a[2]:a[1]); c++) sibling["cpu" c]=1
+    #|    }
+    #|  }
+    #|  $1=="uptime" { if (!start) start=$3; else elapsed=$3-start; next }
+    #|  !start { first[$1,$2]=$3; next }
+    #|  { delta[$1]=$3-first[$1,$2] }
+    #|  END {
+    #|    if (elapsed<=0 || hz<=0 || !("cpu" in delta) || loadone !~ /^[0-9]+[.][0-9]+$/ || r !~ /^[0-9]+\/[0-9]+$/) exit 1
+    #|    ticks=elapsed*hz
+    #|    for (p in delta) if (p ~ /^\/proc/ && delta[p]*4>=ticks) hogs++
+    #|    for (c in sibling) {
+    #|      if (!(c in delta)) exit 1
+    #|      if (delta[c]>peak) peak=delta[c]
+    #|    }
+    #|    printf "%.0f %.0f %d %d %.0f %s\n",delta["cpu"]*1000/ticks,loadone*1000,r+0,hogs,peak*1000/ticks,pin
+    #|  }'
+
+pub fn quiet_window(raw: String, pin: String, cpu: u64, multi: bool) -> bool {
+    let fields = split_mine(string.trim(raw), " ")
+    if list.len(fields) != 6 || !mine.pcore.verified_affinity(pin, fields[5], cpu, multi) {
+        return false
+    }
+    let mut readings: List[u64] = []
+    for i in 0u64 .. 5u64 {
+        let Ok(value) = int.parse_uint(fields[i], 10) else {
+            return false
+        }
+        list.push(mut readings, value)
+    }
+    readings[0] <= MAX_OTHERS_MILLI
+        && readings[1] <= 4000
+        && readings[2] == 1
+        && readings[3] == 0
+        && readings[4] < 100
+}
+
+pub fn window_delays_s() -> List[u64] {
+    [0, 1, 2, 4, 8]
+}
+
+// Wait outside a lease. A draining reservation is not permission to time, and
+// retries never extend a lease. Both the probe and the eventual command check ownership.
 fn open_window(env: RuntimeEnv, j: MineJob) -> Result[(), String] waits {
-    check_open(env, j.box)?
+    if !mine.pcore.native_host(j.box) {
+        return Error("native timing requires a physical bazelbox")
+    }
+    wait_quiet(env, j)?
     if j.timing_box {
         if list.len(reserved_now(env)?) >= 2 {
             return Error("the pool already has two reservations")
@@ -33,21 +116,29 @@ fn open_window(env: RuntimeEnv, j: MineJob) -> Result[(), String] waits {
             String,
         ] = [PICK_BOX_SCRIPT, "--drain-reserve", clone(j.box), "\(minutes)", window_owner(j)]
         let ran = spawn_bounded(env, PICK_BOX, args, "", 60, 65536) ?=> |e| fail_text(e)
-        let Exited(0) = ran.termination else {
-            return Error("pick-box refused or is still draining \(j.box)")
-        }
-        if holder_of(env, j.box)? != Some(window_owner(j)) {
-            return Error("lost timing reservation on \(j.box)")
+        match ran.termination {
+            Exited(0) => (),
+            Exited(..) | Signalled(..) => return Error("pick-box refused \(j.box)"),
         }
     }
-    let raw = on_box(window_env(env, j), j.box, INSTANT_LOAD_PROBE, 10) ?=> |e| fail_text(e)
-    let Some((load, _)) = parse_load(raw) else {
-        return Error("no load reading for \(j.box)")
+    check_open(window_env(env, j), j.box)
+}
+
+fn wait_quiet(env: RuntimeEnv, j: MineJob) -> Result[(), String] waits {
+    let multi = j.timing_box || model.places.product(model.places.suite_of(j.id))
+    let cmd = "cpu=\(j.cpu)\npin=\(kit_word(j.pin))\n\(QUIET_PROBE)"
+    let mut last = ""
+    for delay in window_delays_s() {
+        if delay > 0 {
+            std.clock.sleep_ns(env.c, delay * 1000000000u64)
+        }
+        let raw = on_box(env, j.box, cmd, 8) ?=> |e| fail_text(e)
+        if quiet_window(raw, j.pin, j.cpu, multi) {
+            return check_open(env, j.box)
+        }
+        last = string.from(string.trim(raw))
     }
-    if load > MAX_OTHERS_MILLI {
-        return Error("busy before timing on \(j.box): \(load) milli-CPUs")
-    }
-    Ok(())
+    Error("quiet window exhausted on \(j.box) (busy, load1, runnable, hogs, SMT, CPUs): \(last)")
 }
 
 fn holder_of(env: RuntimeEnv, box: String) -> Result[Option[String], String] waits {
@@ -93,10 +184,19 @@ pub fn awaited_boxes(
     out
 }
 
-/// Whether a saved receipt is worth another run on a timing box: its cycles were withheld for load.
-fn worth_a_quiet_run(row: MineReceipt) -> bool {
+const PARTIAL_LOAD: String = "LoadContaminated subrows withheld, queued for clean remeasurement"
+
+/// A clean subrow may still have a contaminated neighbour. Keep its independent
+/// measurement, but never let it turn this workload into a full cache hit.
+pub fn worth_a_quiet_run(row: MineReceipt) -> bool {
     match row.timing {
-        Some(t) => t.cycles_qualification == LoadContaminated,
+        Some(
+            t,
+        ) => t.cycles_qualification == LoadContaminated
+            || t.others_milli > MAX_OTHERS_MILLI
+            || t.cycles_qualification == NoisyMadExceeded
+            || t.cycles_qualification == SignVarying
+            || list.contains(row.diagnostics, PARTIAL_LOAD),
         None => false,
     }
 }
@@ -134,4 +234,19 @@ fn release_on_stop(take env: RuntimeEnv, take prefix: String) waits {
     let signal = core.host.next_stop(mut stops)
     let _ = release_sweep(env, prefix)
     core.host.end_by(take stops, signal)
+}
+
+/// Live classic runs emit the outside CPU for every AB or BA pair. A complete
+/// round may never be hidden by averaging it with quieter rounds.
+pub fn pair_load_peak(text: String, rounds: u64) -> Result[u64, String] {
+    let values = split_mine(string.trim(text), "\n")
+    if rounds == 0 || list.len(values) != rounds {
+        return Error("missing per-pair CPU observations")
+    }
+    let mut peak = 0u64
+    for v in values {
+        let milli = int.parse_uint(v, 10) ?=> |_| "invalid pair CPU observation"
+        peak = order.max(peak, milli)
+    }
+    Ok(peak)
 }
