@@ -112,10 +112,18 @@ callback runs. `map` cannot collect views. `try_map` stops at the first
 callback. Scoped callbacks cannot wait. Use a `for` loop for waiting
 calls.
 
+`list.filter_map(mut out, xs, f)` calls `f` once per input in order and
+appends the values inside `Some`, skipping `None`. It keeps the prefix of
+`out` and needs no list of selected inputs. It reserves room for
+`len(xs)` additional results before the first call, even if few results
+will be kept. A refused reservation leaves `out` unchanged. The callback
+can itself allocate or fail, and earlier results stay appended if it fails.
+
 Core's `list.append` copies plain elements. `list.append_owned(mut xs, take ys)` moves any
 elements, such as strings, to the end of `xs` in order, and grows `xs` at most once.
 
-`list.retain` keeps matching elements in order without allocating. It cleans
+`list.retain` tests each element once in order and keeps matches without
+allocating. It leaves the prefix before the first rejection in place and cleans
 removed elements after the last predicate call. A failing predicate leaves
 every original element in the list exactly once, in unspecified order. The
 predicate cannot capture the list.
@@ -132,7 +140,7 @@ read it serves, for example for the children of a heap node before descending.
 
 `list.any` stops at the first match and returns `false` for an empty list.
 `list.all` stops at the first nonmatch and returns `true` for an empty list.
-All seven helpers accept non-plain elements and pass them to callbacks by view.
+These helpers accept non-plain elements and pass them to callbacks by view.
 
 A fixed-size plain array can use the same search routines without copying its
 storage. The list view borrows the array for the duration of the search.

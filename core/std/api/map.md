@@ -13,6 +13,26 @@ key, or replaces a present key's value without allocating or moving its key. See
 `map.is_empty` checks for live entries. `map.clear` drops all entries and
 releases the backing allocation.
 
+## Updating in one lookup
+
+When recording a generation only for keys already in a map, use the result
+of `update` as the membership test. The callback runs once on a hit. A miss
+leaves the map alone. The key is borrowed in either case.
+
+```hirsel
+fn record(mut pending: Map[u32, u64], id: u32, stamp: u64) -> bool {
+    option.is_some(map.update(mut pending, id, scoped fn(mut value: u64) {
+        value = stamp
+    }))
+}
+```
+
+For a tally, `map.update_or_insert` takes an owned key and initial value,
+then calls the callback on either the stored or newly inserted value.
+If the caller needs to recover a refused input, `map.get_or_insert` copies a
+plain value on a hit and tries to reserve one entry only on a miss. A refused
+reservation returns `Error((capacity, (key, value)))` with the map unchanged.
+
 ## Index sets
 
 `map.index_set(source)` creates an empty set that borrows a list of keys.
