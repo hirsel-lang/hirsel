@@ -638,7 +638,10 @@ fn advance_recovery[G: send, H: shareable + inert + send](
         return Ok(())
     }
     let mut state = box.unbox(take active)
-    close_group(mut hd)?
+    if let Error(take problem) = close_group(mut hd) {
+        hd.recovery = Some(box.new(take state))
+        return Error(take problem)
+    }
     let ran = recovery_turn(mut hd, mut state)
     hd.recovery = Some(box.new(take state))
     take ran
@@ -706,13 +709,33 @@ fn transfer_parked_claims[G: send, H: shareable + inert + send](
     }
     let mut state = box.unbox(take boxed)
     let held = replace(mut state.parked, list.new())
-    for take pending in take held {
-        let ParkedRecovery(run: take prior, served: take served) = take pending
+    let mut pending = take held
+    while let Some(take pending_entry) = list.pop(mut pending) {
+        let ParkedRecovery(run: take prior, served: take served) = take pending_entry
         let _ = store.cancel_parked(mut hd.db, take served)
         let mut run = take prior
         let waiting = replace(mut run.waiters, list.new())
-        run.waiters = live_claim_waiters(mut hd, take waiting)?
-        restart_claim(mut hd, mut state, take run)?
+        let take live = match live_claim_waiters(mut hd, take waiting) {
+            Ok(take live) => take live,
+            Error(take problem) => {
+                enqueue_recovery(mut state.queue, run.claim)
+                while let Some(take leftover) = list.pop(mut pending) {
+                    list.push(mut state.parked, take leftover)
+                }
+                hd.recovery = Some(box.new(take state))
+                return Error(take problem)
+            },
+        }
+        run.waiters = take live
+        let claim = clone(run.claim)
+        if let Error(take problem) = restart_claim(mut hd, mut state, take run) {
+            enqueue_recovery(mut state.queue, claim)
+            while let Some(take leftover) = list.pop(mut pending) {
+                list.push(mut state.parked, take leftover)
+            }
+            hd.recovery = Some(box.new(take state))
+            return Error(take problem)
+        }
     }
     hd.recovery = Some(box.new(take state))
     Ok(())
@@ -769,21 +792,44 @@ fn resume_recovery[G: send, H: shareable + inert + send](
         run: take run,
         served: take parked_call,
     ) = list.swap_remove(mut state.parked, index)
-    close_group(mut hd)?
+    if let Error(take problem) = close_group(mut hd) {
+        list.push(mut state.parked, ParkedRecovery(run: take run, served: take parked_call))
+        hd.recovery = Some(box.new(take state))
+        return Error(take problem)
+    }
     let ran: Result[(), store.Error] = if timed_out {
         let now = host.mono_ns(store.claim_clock(hd.db))
         let mut current = take run
         let waiting = replace(mut current.waiters, list.new())
-        current.waiters = live_claim_waiters(mut hd, take waiting)?
+        let take live = match live_claim_waiters(mut hd, take waiting) {
+            Ok(take live) => take live,
+            Error(take problem) => {
+                let _ = store.cancel_parked(mut hd.db, take parked_call)
+                enqueue_recovery(mut state.queue, current.claim)
+                hd.recovery = Some(box.new(take state))
+                return Error(take problem)
+            },
+        }
+        current.waiters = take live
         if list.len(current.waiters) != 0 && now < current.attempt_deadline {
             list.push(mut state.parked, ParkedRecovery(run: take current, served: take parked_call))
         } else {
             let _ = store.cancel_parked(mut hd.db, take parked_call)
-            restart_claim(mut hd, mut state, take current)?
+            let claim = clone(current.claim)
+            if let Error(take problem) = restart_claim(mut hd, mut state, take current) {
+                enqueue_recovery(mut state.queue, claim)
+                hd.recovery = Some(box.new(take state))
+                return Error(take problem)
+            }
         }
         Ok(())
     } else {
-        reserve_event_turn(mut hd, run.entry)?
+        if let Error(take problem) = reserve_event_turn(mut hd, run.entry) {
+            let _ = store.cancel_parked(mut hd.db, take parked_call)
+            enqueue_recovery(mut state.queue, run.claim)
+            hd.recovery = Some(box.new(take state))
+            return Error(take problem)
+        }
         let decision: Effect = match registered_entry(hd.r, run.entry) {
             Some(Checked(Transact(_, _, _, go))) => {
                 let handles = arc.share(hd.h)
@@ -824,7 +870,10 @@ fn resume_recovery[G: send, H: shareable + inert + send](
                     )
                         | runner.WriterOwned(runner.Participating(..) | runner.Emitting(..)),
                 ) => {
+                let claim = clone(run.claim)
                 let _ = store.cancel_parked(mut hd.db, take parked_call)
+                enqueue_recovery(mut state.queue, claim)
+                hd.recovery = Some(box.new(take state))
                 return Error(Missing("parked keyed entry"))
             },
         }
