@@ -1,0 +1,250 @@
+fn perf_ctl(d: Dir, dir: Option[String], command: String) -> Result[(), String] waits {
+    let Some(at) = dir else {
+        return Ok(())
+    }
+    let mut ctl = std.file.open(d, "\(at)/perf.ctl", Write) ?=> |_| "cannot open perf.ctl"
+    std.file.write_all(mut ctl, string.as_bytes(command)) ?=> |_| "cannot write perf.ctl"
+    std.file.close(take ctl) ?=> |_| "cannot close perf.ctl"
+    let mut ack = std.file.open(d, "\(at)/perf.ack", Read) ?=> |_| "cannot open perf.ack"
+    let mut got: Bytes = list.with_capacity(5)
+    while list.len(got) < 5 limit 5 {
+        let n = std.file.read_into(mut ack, mut got) ?=> |_| "cannot read perf.ack"
+        if n == 0 {
+            return Error("perf.ack closed")
+        }
+    }
+    std.file.close(take ack) ?=> |_| "cannot close perf.ack"
+    if got != b"ack\n\x00" {
+        return Error("perf did not acknowledge")
+    }
+    Ok(())
+}
+
+fn counted(d: Dir, argv: Args, at: u64) -> Option[String] waits {
+    let Some(dir) = args.get(argv, at) else {
+        return None
+    }
+    if result.is_ok(std.dir.stat(d, "\(dir)/perf.ctl")) {
+        Some(clone(dir))
+    } else {
+        None
+    }
+}
+
+fn word_at(argv: Args, at: u64) -> String {
+    match args.get(argv, at) {
+        Some(text) => clone(text),
+        None => "",
+    }
+}
+
+const COUNT: u64 = 256
+
+fn frames(data: Bytes) -> Result[List[Bytes], String] {
+    let mut rows: List[Bytes] = list.with_capacity(COUNT)
+    let mut at = 0u64
+    while at < list.len(data) {
+        if list.len(data) - at < 4 {
+            return Error("short frame header")
+        }
+        let size: u32 = list.word_le(data, at)
+        at += 4
+        let end = at + int.widen(size)
+        if end > list.len(data) {
+            return Error("short frame body")
+        }
+        list.push(mut rows, clone(list.slice(data, at, end)))
+        at = end
+    }
+    Ok(take rows)
+}
+
+fn load(d: Dir, path: String) -> Result[List[Bytes], String] waits {
+    let mut data: Bytes = []
+    std.file.read(d, mut data, path) ?=> |_| "cannot read \(path)"
+    let rows = frames(data)?
+    if list.len(rows) != COUNT {
+        return Error("wrong frame count in \(path)")
+    }
+    Ok(take rows)
+}
+
+fn count(mut out: Bytes, n: u64) {
+    list.put_word_le(mut out, (int.truncate(n) : u32))
+}
+
+fn frame(mut out: Bytes, data: Bytes) {
+    count(mut out, list.len(data))
+    list.append(mut out, data)
+}
+
+fn scalars[T: integer](mut out: Bytes, xs: List[T]) {
+    count(mut out, list.len(xs))
+    for x in xs {
+        list.put_word_le(mut out, x)
+    }
+}
+
+fn fields(mut out: Bytes, m: telemetry.Batch) {
+    list.put_word_le(mut out, m.id)
+    list.put_word_le(mut out, m.delta)
+    scalars(mut out, m.samples)
+    scalars(mut out, m.offsets)
+    scalars(mut out, m.ticks)
+    frame(mut out, string.as_bytes(m.label))
+    frame(mut out, m.payload)
+    count(mut out, list.len(m.children))
+    for child in m.children {
+        fields(mut out, child)
+    }
+    count(mut out, list.len(m.entries))
+    for entry in m.entries {
+        frame(mut out, string.as_bytes(entry.key))
+        list.put_word_le(mut out, entry.value)
+    }
+}
+
+fn decode(data: Bytes) -> Result[telemetry.Batch, proto.Error] {
+    telemetry.batch_decode(data, 0, list.len(data), proto.defaults())
+}
+
+fn decode_all(inputs: List[Bytes], mut messages: List[telemetry.Batch]) -> Result[(), String] {
+    for data in inputs {
+        list.push(mut messages, decode(data) ?=> |_| "valid message rejected")
+    }
+    Ok(())
+}
+
+fn buffers(inputs: List[Bytes]) -> List[Bytes] {
+    let mut out: List[Bytes] = list.with_capacity(list.len(inputs))
+    for data in inputs {
+        list.push(mut out, list.with_capacity(list.len(data) + 8))
+    }
+    take out
+}
+
+fn encode_all(messages: List[telemetry.Batch], mut outputs: List[Bytes]) -> Result[(), String] {
+    for i in 0u64 .. list.len(messages) {
+        let n = telemetry.batch_size(messages[i])
+        if n > list.capacity(outputs[i]) {
+            return Error("encoding exceeds preallocated buffer")
+        }
+        telemetry.batch_encode(messages[i], mut outputs[i])
+        if n != list.len(outputs[i]) {
+            return Error("wrong encoded size")
+        }
+    }
+    Ok(())
+}
+
+fn reject_all(bad: List[Bytes], passes: u64, mut out: Bytes) {
+    for _ in 0u64 .. passes {
+        for data in bad {
+            list.push(
+                mut out,
+                if result.is_ok(decode(data)) {
+                    0
+                } else {
+                    1
+                },
+            )
+        }
+    }
+}
+
+fn oracle(d: Dir) -> Result[(), String] waits {
+    let canonical = load(d, "canonical.bin")?
+    let mut expected: Bytes = []
+    std.file.read(d, mut expected, "values.bin") ?=> |_| "cannot read field values"
+    for path in ["wire.bin", "canonical.bin"] {
+        let inputs = load(d, path)?
+        let mut messages: List[telemetry.Batch] = list.with_capacity(COUNT)
+        decode_all(inputs, mut messages)?
+        let mut values: Bytes = list.with_capacity(list.len(expected))
+        for m in messages {
+            fields(mut values, m)
+        }
+        if values != expected {
+            return Error("decoded fields differ for \(path)")
+        }
+        let mut outputs = buffers(canonical)
+        encode_all(messages, mut outputs)?
+        let mut encoded: Bytes = list.new()
+        for i in 0u64 .. COUNT {
+            if outputs[i] != canonical[i] {
+                return Error("canonical bytes differ for \(path) frame \(i)")
+            }
+            frame(mut encoded, outputs[i])
+        }
+        if path == "wire.bin" {
+            std.file.write(d, "hirsel.bin", encoded) ?=> |_| "write Hirsel output"
+        }
+    }
+    let bad = load(d, "malformed.bin")?
+    let mut verdicts: Bytes = list.with_capacity(COUNT)
+    reject_all(bad, 1, mut verdicts)
+    for v in verdicts {
+        if v != 1 {
+            return Error("accepted malformed input")
+        }
+    }
+    std.file.write(d, "hirsel-rejected.bin", verdicts) ?=> |_| "write rejection vector"
+    Ok(())
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let op = word_at(argv, 0)
+    if op == "verify" {
+        return oracle(d)
+    }
+    let dir = counted(d, argv, 1)
+    let mut answer: Bytes = list.new()
+    let mut units = COUNT
+    let mut ns = 0u64
+    let mut messages: List[telemetry.Batch] = list.with_capacity(COUNT)
+    if op == "decode" {
+        let inputs = load(d, "wire.bin")?
+        perf_ctl(d, dir, "enable\n")?
+        let begin = host.mono_ns(clock)
+        decode_all(inputs, mut messages)?
+        ns = host.mono_ns(clock) - begin
+        perf_ctl(d, dir, "disable\n")?
+        for m in messages {
+            fields(mut answer, m)
+        }
+    } else if op == "encode" {
+        let inputs = load(d, "canonical.bin")?
+        decode_all(inputs, mut messages)?
+        let mut outputs = buffers(inputs)
+        perf_ctl(d, dir, "enable\n")?
+        let begin = host.mono_ns(clock)
+        encode_all(messages, mut outputs)?
+        ns = host.mono_ns(clock) - begin
+        perf_ctl(d, dir, "disable\n")?
+        for data in outputs {
+            frame(mut answer, data)
+        }
+    } else if op == "reject" {
+        let inputs = load(d, "malformed.bin")?
+        units = COUNT * 128
+        list.reserve(mut answer, units)
+        perf_ctl(d, dir, "enable\n")?
+        let begin = host.mono_ns(clock)
+        reject_all(inputs, 128, mut answer)
+        ns = host.mono_ns(clock) - begin
+        perf_ctl(d, dir, "disable\n")?
+        for v in answer {
+            if v != 1 {
+                return Error("accepted malformed input")
+            }
+        }
+    } else {
+        return Error("unknown row")
+    }
+    let digest = std.sha256.hex(answer)
+    stdout.write(
+        out, "{\"op\":\"\(op)\",\"units\":\(units),\"digest\":\"\(digest)\",\"kernel_ns\":\(ns)}\n",
+    )
+        ?=> |_| "stdout"
+    Ok(())
+}
