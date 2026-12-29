@@ -837,7 +837,12 @@ Outcome: success.
   then exactly the new directory's name, and returns a `Dir` rooted at it. A Unix host gives
   it mode 0700. A prefix with
   which that name is not a valid path of one component (it holds a `/` or a NUL) gives
-  `Denied`. On an error it creates nothing and appends nothing. `host.remove_tree(d, name)` removes such a directory without
+  `Denied`. On an error it creates nothing and appends nothing. `host.remove_empty_dir(d, path)`
+  removes an empty directory beneath a writable `Dir`, returning `Ok(true)` when removed and
+  `Ok(false)` when it still holds entries (without touching them). A missing path gives
+  `NotFound`, a read-only `Dir` gives `Denied`, and a regular file or symbolic link fails
+  without unlinking it. Use `host.remove(d, p)` to delete a regular file, symbolic link, or
+  empty directory. `host.remove_tree(d, name)` removes such a directory without
   following symbolic links; on an error it may have removed part of the tree, and nothing
   removed is restored. `host.rename(d, from, to)` gives the regular file or symbolic link
   `from` the name `to`, both in the one `Dir` `d`, replacing an absent name, regular file or
@@ -906,7 +911,7 @@ Outcome: success.
   `host.path_bytes(p)` borrows the exact bytes. `host.path_text(p)` returns a borrowed
   text view only for valid UTF-8. A host that cannot encode a name without changing its
   bytes reports `Other(host.PATH_ENCODING)` (92, Darwin EILSEQ). A path conveys no directory rights and pins no inode.
-  Raw forms of open, stat, narrow, entries, remove, remove_tree, mkdir, rename, hard_link,
+  Raw forms of open, stat, narrow, entries, remove, remove_empty_dir, remove_tree, mkdir, rename, hard_link,
   set_times and sync_dir_at use the same host operations, tape arguments, rights and
   containment as their text forms. Only the text form of sync_dir_at also accepts `""`
   or `"."` for the grant root. Use `sync_dir` for that directory.

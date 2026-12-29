@@ -71,6 +71,7 @@ void hirsel_core_ready(uint64_t token);
    Read, ReadAt, Mkdtemp, Mkstemp and NextEntries can update operand.len; data and
    capacity never change. Capacity 0 borrows storage (even if len > 0).
    No row admits or grows/frees carrier storage. Null operand for no operand.
+   94 RemoveEmptyDir returns value 1 when removed and 0 when not empty.
    Call hirsel_core_host_stat for Stat and StatFile. */
 HirselCoreHostOutcome hirsel_core_host_op(HirselCoreContext *, uint8_t op, uint64_t handle, HirselCoreBuffer *operand, uint8_t mode, uint64_t site);
 /* Live only. 14 Rename and 214 RenameDir take two paths of one or more components.

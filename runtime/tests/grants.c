@@ -182,6 +182,24 @@ static void lowered_operations(HirselCoreContext *ctx, word rw, word ro) {
     HirselCoreBuffer sym = BUFFER("sym");
     assert(hirsel_core_host_dir_entry(ctx,93,rw,&sym,(void *)dest,0).error.tag == 2);
     assert(access("scope/to",F_OK) && errno == ENOENT && !unlink("scope/sym"));
+    assert(!mkdir("scope/ebox",0700));
+    put("scope/ebox/hold","lock");
+    HirselCoreBuffer ebox = BUFFER("ebox");
+    assert(io_err(hirsel_core_host_op(ctx,94,ro,&ebox,0,0).error, 2, 0));
+    assert(io_err(hirsel_core_host_op(ctx,94,rw,&from,0,0).error, 2, ENOTDIR));
+    holds("scope/from","cXYtents",8);
+    assert(!symlink("ebox","scope/esym"));
+    HirselCoreBuffer esym = BUFFER("esym");
+    assert(io_err(hirsel_core_host_op(ctx,94,rw,&esym,0,0).error, 2, ENOTDIR));
+    assert(!unlink("scope/esym"));
+    HirselCoreHostOutcome held = hirsel_core_host_op(ctx,94,rw,&ebox,0,0);
+    assert(!held.error.tag && held.value == 0);
+    holds("scope/ebox/hold","lock",4);
+    assert(!unlink("scope/ebox/hold"));
+    HirselCoreHostOutcome gone = hirsel_core_host_op(ctx,94,rw,&ebox,0,0);
+    assert(!gone.error.tag && gone.value == 1);
+    assert(access("scope/ebox",F_OK) && errno == ENOENT);
+    assert(io_err(hirsel_core_host_op(ctx,94,rw,&ebox,0,0).error, 1, ENOENT));
     for (size_t i=0;i<sizeof entry + sizeof at;i++) {
         bool second = i >= sizeof entry;
         byte op = second ? at[i - sizeof entry] : entry[i];

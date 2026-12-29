@@ -2996,6 +2996,51 @@
     leave
     finish rbx
 
+# dir_remove_empty_dir(dir, path) removes an empty directory in a writable Dir, returning
+# 1 when removed, 0 when it still holds entries, or a negative errno. Files and symlinks
+# return -ENOTDIR and are never unlinked.
+.section .text.dir_remove_empty_dir,"ax"
+    keep rbx
+    push rbp
+    mov rbp, rsp
+    sub rsp, 4352
+    mov r9, rdi
+    mov QWORD PTR [rbp-200], -1
+    mov rax, 0x100000000
+    and rax, r9
+    jnz .Lrmdir_denied
+    beneath_path .Lrmdir_denied, .Lrmdir_long
+    mov rbx, rsp
+    mov r8, rdx
+    parent_open 200, 208, .Lrmdir_done
+    mov edi, eax
+    mov rsi, [rbp-208]
+    mov edx, 0x200                   # AT_REMOVEDIR
+    mov eax, 263
+    syscall
+    test rax, rax
+    jz .Lrmdir_removed
+    cmp rax, -39                     # ENOTEMPTY
+    je .Lrmdir_not_empty
+    cmp rax, -17                     # EEXIST
+    je .Lrmdir_not_empty
+    jmp .Lrmdir_done
+.Lrmdir_removed:
+    mov eax, 1
+    jmp .Lrmdir_done
+.Lrmdir_not_empty:
+    xor eax, eax
+    jmp .Lrmdir_done
+.Lrmdir_long:
+    mov rax, -36
+    jmp .Lrmdir_done
+.Lrmdir_denied:
+    mov rax, -13
+.Lrmdir_done:
+    parent_close 200
+    leave
+    finish rbx
+
 # file_read_at(file, at, buf) appends one pread at offset at into buf's spare capacity and
 # leaves the cursor.
 .section .text.file_read_at,"ax"
