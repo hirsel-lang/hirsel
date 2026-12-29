@@ -68,8 +68,11 @@ A count beyond the range of `u64` raises `Overflow` during counting.
 A value the encoder refuses has the same `EncodeError` when counted.
 
 `encode_bounded(c, mut out, x, max) -> Result[(), BoundedEncodeError]`
-counts before writing. A value refusal returns `Unencodable(error)`. If the
-count exceeds `max` or the remaining capacity in `out`, it returns
+uses the number of bytes appended by a successful direct write within spare
+capacity. If the direct writer declines, the sink counts the full encoding
+while writing only the prefix that fits. A value refusal returns
+`Unencodable(error)`. If the count exceeds `max` or the remaining capacity
+in `out`, it returns
 `InsufficientSpace(required)` with the whole append length. Either refusal
 preserves the destination's bytes, length and capacity. On success it appends
 the ordinary encoding within the existing capacity. A zero-byte encoding

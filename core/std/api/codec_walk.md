@@ -13,7 +13,14 @@ store keeps (`codec.restore_schema` over the catalog's bytes) without the type t
 returns `Walked[E]`: `Malformed(codec.DecodeError)`, including `Invalid` at the tag of a removed
 variant and at a value nested more than 256 deep, or `Stopped(e)` when `visit` returned
 `Error(e)`. `skip_value` walks with no visitor. [Typed JSON](json.md)'s `write_walked`,
-`sim.trace` and `doc` fields are its callers.
+`sim.trace` and `doc` fields use the walker.
+
+For a complete list of fixed-width integers, `skip_value` advances over the
+payload in constant time. `walk` still reports each scalar in order, or one
+`Blob` for bytes. For a short list of integer words, the visitor can stop
+after any complete word before the walk reports `Truncated` at the first
+incomplete word. Boolean, character and floating-point lists retain their
+per-element validity checks.
 
 The walker compares encoded Map keys in place. It keeps the first eight key
 ranges inline. On the ninth key it builds a hash index of ranges and checks
