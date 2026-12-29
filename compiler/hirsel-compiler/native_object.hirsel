@@ -501,6 +501,7 @@ pub fn shell_target(
     target: member.Target,
     live: bool,
 ) -> Result[Bytes, String] {
+    sync_member_scope(mut s)
     if s.recording && c.test_entry {
         recording_test_signature(m, c)?
     }
@@ -1075,6 +1076,60 @@ pub fn worker_object(
     target: member.Target,
     grants: List[Grant],
 ) -> Result[Bytes, String] {
+    let inc = worker_object_impl(
+        m,
+        c,
+        recipe,
+        target,
+        grants,
+        false,
+        false,
+        default_member_abi(),
+        None,
+    )?
+    let IncrementalObject(object: take object, ..) = take inc
+    Ok(take object)
+}
+
+/// Incremental `worker_object` reusing cached compiled members from `prior`, keyed by
+/// `(target, x86_v3, omit_frames, member_abi)` and canonical body fingerprints.
+/// Returns the exact same object bytes as `worker_object` (with matching flags) alongside
+/// the updated `Members`, kept prior page indices, newly encoded pages, and reuse counts.
+pub fn worker_object_incremental(
+    m: source.syntax.Module,
+    c: check.Checked,
+    recipe: WorkerRecipe,
+    target: member.Target,
+    grants: List[Grant],
+    x86_v3: bool,
+    omit_frames: bool,
+    member_abi: Digest,
+    take prior: Members,
+) -> Result[IncrementalObject, String] {
+    worker_object_impl(
+        m,
+        c,
+        recipe,
+        target,
+        grants,
+        x86_v3,
+        omit_frames,
+        member_abi,
+        Some(take prior),
+    )
+}
+
+fn worker_object_impl(
+    m: source.syntax.Module,
+    c: check.Checked,
+    recipe: WorkerRecipe,
+    target: member.Target,
+    grants: List[Grant],
+    x86_v3: bool,
+    omit_frames: bool,
+    member_abi: Digest,
+    take prior: Option[Members],
+) -> Result[IncrementalObject, String] {
     if target != member.X86_64Linux {
         return Error("unsupported build worker target")
     }
@@ -1108,13 +1163,36 @@ pub fn worker_object(
     let room = check.grant_room(c)
     let args = grant_data(mut pool, grants, room, addressing(target))?
     let mut trace = walk()
-    let mut s = one_shot()
+    let incremental_mode = option.is_some(view prior)
+    let mut s = match take prior {
+        Some(take held) => incremental(code.describe(body_fingerprint), take held),
+        None => one_shot(),
+    }
     s.units_hooks = true
+    s.omit_frames = omit_frames
+    set_x86_v3(mut s, x86_v3)
+    set_member_abi(mut s, member_abi)
     let (
-        _,
+        take mut batch,
         take rows,
     ) = linked_members(mut s, m, c, Some((list.len(pool), target, true, false)), args, mut trace)?
     let mut members = direct_check.take_proved(take rows)
+    let (
+        take next_members,
+        take kept_pages,
+        take fresh_pages,
+        reused,
+        compiled,
+    ) = if incremental_mode {
+        let held = match replace(mut batch.next.prior, None) {
+            Some((_, take h)) => take h,
+            None => empty_members(),
+        }
+        let scope = member_scope_digest(x86_v3, batch.next.disabled, member_abi)
+        collect_incremental_members(batch.next, members, 1, scope, LAUNCHER_PAGE, take held)
+    } else {
+        (empty_members(), [], [], 0, 0)
+    }
     let mut slot = 0u64
     for i in 0u64 .. list.len(members) {
         let member.Function(id) = members[i].header.origin else {
@@ -1169,7 +1247,14 @@ pub fn worker_object(
     ir.put_bytes(mut object, link.image)
     let statics = static_records(c, link.members, target, ir.empty_list())
     ir.put_bytes(mut object, rodata(check.header_rows(c), statics, pool))
-    Ok(take object)
+    Ok(IncrementalObject(
+        object: take object,
+        members: take next_members,
+        kept_pages: take kept_pages,
+        fresh_pages: take fresh_pages,
+        reused: reused,
+        compiled: compiled,
+    ))
 }
 
 /// One ELF64 ET_REL entry object for standalone native layout. All member

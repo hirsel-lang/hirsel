@@ -2384,14 +2384,158 @@ fn source_mode(
     Ok(())
 }
 
+type MemberCacheArgs {
+    active: bool,
+    cache_in: u64,
+    cache_out: bool,
+    abi: Inline[u32, 8],
+    worker_release: bool,
+    worker_x86_v3: bool,
+    rest: List[String],
+}
+
+fn digest_from_hex(text: String) -> Option[Inline[u32, 8]] {
+    let raw = hex_digest(text)?
+    let mut out: Inline[u32, 8] = [0u32; 8]
+    for k in 0u64 .. 8 {
+        out[k] = ir.word_le(raw, 4 * k)
+    }
+    Some(out)
+}
+
+// Parses optional framed member-cache options at the front of `extra` for `standalone` and
+// `worker-object` one-shot invocations:
+//   --member-cache-in N       first N bytes of stdin hold `native.encode_member_cache_wire`
+//   --member-cache-out        stdout emits `native.encode_member_cache_output`
+//   --member-abi HEX64        explicit 32-byte compiler-pass / ABI digest (defaults to default_member_abi)
+// Plus optional `--release` / `--target-cpu x86-64-v3` on `worker-object`.
+fn strip_member_cache_args(
+    mode: String,
+    extra: List[String],
+) -> Result[MemberCacheArgs, (u8, String)] {
+    let mut active = false
+    let mut cache_in = 0u64
+    let mut seen_in = false
+    let mut cache_out = false
+    let mut abi = native.default_member_abi()
+    let mut seen_abi = false
+    let mut worker_release = false
+    let mut worker_x86_v3 = false
+    let mut i = 0u64
+    let n = list.len(extra)
+    while i < n {
+        let flag = view extra[i]
+        if flag == "--member-cache-out" {
+            if mode != "standalone" && mode != "worker-object" {
+                return Error((64, "--member-cache-out requires standalone or worker-object mode"))
+            }
+            if cache_out {
+                return Error((64, "repeated --member-cache-out"))
+            }
+            cache_out = true
+            active = true
+            i += 1
+            continue
+        }
+        if flag == "--member-cache-in" {
+            if mode != "standalone" && mode != "worker-object" {
+                return Error((64, "--member-cache-in requires standalone or worker-object mode"))
+            }
+            if seen_in || i + 1 >= n {
+                return Error((64, "expected a single --member-cache-in <bytes>"))
+            }
+            let Some(len) = parse_u64(extra[i + 1], native.MAX_MEMBER_CACHE_WIRE_BYTES) else {
+                return Error((64, "invalid --member-cache-in length"))
+            }
+            cache_in = len
+            seen_in = true
+            active = true
+            i += 2
+            continue
+        }
+        if flag == "--member-abi" {
+            if mode != "standalone" && mode != "worker-object" {
+                return Error((64, "--member-abi requires standalone or worker-object mode"))
+            }
+            if seen_abi || i + 1 >= n {
+                return Error((64, "expected a single --member-abi <64-hex>"))
+            }
+            let Some(d) = digest_from_hex(extra[i + 1]) else {
+                return Error((64, "--member-abi must be 64 hex digits"))
+            }
+            abi = d
+            seen_abi = true
+            active = true
+            i += 2
+            continue
+        }
+        if mode == "worker-object" && flag == "--release" {
+            worker_release = true
+            i += 1
+            continue
+        }
+        if mode == "worker-object" && flag == "--target-cpu" {
+            if worker_x86_v3 || i + 1 >= n || extra[i + 1] != "x86-64-v3" {
+                return Error((64, "expected a single --target-cpu x86-64-v3"))
+            }
+            worker_x86_v3 = true
+            i += 2
+            continue
+        }
+        break
+    }
+    Ok(MemberCacheArgs(
+        active: active,
+        cache_in: cache_in,
+        cache_out: cache_out,
+        abi: abi,
+        worker_release: worker_release,
+        worker_x86_v3: worker_x86_v3,
+        rest: ir.dup(ir.slice_list(extra, i, n)),
+    ))
+}
+
+fn remap_kept_pages(kept: List[u64], source_indices: List[u64]) -> List[u64] {
+    let mut out: List[u64] = list.with_capacity(list.len(kept))
+    for k in kept {
+        if k < list.len(source_indices) {
+            ir.push(mut out, source_indices[k])
+        }
+    }
+    take out
+}
+
+const STANDALONE_CACHE_PAGE_LIMIT: u64 = 67108864
+
 /// Answers one request with a session that nothing uses again, so its functions compile side by side.
 pub fn compile_once(
     mode: String,
     extra: List[String],
     take raw: Bytes,
 ) -> Result[Bytes, (u8, String)] {
+    let cache_args = strip_member_cache_args(mode, extra)?
+    if cache_args.cache_in > list.len(raw) {
+        return Error((64, "--member-cache-in length exceeds stdin payload"))
+    }
+    let (take prior_members, take source_indices, take payload) = if cache_args.active {
+        let cache_raw = ir.dup(ir.slice_list(raw, 0, cache_args.cache_in))
+        let rest_raw = ir.dup(ir.slice_list(raw, cache_args.cache_in, list.len(raw)))
+        let (
+            take members,
+            take indices,
+        ) = native.decode_member_cache_wire(cache_raw, cache_args.abi)
+        (take members, take indices, take rest_raw)
+    } else {
+        (native.empty_members(), [], take raw)
+    }
     let mut next = check.source_reads(false)
-    let mut req = source_request(check.source_reads(false), mut next, mode, extra, take raw)?
+    let mut req = source_request(
+        check.source_reads(false),
+        mut next,
+        mode,
+        cache_args.rest,
+        take payload,
+    )?
     if !list.is_empty(req.evidence_defs) {
         return Error((64, "--evidence-def requires a resident standalone session"))
     }
@@ -2410,6 +2554,79 @@ pub fn compile_once(
             "outside-wall ok: ",
             ir.int_text(list.len(c.signatures)),
             " bodies\n",
+        )))
+    }
+    if mode == "worker-object"
+        && (cache_args.active || cache_args.worker_release || cache_args.worker_x86_v3) {
+        let entry = if list.len(req.units) == 1 && string.byte_len(req.units[0].name) == 0 {
+            "//main"
+        } else {
+            "/main/main"
+        }
+        let recipe = native.WorkerRecipe(
+            entry: entry,
+            discovery: "worker_startup_image",
+            start: native.WorkerArgs,
+        )
+        let inc = match native.worker_object_incremental(
+            req.module,
+            c,
+            recipe,
+            member.X86_64Linux,
+            [],
+            cache_args.worker_x86_v3,
+            cache_args.worker_release,
+            cache_args.abi,
+            take prior_members,
+        ) {
+            Ok(take built) => take built,
+            Error(why) => return Error((70, placed_in(req, why))),
+        }
+        let native.IncrementalObject(
+            object: take obj,
+            kept_pages: take raw_kept,
+            fresh_pages: take fresh_pages,
+            reused: reused,
+            compiled: compiled,
+            ..,
+        ) = take inc
+        if !cache_args.cache_out {
+            return Ok(take obj)
+        }
+        let kept = remap_kept_pages(raw_kept, source_indices)
+        return Ok(native
+            .encode_member_cache_output(native.FramedCompileOutput(
+            output: take obj,
+            reused: reused,
+            compiled: compiled,
+            kept_pages: take kept,
+            fresh_pages: take fresh_pages,
+        )))
+    }
+    if mode == "standalone" && cache_args.active {
+        let mut code = native.incremental(
+            code.describe(native.body_fingerprint),
+            take prior_members,
+        )
+        code.backing = native.DiskStored
+        code.omit_frames = req.release
+        native.set_x86_v3(mut code, req.x86_v3)
+        native.set_member_abi(mut code, cache_args.abi)
+        let image = emit_source(mut code, mode, c, req)?
+        if !cache_args.cache_out {
+            return Ok(take image)
+        }
+        let reused = code.inputs.reused
+        let compiled = int.saturating_sub(map.len(code.inputs.slots), reused)
+        let kept = remap_kept_pages(native.kept_pages(code), source_indices)
+        let fresh_pages = native.checkpoint_pages(code, STANDALONE_CACHE_PAGE_LIMIT)
+        return Ok(native
+            .encode_member_cache_output(native.FramedCompileOutput(
+            output: take image,
+            reused: reused,
+            compiled: compiled,
+            kept_pages: take kept,
+            fresh_pages: take fresh_pages,
         )))
     }
     let mut code = native.one_shot()

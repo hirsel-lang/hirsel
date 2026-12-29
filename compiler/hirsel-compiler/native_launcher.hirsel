@@ -79,7 +79,12 @@ pub fn launcher_program(
 // The bodies that launchers of one compiler and target leave for the next.
 type LauncherBodies {
     fingerprint: Fingerprint,
+    scope: MemberScope,
     pages: Members,
+    kept_pages: List[u64],
+    fresh_pages: List[Bytes],
+    reused: u64,
+    compiled: u64,
 }
 
 // A page of them is at most this long.
@@ -100,19 +105,76 @@ pub fn launcher_program_from(
     for take page in pages {
         let _ = merge_member_page(mut held, take page, true)
     }
+    let inc = launcher_program_incremental(
+        given,
+        take text,
+        take ends,
+        triple,
+        identity,
+        default_member_abi(),
+        take held,
+    )?
+    let IncrementalObject(
+        object: take object,
+        members: Members(pages: take left, ..),
+        ..,
+    ) = take inc
+    Ok((take object, take left))
+}
+
+/// Incremental `launcher_program` taking an indexed `Members` cache and explicit compiler-pass /
+/// ABI digest, returning the laid-out object alongside the updated `Members`, kept prior page
+/// indices, newly encoded pages, and reused/compiled body counts.
+/// Output bytes are guaranteed identical to `launcher_program` regardless of `prior` contents.
+pub fn launcher_program_incremental(
+    given: List[String],
+    take text: Bytes,
+    take ends: List[u64],
+    triple: String,
+    identity: String,
+    member_abi: Digest,
+    take prior: Members,
+) -> Result[IncrementalObject, String] {
+    let scope = MemberScope(x86_v3: false, disabled: 0, abi: member_abi)
     let mut kept = Some(LauncherBodies(
-        fingerprint: code.describe(launcher_body_digest),
-        pages: take held,
+        fingerprint: code.describe(body_fingerprint),
+        scope: scope,
+        pages: take prior,
+        kept_pages: [],
+        fresh_pages: [],
+        reused: 0,
+        compiled: 0,
     ))
     let (
         take object,
         _,
     ) = build_launcher(given, take text, take ends, triple, identity, false, mut kept)?
-    let left = match take kept {
-        Some(LauncherBodies(pages: Members(pages: take left, ..), ..)) => left,
-        None => [],
+    let (take members, take kept_pages, take fresh_pages, reused, compiled) = match take kept {
+        Some(
+            LauncherBodies(
+                pages: take members,
+                kept_pages: take kept_pages,
+                fresh_pages: take fresh_pages,
+                reused: reused,
+                compiled: compiled,
+                ..,
+            ),
+        ) => (take members, take kept_pages, take fresh_pages, reused, compiled),
+        None => (empty_members(), [], [], 0, 0),
     }
-    Ok((take object, take left))
+    Ok(IncrementalObject(
+        object: take object,
+        members: take members,
+        kept_pages: take kept_pages,
+        fresh_pages: take fresh_pages,
+        reused: reused,
+        compiled: compiled,
+    ))
+}
+
+/// Canonical, exhaustive `ir.Body` fingerprint for incremental native member caching.
+pub fn body_fingerprint(body: ir.Body, target: u8) -> Option[Inline[u32, 8]] {
+    launcher_body_digest(body, target)
 }
 
 // What a body's bytes say of it, each row in as many words as the longest of its kind. A field that
@@ -416,72 +478,6 @@ pub fn unframed_pages(data: Bytes) -> Option[List[Bytes]] {
         at += size
     }
     Some(take pages)
-}
-
-// What to keep of `batch`, whose bodies are the members from `first` on: the pages it still uses
-// and new ones with the bodies it compiled. A set grown too long is written again.
-fn launcher_bodies(
-    batch: Inputs,
-    members: List[member.Member],
-    first: u64,
-    take held: Members,
-) -> Members {
-    let mut used: List[bool] = []
-    list.fill(mut used, list.len(held.pages), false)
-    let mut fresh: List[CheckpointJob] = []
-    let mut every: List[CheckpointJob] = []
-    let mut seen: Map[Digest, bool] = map.new()
-    for (id, slot) in batch.index {
-        let Some((digest, callees)) = map.get(batch.slots, id) else {
-            continue
-        }
-        let at = first + slot
-        if members[at].header.origin != member.Function(id) {
-            return empty_members()
-        }
-        let key = row_key(digest, members[at])
-        if map.contains(seen, key) {
-            continue
-        }
-        map.insert(mut seen, key, true)
-        let job = CheckpointJob(
-            id: id,
-            slot: at,
-            fingerprint: key,
-            callees: clone(callees),
-            row: [],
-        )
-        if let Some(loc) = map.get(held.index, key) {
-            used[int.widen(loc.page)] = true
-        } else {
-            list.push(mut fresh, clone(job))
-        }
-        list.push(mut every, take job)
-    }
-    let Members(pages: take old, ..) = take held
-    let mut next = empty_members()
-    let mut live = 0u64
-    for page in used {
-        if page {
-            live += 1
-        }
-    }
-    let mut added = member_pages(members, fresh, LAUNCHER_PAGE)
-    if live + list.len(added) > PROGRAM_PAGES {
-        added = member_pages(members, every, LAUNCHER_PAGE)
-    } else {
-        let mut i = 0u64
-        for take page in old {
-            if used[i] {
-                list.push(mut next.pages, take page)
-            }
-            i += 1
-        }
-    }
-    for take page in added {
-        list.push(mut next.pages, take page)
-    }
-    take next
 }
 
 /// The same object, and what names its code.
@@ -802,9 +798,9 @@ fn linked_launcher(
     )
     let keeps = option.is_some(view kept)
     if let Some(
-        LauncherBodies(fingerprint: fingerprint, pages: take held),
+        LauncherBodies(fingerprint: fingerprint, scope: scope, pages: take held, ..),
     ) = replace(mut kept, None) {
-        batch.next.prior = Some((ByDigest(fingerprint), take held))
+        batch.next.prior = Some((ByDigest(fingerprint, scope), take held))
     }
     let mut cache = empty_fact_cache()
     compile_waves(
@@ -825,8 +821,16 @@ fn linked_launcher(
         mut cache,
         traced || keeps,
     )?
-    if let Some((ByDigest(fingerprint), take held)) = replace(mut batch.next.prior, None) {
-        kept = Some(LauncherBodies(fingerprint: fingerprint, pages: take held))
+    if let Some((ByDigest(fingerprint, scope), take held)) = replace(mut batch.next.prior, None) {
+        kept = Some(LauncherBodies(
+            fingerprint: fingerprint,
+            scope: scope,
+            pages: take held,
+            kept_pages: [],
+            fresh_pages: [],
+            reused: 0,
+            compiled: 0,
+        ))
     }
     if let Error(fault) = stack_proof.prove(stack_bodies(m, c, batch.next, rows)) {
         if check_all {
@@ -847,11 +851,30 @@ fn linked_launcher(
     }
     // The link rewrites references in place, so the bodies are kept as they were compiled.
     if let Some(
-        LauncherBodies(fingerprint: fingerprint, pages: take held),
+        LauncherBodies(fingerprint: fingerprint, scope: scope, pages: take held, ..),
     ) = replace(mut kept, None) {
+        let (
+            take next_members,
+            take kept_pages,
+            take fresh_pages,
+            reused,
+            compiled,
+        ) = collect_incremental_members(
+            batch.next,
+            rows,
+            end,
+            scope_digest_of(scope),
+            LAUNCHER_PAGE,
+            take held,
+        )
         kept = Some(LauncherBodies(
             fingerprint: fingerprint,
-            pages: launcher_bodies(batch.next, rows, end, take held),
+            scope: scope,
+            pages: take next_members,
+            kept_pages: take kept_pages,
+            fresh_pages: take fresh_pages,
+            reused: reused,
+            compiled: compiled,
         ))
     }
     let features = required_cpu_features(rows, target)

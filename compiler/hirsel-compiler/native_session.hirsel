@@ -1277,6 +1277,8 @@ pub type Inputs {
     object: bool,
     // The passes its bodies are compiled without, as `lower.pass_set` numbers them.
     disabled: u64,
+    // The 32-byte scope digest `(x86_v3, disabled, member_abi)` that compiled this link's members.
+    code_scope: Digest,
     rows: List[Input],
     // By function, the row of an earlier process whose body this link took over.
     restored: List[(u32, u64)],
@@ -1724,6 +1726,8 @@ pub type Session {
     // A release build: a leaf that cannot fail or call and has no slot goes without a frame.
     omit_frames: bool,
     x86_v3: bool,
+    // Compiler-pass / ABI identity mixed into cached member keys and row scope stamps.
+    member_abi: Digest,
     // The last link found that this program fits its stack only when every body checks it.
     check_all: bool,
     // Extra lowering roots beside the entry, such as `--evidence-def` targets.
@@ -1798,6 +1802,7 @@ fn inputs(object: bool) -> Inputs {
     Inputs(
         object: object,
         disabled: 0,
+        code_scope: scope_digest_of(default_member_scope()),
         rows: ir.empty_list(),
         restored: ir.empty_list(),
         resumed: map.new(),
@@ -1847,6 +1852,7 @@ fn inputs(object: bool) -> Inputs {
 /// with others starts again, since its code is theirs.
 pub fn compile_without(mut s: Session, disabled: u64) {
     if s.inputs.disabled == disabled {
+        sync_member_scope(mut s)
         return
     }
     if !list.is_empty(s.inputs.rows) {
@@ -1854,9 +1860,32 @@ pub fn compile_without(mut s: Session, disabled: u64) {
         configure_reports(mut next, s.retain_ir, s.trace_forwarding)
         next.omit_frames = s.omit_frames
         next.x86_v3 = s.x86_v3
+        next.member_abi = s.member_abi
         s = take next
     }
     s.inputs.disabled = disabled
+    sync_member_scope(mut s)
+}
+
+/// Enable or disable x86-64-v3 codegen on `s`, keeping any attached member cache scope in sync.
+pub fn set_x86_v3(mut s: Session, enabled: bool) {
+    s.x86_v3 = enabled
+    sync_member_scope(mut s)
+}
+
+/// Set the compiler-pass / ABI identity mixed into cached member keys on `s`.
+pub fn set_member_abi(mut s: Session, abi: Digest) {
+    s.member_abi = abi
+    sync_member_scope(mut s)
+}
+
+/// Synchronize any attached `MemberKey` scope with `s.x86_v3`, `s.inputs.disabled`, and
+/// `s.member_abi`.
+pkg fn sync_member_scope(mut s: Session) {
+    let scope = MemberScope(x86_v3: s.x86_v3, disabled: s.inputs.disabled, abi: s.member_abi)
+    if let Some((key, take held)) = replace(mut s.inputs.prior, None) {
+        s.inputs.prior = Some((with_member_scope(key, scope), take held))
+    }
 }
 
 pub fn session() -> Session {
@@ -1880,6 +1909,7 @@ pub fn session() -> Session {
         trace_forwarding: false,
         omit_frames: false,
         x86_v3: false,
+        member_abi: default_member_abi(),
         check_all: false,
         backing: Ephemeral,
         write_cache: true,
@@ -1919,11 +1949,27 @@ pub type BodyEncoder = StaticFn[fn(ir.Body, u8) -> Option[Bytes]]
 
 pub type BodyDecoder = StaticFn[fn(Bytes) -> Option[ir.Body]]
 
-type MemberKey = ByDigest(Fingerprint) | ByEncoding(BodyEncoder, BodyDecoder)
+type MemberKey =
+    ByDigest(Fingerprint, MemberScope)
+    | ByEncoding(BodyEncoder, BodyDecoder, MemberScope)
+
+fn member_key_scope(key: MemberKey) -> MemberScope {
+    match key {
+        ByDigest(_, scope) => scope,
+        ByEncoding(_, _, scope) => scope,
+    }
+}
+
+fn with_member_scope(key: MemberKey, scope: MemberScope) -> MemberKey {
+    match key {
+        ByDigest(f, _) => ByDigest(f, scope),
+        ByEncoding(encode, decode, _) => ByEncoding(encode, decode, scope),
+    }
+}
 
 pub fn incremental(fingerprint: Fingerprint, take previous: Members) -> Session {
     let mut s = one_shot()
-    s.inputs.prior = Some((ByDigest(fingerprint), take previous))
+    s.inputs.prior = Some((ByDigest(fingerprint, default_member_scope()), take previous))
     take s
 }
 
@@ -1934,14 +1980,18 @@ pub fn encoded_incremental(
     take previous: Members,
 ) -> Session {
     let mut s = one_shot()
-    s.inputs.prior = Some((ByEncoding(encode, decode), take previous))
+    s.inputs.prior = Some((ByEncoding(encode, decode, default_member_scope()), take previous))
     take s
 }
 
 fn member_digest(key: MemberKey, body: ir.Body, target: u8) -> Option[Digest] {
     match key {
-        ByDigest(f) => (code.callable(f))(body, target),
-        ByEncoding(encode, _) => Some(check.digest_bytes((code.callable(encode))(body, target)?)),
+        ByDigest(f, _) => (code.callable(f))(body, target),
+        ByEncoding(
+            encode,
+            _,
+            _,
+        ) => Some(check.digest_bytes((code.callable(encode))(body, target)?)),
     }
 }
 
@@ -1989,7 +2039,13 @@ fn stored_member(
     digest: Digest,
     callees: List[u32],
 ) -> Option[member.Member] {
-    let Some((_, prior)) = view batch.next.prior else {
+    let Some((member_key, prior)) = view batch.next.prior else {
+        return None
+    }
+    let scope = member_key_scope(member_key)
+    let expected_scope = member_scope_digest(batch.x86_v3, batch.next.disabled, scope.abi)
+    // Fail closed if direct session field mutation diverged from the key scope.
+    if scope_digest_of(scope) != expected_scope {
         return None
     }
     let Some(key) = saved_key(prior.index, digest, batch.omit_frames) else {
@@ -2002,11 +2058,19 @@ fn stored_member(
     }
     let start: u64 = int.widen(loc.offset)
     let end = start + int.widen(loc.len)
+    if end - start < 32 {
+        return None
+    }
+    let body_end = end - 32
+    // Verify the row's embedded scope stamp against the live codegen flags and compiler ABI.
+    if digest_at(prior.pages[page_idx], body_end) != expected_scope {
+        return None
+    }
     let mut ok = true
     let item = decode_canonical_member(
         prior.pages[page_idx],
         start,
-        end,
+        body_end,
         id,
         callees,
         batch.literals,
@@ -2137,7 +2201,7 @@ pub fn checkpoint(s: Session) -> Members {
         let start = list.len(page)
         append_digest(mut page, job.fingerprint)
         ir.put_word_le(mut page, 0u64)
-        if !put_member_row(mut page, link.members, job) {
+        if !put_member_row(mut page, link.members, job, s.inputs.code_scope) {
             ir.truncate(mut page, start)
             continue
         }
@@ -2222,7 +2286,7 @@ pub fn take_checkpoint(mut s: Session) -> (Members, List[Bytes]) {
         let start = list.len(page)
         append_digest(mut page, job.fingerprint)
         ir.put_word_le(mut page, 0u64)
-        if !put_member_row(mut page, link.members, job) {
+        if !put_member_row(mut page, link.members, job, s.inputs.code_scope) {
             ir.truncate(mut page, start)
             continue
         }
@@ -2262,7 +2326,7 @@ pub fn checkpoint_pages(s: Session, limit: u64) -> List[Bytes] {
     let Some(link) = checked_link(s) else {
         return []
     }
-    member_pages(link.members, checkpoint_jobs(s, link.members), limit)
+    member_pages(link.members, checkpoint_jobs(s, link.members), limit, s.inputs.code_scope)
 }
 
 // Pages with the row of each of `jobs`, whose slots are places in `members`.
@@ -2270,6 +2334,7 @@ fn member_pages(
     members: List[member.Member],
     jobs: List[CheckpointJob],
     limit: u64,
+    scope: Digest,
 ) -> List[Bytes] {
     let n = list.len(jobs)
     if n == 0 {
@@ -2299,7 +2364,7 @@ fn member_pages(
             let last = nb * (w + 1) / workers
             for b in first .. last {
                 if !list.is_empty(buckets[b]) {
-                    let chunk = encode_bucket_pages(members, jobs, buckets[b], limit)
+                    let chunk = encode_bucket_pages(members, jobs, buckets[b], limit, scope)
                     ir.extend(mut out, chunk)
                 }
             }
@@ -2316,7 +2381,7 @@ fn member_pages(
         None => {
             for b in 0u64 .. nb {
                 if !list.is_empty(buckets[b]) {
-                    let chunk = encode_bucket_pages(members, jobs, buckets[b], limit)
+                    let chunk = encode_bucket_pages(members, jobs, buckets[b], limit, scope)
                     if !split_pages(mut pages, chunk, limit) {
                         return []
                     }
@@ -2325,6 +2390,87 @@ fn member_pages(
         }
     }
     take pages
+}
+
+// Collects kept prior page indices, newly encoded pages, updated `Members`, and body reuse
+// counts from a finished batch (`members[first + slot]` holds function `id`).
+// When retained + added pages would exceed `PROGRAM_PAGES`, compacts into fresh pages holding
+// every live body so disk caches stay bounded.
+fn collect_incremental_members(
+    batch: Inputs,
+    members: List[member.Member],
+    first: u64,
+    scope: Digest,
+    limit: u64,
+    take held: Members,
+) -> (Members, List[u64], List[Bytes], u64, u64) {
+    let mut used: List[bool] = []
+    list.fill(mut used, list.len(held.pages), false)
+    let mut fresh: List[CheckpointJob] = []
+    let mut every: List[CheckpointJob] = []
+    let mut seen: Map[Digest, bool] = map.new()
+    for (id, slot) in batch.index {
+        let Some((digest, callees)) = map.get(batch.slots, id) else {
+            continue
+        }
+        let at = first + slot
+        if at >= list.len(members) || members[at].header.origin != member.Function(id) {
+            let total = map.len(batch.slots)
+            let reused = batch.reused
+            return (empty_members(), [], [], reused, int.saturating_sub(total, reused))
+        }
+        let key = row_key(digest, members[at])
+        if map.contains(seen, key) {
+            continue
+        }
+        map.insert(mut seen, key, true)
+        let job = CheckpointJob(
+            id: id,
+            slot: at,
+            fingerprint: key,
+            callees: clone(callees),
+            row: [],
+        )
+        if let Some(loc) = map.get(held.index, key) && loc.checked {
+            used[int.widen(loc.page)] = true
+        } else {
+            list.push(mut fresh, clone(job))
+        }
+        list.push(mut every, take job)
+    }
+    let Members(pages: take old, ..) = take held
+    let mut next = empty_members()
+    let mut kept_pages: List[u64] = []
+    let mut live = 0u64
+    for i in 0u64 .. list.len(used) {
+        if used[i] {
+            live += 1
+        }
+    }
+    let mut added = member_pages(members, fresh, limit, scope)
+    if live + list.len(added) > PROGRAM_PAGES {
+        added = member_pages(members, every, limit, scope)
+    } else {
+        let mut i = 0u64
+        for take page in old {
+            if used[i] {
+                if merge_member_page(mut next, take page, true) {
+                    list.push(mut kept_pages, i)
+                }
+            }
+            i += 1
+        }
+    }
+    let mut fresh_pages: List[Bytes] = list.with_capacity(list.len(added))
+    for take page in added {
+        let dup_page = clone(page)
+        if merge_member_page(mut next, take page, true) {
+            list.push(mut fresh_pages, take dup_page)
+        }
+    }
+    let total = map.len(batch.slots)
+    let reused = batch.reused
+    (take next, take kept_pages, take fresh_pages, reused, int.saturating_sub(total, reused))
 }
 
 fn split_pages(mut pages: List[Bytes], data: Bytes, limit: u64) -> bool {
@@ -3518,7 +3664,8 @@ fn publish(
     take members: direct_check.Proved,
 ) -> Result[(), String] {
     let Batch(
-        next: take next,
+        x86_v3: batch_v3,
+        next: take mut next,
         shared: take shared,
         kept_proofs: take kept_proofs,
         carried_kept: take carried_kept,
@@ -3527,6 +3674,16 @@ fn publish(
         spans: take mut spans,
         ..,
     ) = take batch
+    let batch_scope = member_scope_digest(batch_v3, next.disabled, s.member_abi)
+    next.code_scope = batch_scope
+    let scope_mismatch = match view next.prior {
+        Some((key, _)) => scope_digest_of(member_key_scope(key)) != batch_scope,
+        None => false,
+    }
+    if scope_mismatch {
+        // Fail closed on save: never emit mis-keyed cache rows if flags diverged from key scope.
+        next.slots = map.new()
+    }
     let mut at = clock_ns()
     if marks.timed {
         ir.push(mut s.link_ends, ("link_stack", at))
@@ -4527,6 +4684,7 @@ pub fn take_program_proofs(mut s: Session) -> Option[ProgramProofs] {
 }
 
 pub fn resume_lowering(mut s: Session, c: check.Checked, take saved: Lowering) {
+    sync_member_scope(mut s)
     s.function_count = list.len(c.names)
     if !resumes(s, c) {
         let Lowering(saved_image: take last, ..) = take saved
@@ -4582,6 +4740,7 @@ type ReportFlags: codec + key {
     recording: bool,
     check_all: bool,
     disabled: u64,
+    member_abi: Digest,
 }
 
 type SavedDecision: codec {
@@ -4655,6 +4814,7 @@ fn report_flags(s: Session) -> ReportFlags {
         recording: s.recording,
         check_all: s.check_all,
         disabled: s.inputs.disabled,
+        member_abi: s.member_abi,
     )
 }
 

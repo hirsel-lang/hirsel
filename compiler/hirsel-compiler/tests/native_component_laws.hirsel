@@ -1154,3 +1154,756 @@ fn only_an_edit_to_the_command_line_reuses_the_bodies_of_a_launcher() -> Result[
     assert(staged_launcher(mut store, b"linker", b"driver", linux, 2)? == 0)
     Ok(())
 }
+
+fn cache_hex_of(raw: Bytes) -> String {
+    let digits = b"0123456789abcdef"
+    let mut out: Bytes = list.with_capacity(2 * list.len(raw))
+    for b in raw {
+        list.push(mut out, digits[int.widen::[u8, u64](b >> 4)])
+        list.push(mut out, digits[int.widen::[u8, u64](b & 15)])
+    }
+    option.unwrap(result.ok(string.from_utf8(take out)))
+}
+
+fn cache_digest_hex(d: Inline[u32, 8]) -> String {
+    let mut raw: Bytes = list.with_capacity(32)
+    for k in 0u64 .. 8 {
+        list.put_word_le(mut raw, d[k])
+    }
+    cache_hex_of(raw)
+}
+
+fn cache_test_abi(tag: String) -> Inline[u32, 8] {
+    check.digest_bytes(string.as_bytes("cache_test_abi:\(tag)"))
+}
+
+fn worker_cache_source(step: u64) -> String {
+    "fn worker_startup_image(mut buf: Bytes) -> Result[u64, IoError] waits {\n    let _ = list.len(buf)\n    Error(Denied)\n}\nfn alpha(n: u64) -> u64 {\n    if n < 2 { \(step) } else { alpha(n - 1) + alpha(n - 2) + \(step) }\n}\nfn beta(n: u64) -> u64 {\n    if n < 2 { 11 } else { beta(n - 1) + beta(n / 2) + 3 }\n}\nfn gamma(n: u64) -> u64 {\n    if n == 0 { 5 } else { gamma(n - 1) * 3 + 1 }\n}\npub fn main(argv: Args, _: Stdin, _: Stdout, _: Stderr) -> Result[(), Exit] waits {\n    let mut buf = b\"HIRSEL_UNITS_V01\"\n    let _ = worker_startup_image(mut buf)\n    let n = args.len(argv)\n    if alpha(n) + beta(n) + gamma(n) == 0 {\n        return Error(Exit(status: 1))\n    }\n    Ok(())\n}\n"
+}
+
+fn parse_and_check_source(text: String) -> (source.syntax.Module, check.Checked) {
+    let Ok(take mut m) = check.read(clone(string.as_bytes(text)), 1048576) else {
+        fail("parse cache fixture")
+    }
+    let Ok(take c) = check.check(mut m) else {
+        fail("check cache fixture")
+    }
+    (take m, take c)
+}
+
+fn standalone_cache_source(step: u64) -> String {
+    "fn leaf_step(x: u64) -> u64 {\n    (x ^ 0x55AAu64) + \(step)\n}\nfn alpha(n: u64) -> u64 {\n    if n < 2 { leaf_step(n) } else { alpha(n - 1) + alpha(n - 2) + \(step) }\n}\nfn beta(n: u64) -> u64 {\n    if n < 2 { 17u64 } else { (beta(n - 1) * 131u64) ^ (beta(n / 2) >> 3) ^ (n + 7) }\n}\nfn inline_helper(x: u64) -> u64 {\n    (x + 9) * 3\n}\nfn gamma(n: u64) -> u64 {\n    if n == 0 { 5 } else { gamma(n - 1) + inline_helper(n) }\n}\nfn delta(n: u64) -> u64 {\n    if n == 0 { 11 } else { delta(n - 1) * 5 + 3 }\n}\npub fn main() -> i64 {\n    let v = alpha(4) + beta(6) + gamma(4) + delta(5)\n    int.truncate(v)\n}\n"
+}
+
+fn linked_image_bytes(
+    text: String,
+    target: member.Target,
+    x86_v3: bool,
+    omit_frames: bool,
+    disabled: u64,
+    abi: Inline[u32, 8],
+    take prior: native.Members,
+    direct_v3: bool,
+) -> (Bytes, u64, native.Members) {
+    let (m, c) = parse_and_check_source(text)
+    let mut s = native.incremental(code.describe(native.body_fingerprint), take prior)
+    s.omit_frames = omit_frames
+    if direct_v3 {
+        s.x86_v3 = x86_v3
+    } else {
+        native.set_x86_v3(mut s, x86_v3)
+    }
+    native.set_member_abi(mut s, abi)
+    if disabled != 0 {
+        native.compile_without(mut s, disabled)
+    }
+    if let Error(why) = native.standalone_target(mut s, m, c, [], target) {
+        fail("standalone_target failed: \(why)")
+    }
+    let Some(link) = native.checked_link(s) else {
+        fail("missing checked link")
+    }
+    let image = clone(link.image)
+    let reused = s.inputs.reused
+    let next = native.checkpoint(s)
+    (take image, reused, take next)
+}
+
+@test
+fn incremental_worker_object_parity_and_single_body_edit() -> Result[(), String] {
+    let recipe = native.WorkerRecipe(
+        entry: "//main",
+        discovery: "worker_startup_image",
+        start: native.WorkerArgs,
+    )
+    let linux = member.X86_64Linux
+    let abi = native.default_member_abi()
+    let (m1, c1) = parse_and_check_source(worker_cache_source(1))
+    let cold_ref = native.worker_object(m1, c1, clone(recipe), linux, [])?
+    let cold = native.worker_object_incremental(
+        m1,
+        c1,
+        clone(recipe),
+        linux,
+        [],
+        false,
+        false,
+        abi,
+        native.empty_members(),
+    )?
+    assert(cold.object == cold_ref)
+    assert(cold.reused == 0)
+    assert(cold.compiled > 3)
+    assert(!list.is_empty(cold.fresh_pages))
+    assert(native.members_len(cold.members) >= cold.compiled)
+
+    let cold_compiled = cold.compiled
+    let native.IncrementalObject(members: take cold_members, ..) = take cold
+
+    // Warm 0-edit build reuses every body and produces byte-identical object bytes.
+    let warm = native.worker_object_incremental(
+        m1,
+        c1,
+        clone(recipe),
+        linux,
+        [],
+        false,
+        false,
+        abi,
+        take cold_members,
+    )?
+    assert(warm.object == cold_ref)
+    assert(warm.reused == cold_compiled)
+    assert(warm.compiled == 0)
+    assert(list.is_empty(warm.fresh_pages))
+    let native.IncrementalObject(members: take warm_members, ..) = take warm
+
+    // Warm 1-body-edit invalidates only `alpha` and produces byte-identical object bytes.
+    let (m2, c2) = parse_and_check_source(worker_cache_source(2))
+    let edited_ref = native.worker_object(m2, c2, clone(recipe), linux, [])?
+    let edited = native.worker_object_incremental(
+        m2,
+        c2,
+        clone(recipe),
+        linux,
+        [],
+        false,
+        false,
+        abi,
+        take warm_members,
+    )?
+    assert(edited.object == edited_ref)
+    assert(edited.compiled == 1)
+    assert(edited.reused + edited.compiled == cold_compiled)
+    assert(list.len(edited.fresh_pages) == 1)
+    let native.IncrementalObject(members: take edited_members, ..) = take edited
+
+    // Changing ABI invalidates cleanly with zero stale hits and identical output.
+    let other_abi = cache_test_abi("worker-v2")
+    let missed = native.worker_object_incremental(
+        m2,
+        c2,
+        clone(recipe),
+        linux,
+        [],
+        false,
+        false,
+        other_abi,
+        take edited_members,
+    )?
+    assert(missed.object == edited_ref)
+    assert(missed.reused == 0)
+    assert(missed.compiled == cold_compiled)
+    Ok(())
+}
+
+@test
+fn incremental_launcher_members_parity_abi_and_fail_closed_corruption() -> Result[(), String] {
+    let linux = "x86_64-unknown-linux-gnu"
+    let abi_a = cache_test_abi("launcher-a")
+    let abi_b = cache_test_abi("launcher-b")
+    let (names1, text1, ends1) = command_units(1, "high")
+    let ref1 = native.launcher_program(names1, clone(text1), clone(ends1), linux, "")?
+    let cold = native.launcher_program_incremental(
+        names1,
+        clone(text1),
+        clone(ends1),
+        linux,
+        "",
+        abi_a,
+        native.empty_members(),
+    )?
+    assert(cold.object == ref1)
+    assert(cold.reused == 0)
+    assert(cold.compiled > 3)
+    assert(!list.is_empty(cold.fresh_pages))
+
+    let cold_compiled = cold.compiled
+    let native.IncrementalObject(members: take cold_members, ..) = take cold
+
+    let warm = native.launcher_program_incremental(
+        names1,
+        clone(text1),
+        clone(ends1),
+        linux,
+        "",
+        abi_a,
+        take cold_members,
+    )?
+    assert(warm.object == ref1)
+    assert(warm.reused == cold_compiled)
+    assert(warm.compiled == 0)
+    assert(list.is_empty(warm.fresh_pages))
+    let native.IncrementalObject(members: take warm_members, ..) = take warm
+
+    // 1-body edit recompiles only `climb`.
+    let (names2, text2, ends2) = command_units(2, "high")
+    let ref2 = native.launcher_program(names2, clone(text2), clone(ends2), linux, "")?
+    let edited = native.launcher_program_incremental(
+        names2,
+        clone(text2),
+        clone(ends2),
+        linux,
+        "",
+        abi_a,
+        take warm_members,
+    )?
+    assert(edited.object == ref2)
+    assert(edited.compiled == 1)
+    assert(edited.reused > 2)
+    assert(list.len(edited.fresh_pages) == 1)
+    let native.IncrementalObject(members: take edited_members, ..) = take edited
+
+    // Different compiler-pass/ABI digest gets zero stale hits.
+    let abi_miss = native.launcher_program_incremental(
+        names2,
+        clone(text2),
+        clone(ends2),
+        linux,
+        "",
+        abi_b,
+        take edited_members,
+    )?
+    assert(abi_miss.object == ref2)
+    assert(abi_miss.reused == 0)
+    assert(abi_miss.compiled == cold_compiled)
+
+    // Corrupt/truncated pages passed to `launcher_program_from` fail closed cleanly.
+    let (
+        _,
+        good_pages,
+    ) = native.launcher_program_from(names1, clone(text1), clone(ends1), linux, "", [])?
+    assert(!list.is_empty(good_pages))
+    let mut bad_pages: List[Bytes] = []
+    let p0 = view good_pages[0]
+    // Truncated page
+    list.push(mut bad_pages, clone(list.slice(p0, 0, list.len(p0) / 2)))
+    // Flipped bytes in row payload + scope stamp (container header still valid)
+    let mut flipped = clone(p0)
+    let last = list.len(flipped) - 1
+    flipped[last] = flipped[last] ^ 0xFFu8
+    if list.len(flipped) > 48 {
+        flipped[45] = flipped[45] ^ 0xAAu8
+    }
+    list.push(mut bad_pages, take flipped)
+    // Pure garbage page
+    list.push(mut bad_pages, b"not-a-valid-member-page")
+    let (
+        recovered,
+        _,
+    ) = native.launcher_program_from(names1, clone(text1), clone(ends1), linux, "", take bad_pages)?
+    assert(recovered == ref1)
+    Ok(())
+}
+
+@test
+fn member_cache_key_soundness_across_flags_target_abi_and_lowering_replay() {
+    let text = standalone_cache_source(1)
+    let linux = member.X86_64Linux
+    let arm = member.Aarch64Linux
+    let abi_a = cache_test_abi("sound-a")
+    let abi_b = cache_test_abi("sound-b")
+    let no_opt = option.unwrap(lower.pass_set(lower.optional_passes()))
+
+    // Cold baseline (x86_v3=false, omit_frames=false, disabled=0, abi_a)
+    let (
+        cold_base,
+        reused0,
+        base_members,
+    ) = linked_image_bytes(
+        clone(text),
+        linux,
+        false,
+        false,
+        0,
+        abi_a,
+        native.empty_members(),
+        false,
+    )
+    assert(reused0 == 0)
+    assert(native.members_len(base_members) > 3)
+
+    // Warm baseline gets hits and matches byte-for-byte.
+    let (
+        warm_base,
+        reused_warm,
+        _,
+    ) = linked_image_bytes(clone(text), linux, false, false, 0, abi_a, clone(base_members), false)
+    assert(warm_base == cold_base)
+    assert(reused_warm > 3)
+
+    // Switching x86_v3=true (both via setter and via direct field mutation) gets ZERO stale hits.
+    let (
+        cold_v3,
+        _,
+        v3_members,
+    ) = linked_image_bytes(clone(text), linux, true, false, 0, abi_a, native.empty_members(), false)
+    let (
+        from_base_setter,
+        reused_v3_setter,
+        _,
+    ) = linked_image_bytes(clone(text), linux, true, false, 0, abi_a, clone(base_members), false)
+    assert(reused_v3_setter == 0)
+    assert(from_base_setter == cold_v3)
+    let (
+        from_base_direct,
+        reused_v3_direct,
+        _,
+    ) = linked_image_bytes(clone(text), linux, true, false, 0, abi_a, clone(base_members), true)
+    assert(reused_v3_direct == 0)
+    assert(from_base_direct == cold_v3)
+    // Warm x86_v3=true hits its own cache; switching back to x86_v3=false misses v3 cache cleanly.
+    let (
+        warm_v3,
+        reused_v3_warm,
+        _,
+    ) = linked_image_bytes(clone(text), linux, true, false, 0, abi_a, clone(v3_members), false)
+    assert(warm_v3 == cold_v3)
+    assert(reused_v3_warm > 3)
+    let (
+        back_to_base,
+        reused_back,
+        _,
+    ) = linked_image_bytes(clone(text), linux, false, false, 0, abi_a, clone(v3_members), false)
+    assert(reused_back == 0)
+    assert(back_to_base == cold_base)
+
+    // Disabling passes invalidates cleanly with zero stale hits.
+    let (
+        cold_no_opt,
+        _,
+        _,
+    ) = linked_image_bytes(
+        clone(text),
+        linux,
+        false,
+        false,
+        no_opt,
+        abi_a,
+        native.empty_members(),
+        false,
+    )
+    let (
+        warm_no_opt,
+        reused_no_opt,
+        _,
+    ) = linked_image_bytes(
+        clone(text),
+        linux,
+        false,
+        false,
+        no_opt,
+        abi_a,
+        clone(base_members),
+        false,
+    )
+    assert(reused_no_opt == 0)
+    assert(warm_no_opt == cold_no_opt)
+
+    // Switching omit_frames=true recompiles leaf functions without stale debug frames.
+    let (
+        cold_rel,
+        _,
+        _,
+    ) = linked_image_bytes(clone(text), linux, false, true, 0, abi_a, native.empty_members(), false)
+    let (
+        warm_rel,
+        _,
+        _,
+    ) = linked_image_bytes(clone(text), linux, false, true, 0, abi_a, clone(base_members), false)
+    assert(warm_rel == cold_rel)
+
+    // Switching compiler-pass/ABI digest gets zero stale hits.
+    let (
+        warm_abi_b,
+        reused_abi_b,
+        _,
+    ) = linked_image_bytes(clone(text), linux, false, false, 0, abi_b, clone(base_members), false)
+    assert(reused_abi_b == 0)
+    assert(warm_abi_b == cold_base)
+
+    // Switching target architecture gets zero stale hits.
+    let (
+        cold_arm,
+        _,
+        _,
+    ) = linked_image_bytes(clone(text), arm, false, false, 0, abi_a, native.empty_members(), false)
+    let (
+        warm_arm,
+        reused_arm,
+        _,
+    ) = linked_image_bytes(clone(text), arm, false, false, 0, abi_a, clone(base_members), false)
+    assert(reused_arm == 0)
+    assert(warm_arm == cold_arm)
+
+    // Cross-flag Lowering proof replay: saved Lowering + Members from x86_v3=false must fail
+    // closed when replayed under x86_v3=true (zero stale hits via embedded row scope stamp).
+    let (m_save, c_save) = parse_and_check_source(clone(text))
+    let mut s_save = native.incremental(
+        code.describe(native.body_fingerprint),
+        native.empty_members(),
+    )
+    native.set_member_abi(mut s_save, abi_a)
+    if let Error(why) = native.standalone_target(mut s_save, m_save, c_save, [], linux) {
+        fail(why)
+    }
+    let saved_members = native.checkpoint(s_save)
+    let saved_lowering = native.take_lowering(mut s_save)
+    let (m_rep, c_rep) = parse_and_check_source(clone(text))
+    let mut s_rep = native.incremental(code.describe(native.body_fingerprint), take saved_members)
+    native.set_member_abi(mut s_rep, abi_a)
+    native.set_x86_v3(mut s_rep, true)
+    native.resume_lowering(mut s_rep, c_rep, take saved_lowering)
+    if let Error(why) = native.standalone_target(mut s_rep, m_rep, c_rep, [], linux) {
+        fail(why)
+    }
+    assert(s_rep.inputs.reused == 0)
+    assert(option.unwrap(native.checked_link(s_rep)).image == cold_v3)
+}
+
+@test
+fn framed_standalone_and_worker_object_wire_cache_parity_and_fail_closed() {
+    let shell = st_make_shell(member.X86_64Linux)
+    let Ok(parsed_shell) = standalone.read_shell(member.X86_64Linux, shell) else {
+        fail("read synthetic x86_64 shell")
+    }
+    let desc_hex = cache_hex_of(parsed_shell.descriptor_digest)
+    let shell_len = "\(list.len(shell))"
+    let abi_a = cache_test_abi("wire-a")
+    let abi_a_hex = cache_digest_hex(abi_a)
+    let abi_b_hex = cache_digest_hex(cache_test_abi("wire-b"))
+
+    let src1 = string.into_bytes(standalone_cache_source(1))
+    let src2 = string.into_bytes(standalone_cache_source(2))
+    let mut payload1 = clone(shell)
+    list.append(mut payload1, src1)
+    let mut payload2 = clone(shell)
+    list.append(mut payload2, src2)
+
+    let unframed_args: List[String] = ["--shell", clone(shell_len), "--descriptor", clone(desc_hex)]
+    let cold_unframed = match main.compile_once(
+        "standalone",
+        clone(unframed_args),
+        clone(payload1),
+    ) {
+        Ok(take img) => take img,
+        Error((_, why)) => fail("cold unframed standalone: \(why)"),
+    }
+    let edited_unframed = match main.compile_once(
+        "standalone",
+        clone(unframed_args),
+        clone(payload2),
+    ) {
+        Ok(take img) => take img,
+        Error((_, why)) => fail("edited unframed standalone: \(why)"),
+    }
+    let mut v3_unframed_args = clone(unframed_args)
+    list.push(mut v3_unframed_args, "--target-cpu")
+    list.push(mut v3_unframed_args, "x86-64-v3")
+    let v3_unframed = match main.compile_once("standalone", v3_unframed_args, clone(payload1)) {
+        Ok(take img) => take img,
+        Error((_, why)) => fail("v3 unframed standalone: \(why)"),
+    }
+    let mut rel_unframed_args = clone(unframed_args)
+    list.push(mut rel_unframed_args, "--release")
+    let rel_unframed = match main.compile_once("standalone", rel_unframed_args, clone(payload1)) {
+        Ok(take img) => take img,
+        Error((_, why)) => fail("release unframed standalone: \(why)"),
+    }
+
+    // 1. Cold framed standalone (--member-cache-in 0 --member-cache-out).
+    let cold_args: List[
+        String,
+    ] = [
+        "--member-cache-in",
+        "0",
+        "--member-cache-out",
+        "--member-abi",
+        clone(abi_a_hex),
+        "--shell",
+        clone(shell_len),
+        "--descriptor",
+        clone(desc_hex),
+    ]
+    let cold_raw = match main.compile_once("standalone", cold_args, clone(payload1)) {
+        Ok(take out) => take out,
+        Error((_, why)) => fail("cold framed standalone: \(why)"),
+    }
+    let Some(cold_out) = native.decode_member_cache_output(cold_raw) else {
+        fail("decode cold framed output")
+    }
+    assert(cold_out.output == cold_unframed)
+    assert(cold_out.reused == 0)
+    assert(cold_out.compiled > 3)
+    assert(!list.is_empty(cold_out.fresh_pages))
+
+    // 2. Warm 0-edit framed standalone: 100% body reuse, byte-identical output, 0 fresh pages.
+    let pages1 = native.apply_framed_cache([], cold_out.kept_pages, cold_out.fresh_pages)
+    let wire1 = native.encode_member_cache_wire(abi_a, clone(pages1))
+    let mut warm_in = clone(wire1)
+    list.append(mut warm_in, payload1)
+    let warm_args: List[
+        String,
+    ] = [
+        "--member-cache-in", "\(list.len(wire1))",
+        "--member-cache-out",
+        "--member-abi",
+        clone(abi_a_hex),
+        "--shell",
+        clone(shell_len),
+        "--descriptor",
+        clone(desc_hex),
+    ]
+    let warm_raw = match main.compile_once("standalone", warm_args, take warm_in) {
+        Ok(take out) => take out,
+        Error((_, why)) => fail("warm framed standalone: \(why)"),
+    }
+    let Some(warm_out) = native.decode_member_cache_output(warm_raw) else {
+        fail("decode warm framed output")
+    }
+    assert(warm_out.output == cold_unframed)
+    assert(warm_out.reused == cold_out.compiled)
+    assert(warm_out.compiled == 0)
+    assert(list.is_empty(warm_out.fresh_pages))
+    assert(list.len(warm_out.kept_pages) == list.len(pages1))
+
+    // 3. Warm 1-body-edit framed standalone: untouched bodies reused, byte-identical output.
+    let mut edit_in = clone(wire1)
+    list.append(mut edit_in, payload2)
+    let edit_args: List[
+        String,
+    ] = [
+        "--member-cache-in", "\(list.len(wire1))",
+        "--member-cache-out",
+        "--member-abi",
+        clone(abi_a_hex),
+        "--shell",
+        clone(shell_len),
+        "--descriptor",
+        clone(desc_hex),
+    ]
+    let edit_raw = match main.compile_once("standalone", edit_args, take edit_in) {
+        Ok(take out) => take out,
+        Error((_, why)) => fail("edit framed standalone: \(why)"),
+    }
+    let Some(edit_out) = native.decode_member_cache_output(edit_raw) else {
+        fail("decode edit framed output")
+    }
+    assert(edit_out.output == edited_unframed)
+    assert(edit_out.reused > 2)
+    assert(edit_out.compiled > 0 && edit_out.compiled < cold_out.compiled)
+    assert(!list.is_empty(edit_out.fresh_pages))
+
+    // 4. Flag & ABI invalidation over wire: --member-abi, --target-cpu x86-64-v3, --release.
+    let mut abi_in = clone(wire1)
+    list.append(mut abi_in, payload1)
+    let abi_args: List[
+        String,
+    ] = [
+        "--member-cache-in", "\(list.len(wire1))",
+        "--member-cache-out",
+        "--member-abi",
+        clone(abi_b_hex),
+        "--shell",
+        clone(shell_len),
+        "--descriptor",
+        clone(desc_hex),
+    ]
+    let Some(
+        abi_out,
+    ) = native
+        .decode_member_cache_output(option
+        .unwrap(result.ok(main.compile_once("standalone", abi_args, take abi_in)))) else {
+        fail("decode abi framed output")
+    }
+    assert(abi_out.output == cold_unframed)
+    assert(abi_out.reused == 0)
+
+    let mut v3_in = clone(wire1)
+    list.append(mut v3_in, payload1)
+    let v3_args: List[
+        String,
+    ] = [
+        "--member-cache-in", "\(list.len(wire1))",
+        "--member-cache-out",
+        "--member-abi",
+        clone(abi_a_hex),
+        "--shell",
+        clone(shell_len),
+        "--descriptor",
+        clone(desc_hex),
+        "--target-cpu",
+        "x86-64-v3",
+    ]
+    let Some(
+        v3_out,
+    ) = native
+        .decode_member_cache_output(option
+        .unwrap(result.ok(main.compile_once("standalone", v3_args, take v3_in)))) else {
+        fail("decode v3 framed output")
+    }
+    assert(v3_out.output == v3_unframed)
+    assert(v3_out.reused == 0)
+
+    let mut rel_in = clone(wire1)
+    list.append(mut rel_in, payload1)
+    let rel_args: List[
+        String,
+    ] = [
+        "--member-cache-in", "\(list.len(wire1))",
+        "--member-cache-out",
+        "--member-abi",
+        clone(abi_a_hex),
+        "--shell",
+        clone(shell_len),
+        "--descriptor",
+        clone(desc_hex),
+        "--release",
+    ]
+    let Some(
+        rel_out,
+    ) = native
+        .decode_member_cache_output(option
+        .unwrap(result.ok(main.compile_once("standalone", rel_args, take rel_in)))) else {
+        fail("decode rel framed output")
+    }
+    assert(rel_out.output == rel_unframed)
+
+    // 5. Fail-closed corruption over wire: bad magic, bad version, truncated, trailing byte,
+    //    corrupt page alongside valid page, and flipped inner scope stamp.
+    let mut bad_magic = clone(wire1)
+    bad_magic[0] = bad_magic[0] ^ 0xFFu8
+    let mut bad_version = clone(wire1)
+    bad_version[4] = 99u8
+    let truncated = clone(list.slice(wire1, 0, list.len(wire1) / 2))
+    let mut trailing = clone(wire1)
+    list.push(mut trailing, 0x42u8)
+    let mut flipped_page = clone(pages1[0])
+    let flen = list.len(flipped_page)
+    flipped_page[flen - 1] = flipped_page[flen - 1] ^ 0xFFu8
+    let flipped_wire = native.encode_member_cache_wire(abi_a, [take flipped_page])
+    for corrupt in [
+        take bad_magic,
+        take bad_version,
+        take truncated,
+        take trailing,
+        take flipped_wire,
+    ] {
+        let mut req_in = clone(corrupt)
+        list.append(mut req_in, payload1)
+        let args: List[
+            String,
+        ] = [
+            "--member-cache-in", "\(list.len(corrupt))",
+            "--member-cache-out",
+            "--member-abi",
+            clone(abi_a_hex),
+            "--shell",
+            clone(shell_len),
+            "--descriptor",
+            clone(desc_hex),
+        ]
+        let Some(
+            rec,
+        ) = native
+            .decode_member_cache_output(option
+            .unwrap(result.ok(main.compile_once("standalone", args, take req_in)))) else {
+            fail("decode recovered framed output")
+        }
+        assert(rec.output == cold_unframed)
+    }
+
+    // Valid container with [corrupt_page, valid_page]: skips index 0, reuses index 1, remaps kept.
+    let mixed_wire = native.encode_member_cache_wire(
+        abi_a,
+        [b"corrupt-page-bytes", clone(pages1[0])],
+    )
+    let mut mixed_in = clone(mixed_wire)
+    list.append(mut mixed_in, payload1)
+    let mixed_args: List[
+        String,
+    ] = [
+        "--member-cache-in", "\(list.len(mixed_wire))",
+        "--member-cache-out",
+        "--member-abi",
+        clone(abi_a_hex),
+        "--shell",
+        clone(shell_len),
+        "--descriptor",
+        clone(desc_hex),
+    ]
+    let Some(
+        mixed_out,
+    ) = native
+        .decode_member_cache_output(option
+        .unwrap(result.ok(main.compile_once("standalone", mixed_args, take mixed_in)))) else {
+        fail("decode mixed framed output")
+    }
+    assert(mixed_out.output == cold_unframed)
+    assert(mixed_out.reused == cold_out.compiled)
+    assert(mixed_out.kept_pages == [1u64])
+
+    // 6. Framed worker-object over compile_once: cold -> warm 0-edit -> byte-identical to unframed.
+    let wsrc = string.into_bytes(worker_cache_source(1))
+    let w_unframed = match main.compile_once("worker-object", [], clone(wsrc)) {
+        Ok(take obj) => take obj,
+        Error((_, why)) => fail("unframed worker-object: \(why)"),
+    }
+    let w_cold_raw = match main.compile_once(
+        "worker-object",
+        ["--member-cache-in", "0", "--member-cache-out", "--member-abi", clone(abi_a_hex)],
+        clone(wsrc),
+    ) {
+        Ok(take out) => take out,
+        Error((_, why)) => fail("cold framed worker-object: \(why)"),
+    }
+    let Some(w_cold) = native.decode_member_cache_output(w_cold_raw) else {
+        fail("decode cold worker-object output")
+    }
+    assert(w_cold.output == w_unframed)
+    assert(w_cold.reused == 0)
+    assert(w_cold.compiled > 3)
+    let w_wire = native.encode_member_cache_wire(abi_a, clone(w_cold.fresh_pages))
+    let mut w_warm_in = clone(w_wire)
+    list.append(mut w_warm_in, wsrc)
+    let w_warm_raw = match main.compile_once(
+        "worker-object",
+        [
+            "--member-cache-in", "\(list.len(w_wire))",
+            "--member-cache-out",
+            "--member-abi",
+            clone(abi_a_hex),
+        ],
+        take w_warm_in,
+    ) {
+        Ok(take out) => take out,
+        Error((_, why)) => fail("warm framed worker-object: \(why)"),
+    }
+    let Some(w_warm) = native.decode_member_cache_output(w_warm_raw) else {
+        fail("decode warm worker-object output")
+    }
+    assert(w_warm.output == w_unframed)
+    assert(w_warm.reused == w_cold.compiled)
+    assert(w_warm.compiled == 0)
+    assert(list.is_empty(w_warm.fresh_pages))
+}

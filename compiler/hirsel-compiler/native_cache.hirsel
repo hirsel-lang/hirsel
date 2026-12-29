@@ -9,6 +9,256 @@ pub type MemberRef: key + codec {
     checked: bool
 }
 
+/// Domain-separated ABI / pass-pipeline version for cached native members.
+/// Bump whenever codegen, lowering passes, or member ABI change in a way that affects
+/// emitted machine code.
+pub const MEMBER_ABI_VERSION: u64 = 1
+
+/// Default compiler-pass / ABI identity mixed into cached member keys.
+pub fn default_member_abi() -> Digest {
+    let mut out: Bytes = clone(b"hirsel.member_abi.v1")
+    ir.put_word_le(mut out, MEMBER_ABI_VERSION)
+    check.digest_bytes(out)
+}
+
+/// Codegen settings beyond `(target, omit_frames, guarded)` that affect generated machine code.
+pub type MemberScope: key + plain + codec {
+    x86_v3: bool,
+    disabled: u64,
+    abi: Digest,
+}
+
+pub fn default_member_scope() -> MemberScope {
+    MemberScope(x86_v3: false, disabled: 0, abi: default_member_abi())
+}
+
+/// 32-byte digest binding `(x86_v3, disabled, abi)` into a single scope stamp.
+pub fn member_scope_digest(x86_v3: bool, disabled: u64, abi: Digest) -> Digest {
+    let mut out: Bytes = clone(b"HMCS1")
+    ir.push(
+        mut out,
+        if x86_v3 {
+            1u8
+        } else {
+            0u8
+        },
+    )
+    ir.put_word_le(mut out, disabled)
+    append_digest(mut out, abi)
+    check.digest_bytes(out)
+}
+
+fn scope_digest_of(scope: MemberScope) -> Digest {
+    member_scope_digest(scope.x86_v3, scope.disabled, scope.abi)
+}
+
+fn scope_body_digest(digest: Digest, scope: MemberScope) -> Digest {
+    let mut out: Bytes = clone(b"HMCK1")
+    append_digest(mut out, scope_digest_of(scope))
+    append_digest(mut out, digest)
+    check.digest_bytes(out)
+}
+
+/// Magic prefix for a framed member-cache input payload (`"HMCP"`).
+pub const MEMBER_CACHE_IN_MAGIC: u32 = 0x50434D48
+
+/// Magic prefix for a framed incremental compile output (`"HMCW"`).
+pub const MEMBER_CACHE_OUT_MAGIC: u32 = 0x57434D48
+
+/// Wire format version for framed member-cache input and output payloads.
+pub const MEMBER_CACHE_WIRE_VERSION: u32 = 1
+
+/// Maximum bytes accepted for a framed member-cache input payload (512 MiB).
+pub const MAX_MEMBER_CACHE_WIRE_BYTES: u64 = 536870912
+
+/// Result of a framed incremental standalone or worker-object compile.
+pub type FramedCompileOutput {
+    output: Bytes,
+    reused: u64,
+    compiled: u64,
+    kept_pages: List[u64],
+    fresh_pages: List[Bytes],
+}
+
+/// Result of an in-memory incremental object or launcher compile.
+pub type IncrementalObject {
+    object: Bytes,
+    members: Members,
+    kept_pages: List[u64],
+    fresh_pages: List[Bytes],
+    reused: u64,
+    compiled: u64,
+}
+
+/// Encodes `pages` bound to `abi` for passing over a pipe into `--member-cache-in`.
+pub fn encode_member_cache_wire(abi: Digest, pages: List[Bytes]) -> Bytes {
+    let mut size = 44u64
+    for page in pages {
+        size += 8 + list.len(page)
+    }
+    let mut out: Bytes = list.with_capacity(size)
+    ir.put_word_le(mut out, MEMBER_CACHE_IN_MAGIC)
+    ir.put_word_le(mut out, MEMBER_CACHE_WIRE_VERSION)
+    append_digest(mut out, abi)
+    wr32(mut out, list.len(pages))
+    for page in pages {
+        ir.put_word_le(mut out, list.len(page))
+        ir.put_bytes(mut out, page)
+    }
+    take out
+}
+
+/// Fail-closed decoder for a framed member-cache input payload. Any bad magic, version,
+/// ABI mismatch, truncation, or trailing garbage yields an empty cache; any individual
+/// corrupt page inside valid container framing is skipped cleanly. Returns the validated
+/// `Members` alongside the original input page index of each retained page.
+pub fn decode_member_cache_wire(raw: Bytes, expected_abi: Digest) -> (Members, List[u64]) {
+    let total = list.len(raw)
+    if total < 44 || total > MAX_MEMBER_CACHE_WIRE_BYTES {
+        return (empty_members(), [])
+    }
+    if ir.word_le::[u32](raw, 0) != MEMBER_CACHE_IN_MAGIC
+        || ir.word_le::[u32](raw, 4) != MEMBER_CACHE_WIRE_VERSION
+        || digest_at(raw, 8) != expected_abi {
+        return (empty_members(), [])
+    }
+    let count: u64 = int.widen(ir.word_le::[u32](raw, 40))
+    let mut at = 44u64
+    let mut spans: List[(u64, u64)] = list.with_capacity(count)
+    for _ in 0u64 .. count {
+        if total - at < 8 {
+            return (empty_members(), [])
+        }
+        let len: u64 = ir.word_le(raw, at)
+        at += 8
+        if len > total - at {
+            return (empty_members(), [])
+        }
+        ir.push(mut spans, (at, at + len))
+        at += len
+    }
+    if at != total {
+        return (empty_members(), [])
+    }
+    let mut members = empty_members()
+    let mut source_indices: List[u64] = list.with_capacity(count)
+    for i in 0u64 .. count {
+        let (start, end) = spans[i]
+        let page = ir.dup(ir.slice_list(raw, start, end))
+        if merge_member_page(mut members, take page, true) {
+            ir.push(mut source_indices, i)
+        }
+    }
+    (take members, take source_indices)
+}
+
+/// Encodes an incremental compile's output bytes, body counts, kept prior page indices,
+/// and newly encoded member pages for `--member-cache-out`.
+pub fn encode_member_cache_output(res: FramedCompileOutput) -> Bytes {
+    let mut size = 40u64 + list.len(res.output) + 4 * list.len(res.kept_pages)
+    for page in res.fresh_pages {
+        size += 8 + list.len(page)
+    }
+    let mut out: Bytes = list.with_capacity(size)
+    ir.put_word_le(mut out, MEMBER_CACHE_OUT_MAGIC)
+    ir.put_word_le(mut out, MEMBER_CACHE_WIRE_VERSION)
+    ir.put_word_le(mut out, list.len(res.output))
+    ir.put_bytes(mut out, res.output)
+    ir.put_word_le(mut out, res.reused)
+    ir.put_word_le(mut out, res.compiled)
+    wr32(mut out, list.len(res.kept_pages))
+    for idx in res.kept_pages {
+        wr32(mut out, idx)
+    }
+    wr32(mut out, list.len(res.fresh_pages))
+    for page in res.fresh_pages {
+        ir.put_word_le(mut out, list.len(page))
+        ir.put_bytes(mut out, page)
+    }
+    take out
+}
+
+/// Decodes a framed incremental compile output emitted by `--member-cache-out`.
+pub fn decode_member_cache_output(raw: Bytes) -> Option[FramedCompileOutput] {
+    let total = list.len(raw)
+    if total < 40 {
+        return None
+    }
+    if ir.word_le::[u32](raw, 0) != MEMBER_CACHE_OUT_MAGIC
+        || ir.word_le::[u32](raw, 4) != MEMBER_CACHE_WIRE_VERSION {
+        return None
+    }
+    let out_len: u64 = ir.word_le(raw, 8)
+    let mut at = 16u64
+    if out_len > total - at {
+        return None
+    }
+    let output = ir.dup(ir.slice_list(raw, at, at + out_len))
+    at += out_len
+    if total - at < 24 {
+        return None
+    }
+    let reused: u64 = ir.word_le(raw, at)
+    let compiled: u64 = ir.word_le(raw, at + 8)
+    let kept_count: u64 = int.widen(ir.word_le::[u32](raw, at + 16))
+    at += 20
+    if kept_count > (total - at) / 4 {
+        return None
+    }
+    let mut kept_pages: List[u64] = list.with_capacity(kept_count)
+    for _ in 0u64 .. kept_count {
+        ir.push(mut kept_pages, int.widen(ir.word_le::[u32](raw, at)))
+        at += 4
+    }
+    if total - at < 4 {
+        return None
+    }
+    let fresh_count: u64 = int.widen(ir.word_le::[u32](raw, at))
+    at += 4
+    let mut fresh_pages: List[Bytes] = list.with_capacity(fresh_count)
+    for _ in 0u64 .. fresh_count {
+        if total - at < 8 {
+            return None
+        }
+        let len: u64 = ir.word_le(raw, at)
+        at += 8
+        if len > total - at {
+            return None
+        }
+        ir.push(mut fresh_pages, ir.dup(ir.slice_list(raw, at, at + len)))
+        at += len
+    }
+    if at != total {
+        return None
+    }
+    Some(FramedCompileOutput(
+        output: take output,
+        reused: reused,
+        compiled: compiled,
+        kept_pages: take kept_pages,
+        fresh_pages: take fresh_pages,
+    ))
+}
+
+/// Applies `(kept_pages, fresh_pages)` from a framed incremental compile to `prior_pages`
+/// to produce the next generation's page set.
+pub fn apply_framed_cache(
+    prior_pages: List[Bytes],
+    kept_pages: List[u64],
+    fresh_pages: List[Bytes],
+) -> List[Bytes] {
+    let mut next: List[Bytes] = list.with_capacity(list.len(kept_pages) + list.len(fresh_pages))
+    for idx in kept_pages {
+        if idx < list.len(prior_pages) {
+            ir.push(mut next, ir.dup(prior_pages[idx]))
+        }
+    }
+    for page in fresh_pages {
+        ir.push(mut next, ir.dup(page))
+    }
+    take next
+}
+
 pub type Members: codec {
     pages: List[Bytes],
     index: Map[Digest, MemberRef]
@@ -837,7 +1087,7 @@ fn numbered_digest(
         }
         digest = check.digest_bytes(observed)
     }
-    Some(digest)
+    Some(scope_body_digest(digest, member_key_scope(key)))
 }
 
 fn callee_slot(callees: List[u32], f: u32) -> Option[u32] {
@@ -1546,11 +1796,17 @@ fn member_row(m: Members, digest: Digest) -> Option[View[List[u8]]] in m {
     Some(ir.slice_list(m.pages[page], start, start + int.widen(loc.len)))
 }
 
-fn put_member_row(mut out: Bytes, members: List[member.Member], job: CheckpointJob) -> bool {
+fn put_member_row(
+    mut out: Bytes,
+    members: List[member.Member],
+    job: CheckpointJob,
+    scope: Digest,
+) -> bool {
     if list.is_empty(job.row) {
+        let start = list.len(out)
         let item = view members[job.slot]
         // The encoded prefix is the limit (u64) and the length (u32).
-        let code = list.len(out) + 12
+        let code = start + 12
         if !encode_canonical_member(mut out, item, job.id, job.callees) {
             return false
         }
@@ -1558,9 +1814,11 @@ fn put_member_row(mut out: Bytes, members: List[member.Member], job: CheckpointJ
         // the offsets against the current item before checking its bytes.
         for (field, site) in item.exec.source.stops {
             if site != 0 && !member.place_stop(mut out, code + field, 1, 1) {
+                ir.truncate(mut out, start)
                 return false
             }
         }
+        append_digest(mut out, scope)
         return true
     }
     ir.extend(mut out, job.row)
@@ -1572,6 +1830,7 @@ fn encode_bucket_pages(
     jobs: List[CheckpointJob],
     bucket: List[u64],
     limit: u64,
+    scope: Digest,
 ) -> Bytes {
     let mut buf: Bytes = []
     let mut page = 0u64
@@ -1581,7 +1840,7 @@ fn encode_bucket_pages(
         let start = list.len(buf)
         append_digest(mut buf, job.fingerprint)
         ir.put_word_le(mut buf, 0u64)
-        if !put_member_row(mut buf, members, job) {
+        if !put_member_row(mut buf, members, job, scope) {
             ir.truncate(mut buf, start)
             continue
         }
