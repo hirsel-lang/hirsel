@@ -23,6 +23,7 @@ pub type CachedConfig {
 }
 
 pub type SchemaStore {
+    catalog: hcompiler.data_schema.Catalog,
     parts: Map[String, Bytes],
     sources_dir: Result[String, String],
     error: Option[String],
@@ -40,6 +41,7 @@ pub type Hooks {
 
 fn refused_store(take why: String) -> SchemaStore {
     SchemaStore(
+        catalog: hcompiler.data_schema.empty_catalog(),
         parts: map.new(),
         sources_dir: Error(clone(why)),
         error: Some(take why),
@@ -141,7 +143,28 @@ pub fn unpack_store(capture: Bytes, take sources_dir: Result[String, String]) ->
         map.insert(mut parts, take name, clone(list.slice(capture, ds, de)))
         at = de
     }
+    let Some(catalog_raw) = map.get(parts, hcompiler.data_schema.CATALOG_FILE) else {
+        return refused_store("hdata_schemas@1.capture is missing catalog.hdata")
+    }
+    let Ok(
+        take catalog,
+    ) = hcompiler.data_schema.read_catalog(
+        clone(catalog_raw),
+        hcompiler.data_schema.CATALOG_LIMIT_BYTES,
+    ) else {
+        return refused_store("hdata_schemas@1.capture has invalid catalog.hdata")
+    }
+    for spec in catalog.modules {
+        for part in spec.parts {
+            if option.is_none(map.get(parts, part.name)) {
+                return refused_store(
+                    "hdata_schemas@1.capture is missing built-in schema part \(part.name)",
+                )
+            }
+        }
+    }
     SchemaStore(
+        catalog: take catalog,
         parts: take parts,
         sources_dir: take sources_dir,
         error: None,
@@ -286,32 +309,20 @@ pub fn document_root(raw: Bytes) -> Option[DocumentRoot] {
     Some(DocumentRoot(alias: take alias, ty: take ty, start: a_start, end: t_end))
 }
 
-pub fn select(path: String, root: Option[DocumentRoot]) -> Selection {
+pub fn select(store: SchemaStore, path: String, root: Option[DocumentRoot]) -> Selection {
+    if option.is_some(store.error) {
+        return BuiltIn(list.new())
+    }
     let name = base_name(path)
-    if name == "hirsel.hdata" {
-        return BuiltIn([("pkg_v1", "Package"), ("pkg_v1", "Workspace")])
-    }
-    if name == "hirsel.lock" {
-        return BuiltIn([("pkg_v1", "Lock")])
-    }
-    if name == "config.hdata" {
-        return BuiltIn([("user_v1", "Config")])
-    }
-    if name == "product.hdata" {
-        return BuiltIn([("product_v1", "Product")])
-    }
-    if name == "toolchain-packages.hdata" {
-        return BuiltIn([("toolchain_v1", "Packages")])
-    }
-    if name == "workloads.hdata" {
-        return BuiltIn([("workloads_v1", "Config")])
+    if let Some(take roots) = hcompiler.data_schema.catalog_file(store.catalog, name) {
+        return BuiltIn(take roots)
     }
     match root {
-        Some(r) => match hcompiler.data_schema.catalog(r.alias) {
+        Some(r) => match hcompiler.data_schema.catalog_module(store.catalog, r.alias) {
             Some(spec) => {
                 let mut pairs: List[(String, String)] = list.new()
-                for ty in spec.roots {
-                    list.push(mut pairs, (clone(r.alias), clone(ty)))
+                for root_spec in spec.roots {
+                    list.push(mut pairs, (clone(r.alias), clone(root_spec.name)))
                 }
                 BuiltIn(take pairs)
             },
@@ -545,18 +556,21 @@ fn matched_root(
     None
 }
 
-fn store_parts(store: SchemaStore, mod_name: String) -> Result[List[(String, Bytes)], String] {
-    let Some(spec) = hcompiler.data_schema.catalog(mod_name) else {
+fn store_parts(
+    store: SchemaStore,
+    mod_name: String,
+) -> Result[(hcompiler.data_schema.Builtin, List[(String, Bytes)]), String] {
+    let Some(take spec) = hcompiler.data_schema.catalog_module(store.catalog, mod_name) else {
         return Error("unknown built-in schema \(mod_name)")
     }
     let mut parts: List[(String, Bytes)] = list.new()
     for part in spec.parts {
-        let Some(raw_bytes) = map.get(store.parts, part) else {
-            return Error("missing built-in schema part \(part)")
+        let Some(raw_bytes) = map.get(store.parts, part.name) else {
+            return Error("missing built-in schema part \(part.name)")
         }
-        list.push(mut parts, (clone(part), clone(raw_bytes)))
+        list.push(mut parts, (clone(part.name), clone(raw_bytes)))
     }
-    Ok(take parts)
+    Ok((take spec, take parts))
 }
 
 // Check a built-in root's schema with std@1 and compile its @validate hooks.
@@ -566,13 +580,11 @@ fn compile_hooks(
     root_name: String,
 ) -> Result[Option[Hooks], String] {
     let found = "\(mod_name).\(root_name)"
-    let parts = store_parts(store, mod_name)?
-    let Ok(
-        take m,
-    ) = hcompiler.data_schema.read_builtin(clone(mod_name), clone(parts), 1048576) else {
+    let (spec, parts) = store_parts(store, mod_name)?
+    let Ok(take m) = hcompiler.data_schema.read_builtin(spec, clone(parts), 1048576) else {
         return Error("failed to read built-in schema \(mod_name)")
     }
-    let Ok(lowered) = hcompiler.data_schema.builtin(m, clone(root_name)) else {
+    let Ok(lowered) = hcompiler.data_schema.builtin(spec, m, clone(root_name)) else {
         return Error("failed to lower built-in schema \(found)")
     }
     if list.is_empty(lowered.rules) {
@@ -582,12 +594,7 @@ fn compile_hooks(
         Ok(raw) => raw,
         Error(why) => return Error("cannot check the validation hooks of \(found): \(why)"),
     }
-    let schema = hcompiler.check.builtin_schema(
-        clone(mod_name),
-        clone(root_name),
-        parts,
-        clone(standard),
-    )?
+    let schema = hcompiler.check.builtin_schema(spec, clone(root_name), parts, clone(standard))?
     let val = match hcompiler.data_schema.compile(
         schema.module,
         schema.checked,
@@ -621,7 +628,7 @@ pub fn prepare_hooks(mut store: SchemaStore, docs: List[text.Document]) {
             continue
         }
         let root_opt = document_root(doc.text)
-        let BuiltIn(roots) = select(doc.path, clone(root_opt)) else {
+        let BuiltIn(roots) = select(store, doc.path, clone(root_opt)) else {
             continue
         }
         let Some((mod_name, root_name)) = matched_root(roots, root_opt) else {
@@ -667,8 +674,8 @@ pub fn check_builtin(
         }
         return single_diag_config(doc, 0, 0, "data.syntax", "data syntax", enc)
     }
-    let parts = match store_parts(store, mod_name) {
-        Ok(take p) => p,
+    let (spec, parts) = match store_parts(store, mod_name) {
+        Ok(take pair) => pair,
         Error(
             why,
         ) => return single_diag_config(
@@ -679,7 +686,7 @@ pub fn check_builtin(
             enc,
         ),
     }
-    let Ok(take m) = hcompiler.data_schema.read_builtin(clone(mod_name), parts, 1048576) else {
+    let Ok(take m) = hcompiler.data_schema.read_builtin(spec, clone(parts), 1048576) else {
         return single_diag_config(
             doc,
             0,
@@ -688,7 +695,7 @@ pub fn check_builtin(
             enc,
         )
     }
-    let Ok(take lowered) = hcompiler.data_schema.builtin(m, clone(root_name)) else {
+    let Ok(take lowered) = hcompiler.data_schema.builtin(spec, m, clone(root_name)) else {
         return single_diag_config(
             doc,
             0,

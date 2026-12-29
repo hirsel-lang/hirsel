@@ -1,10 +1,13 @@
 // A built-in data schema checked together with the frozen std@1 files its
-// @validate hooks may call, so editors and tools compile the same hooks.
+// @validate hooks may call, so CLI tools and editors share one bounded loader
+// and compile the exact same hooks.
 pub type BuiltinSchema {
     module: source.syntax.Module,
     checked: Checked,
     root: u32,
 }
+
+const BUILTIN_CHECKED_LIMIT_BYTES: u64 = 67108864
 
 fn push_std_unit(
     files: Map[String, Bytes],
@@ -15,6 +18,9 @@ fn push_std_unit(
 ) -> Result[(), String] {
     let Some(data) = map.get(files, key) else {
         return Error("missing frozen \(key)")
+    }
+    if list.len(data) > BUILTIN_CHECKED_LIMIT_BYTES - list.len(text) {
+        return Error("built-in schema exceeds size limit")
     }
     let unit = source.syntax.Unit(
         name: "std@1/\(key)",
@@ -28,7 +34,6 @@ fn push_std_unit(
     Ok(())
 }
 
-// Every built-in schema root lives in the schema's own package.
 fn builtin_root(m: source.syntax.Module, package: u32, root: String) -> Option[u32] {
     let mut found: Option[u32] = None
     for i in 0u64 .. list.len(m.records) {
@@ -44,15 +49,23 @@ fn builtin_root(m: source.syntax.Module, package: u32, root: String) -> Option[u
     found
 }
 
-/// Read and check a built-in schema with the std@1 capture `standard`, and
-/// find its root record. `parts` are the catalogue's parts in catalogue order.
+/// Read and check a cataloged built-in schema with the pinned std@1 capture
+/// `standard`, and find its root record. `parts` must match `spec.parts` in
+/// exact catalog order.
 pub fn builtin_schema(
-    module: String,
+    spec: data_schema.Builtin,
     root: String,
     parts: List[(String, Bytes)],
     standard: Bytes,
 ) -> Result[BuiltinSchema, String] {
+    let module = clone(spec.module)
     let found = "\(module).\(root)"
+    let Some(root_spec) = data_schema.catalog_root(spec, root) else {
+        return Error("unknown built-in schema root \(found)")
+    }
+    if list.is_empty(spec.parts) || list.len(parts) != list.len(spec.parts) {
+        return Error("built-in schema parts mismatch for \(found)")
+    }
     let mut packages = toolchain()
     let pkg: u32 = int.narrow(list.len(packages))
     let std_alias = source.syntax.Binding(alias: "std", package: STD_PACKAGE)
@@ -67,24 +80,35 @@ pub fn builtin_schema(
     )
     let mut text: Bytes = list.new()
     let mut units: List[source.syntax.Unit] = list.new()
-    let mut lock_override: Option[Bytes] = None
-    for (name, data) in parts {
-        if module == "pkg_v1" && name == "lock-schema.hirsel" {
-            lock_override = Some(clone(data))
-            continue
+    let mut deferred: List[(String, Bytes)] = list.new()
+    for i in 0u64 .. list.len(parts) {
+        let (name, data) = view parts[i]
+        let part_spec = view spec.parts[i]
+        if name != part_spec.name || list.is_empty(data) {
+            return Error("built-in schema part mismatch for \(found)")
         }
-        if module == "pkg_v1" && name == "edge-policy-schema.hirsel" {
-            continue
+        match part_spec.check_role {
+            data_schema.Include => {
+                if list.len(data) > BUILTIN_CHECKED_LIMIT_BYTES - list.len(text) {
+                    return Error("built-in schema exceeds size limit for \(found)")
+                }
+                let unit = source.syntax.Unit(
+                    name: clone(name),
+                    package: pkg,
+                    module: [clone(module)],
+                    start: list.len(text),
+                    len: list.len(data),
+                )
+                list.push(mut units, take unit)
+                list.append(mut text, data)
+            },
+            data_schema.Skip => {},
+            data_schema.RootOnly(only_root) => {
+                if only_root == root {
+                    list.push(mut deferred, (clone(name), clone(data)))
+                }
+            },
         }
-        let unit = source.syntax.Unit(
-            name: clone(name),
-            package: pkg,
-            module: [clone(module)],
-            start: list.len(text),
-            len: list.len(data),
-        )
-        list.push(mut units, take unit)
-        list.append(mut text, data)
     }
     let std_files = capture_files(standard)?
     for (
@@ -102,27 +126,22 @@ pub fn builtin_schema(
     ] {
         push_std_unit(std_files, key, mod_name, mut units, mut text)?
     }
-    if module == "pkg_v1" && root == "Lock" {
-        for (
-            key,
-            mod_name,
-        ) in [("map.hirsel", "map"), ("net.hirsel", "net"), ("net-selective.hirsel", "net")] {
-            push_std_unit(std_files, key, mod_name, mut units, mut text)?
+    for (key, mod_name) in root_spec.extra_std {
+        push_std_unit(std_files, key, mod_name, mut units, mut text)?
+    }
+    for (part_name, data) in deferred {
+        if list.len(data) > BUILTIN_CHECKED_LIMIT_BYTES - list.len(text) {
+            return Error("built-in schema exceeds size limit for \(found)")
         }
-        match lock_override {
-            Some(data) => {
-                let unit = source.syntax.Unit(
-                    name: "lock-schema.hirsel",
-                    package: pkg,
-                    module: [clone(module)],
-                    start: list.len(text),
-                    len: list.len(data),
-                )
-                list.push(mut units, take unit)
-                list.append(mut text, data)
-            },
-            None => return Error("missing lock-schema.hirsel"),
-        }
+        let unit = source.syntax.Unit(
+            name: clone(part_name),
+            package: pkg,
+            module: [clone(module)],
+            start: list.len(text),
+            len: list.len(data),
+        )
+        list.push(mut units, take unit)
+        list.append(mut text, data)
     }
     let mut names: List[String] = list.new()
     let mut owners: List[source.syntax.Owner] = list.new()
@@ -141,7 +160,7 @@ pub fn builtin_schema(
         owners,
         ends,
         take packages,
-        67108864,
+        BUILTIN_CHECKED_LIMIT_BYTES,
         list.new(),
         true,
         true,

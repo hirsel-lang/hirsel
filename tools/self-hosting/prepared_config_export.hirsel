@@ -340,21 +340,6 @@ fn finish_export(
     json_ok(result)
 }
 
-fn find_root_record(m: source.syntax.Module, root: String) -> Option[u32] {
-    let mut found: Option[u32] = None
-    for i in 0u64 .. list.len(m.records) {
-        let r = view m.records[i]
-        let u = view m.units[int.widen(r.unit)]
-        if u.package == 2u32 && check.spelled(m, r.name, root) {
-            if option.is_some(found) {
-                return None
-            }
-            found = Some(int.narrow(i))
-        }
-    }
-    found
-}
-
 type LoadedSchema {
     plan: source.plan.Plan,
     ops: Bytes,
@@ -362,29 +347,34 @@ type LoadedSchema {
     digest: String,
 }
 
-fn load_schema_from_files(
+type SchemaBundle {
+    catalog: data_schema.Catalog,
+    files: Map[String, Bytes],
+}
+
+fn load_schema_from_bundle(
     t: Dir,
-    schema_files: Map[String, Bytes],
+    bundle: SchemaBundle,
     module: String,
     root: String,
 ) -> Result[LoadedSchema, String] waits {
     let found = "\(module).\(root)"
-    let Some(take catalog_spec) = data_schema.catalog(module) else {
+    let Some(take catalog_spec) = data_schema.catalog_module(bundle.catalog, module) else {
         return Error("unknown built-in schema \(found)")
     }
     let mut parts: List[(String, Bytes)] = list.new()
     for part in catalog_spec.parts {
-        let key = "\(module)/\(part)"
-        let Some(data) = map.get(schema_files, key) else {
+        let key = "\(module)/\(part.name)"
+        let Some(data) = map.get(bundle.files, key) else {
             return Error("missing built-in schema part \(key)")
         }
-        list.push(mut parts, (clone(part), clone(data)))
+        list.push(mut parts, (clone(part.name), clone(data)))
     }
-    let bm = match data_schema.read_builtin(module, parts, 1048576) {
+    let bm = match data_schema.read_builtin(catalog_spec, clone(parts), 1048576) {
         Ok(take m) => take m,
         Error(_) => return Error("failed to read built-in schema \(found)"),
     }
-    let lowered = match data_schema.builtin(bm, root) {
+    let lowered = match data_schema.builtin(catalog_spec, bm, root) {
         Ok(take l) => take l,
         Error(_) => return Error("failed to lower built-in schema \(found)"),
     }
@@ -395,15 +385,8 @@ fn load_schema_from_files(
         return Ok(LoadedSchema(plan: take plan, ops: b"", rules: [], digest: take digest))
     }
     let std_raw = trusted_toolchain(t, "std@1.capture", standard_pin())?
-    let mut checked_module = check.read_builtin_checked(module, root, parts, std_raw)?
-    let checked = match check.check(mut checked_module) {
-        Ok(take c) => take c,
-        Error(r) => return Error("built-in schema check failed for \(found): \(r.message)"),
-    }
-    let Some(root_row) = find_root_record(checked_module, root) else {
-        return Error("built-in schema root \(found) not found")
-    }
-    compile_schema(checked_module, checked, module, root, root_row)
+    let schema = check.builtin_schema(catalog_spec, root, parts, std_raw)?
+    compile_schema(schema.module, schema.checked, module, root, schema.root)
 }
 
 fn compile_schema(
@@ -446,9 +429,18 @@ fn compile_schema(
     Ok(LoadedSchema(plan: take plan, ops: take ops, rules: take rules, digest: take digest))
 }
 
-fn load_schema_files(t: Dir) -> Result[Map[String, Bytes], String] waits {
+fn load_schema_bundle(t: Dir) -> Result[SchemaBundle, String] waits {
     let schemas_raw = trusted_toolchain(t, "builtin-schemas.capture", schemas_pin())?
-    check.unpack_capture(schemas_raw)
+    let files = check.unpack_capture(schemas_raw)?
+    let Some(catalog_raw) = map.get(files, data_schema.CATALOG_FILE) else {
+        return Error("missing built-in schema catalog")
+    }
+    let Ok(
+        take catalog,
+    ) = data_schema.read_catalog(clone(catalog_raw), data_schema.CATALOG_LIMIT_BYTES) else {
+        return Error("invalid built-in schema catalog")
+    }
+    Ok(SchemaBundle(catalog: take catalog, files: take files))
 }
 
 pub fn serve(
@@ -498,26 +490,17 @@ pub fn serve(
     let module = token_text(doc, first)
     let root = token_text(doc, last)
     let found = "\(module).\(root)"
-    let mut known = false
-    let spec = data_schema.catalog(module)
-    if let Some(s) = view spec {
-        for r in s.roots {
-            if r == root {
-                known = true
-            }
-        }
+    let bundle = match load_schema_bundle(t) {
+        Ok(take b) => take b,
+        Error(take msg) => return json_error(msg),
     }
-    if !known {
+    if !data_schema.catalog_has_root(bundle.catalog, module, root) {
         let a = source.lex.span_of(source.hdata.token(doc, first))
         let b = source.lex.span_of(source.hdata.token(doc, last))
         let span = source.lex.span(int.widen(a.start), source.lex.end(b))
         return json_error(render_span(given, doc.source, span, "wrong nominal root", "", false))
     }
-    let schema_files = match load_schema_files(t) {
-        Ok(take files) => take files,
-        Error(take msg) => return json_error(msg),
-    }
-    let loaded = match load_schema_from_files(t, schema_files, module, root) {
+    let loaded = match load_schema_from_bundle(t, bundle, module, root) {
         Ok(take l) => take l,
         Error(take msg) => return json_error(msg),
     }
@@ -609,9 +592,9 @@ fn compose_vector_package(
     let Ok(spec) = string.from_utf8(take vec_bytes) else {
         return Error("invalid UTF-8 in \(vec_arg)")
     }
-    let schema_files = load_schema_files(t)?
-    let vt_loaded = load_schema_from_files(t, schema_files, "pkg_v1", "VectorTests")?
-    let pkg_loaded = load_schema_from_files(t, schema_files, "pkg_v1", "Package")?
+    let bundle = load_schema_bundle(t)?
+    let vt_loaded = load_schema_from_bundle(t, bundle, "pkg_v1", "VectorTests")?
+    let pkg_loaded = load_schema_from_bundle(t, bundle, "pkg_v1", "Package")?
     let Some(vt_dep_shape) = dep_value_shape(vt_loaded.plan.schema) else {
         return Error("missing dependencies field in pkg_v1.VectorTests")
     }
@@ -1021,6 +1004,22 @@ pub fn serve_data_check(
         Some((alias, ty, _)) => Some("\(alias).\(ty)"),
         None => None,
     }
+    let schema_json = match doc_root {
+        Some((alias, _, _)) => "{\"built_in\":\(std.json.quote(alias))}",
+        None => "null",
+    }
+    let bundle = match load_schema_bundle(t) {
+        Ok(take b) => take b,
+        Error(
+            take msg,
+        ) => return config_cut1_cli.data_check_unavailable(
+            given,
+            root_name,
+            schema_json,
+            msg,
+            json,
+        ),
+    }
     let mut allowed: List[(String, String)] = list.new()
     let base = option.unwrap_or(config_cut1_cli.path_basename(given), "")
     if let Some(function) = schema_opt {
@@ -1030,18 +1029,8 @@ pub fn serve_data_check(
                 json,
             )
         }
-        if option.is_some(data_schema.catalog(alias))
-            || list.contains(
-                [
-                    "hirsel.hdata",
-                    "hirsel.lock",
-                    "config.hdata",
-                    "product.hdata",
-                    "toolchain-packages.hdata",
-                    "workloads.hdata",
-                ],
-                base,
-            ) {
+        if data_schema.catalog_has_module(bundle.catalog, alias)
+            || option.is_some(data_schema.catalog_file(bundle.catalog, base)) {
             return config_cut1_cli.data_check_invalid(
                 "--schema cannot override a built-in schema",
                 json,
@@ -1061,22 +1050,12 @@ pub fn serve_data_check(
             json,
         )
     } else {
-        if base == "hirsel.hdata" {
-            allowed = [("pkg_v1", "Package"), ("pkg_v1", "Workspace")]
-        } else if base == "hirsel.lock" {
-            allowed = [("pkg_v1", "Lock")]
-        } else if base == "config.hdata" {
-            allowed = [("user_v1", "Config")]
-        } else if base == "product.hdata" {
-            allowed = [("product_v1", "Product")]
-        } else if base == "toolchain-packages.hdata" {
-            allowed = [("toolchain_v1", "Packages")]
-        } else if base == "workloads.hdata" {
-            allowed = [("workloads_v1", "Config")]
+        if let Some(take roots) = data_schema.catalog_file(bundle.catalog, base) {
+            allowed = take roots
         } else if let Some((alias, ty, span)) = doc_root {
-            if let Some(spec) = data_schema.catalog(alias) {
+            if let Some(spec) = data_schema.catalog_module(bundle.catalog, alias) {
                 for r in spec.roots {
-                    list.push(mut allowed, (clone(alias), clone(r)))
+                    list.push(mut allowed, (clone(alias), clone(r.name)))
                 }
             } else {
                 return check_registered_schema(
@@ -1094,7 +1073,8 @@ pub fn serve_data_check(
                 )
             }
         } else {
-            allowed = [("pkg_v1", "Package")]
+            let first = view bundle.catalog.modules[0]
+            allowed = [(clone(first.module), clone(first.roots[0].name))]
         }
     }
     let mut sel_mod = clone(allowed[0].0)
@@ -1107,23 +1087,7 @@ pub fn serve_data_check(
             }
         }
     }
-    let schema_json = match doc_root {
-        Some((alias, _, _)) => "{\"built_in\":\(std.json.quote(alias))}",
-        None => "null",
-    }
-    let schema_files = match load_schema_files(t) {
-        Ok(take files) => take files,
-        Error(
-            take msg,
-        ) => return config_cut1_cli.data_check_unavailable(
-            given,
-            root_name,
-            schema_json,
-            msg,
-            json,
-        ),
-    }
-    let loaded = match load_schema_from_files(t, schema_files, sel_mod, sel_root) {
+    let loaded = match load_schema_from_bundle(t, bundle, sel_mod, sel_root) {
         Ok(take l) => take l,
         Error(
             take msg,
@@ -1442,8 +1406,8 @@ pub fn validate_json(
         let span = source.lex.span(int.widen(a.start), source.lex.end(b))
         return Error(render_span(given, doc.source, span, "wrong nominal root", "", false))
     }
-    let schema_files = load_schema_files(t)?
-    let loaded = load_schema_from_files(t, schema_files, module, root)?
+    let bundle = load_schema_bundle(t)?
+    let loaded = load_schema_from_bundle(t, bundle, module, root)?
     let LoadedSchema(plan: take plan, ops: take ops, rules: take rules, ..) = take loaded
     let checked = evaluator.validate.validate(
         plan,
