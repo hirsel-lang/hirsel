@@ -940,25 +940,373 @@ fn arm_arith(
     Ok(Compare)
 }
 
-fn arm_shift_imm(x: hcompiler.machine.ShiftOp, rd: u8, by: u64) -> hcompiler.aarch64.Insn {
+// The last Origin before a shift identifies its checked input type, even
+// when a preceding fold consumed the Origin along with a constant.
+fn arm_shift_origin(ops: List[hcompiler.machine.Op], j: u64) -> Option[u64] {
+    let mut at = j
+    while at > 0 {
+        at -= 1
+        if let hcompiler.machine.Origin(inst: inst) = ops[at] {
+            return Some(inst)
+        }
+        if let hcompiler.machine.Term = ops[at] {
+            break
+        }
+    }
+    None
+}
+
+// A right shift of the widened input must not bring high bits into the
+// word. Require the SSA producer to have a canonical unsigned word result.
+fn arm_word_input(g: hcompiler.ir.Body, ops: List[hcompiler.machine.Op], j: u64) -> bool {
+    if let Some(k) = arm_shift_origin(ops, j) && k < list.len(g.insts) {
+        if let hcompiler.ir.Binary(op: hcompiler.ir.Shl, left: input, ..) = g.insts[k] {
+            let mut at = k
+            while at > 0 && k - at < 16 {
+                at -= 1
+                if let hcompiler.ir.Binary(
+                    ty: hcompiler.ir.U32,
+                    result: r,
+                    ..,
+                ) = g.insts[at] && r == input {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+fn arm_rotate_imm(
+    g: hcompiler.ir.Body,
+    p: hcompiler.machine.Plan,
+    mut uses: hcompiler.x86_64.LastUses,
+    i: u64,
+    j: u64,
+    tmp: u8,
+    src: u8,
+) -> Option[(u64, hcompiler.aarch64.Insn)] {
+    let ops = view p.blocks[i].ops
+    let mut at = j + 1
+    let l = hcompiler.x86_64.next_op(ops, mut at)?
+    let hcompiler.machine.ShiftImm(
+        op: hcompiler.machine.ShiftLeft,
+        dst: d,
+        count: a,
+    ) = ops[l] else {
+        return None
+    }
+    let r = hcompiler.x86_64.next_op(ops, mut at)?
+    let hcompiler.machine.ShiftImm(
+        op: hcompiler.machine.ShiftRight,
+        dst: s,
+        count: b,
+    ) = ops[r] else {
+        return None
+    }
+    let end = hcompiler.x86_64.next_op(ops, mut at)?
+    let hcompiler.machine.Arith(op: hcompiler.machine.Or, dst: out, src: other) = ops[end] else {
+        return None
+    }
+    if tmp == src
+        || d != tmp
+        || s != src
+        || out != src
+        || other != tmp
+        || a == 0
+        || b == 0
+        || a >= 64
+        || b >= 64
+        || !hcompiler.x86_64.flags_dead(ops, end)
+        || !hcompiler.x86_64.dead_after(p, mut uses, i, end, tmp) {
+        return None
+    }
+    let word = a + b == 32
+    let mut last = end
+    if word {
+        if !arm_word_input(g, ops, l) {
+            return None
+        }
+        last = arm_word_mask(p, mut uses, i, at, src)?
+    } else if a + b != 64 {
+        return None
+    }
+    Some((
+        last,
+        hcompiler.aarch64.RotateRight(
+            width: if word {
+                hcompiler.aarch64.W32
+            } else {
+                hcompiler.aarch64.X64
+            },
+            rd: arm_reg(src),
+            rn: arm_reg(src),
+            amount: int.widen(b),
+        ),
+    ))
+}
+
+fn arm_word_mask(
+    p: hcompiler.machine.Plan,
+    mut uses: hcompiler.x86_64.LastUses,
+    i: u64,
+    start: u64,
+    dst: u8,
+) -> Option[u64] {
+    let ops = view p.blocks[i].ops
+    let mut at = start
+    let m = hcompiler.x86_64.next_op(ops, mut at)?
+    let hcompiler.machine.Imm(dst: mask, bits: 0xffffffff) = ops[m] else {
+        return None
+    }
+    let end = hcompiler.x86_64.next_op(ops, mut at)?
+    let hcompiler.machine.Arith(op: hcompiler.machine.And, dst: d, src: s) = ops[end] else {
+        return None
+    }
+    if mask == dst
+        || d != dst
+        || s != mask
+        || !hcompiler.x86_64.dead_after(p, mut uses, i, end, mask) {
+        return None
+    }
+    Some(end)
+}
+
+fn arm_copy(op: hcompiler.machine.Op) -> Option[(u8, u8)] {
+    let hcompiler.machine.Move(
+        dst: hcompiler.machine.Reg(d),
+        src: hcompiler.machine.Reg(s),
+    ) = op else {
+        return None
+    }
+    Some((d, s))
+}
+
+// The contained plan masks n and -n before shifting two copies. ROR
+// masks the negated count itself. Only consume register operations, so
+// any intervening count check, stop or spill keeps the original sequence.
+fn arm_rotate_reg(
+    g: hcompiler.ir.Body,
+    p: hcompiler.machine.Plan,
+    mut uses: hcompiler.x86_64.LastUses,
+    i: u64,
+    j: u64,
+    mask: u8,
+    bits: u64,
+) -> Option[(u64, u8, u8, u8)] {
+    let ops = view p.blocks[i].ops
+    let mut at = j + 1
+    let a = hcompiler.x86_64.next_op(ops, mut at)?
+    let hcompiler.machine.Arith(op: hcompiler.machine.And, dst: n, src: m) = ops[a] else {
+        return None
+    }
+    let b = hcompiler.x86_64.next_op(ops, mut at)?
+    let hcompiler.machine.Imm(dst: neg, bits: 0) = ops[b] else {
+        return None
+    }
+    let c = hcompiler.x86_64.next_op(ops, mut at)?
+    let hcompiler.machine.Arith(op: hcompiler.machine.Sub, dst: minus, src: count) = ops[c] else {
+        return None
+    }
+    let d = hcompiler.x86_64.next_op(ops, mut at)?
+    let hcompiler.machine.Imm(dst: k, bits: other) = ops[d] else {
+        return None
+    }
+    let e = hcompiler.x86_64.next_op(ops, mut at)?
+    let hcompiler.machine.Arith(op: hcompiler.machine.And, dst: masked, src: t) = ops[e] else {
+        return None
+    }
+    if mask != m
+        || mask != k
+        || mask != t
+        || bits != other
+        || masked != neg
+        || minus != neg
+        || n != count
+        || n == mask
+        || n == neg
+        || mask == neg {
+        return None
+    }
+    let f = hcompiler.x86_64.next_op(ops, mut at)?
+    let (tmp, src) = arm_copy(ops[f])?
+    let rcx = hcompiler.machine.RCX
+    let first = hcompiler.x86_64.next_op(ops, mut at)?
+    if arm_copy(ops[first]) != Some((rcx, n)) {
+        return None
+    }
+    let left = hcompiler.x86_64.next_op(ops, mut at)?
+    let hcompiler.machine.Shift(op: hcompiler.machine.ShiftLeft, dst: x) = ops[left] else {
+        return None
+    }
+    let mut second = hcompiler.x86_64.next_op(ops, mut at)?
+    let mut high_reg = tmp
+    if let Some((dest, from)) = arm_copy(ops[second]) && from == tmp && dest != rcx {
+        high_reg = dest
+        second = hcompiler.x86_64.next_op(ops, mut at)?
+    }
+    if arm_copy(ops[second]) != Some((rcx, neg)) {
+        return None
+    }
+    let right = hcompiler.x86_64.next_op(ops, mut at)?
+    let hcompiler.machine.Shift(op: hcompiler.machine.ShiftRight, dst: y) = ops[right] else {
+        return None
+    }
+    let mut end = hcompiler.x86_64.next_op(ops, mut at)?
+    let mut dst = src
+    let mut other_half = high_reg
+    if let Some((dest, from)) = arm_copy(ops[end]) {
+        if from != high_reg || dest == src {
+            return None
+        }
+        dst = dest
+        other_half = src
+        end = hcompiler.x86_64.next_op(ops, mut at)?
+    }
+    let hcompiler.machine.Arith(op: hcompiler.machine.Or, dst: out, src: high) = ops[end] else {
+        return None
+    }
+    if x != tmp
+        || y != src
+        || out != dst
+        || high != other_half
+        || tmp == n
+        || tmp == neg
+        || tmp == rcx
+        || neg == rcx
+        || high_reg == neg
+        || !hcompiler.x86_64.flags_dead(ops, end) {
+        return None
+    }
+    if bits == 31 {
+        if !arm_word_input(g, ops, left) {
+            return None
+        }
+        end = arm_word_mask(p, mut uses, i, at, dst)?
+    }
+    for reg in [mask, n, neg, tmp, rcx, high_reg] {
+        if reg == src || reg != dst && !hcompiler.x86_64.dead_after(p, mut uses, i, end, reg) {
+            return None
+        }
+    }
+    if src != dst && !hcompiler.x86_64.dead_after(p, mut uses, i, end, src) {
+        return None
+    }
+    Some((end, arm_reg(dst), arm_reg(src), arm_reg(n)))
+}
+
+// The word selector pads a narrow left shift and then shifts back to
+// canonical form. W writes already clear the upper half. Signed words
+// still need the sign copied back into that half.
+fn arm_shift_word(
+    g: hcompiler.ir.Body,
+    ops: List[hcompiler.machine.Op],
+    j: u64,
+    op: hcompiler.machine.ShiftOp,
+    d: u8,
+    amount: Option[u8],
+) -> Option[(u64, hcompiler.aarch64.Insn, bool)] {
+    let mut end = j
+    let mut by = amount
+    let mut signed = false
+    if op == hcompiler.machine.ShiftLeft {
+        let mut at = j + 1
+        if let Some(n) = amount {
+            if n < 32 || n >= 64 {
+                return None
+            }
+            by = Some(n - 32)
+        } else {
+            // A variable shift also needs a count checked or masked for 32 bits.
+            let k = arm_shift_origin(ops, j)?
+            if k >= list.len(g.insts) {
+                return None
+            }
+            let hcompiler.ir.Binary(op: hcompiler.ir.Shl, ty: ty, ..) = g.insts[k] else {
+                return None
+            }
+            if hcompiler.direct.width_of(ty) != 32 {
+                return None
+            }
+            let pad = hcompiler.x86_64.next_op(ops, mut at)?
+            let hcompiler.machine.ShiftImm(
+                op: hcompiler.machine.ShiftLeft,
+                dst: x,
+                count: 32,
+            ) = ops[pad] else {
+                return None
+            }
+            if x != d {
+                return None
+            }
+        }
+        end = hcompiler.x86_64.next_op(ops, mut at)?
+        let hcompiler.machine.ShiftImm(op: back, dst: r, count: 32) = ops[end] else {
+            return None
+        }
+        if r != d || back == hcompiler.machine.ShiftLeft {
+            return None
+        }
+        signed = back == hcompiler.machine.ShiftArith
+    } else {
+        let k = arm_shift_origin(ops, j)?
+        if k >= list.len(g.insts) {
+            return None
+        }
+        let hcompiler.ir.Binary(op: hcompiler.ir.Shr, ty: ty, ..) = g.insts[k] else {
+            return None
+        }
+        signed = ty == hcompiler.ir.I32
+        if hcompiler.direct.width_of(ty) != 32 || signed != (op == hcompiler.machine.ShiftArith) {
+            return None
+        }
+    }
+    let rd = arm_reg(d)
+    let insn = if let Some(n) = by {
+        if n >= 32 {
+            return None
+        }
+        arm_shift_imm(op, rd, int.widen(n), 32)
+    } else {
+        hcompiler.aarch64.ShiftReg(
+            op: arm_shift(op),
+            width: hcompiler.aarch64.W32,
+            rd: rd,
+            rn: rd,
+            rm: 3,
+        )
+    }
+    Some((end, insn, signed))
+}
+
+fn arm_shift_imm(
+    x: hcompiler.machine.ShiftOp,
+    rd: u8,
+    by: u64,
+    bits: u64,
+) -> hcompiler.aarch64.Insn {
     hcompiler.aarch64.Bitfield(
         op: if x == hcompiler.machine.ShiftArith {
             hcompiler.aarch64.Sbfm
         } else {
             hcompiler.aarch64.Ubfm
         },
-        width: hcompiler.aarch64.X64,
+        width: if bits == 32 {
+            hcompiler.aarch64.W32
+        } else {
+            hcompiler.aarch64.X64
+        },
         rd: rd,
         rn: rd,
         immr: if x == hcompiler.machine.ShiftLeft {
-            (64 - by) % 64
+            (bits - by) % bits
         } else {
             by
         },
         imms: if x == hcompiler.machine.ShiftLeft {
-            63 - by
+            bits - 1 - by
         } else {
-            63
+            bits - 1
         },
     )
 }
@@ -1070,7 +1418,7 @@ fn arm_immediate(
         && bits & (bits - 1) == 0
         && hcompiler.x86_64.flags_dead(ops, k) {
         return Some((
-            arm_shift_imm(hcompiler.machine.ShiftLeft, rd, int.widen(int.trailing_zeros(bits))),
+            arm_shift_imm(hcompiler.machine.ShiftLeft, rd, int.widen(int.trailing_zeros(bits)), 64),
             Compare,
         ))
     }
@@ -1197,6 +1545,11 @@ fn arm_block(
             dst: hcompiler.machine.Reg(d),
             src: hcompiler.machine.Reg(s),
         ) = op {
+            if let Some((end, insn)) = arm_rotate_imm(g, p, mut uses, i, j, d, s) {
+                hcompiler.aarch64.emit(mut a, insn)?
+                pos = end + 1
+                continue
+            }
             if let Some((end, insn)) = arm_shifted(p, mut uses, i, j, d, s) {
                 hcompiler.aarch64.emit(mut a, insn)?
                 pos = end + 1
@@ -1204,6 +1557,39 @@ fn arm_block(
             }
         }
         if let hcompiler.machine.Imm(dst: d, bits: bits) = op {
+            if bits == 31 || bits == 63 {
+                if let Some((end, dst, src, n)) = arm_rotate_reg(g, p, mut uses, i, j, d, bits) {
+                    let width = if bits == 31 {
+                        hcompiler.aarch64.W32
+                    } else {
+                        hcompiler.aarch64.X64
+                    }
+                    hcompiler.aarch64.emit(
+                        mut a,
+                        hcompiler.aarch64.ArithReg(
+                            op: hcompiler.aarch64.Sub,
+                            width: width,
+                            rd: 16,
+                            rn: 31,
+                            rm: n,
+                            shift: hcompiler.aarch64.Lsl,
+                            amount: 0,
+                        ),
+                    )?
+                    hcompiler.aarch64.emit(
+                        mut a,
+                        hcompiler.aarch64.ShiftReg(
+                            op: hcompiler.aarch64.Ror,
+                            width: width,
+                            rd: dst,
+                            rn: src,
+                            rm: 16,
+                        ),
+                    )?
+                    pos = end + 1
+                    continue
+                }
+            }
             let mut cursor = pos
             if let Some(k) = hcompiler.x86_64.next_op(ops, mut cursor) {
                 if bits == 0 {
@@ -1335,7 +1721,35 @@ fn arm_block(
                 )?
                 hcompiler.aarch64.emit(mut a, hcompiler.aarch64.mov(6, 16))?
             },
-            hcompiler.machine.Shift(op: x, dst: d) => {
+            hcompiler.machine.Shift(op: x, dst: d)
+                | hcompiler.machine.ShiftImm(op: x, dst: d, ..) => {
+                let amount = if let hcompiler.machine.ShiftImm(count: n, ..) = op {
+                    Some(n)
+                } else {
+                    None
+                }
+                if let Some((end, insn, signed)) = arm_shift_word(g, ops, j, x, d, amount) {
+                    hcompiler.aarch64.emit(mut a, insn)?
+                    if signed {
+                        hcompiler.aarch64.emit(
+                            mut a,
+                            hcompiler.aarch64.Bitfield(
+                                op: hcompiler.aarch64.Sbfm,
+                                width: hcompiler.aarch64.X64,
+                                rd: arm_reg(d),
+                                rn: arm_reg(d),
+                                immr: 0,
+                                imms: 31,
+                            ),
+                        )?
+                    }
+                    pos = end + 1
+                    continue
+                }
+                if let Some(n) = amount {
+                    hcompiler.aarch64.emit(mut a, arm_shift_imm(x, arm_reg(d), int.widen(n), 64))?
+                    continue
+                }
                 let shift = arm_shift(x)
                 hcompiler.aarch64.emit(
                     mut a,
@@ -1347,9 +1761,6 @@ fn arm_block(
                         rm: 3,
                     ),
                 )?
-            },
-            hcompiler.machine.ShiftImm(op: x, dst: d, count: n) => {
-                hcompiler.aarch64.emit(mut a, arm_shift_imm(x, arm_reg(d), int.widen(n)))?
             },
             hcompiler.machine.BitCount(op: op, dst: d, src: s) => {
                 let dst = arm_reg(d)
