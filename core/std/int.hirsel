@@ -117,10 +117,24 @@ pub fn parse_uint(s: String, base: u32) -> Result[u64, ParseError] noalloc {
     assert(base >= 2)
     assert(base <= 36)
     let b = string.as_bytes(s)
-    if list.len(b) == 0 {
+    let n = list.len(b)
+    if n == 0 {
         return Error(Empty)
     }
-    digits(b, 0, list.len(b), base, 18446744073709551615)
+    if base == 10 {
+        if n == 1 {
+            let d = int.wrapping_sub(b[0], b'0')
+            if d >= 10 {
+                return Error(Invalid(0))
+            }
+            return Ok(int.widen(d))
+        }
+        if n <= 16 {
+            return digits_decimal_u64_1_16(b, n)
+        }
+        return digits_decimal_long(b, 0, n, 20, 18446744073709551615)
+    }
+    digits_radix(b, 0, n, base, 18446744073709551615)
 }
 
 /// As parse_uint, with an optional leading '-'; "-" alone is Error(Invalid(1)), and the
@@ -134,20 +148,24 @@ pub fn parse_int(s: String, base: u32) -> Result[i64, ParseError] noalloc {
         return Error(Empty)
     }
     let negative = b[0] == b'-'
-    let start: u64 = if negative {
+    let neg_u64: u64 = if negative {
         1
     } else {
         0
     }
+    let start = neg_u64
     if start == n {
         return Error(Invalid(start))
     }
-    let limit: u64 = if negative {
-        9223372036854775808
+    let m = if base == 10 {
+        if n - start <= 16 {
+            digits_decimal_1_16(b, start, n)?
+        } else {
+            digits_decimal_long(b, start, n, 19, 9223372036854775807 + neg_u64)?
+        }
     } else {
-        9223372036854775807
+        digits_radix(b, start, n, base, 9223372036854775807 + neg_u64)?
     }
-    let m = digits(b, start, n, base, limit)?
     let signed: i64 = if negative {
         int.truncate(int.wrapping_neg(m))
     } else {
@@ -181,7 +199,29 @@ pub fn parse_decimal_span(
 /// Cost: O(run length); scans and accumulates up to eight digits at a time.
 /// Ex: `let (id, at) = int.scan_decimal_u64(line, 0, n)?`
 pub fn scan_decimal_u64(b: Bytes, at: u64, end: u64) -> Result[(u64, u64), ParseError] noalloc {
-    scan_decimal(b, at, end, 18446744073709551615)
+    scan_decimal_u64_fast(b, at, end)
+}
+
+fn scan_decimal_u64_fast(b: Bytes, at: u64, end: u64) -> Result[(u64, u64), ParseError] noalloc {
+    let n = list.len(b)
+    let avail = if end < n {
+        end
+    } else {
+        n
+    }
+    if avail >= 8 && at <= avail - 8 {
+        let w0: u64 = list.word_le(b, at)
+        let d0 = int.wrapping_sub(w0, 0x3030303030303030)
+        let bad0 = (int.wrapping_add(d0, 0x7676767676767676) | d0) & 0x8080808080808080
+        if bad0 != 0 {
+            let count: u64 = int.widen(int.trailing_zeros(bad0) >> 3)
+            if count == 0 {
+                return Error(Invalid(at))
+            }
+            return Ok((decimal_digits_8(d0 << (((8 - count) * 8) & 63)), at + count))
+        }
+    }
+    scan_decimal_slow(b, at, end, 18446744073709551615)
 }
 
 /// As scan_decimal_u64, with an optional leading '-' and i64's range, so
@@ -189,21 +229,24 @@ pub fn scan_decimal_u64(b: Bytes, at: u64, end: u64) -> Result[(u64, u64), Parse
 /// Error(Invalid(at + 1)), as in parse_int, and "-0" reads as 0. No '+'.
 /// Ex: `let (delta, next) = int.scan_decimal_i64(row, at, n)?`
 pub fn scan_decimal_i64(b: Bytes, at: u64, end: u64) -> Result[(i64, u64), ParseError] noalloc {
-    let negative = at < end && b[at] == b'-'
-    let start = if negative {
-        at + 1
-    } else {
-        at
+    if at >= end {
+        return if at == end {
+            Error(Empty)
+        } else {
+            Error(Invalid(at))
+        }
     }
-    if negative && start == end {
+    let negative = b[at] == b'-'
+    let neg_u64: u64 = if negative {
+        1
+    } else {
+        0
+    }
+    let start = at + neg_u64
+    if start == end {
         return Error(Invalid(start))
     }
-    let limit: u64 = if negative {
-        9223372036854775808
-    } else {
-        9223372036854775807
-    }
-    let (m, stop) = scan_decimal(b, start, end, limit)?
+    let (m, stop) = scan_decimal_i64_mag(b, start, end, neg_u64)?
     let signed: i64 = if negative {
         int.truncate(int.wrapping_neg(m))
     } else {
@@ -212,34 +255,123 @@ pub fn scan_decimal_i64(b: Bytes, at: u64, end: u64) -> Result[(i64, u64), Parse
     Ok((signed, stop))
 }
 
-fn scan_decimal(b: Bytes, at: u64, end: u64, limit: u64) -> Result[(u64, u64), ParseError] noalloc {
-    if at > end {
-        return Error(Invalid(at))
+fn scan_decimal_i64_mag(
+    b: Bytes,
+    at: u64,
+    end: u64,
+    neg_u64: u64,
+) -> Result[(u64, u64), ParseError] noalloc {
+    let n = list.len(b)
+    let avail = if end < n {
+        end
+    } else {
+        n
     }
-    if at == end {
-        return Error(Empty)
+    if avail >= 8 && at <= avail - 8 {
+        let w0: u64 = list.word_le(b, at)
+        let d0 = int.wrapping_sub(w0, 0x3030303030303030)
+        let bad0 = (int.wrapping_add(d0, 0x7676767676767676) | d0) & 0x8080808080808080
+        if bad0 != 0 {
+            let count: u64 = int.widen(int.trailing_zeros(bad0) >> 3)
+            if count == 0 {
+                return Error(Invalid(at))
+            }
+            return Ok((decimal_digits_8(d0 << (((8 - count) * 8) & 63)), at + count))
+        }
+    }
+    scan_decimal_slow(b, at, end, 9223372036854775807 + neg_u64)
+}
+
+// Handles >= 8-digit tokens (when avail >= 8 && at <= avail - 8, callers already proved
+// the first 8 bytes are ASCII digits) plus EOF tails and invalid/empty bounds.
+fn scan_decimal_slow(
+    b: Bytes,
+    at: u64,
+    end: u64,
+    limit: u64,
+) -> Result[(u64, u64), ParseError] noalloc {
+    if at >= end {
+        return if at == end {
+            Error(Empty)
+        } else {
+            Error(Invalid(at))
+        }
     }
     let n = list.len(b)
+    let avail = if end < n {
+        end
+    } else {
+        n
+    }
     let mut i = at
     let mut value = 0u64
-    while i < end && i < n && n - i >= 8 && end - i >= 8 {
-        let w: u64 = list.word_le(b, i)
-        let bad = digit_marks(w)
-        if bad != 0 {
-            let count: u64 = int.widen(int.trailing_zeros(bad) >> 3)
-            if count != 0 {
-                let part = decimal_word(w << ((8 - count) * 8))
-                value = if i == at {
-                    part
-                } else {
-                    int.wrapping_add(int.wrapping_mul(value, POW10[count]), part)
+    if avail >= 8 && at <= avail - 8 {
+        let zero_sub = 0x3030303030303030u64
+        let seven_six = 0x7676767676767676u64
+        let hi_bit = 0x8080808080808080u64
+        let w0: u64 = list.word_le(b, at)
+        let v0 = decimal_digits_8(int.wrapping_sub(w0, zero_sub))
+        let p1 = at + 8
+        if avail - p1 >= 8 {
+            let w1: u64 = list.word_le(b, p1)
+            let d1 = int.wrapping_sub(w1, zero_sub)
+            let bad1 = (int.wrapping_add(d1, seven_six) | d1) & hi_bit
+            if bad1 != 0 {
+                let count: u64 = int.widen(int.trailing_zeros(bad1) >> 3)
+                if count == 0 {
+                    return Ok((v0, p1))
                 }
-                i += count
+                let part = decimal_digits_8(d1 << (((8 - count) * 8) & 63))
+                let v = int.wrapping_add(int.wrapping_mul(v0, POW10[count]), part)
+                return Ok((v, p1 + count))
             }
-            break
+            let v1 = int.wrapping_add(int.wrapping_mul(v0, 100000000), decimal_digits_8(d1))
+            let p2 = p1 + 8
+            if avail - p2 >= 8 {
+                let w2: u64 = list.word_le(b, p2)
+                let d2 = int.wrapping_sub(w2, zero_sub)
+                let bad2 = (int.wrapping_add(d2, seven_six) | d2) & hi_bit
+                if bad2 != 0 {
+                    let count: u64 = int.widen(int.trailing_zeros(bad2) >> 3)
+                    if count == 0 {
+                        return Ok((v1, p2))
+                    }
+                    if count <= 3 {
+                        let shift: u32 = int.truncate(((4 - count) * 8) & 31)
+                        let d2_lo: u32 = int.truncate(d2)
+                        let part = decimal_digits_4(d2_lo << shift)
+                        let v = int.wrapping_add(int.wrapping_mul(v1, POW10[count]), part)
+                        if v > limit {
+                            return Error(OutOfRange)
+                        }
+                        return Ok((v, p2 + count))
+                    }
+                    if count == 4 {
+                        let d2_lo: u32 = int.truncate(d2)
+                        let part = decimal_digits_4(d2_lo)
+                        if v1 > 1844674407370955 || (v1 == 1844674407370955 && part > 1615) {
+                            return Error(OutOfRange)
+                        }
+                        let v = int.wrapping_add(int.wrapping_mul(v1, 10000), part)
+                        if v > limit {
+                            return Error(OutOfRange)
+                        }
+                        return Ok((v, p2 + 4))
+                    }
+                    i = p2 + count
+                    value = v1
+                } else {
+                    i = p2 + 8
+                    value = v1
+                }
+            } else {
+                i = p2
+                value = v1
+            }
+        } else {
+            i = p1
+            value = v0
         }
-        value = int.wrapping_add(int.wrapping_mul(value, 100000000), decimal_word(w))
-        i += 8
     }
     while i < end {
         let d = int.wrapping_sub(b[i], b'0')
@@ -252,8 +384,6 @@ fn scan_decimal(b: Bytes, at: u64, end: u64, limit: u64) -> Result[(u64, u64), P
     if i == at {
         return Error(Invalid(at))
     }
-    // Up to 19 digits cannot wrap u64. Finish scanning before checking
-    // overflow so a missing byte still reports Bounds.
     if i - at > 19 {
         value = digits_decimal(b, at, i, limit)?
     } else if value > limit {
@@ -273,42 +403,218 @@ fn decimal_maxima() -> Inline[u64, 20] noalloc {
     maxima
 }
 
-cold fn first_non_digit(b: Bytes, start: u64, end: u64) -> u64 noalloc {
-    for i in start .. end {
-        if int.wrapping_sub(b[i], b'0') >= 10 {
-            return i
-        }
-    }
-    start
-}
-
 // A carry or borrow can affect bytes after the first nondigit, never its position.
 pkg fn digit_marks(w: u64) -> u64 noalloc {
     (int.wrapping_add(w, 0x4646464646464646) | int.wrapping_sub(w, 0x3030303030303030))
         & 0x8080808080808080
 }
 
-// Eight ASCII digits in little-endian order, with optional leading zero bytes.
-pkg fn decimal_word(w: u64) -> u64 noalloc {
-    let v = w & 0x0F0F0F0F0F0F0F0F
-    let pairs = int.wrapping_mul(v, 10) + (v >> 8)
-    let low = int.wrapping_mul(pairs & 0x000000FF000000FF, 0x000F424000000064)
-    let high = int.wrapping_mul((pairs >> 16) & 0x000000FF000000FF, 0x0000271000000001)
-    int.wrapping_add(low, high) >> 32
+// Eight decimal digits (each byte in 0..=9) in little-endian order.
+fn decimal_digits_8(d: u64) -> u64 noalloc {
+    let pairs = (int.wrapping_mul(d, 2561) >> 8) & 0x00FF00FF00FF00FF
+    let quads = int.wrapping_mul(pairs, 6553601) >> 16
+    int.wrapping_add(int.wrapping_mul(quads & 0xFFFF, 10000), quads >> 32)
 }
 
-// Parse 4 ASCII decimal digits at b[at..at+4] via branchless SWAR.
-fn parse_decimal_4(b: Bytes, at: u64) -> Option[u64] noalloc {
-    let w: u32 = list.word_le(b, at)
-    let low: u32 = w & 0x0F0F0F0F
-    let bad: u32 = ((w & 0xF0F0F0F0) ^ 0x30303030)
-        | (int.wrapping_add(low, 0x06060606) & 0xF0F0F0F0)
-    if bad != 0 {
-        return None
-    }
-    let pairs: u32 = (int.wrapping_mul(low, 2561) >> 8) & 0x00FF00FF
+// Four decimal digits (each byte in 0..=9) in little-endian order.
+fn decimal_digits_4(d: u32) -> u64 noalloc {
+    let pairs: u32 = (int.wrapping_mul(d, 2561) >> 8) & 0x00FF00FF
     let quad: u32 = int.wrapping_mul(pairs, 6553601) >> 16
-    Some(int.widen(quad))
+    int.widen(quad)
+}
+
+// Eight ASCII digits in little-endian order, with optional leading zero bytes.
+pkg fn decimal_word(w: u64) -> u64 noalloc {
+    decimal_digits_8(w & 0x0F0F0F0F0F0F0F0F)
+}
+
+// Assumes 2 <= n <= 16 and n == list.len(b); specializes start == 0 for parse_uint.
+fn digits_decimal_u64_1_16(b: Bytes, n: u64) -> Result[u64, ParseError] noalloc {
+    if n > list.len(b) || n < 2 {
+        return digits_radix(b, 0, n, 10, 18446744073709551615)
+    }
+    if n < 8 {
+        if n < 4 {
+            let d0 = int.wrapping_sub(b[0], b'0')
+            let d1 = int.wrapping_sub(b[1], b'0')
+            if d0 >= 10 || d1 >= 10 {
+                return digits_radix(b, 0, n, 10, 18446744073709551615)
+            }
+            let two: u64 = int.widen(d0) * 10 + int.widen(d1)
+            if n == 2 {
+                return Ok(two)
+            }
+            let d2 = int.wrapping_sub(b[2], b'0')
+            if d2 >= 10 {
+                return Error(Invalid(2))
+            }
+            return Ok(two * 10 + int.widen(d2))
+        }
+        if n == 4 {
+            let w: u32 = list.word_le(b, 0)
+            let d: u32 = int.wrapping_sub(w, 0x30303030)
+            if ((int.wrapping_add(d, 0x76767676) | d) & 0x80808080) != 0 {
+                return digits_radix(b, 0, n, 10, 18446744073709551615)
+            }
+            return Ok(decimal_digits_4(d))
+        }
+        let wf: u32 = list.word_le(b, 0)
+        let wl: u32 = list.word_le(b, n - 4)
+        let df: u32 = int.wrapping_sub(wf, 0x30303030)
+        let dl: u32 = int.wrapping_sub(wl, 0x30303030)
+        let bad: u32 = (
+            (int.wrapping_add(df, 0x76767676) | df) | (int.wrapping_add(dl, 0x76767676) | dl)
+        )
+            & 0x80808080
+        if bad != 0 {
+            return digits_radix(b, 0, n, 10, 18446744073709551615)
+        }
+        let shift: u32 = int.truncate(((8 - n) * 8) & 31)
+        let hi = decimal_digits_4(df << shift)
+        let lo = decimal_digits_4(dl)
+        return Ok(int.wrapping_add(int.wrapping_mul(hi, 10000), lo))
+    }
+    let zero_sub = 0x3030303030303030u64
+    let wf: u64 = list.word_le(b, 0)
+    let df = int.wrapping_sub(wf, zero_sub)
+    if n == 8 {
+        if ((int.wrapping_add(df, 0x7676767676767676) | df) & 0x8080808080808080) != 0 {
+            return digits_radix(b, 0, n, 10, 18446744073709551615)
+        }
+        return Ok(decimal_digits_8(df))
+    }
+    let wl: u64 = list.word_le(b, n - 8)
+    let dl = int.wrapping_sub(wl, zero_sub)
+    let seven_six = 0x7676767676767676u64
+    let bad = ((int.wrapping_add(df, seven_six) | df) | (int.wrapping_add(dl, seven_six) | dl))
+        & 0x8080808080808080
+    if bad != 0 {
+        return digits_radix(b, 0, n, 10, 18446744073709551615)
+    }
+    let hi = decimal_digits_8(df << (((16 - n) * 8) & 63))
+    let lo = decimal_digits_8(dl)
+    Ok(int.wrapping_add(int.wrapping_mul(hi, 100000000), lo))
+}
+
+// Assumes 1 <= end - start <= 16, end <= list.len(b), and caller's limit >= DECIMAL_MAX[len].
+fn digits_decimal_1_16(b: Bytes, start: u64, end: u64) -> Result[u64, ParseError] noalloc {
+    let n = list.len(b)
+    if end > n || start >= end {
+        return digits_radix(b, start, end, 10, 18446744073709551615)
+    }
+    let len = end - start
+    if len < 8 {
+        if len == 1 {
+            let d = int.wrapping_sub(b[start], b'0')
+            if d >= 10 {
+                return Error(Invalid(start))
+            }
+            return Ok(int.widen(d))
+        }
+        if len < 4 {
+            let d0 = int.wrapping_sub(b[start], b'0')
+            let d1 = int.wrapping_sub(b[end - 1], b'0')
+            if len == 2 {
+                if d0 >= 10 || d1 >= 10 {
+                    return digits_radix(b, start, end, 10, 18446744073709551615)
+                }
+                return Ok(int.widen(d0) * 10 + int.widen(d1))
+            }
+            let d_mid = int.wrapping_sub(b[end - 2], b'0')
+            if d0 >= 10 || d_mid >= 10 || d1 >= 10 {
+                return digits_radix(b, start, end, 10, 18446744073709551615)
+            }
+            return Ok((int.widen(d0) * 10 + int.widen(d_mid)) * 10 + int.widen(d1))
+        }
+        if len == 4 {
+            let w: u32 = list.word_le(b, start)
+            let d: u32 = int.wrapping_sub(w, 0x30303030)
+            if ((int.wrapping_add(d, 0x76767676) | d) & 0x80808080) != 0 {
+                return digits_radix(b, start, end, 10, 18446744073709551615)
+            }
+            return Ok(decimal_digits_4(d))
+        }
+        let wf: u32 = list.word_le(b, start)
+        let wl: u32 = list.word_le(b, end - 4)
+        let df: u32 = int.wrapping_sub(wf, 0x30303030)
+        let dl: u32 = int.wrapping_sub(wl, 0x30303030)
+        let bad: u32 = (
+            (int.wrapping_add(df, 0x76767676) | df) | (int.wrapping_add(dl, 0x76767676) | dl)
+        )
+            & 0x80808080
+        if bad != 0 {
+            return digits_radix(b, start, end, 10, 18446744073709551615)
+        }
+        let shift: u32 = int.truncate(((8 - len) * 8) & 31)
+        let hi = decimal_digits_4(df << shift)
+        let lo = decimal_digits_4(dl)
+        return Ok(int.wrapping_add(int.wrapping_mul(hi, 10000), lo))
+    }
+    let zero_sub = 0x3030303030303030u64
+    let wf: u64 = list.word_le(b, start)
+    let df = int.wrapping_sub(wf, zero_sub)
+    if len == 8 {
+        if ((int.wrapping_add(df, 0x7676767676767676) | df) & 0x8080808080808080) != 0 {
+            return digits_radix(b, start, end, 10, 18446744073709551615)
+        }
+        return Ok(decimal_digits_8(df))
+    }
+    let wl: u64 = list.word_le(b, end - 8)
+    let dl = int.wrapping_sub(wl, zero_sub)
+    let seven_six = 0x7676767676767676u64
+    let bad = ((int.wrapping_add(df, seven_six) | df) | (int.wrapping_add(dl, seven_six) | dl))
+        & 0x8080808080808080
+    if bad != 0 {
+        return digits_radix(b, start, end, 10, 18446744073709551615)
+    }
+    let hi = decimal_digits_8(df << (((16 - len) * 8) & 63))
+    let lo = decimal_digits_8(dl)
+    Ok(int.wrapping_add(int.wrapping_mul(hi, 100000000), lo))
+}
+
+// Handles end - start >= 17 (fast SWAR for 17..=max_fast when limit >= DECIMAL_MAX[len - 1]).
+fn digits_decimal_long(
+    b: Bytes,
+    start: u64,
+    end: u64,
+    max_fast: u64,
+    limit: u64,
+) -> Result[u64, ParseError] noalloc {
+    if end > list.len(b) || start >= end {
+        return digits_radix(b, start, end, 10, limit)
+    }
+    let len = end - start
+    if len < 17 || len > max_fast {
+        return digits_radix(b, start, end, 10, limit)
+    }
+    let wf: u32 = list.word_le(b, start)
+    let wm: u64 = list.word_le(b, end - 16)
+    let wl: u64 = list.word_le(b, end - 8)
+    let zero_sub = 0x3030303030303030u64
+    let seven_six = 0x7676767676767676u64
+    let df: u32 = int.wrapping_sub(wf, 0x30303030)
+    let dm = int.wrapping_sub(wm, zero_sub)
+    let dl = int.wrapping_sub(wl, zero_sub)
+    let bad_f: u32 = (int.wrapping_add(df, 0x76767676) | df) & 0x80808080
+    let bad_ml = ((int.wrapping_add(dm, seven_six) | dm) | (int.wrapping_add(dl, seven_six) | dl))
+        & 0x8080808080808080
+    if (int.widen(bad_f) | bad_ml) != 0 {
+        return digits_radix(b, start, end, 10, limit)
+    }
+    let shift: u32 = int.truncate(((20 - len) * 8) & 31)
+    let leading = decimal_digits_4(df << shift)
+    let hi = int.wrapping_add(int.wrapping_mul(leading, 100000000), decimal_digits_8(dm))
+    let lo = decimal_digits_8(dl)
+    if len == 20 {
+        if hi > 184467440737 || (hi == 184467440737 && lo > 9551615) {
+            return Error(OutOfRange)
+        }
+    }
+    let v = int.wrapping_add(int.wrapping_mul(hi, 100000000), lo)
+    if v > limit {
+        return Error(OutOfRange)
+    }
+    Ok(v)
 }
 
 fn digits_decimal(b: Bytes, start: u64, end: u64, limit: u64) -> Result[u64, ParseError] noalloc {
@@ -327,64 +633,19 @@ fn digits_decimal(b: Bytes, start: u64, end: u64, limit: u64) -> Result[u64, Par
         }
         return Ok(v)
     }
-    if len > 20 || end > list.len(b) || limit < DECIMAL_MAX[len - 1] {
+    if end > list.len(b) || len > 20 {
         return digits_radix(b, start, end, 10, limit)
     }
-    let mut v = 0u64
-    if len < 8 {
-        let mut i = start
-        if len >= 4 {
-            let Some(quad) = parse_decimal_4(b, i) else {
-                return Error(Invalid(first_non_digit(b, i, i + 4)))
-            }
-            v = quad
-            i += 4
+    if len <= 16 {
+        if limit < DECIMAL_MAX[len] {
+            return digits_radix(b, start, end, 10, limit)
         }
-        while i < end {
-            let d = int.wrapping_sub(b[i], b'0')
-            if d >= 10 {
-                return Error(Invalid(i))
-            }
-            v = int.wrapping_add(int.wrapping_mul(v, 10), int.widen(d))
-            i += 1
-        }
-    } else {
-        // Overlap the first and last words so every byte is checked in place.
-        // Shift off the overlap before converting the leading partial word.
-        let first: u64 = list.word_le(b, start)
-        if digit_marks(first) != 0 {
-            return Error(Invalid(first_non_digit(b, start, start + 8)))
-        }
-        if len == 8 {
-            v = decimal_word(first)
-        } else {
-            let last: u64 = list.word_le(b, end - 8)
-            if len > 16 {
-                let middle: u64 = list.word_le(b, end - 16)
-                if (digit_marks(middle) | digit_marks(last)) != 0 {
-                    return Error(Invalid(first_non_digit(b, end - 16, end)))
-                }
-                let leading = decimal_word(first << ((24 - len) * 8))
-                v = int.wrapping_add(int.wrapping_mul(leading, 100000000), decimal_word(middle))
-            } else {
-                if digit_marks(last) != 0 {
-                    return Error(Invalid(first_non_digit(b, end - 8, end)))
-                }
-                v = decimal_word(first << ((16 - len) * 8))
-            }
-            let Some(base) = int.checked_mul(v, 100000000) else {
-                return Error(OutOfRange)
-            }
-            let Some(total) = int.checked_add(base, decimal_word(last)) else {
-                return Error(OutOfRange)
-            }
-            v = total
-        }
+        return digits_decimal_1_16(b, start, end)
     }
-    if v > limit {
-        return Error(OutOfRange)
+    if limit < DECIMAL_MAX[len - 1] {
+        return digits_radix(b, start, end, 10, limit)
     }
-    Ok(v)
+    digits_decimal_long(b, start, end, 20, limit)
 }
 
 cold fn digits_radix(
@@ -405,20 +666,6 @@ cold fn digits_radix(
         v = next
     }
     Ok(v)
-}
-
-fn digits(
-    b: Bytes,
-    start: u64,
-    end: u64,
-    base: u32,
-    limit: u64,
-) -> Result[u64, ParseError] noalloc {
-    if base == 10 {
-        digits_decimal(b, start, end, limit)
-    } else {
-        digits_radix(b, start, end, base, limit)
-    }
 }
 
 /// Whether the byte b is b'0'..=b'9' (Rust u8::is_ascii_digit); char.is_ascii_digit is the
