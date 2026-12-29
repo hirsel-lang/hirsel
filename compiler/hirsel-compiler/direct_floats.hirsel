@@ -130,6 +130,39 @@ fn float_input_wide(op: machine.FloatOp, wide: bool) -> bool {
     op == machine.FNarrow || wide && op != machine.FWiden
 }
 
+// Index the copies made on a control-flow edge by either source (NaN
+// properties) or destination (register demand). A zero link ends the chain.
+// Each link records the other value, the edge carrying it and the next link.
+type BankCopies {
+    heads: List[u64],
+    links: List[(u64, u64, u64)],
+}
+
+fn bank_copies(b: ir.Body, reverse: bool) -> BankCopies {
+    let mut heads: List[u64] = []
+    let mut links: List[(u64, u64, u64)] = []
+    ir.fill(mut heads, ir.names(b), 0)
+    for ei in 0u64 .. list.len(b.edges) {
+        let e = view b.edges[ei]
+        let t: u64 = int.widen(e.target.id)
+        if !reverse && t == 0 {
+            continue
+        }
+        for j in 0u64 .. int.widen(e.args.len) {
+            let from = ir.value_name(b.pool[int.widen(e.args.start) + j])
+            let to = ir.value_name(ir.param(b, t, j))
+            let (x, y) = if reverse {
+                (to, from)
+            } else {
+                (from, to)
+            }
+            ir.push(mut links, (y, ei, heads[x]))
+            heads[x] = list.len(links)
+        }
+    }
+    BankCopies(heads: take heads, links: take links)
+}
+
 // Per-value NaN canonicalization obligation when a float-bank value crosses to a
 // non-float consumer: CANON_NONE if untouched by float math, CANON_F32/CANON_F64
 // if every reaching definition is either a single-precision-safe constant/from-int
@@ -189,32 +222,30 @@ pkg fn bank_canon(b: ir.Body) -> List[u8] {
                 | ir.Tick(..) => {}
         }
     }
-    let mut changed = true
-    while changed {
-        changed = false
-        for e in view b.edges {
-            let t: u64 = int.widen(e.target.id)
-            if t == 0 {
-                continue
-            }
-            for j in 0u64 .. int.widen(e.args.len) {
-                let from = ir.value_name(b.pool[int.widen(e.args.start) + j])
-                let to = ir.value_name(ir.param(b, t, j))
-                if !safe64[from] && safe64[to] {
-                    safe64[to] = false
-                    changed = true
-                }
-                if !safe32[from] && safe32[to] {
-                    safe32[to] = false
-                    changed = true
-                }
-                if dirty64[from] && !dirty64[to] {
-                    dirty64[to] = true
-                    changed = true
-                }
-                if dirty32[from] && !dirty32[to] {
-                    dirty32[to] = true
-                    changed = true
+    // Each of the four facts can change only once per value. In particular
+    // an unsafe, clean input still has to reach every join with dirty math.
+    let copies = bank_copies(b, false)
+    let mut work: List[u64] = []
+    for x in 0u64 .. n {
+        if copies.heads[x] != 0 && (!safe64[x] || !safe32[x] || dirty64[x] || dirty32[x]) {
+            ir.push(mut work, x)
+        }
+    }
+    while let Some(from) = ir.pop(mut work) {
+        let mut link = copies.heads[from]
+        while link != 0 {
+            let (to, _, next) = copies.links[link - 1]
+            link = next
+            if !safe64[from] && safe64[to]
+                || !safe32[from] && safe32[to]
+                || dirty64[from] && !dirty64[to]
+                || dirty32[from] && !dirty32[to] {
+                safe64[to] = safe64[to] && safe64[from]
+                safe32[to] = safe32[to] && safe32[from]
+                dirty64[to] = dirty64[to] || dirty64[from]
+                dirty32[to] = dirty32[to] || dirty32[from]
+                if copies.heads[to] != 0 {
+                    ir.push(mut work, to)
                 }
             }
         }
@@ -354,6 +385,14 @@ pkg fn uses_float_bank(c: Convention, has_packed: bool) -> bool {
         Contained => has_packed,
         Ordinary => false,
     }
+}
+
+fn bank_only(tag: u8) -> bool {
+    tag == CANON_ONLY_F64 || tag == CANON_ONLY_F32
+}
+
+fn prefers_word(tag: u8, arm: bool, words: u64, floats: u64) -> bool {
+    words > floats || arm && bank_only(tag) && words > 0
 }
 
 fn float_bank(
@@ -611,90 +650,105 @@ fn float_bank(
             must_word[x] = true
         }
     }
-    let mut word = clone(must_word)
-    let mut read_bank: List[bool] = ir.empty_list()
-    let mut cur_float_w: List[u64] = ir.empty_list()
-    let mut cur_word_w: List[u64] = ir.empty_list()
+    let copies = bank_copies(b, true)
+    let mut word = take must_word
+    // Initially charge every edge to the bank. Transfer its weight to words
+    // exactly once when its destination loses its last bank use or is forced
+    // into a word. A loss can only make a predecessor prefer words more.
+    for to in 0u64 .. n {
+        let mut link = copies.heads[to]
+        while link != 0 {
+            let (from, ei, next) = copies.links[link - 1]
+            link = next
+            direct_float_w[from] += edge_w[ei]
+            if entry_lift && constant[from] && !direct_read[from] && !wide_name(b, from) {
+                word[from] = true
+            }
+        }
+    }
+    let mut work: List[u64] = []
+    let mut active: List[bool] = []
+    let mut read_bank: List[bool] = []
+    ir.fill(mut active, n, true)
     ir.fill(mut read_bank, n, false)
-    ir.fill(mut cur_float_w, n, 0)
-    ir.fill(mut cur_word_w, n, 0)
-    let mut outer = true
-    while outer {
-        outer = false
+    let mut revisit = true
+    while revisit {
+        revisit = false
+        // Reachability starts at real reads. A cycle cut off by a newly
+        // forced word must not keep itself alive with its own edge weights.
         for x in 0u64 .. n {
-            read_bank[x] = direct_read[x]
-            cur_float_w[x] = direct_float_w[x]
-            cur_word_w[x] = direct_word_w[x]
-        }
-        let mut rchanged = true
-        while rchanged {
-            rchanged = false
-            for e in view b.edges {
-                let t: u64 = int.widen(e.target.id)
-                for j in 0u64 .. int.widen(e.args.len) {
-                    let from = ir.value_name(b.pool[int.widen(e.args.start) + j])
-                    let to = ir.value_name(ir.param(b, t, j))
-                    if !word[to] && read_bank[to] && !read_bank[from] {
-                        read_bank[from] = true
-                        rchanged = true
-                    }
-                }
+            read_bank[x] = direct_read[x] && !word[x]
+            if read_bank[x] && copies.heads[x] != 0 {
+                ir.push(mut work, x)
             }
         }
-        for ei in 0u64 .. list.len(b.edges) {
-            let e = b.edges[ei]
-            let t: u64 = int.widen(e.target.id)
-            let ew = edge_w[ei]
-            for j in 0u64 .. int.widen(e.args.len) {
-                let from = ir.value_name(b.pool[int.widen(e.args.start) + j])
-                let to = ir.value_name(ir.param(b, t, j))
-                if word[to] || !read_bank[to] {
-                    cur_word_w[from] += ew
-                } else {
-                    cur_float_w[from] += ew
+        while let Some(to) = ir.pop(mut work) {
+            let mut link = copies.heads[to]
+            while link != 0 {
+                let (from, _, next) = copies.links[link - 1]
+                link = next
+                if !word[from] && !read_bank[from] {
+                    read_bank[from] = true
+                    ir.push(mut work, from)
                 }
             }
         }
         for x in 0u64 .. n {
-            let bank_only = canon[x] == CANON_ONLY_F64 || canon[x] == CANON_ONLY_F32
-            let observed = bank_only || !list.is_empty(joined) && joined[x]
-            if !arm && observed && cur_word_w[x] > 0 && !exact[x] {
-                exact[x] = true
-                outer = true
+            if !active[x] {
+                continue
             }
-            if !word[x]
-                && !wide_name(b, x)
+            if !wide_name(b, x)
                 && (
                     !read_bank[x]
-                        || cur_word_w[x] > cur_float_w[x]
-                        || (arm && bank_only && cur_word_w[x] > 0)
+                        || prefers_word(canon[x], arm, direct_word_w[x], direct_float_w[x])
                 ) {
                 word[x] = true
-                outer = true
+            }
+            if word[x] || !read_bank[x] {
+                active[x] = false
+                ir.push(mut work, x)
             }
         }
-        for e in view b.edges {
-            let t: u64 = int.widen(e.target.id)
-            for j in 0u64 .. int.widen(e.args.len) {
-                let from = ir.value_name(b.pool[int.widen(e.args.start) + j])
-                let to = ir.value_name(ir.param(b, t, j))
-                if exact[to]
-                    && !exact[from]
-                    && (canon[from] == CANON_ONLY_F64 || canon[from] == CANON_ONLY_F32) {
-                    exact[from] = true
-                    outer = true
+        while let Some(to) = ir.pop(mut work) {
+            let mut link = copies.heads[to]
+            while link != 0 {
+                let (from, ei, next) = copies.links[link - 1]
+                link = next
+                direct_float_w[from] -= edge_w[ei]
+                direct_word_w[from] += edge_w[ei]
+                if !active[from] {
+                    continue
+                }
+                if !wide_name(b, from)
+                    && prefers_word(canon[from], arm, direct_word_w[from], direct_float_w[from]) {
+                    word[from] = true
+                    active[from] = false
+                    ir.push(mut work, from)
+                } else if read_bank[to] && !direct_read[from] {
+                    revisit = true
                 }
             }
         }
-        if entry_lift {
-            for e in view b.edges {
-                for j in 0u64 .. int.widen(e.args.len) {
-                    let from = ir.value_name(b.pool[int.widen(e.args.start) + j])
-                    if !word[from] && !wide_name(b, from) && constant[from] && !direct_read[from] {
-                        word[from] = true
-                        outer = true
-                    }
-                }
+    }
+    // Exactness cannot affect placement. Propagate it after the final word
+    // weights are known, stopping at a source with a safe representation.
+    for x in 0u64 .. n {
+        let observed = bank_only(canon[x]) || !list.is_empty(joined) && joined[x]
+        if !arm && observed && direct_word_w[x] > 0 {
+            exact[x] = true
+        }
+        if exact[x] && copies.heads[x] != 0 {
+            ir.push(mut work, x)
+        }
+    }
+    while let Some(to) = ir.pop(mut work) {
+        let mut link = copies.heads[to]
+        while link != 0 {
+            let (from, _, next) = copies.links[link - 1]
+            link = next
+            if !exact[from] && bank_only(canon[from]) {
+                exact[from] = true
+                ir.push(mut work, from)
             }
         }
     }
