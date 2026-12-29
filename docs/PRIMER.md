@@ -64,6 +64,7 @@ fn f(x: u64, x: u64) -> u64 { x }                         // refused: LANG-7, x 
 - The expected type resolves variants like `Some(x)`. `type SplitError = NoParts()`
   declares one nullary variant; without `()`, it aliases a type. Construct it as
   `NoParts()`.
+- [`std.variants`](../core/std/api/variants.md) checks fieldless sums and inverts numeric encoders.
 
 ## 3. Types and local typing
 

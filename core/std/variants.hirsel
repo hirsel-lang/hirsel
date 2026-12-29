@@ -1,0 +1,312 @@
+// A description grants neither inspection of a value nor construction of one.
+fn shape_name(d: description.Description) -> String {
+    match description.shape(d, 0) {
+        Opaque(..) => "opaque",
+        Record(_) => "record",
+        TupleOf(_) => "tuple",
+        Unit => "()",
+        Leaf(s) => match s {
+            Bool => "bool scalar",
+            Char => "char scalar",
+            U8 => "u8 scalar",
+            U16 => "u16 scalar",
+            U32 => "u32 scalar",
+            U64 => "u64 scalar",
+            I8 => "i8 scalar",
+            I16 => "i16 scalar",
+            I32 => "i32 scalar",
+            I64 => "i64 scalar",
+            F32 => "f32 scalar",
+            F64 => "f64 scalar",
+            Str => "String",
+            Octets => "Bytes",
+        },
+        FrozenOctets => "FrozenBytes",
+        OptionOf(_) => "Option",
+        ResultOf(..) => "Result",
+        ListOf(_) => "List",
+        MapOf(..) => "Map",
+        BoxOf(_) => "Box",
+        ArrayOf(..) => "Inline",
+        Undescribed => description.name(d, 0),
+        Sum(_) => "sum",
+    }
+}
+
+fn fieldless_rows(d: description.Description, required: bool) -> Option[description.Rows] {
+    let Sum(rows) = description.shape(d, 0) else {
+        if required {
+            fail("expected fieldless sum, got \(shape_name(d)) \(description.path(d, 0))")
+        }
+        return None
+    }
+    for i in 0u32 .. rows.len {
+        let row = description.variant(d, rows.start + i)
+        if row.fields.len != 0 {
+            if required {
+                let noun = if row.fields.len == 1 {
+                    "field"
+                } else {
+                    "fields"
+                }
+                fail("\(description.path(d, 0)).\(row.name) has \(row.fields.len) \(noun)")
+            }
+            return None
+        }
+    }
+    Some(rows)
+}
+
+/// True only for a transparent sum whose cases all have zero fields.
+pub fn is_fieldless[T]() -> bool {
+    option.is_some(fieldless_rows(description.of::[T](), false))
+}
+
+/// Reject a non-sum or the first case carrying fields, including a single unit field.
+pub fn assert_fieldless[T]() {
+    let _ = count::[T]()
+}
+
+/// Number of declared cases. Requires no access to values of T.
+pub fn count[T]() -> u32 {
+    option.unwrap(fieldless_rows(description.of::[T](), true)).len
+}
+
+fn construct[T: buildable](ordinal: u32) -> Option[T] noalloc {
+    for s in structure.slots::[T](ordinal) {
+        return s.finish()
+    }
+    None
+}
+
+/// Construct each fieldless case once, in declaration order.
+pub fn all[T: buildable]() -> List[T] {
+    let n = count::[T]()
+    let mut cases: List[T] = list.with_capacity(int.widen(n))
+    for i in 0u32 .. n {
+        list.push(mut cases, option.unwrap(construct::[T](i)))
+    }
+    cases
+}
+
+fn check_length[T](cases: List[T]) {
+    let expected: u64 = int.widen(count::[T]())
+    let actual = list.len(cases)
+    if actual != expected {
+        let name = description.path(description.of::[T](), 0)
+        fail("\(name) expected \(expected) cases, got \(actual)")
+    }
+}
+
+// Only construction by all() gives us a declaration ordinal. An owner's list
+// may have any order, and plain alone grants no permission to inspect a value.
+fn duplicate[T](code: String, i: u32, declared: bool) {
+    let d = description.of::[T]()
+    let name = description.path(d, 0)
+    if declared {
+        if let Sum(rows) = description.shape(d, 0) {
+            let row = description.variant(d, rows.start + i)
+            fail("\(name).\(row.name) duplicate code \(code)")
+        }
+    }
+    fail("\(name) duplicate code \(code)")
+}
+
+pub opaque type ByteTable[T: plain] {
+    entries: Inline[Option[T], 256]
+}
+
+fn bytes_for[T: plain](cases: List[T], encode: fn(T) -> u8, declared: bool) -> ByteTable[T] {
+    let mut entries: Inline[Option[T], 256] = [None; 256]
+    for i in 0u64 .. list.len(cases) {
+        let code = encode(cases[i])
+        if option.is_some(entries[code]) {
+            duplicate::[T]("\(code)", int.narrow(i), declared)
+        }
+        entries[code] = Some(cases[i])
+    }
+    ByteTable(entries)
+}
+
+/// Invert an injective encoder over all fieldless cases.
+pub fn byte_table[T: buildable + plain](encode: fn(T) -> u8) -> ByteTable[T] {
+    bytes_for(all::[T](), encode, true)
+}
+
+/// Invert an encoder over every case supplied by its owner, in any order.
+pub fn byte_table_from[T: plain](cases: List[T], encode: fn(T) -> u8) -> ByteTable[T] {
+    check_length(cases)
+    bytes_for(cases, encode, false)
+}
+
+/// Add an explicit alternate spelling. Even an identical mapping must not overwrite a code.
+pub fn with_byte_alias[T: plain](table: ByteTable[T], code: u8, value: T) -> ByteTable[T] {
+    if option.is_some(table.entries[code]) {
+        fail("\(description.path(description.of::[T](), 0)) alias collision at code \(code)")
+    }
+    let mut entries = table.entries
+    entries[code] = Some(value)
+    ByteTable(entries)
+}
+
+/// One indexed read. Unassigned bytes return None.
+pub fn decode_byte[T: plain](table: ByteTable[T], code: u8) -> Option[T] noalloc {
+    table.entries[code]
+}
+
+// The packed representation is private. A row is an ordered key followed by
+// the position in the input list. Only all() makes that position a case ordinal.
+const STRIDE: u64 = 12
+
+type Row {
+    key: u64,
+    position: u32,
+}
+
+fn code_text(key: u64, signed: bool) -> String {
+    if signed {
+        let value: i64 = int.truncate(key ^ 0x8000000000000000)
+        return "\(value)"
+    }
+    "\(key)"
+}
+
+fn index_data[T: plain, K: integer](
+    cases: List[T],
+    encode: fn(T) -> K,
+    key: fn(K) -> u64,
+    signed: bool,
+    declared: bool,
+) -> FrozenBytes {
+    let n = list.len(cases)
+    let mut rows: List[Row] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        list.push(mut rows, Row(key: key(encode(cases[i])), position: int.narrow(i)))
+    }
+    list.sort_stable(
+        mut rows,
+        fn(a: Row, b: Row) -> Order {
+            order.compare(a.key, b.key)
+        },
+    )
+    let mut out: Bytes = list.with_capacity(n * STRIDE)
+    for i in 0u64 .. n {
+        let row = rows[i]
+        if i > 0 && rows[i - 1].key == row.key {
+            duplicate::[T](code_text(row.key, signed), row.position, declared)
+        }
+        list.put_word_le(mut out, row.key)
+        list.put_word_le(mut out, row.position)
+    }
+    bytebuf.freeze(take out)
+}
+
+fn lookup(data: FrozenBytes, key: u64) -> Option[u32] noalloc {
+    let raw = bytebuf.as_bytes(data)
+    let mut lo = 0u64
+    let mut hi = list.len(raw) / STRIDE
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let at = mid * STRIDE
+        let found = list.word_le::[u64](raw, at)
+        if found < key {
+            lo = mid + 1
+        } else if key < found {
+            hi = mid
+        } else {
+            return Some(list.word_le::[u32](raw, at + 8))
+        }
+    }
+    None
+}
+
+fn alias[T: readable](data: FrozenBytes, key: u64, value: T, signed: bool) -> FrozenBytes {
+    let raw = bytebuf.as_bytes(data)
+    let mut at = 0u64
+    while at < list.len(raw) && list.word_le::[u64](raw, at) < key {
+        at += STRIDE
+    }
+    if at < list.len(raw) && list.word_le::[u64](raw, at) == key {
+        let name = description.path(description.of::[T](), 0)
+        fail("\(name) alias collision at code \(code_text(key, signed))")
+    }
+    for c in structure.cases::[T](value) {
+        let mut out: Bytes = list.with_capacity(list.len(raw) + STRIDE)
+        list.append(mut out, list.slice(raw, 0, at))
+        list.put_word_le(mut out, key)
+        list.put_word_le(mut out, c.index)
+        list.append(mut out, list.slice(raw, at, list.len(raw)))
+        return bytebuf.freeze(take out)
+    }
+    fail("expected a fieldless case")
+}
+
+pub opaque type U64Table[T: buildable + plain] {
+    data: FrozenBytes
+}
+
+pub opaque type I64Table[T: buildable + plain] {
+    data: FrozenBytes
+}
+
+/// Invert an unsigned encoder using twelve bytes per case.
+pub fn u64_table[T: buildable + plain](encode: fn(T) -> u64) -> U64Table[T] {
+    U64Table(data: index_data(all::[T](), encode, order.key_u64, false, true))
+}
+
+/// Bias signed keys into unsigned order, including both endpoints.
+pub fn i64_table[T: buildable + plain](encode: fn(T) -> i64) -> I64Table[T] {
+    I64Table(data: index_data(all::[T](), encode, order.key_i64, true, true))
+}
+
+pub fn with_u64_alias[T: readable + buildable + plain](
+    table: U64Table[T],
+    code: u64,
+    value: T,
+) -> U64Table[T] {
+    U64Table(data: alias(table.data, code, value, false))
+}
+
+pub fn with_i64_alias[T: readable + buildable + plain](
+    table: I64Table[T],
+    code: i64,
+    value: T,
+) -> I64Table[T] {
+    I64Table(data: alias(table.data, order.key_i64(code), value, true))
+}
+
+pub fn decode_u64[T: buildable + plain](table: U64Table[T], code: u64) -> Option[T] noalloc {
+    construct::[T](lookup(table.data, code)?)
+}
+
+pub fn decode_i64[T: buildable + plain](table: I64Table[T], code: i64) -> Option[T] noalloc {
+    construct::[T](lookup(table.data, order.key_i64(code))?)
+}
+
+pub opaque type U64Index {
+    data: FrozenBytes
+}
+
+pub opaque type I64Index {
+    data: FrozenBytes
+}
+
+/// Index an owner's list without constructing or inspecting its values.
+pub fn sparse_u64_index_from[T: plain](cases: List[T], encode: fn(T) -> u64) -> U64Index {
+    check_length(cases)
+    U64Index(data: index_data(cases, encode, order.key_u64, false, false))
+}
+
+pub fn sparse_i64_index_from[T: plain](cases: List[T], encode: fn(T) -> i64) -> I64Index {
+    check_length(cases)
+    I64Index(data: index_data(cases, encode, order.key_i64, true, false))
+}
+
+/// Position in the owner's original list, or None for an unassigned code.
+pub fn lookup_u64(index: U64Index, code: u64) -> Option[u32] noalloc {
+    lookup(index.data, code)
+}
+
+pub fn lookup_i64(index: I64Index, code: i64) -> Option[u32] noalloc {
+    lookup(index.data, order.key_i64(code))
+}
