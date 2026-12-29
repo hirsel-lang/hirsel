@@ -1,6 +1,6 @@
 # OpenMetrics registry and scrape
 
-The [Hirsel metrics library](https://github.com/hirsel-lang/metrics/tree/3c9e2885fe09f2350b0e6f05cd498151a63c3149)
+The [Hirsel metrics library](https://github.com/hirsel-lang/metrics/tree/609e8fb17a118467b4657fac925c26b63b7724be)
 and [client_rust 0.26.0](https://github.com/prometheus/client_rust/tree/5801bff0efa0b517f90c69e27b7aa1f118844894)
 record the same observations and write both text formats. The Rust client
 has encoders only. Its text tests call Python. The [parser adapter](parser)
@@ -61,13 +61,15 @@ of all four Hirsel results. The [laws](hirsel/laws.hirsel) also inspect
 the typed readings, timestamp units and escape handling directly.
 
 The [upstream cases](https://github.com/prometheus/OpenMetrics/tree/e03cda261a73522b0201e1a06ff9dcf7d2c44bff/tests/testdata/parsers)
-supply three good inputs and rejections for a bad metric name, invalid
-label, reversed buckets, missing EOF and duplicate HELP. A repeated gauge
-TYPE exercises the metadata uniqueness rule. Both sides must match each
-verdict and every valid point. The separate valid `counter_exemplars`
-case carries an exemplar on a counter. Python accepts it and Hirsel's
-snapshot model cannot represent it. Setup checks this difference explicitly
-and excludes this case from timing and the malformed count.
+supply four valid inputs, including `counter_exemplars`. OpenMetrics
+[allows readers to discard exemplars](https://github.com/prometheus/OpenMetrics/blob/e03cda261a73522b0201e1a06ff9dcf7d2c44bff/specification/OpenMetrics.md#exemplars).
+Hirsel checks the exemplar before dropping it. The adapter checks the
+peer's exemplar labels, value and absence of an exemplar timestamp, then
+removes only that field and compares the entire remaining sample, including
+its own timestamp. Both parsers must reject nine inputs covering a bad
+metric name, invalid label, reversed buckets, missing EOF, duplicate HELP
+or TYPE, a missing exemplar body, a nonfinite exemplar timestamp and an
+exemplar on a gauge.
 
 ## Measurement
 
@@ -189,3 +191,130 @@ and 14 in [escaping](https://github.com/hirsel-lang/metrics/blob/3c9e2885fe09f23
 Rust spent 30 of 161 in label encoding and 22 in histogram encoding.
 These repeated encodes omit the initial snapshot cost on 63 calls.
 They locate work but cannot explain the single-scrape timing difference.
+
+### Recording with metrics 609e8fb
+
+[This change](https://github.com/hirsel-lang/metrics/commit/609e8fb17a118467b4657fac925c26b63b7724be)
+uses the reserved-name map to locate the family, skips the binary search
+when there are no sorted points, and validates labels on a miss. Only a
+complete match with a previously validated key can bypass validation.
+Unsorted labels still go through sorting and duplicate detection. Each
+string of up to eight bytes contributes its length and all its bytes to
+the hash. Longer strings still use XXH3. The full-key collision map stays.
+
+On the shared EPYC 7401P we rebuilt both pins with the same release kit
+`6ceb70bdeb91ae8cd796d9d9a77a6328f0fe34a1`, Rust 1.99.0 and Python
+3.14.4. At each width we ran one warm-up and three measured rounds in
+the order old pin, new pin, Rust. The adapter picked CPU 6 or the eight
+distinct cores `6,18,33,35,43,44,46,47`. Each FIFO-controlled
+`perf stat -D -1 -e instructions:u` window ran at 100% counter coverage
+with ASLR disabled. The preflight matched all six rows and all 13
+vectors. Every measured result matched the update digest. These are
+smoke results on a shared machine (load 42.65 to 40.19).
+
+| Workers | Median instructions, 3c9e288 | Median instructions, 609e8fb | Median instructions, Rust | Hirsel reduction |
+|---:|---:|---:|---:|---:|
+| 1 | 4,642,097,378 | 1,953,975,219 | 1,651,573,336 | 57.9% |
+| 8 | 4,723,163,659 | 2,042,843,298 | 1,652,596,884 | 56.7% |
+
+One worker went from 2,321.0 to 977.0 instructions per event against
+825.8 for Rust. Eight workers went from 2,361.6 to 1,021.4 against 826.3.
+
+#### Where the instructions went
+
+`hirsel prof exec ./hirsel --pmu instructions --out update.hprof -- update-1 check`
+put the most self work in `recent_series` before and `same_labels` after.
+To separate the operations inside them we also ran the two release
+binaries under Callgrind 3.26 with `--dump-instr=yes`, mapped instruction
+addresses to source lines with DWARF and divided by two million events.
+The estimates below use inclusive helper counts. The probe and comparison
+include their respective source lines, as does family lookup. Counts from
+the replay and from storage destruction are shown separately because the
+instrumented process runs beyond the hardware counter window.
+
+| One-worker cost in instructions per event | 3c9e288 | 609e8fb |
+|---|---:|---:|
+| Decode and dispatch the event in the driver | 69.0 | 69.0 |
+| Locate family by name | 555.5 | 142.8 |
+| Validate canonical labels | 502.0 | 0.51 |
+| Hash the labels | 435.0 | 159.0 |
+| Search the empty sorted prefix | 64.0 | 0 |
+| Probe recent-series map | 54.2 | 54.0 |
+| Compare complete key, including call setup | 317.7 | 281.7 |
+| Copy label storage excluding allocation | 0.51 | 0.51 |
+| Allocate label lists and strings | 0.90 | 0.90 |
+| Update reading, including histogram bucket search | 95.3 | 95.3 |
+| Release stored labels at registry destruction | 0.88 | 0.88 |
+
+The table isolates operations, leaving call overhead, type and value
+checks, point insertion and snapshot work outside the listed costs.
+The driver prepares its input strings before recording. The registry
+cloned 2,048 lists and 8,192 strings and released 2,048 stored label sets.
+Hits borrow the input, with zero allocations, copies or reference-count
+changes for labels. Copying was never a large part of this workload.
+
+The remaining gap is 151.2 instructions per event at one worker.
+[Rust](peer.rs) selects an already registered family by integer index
+before looking up the labels. Hirsel still resolves the family by name
+on every event, which alone costs about 143 instructions. Both look up
+the series. At eight workers Hirsel also snapshots and combines eight
+registries inside the window. Rust shares one and encodes after timing.
+The library has no retained series handle. Eliminating even the family
+lookup would recover most of the one-worker gap in principle. These
+measurements do not establish that a second recording API is needed.
+
+#### For Compiler Core
+
+The generated equality helper for `List[(String, String)]` calls
+`list_at` four times on a two-pair hit even though the lengths agree
+and the loop bounds both indices. Those calls cost 36 instructions
+per event in the original workload. An explicit loop borrowing each pair
+once avoids those calls. Comparing each string field separately instead
+raised the comparison helper cost from 274 to 328 instructions per hit,
+so the registry uses pair equality.
+
+Build this program with `--release --target-cpu x86-64-v3 --grant Args --grant Stdout`
+and count the whole process with `perf stat -e instructions:u`. With
+arguments `r10000 list` and `r10000 pair`, both printed 2000000 and
+retired 472,104,372 and 320,104,374 instructions. The compiler target for
+list equality here is the pair loop's 160 instructions per comparison
+instead of 236. With `r10001` both printed 0 and took 141 and 88
+instructions per comparison. These are isolated loop costs, independent
+of registry dispatch.
+
+```hirsel
+fn same_labels(a: List[(String, String)], b: List[(String, String)]) -> bool {
+    if list.len(a) != list.len(b) {
+        return false
+    }
+    for k in 0u64 .. list.len(a) {
+        let x = a[k]
+        let y = b[k]
+        if x != y {
+            return false
+        }
+    }
+    true
+}
+
+pub fn main(argv: Args, out: Stdout) -> Result[(), String] waits {
+    let a: List[(String, String)] = [("route", "r10000"), ("zone", "z0")]
+    let b: List[(String, String)] = [("route", clone(option.unwrap(args.get(argv, 0)))), ("zone", "z0")]
+    let mut hits = 0u64
+    if args.get(argv, 1) == Some("list") {
+        for i in 0u64 .. 2000000 {
+            if a == b {
+                hits += 1
+            }
+        }
+    } else {
+        for i in 0u64 .. 2000000 {
+            if same_labels(a, b) {
+                hits += 1
+            }
+        }
+    }
+    stdout.write(out, "\(hits)\n") ?=> |_| "output"
+    Ok(())
+}
+```
