@@ -287,6 +287,10 @@ def _runtime_driver(root: Path, cli: Path, work: Path) -> list[str]:
     return [str(tools / "host"), str(tools / "driver")]
 
 
+class _SeedBuildFailed(Refused):
+    """The seed couldn't read the compiler sources or build C1."""
+
+
 def stage_hirsel(target: Path, *, root: Path, seed: Path, tasks_shell: bytes | None = None,
                  launcher_shell: bytes | None = None, exec_runtime: tuple[bytes, bytes] | None = None,
                  recording_shell: bytes | None = None, memory_shell: bytes | None = None,
@@ -320,7 +324,16 @@ def stage_hirsel(target: Path, *, root: Path, seed: Path, tasks_shell: bytes | N
             cmd.extend(["--remote-client", local(remote_client)])
         proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
     if proc.returncode != 0:
-        raise Refused(f"hirsel self-host stage failed ({proc.returncode}): {proc.stderr.strip()}")
+        detail = proc.stderr.strip()
+        message = f"hirsel self-host stage failed ({proc.returncode}): {detail}"
+        # Only the seed builds C1. From C2 on the checkout's compiler is
+        # running, so bootstrapping a new reader repeats the same failure.
+        why = detail.removeprefix("hirsel self-host: ").lower()
+        if (proc.returncode in (1, 2)
+                and re.match(r"c[01]\b.*\bfailed\b|failed to parse compiler/", why)
+                and not re.search(r"reference check refused|undecodable instruction|timed out|out of memory", why)):
+            raise _SeedBuildFailed(message)
+        raise Refused(message)
     try:
         receipt = json.loads(proc.stdout)
     except (TypeError, ValueError) as exc:
@@ -1368,10 +1381,9 @@ def _stage_from_seed(dest: Path, *, root: Path, seed: Path, **pins) -> dict:
         try:
             return stage_hirsel(dest, root=root, seed=seed, **pins)
         except Refused as err:
-            first_error = err
             # A seed can read the store but still carry earlier toolchain pins.
             if not (seed.parent / "revision").is_file():
-                if not pins:
+                if not pins or not re.search(r"hirsel self-host: (unknown option |invalid --)", str(err)):
                     raise
                 print(
                     f"compiler-cycle: direct stage with pins refused ({err}); "
@@ -1382,6 +1394,9 @@ def _stage_from_seed(dest: Path, *, root: Path, seed: Path, **pins) -> dict:
                 # It may not take every pin. The bare kit it stages does.
                 stage_hirsel(dest, root=root, seed=seed)
                 return stage_hirsel(dest, root=root, seed=dest / "hirsel", **pins)
+            if not isinstance(err, _SeedBuildFailed):
+                raise
+            first_error = err
     reason = f"after direct stage refused ({first_error})" if first_error is not None else "for project seed"
     print(
         f"compiler-cycle: switching to bootstrap_zero_rust.sh --reader {reason}",
