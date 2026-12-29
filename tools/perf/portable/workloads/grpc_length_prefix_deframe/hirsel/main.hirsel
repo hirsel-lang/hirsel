@@ -1,0 +1,329 @@
+fn digest(bs: Bytes) -> String {
+    std.sha256.hex(bs)
+}
+
+fn next_word(mut state: u64) -> u64 {
+    int.wrapping_add(int.wrapping_mul(state, 6364136223846793005u64), 1442695040888963407u64)
+}
+
+const SMALL_COUNT: u64 = 524288
+
+const LARGE_COUNT: u64 = 8192
+
+const METADATA_BATCHES: u64 = 131072
+
+const NEGATIVE_COUNT: u64 = 256
+
+fn make_messages(large: bool) -> List[Bytes] {
+    let count = if large {
+        LARGE_COUNT
+    } else {
+        SMALL_COUNT
+    }
+    let mut state = 0x47525043u64
+    let mut out: List[Bytes] = list.with_capacity(count)
+    for _ in 0u64 .. count {
+        state = next_word(mut state)
+        let n = if large {
+            4096u64 + state % 61441u64
+        } else {
+            16u64 + state % 241u64
+        }
+        let mut m: Bytes = list.with_capacity(n)
+        for _ in 0u64 .. n {
+            state = next_word(mut state)
+            list.push(mut m, int.narrow(state & 255u64))
+        }
+        list.push(mut out, take m)
+    }
+    take out
+}
+
+fn framed_chunks(messages: List[Bytes], pack: bool) -> List[Bytes] {
+    let mut chunks: List[Bytes] = list.new()
+    let mut current: Bytes = list.with_capacity(16384)
+    for m in messages {
+        if pack && list.len(current) > 0 && list.len(current) + 5 + list.len(m) > 16384 {
+            list.push(mut chunks, take current)
+            current = list.with_capacity(16384)
+        }
+        wire.put_message(m, mut current)
+        if !pack {
+            list.push(mut chunks, take current)
+            current = list.with_capacity(16384)
+        }
+    }
+    if list.len(current) > 0 {
+        list.push(mut chunks, take current)
+    }
+    take chunks
+}
+
+fn fragmented(chunks: List[Bytes]) -> List[Bytes] {
+    let mut out: List[Bytes] = list.new()
+    let mut step = 3u64
+    for chunk in chunks {
+        let mut at = 0u64
+        while at < list.len(chunk) {
+            let hi = std.order.min(list.len(chunk), at + step)
+            list.push(mut out, clone(list.slice(chunk, at, hi)))
+            at = hi
+            step = 3u64 + (step * 17u64) % 509u64
+        }
+    }
+    take out
+}
+
+fn hash_message(message: Bytes, mut out: Bytes) {
+    let mut h = 1469598103934665603u64
+    for b in message {
+        h = int.wrapping_mul(h ^ int.widen(b), 1099511628211)
+    }
+    list.put_word_le::[u64](mut out, h)
+}
+
+fn deframe(chunks: List[Bytes], max: u64) -> Result[(u64, Bytes), wire.FrameError] waits {
+    let mut d = wire.deframer(max)
+    let mut answer: Bytes = list.new()
+    let mut units = 0u64
+    for chunk in chunks {
+        let mut at = 0u64
+        loop {
+            match wire.feed(mut d, chunk, mut at)? {
+                wire.Message(m) => {
+                    hash_message(m, mut answer)
+                    units += 1
+                },
+                wire.NeedMore => break,
+            }
+        }
+    }
+    Ok((units, take answer))
+}
+
+fn frame(messages: List[Bytes]) -> (u64, Bytes) {
+    let mut answer: Bytes = list.new()
+    let units = list.len(messages)
+    for m in messages {
+        wire.put_message(m, mut answer)
+    }
+    (units, take answer)
+}
+
+fn timeout_batch(mut out: Bytes) {
+    let values: Inline[Bytes, 6] = [b"1n", b"10u", b"1234S", b"00000001M", b"99999999M", b"0S"]
+    for value in values {
+        let parsed = option.unwrap_or(wire.parse_timeout(value), 0)
+        let _ = wire.encode_timeout(parsed)
+        list.put_word_le::[u64](mut out, parsed)
+    }
+}
+
+fn run_timeouts() -> (u64, Bytes) {
+    let mut out: Bytes = list.with_capacity(METADATA_BATCHES * 6 * 8)
+    for _ in 0u64 .. METADATA_BATCHES {
+        timeout_batch(mut out)
+    }
+    (METADATA_BATCHES, take out)
+}
+
+fn run_status() -> (u64, Bytes) {
+    let codes: Inline[u64, 9] = [400, 401, 403, 404, 429, 502, 503, 504, 200]
+    let mut out: Bytes = list.new()
+    for _ in 0u64 .. METADATA_BATCHES {
+        for c in codes {
+            list.push(mut out, int.narrow(grpc.code_number(wire.http_code(c))))
+            let mut encoded: Bytes = list.new()
+            wire.encode_message("Hello ?", mut encoded)
+            list.append(mut out, string.as_bytes(wire.decode_message(encoded)))
+            list.push(mut out, 0)
+        }
+    }
+    (METADATA_BATCHES, take out)
+}
+
+fn run_binary() -> (u64, Bytes) {
+    let values: Inline[Bytes, 4] = [b"f", b"fo", b"foo", b"\x00\xff"]
+    let mut out: Bytes = list.new()
+    for _ in 0u64 .. METADATA_BATCHES {
+        for v in values {
+            let mut encoded: Bytes = list.new()
+            wire.encode_value(b"trace-bin", v, mut encoded)
+            list.append(mut out, encoded)
+            list.push(mut out, 0)
+            match wire.decode_value(b"trace-bin", encoded) {
+                Some(x) => list.append(mut out, x),
+                None => list.push(mut out, 255),
+            }
+            list.push(mut out, 0)
+        }
+    }
+    (METADATA_BATCHES, take out)
+}
+
+fn metadata_good() -> List[(String, Bytes)] {
+    let mut good: List[(String, Bytes)] = list.new()
+    list.push(mut good, (string.from("x-a_b.9"), b"v ~"))
+    list.push(mut good, (string.from("trace-bin"), b"\x00\xff"))
+    take good
+}
+
+fn metadata_reserved() -> List[(String, Bytes)] {
+    let mut bad: List[(String, Bytes)] = list.new()
+    list.push(mut bad, (string.from(":path"), b"v"))
+    take bad
+}
+
+fn metadata_bad_value() -> List[(String, Bytes)] {
+    let mut bad: List[(String, Bytes)] = list.new()
+    list.push(mut bad, (string.from("x"), b"a\nb"))
+    take bad
+}
+
+fn metadata_pseudo() -> List[(String, Bytes)] {
+    let mut bad: List[(String, Bytes)] = list.new()
+    list.push(mut bad, (string.from(":path"), b"v"))
+    take bad
+}
+
+fn run_metadata() -> (u64, Bytes) {
+    let mut out: Bytes = list.with_capacity(METADATA_BATCHES * 3)
+    for _ in 0u64 .. METADATA_BATCHES {
+        list.push(
+            mut out,
+            if wire.check_metadata(metadata_good()) == Ok(()) {
+                1
+            } else {
+                0
+            },
+        )
+        list.push(
+            mut out,
+            if wire.check_metadata(metadata_reserved()) == Error(wire.BadKey(0)) {
+                1
+            } else {
+                0
+            },
+        )
+        list.push(
+            mut out,
+            if wire.check_metadata(metadata_bad_value()) == Error(wire.BadValue(0)) {
+                1
+            } else {
+                0
+            },
+        )
+    }
+    (METADATA_BATCHES, take out)
+}
+
+fn refused(input: Bytes) -> bool {
+    let mut d = wire.deframer(4194304)
+    let mut at = 0u64
+    match wire.feed(mut d, input, mut at) {
+        Error(wire.Compressed | wire.TooLarge(..) | wire.NoRoom(..)) => true,
+        Ok(wire.Message(..)) => false,
+        Ok(wire.NeedMore) => !wire.between_messages(d),
+    }
+}
+
+fn run_negative() -> (u64, Bytes) {
+    let mut out: Bytes = list.with_capacity(NEGATIVE_COUNT)
+    for i in 0u64 .. NEGATIVE_COUNT {
+        let bad = match i % 8 {
+            0 => refused(b"\x01\x00\x00\x00\x00"),
+            1 => refused(b"\x02\x00\x00\x00\x00"),
+            2 => refused(b"\x00\xff\xff\xff\xff"),
+            3 => refused(b"\x00\x00"),
+            4 => refused(b"\x00\x00\x00\x00\x01"),
+            5 => wire.decode_value(b"x-bin", b"Z!8") == None,
+            6 => wire.check_metadata(metadata_pseudo()) != Ok(()),
+            _ => wire.check_metadata(metadata_pseudo()) != Ok(()),
+        }
+        list.push(
+            mut out,
+            if bad {
+                1
+            } else {
+                0
+            },
+        )
+    }
+    (NEGATIVE_COUNT, take out)
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let Some(op) = args.get(argv, 0) else {
+        return Error("missing operation")
+    }
+    let (units, answer, elapsed) = match op {
+        "small-16k" => {
+            let chunks = framed_chunks(make_messages(false), true)
+            let start = host.mono_ns(clock)
+            let (units, answer) = deframe(chunks, 4194304) ?=> |_| "deframe refusal"
+            (units, answer, host.mono_ns(clock) - start)
+        },
+        "small-frag" => {
+            let chunks = fragmented(framed_chunks(make_messages(false), true))
+            let start = host.mono_ns(clock)
+            let (units, answer) = deframe(chunks, 4194304) ?=> |_| "deframe refusal"
+            (units, answer, host.mono_ns(clock) - start)
+        },
+        "decode-owned" => {
+            let chunks = framed_chunks(make_messages(false), true)
+            let start = host.mono_ns(clock)
+            let (units, answer) = deframe(chunks, 4194304) ?=> |_| "deframe refusal"
+            (units, answer, host.mono_ns(clock) - start)
+        },
+        "large" => {
+            let chunks = framed_chunks(make_messages(true), false)
+            let start = host.mono_ns(clock)
+            let (units, answer) = deframe(chunks, 4194304) ?=> |_| "deframe refusal"
+            (units, answer, host.mono_ns(clock) - start)
+        },
+        "frame-small" => {
+            let messages = make_messages(false)
+            let start = host.mono_ns(clock)
+            let (units, answer) = frame(messages)
+            (units, answer, host.mono_ns(clock) - start)
+        },
+        "frame-large" => {
+            let messages = make_messages(true)
+            let start = host.mono_ns(clock)
+            let (units, answer) = frame(messages)
+            (units, answer, host.mono_ns(clock) - start)
+        },
+        "timeouts" => {
+            let start = host.mono_ns(clock)
+            let (units, answer) = run_timeouts()
+            (units, answer, host.mono_ns(clock) - start)
+        },
+        "status" => {
+            let start = host.mono_ns(clock)
+            let (units, answer) = run_status()
+            (units, answer, host.mono_ns(clock) - start)
+        },
+        "bin" => {
+            let start = host.mono_ns(clock)
+            let (units, answer) = run_binary()
+            (units, answer, host.mono_ns(clock) - start)
+        },
+        "metadata" => {
+            let start = host.mono_ns(clock)
+            let (units, answer) = run_metadata()
+            (units, answer, host.mono_ns(clock) - start)
+        },
+        "negative" => {
+            let start = host.mono_ns(clock)
+            let (units, answer) = run_negative()
+            (units, answer, host.mono_ns(clock) - start)
+        },
+        _ => return Error("unknown operation"),
+    }
+    let mut text = string.new()
+    string.push(
+        mut text, "{\"op\":\"\(op)\",\"units\":\(units),\"digest\":\"\(digest(answer))\",\"kernel_ns\":\(elapsed)}\n",
+    )
+    stdout.write(out, text) ?=> |_| "stdout"
+    Ok(())
+}
