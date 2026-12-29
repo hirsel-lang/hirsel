@@ -3732,3 +3732,710 @@ fn wide_forward_recursive_call_in_later_block_preserves_initialized_result() {
     let ran_opt = rn_start(c, compiled)
     assert(ran_opt.result == Some([expected]) && ran_opt.leaked == 0, ran_opt.label)
 }
+
+fn wf_block_locates_and_stores(b: ir.Body, blk: u64) -> (u64, u64) {
+    let mut locates = 0u64
+    let mut stores = 0u64
+    let r = b.blocks[blk].insts
+    for k in int.widen(r.start) .. ir.end(r) {
+        match b.insts[k] {
+            ir.Locate(..) => {
+                locates += 1
+            }
+            ir.Store(..) => {
+                stores += 1
+            }
+            ir.Const(..)
+                | ir.Literal(..)
+                | ir.Binary(..)
+                | ir.Compare(..)
+                | ir.Place(..)
+                | ir.Read(..)
+                | ir.Drop(..)
+                | ir.Tick(..)
+                | ir.Call(..) => {}
+        }
+    }
+    (locates, stores)
+}
+
+@test
+fn wide_forward_local_slice_header_forwards_and_deletes_dead_stores() {
+    let src =
+        #|fn sum_slice(xs: List[u32], lo: u64, hi: u64) -> u64 {
+        #|    let row = list.slice(xs, lo, hi)
+        #|    let mut acc = 0u64
+        #|    for v in row {
+        #|        acc = int.wrapping_add(acc, int.widen(v))
+        #|    }
+        #|    acc
+        #|}
+        #|fn nested_slice(xs: List[u32], lo: u64, hi: u64) -> u64 {
+        #|    let outer = list.slice(xs, lo, hi)
+        #|    let inner = list.slice(outer, 1, list.len(outer) - 1)
+        #|    let mut acc = 0u64
+        #|    for v in inner {
+        #|        acc = int.wrapping_add(acc, int.widen(v))
+        #|    }
+        #|    acc
+        #|}
+        #|pub fn main() -> u64 {
+        #|    let xs: List[u32] = [3, 5, 7, 11, 13, 17]
+        #|    sum_slice(xs, 1, 5) * 100 + nested_slice(xs, 0, 6)
+        #|}
+        #|
+    let (m, c, raw, compiled) = verify_full_native_selection(src)
+    let f_sum = wf_fn_index(m, "sum_slice")
+    let f_nested = wf_fn_index(m, "nested_slice")
+    let sum_opt = view compiled[f_sum]
+    assert(ir.validate(sum_opt, ir.After) == Ok(()), graph.print(sum_opt))
+    assert(wf_stats(sum_opt).0 == 0 && wf_stats(sum_opt).2 == 0, graph.print(sum_opt))
+    for t in 0u64 .. list.len(sum_opt.blocks) {
+        assert(wf_block_locates_and_stores(sum_opt, t) == (0, 0), graph.print(sum_opt))
+    }
+    wf_verify_direct(sum_opt)
+
+    // In `nested_slice`, `inner` is completely eliminated and `outer`'s header is sunk out of
+    // every hot block straight into the cold `rt.list_at` bounds-error path.
+    let nested_raw = view raw[f_nested]
+    assert(ir.validate(nested_raw, ir.After) == Ok(()), graph.print(nested_raw))
+    wf_verify_direct(nested_raw)
+    let nested_opt = view compiled[f_nested]
+    assert(ir.validate(nested_opt, ir.After) == Ok(()), graph.print(nested_opt))
+    for t in 0u64 .. list.len(nested_opt.blocks) {
+        let mut is_trap = false
+        let r = nested_opt.blocks[t].insts
+        for k in int.widen(r.start) .. ir.end(r) {
+            if let ir.Call(call: cid) = nested_opt.insts[k] {
+                if let ir.Runtime(_) = nested_opt.calls[int.widen(cid.id)].callee {
+                    is_trap = true
+                }
+            }
+        }
+        if !is_trap {
+            assert(wf_block_locates_and_stores(nested_opt, t) == (0, 0), graph.print(nested_opt))
+        }
+    }
+    // sum_slice([3,5,7,11,13,17], 1, 5) = 5+7+11+13 = 36
+    // nested_slice([3,5,7,11,13,17], 0, 6) = 5+7+11+13 = 36 -> 3636
+    let ran_raw = rn_start(c, raw)
+    assert(ran_raw.result == Some([3636]) && ran_raw.leaked == 0, ran_raw.label)
+    let ran_opt = rn_start(c, compiled)
+    assert(ran_opt.result == Some([3636]) && ran_opt.leaked == 0, ran_opt.label)
+
+    // Raw IR: a private 3-word header coexists with a separate exposed slot `s3`;
+    // forwarding removes only the private header's Locate, Stores, Reads, and slot group.
+    let raw_ir =
+        #|graph v1
+        #|values 12
+        #|addr a0 = s2
+        #|addr a1 = v3 field 0
+        #|addr a2 = v3 field 1
+        #|addr a3 = v3 field 2
+        #|addr a4 = v3 field 0
+        #|addr a5 = v3 field 1
+        #|addr a6 = s3
+        #|addr a7 = s3
+        #|b0(v0, v1, v2):
+        #|  address a6
+        #|  store a6, v2
+        #|  address a0
+        #|  v3 = locate a0
+        #|  address a1
+        #|  store a1, v0
+        #|  address a2
+        #|  store a2, v1
+        #|  address a3
+        #|  store a3, v1
+        #|  address a4
+        #|  v4 = read a4
+        #|  address a5
+        #|  v5 = read a5
+        #|  v6 = add v4, v5
+        #|  address a7
+        #|  v7 = locate a7
+        #|  v8 = read a7
+        #|  v9 = add v6, v8
+        #|  return v9
+        #|
+    let orig = rv_finish(load(raw_ir))
+    let mut b = clone(orig)
+    let mut remarks: List[lower.ForwardRemark] = []
+    let mut notes: List[lower.DecisionNote] = []
+    let mut groups: List[(u32, u32)] = [(0, 3), (3, 1)]
+    assert(
+        lower.forward_choices_groups(
+            mut b,
+            check.NONE,
+            [],
+            0,
+            lower.no_forward_control(),
+            mut remarks,
+            mut notes,
+            mut groups,
+        )
+            == Ok(()),
+    )
+    assert(ir.validate(b, ir.After) == Ok(()), graph.print(b))
+    assert(groups == [(0, 1)], graph.print(b))
+    assert(wf_block_locates_and_stores(b, 0) == (1, 1), graph.print(b))
+    wf_verify_direct(b)
+    let mut vm_a = rn_vm()
+    let mut vm_b = rn_vm()
+    let want = rn_body(mut vm_a, [orig], 0, [100, 23, 7])
+    let got = rn_body(mut vm_b, [b], 0, [100, 23, 7])
+    assert(got == Some([130]) && got == want && vm_b.status == 0)
+}
+
+@test
+fn wide_forward_local_slice_header_sinks_into_escaping_slow_branch() {
+    let src =
+        #|fn slow_sum(xs: Bytes) -> u64 noalloc {
+        #|    let mut acc = 0u64
+        #|    for v in xs {
+        #|        acc = int.wrapping_add(acc, int.widen(v))
+        #|    }
+        #|    acc
+        #|}
+        #|fn scan_hybrid(xs: Bytes, start: u64, end: u64) -> u64 noalloc {
+        #|    let b = list.slice(xs, start, end)
+        #|    let n = list.len(b)
+        #|    if n >= 32 {
+        #|        return slow_sum(b)
+        #|    }
+        #|    if n == 0 {
+        #|        return 0
+        #|    }
+        #|    int.widen(b[0]) + int.widen(b[n - 1])
+        #|}
+        #|pub fn main() -> u64 {
+        #|    let mut xs: Bytes = []
+        #|    for _ in 0u64 .. 40 {
+        #|        list.push(mut xs, 2u8)
+        #|    }
+        #|    xs[0] = 5u8
+        #|    xs[3] = 9u8
+        #|    let fast = scan_hybrid(xs, 0, 4)
+        #|    let empty = scan_hybrid(xs, 4, 4)
+        #|    let slow = scan_hybrid(xs, 0, 40)
+        #|    fast * 1000 + empty * 100 + slow
+        #|}
+        #|
+    let (m, c, raw, compiled) = verify_full_native_selection(src)
+    let f_scan = wf_fn_index(m, "scan_hybrid")
+    let opt = view compiled[f_scan]
+    assert(ir.validate(opt, ir.After) == Ok(()), graph.print(opt))
+    wf_verify_direct(opt)
+    assert(wf_block_locates_and_stores(opt, 0) == (0, 0), graph.print(opt))
+    let mut call_blocks = 0u64
+    let mut non_call_locates = 0u64
+    let mut non_call_stores = 0u64
+    for t in 0u64 .. list.len(opt.blocks) {
+        let mut has_slow_call = false
+        let r = opt.blocks[t].insts
+        for k in int.widen(r.start) .. ir.end(r) {
+            if let ir.Call(call: cid) = opt.insts[k] {
+                if let ir.Direct(_) = opt.calls[int.widen(cid.id)].callee {
+                    has_slow_call = true
+                }
+            }
+        }
+        let (locs, sts) = wf_block_locates_and_stores(opt, t)
+        if has_slow_call {
+            call_blocks += 1
+            assert(locs == 1 && sts == 3, graph.print(opt))
+        } else {
+            non_call_locates += locs
+            non_call_stores += sts
+        }
+    }
+    assert(call_blocks == 1 && non_call_locates == 0 && non_call_stores == 0, graph.print(opt))
+    // fast = 5 + 9 = 14, empty = 0, slow = 5 + 2 + 2 + 9 + 36*2 = 90 -> 14090
+    let ran_raw = rn_start(c, raw)
+    assert(ran_raw.result == Some([14090]) && ran_raw.leaked == 0, ran_raw.label)
+    let ran_opt = rn_start(c, compiled)
+    assert(ran_opt.result == Some([14090]) && ran_opt.leaked == 0, ran_opt.label)
+
+    // Raw IR: two headers initialized in entry block (header A in higher slots `[3..5]`,
+    // header B in lower slots `[0..2]`) with B storing A's read field and both sinking into
+    // `b2` across fixpoint rounds; verifies deterministic ordering and `direct_check`.
+    let multi_sink_ir =
+        #|graph v1
+        #|values 12
+        #|addr a0 = s5
+        #|addr a1 = v3 field 0
+        #|addr a2 = v3 field 1
+        #|addr a3 = v3 field 2
+        #|addr a4 = v3 field 0
+        #|addr a5 = s2
+        #|addr a6 = v5 field 0
+        #|addr a7 = v5 field 1
+        #|addr a8 = v5 field 2
+        #|b0(v0, v1, v2):
+        #|  address a0
+        #|  v3 = locate a0
+        #|  address a1
+        #|  store a1, v1
+        #|  address a2
+        #|  store a2, v2
+        #|  address a3
+        #|  store a3, v2
+        #|  address a4
+        #|  v4 = read a4
+        #|  address a5
+        #|  v5 = locate a5
+        #|  address a6
+        #|  store a6, v4
+        #|  address a7
+        #|  store a7, v2
+        #|  address a8
+        #|  store a8, v1
+        #|  branch v0, b1, b2
+        #|b1:
+        #|  return v4
+        #|b2:
+        #|  call f0 (v3, v5)
+        #|  return v1
+        #|
+    let orig_m = rv_finish(load(multi_sink_ir))
+    let mut bm = clone(orig_m)
+    let mut m_remarks: List[lower.ForwardRemark] = []
+    let mut m_notes: List[lower.DecisionNote] = []
+    let mut m_groups: List[(u32, u32)] = [(0, 3), (3, 3)]
+    assert(
+        lower.forward_choices_groups(
+            mut bm,
+            check.NONE,
+            [],
+            0,
+            lower.no_forward_control(),
+            mut m_remarks,
+            mut m_notes,
+            mut m_groups,
+        )
+            == Ok(()),
+    )
+    assert(ir.validate(bm, ir.After) == Ok(()), graph.print(bm))
+    assert(wf_block_locates_and_stores(bm, 0) == (0, 0), graph.print(bm))
+    assert(wf_block_locates_and_stores(bm, 2) == (2, 6), graph.print(bm))
+    wf_verify_direct(bm)
+    let mut vm_m1 = rn_vm()
+    let mut vm_m2 = rn_vm()
+    assert(
+        rn_body(mut vm_m1, [orig_m], 0, [1, 42, 9]) == rn_body(mut vm_m2, [bm], 0, [1, 42, 9])
+            && vm_m2.status == 0,
+    )
+}
+
+@test
+fn wide_forward_local_slice_header_negative_soundness_guards() {
+    // 1. Escaped header passed to call in entry block: must NOT drop stores or forward read after call.
+    let escaped_in_entry =
+        #|graph v1
+        #|values 7
+        #|addr a0 = s2
+        #|addr a1 = v2 field 0
+        #|addr a2 = v2 field 1
+        #|addr a3 = v2 field 2
+        #|addr a4 = v2 field 0
+        #|b0(v0, v1):
+        #|  address a0
+        #|  v2 = locate a0
+        #|  address a1
+        #|  store a1, v0
+        #|  address a2
+        #|  store a2, v1
+        #|  address a3
+        #|  store a3, v1
+        #|  call f0 (v2)
+        #|  address a4
+        #|  v3 = read a4
+        #|  return v3
+        #|
+
+    // 2. Intervening mutation of header field before read: must NOT forward or delete stores.
+    let mutated_header =
+        #|graph v1
+        #|values 7
+        #|addr a0 = s2
+        #|addr a1 = v2 field 0
+        #|addr a2 = v2 field 1
+        #|addr a3 = v2 field 2
+        #|addr a4 = v2 field 0
+        #|addr a5 = v2 field 0
+        #|b0(v0, v1):
+        #|  address a0
+        #|  v2 = locate a0
+        #|  address a1
+        #|  store a1, v0
+        #|  address a2
+        #|  store a2, v1
+        #|  address a3
+        #|  store a3, v1
+        #|  address a4
+        #|  store a4, v1
+        #|  address a5
+        #|  v3 = read a5
+        #|  return v3
+        #|
+
+    // 3. Intervening unrelated store inside the init span: must NOT treat init as atomic.
+    let store_inside_init =
+        #|graph v1
+        #|values 7
+        #|addr a0 = s2
+        #|addr a1 = v2 field 0
+        #|addr a2 = v2 field 1
+        #|addr a3 = v2 field 2
+        #|addr a4 = v2 field 0
+        #|addr a5 = v0 field 0
+        #|b0(v0, v1):
+        #|  address a0
+        #|  v2 = locate a0
+        #|  address a1
+        #|  store a1, v0
+        #|  address a5
+        #|  store a5, v1
+        #|  address a2
+        #|  store a2, v1
+        #|  address a3
+        #|  store a3, v1
+        #|  address a4
+        #|  v3 = read a4
+        #|  return v3
+        #|
+
+    // 4. Non-dominating header init: b1 initializes s2..s0, b2 does not, b3 reads s2 -> must NOT forward.
+    let non_dominating =
+        #|graph v1
+        #|values 8
+        #|addr a0 = s2
+        #|addr a1 = v3 field 0
+        #|addr a2 = v3 field 1
+        #|addr a3 = v3 field 2
+        #|addr a4 = s2
+        #|b0(v0, v1, v2):
+        #|  branch v0, b1, b2
+        #|b1:
+        #|  address a0
+        #|  v3 = locate a0
+        #|  address a1
+        #|  store a1, v1
+        #|  address a2
+        #|  store a2, v2
+        #|  address a3
+        #|  store a3, v2
+        #|  jump b3
+        #|b2:
+        #|  jump b3
+        #|b3:
+        #|  address a4
+        #|  v4 = read a4
+        #|  return v4
+        #|
+
+    // 5. Escaping use inside a loop while init is in entry block: must NOT sink into the loop.
+    let loop_escape =
+        #|graph v1
+        #|values 8
+        #|addr a0 = s2
+        #|addr a1 = v3 field 0
+        #|addr a2 = v3 field 1
+        #|addr a3 = v3 field 2
+        #|b0(v0, v1, v2):
+        #|  address a0
+        #|  v3 = locate a0
+        #|  address a1
+        #|  store a1, v1
+        #|  address a2
+        #|  store a2, v2
+        #|  address a3
+        #|  store a3, v2
+        #|  jump b1(v0)
+        #|b1(v4):
+        #|  call f0 (v3)
+        #|  v5 = const 1
+        #|  v6 = sub v4, v5
+        #|  v7 = gt v6, v5
+        #|  branch v7, b1(v6), b2
+        #|b2:
+        #|  return v6
+        #|
+
+    // 6. Direct exception landing pad using header: must NOT sink into exception block `b3`.
+    let direct_unwind_escape =
+        #|graph v1
+        #|values 7
+        #|addr a0 = s2
+        #|addr a1 = v3 field 0
+        #|addr a2 = v3 field 1
+        #|addr a3 = v3 field 2
+        #|b0(v0, v1, v2):
+        #|  address a0
+        #|  v3 = locate a0
+        #|  address a1
+        #|  store a1, v1
+        #|  address a2
+        #|  store a2, v2
+        #|  address a3
+        #|  store a3, v2
+        #|  branch v0, b1, b2
+        #|b1:
+        #|  return v1
+        #|b2:
+        #|  call f0 (v1) fail b3
+        #|  return v2
+        #|b3:
+        #|  call f0 (v3)
+        #|  propagate
+        #|
+
+    // 7. Unwind-only continuation block (`b2 -fail-> b3 -jump-> b4`): `f.exc[b4]` is false,
+    //    yet `b4` is only reachable through unwind block `b3` -> must NOT sink into `b4`.
+    let unwind_continuation_escape =
+        #|graph v1
+        #|values 7
+        #|addr a0 = s2
+        #|addr a1 = v3 field 0
+        #|addr a2 = v3 field 1
+        #|addr a3 = v3 field 2
+        #|b0(v0, v1, v2):
+        #|  address a0
+        #|  v3 = locate a0
+        #|  address a1
+        #|  store a1, v1
+        #|  address a2
+        #|  store a2, v2
+        #|  address a3
+        #|  store a3, v2
+        #|  branch v0, b1, b2
+        #|b1:
+        #|  return v1
+        #|b2:
+        #|  call f0 (v1) fail b3
+        #|  return v2
+        #|b3:
+        #|  jump b4
+        #|b4:
+        #|  call f0 (v3)
+        #|  propagate
+        #|
+
+    // 8. Remaining uses split across normal exit `b4` and fail target `b3` of `b2`:
+    //    `2 * b2 + 1` does NOT dominate `2 * b3` -> must NOT sink into `b2`.
+    let fail_edge_from_lca =
+        #|graph v1
+        #|values 7
+        #|addr a0 = s2
+        #|addr a1 = v3 field 0
+        #|addr a2 = v3 field 1
+        #|addr a3 = v3 field 2
+        #|b0(v0, v1, v2):
+        #|  address a0
+        #|  v3 = locate a0
+        #|  address a1
+        #|  store a1, v1
+        #|  address a2
+        #|  store a2, v2
+        #|  address a3
+        #|  store a3, v2
+        #|  branch v0, b1, b2
+        #|b1:
+        #|  return v1
+        #|b2:
+        #|  call f0 (v1) fail b3
+        #|  jump b4
+        #|b3:
+        #|  call f0 (v3)
+        #|  propagate
+        #|b4:
+        #|  call f0 (v3)
+        #|  return v2
+        #|
+
+    // 9. Partial/dynamic byte offset read on header: must NOT forward or delete stores.
+    let partial_byte_read =
+        #|graph v1
+        #|values 7
+        #|addr a0 = s2
+        #|addr a1 = v2 field 0
+        #|addr a2 = v2 field 1
+        #|addr a3 = v2 field 2
+        #|addr a4 = v2 byte v1
+        #|b0(v0, v1):
+        #|  address a0
+        #|  v2 = locate a0
+        #|  address a1
+        #|  store a1, v0
+        #|  address a2
+        #|  store a2, v1
+        #|  address a3
+        #|  store a3, v1
+        #|  address a4
+        #|  v3 = read a4
+        #|  return v3
+        #|
+
+    for (
+        name,
+        text,
+    ) in [
+        ("escaped in entry", escaped_in_entry),
+        ("mutated header", mutated_header),
+        ("store inside init", store_inside_init),
+        ("non dominating", non_dominating),
+        ("loop escape", loop_escape),
+        ("direct unwind escape", direct_unwind_escape),
+        ("unwind continuation escape", unwind_continuation_escape),
+        ("fail edge from lca", fail_edge_from_lca),
+        ("partial byte read", partial_byte_read),
+    ] {
+        let mut b = rv_finish(load(text))
+        let before = clone(b)
+        let mut remarks: List[lower.ForwardRemark] = []
+        let mut notes: List[lower.DecisionNote] = []
+        let mut groups: List[(u32, u32)] = [(0, 3)]
+        assert(
+            lower.forward_choices_groups(
+                mut b,
+                check.NONE,
+                [],
+                0,
+                lower.no_forward_control(),
+                mut remarks,
+                mut notes,
+                mut groups,
+            )
+                == Ok(()),
+            name,
+        )
+        assert(ir.validate(b, ir.After) == Ok(()), "\(name)\n\(graph.print(b))")
+        assert(b == before && groups == [(0, 3)], "\(name)\n\(graph.print(b))")
+        wf_verify_direct(b)
+    }
+
+    // 10. Pointer-slot negative controls (`forward_header_ptr_slots`):
+    //     a) second store to pointer slot `s3` (mutated pointer slot)
+    let ptr_slot_mutated =
+        #|graph v1
+        #|values 8
+        #|addr a0 = s2
+        #|addr a1 = v2 field 0
+        #|addr a2 = v2 field 1
+        #|addr a3 = v2 field 2
+        #|addr a4 = s3
+        #|addr a5 = s3
+        #|addr a6 = s3
+        #|b0(v0, v1):
+        #|  address a0
+        #|  v2 = locate a0
+        #|  address a1
+        #|  store a1, v0
+        #|  address a2
+        #|  store a2, v1
+        #|  address a3
+        #|  store a3, v1
+        #|  address a4
+        #|  store a4, v2
+        #|  address a5
+        #|  store a5, v0
+        #|  address a6
+        #|  v3 = read a6
+        #|  return v3
+        #|
+
+    //     b) exposed pointer slot `s3` (escaped via locate)
+    let ptr_slot_exposed =
+        #|graph v1
+        #|values 8
+        #|addr a0 = s2
+        #|addr a1 = v2 field 0
+        #|addr a2 = v2 field 1
+        #|addr a3 = v2 field 2
+        #|addr a4 = s3
+        #|addr a5 = s3
+        #|addr a6 = s3
+        #|b0(v0, v1):
+        #|  address a0
+        #|  v2 = locate a0
+        #|  address a1
+        #|  store a1, v0
+        #|  address a2
+        #|  store a2, v1
+        #|  address a3
+        #|  store a3, v1
+        #|  address a4
+        #|  store a4, v2
+        #|  address a5
+        #|  v3 = locate a5
+        #|  call f0 (v3)
+        #|  address a6
+        #|  v4 = read a6
+        #|  return v4
+        #|
+
+    //     c) non-dominating store to pointer slot `s3` (header stays pinned in `b0` by `call f0`)
+    let ptr_slot_non_dom =
+        #|graph v1
+        #|values 8
+        #|addr a0 = s2
+        #|addr a1 = v3 field 0
+        #|addr a2 = v3 field 1
+        #|addr a3 = v3 field 2
+        #|addr a4 = s3
+        #|addr a5 = s3
+        #|b0(v0, v1, v2):
+        #|  address a0
+        #|  v3 = locate a0
+        #|  address a1
+        #|  store a1, v1
+        #|  address a2
+        #|  store a2, v2
+        #|  address a3
+        #|  store a3, v2
+        #|  call f0 (v3)
+        #|  branch v0, b1, b2
+        #|b1:
+        #|  address a4
+        #|  store a4, v3
+        #|  jump b3
+        #|b2:
+        #|  jump b3
+        #|b3:
+        #|  address a5
+        #|  v4 = read a5
+        #|  return v4
+        #|
+
+    for (
+        name,
+        text,
+    ) in [
+        ("ptr slot mutated", ptr_slot_mutated),
+        ("ptr slot exposed", ptr_slot_exposed),
+        ("ptr slot non dominating", ptr_slot_non_dom),
+    ] {
+        let mut b = rv_finish(load(text))
+        let before = clone(b)
+        let mut remarks: List[lower.ForwardRemark] = []
+        let mut notes: List[lower.DecisionNote] = []
+        let mut groups: List[(u32, u32)] = [(0, 3), (3, 1)]
+        assert(
+            lower.forward_choices_groups(
+                mut b,
+                check.NONE,
+                [],
+                0,
+                lower.no_forward_control(),
+                mut remarks,
+                mut notes,
+                mut groups,
+            )
+                == Ok(()),
+            name,
+        )
+        assert(ir.validate(b, ir.After) == Ok(()), "\(name)\n\(graph.print(b))")
+        assert(b == before && groups == [(0, 3), (3, 1)], "\(name)\n\(graph.print(b))")
+        wf_verify_direct(b)
+    }
+}
