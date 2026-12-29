@@ -74,7 +74,7 @@ Commit the untouched starter in Git and mark that revision with a branch named `
 
 > Extend the starter Notes Place with a caller-scoped request key. Write the note and its receipt in one Store transaction. Add a seeded `std.sim.fs` test that cuts power during the write and reopens the same Store. After recovery, retry the same request and assert there is one note and one receipt with the same note ID. Cover a durable commit whose reply was lost and a write interrupted before commit. Print the seed if an assertion fails.
 
-Start with the [Place starter](https://hirsel.ai/docs/places/) and the [seeded disk example](https://hirsel.ai/docs/testing-and-simulation/#deterministic-simulation-hirsel-test-all-sim-stdsim).
+Start with the [Place starter](https://hirsel.ai/docs/places/) and the [seeded disk example](https://hirsel.ai/docs/testing-and-simulation/#deterministic-simulation-hirsel-test---all---sim-stdsim).
 
 ### Place-first live board
 
