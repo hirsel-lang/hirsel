@@ -220,6 +220,15 @@ checkout's.
 `hirsel check tools/self-hosting` doesn't cover these sources: it reads
 `tools/self-hosting/hirsel.hdata`, a package of its own with a few of the files.
 
+On x86-64 Linux, `hirsel self-host build-worker PACKAGE -o PATH` takes its startup
+recipe from `worker_recipe` in `prepared_self_host.hirsel`. The build worker at
+`compiler/hirsel-build-worker` receives the three streams and `LaunchReadOnlyDir=toolchain`.
+The packed Place CLI at `compiler/hirsel-packed-place` or its distribution mount
+`assembly/hirsel-packed-place` receives arguments and the streams. Neither the package
+manifest nor the command line can change the recipe. The emitter checks the target,
+qualified entry, signature and grants and binds only the entry module's private
+`worker_startup_image` to the launcher's discovery slot.
+
 The pinned seed is older than that list and knows only the files it was built from, so
 `bootstrap_zero_rust.sh --reader` hands it the others. That covers the rows alone: when `hirsel`
 starts to use a new module of a package under `dependencies`, give the module a row as well until

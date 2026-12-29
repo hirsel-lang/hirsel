@@ -1034,19 +1034,59 @@ pub fn static_bytes(s: Session) -> u64 {
     size
 }
 
-// Only the build worker has a launch directory. Both workers import just discovery.
-pub fn worker_object(m: source.syntax.Module, c: check.Checked) -> Result[Bytes, String] {
+pub type WorkerStart = WorkerArgs | WorkerLaunchDir(String)
+
+pub type WorkerRecipe {
+    entry: String,
+    discovery: String,
+    start: WorkerStart,
+}
+
+fn worker_grants(start: WorkerStart, grants: List[Grant]) -> bool {
+    match start {
+        WorkerArgs => list.is_empty(grants),
+        WorkerLaunchDir(name) => {
+            if list.len(grants) != 1 || !label(name, []) {
+                return false
+            }
+            let Directory(LaunchDirectory(ReadOnly), given) = view grants[0] else {
+                return false
+            }
+            given == name
+        },
+    }
+}
+
+pub fn worker_object(
+    m: source.syntax.Module,
+    c: check.Checked,
+    recipe: WorkerRecipe,
+    target: member.Target,
+    grants: List[Grant],
+) -> Result[Bytes, String] {
+    if target != member.X86_64Linux {
+        return Error("unsupported build worker target")
+    }
+    if !worker_grants(recipe.start, grants) {
+        return Error("unauthorized build worker grants")
+    }
     let Some(entry) = c.entry else {
         return Error("missing build worker")
     }
+    let root = view m.functions[int.widen(entry)]
     let main = view c.signatures[int.widen(entry)]
-    let path = check.def_path(m, int.widen(entry))
-    let packed = path == "local/hirsel_packed_place@0/cli/main"
-    if !(
-        packed && main.params == [types.ARGS, types.STDIN, types.STDOUT, types.STDERR]
-            || path == "local/hirsel_build_worker@0/main/main"
-                && main.params == [types.STDIN, types.STDOUT, types.STDERR, types.DIR]
-    )
+    let plain = source.syntax.PLAIN
+    let params: List[u32] = match recipe.start {
+        WorkerArgs => [types.ARGS, types.STDIN, types.STDOUT, types.STDERR],
+        WorkerLaunchDir(_) => [types.STDIN, types.STDOUT, types.STDERR, types.DIR],
+    }
+    if check.def_path(m, int.widen(entry)) != recipe.entry
+        || root.visibility != source.syntax.PUBLIC
+        || root.generics.len != 0
+        || !root.waits
+        || root.test
+        || main.params != params
+        || main.modes != [plain, plain, plain, plain]
         || types.result_parts(c.tys, main.result) != Some((types.UNIT, types.EXIT))
         || check.task_root(c)
         || check.scoped_root(c)
@@ -1055,36 +1095,15 @@ pub fn worker_object(m: source.syntax.Module, c: check.Checked) -> Result[Bytes,
     }
     let mut pool: Bytes = []
     let room = check.grant_room(c)
-    let grants = grant_data(
-        mut pool,
-        if packed {
-            []
-        } else {
-            [option.unwrap(grant("LaunchReadOnlyDir=toolchain"))]
-        },
-        room,
-        addressing(member.X86_64Linux),
-    )?
+    let args = grant_data(mut pool, grants, room, addressing(target))?
     let mut trace = walk()
     let mut s = one_shot()
     s.units_hooks = true
     let (
         _,
         take rows,
-    ) = linked_members(
-        mut s,
-        m,
-        c,
-        Some((list.len(pool), member.X86_64Linux, true, false)),
-        grants,
-        mut trace,
-    )?
+    ) = linked_members(mut s, m, c, Some((list.len(pool), target, true, false)), args, mut trace)?
     let mut members = direct_check.take_proved(take rows)
-    let discovery = if packed {
-        "local/hirsel_packed_place@0/cli/worker_startup_image"
-    } else {
-        "local/hirsel_build_worker@0/main/worker_startup_image"
-    }
     let mut slot = 0u64
     for i in 0u64 .. list.len(members) {
         let member.Function(id) = members[i].header.origin else {
@@ -1092,8 +1111,8 @@ pub fn worker_object(m: source.syntax.Module, c: check.Checked) -> Result[Bytes,
         }
         let k = int.widen::[u32, u64](id)
         if k >= list.len(m.functions)
-            || !check.spelled(m, m.functions[k].name, "worker_startup_image")
-            || check.def_path(m, k) != discovery {
+            || !check.spelled(m, m.functions[k].name, recipe.discovery)
+            || !check.same_module_unit(m, root.unit, m.functions[k].unit) {
             continue
         }
         let f = view m.functions[k]
@@ -1106,9 +1125,11 @@ pub fn worker_object(m: source.syntax.Module, c: check.Checked) -> Result[Bytes,
         }
         let sum = view m.sums[int.widen(row)]
         if slot != 0
-            || f.visibility == source.syntax.PUBLIC
+            || f.visibility != source.syntax.MODULE
             || !f.waits
+            || f.test
             || f.generics.len != 0
+            || list.len(sig.params) != 1
             || sig.modes != [source.syntax.MUT]
             || c.tys[int.widen(sig.params[0])] != types.ListOf(types.U8)
             || ok != types.U64
@@ -1129,13 +1150,13 @@ pub fn worker_object(m: source.syntax.Module, c: check.Checked) -> Result[Bytes,
         return Error(direct_error.member_ref_error("build worker", members, bad, fault))
     }
     let link = layout.link(layout.Plan(cell: 64, fill: 0xcc), take members)
-        ?=> |f| direct_error.link_error("build worker", Some(member.X86_64Linux), false, f)
+        ?=> |f| direct_error.link_error("build worker", Some(target), false, f)
     let mut object: Bytes = []
     ir.put_word_le(mut object, link.starts[slot])
     ir.put_word_le(mut object, link.starts[slot] + 64)
     ir.put_word_le(mut object, list.len(link.image))
     ir.put_bytes(mut object, link.image)
-    let statics = static_records(c, link.members, member.X86_64Linux, ir.empty_list())
+    let statics = static_records(c, link.members, target, ir.empty_list())
     ir.put_bytes(mut object, rodata(check.header_rows(c), statics, pool))
     Ok(take object)
 }
