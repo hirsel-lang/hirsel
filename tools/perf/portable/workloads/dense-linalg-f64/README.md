@@ -33,8 +33,10 @@ the same logical matrices in each engine's preferred order. Products and
 transpose reuse a destination. Each factorization restores A and its right
 hand side by cloning inside the window. faer allocates its permutation,
 reflector coefficients and scratch before the window. Hirsel owns its
-factor storage, allocating pivot indices for LU and strengths and a work
-row for QR during factorization. The solve overwrites the restored RHS.
+factor storage, allocating pivot indices for LU during factorization. QR
+allocates strengths and a work row, and from 48 columns on 72 cells per row
+and 1280 more to hold a block of 32 reflectors and a strip of eight columns.
+The solve overwrites the restored RHS.
 The clock and perf FIFO surround only the repeated operations.
 
 Each unit represents a mathematical multiply-add, counting a separate
