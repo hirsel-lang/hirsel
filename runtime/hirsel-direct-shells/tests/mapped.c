@@ -22,6 +22,7 @@ typedef struct { Word value, error, written; uint8_t status, kind; } Outcome;
 typedef struct { char *data; Word len, cap; } Buffer;
 typedef struct { Word size, align, logical, clean; } Value;
 typedef struct { Value input, result; } Layout;
+typedef struct { Word task, available; uint8_t status; } Spawn;
 typedef struct { Word task, requested, available; uint8_t status; } UnitSpawn;
 typedef struct { Body bridge; Word adapter; Layout layout; Word input[5], output[5]; } Unit;
 typedef struct { uint8_t kind; Word causes; uint8_t status; } Join;
@@ -31,7 +32,7 @@ extern Outcome hirsel_core_host_op(Word, uint8_t, Word, Buffer *, uint8_t, Word)
 extern Outcome hirsel_core_host_dir_entry(Word, uint8_t, Word, Word, const Word *, Word);
 extern void hirsel_core_hostfile_drop(Word, Word);
 extern UnitSpawn hirsel_core_spawn_unit(Word, Word, Word, Word *, const Unit *, Word);
-extern UnitSpawn hirsel_core_spawn(Word, Word, Word, Word *, Body, Layout, Word);
+extern Spawn hirsel_core_spawn(Word, Word, Word, Word *, Body, Layout, Word);
 extern Join hirsel_core_join(Word, Word, Word *, Word);
 extern void hirsel_core_cancel(Word, Word);
 extern void hirsel_core_causes_drop(Word);
@@ -262,7 +263,7 @@ static void cancellation(Word ctx, Word dir) {
     Word file = open_file(ctx, dir, "mapped-whole", 0), value;
     Value word = {8, 8, 8, 0};
     assert(!map(ctx, file, 0, Size));
-    UnitSpawn child = hirsel_core_spawn(ctx, 10, 65536, &file, stopped, (Layout){word, word}, 0);
+    Spawn child = hirsel_core_spawn(ctx, 10, 65536, &file, stopped, (Layout){word, word}, 0);
     assert(child.task && !child.status);
     hirsel_core_cancel(ctx, child.task);
     Join j = hirsel_core_join(ctx, child.task, &value, 0);
