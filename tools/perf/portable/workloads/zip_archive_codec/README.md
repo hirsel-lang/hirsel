@@ -84,42 +84,86 @@ differ. Hirsel's Zstandard frames use a 128 KiB window and a checksum, and
 zip2's use the library defaults. The write rows compare the time to write a
 valid archive at the same nominal level.
 
-## Rerun on 29 December 2026
+## Smoke measurements on 2026-12-29
 
-Test host 4, an Intel Core i9-13900, P-core CPU 0, and shared compiler kit
-`1af6fe6e6c1e7445b58a7b16ed99ea2d4a27f993`. One warm-up pair and five measured
-pairs alternated order on the same core. The host was shared and its one-minute
-load was not retained in the scratch receipt, so these remain smoke observations.
-Each cell is the median of the five measured samples, **Hirsel / zip2**.
+These numbers carry no qualification or speedup claim. The host was shared:
+a Core i9-13900 with a one-minute load of about 25. Both engines ran on
+P-core CPU 0 with kit `6ceb70bdeb91`. One warm-up pair preceded 21 pairs per
+row in alternating order. The table gives medians per pass.
 
-| Row | Instructions | Cycles | Median ms |
+| Row | Engine | Instructions | Cycles | Median ms | Range ms |
+|---|---|---:|---:|---:|---:|
+| metadata | Hirsel | 281,559,843 | 110,246,703 | 35.675 | 33.092–42.896 |
+| metadata | zip2 | 431,793,202 | 185,088,752 | 57.659 | 54.489–60.688 |
+| extract-small | Hirsel | 154,774,709 | 63,923,101 | 22.403 | 13.632–29.284 |
+| extract-small | zip2 | 244,794,747 | 108,024,818 | 35.102 | 21.010–45.006 |
+| extract-mixed | Hirsel | 163,298,778 | 64,314,780 | 25.583 | 21.902–44.409 |
+| extract-mixed | zip2 | 112,727,106 | 58,164,624 | 22.008 | 18.606–28.894 |
+| stream-mixed | Hirsel | 164,325,296 | 63,355,434 | 23.075 | 20.773–31.625 |
+| stream-mixed | zip2 | 112,597,337 | 61,505,138 | 22.610 | 19.402–27.255 |
+| write-small | Hirsel | 62,994,829 | 17,379,026 | 7.591 | 6.620–11.892 |
+| write-small | zip2 | 117,737,052 | 80,703,783 | 29.587 | 24.602–42.178 |
+| write-mixed | Hirsel | 655,147,551 | 365,374,568 | 110.111 | 71.150–234.766 |
+| write-mixed | zip2 | 595,060,485 | 475,849,466 | 147.754 | 132.989–154.292 |
+| reject | Hirsel | 11,343,886 | 6,079,762 | 1.966 | 1.698–5.005 |
+| reject | zip2 | 13,618,345 | 6,908,409 | 2.096 | 2.010–5.204 |
+
+Hirsel needs more cycles only on the two mixed read rows. That gap changed
+with the load: four runs put it between 3 % and 18 %.
+
+## Two compilers on one host, 29 December 2026
+
+Test host 5, an Intel Core i9-13900, P-core CPU 8. The programs built by compiler
+kits `243a7f4e4a1d802670a5996f8b933bb875595ead` (old) and
+`1af6fe6e6c1e7445b58a7b16ed99ea2d4a27f993` (new) and the peer ran in the same
+alternating rounds, one warm-up and nine measured. The counters cover only the
+timed window. The host was shared, with a one-minute load of about 80 at the start, so times
+and cycles are smoke observations. The instruction counts repeat.
+
+| Row | Million instructions, old / new / zip2 | Million cycles, old / new / zip2 | ms, old / new / zip2 |
 |---|---:|---:|---:|
-| extract-mixed | 173,225,789 / 114,697,707 | 68,719,824 / 63,564,729 | 14.815 / 13.578 |
-| stream-mixed | 173,821,561 / 114,534,898 | 69,042,916 / 63,572,755 | 17.398 / 13.529 |
+| metadata | 272.96 / 290.10 / 431.80 | 100.27 / 110.65 / 178.84 | 39.65 / 44.33 / 62.37 |
+| extract-small | 149.73 / 158.52 / 244.80 | 57.76 / 61.80 / 102.87 | 24.25 / 26.22 / 39.66 |
+| extract-mixed | 162.26 / 166.48 / 112.73 | 77.97 / 79.76 / 68.65 | 35.42 / 35.31 / 30.70 |
+| stream-mixed | 163.29 / 167.19 / 112.60 | 80.04 / 81.67 / 68.96 | 45.05 / 42.95 / 32.02 |
+| write-small | 62.86 / 63.88 / 117.73 | 25.31 / 24.88 / 99.38 | 12.78 / 12.60 / 46.27 |
+| write-mixed | 651.78 / 647.57 / 595.06 | 344.36 / 342.94 / 454.55 | 118.14 / 117.22 / 161.35 |
+| reject | 11.07 / 11.22 / 13.67 | 5.32 / 5.59 / 6.36 | 1.77 / 1.83 / 1.98 |
 
-### Copying in the mixed reads
+The newer compiler needs about 6 % more instructions for `metadata` and
+`extract-small`, and 2 to 3 % more for the two mixed read rows. By function,
+the growth on `metadata` is in `zip.central`, `zip.local`, `zip.index_parts`
+and the runtime's `free_list` (the old program carries no function names, so its
+functions were matched by size and position). The code of the first three also grew. The
+compiler change behind it is not identified.
 
-The kernel rejected direct `perf record` and `perf annotate` because
-`kernel.perf_event_paranoid=2`. The following retained-cycle counts came from
-`hirsel prof annotate` on scratch copies repeated 50 times with
-`host.prof.cpu_hz=500`. They are source-line attributions, so they overlap and
-are not additive. The peer's measured cycle totals are 63,564,729 for
-`extract-mixed` and 63,572,755 for `stream-mixed`. Its visible copy sink is
-`peer.rs:268` (`read_to_end`); decoder internals are inside zip2 and were not
-source-attributed here.
+## The mixed read rows
 
-| Operation | extract-mixed cycles | stream-mixed cycles | Location and purpose |
-|---|---:|---:|---|
-| Deflate symbol decode | about 684.7M | about 632.3M | `std/flate/decode_symbols`, Huffman symbol loop |
-| Zstandard sequence decode | about 544.3M | about 457.9M | `std/zstd/decode_sequences_fast`, sequence loop |
-| output and window byte moves | about 383.8M | about 343.4M | `move_bytes`, `list.copy_from_slice` and output chunk appends |
-| back-reference window copy | about 83.1M | about 78.5M | `copy_from_window`, the repeated-window copy path |
+Hirsel spends most of these rows in the standard library's Deflate and
+Zstandard decoders. The largest cost that zip2 mostly avoids is copying
+finished bytes. In a scratch build that repeated the pass 500 times,
+`hirsel prof exec` put 18 % of the streaming row and 13 % of the directory
+row in `move_bytes`. A `perf record` of zip2 on the directory row put 8 % in
+all of libc. The callers of `move_bytes` on the streaming row were:
 
-The largest copy-specific cause remains the owned 32 KiB chunks delivered by
-`archive.zip.read` and `read_local`, plus the owned range returned by `fetch`.
-The smallest Compiler Core repair is in
-`compiler/hirsel-compiler/native_cpu.hirsel` in the `move_bytes` dispatch
-selection. Long disjoint copies should select the platform long-copy path
-(`rep movsb` where supported) instead of the current AVX2 loop. The workload
-also exposes the separate interface cost because `main.hirsel:108-111` appends
-each owned chunk. No compiler, runtime or archive library source changed here.
+- 4.7 % of all cycles: the caller appends each chunk to its member. The
+  library delivers [owned 32 KiB pieces](https://github.com/hirsel-lang/archive/blob/d20cd88e62e1f81e8764299e5c0a80ce2dbcd671/zip_read.hirsel#L548),
+  while zip2 decodes into the caller's buffer.
+- 3.0 %: the source clones each packed range, because
+  [`fetch`](https://github.com/hirsel-lang/archive/blob/d20cd88e62e1f81e8764299e5c0a80ce2dbcd671/limits.hirsel#L141)
+  takes owned bytes.
+- About 8 %: window and output copies inside the standard library's decoders.
+- 2.0 %: `forward_read` cloned each fresh chunk out of its window.
+
+The last one is repaired in
+[the pinned revision](https://github.com/hirsel-lang/archive/commit/d20cd88e62e1f81e8764299e5c0a80ce2dbcd671).
+Over 90 alternating triples, the streaming row took 1.1 % fewer cycles by
+paired median, and fewer in 69 of the 90. The first two need a different read
+interface, so they remain.
+
+With the new kit, `hirsel prof annotate` at 500 Hz on scratch copies that repeat
+the row 50 times attributed these retained cycles, in millions, to
+`extract-mixed` and `stream-mixed`: Deflate symbols 685 and 632, Zstandard
+sequences 544 and 458, `move_bytes` 384 and 343, and the window copy 83 and 79.
+They overlap and are not additive. The open vein `x64-long-byte-copy` holds the
+long copies in `move_bytes`.

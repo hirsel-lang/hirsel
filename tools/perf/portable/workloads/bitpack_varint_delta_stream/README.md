@@ -61,53 +61,97 @@ the setup files, FNV-1a reporting, corpus generation and process startup are
 outside the window. A unit is one record, except that varint rows count each
 of the three integers separately.
 
-## Rerun on 29 December 2026
+## Smoke on 29 December 2026
 
-Test host 4, an Intel Core i9-13900, P-core CPU 0, and shared compiler kit
-`1af6fe6e6c1e7445b58a7b16ed99ea2d4a27f993`. One warm-up pair and five measured
-pairs alternated order on the same core. The host was shared and its one-minute
-load was not retained in the scratch receipt, so these remain smoke observations.
-Each cell is the median of the five measured samples, **Hirsel / peer**. The
-instruction and cycle counters are `instructions:u` and `cycles:u` from the
-FIFO-controlled window. Wall time is the reported `kernel_ns`.
+AMD EPYC 7401P, logical CPU 46, GCC 15.2, shared compiler kit
+`243a7f4e4a1d802670a5996f8b933bb875595ead`. The kit predates `c987ede2e92`,
+`34ce586d276` and `5c24fc10537`. One warm-up pair and five measured pairs
+alternated order on the same core. Each cell gives the median **Hirsel / peer**
+for the entire row, with `instructions:u` and `cycles:u` counted by FIFO-controlled
+`perf stat`. These are smoke observations only. The shared host was busy and
+idle-box, drift and freshness requirements were unverified.
 
 | Row | ms | Million instructions | Million cycles |
 |---|---:|---:|---:|
-| bits-pack | 6.692 / 3.471 | 121.81 / 18.22 | 69.36 / 32.57 |
-| bits-unpack | 15.844 / 4.614 | 261.06 / 39.22 | 106.88 / 36.23 |
-| delta-pack | 9.805 / 4.611 | 146.99 / 24.76 | 74.53 / 37.37 |
-| delta-unpack | 24.937 / 5.571 | 334.64 / 33.06 | 139.39 / 41.70 |
-| quant-pack | 5.162 / 2.443 | 122.15 / 20.84 | 54.12 / 28.18 |
-| quant-unpack | 6.113 / 2.154 | 196.09 / 25.58 | 52.82 / 26.60 |
-| quat-pack | 56.533 / 12.107 | 563.70 / 95.60 | 289.97 / 71.52 |
-| quat-unpack | 13.063 / 7.788 | 341.10 / 87.98 | 109.23 / 46.91 |
-| varint-pack | 33.673 / 13.502 | 476.74 / 122.20 | 232.55 / 74.41 |
-| varint-unpack | 19.960 / 15.197 | 432.86 / 172.96 | 162.67 / 88.01 |
+| bits-pack | 15.79 / 6.18 | 56.74 / 12.33 | 40.20 / 15.40 |
+| bits-unpack | 36.86 / 13.52 | 187.36 / 32.46 | 84.34 / 25.28 |
+| delta-pack | 23.92 / 7.46 | 93.39 / 18.76 | 60.98 / 19.02 |
+| delta-unpack | 48.53 / 9.84 | 275.61 / 26.45 | 121.15 / 22.57 |
+| quant-pack | 10.17 / 5.14 | 69.14 / 14.91 | 25.52 / 12.66 |
+| quant-unpack | 29.52 / 5.65 | 135.39 / 19.00 | 69.59 / 10.39 |
+| quat-pack | 104.52 / 16.85 | 500.49 / 88.81 | 267.63 / 44.93 |
+| quat-unpack | 68.04 / 35.95 | 242.66 / 80.46 | 145.84 / 67.80 |
+| varint-pack | 68.79 / 22.01 | 352.54 / 115.11 | 178.14 / 58.62 |
+| varint-unpack | 90.55 / 46.34 | 465.13 / 164.96 | 195.65 / 88.14 |
 
-### Unpack loop profile
+### Profile and repairs
 
-The kernel rejected direct `perf record` and `perf annotate` because
-`kernel.perf_event_paranoid=2`. The source-line counts below came from
-`hirsel prof annotate` on scratch copies of the Hirsel executable, repeated 50
-times with `host.prof.cpu_hz=500`. They are retained-cycle attributions and are
-not additive. The peer totals are the measured `cycles:u` medians for the peer
-loop. Hirsel uses `stream.hirsel:230-252`; Yojimbo's bits loop is
-`peer.cc:147-157`, and the plain C++ delta loop is `peer.cc:204-210`, called by
-`peer.cc:316-319`.
+The largest gap was quaternion packing. A 199 Hz `hirsel prof exec` capture of
+the original library at `e8cca472025e38f8f1a0e0277ccfeb9d079b186e` attributed
+at least 240 million of 507 million retained cycles to
+[`candidate_error`](https://github.com/hirsel-lang/bitpack/blob/e8cca472025e38f8f1a0e0277ccfeb9d079b186e/quat.hirsel#L134)
+including its callees. A kept zero is exactly between two codes. Binary64
+rounding can put the reconstructed error just above the half-step threshold,
+triggering all eight corner checks. [8591031](https://github.com/hirsel-lang/bitpack/commit/8591031ba3c9966d8795651e48d52988765de815)
+reuses each reconstructed component and skips a branch when even one component
+cannot strictly improve the best maximum error. The first minimum still wins.
+A separate alternating old/new run gave 1,064.10 / 500.49 million instructions
+and 758.78 / 266.05 million cycles with identical output.
 
-| Work in the hot loop | Hirsel source and retained cycles | Peer loop |
-|---|---|---|
-| bounds and reader entry | `stream.hirsel:232`, 152,270,702 cycles | `SerializeBits` / `SerializeInteger`, included in 36,227,713 cycles (`bits-unpack`) |
-| eight-byte load and bounds path | `stream.hirsel:245`, 65,894,392 cycles | `memcpy` load at `peer.cc:184`, included above |
-| variable shift | `stream.hirsel:250`, 72,247,752 cycles | `word >>= pos % 8`, `peer.cc:185` |
-| low-bit mask | `stream.hirsel:250`, included in 72,247,752 cycles | `word & ((1ULL << width) - 1)`, `peer.cc:187` |
-| bounded integer model | `bounded.hirsel:62-63`, 126,120,515 and 67,253,690 cycles | `read_delta` range and value path, `peer.cc:204-210`, included in 41,698,278 cycles (`delta-unpack`) |
-| symbol failure and range checks | `model.hirsel:58-59,65-66`, 97,488,757, 14,953,599, 34,104,426 and 14,641,321 cycles | `require` checks in `peer.cc:182` and `peer.cc:209`, included in the loop totals |
-| result stores, list bookkeeping and loop branch | `main.hirsel:171-177`, no separate source attribution in this profile | `put` and the `for` body, `peer.cc:149-156` and `peer.cc:316-319` |
+The signed varint reader called `br_read_u8`, `br_take` and `take_at` on each
+octet. The same profiler attributed at least 145 million of 364 million retained
+cycles to that chain. [4b858f7](https://github.com/hirsel-lang/bitpack/blob/4b858f7e516a58a64594ba68a963a85dbf99d882/varint.hirsel#L263)
+reads directly at the bounded cursor, checking the failure latch on entry and
+the end before every byte. Old/new varint unpack used 810.00 / 465.13 million
+instructions and 242.85 / 180.99 million cycles.
 
-The remaining gap is therefore concentrated in the checked word load, variable
-shift/mask and bounded-symbol path. The smallest Compiler Core repairs are to
-carry the readable span through `compiler/hirsel-compiler/lower_bounds.hirsel`
-so `list.word_le` can drop a proven bounds check, and to reuse a dominated shift
-count in `compiler/hirsel-compiler/lower_facts.hirsel` instead of checking it at
-every read. This lane changed neither compiler nor bitpack library code.
+Profiles cover whole processes, including preload and verification. The final
+149 Hz quaternion profile had 34 attributable samples out of 43. The largest
+self count in the library was [normalization and canonicalization](https://github.com/hirsel-lang/bitpack/blob/4b858f7e516a58a64594ba68a963a85dbf99d882/quat.hirsel#L125).
+The peer does less validation and skips the adjacent-code search. The remaining
+gap cannot be assigned to code generation from these samples.
+
+## Two compilers on one host, 29 December 2026
+
+Test host 5, an Intel Core i9-13900, P-core CPU 4. The programs built by compiler
+kits `243a7f4e4a1d802670a5996f8b933bb875595ead` (old) and
+`1af6fe6e6c1e7445b58a7b16ed99ea2d4a27f993` (new) and the peer ran in the same
+alternating rounds, one warm-up and nine measured. The counters cover only the
+timed window. The host was shared, with a one-minute load of about 80 at the start, so times
+and cycles are smoke observations. The instruction counts repeat.
+
+| Row | Million instructions, old / new / peer | Million cycles, old / new / peer | ms, old / new / peer |
+|---|---:|---:|---:|
+| bits-pack | 56.74 / 56.65 / 12.33 | 27.64 / 27.72 / 15.25 | 10.81 / 11.31 / 5.24 |
+| bits-unpack | 187.36 / 185.02 / 32.46 | 61.20 / 60.00 / 16.08 | 22.35 / 23.70 / 7.42 |
+| delta-pack | 93.39 / 91.82 / 18.76 | 37.69 / 37.85 / 18.65 | 12.75 / 15.40 / 6.22 |
+| delta-unpack | 275.61 / 271.87 / 26.46 | 94.25 / 94.57 / 20.87 | 34.84 / 35.79 / 7.73 |
+| quant-pack | 69.14 / 68.62 / 14.92 | 21.65 / 21.30 / 11.09 | 6.84 / 6.93 / 3.73 |
+| quant-unpack | 135.39 / 133.94 / 19.00 | 53.80 / 42.70 / 6.64 | 19.04 / 14.97 / 2.84 |
+| quat-pack | 500.49 / 497.52 / 88.81 | 240.27 / 242.49 / 50.95 | 93.62 / 91.51 / 19.11 |
+| quat-unpack | 242.66 / 238.74 / 80.46 | 84.19 / 84.85 / 39.13 | 38.49 / 43.24 / 16.42 |
+| varint-pack | 352.54 / 348.34 / 115.11 | 133.92 / 131.94 / 50.88 | 45.18 / 53.04 / 17.86 |
+| varint-unpack | 465.13 / 301.45 / 164.96 | 157.09 / 109.96 / 79.05 | 54.80 / 40.11 / 30.64 |
+
+The newer compiler needs 35 % fewer instructions for `varint-unpack`. Every
+other row changed by less than 2 % in instructions. `quant-unpack` took 21 %
+fewer cycles with almost the same instructions.
+
+### Where the unpack rows spend their time
+
+`hirsel prof annotate` at 500 Hz on scratch copies that repeat each loop 50
+times, with the new kit. The numbers are retained cycles by source line. They
+overlap and are not additive, so read them only against each other.
+
+| Work | Source line | Million retained cycles |
+|---|---|---:|
+| `bits-unpack`: reader entry and its bounds check | `stream.hirsel:232` | 152 |
+| `bits-unpack`: variable shift and low-bit mask | `stream.hirsel:250` | 72 |
+| `bits-unpack`: eight-byte load and its bounds check | `stream.hirsel:245` | 66 |
+| `delta-unpack`: bounded integer model | `bounded.hirsel:62-63` | 126 and 67 |
+| `delta-unpack`: symbol failure and range checks | `model.hirsel:58-59,65-66` | 97, 15, 34 and 15 |
+
+The peers do the same load, shift and mask, and check the range once per value.
+Hirsel checks the word load and the shift count again on every read. The open
+veins `masked-word-le-bounds-check` and `repeated-shift-count-check` hold these
+two shapes.
