@@ -45,9 +45,21 @@ The `pick-box` profile runs `tools/pick-box --drain-reserve BOX MINUTES OWNER`
 or `tools/pick-box --release BOX`. Its image is `/usr/bin/bash`, and its `data` directory is the
 `/path/to/briefs` of the build.
 
-The command admits the canonical portfolio from `tools/perf/mine/portfolio.hdata`,
-stages portable workloads, dispatches measurements to the unreserved boxes in
-`tools/pick-box.reserved`, and writes the live report to
+With explicit `--hosts`, `mine --dry-run` probes unreserved machines and prints the
+planned split. When none are idle it labels the split as a projection. A live sweep
+requires an idle P-core. It groups up to three machines by CPU signature, governor,
+cache line and resolved kits, stages one portable executable per machine and uses the
+previous measured durations or portfolio estimates to place long rows first. Only
+whole-box rows request a short reservation. The Process grant lets the miner release
+its own reservations on termination.
+
+The miner builds a sibling staging directory and checks each selected receipt before
+exchanging directories. `shards.json` records the planned and actual hosts, CPU class,
+affinity and elapsed times. A failed measurement is `Unknown` even when the previous
+healthy receipt remains on disk. A withheld publication records the attempt in
+`last_shard_attempt.json` beside the sweep status.
+
+The command reads the canonical portfolio through the manifest and mirrors the live report to
 `/path/to/hirsel-perf-snapshots/VEINS.md`. The machine-readable report is
 `/path/to/hirsel-perf-snapshots/mine/coverage.json` with schema
 `hirsel.perf.coverage/1`. An axis is `unmeasured` when the sweep ran a workload for it
