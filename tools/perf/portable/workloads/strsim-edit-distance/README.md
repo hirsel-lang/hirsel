@@ -8,7 +8,7 @@ similarity functions. Suggestions exercise the same data in the untimed oracle.
 
 The [Hirsel driver](hirsel/main.hirsel) builds the unmodified `strsim.hirsel`,
 `suggest.hirsel` and `fuzzy.hirsel` from
-[hirsel-lang/strsim at 1ebd48c9](https://github.com/hirsel-lang/strsim/tree/1ebd48c9a7d7a39cb0feed76c9244213a9e15606)
+[hirsel-lang/strsim at e3e90ab4](https://github.com/hirsel-lang/strsim/tree/e3e90ab4f292bf0493adbf4a487fc8d4d1c644b3)
 as one module. The fuzzy matcher file supplies the shared ASCII check.
 See [LICENSE](LICENSE) and [NOTICES.md](NOTICES.md).
 
@@ -56,7 +56,25 @@ Unicode scalar order. Ties cross the eighth place. All 64 ranked results
 matched byte for byte and `best_match` agreed with the first result for all
 eight queries.
 
-## P-core measurements
+## Bit-parallel unrestricted Damerau at `e3e90ab4`
+
+The new kernel computes 64 rows per word, carrying transpositions across
+strip boundaries. It reuses the scalar masks and compact IDs used by the
+other distances. Long searches with a restrictive cutoff keep the banded
+algorithm. All 16,384 unrestricted distances matched RapidFuzz exactly,
+including the frozen single-pass digest. All 64 ranked results still agreed.
+
+On a quiet P-core of bazelbox-04 (Core i9-13900), one 16,384-pair sweep
+fell from **1,095.810 ms** at `1ebd48c9` to **30.766 ms** at `e3e90ab4`.
+These are independent medians of five interleaved old/new pairs after one
+warmup pair. The median within-pair ratios were **0.0281×** time,
+**0.0339×** instructions and **0.0281×** cycles. Both binaries used
+the release driver built for x86-64-v3 with Hirsel
+`6ceb70bdeb91ae8cd796d9d9a77a6328f0fe34a1`, ASLR disabled and the same
+driver-controlled counter window. All 12 processes reported 100% P-core
+coverage and `cpu_atom` as `<not counted>`.
+
+## P-core baseline at `1ebd48c9`
 
 Run `bash hirsel-perf/run --rows strsim-edit-distance` from a portable bundle.
 The setup builds Hirsel with `--release --frozen --target-cpu x86-64-v3`.
@@ -83,17 +101,17 @@ passes. Each pair of values is **Hirsel / RapidFuzz**.
 This was a shared host. Wall time varied most on Jaro–Winkler (110.82–214.28 ms
 for Hirsel, 64.60–134.17 ms for RapidFuzz) and RapidFuzz Damerau (23.74–54.42 ms).
 
-## Isolated compiler gap
+## Isolated compiler gap at `1ebd48c9`
 
-The unrestricted Damerau comparison includes a large algorithmic difference.
-RapidFuzz updates blocks of 64 cells with bit-parallel operations. Hirsel
-updates individual cells in the Zhao–Sahni recurrence. A separate five-pass
+The original unrestricted Damerau comparison included a large algorithmic difference.
+RapidFuzz updates blocks of 64 cells with bit-parallel operations. The original Hirsel kernel
+updated individual cells in the Zhao–Sahni recurrence. A separate five-pass
 `hirsel prof exec` capture attributed 9,163 cycle samples, with 38.2% of
 sampled cycles in `damerau_levenshtein_within` itself and 31.2% in
 `dl_ascii_large`. The capture sampled 82.4% of counted cycles.
 
-At [the left neighbor read](hirsel/strsim.hirsel#L1010), Hirsel reloads the
-value stored by [the preceding iteration](hirsel/strsim.hirsel#L1032).
+At [the left neighbor read](https://github.com/hirsel-lang/strsim/blob/1ebd48c9a7d7a39cb0feed76c9244213a9e15606/strsim.hirsel#L1010), Hirsel reloads the
+value stored by [the preceding iteration](https://github.com/hirsel-lang/strsim/blob/1ebd48c9a7d7a39cb0feed76c9244213a9e15606/strsim.hirsel#L1032).
 [x64-distance-row-reload](../../../mine/veins/x64-distance-row-reload/)
 isolates this dependence in a 256-column loop. In the bounds-check-free loop,
 Hirsel stores the new distance and loads it back on the next iteration. GCC

@@ -8,11 +8,11 @@ does not apply ignore-file precedence or negation.
 
 ## Pinned implementations
 
-* [hirsel-lang/glob at b312eb76](https://github.com/hirsel-lang/glob/tree/b312eb760eb5dfbc3f71935573005fce27874122)
+* [hirsel-lang/glob at 965edbf8](https://github.com/hirsel-lang/glob/tree/965edbf8b6624977d397cc424177e826295cf08b)
   supplies the unmodified [glob compiler](hirsel/glob.hirsel) and
   [set matcher](hirsel/globset.hirsel), with their [MIT license](hirsel/LICENSE).
-  Their SHA-256 digests are `95c306863db361c7e35429ca2fe1bece09b515a357706757dab830a47fb3ac57`
-  and `bf01767f5c383fe93ee01288e8961d277a0b4bcd60b4d0a916a727f44472e625`.
+  Their SHA-256 digests are `b0bcb4346db7f640ad85645dc567d791a696224b23c9b3816ee68c04059e978f`
+  and `84f6e223c0fa5797d1bb5ec25914edd705f7c1dcf3baa9f20e7c154b51713fe7`.
   Build flags are `--release --frozen --target-cpu x86-64-v3`.
 * [ripgrep globset 0.4.21](https://github.com/BurntSushi/ripgrep/tree/55f2f69ab9f07eeca80b483668e9d7d4beca8e10/crates/globset)
   supplies `GlobBuilder`, `GlobSetBuilder` and `GlobSet`. The [Makefile](Makefile)
@@ -62,7 +62,31 @@ out=$(mktemp -d)
 make -C "$out" -f "$w/Makefile" check
 ```
 
-## P-core baseline
+## Required byte pairs at `965edbf8`
+
+Large sets scan each path once to rule out automata whose literal runs
+require a missing UTF-8 byte pair or final byte. The matcher still checks
+all candidates that survive the filter. All 4,196,352 comparisons and eight
+malformed inputs agreed with ripgrep, including the frozen output digest.
+
+We compared `b312eb76` with `965edbf8` on a quiet P-core of bazelbox-04
+(Core i9-13900). Both used the same release driver and x86-64-v3 kit
+`6ceb70bdeb91ae8cd796d9d9a77a6328f0fe34a1`. After a warmup pair, five
+interleaved old/new pairs ran with ASLR disabled and counters gated by
+the driver. All 36 processes reported 100% P-core coverage and
+`cpu_atom` as `<not counted>`. Times are independent medians. Ratios
+are the medians of new divided by old within each pair.
+
+| Operation | Old ms | New ms | Time ratio | Instruction ratio | Cycle ratio |
+|---|---:|---:|---:|---:|---:|
+| Compile 64 sets | 4.618 | 5.147 | 1.109 | 1.052 | 1.108 |
+| 65,568 boolean tests | 75.942 | 18.268 | 0.240 | 0.241 | 0.240 |
+| 65,568 index queries | 394.401 | 111.635 | 0.283 | 0.283 | 0.282 |
+
+Building the filter cost about 8 µs per 256-pattern set. Both scan
+operations returned the same checksums as before.
+
+## P-core baseline at `b312eb76`
 
 Measured on bazelbox-05, Intel Core i9-13900, with Hirsel
 `de506201b406d9cdf4c83efb5ad59bc731839387`, rustc 1.99.0 (b940084d7) and
@@ -89,7 +113,7 @@ clock. The ranges show variation on the shared host.
 | 65,568 index queries | Hirsel | 500.248 | 479.66–507.81 | 9,097,957,881 | 1,942,754,760 | 5,189,422 | 208,260 |
 | 65,568 index queries | Rust | 336.797 | 241.28–430.88 | 2,981,359,515 | 1,377,156,351 | 5,030,578 | 4,158,239 |
 
-## State traversal
+## State traversal at `b312eb76`
 
 Separate 16-pass `matches-into` profiles put 47.8% of sampled Hirsel cycles
 in `glob.advance` and 32.9% in `glob.epsilon_closure` (`hirsel prof exec`,
@@ -98,7 +122,7 @@ in `glob.advance` and 32.9% in `glob.epsilon_closure` (`hirsel prof exec`,
 use different search strategies, so the full scan ratios include algorithm
 costs.
 
-In [epsilon_closure](hirsel/glob.hirsel#L1514), the loop enters the bit scan
+In [epsilon_closure](https://github.com/hirsel-lang/glob/blob/b312eb760eb5dfbc3f71935573005fce27874122/glob.hirsel#L1514), the loop enters the bit scan
 only for a nonzero mask. That proves the trailing-zero count is below 64.
 The generated code still tests it against 64 and branches to a trap before
 `shlx`. The [reduced loop and GCC twin](../../../mine/veins/x64-nonzero-trailing-zero-shift/)
