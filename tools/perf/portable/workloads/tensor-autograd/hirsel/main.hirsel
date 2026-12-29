@@ -1,0 +1,490 @@
+fn parse_u64(argv: Args, at: u64) -> Option[u64] {
+    let parsed: Result[u64, ParseError] = int.parse(args.get(argv, at)?)
+    let Ok(n) = parsed else {
+        return None
+    }
+    Some(n)
+}
+
+fn read_f32_slice(raw: Bytes, off: u64, count: u64) -> Option[List[f32]] {
+    if off + count * 4 > list.len(raw) {
+        return None
+    }
+    let mut out: List[f32] = list.with_capacity(count)
+    for i in 0u64 .. count {
+        let bits: u32 = list.word_le(raw, off + i * 4)
+        list.push(mut out, float.from_bits32(bits))
+    }
+    Some(take out)
+}
+
+fn sum_all(mut g: tensor.Graph, x: tensor.Value, rank: u64) -> Result[tensor.Value, String] {
+    let mut axes: List[u64] = []
+    for i in 0u64 .. rank {
+        list.push(mut axes, i)
+    }
+    tensor.reduce(mut g, tensor.Sum, x, axes, false)
+}
+
+fn reduction(row: String, is_cand: bool) -> Result[(tensor.Graph, List[tensor.Value]), String] {
+    let b = if is_cand {
+        7u64
+    } else {
+        16u64
+    }
+    let m = if is_cand {
+        33u64
+    } else {
+        128u64
+    }
+    let k = if is_cand {
+        130u64
+    } else {
+        256u64
+    }
+    let mut layout = "contig"
+    if std.string.contains(row, "_transposed_") {
+        layout = "transposed"
+    }
+    if std.string.contains(row, "_strided_") {
+        layout = "strided"
+    }
+    if std.string.contains(row, "_broadcast_") {
+        layout = "broadcast"
+    }
+    let axis_name = if std.string.contains(row, "reduce_last_") {
+        "last"
+    } else if std.string.contains(row, "reduce_first_") {
+        "first"
+    } else {
+        "all"
+    }
+    let backward = std.string.ends_with(row, "_bwd")
+    let source_shape: List[u64] = if layout == "broadcast" {
+        [1u64, m, k]
+    } else {
+        [b, m, k]
+    }
+    let mut g = tensor.new()
+    let x = tensor.input(mut g, "x", source_shape)?
+    let layout_view = if layout == "transposed" {
+        tensor.transpose(mut g, x, 0, 2)?
+    } else if layout == "strided" {
+        tensor.slice(mut g, x, 2, 0, k, 2)?
+    } else if layout == "broadcast" {
+        tensor.expand(mut g, x, [b, m, k])?
+    } else {
+        x
+    }
+    let dims = tensor.nodes(g)[layout_view.id].shape.dims
+    let rank = list.len(dims)
+    let axes: List[u64] = if axis_name == "last" {
+        [rank - 1]
+    } else if axis_name == "first" {
+        [0]
+    } else {
+        [0, 1, 2]
+    }
+    let reduced = tensor.reduce(mut g, tensor.Sum, layout_view, axes, false)?
+    if !backward {
+        return Ok((take g, [reduced]))
+    }
+    let loss = if axis_name == "all" {
+        reduced
+    } else {
+        sum_all(mut g, reduced, 2)?
+    }
+    let grads = tensor.gradients(mut g, loss, [x])?
+    Ok((take g, [loss, reduced, grads[0]]))
+}
+
+fn build_row(row: String, size: String) -> Result[(tensor.Graph, List[tensor.Value]), String] {
+    let is_cand = size == "cand"
+    if !is_cand && size != "large" {
+        return Error("bad size: \(size)")
+    }
+    if std.string.starts_with(row, "reduce_") {
+        return reduction(row, is_cand)
+    }
+
+    if row == "strided_view_bwd" {
+        let b = if is_cand {
+            7u64
+        } else {
+            16u64
+        }
+        let m = if is_cand {
+            33u64
+        } else {
+            128u64
+        }
+        let k2 = if is_cand {
+            130u64
+        } else {
+            256u64
+        }
+        let ov = if is_cand {
+            40u64
+        } else {
+            80u64
+        }
+        let k = k2 / 2
+
+        let mut g = tensor.new()
+        let base = tensor.input(mut g, "base", [b, m, k2])?
+        let wt = tensor.input(mut g, "wt", [b, k, m])?
+        let wa = tensor.input(mut g, "wa", [b, m, ov])?
+        let wb = tensor.input(mut g, "wb", [b, m, ov])?
+        let s = tensor.slice(mut g, base, 2, 0, k2, 2)?
+        let t = tensor.transpose(mut g, s, 1, 2)?
+        let sa = tensor.slice(mut g, base, 2, 0, ov * 2, 2)?
+        let sb = tensor.slice(mut g, base, 2, ov, ov * 3, 2)?
+        let ss = tensor.binary(mut g, tensor.Mul, s, s)?
+        let ss_s = tensor.binary(mut g, tensor.Add, ss, s)?
+        let l1 = sum_all(mut g, ss_s, 3)?
+        let tw = tensor.binary(mut g, tensor.Mul, t, wt)?
+        let l2 = sum_all(mut g, tw, 3)?
+        let aw = tensor.binary(mut g, tensor.Mul, sa, wa)?
+        let l3 = sum_all(mut g, aw, 3)?
+        let bw = tensor.binary(mut g, tensor.Mul, sb, wb)?
+        let l4 = sum_all(mut g, bw, 3)?
+        let l12 = tensor.binary(mut g, tensor.Add, l1, l2)?
+        let l123 = tensor.binary(mut g, tensor.Add, l12, l3)?
+        let loss = tensor.binary(mut g, tensor.Add, l123, l4)?
+        let grads = tensor.gradients(mut g, loss, [base])?
+        return Ok((take g, [loss, grads[0]]))
+    }
+
+    if row == "broadcast_bwd" {
+        let b = if is_cand {
+            7u64
+        } else {
+            16u64
+        }
+        let m = if is_cand {
+            33u64
+        } else {
+            128u64
+        }
+        let k = if is_cand {
+            65u64
+        } else {
+            128u64
+        }
+
+        let mut g = tensor.new()
+        let a = tensor.input(mut g, "a", [b, m, k])?
+        let w = tensor.input(mut g, "w", [1, m, k])?
+        let bias = tensor.input(mut g, "bias", [1, 1, k])?
+        let aw = tensor.binary(mut g, tensor.Mul, a, w)?
+        let y = tensor.binary(mut g, tensor.Add, aw, bias)?
+        let y2 = tensor.binary(mut g, tensor.Mul, y, y)?
+        let loss = sum_all(mut g, y2, 3)?
+        let grads = tensor.gradients(mut g, loss, [a, w, bias])?
+        return Ok((take g, [loss, grads[0], grads[1], grads[2]]))
+    }
+
+    if row == "bmm_contig" || row == "bmm_strided" || row == "bmm_bcast" {
+        let b = if is_cand {
+            7u64
+        } else {
+            16u64
+        }
+        let m = if is_cand {
+            33u64
+        } else {
+            128u64
+        }
+        let k = if is_cand {
+            65u64
+        } else {
+            128u64
+        }
+        let n = if is_cand {
+            17u64
+        } else {
+            64u64
+        }
+        let is_contig = row == "bmm_contig"
+        let is_bcast = row == "bmm_bcast"
+        let ak = if is_contig {
+            k
+        } else {
+            k * 2
+        }
+        let bb = if is_bcast {
+            1u64
+        } else {
+            b
+        }
+
+        let mut gr = tensor.new()
+        let a = tensor.input(mut gr, "a", [b, m, ak])?
+        let bm = tensor.input(mut gr, "b", [bb, k, n])?
+        let gg = tensor.input(mut gr, "g", [b, m, n])?
+        let aa = if is_contig {
+            a
+        } else {
+            tensor.slice(mut gr, a, 2, 0, k * 2, 2)?
+        }
+        let y = tensor.matmul(mut gr, aa, bm)?
+        let yg = tensor.binary(mut gr, tensor.Mul, y, gg)?
+        let loss = sum_all(mut gr, yg, 3)?
+        let grads = tensor.gradients(mut gr, loss, [a, bm])?
+        return Ok((take gr, [loss, grads[0], grads[1]]))
+    }
+
+    Error("unknown row: \(row)")
+}
+
+fn classifier(size: String) -> Result[(tensor.Training, u64), String] {
+    let batch = if size == "cand" {
+        32u64
+    } else if size == "large" {
+        128u64
+    } else {
+        return Error("bad size")
+    }
+    let mut g = tensor.new()
+    let x = tensor.input(mut g, "images", [batch, 1, 28, 28])?
+    let y = tensor.input(mut g, "targets", [batch, 10])?
+    let cw = tensor.input(mut g, "conv_w", [8, 1, 3, 3])?
+    let cb = tensor.input(mut g, "conv_b", [8])?
+    let fw = tensor.input(mut g, "fc_w", [1352, 10])?
+    let fb = tensor.input(mut g, "fc_b", [10])?
+    let z = tensor.conv2d(mut g, x, cw, cb, 1, 0)?
+    let active = tensor.relu(mut g, z)?
+    let pooled = tensor.max_pool2d(mut g, active, 2, 2, 0)?
+    let flat = tensor.reshape(mut g, pooled, [batch, 1352])?
+    let logits = tensor.linear(mut g, flat, fw, fb)?
+    let loss = tensor.cross_entropy(mut g, logits, y)?
+    let grads = tensor.gradients(mut g, loss, [cw, cb, fw, fb])?
+    let cfg = tensor.AdamConfig(
+        rate: 1e-3f32,
+        beta1: 0.9,
+        beta2: 0.999,
+        epsilon: 1e-8f32,
+        decay: 0.01f32,
+    )
+    let updates = tensor.updates(mut g, [cw, cb, fw, fb], grads, tensor.AdamW(cfg))?
+    let training = tensor.training_plan(
+        g,
+        updates,
+        [loss, logits, grads[0], grads[1], grads[2], grads[3]],
+    )?
+    Ok((take training, copies(g)))
+}
+
+fn copies(g: tensor.Graph) -> u64 {
+    let mut count = 0u64
+    for node in tensor.nodes(g) {
+        if let tensor.Copy(_) = node.op {
+            count += 1
+        }
+    }
+    count
+}
+
+fn read(d: Dir, path: String) -> Result[Bytes, String] waits {
+    let mut raw: Bytes = []
+    std.file.read(d, mut raw, path) ?=> |_| "cannot read \(path)"
+    Ok(take raw)
+}
+
+fn feed(name: String, raw: Bytes, start: u64, n: u64) -> Result[tensor.Feed, String] {
+    let Some(take data) = read_f32_slice(raw, start * 4, n) else {
+        return Error("short \(name)")
+    }
+    Ok(tensor.Feed(name: clone(name), data: take data))
+}
+
+fn batch(raw: Bytes, start: u64, n: u64) -> Result[List[tensor.Feed], String] {
+    Ok([
+        feed("images", raw, start * 784, n * 784)?,
+        feed("targets", raw, 320 * 784 + start * 10, n * 10)?,
+    ])
+}
+
+fn initial(d: Dir, digits: Bytes, n: u64) -> Result[List[tensor.Feed], String] waits {
+    let w = read(d, "train-weights.f32")?
+    let mut data = batch(digits, 0, n)?
+    list.push(mut data, feed("conv_w", w, 0, 72)?)
+    list.push(mut data, feed("conv_b", w, 72, 8)?)
+    list.push(mut data, feed("fc_w", w, 80, 13520)?)
+    list.push(mut data, feed("fc_b", w, 13600, 10)?)
+    Ok(take data)
+}
+
+fn append(mut raw: Bytes, xs: List[f32]) {
+    for x in xs {
+        list.put_word_le(mut raw, float.to_bits32(x))
+    }
+}
+
+fn snapshot(t: tensor.Training, mut raw: Bytes) -> Result[(), String] {
+    for i in 0u64 .. 6 {
+        append(mut raw, tensor.observation(t, i)?)
+    }
+    for prefix in ["", "@tensor/m/", "@tensor/v/"] {
+        for name in ["conv_w", "conv_b", "fc_w", "fc_b"] {
+            append(mut raw, tensor.state(t, "\(prefix)\(name)")?)
+        }
+    }
+    Ok(())
+}
+
+fn trace(d: Dir, path: String, resume: bool) -> Result[(), String] waits {
+    let digits = read(d, "train-digits.f32")?
+    let (mut t, _) = classifier("cand")?
+    let mut raw: Bytes = []
+    for i in 0u64 .. 10 {
+        if i == 5 && resume {
+            let saved = tensor.save(t)?
+            let (mut restored, _) = classifier("cand")?
+            tensor.reload(mut restored, saved)?
+            t = take restored
+        }
+        let data = if i == 0 {
+            initial(d, digits, 32)?
+        } else {
+            batch(digits, i * 32, 32)?
+        }
+        tensor.train(mut t, take data)?
+        snapshot(t, mut raw)?
+    }
+    std.file.write(d, path, raw) ?=> |_| "cannot write trace"
+    Ok(())
+}
+
+type Trial {
+    row: String,
+    size: String,
+    iters: u64,
+    fifo: Option[(String, String)]
+}
+
+type Sample {
+    plan_ns: u64,
+    kernel_ns: u64,
+    copies: u64,
+    raw: Bytes
+}
+
+fn training(q: Trial, d: Dir, c: Clock) -> Result[Sample, String] waits {
+    let digits = read(d, "train-digits.f32")?
+    let feeds = initial(
+        d,
+        digits,
+        if q.size == "cand" {
+            32
+        } else {
+            128
+        },
+    )?
+    let started = host.mono_ns(c)
+    let (mut t, count) = classifier(q.size)?
+    let plan_ns = host.mono_ns(c) - started
+    tensor.train(mut t, take feeds)?
+    toggle(d, q.fifo, "enable\n")?
+    let start = host.mono_ns(c)
+    for _ in 0u64 .. q.iters {
+        tensor.train(mut t, [])?
+    }
+    let elapsed = host.mono_ns(c) - start
+    toggle(d, q.fifo, "disable\n")?
+    let mut raw: Bytes = []
+    snapshot(t, mut raw)?
+    Ok(Sample(plan_ns, kernel_ns: elapsed, copies: count, raw: take raw))
+}
+
+fn execute(q: Trial, d: Dir, c: Clock) -> Result[Sample, String] waits {
+    let input = if std.string.starts_with(q.row, "reduce_") {
+        "reduce"
+    } else {
+        clone(q.row)
+    }
+    let source = read(d, "\(input)-\(q.size).f32")?
+    let started = host.mono_ns(c)
+    let (take g, take outputs) = build_row(q.row, q.size)?
+    let mut p = tensor.plan(g, outputs)?
+    let plan_ns = host.mono_ns(c) - started
+    let mut feeds: List[tensor.Feed] = []
+    let mut at = 0u64
+    for node in tensor.nodes(g) {
+        if let tensor.Input(name) = node.op {
+            list.push(mut feeds, feed(name, source, at, node.shape.count)?)
+            at += node.shape.count
+        }
+    }
+    tensor.run(mut p, take feeds)?
+    toggle(d, q.fifo, "enable\n")?
+    let start = host.mono_ns(c)
+    for _ in 0u64 .. q.iters {
+        tensor.run(mut p, [])?
+    }
+    let elapsed = host.mono_ns(c) - start
+    toggle(d, q.fifo, "disable\n")?
+    let mut raw: Bytes = []
+    for j in 0u64 .. list.len(outputs) {
+        append(mut raw, tensor.output(p, j)?)
+    }
+    Ok(Sample(plan_ns, kernel_ns: elapsed, copies: copies(g), raw: take raw))
+}
+
+pub fn main(argv: Args, d: Dir, c: Clock, out: Stdout) -> Result[(), String] waits {
+    if args.get(argv, 0) == Some("edges") {
+        return edges()
+    }
+    let Some(row) = args.get(argv, 0) else {
+        return Error("missing row")
+    }
+    let Some(size) = args.get(argv, 1) else {
+        return Error("missing size")
+    }
+    if row == "trace" {
+        return trace(d, size, args.get(argv, 2) == Some("resume"))
+    }
+    if row == "vec" {
+        return run_vec_case(size, read(d, "\(size).bin")?, out)
+    }
+    let Some(iters) = parse_u64(argv, 2) else {
+        return Error("missing iters")
+    }
+    let Some(path) = args.get(argv, 3) else {
+        return Error("missing output")
+    }
+    if iters == 0 || (size != "cand" && size != "large") {
+        return Error("invalid arguments")
+    }
+    let fifo = if args.get(argv, 4) == Some("--perf-fifo") {
+        let Some(ctl) = args.get(argv, 5) else {
+            return Error("missing ctl")
+        }
+        let Some(ack) = args.get(argv, 6) else {
+            return Error("missing ack")
+        }
+        Some((clone(ctl), clone(ack)))
+    } else {
+        None
+    }
+    let q = Trial(row: clone(row), size: clone(size), iters, fifo: take fifo)
+    let s = if row == "train_step" {
+        training(q, d, c)?
+    } else {
+        execute(q, d, c)?
+    }
+    let mut digest = 2166136261u32
+    for i in 0u64 .. list.len(s.raw) / 4 {
+        let word: u32 = list.word_le(s.raw, 4 * i)
+        digest = int.wrapping_add(int.wrapping_mul(digest, 31u32), word)
+    }
+    // The profiler removes the FIFO arguments and supplies an absolute work directory.
+    if path != "-" && (option.is_some(q.fifo) || !std.string.starts_with(path, "/")) {
+        std.file.write(d, path, s.raw) ?=> |_| "cannot write output"
+    }
+    stdout.write(
+        out, "{\"row\":\"\(row)\",\"size\":\"\(size)\",\"iters\":\(iters),\"kernel_ns\":\(s.kernel_ns),\"plan_ns\":\(s.plan_ns),\"copies\":\(s.copies),\"digest\":\(digest)}\n",
+    )
+        ?=> |_| "stdout failed"
+    Ok(())
+}
