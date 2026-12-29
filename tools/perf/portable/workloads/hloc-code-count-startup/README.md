@@ -92,7 +92,7 @@ each positive `cpu_core` event and `<not counted>` for each `cpu_atom` event.
 ## Admission results
 
 On 29 December 2026, `taskset -c 3 setarch x86_64 -R` pinned both engines
-to one Intel Core i9-13900 P-core on bazelbox-04. The Hirsel compiler was
+to one Intel Core i9-13900 P-core. The Hirsel compiler was
 `243a7f4e4a1d802670a5996f8b933bb875595ead` and rustc was 1.99.0.
 The table gives the median of five paired rounds for each statistic.
 All 4,640 timed replies, including the separate counter runs, matched.
