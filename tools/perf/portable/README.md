@@ -187,6 +187,7 @@ Workloads outside the catalog, such as your own, stay in `results/`.
 | [`mime-multipart`](workloads/mime-multipart/README.md) | Flat multipart and streaming, nested messages and transfer decoding against mail-parser 0.11.1. |
 | [`unicode-grapheme-width-scan`](workloads/unicode-grapheme-width-scan/README.md) | Unicode 18 grapheme iteration, byte-offset recovery and terminal cell widths against Rust unicode-segmentation 1.14.0 and a UCD width oracle. |
 | [`semver-req-resolve`](workloads/semver-req-resolve/README.md) | Strict SemVer parsing, sorting and package resolution against dtolnay/semver 1.0.28. |
+| [`cron-schedule-next-iter`](workloads/cron-schedule-next-iter/README.md) | Five-field cron parsing, refusal, next occurrence and 64-step iteration in UTC against croner 5.1.3. |
 | [`shared-table`](workloads/shared-table/README.md) | Reading and updating one live table from one, two, four and eight cores, against Rust |
 | [`simdjson`](workloads/simdjson/README.md) | Parsing, walking and writing three JSON documents with `std.json`, against simdjson |
 | [`std-argon2id-kdf`](workloads/std-argon2id-kdf/README.md) | Argon2id v19 derivation at 19 and 64 MiB with one or four lanes against phc-winner-argon2, with raw tag, PHC and verification checks |

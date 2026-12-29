@@ -1,0 +1,213 @@
+fn perf_ctl(d: Dir, dir: Option[String], command: String) -> Result[(), String] waits {
+    let Some(at) = dir else {
+        return Ok(())
+    }
+    let mut ctl = std.file.open(d, "\(at)/perf.ctl", Write) ?=> |_| "cannot open perf.ctl"
+    std.file.write_all(mut ctl, string.as_bytes(command)) ?=> |_| "cannot write perf.ctl"
+    std.file.close(take ctl) ?=> |_| "cannot close perf.ctl"
+    let mut ack = std.file.open(d, "\(at)/perf.ack", Read) ?=> |_| "cannot open perf.ack"
+    let mut got: Bytes = list.with_capacity(5)
+    while list.len(got) < 5 limit 5 {
+        let n = std.file.read_into(mut ack, mut got) ?=> |_| "cannot read perf.ack"
+        if n == 0 {
+            return Error("perf.ack closed")
+        }
+    }
+    std.file.close(take ack) ?=> |_| "cannot close perf.ack"
+    if got != b"ack\n\x00" {
+        return Error("perf did not acknowledge")
+    }
+    Ok(())
+}
+
+fn counted(d: Dir, argv: Args, at: u64) -> Option[String] waits {
+    let Some(dir) = args.get(argv, at) else {
+        return None
+    }
+    if result.is_ok(std.dir.stat(d, "\(dir)/perf.ctl")) {
+        Some(clone(dir))
+    } else {
+        None
+    }
+}
+
+fn word_at(argv: Args, at: u64) -> String {
+    match args.get(argv, at) {
+        Some(text) => clone(text),
+        None => "",
+    }
+}
+
+const SCHEDULES: u64 = 4096
+
+const STARTS: u64 = 16
+
+const PAIRS: u64 = SCHEDULES * STARTS
+
+fn load(d: Dir, reject: bool) -> Result[(List[String], List[i64]), String] waits {
+    let path = if reject {
+        "negative.txt"
+    } else {
+        "expressions.txt"
+    }
+    let count = if reject {
+        256u64
+    } else {
+        SCHEDULES
+    }
+    let mut raw = string.new()
+    std.file.read_string(d, mut raw, path) ?=> |_| "cannot read \(path)"
+    let mut lines: List[String] = list.with_capacity(count)
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(raw, at) {
+        list.push(mut lines, string.from(line))
+        at = next
+    }
+    let mut data: Bytes = []
+    std.file.read(d, mut data, "starts.bin") ?=> |_| "cannot read starts.bin"
+    if list.len(lines) != count || list.len(data) != PAIRS * 8 {
+        return Error("unexpected input count")
+    }
+    let mut starts: List[i64] = list.with_capacity(PAIRS)
+    for i in 0u64 .. PAIRS {
+        let t: u64 = list.word_le(data, i * 8)
+        list.push(mut starts, int.narrow(t))
+    }
+    Ok((take lines, take starts))
+}
+
+fn schedules(lines: List[String], passes: u64, mut specs: List[cron.Spec]) -> Result[(), String] {
+    for _ in 0u64 .. passes {
+        for line in lines {
+            let spec = cron.parse(line) ?=> |_| "refused \(line)"
+            list.push(mut specs, take spec)
+        }
+    }
+    Ok(())
+}
+
+fn occurrences(
+    specs: List[cron.Spec],
+    starts: List[i64],
+    steps: u64,
+    mut times: List[i64],
+) -> Result[(), String] {
+    let mut at = 0u64
+    for spec in specs {
+        for _ in 0u64 .. STARTS {
+            let mut cursor = starts[at]
+            at += 1
+            for _ in 0u64 .. steps {
+                let Some(t) = cron.next_after(spec, cursor) else {
+                    return Error("no occurrence after \(cursor)")
+                }
+                list.push(mut times, t)
+                cursor = t
+            }
+        }
+    }
+    Ok(())
+}
+
+fn words(times: List[i64]) -> Bytes {
+    let mut answer: Bytes = list.with_capacity(list.len(times) * 8)
+    for t in times {
+        list.put_word_le(mut answer, (int.narrow(t) : u64))
+    }
+    take answer
+}
+
+fn refused(line: String) -> u8 {
+    match cron.parse(line) {
+        Error(cron.CronSyntax(_)) => 1,
+        Ok(..) | Error(cron.CronTooLong) => 0,
+    }
+}
+
+fn run(
+    d: Dir,
+    clock: Clock,
+    out: Stdout,
+    op: String,
+    dir: Option[String],
+    verify: bool,
+) -> Result[(), String] waits {
+    let (lines, starts) = load(d, op == "reject")?
+    let mut units = 0u64
+    let mut ns = 0u64
+    let mut answer: Bytes = []
+    if op == "parse" {
+        units = SCHEDULES * 8
+        let mut specs: List[cron.Spec] = list.with_capacity(units)
+        perf_ctl(d, dir, "enable\n")?
+        let begin = host.mono_ns(clock)
+        schedules(lines, 8, mut specs)?
+        ns = host.mono_ns(clock) - begin
+        perf_ctl(d, dir, "disable\n")?
+        let mut times: List[i64] = list.with_capacity(units)
+        for i in 0u64 .. units {
+            let t = option.unwrap(cron.next_after(specs[i], starts[(i % SCHEDULES) * STARTS]))
+            list.push(mut times, t)
+        }
+        answer = words(times)
+    } else if op == "next" || op == "iter64" {
+        let steps = if op == "next" {
+            1u64
+        } else {
+            64u64
+        }
+        units = PAIRS * steps
+        let mut specs: List[cron.Spec] = list.with_capacity(SCHEDULES)
+        schedules(lines, 1, mut specs)?
+        let mut times: List[i64] = list.with_capacity(units)
+        perf_ctl(d, dir, "enable\n")?
+        let begin = host.mono_ns(clock)
+        occurrences(specs, starts, steps, mut times)?
+        ns = host.mono_ns(clock) - begin
+        perf_ctl(d, dir, "disable\n")?
+        if list.len(times) != units {
+            return Error("incomplete series")
+        }
+        answer = words(times)
+    } else if op == "reject" {
+        units = 128 * list.len(lines)
+        answer = list.with_capacity(units)
+        perf_ctl(d, dir, "enable\n")?
+        let begin = host.mono_ns(clock)
+        for _ in 0u64 .. 128 {
+            for line in lines {
+                list.push(mut answer, refused(line))
+            }
+        }
+        ns = host.mono_ns(clock) - begin
+        perf_ctl(d, dir, "disable\n")?
+        for i in 0u64 .. units {
+            if answer[i] != 1 {
+                return Error("expected syntax error for \(lines[i % list.len(lines)])")
+            }
+        }
+    } else {
+        return Error("unknown operation")
+    }
+    if verify {
+        std.file.write(d, "hirsel-\(op).bin", answer) ?=> |_| "cannot write \(op)"
+        return Ok(())
+    }
+    let digest = std.sha256.hex(answer)
+    stdout.write(
+        out, "{\"op\":\"\(op)\",\"units\":\(units),\"digest\":\"\(digest)\",\"kernel_ns\":\(ns)}\n",
+    )
+        ?=> |_| "stdout"
+    Ok(())
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let op = word_at(argv, 0)
+    if op == "verify" {
+        for row in ["parse", "next", "iter64", "reject"] {
+            run(d, clock, out, row, None, true)?
+        }
+        return Ok(())
+    }
+    run(d, clock, out, op, counted(d, argv, 1), false)
+}
