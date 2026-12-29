@@ -1,15 +1,18 @@
-type Node {
-    headers: Span,
-    body: Bytes,
-    children: u64,
-}
+type Payload = Children(u64) | Source(mime.ByteRange) | Decoded(Bytes)
+
+type Node = Envelope(List[(Bytes, Bytes)], u64) | PartNode(List[mime.HeaderRange], Payload)
 
 type Message {
+    origin: u64,
     nodes: List[Node],
-    headers: List[(Bytes, Bytes)],
 }
 
-type Answer = Parts(List[mime.MultipartPart]) | Tree(Message) | Text(Bytes) | Word(String)
+type Answer =
+    Indexed(u64, List[mime.MultipartRange])
+    | Parts(List[mime.MultipartPart])
+    | Tree(Message)
+    | Text(Bytes)
+    | Word(String)
 
 type Span {
     start: u64,
@@ -52,7 +55,7 @@ fn limits() -> mime.MultipartLimits {
     )
 }
 
-fn split(input: Bytes, chunked: bool) -> Result[List[mime.MultipartPart], String] {
+fn split(input: Bytes, origin: u64, chunked: bool) -> Result[Answer, String] {
     let Some(end) = std.list.find_byte(input, 0, list.len(input), 13) else {
         return Error("no media field")
     }
@@ -63,7 +66,10 @@ fn split(input: Bytes, chunked: bool) -> Result[List[mime.MultipartPart], String
     let media = list.slice(input, 14, end)
     let body = list.slice(input, end + 4, list.len(input))
     if !chunked {
-        return Ok(mime.parse_multipart(media, body, limits()) ?=> |_| "multipart")
+        return Ok(Indexed(
+            origin + end + 4,
+            mime.parse_multipart(media, body, limits()) ?=> |_| "multipart",
+        ))
     }
     let mut r = mime.multipart_from_content_type(media, limits()) ?=> |_| "media"
     let mut parts: List[mime.MultipartPart] = list.new()
@@ -74,48 +80,46 @@ fn split(input: Bytes, chunked: bool) -> Result[List[mime.MultipartPart], String
         at = next
     }
     mime.multipart_finish(take r, mut parts) ?=> |_| "finish"
-    Ok(take parts)
+    Ok(Parts(take parts))
 }
 
-fn decode_leaf(mut p: mime.MultipartPart) -> Result[(), String] {
-    let Some(enc) = mime.part_header(p, b"Content-Transfer-Encoding") else {
-        return Ok(())
+fn decode_leaf(
+    wire: Bytes,
+    headers: List[mime.HeaderRange],
+    original: mime.ByteRange,
+) -> Result[Payload, String] {
+    let source = mime.MultipartHeaders(wire: view wire, fields: view headers)
+    let Some(enc) = mime.find_header(source, b"Content-Transfer-Encoding") else {
+        return Ok(Source(original))
     }
+    let data = mime.bytes_at(wire, original)
     if enc == b"quoted-printable" {
-        p.body = mime.decode_quoted_printable(p.body) ?=> |_| "qp"
+        Ok(Decoded(mime.decode_quoted_printable(data) ?=> |_| "qp"))
     } else if enc == b"base64" {
-        let mut out: Bytes = list.with_capacity(list.len(p.body) / 4 * 3)
+        let mut out: Bytes = list.with_capacity(list.len(data) / 4 * 3)
         let mut pos = 0u64
-        while pos < list.len(p.body) {
+        while pos < list.len(data) {
             let end = option.unwrap_or(
-                std.list.find_byte(p.body, pos, list.len(p.body), 13),
-                list.len(p.body),
+                std.list.find_byte(data, pos, list.len(data), 13),
+                list.len(data),
             )
-            if !std.base64.decode(mut out, list.slice(p.body, pos, end)) {
+            if !std.base64.decode(mut out, list.slice(data, pos, end)) {
                 return Error("bad base64")
             }
-            if end < list.len(p.body) && !std.list.starts_with_at(p.body, end, b"\r\n") {
+            if end < list.len(data) && !std.list.starts_with_at(data, end, b"\r\n") {
                 return Error("bad break")
             }
             pos = end + 2
         }
-        p.body = take out
+        Ok(Decoded(take out))
     } else {
-        return Error("unknown transfer")
+        Error("unknown transfer")
     }
-    Ok(())
-}
-
-fn add_node(mut message: Message, take part: mime.MultipartPart, children: u64) {
-    let start = list.len(message.headers)
-    let mime.MultipartPart(headers: take headers, body: take body) = take part
-    std.list.append_owned(mut message.headers, take headers)
-    let span = Span(start, end: list.len(message.headers))
-    list.push(mut message.nodes, Node(headers: span, body: take body, children))
 }
 
 fn descend(
-    take parts: List[mime.MultipartPart],
+    take parts: List[mime.MultipartRange],
+    data: Bytes,
     depth: u64,
     mut message: Message,
 ) -> Result[(), String] {
@@ -123,25 +127,31 @@ fn descend(
         return Error("depth limit")
     }
     for take part in take parts {
-        let mut p = take part
-        let nested = match mime.part_header(p, b"Content-Type") {
+        let source = mime.MultipartHeaders(wire: view data, fields: view part.headers)
+        let nested = match mime.find_header(source, b"Content-Type") {
             Some(media) => std.list.starts_with(media, b"multipart/"),
             None => false,
         }
-        if nested {
-            let children = mime.nested_parts(p, limits()) ?=> |_| "nested"
-            p.body = list.new()
-            add_node(mut message, take p, list.len(children))
-            descend(take children, depth + 1, mut message)?
+        let children = if nested {
+            mime.nested_parts(data, part, limits()) ?=> |_| "nested"
         } else {
-            decode_leaf(mut p)?
-            add_node(mut message, take p, 0)
+            list.new()
+        }
+        let mime.MultipartRange(headers: take headers, body: range) = take part
+        let body = if nested {
+            Children(list.len(children))
+        } else {
+            decode_leaf(data, headers, range)?
+        }
+        list.push(mut message.nodes, PartNode(take headers, take body))
+        if nested {
+            descend(take children, data, depth + 1, mut message)?
         }
     }
     Ok(())
 }
 
-fn read_message(input: Bytes) -> Result[Message, String] {
+fn read_message(input: Bytes, origin: u64) -> Result[Message, String] {
     let mut headers: List[(Bytes, Bytes)] = list.new()
     let mut pos = 0u64
     loop {
@@ -184,25 +194,23 @@ fn read_message(input: Bytes) -> Result[Message, String] {
     let Some(media) = mime.parameter(headers, b"Content-Type") else {
         return Error("no Content-Type")
     }
-    let parts = mime.parse_multipart(media, list.slice(input, pos, list.len(input)), limits())
-        ?=> |_| "parts"
-    let root = Node(
-        headers: Span(start: 0, end: list.len(headers)),
-        body: list.new(),
-        children: list.len(parts),
+    let payload = list.slice(input, pos, list.len(input))
+    let parts = mime.parse_multipart(media, payload, limits()) ?=> |_| "parts"
+    let mut message = Message(
+        origin: origin + pos,
+        nodes: [Envelope(take headers, list.len(parts))],
     )
-    let mut message = Message(nodes: [take root], headers: take headers)
-    descend(take parts, 1, mut message)?
+    descend(take parts, payload, 1, mut message)?
     Ok(take message)
 }
 
-fn read(mode: String, data: Bytes) -> Result[Answer, String] {
+fn read(mode: String, data: Bytes, origin: u64) -> Result[Answer, String] {
     match mode {
-        "tree" | "drop" | "whole" => Ok(Tree(read_message(data)?)),
+        "tree" | "drop" | "whole" => Ok(Tree(read_message(data, origin)?)),
         "qp" => Ok(Text(mime.decode_quoted_printable(data) ?=> |_| "quoted-printable")),
         "words" => Ok(Word(mime.decode_header_word(data) ?=> |_| "word")),
-        "form" | "lines" | "binary" | "near" => Ok(Parts(split(data, false)?)),
-        "feed-form" | "feed-lines" | "feed-binary" | "feed-near" => Ok(Parts(split(data, true)?)),
+        "form" | "lines" | "binary" | "near" => split(data, origin, false),
+        "feed-form" | "feed-lines" | "feed-binary" | "feed-near" => split(data, origin, true),
         _ => Error("unknown mode"),
     }
 }
@@ -219,24 +227,46 @@ fn put(mut out: Bytes, b: Bytes) {
 fn fields(mut out: Bytes, headers: List[(Bytes, Bytes)]) -> Result[(), String] {
     number(mut out, list.len(headers))
     for (name, value) in headers {
-        put(mut out, name)
-        put(mut out, value)
-        if std.http1.equal_ascii(name, b"Content-Disposition") {
-            let d = mime.parse_content_disposition(value) ?=> |_| "bad disposition"
-            put(mut out, d.kind)
-            number(mut out, list.len(d.parameters))
-            for (key, v) in d.parameters {
-                put(mut out, key);
-                put(mut out, v)
-            }
+        field(mut out, name, value)?
+    }
+    Ok(())
+}
+
+fn ranges(mut out: Bytes, raw: Bytes, headers: List[mime.HeaderRange]) -> Result[(), String] {
+    number(mut out, list.len(headers))
+    let source = mime.MultipartHeaders(wire: view raw, fields: view headers)
+    for i in 0u64 .. list.len(headers) {
+        field(mut out, mime.bytes_at(raw, headers[i].name), mime.header_value(source, i))?
+    }
+    Ok(())
+}
+
+fn field(mut out: Bytes, name: Bytes, value: Bytes) -> Result[(), String] {
+    put(mut out, name)
+    put(mut out, value)
+    if std.http1.equal_ascii(name, b"Content-Disposition") {
+        let d = mime.parse_content_disposition(value) ?=> |_| "bad disposition"
+        put(mut out, d.kind)
+        number(mut out, list.len(d.parameters))
+        for (key, v) in d.parameters {
+            put(mut out, key);
+            put(mut out, v)
         }
     }
     Ok(())
 }
 
-fn project(mut out: Bytes, batch: List[Answer]) -> Result[(), String] {
+fn project(mut out: Bytes, batch: List[Answer], raw: Bytes) -> Result[(), String] {
     for a in batch {
         match a {
+            Indexed(offset, parts) => {
+                number(mut out, list.len(parts))
+                let wire = list.slice(raw, offset, list.len(raw))
+                for p in parts {
+                    ranges(mut out, wire, p.headers)?
+                    put(mut out, mime.bytes_at(wire, p.body))
+                }
+            },
             Parts(parts) => {
                 number(mut out, list.len(parts))
                 for p in parts {
@@ -246,11 +276,27 @@ fn project(mut out: Bytes, batch: List[Answer]) -> Result[(), String] {
             },
             Tree(message) => {
                 number(mut out, list.len(message.nodes))
+                let wire = list.slice(raw, message.origin, list.len(raw))
                 for n in message.nodes {
-                    fields(mut out, list.slice(message.headers, n.headers.start, n.headers.end))?
-                    number(mut out, n.children)
-                    if n.children == 0 {
-                        put(mut out, n.body)
+                    match n {
+                        Envelope(headers, count) => {
+                            fields(mut out, headers)?;
+                            number(mut out, count)
+                        },
+                        PartNode(headers, body) => {
+                            ranges(mut out, wire, headers)?
+                            match body {
+                                Children(count) => number(mut out, count),
+                                Source(r) => {
+                                    number(mut out, 0)
+                                    put(mut out, mime.bytes_at(wire, r))
+                                },
+                                Decoded(b) => {
+                                    number(mut out, 0)
+                                    put(mut out, b)
+                                },
+                            }
+                        },
                     }
                 }
             },
@@ -270,7 +316,7 @@ fn fill(
 ) -> Result[(), String] {
     for _ in 0u64 .. rounds {
         for s in docs {
-            list.push(mut batch, read(mode, list.slice(raw, s.start, s.end))?)
+            list.push(mut batch, read(mode, list.slice(raw, s.start, s.end), s.start)?)
         }
     }
     Ok(())
@@ -288,7 +334,7 @@ fn refusals() -> Result[(), String] {
     let Ok(parts) = mime.parse_multipart(media, raw, cap) else {
         return Error("exact cap")
     }
-    if list.len(parts) != 1 || parts[0].body != b"xyz" {
+    if list.len(parts) != 1 || mime.bytes_at(raw, parts[0].body) != b"xyz" {
         return Error("exact body")
     }
     for (
@@ -303,6 +349,10 @@ fn refusals() -> Result[(), String] {
         (b"--b\r\nX:\rx\r\n\r\nx\r\n--b--", mime.InvalidPartHeaders),
         (b"--b\r\nX:\x00x\r\n\r\nx\r\n--b--", mime.InvalidPartHeaders),
     ] {
+        match mime.parse_multipart(media, wire, cap) {
+            Error(e) if e == expected => (),
+            Ok(..) | Error(..) => return Error("wrong range refusal"),
+        }
         for cut in 0u64 .. list.len(wire) + 1 {
             let mut reader = mime.multipart_from_content_type(media, cap) ?=> |_| "limit reader"
             let mut got: List[mime.MultipartPart] = list.new()
@@ -336,11 +386,11 @@ fn refusals() -> Result[(), String] {
         list.append(mut next, wire)
         list.append(mut next, string.as_bytes("\r\n--x\(i)--"))
         wire = take next
-        if i == 5 && !result.is_ok(read_message(wire)) {
+        if i == 5 && !result.is_ok(read_message(wire, 0)) {
             return Error("depth six rejected")
         }
     }
-    let Error("depth limit") = read_message(wire) else {
+    let Error("depth limit") = read_message(wire, 0) else {
         return Error("missing depth refusal")
     }
     Ok(())
@@ -386,7 +436,7 @@ fn run(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] wait
     let mut output: Bytes = list.new()
     if mode == "drop" {
         fill(mut batch, mode, raw, docs, passes)?
-        project(mut output, batch)?
+        project(mut output, batch, raw)?
     }
     toggle(d, fifo, "enable\n")?
     let start = host.mono_ns(clock)
@@ -398,7 +448,7 @@ fn run(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] wait
     let ns = host.mono_ns(clock) - start
     toggle(d, fifo, "disable\n")?
     if mode != "drop" {
-        project(mut output, batch)?
+        project(mut output, batch, raw)?
     }
     let mut digest = 0u64
     for b in output {

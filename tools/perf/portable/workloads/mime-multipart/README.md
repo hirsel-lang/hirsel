@@ -31,18 +31,21 @@ inside each record. Lengths are excluded from byte counts.
 
 Flat inputs have only a Content-Type envelope. Both drivers read it and
 return ordered part headers and raw bodies. The peer uses MessageStream
-to parse fields and scan for each boundary. Its body slices borrow input.
-Hirsel owns the fields and copies the bodies, including at intermediate
-levels in nested_parts. The tree and whole rows compare MessageParser
-with a driver for this envelope built from mime and std. It unfolds the
-subject, decodes its words and walks children in preorder. The resulting
-message owns a list of nodes and one ordered list of header pairs. Each
-node indexes its range of fields and owns its decoded leaf bytes. Moving
-the pairs into that list is part of construction. The peer also
-classifies text and HTML and interprets typed fields. Hirsel validates
-named form dispositions and enforces byte budgets. This is a comparison
-of those public operations on common inputs, with no general RFC 5322
-reader implied for Hirsel.
+to parse fields and scan for each boundary. Its body slices borrow input,
+and it also builds a typed value for every field.
+For complete buffers, Hirsel uses MIME 2.0.0 ranges into that same input
+for bodies, field names and ordinary field values. It owns unfolded values.
+The incremental reader owns the fields and bodies after each feed.
+
+The tree and whole rows compare MessageParser with a driver for this
+envelope built from mime and std. It unfolds the subject, decodes its words
+and walks children in preorder. Each part keeps its own field ranges. The
+driver passes the original multipart buffer to every `nested_parts` call.
+Unencoded leaves retain their offsets and decoded leaves own their bytes.
+The peer also classifies text and HTML and interprets typed fields. Hirsel
+validates named form dispositions and enforces byte budgets. This is a
+comparison of those public operations on common inputs, with no general
+RFC 5322 reader implied for Hirsel.
 
 One thread reads preloaded spans. Both sides retain the batch across
 the end of the counter window, except for drop which times its destruction.
@@ -53,7 +56,10 @@ contents. Values of ordinary peer fields are unfolded from their parser
 offsets. The subject uses the decoded field. Projection, file I/O, digest
 and comparison are outside the window. Timed runs check the ordered
 base-31 digest modulo 2^64, record count and byte count for every sample.
-The drop rate uses the original message bytes.
+The drop rate uses the original message bytes. Each row reports elapsed
+nanoseconds per input byte from the driver's monotonic clock and user-mode
+page faults for the whole batch alongside instructions and cycles. The FIFO
+opens and closes the counter window around the same operation on each side.
 
 ## Where the contracts differ
 
