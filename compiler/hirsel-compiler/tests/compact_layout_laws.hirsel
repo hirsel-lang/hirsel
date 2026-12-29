@@ -759,4 +759,476 @@ fn compact_or_patterns_bind_multiple_and_nested_payloads() -> Result[(), ()] {
     Ok(())
 }
 
+fn cl_forged_walk(
+    bodies: List[ir.Body],
+    c: check.Checked,
+    fn_idx: u64,
+    data: Bytes,
+    pos: u64,
+) -> (Option[List[u64]], u64) {
+    let mut vm = rn_vm()
+    rn_statics(mut vm, c)
+    let buf = if list.is_empty(data) {
+        0u64
+    } else {
+        rn_alloc(mut vm, list.len(data))
+    }
+    for i in 0u64 .. list.len(data) {
+        rn_put_byte(mut vm, buf + i, int.widen(data[i]))
+    }
+    let hdr = rn_alloc(mut vm, 24)
+    rn_store(mut vm, hdr, buf)
+    rn_store(mut vm, hdr + 8, list.len(data))
+    rn_store(mut vm, hdr + 16, list.len(data))
+    let nparams: u64 = int.widen(bodies[fn_idx].blocks[0].params.len)
+    let args: List[u64] = if nparams == 3 {
+        [hdr, pos, 0u64]
+    } else if nparams == 1 {
+        let slot = rn_alloc(mut vm, 24)
+        rn_store(mut vm, slot, hdr)
+        rn_store(mut vm, slot + 8, pos)
+        rn_store(mut vm, slot + 16, 0u64)
+        [slot]
+    } else {
+        fail("unexpected compact walk arity \(nparams)")
+    }
+    let got = rn_resource_entry(mut vm, bodies, fn_idx, args)
+    (got, vm.status)
+}
+
+@test
+fn compact_walk_handles_empty_single_multi_nested_and_control_exits() -> Result[(), ()] {
+    let template =
+        #|@compact(WIDTH) type Cell { v: u8, tag: u16 }
+        #|@compact(WIDTH) type Doc =
+        #|    Empty
+        #|    | Flat(IndexedSpan[Cell])
+        #|    | Matrix(IndexedSpan[Doc])
+        #|
+        #|fn sum_flat(xs: IndexedSpan[Cell]) -> u64 {
+        #|    let mut s = 0u64
+        #|    for x in xs {
+        #|        s += int.widen(x.v) * 100 + int.widen(x.tag)
+        #|    }
+        #|    s
+        #|}
+        #|
+        #|fn walk_controls(xs: IndexedSpan[Cell]) -> u64 {
+        #|    let mut s = 0u64
+        #|    for x in xs {
+        #|        if x.v == 2u8 { continue }
+        #|        if x.v == 4u8 { break }
+        #|        s += int.widen(x.v) * 10 + int.widen(x.tag)
+        #|    }
+        #|    s
+        #|}
+        #|
+        #|fn walk_nested_labels(rows: IndexedSpan[Doc]) -> u64 {
+        #|    let mut s = 0u64
+        #|    'outer: for row in rows {
+        #|        if let Flat(cells) = row {
+        #|            for c in cells {
+        #|                if c.v == 9u8 { continue 'outer }
+        #|                if c.v == 8u8 { break 'outer }
+        #|                s += int.widen(c.v)
+        #|            }
+        #|            s += 1000
+        #|        }
+        #|    }
+        #|    s
+        #|}
+        #|
+        #|fn early_return(xs: IndexedSpan[Cell]) -> u64 {
+        #|    let held = clone("cleanup-check")
+        #|    for x in xs {
+        #|        if x.v == 3u8 {
+        #|            return int.widen(x.tag) + string.byte_len(held)
+        #|        }
+        #|    }
+        #|    0
+        #|}
+        #|
+        #|fn check_cell(x: Cell) -> Result[u64, u64] {
+        #|    if x.v == 4u8 { Error(int.widen(x.tag)) } else { Ok(int.widen(x.v)) }
+        #|}
+        #|
+        #|fn early_try(xs: IndexedSpan[Cell]) -> Result[u64, u64] {
+        #|    let held = clone("try-cleanup")
+        #|    let mut total = string.byte_len(held)
+        #|    for x in xs {
+        #|        total += check_cell(x)?
+        #|    }
+        #|    Ok(total)
+        #|}
+        #|
+        #|fn emit_cells[in r](
+        #|    take xs: Writer[IndexedSpan[Cell], in r],
+        #|    vals: List[(u8, u16)],
+        #|) -> Result[Child[IndexedSpan[Cell]], BuildError] {
+        #|    for pair in vals {
+        #|        let (v, tag) = pair
+        #|        writer.append(mut xs, scoped fn(take c: Writer[Cell, in r]) -> Result[Child[Cell], BuildError] {
+        #|            emit(take c, Cell(v: v, tag: tag))
+        #|        })?
+        #|    }
+        #|    writer.close(take xs)
+        #|}
+        #|
+        #|pub fn main() -> i64 {
+        #|    region r {
+        #|        // 1. Empty span
+        #|        let Ok(take b0) = build_stream_in(r, bytes 128, fn(take w: Writer[Doc, in r]) -> Result[Child[Doc], BuildError] {
+        #|            emit(take w, Flat(emit(fn(take xs: Writer[IndexedSpan[Cell], in r]) -> Result[Child[IndexedSpan[Cell]], BuildError] {
+        #|                writer.close(take xs)
+        #|            })))
+        #|        }) else { return -1 }
+        #|        let Flat(xs0) = finish(take b0) else { return -2 }
+        #|        if sum_flat(xs0) != 0 || walk_controls(xs0) != 0 || early_return(xs0) != 0 { return -3 }
+        #|        if early_try(xs0) != Ok(11) { return -4 }
+        #|
+        #|        // 2. Single-element span
+        #|        let Ok(take b1) = build_stream_in(r, bytes 128, fn(take w: Writer[Doc, in r]) -> Result[Child[Doc], BuildError] {
+        #|            emit(take w, Flat(emit(fn(take xs: Writer[IndexedSpan[Cell], in r]) -> Result[Child[IndexedSpan[Cell]], BuildError] {
+        #|                emit_cells(take xs, [(5u8, 7u16)])
+        #|            })))
+        #|        }) else { return -5 }
+        #|        let Flat(xs1) = finish(take b1) else { return -6 }
+        #|        if sum_flat(xs1) != 507 || walk_controls(xs1) != 57 { return -7 }
+        #|
+        #|        // 3. Multi-element span + break/continue/early return/?
+        #|        let Ok(take b2) = build_stream_in(r, bytes 256, fn(take w: Writer[Doc, in r]) -> Result[Child[Doc], BuildError] {
+        #|            emit(take w, Flat(emit(fn(take xs: Writer[IndexedSpan[Cell], in r]) -> Result[Child[IndexedSpan[Cell]], BuildError] {
+        #|                emit_cells(take xs, [(1u8, 10u16), (2u8, 20u16), (3u8, 30u16), (4u8, 40u16), (5u8, 50u16)])
+        #|            })))
+        #|        }) else { return -8 }
+        #|        let Flat(xs2) = finish(take b2) else { return -9 }
+        #|        // sum_flat: 110 + 220 + 330 + 440 + 550 = 1650
+        #|        if sum_flat(xs2) != 1650 { return -10 }
+        #|        // walk_controls: (1*10+10) + skip(2) + (3*10+30) + break(4) = 20 + 60 = 80
+        #|        if walk_controls(xs2) != 80 { return -11 }
+        #|        // early_return: tag 30 + len("cleanup-check") 13 = 43
+        #|        if early_return(xs2) != 43 { return -12 }
+        #|        // early_try: hits v==4 => Error(40)
+        #|        if early_try(xs2) != Error(40) { return -13 }
+        #|
+        #|        // 4. Nested walks + labeled continue/break
+        #|        let Ok(take b3) = build_stream_in(r, bytes 512, fn(take w: Writer[Doc, in r]) -> Result[Child[Doc], BuildError] {
+        #|            emit(take w, Matrix(emit(fn(take rows: Writer[IndexedSpan[Doc], in r]) -> Result[Child[IndexedSpan[Doc]], BuildError] {
+        #|                writer.append(mut rows, fn(take row: Writer[Doc, in r]) -> Result[Child[Doc], BuildError] {
+        #|                    emit(take row, Flat(emit(fn(take xs: Writer[IndexedSpan[Cell], in r]) -> Result[Child[IndexedSpan[Cell]], BuildError] {
+        #|                        emit_cells(take xs, [(1u8, 0u16), (2u8, 0u16)])
+        #|                    })))
+        #|                })?
+        #|                writer.append(mut rows, fn(take row: Writer[Doc, in r]) -> Result[Child[Doc], BuildError] {
+        #|                    emit(take row, Flat(emit(fn(take xs: Writer[IndexedSpan[Cell], in r]) -> Result[Child[IndexedSpan[Cell]], BuildError] {
+        #|                        emit_cells(take xs, [(3u8, 0u16), (9u8, 0u16), (7u8, 0u16)])
+        #|                    })))
+        #|                })?
+        #|                writer.append(mut rows, fn(take row: Writer[Doc, in r]) -> Result[Child[Doc], BuildError] {
+        #|                    emit(take row, Flat(emit(fn(take xs: Writer[IndexedSpan[Cell], in r]) -> Result[Child[IndexedSpan[Cell]], BuildError] {
+        #|                        emit_cells(take xs, [(4u8, 0u16), (8u8, 0u16), (6u8, 0u16)])
+        #|                    })))
+        #|                })?
+        #|                writer.append(mut rows, fn(take row: Writer[Doc, in r]) -> Result[Child[Doc], BuildError] {
+        #|                    emit(take row, Flat(emit(fn(take xs: Writer[IndexedSpan[Cell], in r]) -> Result[Child[IndexedSpan[Cell]], BuildError] {
+        #|                        emit_cells(take xs, [(5u8, 0u16)])
+        #|                    })))
+        #|                })?
+        #|                writer.close(take rows)
+        #|            })))
+        #|        }) else { return -14 }
+        #|        let Matrix(rows) = finish(take b3) else { return -15 }
+        #|        // row0: 1 + 2 + 1000 = 1003
+        #|        // row1: 3 then continue 'outer (skips 7 and +1000) => 1006
+        #|        // row2: 4 then break 'outer (skips 6, +1000, row3) => 1010
+        #|        if walk_nested_labels(rows) != 1010 { return -16 }
+        #|        42
+        #|    }
+        #|}
+        #|
+    for name in ["u16", "u32", "u64"] {
+        let code = swap(swap(template, "WIDTH", name), "WIDTH", name)
+        let ran = rn_run_object(code)
+        assert(ran.result == Some([42]) && ran.leaked == 0, name)
+        cl_verify_closed(code)
+        let _ = verify_full_native_selection(code)
+    }
+
+    // Standalone IndexedSpan (width = 8 per MEM-9): empty, single, and multi-element walks.
+    let standalone =
+        #|@compact(u16) type Cell { v: u8, tag: u16 }
+        #|fn sum_standalone(xs: IndexedSpan[Cell]) -> u64 {
+        #|    let mut s = 0u64
+        #|    for x in xs { s += int.widen(x.v) * 100 + int.widen(x.tag) }
+        #|    s
+        #|}
+        #|pub fn main() -> i64 {
+        #|    region r {
+        #|        let Ok(take b0) = build_stream_in(r, bytes 64, fn(take xs: Writer[IndexedSpan[Cell], in r]) -> Result[Child[IndexedSpan[Cell]], BuildError] {
+        #|            writer.close(take xs)
+        #|        }) else { return -1 }
+        #|        if sum_standalone(finish(take b0)) != 0 { return -2 }
+        #|        let Ok(take b2) = build_stream_in(r, bytes 128, fn(take xs: Writer[IndexedSpan[Cell], in r]) -> Result[Child[IndexedSpan[Cell]], BuildError] {
+        #|            writer.append(mut xs, fn(take c: Writer[Cell, in r]) -> Result[Child[Cell], BuildError] {
+        #|                emit(take c, Cell(v: 3u8, tag: 11u16))
+        #|            })?
+        #|            writer.append(mut xs, fn(take c: Writer[Cell, in r]) -> Result[Child[Cell], BuildError] {
+        #|                emit(take c, Cell(v: 6u8, tag: 22u16))
+        #|            })?
+        #|            writer.close(take xs)
+        #|        }) else { return -3 }
+        #|        if sum_standalone(finish(take b2)) == 933 { 42 } else { -4 }
+        #|    }
+        #|}
+        #|
+    let ran_s = rn_run_object(standalone)
+    assert(ran_s.result == Some([42]) && ran_s.leaked == 0)
+    cl_verify_closed(standalone)
+    let _ = verify_full_native_selection(standalone)
+    Ok(())
+}
+
+@test
+fn compact_walk_forged_bytes_trap_with_bounds() -> Result[(), ()] {
+    let bounds: u64 = int.widen(direct.cause_code(ir.Bounds))
+    let template =
+        #|@compact(WIDTH) type Item { v: u8 }
+        #|@compact(WIDTH) type Holder = Wrap(IndexedSpan[Item])
+        #|fn walk(xs: IndexedSpan[Item]) -> u64 {
+        #|    let mut s = 0u64
+        #|    for x in xs { s = int.wrapping_add(s, int.widen(x.v)) }
+        #|    s
+        #|}
+        #|fn main() -> u64 { 0 }
+        #|
+    for (name, w) in [("u16", 2u64), ("u32", 4u64), ("u64", 8u64)] {
+        let code = swap(swap(template, "WIDTH", name), "WIDTH", name)
+        let Ok(take parsed) = check.read(clone(string.as_bytes(code)), 1048576) else {
+            fail("unread \(name)")
+        }
+        let mut m = take parsed
+        let c = match check.check(mut m) {
+            Ok(take c) => c,
+            Error(r) => fail("refused \(name): \(r.message)"),
+        }
+        let bodies = match native.bodies(m, c, member.X86_64Linux) {
+            Ok(take b) => b,
+            Error(why) => fail("not lowered \(name): \(why)"),
+        }
+        let mut walk_idx = RN_NONE
+        for i in 0u64 .. list.len(m.functions) {
+            if check.token_text(m, m.functions[i].name) == "walk" {
+                walk_idx = i
+            }
+        }
+        assert(walk_idx != RN_NONE)
+
+        // 0. Sanity: valid empty buffer returns 0; valid 2-element buffer returns 7 + 9 = 16.
+        let empty_ok = cl_cat([cl_le(0, w), cl_le(0, w)])
+        assert(cl_forged_walk(bodies, c, walk_idx, empty_ok, 0) == (Some([0]), 0))
+        let two_ok = cl_cat([cl_le(2, w), cl_le(2, w), [7u8, 9u8], cl_le(0, w), cl_le(1, w)])
+        assert(cl_forged_walk(bodies, c, walk_idx, two_ok, 0) == (Some([16]), 0))
+
+        // 1. Truncated header: empty buffer, 1 byte short of 2*w, and wrapping pos.
+        assert(cl_forged_walk(bodies, c, walk_idx, [], 0) == (None, bounds))
+        let mut short_hdr: Bytes = list.new()
+        list.fill(mut short_hdr, 2 * w - 1, 0u8)
+        assert(cl_forged_walk(bodies, c, walk_idx, short_hdr, 0) == (None, bounds))
+        assert(
+            cl_forged_walk(bodies, c, walk_idx, clone(two_ok), int.U64_MAX - w + 1)
+                == (None, bounds),
+        )
+
+        // 2. body_bytes > avail (avail = 2, claim body_bytes = 3; and max word value).
+        let big_body = cl_cat([cl_le(0, w), cl_le(3, w), [1u8, 2u8]])
+        assert(cl_forged_walk(bodies, c, walk_idx, big_body, 0) == (None, bounds))
+        let max_word = if w == 2 {
+            65535u64
+        } else if w == 4 {
+            4294967295u64
+        } else {
+            int.U64_MAX
+        }
+        let max_body = cl_cat([cl_le(0, w), cl_le(max_word, w), [1u8]])
+        assert(cl_forged_walk(bodies, c, walk_idx, max_body, 0) == (None, bounds))
+
+        // 3. count * width overflow / count exceeds remaining table bytes (never wraps!).
+        let count_overflow = if w == 8 {
+            // (u64::MAX / 8 + 1) * 8 would wrap to 0 if multiplied unchecked!
+            (int.U64_MAX >> 3) + 1
+        } else {
+            max_word
+        }
+        let bad_count = cl_cat([cl_le(count_overflow, w), cl_le(1, w), [7u8], cl_le(0, w)])
+        assert(cl_forged_walk(bodies, c, walk_idx, bad_count, 0) == (None, bounds))
+        // Also exact off-by-one table truncation: count=2 requires 2*w table bytes, provide 2*w - 1.
+        let mut short_table = cl_cat([cl_le(2, w), cl_le(2, w), [7u8, 9u8], cl_le(0, w)])
+        for _ in 0u64 .. (w - 1) {
+            list.push(mut short_table, 0u8)
+        }
+        assert(cl_forged_walk(bodies, c, walk_idx, short_table, 0) == (None, bounds))
+
+        // 4. Forged offset >= body_bytes traps with Bounds inside loop (both == and >).
+        let eq_offset = cl_cat([cl_le(2, w), cl_le(2, w), [7u8, 9u8], cl_le(0, w), cl_le(2, w)])
+        assert(cl_forged_walk(bodies, c, walk_idx, eq_offset, 0) == (None, bounds))
+        let past_offset = cl_cat([cl_le(1, w), cl_le(2, w), [7u8, 9u8], cl_le(99, w)])
+        assert(cl_forged_walk(bodies, c, walk_idx, past_offset, 0) == (None, bounds))
+    }
+    Ok(())
+}
+
+@test
+fn compact_walk_ir_hoists_header_and_selects_cleanly_on_x64_and_arm64() -> Result[(), ()] {
+    // 1. Pure scalar compact array walk: loop body has ZERO checked binary ops, at most 1
+    //    width-byte table load (no header reload), and preheader has unchecked Shr for table check.
+    let scalar_template =
+        #|@compact(WIDTH) type Item { v: u8 }
+        #|@compact(WIDTH) type Holder = Wrap(IndexedSpan[Item])
+        #|fn sum_items(xs: IndexedSpan[Item]) -> u64 {
+        #|    let mut s = 0u64
+        #|    for x in xs {
+        #|        s = int.wrapping_add(s, int.widen(x.v))
+        #|    }
+        #|    s
+        #|}
+        #|pub fn main() -> u64 { 0 }
+        #|
+    for (name, w) in [("u16", 2u8), ("u32", 4u8), ("u64", 8u8)] {
+        let code = swap(swap(scalar_template, "WIDTH", name), "WIDTH", name)
+        let (m, _, _, compiled) = verify_full_native_selection(code)
+        let mut idx = RN_NONE
+        for i in 0u64 .. list.len(m.functions) {
+            if check.token_text(m, m.functions[i].name) == "sum_items" {
+                idx = i
+            }
+        }
+        assert(idx != RN_NONE)
+        let b = compiled[idx]
+
+        // Identify all blocks on a CFG cycle (each block reachable from itself via successors).
+        let nblocks = list.len(b.blocks)
+        let mut in_loop: List[bool] = list.new()
+        list.fill(mut in_loop, nblocks, false)
+        for bi in 0u64 .. nblocks {
+            let mut work: List[u64] = list.new()
+            let mut seen: List[bool] = list.new()
+            list.fill(mut seen, nblocks, false)
+            // Start from successors of bi; if bi is reached again, bi is on a cycle.
+            match b.blocks[bi].term {
+                ir.Jump(e) => {
+                    let t: u64 = int.widen(b.edges[int.widen(e.id)].target.id)
+                    list.push(mut work, t)
+                    seen[t] = true
+                }
+                ir.Branch(yes: y, no: n, ..) => {
+                    let ty: u64 = int.widen(b.edges[int.widen(y.id)].target.id)
+                    let tn: u64 = int.widen(b.edges[int.widen(n.id)].target.id)
+                    list.push(mut work, ty)
+                    seen[ty] = true
+                    if !seen[tn] {
+                        list.push(mut work, tn)
+                        seen[tn] = true
+                    }
+                }
+                ir.Switch(..) | ir.Return(_) | ir.Raise(..) | ir.Propagate | ir.Unreachable => {}
+            }
+            let mut head = 0u64
+            while head < list.len(work) {
+                let cur = work[head]
+                head += 1
+                if cur == bi {
+                    in_loop[bi] = true
+                    break
+                }
+                match b.blocks[cur].term {
+                    ir.Jump(e) => {
+                        let t: u64 = int.widen(b.edges[int.widen(e.id)].target.id)
+                        if !seen[t] {
+                            seen[t] = true
+                            list.push(mut work, t)
+                        }
+                    }
+                    ir.Branch(yes: y, no: n, ..) => {
+                        let ty: u64 = int.widen(b.edges[int.widen(y.id)].target.id)
+                        let tn: u64 = int.widen(b.edges[int.widen(n.id)].target.id)
+                        if !seen[ty] {
+                            seen[ty] = true
+                            list.push(mut work, ty)
+                        }
+                        if !seen[tn] {
+                            seen[tn] = true
+                            list.push(mut work, tn)
+                        }
+                    }
+                    ir.Switch(..)
+                        | ir.Return(_)
+                        | ir.Raise(..)
+                        | ir.Propagate
+                        | ir.Unreachable => {}
+                }
+            }
+        }
+
+        let mut loop_checked_binops = 0u64
+        let mut loop_table_loads = 0u64
+        let mut preheader_shr = 0u64
+        let mut seen_loop_blocks = 0u64
+        for bi in 0u64 .. nblocks {
+            let span = b.blocks[bi].insts
+            if in_loop[bi] {
+                seen_loop_blocks += 1
+            }
+            for k in int.widen(span.start) .. ir.end(span) {
+                if let ir.Binary(op: op, fail: f, ..) = b.insts[k] {
+                    if in_loop[bi] && f != None {
+                        loop_checked_binops += 1
+                    }
+                    if !in_loop[bi] && op == ir.Shr && f == None {
+                        preheader_shr += 1
+                    }
+                } else if let ir.Read(address: a, ..) = b.insts[k] && in_loop[bi] {
+                    let row = b.addresses[int.widen(a.id)]
+                    if row.steps.len == 1 {
+                        if let ir.Lane(
+                            width: lw,
+                            ..,
+                        ) = b.steps[int.widen(row.steps.start)] && lw == w {
+                            loop_table_loads += 1
+                        }
+                    }
+                }
+            }
+        }
+        assert(seen_loop_blocks >= 1, graph.print(b))
+        assert(loop_checked_binops == 0, "\(name): checked binops in loop:\n\(graph.print(b))")
+        assert(
+            loop_table_loads
+                == 1, "\(name): expected 1 width-\(w) load in loop, got \(loop_table_loads):\n\(graph.print(b))",
+        )
+        assert(preheader_shr >= 1, "\(name): missing preheader unchecked Shr:\n\(graph.print(b))")
+    }
+
+    // 2. Full vein-shaped compact JSON-like walk (Arr/Num/Str/Null) passes full x86-64 + AArch64 selection.
+    let vein_shape =
+        #|@compact(u32) type Val = Null | False | True | Num(Text) | Str(Text) | Arr(IndexedSpan[Val])
+        #|fn total(doc: Val) -> u64 {
+        #|    let mut sum = 0u64
+        #|    if let Arr(xs) = doc {
+        #|        for x in xs {
+        #|            let size = match x {
+        #|                Num(t) => string.byte_len(text.as_string(t)),
+        #|                Str(t) => string.byte_len(text.as_string(t)),
+        #|                Null | False | True | Arr(_) => 1,
+        #|            }
+        #|            sum = int.wrapping_add(sum, size)
+        #|        }
+        #|    }
+        #|    sum
+        #|}
+        #|pub fn main() -> u64 { 0 }
+        #|
+    let _ = verify_full_native_selection(vein_shape)
+    Ok(())
+}
+
 // A tree of 450 calls, large enough that the image order leaves the walk's.
