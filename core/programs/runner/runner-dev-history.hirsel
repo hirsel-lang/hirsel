@@ -175,6 +175,8 @@ type HistoryControl {
     room: u64,
 }
 
+type HistoryTransition: send = HistoryOpened(HistoryRequest, u64) | HistoryClosed(HistoryRequest)
+
 fn history_room(value: u64) -> u64 {
     match (bound bytes value {}) {
         Ok(()) => value,
@@ -182,18 +184,14 @@ fn history_room(value: u64) -> u64 {
     }
 }
 
-fn history_exchange(
+fn history_exchange_request(
     mut control: HistoryControl,
     head: Sender[HeadInput],
     asker: DeskAsker,
-    body: Bytes,
-) -> HistoryResponse waits {
+    request: HistoryRequest,
+) -> (HistoryResponse, Option[HistoryTransition]) waits {
     if let DeskCaller(_) = asker {
-        return history_refused(HistoryDenied)
-    }
-    let codec: std.codec.Codec[HistoryRequest] = std.codec.of()
-    let Ok(request) = std.codec.decode(codec, body) else {
-        return history_refused(HistoryBadRequest)
+        return (history_refused(HistoryDenied), None)
     }
     let open_budget = if let HistoryOpenOp(budget) = request.op {
         Some(budget)
@@ -201,13 +199,13 @@ fn history_exchange(
         None
     }
     if option.is_some(open_budget) && control.room != 0 {
-        return history_refused(HistoryConflict)
+        return (history_refused(HistoryConflict), None)
     }
     let room = match open_budget {
         Some(budget) => history_room(budget),
         None => 0u64,
     }
-    let grant_budget = option.unwrap_or(open_budget, 0u64)
+    let transition_request = clone(request)
     let response = host_head(
         head,
         scoped fn(take answer: Sender[HistoryResponse]) -> Result[HeadInput, Capacity] {
@@ -218,7 +216,7 @@ fn history_exchange(
                     epoch: request.epoch,
                     open: request.open,
                     activation: request.activation,
-                    grant: grant_budget,
+                    grant: room,
                 )
                 let prepared = bound bytes room {
                     box
@@ -243,11 +241,50 @@ fn history_exchange(
         Some(take reply) => {
             if option.is_some(open_budget) && reply.open == request.open && reply.grant != 0 {
                 control.room = room
+                return (take reply, Some(HistoryOpened(clone(transition_request), room)))
             }
-            take reply
+            if let HistoryCloseOp = request.op {
+                if reply.open == request.open && reply.status == HistoryOk {
+                    control.room = 0
+                    return (take reply, Some(HistoryClosed(clone(transition_request))))
+                }
+            }
+            (take reply, None)
         },
-        None => history_refused(HistoryUnavailable),
+        None => (history_refused(HistoryUnavailable), None),
     }
+}
+
+fn history_exchange(
+    mut control: HistoryControl,
+    head: Sender[HeadInput],
+    asker: DeskAsker,
+    body: Bytes,
+) -> HistoryResponse waits {
+    let codec: std.codec.Codec[HistoryRequest] = std.codec.of()
+    let Ok(take request) = std.codec.decode(codec, body) else {
+        return history_refused(HistoryBadRequest)
+    }
+    let (take reply, _) = history_exchange_request(mut control, head, asker, take request)
+    take reply
+}
+
+fn history_head_close(head: Sender[HeadInput], request: HistoryRequest) waits {
+    let close = HistoryRequest(
+        session: request.session,
+        member: request.member,
+        epoch: request.epoch,
+        open: request.open,
+        activation: request.activation,
+        serial: request.serial,
+        op: HistoryCloseOp,
+    )
+    let _ = host_head(
+        head,
+        scoped fn(take answer: Sender[HistoryResponse]) -> Result[HeadInput, Capacity] {
+            Ok(HistoryCommand(box.new(HistoryWork(take close, funded: None, answer: take answer))))
+        },
+    )
 }
 
 fn host_history(
@@ -264,40 +301,89 @@ fn host_history(
             history_refused(HistoryConflict)
         } else {
             control.last = ask
-            history_exchange(mut control, head, asker, body)
+            let codec: std.codec.Codec[HistoryRequest] = std.codec.of()
+            match std.codec.decode(codec, body) {
+                Error(_) => history_refused(HistoryBadRequest),
+                Ok(take request) => {
+                    let (
+                        take exchanged,
+                        transition,
+                    ) = history_exchange_request(mut control, head, asker, take request)
+                    let mut answer = take exchanged
+                    if let Some(take change) = transition {
+                        match take change {
+                            HistoryOpened(request, room) => {
+                                let markers = history_query_connect(head, request.open, room / 8)
+                                match take markers {
+                                    Error(_) => {
+                                        history_head_close(head, request)
+                                        control.room = 0
+                                        answer = history_refused(HistoryUnavailable)
+                                    },
+                                    Ok(take next) => {
+                                        let (
+                                            done,
+                                            ready,
+                                        ): (Sender[bool], Receiver[bool]) = channel.new(1u64)
+                                        if let Error(
+                                            _,
+                                        ) = channel.send(
+                                            life,
+                                            HistoryOpen(
+                                                request.open,
+                                                room / 32,
+                                                take next,
+                                                take done,
+                                            ),
+                                        ) {
+                                            history_head_close(head, request)
+                                            control.room = 0
+                                            answer = history_refused(HistoryUnavailable)
+                                        } else if let Ok(true) = channel.receive(ready) {
+                                            ()
+                                        } else {
+                                            history_head_close(head, request)
+                                            control.room = 0
+                                            answer = history_refused(HistoryUnavailable)
+                                        }
+                                    },
+                                }
+                            },
+                            HistoryClosed(request) => {
+                                control.room = 0
+                                let markers = history_query_connect(head, 0, 0)
+                                match take markers {
+                                    Error(_) => {
+                                        answer = history_refused(HistoryUnavailable)
+                                    },
+                                    Ok(take next) => {
+                                        let (
+                                            done,
+                                            ready,
+                                        ): (Sender[bool], Receiver[bool]) = channel.new(1u64)
+                                        if let Error(
+                                            _,
+                                        ) = channel.send(
+                                            life,
+                                            HistoryOpen(0, 0, take next, take done),
+                                        ) {
+                                            answer = history_refused(HistoryUnavailable)
+                                        } else if let Ok(true) = channel.receive(ready) {
+                                            ()
+                                        } else {
+                                            answer = history_refused(HistoryUnavailable)
+                                        }
+                                    },
+                                }
+                            },
+                        }
+                    }
+                    answer
+                },
+            }
         }
     } else {
         history_refused(HistoryDenied)
-    }
-    if let HistoryOk = reply.status {
-        let codec: std.codec.Codec[HistoryRequest] = std.codec.of()
-        if let Ok(request) = std.codec.decode(codec, body) {
-            let next_open: Option[u64] = match request.op {
-                HistoryOpenOp(_) => Some(request.open),
-                HistoryCloseOp => Some(0u64),
-                runner.HistoryStatusOp | runner.HistoryReadOp(..) | runner.HistoryAckOp(..) => None,
-            }
-            if let Some(open) = next_open {
-                let markers = history_query_connect(head, open, control.room / 8)
-                if result.is_err(markers) {
-                    reply = history_refused(HistoryUnavailable)
-                }
-                let next = match take markers {
-                    Ok(take client) => take client,
-                    Error(_) => None,
-                }
-                let (done, ready): (Sender[bool], Receiver[bool]) = channel.new(1u64)
-                if let Ok(
-                    (),
-                ) = channel.send(life, HistoryOpen(open, control.room / 32, take next, take done)) {
-                    if let Ok(true) = channel.receive(ready) {} else {
-                        reply = history_refused(HistoryUnavailable)
-                    }
-                } else {
-                    reply = history_refused(HistoryUnavailable)
-                }
-            }
-        }
     }
     let mut raw: Bytes = list.with_capacity(53 + list.len(reply.data))
     result.unwrap(std.codec.encode(std.codec.of(), mut raw, reply))
@@ -803,7 +889,7 @@ type DevSnapshot {
 
 type DevQueries {
     ring: dev_calls.Ring,
-    snapshots: List[DevSnapshot],
+    snapshots: Deque[DevSnapshot],
 }
 
 fn dev_query_record[G: send, H: shareable + inert + send](
@@ -866,7 +952,7 @@ fn dev_query_record[G: send, H: shareable + inert + send](
             result: clone(image.value),
         )
         dev_calls.record_receipt(mut history.ring, receipt)
-        list.push(
+        deque.push_back(
             mut history.snapshots,
             DevSnapshot(
                 seq,
@@ -881,8 +967,11 @@ fn dev_query_record[G: send, H: shareable + inert + send](
     } else {
         history.ring.calls[0].seq
     }
-    while !list.is_empty(history.snapshots) && history.snapshots[0].seq < first {
-        let _ = list.remove(mut history.snapshots, 0)
+    while let Some(front) = deque.front(history.snapshots) {
+        if front.seq >= first {
+            break
+        }
+        let _ = deque.pop_front(mut history.snapshots)
     }
 }
 
@@ -1307,10 +1396,18 @@ fn dev_query_inspect[G: send, H: shareable + inert + send](
             },
         )
     }
+    if request.command == "dev trace" {
+        if let Some(history) = view capture {
+            if history.ring.session != request.session {
+                capture = None
+                b.subs.view_work = None
+            }
+        }
+    }
     if request.command == "dev trace" && option.is_none(capture) {
         let view_cap = parse_dev_view_capacity(request.selector)?
         let ring = dev_calls.open(request.session, 524288, 16, 524288) ?=> |why| clone(why.message)
-        capture = Some(box.new(DevQueries(ring: take ring, snapshots: [])))
+        capture = Some(box.new(DevQueries(ring: take ring, snapshots: deque.new())))
         b.subs.view_work = Some(box.new(dev_view_work_open(view_cap)))
     }
     if let Some(mut active) = capture {
@@ -1354,7 +1451,8 @@ fn dev_query_inspect[G: send, H: shareable + inert + send](
     }
     let plan = dev_calls.resolve(history.ring, selector, request.latest)
         ?=> |why| "\(why.code): \(why.message)"
-    for held in history.snapshots {
+    for i in 0u64 .. deque.len(history.snapshots) {
+        let held = option.unwrap(deque.get(history.snapshots, i))
         if held.seq == plan.seq {
             for c in history.ring.calls {
                 if c.seq == plan.seq {

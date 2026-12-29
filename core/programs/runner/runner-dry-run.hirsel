@@ -22,6 +22,23 @@ fn operates(op: StoreOp) -> bool {
     }
 }
 
+fn close_start_result[T](
+    take db: store.Db,
+    take primary: Result[T, StartError],
+) -> Result[T, StartError] waits {
+    let closed = store.close(take db)
+    match (take primary, take closed) {
+        (Error(take problem), Ok(())) => Error(take problem),
+        (Error(take problem), Error(_)) => Error(take problem),
+        (Ok(take value), Ok(())) => Ok(take value),
+        (Ok(_), Error(take problem)) => Error(Open(Store(take problem))),
+    }
+}
+
+fn dry_run_shortage(short: store.Shortage) -> StartError {
+    Open(Store(Full(Allocation(Capacity(requested: short.need, available: short.have)))))
+}
+
 fn run_store_op[G: send, H: shareable + inert + send](
     p: StoreAccess[G, H],
     take options: store.Opening,
@@ -56,8 +73,13 @@ fn run_store_op[G: send, H: shareable + inert + send](
                 take options,
                 register,
             )?
-            let found = store.verify_release(mut db, schema) ?=> |problem| Open(Store(problem))
-            report_store_verify(take db, found)
+            let found = match store.verify_release(mut db, schema) {
+                Ok(take found) => take found,
+                Error(take problem) => {
+                    return close_start_result(take db, Error(Open(Store(take problem))))
+                },
+            }
+            report_store_verify(take db, take found)
         },
         StoreRepair => {
             let dir = operator_directory(p.backing)?
@@ -152,6 +174,54 @@ fn push_operator_refusal(mut line: String, refusal: OperatorRefusal) {
     }
 }
 
+fn prepare_dry_run(
+    db: store.Db,
+    opening: store.Opening,
+    rehearse: scoped fn(store.Db) -> Result[store.EvolutionPlan, store.Error] waits,
+) -> Result[(String, Result[store.EvolutionPlan, store.Error]), StartError] waits {
+    let description = current_description(db)
+    let Ok(_) = description else {
+        let Error(take problem) = take description else {
+            fail("unreachable")
+        }
+        if let UnsupportedDescribeVersion(found, supported) = view problem {
+            let boundary: store.PlatformNumber = DescribeLayout(
+                int.widen(found),
+                int.widen(supported),
+            )
+            return Ok((string.new(), Error(NewStore(boundary))))
+        }
+        return Ok((string.new(), Error(take problem)))
+    }
+    let rendered = dry_run_sizes(opening) ?=> |short| dry_run_shortage(short)
+    let mut text = take rendered
+    let plan = rehearse(db)
+    if let Ok(shown) = plan {
+        if list.len(shown.refusals) == 0u64
+            && option.is_none(shown.failure)
+            && !list.any(
+                shown.validation,
+                fn(scan: store.ValidationScan) -> bool {
+                    scan.refused != 0u64
+                },
+            ) {
+            let image = launch_digest() ?=> |_| Open(IdentityUnknown)
+            if list.len(image) != 32u64 {
+                return Error(Open(IdentityUnknown))
+            }
+            let catalog = store.catalog_snapshot(db, describe_version())
+                ?=> |problem| Open(Store(problem))
+            let at = store.version(store.snapshot(db))
+            let digest = store.evolution_digest(catalog, at, image)
+                ?=> |problem| Open(Store(problem))
+            string.push(mut text, "plan ")
+            string.push(mut text, "\(digest:x)")
+            string.push(mut text, "\n")
+        }
+    }
+    Ok((take text, take plan))
+}
+
 fn operate_dry_run(
     dir: Dir,
     tasks: Tasks,
@@ -177,50 +247,12 @@ fn operate_dry_run(
         },
     }
     opening.settings.limits = Some(store.store_limits(db))
-    let mut text = string.new()
-    let planned = match current_description(db) {
-        Ok(_) => {
-            text = dry_run_sizes(opening)
-            let plan = rehearse(db)
-            if let Ok(shown) = plan {
-                if list.len(shown.refusals) == 0u64
-                    && option.is_none(shown.failure)
-                    && !list.any(
-                        shown.validation,
-                        fn(scan: store.ValidationScan) -> bool {
-                            scan.refused != 0u64
-                        },
-                    ) {
-                    let image = launch_digest() ?=> |_| Open(IdentityUnknown)
-                    if list.len(image) != 32u64 {
-                        return Error(Open(IdentityUnknown))
-                    }
-                    let catalog = store.catalog_snapshot(db, describe_version())
-                        ?=> |problem| Open(Store(problem))
-                    let at = store.version(store.snapshot(db))
-                    let digest = store.evolution_digest(catalog, at, image)
-                        ?=> |problem| Open(Store(problem))
-                    string.push(mut text, "plan ")
-                    string.push(mut text, "\(digest:x)")
-                    string.push(mut text, "\n")
-                }
-            }
-            take plan
-        },
-        Error(take problem) => {
-            if let UnsupportedDescribeVersion(found, supported) = view problem {
-                let boundary: store.PlatformNumber = DescribeLayout(
-                    int.widen(found),
-                    int.widen(supported),
-                )
-                Error(NewStore(boundary))
-            } else {
-                Error(take problem)
-            }
-        },
+    let prepared = prepare_dry_run(db, opening, rehearse)
+    let result = match take prepared {
+        Ok((take text, take planned)) => dry_run_report(take text, take planned),
+        Error(take problem) => Error(take problem),
     }
-    store.close(take db) ?=> |problem| Open(Store(problem))
-    dry_run_report(mut text, take planned)
+    close_start_result(take db, take result)
 }
 
 fn dry_run_report(
@@ -371,8 +403,8 @@ fn dry_run_collection(mut text: String, item: store.DeclaredCollection) {
     string.push(mut text, item.name)
 }
 
-fn dry_run_sizes(input: store.Opening) -> String {
-    let options = result.unwrap(store.writer_sizes(input))
+fn dry_run_sizes(input: store.Opening) -> Result[String, store.Shortage] {
+    let options = store.writer_sizes(input)?
     let mut text = string.from("store sizes")
     dry_run_size(mut text, "resident_limit", options.resident_limit)
     dry_run_size(mut text, "journal_limit", options.journal_limit)
@@ -385,7 +417,7 @@ fn dry_run_sizes(input: store.Opening) -> String {
     dry_run_size(mut text, "dirty_bytes", options.dirty_bytes)
     dry_run_size(mut text, "pager_task_bytes", options.pager_task_bytes)
     string.push(mut text, "\n")
-    take text
+    Ok(take text)
 }
 
 fn dry_run_size(mut text: String, name: String, count: u64) {
@@ -438,19 +470,24 @@ fn report_store_verify(
     string.push(
         mut text, "verify: walked \(found.checked) rows and entries, \(problems) problems\n",
     )
-    let _ = store.close(take db)
-    if !launch_emit(string.as_bytes(text)) {
-        return Error(Missing("store report output"))
+    let result = if !launch_emit(string.as_bytes(text)) {
+        Error(Missing("store report output"))
+    } else if problems != 0 {
+        Error(Open(Operator(Unverified(problems))))
+    } else {
+        Ok(Unstarted)
     }
-    if problems != 0 {
-        return Error(Open(Operator(Unverified(problems))))
-    }
-    Ok(Unstarted)
+    close_start_result(take db, take result)
 }
 
 fn repair_store_indexes(take opened: store.Db) -> Result[Ended, StartError] waits {
     let mut db = take opened
-    let done = store.repair_indexes(mut db) ?=> |problem| Open(Store(problem))
+    let done = match store.repair_indexes(mut db) {
+        Ok(take done) => take done,
+        Error(take problem) => {
+            return close_start_result(take db, Error(Open(Store(take problem))))
+        },
+    }
     let mut text = string.new()
     for finding in done.findings {
         string.push(mut text, "demoted ")
@@ -467,14 +504,14 @@ fn repair_store_indexes(take opened: store.Db) -> Result[Ended, StartError] wait
         string.push(mut text, name)
         string.push(mut text, ": a unique conflict; fix the rows, then repair again\n")
     }
-    store.close(take db) ?=> |problem| Open(Store(problem))
-    if !launch_emit(string.as_bytes(text)) {
-        return Error(Missing("store report output"))
+    let result = if !launch_emit(string.as_bytes(text)) {
+        Error(Missing("store report output"))
+    } else if list.len(done.failed) != 0 {
+        Error(Open(Operator(Unverified(list.len(done.failed)))))
+    } else {
+        Ok(Unstarted)
     }
-    if list.len(done.failed) != 0 {
-        return Error(Open(Operator(Unverified(list.len(done.failed)))))
-    }
-    Ok(Unstarted)
+    close_start_result(take db, take result)
 }
 
 fn open_operator_store(
