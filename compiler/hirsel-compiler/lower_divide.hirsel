@@ -1,4 +1,4 @@
-// Unsigned division by a nonzero constant, expanded after facts and loop passes so
+// Division by a nonzero constant, expanded after facts and loop passes so
 // remainder and quotient bounds stay visible to range analysis.
 
 // `x / d` is `(x >> pre) * factor >> (64 + post)`. With `wide`, `factor` lacks the top bit
@@ -328,7 +328,8 @@ fn div_below_63(
         }
         ir.Binary(op: ir.Shr, ty: ty, right: r, ..) if !rw_signed(ty) => {
             let rn = ir.value_name(r)
-            !non_const[rn] && option.unwrap_or(const_val[rn], 0) >= 1
+            let by = option.unwrap_or(const_val[rn], 0)
+            !non_const[rn] && by >= 1 && by < 64
         }
         ir.Binary(op: ir.Div, ty: ty, right: r, ..) if !rw_signed(ty) => {
             let rn = ir.value_name(r)
@@ -591,13 +592,461 @@ fn expand_const_div(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     done
 }
 
-fn div_operand(b: ir.Body, i: u64) -> Option[u64] {
-    if let ir.Binary(
-        op: op,
-        ty: ty,
+// Keep sign and width proofs at the division site. A test on one arm cannot
+// justify rounding down a negative dividend on another.
+fn div_spans(b: ir.Body, f: PrFlow) -> Map[u64, (i64, i64)] {
+    let dom = split_idoms(f, list.len(b.blocks))
+    let words = follow_word_sums(b, f)
+    let mut to: List[u64] = []
+    pr_grow(mut to, int.widen(b.values))
+    let mut facts = no_facts(b)
+    let mut none: Option[Asker] = None
+    let mut spans: Map[u64, (i64, i64)] = map.new()
+    for t in f.order {
+        facts.tests_here = facts.tests_at[dom[2 * t] / 2]
+        if f.tested[t] && !f.exc[t] && list.len(f.preds[t]) == 1 {
+            if let Some((cond, holds)) = way_taken(b, to, f.preds[t][0], t) {
+                hold_test(b, to, mut facts, cond, holds)
+            }
+        }
+        facts.tests_at[t] = facts.tests_here
+        let range = b.blocks[t].insts
+        for i in int.widen(range.start) .. ir.end(range) {
+            if let ir.Binary(
+                op: ir.Div | ir.Rem,
+                ty: ty,
+                left: x,
+                ..,
+            ) = b.insts[i] && rw_signed(ty) {
+                ir.map_insert(mut spans, i, held_span(facts, ir.value_name(x)))
+            }
+            learn_word(b, sum_view(words), to, mut facts, i, mut none)
+        }
+    }
+    take spans
+}
+
+// The value before the shift is also the value to mask. In particular a checked
+// addition used for rounding up must still run, with its own failure edge.
+fn div_round_mask(
+    b: ir.Body,
+    at: List[u64],
+    spans: Map[u64, (i64, i64)],
+    inst: ir.Inst,
+) -> Option[(ir.ValueId, u64)] {
+    let ir.Binary(op: op, ty: ty, left: l, right: r, fail: f, ..) = inst else {
+        return None
+    }
+    if op == ir.Sub {
+        let ir.Binary(
+            op: ir.BitAnd,
+            left: x,
+            right: low,
+            fail: None,
+            ..,
+        ) = room_inst(b, at, r)? else {
+            return None
+        }
+        let mask = order_const(b, at, low)?
+        if x == l && mask != int.U64_MAX && mask & (mask + 1) == 0 && mask <= greatest(ty) {
+            return Some((x, ~mask))
+        }
+        return None
+    }
+    let (q, scale) = if op == ir.Add && l == r {
+        (l, 2u64)
+    } else if op == ir.Mul {
+        if let Some(d) = order_const(b, at, r) {
+            (l, d)
+        } else {
+            (r, order_const(b, at, l)?)
+        }
+    } else if op == ir.Shl {
+        let k = order_const(b, at, r)?
+        if k >= rw_width(ty) {
+            return None
+        }
+        (l, 1u64 << k)
+    } else {
+        return None
+    }
+    if scale < 2 || scale & (scale - 1) != 0 {
+        return None
+    }
+    let ir.Binary(
+        op: how,
+        ty: src,
+        left: x,
         right: d,
+        fail: check,
         ..,
-    ) = b.insts[i] && (op == ir.Div || op == ir.Rem) && !rw_signed(ty) {
+    ) = room_inst(b, at, q)? else {
+        return None
+    }
+    if src != ty && !(ty == ir.I64 && f == None && src == ir.U64) {
+        return None
+    }
+    let divisor = order_const(b, at, d)?
+    let k: u64 = int.widen(int.trailing_zeros(scale))
+    if scale > greatest(src) {
+        return None
+    }
+    if rw_signed(src) {
+        let (lo, _) = ir.map_get(spans, at[ir.value_name(q)])?
+        if lo < 0 {
+            return None
+        }
+    }
+    if how == ir.Div && divisor == scale || how == ir.Shr && check == None && divisor == k {
+        Some((x, ~(scale - 1)))
+    } else {
+        None
+    }
+}
+
+// A successful quotient makes both q*d and x-q*d exact, including
+// for negative operands. Only match the same divisor and arithmetic width.
+fn div_exact_quotient(b: ir.Body, at: List[u64], inst: ir.Inst) -> Option[u64] {
+    let ir.Binary(op: op, ty: ty, left: a, right: c, fail: check, ..) = inst else {
+        return None
+    }
+    let (l, r) = if op == ir.Sub && check != None {
+        let ir.Binary(op: ir.Mul, ty: of, left: l, right: r, ..) = room_inst(b, at, c)? else {
+            return None
+        }
+        if of != ty {
+            return None
+        }
+        (l, r)
+    } else if op == ir.Mul {
+        (a, c)
+    } else {
+        return None
+    }
+    for (q, d) in [(l, r), (r, l)] {
+        let Some(ir.Binary(op: ir.Div, ty: of, left: x, right: by, ..)) = room_inst(b, at, q) else {
+            continue
+        }
+        if ty != of || op == ir.Sub && x != a {
+            continue
+        }
+        if d == by {
+            return Some(ir.value_name(q))
+        }
+        if let Some(bits) = order_const(b, at, d) && order_const(b, at, by) == Some(bits) {
+            return Some(ir.value_name(q))
+        }
+    }
+    None
+}
+
+// Index actual divisions in control order. Only the block end certifies that a
+// checked quotient exists, since an exceptional edge can leave before it does.
+fn div_shared(b: ir.Body, f: PrFlow, at: List[u64]) -> Map[u64, ir.ValueId] {
+    let dom = split_idoms(f, list.len(b.blocks))
+    let mut found: Map[(ir.Int, u64, u64, bool), (u64, u64, bool)] = map.new()
+    let mut shared: Map[u64, ir.ValueId] = map.new()
+    for t in f.order {
+        let range = b.blocks[t].insts
+        for i in int.widen(range.start) .. ir.end(range) {
+            let ir.Binary(op: op, ty: ty, result: r, left: x, right: d, ..) = b.insts[i] else {
+                continue
+            }
+            if op != ir.Div && op != ir.Rem {
+                continue
+            }
+            let c = order_const(b, at, d)
+            if let Some(
+                bits,
+            ) = c && (
+                bits <= 1
+                    || rw_signed(ty) && bits == int.U64_MAX
+                    || !rw_signed(ty) && bits & (bits - 1) == 0
+            ) {
+                continue
+            }
+            let key = (ty, ir.value_name(x), option.unwrap_or(c, ir.value_name(d)), c != None)
+            if let Some(prev) = ir.map_get(found, key) && reaches(dom, prev, t) {
+                ir.map_insert(mut shared, i, value_of(prev.0))
+            } else if op == ir.Div {
+                ir.map_insert(mut found, key, (ir.value_name(r), t, false))
+            }
+        }
+    }
+    take shared
+}
+
+fn div_remainder(
+    mut w: ir.Body,
+    mut insts: List[ir.Inst],
+    mut origins: List[ir.Origin],
+    x: ir.ValueId,
+    q: ir.ValueId,
+    d: ir.ValueId,
+    r: ir.ValueId,
+    orig: ir.Origin,
+) {
+    let back = div_word(mut w, mut insts, ir.Mul, q, d)
+    div_binary(mut insts, ir.Sub, r, x, back)
+    ir.fill(mut origins, 2, orig)
+}
+
+fn div_sar(
+    mut w: ir.Body,
+    mut insts: List[ir.Inst],
+    x: ir.ValueId,
+    count: ir.ValueId,
+    target: Option[ir.ValueId],
+) -> ir.ValueId {
+    let r = match target {
+        Some(v) => v,
+        None => div_fresh(mut w),
+    }
+    list.push(
+        mut insts,
+        ir.Binary(op: ir.Shr, ty: ir.I64, result: r, left: x, right: count, fail: None),
+    )
+    r
+}
+
+// The least shift with error at most 1/d at the negative endpoint.
+// At that endpoint equality rounds correctly too: floor(-n) + 1 gives
+// the truncated quotient when the approximation just reaches -n.
+fn div_signed_factor(size: u64, span: u64) -> (u64, u64) {
+    let wide = span > 31 || size >= 1u64 << 31
+    for extra in 0u64 .. 63 {
+        let (q, r) = if wide {
+            option.unwrap(int.div_wide(1u64 << extra, 0, size))
+        } else {
+            let scale = 1u64 << (span + extra)
+            (scale / size, scale % size)
+        }
+        let limit = if wide {
+            2u64 << extra
+        } else {
+            1u64 << extra
+        }
+        if size - r <= limit {
+            return (
+                q + 1,
+                if wide {
+                    extra
+                } else {
+                    span + extra
+                },
+            )
+        }
+    }
+    fail("no signed reciprocal")
+}
+
+// Canonical signed words have -2^span <= x < 2^span.
+fn div_span_bits(ty: ir.Int, lo: i64, hi: i64) -> u64 {
+    let low: u64 = int.truncate(~order.min(lo, -1i64))
+    let high: u64 = int.truncate(order.max(hi, 0i64))
+    fewer(direct_bits(ty) - 1, 64 - int.widen::[u32, u64](int.leading_zeros(low | high)))
+}
+
+fn div_sign(
+    mut w: ir.Body,
+    mut insts: List[ir.Inst],
+    mut origins: List[ir.Origin],
+    mut constants: Map[u64, ir.ValueId],
+    mut signs: Map[u64, ir.ValueId],
+    x: ir.ValueId,
+    orig: ir.Origin,
+) -> ir.ValueId {
+    if let Some(v) = ir.map_get(signs, ir.value_name(x)) {
+        return v
+    }
+    let top = div_const(mut w, mut insts, mut origins, mut constants, 63, orig)
+    let v = div_sar(mut w, mut insts, x, top, None)
+    ir.map_insert(mut signs, ir.value_name(x), v)
+    v
+}
+
+fn div_signed(
+    mut w: ir.Body,
+    mut insts: List[ir.Inst],
+    mut origins: List[ir.Origin],
+    mut constants: Map[u64, ir.ValueId],
+    mut signs: Map[u64, ir.ValueId],
+    mut mul_spell: Option[ir.Range],
+    ty: ir.Int,
+    x: ir.ValueId,
+    d: u64,
+    divisor: ir.ValueId,
+    r: ir.ValueId,
+    rem: bool,
+    failure: Option[ir.BlockId],
+    span: u64,
+    hoisted: Map[u64, ir.ValueId],
+    mut biased_by: Map[u64, (ir.ValueId, u64)],
+    orig: ir.Origin,
+) {
+    let negative = d >> 63 != 0
+    let size = if negative {
+        int.wrapping_sub(0, d)
+    } else {
+        d
+    }
+    if size == 1 {
+        if rem {
+            div_emit(mut insts, mut origins, ir.Const(result: r, bits: 0), orig)
+        } else if negative {
+            let zero = div_const(mut w, mut insts, mut origins, mut constants, 0, orig)
+            div_emit(
+                mut insts,
+                mut origins,
+                ir.Binary(
+                    op: ir.Sub,
+                    ty: if failure == None {
+                        ir.I64
+                    } else {
+                        ty
+                    },
+                    result: r,
+                    left: zero,
+                    right: x,
+                    fail: failure,
+                ),
+                orig,
+            )
+        } else {
+            let _ = div_shift(mut w, mut insts, mut origins, mut constants, x, 0, Some(r), orig)
+        }
+        return
+    }
+    if size & (size - 1) == 0 {
+        let k: u64 = int.widen(int.trailing_zeros(size))
+        let biased = if rem || span <= 64 - k {
+            // In a sign-extended narrow word the high k bits already give
+            // the entire bias. This also covers division by two at any width.
+            let bias = if span <= 64 - k {
+                div_shift(mut w, mut insts, mut origins, mut constants, x, 64 - k, None, orig)
+            } else {
+                let sign = div_sign(
+                    mut w,
+                    mut insts,
+                    mut origins,
+                    mut constants,
+                    mut signs,
+                    x,
+                    orig,
+                )
+                let low = div_const(mut w, mut insts, mut origins, mut constants, size - 1, orig)
+                div_word(mut w, mut insts, ir.BitAnd, sign, low)
+            }
+            let sum = div_word(mut w, mut insts, ir.Add, x, bias)
+            if rem {
+                let low = div_const(mut w, mut insts, mut origins, mut constants, size - 1, orig)
+                let bits = div_word(mut w, mut insts, ir.BitAnd, sum, low)
+                div_binary(mut insts, ir.Sub, r, bits, bias)
+            }
+            sum
+        } else {
+            // Only a negative x needs bias. The wrapping add is ignored on
+            // the nonnegative arm, including when x is the largest word.
+            let low = div_const(mut w, mut insts, mut origins, mut constants, size - 1, orig)
+            let zero = div_const(mut w, mut insts, mut origins, mut constants, 0, orig)
+            let sum = div_word(mut w, mut insts, ir.Add, x, low)
+            let test = div_fresh(mut w)
+            ir.push(
+                mut insts,
+                ir.Compare(op: ir.Lt, ty: ir.I64, result: test, left: x, right: zero),
+            )
+            let out = div_fresh(mut w)
+            let pick = intrinsic_name(mut w, machine.SELECT_WORD)
+            let call = pk_call(mut w, pick, [test, sum, x], out)
+            ir.push(mut insts, call)
+            out
+        }
+        if !rem {
+            let count = div_const(mut w, mut insts, mut origins, mut constants, k, orig)
+            if negative {
+                let v = div_sar(mut w, mut insts, biased, count, None)
+                let zero = div_const(mut w, mut insts, mut origins, mut constants, 0, orig)
+                div_binary(mut insts, ir.Sub, r, zero, v)
+            } else {
+                ir.map_insert(mut biased_by, ir.value_name(r), (biased, ~(size - 1)))
+                let _ = div_sar(mut w, mut insts, biased, count, Some(r))
+            }
+        }
+    } else {
+        let q = if rem {
+            div_fresh(mut w)
+        } else {
+            r
+        }
+        let (factor, shift) = div_signed_factor(size, span)
+        let m = match ir.map_get(hoisted, factor) {
+            Some(v) => v,
+            None => div_const(mut w, mut insts, mut origins, mut constants, factor, orig),
+        }
+        let count = div_const(mut w, mut insts, mut origins, mut constants, shift, orig)
+        if span > 31 || size >= 1u64 << 31 {
+            // On a negative input the unsigned high half is too large by
+            // factor. Add back one quotient unit before the arithmetic shift
+            // to round toward zero, even for an exact multiple.
+            let (hi, _) = div_mul_wide(mut w, mut insts, mut origins, mut mul_spell, x, m, orig)
+            let sign = div_sign(mut w, mut insts, mut origins, mut constants, mut signs, x, orig)
+            let adjust = div_const(
+                mut w,
+                mut insts,
+                mut origins,
+                mut constants,
+                factor - (1u64 << shift),
+                orig,
+            )
+            let correction = div_word(mut w, mut insts, ir.BitAnd, sign, adjust)
+            let fixed = div_word(mut w, mut insts, ir.Sub, hi, correction)
+            if negative {
+                let v = div_sar(mut w, mut insts, fixed, count, None)
+                let zero = div_const(mut w, mut insts, mut origins, mut constants, 0, orig)
+                div_binary(mut insts, ir.Sub, q, zero, v)
+            } else {
+                let _ = div_sar(mut w, mut insts, fixed, count, Some(q))
+            }
+        } else {
+            // The product fits in one signed word for a 31-bit magnitude.
+            let product = div_word(mut w, mut insts, ir.Mul, x, m)
+            let top = div_const(mut w, mut insts, mut origins, mut constants, 63, orig)
+            let bit = div_word(mut w, mut insts, ir.Shr, x, top)
+            let floor = div_sar(mut w, mut insts, product, count, None)
+            if negative {
+                let sum = div_word(mut w, mut insts, ir.Add, bit, floor)
+                let zero = div_const(mut w, mut insts, mut origins, mut constants, 0, orig)
+                div_binary(mut insts, ir.Sub, q, zero, sum)
+            } else {
+                div_binary(mut insts, ir.Add, q, bit, floor)
+            }
+        }
+        if rem {
+            div_remainder(mut w, mut insts, mut origins, x, q, divisor, r, orig)
+        }
+    }
+    ir.fill(mut origins, list.len(insts) - list.len(origins), orig)
+}
+
+fn div_zero(b: ir.Body, at: List[u64], i: u64) -> bool {
+    let ir.Binary(op: ir.Div | ir.Rem, left: x, right: d, ..) = b.insts[i] else {
+        return false
+    }
+    if order_const(b, at, x) != Some(0) {
+        return false
+    }
+    if let Some(bits) = order_const(b, at, d) {
+        return bits != 0
+    }
+    if let Some(ir.Binary(op: ir.BitOr, left: l, right: r, ..)) = room_inst(b, at, d) {
+        return option.unwrap_or(order_const(b, at, l), 0) != 0
+            || option.unwrap_or(order_const(b, at, r), 0) != 0
+    }
+    false
+}
+
+fn div_operand(b: ir.Body, i: u64) -> Option[u64] {
+    if let ir.Binary(op: ir.Div | ir.Rem, right: d, ..) = b.insts[i] {
         return Some(ir.value_name(d))
     }
     if let ir.Call(call: c) = b.insts[i] && machine.inline_div_wide(b, i) {
@@ -607,14 +1056,34 @@ fn div_operand(b: ir.Body, i: u64) -> Option[u64] {
 }
 
 fn expand_divisors(b: ir.Body, mut known: Known) -> Option[ir.Body] {
-    let mut has_unsigned_div = false
+    let mut divisions = 0u64
+    let mut has_signed = false
+    let mut has_low = false
+    let mut has_sub = false
+    let mut has_quotient = false
+    let mut has_shift = false
+    let mut has_scale = false
     for i in 0u64 .. list.len(b.insts) {
-        if option.is_some(div_operand(b, i)) {
-            has_unsigned_div = true
-            break
+        if let ir.Binary(op: op, ty: ty, ..) = b.insts[i] && (op == ir.Div || op == ir.Rem) {
+            has_quotient = has_quotient || op == ir.Div
+            has_signed = has_signed || rw_signed(ty)
+            divisions += 1
+        } else if let ir.Binary(op: ir.Sub, ..) = b.insts[i] {
+            has_sub = true
+        } else if let ir.Binary(op: ir.BitAnd, ..) = b.insts[i] {
+            has_low = true
+        } else if let ir.Binary(op: ir.Shr, ..) = b.insts[i] {
+            has_shift = true
+        } else if let ir.Binary(op: ir.Mul | ir.Shl, ..) = b.insts[i] {
+            has_scale = true
+        } else if let ir.Binary(op: ir.Add, left: a, right: c, ..) = b.insts[i] && a == c {
+            has_scale = true
+        } else if let ir.Call(..) = b.insts[i] && machine.inline_div_wide(b, i) {
+            divisions += 1
         }
     }
-    if !has_unsigned_div {
+    let can_round = has_shift && has_scale || has_quotient && has_scale || has_sub && has_low
+    if divisions == 0 && !can_round {
         return None
     }
     let nvals: u64 = int.widen(b.values)
@@ -630,7 +1099,7 @@ fn expand_divisors(b: ir.Body, mut known: Known) -> Option[ir.Body] {
         for p in 0u64 .. int.widen(b.blocks[t].params.len) {
             let v = ir.param(b, t, p)
             div_mark_non_const(mut non_const, v)
-            def_count[ir.value_name(v)] += 2
+            def_count[ir.value_name(v)] += 1
         }
     }
     let mut uses: List[u64] = ir.empty_list()
@@ -662,19 +1131,47 @@ fn expand_divisors(b: ir.Body, mut known: Known) -> Option[ir.Body] {
             }
         }
     }
+    let mut single = true
     for v in 0u64 .. nvals {
+        if def_count[v] > 1 {
+            single = false
+        }
         if def_count[v] != 1 {
             def_at[v] = PR_NONE
         }
     }
-    let mut any = false
-    for i in 0u64 .. list.len(b.insts) {
-        let Some(dn) = div_operand(b, i) else {
-            continue
+    let mut shared: Map[u64, ir.ValueId] = map.new()
+    let mut spans: Map[u64, (i64, i64)] = map.new()
+    if single && (has_signed || has_quotient && divisions > 1) && know_flow(b, mut known) {
+        if let Some(f) = view known.flow {
+            if has_quotient && divisions > 1 {
+                shared = div_shared(b, f, def_at)
+            }
+            if has_signed {
+                spans = div_spans(b, f)
+            }
         }
-        if dn < nvals && !non_const[dn] && option.unwrap_or(const_val[dn], 0) != 0 {
-            any = true
-            break
+    }
+    let mut rounded: Map[u64, (ir.ValueId, u64)] = map.new()
+    let mut exact: Map[u64, u64] = map.new()
+    let mut any = !map.is_empty(shared)
+    for i in 0u64 .. list.len(b.insts) {
+        if single && can_round {
+            if let Some(pair) = div_round_mask(b, def_at, spans, b.insts[i]) {
+                ir.map_insert(mut rounded, i, pair)
+                any = true
+            } else if has_quotient {
+                if let Some(q) = div_exact_quotient(b, def_at, b.insts[i]) {
+                    ir.map_insert(mut exact, i, q)
+                    any = true
+                }
+            }
+        }
+        if !any && divisions != 0 {
+            if let Some(dn) = div_operand(b, i) {
+                any = dn < nvals && !non_const[dn] && option.unwrap_or(const_val[dn], 0) != 0
+                    || single && div_zero(b, def_at, i)
+            }
         }
     }
     if !any {
@@ -704,38 +1201,66 @@ fn expand_divisors(b: ir.Body, mut known: Known) -> Option[ir.Body] {
                 let from: u64 = int.widen(b.blocks[t].insts.start)
                 let end = ir.end(b.blocks[t].insts)
                 for i in from .. end {
-                    if let ir.Binary(
-                        op: op,
+                    let ir.Binary(
+                        op: ir.Div | ir.Rem,
                         ty: ty,
                         left: x,
                         right: d_val,
                         ..,
-                    ) = b.insts[i] && (op == ir.Div || op == ir.Rem) && !rw_signed(ty) {
-                        let dn = ir.value_name(d_val)
-                        if dn < nvals && !non_const[dn] {
-                            if let Some(d) = const_val[dn] && d > 1 && (d & (d - 1)) != 0 {
-                                let mut by = reciprocal(d, direct_bits(ty))
-                                if ty == ir.U64
-                                    && by.wide
-                                    && div_below_63(b, const_val, non_const, def_at, x) {
-                                    by = reciprocal(d, 63)
-                                }
-                                if by.factor > 4294967295 {
-                                    match ir.map_get(factor_lca, by.factor) {
-                                        None => {
-                                            ir.push(mut factor_keys, by.factor)
-                                            ir.map_insert(mut factor_lca, by.factor, t)
-                                            ir.map_insert(mut factor_last_blk, by.factor, t)
-                                            ir.map_insert(mut factor_multi_blk, by.factor, false)
-                                        }
-                                        Some(prev_lca) => {
-                                            let next_lca = div_lca(idom, prev_lca, t)
-                                            ir.map_insert(mut factor_lca, by.factor, next_lca)
-                                            if ir.map_get(factor_last_blk, by.factor) != Some(t) {
-                                                ir.map_insert(mut factor_multi_blk, by.factor, true)
-                                            }
-                                        }
-                                    }
+                    ) = b.insts[i] else {
+                        continue
+                    }
+                    let dn = ir.value_name(d_val)
+                    if dn >= nvals || non_const[dn] {
+                        continue
+                    }
+                    let Some(bits) = const_val[dn] else {
+                        continue
+                    }
+                    let d = if rw_signed(ty) && bits >> 63 != 0 {
+                        int.wrapping_sub(0, bits)
+                    } else {
+                        bits
+                    }
+                    if d <= 1 || d & (d - 1) == 0 || ir.map_get(shared, i) != None {
+                        continue
+                    }
+                    let factor = if rw_signed(ty) {
+                        if !single || ty != ir.I64 {
+                            continue
+                        }
+                        let (
+                            lo,
+                            hi,
+                        ) = option.unwrap_or(ir.map_get(spans, i), (int.I64_MIN, int.I64_MAX))
+                        let span = div_span_bits(ty, lo, hi)
+                        if span <= 31 && d < 1u64 << 31 {
+                            continue
+                        }
+                        div_signed_factor(d, span).0
+                    } else {
+                        let by = reciprocal(d, direct_bits(ty))
+                        if ty == ir.U64
+                            && by.wide
+                            && div_below_63(b, const_val, non_const, def_at, x) {
+                            reciprocal(d, 63).factor
+                        } else {
+                            by.factor
+                        }
+                    }
+                    if factor > 4294967295 {
+                        match ir.map_get(factor_lca, factor) {
+                            None => {
+                                ir.push(mut factor_keys, factor)
+                                ir.map_insert(mut factor_lca, factor, t)
+                                ir.map_insert(mut factor_last_blk, factor, t)
+                                ir.map_insert(mut factor_multi_blk, factor, false)
+                            }
+                            Some(prev_lca) => {
+                                let next_lca = div_lca(idom, prev_lca, t)
+                                ir.map_insert(mut factor_lca, factor, next_lca)
+                                if ir.map_get(factor_last_blk, factor) != Some(t) {
+                                    ir.map_insert(mut factor_multi_blk, factor, true)
                                 }
                             }
                         }
@@ -761,12 +1286,14 @@ fn expand_divisors(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     let mut origins: List[ir.Origin] = list.with_capacity(list.len(b.origins) + 16)
     let mut mul_spell: Option[ir.Range] = None
     let mut live: List[u64] = []
+    let mut biased_by: Map[u64, (ir.ValueId, u64)] = map.new()
     for t in 0u64 .. nblocks {
         let from: u64 = int.widen(w.blocks[t].insts.start)
         let end = ir.end(w.blocks[t].insts)
         let start = list.len(insts)
         let mut block_consts: Map[u64, ir.ValueId] = map.new()
-        let mut block_quots: Map[(u64, u64), ir.ValueId] = map.new()
+        let mut block_quots: Map[(ir.Int, u64, u64), ir.ValueId] = map.new()
+        let mut signs: Map[u64, ir.ValueId] = map.new()
         let reachable = !list.is_empty(idom) && idom[t] != PR_NONE
         for (hv, hbits) in hoist_at[t] {
             div_emit(
@@ -779,6 +1306,36 @@ fn expand_divisors(b: ir.Body, mut known: Known) -> Option[ir.Body] {
         }
         for i in from .. end {
             let orig = w.origins[i]
+            if let ir.Binary(op: op, result: r, left: l, right: y, ..) = b.insts[i] {
+                let mut aligned = ir.map_get(rounded, i)
+                if let Some(q) = ir.map_get(exact, i) {
+                    // Align the biased numerator in parallel with a signed
+                    // quotient. The original numerator would round down.
+                    if op == ir.Mul {
+                        aligned = ir.map_get(biased_by, q)
+                    }
+                    if aligned == None {
+                        // Unchecked arithmetic uses the whole-word opcode.
+                        // Exact products and remainders are already canonical.
+                        div_binary(mut insts, op, r, l, y)
+                        ir.push(mut origins, orig)
+                        continue
+                    }
+                }
+                if let Some((x, bits)) = aligned {
+                    let mask = div_const(
+                        mut w,
+                        mut insts,
+                        mut origins,
+                        mut block_consts,
+                        bits,
+                        orig,
+                    )
+                    div_binary(mut insts, ir.BitAnd, r, x, mask)
+                    ir.push(mut origins, orig)
+                    continue
+                }
+            }
             match w.insts[i] {
                 ir.Call(call: c) if machine.inline_div_wide(b, i) => {
                     let row = b.calls[int.widen(c.id)]
@@ -815,8 +1372,30 @@ fn expand_divisors(b: ir.Body, mut known: Known) -> Option[ir.Body] {
                     result: r,
                     left: x,
                     right: d_val,
-                    ..,
-                ) if (op == ir.Div || op == ir.Rem) && !rw_signed(ty) => {
+                    fail: failure,
+                ) if op == ir.Div || op == ir.Rem => {
+                    let rem = op == ir.Rem
+                    if single && div_zero(b, def_at, i) {
+                        div_emit(mut insts, mut origins, ir.Const(result: r, bits: 0), orig)
+                        continue
+                    }
+                    if let Some(q) = ir.map_get(shared, i) {
+                        if rem {
+                            div_remainder(mut w, mut insts, mut origins, x, q, d_val, r, orig)
+                        } else {
+                            let _ = div_shift(
+                                mut w,
+                                mut insts,
+                                mut origins,
+                                mut block_consts,
+                                q,
+                                0,
+                                Some(r),
+                                orig,
+                            )
+                        }
+                        continue
+                    }
                     let dn = ir.value_name(d_val)
                     let divisor = if dn < nvals && !non_const[dn] {
                         const_val[dn]
@@ -827,11 +1406,36 @@ fn expand_divisors(b: ir.Body, mut known: Known) -> Option[ir.Body] {
                         div_emit(mut insts, mut origins, w.insts[i], orig)
                         continue
                     }
-                    if d == 0 {
+                    if d == 0 || rw_extend(d, ty) != d || rw_signed(ty) && !single {
                         div_emit(mut insts, mut origins, w.insts[i], orig)
                         continue
                     }
-                    let rem = op == ir.Rem
+                    let (
+                        lo,
+                        hi,
+                    ) = option.unwrap_or(ir.map_get(spans, i), (int.I64_MIN, int.I64_MAX))
+                    if rw_signed(ty) && !(lo >= 0 && d <= greatest(ty) && d & (d - 1) == 0) {
+                        div_signed(
+                            mut w,
+                            mut insts,
+                            mut origins,
+                            mut block_consts,
+                            mut signs,
+                            mut mul_spell,
+                            ty,
+                            x,
+                            d,
+                            d_val,
+                            r,
+                            rem,
+                            failure,
+                            div_span_bits(ty, lo, hi),
+                            hoisted_factor,
+                            mut biased_by,
+                            orig,
+                        )
+                        continue
+                    }
                     if d == 1 {
                         if rem {
                             div_emit(mut insts, mut origins, ir.Const(result: r, bits: 0), orig)
@@ -886,7 +1490,7 @@ fn expand_divisors(b: ir.Body, mut known: Known) -> Option[ir.Body] {
                         }
                         continue
                     }
-                    let qkey = (ir.value_name(x), d)
+                    let qkey = (ty, ir.value_name(x), d)
                     if let Some(cached_q) = ir.map_get(block_quots, qkey) {
                         if !rem {
                             let _ = div_shift(
@@ -900,31 +1504,14 @@ fn expand_divisors(b: ir.Body, mut known: Known) -> Option[ir.Body] {
                                 orig,
                             )
                         } else {
-                            let back = div_fresh(mut w)
-                            div_emit(
+                            div_remainder(
+                                mut w,
                                 mut insts,
                                 mut origins,
-                                ir.Binary(
-                                    op: ir.Mul,
-                                    ty: ir.I64,
-                                    result: back,
-                                    left: cached_q,
-                                    right: d_val,
-                                    fail: None,
-                                ),
-                                orig,
-                            )
-                            div_emit(
-                                mut insts,
-                                mut origins,
-                                ir.Binary(
-                                    op: ir.Sub,
-                                    ty: ir.I64,
-                                    result: r,
-                                    left: x,
-                                    right: back,
-                                    fail: None,
-                                ),
+                                x,
+                                cached_q,
+                                d_val,
+                                r,
                                 orig,
                             )
                         }
@@ -1031,33 +1618,7 @@ fn expand_divisors(b: ir.Body, mut known: Known) -> Option[ir.Body] {
                     )
                     ir.map_insert(mut block_quots, qkey, q)
                     if rem {
-                        let back = div_fresh(mut w)
-                        div_emit(
-                            mut insts,
-                            mut origins,
-                            ir.Binary(
-                                op: ir.Mul,
-                                ty: ir.I64,
-                                result: back,
-                                left: q,
-                                right: d_val,
-                                fail: None,
-                            ),
-                            orig,
-                        )
-                        div_emit(
-                            mut insts,
-                            mut origins,
-                            ir.Binary(
-                                op: ir.Sub,
-                                ty: ir.I64,
-                                result: r,
-                                left: x,
-                                right: back,
-                                fail: None,
-                            ),
-                            orig,
-                        )
+                        div_remainder(mut w, mut insts, mut origins, x, q, d_val, r, orig)
                     }
                 }
                 ir.Literal(..)
@@ -1077,5 +1638,12 @@ fn expand_divisors(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     }
     w.insts = take insts
     w.origins = take origins
+    if (!map.is_empty(rounded) || !map.is_empty(exact))
+        && w.packed.len == 0
+        && know_flow(w, mut known) {
+        if let Some(f) = view known.flow {
+            let _ = drop_unused(mut w, f)
+        }
+    }
     Some(take w)
 }

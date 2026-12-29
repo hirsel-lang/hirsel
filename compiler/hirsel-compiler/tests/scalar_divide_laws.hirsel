@@ -1,0 +1,274 @@
+fn scalar_divide_body(text: String) -> ir.Body {
+    result.unwrap(lower.settled(lowered_first_body(text)))
+}
+
+fn scalar_divide_check(b: ir.Body, cases: List[(List[u64], u64, u64)]) {
+    let arm = lane_image(b)
+    let plans = x86_selections(b)
+    for (args, value, status) in cases {
+        let out = returned(execute(arm.image, arm.starts[0], args, 1000))
+        assert(
+            out[1] == status
+                && (
+                    status != 0 || out[0] == value
+                ), "Arm \(args[0]) gave \(out[0]), \(out[1]) for \(graph.print(b))",
+        )
+        for p in plans {
+            let (v, s) = x86_run(p, args)
+            assert(
+                s == status
+                    && (
+                        status != 0 || v == value
+                    ), "x86 \(args[0]) gave \(v), \(s) for \(graph.print(b))",
+            )
+        }
+    }
+}
+
+@test
+fn scalar_divide_alignment_keeps_the_add_and_other_uses() {
+    for (
+        expr,
+        max,
+    ) in [
+        ("(x / 8) * 8", int.U64_MAX - 7),
+        ("8 * (x / 8)", int.U64_MAX - 7),
+        ("(x >> 3) << 3", int.U64_MAX - 7),
+        ("(x / 2) * 2", int.U64_MAX - 1),
+        ("(x / 9223372036854775808) * 9223372036854775808", 1u64 << 63),
+    ] {
+        let b = scalar_divide_body("fn f(x: u64) -> u64 { \(expr) }\n")
+        assert(
+            count_op(b, ir.BitAnd) == 1 && count_op(b, ir.Shr) == 0 && count_op(b, ir.Mul) == 0,
+            graph.print(b),
+        )
+        scalar_divide_check(b, [([int.U64_MAX], max, 0)])
+    }
+    let ceil = scalar_divide_body("fn f(x: u64) -> u64 { ((x + 7) / 8) * 8 }\n")
+    assert(count_op(ceil, ir.BitAnd) == 1 && count_op(ceil, ir.Mul) == 0, graph.print(ceil))
+    scalar_divide_check(
+        ceil,
+        [
+            ([0], 0, 0),
+            ([9], 16, 0),
+            ([int.U64_MAX - 7], int.U64_MAX - 7, 0),
+            ([int.U64_MAX - 2], 0, OVER),
+        ],
+    )
+    let keep = scalar_divide_body("fn f(x: u64) -> u64 { let q = x / 8\n q ^ (q * 8) }\n")
+    assert(count_op(keep, ir.Shr) == 1 && count_op(keep, ir.Mul) == 0, graph.print(keep))
+    scalar_divide_check(keep, [([23], 18, 0)])
+    let bounded = scalar_divide_body("fn f(x: i64) -> i64 { ((x & 255) / 8) * 8 }\n")
+    assert(count_op(bounded, ir.Shr) == 0 && count_op(bounded, ir.Mul) == 0, graph.print(bounded))
+    scalar_divide_check(bounded, [([int.U64_MAX], 248, 0)])
+    let guarded = scalar_divide_body(
+        "fn f(x: i64) -> i64 { if x >= 0 { (x / 8) * 8 } else { x / 8 } }\n",
+    )
+    scalar_divide_check(guarded, [([minus(9)], minus(1), 0), ([31], 24, 0)])
+    assert(count_op(guarded, ir.Mul) == 0, graph.print(guarded))
+    let down = scalar_divide_body("fn f(x: u64) -> u64 { x - x % 8 }\n")
+    assert(count_op(down, ir.Sub) == 0, graph.print(down))
+    scalar_divide_check(down, [([int.U64_MAX], int.U64_MAX - 7, 0), ([15], 8, 0)])
+    let short = scalar_divide_body("fn f(x: i64) -> i64 { ((x & 134217727) - 67108864) / 255 }\n")
+    assert(count_mul_wide(short) == 0 && count_op(short, ir.Div) == 0, graph.print(short))
+    scalar_divide_check(short, [([0], minus(263172), 0), ([134217727], 263172, 0)])
+    let signed = scalar_divide_body("fn f(x: i64) -> i64 { (x / 8) * 8 }\n")
+    assert(count_op(signed, ir.Mul) == 0, graph.print(signed))
+    scalar_divide_check(signed, [([int.U64_MAX], 0, 0), ([minus(9)], minus(8), 0)])
+    let wrong = scalar_divide_body("fn f(x: u64) -> u64 { (x / 8) * 16 }\n")
+    scalar_divide_check(wrong, [([9], 16, 0), ([int.U64_MAX], 0, OVER)])
+    let odd = scalar_divide_body("fn f(x: u64) -> u64 { (x / 6) * 6 }\n")
+    scalar_divide_check(odd, [([11], 6, 0)])
+}
+
+@test
+fn scalar_divide_constants_match_signed_truncation_at_each_width() {
+    for (
+        ty,
+        top,
+    ) in [("i8", 127i64), ("i16", 32767i64), ("i32", 2147483647i64), ("i64", int.I64_MAX)] {
+        let low = -top - 1
+        for d in [low, low + 1, -64i64, -10, -3, -1, 0, 1, 2, 7, 8, 10, top] {
+            for op in ["div", "rem"] {
+                let bits: u64 = int.truncate(d)
+                let raw = rv_finish(load(
+                    "graph v1\nvalues 3\nb0(v0):\n  v1 = const \(bits)\n  v2 = \(op) \(spelled_type(ty))v0, v1 fail b1\n  return v2\nb1:\n  propagate\n",
+                ))
+                let b = result.unwrap(lower.settled(take raw))
+                assert(
+                    count_op(b, ir.Div) + count_op(b, ir.Rem)
+                        == (
+                            if d == 0 {
+                                1
+                            } else {
+                                0
+                            }
+                        ),
+                    graph.print(b),
+                )
+                let mut cases: List[(List[u64], u64, u64)] = []
+                for x in [low, low + 1, -65, -11, -10, -9, -1, 0, 1, 11, top - 1, top] {
+                    let word: u64 = int.truncate(x)
+                    if d == 0 {
+                        list.push(mut cases, ([word], 0, ZERO_DIV))
+                    } else if d == -1 && x == low && op == "div" {
+                        list.push(mut cases, ([word], 0, OVER))
+                    } else {
+                        let value = if op == "div" {
+                            x / d
+                        } else {
+                            x % d
+                        }
+                        list.push(mut cases, ([word], int.truncate(value), 0))
+                    }
+                }
+                scalar_divide_check(b, cases)
+            }
+        }
+    }
+}
+
+@test
+fn scalar_divide_cross_block_reuses_only_completed_quotients() {
+    let pair = scalar_divide_body(
+        #|fn f(x: i64, d: i64, guard: i64) -> i64 {
+        #|    let q = x / d
+        #|    if q == 0 { return x }
+        #|    let next = guard + 1
+        #|    (x % d) ^ next
+        #|}
+        #|
+        ,
+    )
+    assert(
+        count_op(pair, ir.Div) == 1 && count_op(pair, ir.Rem) == 0 && count_op(pair, ir.Mul) == 1,
+        graph.print(pair),
+    )
+    scalar_divide_check(
+        pair,
+        [
+            ([minus(17), 5, 0], minus(1), 0),
+            ([2, 3, MIN - 1], 2, 0),
+            ([17, 5, MIN - 1], 0, OVER),
+            ([17, 0, MIN - 1], 0, ZERO_DIV),
+            ([MIN, ALL, 0], 0, OVER),
+        ],
+    )
+    let different = scalar_divide_body(
+        "fn f(x: u64, d: u64, other: u64) -> u64 { if x / d == 0 { return x }\n x % other }\n",
+    )
+    assert(count_op(different, ir.Rem) == 1, graph.print(different))
+    scalar_divide_check(different, [([17, 5, 0], 0, ZERO_DIV), ([17, 5, 3], 2, 0)])
+    let reverse = scalar_divide_body(
+        "fn f(x: i64, d: i64) -> i64 { if x % d == 0 { return 0 }\n x / d }\n",
+    )
+    scalar_divide_check(
+        reverse,
+        [([MIN, ALL], 0, 0), ([9, 0], 0, ZERO_DIV), ([minus(17), 5], minus(3), 0)],
+    )
+    let sibling = scalar_divide_body(
+        "fn f(x: i64, d: i64, flag: bool) -> i64 { if flag { x / d } else { x % d } }\n",
+    )
+    scalar_divide_check(sibling, [([MIN, ALL, 0], 0, 0), ([MIN, ALL, 1], 0, OVER)])
+    let constant = scalar_divide_body(
+        "fn f(x: i64) -> i64 { let q = x / 10\n if q > 3 { return q }\n x % 10 }\n",
+    )
+    assert(count_mul_wide(constant) == 1, graph.print(constant))
+    scalar_divide_check(constant, [([41], 4, 0), ([minus(41)], minus(1), 0)])
+}
+
+@test
+fn scalar_divide_explicit_remainders_require_matching_operands() {
+    let b = scalar_divide_body(
+        #|fn f(x: i64, d: i64, guard: i64) -> i64 {
+        #|    let q = x / d
+        #|    if q == 0 { return x }
+        #|    let next = guard + 1
+        #|    (x - d * (x / d)) ^ next
+        #|}
+        #|
+        ,
+    )
+    assert(count_op(b, ir.Div) == 1, graph.print(b))
+    for inst in b.insts {
+        if let ir.Binary(op: ir.Mul | ir.Sub, fail: Some(_), ..) = inst {
+            fail(graph.print(b))
+        }
+    }
+    scalar_divide_check(
+        b,
+        [
+            ([minus(17), 5, 0], minus(1), 0),
+            ([MIN, minus(3), 0], minus(1), 0),
+            ([17, 0, MIN - 1], 0, ZERO_DIV),
+            ([MIN, ALL, MIN - 1], 0, OVER),
+            ([8, 2, MIN - 1], 0, OVER),
+            ([1, 2, MIN - 1], 1, 0),
+        ],
+    )
+    let scale = scalar_divide_body("fn f(x: i64, d: i64, y: i64) -> i64 { x - (x / d) * y }\n")
+    scalar_divide_check(scale, [([MIN, 1, 2], 0, OVER), ([17, 5, 4], 5, 0)])
+    let base = scalar_divide_body("fn f(x: i64, d: i64, y: i64) -> i64 { y - (x / d) * d }\n")
+    scalar_divide_check(base, [([MIN, 1, 0], 0, OVER), ([17, 5, 18], 3, 0)])
+}
+
+@test
+fn scalar_divide_exact_products_select_as_whole_words_at_all_widths() {
+    let up = scalar_divide_body(
+        "fn f(x: u64, align: u64) -> u64 { (x + align - 1) / align * align }\n",
+    )
+    scalar_divide_check(
+        up,
+        [
+            ([29, 6], 30, 0),
+            ([ALL - 1, 1], ALL - 1, 0),
+            ([ALL, 1], 0, OVER),
+            ([0, 0], 0, OVER),
+            ([1, 0], 0, ZERO_DIV),
+        ],
+    )
+    for (
+        ty,
+        x,
+    ) in [
+        ("u8", 255u64),
+        ("u16", 65535u64),
+        ("u32", 4294967295u64),
+        ("u64", ALL),
+        ("i8", minus(128)),
+        ("i16", minus(32768)),
+        ("i32", minus(2147483648)),
+        ("i64", MIN),
+    ] {
+        let b = scalar_divide_body("fn f(x: \(ty), d: \(ty)) -> \(ty) { x - (x / d) * d }\n")
+        scalar_divide_check(b, [([x, 2], x & 1, 0), ([x, 0], 0, ZERO_DIV), ([11, 3], 2, 0)])
+    }
+}
+
+@test
+fn scalar_divide_zero_preserves_unknown_divisors_and_exceptional_edges() {
+    for op in ["/", "%"] {
+        let safe = scalar_divide_body("fn f(x: u64) -> u64 { 0 \(op) (x | 1) }\n")
+        assert(count_op(safe, ir.Div) + count_op(safe, ir.Rem) == 0, graph.print(safe))
+        scalar_divide_check(safe, [([0], 0, 0), ([ALL], 0, 0)])
+        let checked = scalar_divide_body("fn f(x: u64) -> u64 { 0 \(op) x }\n")
+        scalar_divide_check(checked, [([0], 0, ZERO_DIV), ([ALL], 0, 0)])
+    }
+    let raw = rv_finish(load(
+        #|graph v1
+        #|values 5
+        #|b0(v0, v1):
+        #|  v2 = add v0, v1 fail b1
+        #|  v3 = div v0, v1 fail b2
+        #|  return v3
+        #|b1:
+        #|  v4 = rem v0, v1 fail b2
+        #|  return v4
+        #|b2:
+        #|  propagate
+        #|
+        ,
+    ))
+    let done = result.unwrap(lower.settled(take raw))
+    assert(count_op(done, ir.Rem) == 1, graph.print(done))
+}
