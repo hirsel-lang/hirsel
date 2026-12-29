@@ -680,6 +680,18 @@ executable. `rt-build` links both with `--system-trust`. The Exec link uses
 the Sim program object and explicitly requires the binding. Execution
 requires macOS.
 
+The [NSString probe](tests/apple-string) sends `alloc` to `NSString`, initializes
+the returned object from UTF-8 bytes and reads the bytes back through the
+typed Objective-C session. Run it on Apple Silicon with a kit containing
+the shell under test. From the repository root, build it as a standalone
+package outside the runtime workspace.
+
+```sh
+probe=$(mktemp -d)
+cp -R runtime/hirsel-direct-shells/tests/apple-string "$probe/"
+(cd "$probe/apple-string" && "$cli" lock --offline && "$cli" build . --frozen -o probe && ./probe)
+```
+
 ## Telemetry
 
 The global function `hirsel_core_telemetry_io` marks support for
