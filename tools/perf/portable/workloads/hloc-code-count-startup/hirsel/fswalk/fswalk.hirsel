@@ -1,0 +1,455 @@
+pub type FileKind = scan_files.FileKind
+
+fn convert(k: Kind) -> FileKind {
+    match k {
+        Directory => Directory,
+        File => File,
+        Symlink => Symlink,
+        Other => Other,
+    }
+}
+
+pub type Filter {
+    pattern: String,
+    wildcard: bool,
+    extensions: List[String],
+    kinds: List[FileKind],
+    hidden: bool,
+    ignore: bool,
+    max_depth: u64,
+    jobs: u64,
+}
+
+pub fn defaults() -> Filter {
+    Filter(
+        pattern: "",
+        wildcard: false,
+        extensions: [],
+        kinds: [],
+        hidden: false,
+        ignore: true,
+        max_depth: int.U64_MAX,
+        jobs: 1,
+    )
+}
+
+pub opaque type Matcher = All | Wild(glob.Glob) | Search(regex.Regex, regex.Cache)
+
+pub fn compile(c: Filter) -> Result[Matcher, String] {
+    if c.pattern == "" || (!c.wildcard && c.pattern == ".") {
+        return Ok(All)
+    }
+    if c.wildcard {
+        return Ok(Wild(glob.compile(c.pattern) ?=> |_| "invalid glob"))
+    }
+    let mut lower = clone(c.pattern)
+    string.make_ascii_lower(mut lower)
+    let pattern = if lower == c.pattern {
+        "(?i)\(c.pattern)"
+    } else {
+        clone(c.pattern)
+    }
+    let re = regex.new(pattern) ?=> |_| "invalid regular expression"
+    let cache = regex.cache(re)
+    Ok(Search(take re, take cache))
+}
+
+fn visible(c: Filter, name: String, depth: u64) -> bool {
+    depth <= c.max_depth && (c.hidden || !string.starts_with(name, "."))
+}
+
+pub fn matches(c: Filter, mut matcher: Matcher, name: String, kind: FileKind, depth: u64) -> bool {
+    if !visible(c, name, depth) {
+        return false
+    }
+    if !list.is_empty(c.kinds) {
+        let mut ok = false
+        for k in c.kinds {
+            if k == kind {
+                ok = true
+            }
+        }
+        if !ok {
+            return false
+        }
+    }
+    if !list.is_empty(c.extensions) {
+        let mut ok = false
+        for ext in c.extensions {
+            let start = if string.starts_with(ext, ".") {
+                1u64
+            } else {
+                0u64
+            }
+            let suffix = string.slice(ext, start, string.byte_len(ext))
+            let n = string.byte_len(name)
+            let m = string.byte_len(suffix)
+            if n > m + 1
+                && string.as_bytes(name)[n - m - 1] == b'.'
+                && string.eq_ignore_ascii_case(string.slice(name, n - m, n), suffix) {
+                ok = true
+                break
+            }
+        }
+        if !ok {
+            return false
+        }
+    }
+    match matcher {
+        All => true,
+        Wild(g) => glob.is_match(g, name),
+        Search(re, mut cache) => regex.is_match(re, mut cache, name, 0),
+    }
+}
+
+type Layer {
+    offset: u64,
+    rules: glob.gitignore.Gitignore,
+    previous: Option[u64],
+}
+
+fn rules(
+    root: Dir,
+    path: String,
+    names: String,
+    mut layers: List[Layer],
+    previous: Option[u64],
+) -> Option[u64] waits {
+    let mut top = previous
+    for name in [".gitignore", ".ignore", ".fdignore"] {
+        if !string.contains(names, name) {
+            continue
+        }
+        let mut text = string.new()
+        if let Ok(()) = std.file.read_string_bounded(root, mut text, child(path, name), 4194304) {
+            if let Ok(take parsed) = glob.gitignore.parse(text) {
+                let offset = string.byte_len(child(path, ""))
+                list.push(mut layers, Layer(offset, rules: take parsed, previous: top))
+                top = Some(list.len(layers) - 1)
+            }
+        }
+    }
+    top
+}
+
+fn ignored(layers: List[Layer], first: Option[u64], path: String, directory: bool) -> bool {
+    let mut top = first
+    while let Some(i) = top {
+        let layer = layers[i]
+        let relative = string.slice(path, layer.offset, string.byte_len(path))
+        let verdict = glob.gitignore.matched(layer.rules, relative, directory)
+        if !glob.gitignore.is_match_none(verdict) {
+            return glob.gitignore.is_match_ignored(verdict)
+        }
+        top = layer.previous
+    }
+    false
+}
+
+pub type Usage {
+    apparent: u64,
+    allocated: u64
+}
+
+fn usage(kind: FileKind, size: u64, blocks: u64) -> Usage {
+    Usage(
+        apparent: if kind == Directory || kind == Other {
+            0
+        } else {
+            size
+        },
+        allocated: blocks * 512,
+    )
+}
+
+fn first_link(mut seen: std.set.Set[(u64, u64)], dev: u64, inode: u64) -> bool {
+    inode == 0 || std.set.insert(mut seen, (dev, inode))
+}
+
+fn add(mut total: Usage, amount: Usage) {
+    total.apparent += amount.apparent
+    total.allocated += amount.allocated
+}
+
+type Folder {
+    path: String,
+    label: String,
+    parent: u64,
+    depth: u64,
+    layer: Option[u64],
+    total: Usage,
+}
+
+pub type Entry {
+    path: String,
+    label: String,
+    kind: FileKind,
+    depth: u64
+}
+
+fn traverse(
+    root: Dir,
+    tasks: Tasks,
+    grant: Cores,
+    paths: List[String],
+    c: Filter,
+    measure: bool,
+    emit: scoped fn(Entry, Usage) -> Result[(), String] waits,
+) -> Result[(), String] waits {
+    let mut matcher = compile(c)?
+    let mut seen: std.set.Set[(u64, u64)] = std.set.new()
+    for label in paths {
+        if label == "" {
+            return Error("empty path")
+        }
+        let path = resolve(root, label)?
+        let mut total = usage(Directory, 0, 0)
+        if path != "" {
+            let meta = std.dir.stat_meta(root, path) ?=> |_| "cannot access \(label)"
+            total = usage(convert(meta.kind), meta.size, meta.blocks)
+            if convert(meta.kind) != Directory {
+                if !measure || first_link(mut seen, meta.dev, meta.inode) {
+                    emit(
+                        Entry(
+                            path: take path,
+                            label: clone(label),
+                            kind: convert(meta.kind),
+                            depth: 0,
+                        ),
+                        total,
+                    )?
+                }
+                continue
+            }
+        }
+        let mut layers: List[Layer] = []
+        let mut dirs: List[
+            Folder,
+        ] = [Folder(path: take path, label: clone(label), parent: 0, depth: 0, layer: None, total)]
+        if c.max_depth == 0 {
+            continue
+        }
+        scan_files.walk_tree(
+            root,
+            tasks,
+            grant,
+            c.jobs,
+            if measure {
+                Measure
+            } else {
+                Names
+            },
+            mut dirs,
+            scoped fn(folder: Folder) -> String {
+                clone(folder.path)
+            },
+            scoped fn(
+                mut queue: List[Folder],
+                i: u64,
+                batch: scan_files.Listing,
+            ) -> Result[(), String] waits {
+                let mut at = 0u64
+                let layer = if c.ignore {
+                    rules(root, queue[i].path, batch.names, mut layers, queue[i].layer)
+                } else {
+                    None
+                }
+                let depth = queue[i].depth + 1
+                let mut children: List[Folder] = []
+                let mut entry = Entry(
+                    path: child(queue[i].path, ""),
+                    label: child(queue[i].label, ""),
+                    kind: File,
+                    depth,
+                )
+                let path_end = string.byte_len(entry.path)
+                let label_end = string.byte_len(entry.label)
+                for e in batch.entries {
+                    let start = at
+                    at = e.end
+                    let directory = e.kind == Directory
+                    if measure && !directory {
+                        if first_link(mut seen, e.dev, e.inode) {
+                            add(mut queue[i].total, usage(e.kind, e.size, e.blocks))
+                        }
+                        continue
+                    }
+                    let name = string.slice(batch.names, start, at)
+                    let descend = directory && depth < c.max_depth && visible(c, name, depth)
+                    let selected = !measure && matches(c, mut matcher, name, e.kind, depth)
+                    if !selected && !descend {
+                        continue
+                    }
+                    string.truncate(mut entry.path, path_end)
+                    string.push(mut entry.path, name)
+                    if ignored(layers, layer, entry.path, directory) {
+                        continue
+                    }
+                    string.truncate(mut entry.label, label_end)
+                    string.push(mut entry.label, name)
+                    entry.kind = e.kind
+                    if selected {
+                        emit(entry, usage(e.kind, e.size, e.blocks))?
+                    }
+                    if descend {
+                        list.push(
+                            mut children,
+                            Folder(
+                                path: clone(entry.path),
+                                label: clone(entry.label),
+                                parent: i,
+                                depth,
+                                layer,
+                                total: usage(e.kind, e.size, e.blocks),
+                            ),
+                        )
+                    }
+                }
+                if measure {
+                    list.sort(
+                        mut children,
+                        scoped fn(a: Folder, b: Folder) -> Order {
+                            order.compare(a.path, b.path)
+                        },
+                    )
+                }
+                while let Some(take folder) = list.pop(mut children) {
+                    list.push(mut queue, take folder)
+                }
+                Ok(())
+            },
+        )?
+        if measure {
+            while let Some(take d) = list.pop(mut dirs) {
+                if d.depth > 0 {
+                    add(mut dirs[d.parent].total, d.total)
+                }
+                emit(
+                    Entry(
+                        path: clone(d.path),
+                        label: clone(d.label),
+                        kind: Directory,
+                        depth: d.depth,
+                    ),
+                    d.total,
+                )?
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn walk(
+    root: Dir,
+    tasks: Tasks,
+    grant: Cores,
+    paths: List[String],
+    c: Filter,
+    emit: scoped fn(Entry) -> Result[(), String] waits,
+) -> Result[(), String] waits {
+    traverse(
+        root,
+        tasks,
+        grant,
+        paths,
+        c,
+        false,
+        scoped fn(e: Entry, _size: Usage) -> Result[(), String] waits {
+            emit(e)
+        },
+    )
+}
+
+pub fn disk_usage(
+    root: Dir,
+    tasks: Tasks,
+    grant: Cores,
+    paths: List[String],
+    jobs: u64,
+    summary: bool,
+    emit: scoped fn(String, Usage) -> Result[(), String] waits,
+) -> Result[(), String] waits {
+    let mut c = defaults()
+    c.hidden = true
+    c.ignore = false
+    c.jobs = jobs
+    traverse(
+        root,
+        tasks,
+        grant,
+        paths,
+        c,
+        true,
+        scoped fn(e: Entry, size: Usage) -> Result[(), String] waits {
+            if !summary || e.depth == 0 {
+                emit(e.label, size)?
+            }
+            Ok(())
+        },
+    )
+}
+
+pub fn human(n: u64) -> String {
+    if n < 1024 {
+        return "\(n)"
+    }
+    let units: List[String] = ["K", "M", "G", "T", "P", "E"]
+    let mut scale = 1024u64
+    let mut i = 0u64
+    while n / scale >= 1024 && i + 1 < list.len(units) {
+        scale *= 1024
+        i += 1
+    }
+    let mut whole = n / scale
+    let fraction = ((n % scale) * 10 + scale - 1) / scale
+    if whole < 10 && whole * 10 + fraction < 100 {
+        return "\(whole+fraction/10).\(fraction%10)\(units[i])"
+    }
+    if fraction > 0 {
+        whole += 1
+    }
+    if whole == 1024 && i + 1 < list.len(units) {
+        return "1.0\(units[i+1])"
+    }
+    "\(whole)\(units[i])"
+}
+
+fn child(base: String, name: String) -> String {
+    if base == "" {
+        string.from(name)
+    } else if string.ends_with(base, "/") {
+        "\(base)\(name)"
+    } else {
+        "\(base)/\(name)"
+    }
+}
+
+fn resolve(root: Dir, label: String) -> Result[String, String] waits {
+    let mut parts: List[String] = list.new()
+    if !string.starts_with(label, "/") {
+        let cwd = std.dir.cwd_relative(root) ?=> |_| "cannot locate working directory"
+        for component in cwd {
+            let Some(name) = std.dir.path_text(component) else {
+                return Error("non-UTF-8 directory")
+            }
+            list.push(mut parts, string.from(name))
+        }
+    }
+    let mut at = 0u64
+    while let Some((part, next)) = string.next_split(label, at, "/") {
+        if part == ".." {
+            if list.is_empty(parts) {
+                return Error("path escapes directory grant")
+            }
+            let _ = list.pop(mut parts)
+        } else if part != "." && part != "" {
+            list.push(mut parts, string.from(part))
+        }
+        at = next
+    }
+    let mut path = string.new()
+    for part in parts {
+        std.path.join(mut path, part) ?=> |_| "invalid path"
+    }
+    Ok(take path)
+}
