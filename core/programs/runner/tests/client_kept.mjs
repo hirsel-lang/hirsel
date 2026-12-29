@@ -874,7 +874,7 @@ export const stubs = [
           await new Promise((resolve, reject) => {
             const timer = setTimeout(() => reject(new Error('App view did not settle')), 10000);
             const done = () => { clearTimeout(timer); setTimeout(resolve, offline ? 300 : 50); };
-            pinV.feed.watch(s => s.rows('items').map(rows => [...rows[0]]), undefined, row => {
+            pinV.feed.watch(s => s.rows('items').map(rows => [...rows[0].value]), undefined, row => {
               if (row.tag === 'Ready') {
                 seen.push({freshness: row.observation.basis.freshness, value: row.observation.value});
                 if (!offline && row.observation.basis.freshness === 'live') done();
