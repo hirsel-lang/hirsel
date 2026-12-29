@@ -1,0 +1,359 @@
+// Dave Plummer's Primes Drag Race — pure Hirsel faithful `algorithm=base` runner.
+//
+// Modes:
+//   Drag Race timed mode (default: 5 seconds, limit 1,000,000):
+//     primes --bits 1|8 [--threads N] [--seconds S] [--limit L] [--label NAME]
+//     primes --all [--threads N] [--seconds S] [--limit L]
+//   Deterministic fixed-pass mode:
+//     primes --bits 1|8 --passes N [--threads N] [--limit L] [--json]
+//   Self-check mode:
+//     primes check
+
+const WORKER_BUDGET: u64 = 16777216u64
+
+type WorkerStats: cross {
+    passes: u64,
+    sample_acc: u64,
+}
+
+fn toggle_perf(d: Dir, fifo: Option[(String, String)], command: String) -> Result[(), String] waits {
+    let Some((ctl_path, ack_path)) = fifo else {
+        return Ok(())
+    }
+    let mut ctl = std.file.open(d, ctl_path, Write) ?=> |_| "cannot open perf.ctl"
+    std.file.write_all(mut ctl, string.as_bytes(command)) ?=> |_| "cannot write perf.ctl"
+    std.file.close(take ctl) ?=> |_| "cannot close perf.ctl"
+    let mut ack = std.file.open(d, ack_path, Read) ?=> |_| "cannot open perf.ack"
+    let mut got: Bytes = list.with_capacity(5)
+    while list.len(got) < 5 limit 5 {
+        let n = std.file.read_into(mut ack, mut got) ?=> |_| "cannot read perf.ack"
+        if n == 0u64 {
+            return Error("perf.ack closed")
+        }
+    }
+    std.file.close(take ack) ?=> |_| "cannot close perf.ack"
+    if got != b"ack\n\x00" {
+        return Error("perf did not acknowledge")
+    }
+    Ok(())
+}
+
+fn format_seconds(ns: u64) -> String {
+    let whole = ns / 1000000000u64
+    let micros = (ns % 1000000000u64) / 1000u64
+    let d5 = (micros / 100000u64) % 10u64
+    let d4 = (micros / 10000u64) % 10u64
+    let d3 = (micros / 1000u64) % 10u64
+    let d2 = (micros / 100u64) % 10u64
+    let d1 = (micros / 10u64) % 10u64
+    let d0 = micros % 10u64
+    "\(whole).\(d5)\(d4)\(d3)\(d2)\(d1)\(d0)"
+}
+
+fn hex_u64(v: u64) -> String {
+    let mut out: Bytes = list.with_capacity(16)
+    for shift in [
+        60u64, 56u64, 52u64, 48u64, 44u64, 40u64, 36u64, 32u64,
+        28u64, 24u64, 20u64, 16u64, 12u64, 8u64, 4u64, 0u64,
+    ] {
+        let nib: u8 = int.truncate((v >> shift) & 15u64)
+        list.push(
+            mut out,
+            if nib < 10u8 { b'0' + nib } else { b'a' + (nib - 10u8) },
+        )
+    }
+    result.unwrap(string.from_utf8(take out))
+}
+
+fn digest_mix(primes: u64, prime_sum: u64, sample_acc: u64) -> u64 noalloc {
+    let mut h = 0xcbf29ce484222325u64
+    h = int.wrapping_mul(h ^ primes, 0x100000001b3u64)
+    h = int.wrapping_mul(h ^ prime_sum, 0x100000001b3u64)
+    h = int.wrapping_mul(h ^ sample_acc, 0x100000001b3u64)
+    h
+}
+
+fn timed_worker(bits: u64, limit: u64, deadline_ns: u64, clock: Clock) -> WorkerStats {
+    let mut passes = 0u64
+    let mut acc = 0u64
+    if bits == 1u64 {
+        while host.mono_ns(clock) < deadline_ns {
+            let mut s = sieve.new_bit_sieve(limit)
+            sieve.run_bit_sieve(mut s)
+            acc = int.wrapping_add(acc, sieve.bit_sample(s))
+            passes += 1u64
+        }
+    } else {
+        while host.mono_ns(clock) < deadline_ns {
+            let mut s = sieve.new_byte_sieve(limit)
+            sieve.run_byte_sieve(mut s)
+            acc = int.wrapping_add(acc, sieve.byte_sample(s))
+            passes += 1u64
+        }
+    }
+    WorkerStats(passes: passes, sample_acc: acc)
+}
+
+fn fixed_worker(bits: u64, limit: u64, count: u64) -> WorkerStats {
+    let mut acc = 0u64
+    if bits == 1u64 {
+        for _ in 0u64 .. count {
+            let mut s = sieve.new_bit_sieve(limit)
+            sieve.run_bit_sieve(mut s)
+            acc = int.wrapping_add(acc, sieve.bit_sample(s))
+        }
+    } else {
+        for _ in 0u64 .. count {
+            let mut s = sieve.new_byte_sieve(limit)
+            sieve.run_byte_sieve(mut s)
+            acc = int.wrapping_add(acc, sieve.byte_sample(s))
+        }
+    }
+    WorkerStats(passes: count, sample_acc: acc)
+}
+
+fn verify_sieve(bits: u64, limit: u64) -> Result[(u64, u64), String] {
+    let (primes, prime_sum) = if bits == 1u64 {
+        let mut s = sieve.new_bit_sieve(limit)
+        sieve.run_bit_sieve(mut s)
+        (sieve.count_bit_primes(s), sieve.sum_bit_primes(s))
+    } else {
+        let mut s = sieve.new_byte_sieve(limit)
+        sieve.run_byte_sieve(mut s)
+        (sieve.count_byte_primes(s), sieve.sum_byte_primes(s))
+    }
+    if let Some(expected) = sieve.expected_primes(limit) {
+        if primes != expected {
+            return Error("prime count mismatch for limit \(limit): got \(primes), expected \(expected)")
+        }
+    }
+    Ok((primes, prime_sum))
+}
+
+fn run_timed(
+    bits: u64,
+    threads: u64,
+    seconds: u64,
+    limit: u64,
+    label: String,
+    tasks: Tasks,
+    clock: Clock,
+    out: Stdout,
+) -> Result[(), String] waits {
+    let start_ns = host.mono_ns(clock)
+    let deadline_ns = start_ns + seconds * 1000000000u64
+    let mut total_passes = 0u64
+    let mut total_acc = 0u64
+    if threads <= 1u64 {
+        let st = timed_worker(bits, limit, deadline_ns, clock)
+        total_passes = st.passes
+        total_acc = st.sample_acc
+    } else {
+        let mut pending = result.unwrap(task.set::[WorkerStats](threads))
+        for _ in 0u64 .. threads {
+            let w = task.spawn_unit(
+                tasks,
+                bytes WORKER_BUDGET,
+                bits,
+                limit,
+                deadline_ns,
+                clock,
+                timed_worker,
+            )
+            let _ = task.add(mut pending, take w)
+        }
+        for _ in 0u64 .. threads {
+            let Done(_, Ok(st)) = task.next(mut pending, Never) else {
+                return Error("worker task failed")
+            }
+            total_passes += st.passes
+            total_acc = int.wrapping_add(total_acc, st.sample_acc)
+        }
+    }
+    let elapsed_ns = host.mono_ns(clock) - start_ns
+    let (primes, _) = verify_sieve(bits, limit)?
+    if total_passes == 0u64 || (limit >= 10u64 && total_acc == 0u64) {
+        return Error("no valid passes recorded (primes=\(primes))")
+    }
+    let dur = format_seconds(elapsed_ns)
+    stdout.write(
+        out,
+        "\(label);\(total_passes);\(dur);\(threads);algorithm=base,faithful=yes,bits=\(bits)\n",
+    )
+        ?=> |_| "stdout write failed"
+    Ok(())
+}
+
+fn run_fixed(
+    bits: u64,
+    threads: u64,
+    passes: u64,
+    limit: u64,
+    as_json: bool,
+    tasks: Tasks,
+    clock: Clock,
+    d: Dir,
+    out: Stdout,
+    perf_fifo: Option[(String, String)],
+) -> Result[(), String] waits {
+    let start_ns = host.mono_ns(clock)
+    toggle_perf(d, perf_fifo, "enable\n")?
+    let mut total_passes = 0u64
+    let mut total_acc = 0u64
+    if threads <= 1u64 {
+        let st = fixed_worker(bits, limit, passes)
+        total_passes = st.passes
+        total_acc = st.sample_acc
+    } else {
+        let base = passes / threads
+        let rem = passes % threads
+        let mut pending = result.unwrap(task.set::[WorkerStats](threads))
+        for i in 0u64 .. threads {
+            let chunk = base + if i < rem { 1u64 } else { 0u64 }
+            let w = task.spawn_unit(
+                tasks,
+                bytes WORKER_BUDGET,
+                bits,
+                limit,
+                chunk,
+                fixed_worker,
+            )
+            let _ = task.add(mut pending, take w)
+        }
+        for _ in 0u64 .. threads {
+            let Done(_, Ok(st)) = task.next(mut pending, Never) else {
+                return Error("worker task failed")
+            }
+            total_passes += st.passes
+            total_acc = int.wrapping_add(total_acc, st.sample_acc)
+        }
+    }
+    toggle_perf(d, perf_fifo, "disable\n")?
+    let elapsed_ns = host.mono_ns(clock) - start_ns
+    let (primes, prime_sum) = verify_sieve(bits, limit)?
+    let digest = hex_u64(digest_mix(primes, prime_sum, total_acc))
+    if as_json {
+        stdout.write(
+            out,
+            "{\"mode\":\"bits\(bits)\",\"bits\":\(bits),\"threads\":\(threads),\"limit\":\(limit),\"passes\":\(total_passes),\"primes\":\(primes),\"prime_sum\":\(prime_sum),\"digest\":\"\(digest)\",\"kernel_ns\":\(elapsed_ns)}\n",
+        )
+            ?=> |_| "stdout write failed"
+    } else {
+        let dur = format_seconds(elapsed_ns)
+        stdout.write(
+            out,
+            "hirsel_bits\(bits);\(total_passes);\(dur);\(threads);algorithm=base,faithful=yes,bits=\(bits) primes=\(primes) prime_sum=\(prime_sum) digest=\(digest)\n",
+        )
+            ?=> |_| "stdout write failed"
+    }
+    Ok(())
+}
+
+fn arg_str(argv: Args, idx: u64) -> String {
+    match args.get(argv, idx) {
+        Some(s) => clone(s),
+        None => "",
+    }
+}
+
+fn parse_u64_arg(argv: Args, idx: u64, flag: String) -> Result[u64, String] {
+    let Some(s) = args.get(argv, idx) else {
+        return Error("missing value for \(flag)")
+    }
+    let n: u64 = int.parse(s) ?=> |_| "invalid integer for \(flag): \(s)"
+    Ok(n)
+}
+
+pub fn main(argv: Args, tasks: Tasks, clock: Clock, d: Dir, out: Stdout) -> Result[(), String] waits {
+    let argc = args.len(argv)
+    if argc > 0u64 && arg_str(argv, 0u64) == "check" {
+        for bits in [1u64, 8u64] {
+            let (primes, prime_sum) = verify_sieve(bits, sieve.DEFAULT_LIMIT)?
+            let acc = if bits == 1u64 {
+                sieve.run_bit_pass(sieve.DEFAULT_LIMIT)
+            } else {
+                sieve.run_byte_pass(sieve.DEFAULT_LIMIT)
+            }
+            let d = hex_u64(digest_mix(primes, prime_sum, acc))
+            stdout.write(out, "bits\(bits) \(primes) \(prime_sum) \(d)\n") ?=> |_| "stdout"
+        }
+        return Ok(())
+    }
+
+    let mut bits = 1u64
+    let mut threads = 1u64
+    let mut seconds = 5u64
+    let mut passes = 0u64
+    let mut limit = sieve.DEFAULT_LIMIT
+    let mut label = ""
+    let mut run_all = false
+    let mut as_json = false
+    let mut perf_fifo: Option[(String, String)] = None
+
+    let mut i = 0u64
+    while i < argc {
+        let a = arg_str(argv, i)
+        if a == "--bits" {
+            bits = parse_u64_arg(argv, i + 1u64, a)?
+            i += 2u64
+        } else if a == "--threads" || a == "-t" {
+            threads = parse_u64_arg(argv, i + 1u64, a)?
+            i += 2u64
+        } else if a == "--seconds" || a == "-s" {
+            seconds = parse_u64_arg(argv, i + 1u64, a)?
+            i += 2u64
+        } else if a == "--passes" || a == "-p" {
+            passes = parse_u64_arg(argv, i + 1u64, a)?
+            i += 2u64
+        } else if a == "--limit" || a == "-l" {
+            limit = parse_u64_arg(argv, i + 1u64, a)?
+            i += 2u64
+        } else if a == "--label" {
+            label = arg_str(argv, i + 1u64)
+            i += 2u64
+        } else if a == "--all" {
+            run_all = true
+            i += 1u64
+        } else if a == "--json" {
+            as_json = true
+            i += 1u64
+        } else if a == "--perf-fifo" {
+            perf_fifo = Some((arg_str(argv, i + 1u64), arg_str(argv, i + 2u64)))
+            i += 3u64
+        } else {
+            return Error("unknown argument: \(a)")
+        }
+    }
+
+    if bits != 1u64 && bits != 8u64 {
+        return Error("--bits must be 1 or 8")
+    }
+    if threads == 0u64 {
+        return Error("--threads must be >= 1")
+    }
+
+    if run_all {
+        run_timed(1u64, 1u64, seconds, limit, "hirsel_bits1", tasks, clock, out)?
+        run_timed(8u64, 1u64, seconds, limit, "hirsel_bits8", tasks, clock, out)?
+        if threads > 1u64 {
+            run_timed(1u64, threads, seconds, limit, "hirsel_bits1_mt", tasks, clock, out)?
+            run_timed(8u64, threads, seconds, limit, "hirsel_bits8_mt", tasks, clock, out)?
+        }
+        return Ok(())
+    }
+
+    if passes > 0u64 {
+        return run_fixed(bits, threads, passes, limit, as_json, tasks, clock, d, out, perf_fifo)
+    }
+
+    let final_label = if string.is_empty(label) {
+        if threads > 1u64 {
+            "hirsel_bits\(bits)_mt"
+        } else {
+            "hirsel_bits\(bits)"
+        }
+    } else {
+        label
+    }
+    run_timed(bits, threads, seconds, limit, final_label, tasks, clock, out)
+}

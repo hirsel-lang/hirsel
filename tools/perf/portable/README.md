@@ -273,6 +273,7 @@ Workloads outside the catalog, such as your own, stay in `results/`.
 | [`hsort-keyed-batches`](workloads/hsort-keyed-batches/README.md) | Sub-128-row field-2 keyed TSV batch sorting (`hirsel.ai/sort.sorted`, 4,096 batches × 8/32/96/127 rows, ascending and reverse) against Rust `slice::sort_unstable_by` (`x86-64-v3`) |
 | [`bdd-robdd-ite-solver`](workloads/bdd-robdd-ite-solver/README.md) | Compiler ROBDD construction, symbolic arithmetic proofs and satisfying assignments against OxiDD 0.13.0 |
 | [`bvh-sah-ray-traverse`](workloads/bvh-sah-ray-traverse/README.md) | Static SAH construction, closest and all-hit rays and AABB overlap in math3d against svenstaro/bvh 0.13.0 |
+| [`primes-drag-race`](workloads/primes-drag-race/README.md) | Faithful odd-only Sieve of Eratosthenes with packed and byte flags against C17 and Rust |
 | [`gif_lzw_frame_decode`](workloads/gif_lzw_frame_decode/README.md) | High-entropy, interlaced and animated GIFs to composited RGBA8 with `hirsel.ai/image_core` against image-gif 0.14.2, with 64 rejected streams |
 | [`voxel-greedy-mesh-chunk`](workloads/voxel-greedy-mesh-chunk/README.md) | 32×32×32 voxel greedy meshing across isolated, 26-neighbor world, terrain, noisy and transparent chunks in `hirsel.ai/voxel` against `bonsairobo/block-mesh-rs` 0.2.0 |
 | [`qoi-image-codec`](workloads/qoi-image-codec/README.md) | QOI 1.0 lossless RGBA8/RGB8 encode and decode across UI, gradient, noisy and sprite tiers in `hirsel.ai/image_core` against `phoboslab/qoi` 1.0, with 64 rejected streams |
