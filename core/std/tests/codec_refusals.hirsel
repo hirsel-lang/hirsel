@@ -213,6 +213,7 @@ fn zero_width_list_and_map() {
     // Force a non-same transcode plan over List[()] by adding an unused empty record definition.
     let writer_with_extra = unhex("03 01000000 01000000 58 00000000 00 00000000 0e 00")
     let reader_unit = result.unwrap(std.codec.resolve(list_unit, writer_with_extra))
+    assert(decode_outcome(std.codec.read_at(reader_unit, unhex("aabb 00000000"), 2)) == 2002)
     let transcode_ok = if let Ok(Ok(2000)) = (
         bound bytes 4096 {
             bound steps 10000 {
@@ -260,4 +261,136 @@ fn codec_keyword_field_names() {
     assert(actual.bytes == 7)
     assert(binary == wire)
     assert(output == b"{\"type\":\"tag\",\"bytes\":7}")
+}
+
+type BeforeCut: codec {
+    old: u8
+}
+
+type AfterCut: codec was codec_refusals_laws.BeforeCut {
+    removed old: u8
+}
+
+@test
+fn evolved_empty_elements_report_the_writer_list_start() {
+    let mut schema: Bytes = list.new()
+    result.unwrap(std.codec.schema(std.codec.of::[List[BeforeCut]](), mut schema))
+    let reader = result.unwrap(std.codec.resolve(std.codec.of::[List[AfterCut]](), schema))
+    for input in [b"ab\x00\x00\x00\x00", b"ab\x02\x00\x00\x00xy"] {
+        assert(decode_outcome(std.codec.read_at(reader, input, 2)) == 2002)
+    }
+    let mut nested: Bytes = list.new()
+    result.unwrap(std.codec.schema(std.codec.of::[(BeforeCut, List[BeforeCut])](), mut nested))
+    let pair = std.codec.of::[(AfterCut, List[AfterCut])]()
+    let shifted = result.unwrap(std.codec.resolve(pair, nested))
+    assert(decode_outcome(std.codec.read_at(shifted, b"abx\x01\x00\x00\x00y", 2)) == 2003)
+}
+
+type Limits: codec {
+    removed old: u8,
+    low: u8 = 5,
+    high: u8
+}
+
+type Checked: codec via Limits(to: limits, from: checked) {
+    value: Limits
+}
+
+fn limits(x: Checked) -> View[Limits] in x {
+    view x.value
+}
+
+fn checked(take value: Limits) -> Result[Checked, ()] {
+    if value.low > value.high {
+        return Error(())
+    }
+    Ok(Checked(value))
+}
+
+type Refused: codec via AfterCut(to: empty_wire, from: refuse) {
+    value: AfterCut
+}
+
+fn empty_wire(x: Refused) -> View[AfterCut] in x {
+    view x.value
+}
+
+fn refuse(take value: AfterCut) -> Result[Refused, ()] {
+    Error(())
+}
+
+// The writer has a via definition over a record of u8 fields in the given order.
+fn via_writer[T](c: std.codec.Codec[T], fields: List[String]) -> Bytes {
+    let s = result.unwrap(std.codec.describe(c))
+    let mut out = unhex("03 02000000")
+    result.unwrap(std.codec.put_bytes(mut out, std.codec.schema_path(s, 0)))
+    list.append(mut out, unhex("00000000 02 13 01000000"))
+    result.unwrap(std.codec.put_bytes(mut out, std.codec.schema_path(s, 1)))
+    list.append(mut out, unhex("00000000 00"))
+    std.codec.put_u32(mut out, int.narrow(list.len(fields)))
+    for field in fields {
+        list.push(mut out, 0)
+        result.unwrap(std.codec.put_string(mut out, field))
+        list.push(mut out, 3)
+    }
+    list.append(mut out, std.codec.schema_root(s))
+    take out
+}
+
+@test
+fn via_refusals_follow_the_start_of_the_writer_record() {
+    let c = std.codec.of::[Checked]()
+    let cases: List[
+        (List[String], Bytes, Bytes),
+    ] = [
+        (["high", "low"], b"ab\x02\x05", b"ab\x05\x02"),
+        (["high"], b"ab\x02", b"ab\x05"),
+        (["old", "low", "high"], b"abx\x05\x02", b"abx\x02\x05"),
+    ]
+    for (fields, bad, good) in cases {
+        let reader = result.unwrap(std.codec.resolve(c, via_writer(c, fields)))
+        assert(decode_outcome(std.codec.read_at(reader, bad, 2)) == 7002)
+        assert(result.unwrap(std.codec.read_at(reader, good, 2)).value.high == 5)
+    }
+    let many = std.codec.of::[List[Checked]]()
+    let shifted = result.unwrap(std.codec.resolve(many, via_writer(many, ["high"])))
+    assert(decode_outcome(std.codec.read_at(shifted, b"ab\x02\x00\x00\x00\x05\x02", 2)) == 7007)
+    let empty = std.codec.of::[Refused]()
+    let reader = result.unwrap(std.codec.resolve(empty, via_writer(empty, ["old"])))
+    assert(decode_outcome(std.codec.read_at(reader, b"abx", 2)) == 7002)
+}
+
+@test
+fn oversized_minimum_never_wraps_a_map_entry() {
+    let huge = std.codec.make(write, std.codec.take_string, describe, 0xffffffffffffffff)
+    let mut at = 2u64
+    let full = std.codec.take_map(b"ab\x01\x00\x00\x00x", mut at, std.codec.of_u8(), huge)
+    assert(decode_outcome(full) == 1002)
+    at = 2
+    let empty = std.codec.take_map(b"ab\x00\x00\x00\x00", mut at, std.codec.of_u8(), huge)
+    assert(map.is_empty(result.unwrap(empty)) && at == 6)
+}
+
+fn truncated_at[T](value: Result[T, std.codec.DecodeError], start: u64) -> bool {
+    if let Error(Truncated(pos)) = value {
+        pos == start
+    } else {
+        false
+    }
+}
+
+@test
+fn out_of_bounds_cursors_never_wrap() {
+    let b = b"abc"
+    for start in [4u64, 0xffffffffffffffffu64] {
+        let mut at = start
+        assert(truncated_at(std.codec.need(b, at, 0), start))
+        assert(truncated_at(std.codec.take_count(b, mut at, 0), start))
+        assert(truncated_at(std.codec.take_string(b, mut at), start))
+        assert(truncated_at(std.codec.take_bytes(b, mut at), start))
+        for op in 0u64 .. 14 {
+            assert(truncated_at(std.codec.skip_scalar(op, b, mut at), start))
+        }
+        assert(at == start)
+    }
 }

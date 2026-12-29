@@ -1287,57 +1287,59 @@ fn read_plan(
     Ok(false)
 }
 
-// A compound item being read: a List's or Map's entries, a tuple's or variant's fields,
-// a record's fields (segs: where each writer field starts in out, then the end), a Map's
-// keys so far, in the reader's layout.
-// The transcoder's output: bytes in the order it checks them (the writer's), and a list
-// of chunks of them, (lo, hi, next), linked in the reader's order. A reordered record
-// relinks its fields' chunk runs when it ends, so no byte moves twice and nesting costs
-// nothing; the reader's bytes are the chunks walked once from chunk 0.
+// Chunks link input ranges in reader order. A via starts its own range even if
+// its entire representation is removed. Inserted fields have no input bytes.
+type ChunkKind: key = Copied | ViaStart | Inserted(u64)
+
+type Chunk {
+    lo: u64,
+    hi: u64,
+    next: u64,
+    kind: ChunkKind
+}
+
 type Out {
-    raw: Bytes,
-    chunks: List[(u64, u64, u64)],
+    chunks: List[Chunk],
     last: u64
 }
 
-// raw[lo..] was just written: the last chunk grows over it, or a new chunk follows it.
-fn grow(mut o: Out, lo: u64) {
-    let last = o.last
-    let (clo, chi, next) = o.chunks[last]
-    if chi == lo {
-        let hi = list.len(o.raw)
-        let _ = list.set(mut o.chunks, last, (clo, hi, next))
-        return
-    }
-    let c = chunk(mut o, lo)
-}
-
-// A new chunk from raw[lo..] to the end of raw, linked after the last; it becomes last.
-fn chunk(mut o: Out, lo: u64) -> u64 {
+fn chunk(mut o: Out, at: u64, kind: ChunkKind) -> u64 {
     let c = list.len(o.chunks)
-    let hi = list.len(o.raw)
-    list.push(mut o.chunks, (lo, hi, SKIP))
     let prev = o.last
-    link(mut o, prev, c)
+    list.push(mut o.chunks, Chunk(lo: at, hi: at, next: SKIP, kind))
+    o.chunks[prev].next = c
     o.last = c
     c
 }
 
-fn link(mut o: Out, from: u64, to: u64) noalloc {
-    let (lo, hi, _) = o.chunks[from]
-    let _ = list.set(mut o.chunks, from, (lo, hi, to))
+fn grow(mut o: Out, lo: u64, hi: u64) {
+    let last = o.last
+    if o.chunks[last].hi != lo || o.chunks[last].kind != Copied {
+        let _ = chunk(mut o, lo, Copied)
+    }
+    let end = o.last
+    o.chunks[end].hi = hi
 }
 
-// The reader's bytes of the run of chunks from `first` through `last`, appended to out.
-fn run_bytes(o: Out, first: u64, last: u64, mut out: Bytes) {
+fn run_bytes(
+    o: Out,
+    first: u64,
+    last: u64,
+    b: Bytes,
+    defaults: List[SchemaDefault],
+    mut out: Bytes,
+) {
     let mut c = first
     loop {
-        let (lo, hi, next) = o.chunks[c]
-        list.append(mut out, list.slice(o.raw, lo, hi))
+        let part = o.chunks[c]
+        match part.kind {
+            Inserted(d) => list.append(mut out, defaults[d].value),
+            Copied | ViaStart => list.append(mut out, list.slice(b, part.lo, part.hi)),
+        }
         if c == last {
             return
         }
-        c = next
+        c = part.next
     }
 }
 
@@ -1365,6 +1367,7 @@ fn push_frame(mut stack: List[Frame], take f: Frame) {
 pub fn skip_scalar(code: u64, b: Bytes, mut at: u64) -> Result[(), DecodeError] noalloc {
     let start = at
     if code == 0 {
+        need(b, at, 0)?
         return Ok(())
     } else if code == 1 {
         let _ = take_bool(b, mut at)?
@@ -1399,28 +1402,12 @@ pub fn skip_scalar(code: u64, b: Bytes, mut at: u64) -> Result[(), DecodeError] 
     Ok(())
 }
 
-fn word(mut o: Out, x: u64, at: u64) -> Result[(), DecodeError] {
-    let lo = list.len(o.raw)
-    codec_sink.put_count(mut o.raw, x) ?=> |_| Invalid(at)
-    grow(mut o, lo)
-    Ok(())
-}
-
-fn tag_word(mut o: Out, x: u32) {
-    let lo = list.len(o.raw)
-    put_tag(mut o.raw, x)
-    grow(mut o, lo)
-}
-
-// Checks the writer's bytes by the plan and writes the reader's layout into o; the
-// offset where the value ends. marks: (offset in o.raw, offset in b) of each via value.
 fn transcode(
     ops: List[u64],
     defaults: List[SchemaDefault],
     b: Bytes,
     start: u64,
     mut o: Out,
-    mut marks: List[(u64, u64)],
 ) -> Result[u64, DecodeError] {
     let mut stack: List[Frame] = list.new()
     let mut at = start
@@ -1433,14 +1420,13 @@ fn transcode(
             if k >= EMPTY_NODE {
                 return Error(Invalid(at))
             } else if k == 0 {
-                let (lo, from) = (list.len(o.raw), at)
+                let from = at
                 skip_scalar(ops[next + 1], b, mut at)?
-                list.append(mut o.raw, list.slice(b, from, at))
-                grow(mut o, lo)
+                grow(mut o, from, at)
             } else if k == 1 || k == 2 {
                 let list_at = at
                 let n: u64 = int.widen(take_u32(b, mut at)?)
-                word(mut o, n, at)?
+                grow(mut o, list_at, at)
                 if n > 0 {
                     push_frame(
                         mut stack,
@@ -1475,7 +1461,7 @@ fn transcode(
                     }
                     starting = true
                 }
-                tag_word(mut o, small)
+                grow(mut o, tag_at, at)
             } else if k == 5 {
                 if ops[next + 1] > 0 {
                     push_frame(mut stack, frame(5, next + 2, ops[next + 1], 0))
@@ -1498,12 +1484,12 @@ fn transcode(
                 if ops[v] == 1 {
                     return Error(Schema(ops[v + 1]))
                 }
-                tag_word(mut o, small)
+                grow(mut o, tag_at, at)
                 if ops[v + 1] > 0 {
                     push_frame(mut stack, frame(5, v + 2, ops[v + 1], 0))
                 }
             } else {
-                list.push(mut marks, (list.len(o.raw), at))
+                let _ = chunk(mut o, at, ViaStart)
                 next = ops[next + 1]
                 starting = true
             }
@@ -1530,7 +1516,7 @@ fn transcode(
             if f.keyed {
                 // The key's reader bytes, from its first chunk to the last.
                 let mut key: Bytes = list.new()
-                run_bytes(o, f.before, o.last, mut key)
+                run_bytes(o, f.before, o.last, b, defaults, mut key)
                 map.insert(mut f.keys, take key, ())
                 if map.len(f.keys) != f.i {
                     return Error(Duplicate(f.key_at))
@@ -1543,8 +1529,7 @@ fn transcode(
                 f.i += 1
                 f.keyed = true
                 f.key_at = at
-                let here = list.len(o.raw)
-                f.before = chunk(mut o, here)
+                f.before = chunk(mut o, at, Copied)
                 next = ops[f.node + 1]
                 starting = true
                 push_frame(mut stack, take f)
@@ -1569,15 +1554,14 @@ fn transcode(
                 list.push(mut f.runs, o.last)
             }
             if f.i < f.n {
-                let here = list.len(o.raw)
-                let first = chunk(mut o, here)
+                let first = chunk(mut o, at, Copied)
                 list.push(mut f.runs, first)
                 next = ops[f.node + 4 + 2 * f.i]
                 f.i += 1
                 starting = true
                 push_frame(mut stack, take f)
             } else {
-                relink(ops, f.node, f.before, f.runs, defaults, mut o)
+                relink(ops, f.node, f.before, f.runs, at, mut o)
             }
         }
     }
@@ -1585,14 +1569,7 @@ fn transcode(
 
 // The record's runs in the reader's order after `before`, each reader field the writer's
 // run or a default's new chunk; a removed field's run is left out.
-fn relink(
-    ops: List[u64],
-    node: u64,
-    before: u64,
-    runs: List[u64],
-    defaults: List[SchemaDefault],
-    mut o: Out,
-) {
+fn relink(ops: List[u64], node: u64, before: u64, runs: List[u64], at: u64, mut o: Out) {
     let wn = ops[node + 2]
     let rn = ops[node + 3 + 2 * wn]
     o.last = before
@@ -1600,33 +1577,53 @@ fn relink(
     while q < rn {
         let from_slot = ops[node + 4 + 2 * wn + q]
         if from_slot >= DEFAULT {
-            let lo = list.len(o.raw)
-            list.append(mut o.raw, defaults[from_slot - DEFAULT].value)
-            let _ = chunk(mut o, lo)
+            let _ = chunk(mut o, at, Inserted(from_slot - DEFAULT))
         } else {
             let prev = o.last
-            link(mut o, prev, runs[2 * from_slot])
+            o.chunks[prev].next = runs[2 * from_slot]
             o.last = runs[2 * from_slot + 1]
         }
         q += 1
     }
     let end = o.last
-    link(mut o, end, SKIP)
+    o.chunks[end].next = SKIP
 }
 
-// The offset in o.raw of the reader's byte i, walking the chunks; SKIP past the end.
-fn raw_at(o: Out, i: u64) -> u64 noalloc {
+// Translate the decoder's position after relinking. ViaStart marks a boundary
+// before the wrapped fields, independent of which field is read first.
+fn input_at(
+    o: Out,
+    defaults: List[SchemaDefault],
+    i: u64,
+    end: u64,
+    via_value: bool,
+) -> u64 noalloc {
     let mut c: u64 = 0
     let mut pos: u64 = 0
     while c != SKIP {
-        let (lo, hi, next) = o.chunks[c]
-        if i < pos + (hi - lo) {
-            return lo + (i - pos)
+        let part = o.chunks[c]
+        match part.kind {
+            ViaStart => {
+                if via_value && pos == i {
+                    return part.lo
+                }
+            },
+            Inserted(d) => {
+                pos += list.len(defaults[d].value)
+                if i < pos {
+                    return part.lo
+                }
+            },
+            Copied => {
+                if i - pos < part.hi - part.lo {
+                    return part.lo + (i - pos)
+                }
+                pos += part.hi - part.lo
+            },
         }
-        pos += hi - lo
-        c = next
+        c = part.next
     }
-    SKIP
+    end
 }
 
 /// Decodes all of b, written under the schema r was resolved against, as decode does;
@@ -1644,34 +1641,21 @@ pub fn read_at[T](r: Reader[T], b: Bytes, start: u64) -> Result[T, DecodeError] 
     if start > list.len(b) {
         return Error(Truncated(list.len(b)))
     }
-    let mut o = Out(raw: list.new(), chunks: list.new(), last: 0)
-    let mut marks: List[(u64, u64)] = list.new()
+    let mut o = Out(chunks: list.new(), last: 0)
     let mut out: Bytes = list.new()
-    list.push(mut o.chunks, (0, 0, SKIP))
-    let end = transcode(r.ops, r.defaults, b, start, mut o, mut marks)?
+    list.push(mut o.chunks, Chunk(lo: start, hi: start, next: SKIP, kind: Copied))
+    let end = transcode(r.ops, r.defaults, b, start, mut o)?
     if end != list.len(b) {
         return Error(Trailing(end))
     }
-    run_bytes(o, 0, o.last, mut out)
+    run_bytes(o, 0, o.last, b, r.defaults, mut out)
     let mut at: u64 = 0
     match (code.callable(r.c.decoder))(out, mut at) {
         Ok(x) => Ok(take x),
         Error(e) => match e {
-            Value(i) => {
-                let raw = raw_at(o, i)
-                for (mo, w) in marks {
-                    if mo == raw {
-                        return Error(Value(w))
-                    }
-                }
-                Error(Value(i))
-            },
-            Truncated(..)
-                | Invalid(..)
-                | Utf8(..)
-                | Duplicate(..)
-                | Trailing(..)
-                | Schema(..) => Error(e),
+            Value(i) => Error(Value(input_at(o, r.defaults, i, end, true))),
+            Invalid(i) => Error(Invalid(input_at(o, r.defaults, i, end, false))),
+            Truncated(..) | Utf8(..) | Duplicate(..) | Trailing(..) | Schema(..) => Error(e),
         },
     }
 }
