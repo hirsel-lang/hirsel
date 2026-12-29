@@ -1465,45 +1465,35 @@ fn float_to_u64(mut a: Asm, wide: bool) -> Result[(), EncodeFault] {
     Ok(())
 }
 
-fn u64_float_bounds(p: machine.Plan, at: At) -> bool {
-    let ops = p.blocks[at.block].ops
-    let mut low = false
-    let mut high = false
-    let mut j = at.op
-    while j > 0 && (!low || !high) {
+fn fixed_float_target(ops: List[machine.Op], k: u64, op: machine.WideOp) -> Option[ir.Int] {
+    let mut low: Option[u64] = None
+    let mut high: Option[u64] = None
+    let mut j = k
+    while j > 0 {
         j -= 1
-        let o = ops[j]
-        let (_, written) = reg_effect(p, ops, j)
-        if written & reg_bit(machine.RAX) != 0 {
-            if low {
-                return false
-            }
-            let machine.Imm(dst: d, bits: 0) = o else {
-                return false
-            }
-            if d != machine.RAX {
-                return false
-            }
-            low = true
+        if silent(ops[j]) {
+            continue
         }
-        if written & reg_bit(machine.R10) != 0 {
-            if high {
-                return false
+        if let machine.Imm(dst: d, bits: n) = ops[j] {
+            if d == machine.RAX && low == None {
+                low = Some(n)
+            } else if d == machine.R10 && high == None {
+                high = Some(n)
             }
-            let machine.Imm(dst: d, bits: 0x43F0000000000000) = o else {
-                return false
+            if let (Some(lo), Some(hi)) = (low, high) {
+                return conversion_target(op, lo, hi)
             }
-            if d != machine.R10 {
-                return false
+        } else if let machine.Move(dst: machine.Reg(d), ..) = ops[j] {
+            if d == machine.RAX && low == None || d == machine.R10 && high == None {
+                return None
             }
-            high = true
+        } else {
+            return None
         }
     }
-    low && high
+    None
 }
 
-// Whether the word at `j` is a bound that only a conversion to u64 takes, which compares
-// with its own.
 pkg fn unread_bound(
     p: machine.Plan,
     mut ins: List[u64],
@@ -1512,18 +1502,19 @@ pkg fn unread_bound(
     j: u64,
 ) -> bool {
     let ops = view p.blocks[i].ops
-    let machine.Imm(dst: d, bits: bits) = ops[j] else {
+    let machine.Imm(dst: d, ..) = ops[j] else {
         return false
     }
-    if !(d == machine.RAX && bits == 0 || d == machine.R10 && bits == 0x43F0000000000000) {
+    if d != machine.RAX && d != machine.R10 {
         return false
     }
     for k in j + 1 .. list.len(ops) {
-        if let machine.Wide(op: machine.F32ToInt | machine.F64ToInt) = ops[k] {
-            if !u64_float_bounds(p, At(block: i, op: k)) {
+        if let machine.Wide(op: w) = ops[k] {
+            if (w != machine.F32ToInt && w != machine.F64ToInt)
+                || fixed_float_target(ops, k, w) == None {
                 return false
             }
-            return dead_word(p, mut ins, mut scratch, i, k + 1, d)
+            return d == machine.RAX || dead_word(p, mut ins, mut scratch, i, k + 1, d)
         }
         if silent(ops[k]) {
             continue
@@ -1647,6 +1638,23 @@ fn float_to_int(mut a: Asm, wide: bool) -> Result[(), EncodeFault] {
     land(mut a, nan)
     reg_op(mut a, 0x31, machine.RAX, machine.RAX)?
     land(mut a, range)
+    mov_imm(mut a, false, machine.RDX, 1)?
+    land(mut a, success)
+    Ok(())
+}
+
+// CVTTSS2SI returns INT64_MIN for invalid conversions. That sentinel fails every
+// narrow extension, so only the failure path needs to distinguish NaN from range.
+fn float_to_narrow(mut a: Asm, at: At, ty: ir.Int) -> Result[(), EncodeFault] {
+    xmm_move(mut a, 0x6E, false, 0, machine.RDX)?
+    insn(mut a, b"\xf3\x48\x0f\x2c\xc0")?
+    let width: u8 = ir.narrow(direct.width_of(ty) / 8)
+    extend_op(mut a, at, machine.RDX, machine.RAX, width, direct.signed(ty))?
+    reg_op(mut a, 0x29, machine.RAX, machine.RDX)?
+    let success = skip(mut a, 0x74)?
+    insn(mut a, b"\x31\xc0")?
+    ucomis(mut a, false, 0, 0)?
+    insn(mut a, b"\x0f\x9b\xc0")?
     mov_imm(mut a, false, machine.RDX, 1)?
     land(mut a, success)
     Ok(())
@@ -3701,8 +3709,11 @@ fn op(mut a: Asm, p: machine.Plan, at: At, o: machine.Op) -> Result[(), EncodeFa
                 machine.UDiv | machine.UDiv32 | machine.UDivWide => 6,
                 machine.SDiv | machine.SDiv32 => 7,
                 machine.F32ToInt | machine.F64ToInt => {
-                    if u64_float_bounds(p, at) {
-                        return float_to_u64(mut a, w == machine.F64ToInt)
+                    if let Some(ty) = fixed_float_target(p.blocks[at.block].ops, at.op, w) {
+                        if ty == ir.U64 {
+                            return float_to_u64(mut a, w == machine.F64ToInt)
+                        }
+                        return float_to_narrow(mut a, at, ty)
                     }
                     return float_to_int(mut a, w == machine.F64ToInt)
                 }
