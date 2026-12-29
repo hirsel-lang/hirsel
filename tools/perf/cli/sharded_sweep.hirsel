@@ -583,6 +583,7 @@ const RECHECK_NS: u64 = 20000000000
 
 type JoinRequest: send {
     probe: ProbeRequest,
+    drain: bool,
     cpu: mine.shard.Fingerprint,
     archive: String,
     payload: String,
@@ -628,7 +629,7 @@ fn join_host(take env: RuntimeEnv, take req: JoinRequest) -> ShardEvent waits {
     let Ok(reserved) = reserved_now(env) else {
         return HostDeferred(clone(box), "reservation check failed", false)
     }
-    if !mine.shard.admits(req.cpu, probe, reserved) {
+    if !mine.shard.can_prepare(req.cpu, probe, reserved, req.drain) {
         if m.cpu != req.cpu {
             return HostDeferred(clone(box), "CPU class or kit differs", true)
         }
@@ -725,6 +726,10 @@ fn run_rows(
             list.push(mut candidates, clone(box))
         }
     }
+    let mut drain_only: List[String] = []
+    // A foreign lease can last thirty minutes. At startup give it a chance to
+    // expire without holding any worker ourselves. The tail stays bounded.
+    let startup_until = core.host.mono_ns(env.c) + 1800000000000u64
     let mut stalled = 0u64
     while !list.is_empty(waiting) || !list.is_empty(running) || !list.is_empty(joining) {
         let reserved = reserved_now(env) ?=> |why| Unavailable(clone(why))
@@ -736,6 +741,7 @@ fn run_rows(
         for box in reserved {
             if !list.contains(occupied, box) {
                 drop_host(mut ready, box)
+                drop_host(mut drain_only, box)
             }
         }
         if !list.is_empty(waiting) {
@@ -743,7 +749,15 @@ fn run_rows(
                 if list.len(ready) + list.len(joining) >= 3 {
                     break
                 }
+                let mut drain = false
+                for item in waiting {
+                    if item.job.needs_idle_box && !list.contains(item.attempted, box) {
+                        drain = true
+                        break
+                    }
+                }
                 let req = JoinRequest(
+                    drain: drain,
                     probe: ProbeRequest(
                         box: clone(box),
                         inputs: clone(wanted),
@@ -777,12 +791,17 @@ fn run_rows(
             list.push(mut next.attempted, clone(box))
             let w = work_case(plan, next.job.workload_id)?
             let m = option.unwrap(map.get(machines, box))
-            let chosen = mine.pcore.idle_core(m.topo, m.busy) ?=> |why| Unavailable(clone(why))
+            let selection = if w.needs_idle_box {
+                mine.pcore.select_pcore(m.topo, m.busy)
+            } else {
+                mine.pcore.idle_core(m.topo, m.busy)
+            }
+            let chosen = selection ?=> |why| Unavailable(clone(why))
             let budget = row_budget(w, plan.selected_workloads)
             let now = core.host.mono_ns(env.c)
             let mut available: List[String] = []
             for name in ready {
-                if !list.contains(reserved, name) {
+                if !list.contains(reserved, name) && !list.contains(drain_only, name) {
                     list.push(mut available, clone(name))
                 }
             }
@@ -829,7 +848,24 @@ fn run_rows(
                 task.spawn(env.tasks, bytes 134217728, clone(env), take j, run_shard_row),
             )
         }
+        // A drain candidate that lost the last slot must qualify afresh before
+        // taking an ordinary row. Keep its staged payload for the next probe.
+        for box in clone(drain_only) {
+            let mut active = false
+            for job in running {
+                active = active || job.host == box
+            }
+            if !active {
+                drop_host(mut ready, box)
+                drop_host(mut drain_only, box)
+                map.put(mut after, clone(box), tick + RECHECK_NS)
+            }
+        }
         if list.is_empty(running) && list.is_empty(joining) {
+            if list.is_empty(costs) && list.len(reserved) >= 2 && tick < startup_until {
+                std.clock.sleep_ns(env.c, RECHECK_NS)
+                continue
+            }
             // No in-flight work to wake us. Bound the last wait for an unavailable
             // peer, a whole-box lease or an idle core, even on a single-box sweep.
             if stalled < 3 && (list.len(ready) < list.len(candidates) || list.len(reserved) >= 2) {
@@ -879,9 +915,13 @@ fn run_rows(
                 if !list.contains(prepared, box) {
                     list.push(mut prepared, clone(box))
                 }
+                let quiet = idle_machine(m)
+                if !quiet {
+                    list.push(mut drain_only, clone(box))
+                }
                 let mut ids: List[String] = []
                 for w in plan.selected_workloads {
-                    if has_tools(m.inputs, w) {
+                    if (quiet || w.needs_idle_box) && has_tools(m.inputs, w) {
                         list.push(mut ids, clone(w.id))
                     }
                 }
@@ -906,6 +946,10 @@ fn run_rows(
                 let wall = std.map.get_or(elapsed, j.id, 0u64) + run.cost.worker_ns
                 map.put(mut elapsed, clone(j.id), wall)
                 let mut cost = clone(run.cost)
+                if list.contains(drain_only, j.box) {
+                    drop_host(mut drain_only, j.box)
+                    drop_host(mut ready, j.box)
+                }
                 if run.elsewhere {
                     drop_host(mut ready, j.box)
                     map.put(mut after, clone(j.box), done + RECHECK_NS)

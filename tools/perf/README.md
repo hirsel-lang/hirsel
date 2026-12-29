@@ -177,13 +177,16 @@ The miner rebuilds the index, scores and snapshots from the entire selection.
 The shared queue orders rows by previous execution cost or the portfolio estimate,
 longest first. A free host takes the longest row it can run, even if the plan assigned
 that row elsewhere. A blocked or failed attempt can move to an untried compatible
-host. Fleet deployment requires an open companion. A sweep with no work in flight
-waits up to three more probe intervals for capacity before reporting missing work.
+host. Fleet deployment requires an open companion. At startup, when both lease
+slots are held elsewhere, the miner can wait up to one lease period for a slot
+without reserving a worker. At the tail it waits up to three more probe intervals.
 A noisy result can get one fresh run. The two attempts never pool samples.
 
 A host runs one row at a time. Pinned microbenchmarks take no whole-box lease.
 Only rows marked `needs_idle_box` request a drain reservation before preparation,
-under a unique `hirsel-perf-mine:` owner. The picker allows at most two leases
+under a unique `hirsel-perf-mine:` owner. A busy host can stage such a row
+while waiting for quiet. It must pass a new probe before taking any ordinary
+row. The picker allows at most two leases
 across the pool and each lasts at most 30 minutes. The miner releases its lease
 when the row finishes or the process stops. A quiet window is required even with
 a reservation. An open host has 15 seconds to become quiet and a held one has
