@@ -1,6 +1,11 @@
 # Guest
 
-[API overview](../API.md). [Operations and contracts](../guest.hirsel).
+[API overview](../API.md). [Operations and contracts](../guest.hirsel). [Default limits](../guest-limits.hirsel).
+
+`DEFAULT_EVALUATE_STEPS` (`50000000`), `DEFAULT_EVALUATE_BYTES` (`16777216`),
+`MAX_EVALUATE_STEPS` (`1099511627775`), and `MAX_EVALUATE_BYTES` (`536870912`)
+hold the shared evaluation defaults and bounds, checked by
+`check_evaluate_steps` and `check_evaluate_bytes`.
 
 `guest.evaluate(k, guest, abi, input, step_limit, byte_limit)` runs one call of
 a guest export `fn(I) -> O` through `compiler.evaluate`
