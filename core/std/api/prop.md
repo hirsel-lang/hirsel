@@ -86,6 +86,7 @@ pub fn map[A, B](take g: Gen[A], take transform: own fn(A) -> B) -> Gen[B]
 pub fn map_shown[A, B](take g: Gen[A], take transform: own fn(A) -> B, take show_fn: own fn(B, mut String)) -> Gen[B]
 pub fn bind[A, B](take g: Gen[A], take next_gen: own fn(A) -> Gen[B]) -> Gen[B]
 pub fn filter[T](take g: Gen[T], take pred: own fn(T) -> bool) -> Gen[T]
+pub fn any[T: readable + buildable]() -> Gen[T] noalloc
 ```
 
 Each row gives a combinator's choices and the value of each choice index. Index 0
@@ -110,6 +111,7 @@ is always the simplest value.
 | `map_shown(g, f, show)` | as `map` | renders with `show` |
 | `bind(g, f)` | `g`'s choices, then `f(value)`'s choices inside span 5 | |
 | `filter(g, pred)` | up to three attempts, each inside span 6 | the first value that passes |
+| `any[T]()` | derived from `T`'s structure; see below | renders with `std.show` |
 
 Notes on the rows:
 
@@ -124,6 +126,7 @@ Notes on the rows:
   `list_of(u64_in(0, 9), 1, 3)` gives [4, 7] for tape [4, 1, 7, 0], and
   [4, 7, 2] for tape [4, 1, 7, 1, 2].
 - **`filter`.** When all three attempts fail, `filter` calls `reject`.
+- **`any[T]()`.** Builds a generator for any `readable + buildable` type using `structure.*`, covering `()`, `bool`, `char`, all signed and unsigned integer widths, `f32`, `f64`, `String`, `Bytes`, `List`, `Inline`, `Simd`, `Map`, records, tuples, sums, `Option`, `Result`, and `via` types. Unsigned integers reuse `u64_in`'s edge values, signed integers reuse `i64_in`'s zigzag and edge values, and `String`, `Bytes`, `List`, and `Map` reuse `list_of`'s per-element span and continue flag. Choice 0 is the first declared case and the smallest value. Nesting through `List` and `Map` is bounded so recursive types always terminate. If a `via` type's validator refuses a drawn representation, `any` calls `reject` (counted toward `GaveUp` when too many attempts are refused). Values print with `std.show`. `any` takes no per-field options: a test that needs custom weights, narrow ranges, or related fields keeps its own generator and may call `any` for individual parts.
 - **Span labels.** Labels below 2^32 belong to std.prop. A user generator labels its own spans at 2^32 and above.
 - **`map` rendering.** `map` renders the value it mapped from, as `map(<value>)`.
 

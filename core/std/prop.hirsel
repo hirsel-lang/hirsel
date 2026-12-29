@@ -286,6 +286,11 @@ pub fn bool_() -> Gen[bool] noalloc {
     )
 }
 
+fn draw_u64_in(mut s: Source, lo: u64, hi: u64) -> u64 {
+    let distance = hi - lo
+    lo + edge_or_inclusive(mut s, distance, [0, distance, 0, distance])
+}
+
 pub fn u64_in(lo: u64, hi: u64) -> Gen[u64] {
     assert(lo <= hi)
     let distance = hi - lo
@@ -352,6 +357,30 @@ fn zigzag_index(rank: u64, origin: u64, left: u64, right: u64) -> u64 noalloc {
             step + both
         }
     }
+}
+
+fn draw_i64_in(mut s: Source, lo: i64, hi: i64) -> i64 {
+    let first = signed_rank(lo)
+    let last = signed_rank(hi)
+    let origin = order.max(first, order.min(SIGN_BIT, last))
+    let left = origin - first
+    let right = last - origin
+    let minus_one = if first < SIGN_BIT && SIGN_BIT - 1 <= last {
+        zigzag_index(SIGN_BIT - 1, origin, left, right)
+    } else {
+        0
+    }
+    let edges: Inline[
+        u64,
+        4,
+    ] = [
+        zigzag_index(first, origin, left, right),
+        zigzag_index(last, origin, left, right),
+        0,
+        minus_one,
+    ]
+    let index = edge_or_inclusive(mut s, last - first, edges)
+    signed_value(zigzag(index, origin, left, right))
 }
 
 pub fn i64_in(lo: i64, hi: i64) -> Gen[i64] {
@@ -422,6 +451,18 @@ fn show_char(c: char, mut out: String) {
     string.push_char(mut out, '\'')
     push_escaped(mut out, c, '\'')
     string.push_char(mut out, '\'')
+}
+
+fn draw_char_in(mut s: Source, lo: char, hi: char) -> char {
+    let first = scalar_rank(lo)
+    let last = scalar_rank(hi)
+    let rank = first + below(mut s, last - first + 1)
+    let code = if rank >= 0xd800 {
+        rank + 0x800
+    } else {
+        rank
+    }
+    option.unwrap(char.from_u32(int.narrow(code)))
 }
 
 pub fn char_in(lo: char, hi: char) -> Gen[char] {
@@ -742,6 +783,18 @@ pub fn filter[T](take g: Gen[T], take pred: own fn(T) -> bool) -> Gen[T] {
     )
 }
 
+/// Builds a generator for any `readable + buildable` type from its declared shape.
+pub fn any[T: readable + buildable]() -> Gen[T] noalloc {
+    make(
+        fn(mut s: Source) -> T {
+            any_root::[T](mut s)
+        },
+        fn(value: T, mut out: String) {
+            show.push(mut out, value)
+        },
+    )
+}
+
 pub type Config {
     seed: u64,
     cases: u64,
@@ -806,7 +859,7 @@ pub type Outcome = Passed(u64) | GaveUp(u64, u64) | Falsified(Found)
 
 pub type AllOutcome = Held(u64, u64) | Truncated(u64, u64) | Unbounded(u64) | Falsified(Found)
 
-type AllTrial[T] = Trial(T, Source) | TrialTruncated | WordAt(u64)
+type AllTrial[T] = Trial(T, Source) | TrialRejected(List[Choice]) | TrialTruncated | WordAt(u64)
 
 pub opaque type Found {
     index: u64,
@@ -971,12 +1024,85 @@ fn cause_failure(causes: Causes) -> FailureInfo {
     fail("prop: empty failure causes")
 }
 
-fn generate[T](
+fn reject_abort(take reason: String) -> Never noalloc {
+    fail(take reason)
+}
+
+fn reject_stop_site() -> Site {
+    if let Ok(Error(causes)) = isolate(
+        fn() {
+            reject_abort("")
+        },
+    ) {
+        for cause in causes {
+            return cause.site
+        }
+    }
+    fail("prop: could not read reject stop site")
+}
+
+fn is_reject_abort(causes: Causes) -> bool {
+    for cause in causes {
+        if let Fail(_) = cause.kind {
+            return cause.site == reject_stop_site()
+        }
+        return false
+    }
+    false
+}
+
+fn encode_rejected_tape(tape: List[Choice]) -> String {
+    let mut data: Bytes = list.new()
+    bytebuf.append_uleb(mut data, list.len(tape))
+    for c in tape {
+        bytebuf.append_uleb(mut data, c.value)
+        bytebuf.append_uleb(mut data, c.limit)
+    }
+    let mut out = string.new()
+    base64.encode(mut out, data)
+    take out
+}
+
+fn decode_rejected_tape(text: String) -> Option[List[Choice]] {
+    let mut data: Bytes = list.new()
+    if !base64.decode(mut data, string.as_bytes(text)) {
+        return None
+    }
+    let mut reader = cursor.new(data)
+    let Ok(count) = cursor.uleb(mut reader) else {
+        return None
+    }
+    let mut tape: List[Choice] = list.with_capacity(count)
+    for _ in 0u64 .. count {
+        let Ok(value) = cursor.uleb(mut reader) else {
+            return None
+        }
+        let Ok(limit) = cursor.uleb(mut reader) else {
+            return None
+        }
+        list.push(mut tape, Choice(value, limit))
+    }
+    if cursor.remaining(reader) != 0u64 {
+        return None
+    }
+    Some(take tape)
+}
+
+fn abort_rejected(s: Source) -> Never {
+    if s.enumerating {
+        reject_abort(encode_rejected_tape(s.tape))
+    }
+    reject_abort("")
+}
+
+type GenOutcome[T] = GenOk(T, Source) | GenRejected | GenFailed
+
+fn generate_outcome[T](
     cfg: Config,
     g: Gen[T],
     index: u64,
     prefix: Option[List[u64]],
-) -> Option[(T, Source)] {
+) -> GenOutcome[T] {
     let run = isolate(
         fn() -> Result[(T, Source), OutOfTime] {
             bound steps cfg.gen_steps {
@@ -990,10 +1116,22 @@ fn generate[T](
             }
         },
     )
-    if let Ok(Ok(Ok((take value, take s)))) = take run {
-        Some((take value, take s))
-    } else {
-        None
+    match take run {
+        Ok(Ok(Ok((take value, take s)))) => GenOk(take value, take s),
+        Ok(Error(causes)) if is_reject_abort(causes) => GenRejected,
+        Ok(Ok(Ok(..) | Error(..)) | Error(..)) | Error(..) => GenFailed,
+    }
+}
+
+fn generate[T](
+    cfg: Config,
+    g: Gen[T],
+    index: u64,
+    prefix: Option[List[u64]],
+) -> Option[(T, Source)] {
+    match generate_outcome(cfg, g, index, prefix) {
+        GenOk(take value, take s) => Some((take value, take s)),
+        GenRejected | GenFailed => None,
     }
 }
 
@@ -1176,13 +1314,16 @@ fn shrink_from[T](
 
 fn replay_draw[T](cfg: Config, g: Gen[T], text: String) -> (u64, T, Source) {
     let (index, take values) = replay_values(text, cfg.max_choices)
-    let Some((take value, take s)) = generate(cfg, g, index, Some(take values)) else {
-        generation_failed(index)
+    match generate_outcome(cfg, g, index, Some(take values)) {
+        GenOk(take value, take s) => {
+            if s.overrun || s.invalid {
+                fail("prop: replay token no longer fails")
+            }
+            (index, take value, take s)
+        },
+        GenRejected => fail("prop: replay token no longer fails"),
+        GenFailed => generation_failed(index),
     }
-    if s.overrun || s.invalid {
-        fail("prop: replay token no longer fails")
-    }
-    (index, take value, take s)
 }
 
 fn replay_result[T](
@@ -1226,36 +1367,47 @@ fn search_labeled[T](
         if eligible {
             coverage_event("", COVERAGE_START)
         }
-        let Some((take value, take s)) = generate(c, g, index, empty) else {
-            generation_failed(index)
-        }
-        if s.overrun || s.invalid {
-            if eligible {
-                coverage_event("", COVERAGE_DISCARD)
-            }
-            rejected += 1
-            if rejected > c.max_rejects {
-                return GaveUp(cases, rejected)
-            }
-        } else {
-            cases += 1
-            if let Some(take info) = case_failure(c, value, law) {
+        match generate_outcome(c, g, index, empty) {
+            GenFailed => generation_failed(index),
+            GenRejected => {
                 if eligible {
                     coverage_event("", COVERAGE_DISCARD)
                 }
-                let shrink = shrink_case(
-                    c,
-                    g,
-                    law,
-                    index,
-                    counterexample(take s, take info, label),
-                    label,
-                )
-                return Falsified(shrunk_found(c, g, index, cases, take shrink))
-            }
-            if eligible {
-                coverage_event("", COVERAGE_PASS)
-            }
+                rejected += 1
+                if rejected > c.max_rejects {
+                    return GaveUp(cases, rejected)
+                }
+            },
+            GenOk(take value, take s) => {
+                if s.overrun || s.invalid {
+                    if eligible {
+                        coverage_event("", COVERAGE_DISCARD)
+                    }
+                    rejected += 1
+                    if rejected > c.max_rejects {
+                        return GaveUp(cases, rejected)
+                    }
+                } else {
+                    cases += 1
+                    if let Some(take info) = case_failure(c, value, law) {
+                        if eligible {
+                            coverage_event("", COVERAGE_DISCARD)
+                        }
+                        let shrink = shrink_case(
+                            c,
+                            g,
+                            law,
+                            index,
+                            counterexample(take s, take info, label),
+                            label,
+                        )
+                        return Falsified(shrunk_found(c, g, index, cases, take shrink))
+                    }
+                    if eligible {
+                        coverage_event("", COVERAGE_PASS)
+                    }
+                }
+            },
         }
         index += 1
     }
@@ -1302,6 +1454,12 @@ fn enumerate_trial[T](c: Config, g: Gen[T], index: u64, prefix: Option[List[u64]
                             Error(_) => TrialTruncated,
                         }
                     }
+                    if cause.site == reject_stop_site() {
+                        return match decode_rejected_tape(reason) {
+                            Some(take tape) => TrialRejected(take tape),
+                            None => TrialTruncated,
+                        }
+                    }
                 }
                 break
             }
@@ -1337,6 +1495,13 @@ pub fn all[T](c: Config, g: Gen[T], law: own fn(T) -> Result[(), String]) -> All
         match enumerate_trial(c, g, index, prefix) {
             WordAt(at) => return Unbounded(at),
             TrialTruncated => return Truncated(run, discarded),
+            TrialRejected(take tape) => {
+                discarded += 1
+                let Some(take next) = next_prefix(tape) else {
+                    return Held(run, discarded)
+                }
+                prefix = Some(take next)
+            },
             Trial(take value, take s) => {
                 if s.invalid {
                     discarded += 1
@@ -1486,8 +1651,10 @@ pub fn shrink_tasks_from[T: send, C: send + plain](
     values: List[u64],
 ) -> Found waits {
     let prefix: List[u64] = clone(values)
-    let Some((take value, take s)) = generate(cfg, g, index, Some(take prefix)) else {
-        generation_failed(index)
+    let (take value, take s) = match generate_outcome(cfg, g, index, Some(take prefix)) {
+        GenOk(take value, take s) => (take value, take s),
+        GenRejected => fail("prop: starting tape does not fail"),
+        GenFailed => generation_failed(index),
     }
     assert(consumed(s, values))
     let Some(take info) = task_failure(tasks, context, cfg, take value, index, law) else {
@@ -1526,29 +1693,39 @@ fn search_tasks_labeled[T: send, C: send + plain](
     let mut rejected: u64 = 0
     let mut index: u64 = 0
     while cases < c.cases {
-        let Some((take value, take s)) = generate(c, g, index, empty) else {
-            generation_failed(index)
-        }
-        if s.overrun || s.invalid {
-            rejected += 1
-            if rejected > c.max_rejects {
-                return GaveUp(cases, rejected)
-            }
-        } else {
-            cases += 1
-            if let Some(take info) = task_failure(tasks, context, c, take value, index, law) {
-                let shrink = shrink_tasks_case(
-                    tasks,
-                    context,
-                    c,
-                    g,
-                    law,
-                    index,
-                    counterexample(take s, take info, label),
-                    label,
-                )
-                return Falsified(shrunk_found(c, g, index, cases, take shrink))
-            }
+        match generate_outcome(c, g, index, empty) {
+            GenFailed => generation_failed(index),
+            GenRejected => {
+                rejected += 1
+                if rejected > c.max_rejects {
+                    return GaveUp(cases, rejected)
+                }
+            },
+            GenOk(take value, take s) => {
+                if s.overrun || s.invalid {
+                    rejected += 1
+                    if rejected > c.max_rejects {
+                        return GaveUp(cases, rejected)
+                    }
+                } else {
+                    cases += 1
+                    if let Some(
+                        take info,
+                    ) = task_failure(tasks, context, c, take value, index, law) {
+                        let shrink = shrink_tasks_case(
+                            tasks,
+                            context,
+                            c,
+                            g,
+                            law,
+                            index,
+                            counterexample(take s, take info, label),
+                            label,
+                        )
+                        return Falsified(shrunk_found(c, g, index, cases, take shrink))
+                    }
+                }
+            },
         }
         index += 1
     }
@@ -1705,8 +1882,10 @@ fn consumed(s: Source, values: List[u64]) -> bool noalloc {
 fn corpus_draw[T](cfg: Config, g: Gen[T], saved: Replay, bounds: String) -> (T, Source) {
     let values: List[u64] = clone(saved.values)
     let prefix = Some(take values)
-    let Some((take value, take s)) = generate(cfg, g, saved.index, prefix) else {
-        generation_failed(saved.index)
+    let (take value, take s) = match generate_outcome(cfg, g, saved.index, prefix) {
+        GenOk(take value, take s) => (take value, take s),
+        GenRejected => corpus_stale(),
+        GenFailed => generation_failed(saved.index),
     }
     if !consumed(s, saved.values) || choice_bounds(s.tape) != bounds {
         corpus_stale()
