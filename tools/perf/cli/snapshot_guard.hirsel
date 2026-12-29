@@ -362,9 +362,7 @@ fn measurement_gap(row: MineReceipt) -> String {
     if !t.insns_admitted || !model.live.positive(t.median_insn_ratio) {
         return "insns_not_admitted"
     }
-    if t.cycles_qualification != Qualified
-        || t.others_milli > MAX_OTHERS_MILLI
-        || !model.live.positive(t.median_cycle_ratio) {
+    if !clean_timing(row) || !model.live.positive(t.median_cycle_ratio) {
         return "missing_clean_window_provenance"
     }
     if p.peer_name == model.mine.BASE_KIT || model.live.unavailable(p.peer_name, "") {
@@ -434,7 +432,18 @@ fn attempt_miss(d: Dir, row: MineReceipt) -> Option[mine.digest_guard.Miss] wait
         return match product_improved(d, row) {
             Ok(true) => None,
             Ok(false) => Some(mine.digest_guard.miss(row.id, "no_gain", "not_faster_than_peer")),
-            Error(gap) => row_miss(row, gap),
+            Error(gap) => {
+                let live = read_optional_file(d, "live/\(row.id).json", PORTABLE_OUTPUT_MAX)
+                let valid = match model.live.read(live) {
+                    Ok(r) => r.qualified && r.refusal == "" && !list.is_empty(r.rows),
+                    Error(_) => false,
+                }
+                if valid {
+                    row_miss(row, gap)
+                } else {
+                    row_miss(row, "\(gap),failed_live_receipt")
+                }
+            },
         }
     }
     row_miss(row, measurement_gap(row))
@@ -505,17 +514,71 @@ pub fn read_prior_index_ids(d: Dir) -> List[String] waits {
     result.unwrap_or(model.measurement.decode(raw), [])
 }
 
-/// Loads healthy prior receipts from `d` for any workload ID in `prior_ids` not present in
-/// `current_rows`, merging them without modifying their original commit/freshness metadata.
-pub fn merge_prior_unrun_rows(d: Dir, current_rows: List[MineReceipt]) -> List[MineReceipt] waits {
-    let prior_ids = read_prior_index_ids(d)
-    if list.is_empty(prior_ids) {
-        return clone(current_rows)
+fn workload_document(raw: String) -> bool {
+    region g {
+        let Ok(doc) = std.json.parse(g, raw) else {
+            return false
+        }
+        model.live.present(doc, "id")
+            && model.live.present(doc, "recorded")
+            && model.live.present(doc, "status")
+            && model.live.present(doc, "diagnostics")
     }
+}
+
+fn unindexed_ids(d: Dir, known: List[String]) -> Result[List[String], String] waits {
+    let mut entries: List[std.dir.Entry] = []
+    std.dir.list(d, mut entries, None) ?=> |_| "cannot_list_workload_receipts"
+    let mut found: List[String] = []
+    for entry in entries {
+        let File = entry.kind else {
+            continue
+        }
+        let Some(stem) = string.strip_suffix(entry.name, ".json") else {
+            continue
+        }
+        let id = match string.strip_suffix(stem, ".result") {
+            Some(name) => string.from(name),
+            None => string.from(stem),
+        }
+        if list.contains(known, id)
+            || list.contains(found, id)
+            || string.contains(id, ".")
+            || string.starts_with(id, "whole_stack_")
+            || id == "veins" {
+            continue
+        }
+        if model.places.product(model.places.suite_of(id))
+            || workload_document(read_optional_file(d, entry.name, 67108864)) {
+            list.push(mut found, clone(id))
+        }
+    }
+    if let Ok(live) = std.dir.narrow(d, "live") {
+        let mut files: List[std.dir.Entry] = []
+        std.dir.list(live, mut files, None) ?=> |_| "cannot_list_live_receipts"
+        for file in files {
+            if let Some(id) = string.strip_suffix(file.name, ".json") {
+                if model.places.product(model.places.suite_of(id))
+                    && !list.contains(known, id)
+                    && !list.contains(found, id) {
+                    list.push(mut found, string.from(id))
+                }
+            }
+        }
+    }
+    list.sort_ordered(mut found)
+    Ok(take found)
+}
+
+/// Recover verified unrun receipts even when an interrupted sweep missed the index update.
+pub fn merge_prior_unrun_rows(d: Dir, current_rows: List[MineReceipt]) -> List[MineReceipt] waits {
+    let indexed = read_prior_index_ids(d)
     let mut ran: List[String] = list.new()
     for row in current_rows {
         list.push(mut ran, clone(row.id))
     }
+    let extra = result.unwrap_or(unindexed_ids(d, merge_index_ids(indexed, ran)), [])
+    let prior_ids = merge_index_ids(extra, indexed)
     let mut prior_rows: List[MineReceipt] = list.new()
     for id in prior_ids {
         if list.contains(ran, id) || string.trim(id) == "" {
@@ -555,13 +618,53 @@ fn staged_misses(d: Dir) -> Result[List[mine.digest_guard.Miss], Fail] waits {
     Ok(model.measurement.decode(raw) ?=> |_| Invalid("invalid staged sweep misses"))
 }
 
+fn evidence_reasons(row: MineReceipt, gap: String) -> String {
+    let mut why = split_mine(gap, ",")
+    if row.status != "paired" && row.status != "measured" {
+        list.push(mut why, "status_\(row.status)")
+    }
+    if string.trim(row.host) == "" && !list.contains(why, "missing_host") {
+        list.push(mut why, "missing_host")
+    }
+    if option.is_none(row.inputs) && option.is_none(row.candidate) {
+        list.push(mut why, "missing_kit_sha")
+    }
+    if option.is_none(row.candidate) && !list.contains(why, "missing_candidate_receipt") {
+        list.push(mut why, "missing_candidate_receipt")
+    }
+    if option.is_none(row.reference) && !list.contains(why, "missing_peer_receipt") {
+        list.push(mut why, "missing_peer_receipt")
+    }
+    if list.is_empty(row.rounds) {
+        list.push(mut why, "missing_rounds")
+    }
+    if row.profile_samples == 0 {
+        list.push(mut why, "missing_profile_samples")
+    }
+    if let Some(t) = row.timing {
+        if !t.insns_admitted && !list.contains(why, "insns_not_admitted") {
+            list.push(mut why, "insns_not_admitted")
+        }
+        if !clean_timing(row) && !list.contains(why, "missing_clean_window_provenance") {
+            list.push(mut why, "missing_clean_window_provenance")
+        }
+    }
+    let ranks = strict_rank_rows([clone(row)])
+    for reason in ranks[0].reasons {
+        if !list.contains(why, reason) {
+            list.push(mut why, clone(reason))
+        }
+    }
+    join_mine(why, ",")
+}
+
 fn row_miss(row: MineReceipt, gap: String) -> Option[mine.digest_guard.Miss] {
     if gap != "" {
         let kind = match row.status {
             "unavailable" | "unmatched" | "skipped" => "skipped",
             _ => "failed",
         }
-        return Some(mine.digest_guard.miss(row.id, kind, gap))
+        return Some(mine.digest_guard.miss(row.id, kind, evidence_reasons(row, gap)))
     }
     if let Some(t) = row.timing {
         let ratio = if string.starts_with(row.case_name, PORTABLE_CASE) {
@@ -665,6 +768,11 @@ fn coverage_ids(raw: String, kit: String, total: u64) -> Result[List[String], St
                 return Error("invalid_or_duplicate_ranking_row")
             }
             let ok = std.json.bool_field(r, "ranked") ?=> |_| "missing_ranked_flag"
+            let reasons = std.json.array_field(r, "reasons") ?=> |_| "missing_ranking_reasons"
+            if ok != (std.json.array_len(reasons) == Some(0))
+                || ok && model.places.product(model.places.suite_of(id)) {
+                return Error("inconsistent_ranking_proofs")
+            }
             if ok {
                 ranked += 1
             }
@@ -788,15 +896,30 @@ fn check_disk_rows(d: Dir, ids: List[String], mut misses: List[mine.digest_guard
             mine.digest_guard.miss("index.json", "failed", "invalid_index_json"),
         ),
     }
-    for id in all {
+    let unindexed = match unindexed_ids(d, all) {
+        Ok(extra) => clone(extra),
+        Error(why) => {
+            list.push(mut misses, mine.digest_guard.miss("index.json", "failed", why))
+            []
+        },
+    }
+    for id in merge_index_ids(unindexed, all) {
         if list.contains(rejected, id) {
             continue
         }
+        let mut why: List[String] = []
+        if list.contains(unindexed, id) {
+            list.push(mut why, "unindexed_in_index_json")
+        }
+        if !list.contains(ids, id) {
+            list.push(mut why, "missing_from_coverage")
+        }
         let gap = disk_gap(d, id)
         if gap != "" {
-            list.push(mut misses, mine.digest_guard.miss(id, "failed", gap))
-        } else if !list.contains(ids, id) {
-            list.push(mut misses, mine.digest_guard.miss(id, "skipped", "missing_from_coverage"))
+            list.push(mut why, take gap)
+        }
+        if !list.is_empty(why) {
+            list.push(mut misses, mine.digest_guard.miss(id, "skipped", join_mine(why, ",")))
         }
     }
 }
@@ -913,12 +1036,19 @@ pub fn commit_snapshot_bundle(
     if !valid_boards(bundle, detailed) {
         list.push(mut reasons, "invalid_snapshot_board")
     }
+    let attempts = list.len(misses)
+    if full_dir && (detailed || option.is_some(bundle.recurring)) {
+        check_disk_rows(d, ids, mut misses)
+    }
     if detailed {
-        if rows_healthy != rows_total {
-            list.push(mut reasons, "incomplete_consumer_or_peer_evidence")
+        let mut expected_ranked = 0u64
+        for id in ids {
+            if !model.places.product(model.places.suite_of(id)) {
+                expected_ranked += 1
+            }
         }
-        if full_dir {
-            check_disk_rows(d, ids, mut misses)
+        if rows_healthy != rows_total || next.coverage.ranked_count != expected_ranked {
+            list.push(mut reasons, "incomplete_consumer_or_peer_evidence")
         }
     } else {
         // A summary can update another summary, never a published row ledger.
@@ -929,9 +1059,10 @@ pub fn commit_snapshot_bundle(
         }
     }
     let mut rejected = false
-    for m in misses {
+    for i in 0u64 .. list.len(misses) {
+        let m = view misses[i]
         if m.miss_kind != "no_gain" {
-            rejected = true
+            rejected = rejected || i < attempts
             list.push(mut reasons, "\(m.subject): \(m.missing_evidence_reason)")
         }
     }
@@ -942,15 +1073,19 @@ pub fn commit_snapshot_bundle(
     }
     let withheld = !list.is_empty(reasons)
     if full_dir {
+        let mut new_count = attempts
         if withheld && !rejected {
+            new_count += 1
             list.push(
                 mut misses,
                 mine.digest_guard.miss("snapshot", "failed", join_mine(reasons, ", ")),
             )
         } else if !withheld && !detailed {
+            new_count += 1
             list.push(mut misses, mine.digest_guard.miss("snapshot", "skipped", "aggregate_only"))
         }
-        let (buckets, count) = recent_rejections(history, now, list.len(misses))
+        // Rechecking a retained receipt does not constitute another mining attempt.
+        let (buckets, count) = recent_rejections(history, now, new_count)
         let status = SweepStatusRecord(
             schema: "hirsel.perf.sweep_status/2",
             status: if withheld {
@@ -988,7 +1123,7 @@ pub fn commit_snapshot_bundle(
 fn snapshot_guard_rejects_each_missing_proof_and_counts_only_recent_attempts() {
     let kit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     let source = std.sha256.hex(string.as_bytes("source"))
-    let mut row = empty_receipt("sat", "bench", 100)
+    let mut row = empty_receipt("sat", "bazelbox-02", 100)
     row.case_name = "planning"
     row.status = "measured"
     row.profile_case = Some("planning")
@@ -1124,12 +1259,74 @@ fn snapshot_guard_rejects_each_missing_proof_and_counts_only_recent_attempts() {
 fn snapshot_guard_rejects_empty_truncated_duplicate_or_misattributed_ledgers() {
     let kit = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     let prefix = "{\"schema\":\"hirsel.perf.coverage/1\",\"kit_sha\":\"\(kit)\",\"ranking\":{\"ranked_count\":1,\"visible_unranked_count\":0,\"rows\":["
-    let item = "{\"id\":\"sat\",\"ranked\":true}"
+    let item = "{\"id\":\"sat\",\"ranked\":true,\"reasons\":[]}"
     let good = "\(prefix)\(item)]}}"
     assert(coverage_ids(good, kit, 1) == Ok(["sat"]))
+    let forged = "\(prefix){\"id\":\"sat\",\"ranked\":true,\"reasons\":[\"missing_peer\"]}]}}"
+    assert(result.is_err(coverage_ids(forged, kit, 1)))
     for raw in ["", "{}", "[]", clone(prefix), "\(prefix)\(item)", "\(prefix)\(item),\(item)]}}"] {
         assert(result.is_err(coverage_ids(raw, kit, 1)))
     }
     assert(result.is_err(coverage_ids(good, kit, 2)))
     assert(result.is_err(coverage_ids(good, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", 1)))
+}
+
+@test
+fn snapshot_guard_keeps_all_missing_proofs_in_one_miss_for_tiny_or_failed_receipts() -> Result[
+    (),
+    String,
+] {
+    let tiny =
+        "{\"id\":\"collab-writing\",\"host\":\"bazelbox-04\",\"case_name\":\"\",\"recorded\":1798511134,\"builder\":\"\",\"status\":\"unavailable\",\"diagnostics\":[\"revision de506201b406d9cdf4c83efb5ad59bc731839387 of the kit does not have this workload\"],\"rounds\":[],\"profile_samples\":0,\"findings\":[],\"observations\":[]}"
+    assert(workload_document(tiny))
+    assert(!workload_document("{\"project\":\"compiler\",\"status\":\"measured\"}"))
+    let mut row: MineReceipt = model.measurement.decode(tiny)?
+    for status in ["unavailable", "failed", "unmatched"] {
+        row.status = clone(status)
+        let event = option.unwrap(row_miss(row, measurement_gap(row)))
+        assert((event.miss_kind == "failed") == (status == "failed"))
+        let why = split_mine(event.missing_evidence_reason, ",")
+        for code in [
+            "status_\(status)",
+            "missing_kit_sha",
+            "missing_candidate_receipt",
+            "missing_peer_receipt",
+            "missing_rounds",
+            "missing_profile_samples",
+            "missing_checked_output",
+            "missing_negative_oracle",
+            "missing_peer",
+            "missing_consumer_impact",
+        ] {
+            assert(list.contains(why, code))
+        }
+        assert(list.len(why) == list.len(merge_index_ids(why, [])))
+    }
+    Ok(())
+}
+
+@test
+fn snapshot_guard_reports_missing_product_and_live_evidence_together(
+    root: Dir,
+) -> Result[(), String] waits {
+    let dir = std.dir.narrow(root, "tools/perf/cli") ?=> |_| "cannot open test source directory"
+    for id in [
+        "actor-churn",
+        "fleet-deploy",
+        "place-density",
+        "place-objects",
+        "place-objects-full",
+    ] {
+        let mut row = empty_receipt(id, "bazelbox-02", 1)
+        row.status = "failed"
+        let Some(miss) = attempt_miss(dir, row) else {
+            return Error("missing product evidence went unreported")
+        }
+        let reasons = split_mine(miss.missing_evidence_reason, ",")
+        assert(miss.subject == id && miss.miss_kind == "failed")
+        assert(list.contains(reasons, "missing_or_invalid_product_result"))
+        assert(list.contains(reasons, "failed_live_receipt"))
+        assert(list.contains(reasons, "missing_peer_receipt"))
+    }
+    Ok(())
 }
