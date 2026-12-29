@@ -1235,180 +1235,18 @@ fn unpack(m: source.syntax.Module, c: check.Checked, mut l: Lower, k: u64, env: 
     }
 }
 
-// The direct engine holds a sequence by one header pointer and one scalar
-// per word. A PACK-15 place uses the physical field offsets of the export.
-fn code_layouts(
-    m: source.syntax.Module,
-    c: check.Checked,
-    t: u32,
-) -> Map[u32, closed.Construction] {
-    if int.widen(t) < types.FIRST_COMPOSITE || types.element(c.tys, t) != None {
-        return map.new()
-    }
-    result.unwrap_or(closed.construction_layouts(m, c, t), map.new())
-}
-
-fn code_size(
-    m: source.syntax.Module,
-    c: check.Checked,
-    layouts: Map[u32, closed.Construction],
-    t: u32,
-) -> u64 {
-    if let Some(layout) = map.get(layouts, t) {
-        return layout.size
-    }
-    if t == types.STRING || types.element(c.tys, t) != None {
-        return 24
-    }
-    if let Some((el, count)) = types.inline_parts(c.tys, t) {
-        return count * code_size(m, c, layouts, el)
-    }
-    if result.is_ok(pack_export.scalar(t)) {
-        return scalar_width(t)
-    }
-    8 * words(m, c, t)
-}
-
-// The task engine keeps the refund beside the three ABI words.
-fn code_charge(
-    m: source.syntax.Module,
-    c: check.Checked,
-    mut l: Lower,
-    t: u32,
-    header: ir.ValueId,
-) -> Result[(), String] {
-    let item = option.unwrap_or(types.element(c.tys, t), types.U8)
-    let layout = list_layout(m, c, item)?
-    if layout.logical == 1 {
-        place_reply_charge(mut l, header)
-    } else {
-        let n = read_word(mut l, header, 2)
-        let size = constant(mut l, layout.logical)
-        let logical = wrap(mut l, ir.Mul, n, size)
-        let pad = constant(mut l, 7)
-        let mask = constant(mut l, 0xfffffffffffffff8)
-        let padded = wrap(mut l, ir.Add, logical, pad)
-        let cost = wrap(mut l, ir.BitAnd, padded, mask)
-        store_word(mut l, header, 3, cost)
-    }
-    Ok(())
-}
-
-fn code_place(
-    m: source.syntax.Module,
-    c: check.Checked,
-    mut l: Lower,
-    layouts: Map[u32, closed.Construction],
-    t: u32,
-    raw: ir.ValueId,
-    direct: ir.ValueId,
-    encode: bool,
-) -> Result[(), String] {
-    if t == types.UNIT || t == types.NEVER {
-        return Ok(())
-    }
-    if t == types.STRING || types.element(c.tys, t) != None {
-        if encode {
-            let header = read_word(mut l, direct, 0)
-            let data = read_words(mut l, header, 0, 3)
-            store_words(mut l, raw, 0, data)
-        } else {
-            let header = one(runtime0(mut l, "list_new", 1, true))
-            let data = read_words(mut l, raw, 0, 3)
-            store_words(mut l, header, 0, data)
-            code_charge(m, c, mut l, t, header)?
-            store_word(mut l, direct, 0, header)
-        }
-        return Ok(())
-    }
-    if let Some(
-        (el, count),
-    ) = types.inline_parts(c.tys, t) && int.widen(el) >= types.FIRST_COMPOSITE {
-        let size = code_size(m, c, layouts, el)
-        let step = words(m, c, el) * 8
-        let n = constant(mut l, count)
-        let (head, end, i) = loop_open(mut l, n)
-        let stride = constant(mut l, size)
-        let width = constant(mut l, step)
-        let delta = wrap(mut l, ir.Mul, i, stride)
-        let offset = wrap(mut l, ir.Mul, i, width)
-        let part = wrap(mut l, ir.Add, raw, delta)
-        let slot = wrap(mut l, ir.Add, direct, offset)
-        code_place(m, c, mut l, layouts, el, part, slot, encode)?
-        loop_close(mut l, head, end, i)
-        return Ok(())
-    }
-    let Some(layout) = map.get(layouts, t) else {
-        if result.is_ok(pack_export.scalar(t)) {
-            let _ = payload_copy(m, c, mut l, t, raw, direct, encode)
-        } else {
-            let size = code_size(m, c, layouts, t)
-            if size > 0 {
-                copy_packed(mut l, raw, direct, size, encode)
-            }
-        }
-        return Ok(())
-    }
-    let mut cursor = rc_rest(layout.tag, 0)
-    let tag = rc_skip_tag(layout.tag, mut cursor)?
-    let mut arms: List[(u32, u32)] = []
-    let mut done = check.NONE
-    if let Some(info) = tag {
-        let arm = if encode {
-            read_word(mut l, direct, 0)
-        } else {
-            let which = read_physical_tag(mut l, raw, info)?
-            store_word(mut l, direct, 0, which)
-            which
-        }
-        for i in 0u64 .. list.len(layout.offsets) {
-            ir.push(mut arms, (ir.narrow(i), block(mut l, 0)))
-        }
-        done = block(mut l, 0)
-        let invalid = block(mut l, 0)
-        switch_tag(mut l, arm, arms, invalid)
-        l.cur = Some(invalid)
-        close(mut l, ir.Unreachable)
-    }
-    for i in 0u64 .. list.len(layout.offsets) {
-        let mut word = 0u64
-        if let Some(info) = tag {
-            l.cur = Some(arms[i].1)
-            word = 1
-            if encode {
-                write_physical_tag(mut l, raw, info, i)?
-            }
-        }
-        let fields = types.payload(m, c.tys, c.field_ty, t, ir.narrow(i))
-        for j in 0u64 .. list.len(fields) {
-            let part = byte_offset(mut l, raw, layout.offsets[i][j])
-            let slot = byte_offset(mut l, direct, 8 * word)
-            code_place(m, c, mut l, layouts, fields[j], part, slot, encode)?
-            word += words(m, c, fields[j])
-        }
-        if done != check.NONE {
-            jump0(mut l, done)
-        }
-    }
-    if done != check.NONE {
-        l.cur = Some(done)
-    }
-    Ok(())
-}
-
+// Each edit holds the type of a mutable argument, its image form and its home here.
 fn restore_code_arguments(
     m: source.syntax.Module,
     c: check.Checked,
     mut l: Lower,
     edits: List[(u32, ir.ValueId, ir.ValueId)],
 ) -> Result[(), String] {
+    let zero = constant(mut l, 0)
     for (t, packed, home) in edits {
-        if t == types.STRING || types.element(c.tys, t) != None {
-            code_charge(m, c, mut l, t, home)?
-        } else {
-            let shapes = code_layouts(m, c, t)
-            code_place(m, c, mut l, shapes, t, packed, home, false)?
-        }
+        zero_words(mut l, home, words(m, c, t))
+        let x = code_crossing(m, c, CODE_TAKE, t)?
+        code_move(m, c, mut l, x, t, packed, home, zero)?
     }
     Ok(())
 }
@@ -1424,7 +1262,10 @@ fn dispatch_code(
     homes: List[Place],
     indirect: List[bool],
 ) -> Result[List[ir.ValueId], String] {
-    if !loads_code(l) || known_callee_literal(c, mut l, code) != None {
+    // No loaded entry has a type that `code.load` refuses.
+    if !loads_code(l)
+        || known_callee_literal(c, mut l, code) != None
+        || code_refused(m, c, ft) != None {
         return dispatch_value(m, c, mut l, ty, ft, [code], values, homes, indirect)
     }
     let dynamic = loaded_code(mut l, code)
@@ -1448,8 +1289,8 @@ fn dispatch_code(
         return Error("missing loaded entry arguments")
     }
     let zero = constant(mut l, 0)
-    let layouts = code_layouts(m, c, ty)
-    let size = code_size(m, c, layouts, ty)
+    let answer = code_crossing(m, c, CODE_TAKE, ty)?
+    let size = code_size(m, c, answer.layouts, ty)
     let dst = if size == 0 {
         zero
     } else {
@@ -1458,70 +1299,52 @@ fn dispatch_code(
     let modes = types.callable_modes(c.tys, ft)
     let mut edits: List[(u32, ir.ValueId, ir.ValueId)] = []
     let mut passed: List[ir.ValueId] = [zero, dst]
+    // A place converted below, with its type, its slot in `passed` and its words.
+    let mut lent: List[(u32, u64, ir.ValueId)] = []
+    let mut given: List[(u32, u64, ir.ValueId)] = []
     for i in 0u64 .. list.len(params) {
         let t = params[i]
         if t == types.UNIT || t == types.NEVER {
             continue
         }
         let mutable = modes[i] == source.syntax.MUT
+        let owned = mutable || modes[i] == source.syntax.TAKE
         let single = result.is_ok(pack_export.scalar(t)) || types.is_grant(t)
-        let arg = if t == types.STRING || types.element(c.tys, t) != None {
-            let item = option.unwrap_or(types.element(c.tys, t), types.U8)
-            let header = if mutable && item == types.U8 {
-                writable_text(mut l, homes[i], None)
-            } else if indirect[i] {
-                let at = place_address(mut l, homes[i])
-                read_word(mut l, at, 0)
-            } else {
-                values[i][0]
-            }
-            if modes[i] == source.syntax.TAKE {
-                // Use the same backing handoff as a task message. Only the
-                // three ABI words travel, the fourth belongs to this engine.
-                let layout = list_layout(m, c, item)?
-                let row = ConnRow(
-                    slot: 0,
-                    offset: 1,
-                    kind: 0,
-                    physical: layout.stride,
-                    logical: layout.logical,
-                )
-                let carrier = scratch_words(mut l, 4)
-                connection_headers(mut l, [row], 0, 1, carrier, [header], PackItem)
-                connection_headers(mut l, [row], 0, 1, carrier, [header], ReleaseHeaders)
-                byte_offset(mut l, carrier, 8)
-            } else {
-                if mutable {
-                    let layout = list_layout(m, c, item)?
-                    detach_elements(mut l, header, layout, false)
-                    ir.push(mut edits, (t, header, header))
-                }
-                header
-            }
-        } else if single && !indirect[i] {
-            values[i][0]
+        if single && !indirect[i] {
+            ir.push(mut passed, values[i][0])
+            continue
+        }
+        if mutable && code_sequence(c, t) == Some(types.U8) {
+            let _ = writable_text(mut l, homes[i], None)
+        }
+        let input = if indirect[i] {
+            place_address(mut l, homes[i])
         } else {
-            let input = if indirect[i] {
-                place_address(mut l, homes[i])
+            inline_base(mut l, values[i])
+        }
+        if single && !mutable {
+            ir.push(mut passed, read_word(mut l, input, 0))
+            continue
+        }
+        let x = code_crossing(m, c, CODE_LEND, t)?
+        if !single && code_flat(c, x, t) {
+            ir.push(mut passed, input)
+        } else if !owned && code_sequence(c, t) != None && list.is_empty(x.rows) {
+            ir.push(mut passed, read_word(mut l, input, 0))
+        } else {
+            let at = list.len(passed)
+            let width = code_size(m, c, x.layouts, t)
+            let packed = zeroed_words(mut l, order.max(1u64, (width + 7) / 8))
+            ir.push(mut passed, packed)
+            if owned {
+                ir.push(mut given, (t, at, input))
             } else {
-                inline_base(mut l, values[i])
+                ir.push(mut lent, (t, at, input))
             }
-            let shapes = code_layouts(m, c, t)
-            if single && !mutable {
-                read_word(mut l, input, 0)
-            } else if map.is_empty(shapes) && (!mutable || !single) {
-                input
-            } else {
-                let width = code_size(m, c, shapes, t)
-                let packed = scratch_words(mut l, order.max(1u64, (width + 7) / 8))
-                code_place(m, c, mut l, shapes, t, packed, input, true)?
-                if mutable {
-                    ir.push(mut edits, (t, packed, input))
-                }
-                packed
+            if mutable {
+                ir.push(mut edits, (t, packed, input))
             }
         }
-        ir.push(mut passed, arg)
     }
     let count = list.len(passed) - 2
     if count > 62 {
@@ -1534,17 +1357,38 @@ fn dispatch_code(
         6u64
     }
     ir.fill(mut passed, width - list.len(passed), zero)
+    let mut copies = false
+    for (t, _, _) in lent {
+        let x = code_crossing(m, c, CODE_LEND, t)?
+        copies = copies || !list.is_empty(x.rows)
+    }
+    let outer = l.fail
+    let mut release = check.NONE
+    let mut ledger = zero
+    if copies {
+        ledger = one(runtime0(mut l, "list_new", 1, true))
+        release = block(mut l, 0)
+        l.fail = Some(ir.BlockId(id: release))
+    }
+    for (t, at, input) in lent {
+        let x = code_crossing(m, c, CODE_LEND, t)?
+        code_move(m, c, mut l, x, t, passed[at], input, ledger)?
+    }
+    for (t, at, input) in given {
+        let x = code_crossing(m, c, CODE_GIVE, t)?
+        code_move(m, c, mut l, x, t, passed[at], input, zero)?
+    }
     let request = inline_base(mut l, passed)
     if list.is_empty(edits) {
         let _ = code_operation(mut l, 101, handle, request)
     } else {
         // A legal mutable write survives failure. Copy the packed place back
         // before entering either the caller's cleanup or the result path.
-        let outer = l.fail
+        let after = l.fail
         let failed = block(mut l, 0)
         l.fail = Some(ir.BlockId(id: failed))
         let _ = code_operation(mut l, 101, handle, request)
-        l.fail = outer
+        l.fail = after
         let success = l.cur
         l.cur = Some(failed)
         let cleaning = l.cleaning
@@ -1555,6 +1399,19 @@ fn dispatch_code(
         jump0(mut l, next.id)
         l.cur = success
         restore_code_arguments(m, c, mut l, edits)?
+    }
+    l.fail = outer
+    if release != check.NONE {
+        let success = l.cur
+        l.cur = Some(release)
+        let cleaning = l.cleaning
+        l.cleaning = true
+        release_lent(mut l, ledger)
+        l.cleaning = cleaning
+        let next = fail_block(mut l)
+        jump0(mut l, next.id)
+        l.cur = success
+        release_lent(mut l, ledger)
     }
     if ty == types.NEVER {
         close(mut l, ir.Unreachable)
@@ -1572,16 +1429,8 @@ fn dispatch_code(
     } else if n == 0 {
         jump0(mut l, done)
     } else {
-        let direct = scratch_words(mut l, n)
-        if n <= 8 {
-            let mut empty: List[ir.ValueId] = []
-            ir.fill(mut empty, n, zero)
-            store_words(mut l, direct, 0, empty)
-        } else {
-            let count = constant(mut l, 8 * n)
-            emit_zero_mem(mut l, direct, count)
-        }
-        code_place(m, c, mut l, layouts, ty, dst, direct, false)?
+        let direct = zeroed_words(mut l, n)
+        code_move(m, c, mut l, answer, ty, dst, direct, zero)?
         let data = read_words(mut l, direct, 0, n)
         jump(mut l, done, data)
     }

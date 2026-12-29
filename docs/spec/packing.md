@@ -1475,6 +1475,12 @@ PACK-11 context. Dispatch binds the selected Place's execution to worker stock. 
    may escape beyond its declared anchors. A returned view may borrow caller storage
    only under the result type's anchor contract. A parked activation retains every
    required owner or the borrow is refused by the checker.
+   A native caller whose engine lays out a value or a nested list or map differently
+   from the image converts it at any depth and passes the address of the converted
+   place. It frees those copies when the call returns or fails, and writes a `mut` place
+   back in both cases. A moved argument or result keeps its byte charge, and each side
+   frees only the allocations it owns. A function type with a parameter or result that
+   has no such conversion is refused at compile time, with that type named.
 3. Value parameters observe normal copy and move semantics, including when passed
    indirectly. A callee that modifies a by-value plain argument and then fails leaves
    the caller's original value intact. A transferred owner has exactly one cleanup
