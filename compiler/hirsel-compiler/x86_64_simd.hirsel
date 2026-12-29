@@ -5493,6 +5493,58 @@ fn push_const_bytes(mut data: Bytes, bits: u64) {
     }
 }
 
+// A load and its only reader, with no intervening access or control edge.
+// Reading a smaller element as a dword could fault at the end of the slice.
+fn broadcast_load(
+    ops: List[machine.Op],
+    j: u64,
+    to: u64,
+) -> Option[(u64, machine.Sum, u8, u8, u64)] {
+    let mut at = j
+    let mut dead = 0u64
+    let (src, x, width) = if let machine.LoadAt(dst: r, at: x, width: w, ..) = ops[j] {
+        (r, x, w)
+    } else {
+        let x = if let machine.Field(base: b, offset: offset) = ops[j] {
+            machine.Sum(base: b, index: machine.NO_REG, shift: 0, offset: int.try_narrow(offset)?)
+        } else if let machine.Lea(dst: r, slot: slot) = ops[j] && r == machine.R10 {
+            pack_slot(slot)?
+        } else {
+            return None
+        }
+        at = past_silent(ops, j + 1)
+        if at >= to {
+            return None
+        }
+        dead = reg_bit(machine.R10)
+        if let machine.LoadNarrow(dst: r, width: w, ..) = ops[at] {
+            (r, x, w)
+        } else if let machine.Load(dst: r) = ops[at] {
+            (r, x, 8u8)
+        } else {
+            return None
+        }
+    }
+    let use = past_silent(ops, at + 1)
+    if use >= to {
+        return None
+    }
+    let machine.Pack(op: op, count: None, dst: d, left: l, ..) = ops[use] else {
+        return None
+    }
+    if l != src || d < 16 {
+        return None
+    }
+    let code = if width == 4 && op == machine.PackSplatI32 {
+        0x58u8
+    } else if width == 8 && op == machine.PackSplatI64 {
+        0x59u8
+    } else {
+        return None
+    }
+    Some((use + 1, x, d - 16, code, (dead | reg_bit(src)) & ~reg_bit(d)))
+}
+
 fn scan_const_vecs(
     p: machine.Plan,
     i: u64,
@@ -5504,19 +5556,49 @@ fn scan_const_vecs(
     mut runs: List[YmmRun],
 ) -> Result[(), EncodeFault] {
     let ops = view p.blocks[i].ops
-    let mut has_join = false
+    let mut candidate = false
     for k in from .. to {
         if let machine.Pack(op: machine.PackJoin, ..) = ops[k] {
-            has_join = true
+            candidate = true
             break
         }
+        if v3 {
+            if let machine.Pack(op: machine.PackSplatI32 | machine.PackSplatI64, ..) = ops[k] {
+                candidate = true
+                break
+            }
+        }
     }
-    if !has_join {
+    if !candidate {
         return Ok(())
     }
     let mut tail = no_live_tail()
     let mut j = from
     while j < to {
+        if v3 {
+            if let Some((end, x, d, code, dead)) = broadcast_load(ops, j, to) {
+                if list.is_empty(ins) {
+                    find_live_ins(p, mut ins, mut scratch)
+                }
+                if live_at(p, ins, mut tail, i, end) & dead == 0 {
+                    let mut a = assembler(p.frame, Cached, true)
+                    ymm_memory(mut a, 2, code, d, 0x79, x)?
+                    ir.push(
+                        mut runs,
+                        YmmRun(
+                            first: j,
+                            end: end,
+                            bytes: replace(mut a.bytes, []),
+                            insns: replace(mut a.insns, []),
+                            data: [],
+                            records: [],
+                        ),
+                    )
+                    j = end
+                    continue
+                }
+            }
+        }
         if !starts_const_vec(ops, j, to) {
             j += 1
             continue
