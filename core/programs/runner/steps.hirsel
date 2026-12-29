@@ -40,7 +40,7 @@ type Finish: codec + send {
 
 type Command: codec + send = Enter(Begin) | Finalize(Finish) | Park(u64)
 
-type Reply: codec + send = Ready | Replay(Bytes) | Doubt | Unstarted | Held | Capped
+type Reply: codec + send = Ready | Retry(u64) | Replay(Bytes) | Doubt | Unstarted | Held | Capped
 
 type TxRequest: codec + send {
     index: u64,
@@ -240,6 +240,10 @@ fn hold(
     Ok(Held)
 }
 
+fn within_horizon(first: u64, now: u64, horizon_ms: u64) -> bool noalloc {
+    now >= first && now - first < horizon_ms
+}
+
 fn start_outside(
     mut tx: store.Tx,
     t: Tables,
@@ -266,10 +270,17 @@ fn start_outside(
             }
             match b.mode {
                 First | Guarded => return Ok(Doubt),
-                Lookup => return Ok(Ready),
+                Lookup => {
+                    if previous > triggers.number(a) {
+                        return Ok(Doubt)
+                    }
+                    if previous == triggers.number(a) {
+                        return Ok(Ready)
+                    }
+                },
                 Resend(
                     horizon_ms,
-                ) => if previous >= triggers.number(a) || now < first || now - first >= horizon_ms {
+                ) => if previous >= triggers.number(a) || !within_horizon(first, now, horizon_ms) {
                     return Ok(Doubt)
                 },
             }
@@ -281,8 +292,11 @@ fn start_outside(
             return Ok(Unstarted)
         },
     }
-    let Begin(index: _, fingerprint: take encoded, mode: _) = take b
+    let Begin(index: _, fingerprint: take encoded, mode) = take b
     store.put(mut tx, t.rows, key, Started(triggers.number(a), first_started, take encoded))?
+    if let Resend(_) = mode {
+        return Ok(Retry(first_started))
+    }
     Ok(Ready)
 }
 
@@ -293,16 +307,23 @@ fn finish_outside(
     take f: Finish,
 ) -> Result[Reply, store.Error] {
     let key = StepKey(run: run_key(tx, t, a)?, step: step_number(f.step.index)?)
-    let Some(Started(attempt, _, take saved)) = store.fetch(tx, t.rows, key)? else {
-        return Error(Missing("started step"))
-    }
-    if saved.contract != f.step.fingerprint.contract {
-        return hold(mut tx, t, a, f.step.index, saved, f.step.fingerprint)
-    }
-    if let Lookup = f.step.mode {
-
-    } else if attempt != triggers.number(a) {
-        return Ok(Doubt)
+    let saved = match store.fetch(tx, t.rows, key)? {
+        Some(Finished(take saved, take raw)) => {
+            if saved.contract != f.step.fingerprint.contract {
+                return hold(mut tx, t, a, f.step.index, saved, f.step.fingerprint)
+            }
+            return Ok(Replay(take raw))
+        },
+        Some(Started(attempt, _, take saved)) => {
+            if attempt != triggers.number(a) {
+                return Ok(Doubt)
+            }
+            if saved.contract != f.step.fingerprint.contract {
+                return hold(mut tx, t, a, f.step.index, saved, f.step.fingerprint)
+            }
+            take saved
+        },
+        None => return Ok(Unstarted),
     }
     let Finish(step: _, raw: take raw) = take f
     let copied: Bytes = clone(raw)
@@ -322,7 +343,7 @@ fn control(
         Park(index) => {
             let key = StepKey(run: run_key(tx, t, a)?, step: step_number(index)?)
             let Some(Started(_, first_started, _)) = store.fetch(tx, t.rows, key)? else {
-                return Error(Missing("in-doubt step"))
+                return Ok(Unstarted)
             }
             trigger_write(triggers.park_doubt(mut tx, t.triggers, a, index, first_started))?
             Ok(Held)
@@ -425,7 +446,7 @@ pub fn run[G: send, A: codec, R: codec, E: codec](
     route: runner.TriggerContext,
     take grants: Map[u64, G],
     take a: A,
-    body: fn(mut Ctx[G], take A) -> Result[R, StepError[E]] waits,
+    body: scoped fn(mut Ctx[G], take A) -> Result[R, StepError[E]] waits,
 ) -> Result[R, StepError[E]] waits {
     let mut ctx = Ctx(route: view route, grants: take grants, index: 0u64, in_doubt: false)
     let result = body(mut ctx, take a)
@@ -438,7 +459,9 @@ fn finish_run[G: send, R: codec, E: codec](
 ) -> Result[R, StepError[E]] waits {
     if ctx.in_doubt {
         let parked: Result[Reply, StepError[E]] = dispatch(ctx.route, control, Park(ctx.index))
-        let _ = (take parked)?
+        let Held = (take parked)? else {
+            return Error(StaleAttempt)
+        }
         return Error(InDoubt(next_id(ctx)))
     }
     take result
@@ -474,7 +497,7 @@ fn reply_value[G: send, R: codec, E: codec](
         Unstarted => Error(InDoubt(next_id(ctx))),
         Held => Error(StaleAttempt),
         Capped => Error(Cap),
-        Ready => fail("step wrapper: no result"),
+        Ready | Retry(_) => fail("step wrapper: no result"),
     }
 }
 
@@ -566,7 +589,7 @@ fn outside[G: send, A: codec, R: codec, E: codec](
     mut ctx: Ctx[G],
     take a: A,
     take before: Begin,
-    horizon: Option[u64],
+    horizon: Option[(Clock, u64)],
     invoke: scoped fn(Ctx[G], StepId, take A) -> Option[Result[R, E]] waits,
 ) -> Result[R, StepError[E]] waits {
     if ctx.index > 4294967295u64 {
@@ -584,8 +607,8 @@ fn outside[G: send, A: codec, R: codec, E: codec](
     let copied: Begin = clone(request)
     let attempted: Result[Reply, StepError[E]] = dispatch(ctx.route, control, Enter(take copied))
     let mut reply = (take attempted)?
-    if let Doubt = reply {
-        if let Some(ms) = horizon {
+    if let (Doubt, First) = (view reply, request.mode) {
+        if let Some((_, ms)) = horizon {
             request.mode = Resend(ms)
             let retry: Result[
                 Reply,
@@ -594,7 +617,14 @@ fn outside[G: send, A: codec, R: codec, E: codec](
             reply = (take retry)?
         }
     }
-    if let Ready = view reply {} else {
+    if let Retry(first) = view reply {
+        let Some((clock, ms)) = horizon else {
+            return reply_value(mut ctx, Doubt)
+        }
+        if !within_horizon(first, host.wall_ms(clock), ms) {
+            return reply_value(mut ctx, Doubt)
+        }
+    } else if let Ready = view reply {} else {
         return reply_value(mut ctx, take reply)
     }
     let value = invoke(ctx, next_id(ctx), take a)
@@ -618,6 +648,7 @@ fn unkeyed_outside[G: send, A: codec, R: codec, E: codec](
     mut ctx: Ctx[G],
     take a: A,
     take request: Begin,
+    horizon: Option[(Clock, u64)],
     f: StaticFn[fn(G, take A) -> Result[R, E] waits],
 ) -> Result[R, StepError[E]] waits {
     let invoke = code.callable(f)
@@ -625,7 +656,7 @@ fn unkeyed_outside[G: send, A: codec, R: codec, E: codec](
         mut ctx,
         take a,
         take request,
-        None,
+        horizon,
         scoped fn(active: Ctx[G], _id: StepId, take arg: A) -> Option[Result[R, E]] waits {
             Some(invoke(grant_at(active), take arg))
         },
@@ -636,6 +667,7 @@ fn keyed_outside[G: send, A: codec, R: codec, E: codec](
     mut ctx: Ctx[G],
     take a: A,
     take request: Begin,
+    horizon: Option[(Clock, u64)],
     f: StaticFn[fn(G, Bytes, take A) -> Result[R, E] waits],
 ) -> Result[R, StepError[E]] waits {
     let invoke = code.callable(f)
@@ -643,7 +675,7 @@ fn keyed_outside[G: send, A: codec, R: codec, E: codec](
         mut ctx,
         take a,
         take request,
-        None,
+        horizon,
         scoped fn(active: Ctx[G], id: StepId, take arg: A) -> Option[Result[R, E]] waits {
             Some(invoke(grant_at(active), must(outside_key(id)), take arg))
         },
@@ -656,7 +688,7 @@ pub fn step[G: send, A: codec, R: codec, E: codec](
     f: StaticFn[fn(G, take A) -> Result[R, E] waits],
 ) -> Result[R, StepError[E]] waits {
     let request = outside_request(ctx.index, a, f, First)
-    unkeyed_outside(mut ctx, take a, take request, f)
+    unkeyed_outside(mut ctx, take a, take request, None, f)
 }
 
 /// Repeats an ambiguous send only within the provider's idempotency horizon,
@@ -664,6 +696,7 @@ pub fn step[G: send, A: codec, R: codec, E: codec](
 pub fn resend[G: send, A: codec, R: codec, E: codec](
     mut ctx: Ctx[G],
     id: StepId,
+    clock: Clock,
     horizon_ms: u64,
     take a: A,
     f: StaticFn[fn(G, take A) -> Result[R, E] waits],
@@ -672,7 +705,7 @@ pub fn resend[G: send, A: codec, R: codec, E: codec](
         return Error(StaleAttempt)
     }
     let request = outside_request(ctx.index, a, f, Resend(horizon_ms))
-    unkeyed_outside(mut ctx, take a, take request, f)
+    unkeyed_outside(mut ctx, take a, take request, Some((clock, horizon_ms)), f)
 }
 
 pub fn resolve[G: send, A: codec, R: codec, E: codec](
@@ -686,7 +719,7 @@ pub fn resolve[G: send, A: codec, R: codec, E: codec](
         return Error(StaleAttempt)
     }
     let request = outside_request(ctx.index, a, f, Lookup)
-    unkeyed_outside(mut ctx, take a, take request, lookup)
+    unkeyed_outside(mut ctx, take a, take request, None, lookup)
 }
 
 pub fn keyed[G: send, A: codec, R: codec, E: codec](
@@ -695,7 +728,7 @@ pub fn keyed[G: send, A: codec, R: codec, E: codec](
     f: StaticFn[fn(G, Bytes, take A) -> Result[R, E] waits],
 ) -> Result[R, StepError[E]] waits {
     let request = keyed_request(ctx.index, a, f, First)
-    keyed_outside(mut ctx, take a, take request, f)
+    keyed_outside(mut ctx, take a, take request, None, f)
 }
 
 /// Use when an accepted operation can lose its answer. None means the
@@ -768,7 +801,7 @@ pub fn deliver[G: send, A: codec, R: codec, E: codec](
     grant: G,
     take a: A,
     send: StaticFn[fn(G, Bytes, take A) -> Option[Result[R, E]] waits],
-    horizon_ms: Option[u64],
+    horizon: Option[(Clock, u64)],
 ) -> Result[R, StepError[E]] waits {
     let mut ctx: Ctx[()] = Ctx(route: view route, grants: map.new(), index: 0, in_doubt: false)
     let request = begin_request(ctx.index, must(deliver_contract(a, send)), First)
@@ -777,7 +810,7 @@ pub fn deliver[G: send, A: codec, R: codec, E: codec](
         mut ctx,
         take a,
         take request,
-        horizon_ms,
+        horizon,
         scoped fn(_active: Ctx[()], id: StepId, take arg: A) -> Option[Result[R, E]] waits {
             invoke(grant, must(outside_key(id)), take arg)
         },
@@ -788,6 +821,7 @@ pub fn deliver[G: send, A: codec, R: codec, E: codec](
 pub fn resend_keyed[G: send, A: codec, R: codec, E: codec](
     mut ctx: Ctx[G],
     id: StepId,
+    clock: Clock,
     horizon_ms: u64,
     take a: A,
     f: StaticFn[fn(G, Bytes, take A) -> Result[R, E] waits],
@@ -796,7 +830,7 @@ pub fn resend_keyed[G: send, A: codec, R: codec, E: codec](
         return Error(StaleAttempt)
     }
     let request = keyed_request(ctx.index, a, f, Resend(horizon_ms))
-    keyed_outside(mut ctx, take a, take request, f)
+    keyed_outside(mut ctx, take a, take request, Some((clock, horizon_ms)), f)
 }
 
 pub fn resolve_keyed[G: send, A: codec, R: codec, E: codec](
@@ -810,7 +844,7 @@ pub fn resolve_keyed[G: send, A: codec, R: codec, E: codec](
         return Error(StaleAttempt)
     }
     let request = keyed_request(ctx.index, a, f, Lookup)
-    keyed_outside(mut ctx, take a, take request, lookup)
+    keyed_outside(mut ctx, take a, take request, None, lookup)
 }
 
 fn transaction_request[App, A: codec, R: codec, E: codec](

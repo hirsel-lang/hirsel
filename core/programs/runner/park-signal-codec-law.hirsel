@@ -119,3 +119,210 @@ fn signal_codec_states() -> Result[(), ()] {
     assert(id == trigger && body == b"first")
     Ok(())
 }
+
+@test
+fn park_identity_survives_same_commit_retirement(d: Dir, c: Clock, r: Random, tasks: Tasks) waits {
+    let dir = triggers.law_directory(d)
+    let mut db = result.unwrap(store.open(tasks, dir, c, r, triggers.law_options()))
+    let tables: Tables[
+        u64,
+    ] = result.unwrap(store.bind_declaration(mut db, Migrate, park_identity_tables))
+    let work = store.run(
+        mut db,
+        None,
+        tables,
+        fn(mut tx, t) -> Result[(ParkId, ParkId), Error] {
+            let target = result.unwrap(triggers.transact(signal_codec_wake))
+            let mut allowed = triggers.empty_entries()
+            triggers.allow(mut allowed, target) ?=> Trigger
+            let mut retired: List[ParkId] = list.new()
+            let mut timer = 0u64
+            let mut promise = 0u64
+            for i in 0u64 .. 6 {
+                let alarm = until(mut tx, t, allowed, target, i, 0)?
+                assert(alarm.number > timer && is_inline_timer(alarm))
+                timer = alarm.number
+                assert(cancel(mut tx, t, alarm)?)
+                list.push(mut retired, alarm)
+                let deadline = if i % 2 == 0 {
+                    None
+                } else {
+                    Some(0u64)
+                }
+                let p = create(mut tx, t, allowed, target, i, deadline)?
+                let id = park_id(p)
+                assert(id.number > promise && !is_inline_timer(id))
+                promise = id.number
+                if i % 3 == 0 {
+                    let Recorded = complete(mut tx, t, allowed, p, b"answer")? else {
+                        fail("lost new promise")
+                    }
+                    let Some(Completed(value, body)) = take_wake(mut tx, t, id) ?=> Store else {
+                        fail("missing completion")
+                    }
+                    assert(value == i && body == b"answer")
+                } else {
+                    assert(cancel(mut tx, t, id)?)
+                }
+                list.push(mut retired, id)
+            }
+            let cancelled = until(mut tx, t, allowed, target, 94, 0)?
+            let alarm = inline_trigger(store.info(mut tx).id.store, cancelled)
+            triggers.request_cancel(mut tx, t.triggers, alarm) ?=> Trigger
+            assert(option.is_none(take_wake(mut tx, t, cancelled) ?=> Store))
+            assert(!cancel(mut tx, t, cancelled)?)
+            let gone = until(mut tx, t, allowed, target, 95, 0)?
+            let old = inline_trigger(store.info(mut tx).id.store, gone)
+            triggers.cancel_obligation(mut tx, t.triggers, old) ?=> Trigger
+            assert(option.is_none(take_wake(mut tx, t, gone) ?=> Store))
+            assert(!cancel(mut tx, t, gone)?)
+            let other = triggers.write_for(
+                mut tx,
+                t.triggers,
+                allowed,
+                target,
+                gone,
+                AfterCommit,
+                Obligation(wake_owner(t, gone)),
+            )
+                ?=> Trigger
+            let wrong = ParkId(number: (other.version << INLINE_VERSION_SHIFT) | (other.index << 1))
+            store.put(mut tx, t.states, wrong, 96) ?=> Store
+            assert(result.is_err(take_wake(mut tx, t, wrong)))
+            assert(result.is_err(cancel(mut tx, t, wrong)))
+            assert(option.is_some(triggers.fetch_pending(tx, t.triggers, other) ?=> Store))
+            let fresh = until(mut tx, t, allowed, target, 98, 0)?
+            let p = create(mut tx, t, allowed, target, 99, None)?
+            for old in retired {
+                assert(old != fresh && old != park_id(p))
+                assert(!cancel(mut tx, t, old)?)
+                assert(option.is_none(take_wake(mut tx, t, old) ?=> Store))
+            }
+            let Recorded = complete(mut tx, t, allowed, p, b"fresh")? else {
+                fail("stale promise captured a replacement")
+            }
+            Ok((fresh, park_id(p)))
+        },
+    )
+    let Committed(saved) = result.unwrap(take work) else {
+        fail("park identity transaction failed")
+    }
+    result.unwrap(store.durable(mut db, saved.ticket))
+    result.unwrap(store.close(take db))
+    let (
+        take current,
+        h,
+    ) = result
+        .unwrap(store.open_bound(tasks, dir, c, r, triggers.law_options(), park_identity_tables))
+    let mut reopened = take current
+    let check = store.run(
+        mut reopened,
+        None,
+        (h, saved.value),
+        fn(mut tx, e) -> Result[(), store.Error] {
+            let Some(Due(98)) = take_wake(mut tx, e.0, e.1.0)? else {
+                fail("lost the surviving timer")
+            }
+            let Some(Completed(99, body)) = take_wake(mut tx, e.0, e.1.1)? else {
+                fail("lost the surviving promise")
+            }
+            assert(body == b"fresh")
+            assert(option.is_none(take_wake(mut tx, e.0, e.1.0)?))
+            assert(option.is_none(take_wake(mut tx, e.0, e.1.1)?))
+            Ok(())
+        },
+    )
+    let Committed(_) = result.unwrap(take check) else {
+        fail("wake verification failed")
+    }
+    result.unwrap(store.close(take reopened))
+}
+
+fn park_identity_tables(mut d: store.Declare) -> Result[Tables[u64], store.Error] {
+    let t = triggers.declare_tables(mut d)?
+    declare_tables(mut d, "park.identity", take t)
+}
+
+@test
+fn signal_migrations_check_all_trigger_positions() {
+    let wake = result.unwrap(triggers.transact(signal_codec_wake))
+    for index in [4294967295u64, 4294967296u64, 18446744073709551615u64] {
+        let id = triggers.Id(store_hi: 1, store_lo: 2, branch: 0, version: 3, index)
+        let shapes: List[
+            Signal,
+        ] = [
+            Signal(due: Some(2), trigger: Some(id), payload: None, completion: None),
+            Signal(
+                due: Some(3),
+                trigger: Some(id),
+                payload: None,
+                completion: Some(triggers.destination(wake)),
+            ),
+            Signal(due: None, trigger: Some(id), payload: Some(b"answer"), completion: None),
+        ]
+        for take shape in take shapes {
+            match evolve_signal(take shape) {
+                Ok(raw) => {
+                    assert(index == 4294967295)
+                    let LegacySignal(saved) = result.unwrap(decode_stored_signal(raw)) else {
+                        fail("unexpected signal encoding")
+                    }
+                    assert(signal_trigger(saved) == Some(id))
+                },
+                Error(problem) => {
+                    let Limit(Key) = problem else {
+                        fail("signal migration lost the trigger index bound")
+                    }
+                    assert(index > 4294967295)
+                },
+            }
+        }
+    }
+    let Error(IdLimit) = odd_base(0, 18446744073709551615) else {
+        fail("odd park base wrapped")
+    }
+}
+
+@test
+fn legacy_wakes_restore_only_the_missing_argument_limit() {
+    let trigger = triggers.Id(store_hi: 1, store_lo: 2, branch: 0, version: 3, index: 4)
+    let id_codec: std.codec.Codec[ParkId] = std.codec.of()
+    let mut schema: Bytes = list.new()
+    result.unwrap(std.codec.schema(id_codec, mut schema))
+    let alarm_codec: std.codec.Codec[Option[Alarm]] = std.codec.of()
+    let alarms: List[Option[Alarm]] = [None, Some(Alarm(at: 7, trigger))]
+    for alarm in alarms {
+        for limit in [0u64, 4096u64, 16384u64] {
+            let mut raw: Bytes = [3]
+            std.codec.put_tag(mut raw, 1)
+            result.unwrap(std.codec.put_bytes(mut raw, b"wake"))
+            result.unwrap(std.codec.put_bytes(mut raw, schema))
+            std.codec.put_bool(mut raw, true)
+            let mut expected = clone(raw)
+            if limit != 0 {
+                std.codec.put_u64(mut raw, limit)
+            }
+            result.unwrap(std.codec.encode(alarm_codec, mut raw, alarm))
+            let LegacySignal(
+                AwaitingPromise(dest, restored),
+            ) = result.unwrap(decode_stored_signal(raw)) else {
+                fail("lost legacy wake destination")
+            }
+            let entry: triggers.Entry[ParkId] = result.unwrap(triggers.saved_entry(dest))
+            let mut allowed = triggers.empty_entries()
+            result.unwrap(triggers.allow(mut allowed, entry))
+            let canonical = result
+                .unwrap(encode_stored_signal(LegacySignal(AwaitingPromise(
+                triggers.destination(entry),
+                restored,
+            ))))
+            if limit == 0 {
+                std.codec.put_u64(mut expected, 4096)
+                result.unwrap(std.codec.encode(alarm_codec, mut expected, alarm))
+                assert(canonical == expected)
+            } else {
+                assert(canonical == raw)
+            }
+        }
+    }
+}

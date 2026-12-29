@@ -248,6 +248,383 @@ fn claim_uses_saved_argument(d: Dir, c: Clock, r: Random, tasks: Tasks) waits {
     result.unwrap(store.close(take db))
 }
 
+fn release_local(
+    mut _tx: store.Tx,
+    _handles: (),
+    _who: store.Caller,
+    take _job: Released[u64],
+) -> Result[(), ()] {
+    Ok(())
+}
+
+type TurnExit =
+    Refused
+    | TooLarge
+    | Cancel
+    | CancelDuringStart
+    | Done
+    | Fused
+    | Removed
+    | Local
+    | Ran
+    | Complete
+
+fn turn_exit(mut tx: store.Tx, t: Tables, exit: TurnExit, key: Bytes) -> Result[(Id, Id), Error] {
+    let release: Entry[Released[u64]] = if let Local | Ran = exit {
+        result.unwrap(transact(release_local))
+    } else {
+        result.unwrap(entry(release_job, true))
+    }
+    let jobs = family(b"turn", Serial, 0, 1, take release)?
+    let mut allowed = empty_entries()
+    allow(mut allowed, jobs.release)?
+    let who = store.Caller(issuer: 1, subject: b"worker")
+    let id = enqueue(mut tx, t, allowed, jobs, key, 11u64, AfterCommit)?
+    let second = enqueue(mut tx, t, allowed, jobs, key, 22u64, AfterCommit)?
+    let first = option.unwrap(claim(mut tx, t, jobs, key, who)?)
+    assert(first.id == id && first.arg == 11)
+    assert(option.is_none(claim(mut tx, t, jobs, key, who)?))
+    let pending = option.unwrap(stored(fetch_pending(tx, t, id))?)
+    assert(exhausted(pending))
+    match exit {
+        Complete => complete(mut tx, t, id, first.fence, who)?,
+        Cancel => {
+            request_cancel(mut tx, t, id)?
+            finish_cancel(mut tx, t, pending)?
+        },
+        Removed => {
+            let SettledGone = start_or_gone(mut tx, t, pending, b"")? else {
+                fail("missing queue release held a turn")
+            }
+        },
+        Local => finish_transact(mut tx, t, pending, Gone)?,
+        Ran => {
+            check_transact(mut tx, t, pending)?
+            finish_transact_ran(mut tx, t, pending, Gone)?
+        },
+        Refused | TooLarge | CancelDuringStart | Done | Fused => {
+            let Body(a) = start(mut tx, t, pending, b"")? else {
+                fail("queue release did not start")
+            }
+            match exit {
+                Refused => finish_launch_refused(mut tx, t, a, 17, 3)?,
+                TooLarge => finish_launch_argument_limit(mut tx, t, a, b"release", 17, 3)?,
+                CancelDuringStart => {
+                    request_cancel(mut tx, t, id)?
+                    finish_launch_refused(mut tx, t, a, 17, 3)?
+                },
+                Done => finish(mut tx, t, a, Raised(7))?,
+                Fused => finish_if_open(mut tx, t, a, Cap)?,
+                Complete | Cancel | Removed | Local | Ran => fail("unexpected queue disposition"),
+            }
+        },
+    }
+    assert(option.is_none(stored(fetch_pending(tx, t, id))?))
+    let result = stored(fetch_outcome(tx, t, id))?
+    if let (Refused, Some(OutOfBytes(17, 3)))
+        | (TooLarge, Some(ArgumentLimit(_, 17, 3)))
+        | (Cancel | CancelDuringStart, Some(Cancelled))
+        | (Done, Some(Raised(7)))
+        | (Fused, Some(Cap))
+        | (Removed | Local | Ran, Some(Gone))
+        | (Complete, Some(Returned(_))) = (exit, result) {} else {
+        fail("queue settlement changed the outcome")
+    }
+    Ok((id, second))
+}
+
+@test
+fn every_exit_releases_the_next_serial_turn(d: Dir, c: Clock, r: Random, tasks: Tasks) waits {
+    let dir = law_directory(d)
+    let mut db = result.unwrap(store.open(tasks, dir, c, r, law_options()))
+    let tables = result.unwrap(store.bind_declaration(mut db, Migrate, declare_tables))
+    let writes = store.run(
+        mut db,
+        None,
+        tables,
+        fn(mut tx, t) -> Result[List[(Id, Id)], Error] {
+            let exits: List[
+                TurnExit,
+            ] = [
+                Refused,
+                TooLarge,
+                Cancel,
+                CancelDuringStart,
+                Done,
+                Fused,
+                Removed,
+                Local,
+                Ran,
+                Complete,
+            ]
+            let mut pairs: List[(Id, Id)] = list.new()
+            for i in 0u64 .. list.len(exits) {
+                let mut key: Bytes = list.new()
+                std.codec.put_u64(mut key, i)
+                list.push(mut pairs, turn_exit(mut tx, t, exits[i], key)?)
+            }
+            Ok(take pairs)
+        },
+    )
+    let committed = done(take writes)
+    result.unwrap(store.durable(mut db, committed.ticket))
+    result.unwrap(store.close(take db))
+    let (
+        take current,
+        t,
+    ) = result.unwrap(store.open_bound(tasks, dir, c, r, law_options(), declare_tables))
+    let mut reopened = take current
+    let claimed = store.run(
+        mut reopened,
+        None,
+        (t, store.copy_env(committed.value)),
+        fn(mut tx, env) -> Result[(), Error] {
+            let release: Entry[Released[u64]] = result.unwrap(entry(release_job, true))
+            let jobs = family(b"turn", Serial, 0, 1, take release)?
+            let who = store.Caller(issuer: 2, subject: b"next")
+            for i in 0u64 .. list.len(env.1) {
+                let mut key: Bytes = list.new()
+                std.codec.put_u64(mut key, i)
+                let turn = Turn(family: b"turn", key: clone(key))
+                let (marker, _) = queue_bounds(b"turn", key)
+                assert(!stored(store.contains(tx, env.0.turns, turn))?)
+                assert(stored(store.contains(tx, env.0.ready, marker))?)
+                let (old, next) = env.1[i]
+                assert(option.is_none(stored(fetch_pending(tx, env.0, old))?))
+                let job = option.unwrap(claim(mut tx, env.0, jobs, key, who)?)
+                assert(job.id == next && job.arg == 22)
+                assert(stored(store.fetch(tx, env.0.turns, turn))? == Some(next))
+                assert(!stored(store.contains(tx, env.0.ready, marker))?)
+            }
+            Ok(())
+        },
+    )
+    let _ = done(take claimed)
+    result.unwrap(store.close(take reopened))
+}
+
+@test
+fn retired_ids_survive_deletion_and_pruning(d: Dir, c: Clock, r: Random, tasks: Tasks) waits {
+    let mut db = result.unwrap(store.open(tasks, law_directory(d), c, r, law_options()))
+    let t = result.unwrap(store.bind_declaration(mut db, Migrate, declare_tables))
+    let writes = store.run(
+        mut db,
+        None,
+        store.copy_env(t),
+        fn(mut tx, tables) -> Result[(), Error] {
+            let target = result.unwrap(transact(release_local))
+            let mut entries = empty_entries()
+            allow(mut entries, target)?
+            let mut ids: List[Id] = list.new()
+            for i in 0u64 .. 12 {
+                let info = store.info(mut tx).id
+                let placeholder = Id(
+                    store_hi: info.store.hi,
+                    store_lo: info.store.lo,
+                    branch: info.branch,
+                    version: info.version,
+                    index: i,
+                )
+                let job = Released(id: placeholder, arg: i)
+                let id = write_for(
+                    mut tx,
+                    tables,
+                    entries,
+                    target,
+                    job,
+                    AfterCommit,
+                    Obligation(b"alarm"),
+                )?
+                assert(id == placeholder)
+                for stale in ids {
+                    let Error(StaleAttempt) = cancel_obligation(mut tx, tables, stale) else {
+                        fail("retired handle cancelled a successor")
+                    }
+                }
+                list.push(mut ids, id)
+                let p = option.unwrap(stored(fetch_pending(tx, tables, id))?)
+                match i % 3 {
+                    0 => cancel_obligation(mut tx, tables, id)?,
+                    1 => finish_transact(mut tx, tables, p, Gone)?,
+                    _ => {
+                        request_cancel(mut tx, tables, id)?
+                        finish_cancel(mut tx, tables, p)?
+                    },
+                }
+                assert(option.is_none(stored(fetch_outcome(tx, tables, id))?))
+            }
+            let job = Released(id: ids[0], arg: 13u64)
+            let run = write(mut tx, tables, entries, target, job, AfterCommit)?
+            let pending = option.unwrap(stored(fetch_pending(tx, tables, run))?)
+            finish_transact(mut tx, tables, pending, Gone)?
+            assert(prune_outcomes(mut tx, tables, run.version + 1, 1)? == 1)
+            assert(write(mut tx, tables, entries, target, job, AfterCommit)?.index > run.index)
+            Ok(())
+        },
+    )
+    let _ = done(take writes)
+    result.unwrap(store.close(take db))
+}
+
+fn journal_tick(
+    mut _tx: store.Tx,
+    _handles: (),
+    _who: store.Caller,
+    take _tick: schedule.Tick,
+) -> Result[(), ()] {
+    Ok(())
+}
+
+fn schedule_tables(mut d: store.Declare) -> Result[(Tables, schedule.Tables), store.Error] {
+    let t = declare_tables(mut d)?
+    let s = schedule.declare_tables(mut d, clone(t), schedule.Settings(history: None))?
+    Ok((take t, take s))
+}
+
+fn damage_pending(mut tx: store.Tx, t: Tables, p: Pending, damage: u64) -> Result[(), Error] {
+    if damage == 0 {
+        return stored(store.put(mut tx, t.rows, p.key, b""))
+    }
+    let mut row = clone(p.stored)
+    if damage == 1 {
+        row.def_id = 4294967295
+    } else {
+        row.revision = Interned(4294967295)
+    }
+    put_subrow_tx(mut tx, t, p.key, row)
+}
+
+@test
+fn unreadable_runs_never_permit_overlap(d: Dir, r: Random, tasks: Tasks) waits {
+    for damage in 0u64 .. 3 {
+        let (c, take hand) = provide.clock(0, 1000)
+        let mut wall = take hand
+        let dir = law_directory(d)
+        let mut db = result.unwrap(store.open(tasks, dir, c, r, law_options()))
+        let tables = result.unwrap(store.bind_declaration(mut db, Migrate, schedule_tables))
+        let tick = result.unwrap(transact(journal_tick))
+        let mut entries = empty_entries()
+        result.unwrap(allow(mut entries, tick))
+        let made = store.run(
+            mut db,
+            None,
+            (store.copy_env(tables), store.copy_env(entries), take tick),
+            fn(mut tx, env) -> Result[schedule.Registration, schedule.Error] {
+                schedule.every(mut tx, env.0.1, env.1, "alarm", 1, env.2, Invocation)
+            },
+        )
+        let Committed(started) = result.unwrap(take made) else {
+            fail("registration failed")
+        }
+        clock.set_wall(mut wall, 1001)
+        let damaged = store.run(
+            mut db,
+            None,
+            (store.copy_env(tables), store.copy_env(entries), started.value, damage),
+            fn(mut tx, env) -> Result[(Id, Id), Error] {
+                let t = view env.0.0
+                let schedule_tables = view env.0.1
+                let alarm = option.unwrap(stored(fetch_pending(tx, t, env.2.id))?)
+                schedule.settle(
+                    mut tx,
+                    (store.copy_env(schedule_tables), store.copy_env(env.1), take alarm),
+                )?
+                let status = option.unwrap(stored(schedule.status(tx, schedule_tables, "alarm"))?)
+                let previous = option.unwrap(status.last_run)
+                let p = option.unwrap(stored(fetch_pending(tx, t, previous))?)
+                assert(option.is_none(settled_value(p, b"", true, b"")))
+                assert(option.is_none(settled_value(p, b"x", false, b"")))
+                damage_pending(mut tx, t, p, env.3)?
+                assert(result.is_err(fetch_pending(tx, t, previous)))
+                assert(result.is_err(unsettled(tx, t, p.key)))
+                Ok((previous, status.tick))
+            },
+        )
+        let saved = done(take damaged)
+        result.unwrap(store.durable(mut db, saved.ticket))
+        result.unwrap(store.close(take db))
+        clock.set_wall(mut wall, 1002)
+        let (
+            take current,
+            h,
+        ) = result.unwrap(store.open_bound(tasks, dir, c, r, law_options(), schedule_tables))
+        let mut opened = take current
+        let snap = store.snapshot(opened)
+        let reader = result.unwrap(store.reader(opened))
+        let mut rows = result.unwrap(scan_pending(reader, snap, h.0))
+        assert(result.is_err(next_scanned(reader, mut rows)))
+        assert(result.is_err(next_pending(
+            reader,
+            snap,
+            h.0,
+            fn(_id: Id) -> bool {
+                false
+            },
+        )))
+        assert(result.is_err(pending_at(reader, snap, h.0, saved.value.0)))
+        let stale = Attempt(id: saved.value.0, number: 0)
+        assert(result.is_err(hold_mark(reader, snap, h.0, saved.value.0)))
+        assert(result.is_err(can_finish(reader, snap, h.0, stale)))
+        assert(result.is_err(boundary(reader, snap, h.0, stale)))
+        let check = store.run(
+            mut opened,
+            None,
+            (h, take entries, saved.value, started.value, damage),
+            fn(mut tx, env) -> Result[(), Error] {
+                let t = view env.0.0
+                let s = view env.0.1
+                let tick = option.unwrap(stored(fetch_pending(tx, t, env.2.1))?)
+                let Error(
+                    Store(_),
+                ) = schedule.settle(
+                    mut tx,
+                    (store.copy_env(s), store.copy_env(env.1), store.copy_env(tick)),
+                ) else {
+                    fail("unreadable previous run admitted a duplicate")
+                }
+                let status = option.unwrap(stored(schedule.status(tx, s, "alarm"))?)
+                assert(
+                    status.tick == env.2.1
+                        && status.last_run == Some(env.2.0)
+                        && list.len(status.history) == 1,
+                )
+                damage_pending(mut tx, t, tick, env.4)?
+                let Error(Trigger(Store(_))) = schedule.remove(mut tx, s, "alarm", env.3) else {
+                    fail("cancellation discarded an unreadable alarm")
+                }
+                assert(option.is_some(stored(schedule.status(tx, s, "alarm"))?))
+                let _ = stored(store.delete(mut tx, t.defs, CatalogSlot(number: 0)))?
+                assert(result.is_err(fetch_pending(tx, t, env.2.0)))
+                assert(result.is_err(next_tx_index(mut tx, t)))
+                Ok(())
+            },
+        )
+        let _ = done(take check)
+        result.unwrap(store.close(take opened))
+    }
+}
+
+@test
+fn pending_frames_refuse_truncation_and_trailing_data() {
+    let legacy: List[
+        Bytes,
+    ] = [b"\x00\x01\x05\x00abc", b"\x41\x01\x05\x00\x01wabc", b"\x80\x01\x05\x00abc"]
+    for raw in legacy {
+        let row = result.unwrap(decode_stored_subrow_bytes(raw))
+        assert(row.arg == b"abc" && row.due == 5)
+        let mut encoded = result.unwrap(encode_stored_subrow_bytes(row))
+        for end in 0u64 .. list.len(encoded) {
+            assert(result.is_err(decode_stored_subrow_bytes(list.slice(encoded, 0, end))))
+        }
+        let decoded = result.unwrap(decode_stored_subrow_bytes(encoded))
+        assert(decoded.arg == row.arg && decoded.def_id == row.def_id && decoded.due == row.due)
+        list.push(mut encoded, 0)
+        assert(result.is_err(decode_stored_subrow_bytes(encoded)))
+        encoded[0] = 7
+        assert(result.is_err(decode_stored_subrow_bytes(encoded)))
+    }
+}
+
 fn law_old_tables(mut d: store.Declare) -> Result[Tables, store.Error] {
     let defs = declare_defs_only(mut d)?
     let mut pending: store.TableDecl[TriggerKey, Bytes] = store.declare_table(mut d, rows_name())?
@@ -507,6 +884,14 @@ fn schema_before_limits(
     Ok(())
 }
 
+fn catalog_before_limits_varint(
+    mut d: store.Declare,
+) -> Result[store.Table[CatalogSlot, CatalogBeforeLimits], store.Error] {
+    let old = std.codec.make(emit_before_limits, take_before_limits, schema_before_limits, 8)
+    let decl = store.declare_table_with(mut d, defs_name(), former_def_key(), old)?
+    store.finish(mut d, take decl)
+}
+
 fn catalog_before_limits(
     mut d: store.Declare,
 ) -> Result[store.Table[CatalogSlot, CatalogBeforeLimits], store.Error] {
@@ -523,9 +908,25 @@ fn migrate_catalog_slot_argument_limits(
     r: Random,
     tasks: Tasks,
 ) -> Result[(), store.Error] waits {
-    let dir = law_directory(d)
+    for varint in [false, true] {
+        migrate_limits(law_directory(d), c, r, tasks, varint)?
+    }
+    Ok(())
+}
+
+fn migrate_limits(
+    dir: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    varint: bool,
+) -> Result[(), store.Error] waits {
     let mut db = store.open(tasks, dir, c, r, law_options())?
-    let defs = store.bind_declaration(mut db, Migrate, catalog_before_limits)?
+    let defs = if varint {
+        store.bind_declaration(mut db, Migrate, catalog_before_limits_varint)?
+    } else {
+        store.bind_declaration(mut db, Migrate, catalog_before_limits)?
+    }
     let (_, original) = store.table_identity(defs)
     let target: Entry[u64] = result.unwrap(granted(sample_granted))
     let old: CatalogBeforeLimits = Def(EntryBeforeLimits(
@@ -550,7 +951,7 @@ fn migrate_catalog_slot_argument_limits(
     let mut upgraded = store.open(tasks, dir, c, r, law_options())?
     let tables = store.bind_declaration(mut upgraded, Migrate, declare_tables)?
     let (_, migrated) = store.table_identity(tables.defs)
-    assert(migrated == original)
+    assert((migrated != original) == varint)
     let larger: Entry[u64] = result.unwrap(granted_with_argument_max(sample_granted, 65536))
     let added = done(store.run(
         mut upgraded,

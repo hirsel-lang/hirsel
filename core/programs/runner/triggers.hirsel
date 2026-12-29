@@ -98,7 +98,8 @@ pub opaque type Tables: shareable + send {
     outcomes: store.Table[TriggerKey, Terminal],
     ready: store.Table[Slot, ()],
     families: store.Table[Bytes, Discipline],
-    turns: store.Table[Turn, Id]
+    turns: store.Table[Turn, Id],
+    retired: store.Table[u32, (u64, u64)]
 }
 
 pub opaque type Entry[A] {
@@ -115,7 +116,7 @@ pub opaque type Destination: codec + send {
     path: Bytes,
     schema: Bytes,
     granted: bool,
-    argument_max: u64
+    argument_max: u64 = 4096
 }
 
 pub opaque type Entries: shareable + send {
@@ -179,7 +180,7 @@ pub fn scan_pending(
     t: Tables,
 ) -> Result[PendingRows, store.Error] waits {
     let origin = store.snapshot_identity(s)
-    let local = find_origin_snap(read_handle, s, t.defs, origin.hi, origin.lo, 0u32)?
+    let local = find_origin_snap(read_handle, s, t, origin.hi, origin.lo, 0u32)?
     Ok(PendingRows(
         snap: clone(s),
         defs_table: clone(t.defs),
@@ -200,9 +201,7 @@ pub fn next_scanned(
     }
     while let Some((key, raw)) = store.next(read_handle, mut cursor.rows)? {
         if key.origin == local_id {
-            let Ok(take row) = decode_stored_subrow_bytes(raw) else {
-                continue
-            }
+            let row = decode_stored_subrow_bytes(raw) ?=> Decode
             let id = Id(
                 store_hi: cursor.origin.hi,
                 store_lo: cursor.origin.lo,
@@ -210,9 +209,7 @@ pub fn next_scanned(
                 version: key.version,
                 index: int.widen(key.index),
             )
-            if let Some(
-                take pending,
-            ) = hydrate_snap(
+            let pending = hydrate_snap(
                 read_handle,
                 cursor.snap,
                 cursor.defs_table,
@@ -221,9 +218,8 @@ pub fn next_scanned(
                 id,
                 key,
                 take row,
-            )? {
-                return Ok(Some(take pending))
-            }
+            )?
+            return Ok(Some(take pending))
         }
     }
     Ok(None)
@@ -659,33 +655,34 @@ pub fn pending_destination(p: Pending) -> Destination {
     )
 }
 
-fn scan_max_index[V](
+// Only a deletion in the allocating transaction can erase the last evidence of an
+// issued index. Keep one replaceable floor per collection, scoped to that version.
+pkg fn retired_next(
     tx: store.Tx,
-    table: store.Table[TriggerKey, V],
-    origin_id: u32,
+    t: Tables,
+    collection: u32,
     version: u64,
-    found0: bool,
-    max0: u64,
-) -> Result[(bool, u64), Error] {
-    let mut found = found0
-    let mut max_index = max0
-    let low = TriggerKey(origin: origin_id, version: version, index: 0u32)
-    let high: store.Bound[TriggerKey] = match int.checked_add(version, 1u64) {
-        Some(next_v) => Excluded(TriggerKey(origin: origin_id, version: next_v, index: 0u32)),
-        None => if origin_id == 4294967295u32 {
-            Unbounded
-        } else {
-            Excluded(TriggerKey(origin: origin_id + 1u32, version: 0u64, index: 0u32))
-        },
-    }
-    let mut rows = store.range(tx, table, Included(low), high) ?=> Store
-    while let Some((key, _)) = store.next_in(tx, mut rows) ?=> Store {
-        if !found || int.widen(key.index) > max_index {
-            found = true
-            max_index = int.widen(key.index)
+) -> Result[u64, store.Error] {
+    if let Some((at, next)) = store.fetch(tx, t.retired, collection)? {
+        if at == version {
+            return Ok(next)
         }
     }
-    Ok((found, max_index))
+    Ok(0)
+}
+
+pkg fn retire_index(
+    mut tx: store.Tx,
+    t: Tables,
+    collection: u32,
+    version: u64,
+    index: u64,
+) -> Result[(), store.Error] {
+    if store.info(mut tx).id.version == version
+        && retired_next(tx, t, collection, version)? <= index {
+        store.put(mut tx, t.retired, collection, (version, index + 1))?
+    }
+    Ok(())
 }
 
 fn checked_index(index: u64) -> Result[u32, Error] {
@@ -712,12 +709,17 @@ fn next_index_for_version(
     origin_id: u32,
     version: u64,
 ) -> Result[u64, Error] {
-    let (found_r, max_r) = scan_max_index(tx, t.rows, origin_id, version, false, 0u64)?
-    let (found, max_idx) = scan_max_index(tx, t.outcomes, origin_id, version, found_r, max_r)?
-    if !found {
-        return Ok(0u64)
+    let (_, collection) = store.table_identity(t.rows)
+    let mut next = retired_next(tx, t, collection, version) ?=> Store
+    let low = TriggerKey(origin: origin_id, version, index: 0)
+    let high = TriggerKey(origin: origin_id, version, index: 4294967295)
+    let mut rows = store.range_reverse(tx, t.rows, Included(low), Included(high)) ?=> Store
+    if let Some((key, _)) = store.next_in(tx, mut rows) ?=> Store {
+        if int.widen(key.index) >= next {
+            next = int.widen(key.index) + 1u64
+        }
     }
-    Ok(int.widen(next_number(max_idx)?))
+    Ok(int.widen(checked_index(next)?))
 }
 
 pub fn next_tx_index(mut tx: store.Tx, t: Tables) -> Result[u64, Error] {
@@ -825,9 +827,7 @@ pub fn next_pending_where(
     accept: scoped[view] fn(Pending) -> bool,
 ) -> Result[Option[Pending], store.Error] waits {
     let origin = store.snapshot_identity(s)
-    let Some(
-        local_id,
-    ) = find_origin_snap(read_handle, s, t.defs, origin.hi, origin.lo, 0u32)? else {
+    let Some(local_id) = find_origin_snap(read_handle, s, t, origin.hi, origin.lo, 0u32)? else {
         return Ok(None)
     }
     let mut def_cache: Map[u32, EntryDef] = map.new()
@@ -837,9 +837,7 @@ pub fn next_pending_where(
         if key.origin != local_id {
             continue
         }
-        let Ok(take row) = decode_stored_subrow_bytes(raw) else {
-            continue
-        }
+        let row = decode_stored_subrow_bytes(raw) ?=> Decode
         // An inherited trigger in a fork is inert.
         if !parked(row.state) || row.cancel {
             let id = Id(
@@ -849,9 +847,7 @@ pub fn next_pending_where(
                 version: key.version,
                 index: int.widen(key.index),
             )
-            if let Some(
-                take p,
-            ) = hydrate_snap(
+            let p = hydrate_snap(
                 read_handle,
                 s,
                 t.defs,
@@ -860,10 +856,9 @@ pub fn next_pending_where(
                 id,
                 key,
                 take row,
-            )? {
-                if accept(p) {
-                    return Ok(Some(take p))
-                }
+            )?
+            if accept(p) {
+                return Ok(Some(take p))
             }
         }
     }
@@ -1042,6 +1037,9 @@ fn settled_subrow(p: Pending, restamp: bool, image: Bytes) -> StoredSubRow {
 }
 
 pub fn settled_value(p: Pending, value: Bytes, restamp: bool, image: Bytes) -> Option[Bytes] {
+    if list.len(value) < 2 {
+        return None
+    }
     let row = settled_subrow(p, restamp, image)
     let Ok(payload) = encode_stored_subrow_bytes(row) else {
         return None
@@ -1064,12 +1062,21 @@ pub fn pending_at(
     }
     match store.get(read_handle, s, t.rows, key)? {
         Some(raw) => {
-            let Ok(take row) = decode_stored_subrow_bytes(raw) else {
-                return Ok(None)
-            }
+            let row = decode_stored_subrow_bytes(raw) ?=> Decode
             let mut def_cache: Map[u32, EntryDef] = map.new()
             let mut stamp_cache: Map[u32, Bytes] = map.new()
-            hydrate_snap(read_handle, s, t.defs, mut def_cache, mut stamp_cache, id, key, take row)
+            Ok(Some(
+                hydrate_snap(
+                    read_handle,
+                    s,
+                    t.defs,
+                    mut def_cache,
+                    mut stamp_cache,
+                    id,
+                    key,
+                    take row,
+                )?,
+            ))
         },
         None => Ok(None),
     }
@@ -1102,7 +1109,7 @@ fn read_owned_with_key_on(
     let key = TriggerKey(origin: origin_id, version: id.version, index: checked_index(id.index)?)
     match stored(store.fetch(tx, t.rows, key))? {
         Some(raw) => {
-            let row = decode_stored_subrow_bytes(raw) ?=> |_| StaleAttempt
+            let (take row, _, _) = stored(hydrate_tx(tx, t, raw))?
             Ok(Some((key, take row)))
         },
         None => Ok(None),
@@ -1141,7 +1148,7 @@ fn read_owned_key(
     }
     match stored(store.fetch(tx, t.rows, key))? {
         Some(raw) => {
-            let row = decode_stored_subrow_bytes(raw) ?=> |_| StaleAttempt
+            let (take row, _, _) = stored(hydrate_tx(tx, t, raw))?
             Ok(Some(take row))
         },
         None => Ok(None),
@@ -1211,17 +1218,12 @@ pub fn hold_mark(
     t: Tables,
     id: Id,
 ) -> Result[Option[Hold], store.Error] waits {
-    let Some(key) = key_for_id_snap(read_handle, s, t, id)? else {
+    let Some(
+        Pending(stored: StoredSubRow(state: Parked(take mark), ..), ..),
+    ) = pending_at(read_handle, s, t, id)? else {
         return Ok(None)
     }
-    let Some(raw) = store.get(read_handle, s, t.rows, key)? else {
-        return Ok(None)
-    }
-    if let Ok(StoredSubRow(state: Parked(take mark), ..)) = decode_stored_subrow_bytes(raw) {
-        Ok(Some(take mark))
-    } else {
-        Ok(None)
-    }
+    Ok(Some(take mark))
 }
 
 pub fn boundary(
@@ -1233,13 +1235,9 @@ pub fn boundary(
     if !serving_origin(a.id, store.snapshot_identity(s)) {
         return Error(StaleAttempt)
     }
-    let Some(key) = stored(key_for_id_snap(read_handle, s, t, a.id))? else {
+    let Some(Pending(stored: take value, ..)) = stored(pending_at(read_handle, s, t, a.id))? else {
         return Error(StaleAttempt)
     }
-    let Some(raw) = stored(store.get(read_handle, s, t.rows, key))? else {
-        return Error(StaleAttempt)
-    }
-    let value = decode_stored_subrow_bytes(raw) ?=> |_| StaleAttempt
     if !current_attempt(value, a) {
         return Error(StaleAttempt)
     }
@@ -1382,7 +1380,7 @@ fn cancel_obligation_row(
         return Error(StaleAttempt)
     }
     let Some(def) = stored(resolve_def_tx(tx, t, row.def_id))? else {
-        return Error(StaleAttempt)
+        return Error(Store(Missing("trigger catalog definition")))
     }
     if def.granted {
         return mark_cancel(mut tx, t, key, take row)
@@ -1421,28 +1419,6 @@ pub fn cancel_obligation_local(
     )
 }
 
-pub fn pending_due_local(
-    mut tx: store.Tx,
-    t: Tables,
-    version: u64,
-    index: u64,
-) -> Result[Option[u64], store.Error] {
-    let origin = store.info(mut tx).id
-    let Some(
-        origin_id,
-    ) = find_origin_tx_store(tx, t, origin.store.hi, origin.store.lo, origin.branch)? else {
-        return Ok(None)
-    }
-    let key = TriggerKey(origin: origin_id, version: version, index: stored_index(index)?)
-    let Some(raw) = store.fetch(tx, t.rows, key)? else {
-        return Ok(None)
-    }
-    let Ok(row) = decode_stored_subrow_bytes(raw) else {
-        return Ok(None)
-    }
-    Ok(Some(row.due))
-}
-
 pub fn cancel_alarm(mut tx: store.Tx, t: Tables, id: Id) -> Result[(), Error] {
     let (key, row) = read_with_key(mut tx, t, id)?
     if !alarm_owner(row.observer) {
@@ -1462,19 +1438,6 @@ fn mark_cancel(
     put_subrow_tx(mut tx, t, key, marked)
 }
 
-fn consume_key(
-    mut tx: store.Tx,
-    t: Tables,
-    key: TriggerKey,
-    terminal: Terminal,
-) -> Result[(), Error] {
-    stored(store.put(mut tx, t.outcomes, key, terminal))?
-    let _ = stored(store.delete(mut tx, t.rows, key))?
-    Ok(())
-}
-
-// Elides `store.triggers.outcomes` writes for `Work::Obligation` (unobserved by callers),
-// while preserving outcomes for `Invocation`, `NamedAlarm`, and `Queued` triggers.
 fn consume_row(
     mut tx: store.Tx,
     t: Tables,
@@ -1482,9 +1445,22 @@ fn consume_row(
     observer: Observer,
     terminal: Terminal,
 ) -> Result[(), Error] {
-    if !is_obligation(observer) {
+    settle_row(mut tx, t, key, observer, terminal, false)
+}
+
+fn settle_row(
+    mut tx: store.Tx,
+    t: Tables,
+    key: TriggerKey,
+    observer: Observer,
+    terminal: Terminal,
+    launch_refused: bool,
+) -> Result[(), Error] {
+    if launch_refused || !is_obligation(observer) {
         stored(store.put(mut tx, t.outcomes, key, terminal))?
     }
+    let (_, collection) = store.table_identity(t.rows)
+    retire_index(mut tx, t, collection, key.version, int.widen(key.index)) ?=> Store
     let _ = stored(store.delete(mut tx, t.rows, key))?
     if let Queued(lease) = observer {
         release_turn(mut tx, t, key, lease)
@@ -1511,10 +1487,7 @@ fn finish_row(
     if !running(row.state) {
         return Error(StaleAttempt)
     }
-    if launch_refused {
-        return consume_key(mut tx, t, key, terminal)
-    }
-    consume_row(mut tx, t, key, row.observer, terminal)
+    settle_row(mut tx, t, key, row.observer, terminal, launch_refused)
 }
 
 pub fn finish(mut tx: store.Tx, t: Tables, a: Attempt, terminal: Terminal) -> Result[(), Error] {
@@ -1566,15 +1539,10 @@ pub fn can_finish(
     if !serving_origin(a.id, store.snapshot_identity(s)) {
         return Ok(false)
     }
-    let Some(key) = key_for_id_snap(read_handle, s, t, a.id)? else {
+    let Some(p) = pending_at(read_handle, s, t, a.id)? else {
         return Ok(false)
     }
-    let Some(raw) = store.get(read_handle, s, t.rows, key)? else {
-        return Ok(false)
-    }
-    let Ok(row) = decode_stored_subrow_bytes(raw) else {
-        return Ok(false)
-    }
+    let row = view p.stored
     if row.attempt != a.number {
         return Ok(false)
     }
@@ -1604,7 +1572,7 @@ pub fn is_alarm(p: Pending) -> bool {
 pub fn check_transact(mut tx: store.Tx, t: Tables, p: Pending) -> Result[(), Error] {
     let (_, row) = read_with_key(mut tx, t, p.id)?
     let Some(def) = stored(resolve_def_tx(tx, t, row.def_id))? else {
-        return Error(StaleAttempt)
+        return Error(Store(Missing("trigger catalog definition")))
     }
     if def.granted && !alarm_owner(row.observer) {
         return Error(StaleAttempt)
@@ -1623,7 +1591,7 @@ pub fn finish_transact(
 ) -> Result[(), Error] {
     let (key, row) = read_with_key(mut tx, t, p.id)?
     let Some(def) = stored(resolve_def_tx(tx, t, row.def_id))? else {
-        return Error(StaleAttempt)
+        return Error(Store(Missing("trigger catalog definition")))
     }
     if def.granted && !alarm_owner(row.observer) {
         return Error(StaleAttempt)
@@ -1648,7 +1616,7 @@ pub fn finish_transact_ran(
         return Error(StaleAttempt)
     }
     let Some(def) = stored(resolve_def_tx(tx, t, row.def_id))? else {
-        return Error(StaleAttempt)
+        return Error(Store(Missing("trigger catalog definition")))
     }
     if def.granted && !alarm_owner(row.observer) {
         return Error(StaleAttempt)
@@ -1659,12 +1627,11 @@ pub fn finish_transact_ran(
 /// Whether the run still has its row in `store.triggers.pending`: waiting, running, held or
 /// parked. Settlement deletes that row, and a run's identity is never used again.
 pub fn unsettled(tx: store.Tx, t: Tables, key: TriggerKey) -> Result[bool, store.Error] {
-    Ok(
-        match store.fetch(tx, t.rows, key)? {
-            Some(_) => true,
-            None => false
-        },
-    )
+    let Some(raw) = store.fetch(tx, t.rows, key)? else {
+        return Ok(false)
+    }
+    let _ = hydrate_tx(tx, t, raw)?
+    Ok(true)
 }
 
 pub fn count_outcomes(
@@ -1732,21 +1699,26 @@ pub fn fetch_pending(tx: store.Tx, t: Tables, id: Id) -> Result[Option[Pending],
     let Some(key) = key_for_id_tx(tx, t, id)? else {
         return Ok(None)
     }
-    match store.fetch(tx, t.rows, key)? {
-        Some(raw) => {
-            let Ok(take row) = decode_stored_subrow_bytes(raw) else {
-                return Ok(None)
-            }
-            let Some(take def) = resolve_def_tx(tx, t, row.def_id)? else {
-                return Ok(None)
-            }
-            let Some(take rev) = resolve_rev_tx_store(tx, t, row.revision)? else {
-                return Ok(None)
-            }
-            Ok(Some(Pending(id: id, key: key, stored: take row, def: take def, revision: take rev)))
-        },
-        None => Ok(None),
+    let Some(raw) = store.fetch(tx, t.rows, key)? else {
+        return Ok(None)
     }
+    let (take row, take def, take rev) = hydrate_tx(tx, t, raw)?
+    Ok(Some(Pending(id: id, key: key, stored: take row, def: take def, revision: take rev)))
+}
+
+fn hydrate_tx(
+    tx: store.Tx,
+    t: Tables,
+    raw: Bytes,
+) -> Result[(StoredSubRow, EntryDef, Bytes), store.Error] {
+    let row = decode_stored_subrow_bytes(raw) ?=> Decode
+    let Some(take def) = resolve_def_tx(tx, t, row.def_id)? else {
+        return Error(Missing("trigger catalog definition"))
+    }
+    let Some(take rev) = resolve_rev_tx_store(tx, t, row.revision)? else {
+        return Error(Missing("trigger catalog revision"))
+    }
+    Ok((take row, take def, take rev))
 }
 
 pub fn fetch_outcome(tx: store.Tx, t: Tables, id: Id) -> Result[Option[Terminal], store.Error] {

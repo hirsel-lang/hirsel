@@ -788,7 +788,7 @@ pub fn journal_law_steps_fence(d: Dir, c: Clock, r: Random, tasks: Tasks) -> boo
         return false
     }
     let retry = outside_request(1u64, 6u64, law_outside, Resend(60000))
-    if let Ready = law_control(mut reopened, current, Enter(clone(retry))) {} else {
+    if let Retry(_) = law_control(mut reopened, current, Enter(clone(retry))) {} else {
         return false
     }
     if !law_late(mut reopened, release, take delayed) {
@@ -1451,6 +1451,95 @@ pub fn journal_steps_main(
 }
 
 @test
+fn step_resolution_fences_and_replays_winners(d: Dir, c: Clock, r: Random, tasks: Tasks) waits {
+    let mut law = law_open(d, c, r, tasks)
+    let id = law_enroll(mut law, 4)
+    let first = law_attempt(mut law, id, b"r1")
+    for index in 0u64 .. 4 {
+        law_pending_step(mut law, first, index)
+    }
+    let same = outside_request(0, 6u64, law_outside, Lookup)
+    let Ready = law_control(mut law, first, Enter(take same)) else {
+        fail("lookup cannot resolve an ambiguous send in its own attempt")
+    }
+    let mut recovered = law_reopen(take law)
+    let second = law_attempt(mut recovered, id, b"r1")
+    for index in 0u64 .. 4 {
+        let request = outside_request(index, 6u64, law_outside, Lookup)
+        let Ready = law_control(mut recovered, second, Enter(take request)) else {
+            fail("lookup did not take over a recovered step")
+        }
+    }
+    let third = law_attempt(mut recovered, id, b"r1")
+    let modes: List[Mode] = [Lookup, Resend(60000), First, Guarded]
+    for i in 0u64 .. 4 {
+        let request = outside_request(i, 6u64, law_outside, Lookup)
+        let Ready = law_control(mut recovered, third, Enter(clone(request))) else {
+            fail("new attempt lost its lookup")
+        }
+        let stale: Result[u64, LawError] = Ok(7)
+        assert(law_stale(law_attempt_call(
+            mut recovered,
+            second,
+            control,
+            law_receipt(clone(request), stale),
+        )))
+        let isolated = store.run(
+            mut recovered.db,
+            None,
+            (law_steps(recovered.handles), second, third, i, modes[i]),
+            fn(mut tx, e) -> Result[(), store.Error] {
+                let key = StepKey(run: run_key(tx, e.0, e.2)?, step: step_number(e.3)?)
+                let Some(Started(number, _, _)) = store.fetch(tx, e.0.rows, key)? else {
+                    fail("lookup lost its start")
+                }
+                assert(number == triggers.number(e.2))
+                let delayed = outside_request(e.3, 6u64, law_outside, e.4)
+                let Doubt = finish_outside(
+                    mut tx,
+                    e.0,
+                    e.1,
+                    Finish(step: take delayed, raw: b"stale"),
+                )? else {
+                    fail("stale finalize won")
+                }
+                let older = outside_request(e.3, 6u64, law_outside, Lookup)
+                let Doubt = start_outside(mut tx, e.0, e.1, take older)? else {
+                    fail("stale lookup moved the step fence backwards")
+                }
+                Ok(())
+            },
+        )
+        law_commit(mut recovered.db, take isolated)
+        let winner: Result[u64, LawError] = Ok(100 + i)
+        let _ = law_control(mut recovered, third, law_receipt(take request, winner))
+        let duplicate = outside_request(i, 6u64, law_outside, modes[i])
+        let replay: Result[
+            u64,
+            LawError,
+        ] = law_replay(law_control(mut recovered, third, law_receipt(take duplicate, stale)))
+        assert(result.unwrap(take replay) == 100 + i)
+    }
+    let wrong = outside_request(0, 7u64, law_outside, Lookup)
+    let Held = law_control(mut recovered, third, law_receipt(take wrong, 99u64)) else {
+        fail("finalize replay ignored the request contract")
+    }
+    let reopened = law_reopen(take recovered)
+    for i in 0u64 .. 4 {
+        let saved = result
+            .unwrap(recorded(
+            reopened.db,
+            law_steps(reopened.handles),
+            StepId(run: id, index: i),
+            result.unwrap(step_contract(6u64, law_outside)),
+        ))
+        assert(result.unwrap(option.unwrap(take saved)) == 100 + i)
+    }
+    let LawDb(db: take db, ..) = take reopened
+    result.unwrap(store.close(take db))
+}
+
+@test
 fn resend_expires_from_first_send(d: Dir, r: Random, tasks: Tasks) -> Result[(), ()] waits {
     let (c, take hand) = provide.clock(0, 1000)
     let mut wall = take hand
@@ -1471,7 +1560,7 @@ fn resend_expires_from_first_send(d: Dir, r: Random, tasks: Tasks) -> Result[(),
         fail("reentry repeated an ambiguous send")
     }
     let retry = outside_request(0, 6u64, send, Resend(10))
-    if let Ready = law_control(mut recovered, second, Enter(clone(retry))) {} else {
+    if let Retry(1000) = law_control(mut recovered, second, Enter(clone(retry))) {} else {
         fail("explicit ten millisecond horizon refused at age nine")
     }
     clock.set_wall(mut wall, 1010)
@@ -1512,7 +1601,7 @@ fn keyed_resend_boundaries(d: Dir, r: Random, tasks: Tasks) -> Result[(), ()] wa
     let mut reopened = law_reopen(take law)
     clock.set_wall(mut wall, 1009)
     let second = law_attempt(mut reopened, id, b"r1")
-    if let Ready = law_control(mut reopened, second, Enter(clone(retry))) {} else {
+    if let Retry(1000) = law_control(mut reopened, second, Enter(clone(retry))) {} else {
         fail("resend refused inside the horizon")
     }
     clock.set_wall(mut wall, 1010)
@@ -1784,6 +1873,7 @@ fn migrate_saved_steps(d: Dir, c: Clock, r: Random, tasks: Tasks) -> Result[(), 
                     },
                     Doubt => assert(i == 2),
                     steps.Ready
+                        | steps.Retry(..)
                         | steps.Unstarted
                         | steps.Held
                         | steps.Capped => fail("repeated outside send"),

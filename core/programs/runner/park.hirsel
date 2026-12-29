@@ -92,6 +92,24 @@ fn take_trigger_key_varints(
     Ok(triggers.TriggerKey(origin, version, index: take_signal_u32(raw, mut at)?))
 }
 
+// Tag 3 also predates Destination.argument_max. Only AwaitingPromise
+// embeds a destination. Require an exact old payload, including its alarm.
+fn read_legacy_wake(raw: Bytes, start: u64) -> Result[WakeSignal, std.codec.DecodeError] {
+    let codec: std.codec.Codec[WakeSignal] = std.codec.of()
+    if let Ok(take wake) = std.codec.decode_at(codec, raw, start) {
+        return Ok(take wake)
+    }
+    let mut at = start
+    if std.codec.take_tag(raw, mut at, 3)? != 1 {
+        return Error(Invalid(start))
+    }
+    let path = std.codec.take_bytes(raw, mut at)?
+    let schema = std.codec.take_bytes(raw, mut at)?
+    let granted = std.codec.take_bool(raw, mut at)?
+    let alarm: Option[Alarm] = std.codec.decode_at(std.codec.of(), raw, at)?
+    Ok(AwaitingPromise(triggers.former_destination(take path, take schema, granted), alarm))
+}
+
 fn read_stored_signal(raw: Bytes) -> Result[StoredSignal, std.codec.DecodeError] {
     let mut at = 0u64
     let tag = std.codec.take_u8(raw, mut at)?
@@ -108,8 +126,8 @@ fn read_stored_signal(raw: Bytes) -> Result[StoredSignal, std.codec.DecodeError]
             CompactAwaiting(def_id, Some(CompactAlarm(at: due, key)))
         },
         3u8 => {
-            let codec: std.codec.Codec[WakeSignal] = std.codec.of()
-            return Ok(LegacySignal(std.codec.decode_at(codec, raw, at)?))
+            let wake = read_legacy_wake(raw, at)?
+            return Ok(LegacySignal(take wake))
         },
         4u8 => {
             let key = take_trigger_key_varints(raw, mut at)?
@@ -125,10 +143,28 @@ fn read_stored_signal(raw: Bytes) -> Result[StoredSignal, std.codec.DecodeError]
 }
 
 fn decode_stored_signal(raw: Bytes) -> Result[StoredSignal, store.Error] {
-    Ok(read_stored_signal(raw) ?=> Decode)
+    let signal = read_stored_signal(raw) ?=> Decode
+    if let LegacySignal(wake) = view signal {
+        check_trigger(signal_trigger(wake))?
+    }
+    Ok(take signal)
 }
 
-fn signal_v2(mut _reads: store.Lookup, _env: (), take old: Signal) -> Result[Bytes, ()] {
+fn signal_v2(mut _reads: store.Lookup, _env: (), take old: Signal) -> Result[Bytes, store.Error] {
+    evolve_signal(take old)
+}
+
+fn check_trigger(trigger: Option[triggers.Id]) -> Result[(), store.Error] {
+    if let Some(id) = trigger {
+        if id.index > 4294967295 {
+            return Error(Limit(Key))
+        }
+    }
+    Ok(())
+}
+
+fn evolve_signal(take old: Signal) -> Result[Bytes, store.Error] {
+    check_trigger(old.trigger)?
     let Signal(due, trigger, payload: take payload, completion: take destination) = take old
     let wake = match (due, trigger, take payload, take destination) {
         (Some(at), Some(trigger), None, None) => Timed(Alarm(at, trigger)),
@@ -140,9 +176,9 @@ fn signal_v2(mut _reads: store.Lookup, _env: (), take old: Signal) -> Result[Byt
             Some(take destination),
         ) => AwaitingPromise(take destination, Some(Alarm(at, trigger))),
         (None, Some(trigger), Some(take payload), None) => CompletedPromise(trigger, take payload),
-        _ => return Error(()),
+        _ => return Error(MigrationFault),
     }
-    encode_stored_signal(LegacySignal(take wake))
+    Ok(encode_stored_signal(LegacySignal(take wake)) ?=> |_| MigrationFault)
 }
 
 pub opaque type Tables[S]: shareable + send {
@@ -186,15 +222,9 @@ fn seed_signal(
     id: ParkId,
     take raw: Bytes,
 ) -> Result[(), store.Error] {
-    let Ok(signal) = decode_stored_signal(raw) else {
-        return Error(MigrationFault)
-    }
+    let signal = read_stored_signal(raw) ?=> |_| MigrationFault
     if let LegacySignal(wake) = signal {
-        if let Some(trigger) = signal_trigger(wake) {
-            if trigger.index > 4294967295u64 {
-                return Error(Limit(Key))
-            }
-        }
+        check_trigger(signal_trigger(wake))?
     }
     store.emit(mut out, target, id, raw)
 }
@@ -249,65 +279,31 @@ fn legacy_floor[S](tx: store.Tx, tables: Tables[S]) -> Result[u64, Error] {
     }
 }
 
-fn scan_odd_max_slot[V](
-    tx: store.Tx,
-    table: store.Table[ParkId, V],
-    base: u64,
-    high: u64,
-    found0: bool,
-    max0: u64,
-) -> Result[(bool, u64), Error] {
-    let mut found = found0
-    let mut max_slot = max0
-    let mut rows = store.range(
-        tx,
-        table,
-        Included(ParkId(number: base | 1u64)),
-        Excluded(ParkId(number: high)),
-    )
-        ?=> Store
-    while let Some((pid, _)) = store.next_in(tx, mut rows) ?=> Store {
-        if (pid.number & 1u64) == 1u64 {
-            let slot = (pid.number - (base | 1u64)) >> 1u64
-            if !found || slot > max_slot {
-                found = true
-                max_slot = slot
-            }
-        }
+fn odd_base(legacy: u64, version: u64) -> Result[u64, Error] {
+    let offset = if legacy == 0 {
+        0u64
+    } else {
+        (legacy >> INLINE_VERSION_SHIFT) + 1
     }
-    Ok((found, max_slot))
+    let Some(base) = int.checked_add(offset, version) else {
+        return Error(IdLimit)
+    }
+    if base >= INLINE_VERSION_LIMIT - 1 {
+        return Error(IdLimit)
+    }
+    Ok(base << INLINE_VERSION_SHIFT)
 }
 
-// Allocates a strictly monotonic odd ParkId (bit 0 = 1) from the Store's commit version without
-// writing `*.next`. Legacy migrated stores keep `*.next[0]` as a read-only floor so new IDs
-// never collide with migrated rows.
 fn allocate[S](mut tx: store.Tx, tables: Tables[S]) -> Result[ParkId, Error] {
     let version = store.info(mut tx).id.version
-    let legacy = legacy_floor(tx, tables)?
-    let legacy_v = if legacy == 0u64 {
-        0u64
-    } else {
-        (legacy >> INLINE_VERSION_SHIFT) + 1u64
-    }
-    let Some(base_v) = int.checked_add(legacy_v, version) else {
-        return Error(IdLimit)
-    }
-    if base_v + 1u64 >= INLINE_VERSION_LIMIT {
-        return Error(IdLimit)
-    }
-    let base = base_v << INLINE_VERSION_SHIFT
-    let high = (base_v + 1u64) << INLINE_VERSION_SHIFT
-    let (found_s, max_s) = scan_odd_max_slot(tx, tables.signals, base, high, false, 0u64)?
-    let (found, max_slot) = scan_odd_max_slot(tx, tables.states, base, high, found_s, max_s)?
-    let slot = if found {
-        max_slot + 1u64
-    } else {
-        0u64
-    }
+    let base = odd_base(legacy_floor(tx, tables)?, version)?
+    let (_, collection) = store.table_identity(tables.states)
+    let slot = triggers.retired_next(tx, tables.triggers, collection, version) ?=> Store
     if slot >= INLINE_INDEX_LIMIT {
         return Error(IdLimit)
     }
-    Ok(ParkId(number: (((base_v << INLINE_INDEX_BITS) | slot) << 1u64) | 1u64))
+    triggers.retire_index(mut tx, tables.triggers, collection, version, slot) ?=> Store
+    Ok(ParkId(number: base | (slot << 1) | 1))
 }
 
 fn is_inline_timer(id: ParkId) -> bool {
@@ -318,6 +314,44 @@ fn inline_timer_coords(id: ParkId) -> (u64, u64) {
     (id.number >> INLINE_VERSION_SHIFT, (id.number >> 1u64) & INLINE_INDEX_MASK)
 }
 
+fn wake_owner[S](tables: Tables[S], id: ParkId) -> Bytes {
+    let mut owner: Bytes = list.new()
+    let (_, collection) = store.table_identity(tables.states)
+    bytebuf.append_uleb(mut owner, int.widen(collection))
+    bytebuf.append_uleb(mut owner, id.number)
+    take owner
+}
+
+fn inline_trigger(origin: store.StoreId, id: ParkId) -> triggers.Id {
+    let (version, index) = inline_timer_coords(id)
+    triggers.Id(store_hi: origin.hi, store_lo: origin.lo, branch: 0, version, index)
+}
+
+// An inline id encodes a globally unique trigger slot. The collection in
+// its owner was assigned before any state-table migrations, so validate
+// its encoding and match the durable park number, not the current table id.
+fn inline_due(
+    id: ParkId,
+    take pending: Option[triggers.Pending],
+) -> Result[Option[u64], store.Error] {
+    let Some(p) = pending else {
+        return Ok(None)
+    }
+    let Run(Obligation(owner)) = triggers.pending_observer(p) else {
+        return Error(Missing("park wake obligation"))
+    }
+    let mut at = 0u64
+    let _ = take_signal_u32(owner, mut at) ?=> Decode
+    let saved = triggers.take_varint(owner, mut at) ?=> Decode
+    if at != list.len(owner) || saved != id.number {
+        return Error(Missing("park wake owner"))
+    }
+    if triggers.cancelling(p) {
+        return Ok(None)
+    }
+    Ok(Some(triggers.due_time(p)))
+}
+
 fn arm_wake_key[S](
     mut tx: store.Tx,
     tables: Tables[S],
@@ -326,11 +360,6 @@ fn arm_wake_key[S](
     id: ParkId,
     when: triggers.Due,
 ) -> Result[triggers.TriggerKey, Error] {
-    let mut owner: Bytes = list.new()
-    let (_, collection) = store.table_identity(tables.states)
-    let col: u64 = int.widen(collection)
-    bytebuf.append_uleb(mut owner, col)
-    bytebuf.append_uleb(mut owner, id.number)
     let (
         _,
         key,
@@ -341,7 +370,7 @@ fn arm_wake_key[S](
         wake,
         id,
         when,
-        Obligation(take owner),
+        Obligation(wake_owner(tables, id)),
     )
         ?=> Trigger
     Ok(key)
@@ -441,8 +470,9 @@ pub fn take_wake[S: send](
         let Some(take state) = store.fetch(tx, tables.states, id)? else {
             return Ok(None)
         }
-        let (version, index) = inline_timer_coords(id)
-        let Some(at) = triggers.pending_due_local(mut tx, tables.triggers, version, index)? else {
+        let alarm = inline_trigger(store.info(mut tx).id.store, id)
+        let Some(at) = inline_due(id, triggers.fetch_pending(tx, tables.triggers, alarm)?)? else {
+            let _ = store.delete(mut tx, tables.states, id)?
             return Ok(None)
         }
         if store.info(mut tx).at < at {
@@ -487,16 +517,10 @@ pub fn cancel[S](mut tx: store.Tx, tables: Tables[S], id: ParkId) -> Result[bool
         if option.is_none(store.fetch(tx, tables.states, id) ?=> Store) {
             return Ok(false)
         }
-        let (version, index) = inline_timer_coords(id)
-        match triggers.cancel_obligation_local(mut tx, tables.triggers, version, index) {
-            Ok(()) => (),
-            Error(take problem) => {
-                if let StaleAttempt = view problem {
-                    ()
-                } else {
-                    return Error(Trigger(take problem))
-                }
-            },
+        let alarm = inline_trigger(store.info(mut tx).id.store, id)
+        let pending = triggers.fetch_pending(tx, tables.triggers, alarm) ?=> Store
+        if option.is_some(inline_due(id, take pending) ?=> Store) {
+            triggers.cancel_obligation(mut tx, tables.triggers, alarm) ?=> Trigger
         }
         let _ = store.delete(mut tx, tables.states, id) ?=> Store
         return Ok(true)
@@ -565,15 +589,12 @@ pub fn pending_trigger[S](
         if option.is_none(store.get(reader, snapshot, tables.states, id)?) {
             return Ok(None)
         }
-        let (version, index) = inline_timer_coords(id)
-        let origin = store.snapshot_identity(snapshot)
-        return Ok(Some(triggers.Id(
-            store_hi: origin.hi,
-            store_lo: origin.lo,
-            branch: 0u32,
-            version: version,
-            index: index,
-        )))
+        let alarm = inline_trigger(store.snapshot_identity(snapshot), id)
+        let pending = triggers.pending_at(reader, snapshot, tables.triggers, alarm)?
+        if option.is_none(inline_due(id, take pending)?) {
+            return Ok(None)
+        }
+        return Ok(Some(alarm))
     }
     let signal = decode_stored_signal(raw)?
     match signal {

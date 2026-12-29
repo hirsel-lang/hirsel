@@ -42,10 +42,10 @@ fn take_compact_bytes(raw: Bytes, mut at: u64) -> Result[Bytes, std.codec.Decode
     Ok(take out)
 }
 
-// Compact payload encoding for `store.triggers.pending` (`Table[TriggerKey, Bytes]`):
-// byte 0: flags (state_bits[1:0] | after_commit[2] | cancel[3] | attempt_code[5:4] | obs_code[7:6])
-// then optional grant (zero definition id followed by GrantReceipt), LEB128 def_id, due, optional attempt (>2), rev_wire (0=Unstamped, 1=Inline, 2+id=Interned),
-// optional Hold (when Parked), optional observer body, and trailing raw `arg` bytes (no inner length).
+// State 3 was invalid in every unframed row. Reserve that family of first
+// bytes for versions. Version 1 keeps the flags and frames the final argument.
+const FRAMED_V1: u8 = 3
+
 fn encode_stored_subrow_bytes(row: StoredSubRow) -> Result[Bytes, std.codec.EncodeError] {
     let state_bits: u8 = match row.state {
         Waiting => 0u8,
@@ -74,6 +74,7 @@ fn encode_stored_subrow_bytes(row: StoredSubRow) -> Result[Bytes, std.codec.Enco
         Queued(_) => 3u8 << 6u8,
     }
     let mut out: Bytes = list.with_capacity(16u64 + list.len(row.arg))
+    list.push(mut out, FRAMED_V1)
     list.push(mut out, state_bits | after_bit | cancel_bit | attempt_bits | obs_bits)
     if let Some(grant) = view row.grant {
         list.push(mut out, 0u8)
@@ -107,13 +108,18 @@ fn encode_stored_subrow_bytes(row: StoredSubRow) -> Result[Bytes, std.codec.Enco
             | triggers.NamedAlarm
             | triggers.Queued(..) => (),
     }
-    list.append(mut out, row.arg)
+    std.codec.put_bytes(mut out, row.arg)?
     Ok(take out)
 }
 
 fn decode_stored_subrow_bytes(raw: Bytes) -> Result[StoredSubRow, std.codec.DecodeError] {
     let mut at = 0u64
-    let flags = std.codec.take_u8(raw, mut at)?
+    let first = std.codec.take_u8(raw, mut at)?
+    let flags = if first == FRAMED_V1 {
+        std.codec.take_u8(raw, mut at)?
+    } else {
+        first
+    }
     let state_bits = flags & 3u8
     if state_bits > 2u8 {
         return Error(Invalid(0u64))
@@ -173,7 +179,15 @@ fn decode_stored_subrow_bytes(raw: Bytes) -> Result[StoredSubRow, std.codec.Deco
             Queued(std.codec.take_with(raw, mut at, lease_codec)?)
         },
     }
-    let arg: Bytes = clone(list.slice(raw, at, list.len(raw)))
+    let arg: Bytes = if first == FRAMED_V1 {
+        let body = std.codec.take_bytes(raw, mut at)?
+        if at != list.len(raw) {
+            return Error(Trailing(at))
+        }
+        take body
+    } else {
+        clone(list.slice(raw, at, list.len(raw)))
+    }
     Ok(StoredSubRow(
         grant: take grant,
         def_id: def_id,
@@ -189,13 +203,16 @@ fn decode_stored_subrow_bytes(raw: Bytes) -> Result[StoredSubRow, std.codec.Deco
 }
 
 fn row_due(_key: TriggerKey, raw: Bytes) -> Result[List[u64], Capacity] {
-    let mut keys: List[u64] = list.new()
-    if let Ok(row) = decode_stored_subrow_bytes(raw) {
-        if !awaits_claim(row) {
-            list.push(mut keys, row.due)
-        }
+    // An index extractor can only report Capacity. Keep a damaged row visible
+    // at the front of the due scan, where the reader returns its Decode error.
+    match decode_stored_subrow_bytes(raw) {
+        Error(_) => Ok([0]),
+        Ok(row) => if awaits_claim(row) {
+            Ok(list.new())
+        } else {
+            Ok([row.due])
+        },
     }
-    Ok(take keys)
 }
 
 fn put_subrow_tx(
@@ -263,6 +280,10 @@ fn declare_rest(
     let holders: std.codec.Codec[Id] = std.codec.of()
     let held = store.declare_table_with(mut d, turns_name(), take turn_key, take holders)?
     let turns = store.finish(mut d, take held)?
+    let floor: store.TableDecl[
+        u32,
+        (u64, u64),
+    ] = store.declare_table(mut d, "store.triggers.retired")?
     let (take current, take former) = take defs
     Ok(Tables(
         former: take former,
@@ -273,6 +294,7 @@ fn declare_rest(
         ready: take ready,
         families: take families,
         turns: take turns,
+        retired: store.finish(mut d, take floor)?,
     ))
 }
 
@@ -340,6 +362,9 @@ fn intern_catalog_entry(
                 } else {
                     slot + 1u32
                 }
+                if slot == start {
+                    return Error(IndexLimit)
+                }
             },
         }
     }
@@ -367,15 +392,7 @@ fn intern_origin_tx(
     branch: u32,
 ) -> Result[u32, Error] {
     let wanted = Origin(store_hi: store_hi, store_lo: store_lo, branch: branch)
-    let mut origins: List[
-        Origin,
-    ] = if let Some(
-        Origins(take existing),
-    ) = stored(store.fetch(tx, t.defs, CatalogSlot(number: 0u32)))? {
-        take existing
-    } else {
-        list.new()
-    }
+    let mut origins = stored(origins_tx(tx, t))?
     for i in 0 .. list.len(origins) {
         if origins[i] == wanted {
             return next_number(i)
@@ -394,16 +411,27 @@ fn find_origin_tx(
     store_lo: u64,
     branch: u32,
 ) -> Result[Option[u32], Error] {
-    let wanted = Origin(store_hi: store_hi, store_lo: store_lo, branch: branch)
-    let Some(Origins(origins)) = stored(store.fetch(tx, t.defs, CatalogSlot(number: 0u32)))? else {
-        return Ok(None)
+    stored(find_origin_tx_store(tx, t, store_hi, store_lo, branch))
+}
+
+fn read_origins(take entry: Option[CatalogEntry]) -> Result[List[Origin], store.Error] {
+    match take entry {
+        Some(Origins(take rows)) => Ok(take rows),
+        None => Ok(list.new()),
+        Some(Def(_) | Stamp(_)) => Error(Missing("trigger origins")),
     }
-    for i in 0 .. list.len(origins) {
-        if origins[i] == wanted {
-            return Ok(Some(next_number(i)?))
+}
+
+// Only a store with no pending rows can legitimately lack slot zero.
+fn origins_tx(tx: store.Tx, t: Tables) -> Result[List[Origin], store.Error] {
+    let origins = read_origins(store.fetch(tx, t.defs, CatalogSlot(number: 0))?)?
+    if list.len(origins) == 0 {
+        let mut rows = store.range(tx, t.rows, Unbounded, Unbounded)?
+        if option.is_some(store.next_in(tx, mut rows)?) {
+            return Error(Missing("trigger origins"))
         }
     }
-    Ok(None)
+    Ok(take origins)
 }
 
 fn find_origin_tx_store(
@@ -414,9 +442,7 @@ fn find_origin_tx_store(
     branch: u32,
 ) -> Result[Option[u32], store.Error] {
     let wanted = Origin(store_hi: store_hi, store_lo: store_lo, branch: branch)
-    let Some(Origins(origins)) = store.fetch(tx, t.defs, CatalogSlot(number: 0u32))? else {
-        return Ok(None)
-    }
+    let origins = origins_tx(tx, t)?
     for i in 0 .. list.len(origins) {
         if origins[i] == wanted {
             return Ok(Some(next_number(i) ?=> |_| Limit(Key)))
@@ -428,14 +454,18 @@ fn find_origin_tx_store(
 fn find_origin_snap(
     read_handle: store.Reader,
     s: store.Snapshot,
-    defs: store.Table[CatalogSlot, CatalogEntry],
+    t: Tables,
     store_hi: u64,
     store_lo: u64,
     branch: u32,
 ) -> Result[Option[u32], store.Error] waits {
     let wanted = Origin(store_hi: store_hi, store_lo: store_lo, branch: branch)
-    let Some(Origins(origins)) = store.get(read_handle, s, defs, CatalogSlot(number: 0u32))? else {
-        return Ok(None)
+    let origins = read_origins(store.get(read_handle, s, t.defs, CatalogSlot(number: 0))?)?
+    if list.len(origins) == 0 {
+        let mut rows = store.scan(read_handle, s, t.rows, Unbounded, Unbounded)?
+        if option.is_some(store.next(read_handle, mut rows)?) {
+            return Error(Missing("trigger origins"))
+        }
     }
     for i in 0 .. list.len(origins) {
         if origins[i] == wanted {
@@ -454,9 +484,7 @@ fn origin_by_id_snap(
     if origin_id == 0u32 {
         return Ok(None)
     }
-    let Some(Origins(origins)) = store.get(read_handle, s, defs, CatalogSlot(number: 0u32))? else {
-        return Ok(None)
-    }
+    let origins = read_origins(store.get(read_handle, s, defs, CatalogSlot(number: 0u32))?)?
     let idx: u64 = int.widen(origin_id - 1u32)
     if idx >= list.len(origins) {
         return Ok(None)
@@ -493,7 +521,7 @@ fn resolve_rev_tx_store(
 fn resolve_rev_tx(tx: store.Tx, t: Tables, stamp: RevStamp) -> Result[Bytes, Error] {
     match stored(resolve_rev_tx_store(tx, t, stamp))? {
         Some(take b) => Ok(take b),
-        None => Error(StaleAttempt),
+        None => Error(Store(Missing("trigger catalog revision"))),
     }
 }
 
@@ -552,16 +580,16 @@ fn hydrate_snap(
     id: Id,
     key: TriggerKey,
     take row: StoredSubRow,
-) -> Result[Option[Pending], store.Error] waits {
+) -> Result[Pending, store.Error] waits {
     let Some(take def) = lookup_def_cached(read_handle, s, defs, mut def_cache, row.def_id)? else {
-        return Ok(None)
+        return Error(Missing("trigger catalog definition"))
     }
     let Some(
         take rev,
     ) = lookup_rev_cached(read_handle, s, defs, mut stamp_cache, row.revision)? else {
-        return Ok(None)
+        return Error(Missing("trigger catalog revision"))
     }
-    Ok(Some(Pending(id: id, key: key, stored: take row, def: take def, revision: take rev)))
+    Ok(Pending(id: id, key: key, stored: take row, def: take def, revision: take rev))
 }
 
 pub fn key_for_id_tx(tx: store.Tx, t: Tables, id: Id) -> Result[Option[TriggerKey], store.Error] {
@@ -579,7 +607,7 @@ pub fn key_for_id_snap(
 ) -> Result[Option[TriggerKey], store.Error] waits {
     let Some(
         origin,
-    ) = find_origin_snap(read_handle, s, t.defs, id.store_hi, id.store_lo, id.branch)? else {
+    ) = find_origin_snap(read_handle, s, t, id.store_hi, id.store_lo, id.branch)? else {
         return Ok(None)
     }
     Ok(Some(TriggerKey(origin: origin, version: id.version, index: stored_index(id.index)?)))
@@ -602,9 +630,9 @@ pub fn load_catalog(db: store.Db) -> Result[Catalog, store.Error] waits {
             Origins(take list_origins) if slot == 0u32 => {
                 origins = take list_origins
             },
-            Def(take def) => map.insert(mut defs, slot, take def),
-            Stamp(take rev) => map.insert(mut stamps, slot, take rev),
-            triggers.Origins(..) => (),
+            Def(take def) if slot != 0 => map.insert(mut defs, slot, take def),
+            Stamp(take rev) if slot != 0 => map.insert(mut stamps, slot, take rev),
+            Origins(..) | Def(..) | Stamp(..) => return Error(Missing("trigger catalog slot")),
         }
     }
     Ok(Catalog(origins: take origins, defs: take defs, stamps: take stamps))
