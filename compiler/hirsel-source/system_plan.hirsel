@@ -1,5 +1,8 @@
 pub const TAG: u8 = 5
 
+// The table of a module with a bundle library: each row's follow its system libraries.
+pub const BUNDLE_TAG: u8 = 6
+
 pub const ABI_SHA256: String = "fc0e756e909ef3733f2bb34b1ce67b300f8eb9fc2acfd24a921648ffdd3c04e2"
 
 pub const REGISTRY_SHA256: String =
@@ -11,9 +14,14 @@ pub const DARWIN_LISTS: String = "2e7007909ad456b09c95a9c1e1e3ebe65ac4232ab60128
 
 pub const WINDOWS_LISTS: String = "8c522cb9ee3513cae74b2ea22401ca9c8796889415f26ca110277157329ce740"
 
+// The dynamic libraries beside the executable that one row names: each load path and the C
+// symbols the image binds to it, both in ascending order.
+pub type BundleLibraries = List[(String, List[String])]
+
 pub type SystemTargetRow: key {
     target: String,
     system: List[String],
+    bundle: BundleLibraries,
     bindings: List[(String, String)]
 }
 
@@ -677,8 +685,107 @@ fn sort_rows(mut rows: List[SystemTargetRow]) {
     list.sort_stable(mut rows, by_target)
     for i in 0u64 .. list.len(rows) {
         list.sort_ordered(mut rows[i].system)
+        sort_bundle(mut rows[i].bundle)
         list.sort_ordered(mut rows[i].bindings)
     }
+}
+
+fn by_path(a: (String, List[String]), b: (String, List[String])) -> Order {
+    order.compare(a.0, b.0)
+}
+
+pub fn sort_bundle(mut libraries: BundleLibraries) {
+    for i in 0u64 .. list.len(libraries) {
+        list.sort_ordered(mut libraries[i].1)
+    }
+    list.sort_stable(mut libraries, by_path)
+}
+
+fn plain_byte(c: u8) -> bool {
+    c >= b'A' && c <= b'Z' || c >= b'a' && c <= b'z' || c >= b'0' && c <= b'9' || c == b'_'
+}
+
+// A path dyld resolves inside the application that holds the executable: at most one `../`
+// after `@executable_path/`, then components that start with no `.`.
+fn bundle_path(path: String) -> bool {
+    let root = "@executable_path/"
+    if string.byte_len(path) > 255
+        || !string.starts_with(path, root)
+        || !string.ends_with(path, ".dylib") {
+        return false
+    }
+    let b = string.as_bytes(path)
+    let mut start = string.byte_len(root)
+    if string.starts_with(path, "@executable_path/../") {
+        start += 3
+    }
+    let mut first = true
+    for i in start .. list.len(b) {
+        let c = b[i]
+        if c == b'/' {
+            if first {
+                return false
+            }
+            first = true
+            continue
+        }
+        if !plain_byte(c) && c != b'-' && c != b'+' && (c != b'.' || first) {
+            return false
+        }
+        first = false
+    }
+    !first
+}
+
+fn bundle_symbol(name: String) -> bool {
+    for c in string.as_bytes(name) {
+        if !plain_byte(c) && c != b'$' && c != b'.' {
+            return false
+        }
+    }
+    !string.is_empty(name) && string.byte_len(name) <= 1024
+}
+
+/// FFI-2's rules for the bundle libraries of one row, whatever provider the row is of.
+pub fn check_bundle(target: String, libraries: BundleLibraries) -> Result[(), String] {
+    if !list.is_empty(libraries) && target != "aarch64-apple-darwin" {
+        return Error("\(target) has no bundle libraries")
+    }
+    for i in 0u64 .. list.len(libraries) {
+        let (path, symbols) = view libraries[i]
+        if !bundle_path(path) {
+            return Error(
+                "bundle library `\(path)` is not `@executable_path/`, at most one `../` and a plain path ending in .dylib",
+            )
+        }
+        if i > 0 {
+            match order.compare(libraries[i - 1].0, path) {
+                Less => {},
+                Equal => return Error("bundle library \(path) is listed twice"),
+                Greater => return Error("bundle libraries out of order at \(path)"),
+            }
+        }
+        if list.is_empty(symbols) {
+            return Error("bundle library \(path) lists no symbols")
+        }
+        for k in 0u64 .. list.len(symbols) {
+            let symbol = view symbols[k]
+            if !bundle_symbol(symbol) {
+                return Error("`\(symbol)` of bundle library \(path) is not a C symbol name")
+            }
+            if k == 0 {
+                continue
+            }
+            match order.compare(symbols[k - 1], symbol) {
+                Less => {},
+                Equal => return Error("symbol \(symbol) of bundle library \(path) is listed twice"),
+                Greater => return Error(
+                    "symbols of bundle library \(path) out of order at \(symbol)",
+                ),
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn canonical(mut rows: List[SystemTargetRow]) -> Result[(), String] {
@@ -716,6 +823,7 @@ pub fn validate(rows: List[SystemTargetRow]) -> Result[(), String] {
                 return Error("duplicate system library \(row.system[k]) for \(target)")
             }
         }
+        check_bundle(target, row.bundle)?
         let mut needed: List[String] = []
         let mut libraries: Map[String, bool] = map.new()
         let mut releases: List[String] = []
@@ -808,6 +916,12 @@ fn ordered(rows: List[SystemTargetRow]) -> bool {
         if !ascending(row.system) || !ascending(row.bindings) {
             return false
         }
+        for k in 0u64 .. list.len(row.bundle) {
+            if k > 0 && by_path(row.bundle[k - 1], row.bundle[k]) == Greater
+                || !ascending(row.bundle[k].1) {
+                return false
+            }
+        }
     }
     true
 }
@@ -821,14 +935,63 @@ pub fn table(thread: u8, rows: List[SystemTargetRow]) -> Bytes {
     encode(thread, sorted)
 }
 
+pub fn write_bundle(mut out: Bytes, libraries: BundleLibraries) {
+    bytebuf.append_uleb(mut out, list.len(libraries))
+    for (path, symbols) in libraries {
+        text(mut out, path)
+        bytebuf.append_uleb(mut out, list.len(symbols))
+        for symbol in symbols {
+            text(mut out, symbol)
+        }
+    }
+}
+
+pub fn read_bundle(data: Bytes, mut at: u64, target: String) -> Result[BundleLibraries, String] {
+    let mut libraries: BundleLibraries = []
+    for _ in 0u64 .. count(data, mut at)? {
+        let path = read_text(data, mut at)?
+        let mut symbols: List[String] = []
+        for _ in 0u64 .. count(data, mut at)? {
+            list.push(mut symbols, read_text(data, mut at)?)
+        }
+        list.push(mut libraries, (take path, take symbols))
+    }
+    check_bundle(target, libraries)?
+    Ok(take libraries)
+}
+
+fn has_bundle(rows: List[SystemTargetRow]) -> bool {
+    for row in rows {
+        if !list.is_empty(row.bundle) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn is_table(data: Bytes) -> bool {
+    !list.is_empty(data) && (data[0] == TAG || data[0] == BUNDLE_TAG)
+}
+
 fn encode(thread: u8, rows: List[SystemTargetRow]) -> Bytes {
-    let mut out: Bytes = [TAG, thread]
+    let bundled = has_bundle(rows)
+    let mut out: Bytes = [
+        if bundled {
+            BUNDLE_TAG
+        } else {
+            TAG
+        },
+        thread,
+    ]
     bytebuf.append_uleb(mut out, list.len(rows))
     for row in rows {
         text(mut out, row.target)
         bytebuf.append_uleb(mut out, list.len(row.system))
         for name in row.system {
             text(mut out, name)
+        }
+        if bundled {
+            write_bundle(mut out, row.bundle)
         }
         bytebuf.append_uleb(mut out, list.len(row.bindings))
         for (name, id) in row.bindings {
@@ -891,9 +1054,10 @@ pub fn decode(data: Bytes) -> Result[(u8, List[SystemTargetRow]), String] {
 }
 
 pub fn read(data: Bytes, mut at: u64) -> Result[(u8, List[SystemTargetRow]), String] {
-    if at >= list.len(data) || data[at] != TAG {
+    if at >= list.len(data) || !is_table(list.slice(data, at, at + 1)) {
         return Error("invalid System provider tag")
     }
+    let bundled = data[at] == BUNDLE_TAG
     if list.len(data) - at < 2 {
         return Error("missing System thread")
     }
@@ -909,6 +1073,11 @@ pub fn read(data: Bytes, mut at: u64) -> Result[(u8, List[SystemTargetRow]), Str
         for _ in 0u64 .. count(data, mut at)? {
             list.push(mut system, read_text(data, mut at)?)
         }
+        let bundle = if bundled {
+            read_bundle(data, mut at, target)?
+        } else {
+            []
+        }
         let mut bindings: List[(String, String)] = []
         for _ in 0u64 .. count(data, mut at)? {
             let name = read_text(data, mut at)?
@@ -916,10 +1085,18 @@ pub fn read(data: Bytes, mut at: u64) -> Result[(u8, List[SystemTargetRow]), Str
         }
         list.push(
             mut rows,
-            SystemTargetRow(target: take target, system: take system, bindings: take bindings),
+            SystemTargetRow(
+                target: take target,
+                system: take system,
+                bundle: take bundle,
+                bindings: take bindings,
+            ),
         )
     }
     validate(rows)?
+    if bundled && !has_bundle(rows) {
+        return Error("redundant bundle library rows")
+    }
     Ok((thread, take rows))
 }
 
@@ -929,6 +1106,11 @@ pub fn describe(rows: List[SystemTargetRow], thread: String) -> String {
         string.push(mut out, "target \(row.target) system [")
         library_names(mut out, row.system)
         string.push(mut out, "]\n")
+        for (path, symbols) in row.bundle {
+            string.push(mut out, "  bundle \(path) [")
+            library_names(mut out, symbols)
+            string.push(mut out, "]\n")
+        }
         for (name, id) in row.bindings {
             string.push(mut out, "  \(name) -> \(id)\n")
         }

@@ -646,11 +646,12 @@ refuses every other field and instance mode at the row
 
 For both native providers, `Thread` is `Any`, `Own` or `Initial`, and an omitted `thread` is `Any`.
 Each `SystemTarget` requires `target: String`, `system: List[String]` and
-`bindings: List[(String, String)]`. The target is a full triple. Each pair names a local
+`bindings: List[(String, String)]`, and takes `bundle: Option[List[BundleLibrary]]`, its
+bundle libraries, empty when omitted. The target is a full triple. Each pair names a local
 header and its exact toolchain binding ID. The system list names all libraries its plans
 require, including hidden imports. Rows, libraries and bindings are ordered bytewise by
 target, library name and local header name respectively. Duplicate keys are errors.
-A `System` row has no file, digest, archives or bundle. [FFI-2](foreign.md#ffi-2-foreign-modules)
+A `System` row has no file, digest or archives. [FFI-2](foreign.md#ffi-2-foreign-modules)
 defines coverage and [FFI-5](foreign.md#ffi-5-argument-and-result-types) defines header matching.
 
 Each `ArchiveFile` requires `target: String`, `file: String` and `sha256: String`,

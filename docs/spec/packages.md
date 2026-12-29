@@ -86,7 +86,9 @@ byte length as such a number followed by its UTF-8 bytes. `C` holds, in order:
    in strictly ascending order of path, as the path (a text), the number of its symbols, and
    each symbol as a text in strictly ascending order. A module uses tag `4` exactly when one of
    its rows lists a bundle library. Tag `5` (`System`) carries the thread byte and counted
-   target table of [FFI-9](foreign.md#ffi-9-foreign-code-in-addresses-and-revisions).
+   target table of [FFI-9](foreign.md#ffi-9-foreign-code-in-addresses-and-revisions). Tag `6`
+   (`System` with bundle libraries) is tag `5` with each row's system libraries followed by its
+   bundle libraries, as in tag `4`. A module uses it exactly when one of its rows lists one.
    This provider contributes no file path, pin or archive bytes.
    Only contained modules may use an empty prefix, which need not be unique.
 8. its **assets**, encoded as a count followed by rows in strictly increasing bytewise
@@ -224,14 +226,15 @@ store. It refuses, and its first failure is reported in these words:
 | a symbol prefix outside FFI-2's form, or two foreign modules with one prefix | `bad symbol prefix "<prefix>" of <m>` |
 | a target that is not 1 to 64 bytes of `[a-z0-9_.-]` | `bad target "<target>" of <m>` |
 | an archive whose bytes do not hash to its pin | `archive "<path>" of <m> for <target> does not match its pin` |
-| a containment tag above 4 | `bad number at byte <offset>` |
-| a bundle library outside FFI-2's form | `bad bundle library "<path>" of <m>` |
+| a containment tag above 6 | `bad number at byte <offset>` |
+| a bundle library outside FFI-2's form | ``<m>: bundle library `<path>` is not `@executable_path/`, at most one `../` and a plain path ending in .dylib`` |
 | a bundle library in a row of a target other than `aarch64-apple-darwin` | `<m>: <target> has no bundle libraries` |
-| a bundle library with no symbol | `bundle library <path> of <m> lists no symbols` |
-| a bundle library's symbol outside FFI-2's form | `bad symbol "<symbol>" of bundle library <path>` |
-| bundle libraries, or one's symbols, out of order or repeated | `bundle libraries out of order at <path>` or `symbols of bundle library <path> out of order at <symbol>` |
-| tag `4` with no bundle library in any row | `redundant bundle library rows of <m>` |
-| tag `4` in a package whose minimum is below `0.6.0` | `min_hirsel: bundle libraries require Hirsel 0.6.0 or later` |
+| a bundle library with no symbol | `<m>: bundle library <path> lists no symbols` |
+| a bundle library's symbol outside FFI-2's form | ``<m>: `<symbol>` of bundle library <path> is not a C symbol name`` |
+| bundle libraries, or one's symbols, out of order | `<m>: bundle libraries out of order at <path>` or `<m>: symbols of bundle library <path> out of order at <symbol>` |
+| a bundle library, or one of its symbols, repeated | `<m>: bundle library <path> is listed twice` or `<m>: symbol <symbol> of bundle library <path> is listed twice` |
+| tag `4` or `6` with no bundle library in any row | `<m>: redundant bundle library rows` |
+| tag `4` or `6` in a package whose minimum is below `0.6.0` | `min_hirsel: bundle libraries require Hirsel 0.6.0 or later` |
 | a contained module whose bytes do not hash to its pin | `module "<path>" of <m> does not match its pin` |
 | bytes that end inside an item | `truncated at <offset>` |
 | bytes left over at the end | `trailing bytes at <offset>` |

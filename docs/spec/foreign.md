@@ -178,7 +178,7 @@ foreign: Some([
   (FFI-7). The declaration belongs to the module, so it is the same on every target.
 - `System` declares at least one `SystemTarget`. Each gives a full target triple, an exact
   `system` library list and a nonempty `bindings` list of (local header name, binding ID)
-  pairs. IDs are opaque keys in the toolchain catalog for that triple. There is no symbol
+  pairs. It may list bundle libraries in `bundle`, as an archive row does (below). IDs are opaque keys in the toolchain catalog for that triple. There is no symbol
   search, implicit prefix removal, package-supplied prototype, selector, path or address.
   Each header must occur on at least one target. A row can omit headers used exclusively
   elsewhere. Check every declared binding, including on other targets. Refuse unknown
@@ -201,11 +201,12 @@ foreign: Some([
   row's target, is refused as a bad field, at the name, for example
   `hirsel: window/hirsel.hdata: foreign.window: Cocoa is not a system library of aarch64-apple-darwin`.
   `bundle` lists the row's **bundle libraries**, the dynamic libraries that ship inside the
-  application and that the archive imports from. An omitted field is the empty list. Only an
+  application and that the row takes symbols from. An `ArchiveFile` and a `SystemTarget` take
+  the field alike. An omitted field is the empty list. Only an
   `aarch64-apple-darwin` row may list one. `path` is the load path the image records. It is
   `@executable_path/`, then at most one `../`, then one or more components separated by `/`,
   each of `[A-Za-z0-9._+-]` and not starting with `.`. It ends in `.dylib` and is at most 255
-  bytes. `symbols` is the nonempty list of C symbols the archive imports from it, each without
+  bytes. `symbols` is the nonempty list of C symbols the row takes from it, each without
   the platform's leading `_`, of ASCII letters, digits, `_`, `$` and `.`, and at most 1024
   bytes. The order of either list means nothing. A path or a symbol given twice in its list is
   refused.
@@ -215,7 +216,7 @@ foreign: Some([
   `hirsel: sqlite/hirsel.hdata: foreign.native: module native is formed by 2 files`.
 
 A published library's content `C` holds a System module's prefix, thread and canonical
-binding table, without an archive or pin. For each `Native` module it holds its prefix, thread,
+binding table with each row's bundle libraries, without an archive or pin. For each `Native` module it holds its prefix, thread,
 its archive table with each row's system and bundle libraries and the archives' bytes ([packages](packages.md#1-canonical-library-content)), so its root pins
 exactly the audited archives. The pin covers every byte the linker reads, because FFI-3 admits
 only self-contained archives whose members are inside those bytes.
@@ -455,19 +456,23 @@ own C toolchain. Hirsel ships none and redistributes no Apple file.
 **Bundle libraries.** A **bundle library** is a dynamic library that the application's author
 builds, signs and ships beside the executable, such as a Swift library in an app bundle's
 `Contents/Frameworks`. Its row names it by a path relative to the executable and lists every
-symbol the archive takes from it. No build reads the library, so its bytes are outside the
-archive's pin and the package's root.
+symbol the row takes from it. No build reads the library, so its bytes are outside the
+archive's pin and the package's root. An archive imports every symbol its row lists. A
+`System` row has no archive, so its list names what must be there when the process starts,
+such as the Objective-C classes that its wrapper finds by name.
 
-- A listed symbol has one home. It is refused, as
+- A listed symbol has one home, whichever kind of row lists it. It is refused, as
   `FFI-3: archive F of P for T: bundle library B offers S, which X`, if the base list or a
   system library that a linked row declares exports it, an admitted archive defines it, or a
   different bundle library offers it. The linker refuses one that the runtime or the program
   defines. So a bundle library never stands in for any other input's symbol.
 - Two rows may name one path. The image links it once, for the union of the symbols that the
-  linked rows list.
+  linked rows list, whether they are archive rows or `System` rows.
 - An image links a bundle library exactly when it would link the row's system libraries (below).
   It records `path` as an `LC_LOAD_DYLIB` after the system libraries, with current and
-  compatibility version 0, and binds each listed symbol to that library alone.
+  compatibility version 0, and binds each listed symbol to that library alone. The image
+  holds one pointer to each listed symbol, which the loader fills at start, so a symbol that
+  no archive imports is still required.
 - The path starts at the executable's directory and leaves it at most once, so it names a file
   of the application and never one found by a search. The image has no `LC_RPATH`, and `@rpath`,
   `@loader_path` and absolute paths are refused.
@@ -1103,9 +1108,12 @@ For `System`, `a` is SHA-256 of the literal bytes `hirsel.system-provider.v1`, f
 length-prefixed lowercase SHA-256 hex texts and the provider table. In order, the
 digests cover `system-abi.json`, `system-libraries.json`, and the Linux, Darwin and
 Windows `lists.sha256`. The catalog covers direct calls, indirect calls and
-callback contracts. The provider table starts with byte 5, the thread byte (0 for Any,
-1 for Own, 2 for Initial) and the counted target table. Each row encodes target text, a counted
-list of library texts and a counted list of (local name text, binding ID text) pairs.
+callback contracts. The provider table starts with byte 5, or 6 when a row lists a bundle
+library, then the thread byte (0 for Any, 1 for Own, 2 for Initial) and the counted target
+table. Each row encodes target text, a counted
+list of library texts and a counted list of (local name text, binding ID text) pairs. Under
+byte 6 each row's bundle libraries stand between the two, encoded as in
+[packages](packages.md#1-canonical-library-content) for tag 4.
 Counts and text lengths use unsigned LEB128 and FFI-2 determines the ordering.
 Changing a binding on any target changes the revision. Reordering rows does not.
 See FFI-16 for contained function addresses.
