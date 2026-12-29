@@ -556,6 +556,143 @@ pub fn encode_parts(
     parts_for(p, id, revision, origins, no_tables())
 }
 
+fn past_origins(ops: List[Op], start: u64) -> u64 {
+    let mut at = start
+    while at < list.len(ops) {
+        if let Origin(..) = ops[at] {
+            at += 1
+        } else {
+            break
+        }
+    }
+    at
+}
+
+// Neither half nor the joined mask may escape the comparison. Unknown
+// effects (including jumps) read every register, ending the search.
+fn mask_overwritten(p: Plan, block: u64, start: u64, cmp: u64, regs: u64) -> bool {
+    let mut live = regs
+    let mut at = start
+    let mut i = block
+    for _ in 0u64 .. 16 {
+        if at == list.len(p.blocks[i].ops) {
+            i += 1
+            if i >= list.len(p.blocks) || i > block + 1 {
+                break
+            }
+            let machine.Body(..) = p.blocks[i].kind else {
+                break
+            }
+            at = 0
+            continue
+        }
+        let op = p.blocks[i].ops[at]
+        at += 1
+        if i == block && at == cmp + 1 {
+            continue
+        }
+        if let Origin(..) = op {
+            continue
+        }
+        let (reads, writes) = word_effects(op)
+        if reads & live != 0 {
+            return false
+        }
+        live = live & ~writes
+        if live == 0 {
+            return true
+        }
+    }
+    false
+}
+
+fn byte_mask_test(p: Plan, block: u64, start: u64) -> Option[(u64, List[u32])] {
+    let ops = view p.blocks[block].ops
+    let Pack(op: machine.PackMaskI8, dst: a, left: x, ..) = ops[start] else {
+        return None
+    }
+    let second = past_origins(ops, start + 1)
+    if second >= list.len(ops) {
+        return None
+    }
+    let Pack(op: machine.PackMaskI8, dst: b, left: y, ..) = ops[second] else {
+        return None
+    }
+    let join = past_origins(ops, second + 1)
+    if join >= list.len(ops)
+        || a == b
+        || a >= 31
+        || b >= 31
+        || vector_reg(a)
+        || vector_reg(b)
+        || !vector_reg(x)
+        || !vector_reg(y)
+        || x >= 48
+        || y >= 48 {
+        return None
+    }
+    let Do(
+        aarch64.LogicReg(
+            op: aarch64.Orr,
+            width: aarch64.X64,
+            invert: false,
+            shift: aarch64.Lsl,
+            amount: 16,
+            rd: d,
+            rn: l,
+            rm: r,
+        ),
+    ) = ops[join] else {
+        return None
+    }
+    let next = past_origins(ops, join + 1)
+    if l != a || r != b || d >= 31 || next >= list.len(ops) {
+        return None
+    }
+    let mut cmp = next
+    let all = if let Do(
+        aarch64.LogicImm(op: aarch64.Orr, width: aarch64.X64, rd: c, rn: z, mask: 0xffffffff),
+    ) = ops[next] {
+        cmp = past_origins(ops, next + 1)
+        if c == d
+            || c >= 31
+            || z != aarch64.ZR
+            || cmp >= list.len(ops)
+            || ops[cmp] != Do(reg3(aarch64.Subs, aarch64.ZR, d, c)) {
+            return None
+        }
+        true
+    } else {
+        if ops[cmp] != Do(cmp_imm(d, 0)) {
+            return None
+        }
+        false
+    }
+    if !mask_overwritten(p, block, next, cmp, reg_bit(a) | reg_bit(b) | reg_bit(d)) {
+        return None
+    }
+    // A negative signed minimum means some high bit is set. A negative
+    // maximum means all are set. Keep the compare and all its NZCV bits.
+    let (merge, reduce) = if all {
+        (0x4E201C00u32, 0x4E30A800u32)
+    } else {
+        (0x4EA01C00u32, 0x4E31A800u32)
+    }
+    let rd: u32 = int.widen(d)
+    let mut words: List[
+        u32,
+    ] = [
+        over(merge, 2, field(x), field(y)),
+        over(reduce, 2, 2, 0),
+        over(0x0E013C00, rd, 2, 0),
+        over(0x53077C00, rd, rd, 0),
+    ]
+    if all {
+        ir.push(mut words, over(0x4B000000, rd, 31, rd))
+    }
+    Some((join + 1, take words))
+}
+
 fn parts_for(
     p: Plan,
     id: u32,
@@ -840,6 +977,13 @@ fn parts_for(
                     Error(f) => return Error(Encoding(block: i, op: j, fault: f)),
                 },
                 Pack(op: op, count: count, dst: d, left: l, right: r) => {
+                    if op == machine.PackMaskI8 {
+                        if let Some((end, words)) = byte_mask_test(p, i, j) {
+                            placed(append_words(mut a, words), i, j)?
+                            resume = end
+                            continue
+                        }
+                    }
                     let Some(words) = pack_words(op, count, d, l, r) else {
                         return Error(Shape(block: i, op: j))
                     }
