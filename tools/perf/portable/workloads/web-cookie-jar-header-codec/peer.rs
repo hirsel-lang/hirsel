@@ -198,11 +198,15 @@ fn header_timed(row: &str, rows: &[Vec<u8>]) -> (u64, u64, u64) {
 fn writer_once(row: &str) -> String {
     let mut out = String::with_capacity(512);
     if row == "write-cookie-8" {
-        for i in 0..8 {
+        for (i, name) in ["a", "b", "c", "d", "e", "f", "g", "h"]
+            .into_iter()
+            .enumerate()
+        {
             if i > 0 {
                 out.push_str("; ");
             }
-            write!(&mut out, "{}=value-0123456789", (b'a' + i as u8) as char).unwrap();
+            let c = Cookie::new(name, "value-0123456789");
+            write!(&mut out, "{}", c.stripped()).unwrap();
         }
     } else {
         let mut c = Cookie::new("session", "alpha-0123456789");
@@ -223,11 +227,15 @@ fn writer_timed(row: &str) -> (u64, u64, u64) {
     for _ in 0..repeats(row) {
         out.clear();
         if row == "write-cookie-8" {
-            for i in 0..8 {
+            for (i, name) in ["a", "b", "c", "d", "e", "f", "g", "h"]
+                .into_iter()
+                .enumerate()
+            {
                 if i > 0 {
                     out.push_str("; ");
                 }
-                write!(&mut out, "{}=value-0123456789", (b'a' + i as u8) as char).unwrap();
+                let c = Cookie::new(name, "value-0123456789");
+                write!(&mut out, "{}", c.stripped()).unwrap();
             }
         } else {
             let mut c = Cookie::new("session", "alpha-0123456789");

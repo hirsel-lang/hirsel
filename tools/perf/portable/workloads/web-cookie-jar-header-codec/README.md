@@ -1,7 +1,7 @@
 # HTTP cookie and cookie-jar codec
 
 This workload measures the public `hirsel.ai/web` cookie API at commit
-`999683ea3a6395e7ec0712a11ad86659c82b824b` against `cookie` (cookie-rs)
+`7ca58133b2edb864cb11c98a3f012a0fe802ea22` against `cookie` (cookie-rs)
 0.18.4 at `583059dead6d14ccbc31ce4941047a7bb8c7601e` and the real
 `cookie_store` client store 0.22.1 at `f29b1cf2cce8bd906ce4acec93d48dc9040b2b6d`.
 The Rust peer is built with rustc edition 2021, `-C opt-level=3 -C lto=fat
@@ -30,7 +30,7 @@ loop and fold over prepared bytes, with setup and digest outside the window.
 
 The native parser intentionally uses `Cookie::parse` and `Cookie::split_parse`
 and the native store uses `CookieStore::parse` and `get_request_values`.
-`write-cookie-8` uses `write!` into one reused `String`, and the jar walks
+`write-cookie-8` uses cookie-rs `stripped()` display into one reused `String`, and the jar walks
 `get_request_values` directly for its timed fold. The Set-Cookie rows write with
 `write!` into the reused output buffer. The window includes parsing or writing,
 output/result folds, and jar lookup. It excludes corpus reads, expiry
@@ -50,8 +50,8 @@ buffer owned `Cookie`, and sorted per-domain `CookieJar` directly, staying
 compatible with the `min_hirsel: "0.5.0"` CI seed while remaining verified
 against `std.http_cookie` in the package laws.
 
-Round 3 retained `cookie.hirsel` at 3,005 lines, the same count as `1c2272d`. The focused timing retained the simple Set-Cookie fast path because removing it regressed `write-set-noexpires` by about 24% in cycles. The parser duplicate paths were also retained because the inlining experiment raised parse instructions without improving cycles.
+Round 3 retained `cookie.hirsel` at 3,004 lines, one line below `1c2272d`. It kept the simple Set-Cookie fast path because removing it regressed `write-set-noexpires` by about 24% in cycles. The parser duplicate paths were retained because the inlining experiment raised parse instructions without improving cycles. The batch Cookie writer now validates all pairs before one output reservation, which closes the remaining writer gap.
 
 ## Round 3 measurement receipt
 
-Eight interleaved repetitions on Intel i9-13900 P-core 0 used the same-repetition harness subtraction from `perf stat` process counters. The harness shares were 1.7--14.9% of Hirsel instructions and 14.2--102% of adjusted cycles. `jar-expiry` is dominated by fixed harness cost, so its adjusted cycle result is inconclusive. The final package stayed byte-identical to the round-2 source and root after these experiments. The direct script is `/tmp/measure_cookie_r3.sh`; raw counters are held in the lane scratch area.
+Eight interleaved repetitions on Intel i9-13900 P-core 0 used the same-repetition harness subtraction from `perf stat` process counters. The harness shares were 1.7--14.9% of Hirsel instructions and 14.2--102% of adjusted cycles. `jar-expiry` is dominated by fixed harness cost, so its adjusted cycle result is inconclusive. The final package root is `sha256:a30f55506674b4cc472b00620c230a3b80ba454969d0ad630a887eab516bed70`. The direct script is `/tmp/measure_cookie_r3.sh`; raw counters are held in the lane scratch area.
