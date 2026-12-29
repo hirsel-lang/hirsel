@@ -142,6 +142,14 @@ pub fn rank_board(
             if b.id != c.rows[i].id {
                 continue
             }
+            let effective_cycle_ratio = if c.rows[i].cycle_ratio_ppm > 0u64 {
+                c.rows[i].cycle_ratio_ppm
+            } else {
+                b.cycle_ratio_ppm
+            }
+            if b.state != mine.veins.Open || effective_cycle_ratio <= mine.veins.CYCLE_PARITY_PPM {
+                continue
+            }
             let target = mine.origin_site.Target(
                 id: clone(b.id),
                 kit: clone(c.kit),
@@ -210,6 +218,8 @@ pub type RecurringFiles {
     liveness: String,
     markdown: String,
     dispatch: String,
+    board_json: String,
+    board_md: String,
     clusters_json: String,
     clusters_md: String,
     lifecycle_json: String,
@@ -238,7 +248,29 @@ fn discovery_inputs(env: RuntimeEnv, d: Dir, path: String) -> Dir waits {
     d
 }
 
+fn read_kit_score_json(env: RuntimeEnv, d: Dir, path: String) -> String waits {
+    let local = read_optional_file(d, "kit-score/latest.json", PORTABLE_OUTPUT_MAX)
+    if string.trim(local) != "" {
+        return local
+    }
+    if let Some(parent) = mirror_parent_dir(path) {
+        if let Ok(root) = std.dir.narrow(env.data, parent) {
+            let parent_score = read_optional_file(
+                root,
+                "kit-score/latest.json",
+                PORTABLE_OUTPUT_MAX,
+            )
+            if string.trim(parent_score) != "" {
+                return parent_score
+            }
+        }
+    }
+    ""
+}
+
 fn publish_recurring(target: Dir, files: RecurringFiles) -> Result[(), Fail] waits {
+    put(target, "vein_board.json", clone(files.board_json))?
+    put(target, "vein_board.md", clone(files.board_md))?
     put(target, "vein_liveness.json", clone(files.liveness))?
     put(target, "vein_liveness.md", clone(files.markdown))?
     put(target, "mechanism_clusters.json", clone(files.clusters_json))?
@@ -247,90 +279,287 @@ fn publish_recurring(target: Dir, files: RecurringFiles) -> Result[(), Fail] wai
     put(target, "hirsel-perf-mine.json", clone(files.receipt))
 }
 
-fn vein_consumer_weights(
+fn share_to_ppm(share: f64) -> Option[u64] {
+    if !float.is_finite(share) || share <= 0.0 {
+        return None
+    }
+    let scaled = float.min(share, 1.0) * 1000000.0
+    let ppm = result.unwrap_or(float.to_int(float.round(scaled)), 1u64)
+    Some(order.max(ppm, 1u64))
+}
+
+fn load_all_baselines(
+    root: Dir,
+) -> Result[
+    (List[mine.veins.Baseline], List[mine.veins.Baseline], List[mine.vein_liveness.Row]),
+    Fail,
+] waits {
+    let mut invalid: List[mine.vein_liveness.Row] = []
+    let ids = mine.veins.discover(root) ?=> |why| Invalid(clone(why))
+    let mut all: List[mine.veins.Baseline] = []
+    let mut active: List[mine.veins.Baseline] = []
+    for id in ids {
+        let repro = match mine.veins.load(root, id) {
+            Ok(take r) => take r,
+            Error(why) => {
+                list.push(mut invalid, mine.vein_liveness.unknown(id, why))
+                continue
+            },
+        }
+        if mine.veins.in_codegen_queue(repro.baseline) {
+            list.push(mut active, clone(repro.baseline))
+        }
+        list.push(mut all, clone(repro.baseline))
+    }
+    Ok((take all, take active, take invalid))
+}
+
+pub fn vein_consumer_weights(
     baselines: List[mine.veins.Baseline],
     rows: List[MineReceipt],
+    sidecars: List[(Option[String], model.whole_stack.SidecarRow)],
     c: mine.vein_liveness.Census,
 ) -> Map[String, mine.vein_remarks.VeinWeight] {
+    let samples = site_samples(rows, sidecars)
+    let mut fn_share_ppm: Map[(String, String), u64] = map.new()
+    let mut reason_share_ppm: Map[(String, String), u64] = map.new()
     let mut workload_share_ppm: Map[String, u64] = map.new()
-    let mut workload_ratio_ppm: Map[String, u64] = map.new()
     for r in rows {
         let key = portable_row_id(r.id)
-        let mut top_share: f64 = 0.0
+        let mut top_share = 0u64
         for f in r.findings {
-            if let Some(s) = f.cycle_share && s > top_share && float.is_finite(s) {
-                top_share = s
+            let Some(s) = f.cycle_share else {
+                continue
+            }
+            let Some(ppm) = share_to_ppm(s) else {
+                continue
+            }
+            if ppm > top_share {
+                top_share = ppm
+            }
+            if string.trim(f.function) != "" {
+                let fn_key = (clone(key), clone(f.function))
+                let prev = match map.get(fn_share_ppm, fn_key) {
+                    Some(v) => v,
+                    None => 0u64,
+                }
+                if ppm > prev {
+                    map.put(mut fn_share_ppm, take fn_key, ppm)
+                }
+            }
+            if let Some(rem) = f.remark {
+                let rkey = (clone(key), mine.origin_site.canonical(rem.key.reason))
+                let prev = match map.get(reason_share_ppm, rkey) {
+                    Some(v) => v,
+                    None => 0u64,
+                }
+                if ppm > prev {
+                    map.put(mut reason_share_ppm, take rkey, ppm)
+                }
             }
         }
-        if top_share > 0.0 {
-            let share_ppm: u64 = result.unwrap_or(
-                float.to_int(float.round(top_share * 1000000.0)),
-                1u64,
-            )
-            map.put(mut workload_share_ppm, clone(key), order.max(share_ppm, 1u64))
-        }
-        if let Some(
-            t,
-        ) = r.timing && t.cycles_qualification == Qualified && t.median_cycle_ratio > 0.0 {
-            let ratio_ppm: u64 = result.unwrap_or(
-                float.to_int(float.round(t.median_cycle_ratio * 1000000.0)),
-                1000000u64,
-            )
-            map.put(mut workload_ratio_ppm, take key, order.max(ratio_ppm, 1u64))
+        if top_share > 0u64 {
+            let prev = match map.get(workload_share_ppm, key) {
+                Some(v) => v,
+                None => 0u64,
+            }
+            if top_share > prev {
+                map.put(mut workload_share_ppm, take key, top_share)
+            }
         }
     }
-    let mut live_ratio_ppm: Map[String, u64] = map.new()
+    let mut live_cycle_ppm: Map[String, u64] = map.new()
+    let mut live_insn_ppm: Map[String, u64] = map.new()
     for row in c.rows {
         if row.cycle_ratio_ppm > 0u64 {
-            map.put(mut live_ratio_ppm, clone(row.id), row.cycle_ratio_ppm)
+            map.put(mut live_cycle_ppm, clone(row.id), row.cycle_ratio_ppm)
+        }
+        if row.insn_ratio_ppm > 0u64 {
+            map.put(mut live_insn_ppm, clone(row.id), row.insn_ratio_ppm)
         }
     }
     let mut out: Map[String, mine.vein_remarks.VeinWeight] = map.new()
     for b in baselines {
-        let mut sum_weight = 0u64
-        let mut max_share: Option[u64] = None
-        let mut max_wl_ratio = 0u64
-        let mut seen: List[String] = []
-        for o in b.origins {
-            let key = portable_row_id(o.workload_id)
-            if list.contains(seen, key) {
-                continue
-            }
-            list.push(mut seen, clone(key))
-            if let Some(s) = map.get(workload_share_ppm, key) {
-                sum_weight += s
-                let prev = option.unwrap_or(max_share, 0u64)
-                if s >= prev {
-                    max_share = Some(s)
+        let cycle_ratio_ppm = match map.get(live_cycle_ppm, b.id) {
+            Some(live) => live,
+            None => b.cycle_ratio_ppm,
+        }
+        let insn_ratio_ppm = match map.get(live_insn_ppm, b.id) {
+            Some(live) => live,
+            None => b.insn_ratio_ppm,
+        }
+        let mut origin_share: Option[u64] = None
+        let mut share_source = "unmeasured"
+        if let Some(exact) = mine.origin_site.measured_origin_share_ppm(b, samples) {
+            origin_share = Some(exact)
+            share_source = "exact_site"
+        } else {
+            let mut total_ppm = 0u64
+            let mut best_tier = 0u64
+            let mut seen: List[String] = []
+            for o in b.origins {
+                let key = portable_row_id(o.workload_id)
+                if list.contains(seen, key) {
+                    continue
+                }
+                list.push(mut seen, clone(key))
+                let mut matched_ppm = 0u64
+                let mut tier = 0u64
+                if let Some(site) = o.site {
+                    if let Some(s) = map.get(fn_share_ppm, (clone(key), clone(site.function))) {
+                        matched_ppm = s
+                        tier = 3u64
+                    }
+                }
+                if matched_ppm == 0u64 {
+                    if let Some(s) = map.get(reason_share_ppm, (clone(key), clone(b.id))) {
+                        matched_ppm = s
+                        tier = 2u64
+                    } else if b.id == "masked-slot-bounds-check" {
+                        if let Some(
+                            s,
+                        ) = map.get(reason_share_ppm, (clone(key), "bounds-masked-no-proof")) {
+                            matched_ppm = s
+                            tier = 2u64
+                        }
+                    }
+                }
+                if matched_ppm == 0u64 {
+                    if let Some(s) = map.get(workload_share_ppm, key) {
+                        matched_ppm = s
+                        tier = 1u64
+                    }
+                }
+                if matched_ppm > 0u64 {
+                    total_ppm = int.saturating_add(total_ppm, matched_ppm)
+                    if tier > best_tier {
+                        best_tier = tier
+                    }
                 }
             }
-            if let Some(r) = map.get(workload_ratio_ppm, key) && r > max_wl_ratio {
-                max_wl_ratio = r
+            if total_ppm > 0u64 {
+                origin_share = Some(total_ppm)
+                share_source = if best_tier >= 3u64 {
+                    "origin_function"
+                } else if best_tier == 2u64 {
+                    "origin_remark"
+                } else {
+                    "origin_workload"
+                }
             }
-        }
-        let gap_ratio_ppm = if let Some(live) = map.get(live_ratio_ppm, b.id) {
-            live
-        } else if b.cycle_ratio_ppm > 0u64 {
-            b.cycle_ratio_ppm
-        } else if max_wl_ratio > 0u64 {
-            max_wl_ratio
-        } else {
-            1000000u64
-        }
-        let consumer_cycle_weight = if sum_weight > 0u64 {
-            sum_weight
-        } else {
-            order.max(list.len(seen), 1u64) * 100000u64
         }
         map.put(
             mut out,
             clone(b.id),
             mine.vein_remarks.VeinWeight(
-                consumer_cycle_weight,
-                gap_ratio_ppm,
-                consumer_share_ppm: max_share,
+                origin_cycle_share_ppm: origin_share,
+                cycle_ratio_ppm,
+                insn_ratio_ppm,
+                share_source,
             ),
         )
+    }
+    take out
+}
+
+fn sweep_remark_reports(
+    baselines: List[mine.veins.Baseline],
+    rows: List[MineReceipt],
+    captured: List[mine.vein_remarks.Report],
+) -> List[mine.vein_remarks.Report] {
+    let mut out = clone(captured)
+    let mut covered: List[String] = []
+    for rep in captured {
+        if !list.is_empty(rep.missed) && !list.contains(covered, rep.vein) {
+            list.push(mut covered, clone(rep.vein))
+        }
+    }
+    let mut by_wl: Map[String, List[model.mine.JoinedFinding]] = map.new()
+    for r in rows {
+        let key = portable_row_id(r.id)
+        let mut cur = match map.get(by_wl, key) {
+            Some(xs) => clone(xs),
+            None => [],
+        }
+        for f in r.findings {
+            if option.is_some(f.remark) {
+                list.push(mut cur, clone(f))
+            }
+        }
+        if !list.is_empty(cur) {
+            map.put(mut by_wl, take key, take cur)
+        }
+    }
+    for b in baselines {
+        if list.contains(covered, b.id) || !mine.veins.in_codegen_queue(b) {
+            continue
+        }
+        let mut missed: List[mine.vein_remarks.Miss] = []
+        let mut idx: Map[(String, String, String), u64] = map.new()
+        let mut seen_wl: List[String] = []
+        for o in b.origins {
+            let key = portable_row_id(o.workload_id)
+            if list.contains(seen_wl, key) {
+                continue
+            }
+            list.push(mut seen_wl, clone(key))
+            let Some(findings) = map.get(by_wl, key) else {
+                continue
+            }
+            for f in findings {
+                let Some(rem) = f.remark else {
+                    continue
+                }
+                if string.trim(rem.key.pass) == "" || string.trim(rem.key.reason) == "" {
+                    continue
+                }
+                let reason_match = mine.origin_site.canonical(rem.key.reason) == b.id
+                    || b.id == "masked-slot-bounds-check"
+                        && rem.key.reason == "bounds_masked_no_proof"
+                let fn_match = match o.site {
+                    Some(site) => site.function == f.function,
+                    None => match f.cycle_share {
+                        Some(s) => float.is_finite(s) && s >= 0.01,
+                        None => false,
+                    },
+                }
+                if !reason_match && !fn_match {
+                    continue
+                }
+                let mkey = (clone(f.function), clone(rem.key.pass), clone(rem.key.reason))
+                let place = "\(rem.key.file):\(rem.key.line):\(f.col)"
+                let site = mine.vein_remarks.Site(
+                    place,
+                    evidence_json: "{}",
+                    next_step: "inspect \(rem.key.pass)/\(rem.key.reason) in \(f.function)",
+                )
+                let count = order.max(rem.static_count, 1u64)
+                if let Some(i) = map.get(idx, mkey) {
+                    missed[i].count = int.saturating_add(missed[i].count, count)
+                    if !list.contains(missed[i].sites, site) {
+                        list.push(mut missed[i].sites, take site)
+                    }
+                } else {
+                    map.put(mut idx, take mkey, list.len(missed))
+                    list.push(
+                        mut missed,
+                        mine.vein_remarks.Miss(
+                            function: clone(f.function),
+                            pass: clone(rem.key.pass),
+                            reason_kind: "sweep_remark",
+                            reason: clone(rem.key.reason),
+                            decision_id: "\(rem.key.pass).\(rem.key.reason)",
+                            count,
+                            sites: [take site],
+                        ),
+                    )
+                }
+            }
+        }
+        if !list.is_empty(missed) {
+            list.push(mut covered, clone(b.id))
+            list.push(mut out, mine.vein_remarks.Report(vein: clone(b.id), missed: take missed))
+        }
     }
     take out
 }
@@ -353,11 +582,7 @@ fn runtime_board_with_veins(
     measured: bool,
     veins_root: Dir,
 ) -> Result[(List[model.whole_stack.RuntimeRank], RecurringFiles), Fail] waits {
-    let mut baselines: List[mine.veins.Baseline] = []
-    let (repros, invalid) = open_repros(veins_root)?
-    for r in repros {
-        list.push(mut baselines, clone(r.baseline))
-    }
+    let (all_baselines, baselines, invalid) = load_all_baselines(veins_root)?
     let raw = if measured {
         read_optional_file(d, "vein_capture.txt", PORTABLE_OUTPUT_MAX)
     } else {
@@ -368,7 +593,8 @@ fn runtime_board_with_veins(
     for row in invalid {
         list.push(mut c.rows, clone(row))
     }
-    let ranked = rank_board(rows, sidecar_rows(d), baselines, mut c)
+    let sidecars = sidecar_rows(d)
+    let ranked = rank_board(rows, clone(sidecars), baselines, mut c)
     let inputs = discovery_inputs(env, d, path)
     let prior = read_optional_file(inputs, "opportunities.json", PORTABLE_OUTPUT_MAX)
     let mut plan = read_optional_file(inputs, "peers.json", 1048576)
@@ -386,16 +612,37 @@ fn runtime_board_with_veins(
         c,
         read_optional_file(d, "mca_gaps.md", PORTABLE_OUTPUT_MAX) != "",
     )
-    let remark_reports = mine.vein_remarks.parse_captured_remarks(raw)
-    let clusters = mine.vein_remarks.cluster(
-        clone(c.kit),
-        baselines,
-        remark_reports,
-        vein_consumer_weights(baselines, rows, c),
+    let board_kit = if c.kit != "" {
+        clone(c.kit)
+    } else {
+        snapshot_kit(rows)
+    }
+    let weights = vein_consumer_weights(all_baselines, rows, sidecars, c)
+    let kit_score_json = read_kit_score_json(env, d, path)
+    let board = mine.vein_remarks.build_vein_board(
+        clone(board_kit),
+        all_baselines,
+        clone(weights),
+        kit_score_json,
     )
+    let board_json = mine.vein_remarks.vein_board_json(board)
+    let board_md = mine.vein_remarks.vein_board_markdown(board)
+    let remark_reports = sweep_remark_reports(
+        baselines,
+        rows,
+        mine.vein_remarks.parse_captured_remarks(raw),
+    )
+    let clusters = mine.vein_remarks.cluster(board_kit, baselines, remark_reports, weights)
+    let clusters_json = mine.vein_remarks.cluster_json(clusters)
     let clusters_md = mine.vein_remarks.cluster_markdown(clusters)
     let lifecycle = mine.vein_liveness.plan_lifecycle(baselines, c)
     let lifecycle_md = mine.vein_liveness.lifecycle_markdown(lifecycle)
+    if measured && !list.is_empty(rows) && !list.is_empty(board.active_codegen_queue) {
+        put(d, "vein_board.json", clone(board_json))?
+        put(d, "vein_board.md", clone(board_md))?
+        put(d, "mechanism_clusters.json", clone(clusters_json))?
+        put(d, "mechanism_clusters.md", clone(clusters_md))?
+    }
     Ok((
         ranked,
         RecurringFiles(
@@ -403,11 +650,13 @@ fn runtime_board_with_veins(
             measured: c.kit != "",
             dispatch: model.measurement.json(recurring.ranking),
             liveness: model.measurement.json(c),
-            clusters_json: mine.vein_remarks.cluster_json(clusters),
+            board_json,
+            board_md: clone(board_md),
+            clusters_json,
             clusters_md: clone(clusters_md),
             lifecycle_json: model.measurement.json(lifecycle),
             lifecycle: take lifecycle,
-            markdown: "\(dispatch)\n\(live)\(clusters_md)\(lifecycle_md)",
+            markdown: "\(board_md)\n\(dispatch)\n\(live)\(clusters_md)\(lifecycle_md)",
         ),
     ))
 }
