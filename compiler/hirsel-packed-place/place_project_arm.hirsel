@@ -528,26 +528,148 @@ fn arm_slot(
     Ok(())
 }
 
-fn arm_mem(
-    mut a: hcompiler.aarch64.Asm,
+type ArmAccess {
+    kind: hcompiler.aarch64.Access,
+    size: hcompiler.aarch64.Size,
     reg: u8,
-    access: hcompiler.aarch64.Access,
-    width: u8,
-) -> Result[(), hcompiler.aarch64.Placed] {
+    width: u64,
+}
+
+fn arm_access(op: hcompiler.machine.Op) -> Option[ArmAccess] {
+    let (kind, reg, width) = if let hcompiler.machine.Load(dst: d) = op {
+        (hcompiler.aarch64.Load, d, 8u8)
+    } else if let hcompiler.machine.Store(src: s) = op {
+        (hcompiler.aarch64.Store, s, 8u8)
+    } else if let hcompiler.machine.LoadNarrow(dst: d, width: w, signed: sign) = op && w < 8 {
+        let kind = if sign {
+            hcompiler.aarch64.LoadSigned(hcompiler.aarch64.X64)
+        } else {
+            hcompiler.aarch64.Load
+        }
+        (kind, d, w)
+    } else if let hcompiler.machine.StoreNarrow(src: s, width: w) = op && w < 8 {
+        (hcompiler.aarch64.Store, s, w)
+    } else {
+        return None
+    }
     let size = match width {
         1 => hcompiler.aarch64.Byte,
         2 => hcompiler.aarch64.Half,
         4 => hcompiler.aarch64.Word,
         8 => hcompiler.aarch64.Double,
-        _ => return Error(hcompiler.aarch64.Placed(
-            at: list.len(a.words),
-            fault: hcompiler.aarch64.Form,
-        )),
+        _ => return None,
     }
-    hcompiler.aarch64.emit(
-        mut a,
-        hcompiler.aarch64.Scaled(access: access, size: size, rt: arm_reg(reg), rn: 10, offset: 0),
-    )
+    Some(ArmAccess(kind, size, reg, width: int.widen(width)))
+}
+
+fn arm_displaced(m: ArmAccess, base: u8, off: u64) -> Option[hcompiler.aarch64.Insn] {
+    let rn = arm_reg(base)
+    let rt = arm_reg(m.reg)
+    if off < hcompiler.aarch64.scaled_limit(m.size) && off % m.width == 0 {
+        return Some(hcompiler.aarch64.Scaled(access: m.kind, size: m.size, rt, rn, offset: off))
+    }
+    if off <= 255 {
+        return Some(hcompiler.aarch64.Unscaled(
+            access: m.kind,
+            size: m.size,
+            rt,
+            rn,
+            offset: int.narrow(off),
+        ))
+    }
+    None
+}
+
+// The same full register is scaled by exactly the access width. A frame reload
+// may supply the base, but no check, call or second access can intervene.
+fn arm_indexed(
+    p: hcompiler.machine.Plan,
+    mut uses: hcompiler.x86_64.LastUses,
+    i: u64,
+    j: u64,
+) -> Option[(u64, Option[(u8, u64)], hcompiler.aarch64.Insn)] {
+    let ops = view p.blocks[i].ops
+    let mut at = j + 1
+    let (
+        index,
+        scale,
+    ) = if let hcompiler.machine.ShiftImm(
+        op: hcompiler.machine.ShiftLeft,
+        dst: d,
+        count: n,
+    ) = ops[j] && n <= 3 {
+        (d, 1u64 << int.widen(n))
+    } else if let hcompiler.machine.Imm(dst: tmp, bits: bits) = ops[j] && bits <= 8 {
+        let mul = hcompiler.x86_64.next_op(ops, mut at)?
+        let hcompiler.machine.Arith(op: hcompiler.machine.Mul, dst: d, src: s) = ops[mul] else {
+            return None
+        }
+        if s != tmp
+            || d == tmp
+            || !hcompiler.x86_64.flags_dead(ops, mul)
+            || !hcompiler.x86_64.dead_after(p, mut uses, i, mul, tmp) {
+            return None
+        }
+        (d, bits)
+    } else {
+        return None
+    }
+    let mut k = hcompiler.x86_64.next_op(ops, mut at)?
+    let mut reload: Option[(u8, u64)] = None
+    if let hcompiler.machine.Move(
+        dst: hcompiler.machine.Reg(r),
+        src: hcompiler.machine.Slot(slot),
+    ) = ops[k] {
+        if r == index || r >= 16 {
+            return None
+        }
+        reload = Some((r, slot))
+        k = hcompiler.x86_64.next_op(ops, mut at)?
+    }
+    let hcompiler.machine.Arith(op: hcompiler.machine.Add, dst: d, src: s) = ops[k] else {
+        return None
+    }
+    if d == s || (d != index && s != index) || !hcompiler.x86_64.flags_dead(ops, k) {
+        return None
+    }
+    let base = if d == index {
+        s
+    } else {
+        d
+    }
+    let mut end = hcompiler.x86_64.next_op(ops, mut at)?
+    if let hcompiler.machine.Field(base: b, offset: 0) = ops[end] && b == d {
+        end = hcompiler.x86_64.next_op(ops, mut at)?
+    } else if d != hcompiler.machine.R10 {
+        return None
+    }
+    let m = arm_access(ops[end])?
+    if m.width != scale {
+        return None
+    }
+    for r in [d, index] {
+        if m.kind == hcompiler.aarch64.Store {
+            if m.reg == r || m.reg == hcompiler.machine.R10 {
+                return None
+            }
+        } else if m.reg == r {
+            continue
+        }
+        if !hcompiler.x86_64.dead_after(p, mut uses, i, end, r) {
+            return None
+        }
+    }
+    Some((
+        end,
+        reload,
+        hcompiler.aarch64.Indexed(
+            access: m.kind,
+            size: m.size,
+            rt: arm_reg(m.reg),
+            rn: arm_reg(base),
+            rm: arm_reg(index),
+        ),
+    ))
 }
 
 fn arm_address(
@@ -1040,6 +1162,37 @@ fn arm_block(
         let j = pos
         pos += 1
         let op = view ops[j]
+        if let hcompiler.machine.Field(base: b, offset: off) = op {
+            let mut cursor = pos
+            if let Some(k) = hcompiler.x86_64.next_op(ops, mut cursor) {
+                if let Some(
+                    m,
+                ) = arm_access(
+                    ops[k],
+                ) && (m.kind != hcompiler.aarch64.Store || m.reg != hcompiler.machine.R10) {
+                    if let Some(insn) = arm_displaced(m, b, int.widen(off)) {
+                        hcompiler.aarch64.emit(mut a, insn)?
+                        pos = k + 1
+                        continue
+                    }
+                }
+            }
+        }
+        if let hcompiler.machine.ShiftImm(..) | hcompiler.machine.Imm(..) = op {
+            if let Some((end, reload, insn)) = arm_indexed(p, mut uses, i, j) {
+                if let Some((r, slot)) = reload {
+                    arm_slot(
+                        mut a,
+                        hcompiler.aarch64.Load,
+                        arm_reg(r),
+                        hcompiler.direct_aarch64.sp_offset(p.frame, slot),
+                    )?
+                }
+                hcompiler.aarch64.emit(mut a, insn)?
+                pos = end + 1
+                continue
+            }
+        }
         if let hcompiler.machine.Move(
             dst: hcompiler.machine.Reg(d),
             src: hcompiler.machine.Reg(s),
@@ -1110,6 +1263,11 @@ fn arm_block(
                 dst: d,
                 slot: s,
             ) => arm_offset(mut a, arm_reg(d), 31, hcompiler.direct_aarch64.sp_offset(p.frame, s))?,
+            hcompiler.machine.Field(base: b, offset: 0) => {
+                if b != hcompiler.machine.R10 {
+                    hcompiler.aarch64.emit(mut a, hcompiler.aarch64.mov(10, arm_reg(b)))?
+                }
+            },
             hcompiler.machine.Field(base: b, offset: off) if off < 1u32 << 24 => {
                 arm_offset(mut a, 10, arm_reg(b), int.widen(off))?
             },
@@ -1316,26 +1474,21 @@ fn arm_block(
                     imms: int.widen(w) * 8 - 1,
                 ),
             )?,
-            hcompiler.machine.Load(dst: d) => arm_mem(mut a, d, hcompiler.aarch64.Load, 8)?,
-            hcompiler.machine.Store(src: s) => arm_mem(mut a, s, hcompiler.aarch64.Store, 8)?,
-            hcompiler.machine.LoadNarrow(
-                dst: d,
-                width: w,
-                signed: signed,
-            ) => arm_mem(
-                mut a,
-                d,
-                if signed {
-                    hcompiler.aarch64.LoadSigned(hcompiler.aarch64.X64)
-                } else {
-                    hcompiler.aarch64.Load
-                },
-                w,
-            )?,
-            hcompiler.machine.StoreNarrow(
-                src: s,
-                width: w,
-            ) => arm_mem(mut a, s, hcompiler.aarch64.Store, w)?,
+            hcompiler.machine.Load(..)
+                | hcompiler.machine.Store(..)
+                | hcompiler.machine.LoadNarrow(..)
+                | hcompiler.machine.StoreNarrow(..) => {
+                let Some(m) = arm_access(op) else {
+                    return Error(hcompiler.aarch64.Placed(
+                        at: list.len(a.words),
+                        fault: hcompiler.aarch64.Form,
+                    ))
+                }
+                hcompiler.aarch64.emit(
+                    mut a,
+                    option.unwrap(arm_displaced(m, hcompiler.machine.R10, 0)),
+                )?
+            },
             hcompiler.machine.Float(
                 op: f,
                 wide: w,
