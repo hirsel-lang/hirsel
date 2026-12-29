@@ -2038,14 +2038,14 @@ padding or terminators.
   teardown closes all idle streams. Each close is followed by `finish` with
   just the token to reap the helper.
 
-Bit 54 of the grant mask marks a program that was assembled from a recipe. The address and
-length of its image record follow the 64-byte entry. Before the check above, the run calls
-`prepare` with no fields, which checks every image and writes the line of
-[EXEC-1](../../docs/spec/exec.md) for it. An untrusted image ends the run with 103, and so does a
-record that is missing or malformed. The
-[loader](../hirsel-exec-loader/approval.hirsel) gives the record's layout. A native program
-checks its own images and leaves bit 54 clear, so each line appears once. No recipe is linked for
-macOS, where that call accepts no image.
+Bit 54 of the grant mask marks a program that was assembled from a recipe, and bit 52 a native
+program. The address and length of the image record of either follow the 64-byte entry. Before the
+check above, the run calls `prepare` with no fields, which checks every image and writes the line
+of [EXEC-1](../../docs/spec/exec.md) for it. An untrusted image ends the run with 103, and so does
+a record that is missing or malformed. The [loader](../hirsel-exec-loader/approval.hirsel) gives
+the record's layout. A native program's entry then verifies its [installed
+files](../../docs/spec/exec.md#installed-profiles) before `main` and does not write the image lines
+again. No recipe is linked for macOS.
 
 When starting a helper from an embedded image, Linux writes the image
 to a sealed memory file and executes that descriptor. If the system refuses to

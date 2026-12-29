@@ -273,16 +273,34 @@ image that is absolute or unrecorded, and an installed profile without a record.
 rather than at a host path, such as a hosted group's, has no root and refuses an installed
 profile.
 
-Before it checks any image of a grant that names an installed profile, the launcher verifies
-the installation. The record's target must be the host's. Each recorded file must be reached
-beneath the root without following a symbolic link, must be a regular file that no one may
-write, and must have the recorded SHA-256. Each installed cwd label must be a directory
-reached the same way. A missing file, a link out of the installation, a writable file, a
-changed digest or a foreign target refuses the launch with one line naming the destination,
-and no process runs with the grant. EXEC-4 then checks the image at launch and at each spawn
-as for any profile. The launch verifies the rest of the installation once. A cwd label is
-opened by its resolved path at each spawn, so a label directory replaced by a link after
-the launch is followed. Paths below it are still opened beneath it (EXEC-3).
+A build refuses a record whose target is not its own. The launch of a grant that names an
+installed profile makes two checks, both before `main`:
+
+1. **Images.** EXEC-4 checks the image of every profile. An installed image is opened beneath
+   the root without following a symbolic link. Each image that passes gets its approval line
+   (EXEC-1).
+2. **Installation.** The policy file is checked if a selected profile sets `pin_policy`, then
+   each recorded file. A recorded file must be reached beneath the root without following a
+   symbolic link, must be a regular file that no one may write, and must have the recorded
+   SHA-256. The directory of a cwd label holds a recorded file, so it is reached the same way.
+
+The first failure ends the launch with status 103 and one refusal line. Neither `main` nor a
+child runs, so a damaged copy never runs. A failure in the second check follows the approval
+lines of the first:
+
+| Damage | Refusal line |
+|---|---|
+| The image is missing or reached through a link | `exec: NAME: image PATH refused: cannot open it as a file` |
+| The image has no execute permission | `exec: NAME: image PATH refused: no execute permission` |
+| The image is not a native executable | `exec: NAME: image PATH refused: not a native executable for this machine` |
+| A pinned policy file is missing, linked or changed | ``not started: Exec[NAME] policy `PATH` is missing, linked or changed beneath the installation root`` |
+| A recorded file is missing, linked or changed, or the image is another native executable | ``not started: Exec[NAME] installed file `FILE` is missing, linked or changed`` |
+| A recorded file is writable | ``not started: Exec[NAME] installed file `FILE` is writable: run `chmod a-w PATH` in the program's directory`` |
+
+EXEC-4 checks the image again at each spawn, as for any profile. The launch verifies the rest
+of the installation once. A cwd label is opened by its resolved path at each spawn, so a label
+directory replaced by a link after the launch is followed. Paths below it are still opened
+beneath it (EXEC-3).
 
 The digest binds an installed profile's written relative paths, never the root, so a moved
 installation keeps its digest and its approval. A host profile's paths are absolute and an
