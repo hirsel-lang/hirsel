@@ -37,6 +37,14 @@ pub fn read_fence(
     release_passes(visible, current, version)
 }
 
+/// True once a gated reply is older than its fence. A refusal is final: fences only advance.
+pkg fn release_refused(release: Option[ReleaseGate]) -> bool noalloc {
+    match release {
+        Some(gate) => !read_fence(gate.round, gate.fence, gate.version),
+        None => false,
+    }
+}
+
 pub fn guard_response(
     mut reply: Response,
     round: Latest[ReleaseRound],
@@ -520,6 +528,7 @@ fn send_held_until(mut b: WireBody, mut at: u64, until: u64) -> (bool, bool) wai
         until,
         b.stop,
         None,
+        None,
         mut started,
     ))
     list.clear(mut buf)
@@ -783,6 +792,41 @@ fn reject(mut b: WireBody, status: u16) -> Step waits {
     }
 }
 
+// Answers a superseded reply of which no byte has left.
+fn reply_superseded(
+    mut b: WireBody,
+    checks: WriteChecks,
+    suppress: bool,
+    cfg: Config,
+) -> OutputResult waits {
+    let retry_s = match checks.release {
+        Some(gate) => gate.retry_s,
+        None => fail("a reply without a release gate was superseded"),
+    }
+    let end = clock.deadline_after_ms(host.mono_ns(b.clock), cfg.write_ms)
+    let mut started = false
+    let sent = write_succeeded(http_writer.reply_reset_until(
+        mut b.writer,
+        suppress,
+        retry_s,
+        b.clock,
+        end,
+        b.stop,
+        mut started,
+    ))
+    if sent {
+        let written = if suppress {
+            0u64
+        } else {
+            19u64
+        }
+        b.exchange.output = Committed(status: 503, written)
+    } else if started {
+        b.exchange.output = Failed(status: 503, written: 0)
+    }
+    ClosingReply(sent)
+}
+
 fn send_response(
     mut b: WireBody,
     mut r: Response,
@@ -845,31 +889,8 @@ fn send_response(
         return EndedReply(sent, AuthExpired)
     }
     let write_end = stream.release_deadline(b.clock, checks.auth_end, until)
-    if let Some(release) = checks.release {
-        if !read_fence(release.round, release.fence, release.version) {
-            let end = clock.deadline_after_ms(host.mono_ns(b.clock), cfg.write_ms)
-            let mut started = false
-            let sent = write_succeeded(http_writer.reply_reset_until(
-                mut b.writer,
-                suppress,
-                release.retry_s,
-                b.clock,
-                end,
-                b.stop,
-                mut started,
-            ))
-            let body_bytes = if sent && !suppress {
-                19u64
-            } else {
-                0u64
-            }
-            if sent {
-                b.exchange.output = Committed(status: 503, written: body_bytes)
-            } else if started {
-                b.exchange.output = Failed(status: 503, written: 0)
-            }
-            return ClosingReply(sent)
-        }
+    if release_refused(checks.release) {
+        return reply_superseded(mut b, checks, suppress, cfg)
     }
     // HTTP-19: the front learns of the declaration before the head it covers.
     if r.secret_free {
@@ -900,6 +921,7 @@ fn send_response(
         at = host.mono_ns(b.clock)
     }
     let mut started = false
+    let mut answered = false
     let sent = if !has_payload {
         write_succeeded(http_writer.write_fixed_at(
             mut b.writer,
@@ -910,6 +932,7 @@ fn send_response(
             write_end,
             b.stop,
             checks.auth_guard,
+            checks.release,
             mut started,
         ))
     } else {
@@ -925,6 +948,7 @@ fn send_response(
                 write_end,
                 b.stop,
                 checks.auth_guard,
+                checks.release,
                 mut started,
             )),
             SharedBody(
@@ -938,6 +962,7 @@ fn send_response(
                 write_end,
                 b.stop,
                 checks.auth_guard,
+                checks.release,
                 mut started,
             )),
             JsonBody(
@@ -956,20 +981,27 @@ fn send_response(
                 write_end,
                 b.stop,
                 checks.auth_guard,
+                checks.release,
                 mut started,
             ),
-            FileBody(
-                span,
-            ) => write_succeeded(http_writer.guarded_file(
-                mut b.writer,
-                mut out,
-                span,
-                b.clock,
-                write_end,
-                b.stop,
-                checks.auth_guard,
-                mut started,
-            )),
+            FileBody(span) => {
+                let written = http_writer.guarded_file(
+                    mut b.writer,
+                    mut out,
+                    span,
+                    b.clock,
+                    write_end,
+                    b.stop,
+                    checks.auth_guard,
+                    checks.release,
+                    mut started,
+                )
+                // A file that is missing or changed has had its 500.
+                if let Error(Reset) = written {
+                    answered = true
+                }
+                write_succeeded(written)
+            },
             WorkerBody(..) => if let Some(active) = pipe {
                 write_worker_body(
                     active,
@@ -979,6 +1011,8 @@ fn send_response(
                     chunked,
                     write_end,
                     checks.auth_guard,
+                    checks.release,
+                    mut started,
                 )
             } else {
                 false
@@ -995,6 +1029,7 @@ fn send_response(
                 write_end,
                 b.stop,
                 checks.auth_guard,
+                checks.release,
                 mut started,
             ),
             RelayBody(..) | TrailerBody(..) => false,
@@ -1039,6 +1074,9 @@ fn send_response(
         }
         if host.mono_ns(b.clock) >= write_end {
             return EndedReply(false, TimedOut)
+        }
+        if !started && !answered && release_refused(checks.release) {
+            return reply_superseded(mut b, checks, suppress, cfg)
         }
     }
     FinalReply(sent)
@@ -1092,6 +1130,10 @@ fn hand_over_reply(
                 | WorkerBody(..)
                 | RelayBody(..) => return false,
         }
+    }
+    if release_refused(checks.release) {
+        list.truncate(mut out, head)
+        return false
     }
     let taken = (notice.reply)(notice.session, notice.responses, out, body)
     if !taken {
@@ -1197,12 +1239,17 @@ fn send_relayed(
         order.min(write_end, end),
         b.stop,
         checks.auth_guard,
+        checks.release,
         mut started,
     ) {
         if started {
             b.exchange.output = Failed(status: r.status, written: 0)
         }
-        return EndedReply(false, relay_cause(b, checks, e))
+        let cause = relay_cause(b, checks, e)
+        if let PeerLost = cause && !started && release_refused(checks.release) {
+            return reply_superseded(mut b, checks, suppress, cfg)
+        }
+        return EndedReply(false, cause)
     }
     b.exchange.output = Committed(status: r.status, written: size)
     let mut framed = chunked && size != 0 && block.last
@@ -1396,6 +1443,7 @@ pub fn write_stream_response(
             deadline,
             signal,
             checks.auth_guard,
+            None,
             mut started,
         ),
         JsonBody(..)
@@ -1998,8 +2046,9 @@ fn write_worker_body(
     chunked: bool,
     deadline: u64,
     check: Option[stream_watch.Guard],
+    release: Option[ReleaseGate],
+    mut started: bool,
 ) -> bool waits {
-    let mut started = false
     if let Error(
         _,
     ) = http_writer.write_guarded_progress(
@@ -2010,11 +2059,9 @@ fn write_worker_body(
         deadline,
         b.stop,
         check,
+        release,
         mut started,
     ) {
-        if started {
-            b.exchange.output = Failed(status, written: 0)
-        }
         return false
     }
     b.exchange.output = Committed(status, written: 0)

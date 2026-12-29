@@ -158,6 +158,19 @@ pkg fn write_piece(
     }
 }
 
+// Bounds a blocked first send so that a gated reply is checked again before its next attempt.
+fn first_deadline(
+    release: Option[http.ReleaseGate],
+    started: bool,
+    c: Clock,
+    end: u64,
+) -> u64 noalloc {
+    if !started && option.is_some(release) {
+        return order.min(end, clock.deadline_after_ms(host.mono_ns(c), 100u64))
+    }
+    end
+}
+
 // Writes fixed HTTP bodies with one deadline and a committed-prefix cursor.
 pub fn write_until(
     mut w: WriteHalf,
@@ -180,7 +193,7 @@ pub fn write_guarded(
     check: Option[stream_watch.Guard],
 ) -> Result[(), NetError] waits {
     let mut started = false
-    write_guarded_progress(mut w, prefix, body, c, deadline, signal, check, mut started)
+    write_guarded_progress(mut w, prefix, body, c, deadline, signal, check, None, mut started)
 }
 
 pub fn write_guarded_progress(
@@ -191,10 +204,11 @@ pub fn write_guarded_progress(
     deadline: u64,
     signal: Option[http.DrainSignal],
     check: Option[stream_watch.Guard],
+    release: Option[http.ReleaseGate],
     mut started: bool,
 ) -> Result[(), NetError] waits {
     let mut at = host.mono_ns(c)
-    write_fixed_at(mut w, prefix, body, c, mut at, deadline, signal, check, mut started)
+    write_fixed_at(mut w, prefix, body, c, mut at, deadline, signal, check, release, mut started)
 }
 
 pkg fn write_fixed_at(
@@ -206,9 +220,22 @@ pkg fn write_fixed_at(
     deadline: u64,
     signal: Option[http.DrainSignal],
     check: Option[stream_watch.Guard],
+    release: Option[http.ReleaseGate],
     mut started: bool,
 ) -> Result[(), NetError] waits {
-    write_with_progress(mut w, prefix, body, c, mut at, deadline, signal, check, mut started, None)
+    write_released(
+        mut w,
+        prefix,
+        body,
+        c,
+        mut at,
+        deadline,
+        signal,
+        check,
+        release,
+        mut started,
+        None,
+    )
 }
 
 // `at` is a reading of `c` since the caller last waited, and after a complete write one since then.
@@ -221,6 +248,36 @@ pkg fn write_with_progress(
     deadline: u64,
     signal: Option[http.DrainSignal],
     check: Option[stream_watch.Guard],
+    mut started: bool,
+    progress_ms: Option[u64],
+) -> Result[(), NetError] waits {
+    write_released(
+        mut w,
+        prefix,
+        body,
+        c,
+        mut at,
+        deadline,
+        signal,
+        check,
+        None,
+        mut started,
+        progress_ms,
+    )
+}
+
+// Checks `release` after every wait and directly before each send, until one byte has left. A blocked
+// first send returns every 100 ms to check again. A refusal writes nothing and leaves `started` false.
+fn write_released(
+    mut w: WriteHalf,
+    prefix: Bytes,
+    body: Bytes,
+    c: Clock,
+    mut at: u64,
+    deadline: u64,
+    signal: Option[http.DrainSignal],
+    check: Option[stream_watch.Guard],
+    release: Option[http.ReleaseGate],
     mut started: bool,
     progress_ms: Option[u64],
 ) -> Result[(), NetError] waits {
@@ -237,7 +294,12 @@ pkg fn write_with_progress(
             None => deadline,
         }
         let end_at = http.clamp_deadline(signal, until_progress)
-        let until = stream_watch.probe_deadline(check, c, end_at)
+        let until = first_deadline(
+            release,
+            started,
+            c,
+            stream_watch.probe_deadline(check, c, end_at),
+        )
         if committed == end {
             let confirmed = net.confirm_sent(mut w, At(c, until))
             if let Error(TimedOut) = confirmed && until < end_at {
@@ -248,6 +310,9 @@ pkg fn write_with_progress(
         }
         if at >= until {
             return Error(TimedOut)
+        }
+        if !started && http.release_refused(release) {
+            return Error(Aborted)
         }
         let sent = if committed < boundary {
             host.send_pair(mut w, list.slice(prefix, committed, boundary), body, At(c, until))
@@ -294,7 +359,19 @@ pub fn write_json(
     signal: Option[http.DrainSignal],
 ) -> bool waits {
     let mut started = false
-    guarded_json(mut writer, mut out, plan, root, binary, c, deadline, signal, None, mut started)
+    guarded_json(
+        mut writer,
+        mut out,
+        plan,
+        root,
+        binary,
+        c,
+        deadline,
+        signal,
+        None,
+        None,
+        mut started,
+    )
 }
 
 /// Sends the head in `out` and the JSON after it, joined in the same buffer.
@@ -308,6 +385,7 @@ pub fn guarded_json(
     deadline: u64,
     signal: Option[http.DrainSignal],
     check: Option[stream_watch.Guard],
+    release: Option[http.ReleaseGate],
     mut started: bool,
 ) -> bool waits {
     let flush = scoped fn(chunk: Bytes) -> bool waits {
@@ -319,6 +397,7 @@ pub fn guarded_json(
             deadline,
             signal,
             check,
+            release,
             mut started,
         )
         result.is_ok(sent)
@@ -338,7 +417,18 @@ pub fn write_measured(
     signal: Option[http.DrainSignal],
 ) -> bool waits {
     let mut started = false
-    guarded_measured(mut writer, mut out, write, false, c, deadline, signal, None, mut started)
+    guarded_measured(
+        mut writer,
+        mut out,
+        write,
+        false,
+        c,
+        deadline,
+        signal,
+        None,
+        None,
+        mut started,
+    )
 }
 
 /// With `chunked`, frames each flushed block as one chunk and ends a complete body with
@@ -352,6 +442,7 @@ pub fn guarded_measured(
     deadline: u64,
     signal: Option[http.DrainSignal],
     check: Option[stream_watch.Guard],
+    release: Option[http.ReleaseGate],
     mut started: bool,
 ) -> bool waits {
     if let Error(
@@ -364,6 +455,7 @@ pub fn guarded_measured(
         deadline,
         signal,
         check,
+        release,
         mut started,
     ) {
         return false
@@ -602,6 +694,7 @@ fn send_direct(
     deadline: u64,
     signal: Option[http.DrainSignal],
     check: Option[stream_watch.Guard],
+    release: Option[http.ReleaseGate],
     mut started: bool,
 ) -> Result[(), NetError] waits {
     let boundary = list.len(head)
@@ -612,7 +705,12 @@ fn send_direct(
             return Error(Aborted)
         }
         let end_at = http.clamp_deadline(signal, deadline)
-        let until = stream_watch.probe_deadline(check, c, end_at)
+        let until = first_deadline(
+            release,
+            started,
+            c,
+            stream_watch.probe_deadline(check, c, end_at),
+        )
         if committed == end {
             let confirmed = net.confirm_sent(mut writer, At(c, until))
             if let Error(TimedOut) = confirmed && until < end_at {
@@ -628,6 +726,9 @@ fn send_direct(
                 let _ = reply_error_until(mut writer, 500, None, c, deadline, signal)
             }
             return Error(Reset)
+        }
+        if !started && http.release_refused(release) {
+            return Error(Aborted)
         }
         let done = int.saturating_sub(committed, boundary)
         match host.send_file(
@@ -661,6 +762,7 @@ pub fn guarded_file(
     deadline: u64,
     signal: Option[http.DrainSignal],
     check: Option[stream_watch.Guard],
+    release: Option[http.ReleaseGate],
     mut started: bool,
 ) -> Result[(), NetError] waits {
     let mut source = match file.open(span.root, span.path, Read) {
@@ -681,6 +783,7 @@ pub fn guarded_file(
                 deadline,
                 signal,
                 check,
+                release,
                 mut started,
             )
             // TLS, simulated and provided sockets or files are copied.
@@ -708,11 +811,23 @@ pub fn guarded_file(
                 deadline,
                 signal,
                 check,
+                release,
                 mut started,
             )
         }
     }
-    send_span(mut writer, mut source, span, mut out, c, deadline, signal, check, mut started)
+    send_span(
+        mut writer,
+        mut source,
+        span,
+        mut out,
+        c,
+        deadline,
+        signal,
+        check,
+        release,
+        mut started,
+    )
 }
 
 // `block` holds the head. The span follows it, and each later read reuses the block.
@@ -725,6 +840,7 @@ fn send_span(
     deadline: u64,
     signal: Option[http.DrainSignal],
     check: Option[stream_watch.Guard],
+    release: Option[http.ReleaseGate],
     mut started: bool,
 ) -> Result[(), NetError] waits {
     let first = order.min(span.length, list.capacity(block) - list.len(block))
@@ -740,6 +856,7 @@ fn send_span(
         deadline,
         signal,
         check,
+        release,
         mut started,
     )?
     let sent = pump_from(
@@ -857,6 +974,7 @@ pub fn reply_reset_until(
         c,
         deadline,
         signal,
+        None,
         None,
         mut started,
     )

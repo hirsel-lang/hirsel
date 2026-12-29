@@ -1,0 +1,380 @@
+// The release fence at a reply's first byte. A commit supersedes the version a finished handler
+// answered at while the writer still waits, for its authority or for room. The oracle is what the
+// client held when the fence was published: nothing yet means the exact 503 and no byte of the
+// superseded reply, and anything means the reply that had begun arrives whole.
+const GATED_TEXT: String = "private row 0123456789 abcdefghijklmnopqrstuvwxyz ABCDEFGHIJ"
+
+type ClientHeld: shareable + send {
+    bytes: u64
+}
+
+type Authority: send {
+    c: Clock,
+    round: Latest[std.http.ReleaseRound],
+    fence: Latest[std.http.ReleaseFence],
+    held: Latest[ClientHeld],
+    // Counted over the whole exchange. A larger number than it asks never publishes.
+    revoke_at: u64,
+    halt: bool,
+}
+
+type Gated: send {
+    n: Net,
+    c: Clock,
+    origin: Addr,
+    returned: Sender[Box[std.http_client.Connection]],
+    approvals: Sender[std.stream_watch.Probe],
+    round: Latest[std.http.ReleaseRound],
+    fence: Latest[std.http.ReleaseFence],
+    keys: u64,
+}
+
+// The Runner's order: every fence of the round first, then the round.
+fn supersede(
+    round: Latest[std.http.ReleaseRound],
+    fence: Latest[std.http.ReleaseFence],
+    halt: bool,
+) {
+    if halt {
+        latest.publish(round, arc.new(std.http.ReleaseRound(at: 18446744073709551615u64)))
+        return
+    }
+    latest.publish(fence, arc.new(std.http.ReleaseFence(prior: 0, latest: 2)))
+    latest.publish(round, arc.new(std.http.ReleaseRound(at: 2)))
+}
+
+// Answers every probe Live. Before the chosen answer it lets the client read all that has left,
+// publishes, and reports whether the client then held anything.
+fn authority(
+    take a: Authority,
+    take asked: Receiver[std.stream_watch.Probe],
+) -> Option[bool] waits {
+    let mut asks = 0u64
+    let mut begun: Option[bool] = None
+    while let Ok(Probe(key: _, reply)) = channel.receive(asked) {
+        asks += 1
+        if asks == a.revoke_at {
+            host.sleep_until(a.c, after_ms(host.mono_ns(a.c), 1))
+            begun = Some(latest.read(a.held).bytes != 0)
+            supersede(a.round, a.fence, a.halt)
+        }
+        let _ = channel.try_send(reply, true)
+    }
+    begun
+}
+
+fn gated_reply(s: Gated, kind: Bytes) -> Result[std.http.Response, std.http.HandlerError] waits {
+    let text = string.as_bytes(GATED_TEXT)
+    let write: std.http.BodyWriter = fn(
+        mut _buf: Bytes,
+        flush: scoped fn(Bytes) -> bool waits,
+    ) -> bool waits {
+        flush(list.slice(string.as_bytes(GATED_TEXT), 0, 20))
+            && flush(list.slice(string.as_bytes(GATED_TEXT), 20, string.byte_len(GATED_TEXT)))
+    }
+    match kind {
+        b"owned" => Ok(std.http.response(200, std.http.copy_bytes(text), false)?),
+        b"shared" => Ok(std.http.response_shared(200, arc.new(std.http.copy_bytes(text)), false)?),
+        b"json" => {
+            let binary = std.codec.of_string()
+            let mut body: Bytes = list.new()
+            result.unwrap(std.codec.encode(binary, mut body, GATED_TEXT))
+            let plan = arc
+                .new(result
+                .unwrap(std.json_schema.prepare(result.unwrap(std.codec.describe(binary)), Strict)))
+            Ok(result.unwrap(std.http.response_json(200, take body, 0, arc.share(plan), plan.root)))
+        },
+        b"measured" => Ok(
+            std.http.response_measured(200, string.byte_len(GATED_TEXT), take write)?,
+        ),
+        b"chunked" => Ok(std.http.response_unmeasured(200, take write)?),
+        _ => pooled_reply(PoolProbe(
+            n: s.n,
+            c: s.c,
+            origin: s.origin,
+            returned: channel.sender(s.returned),
+            approvals: channel.sender(s.approvals),
+        )),
+    }
+}
+
+fn gated_route(
+    req: std.http.Request,
+    _scratch: Region,
+    mut _out: std.http.Responder,
+    s: Gated,
+) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let kind = std.http.query(req)
+    if kind == b"plain" {
+        return Ok(Reply(std.http.response(200, std.http.copy_bytes(b"occupied"), false)?))
+    }
+    let mut reply = gated_reply(s, kind)?
+    let mut guard: Option[std.stream_watch.Guard] = None
+    for _ in 0 .. s.keys {
+        let one = std.stream_watch.release_guard(s.approvals, std.http.copy_bytes(b"key"), None)
+        guard = std.stream_watch.both(take guard, Some(take one))
+    }
+    std.http.guard_response(mut reply, s.round, s.fence, 1, 3)
+    std.http.guard_read(mut reply, take guard, None)
+    Ok(Reply(take reply))
+}
+
+fn gated_server(take listener: Listener, tasks: Tasks, take s: Gated) waits {
+    let mut cfg = relay_config()
+    cfg.handler_bytes = 131072
+    let mut routes: std.router.Builder[Gated] = std.router.builder()
+    result.unwrap(std.router.add(mut routes, "GET", "/gated", std.router.raw(gated_route)))
+    let mut listeners: List[Listener] = list.new()
+    list.push(mut listeners, take listener)
+    let (err, _sink) = std.sim.io.capture_stderr(bytes 1024, None)
+    result
+        .unwrap(std.http.serve_with_factory(
+        take listeners,
+        s.c,
+        tasks,
+        err,
+        take cfg,
+        result.unwrap(std.router.build(take routes)),
+        1024,
+        fn() -> Gated {
+            Gated(
+                n: s.n,
+                c: s.c,
+                origin: s.origin,
+                returned: channel.sender(s.returned),
+                approvals: channel.sender(s.approvals),
+                round: latest.handle(s.round),
+                fence: latest.handle(s.fence),
+                keys: s.keys,
+            )
+        },
+        None,
+    ))
+}
+
+fn is_reset(wire: Bytes) -> bool {
+    let mut head = std.http1.head()
+    std.http1.response(wire, mut head) == Complete
+        && head.status == 503
+        && one_value(wire, head, b"Retry-After", b"3")
+        && list.slice(wire, head.end, list.len(wire)) == b"{\"refused\":\"reset\"}"
+}
+
+fn is_gated(wire: Bytes, kind: Bytes) -> bool {
+    let mut head = std.http1.head()
+    if std.http1.response(wire, mut head) != Complete || head.status != 200 {
+        return false
+    }
+    let body = list.slice(wire, head.end, list.len(wire))
+    let text = string.as_bytes(GATED_TEXT)
+    match kind {
+        b"json" => list.len(body) == list.len(text) + 2
+            && list.slice(body, 1, list.len(body) - 1) == text,
+        b"chunked" | b"relay" => {
+            let mut plain: Bytes = list.with_capacity(128)
+            dechunk(wire, head.end, mut plain) && plain == text
+        },
+        _ => body == text,
+    }
+}
+
+// One exchange, superseded at the authority's answer `revoke_at`. True once the exchange ended
+// before that answer.
+fn gated_exchange(
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+    kind: Bytes,
+    keys: u64,
+    revoke_at: u64,
+    halt: bool,
+) -> Option[bool] waits {
+    let local = std.net.localhost(0)
+    let (backend, origin) = result.unwrap(host.listen(n, local, 2))
+    let (listener, proxy) = result.unwrap(host.listen(n, local, 2))
+    let mut coded = chunked_reply(b"3c\r\n")
+    list.append(mut coded, string.as_bytes(GATED_TEXT))
+    list.append(mut coded, b"\r\n0\r\n\r\n")
+    let (tx, _rx): (Sender[RelayReport], Receiver[RelayReport]) = channel.new(1)
+    let up = task.spawn(
+        tasks,
+        bytes 262144,
+        take backend,
+        c,
+        one_script(send_steps(coded)),
+        take tx,
+        upstream,
+    )
+    let (
+        returned,
+        _leases,
+    ): (
+        Sender[Box[std.http_client.Connection]],
+        Receiver[Box[std.http_client.Connection]],
+    ) = channel.new(1)
+    let (
+        approvals,
+        asked,
+    ): (Sender[std.stream_watch.Probe], Receiver[std.stream_watch.Probe]) = channel.new(1)
+    let round = latest.new(arc.new(std.http.ReleaseRound(at: 1)))
+    let fence = latest.new(arc.new(std.http.ReleaseFence(prior: 0, latest: 1)))
+    let held = latest.new(arc.new(ClientHeld(bytes: 0)))
+    let judge = task.spawn(
+        tasks,
+        bytes 65536,
+        Authority(
+            c,
+            round: latest.handle(round),
+            fence: latest.handle(fence),
+            held: latest.handle(held),
+            revoke_at,
+            halt,
+        ),
+        take asked,
+        authority,
+    )
+    let state = Gated(
+        n,
+        c,
+        origin,
+        returned: take returned,
+        approvals: take approvals,
+        round: take round,
+        fence: take fence,
+        keys,
+    )
+    let server = task.spawn(tasks, bytes 2097152, take listener, tasks, take state, gated_server)
+    let (r, w) = net.split(result.unwrap(host.connect(n, proxy, Never)))
+    let mut input = take r
+    let mut output = take w
+    let until = At(c, after_ms(host.mono_ns(c), 900))
+    let mut ask = std.http.copy_bytes(b"GET /gated?")
+    list.append(mut ask, kind)
+    list.append(mut ask, b" HTTP/1.1\r\nHost: a\r\n\r\n")
+    result.unwrap(std.net.send_all(mut output, ask, b"", until))
+    let mut wire: Bytes = list.with_capacity(1024)
+    while reply_end(wire, false) == None {
+        let got = result.unwrap(host.recv_bounded(mut input, mut wire, 64, until))
+        assert(got != 0)
+        latest.publish(held, arc.new(ClientHeld(bytes: list.len(wire))))
+    }
+    drop(take output)
+    drop(take input)
+    let _ = std.task.cancel_join(take server)
+    let _ = std.task.cancel_join(take up)
+    let begun = result.unwrap(task.join(take judge))
+    if begun == Some(false) {
+        assert(is_reset(wire))
+    } else {
+        assert(is_gated(wire, kind))
+    }
+    begun
+}
+
+fn superseded_reply_sends_nothing(n: Net, c: Clock, tasks: Tasks) -> bool waits {
+    for kind in [b"owned", b"shared", b"json", b"measured", b"chunked", b"relay"] {
+        for keys in [1u64, 2u64] {
+            for halt in [false, true] {
+                // Every answer up to the first that finds the reply begun.
+                let mut refused = 0u64
+                while gated_exchange(n, c, tasks, kind, keys, refused + 1, halt) == Some(false) {
+                    refused += 1
+                }
+                // The writer asks again after the handler's reply was first admitted.
+                assert(refused > keys)
+            }
+        }
+        assert(gated_exchange(n, c, tasks, kind, 1, 18446744073709551615u64, false) == None)
+    }
+    true
+}
+
+@test
+fn http_superseded_reply_sends_nothing_law(tasks: Tasks) -> Result[(), ()] waits {
+    network.simulated(tasks, superseded_reply_sends_nothing)
+    Ok(())
+}
+
+// The reply before it still fills the socket when the gated one is superseded.
+fn superseded_while_blocked(n: Net, c: Clock, tasks: Tasks) -> bool waits {
+    for kind in [b"owned", b"json", b"measured", b"chunked"] {
+        for revoked in [true, false] {
+            let (listener, proxy) = result.unwrap(host.listen(n, std.net.localhost(0), 2))
+            let (
+                returned,
+                _leases,
+            ): (
+                Sender[Box[std.http_client.Connection]],
+                Receiver[Box[std.http_client.Connection]],
+            ) = channel.new(1)
+            let (
+                approvals,
+                _asked,
+            ): (Sender[std.stream_watch.Probe], Receiver[std.stream_watch.Probe]) = channel.new(1)
+            let round = latest.new(arc.new(std.http.ReleaseRound(at: 1)))
+            let fence = latest.new(arc.new(std.http.ReleaseFence(prior: 0, latest: 1)))
+            let state = Gated(
+                n,
+                c,
+                origin: proxy,
+                returned: take returned,
+                approvals: take approvals,
+                round: latest.handle(round),
+                fence: latest.handle(fence),
+                keys: 0,
+            )
+            let server = task.spawn(
+                tasks,
+                bytes 2097152,
+                take listener,
+                tasks,
+                take state,
+                gated_server,
+            )
+            let (r, w) = net.split(result.unwrap(host.connect(n, proxy, Never)))
+            let mut input = take r
+            let mut output = take w
+            let until = At(c, after_ms(host.mono_ns(c), 900))
+            let mut ask = std.http.copy_bytes(b"GET /gated?plain HTTP/1.1\r\nHost: a\r\n\r\n")
+            result.unwrap(std.net.send_all(mut output, ask, b"", until))
+            // The unread body fills the eight-byte socket.
+            let mut wire: Bytes = list.with_capacity(1024)
+            while !list.ends_with(wire, b"\r\n\r\n") {
+                assert(result.unwrap(host.recv_bounded(mut input, mut wire, 1, until)) == 1)
+            }
+            list.clear(mut ask)
+            list.append(mut ask, b"GET /gated?")
+            list.append(mut ask, kind)
+            list.append(mut ask, b" HTTP/1.1\r\nHost: a\r\n\r\n")
+            result.unwrap(std.net.send_all(mut output, ask, b"", until))
+            host.sleep_until(c, after_ms(host.mono_ns(c), 20))
+            if revoked {
+                supersede(round, fence, false)
+            }
+            host.sleep_until(c, after_ms(host.mono_ns(c), 150))
+            let first = list.len(wire) + 8
+            while list.len(wire) < first {
+                let room = first - list.len(wire)
+                assert(result.unwrap(host.recv_bounded(mut input, mut wire, room, until)) != 0)
+            }
+            assert(list.ends_with(wire, b"occupied"))
+            list.clear(mut wire)
+            assert(read_reply(mut input, mut wire, 0, false, until) == Whole)
+            if revoked {
+                assert(is_reset(wire))
+            } else {
+                assert(is_gated(wire, kind))
+            }
+            drop(take output)
+            drop(take input)
+            let _ = std.task.cancel_join(take server)
+        }
+    }
+    true
+}
+
+@test
+fn http_superseded_while_blocked_law(tasks: Tasks) -> Result[(), ()] waits {
+    network.simulated(tasks, superseded_while_blocked)
+    Ok(())
+}

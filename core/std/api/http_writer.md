@@ -9,6 +9,10 @@ producer can write the zero chunk, fields, and final CRLF, under the same
 absolute deadline and applicable stop and authorization guards. See
 [HTTP/1.1 terminal fields](../../../docs/spec/http1-trailers.md).
 
+The guarded writers take the reply's release gate as `release`. They check it after every
+wait and directly before each send until one byte has left, and a blocked first send returns
+every 100 ms to check again. A superseded reply returns with `started` false and no byte sent.
+
 `refusal_head(status)` returns the HTTP/1.1 status line for 400, 401, 403, 404,
 405, 408, 413, 414, 417, 421, 426, 429, 431, 501 and 503. For 426 it also
 includes `Upgrade: websocket` and `Sec-WebSocket-Version: 13`. Every other
