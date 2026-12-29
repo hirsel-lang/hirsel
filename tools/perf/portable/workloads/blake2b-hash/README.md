@@ -21,7 +21,7 @@ branch that depends on the message or the key.
 ## Sources
 
 [The package](package/public_crypto.hpkg) is `hirsel.ai/public_crypto` 0.1.0 from
-[hirsel-lang/public_crypto at 4f99024](https://github.com/hirsel-lang/public_crypto/tree/4f99024bd5fc0f980f572517228d09c78bb535a0),
+[hirsel-lang/public_crypto at 59f6d23](https://github.com/hirsel-lang/public_crypto/tree/59f6d23ccfc553b6bd12bf75d9cdfcee2889726b),
 with its dependency `hirsel.ai/encodings` 1.0.0. Its
 [licence](package/LICENSE) and the [sources of its vectors](package/NOTICES.md)
 are beside it.
@@ -86,47 +86,40 @@ driver turns the panic into the same verdict.
 ## Readings
 
 The [raw counts](measurements.tsv) come from a P-core of an i9-13900 on 2026-12-29.
-The machine had a load of 3 to 4 on 32 threads. The engines alternated over six
-passes, in reverse order on every second one. The table has the medians, in user
-mode, per unit. All events ran for the whole window on `cpu_core`, with `cpu_atom`
-not counted. The compiler was main at `32a8433b856`, the peer's rustc 1.99.1.
+The machine had a load of 8 to 15 on 32 threads, and the other thread of the core
+stayed idle. The engines alternated over six passes, in reverse order on every
+second one. The table has the medians, in user mode, per unit. All events ran for
+the whole window on `cpu_core`, with `cpu_atom` not counted. The compiler was
+`1af6fe6e6c1e`, the peer's rustc 1.99.0.
 
 | Row | Instructions: Hirsel | AVX2 | portable | Cycles: Hirsel | AVX2 | portable | Hirsel to AVX2, cycles |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `short-256` | 1,677 | 886 | 1,984 | 560 | 437 | 508 | 1.28 |
-| `short-512` | 1,689 | 886 | 1,984 | 570 | 445 | 517 | 1.28 |
-| `keyed-256` | 3,585 | 1,752 | 3,958 | 1,155 | 806 | 973 | 1.43 |
-| `sliced-512` | 13.80 | 6.88 | 15.54 | 5.18 | 3.37 | 4.10 | 1.54 |
-| `long-512` | 10.34 | 5.41 | 12.91 | 3.92 | 3.06 | 3.36 | 1.28 |
+| `short-256` | 1,610 | 886 | 1,984 | 502 | 443 | 507 | 1.13 |
+| `short-512` | 1,622 | 886 | 1,984 | 512 | 449 | 515 | 1.14 |
+| `keyed-256` | 3,416 | 1,752 | 3,958 | 1,056 | 807 | 970 | 1.31 |
+| `sliced-512` | 12.81 | 6.88 | 15.54 | 4.16 | 3.44 | 4.14 | 1.21 |
+| `long-512` | 9.57 | 5.41 | 12.91 | 3.38 | 3.17 | 3.49 | 1.07 |
 
-Hirsel's cycles differ by at most 11% between passes. Single passes of the
-portable code took up to 55% more than its fastest. The medians leave those out.
+Hirsel's cycles differ by at most 4% between passes.
 
 ## Causes
 
-* **Fixed in the package:** the state was eight pairs of words, and the rotations
-  by 32, 24 and 16 bits were byte shuffles through tables. It is now the four rows
-  `a`, `b`, `c` and `d` as `Simd[u64, 4]`, as in RFC 7693. With one compiler,
-  `long-512` went from 4.50 to 3.91 cycles a byte and `short-256` from 624 to 558
-  cycles, with 3 to 4% more instructions. For the default x86-64 target
-  `long-512` went from 4.56 to 4.03.
-* **Removed from the package:** `compress_zero`, a second compression for a block of
-  zeros. Only the empty message without a key reached it. That one input now takes
-  625 to 637 cycles instead of 552, for 97 lines less.
-* **Most of what is left:** the rounds still run on two 128-bit registers for each
-  row. One block takes 1,315 instructions in the loop against 693 in the crate, and
-  about 207 of them reload values from the stack. The compiler joins two halves only
-  if both do the same operation. The message words of one row are often picked
-  differently in its two halves, which a single `vshufpd` could do. The vein
-  `x64-avx2-picks-differ-by-half` holds this.
-* **Not explained:** in a loop shaped like these rounds, building row `d` from
-  scalars (the byte count and the last-block mark) also keeps the loop at 128 bits,
-  even without such picks. In a smaller loop it does not. So a repair of the vein
-  alone may not widen the rounds.
-* **Rotation by 16 bits:** the compiler uses `vpshuflw` and `vpshufhw` where one
-  `vpshufb` would do, 48 more instructions a block.
-* **The copy into the 128-byte buffer** in `sliced-512` is `copy_to_buf`. It takes
-  7.4% of the samples in the hashing code on a Ryzen 9 5950X (one run, 20 kHz), and
-  the compression 87%. Hirsel copies at most 16 bytes at a time and picks the tail
-  size with branches, where the crate calls `memmove`. The row also has 0.027 branch
-  misses a byte against 0.011.
+* **Fixed in the package:** the rounds were written out one after another and ran on
+  two 128-bit registers for each row. They are now one loop of twelve turns, which
+  the compiler puts on 256-bit registers. A turn takes 82 instructions. Before,
+  `long-512` was at 1.28 times the crate's cycles and `sliced-512` at 1.54.
+* **How the message words are picked:** the block is laid out twice, as `(w, 0)` and
+  as `(0, w)`, and a pair of words is the sum of two loads. The compiler joins two
+  halves only if both do the same operation, and a pick from two loaded vectors
+  often differs between the halves. The vein `x64-avx2-picks-differ-by-half` holds
+  that case. Laying the block out costs instructions the crate does not spend.
+* **The places are read before the loads.** With each place read beside its load the
+  compiler reuses one address register, and the loads no longer join. The vein
+  `x64-avx2-place-register-reused` holds this.
+* **Fixed in the package:** `copy_to_buf` ended with a loop over the last one to three
+  bytes. It now copies every tail with overlapping words. `sliced-512`
+  has 0.012 branch misses a byte, the crate 0.011.
+* **Most of what is left:** one block of `long-512` takes 1,225 instructions against
+  693 in the crate. The twelve turns are 984 of them, and the rest is mostly the
+  layout of the block. `keyed-256` compresses two short blocks and also builds the
+  state and copies the key and the message into the buffer.
