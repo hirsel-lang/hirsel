@@ -7,8 +7,8 @@ Cargo dependencies. The peer cache lives under
 `$HOME/.cache/hirsel-bench-peers/jsonschema-2020-validate`.
 
 The pure Hirsel implementation adapts
-[hirsel-lang/jsonschema](https://github.com/hirsel-lang/jsonschema/tree/50f71dde231d9f1710055ac28683b17aa6ca033b)
-at `50f71dde231d9f1710055ac28683b17aa6ca033b`. The JS rule numbers refer
+[hirsel-lang/jsonschema](https://github.com/hirsel-lang/jsonschema/tree/01fde2f1db5cf52228e6337797b1d49c2456c558)
+at `01fde2f1db5cf52228e6337797b1d49c2456c558`. The JS rule numbers refer
 to that revision's design. This workload extends its validator for the frozen
 corpus, including dependent and pattern properties, unique items, conditional
 subschemas and annotations for unevaluated items and properties. The sibling
@@ -70,72 +70,52 @@ generation, JSON loading and parsing, and hashing are outside the window.
 | deep-ref | Check group zero eight times, 2,048 checks | Hash ordered verdicts |
 | drop | Clear 1,024 previously compiled validators | Require an empty batch and hash the schema bytes |
 
-The [raw readings](measurements.tsv) were collected on 2026-12-29 using
-the manifest setup and engine commands under `HOME=/home/ops`. Both release
-images were built on bazelbox-03 with the shared kit
-`6ceb70bdeb91ae8cd796d9d9a77a6328f0fe34a1` and rustc 1.99.0.
-The binary SHA-256 values were
-`eb3b5a5f31341bd79911c26ff6a019427c520c226f7a8a672b472264a9c39c4a` (Hirsel)
+The [raw readings](measurements.tsv) were collected on 2026-12-29 on
+bazelbox-05, an Intel Core i9-13900 with Linux 7.0.0-22 and perf 7.0.14,
+using the shared kit `243a7f4e4a1d` and rustc 1.99.0. The binary SHA-256
+values were
+`ec31c3d75032687e8da6908f97a86b0a37b0c68dd9b8ce6e39a77c5beee46f3d` (Hirsel)
 and `cae619ea428ab29695fad2fdb5492721706fbc1f83e7b87690c2ec4edf355f35` (peer).
 
-The scored run used bazelbox-05, an Intel Core i9-13900, Linux 7.0.0-22
-and perf 7.0.14. CPU 14 and sibling 15 were idle before the run. Only CPU
-14 was allowed in the measurement scope under `hirsel_perf.slice`. Load1
-was 5.69 at the start and 6.11 at the end. Sibling 15 accrued two system
-ticks during the run. The governor was `performance`. An exit trap restored
-`powersave` and removed the timing directory. All four events ran at 100%
-on cpu_core with cpu_atom reporting `<not counted>`. Instructions and cycles
-are user-mode counts. Branch and cache misses include kernel activity.
+Both engines ran on CPU 8, a performance core. The box was shared: load1
+was 40 at the start and 38 at the end, the sibling was not reserved and the
+governor was `powersave`. Read the cycle ratios as paired comparisons and
+the instruction counts as the stable figure. Both hardware events ran at
+100% on cpu_core. Instructions and cycles are user-mode counts. Branch and
+cache misses include kernel activity.
 
 For each row one warmup pair preceded five pairs in alternating order.
 Each engine's median is the total per row. Ratios divide Hirsel by Rust.
 
 | Row | Hirsel cycles | Rust cycles | Ratio | Hirsel instructions | Rust instructions | Ratio |
 |---|---:|---:|---:|---:|---:|---:|
-| compile | 71,414,274 | 178,483,521 | 0.400 | 208,605,198 | 359,811,315 | 0.580 |
-| check | 551,183,142 | 108,025,436 | 5.102 | 2,214,838,909 | 291,027,877 | 7.610 |
-| deep-ref | 269,796,368 | 46,283,868 | 5.829 | 1,148,953,802 | 169,075,026 | 6.796 |
-| drop | 17,144,617 | 28,698,896 | 0.597 | 16,003,367 | 55,185,758 | 0.290 |
+| compile | 181,108,690 | 302,388,507 | 0.599 | 348,176,930 | 359,821,697 | 0.968 |
+| check | 353,501,077 | 138,066,461 | 2.560 | 917,454,336 | 290,938,850 | 3.153 |
+| deep-ref | 171,827,202 | 73,412,584 | 2.341 | 484,345,536 | 168,709,353 | 2.871 |
+| drop | 28,515,464 | 33,422,104 | 0.853 | 22,399,553 | 55,183,898 | 0.406 |
 
-## Assembly and counters
+## Where the time goes
 
-The whole-process Hirsel profiles included JSON parsing and reported degraded
-quality. A separate FIFO-controlled `perf record` on bazelbox-03 CPU 14
-sampled only the kernels. The short runs locate code for disassembly and
-cannot give precise time shares. Addresses below are offsets in the measured
-ELF images.
+Compilation does more work so that a check can do less. For each object
+schema it records the order of its named members, which are required, and
+whether a whole branch accepts any value of one type. Small name sets
+compare bytes in place of hashing, and patterns of the form `^literal`
+compare a prefix.
 
-* **Check and deep references.** Hirsel's `check` calls `scan` at `0x2142f9`
-  before `apply` at `0x2143a6`. It checks duplicate keys and decimal exponents,
-  charges work and can construct a JSON Pointer for the first error. Of 124
-  check samples, 18 were in `repeats`. Of 61 deep samples, 12 were in
-  `check_members`. The latter calls `searches` at `0x248c91` and `apply` at
-  `0x248d38`. The peer uses a specialized `SmallPropertiesWithRequired2Validator`
-  with `memcmp` calls at `0x255b8e` and `0x255c6e`. Its recursive reference
-  path can jump to `memoized_is_valid` at `0x23708c`. Hirsel incurred 2.48×
-  and 1.87× the branch misses for check and deep-ref, with 0.125× and
-  0.083× the cache misses. The additional executed instructions and branch
-  misses stand out in both validation rows.
-* **Compile and drop.** Hirsel calls `scan` then `build` at `0x216948` and
-  `0x216987`. Rust hashes a node cache key at `0x1a35ec`. During destruction
-  Hirsel releases lists of patterns and nodes at `0x215086` and `0x215092`.
-  Rust's validator drop uses atomic decrements at `0x1b6d0b` and `0x1b6d1a`.
-  Hirsel had 1.39× the cache misses during compilation and 1.82× during
-  drop. Drop took 6.83 ms versus 5.65 ms despite fewer user cycles. Wall
-  time includes kernel work. This row provides no evidence of a wall-time
-  win.
+Samples taken only between enable and disable put 23% of `check` in the
+object member pass and 13% in the pass over the instance before validation.
+That pass refuses duplicate names and oversized decimal exponents and charges
+the work budget. The peer has no counterpart to it.
 
 ### Isolated compiler issue
 
-In the duplicate-key scan, `repeats` branches on the remaining byte count to
-load a word or a byte. At `0x22357a` it also saves that condition with
-`setae`, then tests it and selects the stride with `cmovne` at `0x223532`.
-The [standalone loop](../../../mine/veins/x64-load-width-stride/main.hirsel)
-has the same branch and cursor choice, with samples on both `setae` and
-the `test` preceding `cmovne`. GCC 15.2 puts an immediate add of eight or one in the corresponding
-load arm. This is a branch that chooses the load width and can advance the
-cursor there. The arithmetic choices in `x64-condition-retested` have no
-such load branch.
+An earlier duplicate-name scan here, `repeats`, branched on the remaining
+byte count to load a word or a byte, saved that condition with `setae`, then
+tested it again and selected the stride with `cmovne`. The
+[standalone loop](../../../mine/veins/x64-load-width-stride/main.hirsel)
+keeps that branch and cursor choice. GCC 15.2 puts an immediate add of eight
+or one in the corresponding load arm. The arithmetic choices in
+`x64-condition-retested` have no such load branch.
 
 The [baseline](../../../mine/veins/x64-load-width-stride/baseline.hdata)
 uses seven alternating pairs at each of 10,003, 3,010,003 and 6,010,003
@@ -143,5 +123,4 @@ iterations on CPU 14. Both sides hash the same prefixes of length 1 through
 64. All outputs matched. Swapping the first two bytes changed the first
 output from `10174151768546910722` to `9390263466866505501`. Subtracting
 the low median from the high median gives 2.118× the cycles and
-1.729× the instructions of the C twin on bazelbox-05. The isolated loop
-accounts for only part of the end-to-end difference.
+1.729× the instructions of the C twin on bazelbox-05.

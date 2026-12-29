@@ -38,7 +38,7 @@ fn draft_keyword(
             node.contains = Some(build(v, mut c, level + 1)?)
         },
         "propertyNames" => {
-            node.names = Some(build(v, mut c, level + 1)?)
+            node.names_rule = Some(build(v, mut c, level + 1)?)
         },
         "unevaluatedItems" => {
             node.unevaluated_items = Some(build(v, mut c, level + 1)?)
@@ -71,7 +71,7 @@ fn draft_keyword(
                         }
                         list.push(
                             mut node.dependent_required,
-                            (string.from(key), string.from(text.as_string(n))),
+                            (string.from(key), U64_MAX, string.from(text.as_string(n)), U64_MAX),
                         )
                     }
                 } else {
@@ -84,7 +84,7 @@ fn draft_keyword(
                         list.push(mut node.pattern_properties, (list.len(c.patterns), child))
                         list.push(mut c.patterns, take p)
                     } else {
-                        list.push(mut node.dependencies, (string.from(key), child))
+                        list.push(mut node.dependencies, (string.from(key), U64_MAX, child))
                     }
                 }
             }
@@ -116,16 +116,27 @@ fn multiple(x: Decimal, d: Decimal, mut run: Run) -> Result[bool, Stop] {
     Ok(remainder == 0)
 }
 
-// Annotations belong to one instance location. A failed trial must not
-// contribute evaluated names or indices to its parent.
+// The members or items of one instance location that a keyword evaluated: bits for the first 64,
+// then ordinals. A failed trial must not contribute any to its parent.
 type Marks {
     track: bool,
-    seen: List[u64],
+    low: u64,
+    rest: List[u64],
 }
 
-fn mark(mut marks: Marks, i: u64) {
-    if marks.track {
-        list.push(mut marks.seen, i)
+fn note(mut marks: Marks, i: u64) {
+    if i < 64 {
+        marks.low |= 1 << i
+    } else if marks.track {
+        list.push(mut marks.rest, i)
+    }
+}
+
+fn marked(marks: Marks, i: u64) -> bool {
+    if i < 64 {
+        (marks.low >> i) & 1 != 0
+    } else {
+        list.contains(marks.rest, i)
     }
 }
 
@@ -138,12 +149,18 @@ fn trial(
     mut run: Run,
     level: u64,
 ) -> Result[bool, Stop] {
+    let low = marks.low
+    let kept = list.len(marks.rest)
     run.quiet += 1
     let got = evaluate(s, at, x, mut marks, format, mut run, level)
     run.quiet -= 1
     match got {
         Ok(_) => Ok(true),
-        Error(Failed) => Ok(false),
+        Error(Failed) => {
+            marks.low = low
+            list.truncate(mut marks.rest, kept)
+            Ok(false)
+        },
         Error(Spent(bound)) => Error(Spent(bound)),
     }
 }
@@ -157,46 +174,56 @@ fn evaluate(
     mut run: Run,
     level: u64,
 ) -> Result[(), Stop] {
-    if level > s.depth {
-        return Error(Spent(Depth))
+    let mut here = at
+    let mut deep = level
+    loop {
+        if deep > s.depth {
+            return Error(Spent(Depth))
+        }
+        spend(mut run, 1)?
+        if !s.nodes[here].alias {
+            break
+        }
+        here = option.unwrap_or(s.nodes[here].target, here)
+        deep += 1
     }
-    spend(mut run, 1)?
-    let node = s.nodes[at]
-    let mut marks = Marks(
-        track: parent.track
-            || node.unevaluated_properties != None
-            || node.unevaluated_items != None,
-        seen: list.new(),
-    )
-    keywords(s, node, x, mut marks, format, mut run, level)?
-    if let Some(rule) = node.unevaluated_properties {
-        if let Obj(ms) = x {
-            let mut i = 0u64
-            for m in ms {
-                spend(mut run, list.len(marks.seen) + 1)?
-                if !list.contains(marks.seen, i) {
-                    apply(s, rule, m.value, format, mut run, level + 1)?
-                    mark(mut marks, i)
-                }
-                i += 1
+    let node = view s.nodes[here]
+    if node.unevaluated_properties == None && node.unevaluated_items == None {
+        return keywords(s, node, x, mut parent, format, mut run, deep)
+    }
+    let mut marks = Marks(track: true, low: 0, rest: list.new())
+    keywords(s, node, x, mut marks, format, mut run, deep)?
+    if let (Some(rule), Obj(ms)) = (node.unevaluated_properties, view x) {
+        let size = seq.len(ms)
+        if size <= 64 && int.widen(int.count_ones(marks.low)) == size {
+            spend(mut run, size)?
+            parent.low |= marks.low
+            return Ok(())
+        }
+        let mut i = 0u64
+        for m in ms {
+            spend(mut run, list.len(marks.rest) + 1)?
+            if !marked(marks, i) {
+                apply(s, rule, m.value, format, mut run, deep + 1)?
+                note(mut marks, i)
             }
+            i += 1
         }
     }
-    if let Some(rule) = node.unevaluated_items {
-        if let Arr(xs) = x {
-            let mut i = 0u64
-            for item in xs {
-                spend(mut run, list.len(marks.seen) + 1)?
-                if !list.contains(marks.seen, i) {
-                    apply(s, rule, item, format, mut run, level + 1)?
-                    mark(mut marks, i)
-                }
-                i += 1
+    if let (Some(rule), Arr(xs)) = (node.unevaluated_items, view x) {
+        let mut i = 0u64
+        for item in xs {
+            spend(mut run, list.len(marks.rest) + 1)?
+            if !marked(marks, i) {
+                apply(s, rule, item, format, mut run, deep + 1)?
+                note(mut marks, i)
             }
+            i += 1
         }
     }
+    parent.low |= marks.low
     if parent.track {
-        list.extend(mut parent.seen, marks.seen)
+        list.extend(mut parent.rest, marks.rest)
     }
     Ok(())
 }
@@ -213,11 +240,30 @@ fn check_items(
     if node.unique {
         let mut i = 0u64
         for item in xs {
-            if i > 0 {
+            if let Str(word) = item {
+                spend(mut run, i)?
+                for j in 0u64 .. i {
+                    if let Some(Str(other)) = indexed.get(xs, j) {
+                        if word == other {
+                            return fails(
+                                mut run,
+                                scoped fn() -> String {
+                                    "duplicate item"
+                                },
+                            )
+                        }
+                    }
+                }
+            } else if i > 0 {
                 let value = own_value(item)
                 for j in 0u64 .. i {
                     if equal(value, option.unwrap(indexed.get(xs, j)), mut run)? {
-                        return fails(mut run, "duplicate item")
+                        return fails(
+                            mut run,
+                            scoped fn() -> String {
+                                "duplicate item"
+                            },
+                        )
                     }
                 }
             }
@@ -230,81 +276,19 @@ fn check_items(
         for item in xs {
             if accepts(s, test, item, format, mut run, level + 1)? {
                 found += 1
-                mark(mut marks, i)
+                note(mut marks, i)
             }
             i += 1
         }
         if found < option.unwrap_or(node.min_contains, 1)
             || found > option.unwrap_or(node.max_contains, U64_MAX) {
-            return fails(mut run, "contains count outside bounds")
+            return fails(
+                mut run,
+                scoped fn() -> String {
+                    "contains count outside bounds"
+                },
+            )
         }
-    }
-    Ok(())
-}
-
-fn check_members[in a](
-    s: Schema,
-    node: Node,
-    ms: IndexedSpan[std.json.Member] in a,
-    mut marks: Marks,
-    format: Option[scoped fn(String, String) -> bool],
-    mut run: Run,
-    level: u64,
-) -> Result[(), Stop] {
-    if seq.len(ms) < option.unwrap_or(node.min_properties, 0)
-        || seq.len(ms) > option.unwrap_or(node.max_properties, U64_MAX) {
-        return fails(mut run, "property count outside bounds")
-    }
-    for (name, required) in node.dependent_required {
-        spend(mut run, seq.len(ms) + 1)?
-        if option.is_some(std.json.find(ms, name)) && option.is_none(std.json.find(ms, required)) {
-            return fails(mut run, "missing dependent property")
-        }
-    }
-    if !node.has_properties
-        && node.additional == None
-        && node.names == None
-        && list.is_empty(node.pattern_properties) {
-        return Ok(())
-    }
-    let mut i = 0u64
-    for m in ms {
-        spend(mut run, 1)?
-        let key = text.as_string(m.key)
-        if let Some(rule) = node.names {
-            region r {
-                let name = result.unwrap(std.json.parse(r, std.json.quote(key)))
-                apply(s, rule, name, format, mut run, level + 1)?
-            }
-        }
-        let mut matched = false
-        for (index, rule) in node.pattern_properties {
-            let p = s.patterns[index]
-            spend(mut run, int.saturating_mul(p.cost, string.byte_len(key) / STRING_UNIT + 1))?
-            if searches(mut run, p.re, index, key) {
-                matched = true
-                apply(s, rule, m.value, format, mut run, level + 1)?
-            }
-        }
-        let named: Option[u64] = option.copied(map.get(node.properties, key))
-        let rule = if named != None || matched {
-            named
-        } else {
-            node.additional
-        }
-        if let Some(at) = rule {
-            matched = true
-            if let Error(stop) = apply(s, at, m.value, format, mut run, level + 1) {
-                if let (0, Failed) = (run.quiet, view stop) {
-                    std.json_schema.pointer_token(mut run.path, key)
-                }
-                return Error(stop)
-            }
-        }
-        if matched {
-            mark(mut marks, i)
-        }
-        i += 1
     }
     Ok(())
 }
