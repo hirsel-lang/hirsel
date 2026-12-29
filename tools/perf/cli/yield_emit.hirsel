@@ -4,6 +4,10 @@ pub const CURRENT_KIT_BASELINE_FILE: String = "current_kit_baseline.json"
 
 pub const PRIOR_KIT_BASELINE_FILE: String = "prior_kit_baseline.json"
 
+pub const UNEXPLAINED_JSON_FILE: String = "unexplained_top25.json"
+
+pub const UNEXPLAINED_MD_FILE: String = "unexplained_top25.md"
+
 pub fn yield_grep(repo: String, rev: String, text: String, path: String) -> List[String] {
     ["-C", clone(repo), "grep", "-l", "-F", "-e", clone(text), clone(rev), "--", clone(path)]
 }
@@ -288,6 +292,148 @@ fn resolve_mca_text(d: Dir, mca: Option[Dir]) -> Result[String, Fail] waits {
     Error(Invalid("mca_gaps.json does not exist"))
 }
 
+pub fn is_rustc_peer_label(label: String) -> bool {
+    let mut lowered = clone(label)
+    string.make_ascii_lower(mut lowered)
+    string.contains(lowered, "rustc")
+        || string.contains(lowered, "rust ")
+        || string.contains(lowered, " rust")
+        || string.contains(lowered, "cargo")
+}
+
+/// Extracts live `x86-64-v3` `rustc` peer parity observations from snapshot receipts and
+/// portfolio peer declarations. Clean qualified timings contribute `wins`/`ties`/`losses`;
+/// load-contaminated, digest-mismatched, or unavailable receipts contribute `missing_evidence`.
+pub fn x64_rustc_observations(
+    rows: List[MineReceipt],
+    portfolio: Result[mine.manifest.Portfolio, String],
+) -> List[mine.yield_report.RustcObservation] {
+    let mut rustc_ids: Map[String, bool] = map.new()
+    if let Ok(p) = portfolio {
+        for w in p.workloads {
+            if is_rustc_peer_label(w.peer_label) || is_rustc_peer_label(w.peer_build_cmd) {
+                map.put(mut rustc_ids, clone(w.id), true)
+            }
+        }
+    }
+    let mut out: List[mine.yield_report.RustcObservation] = []
+    for row in rows {
+        let cand_is_rust = match row.candidate {
+            Some(c) => is_rustc_peer_label(c.peer_name),
+            None => false,
+        }
+        if !cand_is_rust && !map.contains(rustc_ids, row.id) {
+            continue
+        }
+        let mut qualified = false
+        let mut ratio: Option[f64] = None
+        if row.status == "measured" && !is_load_contaminated(row) {
+            if let Some(t) = row.timing {
+                if t.cycles_qualification == Qualified
+                    && t.digests_matched
+                    && t.median_cycle_ratio > 0.0
+                    && std.float.is_finite(t.median_cycle_ratio) {
+                    qualified = true
+                    ratio = Some(t.median_cycle_ratio)
+                }
+            }
+        }
+        list.push(mut out, mine.yield_report.RustcObservation(id: clone(row.id), qualified, ratio))
+    }
+    take out
+}
+
+fn read_darwin_snapshot(d: Dir) -> Option[mine.darwin_arm64.DarwinSnapshot] waits {
+    let raw = read_optional_file(d, DARWIN_ARM64_FILE, 16777216u64)
+    if string.byte_len(string.trim(raw)) == 0u64 {
+        return None
+    }
+    result.ok(mine.darwin_arm64.decode_snapshot(raw))
+}
+
+pub fn arm64_rustc_observations(d: Dir) -> List[mine.yield_report.RustcObservation] waits {
+    match read_darwin_snapshot(d) {
+        Some(snap) => mine.yield_report.rustc_observations_from_darwin(snap),
+        None => [],
+    }
+}
+
+fn load_sidecar_contexts(
+    d: Dir,
+    rows: List[MineReceipt],
+) -> Map[(String, String), mine.vein_remarks.SidecarContext] waits {
+    let mut out: Map[(String, String), mine.vein_remarks.SidecarContext] = map.new()
+    for row in rows {
+        let mut candidates: List[String] = ["whole_stack_\(row.id).json"]
+        let alt = portable_row_id(row.id)
+        if alt != row.id {
+            list.push(mut candidates, "whole_stack_\(alt).json")
+        }
+        for name in candidates {
+            let raw = read_optional_file(d, name, EVIDENCE_OUTPUT_MAX)
+            if string.byte_len(string.trim(raw)) == 0u64 {
+                continue
+            }
+            if let Ok(parsed) = model.whole_stack.parse(raw) {
+                for s in parsed {
+                    let key = (clone(row.id), clone(s.function))
+                    map.put(
+                        mut out,
+                        take key,
+                        mine.vein_remarks.SidecarContext(
+                            code_bytes: s.code_bytes,
+                            remarks: clone(s.remarks),
+                        ),
+                    )
+                }
+                break
+            }
+        }
+    }
+    take out
+}
+
+pub fn refresh_unexplained_top25(
+    d: Dir,
+    rows: List[MineReceipt],
+    kit_sha: String,
+    now: u64,
+) -> Result[mine.vein_remarks.UnexplainedReport, Fail] waits {
+    let mut kit_findings: List[model.mine.JoinedFinding] = []
+    let mut all_findings: List[model.mine.JoinedFinding] = []
+    for row in rows {
+        for f in row.findings {
+            if kit_sha != "" && f.kit_sha == kit_sha {
+                list.push(mut kit_findings, clone(f))
+            }
+            list.push(mut all_findings, clone(f))
+        }
+    }
+    let chosen = if !list.is_empty(kit_findings) {
+        take kit_findings
+    } else {
+        take all_findings
+    }
+    let sidecars = load_sidecar_contexts(d, rows)
+    let capture_raw = read_optional_file(d, "vein_capture.txt", 67108864u64)
+    let remark_reports = if string.byte_len(string.trim(capture_raw)) > 0u64 {
+        mine.vein_remarks.parse_captured_remarks(capture_raw)
+    } else {
+        []
+    }
+    let report = mine.vein_remarks.build_unexplained_top(
+        kit_sha,
+        now,
+        chosen,
+        sidecars,
+        remark_reports,
+        mine.vein_remarks.TOP_UNEXPLAINED_LIMIT,
+    )
+    put(d, UNEXPLAINED_JSON_FILE, mine.vein_remarks.unexplained_json(clone(report)))?
+    put(d, UNEXPLAINED_MD_FILE, mine.vein_remarks.unexplained_markdown(clone(report)))?
+    Ok(report)
+}
+
 fn refresh_yield_in_dir(
     env: RuntimeEnv,
     d: Dir,
@@ -315,14 +461,19 @@ fn refresh_yield_in_dir(
         Some(pd) => snapshot_summary_from_dir(pd, env.now),
         None => read_kit_summary(d, PRIOR_KIT_BASELINE_FILE),
     }
+    let rows = load_snapshot_receipts(d)
+    let portfolio = mine.manifest.load_portfolio(env.data)
+    let x64_rustc = x64_rustc_observations(rows, portfolio)
+    let arm64_rustc = arm64_rustc_observations(d)
+    let mca_raw = resolve_mca_text(d, mca)?
     let (
         report,
         anchor,
-    ) = mine.yield_report.build_with_kits(
+    ) = mine.yield_report.build_with_parity(
         mine.yield_report.Evidence(
             now: env.now,
             coverage: need_text(d, "coverage.json", 67108864u64)?,
-            mca: resolve_mca_text(d, mca)?,
+            mca: clone(mca_raw),
             status: read_optional_file(d, SWEEP_STATUS_FILE, 1048576u64),
             vein_log: log,
             screened: count_files(
@@ -342,12 +493,21 @@ fn refresh_yield_in_dir(
         ),
         prior,
         current,
+        x64_rustc,
+        arm64_rustc,
     )
         ?=> |why| Invalid(clone(why))
     let yielded = mine.yield_report.encode_yield(clone(report)) ?=> |why| Invalid(clone(why))
     let anchored = mine.yield_report.encode_anchor(clone(anchor)) ?=> |why| Invalid(clone(why))
     put(d, "yield.json", yielded)?
     put(d, "baseline_anchor.json", anchored)?
+    let _ = refresh_unexplained_top25(d, rows, report.kit_sha, env.now)
+    let darwin_snap = read_darwin_snapshot(d)
+    let a64 = mine.darwin_arm64.synthesize_a64_veins(darwin_snap, mca_raw, env.now, report.kit_sha)
+    if a64.total_candidates > 0u64 {
+        let _ = put(d, A64_VEINS_JSON_FILE, mine.darwin_arm64.encode_a64_veins(clone(a64)))
+        let _ = put(d, A64_VEINS_MD_FILE, mine.darwin_arm64.render_a64_veins_md(clone(a64)))
+    }
     Ok((report, anchor))
 }
 

@@ -1,0 +1,1356 @@
+// Direct Apple Silicon (`darwin-arm64-m4max`) native ARM64 runner, kit sync, and `a64-*`
+// vein synthesis. Strictly distinct from bare-metal Linux `neoverse-n2` (`cross_isa.ARM_NATIVE`),
+// strictly secrets-free, and zero hardcoded user paths or hostnames.
+
+pub const SCHEMA: String = "hirsel.perf.darwin_arm64/1"
+
+pub const A64_VEINS_SCHEMA: String = "hirsel.perf.a64_veins/1"
+
+pub const TIER_NAME: String = "darwin-arm64-m4max"
+
+pub const DEFAULT_REMOTE_KIT_LINK: String = "$HOME/hirsel-darwin-kit-current"
+
+pub const DEFAULT_ROUNDS: u64 = 5u64
+
+pub const MIN_ROUNDS: u64 = 3u64
+
+pub const MAX_RELATIVE_MAD: f64 = 0.05
+
+pub const A64_GAP_RATIO_MIN: f64 = 1.05
+
+pub type DarwinHost: codec + key {
+    hostname: String,
+    os: String,
+    machine: String,
+    cpu_brand: String,
+    cpus: u64,
+    virtualization: String,
+    tier: String,
+    hirsel_version: String,
+    hirsel_kit_sha: String,
+    clang_version: String,
+    rustc_version: String,
+}
+
+pub type DarwinPeerResult: codec {
+    compiler: String,
+    peer_version: String,
+    rounds: u64,
+    hirsel_median_ns: u64,
+    peer_median_ns: u64,
+    ratio: f64,
+    relative_mad: f64,
+    digests_matched: bool,
+    qualified: bool,
+    reason: String,
+}
+
+pub type DarwinWorkloadResult: codec {
+    id: String,
+    case_name: String,
+    hirsel_digest: String,
+    clang: Option[DarwinPeerResult],
+    rustc: Option[DarwinPeerResult],
+}
+
+pub type DarwinSnapshot: codec {
+    schema: String,
+    measured_at: u64,
+    kit_sha: String,
+    host: DarwinHost,
+    workloads: List[DarwinWorkloadResult],
+    notes: List[String],
+}
+
+pub type A64VeinCandidate: codec {
+    vein_id: String,
+    workload_id: String,
+    source: String,
+    darwin_clang_ratio: Option[f64],
+    darwin_rustc_ratio: Option[f64],
+    mca_gcc_ratio: Option[f64],
+    mca_clang_ratio: Option[f64],
+    apple_m2_ratio: Option[f64],
+    mca_cluster: String,
+    mca_evidence: String,
+    priority_score: u64,
+    recommended_action: String,
+}
+
+pub type A64VeinReport: codec {
+    schema: String,
+    measured_at: u64,
+    kit_sha: String,
+    darwin_host_tier: Option[String],
+    darwin_kit_sha: Option[String],
+    total_candidates: u64,
+    paired_with_mca: u64,
+    native_darwin_gaps: u64,
+    candidates: List[A64VeinCandidate],
+}
+
+pub fn default_workloads() -> List[String] {
+    ["primes", "bitmix", "mandelbrot", "fib", "bytescan", "sort-keys"]
+}
+
+pub fn peer_host(host: DarwinHost) -> cross_isa.PeerHost {
+    let mut brand = clone(host.cpu_brand)
+    string.make_ascii_lower(mut brand)
+    let profile = if string.contains(brand, "m4") {
+        "apple-m4"
+    } else if host.tier == TIER_NAME {
+        "darwin-arm64-m4max"
+    } else {
+        "unknown"
+    }
+    cross_isa.PeerHost(
+        name: clone(host.hostname),
+        machine: clone(host.machine),
+        virtualization: clone(host.virtualization),
+        profile: string.from(profile),
+    )
+}
+
+pub fn validate_host(host: DarwinHost) -> Result[(), String] {
+    if host.os != "Darwin" {
+        return Error("expected Darwin host, got '\(host.os)'")
+    }
+    if host.tier != TIER_NAME {
+        return Error("expected tier '\(TIER_NAME)', got '\(host.tier)'")
+    }
+    if let Some(why) = cross_isa.confound_reason(peer_host(host), cross_isa.darwin_arm64_target()) {
+        return Error("darwin host confounded: \(why)")
+    }
+    Ok(())
+}
+
+pub fn validate_snapshot(s: DarwinSnapshot) -> Result[(), String] {
+    if s.schema != SCHEMA {
+        return Error("unexpected darwin snapshot schema '\(s.schema)'")
+    }
+    if s.measured_at == 0u64 {
+        return Error("darwin snapshot has zero timestamp")
+    }
+    validate_host(s.host)?
+    for w in s.workloads {
+        if string.trim(w.id) == "" {
+            return Error("darwin workload missing id")
+        }
+        if let Some(c) = w.clang {
+            if !float.is_finite(c.ratio) || !float.is_finite(c.relative_mad) {
+                return Error("non-finite clang ratio for \(w.id)")
+            }
+        }
+        if let Some(r) = w.rustc {
+            if !float.is_finite(r.ratio) || !float.is_finite(r.relative_mad) {
+                return Error("non-finite rustc ratio for \(w.id)")
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn encode_snapshot(s: DarwinSnapshot) -> Result[String, String] {
+    validate_snapshot(clone(s))?
+    Ok(model.measurement.json(s))
+}
+
+pub fn decode_snapshot(raw: String) -> Result[DarwinSnapshot, String] {
+    let s: DarwinSnapshot = model.measurement.decode(raw)?
+    validate_snapshot(clone(s))?
+    Ok(s)
+}
+
+pub fn encode_a64_veins(report: A64VeinReport) -> String {
+    model.measurement.json(report)
+}
+
+pub fn decode_a64_veins(raw: String) -> Result[A64VeinReport, String] {
+    let rep: A64VeinReport = model.measurement.decode(raw)?
+    if rep.schema != A64_VEINS_SCHEMA {
+        return Error("unexpected a64_veins schema '\(rep.schema)'")
+    }
+    Ok(rep)
+}
+
+fn shell_quote(raw: String) -> String {
+    let mut out = string.from("'")
+    std.string.push_replaced(mut out, raw, "'", "'\\''")
+    string.push(mut out, "'")
+    take out
+}
+
+fn kit_shell_expr(remote_kit: String) -> String {
+    let trimmed = string.trim(remote_kit)
+    if trimmed == "" || trimmed == DEFAULT_REMOTE_KIT_LINK {
+        return string.from("\"$HOME/hirsel-darwin-kit-current\"")
+    }
+    if let Some(rest) = string.strip_prefix(trimmed, "$HOME/") {
+        return "\"$HOME/\"\(shell_quote(string.from(rest)))"
+    }
+    shell_quote(string.from(trimmed))
+}
+
+/// Validates that a user-supplied SSH command or kit path never references credential files.
+pub fn check_secrets_free_path(path: String) -> Result[(), String] {
+    let mut lowered = clone(path)
+    string.make_ascii_lower(mut lowered)
+    if string.contains(lowered, "password")
+        || string.contains(lowered, "askpass")
+        || string.contains(lowered, "secret")
+        || string.contains(lowered, ".env") {
+        return Error("refusing path that may reference credentials: \(path)")
+    }
+    Ok(())
+}
+
+/// Extracts a 7-40 char hex commit prefix from `hirsel --version` output such as
+/// `hirsel 0.0.0-dev (243a7f4e4a)` or a raw commit SHA line.
+pub fn extract_kit_sha(version_line: String) -> String {
+    let trimmed = string.trim(version_line)
+    if let Some((_, after_open)) = string.split_once(trimmed, "(") {
+        if let Some((inside, _)) = string.split_once(after_open, ")") {
+            let cand = string.trim(inside)
+            if is_hex_prefix(cand) {
+                return string.from(cand)
+            }
+        }
+    }
+    if is_hex_prefix(trimmed) {
+        return string.from(trimmed)
+    }
+    ""
+}
+
+fn is_hex_prefix(s: String) -> bool {
+    let n = string.byte_len(s)
+    if n < 7u64 || n > 40u64 {
+        return false
+    }
+    for b in string.as_bytes(s) {
+        let hex = (b >= b'0' && b <= b'9') || (b >= b'a' && b <= b'f') || (b >= b'A' && b <= b'F')
+        if !hex {
+            return false
+        }
+    }
+    true
+}
+
+/// Generates a read-only probe script for the Apple Silicon Mac runner.
+pub fn probe_kit_script(remote_kit: String) -> String {
+    let kit_expr = kit_shell_expr(remote_kit)
+    let mut s = string.from(
+        "set -eu\nexport LC_ALL=C\nexport PATH=\"$HOME/.cargo/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH\"\n",
+    )
+    string.push(mut s, "KIT=\(kit_expr)\n")
+    string.push(
+        mut s,
+        #|HOST=$(hostname -s 2>/dev/null || hostname)
+        #|OS=$(uname -s)
+        #|MACH=$(uname -m)
+        #|BRAND=$(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo unknown)
+        #|CPUS=$(sysctl -n hw.ncpu 2>/dev/null || echo 0)
+        #|VMM=$(sysctl -n kern.hv_vmm_present 2>/dev/null || echo 0)
+        #|if [ "$VMM" = "1" ]; then VIRT="apple-vm"; else VIRT="none"; fi
+        #|HVER="missing"
+        #|HSHA=""
+        #|if [ -x "$KIT/hirsel" ]; then
+        #|  HVER=$("$KIT/hirsel" --version 2>/dev/null | head -n 1 || echo missing)
+        #|fi
+        #|if [ -f "$KIT/revision" ]; then
+        #|  HSHA=$(tr -d '\r\n' < "$KIT/revision")
+        #|fi
+        #|CVER=$(/usr/bin/clang --version 2>/dev/null | head -n 1 || echo missing)
+        #|RVER=$(rustc --version 2>/dev/null | head -n 1 || echo missing)
+        #|printf '@darwin_host hostname=%s\n' "$HOST"
+        #|printf '@darwin_host os=%s\n' "$OS"
+        #|printf '@darwin_host machine=%s\n' "$MACH"
+        #|printf '@darwin_host cpu_brand=%s\n' "$BRAND"
+        #|printf '@darwin_host cpus=%s\n' "$CPUS"
+        #|printf '@darwin_host virtualization=%s\n' "$VIRT"
+        #|printf '@darwin_host hirsel_version=%s\n' "$HVER"
+        #|printf '@darwin_host hirsel_kit_sha=%s\n' "$HSHA"
+        #|printf '@darwin_host clang_version=%s\n' "$CVER"
+        #|printf '@darwin_host rustc_version=%s\n' "$RVER"
+        ,
+    )
+    take s
+}
+
+/// Generates an atomic, secrets-free remote kit-install script that reads a `.tar.gz` archive
+/// from stdin, verifies `./hirsel --version`, and swaps `<remote_base>/hirsel-darwin-kit-current`.
+pub fn install_kit_script(remote_base: String, full_sha: String) -> String {
+    let short_sha = if string.byte_len(full_sha) >= 8u64 {
+        string.from(string.slice(full_sha, 0u64, 8u64))
+    } else {
+        clone(full_sha)
+    }
+    let base_expr = if string.trim(remote_base) == "" || string.trim(remote_base) == "$HOME" {
+        string.from("\"$HOME\"")
+    } else if let Some(rest) = string.strip_prefix(string.trim(remote_base), "$HOME/") {
+        "\"$HOME/\"\(shell_quote(string.from(rest)))"
+    } else {
+        shell_quote(string.from(string.trim(remote_base)))
+    }
+    let mut s = string.from("set -eu\nexport LC_ALL=C\numask 077\n")
+    string.push(mut s, "BASE=\(base_expr)\n")
+    string.push(mut s, "FULL_SHA=\(shell_quote(full_sha))\n")
+    string.push(mut s, "SHORT_SHA=\(shell_quote(short_sha))\n")
+    string.push(
+        mut s,
+        #|DEST="$BASE/hirsel-darwin-kit-$SHORT_SHA"
+        #|STAGE="$BASE/hirsel-darwin-kit-$SHORT_SHA.staging.$$"
+        #|LINK="$BASE/hirsel-darwin-kit-current"
+        #|rm -rf "$STAGE"
+        #|mkdir -p "$STAGE"
+        #|trap 'rm -rf "$STAGE"' EXIT
+        #|tar -xzf - -C "$STAGE"
+        #|chmod u+rx "$STAGE/hirsel"
+        #|printf '%s\n' "$FULL_SHA" > "$STAGE/revision"
+        #|VER=$("$STAGE/hirsel" --version | head -n 1)
+        #|rm -rf "$DEST.old.$$"
+        #|if [ -e "$DEST" ]; then mv "$DEST" "$DEST.old.$$"; fi
+        #|mv "$STAGE" "$DEST"
+        #|ln -sfn "$DEST" "$LINK"
+        #|rm -rf "$DEST.old.$$"
+        #|trap - EXIT
+        #|LIVE_VER=$("$LINK/hirsel" --version | head -n 1)
+        #|printf '@darwin_sync dest=%s\n' "$DEST"
+        #|printf '@darwin_sync link=%s\n' "$LINK"
+        #|printf '@darwin_sync revision=%s\n' "$FULL_SHA"
+        #|printf '@darwin_sync version=%s\n' "$LIVE_VER"
+        ,
+    )
+    take s
+}
+
+/// Generates a self-contained paired ABBA benchmark script for `darwin-arm64-m4max` using
+/// `mach_absolute_time()`, native Apple `clang -O3 -mcpu=apple-m4`, and `rustc -C opt-level=3
+/// -C target-cpu=apple-m4`, verifying exact output digests across all three implementations.
+pub fn bench_script(remote_kit: String, workloads: List[String], rounds: u64) -> String {
+    let selected = if list.is_empty(workloads) {
+        default_workloads()
+    } else {
+        clone(workloads)
+    }
+    let effective_rounds = if rounds < MIN_ROUNDS {
+        MIN_ROUNDS
+    } else {
+        rounds
+    }
+    let mut joined = string.new()
+    for i in 0u64 .. list.len(selected) {
+        if i > 0u64 {
+            string.push(mut joined, " ")
+        }
+        string.push(mut joined, selected[i])
+    }
+    let mut s = probe_kit_script(remote_kit)
+    string.push(mut s, "\nROUNDS=\(effective_rounds)\n")
+    string.push(mut s, "WORKLOADS=\(shell_quote(joined))\n")
+    string.push(
+        mut s,
+        #|WORK=$(mktemp -d /tmp/hirsel-darwin-bench.XXXXXX)
+        #|trap 'rm -rf "$WORK"' EXIT
+        #|cat > "$WORK/ab_timer.c" <<'EOF_TIMER'
+        #|#include <mach/mach_time.h>
+        #|#include <math.h>
+        #|#include <stdio.h>
+        #|#include <stdlib.h>
+        #|#include <string.h>
+        #|#include <sys/wait.h>
+        #|#include <unistd.h>
+        #|
+        #|static mach_timebase_info_data_t tb;
+        #|
+        #|static unsigned long long now_ns(void) {
+        #|    unsigned long long t = mach_absolute_time();
+        #|    return (unsigned long long)(((__uint128_t)t * tb.numer) / tb.denom);
+        #|}
+        #|
+        #|static int run_once(const char *bin, unsigned long long *ns_out, char *out_buf, size_t cap) {
+        #|    int fd[2];
+        #|    if (pipe(fd) != 0) return -1;
+        #|    unsigned long long t0 = now_ns();
+        #|    pid_t pid = fork();
+        #|    if (pid < 0) { close(fd[0]); close(fd[1]); return -1; }
+        #|    if (pid == 0) {
+        #|        close(fd[0]);
+        #|        dup2(fd[1], STDOUT_FILENO);
+        #|        close(fd[1]);
+        #|        execl(bin, bin, (char *)NULL);
+        #|        _exit(127);
+        #|    }
+        #|    close(fd[1]);
+        #|    size_t used = 0;
+        #|    while (used + 1 < cap) {
+        #|        ssize_t n = read(fd[0], out_buf + used, cap - 1 - used);
+        #|        if (n <= 0) break;
+        #|        used += (size_t)n;
+        #|    }
+        #|    close(fd[0]);
+        #|    out_buf[used] = '\0';
+        #|    while (used > 0 && (out_buf[used - 1] == '\n' || out_buf[used - 1] == '\r')) {
+        #|        out_buf[--used] = '\0';
+        #|    }
+        #|    int st = 0;
+        #|    if (waitpid(pid, &st, 0) < 0 || !WIFEXITED(st) || WEXITSTATUS(st) != 0) return -1;
+        #|    unsigned long long t1 = now_ns();
+        #|    *ns_out = t1 - t0;
+        #|    return 0;
+        #|}
+        #|
+        #|static int cmp_u64(const void *a, const void *b) {
+        #|    unsigned long long x = *(const unsigned long long *)a;
+        #|    unsigned long long y = *(const unsigned long long *)b;
+        #|    return (x > y) - (x < y);
+        #|}
+        #|
+        #|static int cmp_dbl(const void *a, const void *b) {
+        #|    double x = *(const double *)a;
+        #|    double y = *(const double *)b;
+        #|    return (x > y) - (x < y);
+        #|}
+        #|
+        #|int main(int argc, char **argv) {
+        #|    if (argc != 4) return 2;
+        #|    mach_timebase_info(&tb);
+        #|    const char *bin_a = argv[1];
+        #|    const char *bin_b = argv[2];
+        #|    int rounds = atoi(argv[3]);
+        #|    if (rounds < 3) rounds = 3;
+        #|    if (rounds > 25) rounds = 25;
+        #|    char oa[256], ob[256], first_a[256];
+        #|    unsigned long long wa = 0, wb = 0;
+        #|    if (run_once(bin_a, &wa, first_a, sizeof(first_a)) != 0) return 3;
+        #|    if (run_once(bin_b, &wb, ob, sizeof(ob)) != 0) return 4;
+        #|    int matched = (strcmp(first_a, ob) == 0);
+        #|    unsigned long long a_ns[25], b_ns[25];
+        #|    double ratios[25];
+        #|    for (int i = 0; i < rounds; i++) {
+        #|        unsigned long long a1 = 0, b1 = 0, b2 = 0, a2 = 0;
+        #|        if (run_once(bin_a, &a1, oa, sizeof(oa)) != 0) return 5;
+        #|        if (run_once(bin_b, &b1, ob, sizeof(ob)) != 0) return 6;
+        #|        if (run_once(bin_b, &b2, ob, sizeof(ob)) != 0) return 7;
+        #|        if (run_once(bin_a, &a2, oa, sizeof(oa)) != 0) return 8;
+        #|        if (strcmp(oa, first_a) != 0 || strcmp(ob, first_a) != 0) matched = 0;
+        #|        a_ns[i] = (a1 + a2) / 2;
+        #|        b_ns[i] = (b1 + b2) / 2;
+        #|        ratios[i] = (b_ns[i] > 0) ? ((double)a_ns[i] / (double)b_ns[i]) : 0.0;
+        #|    }
+        #|    qsort(a_ns, (size_t)rounds, sizeof(unsigned long long), cmp_u64);
+        #|    qsort(b_ns, (size_t)rounds, sizeof(unsigned long long), cmp_u64);
+        #|    qsort(ratios, (size_t)rounds, sizeof(double), cmp_dbl);
+        #|    unsigned long long med_a = a_ns[rounds / 2];
+        #|    unsigned long long med_b = b_ns[rounds / 2];
+        #|    double med_r = ratios[rounds / 2];
+        #|    double devs[25];
+        #|    for (int i = 0; i < rounds; i++) devs[i] = fabs(ratios[i] - med_r);
+        #|    qsort(devs, (size_t)rounds, sizeof(double), cmp_dbl);
+        #|    double rel_mad = (med_r > 0.0) ? (devs[rounds / 2] / med_r) : 1.0;
+        #|    printf("rounds=%d hirsel_ns=%llu peer_ns=%llu ratio=%.6f rel_mad=%.6f matched=%d digest=%s\n",
+        #|           rounds, med_a, med_b, med_r, rel_mad, matched, first_a);
+        #|    return 0;
+        #|}
+        #|EOF_TIMER
+        #|/usr/bin/clang -O2 "$WORK/ab_timer.c" -o "$WORK/ab_timer"
+        #|
+        #|run_pair() {
+        #|  wid="$1"
+        #|  wcase="$2"
+        #|  hbin="$3"
+        #|  cbin="$4"
+        #|  rbin="$5"
+        #|  if [ -x "$hbin" ] && [ -x "$cbin" ]; then
+        #|    line=$("$WORK/ab_timer" "$hbin" "$cbin" "$ROUNDS" 2>/dev/null || echo "failed")
+        #|    printf '@darwin_pair id=%s case=%s peer=clang %s\n' "$wid" "$wcase" "$line"
+        #|  else
+        #|    printf '@darwin_pair id=%s case=%s peer=clang failed\n' "$wid" "$wcase"
+        #|  fi
+        #|  if [ -x "$hbin" ] && [ -x "$rbin" ]; then
+        #|    line=$("$WORK/ab_timer" "$hbin" "$rbin" "$ROUNDS" 2>/dev/null || echo "failed")
+        #|    printf '@darwin_pair id=%s case=%s peer=rustc %s\n' "$wid" "$wcase" "$line"
+        #|  else
+        #|    printf '@darwin_pair id=%s case=%s peer=rustc failed\n' "$wid" "$wcase"
+        #|  fi
+        #|}
+        #|
+        #|build_hirsel() {
+        #|  dir="$1"
+        #|  out="$2"
+        #|  (cd "$dir" && "$KIT/hirsel" lock . --offline >/dev/null 2>&1 && "$KIT/hirsel" build . --release --frozen --grant Stdout -o "$out" >/dev/null 2>&1) || true
+        #|}
+        #|
+        #|for W in $WORKLOADS; do
+        #|  KD="$WORK/$W"
+        #|  mkdir -p "$KD/h"
+        #|  cat > "$KD/h/hirsel.hdata" <<'EOF_HD'
+        #|pkg_v1.Package(
+        #|    name: "local/darwin_bench",
+        #|    version: "1.0.0",
+        #|    min_hirsel: "0.6.0",
+        #|    charge: ChargeV1,
+        #|    sources: [("main.hirsel", "main")],
+        #|    dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))],
+        #|    program: Some(Program(module: Some("main"))),
+        #|)
+        #|EOF_HD
+        #|  case "$W" in
+        #|    primes)
+        #|      cat > "$KD/h/main.hirsel" <<'EOF_H'
+        #|fn is_prime(n: u64) -> bool {
+        #|    if n < 2u64 { return false }
+        #|    if n == 2u64 { return true }
+        #|    if (n & 1u64) == 0u64 { return false }
+        #|    let mut d = 3u64
+        #|    while d * d <= n {
+        #|        if n % d == 0u64 { return false }
+        #|        d += 2u64
+        #|    }
+        #|    true
+        #|}
+        #|pub fn main(out: Stdout) -> Result[(), Exit] waits {
+        #|    let mut count = 0u64
+        #|    let mut sum = 0u64
+        #|    let mut n = 2u64
+        #|    while n < 400000u64 {
+        #|        if is_prime(n) { count += 1u64; sum += n }
+        #|        n += 1u64
+        #|    }
+        #|    stdout.write(out, "\(count):\(sum)\n") ?=> |_| Exit(status: 1u8)
+        #|    Ok(())
+        #|}
+        #|EOF_H
+        #|      cat > "$KD/peer.c" <<'EOF_C'
+        #|#include <stdio.h>
+        #|#include <stdint.h>
+        #|static int is_prime(uint64_t n) {
+        #|    if (n < 2) return 0;
+        #|    if (n == 2) return 1;
+        #|    if ((n & 1) == 0) return 0;
+        #|    for (uint64_t d = 3; d * d <= n; d += 2) {
+        #|        if (n % d == 0) return 0;
+        #|    }
+        #|    return 1;
+        #|}
+        #|int main(void) {
+        #|    uint64_t count = 0, sum = 0;
+        #|    for (uint64_t n = 2; n < 400000; n++) {
+        #|        if (is_prime(n)) { count++; sum += n; }
+        #|    }
+        #|    printf("%llu:%llu\n", (unsigned long long)count, (unsigned long long)sum);
+        #|    return 0;
+        #|}
+        #|EOF_C
+        #|      cat > "$KD/peer.rs" <<'EOF_R'
+        #|fn is_prime(n: u64) -> bool {
+        #|    if n < 2 { return false; }
+        #|    if n == 2 { return true; }
+        #|    if (n & 1) == 0 { return false; }
+        #|    let mut d = 3u64;
+        #|    while d * d <= n {
+        #|        if n % d == 0 { return false; }
+        #|        d += 2;
+        #|    }
+        #|    true
+        #|}
+        #|fn main() {
+        #|    let mut count = 0u64;
+        #|    let mut sum = 0u64;
+        #|    let mut n = 2u64;
+        #|    while n < 400_000u64 {
+        #|        if is_prime(n) { count += 1; sum += n; }
+        #|        n += 1;
+        #|    }
+        #|    println!("{}:{}", count, sum);
+        #|}
+        #|EOF_R
+        #|      ;;
+        #|    bitmix)
+        #|      cat > "$KD/h/main.hirsel" <<'EOF_H'
+        #|pub fn main(out: Stdout) -> Result[(), Exit] waits {
+        #|    let mut x = 0x123456789abcdef0u64
+        #|    let mut acc = 0u64
+        #|    let mut i = 0u64
+        #|    while i < 8000000u64 {
+        #|        x = int.wrapping_add(x, 0x9e3779b97f4a7c15u64)
+        #|        let mut z = x
+        #|        z = int.wrapping_mul(z ^ (z >> 30u32), 0xbf58476d1ce4e5b9u64)
+        #|        z = int.wrapping_mul(z ^ (z >> 27u32), 0x94d049bb133111ebu64)
+        #|        z = z ^ (z >> 31u32)
+        #|        acc = acc ^ z
+        #|        i += 1u64
+        #|    }
+        #|    stdout.write(out, "\(acc)\n") ?=> |_| Exit(status: 1u8)
+        #|    Ok(())
+        #|}
+        #|EOF_H
+        #|      cat > "$KD/peer.c" <<'EOF_C'
+        #|#include <stdio.h>
+        #|#include <stdint.h>
+        #|int main(void) {
+        #|    uint64_t x = 0x123456789abcdef0ULL, acc = 0;
+        #|    for (uint64_t i = 0; i < 8000000ULL; i++) {
+        #|        x += 0x9e3779b97f4a7c15ULL;
+        #|        uint64_t z = x;
+        #|        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        #|        z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+        #|        z = z ^ (z >> 31);
+        #|        acc ^= z;
+        #|    }
+        #|    printf("%llu\n", (unsigned long long)acc);
+        #|    return 0;
+        #|}
+        #|EOF_C
+        #|      cat > "$KD/peer.rs" <<'EOF_R'
+        #|fn main() {
+        #|    let mut x = 0x123456789abcdef0u64;
+        #|    let mut acc = 0u64;
+        #|    for _ in 0..8_000_000u64 {
+        #|        x = x.wrapping_add(0x9e3779b97f4a7c15u64);
+        #|        let mut z = x;
+        #|        z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9u64);
+        #|        z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111ebu64);
+        #|        z = z ^ (z >> 31);
+        #|        acc ^= z;
+        #|    }
+        #|    println!("{}", acc);
+        #|}
+        #|EOF_R
+        #|      ;;
+        #|    mandelbrot)
+        #|      cat > "$KD/h/main.hirsel" <<'EOF_H'
+        #|pub fn main(out: Stdout) -> Result[(), Exit] waits {
+        #|    let n = 400u64
+        #|    let mut total = 0u64
+        #|    let mut y = 0u64
+        #|    while y < n {
+        #|        let ci = 2.0 * float.from_int(y) / float.from_int(n) - 1.0
+        #|        let mut x = 0u64
+        #|        while x < n {
+        #|            let cr = 2.0 * float.from_int(x) / float.from_int(n) - 1.5
+        #|            let mut zr = 0.0
+        #|            let mut zi = 0.0
+        #|            let mut it = 0u64
+        #|            while it < 80u64 {
+        #|                let zr2 = zr * zr
+        #|                let zi2 = zi * zi
+        #|                if zr2 + zi2 > 4.0 { break }
+        #|                zi = 2.0 * zr * zi + ci
+        #|                zr = zr2 - zi2 + cr
+        #|                it += 1u64
+        #|            }
+        #|            total += it
+        #|            x += 1u64
+        #|        }
+        #|        y += 1u64
+        #|    }
+        #|    stdout.write(out, "\(total)\n") ?=> |_| Exit(status: 1u8)
+        #|    Ok(())
+        #|}
+        #|EOF_H
+        #|      cat > "$KD/peer.c" <<'EOF_C'
+        #|#include <stdio.h>
+        #|#include <stdint.h>
+        #|int main(void) {
+        #|    uint64_t n = 400, total = 0;
+        #|    for (uint64_t y = 0; y < n; y++) {
+        #|        double ci = 2.0 * (double)y / (double)n - 1.0;
+        #|        for (uint64_t x = 0; x < n; x++) {
+        #|            double cr = 2.0 * (double)x / (double)n - 1.5;
+        #|            double zr = 0.0, zi = 0.0;
+        #|            uint64_t it = 0;
+        #|            while (it < 80) {
+        #|                double zr2 = zr * zr, zi2 = zi * zi;
+        #|                if (zr2 + zi2 > 4.0) break;
+        #|                zi = 2.0 * zr * zi + ci;
+        #|                zr = zr2 - zi2 + cr;
+        #|                it++;
+        #|            }
+        #|            total += it;
+        #|        }
+        #|    }
+        #|    printf("%llu\n", (unsigned long long)total);
+        #|    return 0;
+        #|}
+        #|EOF_C
+        #|      cat > "$KD/peer.rs" <<'EOF_R'
+        #|fn main() {
+        #|    let n = 400u64;
+        #|    let mut total = 0u64;
+        #|    for y in 0..n {
+        #|        let ci = 2.0 * (y as f64) / (n as f64) - 1.0;
+        #|        for x in 0..n {
+        #|            let cr = 2.0 * (x as f64) / (n as f64) - 1.5;
+        #|            let mut zr = 0.0f64;
+        #|            let mut zi = 0.0f64;
+        #|            let mut it = 0u64;
+        #|            while it < 80 {
+        #|                let zr2 = zr * zr;
+        #|                let zi2 = zi * zi;
+        #|                if zr2 + zi2 > 4.0 { break; }
+        #|                zi = 2.0 * zr * zi + ci;
+        #|                zr = zr2 - zi2 + cr;
+        #|                it += 1;
+        #|            }
+        #|            total += it;
+        #|        }
+        #|    }
+        #|    println!("{}", total);
+        #|}
+        #|EOF_R
+        #|      ;;
+        #|    fib)
+        #|      cat > "$KD/h/main.hirsel" <<'EOF_H'
+        #|fn fib(n: u64) -> u64 {
+        #|    if n < 2u64 { n } else { fib(n - 1u64) + fib(n - 2u64) }
+        #|}
+        #|pub fn main(out: Stdout) -> Result[(), Exit] waits {
+        #|    let v = fib(34u64)
+        #|    stdout.write(out, "\(v)\n") ?=> |_| Exit(status: 1u8)
+        #|    Ok(())
+        #|}
+        #|EOF_H
+        #|      cat > "$KD/peer.c" <<'EOF_C'
+        #|#include <stdio.h>
+        #|#include <stdint.h>
+        #|__attribute__((noinline))
+        #|static uint64_t fib(uint64_t n) {
+        #|    return n < 2 ? n : fib(n - 1) + fib(n - 2);
+        #|}
+        #|int main(void) {
+        #|    printf("%llu\n", (unsigned long long)fib(34));
+        #|    return 0;
+        #|}
+        #|EOF_C
+        #|      cat > "$KD/peer.rs" <<'EOF_R'
+        #|#[inline(never)]
+        #|fn fib(n: u64) -> u64 {
+        #|    if n < 2 { n } else { fib(n - 1) + fib(n - 2) }
+        #|}
+        #|fn main() {
+        #|    println!("{}", fib(34));
+        #|}
+        #|EOF_R
+        #|      ;;
+        #|    bytescan)
+        #|      cat > "$KD/h/main.hirsel" <<'EOF_H'
+        #|pub fn main(out: Stdout) -> Result[(), Exit] waits {
+        #|    let mut buf: List[u8] = list.with_capacity(65536u64)
+        #|    let mut i = 0u64
+        #|    while i < 65536u64 {
+        #|        let b = int.truncate_u8((i * 31u64 + 17u64) & 255u64)
+        #|        list.push(mut buf, b)
+        #|        i += 1u64
+        #|    }
+        #|    let mut hits = 0u64
+        #|    let mut r = 0u64
+        #|    while r < 400u64 {
+        #|        let mut j = 0u64
+        #|        while j < 65536u64 {
+        #|            if buf[j] == 0x2au8 || buf[j] == 0x3bu8 { hits += 1u64 }
+        #|            j += 1u64
+        #|        }
+        #|        r += 1u64
+        #|    }
+        #|    stdout.write(out, "\(hits)\n") ?=> |_| Exit(status: 1u8)
+        #|    Ok(())
+        #|}
+        #|EOF_H
+        #|      cat > "$KD/peer.c" <<'EOF_C'
+        #|#include <stdio.h>
+        #|#include <stdint.h>
+        #|int main(void) {
+        #|    static uint8_t buf[65536];
+        #|    for (uint64_t i = 0; i < 65536; i++) buf[i] = (uint8_t)((i * 31 + 17) & 255);
+        #|    uint64_t hits = 0;
+        #|    for (uint64_t r = 0; r < 400; r++) {
+        #|        for (uint64_t j = 0; j < 65536; j++) {
+        #|            if (buf[j] == 0x2a || buf[j] == 0x3b) hits++;
+        #|        }
+        #|    }
+        #|    printf("%llu\n", (unsigned long long)hits);
+        #|    return 0;
+        #|}
+        #|EOF_C
+        #|      cat > "$KD/peer.rs" <<'EOF_R'
+        #|fn main() {
+        #|    let mut buf = Vec::with_capacity(65536);
+        #|    for i in 0..65536u64 { buf.push(((i * 31 + 17) & 255) as u8); }
+        #|    let mut hits = 0u64;
+        #|    for _ in 0..400u64 {
+        #|        for &b in &buf {
+        #|            if b == 0x2a || b == 0x3b { hits += 1; }
+        #|        }
+        #|    }
+        #|    println!("{}", hits);
+        #|}
+        #|EOF_R
+        #|      ;;
+        #|    sort-keys)
+        #|      cat > "$KD/h/main.hirsel" <<'EOF_H'
+        #|pub fn main(out: Stdout) -> Result[(), Exit] waits {
+        #|    let mut acc = 0u64
+        #|    let mut seed = 0x517cc1b727220a95u64
+        #|    let mut r = 0u64
+        #|    while r < 40u64 {
+        #|        let mut xs: List[u64] = list.with_capacity(4096u64)
+        #|        let mut i = 0u64
+        #|        while i < 4096u64 {
+        #|            seed = int.wrapping_add(int.wrapping_mul(seed, 6364136223846793005u64), 1442695040888963407u64)
+        #|            list.push(mut xs, seed)
+        #|            i += 1u64
+        #|        }
+        #|        list.sort(mut xs, fn(a: u64, b: u64) -> Order { order.compare(a, b) })
+        #|        acc = acc ^ xs[0] ^ xs[2048] ^ xs[4095]
+        #|        r += 1u64
+        #|    }
+        #|    stdout.write(out, "\(acc)\n") ?=> |_| Exit(status: 1u8)
+        #|    Ok(())
+        #|}
+        #|EOF_H
+        #|      cat > "$KD/peer.c" <<'EOF_C'
+        #|#include <stdio.h>
+        #|#include <stdint.h>
+        #|#include <stdlib.h>
+        #|static int cmp_u64(const void *a, const void *b) {
+        #|    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+        #|    return (x > y) - (x < y);
+        #|}
+        #|int main(void) {
+        #|    uint64_t acc = 0, seed = 0x517cc1b727220a95ULL;
+        #|    uint64_t xs[4096];
+        #|    for (uint64_t r = 0; r < 40; r++) {
+        #|        for (int i = 0; i < 4096; i++) {
+        #|            seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+        #|            xs[i] = seed;
+        #|        }
+        #|        qsort(xs, 4096, sizeof(uint64_t), cmp_u64);
+        #|        acc ^= xs[0] ^ xs[2048] ^ xs[4095];
+        #|    }
+        #|    printf("%llu\n", (unsigned long long)acc);
+        #|    return 0;
+        #|}
+        #|EOF_C
+        #|      cat > "$KD/peer.rs" <<'EOF_R'
+        #|fn main() {
+        #|    let mut acc = 0u64;
+        #|    let mut seed = 0x517cc1b727220a95u64;
+        #|    let mut xs = vec![0u64; 4096];
+        #|    for _ in 0..40u64 {
+        #|        for v in xs.iter_mut() {
+        #|            seed = seed.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64);
+        #|            *v = seed;
+        #|        }
+        #|        xs.sort_unstable();
+        #|        acc ^= xs[0] ^ xs[2048] ^ xs[4095];
+        #|    }
+        #|    println!("{}", acc);
+        #|}
+        #|EOF_R
+        #|      ;;
+        #|    *)
+        #|      printf '@darwin_note unknown workload %s\n' "$W"
+        #|      continue
+        #|      ;;
+        #|  esac
+        #|  build_hirsel "$KD/h" "$KD/h_bin"
+        #|  /usr/bin/clang -O3 -mcpu=apple-m4 "$KD/peer.c" -o "$KD/c_bin" >/dev/null 2>&1 || true
+        #|  rustc --edition 2021 -C opt-level=3 -C target-cpu=apple-m4 "$KD/peer.rs" -o "$KD/r_bin" >/dev/null 2>&1 || true
+        #|  run_pair "$W" "darwin-m4max/$W" "$KD/h_bin" "$KD/c_bin" "$KD/r_bin"
+        #|done
+        ,
+    )
+    take s
+}
+
+fn parse_u64_default(raw: String, fallback: u64) -> u64 {
+    result.unwrap_or(int.parse_uint(string.trim(raw), 10u32), fallback)
+}
+
+fn parse_f64_default(raw: String, fallback: f64) -> f64 {
+    result.unwrap_or(std.float.parse64(string.trim(raw)), fallback)
+}
+
+pub fn parse_probe_output(raw: String) -> Result[DarwinHost, String] {
+    let mut hostname = ""
+    let mut os = ""
+    let mut machine = ""
+    let mut cpu_brand = ""
+    let mut cpus = 0u64
+    let mut virtualization = ""
+    let mut hirsel_version = ""
+    let mut hirsel_kit_sha = ""
+    let mut clang_version = ""
+    let mut rustc_version = ""
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(raw, at) {
+        at = next
+        let Some(rest) = string.strip_prefix(string.trim(line), "@darwin_host ") else {
+            continue
+        }
+        let Some((k, v)) = string.split_once(rest, "=") else {
+            continue
+        }
+        let val = string.from(string.trim(v))
+        match k {
+            "hostname" => {
+                hostname = val
+            },
+            "os" => {
+                os = val
+            },
+            "machine" => {
+                machine = val
+            },
+            "cpu_brand" => {
+                cpu_brand = val
+            },
+            "cpus" => {
+                cpus = parse_u64_default(val, 0u64)
+            },
+            "virtualization" => {
+                virtualization = val
+            },
+            "hirsel_version" => {
+                hirsel_version = val
+            },
+            "hirsel_kit_sha" => {
+                hirsel_kit_sha = val
+            },
+            "clang_version" => {
+                clang_version = val
+            },
+            "rustc_version" => {
+                rustc_version = val
+            },
+            _ => (),
+        }
+    }
+    if hirsel_kit_sha == "" {
+        hirsel_kit_sha = extract_kit_sha(hirsel_version)
+    }
+    let host = DarwinHost(
+        hostname: hostname,
+        os: os,
+        machine: machine,
+        cpu_brand: cpu_brand,
+        cpus: cpus,
+        virtualization: virtualization,
+        tier: TIER_NAME,
+        hirsel_version: hirsel_version,
+        hirsel_kit_sha: hirsel_kit_sha,
+        clang_version: clang_version,
+        rustc_version: rustc_version,
+    )
+    validate_host(clone(host))?
+    Ok(host)
+}
+
+fn kv_field(line: String, key: String) -> Option[String] {
+    let prefix = "\(key)="
+    let mut at = 0u64
+    while let Some((tok, next)) = string.next_split(line, at, " ") {
+        at = next
+        if let Some(val) = string.strip_prefix(tok, prefix) {
+            return Some(string.from(val))
+        }
+    }
+    None
+}
+
+pub fn parse_bench_output(raw: String, measured_at: u64) -> Result[DarwinSnapshot, String] {
+    let host = parse_probe_output(raw)?
+    let mut workloads: List[DarwinWorkloadResult] = []
+    let mut index: Map[String, u64] = map.new()
+    let mut notes: List[String] = []
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(raw, at) {
+        at = next
+        let trimmed = string.trim(line)
+        if let Some(note) = string.strip_prefix(trimmed, "@darwin_note ") {
+            list.push(mut notes, string.from(string.trim(note)))
+            continue
+        }
+        let Some(rest) = string.strip_prefix(trimmed, "@darwin_pair ") else {
+            continue
+        }
+        let Some(id) = kv_field(string.from(rest), "id") else {
+            continue
+        }
+        let case_name = option.unwrap_or(kv_field(string.from(rest), "case"), clone(id))
+        let Some(peer) = kv_field(string.from(rest), "peer") else {
+            continue
+        }
+        let peer_ver = if peer == "clang" {
+            clone(host.clang_version)
+        } else {
+            clone(host.rustc_version)
+        }
+        let failed = string.contains(rest, " failed") || string.ends_with(rest, "failed")
+        let digest = option.unwrap_or(kv_field(string.from(rest), "digest"), "")
+        let peer_res = if failed {
+            DarwinPeerResult(
+                compiler: clone(peer),
+                peer_version: peer_ver,
+                rounds: 0u64,
+                hirsel_median_ns: 0u64,
+                peer_median_ns: 0u64,
+                ratio: 0.0,
+                relative_mad: 1.0,
+                digests_matched: false,
+                qualified: false,
+                reason: "build_or_run_failed",
+            )
+        } else {
+            let rounds = parse_u64_default(
+                option.unwrap_or(kv_field(string.from(rest), "rounds"), "0"),
+                0u64,
+            )
+            let hirsel_ns = parse_u64_default(
+                option.unwrap_or(kv_field(string.from(rest), "hirsel_ns"), "0"),
+                0u64,
+            )
+            let peer_ns = parse_u64_default(
+                option.unwrap_or(kv_field(string.from(rest), "peer_ns"), "0"),
+                0u64,
+            )
+            let ratio = parse_f64_default(
+                option.unwrap_or(kv_field(string.from(rest), "ratio"), "0.0"),
+                0.0,
+            )
+            let rel_mad = parse_f64_default(
+                option.unwrap_or(kv_field(string.from(rest), "rel_mad"), "1.0"),
+                1.0,
+            )
+            let matched = kv_field(string.from(rest), "matched") == Some("1")
+            let qualified = matched
+                && rounds >= MIN_ROUNDS
+                && hirsel_ns > 0u64
+                && peer_ns > 0u64
+                && ratio > 0.0
+                && float.is_finite(ratio)
+                && float.is_finite(rel_mad)
+                && rel_mad <= MAX_RELATIVE_MAD
+            let reason = if !matched {
+                "digest_mismatch"
+            } else if rounds < MIN_ROUNDS {
+                "insufficient_rounds"
+            } else if rel_mad > MAX_RELATIVE_MAD {
+                "high_variance"
+            } else if qualified {
+                "qualified"
+            } else {
+                "invalid_timing"
+            }
+            DarwinPeerResult(
+                compiler: clone(peer),
+                peer_version: peer_ver,
+                rounds: rounds,
+                hirsel_median_ns: hirsel_ns,
+                peer_median_ns: peer_ns,
+                ratio: ratio,
+                relative_mad: rel_mad,
+                digests_matched: matched,
+                qualified: qualified,
+                reason: string.from(reason),
+            )
+        }
+        let idx = if let Some(existing) = map.get(index, id) {
+            existing
+        } else {
+            let next_idx = list.len(workloads)
+            map.put(mut index, clone(id), next_idx)
+            list.push(
+                mut workloads,
+                DarwinWorkloadResult(
+                    id: clone(id),
+                    case_name: take case_name,
+                    hirsel_digest: clone(digest),
+                    clang: None,
+                    rustc: None,
+                ),
+            )
+            next_idx
+        }
+        if workloads[idx].hirsel_digest == "" && digest != "" {
+            workloads[idx].hirsel_digest = take digest
+        }
+        if peer == "clang" {
+            workloads[idx].clang = Some(take peer_res)
+        } else if peer == "rustc" {
+            workloads[idx].rustc = Some(take peer_res)
+        }
+    }
+    let kit_sha = if host.hirsel_kit_sha != "" {
+        clone(host.hirsel_kit_sha)
+    } else {
+        extract_kit_sha(host.hirsel_version)
+    }
+    let snap = DarwinSnapshot(
+        schema: SCHEMA,
+        measured_at: measured_at,
+        kit_sha: kit_sha,
+        host: host,
+        workloads: take workloads,
+        notes: take notes,
+    )
+    validate_snapshot(clone(snap))?
+    Ok(snap)
+}
+
+/// Converts a Darwin workload or AArch64 MCA kernel slug into a canonical `a64-*` vein id.
+pub fn canonical_a64_vein_id(raw_id: String) -> String {
+    let trimmed = string.trim(raw_id)
+    if string.starts_with(trimmed, "a64-") {
+        return string.from(trimmed)
+    }
+    if let Some(rest) = string.strip_prefix(trimmed, "x64-") {
+        return "a64-\(rest)"
+    }
+    if let Some(rest) = string.strip_prefix(trimmed, "arm64-") {
+        return "a64-\(rest)"
+    }
+    "a64-\(trimmed)"
+}
+
+fn ratio_score(r: Option[f64]) -> u64 {
+    let Some(v) = r else {
+        return 0u64
+    }
+    if !float.is_finite(v) || v <= 1.0 {
+        return 0u64
+    }
+    result.unwrap_or(float.to_int(float.round((v - 1.0) * 1000.0)), 0u64)
+}
+
+/// Joins native Apple Silicon (`darwin-arm64-m4max`) paired timings with cross-ISA AArch64
+/// `mca_gaps.json` gaps to emit ranked `a64-*` vein candidates.
+pub fn synthesize_a64_veins(
+    snapshot: Option[DarwinSnapshot],
+    mca_json: String,
+    measured_at: u64,
+    kit_sha: String,
+) -> A64VeinReport {
+    let mut by_vein: Map[String, u64] = map.new()
+    let mut candidates: List[A64VeinCandidate] = []
+    let mut darwin_tier: Option[String] = None
+    let mut darwin_kit: Option[String] = None
+    let mut native_gaps = 0u64
+
+    if let Some(snap) = snapshot {
+        darwin_tier = Some(clone(snap.host.tier))
+        darwin_kit = Some(clone(snap.kit_sha))
+        for w in snap.workloads {
+            let c_ratio = match w.clang {
+                Some(c) if c.qualified && c.ratio > 0.0 => Some(c.ratio),
+                None | Some(..) => None,
+            }
+            let r_ratio = match w.rustc {
+                Some(r) if r.qualified && r.ratio > 0.0 => Some(r.ratio),
+                None | Some(..) => None,
+            }
+            let c_gap = match c_ratio {
+                Some(v) => v > A64_GAP_RATIO_MIN,
+                None => false,
+            }
+            let r_gap = match r_ratio {
+                Some(v) => v > A64_GAP_RATIO_MIN,
+                None => false,
+            }
+            if !c_gap && !r_gap {
+                continue
+            }
+            native_gaps += 1u64
+            let vid = canonical_a64_vein_id(w.id)
+            let p_score = int.saturating_add(
+                10000u64,
+                order.max(ratio_score(c_ratio), ratio_score(r_ratio)),
+            )
+            map.put(mut by_vein, clone(vid), list.len(candidates))
+            list.push(
+                mut candidates,
+                A64VeinCandidate(
+                    vein_id: take vid,
+                    workload_id: clone(w.id),
+                    source: "darwin-m4max",
+                    darwin_clang_ratio: c_ratio,
+                    darwin_rustc_ratio: r_ratio,
+                    mca_gcc_ratio: None,
+                    mca_clang_ratio: None,
+                    apple_m2_ratio: None,
+                    mca_cluster: "",
+                    mca_evidence: "",
+                    priority_score: p_score,
+                    recommended_action: "profile aarch64 codegen on darwin-arm64-m4max and open a64-* vein",
+                ),
+            )
+        }
+    }
+
+    if string.byte_len(string.trim(mca_json)) > 0u64 {
+        region r {
+            if let Ok(doc) = std.json.parse(r, mca_json) {
+                if let Ok(kernels) = std.json.array_field(doc, "kernels") {
+                    let n = option.unwrap_or(std.json.array_len(kernels), 0u64)
+                    for i in 0u64 .. n {
+                        let Some(k) = std.json.array_get(kernels, i) else {
+                            continue
+                        }
+                        if std.json.text_field(k, "arch") != Ok("aarch64") {
+                            continue
+                        }
+                        let verdict = result.unwrap_or(std.json.text_field(k, "verdict"), "")
+                        let is_gap = verdict == "gap"
+                            || result.unwrap_or(std.json.bool_field(k, "is_gap"), false)
+                        if !is_gap {
+                            continue
+                        }
+                        let Ok(kid) = std.json.text_field(k, "id") else {
+                            continue
+                        }
+                        if string.starts_with(kid, "ctrl-") {
+                            continue
+                        }
+                        let gcc_rt = result.ok(std.json.f64_field(k, "rthroughput_ratio"))
+                        let m2_rt = result.ok(std.json.f64_field(k, "apple_m2_rthroughput_ratio"))
+                        let clang_rt = match std.json.object_field(k, "clang_peer") {
+                            Ok(cp) => result.ok(std.json.f64_field(cp, "rthroughput_ratio")),
+                            Error(_) => None,
+                        }
+                        let cluster = result.unwrap_or(std.json.text_field(k, "cluster"), "")
+                        let evidence = result.unwrap_or(std.json.text_field(k, "evidence"), "")
+                        let vid = canonical_a64_vein_id(kid)
+                        let mca_bonus = order.max(
+                            order.max(ratio_score(m2_rt), ratio_score(gcc_rt)),
+                            ratio_score(clang_rt),
+                        )
+                        if let Some(idx) = map.get(by_vein, vid) {
+                            candidates[idx].source = "darwin-m4max+mca"
+                            candidates[idx].mca_gcc_ratio = gcc_rt
+                            candidates[idx].mca_clang_ratio = clang_rt
+                            candidates[idx].apple_m2_ratio = m2_rt
+                            candidates[idx].mca_cluster = take cluster
+                            candidates[idx].mca_evidence = take evidence
+                            candidates[idx]
+                                .priority_score = int.saturating_add(
+                                candidates[idx].priority_score,
+                                int.saturating_add(5000u64, mca_bonus),
+                            )
+                            candidates[idx]
+                                .recommended_action =
+                                "confirmed on darwin-arm64-m4max and aarch64 llvm-mca; prioritize AArch64 backend fix"
+                        } else {
+                            map.put(mut by_vein, clone(vid), list.len(candidates))
+                            list.push(
+                                mut candidates,
+                                A64VeinCandidate(
+                                    vein_id: take vid,
+                                    workload_id: clone(kid),
+                                    source: "aarch64-mca",
+                                    darwin_clang_ratio: None,
+                                    darwin_rustc_ratio: None,
+                                    mca_gcc_ratio: gcc_rt,
+                                    mca_clang_ratio: clang_rt,
+                                    apple_m2_ratio: m2_rt,
+                                    mca_cluster: take cluster,
+                                    mca_evidence: take evidence,
+                                    priority_score: mca_bonus,
+                                    recommended_action: "verify with native darwin-arm64-m4max run and track as a64-* vein",
+                                ),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    list.sort(
+        mut candidates,
+        fn(a: A64VeinCandidate, b: A64VeinCandidate) -> Order {
+            let tier_of = fn(src: String) -> u64 {
+                if src == "darwin-m4max+mca" {
+                    3u64
+                } else if src == "darwin-m4max" {
+                    2u64
+                } else {
+                    1u64
+                }
+            }
+            let by_tier = order.compare(tier_of(b.source), tier_of(a.source))
+            if by_tier != Equal {
+                return by_tier
+            }
+            let by_score = order.compare(b.priority_score, a.priority_score)
+            if by_score != Equal {
+                return by_score
+            }
+            order.compare(a.vein_id, b.vein_id)
+        },
+    )
+
+    let mut paired = 0u64
+    for c in candidates {
+        if c.source == "darwin-m4max+mca" {
+            paired += 1u64
+        }
+    }
+
+    A64VeinReport(
+        schema: A64_VEINS_SCHEMA,
+        measured_at: measured_at,
+        kit_sha: clone(kit_sha),
+        darwin_host_tier: darwin_tier,
+        darwin_kit_sha: darwin_kit,
+        total_candidates: list.len(candidates),
+        paired_with_mca: paired,
+        native_darwin_gaps: native_gaps,
+        candidates: take candidates,
+    )
+}
+
+fn fmt_opt_ratio(r: Option[f64]) -> String {
+    let Some(v) = r else {
+        return string.from("—")
+    }
+    let mut s = string.new()
+    std.float.push_fixed64(mut s, v, 2u64)
+    string.push(mut s, "x")
+    take s
+}
+
+pub fn render_a64_veins_md(report: A64VeinReport) -> String {
+    let mut out = string.from("# ARM64 (`a64-*`) Vein Queue\n\n")
+    let tier = option.unwrap_or(clone(report.darwin_host_tier), "unmeasured")
+    let dkit = option.unwrap_or(clone(report.darwin_kit_sha), "none")
+    string.push(
+        mut out, "Kit `\(report.kit_sha)` · Darwin tier `\(tier)` (kit `\(dkit)`) · \(report.total_candidates) `a64-*` candidates (\(report.native_darwin_gaps) native M4 Max gaps, \(report.paired_with_mca) paired with AArch64 `llvm-mca`).\n\n",
+    )
+    if list.is_empty(report.candidates) {
+        string.push(mut out, "_No `a64-*` gaps detected._\n")
+        return take out
+    }
+    string.push(
+        mut out,
+        "| Vein | Source | M4 Max vs clang | M4 Max vs rustc | MCA GCC | MCA Clang | Apple M2 MCA | Cluster | Evidence |\n|---|---|---:|---:|---:|---:|---:|---|---|\n",
+    )
+    let cap = order.min(list.len(report.candidates), 60u64)
+    for i in 0u64 .. cap {
+        let c = view report.candidates[i]
+        let cluster = if c.mca_cluster == "" {
+            "—"
+        } else {
+            clone(c.mca_cluster)
+        }
+        let ev = if c.mca_evidence == "" {
+            clone(c.recommended_action)
+        } else {
+            clone(c.mca_evidence)
+        }
+        string.push(
+            mut out, "| `\(model.mine.cell(c.vein_id))` | \(model.mine.cell(c.source)) | \(fmt_opt_ratio(c.darwin_clang_ratio)) | \(fmt_opt_ratio(c.darwin_rustc_ratio)) | \(fmt_opt_ratio(c.mca_gcc_ratio)) | \(fmt_opt_ratio(c.mca_clang_ratio)) | \(fmt_opt_ratio(c.apple_m2_ratio)) | \(model.mine.cell(cluster)) | \(model.mine.cell(ev)) |\n",
+        )
+    }
+    take out
+}

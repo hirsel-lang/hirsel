@@ -1,0 +1,221 @@
+// Direct Apple Silicon (`darwin-arm64-m4max`) CLI subcommands (`mine darwin-sync` and
+// `mine darwin-run`). Strictly configurable via `--darwin-ssh` or `HIRSEL_DARWIN_SSH` with
+// zero hardcoded user paths or hostnames, and strictly secrets-free.
+
+pub const DARWIN_ARM64_FILE: String = "darwin_arm64.json"
+
+pub const A64_VEINS_JSON_FILE: String = "a64_veins.json"
+
+pub const A64_VEINS_MD_FILE: String = "a64_veins.md"
+
+pub const DARWIN_SSH_ENV: String = "HIRSEL_DARWIN_SSH"
+
+const DARWIN_CMD_TIMEOUT_S: u64 = 600u64
+
+pub fn resolve_darwin_ssh(env: RuntimeEnv, explicit: Option[String]) -> Result[String, Fail] waits {
+    let raw = match explicit {
+        Some(p) => clone(p),
+        None => match std.env.get(env.environment, DARWIN_SSH_ENV) {
+            Ok(Some(v)) if string.trim(v) != "" => clone(v),
+            Ok(None | Some(..)) | Error(..) => {
+                return Error(Invalid(
+                    "no Darwin SSH command configured; pass --darwin-ssh PATH or set \(DARWIN_SSH_ENV)",
+                ))
+            },
+        },
+    }
+    let trimmed = string.from(string.trim(raw))
+    if trimmed == "" {
+        return Error(Invalid("empty --darwin-ssh command"))
+    }
+    mine.darwin_arm64.check_secrets_free_path(trimmed) ?=> |why| Invalid(clone(why))
+    Ok(trimmed)
+}
+
+fn darwin_exec(
+    env: RuntimeEnv,
+    darwin_ssh: String,
+    remote_script: String,
+    timeout_s: u64,
+) -> Result[String, Fail] waits {
+    let argv: List[
+        String,
+    ] = [string.from("HIRSEL_MAX_JOBS=1"), clone(darwin_ssh), clone(remote_script)]
+    let r = spawn_bounded(env, MCA_HIRSEL_KIT, argv, "", timeout_s, COMMAND_OUTPUT_MAX)?
+    let clean = host.command.clean(r)
+    let err = if clean {
+        ""
+    } else {
+        clone(string.trim(string.lossy_utf8(r.stderr.data)))
+    }
+    let host.command.Ran(termination: _, stdout: take stdout, stderr: _, elapsed_ns: _) = take r
+    let std.exec.Capture(data: take data, truncated: _) = take stdout
+    let out = match string.from_utf8(take data) {
+        Ok(s) => s,
+        Error(_) => return Error(Producer("darwin-ssh stdout is not UTF-8")),
+    }
+    if !clean {
+        return Error(Producer("darwin-ssh failed: \(string.trim(out)) \(err)"))
+    }
+    Ok(out)
+}
+
+fn local_darwin_kit_sha(env: RuntimeEnv, kit_dir: String) -> Result[String, Fail] waits {
+    let quoted = shell_single_quote(kit_dir)
+    let cmd = "set -eu; D=\(quoted); if [ -f \"$D/revision\" ]; then tr -d '\\r\\n' < \"$D/revision\"; elif [ -x \"$D/hirsel\" ]; then \"$D/hirsel\" --version 2>/dev/null | head -n 1 || true; fi"
+    let argv: List[
+        String,
+    ] = [string.from("HIRSEL_MAX_JOBS=1"), string.from("/usr/bin/bash"), string.from("-c"), cmd]
+    let r = spawn_bounded(env, MCA_HIRSEL_KIT, argv, "", 30u64, 65536u64)?
+    let out = string.from(string.trim(string.lossy_utf8(r.stdout.data)))
+    let sha = mine.darwin_arm64.extract_kit_sha(out)
+    if sha != "" {
+        return Ok(sha)
+    }
+    if let Some(h) = env.head && string.byte_len(h) >= 7u64 {
+        return Ok(clone(h))
+    }
+    Error(Invalid(
+        "cannot determine kit SHA from \(kit_dir); pass --head SHA or ensure revision file exists",
+    ))
+}
+
+fn shell_single_quote(raw: String) -> String {
+    let mut out = string.from("'")
+    std.string.push_replaced(mut out, raw, "'", "'\\''")
+    string.push(mut out, "'")
+    take out
+}
+
+fn sync_darwin_kit_stream(
+    env: RuntimeEnv,
+    darwin_ssh: String,
+    local_kit_dir: String,
+    remote_base: String,
+    full_sha: String,
+) -> Result[String, Fail] waits {
+    mine.darwin_arm64.check_secrets_free_path(local_kit_dir) ?=> |why| Invalid(clone(why))
+    let remote_install = mine.darwin_arm64.install_kit_script(remote_base, full_sha)
+    let pipeline = "set -euo pipefail; tar -C \(shell_single_quote(local_kit_dir)) --exclude='*password*' --exclude='*askpass*' --exclude='*secret*' --exclude='*.env' -czf - . | \(shell_single_quote(darwin_ssh)) \(shell_single_quote(remote_install))"
+    let argv: List[
+        String,
+    ] = [
+        string.from("HIRSEL_MAX_JOBS=1"),
+        string.from("/usr/bin/bash"),
+        string.from("-c"),
+        pipeline,
+    ]
+    let r = spawn_bounded(env, MCA_HIRSEL_KIT, argv, "", DARWIN_CMD_TIMEOUT_S, COMMAND_OUTPUT_MAX)?
+    let clean = host.command.clean(r)
+    let err = if clean {
+        ""
+    } else {
+        clone(string.trim(string.lossy_utf8(r.stderr.data)))
+    }
+    let out = string.from(string.trim(string.lossy_utf8(r.stdout.data)))
+    if !clean {
+        return Error(Producer("darwin kit sync failed: \(out) \(err)"))
+    }
+    Ok(out)
+}
+
+pub fn run_darwin_sync(
+    env: RuntimeEnv,
+    darwin_ssh_flag: Option[String],
+    darwin_kit_dir: Option[String],
+    remote_dir: Option[String],
+) -> Result[Report, Fail] waits {
+    let ssh_cmd = resolve_darwin_ssh(env, darwin_ssh_flag)?
+    let remote_base = option.unwrap_or(clone(remote_dir), "$HOME")
+    let remote_link = if remote_base == "$HOME" {
+        mine.darwin_arm64.DEFAULT_REMOTE_KIT_LINK
+    } else {
+        "\(remote_base)/hirsel-darwin-kit-current"
+    }
+    let probe_raw = darwin_exec(
+        env,
+        clone(ssh_cmd),
+        mine.darwin_arm64.probe_kit_script(remote_link),
+        60u64,
+    )?
+    let host = mine.darwin_arm64.parse_probe_output(probe_raw) ?=> |why| Producer(clone(why))
+    let Some(local_dir) = darwin_kit_dir else {
+        return Ok(said(
+            "darwin-arm64-m4max probe: host=\(host.hostname) cpu=\"\(host.cpu_brand)\" virt=\(host.virtualization) kit=\(host.hirsel_version) sha=\(host.hirsel_kit_sha) clang=\"\(host.clang_version)\" rustc=\"\(host.rustc_version)\"\n",
+        ))
+    }
+    let local_sha = local_darwin_kit_sha(env, local_dir)?
+    let short_local = if string.byte_len(local_sha) >= 8u64 {
+        string.from(string.slice(local_sha, 0u64, 8u64))
+    } else {
+        clone(local_sha)
+    }
+    if host.hirsel_kit_sha != ""
+        && (
+            host.hirsel_kit_sha == local_sha
+                || string.starts_with(host.hirsel_kit_sha, short_local)
+                || string.starts_with(local_sha, host.hirsel_kit_sha)
+        ) {
+        return Ok(said(
+            "darwin-arm64-m4max kit already up to date on \(host.hostname): \(host.hirsel_version) (\(host.hirsel_kit_sha))\n",
+        ))
+    }
+    let sync_out = sync_darwin_kit_stream(env, ssh_cmd, local_dir, remote_base, local_sha)?
+    Ok(said(
+        "Synced darwin-arm64-m4max kit to \(host.hostname) (prior=\(host.hirsel_kit_sha), new=\(local_sha))\n\(sync_out)\n",
+    ))
+}
+
+pub fn run_darwin_bench(
+    env: RuntimeEnv,
+    root: String,
+    darwin_ssh_flag: Option[String],
+    workloads: List[String],
+    rounds: u64,
+    mca: Option[String],
+    repo: Option[String],
+    remote_kit: Option[String],
+) -> Result[Report, Fail] waits {
+    let ssh_cmd = resolve_darwin_ssh(env, darwin_ssh_flag)?
+    let d = open_dir_flex(env.data, root, true)?
+    let kit_link = option.unwrap_or(clone(remote_kit), mine.darwin_arm64.DEFAULT_REMOTE_KIT_LINK)
+    let script = mine.darwin_arm64.bench_script(kit_link, workloads, rounds)
+    let raw = darwin_exec(env, ssh_cmd, script, DARWIN_CMD_TIMEOUT_S)?
+    let snap = mine.darwin_arm64.parse_bench_output(raw, env.now) ?=> |why| Producer(clone(why))
+    let encoded = mine.darwin_arm64.encode_snapshot(clone(snap)) ?=> |why| Invalid(clone(why))
+    put(d, DARWIN_ARM64_FILE, encoded)?
+
+    let mca_dir = match mca {
+        Some(path) => Some(open_dir_flex(env.data, path, false)?),
+        None => None,
+    }
+    let mca_raw = result.unwrap_or(resolve_mca_text(d, mca_dir), "")
+    let a64 = mine.darwin_arm64.synthesize_a64_veins(
+        Some(clone(snap)),
+        mca_raw,
+        env.now,
+        clone(snap.kit_sha),
+    )
+    put(d, A64_VEINS_JSON_FILE, mine.darwin_arm64.encode_a64_veins(clone(a64)))?
+    put(d, A64_VEINS_MD_FILE, mine.darwin_arm64.render_a64_veins_md(clone(a64)))?
+
+    let mut yield_suffix = ""
+    if let Ok(Some(_)) = read_text(d, "coverage.json", 67108864u64) {
+        yield_suffix = match refresh_yield_in_dir(env, d, mca_dir, repo, None) {
+            Ok(
+                _,
+            ) => " · refreshed yield.json & baseline_anchor.json (native_arm64.rustc populated)",
+            Error(why) => " · yield refresh skipped: \(fail_text(why))",
+        }
+    }
+    let rustc_counts = mine.yield_report.tally_rustc(
+        mine.yield_report.rustc_observations_from_darwin(clone(snap)),
+    )
+    let w = option.unwrap_or(rustc_counts.wins, 0u64)
+    let t = option.unwrap_or(rustc_counts.ties, 0u64)
+    let l = option.unwrap_or(rustc_counts.losses, 0u64)
+    let m = option.unwrap_or(rustc_counts.missing_evidence, 0u64)
+    Ok(said(
+        "Wrote \(DARWIN_ARM64_FILE), \(A64_VEINS_JSON_FILE), and \(A64_VEINS_MD_FILE) to \(root) · host=\(snap.host.hostname) tier=\(snap.host.tier) kit=\(snap.kit_sha) · workloads=\(list.len(snap.workloads)) · rustc(w=\(w),t=\(t),l=\(l),missing=\(m)) · a64_veins=\(a64.total_candidates)\(yield_suffix)\n",
+    ))
+}

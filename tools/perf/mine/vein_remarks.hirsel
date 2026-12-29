@@ -557,3 +557,278 @@ pub fn markdown(report: Report) -> String {
     }
     take out
 }
+
+pub const UNEXPLAINED_SCHEMA: String = "hirsel.perf.unexplained_top/1"
+
+pub const TOP_UNEXPLAINED_LIMIT: u64 = 25u64
+
+pub type SidecarContext: codec + key {
+    code_bytes: u64,
+    remarks: List[String],
+}
+
+pub type UnexplainedEntry: codec + key {
+    rank: u64,
+    workload_id: String,
+    function: String,
+    site_id: String,
+    exclusive_period: u64,
+    cycle_share_ppm: u64,
+    samples: u64,
+    confidence: String,
+    peer_name: String,
+    peer_cycle_ratio_ppm: Option[u64],
+    code_bytes: u64,
+    remarks: List[String],
+    super_parity_track: Option[String],
+}
+
+pub type UnexplainedReport: codec + key {
+    schema: String,
+    measured_at: u64,
+    kit_sha: String,
+    total_unexplained: u64,
+    surfaced_count: u64,
+    with_remarks_count: u64,
+    entries: List[UnexplainedEntry],
+}
+
+fn infer_track_from_remarks(function: String, remarks: List[String]) -> Option[String] {
+    if let Some(t) = super_parity_track(function) {
+        return Some(t)
+    }
+    for r in remarks {
+        let mut lowered = clone(r)
+        string.make_ascii_lower(mut lowered)
+        if string.contains(lowered, "niche") || string.contains(lowered, "layout") {
+            return Some("Track 1 / E8")
+        }
+        if string.contains(lowered, "header") || string.contains(lowered, "closed-world") {
+            return Some("Track 2 / E5")
+        }
+        if string.contains(lowered, "clone") || string.contains(lowered, "copy") {
+            return Some("Track 3 / E2")
+        }
+        if string.contains(lowered, "pack")
+            || string.contains(lowered, "spill")
+            || string.contains(lowered, "abi") {
+            return Some("Track 4 / E7")
+        }
+        if string.contains(lowered, "closure") || string.contains(lowered, "comptime") {
+            return Some("Track 5 / comptime-partial-eval")
+        }
+        if string.contains(lowered, "bounds")
+            || string.contains(lowered, "range")
+            || string.contains(lowered, "guard") {
+            return Some("Track 6 / E4")
+        }
+    }
+    None
+}
+
+fn push_unique_remark(mut out: List[String], raw: String) {
+    let trimmed = string.trim(raw)
+    if trimmed == "" {
+        return
+    }
+    let val = string.from(trimmed)
+    if !list.contains(out, val) {
+        list.push(mut out, take val)
+    }
+}
+
+fn share_ppm(share: Option[f64]) -> u64 {
+    let Some(v) = share else {
+        return 0u64
+    }
+    if !std.float.is_finite(v) || v <= 0.0 {
+        return 0u64
+    }
+    let scaled = v * 1000000.0
+    if scaled >= 1000000.0 {
+        1000000u64
+    } else {
+        result.unwrap_or(float.to_int(float.round(scaled)), 0u64)
+    }
+}
+
+fn ratio_ppm(paired: Option[model.mine.PairedEstimate]) -> Option[u64] {
+    let Some(p) = paired else {
+        return None
+    }
+    if !std.float.is_finite(p.cycles_ratio) || p.cycles_ratio <= 0.0 {
+        return None
+    }
+    result.ok(float.to_int(float.round(p.cycles_ratio * 1000000.0)))
+}
+
+/// Auto-surfaces the top `limit` (default 25) highest-cycle `unexplained` functions from
+/// sweep findings, attaching compiler refusal remarks from `JoinedFinding.remark`,
+/// `whole_stack_<id>.json` sidecars, and parsed `vein_remarks` DecisionNote reports.
+pub fn build_unexplained_top(
+    kit_sha: String,
+    measured_at: u64,
+    findings: List[model.mine.JoinedFinding],
+    sidecars: Map[(String, String), SidecarContext],
+    remark_reports: List[Report],
+    limit: u64,
+) -> UnexplainedReport {
+    let mut best: Map[(String, String), model.mine.JoinedFinding] = map.new()
+    for f in findings {
+        if !model.mine.unexplained(f) {
+            continue
+        }
+        let key = (clone(f.workload_id), clone(f.function))
+        if let Some(prev) = map.get(best, key) {
+            let prev_period = prev.exclusive_period
+            let cur_period = f.exclusive_period
+            let better = cur_period > prev_period
+                || cur_period == prev_period && f.samples > prev.samples
+            if !better {
+                continue
+            }
+        }
+        map.put(mut best, take key, clone(f))
+    }
+
+    let mut by_fn_remarks: Map[String, List[String]] = map.new()
+    for rep in remark_reports {
+        for m in rep.missed {
+            let mut cur = match map.get(by_fn_remarks, m.function) {
+                Some(xs) => clone(xs),
+                None => [],
+            }
+            push_unique_remark(mut cur, "\(m.pass)/\(m.reason_kind): \(m.reason)")
+            map.put(mut by_fn_remarks, clone(m.function), take cur)
+        }
+    }
+
+    let mut all_entries: List[UnexplainedEntry] = []
+    for ((wid, fname), f) in best {
+        let mut attached: List[String] = []
+        if let Some(rem) = f.remark {
+            push_unique_remark(mut attached, "\(rem.key.pass): \(rem.key.reason)")
+        }
+        let mut code_bytes = 0u64
+        if let Some(ctx) = map.get(sidecars, (clone(wid), clone(fname))) {
+            code_bytes = ctx.code_bytes
+            for r in ctx.remarks {
+                push_unique_remark(mut attached, r)
+            }
+        }
+        if let Some(fn_rems) = map.get(by_fn_remarks, fname) {
+            for r in fn_rems {
+                push_unique_remark(mut attached, r)
+            }
+        }
+        let track = infer_track_from_remarks(fname, attached)
+        list.push(
+            mut all_entries,
+            UnexplainedEntry(
+                rank: 0u64,
+                workload_id: clone(wid),
+                function: clone(fname),
+                site_id: clone(f.site_id),
+                exclusive_period: f.exclusive_period,
+                cycle_share_ppm: share_ppm(f.cycle_share),
+                samples: f.samples,
+                confidence: model.mine.finding_confidence(f),
+                peer_name: clone(f.peer_name),
+                peer_cycle_ratio_ppm: ratio_ppm(f.paired),
+                code_bytes: code_bytes,
+                remarks: take attached,
+                super_parity_track: track,
+            ),
+        )
+    }
+
+    list.sort(
+        mut all_entries,
+        fn(a: UnexplainedEntry, b: UnexplainedEntry) -> Order {
+            let by_period = order.compare(b.exclusive_period, a.exclusive_period)
+            if by_period != Equal {
+                return by_period
+            }
+            let by_samples = order.compare(b.samples, a.samples)
+            if by_samples != Equal {
+                return by_samples
+            }
+            let by_share = order.compare(b.cycle_share_ppm, a.cycle_share_ppm)
+            if by_share != Equal {
+                return by_share
+            }
+            let by_wl = order.compare(a.workload_id, b.workload_id)
+            if by_wl != Equal {
+                return by_wl
+            }
+            order.compare(a.function, b.function)
+        },
+    )
+
+    let total = list.len(all_entries)
+    let cap = if limit == 0u64 {
+        TOP_UNEXPLAINED_LIMIT
+    } else {
+        limit
+    }
+    let take_n = order.min(total, cap)
+    let mut top: List[UnexplainedEntry] = []
+    let mut with_remarks = 0u64
+    for i in 0u64 .. take_n {
+        let mut entry = clone(all_entries[i])
+        entry.rank = i + 1u64
+        if !list.is_empty(entry.remarks) {
+            with_remarks += 1u64
+        }
+        list.push(mut top, take entry)
+    }
+
+    UnexplainedReport(
+        schema: UNEXPLAINED_SCHEMA,
+        measured_at: measured_at,
+        kit_sha: clone(kit_sha),
+        total_unexplained: total,
+        surfaced_count: list.len(top),
+        with_remarks_count: with_remarks,
+        entries: take top,
+    )
+}
+
+pub fn unexplained_json(report: UnexplainedReport) -> String {
+    model.measurement.json(report)
+}
+
+pub fn decode_unexplained_json(raw: String) -> Result[UnexplainedReport, String] {
+    let rep: UnexplainedReport = model.measurement.decode(raw)?
+    if rep.schema != UNEXPLAINED_SCHEMA {
+        return Error("unexpected unexplained report schema '\(rep.schema)'")
+    }
+    Ok(rep)
+}
+
+pub fn unexplained_markdown(report: UnexplainedReport) -> String {
+    let mut out = string.from("# Top Unexplained Hot Functions\n\n")
+    string.push(
+        mut out, "Kit `\(report.kit_sha)` · surfaced \(report.surfaced_count) of \(report.total_unexplained) unexplained functions (\(report.with_remarks_count) with attached compiler refusal remarks), ranked by exclusive cycle weight.\n\n",
+    )
+    if list.is_empty(report.entries) {
+        string.push(mut out, "_No unexplained functions in this snapshot._\n")
+        return take out
+    }
+    string.push(
+        mut out,
+        "| # | Workload | Function | Exclusive Cycles | Share (ppm) | Samples | Code (B) | Track | Refusal Remarks |\n|---:|---|---|---:|---:|---:|---:|---|---|\n",
+    )
+    for e in report.entries {
+        let track = option.unwrap_or(clone(e.super_parity_track), "—")
+        let rem = if list.is_empty(e.remarks) {
+            "—"
+        } else {
+            join_csv(e.remarks)
+        }
+        string.push(
+            mut out, "| \(e.rank) | `\(model.mine.cell(e.workload_id))` | `\(model.mine.cell(e.function))` | \(e.exclusive_period) | \(e.cycle_share_ppm) | \(e.samples) | \(e.code_bytes) | \(model.mine.cell(track)) | \(model.mine.cell(rem)) |\n",
+        )
+    }
+    take out
+}
