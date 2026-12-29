@@ -703,11 +703,12 @@ fn step(mut c: Core, w: u32) {
             let old = read_x(c, d)
             write_x(mut c, d, (old & ~(0xFFFFu64 << hw)) | imm)
         }
-    } else if (w >> 23) == 0x164 && field(w, 5, 5) == 31 {
+    } else if (w >> 23) == 0x164 {
         let Some(m) = decode_mask(field(w, 22, 1), field(w, 16, 6), field(w, 10, 6), 64) else {
             fail("reserved mask")
         }
-        write_x(mut c, d, m)
+        let src = read_x(c, field(w, 5, 5))
+        write_x(mut c, d, src | m)
     } else {
         fail("no executor form for \(w)")
     }
@@ -988,6 +989,19 @@ fn halves_like(bits: u64, h: u64) -> u64 {
 @test
 fn constants_materialize_exactly_in_the_fewest_instructions() -> Result[(), ()] {
     let masks = sorted_masks()
+    let mut splats: List[u64] = []
+    for mask in masks {
+        if (mask >> 8 | mask << 56) == mask {
+            list.push(mut splats, mask)
+        }
+    }
+    let mut pairs: List[bool] = []
+    list.fill(mut pairs, 256, false)
+    for a in splats {
+        for b in splats {
+            pairs[(a | b) & 0xFF] = true
+        }
+    }
     let halves: List[u64] = [0u64, 0xFFFF, 0x1234, 0xFFFE, 0x8000]
     let mut values: List[
         u64,
@@ -1004,6 +1018,12 @@ fn constants_materialize_exactly_in_the_fewest_instructions() -> Result[(), ()] 
             }
         }
     }
+    for mixed in [0x9E3779B97F4A7C15u64, 0x0005000500050005u64, 0x4646464646464647u64] {
+        list.push(mut values, mixed)
+    }
+    for byte in 0u64 .. 256 {
+        list.push(mut values, byte * 0x0101010101010101)
+    }
     for k in 0u64 .. list.len(values) {
         let v = values[k]
         let insns = match aarch64.constant(5, v) {
@@ -1012,6 +1032,7 @@ fn constants_materialize_exactly_in_the_fewest_instructions() -> Result[(), ()] 
         }
         let c = run(insns)
         let base = fresh_core()
+        assert(c.sp == base.sp && c.mem == base.mem)
         for r in 0u64 .. 31 {
             let want = if r == 5 {
                 v
@@ -1024,9 +1045,49 @@ fn constants_materialize_exactly_in_the_fewest_instructions() -> Result[(), ()] 
         }
         let most = max_u64(halves_like(v, 0), halves_like(v, 0xFFFF))
         let by_halves = max_u64(1, 4 - most)
-        let fewest = if is_mask(masks, v) {
+        let byte = v & 0xFF
+        let fewest = if is_mask(masks, v) && by_halves > 1 {
+            assert(
+                insns
+                    == [
+                        aarch64.LogicImm(
+                            op: aarch64.Orr,
+                            width: aarch64.X64,
+                            rd: 5,
+                            rn: aarch64.ZR,
+                            mask: v,
+                        ),
+                    ],
+            )
             1u64
+        } else if by_halves > 2 && v == byte * 0x0101010101010101 && pairs[byte] {
+            let aarch64.LogicImm(
+                op: aarch64.Orr,
+                width: aarch64.X64,
+                rd: 5,
+                rn: 31,
+                mask: m1,
+            ) = insns[0] else {
+                fail("missing first ORR for \(v)")
+            }
+            let aarch64.LogicImm(
+                op: aarch64.Orr,
+                width: aarch64.X64,
+                rd: 5,
+                rn: 5,
+                mask: m2,
+            ) = insns[1] else {
+                fail("missing second ORR for \(v)")
+            }
+            assert((m1 | m2) == v && list.contains(splats, m1) && list.contains(splats, m2))
+            2u64
         } else {
+            for j in 0u64 .. list.len(insns) {
+                let aarch64.MoveWide(op: op, width: aarch64.X64, rd: 5, ..) = insns[j] else {
+                    fail("missing move-wide for \(v)")
+                }
+                assert((op == aarch64.Movk) == (j != 0))
+            }
             by_halves
         }
         if list.len(insns) != fewest {
@@ -1034,7 +1095,87 @@ fn constants_materialize_exactly_in_the_fewest_instructions() -> Result[(), ()] 
         }
     }
     assert(aarch64.constant(31, 1) == Error(aarch64.Register(31)))
+    assert(aarch64.constant(31, 0x4646464646464646) == Error(aarch64.Register(31)))
     Ok(())
+}
+
+@test
+fn arm_switch_checks_both_orr_operands_of_the_base_and_mask() {
+    for (
+        low,
+        mask,
+        count,
+    ) in [
+        (0x3030303030303030u64, 0x1111111111111111u64, 1u64),
+        (0x4646464646464646u64, 0x1515151515151515u64, 2u64),
+        (0x5C5C5C5C5C5C5C5Cu64, 0x0B0B0B0B0B0B0B0Bu64, 2u64),
+    ] {
+        let mut keys: List[u64] = []
+        let mut ways: List[u64] = []
+        for bit in 0u64 .. 64 {
+            if (mask >> bit) & 1 == 1 {
+                list.push(mut keys, low + bit)
+                list.push(mut ways, 1)
+            }
+        }
+        let b = keyed_switch(keys, ways)
+        let plan = arm_plan_of(b)
+        assert(list.is_empty(plan.pool))
+        assert(direct_check.arm_plan(b, plan) == Ok(()))
+        let from = plan.body[0]
+        let ops = view plan.blocks[from].ops
+        let mut starts = 0u64
+        let mut follows = 0u64
+        for j in 0u64 .. list.len(ops) {
+            let direct_aarch64.Do(
+                aarch64.LogicImm(op: aarch64.Orr, width: aarch64.X64, rd: d, rn: n, mask: m),
+            ) = ops[j] else {
+                continue
+            }
+            if n == aarch64.ZR {
+                starts += 1
+                continue
+            }
+            assert(n == d)
+            follows += 1
+            for change in [
+                aarch64.LogicImm(
+                    op: aarch64.Orr,
+                    width: aarch64.X64,
+                    rd: d,
+                    rn: aarch64.ZR,
+                    mask: m,
+                ),
+                aarch64.LogicImm(op: aarch64.Orr, width: aarch64.X64, rd: d + 1, rn: d, mask: m),
+                aarch64.LogicImm(
+                    op: aarch64.Orr,
+                    width: aarch64.W32,
+                    rd: d,
+                    rn: d,
+                    mask: m & 0xFFFFFFFF,
+                ),
+                aarch64.LogicImm(op: aarch64.Eor, width: aarch64.X64, rd: d, rn: d, mask: m),
+                aarch64.LogicImm(op: aarch64.Orr, width: aarch64.X64, rd: d, rn: d, mask: 1),
+            ] {
+                let mut bad = clone(plan)
+                bad.blocks[from].ops[j] = direct_aarch64.Do(change)
+                assert(direct_check.arm_plan(b, bad) != Ok(()))
+            }
+        }
+        assert(starts == 2 && follows == 2 * (count - 1))
+        let code = result.unwrap(direct_aarch64.encode(plan, 0, 0))
+        assert(arm_words(code, 0xFF800000, 0xB2000000) == 2 * count)
+        let link = clean([take code])
+        for offset in 0u64 .. 65 {
+            let x = low + offset
+            let want = if list.contains(keys, x) {
+                7u64
+            } else {
+                x
+            }
+            assert(arm_pair(link, [x, 17, 91]) == (want, 0u64))
+        }
+    }
 }
 
 fn word_at(code: List[u8], k: u64) -> u32 {
