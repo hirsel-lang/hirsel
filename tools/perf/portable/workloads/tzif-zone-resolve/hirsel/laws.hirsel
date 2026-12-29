@@ -1,0 +1,150 @@
+fn law_civil(
+    y: u16,
+    month: u8,
+    day: u8,
+    hour: u8,
+    minute: u8,
+    second: u8,
+    nanos: u32,
+) -> std.time.Civil {
+    option
+        .unwrap(std.time.at(
+        option.unwrap(std.time.date(y, month, day)),
+        hour,
+        minute,
+        second,
+        nanos,
+    ))
+}
+
+fn law_instant(seconds: i64, nanos: u32) -> std.time.Timestamp {
+    option.unwrap(std.time.from_unix(seconds, nanos))
+}
+
+@test
+fn parser_conformance_smoke() -> Result[(), String] waits {
+    let mut raw: Bytes = list.new()
+    assert(std.hex.decode(
+        mut raw,
+        string.as_bytes(
+            "545a696600000000000000000000000000000000000000000000000000000000000000030000000300000010a1f27d841e1830a87fffffff01020200004ffc000000004d580004000050dc000a4c4d54002b30353330002b3035343500",
+        ),
+    ))
+    let z = parse(raw) ?=> |_| "v1 parse"
+    let t = law_instant(-2208988800, 0)
+    assert(result.unwrap(offset_at(z, t)) == 20476)
+    assert(std.time.year(std.time.date_of(result.unwrap(to_local(z, t)))) == 1900)
+    assert(result.unwrap(to_local(z, t)) == law_civil(1900, 1, 1, 5, 41, 16, 0))
+    assert(result.unwrap(from_local(z, law_civil(1900, 1, 1, 5, 41, 16, 0))) == Unique(t))
+    Ok(())
+}
+
+@test
+fn posix_gap_fold_and_footer_are_exact() -> Result[(), String] waits {
+    let z = rules("EST5EDT,M3.2.0,M11.1.0") ?=> |_| "rules parse"
+    assert(result.unwrap(from_local(z, law_civil(2100, 3, 14, 2, 30, 0, 0))) == Gap)
+    assert(result.unwrap(offset_at(z, law_instant(1710053999, 0))) == -18000)
+    assert(result.unwrap(offset_at(z, law_instant(1710054000, 0))) == -14400)
+    assert(
+        result.unwrap(to_local(z, law_instant(1710054000, 123456789)))
+            == law_civil(2024, 3, 10, 3, 0, 0, 123456789),
+    )
+    assert(result.unwrap(from_local(z, law_civil(2024, 3, 10, 2, 30, 0, 0))) == Gap)
+    assert(
+        result.unwrap(from_local(z, law_civil(2024, 11, 3, 1, 30, 0, 42)))
+            == Ambiguous(early: law_instant(1730611800, 42), late: law_instant(1730615400, 42)),
+    )
+    Ok(())
+}
+
+@test
+fn malformed_tzif_is_refused() -> Result[(), String] waits {
+    let mut bad_magic: Bytes = list.new()
+    list.fill(mut bad_magic, 44, 0)
+    bad_magic[0] = b'X'
+    if let Ok(_) = parse(bad_magic) {
+        return Error("bad magic accepted")
+    }
+    let mut short: Bytes = list.new()
+    list.append(mut short, b"TZif")
+    if let Ok(_) = parse(short) {
+        return Error("truncated header accepted")
+    }
+    let mut incomplete = clone(b"TZif2")
+    list.append(mut incomplete, list.filled(15, 0u8))
+    assert(result.is_err(parse(incomplete)))
+    let mut huge: Bytes = list.with_capacity(262145)
+    list.fill(mut huge, 262145, 0)
+    if let Ok(_) = parse(huge) {
+        return Error("oversized TZif accepted")
+    }
+    Ok(())
+}
+
+@test
+fn negative_and_fractional_timestamp_edges_remain_stable() -> Result[(), String] waits {
+    let z = rules("<+1030>-10:30<+11>-11,M10.1.0,M4.1.0") ?=> |_| "rules parse"
+    let negative = law_instant(-1, 999999999)
+    assert(result.unwrap(from_local(z, result.unwrap(to_local(z, negative)))) == Unique(negative))
+    let before = law_instant(1767225599, 999999999)
+    assert(result.unwrap(offset_at(z, before)) == 39600)
+    assert(result.unwrap(to_local(z, before)) == law_civil(2026, 1, 1, 10, 59, 59, 999999999))
+    let after = law_instant(1767225600, 0)
+    assert(result.unwrap(offset_at(z, after)) == 39600)
+    assert(result.unwrap(from_local(z, result.unwrap(to_local(z, after)))) == Unique(after))
+    Ok(())
+}
+
+@test
+fn frozen_queries_match_jiff_for_every_zone(root: Dir) -> Result[(), String] waits {
+    let dir = std.dir.narrow(root, "tools/perf/portable/workloads/tzif-zone-resolve")
+        ?=> |_| "cannot open workload"
+    let blobs = read_zones(dir)?
+    let mut valid: Bytes = []
+    for i in 0u64 .. ZONES {
+        assert(blobs[i][4] == b'2' || blobs[i][4] == b'3')
+        list.append(mut valid, blobs[i])
+    }
+    assert(
+        std.sha256.hex(valid) == "34f40b37b1afbe6a51647d84a07638735504132db06e859a81bac09635234660",
+    )
+    let zones = load_zones(blobs)?
+    let raw = generate()
+    assert(
+        std.sha256.hex(raw) == "221dd950cebe2c1836f4fb8fda302081eead9ee86f779429136d81c346435c3e",
+    )
+    let queries = decode_queries(raw)?
+    let mut covered = list.filled(ZONES, false)
+    for q in queries {
+        covered[q.zone] = true
+    }
+    assert(!list.contains(covered, false))
+    let mut expected = string.new()
+    std.file.read_string(dir, mut expected, "answers.txt") ?=> |_| "cannot read Jiff answers"
+    let mut observed = string.new()
+    for mode in ["parse", "offset_at", "to_local", "from_local"] {
+        let mut a = answers(QUERIES)
+        batch(mode, blobs, zones, queries, mut a)?
+        string.push(mut observed, "\(mode) \(digest(a))\n")
+        if mode == "from_local" {
+            assert(a.resolutions[0] == Gap)
+            assert(
+                a.resolutions[1]
+                    == Ambiguous(
+                        early: law_instant(1730611800, 42),
+                        late: law_instant(1730615400, 42),
+                    ),
+            )
+            assert(a.resolutions[6] == Gap)
+            assert(
+                a.resolutions[7]
+                    == Ambiguous(
+                        early: law_instant(4129248600, 1),
+                        late: law_instant(4129252200, 1),
+                    ),
+            )
+        }
+    }
+    assert(observed == expected)
+    Ok(())
+}

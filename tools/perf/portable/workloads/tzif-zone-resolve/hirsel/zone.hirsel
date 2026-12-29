@@ -1,0 +1,250 @@
+//! IANA timezone database, TZif parsing, and local/UTC civil conversions.
+//!
+//! Loads zones from the embedded IANA archive (`lookup`, `version`),
+//! from a directory (`load`), or raw TZif bytes (`parse`), and resolves UTC
+//! offsets and local wall-clock times (`offset_at`, `local_at`, `to_local`, `from_local`).
+
+pub type Error =
+    Invalid(u64)
+    | UnsupportedVersion(u8)
+    | MissingRules
+    | Limit
+    | Allocation(Capacity)
+    | Unspecified
+    | Range
+    | MultipleMatches
+    | MissingZone
+    | InvalidName
+    | Io(IoError)
+    | DatabaseData(std.flate.Error)
+
+pub type Resolution: key =
+    Unique(std.time.Timestamp)
+    | Ambiguous(early: std.time.Timestamp, late: std.time.Timestamp)
+    | Gap
+
+type LocalType: key {
+    offset: i32,
+    daylight: bool,
+    known: bool,
+    // Where its abbreviation starts in the zone's `names`.
+    name: u16
+}
+
+/// What clocks show at one moment.
+pub type LocalTime {
+    /// Seconds east of UTC.
+    offset: i32,
+    /// Whether this is summer time.
+    daylight: bool,
+    /// The abbreviation, such as `CEST`.
+    name: String
+}
+
+type Transition {
+    at: i64,
+    kind: u16
+}
+
+pub opaque type Zone: send {
+    // The file's changes, then those the footer gives up to LAST_LISTED.
+    changes: List[Transition],
+    types: List[LocalType],
+    // The abbreviations, each up to a zero byte.
+    names: Bytes,
+    footer: Option[Footer],
+    // Whether the footer also holds before the first change.
+    ruled: bool,
+    // The least and greatest offsets in types.
+    low: i32,
+    high: i32
+}
+
+const DAY_SECONDS: i64 = 86400
+
+fn floor_mod(n: i64, divisor: i64) -> i64 {
+    let rem = n % divisor
+    if rem < 0 {
+        rem + divisor
+    } else {
+        rem
+    }
+}
+
+fn new_zone(
+    take changes: List[Transition],
+    take types: List[LocalType],
+    take names: Bytes,
+    footer: Option[Footer],
+    ruled: bool,
+) -> Zone {
+    let mut low = types[0].offset
+    let mut high = low
+    for entry in types {
+        low = order.min(low, entry.offset)
+        high = order.max(high, entry.offset)
+    }
+    Zone(changes: take changes, types: take types, names: take names, footer, ruled, low, high)
+}
+
+fn before(change: Transition, seconds: i64) -> bool noalloc {
+    change.at <= seconds
+}
+
+fn local_type(z: Zone, seconds: i64) -> Result[LocalType, Error] {
+    let count = list.len(z.changes)
+    let lo = list.partition_point(z.changes, seconds, before)
+    if lo == count || lo == 0 && z.ruled {
+        if let Some(rule) = z.footer {
+            return Ok(footer_type(rule, seconds))
+        }
+        if count != 0 {
+            return Error(Unspecified)
+        }
+    }
+    let index: u64 = if lo == 0 {
+        0
+    } else {
+        int.widen(z.changes[lo - 1].kind)
+    }
+    Ok(z.types[index])
+}
+
+fn utc_offset(z: Zone, seconds: i64) -> Result[i32, Error] {
+    let found = local_type(z, seconds)?
+    if !found.known {
+        return Error(Unspecified)
+    }
+    Ok(found.offset)
+}
+
+/// Seconds east of UTC, including historical offsets that are not whole minutes.
+pub fn offset_at(z: Zone, utc: std.time.Timestamp) -> Result[i32, Error] {
+    utc_offset(z, std.time.unix_secs(utc))
+}
+
+/// The offset, the season and the abbreviation in force at utc. Where local time is unspecified,
+/// this is UTC with the abbreviation `-00`, as RFC 9636 suggests for display.
+pub fn local_at(z: Zone, utc: std.time.Timestamp) -> Result[LocalTime, Error] {
+    let found = local_type(z, std.time.unix_secs(utc))?
+    let start: u64 = int.widen(found.name)
+    let end = option.unwrap_or(
+        std.list.find_byte(z.names, start, list.len(z.names), 0),
+        list.len(z.names),
+    )
+    let Some(name) = string.view_utf8(list.slice(z.names, start, end)) else {
+        return Error(Invalid(start))
+    }
+    Ok(LocalTime(offset: found.offset, daylight: found.daylight, name: clone(name)))
+}
+
+/// Local civil time at utc, with the original nanoseconds. Range if the
+/// resulting civil date is outside years 0 through 9999.
+pub fn to_local(z: Zone, utc: std.time.Timestamp) -> Result[std.time.Civil, Error] {
+    let east: i64 = int.widen(offset_at(z, utc)?)
+    let wall = std.time.unix_secs(utc) + east
+    let clock = floor_mod(wall, DAY_SECONDS)
+    let Some(date) = std.time.from_days((wall - clock) / DAY_SECONDS) else {
+        return Error(Range)
+    }
+    let Some(
+        civil,
+    ) = std.time.at(
+        date,
+        int.narrow(clock / 3600),
+        int.narrow(clock / 60 % 60),
+        int.narrow(clock % 60),
+        std.time.subsec_nanos(utc),
+    ) else {
+        return Error(Range)
+    }
+    Ok(civil)
+}
+
+type Matches {
+    early: Option[i64],
+    late: Option[i64],
+    unknown: bool
+}
+
+fn candidate(z: Zone, mut found: Matches, wall: i64, east: i32) -> Result[(), Error] {
+    let delta: i64 = int.widen(east)
+    let utc = wall - delta
+    let current = match utc_offset(z, utc) {
+        Ok(current) => current,
+        Error(e) => {
+            let Unspecified = e else {
+                return Error(e)
+            }
+            found.unknown = true
+            return Ok(())
+        },
+    }
+    if east != current {
+        return Ok(())
+    }
+    if let Some(early) = found.early {
+        if utc == early || found.late == Some(utc) {
+            return Ok(())
+        }
+        if found.late != None {
+            return Error(MultipleMatches)
+        }
+        if utc < early {
+            found.early = Some(utc)
+            found.late = Some(early)
+        } else {
+            found.late = Some(utc)
+        }
+    } else {
+        found.early = Some(utc)
+    }
+    Ok(())
+}
+
+fn timestamp(seconds: i64, nanos: u32) -> Result[std.time.Timestamp, Error] {
+    match std.time.from_unix(seconds, nanos) {
+        Some(t) => Ok(t),
+        None => Error(Range),
+    }
+}
+
+/// Try every declared offset, then verify each candidate against the active
+/// rule. Fold instants are ordered earliest first. With no matching instant,
+/// an unspecified candidate yields Unspecified. More than two matches yield
+/// MultipleMatches because Resolution cannot represent them.
+pub fn from_local(z: Zone, civil: std.time.Civil) -> Result[Resolution, Error] {
+    let hour: i64 = int.widen(std.time.hour(civil))
+    let minute: i64 = int.widen(std.time.minute(civil))
+    let second: i64 = int.widen(std.time.second(civil))
+    let wall = std.time.days(std.time.date_of(civil)) * DAY_SECONDS
+        + hour * 3600
+        + minute * 60
+        + second
+    let nanos = std.time.nanos(civil)
+    // With no change between the earliest and latest instants this can be, one type decides.
+    let through = list.partition_point(z.changes, wall - int.widen(z.high), before)
+    if through > 0
+        && through < list.len(z.changes)
+        && wall - int.widen(z.low) < z.changes[through].at {
+        let current = z.types[int.widen(z.changes[through - 1].kind)]
+        if current.known {
+            return Ok(Unique(timestamp(wall - int.widen(current.offset), nanos)?))
+        }
+    }
+    let mut found = Matches(early: None, late: None, unknown: false)
+    for entry in z.types {
+        candidate(z, mut found, wall, entry.offset)?
+    }
+    if let Some(first) = found.early {
+        let early = timestamp(first, nanos)?
+        if let Some(last) = found.late {
+            return Ok(Ambiguous(early, late: timestamp(last, nanos)?))
+        }
+        return Ok(Unique(early))
+    }
+    if found.unknown {
+        return Error(Unspecified)
+    }
+    Ok(Gap)
+}

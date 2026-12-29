@@ -1,0 +1,190 @@
+fn perf_ctl(d: Dir, dir: Option[String], command: String) -> Result[(), String] waits {
+    let Some(at) = dir else {
+        return Ok(())
+    }
+    let mut ctl = std.file.open(d, "\(at)/perf.ctl", Write) ?=> |_| "cannot open perf.ctl"
+    std.file.write_all(mut ctl, string.as_bytes(command)) ?=> |_| "cannot write perf.ctl"
+    std.file.close(take ctl) ?=> |_| "cannot close perf.ctl"
+    let mut ack = std.file.open(d, "\(at)/perf.ack", Read) ?=> |_| "cannot open perf.ack"
+    let mut got: Bytes = list.with_capacity(5u64)
+    while list.len(got) < 5u64 limit 5u64 {
+        let n = std.file.read_into(mut ack, mut got) ?=> |_| "cannot read perf.ack"
+        if n == 0u64 {
+            return Error("perf.ack closed")
+        }
+    }
+    std.file.close(take ack) ?=> |_| "cannot close perf.ack"
+    if got != b"ack\n\x00" {
+        return Error("perf did not acknowledge")
+    }
+    Ok(())
+}
+
+fn word_at(argv: Args, at: u64) -> String {
+    match args.get(argv, at) {
+        Some(text) => clone(text),
+        None => ""
+    }
+}
+
+fn counted(d: Dir, argv: Args, at: u64) -> Option[String] waits {
+    let Some(dir) = args.get(argv, at) else {
+        return None
+    }
+    if result.is_ok(std.dir.stat(d, "\(dir)/perf.ctl")) {
+        Some(clone(dir))
+    } else {
+        None
+    }
+}
+
+fn emit_civil(mut out: Bytes, c: std.time.Civil) {
+    list.put_word_le(mut out, std.time.year(std.time.date_of(c)))
+    list.push(mut out, std.time.month(std.time.date_of(c)))
+    list.push(mut out, std.time.day(std.time.date_of(c)))
+    list.push(mut out, std.time.hour(c))
+    list.push(mut out, std.time.minute(c))
+    list.push(mut out, std.time.second(c))
+    list.put_word_le(mut out, std.time.nanos(c))
+}
+
+fn emit_resolution(mut out: Bytes, r: Resolution) {
+    match r {
+        Unique(t) => {
+            list.push(mut out, 1u8);
+            list.put_word_le(mut out, std.time.unix_secs(t));
+            list.put_word_le(mut out, std.time.subsec_nanos(t))
+        },
+        Ambiguous(early, late) => {
+            list.push(mut out, 2u8)
+            list.put_word_le(mut out, std.time.unix_secs(early));
+            list.put_word_le(mut out, std.time.subsec_nanos(early))
+            list.put_word_le(mut out, std.time.unix_secs(late));
+            list.put_word_le(mut out, std.time.subsec_nanos(late))
+        },
+        Gap => list.push(mut out, 3u8),
+    }
+}
+
+type Answers {
+    status: Bytes,
+    offsets: List[i32],
+    locals: List[std.time.Civil],
+    resolutions: List[Resolution],
+}
+
+fn answers(n: u64) -> Answers {
+    Answers(
+        status: list.with_capacity(ZONES + 3),
+        offsets: list.with_capacity(n),
+        locals: list.with_capacity(n),
+        resolutions: list.with_capacity(n),
+    )
+}
+
+fn digest(a: Answers) -> String {
+    let mut data = clone(a.status)
+    for offset in a.offsets {
+        list.put_word_le(mut data, offset)
+    }
+    for local in a.locals {
+        emit_civil(mut data, local)
+    }
+    for resolved in a.resolutions {
+        emit_resolution(mut data, resolved)
+    }
+    std.sha256.hex(data)
+}
+
+fn load_zones(blobs: List[Bytes]) -> Result[List[Zone], String] {
+    let mut zones: List[Zone] = list.with_capacity(ZONES)
+    for i in 0u64 .. ZONES {
+        list.push(mut zones, parse(blobs[i]) ?=> |_| "zone parse")
+    }
+    Ok(take zones)
+}
+
+fn batch(
+    mode: String,
+    blobs: List[Bytes],
+    zones: List[Zone],
+    queries: List[Query],
+    mut a: Answers,
+) -> Result[(), String] {
+    if mode == "parse" {
+        list.clear(mut a.status)
+        for i in 0u64 .. list.len(blobs) {
+            let ok = result.is_ok(parse(blobs[i]))
+            if ok != (i < ZONES) {
+                return Error("unexpected parse result at \(i)")
+            }
+            list.push(
+                mut a.status,
+                if ok {
+                    1u8
+                } else {
+                    0u8
+                },
+            )
+        }
+    } else if mode == "offset_at" {
+        list.clear(mut a.offsets)
+        for q in queries {
+            list.push(mut a.offsets, offset_at(zones[q.zone], q.utc) ?=> |_| "offset_at")
+        }
+    } else if mode == "to_local" {
+        list.clear(mut a.locals)
+        for q in queries {
+            list.push(mut a.locals, to_local(zones[q.zone], q.utc) ?=> |_| "to_local")
+        }
+    } else if mode == "from_local" {
+        list.clear(mut a.resolutions)
+        for q in queries {
+            list.push(mut a.resolutions, from_local(zones[q.zone], q.civil) ?=> |_| "from_local")
+        }
+    } else {
+        return Error("unknown mode")
+    }
+    Ok(())
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let mode = word_at(argv, 0)
+    if mode == "generate" {
+        std.file.write(d, "queries.bin", generate()) ?=> |_| "cannot write queries.bin"
+        return Ok(())
+    }
+    let rounds: u64 = std.int.parse_uint(word_at(argv, 1), 10) ?=> |_| "invalid rounds"
+    if rounds == 0 {
+        return Error("rounds must be positive")
+    }
+    let control = counted(d, argv, 2)
+    let blobs = read_zones(d)?
+    let mut zones: List[Zone] = []
+    let mut queries: List[Query] = []
+    if mode != "parse" {
+        zones = load_zones(blobs)?
+        let mut raw: Bytes = []
+        std.file.read(d, mut raw, "queries.bin") ?=> |_| "cannot read queries.bin"
+        queries = decode_queries(raw)?
+    }
+    let mut a = answers(list.len(queries))
+    batch(mode, blobs, zones, queries, mut a)?
+    perf_ctl(d, control, "enable\n")?
+    let start = host.mono_ns(clock)
+    for _ in 0u64 .. rounds {
+        batch(mode, blobs, zones, queries, mut a)?
+    }
+    let elapsed = host.mono_ns(clock) - start
+    perf_ctl(d, control, "disable\n")?
+    let n = if mode == "parse" {
+        list.len(blobs)
+    } else {
+        list.len(queries)
+    }
+    stdout.write(
+        out, "{\"mode\":\"\(mode)\",\"operations\":\(rounds * n),\"digest\":\"\(digest(a))\",\"kernel_ns\":\(elapsed)}\n",
+    )
+        ?=> |_| "stdout"
+    Ok(())
+}
