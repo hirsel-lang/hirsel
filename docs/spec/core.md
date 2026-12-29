@@ -565,7 +565,8 @@ Outcome: success.
   boundary ([CONC-15](tasks.md#conc-15-units)).
 - **Deques and heaps.** `deque.push_back` and `deque.push_front` add at either end of a
   `Deque[T]`, and `heap.push` adds to a `Heap[T]`. `heap.from_list(take items)` consumes a
-  `List[T]` and heapifies its backing storage in linear time with no extra allocation.
+  `List[T]` and heapifies its backing storage in linear time with no extra allocation; its
+  element type must satisfy `noalloc_drop`.
   A refused growth leaves the collection
   unchanged and `x` untaken. `deque.push_back_within(mut d, take x)` uses the existing
   capacity and returns `Error(x)` when the deque is full. Its element type must satisfy
