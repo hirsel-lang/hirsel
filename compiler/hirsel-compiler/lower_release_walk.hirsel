@@ -451,7 +451,7 @@ fn release_last(c: check.Checked, mut l: Lower, t: u32, node: ir.ValueId, done: 
 }
 
 // Only a new edge relinquishes a holder. Returning from a child resumes
-// the same block without touching the count or restarting the row cursor.
+// the same block without touching the count or restarting at the first row.
 fn enter_block(
     m: source.syntax.Module,
     c: check.Checked,
@@ -463,9 +463,10 @@ fn enter_block(
     match release_shape(m, c, l, t) {
         Some(Counted(_)) => release_last(c, mut l, t, node, done),
         Some(Rows(_)) | Some(Entries(..)) => {
-            // Capacity is dead. The allocation charge and data pointer stay intact.
-            let zero = constant(mut l, 0)
-            store_word(mut l, node, 2, zero)
+            // Capacity is dead, so its word keeps the address of the row to go on with. The
+            // allocation charge and data pointer stay intact.
+            let data = read_word(mut l, node, 0)
+            store_word(mut l, node, 2, data)
         },
         Some(Queue(_)) => {
             // From here no sender reaches the items, and one that waits wakes.
@@ -774,7 +775,8 @@ fn owner_live(c: check.Checked, mut l: Lower, t: u32, v: ir.ValueId) -> ir.Value
         let no = constant(mut l, 0)
         return compare(mut l, ir.Eq, types.U64, moved, no)
     }
-    if t < ERASED && types.element(c.tys, t) != None {
+    // Empty columns point to the shared empty header, as an empty list does.
+    if t < ERASED && (types.element(c.tys, t) != None || types.columns_row(c.tys, t) != None) {
         let moved = list_moved(mut l, v)
         let no = constant(mut l, 0)
         return compare(mut l, ir.Eq, types.U64, moved, no)
@@ -876,6 +878,7 @@ fn walk_release_slot(
     up: ir.ValueId,
     key: ir.ValueId,
     base: ir.ValueId,
+    rows: bool,
     s: OwnedSlot,
     zero: ir.ValueId,
 ) {
@@ -892,7 +895,7 @@ fn walk_release_slot(
     if let Some(to) = hidden_block(m, c, mut l, group, s.ty, mut hidden) {
         if types.is_held(s.ty) {
             let word = read_word(mut l, child, 0)
-            go_down(mut l, base, s.at, up, node, key, child, word, to)
+            go_down(mut l, base, rows, s.at, up, node, key, child, word, to)
             l.cur = Some(next)
             return
         }
@@ -902,7 +905,7 @@ fn walk_release_slot(
         let captured = block(mut l, 0)
         branch(mut l, any, captured, clear)
         l.cur = Some(captured)
-        go_down(mut l, base, s.at, up, node, key, env, child, to)
+        go_down(mut l, base, rows, s.at, up, node, key, env, child, to)
         l.cur = Some(next)
         return
     }
@@ -917,6 +920,7 @@ fn walk_release_slot(
         if let (Some(from), Some(to)) = (failed, missed) {
             l.cur = Some(from)
             store_word(mut l, base, ir.narrow(s.at), zero)
+            keep_row(mut l, node, base, rows)
             jump(mut l, to, [node, which, up])
         }
         l.cur = Some(next)
@@ -934,7 +938,7 @@ fn walk_release_slot(
     for (from, to) in ways {
         l.cur = from
         let which = constant(mut l, place)
-        go_down(mut l, base, s.at, up, node, key, child, which, to)
+        go_down(mut l, base, rows, s.at, up, node, key, child, which, to)
     }
     l.cur = Some(next)
 }
@@ -952,6 +956,7 @@ fn walk_release_slots(
     up: ir.ValueId,
     key: ir.ValueId,
     base: ir.ValueId,
+    rows: bool,
     slots: List[OwnedSlot],
     zero: ir.ValueId,
 ) {
@@ -972,6 +977,7 @@ fn walk_release_slots(
                 up,
                 key,
                 base,
+                rows,
                 slots[from],
                 zero,
             )
@@ -994,6 +1000,7 @@ fn walk_release_slots(
                 up,
                 key,
                 base,
+                rows,
                 t.slots,
                 zero,
             )
@@ -1046,25 +1053,11 @@ fn row_width(m: source.syntax.Module, c: check.Checked, s: Shape) -> u64 {
     }
 }
 
-fn is_queue(s: Shape) -> bool {
-    if let Queue(_) = s {
-        true
-    } else {
-        false
-    }
-}
-
-// The word of a block's header that counts its rows.
-fn row_count_word(s: Shape) -> u32 {
-    match s {
-        Entries(..) => 5,
-        Queue(_) => QUEUE_LENGTH,
-        lower.Node(..)
-            | Counted(..)
-            | lower.Rows(..)
-            | lower.Resource(..)
-            | lower.Captures(..)
-            | lower.Erased(..) => 1,
+// Leave the address of the row at `base` in the header of the list or map `node`, for the walk to
+// go on there. While it stays in the block only its frame has that address.
+fn keep_row(mut l: Lower, node: ir.ValueId, base: ir.ValueId, rows: bool) {
+    if rows {
+        store_word(mut l, node, 2, base)
     }
 }
 
@@ -1118,13 +1111,8 @@ fn current_row(
             let items = wrap(mut l, ir.Add, node, start)
             return wrap(mut l, ir.Add, items, skip)
         },
-        lower.Rows(..) | lower.Entries(..) => {},
+        Rows(_) | Entries(..) => return read_word(mut l, node, 2),
     }
-    let i = read_word(mut l, node, 2)
-    let data = read_word(mut l, node, 0)
-    let width = constant(mut l, row_width(m, c, s))
-    let skip = wrap(mut l, ir.Mul, i, width)
-    wrap(mut l, ir.Add, data, skip)
 }
 
 fn release_walk_body(
@@ -1200,21 +1188,47 @@ fn release_walk_body(
         }
         let part = block_payload(m, c, mut l, shape)
         let zero = constant(mut l, 0)
-        let mut i = zero
-        let word = row_count_word(shape)
         let mut hollow: Option[u32] = None
-        if let Node(_) | Counted(_) | Resource(_) | Captures(_) | Erased(_) = shape {} else {
-            let count = read_word(mut l, node, word)
-            if !is_queue(shape) {
-                i = read_word(mut l, node, 2)
-            }
-            let any = compare(mut l, ir.Lt, types.U64, i, count)
+        let mut row: Option[(u32, ir.ValueId)] = None
+        let more = match shape {
+            Rows(_) | Entries(..) => {
+                let from = current_row(m, c, mut l, shape, node)
+                let data = read_word(mut l, node, 0)
+                let count = read_word(
+                    mut l,
+                    node,
+                    if let Entries(..) = shape {
+                        5
+                    } else {
+                        1
+                    },
+                )
+                let width = constant(mut l, row_width(m, c, shape))
+                let size = wrap(mut l, ir.Mul, count, width)
+                let end = wrap(mut l, ir.Add, data, size)
+                let next = block(mut l, 1)
+                jump1(mut l, next, from)
+                l.cur = Some(next)
+                let at = params_of(l, next)[0]
+                row = Some((next, at))
+                Some(compare(mut l, ir.Lt, types.U64, at, end))
+            },
+            Queue(_) => {
+                let count = read_word(mut l, node, QUEUE_LENGTH)
+                Some(compare(mut l, ir.Lt, types.U64, zero, count))
+            },
+            Node(_) | Counted(_) | Resource(_) | Captures(_) | Erased(_) => None,
+        }
+        if let Some(any) = more {
             let some = block(mut l, 0)
             let none = block(mut l, 0)
             branch(mut l, any, some, none)
             l.cur = Some(none)
             match shape {
-                Rows(_) => free_owned_list(mut l, node),
+                // The walk never enters a list that owns no block.
+                Rows(_) => {
+                    let _ = runtime1(mut l, "free_list", node, 0, false)
+                },
                 // The last holder of the channel frees it, which may be a sender.
                 Queue(_) => {
                     let _ = runtime1(mut l, "task_sender_drop", node, 0, false)
@@ -1231,7 +1245,10 @@ fn release_walk_body(
             jump1(mut l, back, up)
             l.cur = Some(some)
         }
-        let base = current_row(m, c, mut l, shape, node)
+        let base = match row {
+            Some((_, at)) => at,
+            None => current_row(m, c, mut l, shape, node),
+        }
         if let Entries(..) = shape {
             let hash = read_word(mut l, base, ir.narrow(row_width(m, c, shape) / 8 - 1))
             let live = row_live(mut l, hash)
@@ -1254,6 +1271,7 @@ fn release_walk_body(
             up,
             key,
             base,
+            row != None,
             part.slots,
             zero,
         )
@@ -1267,22 +1285,24 @@ fn release_walk_body(
                 release(m, c, mut l, backing)
                 jump1(mut l, back, up)
             },
-            lower.Rows(..) | lower.Entries(..) | lower.Queue(..) => {
+            Rows(_) | Entries(..) => {
                 if let Some(vacant) = hollow {
                     jump0(mut l, vacant)
                     l.cur = Some(vacant)
                 }
-                let one = constant(mut l, 1)
-                if is_queue(shape) {
-                    let end = queue_last(mut l, node)
-                    store_word(mut l, node, QUEUE_END, end)
-                    let length = read_word(mut l, node, QUEUE_LENGTH)
-                    let rest = wrap(mut l, ir.Sub, length, one)
-                    store_word(mut l, node, QUEUE_LENGTH, rest)
-                } else {
-                    let next = wrap(mut l, ir.Add, i, one)
-                    store_word(mut l, node, 2, next)
+                if let Some((next, at)) = row {
+                    let width = constant(mut l, row_width(m, c, shape))
+                    let after = wrap(mut l, ir.Add, at, width)
+                    jump1(mut l, next, after)
                 }
+            },
+            Queue(_) => {
+                let one = constant(mut l, 1)
+                let end = queue_last(mut l, node)
+                store_word(mut l, node, QUEUE_END, end)
+                let length = read_word(mut l, node, QUEUE_LENGTH)
+                let rest = wrap(mut l, ir.Sub, length, one)
+                store_word(mut l, node, QUEUE_LENGTH, rest)
                 jump(mut l, visit, [node, which, up])
             },
         }
@@ -1345,6 +1365,7 @@ fn release_walk_body(
 fn go_down(
     mut l: Lower,
     base: ir.ValueId,
+    rows: bool,
     at: u64,
     up: ir.ValueId,
     node: ir.ValueId,
@@ -1354,6 +1375,7 @@ fn go_down(
     to: u32,
 ) {
     store_word(mut l, base, ir.narrow(at), up)
+    keep_row(mut l, node, base, rows)
     let shift = constant(mut l, LINK_BITS)
     let high = wrap(mut l, ir.Shl, node, shift)
     let link = wrap(mut l, ir.BitOr, high, key)
