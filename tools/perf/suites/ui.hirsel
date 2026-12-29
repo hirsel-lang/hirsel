@@ -1,6 +1,6 @@
 pub const ROUTE: String = "suites/ui"
 
-const BENCH_PIN: String = "fe8b9b6911f91f72ae5cba329dd35ce7a7db6025"
+const BENCH_PIN: String = "2ad9b4b682e83e784f519b220925d7759a8df306"
 
 const INTER: String = "40d692fce188e4471e2b3cba937be967878f631ad3ebbbdcd587687c7ebe0c82"
 
@@ -193,13 +193,33 @@ fn measurements(name: String, gpu: bool) -> List[model.wire.MetricDecl] {
         list.push(mut out, runners.decl.optional(runners.decl.tally("idle_wakeups")))
         list.push(mut out, runners.decl.optional(runners.decl.tally("idle_preemptions")))
     }
-    if string.starts_with(name, "inbox.blur.") {
-        for key in ["blur_copied_bytes", "blur_scratch_bytes"] {
+    if gpu && !string.ends_with(name, ".idle") {
+        let mut upload = runners.decl.size("upload_bytes")
+        upload.zero = true
+        list.push(mut out, take upload)
+    }
+    if gpu && string.starts_with(name, "inbox.blur.") {
+        for key in [
+            "blur_copied_bytes",
+            "blur_scratch_bytes",
+            "scratch_bytes",
+            "scratch_high_water",
+        ] {
             let mut d = runners.decl.size(key)
             d.zero = true
             list.push(mut out, take d)
         }
-        list.push(mut out, runners.decl.tally("blur_filtered_pixels"))
+        for key in ["blur_horizontal_pixels", "blur_vertical_pixels", "blur_filtered_pixels"] {
+            list.push(mut out, runners.decl.tally(key))
+        }
+        let mut hits = runners.decl.tally("reuse_hits")
+        hits.direction = Rate
+        list.push(mut out, take hits)
+        for key in ["blur_median_ns", "software_blur_median_ns"] {
+            let mut d = runners.decl.wall_ns(key)
+            d.zero = true
+            list.push(mut out, runners.decl.optional(take d))
+        }
     }
     out
 }
@@ -311,7 +331,144 @@ fn paired(mut x: Reading, peer: String, ns: u64, rev: String) -> Result[(), Stri
 type Observation {
     values: List[(String, u64)],
     drivers: String,
-    blur_model: Option[String]
+    frame_stats_source: Option[String]
+}
+
+type Retirement: codec {
+    frame_token: u64,
+    upload_bytes: u64,
+    blur_copied_bytes: u64,
+    blur_horizontal_pixels: u64,
+    blur_vertical_pixels: u64,
+    scratch_bytes: u64,
+    scratch_high_water: u64,
+    reuse_hits: u64,
+    blur_ns: Option[u64],
+    drawn_ns: Option[u64],
+    software_blur_ns: Option[u64],
+    software_drawn_ns: Option[u64],
+}
+
+// Check the source series before accepting any aggregate. Token 1 is the
+// mount. Each following token corresponds to the previous step plus one.
+fn check_retirements(info: std.json.Json, r: runners.ui.Record) -> Result[(), String] {
+    let Ok(items) = std.json.array_field(info, "frame_stats") else {
+        return Error("missing offscreen retirements")
+    }
+    let Ok(software) = std.json.array_field(info, "software_vulkan_ns") else {
+        return Error("missing software timing series")
+    }
+    let soft = string.contains(r.renderer, "llvmpipe")
+        || string.contains(r.renderer, "lavapipe")
+        || string.contains(r.renderer, "SwiftShader")
+    if std.json.array_len(items) != Some(125) || r.inputs.warmup != 4 || r.inputs.samples != 120 {
+        return Error("wrong retirement count")
+    }
+    let mut raw = string.new()
+    std.json.push_json(mut raw, items)
+    let how: std.json.Format[List[Retirement]] = result.unwrap(std.json.interop(RejectUnknown))
+    let Ok(frames) = std.json.from_string(how, raw, 4194304) else {
+        return Error("invalid offscreen retirement")
+    }
+    let mut uploads = 0u64
+    let mut copied = 0u64
+    let mut horizontal = 0u64
+    let mut vertical = 0u64
+    let mut scratch = 0u64
+    let mut high = 0u64
+    let mut hits = 0u64
+    let mut times: List[u64] = []
+    let mut device: List[u64] = []
+    let mut sw = 0u64
+    for i in 0 .. list.len(frames) {
+        let f = frames[i]
+        if f.frame_token != i + 1
+            || f.scratch_high_water < high
+            || f.scratch_bytes > f.scratch_high_water {
+            return Error("invalid frame token or scratch allocation")
+        }
+        high = f.scratch_high_water
+        if (soft && (f.drawn_ns != None || f.blur_ns != None))
+            || (!soft && (f.software_drawn_ns != None || f.software_blur_ns != None)) {
+            return Error("software and device timestamps mixed")
+        }
+        let blur = if soft {
+            f.software_blur_ns
+        } else {
+            f.blur_ns
+        }
+        if f.blur_horizontal_pixels == 0 && f.blur_vertical_pixels == 0 && blur != None {
+            return Error("blur timestamp without a filter pass")
+        }
+        if i <= r.inputs.warmup {
+            continue
+        }
+        uploads += f.upload_bytes
+        copied += f.blur_copied_bytes
+        horizontal += f.blur_horizontal_pixels
+        vertical += f.blur_vertical_pixels
+        scratch = std.order.max(scratch, f.scratch_bytes)
+        hits += f.reuse_hits
+        if let Some(ns) = blur {
+            list.push(mut times, ns)
+        }
+        if let Some(ns) = f.drawn_ns {
+            list.push(mut device, ns)
+        }
+        if let Some(ns) = f.software_drawn_ns {
+            let Some(sample) = std.json.array_get(software, sw) else {
+                return Error("missing software draw time")
+            }
+            if std.json.as_u64(sample) != Some(ns) {
+                return Error("wrong software draw time")
+            }
+            sw += 1
+        }
+    }
+    let mut median: Option[u64] = None
+    if !list.is_empty(times) {
+        list.sort_ordered(mut times)
+        median = Some(times[(list.len(times) - 1) / 2])
+    }
+    for (name, value) in [
+        (
+            "blur_median_ns",
+            if soft {
+                None
+            } else {
+                median
+            },
+        ),
+        (
+            "software_blur_median_ns",
+            if soft {
+                median
+            } else {
+                None
+            },
+        ),
+    ] {
+        if json.u64_at(info, name) != value
+            || list.contains(r.unavailable, name) != (value == None) {
+            return Error("invalid blur time")
+        }
+    }
+    if r.gpu_ns != device
+        || std.json.array_len(software) != Some(sw)
+        || list.contains(r.unavailable, "blur_ns") != (soft || median == None)
+        || list.contains(r.unavailable, "hardware_gpu_ns") != list.is_empty(device)
+        || json.u64_at(info, "upload_bytes") != Some(uploads)
+        || json.u64_at(info, "blur_copied_bytes") != Some(copied)
+        || json.u64_at(info, "blur_horizontal_pixels") != Some(horizontal)
+        || json.u64_at(info, "blur_vertical_pixels") != Some(vertical)
+        || json.u64_at(info, "blur_filtered_pixels") != Some(horizontal + vertical)
+        || json.u64_at(info, "scratch_bytes") != Some(scratch)
+        || json.u64_at(info, "scratch_high_water") != Some(high)
+        || json.u64_at(info, "blur_scratch_bytes") != Some(high)
+        || json.u64_at(info, "reuse_hits") != Some(hits) {
+        return Error("summary disagrees with offscreen retirements")
+    }
+    Ok(())
 }
 
 fn observed(line: String) -> Result[(runners.ui.Record, Observation), String] {
@@ -386,9 +543,22 @@ fn observed(line: String) -> Result[(runners.ui.Record, Observation), String] {
         }
         let mut drivers = string.new()
         std.json.push_json(mut drivers, mapped)
-        let blur_model = json.text_at(info, "blur_model")
-        if string.starts_with(r.workload, "inbox.blur.") && option.is_none(blur_model) {
-            return Error("blur counters lack provenance")
+        let frame_stats_source = json.text_at(info, "frame_stats_source")
+        if option.is_some(std.json.field(info, "blur_model")) {
+            return Error("derived blur measurements are not host statistics")
+        }
+        if gpu && !idle {
+            if frame_stats_source != Some("ui_host_linux.host.frame_stats")
+                || list.contains(r.unavailable, "blur_host_counters")
+                || list.contains(r.unavailable, "upload_bytes") {
+                return Error("missing offscreen frame statistics")
+            }
+            check_retirements(info, r)?
+        } else if option.is_some(frame_stats_source)
+            || option.is_some(std.json.field(info, "frame_stats"))
+            || !list.contains(r.unavailable, "blur_host_counters")
+            || !list.contains(r.unavailable, "upload_bytes") {
+            return Error("unexpected counters without measured submissions")
         }
         let Some(work) = std.json.field(doc, "work") else {
             return Error("missing work")
@@ -418,7 +588,11 @@ fn observed(line: String) -> Result[(runners.ui.Record, Observation), String] {
         }
         Ok((
             take r,
-            Observation(values: take values, drivers: take drivers, blur_model: take blur_model),
+            Observation(
+                values: take values,
+                drivers: take drivers,
+                frame_stats_source: take frame_stats_source,
+            ),
         ))
     }
 }
@@ -547,7 +721,8 @@ pub fn read(
                 let Some(before) = observations[first] else {
                     return Error("mixed observations")
                 }
-                if info.drivers != before.drivers || info.blur_model != before.blur_model {
+                if info.drivers != before.drivers
+                    || info.frame_stats_source != before.frame_stats_source {
                     return Error("changed drivers or blur accounting")
                 }
                 list.push(mut times, fixed_sample(r, c)?)
@@ -600,8 +775,11 @@ pub fn read(
                 mut x.pins,
                 model.wire.Pin(name: "mapped_drivers", value: clone(info.drivers)),
             )
-            if let Some(label) = info.blur_model {
-                list.push(mut x.pins, model.wire.Pin(name: "blur_model", value: clone(label)))
+            if let Some(label) = info.frame_stats_source {
+                list.push(
+                    mut x.pins,
+                    model.wire.Pin(name: "frame_stats_source", value: clone(label)),
+                )
             }
             for m in measurements(c.name, c.gpu) {
                 let mut values: List[u64] = []
