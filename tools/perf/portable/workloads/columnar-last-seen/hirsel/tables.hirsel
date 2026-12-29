@@ -1,0 +1,220 @@
+type Scan: key = Batched | Scalar | Wrapping
+
+type Engine: key = Column | Plain | Interned
+
+type Table {
+    engine: Engine,
+    packed: collections.packed.Packed[u64],
+    plain: Map[String, u64],
+    symbols: collections.intern.Interner,
+    stamps: List[u64],
+    handles: List[Option[collections.packed.Id]],
+    ids: List[Option[u64]],
+}
+
+fn table(engine: Engine, hint: u64) -> Table {
+    let mut t = Table(
+        engine,
+        packed: collections.packed.new(),
+        plain: map.new(),
+        symbols: collections.intern.new(),
+        stamps: [],
+        handles: [],
+        ids: [],
+    )
+    if hint != 0 {
+        match engine {
+            Column => {
+                t.packed = collections.packed.with_capacity(hint)
+            },
+            Plain => map.reserve(mut t.plain, hint),
+            Interned => {
+                t.symbols = collections.intern.with_capacity(hint)
+                t.stamps = list.with_capacity(hint)
+            },
+        }
+    }
+    take t
+}
+
+fn hold(mut t: Table, names: List[String]) {
+    match t.engine {
+        Column => {
+            list.reserve(mut t.handles, list.len(names))
+            for name in names {
+                list.push(mut t.handles, collections.packed.id(t.packed, name))
+            }
+        },
+        Interned => {
+            list.reserve(mut t.ids, list.len(names))
+            for name in names {
+                list.push(mut t.ids, collections.intern.lookup(t.symbols, name))
+            }
+        },
+        Plain => fail("Map has no retained ID"),
+    }
+}
+
+fn by_id(t: Table, k: u64) -> u64 noalloc {
+    match t.engine {
+        Column => match t.handles[k] {
+            Some(
+                h,
+            ) => option.unwrap_or(
+                option.copied(collections.packed.get_id(t.packed, h)),
+                int.U64_MAX,
+            ),
+            None => int.U64_MAX,
+        },
+        Interned => match t.ids[k] {
+            Some(id) => t.stamps[id],
+            None => int.U64_MAX,
+        },
+        Plain => fail("Map has no retained ID"),
+    }
+}
+
+fn lookup(t: Table, key: String) -> u64 noalloc {
+    match t.engine {
+        Column => option.unwrap_or(
+            option.copied(collections.packed.get(t.packed, key)),
+            int.U64_MAX,
+        ),
+        Plain => map.get_or(t.plain, key, int.U64_MAX),
+        Interned => match collections.intern.lookup(t.symbols, key) {
+            Some(i) => t.stamps[i],
+            None => int.U64_MAX,
+        },
+    }
+}
+
+fn upsert(mut t: Table, key: String, stamp: u64) -> u64 {
+    match t.engine {
+        Column => option.unwrap_or(
+            collections.packed.insert(mut t.packed, key, stamp),
+            int.U64_MAX,
+        ),
+        Plain => {
+            let old = map.update(
+                mut t.plain,
+                key,
+                scoped fn(mut v: u64) -> u64 {
+                    replace(mut v, stamp)
+                },
+            )
+            if let Some(value) = old {
+                return value
+            }
+            map.insert(mut t.plain, string.from(key), stamp)
+            int.U64_MAX
+        },
+        Interned => {
+            let i = collections.intern.intern(mut t.symbols, key)
+            if i < list.len(t.stamps) {
+                return list.set(mut t.stamps, i, stamp)
+            }
+            list.push(mut t.stamps, stamp)
+            int.U64_MAX
+        },
+    }
+}
+
+fn erase(mut t: Table, key: String) -> u64 {
+    match t.engine {
+        Column => option.unwrap_or(collections.packed.remove(mut t.packed, key), int.U64_MAX),
+        Plain => option.unwrap_or(map.remove(mut t.plain, key), int.U64_MAX),
+        Interned => match collections.intern.lookup(t.symbols, key) {
+            Some(i) => list.set(mut t.stamps, i, int.U64_MAX),
+            None => int.U64_MAX,
+        },
+    }
+}
+
+fn count(stamps: List[u64], first: u64) -> u64 noalloc {
+    let edge: Simd[u64, 4] = simd.splat(first)
+    let blocks = list.len(stamps) / 4
+    let mut expired = 0u64
+    for i in 0u64 .. blocks {
+        let v: Simd[u64, 4] = list.lanes(stamps, i * 4)
+        expired += int.widen(int.count_ones(simd.bitmask(simd.lt(v, edge))))
+    }
+    for i in blocks * 4 .. list.len(stamps) {
+        if stamps[i] < first {
+            expired += 1
+        }
+    }
+    list.len(stamps) - expired
+}
+
+fn scalar_count(stamps: List[u64], first: u64) -> u64 noalloc {
+    let mut n = 0u64
+    for v in stamps {
+        n += if v >= first {
+            1
+        } else {
+            0
+        }
+    }
+    n
+}
+
+fn diagnostic(stamps: List[u64], first: u64) -> u64 noalloc {
+    let mut n = 0u64
+    for v in stamps {
+        n = int.wrapping_add(
+            n,
+            if v >= first {
+                1
+            } else {
+                0
+            },
+        )
+    }
+    n
+}
+
+fn active(t: Table, first: u64, holes: bool, scan: Scan) -> u64 {
+    if t.engine == Plain {
+        let mut n = 0u64
+        if scan == Wrapping {
+            for (_, v) in t.plain {
+                n = int.wrapping_add(
+                    n,
+                    if v >= first {
+                        1
+                    } else {
+                        0
+                    },
+                )
+            }
+        } else {
+            for (_, v) in t.plain {
+                n += if v >= first {
+                    1
+                } else {
+                    0
+                }
+            }
+        }
+        return n
+    }
+    if t.engine == Interned && holes {
+        let mut n = 0u64
+        for v in t.stamps {
+            if v != int.U64_MAX && v >= first {
+                n += 1
+            }
+        }
+        return n
+    }
+    let stamps = if t.engine == Column {
+        collections.packed.values(t.packed)
+    } else {
+        view t.stamps
+    }
+    match scan {
+        Wrapping => diagnostic(stamps, first),
+        Scalar => scalar_count(stamps, first),
+        Batched => count(stamps, first),
+    }
+}

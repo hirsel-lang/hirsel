@@ -1,0 +1,219 @@
+fn perf_ctl(d: Dir, dir: Option[String], command: String) -> Result[(), String] waits {
+    let Some(at) = dir else {
+        return Ok(())
+    }
+    let mut ctl = std.file.open(d, "\(at)/perf.ctl", Write) ?=> |_| "cannot open perf.ctl"
+    std.file.write_all(mut ctl, string.as_bytes(command)) ?=> |_| "cannot write perf.ctl"
+    std.file.close(take ctl) ?=> |_| "cannot close perf.ctl"
+    let mut ack = std.file.open(d, "\(at)/perf.ack", Read) ?=> |_| "cannot open perf.ack"
+    let mut got: Bytes = list.with_capacity(5)
+    while list.len(got) < 5 limit 5 {
+        let n = std.file.read_into(mut ack, mut got) ?=> |_| "cannot read perf.ack"
+        if n == 0 {
+            return Error("perf.ack closed")
+        }
+    }
+    std.file.close(take ack) ?=> |_| "cannot close perf.ack"
+    if got != b"ack\n\x00" {
+        return Error("perf did not acknowledge")
+    }
+    Ok(())
+}
+
+fn counted(d: Dir, argv: Args, at: u64) -> Option[String] waits {
+    let Some(dir) = args.get(argv, at) else {
+        return None
+    }
+    if result.is_ok(std.dir.stat(d, "\(dir)/perf.ctl")) {
+        Some(clone(dir))
+    } else {
+        None
+    }
+}
+
+fn word_at(argv: Args, at: u64) -> String {
+    match args.get(argv, at) {
+        Some(text) => clone(text),
+        None => "",
+    }
+}
+
+fn words(d: Dir, file: String) -> Result[List[u64], String] waits {
+    let mut raw: Bytes = []
+    std.file.read(d, mut raw, file) ?=> |_| "cannot read \(file)"
+    if list.len(raw) % 8 != 0 {
+        return Error("partial word in \(file)")
+    }
+    let mut data: List[u64] = list.with_capacity(list.len(raw) / 8)
+    for i in 0u64 .. list.len(raw) / 8 {
+        let v: u64 = list.word_le(raw, i * 8)
+        list.push(mut data, v)
+    }
+    Ok(take data)
+}
+
+fn keys(d: Dir) -> Result[List[String], String] waits {
+    let mut raw = string.new()
+    std.file.read_string(d, mut raw, "names.txt") ?=> |_| "cannot read names"
+    let lines = string.split_lines(raw)
+    let mut names: List[String] = list.with_capacity(65016)
+    for i in 0u64 .. string.piece_count(lines) {
+        list.push(mut names, string.from(option.unwrap(string.piece(lines, i))))
+    }
+    if list.len(names) != 65016 {
+        return Error("incorrect name count \(list.len(names))")
+    }
+    Ok(take names)
+}
+
+fn verify(t: Table, names: List[String], row: String, d: Dir) -> Result[(), String] waits {
+    let mut actual: List[u64] = []
+    for name in names {
+        list.push(mut actual, lookup(t, name))
+    }
+    let mut values: List[u64] = []
+    match t.engine {
+        Column => list.append(mut values, collections.packed.values(t.packed)),
+        Plain => {
+            for (_, v) in t.plain {
+                list.push(mut values, v)
+            }
+        },
+        Interned => {
+            for v in t.stamps {
+                if v != int.U64_MAX {
+                    list.push(mut values, v)
+                }
+            }
+        },
+    }
+    list.sort(mut values, order.compare)
+    list.append(mut actual, values)
+    if actual != words(d, "\(row).final")? {
+        return Error("\(row) final map or live column")
+    }
+    if t.engine != Interned {
+        let order = words(d, "\(row).order")?
+        let mut i = 0u64
+        if t.engine == Column {
+            collections.packed.for_each(
+                t.packed,
+                scoped fn(name, v) {
+                    let k = order[i]
+                    assert(names[k] == name && v == actual[k])
+                    i += 1
+                },
+            )
+        } else {
+            for (name, v) in t.plain {
+                let k = order[i]
+                assert(names[k] == name && v == actual[k])
+                i += 1
+            }
+        }
+        if i != list.len(order) {
+            return Error("\(row) insertion order")
+        }
+    }
+    Ok(())
+}
+
+fn apply_ops(
+    mut t: Table,
+    names: List[String],
+    ops: List[u64],
+    mut output: List[u64],
+    retained: bool,
+    scan: Scan,
+    holes: bool,
+) {
+    for i in 0u64 .. list.len(ops) {
+        let op = ops[i]
+        let k = op & 65535
+        let now = op >> 32
+        output[i] = match (op >> 16) & 3 {
+            0 => upsert(mut t, names[k], now),
+            1 => active(t, int.saturating_sub(now, 299), holes, scan),
+            2 => if retained {
+                by_id(t, k)
+            } else {
+                lookup(t, names[k])
+            },
+            _ => erase(mut t, names[k]),
+        }
+    }
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout, _: Tasks) -> Result[(), String] waits {
+    let mode = word_at(argv, 0)
+    if mode != "run" && mode != "check" {
+        return Error("run|check packed|map|intern scenario [perf directory]")
+    }
+    let engine = match word_at(argv, 1) {
+        "packed" => Column,
+        "map" => Plain,
+        "intern" => Interned,
+        _ => return Error("unknown engine"),
+    }
+    let scenario = word_at(argv, 2)
+    let retained = scenario == "lookup-id"
+    let scan = match scenario {
+        "scans-wrap" => Wrapping,
+        "scans-scalar" => Scalar,
+        _ => Batched,
+    }
+    let row = if retained {
+        "lookup"
+    } else if scan != Batched {
+        "scans"
+    } else {
+        clone(scenario)
+    }
+    let replay = row == "replay" || row == "boundary" || row == "empty"
+    let holes = row == "churn" || row == "boundary"
+    let dir = counted(d, argv, 3)
+    let names = keys(d)?
+    let ops = words(d, "\(row).trace")?
+    let base: List[u64] = if replay {
+        []
+    } else {
+        words(d, "base.trace")?
+    }
+    let n = list.len(ops)
+    let mut answers = list.filled(n, 0u64)
+    prof.memory_point("baseline", n)
+    let mut t = table(engine, list.len(base))
+    for op in base {
+        let _ = upsert(mut t, names[op & 65535], op >> 32)
+    }
+    if retained {
+        hold(mut t, names)
+    }
+    prof.memory_point("prebuilt", n)
+    perf_ctl(d, dir, "enable\n")?
+    let start = host.mono_ns(clock)
+    if replay && mode == "run" {
+        let mut fresh = table(engine, 0)
+        apply_ops(mut fresh, names, ops, mut answers, retained, scan, holes)
+        drop(take fresh)
+    } else {
+        apply_ops(mut t, names, ops, mut answers, retained, scan, holes)
+    }
+    let ns = host.mono_ns(clock) - start
+    perf_ctl(d, dir, "disable\n")?
+    prof.memory_point("done", n)
+    if answers != words(d, "\(row).answers")? {
+        return Error("\(row) event responses")
+    }
+    if mode == "check" {
+        verify(t, names, row, d)?
+    }
+    let mut total = 0u64
+    for v in answers {
+        if v != int.U64_MAX {
+            total += v
+        }
+    }
+    stdout.write(out, "{\"ops\":\(n),\"sum\":\(total),\"kernel_ns\":\(ns)}\n") ?=> |_| "stdout"
+    Ok(())
+}
