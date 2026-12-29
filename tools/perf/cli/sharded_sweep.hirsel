@@ -840,10 +840,13 @@ fn run_rows(
             list.push(mut candidates, clone(box))
         }
     }
-    // Foreign leases can last 30m; wait up to 30m when both reservation slots are held
-    // by other jobs, and up to 10m when cohort peers are cooling down or busy.
+    // Hard wall-clock no-progress watchdog: if no workload completes or dispatches
+    // within `MAX_NO_PROGRESS_NS` (10m; 15m when both global reservation slots are held
+    // by foreign jobs), terminate waiting cleanly with diagnostics instead of wedging.
     let mut stall_ns = 0u64
     let mut transient_resets = 0u64
+    let mut last_progress_ns = core.host.mono_ns(env.c)
+    let mut stall_reason = "no compatible quiet shard, companion or exclusive slot available"
     while !list.is_empty(waiting) || !list.is_empty(running) || !list.is_empty(joining) {
         let active_res = active_reservations(env) ?=> |why| Unavailable(clone(why))
         let tick = core.host.mono_ns(env.c)
@@ -1057,12 +1060,36 @@ fn run_rows(
             active.host = clone(box)
             list.push(mut running, take active)
             map.put(mut attempts, clone(w.id), take next)
+            last_progress_ns = now
             let _ = task.add(
                 mut pending,
                 task.spawn(env.tasks, bytes 134217728, take run_env, take j, run_shard_row),
             )
         }
         if list.is_empty(running) && list.is_empty(joining) {
+            let now = core.host.mono_ns(env.c)
+            let verdict = mine.shard.evaluate_no_progress(
+                waiting,
+                true,
+                true,
+                ready,
+                owned_lease_hosts,
+                foreign_reserved,
+                now,
+                last_progress_ns,
+                mine.shard.MAX_NO_PROGRESS_NS,
+            )
+            let mut stop_now = false
+            match verdict {
+                mine.shard.PhaseBudgetExceeded(why) => {
+                    stall_reason = clone(why)
+                    if !list.contains(issues, why) {
+                        list.push(mut issues, clone(why))
+                    }
+                    stop_now = true
+                },
+                mine.shard.KeepWaiting => (),
+            }
             let mut any_exhausted = false
             for item in waiting {
                 if !list.is_empty(item.attempted) {
@@ -1070,7 +1097,8 @@ fn run_rows(
                     break
                 }
             }
-            if any_exhausted
+            if !stop_now
+                && any_exhausted
                 && transient_resets < 2
                 && list.len(foreign_reserved) < 2
                 && !list.is_empty(ready) {
@@ -1079,17 +1107,19 @@ fn run_rows(
                 }
                 transient_resets += 1
                 std.clock.sleep_ns(env.c, RECHECK_NS)
+                stall_ns += RECHECK_NS
                 continue
             }
-            if mine.shard.should_wait_contention(
-                list.is_empty(waiting),
-                candidates,
-                ready,
-                foreign_reserved,
-                stall_ns,
-                1800000000000u64,
-                600000000000u64,
-            ) {
+            if !stop_now
+                && mine.shard.should_wait_contention(
+                    list.is_empty(waiting),
+                    candidates,
+                    ready,
+                    foreign_reserved,
+                    stall_ns,
+                    mine.shard.MAX_FOREIGN_WAIT_NS,
+                    mine.shard.MAX_PHASE_STALL_NS,
+                ) {
                 std.clock.sleep_ns(env.c, RECHECK_NS)
                 stall_ns += RECHECK_NS
                 continue
@@ -1123,14 +1153,7 @@ fn run_rows(
                     )?
                     continue
                 }
-                unknown_row(
-                    d,
-                    mut rows,
-                    mut evidence,
-                    missed.job,
-                    "no compatible quiet shard, companion or exclusive slot available",
-                    env.now,
-                )?
+                unknown_row(d, mut rows, mut evidence, missed.job, clone(stall_reason), env.now)?
             }
             break
         }
@@ -1186,7 +1209,6 @@ fn run_rows(
                 }
             },
             Done(_, Ok(RowDone(take run))) => {
-                stall_ns = 0
                 let j = view run.job
                 let mut retry = option.unwrap(map.remove(mut attempts, j.id))
                 retry.eligible = eligible_hosts(j.id, ready, supported)
@@ -1280,6 +1302,10 @@ fn run_rows(
                     mine.shard.enqueue(mut waiting, take again)
                     continue
                 }
+                // Only actual row recording resets the no-progress stall counters;
+                // failed/re-queued attempts must not reset stall_ns indefinitely.
+                stall_ns = 0
+                last_progress_ns = done
                 record_row(
                     d,
                     mut rows,

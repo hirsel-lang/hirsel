@@ -390,6 +390,90 @@ pub fn dispatch(
     dispatch_sharded(waiting, running, reserved, [])
 }
 
+/// Hard per-phase no-progress budgets for the sharded sweep scheduler.
+/// - `MAX_NO_PROGRESS_NS` (10m): break when no workload completes and no new host
+///   joins/dispatches within 10 minutes (prevents 36m+ wedges when waiting rows cannot
+///   be scheduled on the currently leased hosts or `pick-box` slots stay deadlocked).
+/// - `MAX_FOREIGN_WAIT_NS` (15m): cap waiting for foreign reservation slots even when
+///   both slots are held by other jobs so the sweep publishes partial progress promptly.
+/// - `MAX_PHASE_STALL_NS` (10m): cap post-row idle/drain contention waits.
+pub const MAX_NO_PROGRESS_NS: u64 = 600000000000u64
+
+pub const MAX_FOREIGN_WAIT_NS: u64 = 900000000000u64
+
+pub const MAX_PHASE_STALL_NS: u64 = 600000000000u64
+
+/// Reason why the sharded sweep scheduler must stop waiting and finalize remaining rows.
+pub type StallVerdict: key + readable + send = KeepWaiting | PhaseBudgetExceeded(String)
+
+/// Check whether the sharded sweep scheduler has stalled with zero progress (no rows
+/// running, no hosts joining, and no workload dispatched/completed since `last_progress_ns`),
+/// or whether waiting rows have zero eligible hosts among `ready` while all 2 global lease
+/// slots are already held by this sweep (so no new host can ever join — the exact
+/// `fleet-deploy-full` / unsupported-tool wedge).
+pub fn evaluate_no_progress(
+    waiting: List[Pending],
+    running_empty: bool,
+    joining_empty: bool,
+    ready: List[String],
+    owned_leases: List[String],
+    foreign_reserved: List[String],
+    now_ns: u64,
+    last_progress_ns: u64,
+    budget_ns: u64,
+) -> StallVerdict {
+    if list.is_empty(waiting) {
+        return KeepWaiting
+    }
+    if !running_empty || !joining_empty {
+        return KeepWaiting
+    }
+    let stalled_ns = if now_ns >= last_progress_ns {
+        now_ns - last_progress_ns
+    } else {
+        0u64
+    }
+    // Immediate deadlock detection: if every remaining waiting workload has zero eligible
+    // hosts in `ready` and no new host can join because our own sweep already holds all
+    // lease slots (or ready + foreign >= 2 and none of `ready` can run any waiting row),
+    // waiting longer cannot make progress.
+    let mut any_eligible = false
+    for item in waiting {
+        if !list.is_empty(item.eligible) {
+            any_eligible = true
+            break
+        }
+    }
+    if !any_eligible && !list.is_empty(owned_leases) && list.len(owned_leases) >= 2u64 {
+        return PhaseBudgetExceeded(
+            "deadlocked shard leases: \(list.len(waiting)) waiting row(s) have no eligible host among leased shards \(join_hosts(owned_leases))",
+        )
+    }
+    let effective_budget = if list.len(foreign_reserved) >= 2u64 {
+        order.max(budget_ns, MAX_FOREIGN_WAIT_NS)
+    } else {
+        budget_ns
+    }
+    if stalled_ns >= effective_budget {
+        let mins = stalled_ns / 60000000000u64
+        return PhaseBudgetExceeded(
+            "no-progress timeout after \(mins)m (\(list.len(waiting)) waiting, \(list.len(ready)) ready, \(list.len(foreign_reserved)) foreign reserved)",
+        )
+    }
+    KeepWaiting
+}
+
+fn join_hosts(hosts: List[String]) -> String {
+    let mut out = ""
+    for i in 0u64 .. list.len(hosts) {
+        if i > 0u64 {
+            string.push(mut out, ",")
+        }
+        string.push(mut out, hosts[i])
+    }
+    take out
+}
+
 /// Distinguish bounded transient contention (two foreign reservations or cooling-down
 /// cohort peers) from permanent unavailability (no candidates left, or every candidate
 /// already ready with no dispatchable job).
