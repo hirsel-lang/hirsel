@@ -807,6 +807,50 @@ pub fn cache_lookup_quiet(
     lookup_pack(cache, scope, key)
 }
 
+/// Like `cache_lookup_quiet`, also returning the pack's `modified_ns` after marking it used.
+pub fn cache_lookup_quiet_meta(
+    cache: BuildCache,
+    scope: Bytes,
+    key: Bytes,
+) -> Result[Option[(Bytes, i64)], String] waits {
+    if list.len(scope) != 32 || list.len(key) != 32 {
+        return Error("scope and key must be 32 bytes")
+    }
+    let (shard, name) = pack_rel(cache, key)
+    let path = "\(shard)/\(name)"
+    let max = cache_auth.MAX_PACK_BYTES
+    let found = match read_if_present_meta(cache.workspace, path, max)? {
+        Some(
+            (take r, modified_ns),
+        ) => match cache_auth.open_sealed_record(cache.master, scope, key, take r, max) {
+            Ok(take body) => {
+                prepared_run.mark_used(cache, clone(path))
+                let fresh_ns = if cache.shared && !cache.lent {
+                    match host.stat(cache.workspace, path) {
+                        Ok(Stat(kind: File, modified_ns: updated, ..)) => updated,
+                        Ok(
+                            Stat(
+                                kind: File | Directory | Symlink | Other,
+                                size: _,
+                                modified_ns: _,
+                                inode: _,
+                            ),
+                        )
+                            | Error(_) => modified_ns,
+                    }
+                } else {
+                    modified_ns
+                }
+                Some((take body, fresh_ns))
+            },
+            Error(cache_auth.Damaged(_)) => None,
+            Error(cache_auth.Invalid(msg)) => return Error(take msg),
+        },
+        None => None,
+    }
+    Ok(take found)
+}
+
 pub fn cache_peek(cache: BuildCache, scope: Bytes, key: Bytes) -> bool waits {
     if let Ok(Some(_)) = lookup_pack(cache, scope, key) {
         return true
@@ -814,11 +858,236 @@ pub fn cache_peek(cache: BuildCache, scope: Bytes, key: Bytes) -> bool waits {
     false
 }
 
-fn content_key(kind: String, digest: Bytes) -> (Bytes, Bytes) {
-    let scope = sha256_vec(string.as_bytes("hirsel.request.v1/\(kind)"))
+pub fn content_scope(kind: String) -> Bytes {
+    sha256_vec(string.as_bytes("hirsel.request.v1/\(kind)"))
+}
+
+pub fn content_item_key(scope: Bytes, digest: Bytes) -> Bytes {
     let mut identity = clone(scope)
     list.append(mut identity, digest)
-    (take scope, sha256_vec(identity))
+    sha256_vec(identity)
+}
+
+fn content_key(kind: String, digest: Bytes) -> (Bytes, Bytes) {
+    let scope = content_scope(kind)
+    let key = content_item_key(scope, digest)
+    (take scope, take key)
+}
+
+/// Reads the raw sealed pack bytes for `digest` without authenticating on the caller thread.
+/// When `touch_before_ns` is `Some(cutoff)`, packs whose `modified_ns >= cutoff` skip `mark_used`.
+pub fn read_content_raw(
+    cache: BuildCache,
+    scope: Bytes,
+    digest: Bytes,
+    touch_before_ns: Option[i64],
+) -> Option[(Bytes, Bytes)] waits {
+    if list.len(scope) != 32 || list.len(digest) != 32 {
+        return None
+    }
+    let key = content_item_key(scope, digest)
+    let (shard, name) = pack_rel(cache, key)
+    let path = "\(shard)/\(name)"
+    let Ok(
+        Some((take raw, modified_ns)),
+    ) = read_if_present_meta(cache.workspace, path, cache_auth.MAX_PACK_BYTES) else {
+        return None
+    }
+    let should_touch = match touch_before_ns {
+        Some(cutoff) => modified_ns < cutoff,
+        None => true,
+    }
+    if should_touch {
+        prepared_run.mark_used(cache, path)
+    }
+    Some((take key, take raw))
+}
+
+/// Pure CPU authentication + SHA-256 content verification for bytes returned by `read_content_raw`.
+pub fn open_content_raw(
+    cache: BuildCache,
+    scope: Bytes,
+    key: Bytes,
+    digest: Bytes,
+    take raw: Bytes,
+) -> Option[Bytes] {
+    if list.len(scope) != 32 || list.len(key) != 32 || list.len(digest) != 32 {
+        return None
+    }
+    let Ok(
+        take body,
+    ) = cache_auth.open_sealed_record(
+        cache.master,
+        scope,
+        key,
+        take raw,
+        cache_auth.MAX_PACK_BYTES,
+    ) else {
+        return None
+    }
+    if sha256_vec(body) != digest {
+        return None
+    }
+    Some(take body)
+}
+
+/// Maximum payload bytes stored in a single parallel-authenticated striped cache blob.
+pub const MAX_STRIPED_BLOB_BYTES: u64 = 536870912
+
+const STRIPED_TAIL_BYTES: u64 = 56
+
+const STRIPED_BLOB_MAGIC: u64 = 0x3130504952545348u64
+
+const STRIPED_MIN_PARALLEL_BYTES: u64 = 1048576
+
+const STRIPED_MAX_STRIPES: u64 = 8
+
+const STRIPED_LIMIT_STRIPES: u64 = 64
+
+fn striped_root(scope: Bytes, key: Bytes, data: Bytes, payload_len: u64, stripes: u64) -> Bytes {
+    let hashes: List[Bytes] = if stripes == 1 {
+        [cache_auth.inline32_to_bytes(std.sha256.hash(list.slice(data, 0, payload_len)))]
+    } else {
+        kit_parts(
+            stripes,
+            scoped fn(i: u64) -> Bytes {
+                let start = i * payload_len / stripes
+                let end = (i + 1) * payload_len / stripes
+                cache_auth.inline32_to_bytes(std.sha256.hash(list.slice(data, start, end)))
+            },
+        )
+    }
+    let mut sha = std.sha256.start()
+    let dom = b"hirsel.striped_blob.root.v1\0"
+    std.sha256.add(mut sha, dom, 0, list.len(dom))
+    std.sha256.add(mut sha, scope, 0, 32)
+    std.sha256.add(mut sha, key, 0, 32)
+    let mut meta: Bytes = list.with_capacity(16)
+    list.put_word_le(mut meta, payload_len)
+    list.put_word_le(mut meta, stripes)
+    std.sha256.add(mut sha, meta, 0, 16)
+    for h in hashes {
+        std.sha256.add(mut sha, h, 0, 32)
+    }
+    cache_auth.inline32_to_bytes(std.sha256.finish(sha))
+}
+
+/// Computes the 56-byte authenticated trailer for a striped cache blob over `data`.
+/// Layout: `[stripes:u64 LE][hmac_tag:32][payload_len:u64 LE][STRIPED_BLOB_MAGIC:u64 LE]`.
+pub fn striped_blob_tail(master: Bytes, scope: Bytes, key: Bytes, data: Bytes) -> Option[Bytes] {
+    let payload_len = list.len(data)
+    if list.len(master) != 32
+        || list.len(scope) != 32
+        || list.len(key) != 32
+        || payload_len > MAX_STRIPED_BLOB_BYTES {
+        return None
+    }
+    let stripes = if payload_len >= STRIPED_MIN_PARALLEL_BYTES {
+        STRIPED_MAX_STRIPES
+    } else {
+        1u64
+    }
+    let root = striped_root(scope, key, data, payload_len, stripes)
+    let tag = cache_auth.inline32_to_bytes(cache_auth.pack_tag(master, scope, root)?)
+    let mut tail: Bytes = list.with_capacity(STRIPED_TAIL_BYTES)
+    list.put_word_le(mut tail, stripes)
+    list.append(mut tail, tag)
+    list.put_word_le(mut tail, payload_len)
+    list.put_word_le(mut tail, STRIPED_BLOB_MAGIC)
+    Some(take tail)
+}
+
+/// Verifies a striped cache blob in-place using parallel stripe SHA-256 + HMAC-SHA256 and
+/// recovers the exact payload in O(1) via `list.truncate` with zero payload copies.
+pub fn open_striped_blob_bytes(
+    master: Bytes,
+    scope: Bytes,
+    key: Bytes,
+    take raw: Bytes,
+) -> Option[Bytes] {
+    if list.len(master) != 32 || list.len(scope) != 32 || list.len(key) != 32 {
+        return None
+    }
+    let total = list.len(raw)
+    if total < STRIPED_TAIL_BYTES || total > MAX_STRIPED_BLOB_BYTES + STRIPED_TAIL_BYTES {
+        return None
+    }
+    let base = total - STRIPED_TAIL_BYTES
+    let magic: u64 = list.word_le(raw, base + 48)
+    if magic != STRIPED_BLOB_MAGIC {
+        return None
+    }
+    let payload_len: u64 = list.word_le(raw, base + 40)
+    if payload_len != base {
+        return None
+    }
+    let stripes: u64 = list.word_le(raw, base)
+    if stripes == 0 || stripes > STRIPED_LIMIT_STRIPES {
+        return None
+    }
+    let tag = list.slice(raw, base + 8, base + 40)
+    let root = striped_root(scope, key, raw, payload_len, stripes)
+    let expected = cache_auth.inline32_to_bytes(cache_auth.pack_tag(master, scope, root)?)
+    if !cache_auth.constant_time_eq(expected, tag) {
+        return None
+    }
+    let mut out = take raw
+    list.truncate(mut out, payload_len)
+    Some(take out)
+}
+
+/// Stores `data` as a single parallel-authenticated `.hpack` striped blob in `CONTENT_PACKS`
+/// without copying `data`.
+pub fn store_striped_blob(
+    cache: BuildCache,
+    scope: Bytes,
+    key: Bytes,
+    data: Bytes,
+) -> Result[(), String] waits {
+    let Some(tail) = striped_blob_tail(cache.master, scope, key, data) else {
+        return Error("cannot authenticate striped cache blob")
+    }
+    let (shard, name) = pack_rel(cache, key)
+    let path = "\(cache.display)\(shard)/\(name)"
+    let dir = ensure_dir_all(cache.workspace, shard) ?=> |_| "cannot store cache pack: \(path)"
+    let lock = acquire_lock(cache.workspace, clone(cache.lock_rel), false)?
+    let written = prepared_run.publish_unsynced_with_tail(dir, name, data, tail)
+    release_lock(take lock)
+    written ?=> |_| "cannot store cache pack: \(path)"
+    prepared_run.trim_packs(cache, dir)
+    Ok(())
+}
+
+/// Reads the raw on-disk bytes of a striped cache blob into a single buffer.
+/// When `touch_before_ns` is `Some(cutoff)`, packs whose `modified_ns >= cutoff` skip `mark_used`.
+pub fn load_striped_blob_raw(
+    cache: BuildCache,
+    scope: Bytes,
+    key: Bytes,
+    touch_before_ns: Option[i64],
+) -> Option[Bytes] waits {
+    if list.len(scope) != 32 || list.len(key) != 32 {
+        return None
+    }
+    let (shard, name) = pack_rel(cache, key)
+    let path = "\(shard)/\(name)"
+    let Ok(
+        Some((take raw, modified_ns)),
+    ) = read_if_present_meta(
+        cache.workspace,
+        path,
+        MAX_STRIPED_BLOB_BYTES + STRIPED_TAIL_BYTES,
+    ) else {
+        return None
+    }
+    let should_touch = match touch_before_ns {
+        Some(cutoff) => modified_ns < cutoff,
+        None => true,
+    }
+    if should_touch {
+        prepared_run.mark_used(cache, path)
+    }
+    Some(take raw)
 }
 
 pub fn published_content(cache: BuildCache, kind: String, digest: Bytes) -> bool waits {
@@ -1872,8 +2141,8 @@ pub fn kit_parts(count: u64, work: scoped fn(u64) -> Bytes) -> List[Bytes] {
                 work(at + w)
             },
         ) {
-            for part in some {
-                list.push(mut done, clone(part))
+            for take part in some {
+                list.push(mut done, take part)
             }
             at += width
         } else {

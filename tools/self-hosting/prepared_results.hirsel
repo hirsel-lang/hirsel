@@ -2287,8 +2287,9 @@ fn reports_key(identity: Bytes, evidence: bool, remarks: bool) -> (Bytes, Bytes)
 /// The most bytes in one part of a value that is too long for one pack.
 const PART_BYTES: u64 = 16777216
 
-// A finished build is stored in pieces of this size, so that they are packed side by side.
-const PIECE_BYTES: u64 = 2097152
+// Packs already touched within 5 minutes are well inside the 1-hour `RECENT_NS` trim window,
+// so warm hits skip per-pack ReadWrite `mark_used` churn.
+const FRESH_PACK_NS: i64 = 300000000000
 
 /// The most bytes that a build reads back for its reports.
 const REPORT_BYTES: u64 = 4294967296
@@ -2310,7 +2311,10 @@ fn packed(raw: Bytes) -> Bytes {
     take sealed
 }
 
-fn unpacked(sealed: Bytes, length: u64) -> Bytes {
+fn unpacked(take sealed: Bytes, length: u64) -> Bytes {
+    if list.len(sealed) < 8 {
+        return []
+    }
     let mut raw: Bytes = list.with_capacity(length)
     let data = list.slice(sealed, 8, list.len(sealed))
     if result.is_err(std.zstd.decode(mut raw, data, length, PART_BYTES)) {
@@ -2367,12 +2371,12 @@ fn save_head(
         && result.is_ok(self_host.cache_store(store, scope, key, raw))
 }
 
-fn load_head(
+fn load_head_meta(
     store: self_host.BuildCache,
     scope: Bytes,
     key: Bytes,
-) -> Option[(Bytes, List[(u64, Bytes)])] waits {
-    let Ok(Some((raw, _))) = self_host.cache_lookup_quiet(store, scope, key) else {
+) -> Option[(Bytes, List[(u64, Bytes)], i64)] waits {
+    let Ok(Some((raw, modified_ns))) = self_host.cache_lookup_quiet_meta(store, scope, key) else {
         return None
     }
     let codec: std.codec.Codec[Parts] = std.codec.of()
@@ -2384,6 +2388,15 @@ fn load_head(
     if total > REPORT_BYTES {
         return None
     }
+    Some((take head, take parts, modified_ns))
+}
+
+fn load_head(
+    store: self_host.BuildCache,
+    scope: Bytes,
+    key: Bytes,
+) -> Option[(Bytes, List[(u64, Bytes)])] waits {
+    let (take head, take parts, _) = load_head_meta(store, scope, key)?
     Some((take head, take parts))
 }
 
@@ -2395,20 +2408,39 @@ fn load_sealed(store: self_host.BuildCache, digest: Bytes) -> Option[Bytes] wait
     Some(take part)
 }
 
-// The first `count` of `parts`.
-fn open_parts(
+// The first `count` of `parts`, unsealing and decompressing in parallel.
+fn open_parts_with(
     store: self_host.BuildCache,
     parts: List[(u64, Bytes)],
     count: u64,
+    touch_before_ns: Option[i64],
 ) -> Option[List[Bytes]] waits {
-    let mut sealed: List[Bytes] = list.with_capacity(count)
+    if count == 0 {
+        return Some([])
+    }
+    let scope = self_host.content_scope(REPORT_PART)
+    let mut raws: List[(Bytes, Bytes)] = list.with_capacity(count)
     for i in 0u64 .. count {
-        list.push(mut sealed, load_sealed(store, parts[i].1)?)
+        list.push(mut raws, self_host.read_content_raw(store, scope, parts[i].1, touch_before_ns)?)
     }
     let out = self_host.kit_parts(
         count,
         scoped fn(i: u64) -> Bytes {
-            unpacked(sealed[i], parts[i].0)
+            let Some(
+                take sealed,
+            ) = self_host.open_content_raw(
+                store,
+                scope,
+                raws[i].0,
+                parts[i].1,
+                clone(raws[i].1),
+            ) else {
+                return []
+            }
+            if list.len(sealed) < 8 {
+                return []
+            }
+            unpacked(take sealed, parts[i].0)
         },
     )
     for i in 0u64 .. count {
@@ -2417,6 +2449,15 @@ fn open_parts(
         }
     }
     Some(take out)
+}
+
+// The first `count` of `parts`.
+fn open_parts(
+    store: self_host.BuildCache,
+    parts: List[(u64, Bytes)],
+    count: u64,
+) -> Option[List[Bytes]] waits {
+    open_parts_with(store, parts, count, None)
 }
 
 /// What the last build kept for its reports, and the stored part that each group came from.
@@ -2510,7 +2551,7 @@ pub fn remark_pack(kept: KeptRemarks, pack: u64) -> Bytes {
     if pack >= list.len(kept.sealed) || list.is_empty(kept.sealed[pack]) {
         return []
     }
-    unpacked(kept.sealed[pack], kept.parts[pack + 1].0)
+    unpacked(clone(kept.sealed[pack]), kept.parts[pack + 1].0)
 }
 
 fn remarks_key(identity: Bytes, evidence: bool) -> (Bytes, Bytes) {
@@ -2523,23 +2564,59 @@ fn remarks_key(identity: Bytes, evidence: bool) -> (Bytes, Bytes) {
     (take scope, standalone.sha256_bytes(key))
 }
 
+fn open_remarks_with(
+    store: self_host.BuildCache,
+    take parts: List[(u64, Bytes)],
+    touch_before_ns: Option[i64],
+) -> Option[KeptRemarks] waits {
+    let n = list.len(parts)
+    if n == 0 {
+        return None
+    }
+    let scope = self_host.content_scope(REPORT_PART)
+    let mut raws: List[Option[(Bytes, Bytes)]] = list.with_capacity(n)
+    let first = self_host.read_content_raw(store, scope, parts[0].1, touch_before_ns)?
+    list.push(mut raws, Some(take first))
+    for i in 1u64 .. n {
+        list.push(mut raws, self_host.read_content_raw(store, scope, parts[i].1, touch_before_ns))
+    }
+    let mut opened = self_host.kit_parts(
+        n,
+        scoped fn(i: u64) -> Bytes {
+            let Some((key, raw)) = view raws[i] else {
+                return []
+            }
+            let Some(
+                take sealed,
+            ) = self_host.open_content_raw(store, scope, key, parts[i].1, clone(raw)) else {
+                return []
+            }
+            if list.len(sealed) < 8 {
+                return []
+            }
+            if i == 0 {
+                unpacked(take sealed, parts[0].0)
+            } else {
+                take sealed
+            }
+        },
+    )
+    if list.len(opened[0]) != parts[0].0 {
+        return None
+    }
+    let index = replace(mut opened[0], [])
+    let mut sealed: List[Bytes] = list.with_capacity(n - 1)
+    for i in 1u64 .. n {
+        list.push(mut sealed, replace(mut opened[i], []))
+    }
+    Some(KeptRemarks(index: take index, sealed: take sealed, parts: take parts))
+}
+
 fn open_remarks(
     store: self_host.BuildCache,
     take parts: List[(u64, Bytes)],
 ) -> Option[KeptRemarks] waits {
-    if list.is_empty(parts) {
-        return None
-    }
-    let mut index = open_parts(store, parts, 1)?
-    let mut sealed: List[Bytes] = list.with_capacity(list.len(parts))
-    for i in 1u64 .. list.len(parts) {
-        list.push(mut sealed, option.unwrap_or(load_sealed(store, parts[i].1), []))
-    }
-    Some(KeptRemarks(
-        index: option.unwrap(list.pop(mut index)),
-        sealed: take sealed,
-        parts: take parts,
-    ))
+    open_remarks_with(store, take parts, None)
 }
 
 pub fn load_remarks(
@@ -2620,16 +2697,31 @@ pub type Reported {
 /// The key of a build with reports. `inputs` is its `artifact_key`, which covers the plan, the
 /// grants, the limits, the foreign inputs and the reports asked for.
 pub fn reported_key(inputs: Bytes, identity: Bytes, capture: Bytes) -> Bytes {
+    reported_key_digest(inputs, identity, standalone.sha256_bytes(capture))
+}
+
+/// Like `reported_key`, reusing a pre-computed 32-byte SHA-256 `capture_digest`.
+pub fn reported_key_digest(inputs: Bytes, identity: Bytes, capture_digest: Bytes) -> Bytes {
     let mut framed = clone(b"hirsel.reported_build.v1\0")
     list.append(mut framed, writer_identity())
     list.append(mut framed, inputs)
     list.append(mut framed, identity)
-    list.append(mut framed, standalone.sha256_bytes(capture))
+    list.append(mut framed, capture_digest)
     standalone.sha256_bytes(framed)
 }
 
 fn reported_scope() -> Bytes {
-    standalone.sha256_bytes(b"hirsel.reported_build.v1")
+    standalone.sha256_bytes(b"hirsel.reported_build.v2")
+}
+
+fn reported_blob_scope(role: String) -> Bytes {
+    standalone.sha256_bytes(string.as_bytes("hirsel.reported_blob.v2/\(role)"))
+}
+
+fn reported_blob_key(scope: Bytes, key: Bytes) -> Bytes {
+    let mut framed = clone(scope)
+    list.append(mut framed, key)
+    standalone.sha256_bytes(framed)
 }
 
 type ReportedHead: codec {
@@ -2637,9 +2729,9 @@ type ReportedHead: codec {
     reach: Option[(u64, u64)],
     read: (u64, u64),
     debug: Option[String],
-    // How many parts hold the executable, the debug file, the evidence and the tables, in that
-    // order. Any after them are the `KeptRemarks` to make the debug file from.
-    split: (u64, u64, u64, u64),
+    // Byte lengths of the executable, debug sidecar, evidence text, and encoded tables stored
+    // as striped blobs. Any parts in the head's `Parts.parts` are the `KeptRemarks` fallback.
+    sizes: (u64, u64, u64, u64),
 }
 
 type RequestCounts = ((String, String, String), (u64, u64, u64, u64), (u64, u64, u64))
@@ -2650,55 +2742,164 @@ type ReportedTables: codec {
     rows: List[prepared_run.RequestCounts],
 }
 
-fn joined(parts: List[Bytes], from: u64, count: u64) -> Bytes {
-    let mut out: Bytes = []
-    for i in from .. from + count {
-        list.append(mut out, parts[i])
-    }
-    take out
-}
-
-fn part_count(data: Bytes) -> u64 {
-    (list.len(data) + PIECE_BYTES - 1) / PIECE_BYTES
-}
-
 /// The build that `save_reported` left under `key`, whole, or None.
-pub fn load_reported(store: self_host.BuildCache, key: Bytes) -> Option[Reported] waits {
-    let (raw, take named) = load_head(store, reported_scope(), key)?
+pub fn load_reported(
+    store: self_host.BuildCache,
+    key: Bytes,
+    mut stages: compile_stats.ArtifactHitStages,
+) -> Option[Reported] waits {
+    let mut at = if stages.active {
+        native.clock_ns()
+    } else {
+        0
+    }
+    let (raw, take named, head_mtime_ns) = load_head_meta(store, reported_scope(), key)?
     let codec: std.codec.Codec[ReportedHead] = std.codec.of()
     let ReportedHead(
         runtime: take runtime,
         reach: reach,
         read: read,
         debug: take name,
-        split: (images, files, texts, tables),
+        sizes: (image_len, debug_len, text_len, table_len),
     ) = result.ok(std.codec.decode(codec, raw))?
-    let mut debug: Option[(String, Bytes)] = None
-    let before = int.saturating_add(int.saturating_add(images, files), texts)
-    let count = int.saturating_add(before, tables)
-    if count > list.len(named) {
-        return None
+    if stages.active {
+        native.lap(mut at, mut stages.reported_head_ns)
     }
-    let parts = open_parts(store, named, count)?
-    let image = joined(parts, 0, images)
-    if count < list.len(named) {
-        let kept = open_remarks(store, clone(list.slice(named, count, list.len(named))))?
-        debug = Some(
-            standalone.stored_remarks_sidecar(
-                image,
-                kept.index,
-                scoped fn(pack: u64) -> Bytes {
-                    remark_pack(kept, pack)
-                },
-            )?,
-        )
+    let touch_cutoff = if head_mtime_ns > FRESH_PACK_NS {
+        Some(head_mtime_ns - FRESH_PACK_NS)
+    } else {
+        None
+    }
+    let img_scope = reported_blob_scope("image")
+    let txt_scope = reported_blob_scope("text")
+    let tbl_scope = reported_blob_scope("table")
+    let img_key = reported_blob_key(img_scope, key)
+    let txt_key = reported_blob_key(txt_scope, key)
+    let tbl_key = reported_blob_key(tbl_scope, key)
+    let mut read_count = 0u64
+    let mut read_bytes = 0u64
+    let img_raw = if image_len > 0 {
+        let b = self_host.load_striped_blob_raw(store, img_scope, img_key, touch_cutoff)?
+        read_count += 1
+        read_bytes += list.len(b)
+        take b
+    } else {
+        []
+    }
+    let txt_raw = if text_len > 0 {
+        let b = self_host.load_striped_blob_raw(store, txt_scope, txt_key, touch_cutoff)?
+        read_count += 1
+        read_bytes += list.len(b)
+        take b
+    } else {
+        []
+    }
+    let tbl_raw = if table_len > 0 {
+        let b = self_host.load_striped_blob_raw(store, tbl_scope, tbl_key, touch_cutoff)?
+        read_count += 1
+        read_bytes += list.len(b)
+        take b
+    } else {
+        []
+    }
+    if stages.active {
+        native.lap(mut at, mut stages.reported_parts_read_ns)
+        stages.reported_parts_read_count += read_count
+        stages.reported_parts_read_bytes += read_bytes
+    }
+    let image = if image_len > 0 {
+        let b = self_host.open_striped_blob_bytes(store.master, img_scope, img_key, take img_raw)?
+        if list.len(b) != image_len {
+            return None
+        }
+        take b
+    } else {
+        []
+    }
+    let text_bytes = if text_len > 0 {
+        let b = self_host.open_striped_blob_bytes(store.master, txt_scope, txt_key, take txt_raw)?
+        if list.len(b) != text_len {
+            return None
+        }
+        take b
+    } else {
+        []
+    }
+    let table_raw = if table_len > 0 {
+        let b = self_host.open_striped_blob_bytes(store.master, tbl_scope, tbl_key, take tbl_raw)?
+        if list.len(b) != table_len {
+            return None
+        }
+        take b
+    } else {
+        []
+    }
+    if stages.active {
+        native.lap(mut at, mut stages.reported_parts_decode_ns)
+        stages.reported_parts_decode_bytes += image_len + text_len + table_len
+    }
+    let mut debug: Option[(String, Bytes)] = None
+    if let Some(take debug_name) = take name {
+        if debug_len == 0 && list.is_empty(named) {
+            debug = Some((take debug_name, []))
+        } else if debug_len > 0 {
+            let dbg_scope = reported_blob_scope("debug")
+            let dbg_key = reported_blob_key(dbg_scope, key)
+            if let Some(
+                take dbg_raw,
+            ) = self_host.load_striped_blob_raw(store, dbg_scope, dbg_key, touch_cutoff) {
+                if let Some(
+                    take sidecar_bytes,
+                ) = self_host.open_striped_blob_bytes(
+                    store.master,
+                    dbg_scope,
+                    dbg_key,
+                    take dbg_raw,
+                ) {
+                    if list.len(sidecar_bytes) == debug_len {
+                        if stages.active {
+                            native.lap(mut at, mut stages.reported_debug_sidecar_ns)
+                            stages.reported_debug_sidecar_bytes += debug_len
+                        }
+                        debug = Some((take debug_name, take sidecar_bytes))
+                    }
+                }
+            }
+            if option.is_none(view debug) && list.is_empty(named) {
+                return None
+            }
+        }
+    }
+    if option.is_none(view debug) && !list.is_empty(named) {
+        let kept = open_remarks_with(store, take named, touch_cutoff)?
+        if stages.active {
+            native.lap(mut at, mut stages.reported_remarks_read_ns)
+            stages.reported_remarks_read_count += list.len(kept.parts)
+            let mut rem_bytes = list.len(kept.index)
+            for s in view kept.sealed {
+                rem_bytes += list.len(s)
+            }
+            stages.reported_remarks_read_bytes += rem_bytes
+        }
+        let sidecar = standalone.stored_remarks_sidecar(
+            image,
+            kept.index,
+            scoped fn(pack: u64) -> Bytes {
+                remark_pack(kept, pack)
+            },
+        )?
+        if stages.active {
+            native.lap(mut at, mut stages.reported_debug_sidecar_ns)
+            stages.reported_debug_sidecar_bytes += list.len(sidecar.1)
+        }
+        debug = Some(take sidecar)
     }
     let held: std.codec.Codec[ReportedTables] = std.codec.of()
     let ReportedTables(
         frames: take frames,
         requests: (requests, checks, pending, reused, ranges, code_bytes),
         rows: take rows,
-    ) = result.ok(std.codec.decode(held, joined(parts, before, tables)))?
+    ) = result.ok(std.codec.decode(held, table_raw))?
     let mut asked: List[standalone.RequestRow] = list.with_capacity(list.len(rows))
     for take row in rows {
         let (
@@ -2722,15 +2923,17 @@ pub fn load_reported(store: self_host.BuildCache, key: Bytes) -> Option[Reported
             ),
         )
     }
+    let evidence = result.ok(string.from_utf8(take text_bytes))?
+    if stages.active {
+        native.lap(mut at, mut stages.reported_tables_decode_ns)
+        stages.reported_tables_decode_bytes += table_len
+    }
     Some(Reported(
         image: take image,
         runtime: take runtime,
         reach: reach,
         read: read,
-        debug: match take name {
-            Some(take name) => Some((take name, joined(parts, images, files))),
-            None => take debug,
-        },
+        debug: take debug,
         frames: take frames,
         generics: standalone.GenericRequests(
             requests: requests,
@@ -2741,12 +2944,14 @@ pub fn load_reported(store: self_host.BuildCache, key: Bytes) -> Option[Reported
             code_bytes: code_bytes,
             rows: take asked,
         ),
-        evidence: result.ok(string.from_utf8(joined(parts, images + files, texts)))?,
+        evidence: take evidence,
     ))
 }
 
 /// Keep a finished build for an unchanged repeat. A part that cannot be stored keeps nothing.
-/// `remarks` is what `save_remarks` stored, and then `debug` is not kept.
+/// Stores executable, evidence, tables, and the pre-assembled `debug` sidecar as single-file
+/// parallel-authenticated striped blobs (zero zstd, zero copies on warm hit), while keeping
+/// `remarks` in the head as an eviction fallback if the large sidecar blob is trimmed.
 pub fn save_reported(
     store: self_host.BuildCache,
     key: Bytes,
@@ -2761,15 +2966,12 @@ pub fn save_reported(
     remarks: List[(u64, Bytes)],
 ) waits {
     let empty: Bytes = []
-    let whole = list.is_empty(remarks)
     let name = match debug {
-        Some((name, _)) if whole => Some(clone(name)),
-        Some(_) => None,
+        Some((name, _)) => Some(clone(name)),
         None => None,
     }
     let file = match view debug {
-        Some((_, held)) if whole => view held,
-        Some(_) => view empty,
+        Some((_, held)) => view held,
         None => view empty,
     }
     let text = string.as_bytes(evidence)
@@ -2801,7 +3003,63 @@ pub fn save_reported(
     if result.is_err(std.codec.encode(held, mut table, tables)) {
         return
     }
-    let split = (part_count(image), part_count(file), part_count(text), part_count(table))
+    if list.len(image) > self_host.MAX_STRIPED_BLOB_BYTES
+        || list.len(text) > self_host.MAX_STRIPED_BLOB_BYTES
+        || list.len(table) > self_host.MAX_STRIPED_BLOB_BYTES {
+        return
+    }
+    let img_scope = reported_blob_scope("image")
+    let txt_scope = reported_blob_scope("text")
+    let tbl_scope = reported_blob_scope("table")
+    if !list.is_empty(image)
+        && result
+            .is_err(self_host.store_striped_blob(
+            store,
+            img_scope,
+            reported_blob_key(img_scope, key),
+            image,
+        )) {
+        return
+    }
+    if !list.is_empty(text)
+        && result
+            .is_err(self_host.store_striped_blob(
+            store,
+            txt_scope,
+            reported_blob_key(txt_scope, key),
+            text,
+        )) {
+        return
+    }
+    if !list.is_empty(table)
+        && result
+            .is_err(self_host.store_striped_blob(
+            store,
+            tbl_scope,
+            reported_blob_key(tbl_scope, key),
+            table,
+        )) {
+        return
+    }
+    let mut debug_len = 0u64
+    if !list.is_empty(file) {
+        if list.len(file) <= self_host.MAX_STRIPED_BLOB_BYTES {
+            let dbg_scope = reported_blob_scope("debug")
+            if result
+                .is_ok(self_host.store_striped_blob(
+                store,
+                dbg_scope,
+                reported_blob_key(dbg_scope, key),
+                file,
+            )) {
+                debug_len = list.len(file)
+            } else if list.is_empty(remarks) {
+                return
+            }
+        } else if list.is_empty(remarks) {
+            return
+        }
+    }
     let codec: std.codec.Codec[ReportedHead] = std.codec.of()
     let mut head: Bytes = []
     let named = ReportedHead(
@@ -2809,32 +3067,10 @@ pub fn save_reported(
         reach: reach,
         read: read,
         debug: take name,
-        split: split,
+        sizes: (list.len(image), debug_len, list.len(text), list.len(table)),
     )
     if result.is_err(std.codec.encode(codec, mut head, named)) {
         return
     }
-    let sealed = self_host.kit_parts(
-        split.0 + split.1 + split.2 + split.3,
-        scoped fn(i: u64) -> Bytes {
-            let (from, at) = if i < split.0 {
-                (image, i)
-            } else if i < split.0 + split.1 {
-                (file, i - split.0)
-            } else if i < split.0 + split.1 + split.2 {
-                (text, i - split.0 - split.1)
-            } else {
-                (table, i - split.0 - split.1 - split.2)
-            }
-            let start = at * PIECE_BYTES
-            packed(list.slice(from, start, order.min(list.len(from), start + PIECE_BYTES)))
-        },
-    )
-    if let Some(take parts) = store_parts(store, sealed, []) {
-        let mut parts = take parts
-        for part in remarks {
-            list.push(mut parts, clone(part))
-        }
-        let _ = save_head(store, reported_scope(), key, take head, take parts)
-    }
+    let _ = save_head(store, reported_scope(), key, take head, clone(remarks))
 }

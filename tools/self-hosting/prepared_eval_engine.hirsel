@@ -483,11 +483,13 @@ fn finish_restored(
     take sections: compile_stats.Sections,
     started: u64,
     waited: Option[u64],
+    hit_stages: compile_stats.ArtifactHitStages,
 ) {
     let mut sections = take sections
     counts.phases = [("artifact_hit", compile_stats.instant(mut sections) - started)]
     counts.started = started
-    let stats = compile_stats.begun(take sections, started)
+    let mut stats = compile_stats.begun(take sections, started)
+    compile_stats.attach_artifact_hit_stages(mut stats, hit_stages)
     finish_unchecked(mut counts, take stats, native.unmarked(), waited, 0)
 }
 
@@ -1068,7 +1070,11 @@ pub fn check_identity(
     store: self_host.BuildCache,
     owner: String,
 ) -> Option[Bytes] waits {
-    if !owned_store(store) {
+    check_identity_trusted(pin, owner, owned_store(store))
+}
+
+fn check_identity_trusted(pin: Bytes, owner: String, trusted: bool) -> Option[Bytes] {
+    if !trusted {
         return None
     }
     let mut key = clone(b"hirsel.check.revision.v4")
@@ -1528,6 +1534,8 @@ type SharedProofs {
     stats: compile_stats.CheckStats,
     // What the request did before its next check began.
     sections: compile_stats.Sections,
+    // Sub-stage timings inside `artifact_hit` not already recorded as `sections`.
+    hit_stages: compile_stats.ArtifactHitStages,
     // Why a check was not saved, for the user.
     notes: String,
     // The saved history that a check left open, unless a resident checker keeps it.
@@ -1551,6 +1559,7 @@ fn no_shared_proofs(observe: bool, started: u64) -> SharedProofs {
         phases: [],
         stats: compile_stats.no_check_stats(),
         sections: compile_stats.sections_from(observe, started),
+        hit_stages: compile_stats.fresh_artifact_hit_stages(observe),
         notes: "",
         history: None,
     )
@@ -1859,9 +1868,18 @@ fn restored_check(
     started: u64,
     mut sections: compile_stats.Sections,
 ) -> Option[PackageOutcome] waits {
+    let mut hit_stages = compile_stats.fresh_artifact_hit_stages(sections.enabled)
+    let mut at = if hit_stages.active {
+        native.clock_ns()
+    } else {
+        0
+    }
     let store = member_store(cache, None)?
     if !owned_store(store) {
         return None
+    }
+    if hit_stages.active {
+        native.lap(mut at, mut hit_stages.grants_key_ns)
     }
     let mut advice: List[diagnostic.Diagnostic] = []
     let held = if let DefaultStore(..) = view cache {
@@ -1875,6 +1893,9 @@ fn restored_check(
     let Some(saved) = view held else {
         return None
     }
+    if hit_stages.active {
+        at = native.clock_ns()
+    }
     if let Error(why) = store_source(cache, source) {
         return Some(Failed(65, take why))
     }
@@ -1884,8 +1905,17 @@ fn restored_check(
     counts.source_bytes = saved.source_bytes
     counts.checked_definitions = saved.definitions
     counts.bodies_reused = Some(saved.bodies)
+    if hit_stages.active {
+        native.lap(mut at, mut hit_stages.artifact_verify_ns)
+    }
     let observed = sections.enabled
-    finish_restored(mut counts, replace(mut sections, compile_stats.sections(false)), started, None)
+    finish_restored(
+        mut counts,
+        replace(mut sections, compile_stats.sections(false)),
+        started,
+        None,
+        hit_stages,
+    )
     if observed {
         let mut checks: List[compile_stats.CheckRow] = []
         for (name, bodies, digest) in saved.checks {
@@ -1981,10 +2011,11 @@ fn revision_key(
     member: String,
     input: check.MemberInput,
     shell: ShellInput,
+    shell_digest: Bytes,
 ) -> Option[(Bytes, Bytes)] {
     let scope = standalone.sha256_bytes(b"hirsel.build.revision.v5")
     let mut key = clone(scope)
-    list.append(mut key, build_pins(pin, plan, shell))
+    list.append(mut key, build_pins(pin, plan, shell, shell_digest))
     let codec: std.codec.Codec[(String, List[String], String)] = std.codec.of()
     if let Error(
         _,
@@ -1999,12 +2030,17 @@ fn revision_key(
 }
 
 // Every input besides the source that a build's native members depend on.
-fn build_pins(pin: Bytes, plan: compiler_flags_core.NativePlan, shell: ShellInput) -> Bytes {
+fn build_pins(
+    pin: Bytes,
+    plan: compiler_flags_core.NativePlan,
+    shell: ShellInput,
+    shell_digest: Bytes,
+) -> Bytes {
     let mut pins = clone(pin)
     list.append(mut pins, launcher_shell_pin())
     list.append(mut pins, standard_pin())
     list.append(mut pins, shell.descriptor)
-    list.append(mut pins, standalone.sha256_bytes(shell.bytes))
+    list.append(mut pins, shell_digest)
     list.append(mut pins, string.as_bytes(compiler_flags_core.code_identity(plan)))
     take pins
 }
@@ -2040,6 +2076,7 @@ fn remote_program(
     cache: WatchCheckCache,
     plan: compiler_flags_core.NativePlan,
     shell: ShellInput,
+    shell_digest: Bytes,
     input: check.MemberInput,
     content: self_host.Content,
 ) -> Option[(self_host.Depot, depot_cache.Program)] {
@@ -2055,7 +2092,7 @@ fn remote_program(
     if !list.is_empty(input.foreign) {
         return None
     }
-    let pins = build_pins(prepared_run.writer_identity(), plan, shell)
+    let pins = build_pins(prepared_run.writer_identity(), plan, shell, shell_digest)
     let mut name = clone(string.as_bytes(input.packages[int.widen(input.selected)].id))
     for part in input.module {
         list.push(mut name, 0u8)

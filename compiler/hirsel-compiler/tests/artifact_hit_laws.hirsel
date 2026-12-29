@@ -1,0 +1,322 @@
+// $wholehog laws for `artifact_hit` sub-stage telemetry attribution and cache-hit
+// key/chunk invalidation safety.
+
+fn ah_find(
+    rows: List[compile_stats.StageRow],
+    name: String,
+    parent: Option[String],
+) -> Option[compile_stats.StageRow] {
+    for r in rows {
+        if r.name == name && r.within == parent {
+            return Some(clone(r))
+        }
+    }
+    None
+}
+
+fn ah_sum_children(rows: List[compile_stats.StageRow], parent: String) -> u64 {
+    let mut sum = 0u64
+    let want = Some(clone(parent))
+    for r in rows {
+        if r.within == want {
+            if let Some(ns) = r.elapsed_ns {
+                sum += ns
+            }
+        }
+    }
+    sum
+}
+
+fn ah_reported_key_frame(
+    writer: Bytes,
+    inputs: Bytes,
+    identity: Bytes,
+    capture_digest: Bytes,
+) -> Bytes {
+    let mut framed = clone(b"hirsel.reported_build.v1\0")
+    list.append(mut framed, writer)
+    list.append(mut framed, inputs)
+    list.append(mut framed, identity)
+    list.append(mut framed, capture_digest)
+    standalone.sha256_bytes(framed)
+}
+
+@test
+fn artifact_hit_substages_attribute_reported_hit_and_collapse_unaccounted() {
+    let mut stats = compile_stats.check_stats(true)
+    list.push(
+        mut stats.sections.done,
+        compile_stats.Section(
+            name: "source_scan_hash",
+            from: 1000,
+            to: 9000,
+            byte_count: 8058082,
+            count: 450,
+        ),
+    )
+    let mut hit = compile_stats.fresh_artifact_hit_stages(true)
+    hit.grants_key_ns = 250
+    hit.reported_head_ns = 30
+    hit.reported_parts_read_ns = 3200
+    hit.reported_parts_read_count = 34
+    hit.reported_parts_read_bytes = 25738621
+    hit.reported_parts_decode_ns = 5800
+    hit.reported_parts_decode_bytes = 23833489
+    hit.reported_debug_sidecar_ns = 19500
+    hit.reported_debug_sidecar_bytes = 171783600
+    hit.reported_tables_decode_ns = 7200
+    hit.reported_tables_decode_bytes = 11607105
+    hit.artifact_verify_ns = 20
+    compile_stats.attach_artifact_hit_stages(mut stats, hit)
+
+    // Total phase is 45,000 ns; attributed sub-stages sum to 44,000 ns -> 1,000 ns unaccounted (2.2%).
+    let rows = compile_stats.stage_rows(1000, [("artifact_hit", 45000)], stats, [])
+    let parent = Some("artifact_hit")
+
+    let head = option.unwrap(ah_find(rows, "reported_head", clone(parent)))
+    assert(head.elapsed_ns == Some(30) && head.self_ns == Some(30))
+
+    let parts_read = option.unwrap(ah_find(rows, "reported_parts_read", clone(parent)))
+    assert(parts_read.elapsed_ns == Some(3200))
+    assert(parts_read.count == Some(34))
+    assert(parts_read.byte_count == Some(25738621))
+
+    let parts_decode = option.unwrap(ah_find(rows, "reported_parts_decode", clone(parent)))
+    assert(parts_decode.elapsed_ns == Some(5800))
+    assert(parts_decode.byte_count == Some(23833489))
+
+    let sidecar = option.unwrap(ah_find(rows, "reported_debug_sidecar", clone(parent)))
+    assert(sidecar.elapsed_ns == Some(19500))
+    assert(sidecar.byte_count == Some(171783600))
+
+    let tables = option.unwrap(ah_find(rows, "reported_tables_decode", clone(parent)))
+    assert(tables.elapsed_ns == Some(7200))
+    assert(tables.byte_count == Some(11607105))
+
+    let grants = option.unwrap(ah_find(rows, "grants_key_setup", clone(parent)))
+    assert(grants.elapsed_ns == Some(250))
+
+    let verify = option.unwrap(ah_find(rows, "artifact_verify", clone(parent)))
+    assert(verify.elapsed_ns == Some(20))
+
+    // Unused sub-stages emit no zero-duration noise rows.
+    assert(ah_find(rows, "flight_wait", clone(parent)) == None)
+    assert(ah_find(rows, "remote_artifact_lookup", clone(parent)) == None)
+    assert(ah_find(rows, "reported_remarks_read", clone(parent)) == None)
+
+    let rest = option.unwrap(ah_find(rows, compile_stats.UNACCOUNTED, clone(parent)))
+    assert(rest.elapsed_ns == Some(1000) && rest.self_ns == Some(1000))
+
+    // Every child under `artifact_hit` plus `unaccounted` adds up to the parent phase.
+    assert(ah_sum_children(rows, "artifact_hit") == 45000)
+
+    let top = option.unwrap(ah_find(rows, "artifact_hit", None))
+    assert(top.elapsed_ns == Some(45000) && top.self_ns == Some(1000))
+}
+
+@test
+fn artifact_hit_substages_inactive_and_zero_overhead_when_disabled() {
+    let mut off = compile_stats.check_stats(true)
+    let mut inactive = compile_stats.fresh_artifact_hit_stages(false)
+    inactive.grants_key_ns = 999
+    inactive.reported_debug_sidecar_ns = 5555
+    compile_stats.attach_artifact_hit_stages(mut off, inactive)
+    let rows = compile_stats.stage_rows(1000, [("artifact_hit", 10000)], off, [])
+    assert(ah_find(rows, "grants_key_setup", Some("artifact_hit")) == None)
+    assert(ah_find(rows, "reported_debug_sidecar", Some("artifact_hit")) == None)
+    assert(ah_find(rows, compile_stats.UNACCOUNTED, Some("artifact_hit")) == None)
+    let top_off = option.unwrap(ah_find(rows, "artifact_hit", None))
+    assert(top_off.elapsed_ns == Some(10000) && top_off.self_ns == Some(10000))
+
+    // When there is no `artifact_hit` phase (cache miss / cold build), no sub-stage rows appear.
+    let mut miss = compile_stats.check_stats(true)
+    let mut active = compile_stats.fresh_artifact_hit_stages(true)
+    active.grants_key_ns = 400
+    compile_stats.attach_artifact_hit_stages(mut miss, active)
+    let cold_rows = compile_stats.stage_rows(1000, [("parse", 500), ("check", 1500)], miss, [])
+    assert(ah_find(cold_rows, "grants_key_setup", Some("artifact_hit")) == None)
+}
+
+@test
+fn artifact_hit_substages_survive_stats_join_and_plain_hit_layout() {
+    let mut dst = compile_stats.check_stats(true)
+    let mut src = compile_stats.check_stats(true)
+    list.push(
+        mut src.sections.done,
+        compile_stats.Section(
+            name: "source_scan_hash",
+            from: 1000,
+            to: 9000,
+            byte_count: 8058082,
+            count: 450,
+        ),
+    )
+    list.push(
+        mut src.sections.done,
+        compile_stats.Section(
+            name: "image_read",
+            from: 9500,
+            to: 14000,
+            byte_count: 12226384,
+            count: 1,
+        ),
+    )
+    let mut hit = compile_stats.fresh_artifact_hit_stages(true)
+    hit.grants_key_ns = 180
+    hit.flight_wait_ns = 20
+    hit.remote_lookup_ns = 50
+    hit.artifact_verify_ns = 10
+    hit.reported_remarks_read_ns = 40
+    hit.reported_remarks_read_count = 2
+    hit.reported_remarks_read_bytes = 4096
+    compile_stats.attach_artifact_hit_stages(mut src, hit)
+
+    compile_stats.join(mut dst, take src, "program")
+    let rows = compile_stats.stage_rows(1000, [("artifact_hit", 13000)], dst, [])
+    let parent = Some("artifact_hit")
+    assert(option.unwrap(ah_find(rows, "grants_key_setup", clone(parent))).elapsed_ns == Some(180))
+    assert(option.unwrap(ah_find(rows, "flight_wait", clone(parent))).elapsed_ns == Some(20))
+    assert(
+        option.unwrap(ah_find(rows, "remote_artifact_lookup", clone(parent))).elapsed_ns
+            == Some(50),
+    )
+    assert(option.unwrap(ah_find(rows, "artifact_verify", clone(parent))).elapsed_ns == Some(10))
+    let rem = option.unwrap(ah_find(rows, "reported_remarks_read", clone(parent)))
+    assert(rem.elapsed_ns == Some(40) && rem.count == Some(2) && rem.byte_count == Some(4096))
+    let rest = option.unwrap(ah_find(rows, compile_stats.UNACCOUNTED, clone(parent)))
+    assert(rest.elapsed_ns == Some(200))
+    assert(ah_sum_children(rows, "artifact_hit") == 13000)
+
+    // Saturation: if sub-stage clocks slightly exceed parent phase elapsed, unaccounted clamps to 0.
+    let mut sat = compile_stats.check_stats(true)
+    let mut over = compile_stats.fresh_artifact_hit_stages(true)
+    over.grants_key_ns = 700
+    over.artifact_verify_ns = 600
+    compile_stats.attach_artifact_hit_stages(mut sat, over)
+    let sat_rows = compile_stats.stage_rows(1000, [("artifact_hit", 1000)], sat, [])
+    let sat_rest = option.unwrap(ah_find(sat_rows, compile_stats.UNACCOUNTED, Some("artifact_hit")))
+    assert(sat_rest.elapsed_ns == Some(0) && sat_rest.self_ns == Some(0))
+    assert(option.unwrap(ah_find(sat_rows, "artifact_hit", None)).self_ns == Some(0))
+}
+
+@test
+fn artifact_hit_reported_key_and_chunk_invalidation_safety() {
+    let writer = standalone.sha256_bytes(b"writer-pin-v1")
+    let inputs = standalone.sha256_bytes(b"plan+grants+limits+reports")
+    let identity = standalone.sha256_bytes(b"runtime+target+entry")
+    let capture = clone(b"fn main() -> u64 { return 42 }")
+
+    // Reusing a pre-computed capture digest produces the exact same reported key.
+    let precomputed = standalone.sha256_bytes(capture)
+    let k_direct = ah_reported_key_frame(writer, inputs, identity, standalone.sha256_bytes(capture))
+    let k_reused = ah_reported_key_frame(writer, inputs, identity, precomputed)
+    assert(k_direct == k_reused)
+
+    // Any stale/modified source, grants/plan input, runtime identity, or writer MUST miss (distinct key).
+    let modified_capture = clone(b"fn main() -> u64 { return 43 }")
+    let k_src_changed = ah_reported_key_frame(
+        writer,
+        inputs,
+        identity,
+        standalone.sha256_bytes(modified_capture),
+    )
+    assert(k_src_changed != k_reused)
+
+    let k_inputs_changed = ah_reported_key_frame(
+        writer,
+        standalone.sha256_bytes(b"plan+grants+limits+reports+extra-grant"),
+        identity,
+        precomputed,
+    )
+    assert(k_inputs_changed != k_reused)
+
+    let k_identity_changed = ah_reported_key_frame(
+        writer,
+        inputs,
+        standalone.sha256_bytes(b"runtime-v2+target+entry"),
+        precomputed,
+    )
+    assert(k_identity_changed != k_reused)
+
+    let k_writer_changed = ah_reported_key_frame(
+        standalone.sha256_bytes(b"writer-pin-v2"),
+        inputs,
+        identity,
+        precomputed,
+    )
+    assert(k_writer_changed != k_reused)
+
+    // Chunked zstd compression + SHA-256 content-digest check round-trips byte-identically
+    // and rejects any 1-byte tamper of a chunk.
+    let mut payload: Bytes = list.with_capacity(4096)
+    for i in 0u64 .. 4096 {
+        list.push(mut payload, int.narrow::[u64, u8]((i * 31 + 17) & 255))
+    }
+    let piece = 1024u64
+    let mut chunks: List[(u64, Bytes, Bytes)] = []
+    let mut pos = 0u64
+    while pos < list.len(payload) {
+        let end = order.min(list.len(payload), pos + piece)
+        let slice = list.slice(payload, pos, end)
+        let mut comp: Bytes = []
+        std.zstd.encode(mut comp, slice, option.unwrap(std.zstd.checked_level(1u8)))
+        let digest = standalone.sha256_bytes(comp)
+        list.push(mut chunks, (end - pos, take digest, take comp))
+        pos = end
+    }
+    let mut rebuilt: Bytes = list.with_capacity(list.len(payload))
+    for (orig_len, digest, comp) in view chunks {
+        assert(standalone.sha256_bytes(comp) == digest)
+        let mut raw: Bytes = list.with_capacity(orig_len)
+        assert(result.is_ok(std.zstd.decode(mut raw, comp, orig_len, 16777216)))
+        assert(list.len(raw) == orig_len)
+        list.append(mut rebuilt, raw)
+    }
+    assert(rebuilt == payload)
+
+    // Flipping 1 byte in a stored chunk invalidates its content digest (must miss/fallback).
+    let mut tampered = clone(chunks[0].2)
+    tampered[0] = tampered[0] ^ 1u8
+    assert(standalone.sha256_bytes(tampered) != chunks[0].1)
+
+    // Striped parallel-hash root binds (scope, key, payload_len, stripe_count, all stripe bytes):
+    // round-tripping preserves the exact root, while any 1-bit payload flip or key/scope change mismatches.
+    let scope_a = standalone.sha256_bytes(b"hirsel.reported_blob.v2/debug")
+    let scope_b = standalone.sha256_bytes(b"hirsel.reported_blob.v2/image")
+    let key_a = standalone.sha256_bytes(b"reported-key-a")
+    let key_b = standalone.sha256_bytes(b"reported-key-b")
+    let stripes = 8u64
+    let r_a = ah_striped_root(scope_a, key_a, payload, stripes)
+    assert(r_a == ah_striped_root(scope_a, key_a, payload, stripes))
+    assert(r_a != ah_striped_root(scope_b, key_a, payload, stripes))
+    assert(r_a != ah_striped_root(scope_a, key_b, payload, stripes))
+    assert(r_a != ah_striped_root(scope_a, key_a, payload, 4u64))
+    let mut flipped = clone(payload)
+    flipped[2049] = flipped[2049] ^ 1u8
+    assert(r_a != ah_striped_root(scope_a, key_a, flipped, stripes))
+}
+
+fn ah_striped_root(scope: Bytes, key: Bytes, data: Bytes, stripes: u64) -> Bytes {
+    let payload_len = list.len(data)
+    let mut sha = std.sha256.start()
+    let dom = b"hirsel.striped_blob.root.v1\0"
+    std.sha256.add(mut sha, dom, 0, list.len(dom))
+    std.sha256.add(mut sha, scope, 0, 32)
+    std.sha256.add(mut sha, key, 0, 32)
+    let mut meta: Bytes = list.with_capacity(16)
+    list.put_word_le(mut meta, payload_len)
+    list.put_word_le(mut meta, stripes)
+    std.sha256.add(mut sha, meta, 0, 16)
+    for i in 0u64 .. stripes {
+        let start = i * payload_len / stripes
+        let end = (i + 1) * payload_len / stripes
+        let h = standalone.sha256_bytes(list.slice(data, start, end))
+        std.sha256.add(mut sha, h, 0, 32)
+    }
+    let out = std.sha256.finish(sha)
+    let mut digest: Bytes = list.with_capacity(32)
+    for i in 0u64 .. 32 {
+        list.push(mut digest, out[i])
+    }
+    take digest
+}
