@@ -42,8 +42,15 @@ fn drop_name(mut set: List[u64], x: u64) {
 // Add the names live into block `s`, except its parameters.
 fn add_entry(b: ir.Body, live: liveness.Live, s: u64, mut set: List[u64]) {
     let params = b.blocks[s].params
+    let base = s * live.words
+    if params.len == 0 {
+        for w in 0u64 .. live.words {
+            set[w] = set[w] | live.entry[base + w]
+        }
+        return
+    }
     for w in 0u64 .. live.words {
-        let mut bits = live.entry[s * live.words + w]
+        let mut bits = live.entry[base + w]
         for p in 0u64 .. int.widen(params.len) {
             let x = ir.value_name(ir.param(b, s, p))
             if x / 64 == w {
@@ -129,6 +136,15 @@ fn count_shifts(b: ir.Body, live: liveness.Live, consts: Consts, weight: List[u6
     }
 }
 
+fn has_shift_op(b: ir.Body) -> bool {
+    for inst in view b.insts {
+        if let ir.Binary(op: op, ..) = inst && (op == ir.Shl || op == ir.Shr) {
+            return true
+        }
+    }
+    false
+}
+
 // The shifts by a variable count that must leave rcx as they find it, given where names
 // live. A failing count branches before rcx changes, so its failure edge keeps nothing.
 fn kept_counts(b: ir.Body, live: liveness.Live, locs: List[machine.Loc]) -> List[bool] {
@@ -142,17 +158,19 @@ fn kept_counts(b: ir.Body, live: liveness.Live, locs: List[machine.Loc]) -> List
             add_name(mut holders, x)
         }
     }
-    if list.is_empty(holders) {
+    if list.is_empty(holders) || !has_shift_op(b) {
         return take keeps
     }
     let consts = body_consts(b)
     let mut set: List[u64] = ir.empty_list()
-    ir.fill(mut set, live.words, 0)
     let mut uses: List[u64] = ir.empty_list()
     let mut defs: List[u64] = ir.empty_list()
     for t in 0u64 .. list.len(b.blocks) {
         let Some(first) = first_counted(b, consts, t) else {
             continue
+        }
+        if list.is_empty(set) {
+            ir.fill(mut set, live.words, 0)
         }
         live_out(b, live, t, mut uses, mut set)
         let mut k = ir.end(b.blocks[t].insts)
@@ -163,7 +181,10 @@ fn kept_counts(b: ir.Body, live: liveness.Live, locs: List[machine.Loc]) -> List
                 drop_name(mut set, result)
                 let mut held = false
                 for w in 0u64 .. live.words {
-                    held = held || set[w] & holders[w] != 0
+                    if set[w] & holders[w] != 0 {
+                        held = true
+                        break
+                    }
                 }
                 if held {
                     if list.is_empty(keeps) {
@@ -179,10 +200,10 @@ fn kept_counts(b: ir.Body, live: liveness.Live, locs: List[machine.Loc]) -> List
 }
 
 // The registers of `open` that calls keep and `x`, live across one, can share: other names
-// already pay for saving them. Arm saves two at once, so a name there always pays its half.
+// already pay for saving them.
 fn shared(m: Limits, x: u64, open: u64) -> u64 {
     let mut out = 0u64
-    if open != 0 && !is_arm(m.convention) && !list.is_empty(m.across) && m.across[x] {
+    if open != 0 && !list.is_empty(m.across) && m.across[x] {
         let mut free = open
         while free != 0 {
             let r: u8 = int.narrow(int.trailing_zeros(free))
@@ -200,11 +221,13 @@ fn bit_of(r: u8) -> u64 {
 }
 
 // What a register that calls keep costs a name that can share those in `free`.
+// An already-open preserved register costs nothing to reuse; opening a new one
+// costs one save/restore pair (amortized across two paired registers on ARM64).
 fn save_price(m: Limits, free: u64) -> u64 {
-    if is_arm(m.convention) {
-        m.entered
-    } else if free != 0 {
+    if free != 0 {
         0
+    } else if is_arm(m.convention) {
+        m.entered
     } else {
         2 * m.entered
     }
@@ -243,17 +266,25 @@ fn shift_counts(m: Limits, x: u64, near: u64) -> u64 {
 }
 
 // Whether `x` moves from its first choice `had` to `r`. A preserved register costs a save
-// and a restore, no less than one shift outside loops does.
+// and a restore, no less than one shift at entry weight does. If `x` is call-displaced in
+// rcx and also crosses variable shifts, another non-rcx register is strictly better even
+// when no preserved register is available.
 fn yields(m: Limits, x: u64, had: u8, r: u8, price: u64) -> bool {
     if displaced(m, x, had, price) {
         return !shuns(m, x, r, price)
+            || !is_arm(m.convention)
+                && had == machine.RCX
+                && r != machine.RCX
+                && !list.is_empty(m.crosses)
+                && m.crosses[x] != 0
     }
-    shuns(m, x, had, price) && (!machine.preserved(r) && r != machine.R14 || m.crosses[x] > ONCE)
+    shuns(m, x, had, price)
+        && (!machine.preserved(r) && r != machine.R14 || m.crosses[x] > m.entered)
 }
 
 // Whether the moves around the shifts `x` lives across outweigh a frame word for it.
 fn outweighed(m: Limits, x: u64) -> bool {
-    !list.is_empty(m.crosses) && m.crosses[x] != 0 && m.crosses[x] >= worth_of(m, x)
+    !list.is_empty(m.crosses) && m.crosses[x] != 0 && m.crosses[x] > worth_of(m, x)
 }
 
 // Shifts the word in `dst` by the value `count`: a count that is negative or at least the
