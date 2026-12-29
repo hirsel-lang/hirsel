@@ -50,7 +50,7 @@ extern Outcome hirsel_core_provide_clock(Word, Word, Word, Word);
 extern Outcome hirsel_core_clock_idle(Word, Word, Word);
 extern Outcome hirsel_core_clock_advance_to(Word, Word, Word, Word);
 
-enum { LIMITS = 1, CHECK, LIBRARY, ARCHIVE, EVALUATE, COMPILE, ADMIT = 8 };
+enum { LIMITS = 1, CHECK, LIBRARY, ARCHIVE, EVALUATE, COMPILE, COMPUTE, ADMIT };
 enum { INPUT = 3, CPU, WALL, MEMORY, OUTPUT, BUSY, UNAVAILABLE, INTERNAL };
 enum { RAW, TOTAL, PACKAGES, HISTORY, CPU_SECONDS, MEMORY_BYTES, WALL_MS, OUTPUT_BYTES, DIAGNOSTICS, WORKERS, QUEUE };
 static const Word base[13] = {
@@ -360,6 +360,11 @@ static void module_store(Word ctx) {
     pass(worker);
     reply(ctx, call, 0, p, 96);
     reply(ctx, follow, 0, p, 96);
+    reply(ctx, submit(ctx, COMPILE, g), 0, p, 96);
+    call = submit(ctx, COMPUTE, g);
+    pass(arrive(&next));
+    answered_by(ctx, call, g, next);
+    answered_by(ctx, submit(ctx, COMPUTE, g), g, next);
     reply(ctx, submit(ctx, COMPILE, g), 0, p, 96);
     fresh(ctx, g);
     for (int i = 0; i <= 32; i += 32) {

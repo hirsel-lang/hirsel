@@ -414,12 +414,11 @@ does not require a matching prior lock.
 
 ### Guest source
 
-A program runs guest source through one of two operations. Each has one engine and
-one contract, and the caller names no engine. `std.guest.evaluate` returns the value of
-one call of a guest export. The worker interprets the call. It needs no `Loader` and
-stores nothing. `compiler.compile_module` returns a reference to native code that the
-program admits, loads and calls as `Code[F]` (PACK-6). No evaluation is promoted to
-native code, and no compiled call falls back to interpretation.
+A program has three operations for guest source. `std.guest.evaluate` returns the
+value of one call that the worker interprets. `compiler.compile_module` returns a
+reference to native code that the program admits, loads and calls as `Code[F]`
+(PACK-6). `compiler.compile_compute` returns a freestanding WebAssembly module.
+Only the native call needs a `Loader`. No operation falls back to another.
 
 ```hirsel core
 pub opaque resource type Closure
@@ -441,6 +440,8 @@ pub type EvaluateError = Diagnostics(Report) | Compute(OutOfTime) | Memory(u64) 
 pub fn closure(c: Compiler, archive: Bytes) -> Result[Closure, CompileError] waits
 pub fn evaluate[F](k: Closure, guest: Guest, abi: compiler.ExportAbi[F], input: Bytes, step_limit: u64, byte_limit: u64) -> Result[Bytes, EvaluateError] waits
 pub fn compile_module[F](k: Closure, guest: Guest, abi: compiler.ExportAbi[F]) -> Result[compiler.ExportRef[F], CompileError] waits
+pub type ComputeModule { wasm: Bytes, digest: Inline[u8, 32], interface: Inline[u8, 32] }
+pub fn compile_compute[F](k: Closure, guest: Guest, abi: ExportAbi[F]) -> Result[ComputeModule, CompileError] waits
 ```
 
 These declarations belong to the `compiler` module beside `ExportAbi`, `ExportRef`,
@@ -536,7 +537,7 @@ encoded rows exceed
 [`host.registry.check.diagnostics_bytes`](../operator-settings.md#host-registry-check-diagnostics-bytes),
 the report keeps the longest prefix of rows that fits and `dropped` counts the
 rest. A report with rejections always has at least one row or a positive
-`dropped`. Neither guest operation returns `Rejected`.
+`dropped`. No guest operation returns `Rejected`.
 
 **`evaluate`.** The request is the pinned signature, the guest, the canonical
 encoding of `input` and the two limits. `I` and `O` are `codec` data and the
@@ -610,6 +611,11 @@ bytes to the designated pool, and loads the entry under PACK-14 with the caller'
 the pool receives any bytes. Guest allocations and traversal in a compiled call
 take their ordinary byte and step charges, and the caller bounds them with
 `bound bytes`, `isolate` and `bound steps` (`code.run_step`).
+
+**`compile_compute`.** The worker checks the same guest and pins its export to
+a non-waiting function over codec data. It builds a freestanding compute module
+with one call entry, checks compute admission and returns the Wasm bytes, their
+SHA-256 digest and the digest of the compute interface. The caller needs no Loader.
 
 **Request cache.** A designation keeps one cache of guest replies. The key is the
 digest of the whole request under the designation's toolchain identity, target and
@@ -685,7 +691,7 @@ from the one that evaluates and compiles. It reads no package image and holds no
 
 **Hosts.**
 
-| host | `evaluate` | `compile_module` and `Code[F]` |
+| host | `evaluate` | `compile_module`, `compile_compute` and `Code[F]` |
 |---|---|---|
 | Linux x86-64 and aarch64 | yes | yes |
 | macOS | yes | `Refused(Unsupported(reason))` |
