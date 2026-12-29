@@ -701,11 +701,12 @@ predictable and only affect calls made with that handle.
 `mlkem.encapsulate` appends a 1,088-byte ciphertext on success. Its result and
 the result of `mlkem.decapsulate` are KDF-only Secret designations. A ciphertext
 of the wrong length returns `Invalid`. For a ciphertext of the correct length,
-decapsulation uses FIPS 203 implicit rejection. The cached matrix is public.
+decapsulation uses FIPS 203 implicit rejection.
 Each secret returned is admitted from the caller's current limit as
 [`secret.seal`](tls.md#tls-5-secrets) admits one, `round_up_8(len + 32)`: 2,432
 bytes for the 2,400-byte decapsulation key and 64 for a shared secret. A refusal
 returns `Capacity(c)` with that charge and the available space, and appends nothing.
 The decapsulation key, seed buffer and arithmetic workspace occupy private
-allocations erased on release. The freestanding Wasm32 core accepts deterministic
-vector inputs and has no production Random provider.
+allocations erased on release. Native targets perform `mlkem` through host I/O
+(`runtime/hirsel-rt-tls/pq/mlkem.hirsel`); freestanding targets without host I/O
+(including Wasm32) refuse `mlkem` calls at compile time.
