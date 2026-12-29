@@ -2,6 +2,9 @@
 
 type RunEnd {
     answer: closed.ConstantAnswer,
+    // The static leaves of `answer`, collected once when the run ends.
+    leaves: List[types.StaticLeaf],
+    leaves_valid: bool,
     // Where the run stopped and what led there, innermost first.
     trail: List[(SiteRole, source.lex.Span)],
     // The expression of the first of `trail`, or NONE.
@@ -37,10 +40,9 @@ type ConstantPlan {
     named: Map[u32, List[u32]],
     // The constants each constant's run can read.
     needs: Map[u32, List[u32]],
-    // What a run sees of the program: the entry follows its functions, and `const_words` holds the
-    // words of each finished constant that is the same on every target.
     view: Checked,
-    image: closed.ConstantImage,
+    image: Option[closed.ConstantImage],
+    loan: WordLoan,
     // Runs a reader asked for ahead of their constant's turn, and those kept for one budget or target.
     done: Map[(u32, u64, Comptime), RunEnd],
     // Per constant, its runs in the earlier build, or none when there are none to take.
@@ -100,39 +102,10 @@ fn constant_plan(
         }
     }
     let mut v = unset_checked()
-    instance_args(c, mut v)
-    for s in c.signatures {
-        ir.push(mut v.signatures, ir.dup(s))
-    }
-    ir.push(
-        mut v.signatures,
-        Signature(params: ir.empty_list(), modes: ir.empty_list(), result: types.UNIT),
-    )
-    for s in c.item.lifted_sigs {
-        ir.push(mut v.signatures, ir.dup(s))
-    }
-    v.local_base = ir.dup(local_base)
+    v.local_base = list.with_capacity(list.len(local_base) + 1)
+    ir.extend(mut v.local_base, local_base)
     ir.push(mut v.local_base, 0)
     v.prelude_resource = c.item.prelude_resource
-    for words in c.const_words {
-        ir.push(mut v.const_words, ir.dup(words))
-    }
-    while list.len(v.const_words) < list.len(m.constants) {
-        ir.push(mut v.const_words, ir.empty_list())
-    }
-    for k in 0u64 .. list.len(m.constants) {
-        if targeted[k] != 0 {
-            v.const_words[k] = ir.empty_list()
-        }
-    }
-    let mut paths: List[String] = ir.empty_list()
-    for u in m.units {
-        let mut path = ir.dup(m.packages[int.widen(u.package)].id)
-        for part in u.module {
-            path = ir.cat3(path, "/", part)
-        }
-        ir.push(mut paths, take path)
-    }
     ConstantPlan(
         targets: take targets,
         bound: bound,
@@ -144,7 +117,8 @@ fn constant_plan(
         named: map.new(),
         needs: map.new(),
         view: take v,
-        image: closed.constant_image(m, take paths),
+        image: None,
+        loan: WordLoan(keys: [], words: [], base: 0, count: 0, tail: [], added: 0),
         done: map.new(),
         kept: ir.empty_list(),
         kept_buffers: ir.empty_list(),
@@ -232,10 +206,21 @@ fn run_key(plan: ConstantPlan, k: u32, at: u64, b: Comptime) -> (u32, u64, Compt
     (k, representative(plan, plan.targeted[int.widen(k)], at), b)
 }
 
+fn placed_run(c: Ctx, plan: ConstantPlan, i: u64) -> bool {
+    plan.targeted[i] == 0 && i < list.len(c.const_words) && !list.is_empty(c.const_words[i])
+}
+
 // Whether the run of constant `k` that a reader within `b` needs has ended.
-fn run_ready(m: source.syntax.Module, plan: ConstantPlan, k: u32, at: u64, b: Comptime) -> bool {
+fn run_ready(
+    m: source.syntax.Module,
+    c: Ctx,
+    plan: ConstantPlan,
+    k: u32,
+    at: u64,
+    b: Comptime,
+) -> bool {
     let i: u64 = int.widen(k)
-    !list.is_empty(plan.view.const_words[i]) && plan.budgets[constant_package(m, i)] == b
+    placed_run(c, plan, i) && plan.budgets[constant_package(m, i)] == b
         || map.contains(plan.done, run_key(plan, k, at, b))
 }
 
@@ -270,7 +255,7 @@ fn end_runs(
         let k = work[list.len(work) - 1]
         let i: u64 = int.widen(k)
         if k != asked && (!runs_first(m, c, i) || c.const_state[i] == REFUSED)
-            || run_ready(m, plan, k, at, b) {
+            || run_ready(m, c, plan, k, at, b) {
             let _ = ir.pop(mut work)
             continue
         }
@@ -283,7 +268,9 @@ fn end_runs(
         let depth = list.len(work)
         for n in own {
             let j: u64 = int.widen(n)
-            if !runs_first(m, c, j) || c.const_state[j] == REFUSED || run_ready(m, plan, n, at, b) {
+            if !runs_first(m, c, j)
+                || c.const_state[j] == REFUSED
+                || run_ready(m, c, plan, n, at, b) {
                 continue
             }
             if option.is_none(found) || !untouched(m, c, mut plan, n, b) {
@@ -401,7 +388,7 @@ fn same_reads(
             continue
         }
         let same = if let Some(end) = map.get(plan.done, run_key(plan, n, at, b)) {
-            same_answer(m, c, plan, j, at, end.answer)
+            same_answer(plan, j, at, end)
         } else {
             plan.same[j]
         }
@@ -412,16 +399,10 @@ fn same_reads(
     true
 }
 
-// Whether `answer` is the value that constant `k` had in the earlier build for `targets[at]`.
-fn same_answer(
-    m: source.syntax.Module,
-    c: Ctx,
-    plan: ConstantPlan,
-    k: u64,
-    at: u64,
-    answer: closed.ConstantAnswer,
-) -> bool {
-    let Value(words: words, buffers: buffers) = view answer else {
+// Whether the run gave the value that constant `k` had in the earlier build for `targets[at]`.
+fn same_answer(plan: ConstantPlan, k: u64, at: u64, end: RunEnd) -> bool {
+    let leaves = view end.leaves
+    let Value(words: words, buffers: buffers) = view end.answer else {
         return false
     }
     if k >= list.len(plan.kept) || plan.kept[k].reads != plan.targeted[k] {
@@ -432,8 +413,6 @@ fn same_answer(
         if run.at != first {
             continue
         }
-        let mut leaves: List[types.StaticLeaf] = ir.empty_list()
-        let _ = types.stored_leaves(m, c.tys, c.field_ty, c.const_ty[k], words, mut leaves)
         if list.len(words) != list.len(run.words) || list.len(leaves) != list.len(run.leaves) {
             return false
         }
@@ -465,6 +444,8 @@ fn kept_end(plan: ConstantPlan, k: u64, r: u64) -> RunEnd {
     }
     RunEnd(
         answer: Value(words: take words, buffers: take buffers),
+        leaves: ir.dup(run.leaves),
+        leaves_valid: true,
         trail: ir.empty_list(),
         site: NONE,
         behind: ir.empty_list(),
@@ -511,12 +492,20 @@ type RunBook {
     on: bool,
     count: u64,
     places: Map[Digest, u64],
+    known: Map[Bytes, u64],
     buffers: Bytes,
     rows: Bytes,
 }
 
 fn no_book() -> RunBook {
-    RunBook(on: false, count: 0, places: map.new(), buffers: ir.empty_list(), rows: ir.empty_list())
+    RunBook(
+        on: false,
+        count: 0,
+        places: map.new(),
+        known: map.new(),
+        buffers: ir.empty_list(),
+        rows: ir.empty_list(),
+    )
 }
 
 // Write the accepted `runs` of constant `k`, and what they show of the earlier build's.
@@ -530,7 +519,7 @@ fn keep_runs(
     if k < list.len(plan.same) {
         let mut same = true
         for r in runs {
-            same = same && same_answer(m, c, plan, k, r.at, r.end.answer)
+            same = same && same_answer(plan, k, r.at, r.end)
         }
         plan.same[k] = same
     }
@@ -585,25 +574,35 @@ fn book_runs(
             put_var(mut book.rows, 0)
             continue
         }
-        let mut packed = ir.dup(words)
-        let mut leaves: List[types.StaticLeaf] = ir.empty_list()
-        let _ = types.stored_leaves(m, c.tys, c.field_ty, c.const_ty[k], words, mut leaves)
-        for leaf in leaves {
-            let data = view buffers[words[leaf.leaf]]
-            let key = digest_bytes(data)
-            let next = map.len(book.places)
-            let place = option.unwrap_or(ir.map_get(book.places, key), next)
-            if place == next {
-                ir.map_insert(mut book.places, key, next)
-                par_put_bytes(mut book.buffers, data)
+        let leaves = view r.end.leaves
+        put_var(mut book.rows, list.len(words))
+        let mut next = 0u64
+        for i in 0u64 .. list.len(words) {
+            let word = if next < list.len(leaves) && leaves[next].leaf == i {
+                let place = book_buffer(mut book, buffers[words[i]])
+                next += 1
+                place
+            } else {
+                words[i]
             }
-            packed[leaf.leaf] = place
-        }
-        put_var(mut book.rows, list.len(packed))
-        for word in packed {
             put_var(mut book.rows, word)
         }
     }
+}
+
+fn book_buffer(mut book: RunBook, data: Bytes) -> u64 {
+    if let Some(place) = map.get(book.known, data) {
+        return place
+    }
+    let key = digest_bytes(data)
+    let next = map.len(book.places)
+    let place = option.unwrap_or(ir.map_get(book.places, key), next)
+    if place == next {
+        ir.map_insert(mut book.places, key, next)
+        par_put_bytes(mut book.buffers, data)
+    }
+    ir.map_insert(mut book.known, ir.dup(data), place)
+    place
 }
 
 // The runs in `book` of a program with `n` constants.
@@ -637,6 +636,18 @@ fn constant_entry(m: source.syntax.Module, c: Ctx, k: u64) -> RunEntry {
     RunEntry(name: def.name, unit: def.unit, value: def.value, ty: c.const_ty[k], base: 0)
 }
 
+fn constant_image(m: source.syntax.Module) -> closed.ConstantImage {
+    let mut paths: List[String] = list.with_capacity(list.len(m.units))
+    for u in m.units {
+        let mut path = ir.dup(m.packages[int.widen(u.package)].id)
+        for part in u.module {
+            ir.put_text2(mut path, "/", part)
+        }
+        ir.push(mut paths, take path)
+    }
+    closed.constant_image(m, take paths)
+}
+
 // Run `entry` for `targets[at]` within `b`, once each of `needs` that it can has ended.
 fn run_entry(
     mut m: source.syntax.Module,
@@ -647,11 +658,49 @@ fn run_entry(
     at: u64,
     b: Comptime,
 ) -> Result[RunEnd, Refusal] {
-    let uses = list.len(c.item.literals.uses)
+    let mut image = match replace(mut plan.image, None) {
+        Some(take image) => take image,
+        None => {
+            instance_args(c, mut plan.view)
+            plan.view.const_words = list.with_capacity(list.len(m.constants))
+            for _ in m.constants {
+                ir.push(mut plan.view.const_words, ir.empty_list())
+            }
+            constant_image(m)
+        }
+    }
+    let mut keys: List[(u32, u64, Comptime)] = []
+    let mut stopped: Map[u32, ()] = map.new()
+    for k in needs {
+        let i: u64 = int.widen(k)
+        if target_constant(m, m.constants[i]) || !runs_first(m, c, i) {
+            continue
+        }
+        if c.const_state[i] == REFUSED {
+            ir.map_insert(mut stopped, k, ())
+            continue
+        }
+        let key = run_key(plan, k, at, b)
+        if let Some(end) = map.get(plan.done, key) {
+            if let Value(..) = view end.answer {
+                if !placed_run(c, plan, i) {
+                    ir.push(mut keys, key)
+                }
+            } else {
+                ir.map_insert(mut stopped, k, ())
+            }
+        }
+    }
     let size = list.len(c.statics)
     let count = c.static_count
-    let mut lent: List[u64] = ir.empty_list()
-    let mut stopped: Map[u32, ()] = map.new()
+    let borrowed = !list.is_empty(keys)
+    if borrowed {
+        if let Error(take r) = lend_words(m, mut c, mut plan, take keys) {
+            plan.image = Some(take image)
+            return Error(take r)
+        }
+        exchange_words(mut plan.view, mut plan.loan)
+    }
     plan.view.inline_types = map.new()
     for k in needs {
         let i: u64 = int.widen(k)
@@ -665,31 +714,15 @@ fn run_entry(
                 ir.map_insert(mut stopped, k, ())
             } else {
                 plan.view.const_words[i] = [int.widen(tag)]
-                ir.push(mut lent, i)
             }
             continue
         }
-        if !runs_first(m, c, i) {
+        if map.contains(stopped, k) || !runs_first(m, c, i) {
             continue
         }
-        if c.const_state[i] == REFUSED {
-            ir.map_insert(mut stopped, k, ())
-            continue
+        if placed_run(c, plan, i) {
+            trade(mut c.const_words[i], mut plan.view.const_words[i])
         }
-        let ended = map.get(plan.done, run_key(plan, k, at, b))
-        if let Some(end) = ended {
-            if let Value(words: words, buffers: buffers) = view end.answer {
-                if list.is_empty(plan.view.const_words[i]) {
-                    plan.view.const_words[i] = lent_words(m, mut c, i, ir.dup(words), buffers)?
-                    ir.push(mut lent, i)
-                }
-            } else {
-                ir.map_insert(mut stopped, k, ())
-                continue
-            }
-        }
-        // Let the closed writer read a complete integer array as one static. A later run
-        // may see different words, or a refusal, for the same key.
         let ty = c.const_ty[i]
         if let Some((element, n)) = types.inline_parts(c.tys, ty) {
             if types.is_integer(element) && n != 0 && list.len(plan.view.const_words[i]) == n {
@@ -719,32 +752,53 @@ fn run_entry(
             unit: entry.unit,
         ),
     )
-    plan.view.signatures[row].result = entry.ty
+    trade(mut c.signatures, mut plan.view.signatures)
+    ir.push(mut plan.view.signatures, Signature(params: [], modes: [], result: entry.ty))
+    for i in 0u64 .. list.len(c.item.lifted_sigs) {
+        let empty = Signature(params: [], modes: [], result: types.UNIT)
+        ir.push(mut plan.view.signatures, replace(mut c.item.lifted_sigs[i], take empty))
+    }
     plan.view.local_base[row] = entry.base
     lend_columns(mut c, mut plan.view)
     let ran = closed.run_constant(
         m,
         plan.view,
-        mut plan.image,
+        mut image,
         ir.narrow(row),
         stopped,
         at,
         run_bounds(b),
     )
+    plan.image = Some(take image)
     lend_columns(mut c, mut plan.view)
     let _ = ir.pop(mut m.functions)
-    if list.len(c.item.literals.uses) != uses {
-        forget_literals(mut c, uses, size, count)
+    while list.len(plan.view.signatures) > row + 1 {
+        let i = list.len(plan.view.signatures) - row - 2
+        c.item.lifted_sigs[i] = option.unwrap(ir.pop(mut plan.view.signatures))
     }
-    for i in lent {
-        plan.view.const_words[i] = ir.empty_list()
+    let _ = ir.pop(mut plan.view.signatures)
+    trade(mut c.signatures, mut plan.view.signatures)
+    if borrowed {
+        exchange_words(mut plan.view, mut plan.loan)
+        ir.truncate(mut c.statics, size)
+        c.static_count = count
+    }
+    for k in needs {
+        let i: u64 = int.widen(k)
+        if target_constant(m, m.constants[i]) {
+            plan.view.const_words[i] = ir.empty_list()
+        } else if !list.is_empty(plan.view.const_words[i]) {
+            trade(mut c.const_words[i], mut plan.view.const_words[i])
+        }
     }
     Ok(
         match ran {
-            Ok(take end) => run_end(m, c, plan, take end, stopped, at, b),
+            Ok(take end) => run_end(m, c, plan, take end, entry.ty, stopped, at, b),
             Error(_) => {
                 let mut end = RunEnd(
                     answer: closed.Unrun(NONE),
+                    leaves: ir.empty_list(),
+                    leaves_valid: false,
                     trail: ir.empty_list(),
                     site: NONE,
                     behind: ir.empty_list(),
@@ -758,19 +812,68 @@ fn run_entry(
     )
 }
 
-// The words of constant `k`, with its buffers in the literal pool until the reader's run ends.
-fn lent_words(
+// Temporary cursors name an exact suffix of the append-only pool. Reuse it only for the same
+// runs in the same order, at the same offsets. Cursors into the permanent prefix survive growth.
+type WordLoan {
+    keys: List[(u32, u64, Comptime)],
+    words: List[List[u64]],
+    base: u64,
+    count: u64,
+    tail: Bytes,
+    added: u64,
+}
+
+fn exchange_words(mut v: Checked, mut loan: WordLoan) {
+    for j in 0u64 .. list.len(loan.keys) {
+        let i: u64 = int.widen(loan.keys[j].0)
+        trade(mut v.const_words[i], mut loan.words[j])
+    }
+}
+
+fn lend_words(
     m: source.syntax.Module,
     mut c: Ctx,
-    k: u64,
-    take words: List[u64],
-    buffers: List[Bytes],
-) -> Result[List[u64], Refusal] {
-    let mut words = take words
-    let mut leaves: List[types.StaticLeaf] = ir.empty_list()
-    let _ = types.stored_leaves(m, c.tys, c.field_ty, c.const_ty[k], words, mut leaves)
-    store_leaves(m, mut c, k, mut words, leaves, buffers)?
-    Ok(take words)
+    mut plan: ConstantPlan,
+    take keys: List[(u32, u64, Comptime)],
+) -> Result[(), Refusal] {
+    let size = list.len(c.statics)
+    let count = c.static_count
+    if plan.loan.keys != keys
+        || !list.is_empty(plan.loan.tail) && (plan.loan.base != size || plan.loan.count != count) {
+        let uses = list.len(c.item.literals.uses)
+        let mut placed: List[List[u64]] = list.with_capacity(list.len(keys))
+        for key in keys {
+            let Some(end) = map.get(plan.done, key) else {
+                fail("missing constant run")
+            }
+            let Value(words: words, buffers: buffers) = view end.answer else {
+                fail("missing constant value")
+            }
+            let mut here = ir.dup(words)
+            if let Error(
+                take r,
+            ) = store_leaves(m, mut c, int.widen(key.0), mut here, end.leaves, buffers) {
+                forget_literals(mut c, uses, size, count)
+                return Error(take r)
+            }
+            ir.push(mut placed, take here)
+        }
+        plan
+            .loan = WordLoan(
+            keys: take keys,
+            words: take placed,
+            base: size,
+            count: count,
+            tail: ir.dup(ir.slice_list(c.statics, size, list.len(c.statics))),
+            added: c.static_count - count,
+        )
+        if list.len(c.item.literals.uses) != uses {
+            forget_literals(mut c, uses, size, count)
+        }
+    }
+    ir.extend(mut c.statics, plan.loan.tail)
+    c.static_count += plan.loan.added
+    Ok(())
 }
 
 fn store_leaves(
@@ -804,6 +907,7 @@ fn run_end(
     c: Ctx,
     plan: ConstantPlan,
     take ran: closed.ConstantEnd,
+    ty: u32,
     stopped: Map[u32, ()],
     at: u64,
     b: Comptime,
@@ -814,8 +918,21 @@ fn run_end(
         steps: steps,
         needs: needs,
     ) = take ran
+    let mut leaves: List[types.StaticLeaf] = ir.empty_list()
+    let leaves_valid = match view answer {
+        Value(words: words, ..) => {
+            if let Some((element, n)) = types.inline_parts(c.tys, ty) && types.is_integer(element) {
+                list.len(words) == n
+            } else {
+                types.stored_leaves(m, c.tys, c.field_ty, ty, words, mut leaves) != None
+            }
+        },
+        Wordless | Oversized(..) | Crowded(..) | Halted(..) | Failed(..) | Unrun(..) => false,
+    }
     let mut end = RunEnd(
         answer: take answer,
+        leaves: take leaves,
+        leaves_valid: leaves_valid,
         trail: ir.empty_list(),
         site: NONE,
         behind: ir.empty_list(),
@@ -887,7 +1004,7 @@ fn constant_runs(
         if !map.contains(plan.done, key) {
             end_runs(mut m, mut c, mut plan, [row], row, i, b)?
         }
-        // A later reader takes the words of a run that is the same on every target from the view.
+        // A later reader takes the words of a run that is the same on every target from the checked columns.
         let end = if plan.targeted[k] != 0 {
             match map.get(plan.done, key) {
                 Some(e) => Some(ir.dup(e)),
@@ -1584,27 +1701,25 @@ fn constant_values(
     k: u64,
     computed: bool,
 ) -> Result[List[u64], Refusal] {
-    let runs = constant_runs(mut m, mut c, mut plan, k)?
+    let mut runs = constant_runs(mut m, mut c, mut plan, k)?
     if let Some(take r) = runs_refused(m, c, k, mut plan, runs) {
         return Error(take r)
     }
-    let run = view runs[built_run(plan, runs)]
-    let mut leaves: List[types.StaticLeaf] = ir.empty_list()
-    let Value(words: words, buffers: buffers) = view run.end.answer else {
-        return Error(refuse(m, m.constants[k].name, "LANG-20", UNKNOWN_CONSTANT))
-    }
-    if types.stored_leaves(m, c.tys, c.field_ty, c.const_ty[k], words, mut leaves) == None {
+    let built = built_run(plan, runs)
+    if !runs[built].end.leaves_valid {
         return Error(refuse(m, m.constants[k].name, "LANG-20", UNKNOWN_CONSTANT))
     }
     if computed {
         charged(m, mut plan, k, runs)?
     }
     keep_runs(m, c, mut plan, k, runs)
-    let placed = placed_words(m, mut c, k, ir.dup(words), leaves, buffers)?
-    if plan.targeted[k] == 0 {
-        plan.view.const_words[k] = ir.dup(placed)
+    let Value(
+        words: take words,
+        buffers: take buffers,
+    ) = replace(mut runs[built].end.answer, closed.Wordless) else {
+        return Error(refuse(m, m.constants[k].name, "LANG-20", UNKNOWN_CONSTANT))
     }
-    Ok(take placed)
+    placed_words(m, mut c, k, take words, runs[built].end.leaves, buffers)
 }
 
 // The words of constant `k`, with each of `leaves`, which has its place among `buffers`, as the
