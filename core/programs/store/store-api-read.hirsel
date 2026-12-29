@@ -994,7 +994,15 @@ fn bound_lookup[K, V](bound: BoundTable[K, V], k: K) -> Result[Option[View[Bytes
 pub fn get_bound[K, V](bound: BoundTable[K, V], k: K) -> Result[Option[V], Error] waits {
     let t = bound.table
     match bound_lookup(bound, k) {
-        Ok(Some(raw)) => Ok(Some(row_value(t.readers, t.id, raw)?)),
+        Ok(Some(raw)) => {
+            if list.len(raw) >= 2 && (list.word_le(raw, 0) : u16) == t.readers.current {
+                match std.codec.decode_at(t.readers.codec, raw, 2) {
+                    Ok(take value) => return Ok(Some(take value)),
+                    Error(problem) => return Error(Decode(problem)),
+                }
+            }
+            Ok(Some(row_value(t.readers, t.id, raw)?))
+        },
         Ok(None) => Ok(None),
         Error(()) => get_validated(bound.reader, bound.snapshot, t, k),
     }
@@ -1027,6 +1035,105 @@ pub fn visit_bound_bytes[K, R](
 }
 
 pub fn get[K, V](r: Reader, s: Snapshot, t: Table[K, V], k: K) -> Result[Option[V], Error] waits {
+    if !prof.enabled()
+        && (r.domain == s.domain || (r.domain == 0 && !overlay_open(s.open)))
+        && t.store.hi == s.store.hi
+        && t.store.lo == s.store.lo
+        && read.reader_matches_plain(r.inner, s.store, s.open) {
+        match view s.backing {
+            PlainSnapshot | DirectorySnapshot(_) | LeasedSnapshot(_) => {
+                if option.is_none(view s.roots.catalog.checkpoint)
+                    && option.is_none(view s.roots.collections.checkpoint) {
+                    let catalog_stamp = page_layout.root_stamp(s.roots.catalog.root)
+                    if catalog_stamp != 0 {
+                        let cached_slot = if let Some(held_cache) = view r.cache {
+                            let held = latest.read(held_cache.cache)
+                            catalog.handle_cache_hit_slot(
+                                held,
+                                catalog_stamp,
+                                t.store.hi,
+                                t.store.lo,
+                                t.id,
+                                t.catalog_key,
+                                r.app,
+                                false,
+                            )
+                        } else {
+                            catalog.HANDLE_CACHE_MISS
+                        }
+                        let hit = cached_slot < catalog.HANDLE_CACHE_MISS
+                        if !hit {
+                            check_snapshot_table_binding(r, s, t.store, t.id, t.catalog_key)?
+                        }
+                        let guess = if hit {
+                            cached_slot
+                        } else {
+                            0u64
+                        }
+                        let mut scratch: Inline[u8, 64] = [0; 64]
+                        let mut used = 0u64
+                        let found = match std.codec.encode_key_inline(
+                            t.key,
+                            mut scratch,
+                            mut used,
+                            k,
+                        ) {
+                            None => page_layout.lookup_resident_table_hint(
+                                s.roots.collections.root,
+                                t.id,
+                                guess,
+                                bytebuf.view_inline(scratch, 0, used),
+                            ),
+                            Some(
+                                key,
+                            ) => page_layout.lookup_resident_table_hint(
+                                s.roots.collections.root,
+                                t.id,
+                                guess,
+                                key,
+                            ),
+                        }
+                        match found {
+                            Ok((row, actual_slot)) => {
+                                if actual_slot != guess && actual_slot <= 65535 {
+                                    if let Some(held_cache) = view r.cache {
+                                        catalog.handle_cache_put_slot(
+                                            held_cache.cache,
+                                            held_cache.spare,
+                                            latest.read(held_cache.cache),
+                                            catalog_stamp,
+                                            t.store.hi,
+                                            t.store.lo,
+                                            t.id,
+                                            t.catalog_key,
+                                            int.truncate(actual_slot),
+                                            r.app,
+                                            false,
+                                        )
+                                    }
+                                }
+                                match row {
+                                    Some(raw) => {
+                                        if list.len(raw) >= 2
+                                            && (list.word_le(raw, 0) : u16) == t.readers.current {
+                                            match std.codec.decode_at(t.readers.codec, raw, 2) {
+                                                Ok(take value) => return Ok(Some(take value)),
+                                                Error(problem) => return Error(Decode(problem)),
+                                            }
+                                        }
+                                        return Ok(Some(row_value(t.readers, t.id, raw)?))
+                                    },
+                                    None => return Ok(None),
+                                }
+                            },
+                            Error(()) => return get_validated(r, s, t, k),
+                        }
+                    }
+                }
+            },
+            SharedSnapshot(_, _) => (),
+        }
+    }
     check_snapshot_table_read(r, s, t.store, t.id, t.catalog_key)?
     get_validated(r, s, t, k)
 }

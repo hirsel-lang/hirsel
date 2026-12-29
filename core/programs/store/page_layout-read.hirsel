@@ -79,11 +79,26 @@ fn find_position(
     root: Arc[Page],
     key: Bytes,
 ) -> Result[(View[Arc[Page]], u64), PagePtr] in root noalloc {
+    let width = list.len(key)
+    let is_short = width == 8 || width == 4
+    let whole: u64 = if width == 8 {
+        list.word_be(key, 0)
+    } else if width == 4 {
+        let id: u32 = list.word_be(key, 0)
+        (int.widen(id) : u64) << 32
+    } else {
+        0u64
+    }
     let mut node = view root
     loop forever {
         let raw = view node.image.raw
         let fields: u64 = list.word_le(raw, 0)
-        let position = indexed_position(raw, node.heads, key, fields)
+        let p = (fields >> 32) & 65535
+        let position = if is_short && p < width && list.len(node.heads) >= 2 {
+            indexed_short(raw, node.heads, key, whole, fields, p, width)
+        } else {
+            indexed_position(raw, node.heads, key, fields)
+        }
         if fields & 255 == 0 || position == 0 {
             return Ok((node, position))
         }
@@ -241,6 +256,84 @@ fn place_page(mut place: PointPlace, page: Page, depth: u64, sibling: bool) -> b
         place.pairs = false
     }
     true
+}
+
+pkg fn root_stamp(root: Arc[Page]) -> u64 noalloc {
+    list.word_le(root.image.raw, 8)
+}
+
+pkg fn lookup_resident_table_hint(
+    root: Arc[Page],
+    id: u32,
+    guess: u64,
+    key: Bytes,
+) -> Result[(Option[View[Bytes]], u64), ()] in root noalloc {
+    let raw = view root.image.raw
+    let fields: u64 = list.word_le(raw, 0)
+    if root.image.domain != CollectionMap || (fields & 255) != 0 {
+        return Error(())
+    }
+    let n = (fields >> 16) & 65535
+    if n == 0 {
+        return Error(())
+    }
+    let prefix = (fields >> 32) & 65535
+    let mut slot = guess
+    let mut cell = 0u64
+    if guess < n {
+        let at: u64 = int.widen((list.word_le(raw, list.len(raw) - 2 * (n - guess)) : u16))
+        let suffix: u64 = int.widen((list.word_le(raw, at) : u16))
+        if prefix + suffix == 4 {
+            let tail: u32 = list.word_be(raw, at + 2 + suffix - 4)
+            let matched = if prefix == 0 {
+                tail == id
+            } else {
+                let head: u32 = list.word_be(raw, HEADER + prefix - 4)
+                if suffix == 0 {
+                    head == id
+                } else {
+                    let bits: u32 = int.truncate(8 * suffix)
+                    ((head << bits) | (tail & ((1u32 << bits) - 1))) == id
+                }
+            }
+            if matched {
+                cell = at + 2 + suffix
+            }
+        }
+    }
+    if cell == 0 {
+        let mut scratch: Inline[u8, 4] = [0; 4]
+        inline.set_word_be(mut scratch, 0, id)
+        let (at, hit) = search_slots(raw, bytebuf.view_inline(scratch, 0, 4), fields)
+        if !hit {
+            return Error(())
+        }
+        slot = at
+        let off: u64 = int.widen((list.word_le(raw, list.len(raw) - 2 * (n - at)) : u16))
+        cell = off + 2 + (4 - prefix)
+    }
+    let kind_residency: u16 = list.word_le(raw, cell + 55)
+    if raw[cell] != 0 || kind_residency != 1u16 {
+        return Error(())
+    }
+    let Some(HotPage(top)) = list.get(root.kids, slot) else {
+        return Error(())
+    }
+    let (leaf, position) = find_position(top, key) ?=> |_| ()
+    let value_cell = position >> 16
+    if value_cell == 0 {
+        return Ok((None, slot))
+    }
+    let leaf_raw = view leaf.image.raw
+    if leaf_raw[value_cell] == 0 {
+        let value_len: u64 = int.widen((list.word_le(leaf_raw, value_cell + 1) : u16))
+        return Ok((Some(list.slice(leaf_raw, value_cell + 3, value_cell + 3 + value_len)), slot))
+    }
+    let blob_slot: u16 = list.word_le(leaf_raw, value_cell + 41)
+    match view leaf.blobs[int.widen(blob_slot)] {
+        HotBlob(contents) => Ok((Some(view contents), slot)),
+        ColdBlob(_) => Error(()),
+    }
 }
 
 /// The hot root of the Memory Table or Index that `key` belongs to, in a single-leaf
@@ -853,8 +946,9 @@ pkg fn lookup_resident_row(
         return Ok(None)
     }
     let raw = view leaf.image.raw
-    if let Some(value) = raw_inline_value(raw, cell) {
-        return Ok(Some(value))
+    if raw[cell] == 0 {
+        let value_len: u64 = int.widen((list.word_le(raw, cell + 1) : u16))
+        return Ok(Some(list.slice(raw, cell + 3, cell + 3 + value_len)))
     }
     let slot: u16 = list.word_le(raw, cell + 41)
     match view leaf.blobs[int.widen(slot)] {
