@@ -6,7 +6,7 @@ and checks the full valid, remuxed and malformed corpus before any row runs.
 
 The Hirsel driver calls `media_container.webm` and `media_container.webm_probe`
 from [hirsel-lang/realtime](https://github.com/hirsel-lang/realtime) at
-`95266d1efeef2225556932c1f76eb533d7cdffd9`, held in [vendor](vendor/).
+`cc76b879cd2bd6204defca5709f6ea6e74fa9c63`, held in [vendor](vendor/).
 [The peer](peer.cc) calls `mkvparser::Segment` and `mkvmuxer::Segment` from
 [webmproject/libwebm 1.0.0.32](https://github.com/webmproject/libwebm/tree/f2a982d748b80586ae53b89a2e6ebbc305848b8c),
 built with `clang++ -std=c++17 -O3 -DNDEBUG -march=x86-64-v3 -flto` against the
@@ -62,43 +62,39 @@ mkdir -p "$out"
 make -C "$out" -f "$PWD/Makefile" CPU="$CPU" measure
 ```
 
-[Raw pairs](measurements.tsv) were collected on 2026-12-29 on `bazelbox-04`
-(Intel i9-13900, physical P-core `CPU=2`, Linux 7.0.0-22-generic, `clang++`
-21.1.8, Hirsel kit `6ceb70bdeb91ae8cd796d9d9a77a6328f0fe34a1`, `x86-64-v3`).
+[Raw pairs](measurements.tsv) were collected on 2026-12-29 on `bazelbox-05`
+(Intel i9-13900, physical P-core `CPU=14`, Linux 7.0.0-22-generic, `clang++`
+21.1.8, Hirsel kit `243a7f4e4a1d802670a5996f8b933bb875595ead`, `x86-64-v3`).
 Pair 0 warmed up; pairs 1–5 alternated engine order (ABAB). Every row recorded
 `100.00%` P-core running time with `cpu_atom` uncounted.
 
 | Row | Engine | Units | Instructions | Cycles | Branch misses | Kernel ns |
 |---|---|---:|---:|---:|---:|---:|
-| probe | Hirsel | 65,408 cues | 609,204,279 | 144,343,071 | 212,725 | 27,357,812 |
-| probe | libwebm | 65,408 cues | 232,569,198 | 72,999,886 | 64,411 | 13,845,904 |
-| demux | Hirsel | 68,180,296 B | 170,940,437 | 62,223,303 | 40,125 | 11,788,470 |
-| demux | libwebm | 68,180,296 B | 269,323,869 | 112,243,801 | 85,361 | 22,891,588 |
-| mux | Hirsel | 17,665,167 B | 70,839,585 | 25,891,550 | 147,326 | 7,938,370 |
-| mux | libwebm | 17,665,167 B | 82,451,829 | 29,097,828 | 101,483 | 8,548,739 |
+| probe | Hirsel | 65,408 cues | 192,678,474 | 40,878,444 | 59,124 | 10,292,896 |
+| probe | libwebm | 65,408 cues | 232,569,202 | 72,987,103 | 65,214 | 18,152,108 |
+| demux | Hirsel | 68,180,296 B | 94,301,128 | 41,136,078 | 28,593 | 9,833,288 |
+| demux | libwebm | 68,180,296 B | 269,323,875 | 112,984,206 | 85,366 | 29,920,123 |
+| mux | Hirsel | 17,665,167 B | 70,722,287 | 24,813,179 | 147,086 | 9,787,975 |
+| mux | libwebm | 17,665,167 B | 82,451,832 | 30,811,085 | 101,879 | 10,824,193 |
 
-Hirsel leads `libwebm` on `demux` (0.635× instructions, 0.554× cycles, 1.94×
-faster wall time) and `mux` (0.859× instructions, 0.890× cycles, 1.08× faster),
-while trailing on `probe` (2.62× instructions, 1.98× cycles/wall time).
+Hirsel leads `libwebm` on every row: `probe` (0.828× instructions, 0.560×
+cycles, 1.76× faster wall time), `demux` (0.350×, 0.364×, 3.04×) and `mux`
+(0.858×, 0.805×, 1.11×).
 
 ## Compiler findings
 
-Instruction sampling (`hirsel prof exec --pmu instructions --report-frames`)
-shows `hirsel.ai/media_container@1/webm/read_vint` plus its `std.cursor`
-callees (`over`, `ebml_vint`, `remaining`, `take_be_n`, `peek_be`) account for
-75.9% inclusive instructions in `probe` and 33.3% in `demux`:
+At `95266d1`, 75.9% of the instructions in `probe` and 33.3% in `demux` were in
+`webm.read_vint` and the `std.cursor` calls below it. That revision is the
+origin of two open veins:
 
-* Direct inlining refuses every small non-recursive `std.cursor` helper taking
-  `mut c: Cursor` or returning `Result[Cursor, ...]`, emitting four nested
-  out-of-line calls and copying the `View[Bytes]` cursor header through the
-  stack on every VINT decode. Extracted as new open vein
-  [cursor-vint-helper-call](../../../mine/veins/cursor-vint-helper-call/)
-  (7.96× instructions, 3.89× cycles vs GCC `-O3 -march=x86-64-v3`).
-* Each non-inlined call to `std.cursor.ebml_vint` and `std.cursor.take_be_n`
-  copies the unchanged `View[Bytes]` fields back to the caller on return,
-  matching existing open vein
-  [unchanged-view-copied-back](../../../mine/veins/unchanged-view-copied-back/)
-  (origin attached).
+* [cursor-vint-helper-call](../../../mine/veins/cursor-vint-helper-call/):
+  small `std.cursor` helpers that take a `mut` cursor or return a `Result` of
+  one stay calls, and each copies the cursor's header through the stack.
+* [unchanged-view-copied-back](../../../mine/veins/unchanged-view-copied-back/):
+  each of those calls copies unchanged `View[Bytes]` fields back to its caller.
+
+The current revision decodes a VINT from one big-endian word without a cursor
+and no longer makes those calls.
 
 ## Limitations
 
@@ -107,7 +103,5 @@ callees (`over`, `ebml_vint`, `remaining`, `take_be_n`, `peek_be`) account for
 * `mkvparser::Block` does not expose a dedicated `IsDiscardable()` getter; the
   peer reads bit 0 of the raw SimpleBlock flags byte from the same in-memory
   slice so discardable flags are checked symmetrically.
-* On `probe`, part of Hirsel's instruction overhead is algorithmic inside
-  `media_container/webm_probe.hirsel`: `video_probe` walks top-level Segment
-  element headers sequentially and parses each `CuePoint` twice (once to count,
-  once to fill), whereas `libwebm` uses `SeekHead` to jump directly to `Cues`.
+* On `probe`, `video_probe` reads every top-level Segment element header in
+  order, whereas `libwebm` uses `SeekHead` to jump directly to `Cues`.
