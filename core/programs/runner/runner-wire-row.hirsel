@@ -188,11 +188,49 @@ type WirePending: send {
     at: u64
 }
 
+type RawStreamPending: send {
+    digest: Option[store.RequestDigest],
+    stream: StreamId,
+    p: u64,
+    wire_slot: u32,
+    deadline: u32,
+    buf: u32,
+    arg: WireByteSpan,
+    at: u64,
+}
+
+type RawLocalPending: send {
+    id: u64,
+    slot: u32,
+    deadline_ms: u32,
+    buf: u32,
+    arg: WireByteSpan,
+    at: u64,
+}
+
+type RawOrderedPending: send {
+    stream: store.StreamId,
+    handle: u64,
+    epoch: u64,
+    position: u64,
+    slot: u32,
+    deadline_ms: u32,
+    buf: u32,
+    key: WireByteSpan,
+    arg: WireByteSpan,
+    once: bool,
+    digest: Option[store.RequestDigest],
+    at: u64,
+}
+
 type BatchCall: send =
     StreamCall(WirePending)
     | LocalCall(LocalItem, u64)
     | OrderedOnceCall(store.StreamId, QueueCallItem, u64)
     | OrderedCall(store.StreamId, QueueCallItem, store.RequestDigest, u64)
+    | StreamRawCall(RawStreamPending)
+    | LocalRawCall(RawLocalPending)
+    | OrderedRawCall(RawOrderedPending)
 
 type WireRequestTurn {
     running: WireTasks,
@@ -255,6 +293,8 @@ fn wire_work_is_quiet(work: WireWork) -> bool noalloc {
         || option.is_some(req.first_timer)
         || list.len(req.posts) != 0u64
         || list.len(req.cross_posts) != 0u64
+        || list.len(req.cross_bufs) != 0u64
+        || option.is_some(req.raw_call)
         || option.is_some(req.queue_ready)
         || option.is_some(req.queue_claim)
         || list.len(req.queue_cursors) != 0u64
@@ -418,6 +458,18 @@ fn deliver_front_message[C: send, S: send](
     whole: Bytes,
     digests: Option[Bytes],
 ) {
+    deliver_front_message_from(mut owners, mut shared, mut ready, id, whole, digests, None)
+}
+
+fn deliver_front_message_from[C: send, S: send](
+    mut owners: SeatTable[u64, SessionTask[C, S]],
+    mut shared: WireShared[C],
+    mut ready: Deque[u64],
+    id: u64,
+    whole: Bytes,
+    digests: Option[Bytes],
+    source: Option[Arc[Bytes]],
+) {
     let Some(i) = seat_position(owners, id) else {
         return
     }
@@ -426,7 +478,7 @@ fn deliver_front_message[C: send, S: send](
             Parked(mut row, _) => {
                 wire_open_parked(mut row.turn)
                 if let Some(mut turn) = row.turn {
-                    wire_row_message(
+                    wire_row_message_from(
                         mut row.transport,
                         mut turn.intake,
                         row.work,
@@ -434,6 +486,8 @@ fn deliver_front_message[C: send, S: send](
                         mut shared,
                         whole,
                         digests,
+                        source,
+                        0u64,
                     )
                 }
             },
@@ -444,7 +498,7 @@ fn deliver_front_message[C: send, S: send](
                     Some(relay) => Some(channel.sender(relay.to)),
                     None => None,
                 }
-                wire_row_message(
+                wire_row_message_from(
                     mut row.transport,
                     mut row.turn.intake,
                     row.work.state.retained,
@@ -452,6 +506,8 @@ fn deliver_front_message[C: send, S: send](
                     mut shared,
                     whole,
                     digests,
+                    source,
+                    0u64,
                 )
             },
         }
@@ -751,6 +807,44 @@ fn step_ready_row[C: send, S: send](
 
 type RowStepOutcome = KeepResident(bool) | ShouldPark | RowStopped
 
+fn detach_wire_event(mut ev: WireEvent) {
+    if let InputRaw(..) = view ev.e {
+        let InputRaw(take raw, at, take parts, take backing) = replace(mut ev.e, CreditWake) else {
+            fail("unreachable")
+        }
+        ev.e = Input(raw_call_batch_to_frame(take raw), at, take parts, take backing)
+    }
+}
+
+// A row leaving the current turn (stalled, parked, deferred, or backpressured)
+// must own its surviving bytes so no receive-buffer slab stays pinned past the turn.
+fn detach_row_slices[C: send](mut row: WireRow[C]) {
+    if list.len(row.work.state.requests.cross_bufs) != 0u64 {
+        let bufs = replace(mut row.work.state.requests.cross_bufs, list.new())
+        for i in 0 .. list.len(row.work.state.requests.cross_posts) {
+            wire_bytes_detach(mut row.work.state.requests.cross_posts[i].key, bufs)
+            wire_bytes_detach(mut row.work.state.requests.cross_posts[i].arg, bufs)
+        }
+    }
+    if option.is_some(row.work.state.requests.raw_call) {
+        row.work.state.requests.raw_call = None
+    }
+    if let Some(mut ev) = row.turn.output.done {
+        detach_wire_event(mut ev)
+    }
+    if let Some(mut ev) = row.turn.deferred.held {
+        detach_wire_event(mut ev)
+    }
+    let mail_len = deque.len(row.turn.intake.mail)
+    if mail_len != 0u64 {
+        for _ in 0 .. mail_len {
+            let mut ev = option.unwrap(deque.pop_front(mut row.turn.intake.mail))
+            detach_wire_event(mut ev)
+            deque.push_back(mut row.turn.intake.mail, take ev)
+        }
+    }
+}
+
 fn step_wire_row_active[C: send, M](
     mode: M,
     mut row: WireRow[C],
@@ -794,10 +888,13 @@ fn step_wire_row_active[C: send, M](
         if scheduled {
             deque.push_back(mut ready, id)
             KeepResident(true)
-        } else if row_is_quiet(row) {
-            ShouldPark
         } else {
-            KeepResident(false)
+            detach_row_slices(mut row)
+            if row_is_quiet(row) {
+                ShouldPark
+            } else {
+                KeepResident(false)
+            }
         }
     } else {
         deadline_remove(mut due, id)
@@ -1199,6 +1296,50 @@ fn wire_admitted_calls(
     }
 }
 
+fn wire_admitted_calls_raw(
+    session: u64,
+    handles: Map[u64, WireQueueHandle],
+    raw: RawCallBatch,
+    parts: Deque[CreditParts],
+) {
+    for i in 0 .. list.len(raw.items) {
+        let Some(part) = deque.get(parts, i) else {
+            return
+        }
+        let id = match raw.items[i].kind {
+            RawStream(stream, p) => stream_request_id(stream.n, p),
+            RawNumbered(handle, epoch, _, position) => match map.get(handles, handle) {
+                Some(
+                    q,
+                ) if store.queue_owner_epoch(q.owner)
+                    == store.QueueEpoch(n: epoch) => stream_request_id(q.stream.n, position),
+                None | Some(..) => NO_REQUEST,
+            },
+            RawLocal(..) | RawOnce(..) => front_request_id(session, part.owner.sequence),
+        }
+        if id != NO_REQUEST {
+            prof.mark(
+                prof.STAGE_FRONT_ADMIT,
+                prof.EDGE_END,
+                prof.ENTITY_REQUEST,
+                id,
+                1u64,
+                0u64,
+                prof.REASON_NONE,
+            )
+            prof.mark(
+                prof.STAGE_SERVE,
+                prof.EDGE_BEGIN,
+                prof.ENTITY_REQUEST,
+                id,
+                1u64,
+                0u64,
+                prof.REASON_NONE,
+            )
+        }
+    }
+}
+
 fn wire_served(id: u64) noalloc {
     if id != NO_REQUEST {
         prof.mark(
@@ -1241,6 +1382,30 @@ fn wire_row_message[C: send](
     payload: Bytes,
     separate: Option[Bytes],
 ) {
+    wire_row_message_from(
+        mut transport,
+        mut intake,
+        retained,
+        take relay_to,
+        mut shared,
+        payload,
+        separate,
+        None,
+        0u64,
+    )
+}
+
+fn wire_row_message_from[C: send](
+    mut transport: WireTransport,
+    mut intake: WireIntake,
+    retained: WireRetainedProgress,
+    take relay_to: Option[Sender[ReaderLegCommand]],
+    mut shared: WireShared[C],
+    payload: Bytes,
+    separate: Option[Bytes],
+    source: Option[Arc[Bytes]],
+    base: u64,
+) {
     if !transport_read_open(transport) {
         return
     }
@@ -1263,10 +1428,12 @@ fn wire_row_message[C: send](
         None => NO_CONNECTION
     }
     let before = map.len(intake.arguments)
-    let packet = shared_message(
+    let packet = shared_message_from(
         mut shared,
         payload,
         separate,
+        source,
+        base,
         now,
         epoch,
         mut intake.arguments,
@@ -1292,6 +1459,18 @@ fn wire_row_message[C: send](
                 wire_event(Input(take frame, at, take parts, take backing)),
             )
         },
+        Ok(Some(DecodedRaw(take raw, at, take parts, take backing))) => {
+            if prof.enabled() {
+                if let Fronted(front) = transport.port {
+                    wire_admitted_calls_raw(front.session, retained.queue_handles, raw, parts)
+                }
+            }
+            transport.read_have = int.saturating_sub(transport.read_have, 1u64)
+            deque.push_back(
+                mut intake.mail,
+                wire_event(InputRaw(take raw, at, take parts, take backing)),
+            )
+        },
         Ok(Some(IncompleteEnded(take failure))) => {
             transport.read_have = int.saturating_sub(transport.read_have, 1u64)
             deque.push_back(mut intake.mail, wire_event(ArgumentEnded(take failure, true)))
@@ -1302,6 +1481,7 @@ fn wire_row_message[C: send](
                     runner.IncompleteEnded(..)
                         | runner.Fragment
                         | runner.Decoded(..)
+                        | runner.DecodedRaw(..)
                         | runner.Pinged(..)
                         | runner.Ponged
                         | runner.PeerClosed(..),
