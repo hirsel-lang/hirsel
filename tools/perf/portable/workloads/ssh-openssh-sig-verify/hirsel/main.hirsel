@@ -1,0 +1,373 @@
+fn perf_ctl(d: Dir, dir: Option[String], command: String) -> Result[(), String] waits {
+    let Some(at) = dir else {
+        return Ok(())
+    }
+    let mut ctl = std.file.open(d, "\(at)/perf.ctl", Write) ?=> |_| "cannot open perf.ctl"
+    std.file.write_all(mut ctl, string.as_bytes(command)) ?=> |_| "cannot write perf.ctl"
+    std.file.close(take ctl) ?=> |_| "cannot close perf.ctl"
+    let mut ack = std.file.open(d, "\(at)/perf.ack", Read) ?=> |_| "cannot open perf.ack"
+    let mut got: Bytes = list.with_capacity(5)
+    while list.len(got) < 5 limit 5 {
+        let n = std.file.read_into(mut ack, mut got) ?=> |_| "cannot read perf.ack"
+        if n == 0 {
+            return Error("perf.ack closed")
+        }
+    }
+    std.file.close(take ack) ?=> |_| "cannot close perf.ack"
+    if got != b"ack\n\x00" {
+        return Error("perf did not acknowledge")
+    }
+    Ok(())
+}
+
+fn counted(d: Dir, argv: Args, at: u64) -> Option[String] waits {
+    let Some(dir) = args.get(argv, at) else {
+        return None
+    }
+    if result.is_ok(std.dir.stat(d, "\(dir)/perf.ctl")) {
+        Some(clone(dir))
+    } else {
+        None
+    }
+}
+
+const KEYS: u64 = 8192
+
+const SHORT: u64 = 2048
+
+const LONG_FROM: u64 = 3072
+
+const LONG_BYTES: u64 = 65536
+
+// One input: a key line (0), a key blob (1) or an armored signature (2), with the expected
+// key, the message as a slice of the payload and the namespace the caller asks for.
+type Case {
+    what: u32,
+    key: u64,
+    at: u64,
+    len: u64,
+    namespace: String,
+    data: Bytes
+}
+
+type Job {
+    key: ssh.Key,
+    sig: ssh.sig.Sshsig,
+    case: Case
+}
+
+fn word(data: Bytes, mut at: u64) -> Result[u32, String] {
+    if list.len(data) - at < 4 {
+        return Error("short word")
+    }
+    let value: u32 = list.word_le(data, at)
+    at += 4
+    Ok(value)
+}
+
+fn frame(data: Bytes, mut at: u64) -> Result[Bytes, String] {
+    let size: u64 = int.widen(word(data, mut at)?)
+    if list.len(data) - at < size {
+        return Error("short frame")
+    }
+    let start = at
+    at += size
+    Ok(clone(list.slice(data, start, at)))
+}
+
+fn text_of(data: Bytes) -> Result[String, String] {
+    match string.view_utf8(data) {
+        Some(text) => Ok(clone(text)),
+        None => Error("input is not UTF-8"),
+    }
+}
+
+fn read(d: Dir, path: String) -> Result[Bytes, String] waits {
+    let mut data: Bytes = []
+    std.file.read(d, mut data, path) ?=> |_| "cannot read \(path)"
+    Ok(take data)
+}
+
+fn load(d: Dir, path: String) -> Result[List[Case], String] waits {
+    let data = read(d, path)?
+    let mut cases: List[Case] = []
+    let mut at = 0u64
+    while at < list.len(data) {
+        let what = word(data, mut at)?
+        let key = word(data, mut at)?
+        let from = word(data, mut at)?
+        let size = word(data, mut at)?
+        let namespace = text_of(frame(data, mut at)?)?
+        list.push(
+            mut cases,
+            Case(
+                what: what,
+                key: int.widen(key),
+                at: int.widen(from),
+                len: int.widen(size),
+                namespace: take namespace,
+                data: frame(data, mut at)?,
+            ),
+        )
+    }
+    Ok(take cases)
+}
+
+fn load_lines(d: Dir) -> Result[List[String], String] waits {
+    let text = text_of(read(d, "authorized_keys")?)?
+    let mut lines: List[String] = list.with_capacity(KEYS)
+    let mut at = 0u64
+    while let Some((line, next)) = std.string.next_line(text, at) {
+        list.push(mut lines, clone(line))
+        at = next
+    }
+    if list.len(lines) != KEYS {
+        return Error("wrong number of key lines")
+    }
+    Ok(take lines)
+}
+
+fn load_blobs(d: Dir) -> Result[List[Bytes], String] waits {
+    let data = read(d, "blobs.bin")?
+    let mut blobs: List[Bytes] = list.with_capacity(KEYS)
+    let mut at = 0u64
+    while at < list.len(data) {
+        list.push(mut blobs, frame(data, mut at)?)
+    }
+    if list.len(blobs) != KEYS {
+        return Error("wrong number of key blobs")
+    }
+    Ok(take blobs)
+}
+
+fn key_reason(take _: ssh.KeyError) -> String {
+    "malformed"
+}
+
+fn sig_reason(take error: ssh.sig.SshsigError) -> String {
+    match error {
+        Version => "version",
+        Namespace => "namespace",
+        BadSignature => "signature",
+        Malformed | TooLarge | Hash | Unsupported(..) | Key(..) | Sign(..) => "malformed",
+    }
+}
+
+fn accepts(key: ssh.Key, sig: ssh.sig.Sshsig, namespace: String, msg: Bytes) -> Result[(), String] {
+    let verified = ssh.sig.verify(sig, namespace, msg) ?=> sig_reason
+    if verified.key != key {
+        return Error("key")
+    }
+    Ok(())
+}
+
+fn verdict(pool: Bytes, lines: List[String], case: Case) -> Result[(), String] {
+    if case.what == 0 {
+        let _ = ssh.parse_line(text_of(case.data)?) ?=> key_reason
+        return Ok(())
+    }
+    if case.what == 1 {
+        let _ = ssh.parse_blob(case.data) ?=> key_reason
+        return Ok(())
+    }
+    let sig = ssh.sig.parse(case.data) ?=> sig_reason
+    let key = ssh.parse_line(lines[case.key]) ?=> key_reason
+    accepts(key, sig, case.namespace, list.slice(pool, case.at, case.at + case.len))
+}
+
+fn put(mut out: Bytes, data: Bytes) {
+    list.put_word_le(mut out, (int.truncate(list.len(data)) : u32))
+    list.append(mut out, data)
+}
+
+fn put_key(mut out: Bytes, key: ssh.Key) -> Result[(), String] {
+    let mut text = string.new()
+    let _ = ssh.fingerprint(key, mut text) ?=> key_reason
+    put(mut out, string.as_bytes(text))
+    let mut blob: Bytes = []
+    let _ = ssh.encode(key, mut blob) ?=> key_reason
+    put(mut out, blob)
+    Ok(())
+}
+
+fn check(d: Dir) -> Result[(), String] waits {
+    let pool = read(d, "payload.bin")?
+    let lines = load_lines(d)?
+    let blobs = load_blobs(d)?
+    let mut out: Bytes = []
+    for i in 0u64 .. KEYS {
+        put_key(mut out, ssh.parse_line(lines[i]) ?=> key_reason)?
+        put_key(mut out, ssh.parse_blob(blobs[i]) ?=> key_reason)?
+    }
+    std.file.write(d, "hirsel.keys", out) ?=> |_| "cannot write keys"
+    list.clear(mut out)
+    for case in load(d, "signatures.bin")? {
+        let sig = ssh.sig.parse(case.data) ?=> sig_reason
+        let msg = list.slice(pool, case.at, case.at + case.len)
+        let mut blob: Bytes = []
+        let _ = ssh.encode(sig.key, mut blob) ?=> key_reason
+        put(mut out, blob)
+        put(mut out, string.as_bytes(sig.namespace))
+        put(
+            mut out,
+            match sig.hash {
+                Sha256 => b"sha256",
+                Sha512 => b"sha512",
+            },
+        )
+        put(mut out, sig.sig)
+        put(mut out, ssh.sig.signed_data(sig.namespace, sig.hash, msg))
+        list.push(
+            mut out,
+            if result.is_ok(verdict(pool, lines, case)) {
+                1
+            } else {
+                0
+            },
+        )
+    }
+    std.file.write(d, "hirsel.signatures", out) ?=> |_| "cannot write signatures"
+    let mut text = string.new()
+    let mut i = 0u64
+    for case in load(d, "damaged.bin")? {
+        let answer = match verdict(pool, lines, case) {
+            Ok(_) => "accepted",
+            Error(reason) => reason,
+        }
+        string.push(mut text, "\(i) \(case.what) \(answer)\n")
+        i += 1
+    }
+    std.file.write(d, "hirsel.damaged", string.as_bytes(text)) ?=> |_| "cannot write verdicts"
+    Ok(())
+}
+
+fn key_lines(lines: List[String], mut text: String) -> Result[(), String] {
+    for line in lines {
+        let key = ssh.parse_line(line) ?=> key_reason
+        let _ = ssh.fingerprint(key, mut text) ?=> key_reason
+        string.push(mut text, "\n")
+    }
+    Ok(())
+}
+
+fn key_blobs(blobs: List[Bytes], mut text: String) -> Result[(), String] {
+    for blob in blobs {
+        let key = ssh.parse_blob(blob) ?=> key_reason
+        let _ = ssh.fingerprint(key, mut text) ?=> key_reason
+        string.push(mut text, "\n")
+    }
+    Ok(())
+}
+
+fn parse_all(cases: List[Case]) -> Result[u64, String] {
+    let mut sum = 0u64
+    for case in cases {
+        let sig = ssh.sig.parse(case.data) ?=> sig_reason
+        let low: u16 = list.word_le(sig.sig, 0)
+        let size: u64 = match sig.hash {
+            Sha256 => 32,
+            Sha512 => 64,
+        }
+        sum = (sum * 31 + int.widen(low) + string.byte_len(sig.namespace) + size) & 0xffffffff
+    }
+    Ok(sum)
+}
+
+fn verify_all(jobs: List[Job], pool: Bytes) -> u64 {
+    let mut sum = 0u64
+    for job in jobs {
+        let msg = list.slice(pool, job.case.at, job.case.at + job.case.len)
+        if result.is_ok(accepts(job.key, job.sig, job.case.namespace, msg)) {
+            sum += 1
+        }
+    }
+    sum
+}
+
+fn load_jobs(d: Dir, hash: Option[ssh.sig.SshsigHash]) -> Result[List[Job], String] waits {
+    let lines = load_lines(d)?
+    let mut jobs: List[Job] = []
+    let mut i = 0u64
+    for case in load(d, "signatures.bin")? {
+        let sig = ssh.sig.parse(case.data) ?=> sig_reason
+        let wanted = match hash {
+            Some(h) => i >= LONG_FROM && sig.hash == h,
+            None => i < SHORT,
+        }
+        i += 1
+        if wanted {
+            let key = ssh.parse_line(lines[case.key]) ?=> key_reason
+            list.push(mut jobs, Job(key: take key, sig: take sig, case: clone(case)))
+        }
+    }
+    Ok(take jobs)
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let op = match args.get(argv, 0) {
+        Some(text) => clone(text),
+        None => "",
+    }
+    if op == "check" {
+        return check(d)
+    }
+    let dir = counted(d, argv, 1)
+    let mut text = string.new()
+    let mut sum = 0u64
+    let mut units = 0u64
+    let mut begin = 0u64
+    let mut end = 0u64
+    if op == "key-line" {
+        let lines = load_lines(d)?
+        units = list.len(lines)
+        string.reserve(mut text, units * 51)
+        perf_ctl(d, dir, "enable\n")?
+        begin = host.mono_ns(clock)
+        key_lines(lines, mut text)?
+        end = host.mono_ns(clock)
+    } else if op == "key-blob" {
+        let blobs = load_blobs(d)?
+        units = list.len(blobs)
+        string.reserve(mut text, units * 51)
+        perf_ctl(d, dir, "enable\n")?
+        begin = host.mono_ns(clock)
+        key_blobs(blobs, mut text)?
+        end = host.mono_ns(clock)
+    } else if op == "sig-parse" {
+        let cases = load(d, "signatures.bin")?
+        units = list.len(cases)
+        perf_ctl(d, dir, "enable\n")?
+        begin = host.mono_ns(clock)
+        sum = parse_all(cases)?
+        end = host.mono_ns(clock)
+    } else {
+        let hash: Option[ssh.sig.SshsigHash] = if op == "verify-short" {
+            None
+        } else if op == "verify-long-sha256" {
+            Some(Sha256)
+        } else if op == "verify-long-sha512" {
+            Some(Sha512)
+        } else {
+            return Error("unknown row")
+        }
+        let pool = read(d, "payload.bin")?
+        let jobs = load_jobs(d, hash)?
+        units = if hash == None {
+            list.len(jobs)
+        } else {
+            list.len(jobs) * LONG_BYTES
+        }
+        perf_ctl(d, dir, "enable\n")?
+        begin = host.mono_ns(clock)
+        sum = verify_all(jobs, pool)
+        end = host.mono_ns(clock)
+    }
+    perf_ctl(d, dir, "disable\n")?
+    string.push(mut text, "\(sum)")
+    let digest = std.sha256.hex(string.as_bytes(text))
+    stdout.write(
+        out, "{\"op\":\"\(op)\",\"units\":\(units),\"digest\":\"\(digest)\",\"kernel_ns\":\(end - begin)}\n",
+    )
+        ?=> |_| "stdout"
+    Ok(())
+}
