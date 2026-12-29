@@ -118,7 +118,7 @@ if [[ ${1:-} == --cross ]]; then
     rt=$stage/$target/rt/rt-build
     "${runtime[@]}" build runtime "$rt" "$out" darwin-arm64
     lib=$stage/$target/libhirsel_rt_darwin_arm64.a
-    bash tools/self-hosting/link-prepared-arm64.sh darwin-arm64 "$out" "$rt" "$out" "$asset"
+    "${runtime[@]}" link-prepared-arm64 darwin-arm64 "$out" "$rt" "$out" "$asset"
     (cd / && "$rt" --runtime-link --target=darwin-arm64 --emit=program _hirsel_core_exec_main \
         "${asset#/}" "${lib#/}") >"$out/hirsel-exec-helper"
     "${runtime[@]}" stage-darwin runtime "$rt" "$stage" "$out/sim" "$asset" "$out/hirsel-exec-helper"

@@ -1,0 +1,386 @@
+fn extract_wasm_exports(source: String) -> List[String] {
+    let mut exports: List[String] = []
+    for line in lines(source) {
+        let Some(rest) = string.strip_prefix(line, "pub fn ") else {
+            continue
+        }
+        let raw = string.as_bytes(rest)
+        let mut end = 0u64
+        while end < list.len(raw)
+            && (
+                (raw[end] >= b'a' && raw[end] <= b'z')
+                    || (raw[end] >= b'0' && raw[end] <= b'9')
+                    || raw[end] == b'_'
+            ) {
+            end += 1
+        }
+        if end > 0 && end < list.len(raw) && raw[end] == b'(' {
+            list.push(mut exports, "--export=hwl_\(string.slice(rest, 0, end))")
+        }
+    }
+    exports
+}
+
+fn is_lower_hex_str(s: String) -> bool {
+    if string.is_empty(s) {
+        return false
+    }
+    for b in string.as_bytes(s) {
+        if !((b >= b'0' && b <= b'9') || (b >= b'a' && b <= b'f')) {
+            return false
+        }
+    }
+    true
+}
+
+fn repin_box_wasm(hdata: String, pin: String) -> Result[String, String] {
+    let mut out = string.new()
+    let mut box_section = false
+    let mut pins = 0u64
+    let mut at = 0u64
+    let n = string.byte_len(hdata)
+    while at < n {
+        let end = match list.find_byte(string.as_bytes(hdata), at, n, b'\n') {
+            Some(pos) => pos,
+            None => n,
+        }
+        let line = string.slice(hdata, at, end)
+        let trimmed = string.trim(line)
+        if string.starts_with(trimmed, "file:") {
+            box_section = trimmed == "file: \"box.wasm\","
+        }
+        let mut replaced = false
+        if box_section {
+            if let Some((indent, rest)) = string.split_once(line, "sha256: \"") {
+                if string.is_empty(string.trim(indent)) {
+                    if let Some((old_pin, tail)) = string.split_once(rest, "\",") {
+                        if tail == "" && is_lower_hex_str(string.from(old_pin)) {
+                            string.push(mut out, "\(indent)sha256: \"\(pin)\",")
+                            pins += 1
+                            replaced = true
+                        }
+                    }
+                }
+            }
+        }
+        if !replaced {
+            string.push(mut out, line)
+        }
+        if end < n {
+            string.push(mut out, "\n")
+            at = end + 1
+        } else {
+            at = n
+        }
+    }
+    verify(pins == 1, "expected 1 box.wasm sha256 pin, updated \(pins)")?
+    Ok(out)
+}
+
+fn ffi_build_archive(
+    h: Host,
+    dir: String,
+    stage: String,
+    path: String,
+    name: String,
+    cc_args: List[String],
+) -> Result[(), String] waits {
+    let mut x86_cc: List[
+        String,
+    ] = ["cc", "-std=c11", "-O2", "-fPIC", "-fno-ident", "-I", clone(stage)]
+    extend(mut x86_cc, cc_args)
+    extend(mut x86_cc, ["-o", "\(stage)/\(name).o"])
+    run(h, dir, x86_cc)?
+    run(h, dir, ["ar", "rcsD", "\(stage)/x86.a", "\(stage)/\(name).o"])?
+    run(h, dir, ["cp", "\(stage)/x86.a", "\(path).a"])?
+
+    let mut arm_cc: List[
+        String,
+    ] = [
+        "aarch64-linux-gnu-gcc",
+        "-std=c11",
+        "-O2",
+        "-fPIC",
+        "-fno-ident",
+        "-mno-outline-atomics",
+        "-I",
+        clone(stage),
+    ]
+    extend(mut arm_cc, cc_args)
+    extend(mut arm_cc, ["-o", "\(stage)/\(name).o"])
+    run(h, dir, arm_cc)?
+    run(h, dir, ["aarch64-linux-gnu-ar", "rcsD", "\(stage)/arm.a", "\(stage)/\(name).o"])?
+    run(h, dir, ["cp", "\(stage)/arm.a", "\(path)-aarch64-unknown-linux-gnu.a"])?
+    run(h, dir, ["rm", "\(stage)/x86.a", "\(stage)/arm.a"])
+}
+
+fn ffi_laws_build(
+    h: Host,
+    work: String,
+    compiler: String,
+    extra: List[String],
+) -> Result[(), String] waits {
+    let repo = absolute(h, ".")?
+    let dir = "\(repo)/core/programs/ffi_laws"
+    let mut inspect_main: List[
+        String,
+    ] = [clone(compiler), "inspect", ".", "--foreign-header", "hirsel.ai/ffi_laws@1/native"]
+    extend(mut inspect_main, extra)
+    binary(h, dir, inspect_main, b"", "\(work)/native.h")?
+
+    if text(h, dir, ["uname", "-s"])? == "Darwin" {
+        let archive = "libffi_laws-aarch64-apple-darwin.a"
+        run(
+            h,
+            dir,
+            [
+                "cc",
+                "-mmacosx-version-min=26.0",
+                "-std=c11",
+                "-O2",
+                "-fPIC",
+                "-I",
+                clone(work),
+                "-c",
+                "laws.c",
+                "-o", "\(work)/laws.o",
+            ],
+        )?
+        run(h, dir, ["ar", "rcs", "\(work)/\(archive)", "\(work)/laws.o"])?
+        return run(h, dir, ["cp", "\(work)/\(archive)", archive])
+    }
+
+    ffi_build_archive(h, dir, work, "libffi_laws", "laws", ["-c", "laws.c"])?
+
+    let mut inspect_base: List[
+        String,
+    ] = [clone(compiler), "inspect", "base", "--foreign-header", "hirsel.ai/ffi_base@1/native"]
+    extend(mut inspect_base, extra)
+    binary(h, dir, inspect_base, b"", "\(work)/native.h")?
+    ffi_build_archive(
+        h,
+        dir,
+        work,
+        "base/libffi_base",
+        "base_libraries",
+        ["-c", "base/base_libraries.c"],
+    )?
+
+    let lanes: List[
+        (String, String, String, String, String),
+    ] = [
+        ("gate", "gate", "gate", "hfg_", "0"),
+        ("own", "lane", "lane", "hfo_", "0"),
+        ("initial", "lane", "lane", "hfi_", "1"),
+    ]
+    for (lane, source, header, prefix, initial) in lanes {
+        let mut inspect_lane: List[
+            String,
+        ] = [
+            clone(compiler),
+            "inspect",
+            "lanes",
+            "--foreign-header", "hirsel.ai/ffi_lanes@1/\(lane)",
+        ]
+        extend(mut inspect_lane, extra)
+        binary(h, dir, inspect_lane, b"", "\(work)/\(header).h")?
+        ffi_build_archive(
+            h,
+            dir,
+            work, "lanes/lib\(lane)",
+            lane,
+            ["-DPREFIX=\(prefix)", "-DINITIAL=\(initial)", "-c", "lanes/\(source).c"],
+        )?
+    }
+    Ok(())
+}
+
+fn wasm_build_one(
+    h: Host,
+    base_dir: String,
+    stage: String,
+    compiler: String,
+    clang: String,
+    wasm_ld: String,
+    objcopy: String,
+    target_dir: String,
+    unit: String,
+    define: String,
+    extra: List[String],
+) -> Result[(), String] waits {
+    run(h, base_dir, ["rm", "-rf", clone(stage)])?
+    run(h, base_dir, ["mkdir", "-p", clone(stage)])?
+
+    let mut hdr_cmd: List[
+        String,
+    ] = [clone(compiler), "inspect", clone(target_dir), "--foreign-header", clone(unit)]
+    extend(mut hdr_cmd, extra)
+    binary(h, base_dir, hdr_cmd, b"", "\(stage)/native.h")?
+
+    let mut abi_cmd: List[
+        String,
+    ] = [clone(compiler), "inspect", clone(target_dir), "--foreign-abi", clone(unit)]
+    extend(mut abi_cmd, extra)
+    binary(h, base_dir, abi_cmd, b"", "\(stage)/abi.txt")?
+
+    let mut cc_cmd: List[
+        String,
+    ] = [
+        clone(clang),
+        "--target=wasm32-unknown-unknown",
+        "-nostdlib",
+        "-O2",
+        "-fno-ident",
+        "-fno-builtin",
+    ]
+    if !string.is_empty(define) {
+        list.push(mut cc_cmd, clone(define))
+    }
+    extend(
+        mut cc_cmd,
+        [
+            "-ffile-prefix-map=\(base_dir)=.",
+            "-I",
+            clone(stage),
+            "-c",
+            "box.c",
+            "-o", "\(stage)/box.o",
+        ],
+    )
+    run(h, base_dir, cc_cmd)?
+    run(
+        h,
+        base_dir,
+        [
+            clone(clang),
+            "--target=wasm32-unknown-unknown",
+            "-msimd128",
+            "-c",
+            "box_traps.s",
+            "-o", "\(stage)/box_traps.o",
+        ],
+    )?
+
+    let native_src = string.from_utf8(get(h, "\(base_dir)/\(target_dir)/native.hirsel")?)
+        ?=> |_| "native.hirsel is not UTF-8"
+    let mut ld_cmd: List[
+        String,
+    ] = [
+        clone(wasm_ld),
+        "--no-entry",
+        "--strip-debug",
+        "--stack-first",
+        "-z",
+        "stack-size=16384",
+        "--initial-memory=131072",
+        "--table-base=3",
+    ]
+    extend(mut ld_cmd, extract_wasm_exports(native_src))
+    extend(
+        mut ld_cmd,
+        [
+            "--export=hwl_loan_area", "\(stage)/box.o", "\(stage)/box_traps.o",
+            "-o", "\(stage)/box.wasm",
+        ],
+    )
+    run(h, base_dir, ld_cmd)?
+    run(
+        h,
+        base_dir,
+        [clone(objcopy), "--add-section=hirsel_abi=\(stage)/abi.txt", "\(stage)/box.wasm"],
+    )?
+
+    let pin = checksum(h, "\(stage)/box.wasm")?
+    let hdata_path = "\(base_dir)/\(target_dir)/hirsel.hdata"
+    let old_hdata = string.from_utf8(get(h, clone(hdata_path))?) ?=> |_| "hirsel.hdata is not UTF-8"
+    let new_hdata = repin_box_wasm(old_hdata, pin)?
+    save(h, "\(stage)/hirsel.hdata", new_hdata)?
+    run(h, base_dir, ["cp", "\(stage)/box.wasm", "\(target_dir)/box.wasm"])?
+    run(h, base_dir, ["cp", "\(stage)/hirsel.hdata", "\(target_dir)/hirsel.hdata"])
+}
+
+fn wasm_laws_build(
+    h: Host,
+    work: String,
+    compiler: String,
+    extra: List[String],
+) -> Result[(), String] waits {
+    let clang = variable(h, "CLANG", "")
+    let wasm_ld = variable(h, "WASM_LD", "")
+    let objcopy = variable(h, "LLVM_OBJCOPY", "")
+    verify(!string.is_empty(clang), "set CLANG to an LLVM 21 clang with the wasm32 target")?
+    verify(!string.is_empty(wasm_ld), "set WASM_LD to LLVM 21 wasm-ld")?
+    verify(!string.is_empty(objcopy), "set LLVM_OBJCOPY to LLVM 21 llvm-objcopy")?
+    let repo = absolute(h, ".")?
+    let dir = "\(repo)/core/programs/wasm_laws"
+    let stage = "\(work)/stage"
+    wasm_build_one(
+        h,
+        dir,
+        stage,
+        compiler,
+        clang,
+        wasm_ld,
+        objcopy,
+        "../ffi_laws/contained",
+        "hirsel.ai/ffi_contained@1/native",
+        "-DNO_IMPORTS",
+        extra,
+    )?
+    wasm_build_one(
+        h,
+        dir,
+        stage,
+        compiler,
+        clang,
+        wasm_ld,
+        objcopy,
+        ".",
+        "hirsel.ai/wasm_laws@1/native",
+        "",
+        extra,
+    )
+}
+
+fn sdk_frames(h: Host, work: String, compiler: String, cli: String) -> Result[(), String] waits {
+    let repo = absolute(h, ".")?
+    run(h, repo, ["cp", "tools/sdk-dist/frames.hdata", "\(work)/hirsel.hdata"])?
+    run(h, repo, ["cp", "tools/sdk-dist/frames.hirsel", "\(work)/main.hirsel"])?
+    run(h, repo, ["cp", "core/programs/runner/tests/codec_frames.hirsel", "\(work)/"])?
+    run(
+        h,
+        work,
+        [
+            clone(compiler),
+            "build",
+            ".",
+            "--grant",
+            "Stdout",
+            "--entry",
+            "local/sdk_frames@1/frames/ts_frame_describe",
+            "-o",
+            "describe",
+        ],
+    )?
+    binary(h, work, ["./describe"], b"", "\(work)/frame.bin")?
+    run(h, work, [clone(cli), "sdk", "generate", "ts", "frame.bin", "16777216", "frame/api"])?
+    run(h, work, ["node", "\(repo)/tools/sdk-dist/frames.test.mjs"])?
+    run(
+        h,
+        work,
+        [
+            clone(compiler),
+            "build",
+            ".",
+            "--grant",
+            "Stdin",
+            "--entry",
+            "local/sdk_frames@1/main/main",
+            "-o",
+            "compare",
+        ],
+    )?
+    let frames = get(h, "\(work)/frames.bin")?
+    let _ = capture(h, work, ["./compare"], frames)?
+    report(h, "PASS Runner checked 10000 generated frames")
+}

@@ -10,14 +10,14 @@ The compiler and machine-code emitter are Hirsel. Only the ABI tests use a C
 compiler. There is no implicit allocator, entry point, task shell or unwinder.
 
 ```sh
-cd compiler
 H=$HOME/.cache/hirsel/self-host/hirsel
 export HIRSEL_CACHE_DIR=$HOME/.cache/hirsel
-"$H" build hirsel-runtime-build -o rt-build
-"$H" test hirsel-runtime-build -j 2 --test-timeout 300 --rerun
-bash hirsel-runtime-build/tests/consumer.sh ./rt-build "$H"
-./rt-build --runtime-build --emit=obj < hirsel-runtime-build/tests/fixture.hirsel > rt.o
-./rt-build --runtime-build --emit=archive hirsel-runtime-build/tests/package > libhirsel_rt.a
+"$H" build compiler/hirsel-runtime-build -o rt-build
+"$H" test compiler/hirsel-runtime-build -j 2 --test-timeout 300 --rerun
+make -sf runtime/tests/Makefile HIRSEL="$H"
+target/runtime-tools/host target/runtime-tools/driver runtime-build-consumer ./rt-build "$H"
+./rt-build --runtime-build --emit=obj < compiler/hirsel-runtime-build/tests/fixture.hirsel > rt.o
+./rt-build --runtime-build --emit=archive compiler/hirsel-runtime-build/tests/package > libhirsel_rt.a
 ```
 
 Pass any number of files and package directories beneath the working directory.
@@ -149,10 +149,10 @@ and [Linux C consumer](tests/abi.c) for runnable examples.
 
 ## Linux arm64
 
-Run the following from the compiler directory after building the tool.
+Run the following from the repository root after building `runtime/tests/Makefile`.
 
 ```sh
-bash hirsel-runtime-build/tests/linux-arm64.sh ./rt-build /tmp/hirsel-linux-arm64
+target/runtime-tools/host target/runtime-tools/driver runtime-build-arm64 target/runtime-tools/rt-build /tmp/hirsel-linux-arm64
 ```
 
 The test checks ELF relocations and links a PIE with `aarch64-linux-gnu-gcc`.
@@ -377,10 +377,10 @@ values in RBX or R12 to R15 saves them below RBP and has a row for each. The CFI
 an ordinary call stack. It cannot connect independently switched stacks.
 
 For the Darwin integration test, set `RUNTIME_ROOT` to a checkout containing
-`runtime/hirsel-rt-host-darwin`. From the compiler directory after the build, run
+`runtime/hirsel-rt-host-darwin`. From the repository root after building `runtime/tests/Makefile`, run
 
 ```sh
-bash hirsel-runtime-build/tests/darwin.sh ./rt-build "$H" /tmp/hirsel-darwin "$RUNTIME_ROOT"
+target/runtime-tools/host target/runtime-tools/driver runtime-build-darwin target/runtime-tools/rt-build "$H" /tmp/hirsel-darwin "$RUNTIME_ROOT"
 ```
 
 This emits both formats for the ABI and LSE fixtures and the Darwin host,

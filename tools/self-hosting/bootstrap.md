@@ -278,7 +278,7 @@ shell=target/launcher/linux-x86_64
 pin=$(sha256sum "$shell" | cut -d' ' -f1)
 "$SEED" self-host stage --launcher-shell "$shell" "$pin" --out target/kit
 "$t/bootstrap_zero_rust.sh" --cross target/kit "$LIBSYSTEM_TBD"
-"$t/link-prepared-arm64.sh" darwin-arm64 target/kit/darwin-arm64 \
+target/runtime-tools/host target/runtime-tools/driver link-prepared-arm64 darwin-arm64 target/kit/darwin-arm64 \
     "$RT_BUILD" "$ARCHIVES" "$LIBSYSTEM_TBD"
 ```
 

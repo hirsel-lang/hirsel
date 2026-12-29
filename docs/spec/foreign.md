@@ -1189,7 +1189,7 @@ the selected import, heap base and active data against the pinned module.
 The [allocator fixture](../../core/programs/wasm_laws/allocator/hirsel.hdata)
 combines these settings with an owned instance and an imported memory.
 
-The [Wasm fixture build](../../core/programs/wasm_laws/build.sh) shows how to produce
+The [Wasm fixture build](../../runtime/tests/driver/fixtures_build.hirsel) (`wasm-laws-build`) shows how to produce
 a pinned module. The generated `hirsel inspect --foreign-header P` header uses 32-bit
 linear-memory addresses. `hirsel inspect --foreign-abi P` prints the host ABI.
 Admission ignores custom sections, including `hirsel_abi`, and unrelated exports.

@@ -169,7 +169,7 @@ Set `TYPE_ROOTS` if the Node typings do not sit next to TypeScript. Set
 
 ```bash
 bounded env TSC="$TSC" tools/sdk-dist/build.sh --smoke "$cli"
-bounded tools/sdk-dist/frames.sh "$cli"
+bounded target/runtime-tools/host target/runtime-tools/driver sdk-frames "$HIRSEL" "$cli"
 ```
 
 The smoke check builds an HTTP Place, compiles its generated declarations

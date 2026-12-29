@@ -7,7 +7,7 @@ compiler/rt-build --runtime-build --target=darwin-arm64 --emit=archive \
     runtime/hirsel-rt-host-darwin/native >libhirsel_rt_darwin_arm64.a
 ```
 
-The [format test](../../compiler/hirsel-runtime-build/tests/darwin.sh)
+The [format test](../tests/driver/runtime_build.hirsel) (`runtime-build-darwin`)
 builds the same archive, checks the complete public symbol set, decodes every
 instruction and runs the Mach-O reader laws. It does not execute Darwin code. Link with libSystem
 on an arm64 macOS 26 host for native execution.

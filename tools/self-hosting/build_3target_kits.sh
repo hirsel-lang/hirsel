@@ -84,7 +84,7 @@ for target in "${targets[@]}"; do
     else
         bash tools/self-hosting/bootstrap_zero_rust.sh --cross "$work" "$sdk"
         cp -R "$work/$target/toolchain/." "$t/"
-        bash tools/self-hosting/link-prepared-arm64.sh "$target" "$work/$target" \
+        "${runtime[@]}" link-prepared-arm64 "$target" "$work/$target" \
             "$work/rt-build" "$work" "$sdk"
         install -m500 "$work/$target/hirsel" "$dest/hirsel"
         LIBSYSTEM_TBD=$sdk "${runtime[@]}" launcher runtime "$work/rt-build" "$target" "$work/shells"
