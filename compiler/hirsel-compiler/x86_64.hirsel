@@ -4190,6 +4190,283 @@ fn fresh_count(mut a: Asm, d: u8, s: u8) -> Result[(), EncodeFault] {
     low_op(mut a, [0x31], d, d, false, false)
 }
 
+fn count_bits_v3(mut a: Asm, wide: bool, leading: bool, d: u8, s: u8) -> Result[(), EncodeFault] {
+    fresh_count(mut a, d, s)?
+    start(mut a)
+    byte(mut a, 0xF3)?
+    let prefix = rex(wide, d, s)
+    if prefix != 0x40 {
+        byte(mut a, prefix)?
+    }
+    byte(mut a, 0x0F)?
+    byte(
+        mut a,
+        if leading {
+            0xBD
+        } else {
+            0xBC
+        },
+    )?
+    byte(mut a, modrm(3, d, s))
+}
+
+type BitCount32 {
+    dst: u8,
+    src: u8,
+    invert: bool,
+    leading: bool,
+    dead: u64,
+    end: u64,
+}
+
+fn upper32_stop_mask(bits: u64) -> bool {
+    bits & 0xFFFFFFFF == 0 && bits & 0x100000000 != 0
+}
+
+fn lower32_stop_mask(bits: u64) -> bool {
+    bits >> 32 == 0 && bits & 0x80000000 != 0
+}
+
+fn bit_count32_finish(
+    ops: List[machine.Op],
+    at: u64,
+    val: u8,
+    src: u8,
+    invert: bool,
+    leading: bool,
+    written: u64,
+    table_at: u64,
+    input_at: u64,
+) -> Option[BitCount32] {
+    let mut k = past(ops, at)
+    if k >= table_at || k == input_at {
+        return None
+    }
+    let mut v = val
+    let mut w = written
+    if let Some((c, s)) = word_move(ops, k) && s == v && c != v {
+        w = w | reg_bit(c)
+        v = c
+        k = past(ops, k + 1)
+        if k >= table_at || k == input_at {
+            return None
+        }
+    }
+    let machine.BitCount(op: bo, dst: d, src: r) = ops[k] else {
+        return None
+    }
+    let ok_op = if leading {
+        bo == machine.Clz || bo == machine.ClzNonZero
+    } else {
+        bo == machine.Ctz || bo == machine.CtzNonZero
+    }
+    if !ok_op || d >= 16 || r != v || !flags_dead(ops, k) {
+        return None
+    }
+    Some(BitCount32(
+        dst: d,
+        src: src,
+        invert: invert,
+        leading: leading,
+        dead: w & ~reg_bit(d),
+        end: k + 1,
+    ))
+}
+
+// Narrow 32-bit tzcnt/lzcnt idioms on x86-64-v3:
+// - (~x) | upper32_stop_mask -> not %d32; tzcnt %d32, %d32
+// - (~x) with upper 32 bits of x proven clear -> not %d32; tzcnt %d32, %d32
+// - x | upper32_stop_mask -> tzcnt %s32, %d32
+// - (x << 32) | lower32_stop_mask -> lzcnt %s32, %d32
+fn bit_count32(
+    p: machine.Plan,
+    ops: List[machine.Op],
+    j: u64,
+    table_at: u64,
+    input_at: u64,
+) -> Option[BitCount32] {
+    if j >= table_at || j == input_at {
+        return None
+    }
+    let mut at = j
+    let mut copied_from: Option[(u8, u8)] = None
+    let mut written = 0u64
+    if let Some((t, s)) = word_move(ops, at) && t != s {
+        copied_from = Some((t, s))
+        written = reg_bit(t)
+        at = past(ops, at + 1)
+        if at >= table_at || at == input_at {
+            return None
+        }
+    }
+    if let machine.ArithImm(op: machine.Xor, dst: t, imm: -1) = ops[at] && t < 16 {
+        let src = match copied_from {
+            Some((ct, cs)) => if ct == t {
+                cs
+            } else {
+                return None
+            },
+            None => t,
+        }
+        let w1 = written | reg_bit(t)
+        let k1 = past(ops, at + 1)
+        if k1 >= table_at || k1 == input_at {
+            return None
+        }
+        if let machine.Imm(
+            dst: m,
+            bits: mask,
+        ) = ops[k1] && m < 16 && m != t && upper32_stop_mask(mask) {
+            let k2 = past(ops, k1 + 1)
+            if k2 < table_at && k2 != input_at {
+                if let machine.Arith(
+                    op: machine.Or,
+                    dst: a,
+                    src: b,
+                ) = ops[k2] && a < 16 && b < 16 && ((a == t && b == m) || (a == m && b == t)) {
+                    return bit_count32_finish(
+                        ops,
+                        k2 + 1,
+                        a,
+                        src,
+                        true,
+                        false,
+                        w1 | reg_bit(m) | reg_bit(a),
+                        table_at,
+                        input_at,
+                    )
+                }
+            }
+            return None
+        }
+        if bits_clear(p, ops, j, src, 0xFFFFFFFF00000000) {
+            return bit_count32_finish(ops, at + 1, t, src, true, false, w1, table_at, input_at)
+        }
+        return None
+    }
+    if let machine.ShiftImm(op: machine.ShiftLeft, dst: t, count: 32) = ops[at] && t < 16 {
+        let src = match copied_from {
+            Some((ct, cs)) => if ct == t {
+                cs
+            } else {
+                return None
+            },
+            None => t,
+        }
+        let w1 = written | reg_bit(t)
+        let k1 = past(ops, at + 1)
+        if k1 >= table_at || k1 == input_at {
+            return None
+        }
+        if let machine.Imm(
+            dst: m,
+            bits: mask,
+        ) = ops[k1] && m < 16 && m != t && lower32_stop_mask(mask) {
+            let k2 = past(ops, k1 + 1)
+            if k2 < table_at && k2 != input_at {
+                if let machine.Arith(
+                    op: machine.Or,
+                    dst: a,
+                    src: b,
+                ) = ops[k2] && a < 16 && b < 16 && ((a == t && b == m) || (a == m && b == t)) {
+                    return bit_count32_finish(
+                        ops,
+                        k2 + 1,
+                        a,
+                        src,
+                        false,
+                        true,
+                        w1 | reg_bit(m) | reg_bit(a),
+                        table_at,
+                        input_at,
+                    )
+                }
+            }
+        }
+        return None
+    }
+    if let machine.Imm(dst: m, bits: mask) = ops[at] && m < 16 && upper32_stop_mask(mask) {
+        if let Some((ct, cs)) = copied_from && (ct == m || cs == m) {
+            return None
+        }
+        let mut w1 = written | reg_bit(m)
+        let mut k1 = past(ops, at + 1)
+        if k1 >= table_at || k1 == input_at {
+            return None
+        }
+        if copied_from == None {
+            if let Some((t, s)) = word_move(ops, k1) && t != s && t != m && s != m {
+                copied_from = Some((t, s))
+                w1 = w1 | reg_bit(t)
+                k1 = past(ops, k1 + 1)
+                if k1 >= table_at || k1 == input_at {
+                    return None
+                }
+            }
+        }
+        let mut invert = false
+        let mut xor_reg: Option[u8] = None
+        if let machine.ArithImm(op: machine.Xor, dst: t, imm: -1) = ops[k1] && t < 16 && t != m {
+            if let Some((ct, _)) = copied_from && ct != t {
+                return None
+            }
+            invert = true
+            xor_reg = Some(t)
+            w1 = w1 | reg_bit(t)
+            k1 = past(ops, k1 + 1)
+            if k1 >= table_at || k1 == input_at {
+                return None
+            }
+        }
+        if let machine.Arith(
+            op: machine.Or,
+            dst: a,
+            src: b,
+        ) = ops[k1] && a < 16 && b < 16 && a != b && (a == m || b == m) {
+            let other = if a == m {
+                b
+            } else {
+                a
+            }
+            if let Some(t) = xor_reg && other != t {
+                return None
+            }
+            let src = match copied_from {
+                Some((ct, cs)) => if ct == other {
+                    cs
+                } else {
+                    return None
+                },
+                None => other,
+            }
+            return bit_count32_finish(
+                ops,
+                k1 + 1,
+                a,
+                src,
+                invert,
+                false,
+                w1 | reg_bit(a),
+                table_at,
+                input_at,
+            )
+        }
+    }
+    None
+}
+
+fn emit_bit_count32(mut a: Asm, t: BitCount32) -> Result[(), EncodeFault] {
+    if t.invert {
+        if t.dst != t.src {
+            low_op(mut a, [0x89], t.src, t.dst, false, false)?
+        }
+        low_op(mut a, [0xF7], 2, t.dst, false, false)?
+        count_bits_v3(mut a, false, t.leading, t.dst, t.dst)
+    } else {
+        count_bits_v3(mut a, false, t.leading, t.dst, t.src)
+    }
+}
+
 fn op(mut a: Asm, p: machine.Plan, at: At, o: machine.Op) -> Result[(), EncodeFault] {
     match o {
         machine.Enter(bytes: n) => {
@@ -4550,6 +4827,8 @@ fn op(mut a: Asm, p: machine.Plan, at: At, o: machine.Op) -> Result[(), EncodeFa
                 byte(mut a, 0x0F)?
                 byte(mut a, 0xB8)?
                 byte(mut a, modrm(3, d, s))?
+            } else if a.v3 {
+                count_bits_v3(mut a, true, b == machine.Clz || b == machine.ClzNonZero, d, s)?
             } else if b == machine.CtzNonZero || b == machine.ClzNonZero {
                 fresh_count(mut a, d, s)?
                 start(mut a)
@@ -6473,26 +6752,61 @@ fn encode_entry_with(
                         dst: d,
                         src: r,
                     ) = o && b != machine.SwapBytes && b != machine.Popcnt {
-                        fresh_count(mut a, d, r)?
-                        start(mut a)
-                        byte(mut a, 0xf3)?
-                        byte(mut a, rex(true, d, r))?
-                        byte(mut a, 0x0f)?
-                        byte(
+                        count_bits_v3(
                             mut a,
-                            if b == machine.Clz || b == machine.ClzNonZero {
-                                0xbd
-                            } else {
-                                0xbc
-                            },
+                            true,
+                            b == machine.Clz || b == machine.ClzNonZero,
+                            d,
+                            r,
                         )?
-                        byte(mut a, modrm(3, d, r))?
                         held = None
                         copied = None
                         stored = None
                         zero = None
                         zero_regs = 0
                         continue
+                    }
+                    if let Some(found) = bit_count32(p, blk.ops, j, table_at, input_at) {
+                        if run_index >= list.len(runs)
+                            || runs[run_index].first >= first + found.end {
+                            let mut t = found
+                            if t.dead != 0 && list.is_empty(ins) {
+                                find_live_ins(p, mut ins, mut scratch)
+                            }
+                            if t.dead == 0
+                                || live_at(p, ins, mut scratch.tail, i, t.end) & t.dead == 0 {
+                                let next = past(blk.ops, t.end)
+                                if let Some((to, from)) = word_move(blk.ops, next) {
+                                    if next < table_at
+                                        && next != input_at
+                                        && to != from
+                                        && from == t.dst
+                                        && (
+                                            run_index >= list.len(runs)
+                                                || runs[run_index].first >= first + next + 1
+                                        ) {
+                                        if list.is_empty(ins) {
+                                            find_live_ins(p, mut ins, mut scratch)
+                                        }
+                                        let check_dead = (t.dead | reg_bit(from)) & ~reg_bit(to)
+                                        if live_at(p, ins, mut scratch.tail, i, next + 1)
+                                            & check_dead
+                                            == 0 {
+                                            t.dst = to
+                                            t.end = next + 1
+                                        }
+                                    }
+                                }
+                                emit_bit_count32(mut a, t)?
+                                held = None
+                                copied = None
+                                stored = None
+                                resume = t.end
+                                zero = None
+                                zero_regs = 0
+                                continue
+                            }
+                        }
                     }
                     if let Some(t) = low_bits(p, blk.ops, j) && t.end <= table_at {
                         if list.is_empty(ins) {
