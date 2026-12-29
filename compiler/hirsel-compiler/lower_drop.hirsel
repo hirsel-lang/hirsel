@@ -709,8 +709,10 @@ fn release(m: source.syntax.Module, c: check.Checked, mut l: Lower, h: Held) {
             let t = c.local_ty[local]
             match binding(l, local).home {
                 LocalPtr(ptr: ptr, ..) => {
+                    let done = skip_unowned(m, c, mut l, t, InNode(ptr: ptr, offset: 0))
                     let target = helper(mut l, RELEASE, t)
                     release_call(m, c, mut l, target, [ir.ByValue(ptr)], t)
+                    rejoin(mut l, done)
                 }
                 LocalSlot(slot: slot, ..) => release_slot(m, c, mut l, slot, t),
                 Unbound | LocalWords(..) => {}
@@ -1387,7 +1389,17 @@ fn require_empty_handle(mut l: Lower, handle: ir.ValueId) {
 }
 
 // Which tags of a sum own something, as the test that costs least.
-type OwningTags: plain = OnlyTag(u32) | TagsFrom(u32) | TagsBelow(u32) | TagsIn(u64)
+type OwningTags: plain =
+    OnlyTag(u32)
+    | NotTag(u32)
+    | TagsFrom(u32)
+    | TagsBelow(u32)
+    | TagsRange(first: u32, len: u32)
+    | SkipRange(first: u32, len: u32)
+    | TagsIn(u64)
+    | TagsWindow(first: u32, len: u32, mask: u64)
+    | SkipWindow(first: u32, len: u32, mask: u64)
+    | TagsPair(lo: u64, hi: u64)
 
 // None when every tag owns something or none does, so a test of the tag decides nothing.
 fn owning_tags(
@@ -1403,39 +1415,84 @@ fn owning_tags(
         return None
     }
     let count = types.tags(m, c.tys, t)
-    if count > 64 {
-        return None
-    }
-    let (mut mask, mut owning, mut first, mut end) = (0u64, 0u32, 0u32, 0u32)
+    let (
+        mut lo,
+        mut hi,
+        mut win,
+        mut owning,
+        mut first,
+        mut end,
+    ) = (0u64, 0u64, 0u64, 0u32, 0u32, 0u32)
+    let (mut plain_win, mut plain, mut plain_first, mut plain_end) = (0u64, 0u32, 0u32, 0u32)
     for k in 0u32 .. count {
+        let mut owns = false
         for part in types.payload(m, c.tys, c.field_ty, t, k) {
             if needs_drop(m, c, mut l, part) {
-                if owning == 0 {
-                    first = k
-                }
-                mask |= 1u64 << int.widen::[u32, u64](k)
-                owning += 1
-                end = k + 1
+                owns = true
                 break
             }
+        }
+        if owns {
+            if owning == 0 {
+                first = k
+            }
+            if k < 64 {
+                lo |= 1u64 << int.widen::[u32, u64](k)
+            } else if k < 128 {
+                hi |= 1u64 << int.widen::[u32, u64](k - 64)
+            }
+            if k - first < 64 {
+                win |= 1u64 << int.widen::[u32, u64](k - first)
+            }
+            owning += 1
+            end = k + 1
+        } else {
+            if plain == 0 {
+                plain_first = k
+            }
+            if k - plain_first < 64 {
+                plain_win |= 1u64 << int.widen::[u32, u64](k - plain_first)
+            }
+            plain += 1
+            plain_end = k + 1
         }
     }
     if owning == 0 || owning == count {
         return None
     }
-    Some(
-        if owning == 1 {
-            OnlyTag(first)
-        } else if end - first != owning {
-            TagsIn(mask)
-        } else if end == count {
-            TagsFrom(first)
-        } else if first == 0 {
-            TagsBelow(end)
-        } else {
-            TagsIn(mask)
-        },
-    )
+    if owning == 1 {
+        return Some(OnlyTag(first))
+    }
+    if plain == 1 {
+        return Some(NotTag(plain_first))
+    }
+    if end - first == owning {
+        return Some(
+            if end == count {
+                TagsFrom(first)
+            } else if first == 0 {
+                TagsBelow(end)
+            } else {
+                TagsRange(first: first, len: owning)
+            },
+        )
+    }
+    if plain_end - plain_first == plain {
+        return Some(SkipRange(first: plain_first, len: plain))
+    }
+    if count <= 64 {
+        return Some(TagsIn(lo))
+    }
+    if end - first <= 64 {
+        return Some(TagsWindow(first: first, len: end - first, mask: win))
+    }
+    if plain_end - plain_first <= 64 {
+        return Some(SkipWindow(first: plain_first, len: plain_end - plain_first, mask: plain_win))
+    }
+    if count <= 128 {
+        return Some(TagsPair(lo: lo, hi: hi))
+    }
+    None
 }
 
 // The most buffers of a product that one test covers.
@@ -1530,6 +1587,10 @@ fn skip_unowned(
                 let key = constant(mut l, int.widen(k))
                 compare(mut l, ir.Eq, types.U64, tag, key)
             }
+            NotTag(k) => {
+                let key = constant(mut l, int.widen(k))
+                compare(mut l, ir.Ne, types.U64, tag, key)
+            }
             TagsFrom(k) => {
                 let key = constant(mut l, int.widen(k))
                 compare(mut l, ir.Ge, types.U64, tag, key)
@@ -1538,11 +1599,67 @@ fn skip_unowned(
                 let key = constant(mut l, int.widen(k))
                 compare(mut l, ir.Lt, types.U64, tag, key)
             }
+            TagsRange(first: first, len: len) => {
+                let base = constant(mut l, int.widen(first))
+                let width = constant(mut l, int.widen(len))
+                let d = wrap(mut l, ir.Sub, tag, base)
+                compare(mut l, ir.Lt, types.U64, d, width)
+            }
+            SkipRange(first: first, len: len) => {
+                let base = constant(mut l, int.widen(first))
+                let width = constant(mut l, int.widen(len))
+                let d = wrap(mut l, ir.Sub, tag, base)
+                compare(mut l, ir.Ge, types.U64, d, width)
+            }
             TagsIn(mask) => {
                 let bits = constant(mut l, mask)
                 let one = constant(mut l, 1)
                 let shifted = wrap(mut l, ir.Shr, bits, tag)
                 wrap(mut l, ir.BitAnd, shifted, one)
+            }
+            TagsWindow(first: first, len: len, mask: mask) => {
+                let base = constant(mut l, int.widen(first))
+                let width = constant(mut l, int.widen(len))
+                let d = wrap(mut l, ir.Sub, tag, base)
+                let in_win = compare(mut l, ir.Lt, types.U64, d, width)
+                let sixty_three = constant(mut l, 63)
+                let shift = wrap(mut l, ir.BitAnd, d, sixty_three)
+                let bits = constant(mut l, mask)
+                let one = constant(mut l, 1)
+                let shifted = wrap(mut l, ir.Shr, bits, shift)
+                let bit = wrap(mut l, ir.BitAnd, shifted, one)
+                wrap(mut l, ir.BitAnd, in_win, bit)
+            }
+            SkipWindow(first: first, len: len, mask: mask) => {
+                let base = constant(mut l, int.widen(first))
+                let width = constant(mut l, int.widen(len))
+                let d = wrap(mut l, ir.Sub, tag, base)
+                let in_win = compare(mut l, ir.Lt, types.U64, d, width)
+                let sixty_three = constant(mut l, 63)
+                let shift = wrap(mut l, ir.BitAnd, d, sixty_three)
+                let bits = constant(mut l, mask)
+                let one = constant(mut l, 1)
+                let shifted = wrap(mut l, ir.Shr, bits, shift)
+                let bit = wrap(mut l, ir.BitAnd, shifted, one)
+                let is_plain = wrap(mut l, ir.BitAnd, in_win, bit)
+                wrap(mut l, ir.BitXor, is_plain, one)
+            }
+            TagsPair(lo: lo, hi: hi) => {
+                let sixty_four = constant(mut l, 64)
+                let sixty_three = constant(mut l, 63)
+                let one = constant(mut l, 1)
+                let high = compare(mut l, ir.Ge, types.U64, tag, sixty_four)
+                let low = wrap(mut l, ir.BitXor, high, one)
+                let shift = wrap(mut l, ir.BitAnd, tag, sixty_three)
+                let lo_bits = constant(mut l, lo)
+                let hi_bits = constant(mut l, hi)
+                let lo_shift = wrap(mut l, ir.Shr, lo_bits, shift)
+                let hi_shift = wrap(mut l, ir.Shr, hi_bits, shift)
+                let b0 = wrap(mut l, ir.BitAnd, lo_shift, one)
+                let b1 = wrap(mut l, ir.BitAnd, hi_shift, one)
+                let low_hit = wrap(mut l, ir.BitAnd, low, b0)
+                let high_hit = wrap(mut l, ir.BitAnd, high, b1)
+                wrap(mut l, ir.BitOr, low_hit, high_hit)
             }
         }
     } else {
@@ -1574,18 +1691,32 @@ fn rejoin(mut l: Lower, done: Option[u32]) {
     }
 }
 
-// The clears looked at before a release counts as one that a move may have emptied.
-const CLEARS_SEEN: u64 = 64
-
 // Whether a move cleared one of the `n` slots from `slot` down earlier in this body.
 fn slot_cleared(l: Lower, slot: u32, n: u64) -> bool {
     let count = list.len(l.slot_clears)
-    if count > CLEARS_SEEN {
-        return true
-    }
     for i in 0u64 .. count {
         let (from, to) = l.slot_clears[i]
-        for a in from .. to {
+        if from >= to {
+            continue
+        }
+        let ir.SlotBase(hi) = l.addresses[int.widen(from)].base else {
+            continue
+        }
+        if hi.id <= slot {
+            if int.widen(slot - hi.id) < n {
+                return true
+            }
+            continue
+        }
+        if to == from + 1 {
+            continue
+        }
+        if let ir.SlotBase(lo) = l.addresses[int.widen(to - 1)].base {
+            if lo.id > slot {
+                continue
+            }
+        }
+        for a in from + 1 .. to {
             if let ir.SlotBase(s) = l.addresses[int.widen(a)].base {
                 if s.id <= slot && int.widen(slot - s.id) < n {
                     return true
