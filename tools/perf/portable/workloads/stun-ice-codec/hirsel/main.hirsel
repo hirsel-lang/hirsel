@@ -1,0 +1,695 @@
+fn mix(acc: u64, v: u64) -> u64 noalloc {
+    int.wrapping_add(int.wrapping_mul(acc, 0x9e3779b97f4a7c15), v ^ (v >> 32))
+}
+
+fn fold_msg(msg: stun_ice.Message, pkt: Bytes) -> u64 noalloc {
+    let class_tag: u64 = match msg.class {
+        Request => 1,
+        Indication => 2,
+        Success => 3,
+        Failure => 4,
+    }
+    let u_mix: u64 = match msg.username {
+        None => 0,
+        Some(r) => {
+            let n = r.hi - r.lo
+            if n == 0 {
+                1
+            } else {
+                (n << 16) | (int.widen(pkt[r.lo]) << 8) | int.widen(pkt[r.hi - 1])
+            }
+        },
+    }
+    let a_mix: u64 = match msg.mapped {
+        None => 0,
+        Some(a) => match std.net.v4_bits(a.ip) {
+            Some(ip) => (1u64 << 48) | (int.widen(a.port) << 32) | int.widen(ip),
+            None => {
+                let (hi, lo) = option.unwrap(std.net.v6_bits(a.ip))
+                (2u64 << 48) ^ (int.widen(a.port) << 32) ^ hi ^ lo
+            },
+        },
+    }
+    let p_mix: u64 = match msg.priority {
+        None => 0,
+        Some(p) => 1 + int.widen(p),
+    }
+    let r_mix: u64 = match msg.role {
+        None => 0,
+        Some(r) => match r.role {
+            Controlling => 1u64 ^ ((r.tie << 1) | (r.tie >> 63)),
+            Controlled => 2u64 ^ ((r.tie << 2) | (r.tie >> 62)),
+        },
+    }
+    let c_mix: u64 = match msg.code {
+        None => 0,
+        Some(c) => int.widen(c),
+    }
+    let n_mix: u64 = if msg.nominate {
+        1
+    } else {
+        0
+    }
+    let tx_hi: u64 = int.widen(msg.transaction.high)
+    class_tag
+        ^ (tx_hi << 4)
+        ^ msg.transaction.low
+        ^ u_mix
+        ^ a_mix
+        ^ p_mix
+        ^ r_mix
+        ^ (c_mix << 20)
+        ^ (n_mix << 3)
+}
+
+type KeySet {
+    short_keys: List[Bytes],
+    long_md5: List[Bytes]
+}
+
+fn load_keys(d: Dir) -> Result[KeySet, String] waits {
+    let mut raw: Bytes = list.new()
+    std.file.read(d, mut raw, "keys.bin") ?=> |_| "cannot read keys.bin"
+    let count: u64 = int.widen(list.word_le::[u32](raw, 0))
+    let mut pos = 4u64
+    let mut short_keys: List[Bytes] = list.with_capacity(count)
+    let mut long_md5: List[Bytes] = list.with_capacity(count)
+    for _ in 0u64 .. count {
+        let slen: u64 = int.widen(list.word_le::[u16](raw, pos))
+        pos += 2
+        let mut sk: Bytes = list.with_capacity(slen)
+        list.append(mut sk, list.slice(raw, pos, pos + slen))
+        list.push(mut short_keys, take sk)
+        pos += slen
+        let mut lm: Bytes = list.with_capacity(16)
+        list.append(mut lm, list.slice(raw, pos, pos + 16))
+        list.push(mut long_md5, take lm)
+        pos += 48
+    }
+    Ok(KeySet(short_keys: take short_keys, long_md5: take long_md5))
+}
+
+type PktEntry {
+    key_idx: u64,
+    lo: u64,
+    hi: u64
+}
+
+type PktBatch {
+    raw: Bytes,
+    entries: List[PktEntry],
+    pkt_bytes: u64
+}
+
+fn load_pkts(d: Dir, name: String) -> Result[PktBatch, String] waits {
+    let mut raw: Bytes = list.new()
+    std.file.read(d, mut raw, name) ?=> |_| "cannot read packet corpus"
+    let count: u64 = int.widen(list.word_le::[u32](raw, 0))
+    let mut pos = 4u64
+    let mut pkt_bytes = 0u64
+    let mut entries: List[PktEntry] = list.with_capacity(count)
+    for _ in 0u64 .. count {
+        let kidx: u64 = int.widen(list.word_le::[u16](raw, pos))
+        let len: u64 = int.widen(list.word_le::[u16](raw, pos + 2))
+        pos += 4
+        list.push(mut entries, PktEntry(key_idx: kidx, lo: pos, hi: pos + len))
+        pos += len
+        pkt_bytes += len
+    }
+    Ok(PktBatch(raw: take raw, entries: take entries, pkt_bytes: pkt_bytes))
+}
+
+type WriteReqSpec {
+    tx: stun_ice.Transaction,
+    key_idx: u64,
+    check: stun_ice.Check,
+    uname: Bytes
+}
+
+fn load_write_req(d: Dir) -> Result[List[WriteReqSpec], String] waits {
+    let mut raw: Bytes = list.new()
+    std.file.read(d, mut raw, "write_req.bin") ?=> |_| "cannot read write_req.bin"
+    let count: u64 = int.widen(list.word_le::[u32](raw, 0))
+    let mut pos = 4u64
+    let mut out: List[WriteReqSpec] = list.with_capacity(count)
+    for _ in 0u64 .. count {
+        let tx_hi: u32 = list.word_le::[u32](raw, pos)
+        let tx_lo: u64 = list.word_le::[u64](raw, pos + 4)
+        let key_idx: u64 = int.widen(list.word_le::[u16](raw, pos + 12))
+        let flags = raw[pos + 14]
+        let ulen: u64 = int.widen(raw[pos + 15])
+        let prio: u32 = list.word_le::[u32](raw, pos + 16)
+        let tie: u64 = list.word_le::[u64](raw, pos + 20)
+        pos += 28
+        let mut uname: Bytes = list.with_capacity(ulen)
+        list.append(mut uname, list.slice(raw, pos, pos + ulen))
+        pos += ulen
+        let role: stun_ice.Role = if (flags & 1) != 0 {
+            Controlling
+        } else {
+            Controlled
+        }
+        let nominate = (flags & 2) != 0
+        list.push(
+            mut out,
+            WriteReqSpec(
+                tx: stun_ice.Transaction(high: tx_hi, low: tx_lo),
+                key_idx: key_idx,
+                check: stun_ice.Check(
+                    role: stun_ice.IceRole(role: role, tie: tie),
+                    priority: prio,
+                    nominate: nominate,
+                ),
+                uname: take uname,
+            ),
+        )
+    }
+    Ok(out)
+}
+
+type WriteOkSpec {
+    tx: stun_ice.Transaction,
+    key_idx: u64,
+    addr: Addr
+}
+
+fn load_write_ok(d: Dir) -> Result[List[WriteOkSpec], String] waits {
+    let mut raw: Bytes = list.new()
+    std.file.read(d, mut raw, "write_ok.bin") ?=> |_| "cannot read write_ok.bin"
+    let count: u64 = int.widen(list.word_le::[u32](raw, 0))
+    let mut pos = 4u64
+    let mut out: List[WriteOkSpec] = list.with_capacity(count)
+    for _ in 0u64 .. count {
+        let tx_hi: u32 = list.word_le::[u32](raw, pos)
+        let tx_lo: u64 = list.word_le::[u64](raw, pos + 4)
+        let key_idx: u64 = int.widen(list.word_le::[u16](raw, pos + 12))
+        let fam = raw[pos + 14]
+        let port: u16 = list.word_le::[u16](raw, pos + 16)
+        pos += 20
+        let ip = if fam == 4 {
+            let w: u32 = list.word_be::[u32](raw, pos)
+            pos += 4
+            std.net.from_v4_bits(w)
+        } else {
+            let hi: u64 = list.word_be::[u64](raw, pos)
+            let lo: u64 = list.word_be::[u64](raw, pos + 8)
+            pos += 16
+            std.net.from_v6_bits(hi, lo)
+        }
+        list.push(
+            mut out,
+            WriteOkSpec(
+                tx: stun_ice.Transaction(high: tx_hi, low: tx_lo),
+                key_idx: key_idx,
+                addr: Addr(ip: ip, port: port),
+            ),
+        )
+    }
+    Ok(out)
+}
+
+fn hex64(v: u64) -> String {
+    let mut b: Bytes = list.with_capacity(8)
+    list.put_word_be::[u64](mut b, v)
+    std.hex.encode(b)
+}
+
+fn run_decode(
+    d: Dir,
+    clock: Clock,
+    fifo: Option[(String, String)],
+    file: String,
+    rounds: u64,
+) -> Result[(u64, u64, u64, u64), String] waits {
+    let batch = load_pkts(d, file)?
+    let units = list.len(batch.entries) * rounds
+    let volume = batch.pkt_bytes * rounds
+    let mut acc = 0u64
+    toggle(d, clone(fifo), "enable\n")?
+    let t0 = host.mono_ns(clock)
+    for _ in 0u64 .. rounds {
+        for e in batch.entries {
+            let pkt = list.slice(batch.raw, e.lo, e.hi)
+            let msg = stun_ice.decode(pkt) ?=> |_| "decode failed"
+            acc = mix(acc, fold_msg(msg, pkt))
+        }
+    }
+    let ns = host.mono_ns(clock) - t0
+    toggle(d, fifo, "disable\n")?
+    Ok((units, volume, ns, acc))
+}
+
+fn run_verify(
+    d: Dir,
+    clock: Clock,
+    fifo: Option[(String, String)],
+    file: String,
+    rounds: u64,
+) -> Result[(u64, u64, u64, u64), String] waits {
+    let keys = load_keys(d)?
+    let batch = load_pkts(d, file)?
+    let units = list.len(batch.entries) * rounds
+    let volume = batch.pkt_bytes * rounds
+    let mut scratch: Bytes = list.with_capacity(512)
+    list.fill(mut scratch, 512, 0)
+    let mut acc = 0u64
+    toggle(d, clone(fifo), "enable\n")?
+    let t0 = host.mono_ns(clock)
+    for _ in 0u64 .. rounds {
+        for e in batch.entries {
+            let pkt = list.slice(batch.raw, e.lo, e.hi)
+            let msg = stun_ice.verify(pkt, keys.short_keys[e.key_idx], mut scratch)
+                ?=> |_| "verify failed"
+            acc = mix(acc, fold_msg(msg, pkt))
+        }
+    }
+    let ns = host.mono_ns(clock) - t0
+    toggle(d, fifo, "disable\n")?
+    Ok((units, volume, ns, acc))
+}
+
+fn run_verify_long_sha1(
+    d: Dir,
+    clock: Clock,
+    fifo: Option[(String, String)],
+    rounds: u64,
+) -> Result[(u64, u64, u64, u64), String] waits {
+    let keys = load_keys(d)?
+    let batch = load_pkts(d, "long_sha1.bin")?
+    let mut sealed: List[stun_ice.Key] = list.with_capacity(list.len(keys.long_md5))
+    for i in 0u64 .. list.len(keys.long_md5) {
+        let kb = clone(keys.long_md5[i])
+        let s = secret.seal(take kb, "mac") ?=> |_| "seal failed"
+        list.push(mut sealed, Long(take s))
+    }
+    let units = list.len(batch.entries) * rounds
+    let volume = batch.pkt_bytes * rounds
+    let mut scratch: Bytes = list.with_capacity(512)
+    list.fill(mut scratch, 512, 0)
+    let mut acc = 0u64
+    toggle(d, clone(fifo), "enable\n")?
+    let t0 = host.mono_ns(clock)
+    for _ in 0u64 .. rounds {
+        for e in batch.entries {
+            let pkt = list.slice(batch.raw, e.lo, e.hi)
+            let integ = stun_ice.verify_key(pkt, sealed[e.key_idx], mut scratch)
+                ?=> |_| "verify_key failed"
+            let tag: u64 = match integ {
+                Sha1 => 1,
+                Sha256 => 2,
+                Both => 3,
+                NoIntegrity => 0,
+            }
+            acc = mix(acc, tag ^ (e.hi - e.lo))
+        }
+    }
+    let ns = host.mono_ns(clock) - t0
+    toggle(d, fifo, "disable\n")?
+    Ok((units, volume, ns, acc))
+}
+
+fn run_write_req(
+    d: Dir,
+    clock: Clock,
+    fifo: Option[(String, String)],
+    rounds: u64,
+) -> Result[(u64, u64, u64, u64), String] waits {
+    let keys = load_keys(d)?
+    let specs = load_write_req(d)?
+    let units = list.len(specs) * rounds
+    let mut buf: Bytes = list.with_capacity(256)
+    list.fill(mut buf, 256, 0)
+    let mut scratch: Bytes = list.with_capacity(512)
+    list.fill(mut scratch, 512, 0)
+    let mut acc = 0u64
+    let mut lsum = 0u64
+    toggle(d, clone(fifo), "enable\n")?
+    let t0 = host.mono_ns(clock)
+    for _ in 0u64 .. rounds {
+        for s in specs {
+            let n = stun_ice.binding_request(
+                s.tx,
+                s.uname,
+                Some(s.check),
+                Sha1,
+                true,
+                keys.short_keys[s.key_idx],
+                mut buf,
+                mut scratch,
+            ) ?=> |_| "binding_request failed"
+            let w0: u64 = list.word_be::[u64](buf, 0)
+            let w_mi: u64 = list.word_be::[u64](buf, n - 28)
+            let w_fp: u64 = list.word_be::[u64](buf, n - 8)
+            acc = mix(acc, n ^ w0 ^ w_mi ^ w_fp)
+            lsum += n
+        }
+    }
+    let ns = host.mono_ns(clock) - t0
+    toggle(d, fifo, "disable\n")?
+    Ok((units, lsum, ns, acc))
+}
+
+fn run_write_ok(
+    d: Dir,
+    clock: Clock,
+    fifo: Option[(String, String)],
+    rounds: u64,
+) -> Result[(u64, u64, u64, u64), String] waits {
+    let keys = load_keys(d)?
+    let specs = load_write_ok(d)?
+    let units = list.len(specs) * rounds
+    let mut buf: Bytes = list.with_capacity(256)
+    list.fill(mut buf, 256, 0)
+    let mut scratch: Bytes = list.with_capacity(512)
+    list.fill(mut scratch, 512, 0)
+    let mut acc = 0u64
+    let mut lsum = 0u64
+    toggle(d, clone(fifo), "enable\n")?
+    let t0 = host.mono_ns(clock)
+    for _ in 0u64 .. rounds {
+        for s in specs {
+            let n = stun_ice.binding_success(
+                s.tx,
+                s.addr,
+                Sha1,
+                true,
+                keys.short_keys[s.key_idx],
+                mut buf,
+                mut scratch,
+            ) ?=> |_| "binding_success failed"
+            let w0: u64 = list.word_be::[u64](buf, 0)
+            let w_mi: u64 = list.word_be::[u64](buf, n - 28)
+            let w_fp: u64 = list.word_be::[u64](buf, n - 8)
+            acc = mix(acc, n ^ w0 ^ w_mi ^ w_fp)
+            lsum += n
+        }
+    }
+    let ns = host.mono_ns(clock) - t0
+    toggle(d, fifo, "disable\n")?
+    Ok((units, lsum, ns, acc))
+}
+
+fn run_refusals(
+    d: Dir,
+    clock: Clock,
+    fifo: Option[(String, String)],
+    rounds: u64,
+) -> Result[(u64, u64, u64, u64), String] waits {
+    let keys = load_keys(d)?
+    let batch = load_pkts(d, "refuse.bin")?
+    let units = list.len(batch.entries) * rounds
+    let volume = batch.pkt_bytes * rounds
+    let mut scratch: Bytes = list.with_capacity(512)
+    list.fill(mut scratch, 512, 0)
+    let mut acc = 0u64
+    toggle(d, clone(fifo), "enable\n")?
+    let t0 = host.mono_ns(clock)
+    for _ in 0u64 .. rounds {
+        for e in batch.entries {
+            let pkt = list.slice(batch.raw, e.lo, e.hi)
+            let rejected = match stun_ice.verify(pkt, keys.short_keys[e.key_idx], mut scratch) {
+                Ok(_) => false,
+                Error(_) => true,
+            }
+            acc = mix(acc, if rejected { 1 } else { 0 })
+        }
+    }
+    let ns = host.mono_ns(clock) - t0
+    toggle(d, fifo, "disable\n")?
+    Ok((units, volume, ns, acc))
+}
+
+fn run_ice_check(
+    d: Dir,
+    clock: Clock,
+    fifo: Option[(String, String)],
+    rounds: u64,
+) -> Result[(u64, u64, u64, u64), String] waits {
+    let batch = load_pkts(d, "ice_req.bin")?
+    let local = stun_ice.credentials(b"lite0001", b"LocalPassword1234567890A")
+        ?=> |_| "bad creds"
+    let base = Addr(ip: V4(192, 0, 2, 1), port: 40000)
+    let peer = Addr(ip: V4(198, 51, 100, 12), port: 46000)
+    let mut bases: List[stun_ice.Local] = list.with_capacity(1)
+    list.push(mut bases, stun_ice.Local(component: 1, base: base))
+    let mut agent = stun_ice.lite(take local, take bases) ?=> |_| "lite init failed"
+    let units = list.len(batch.entries) * rounds
+    let volume = batch.pkt_bytes * rounds
+    let mut out: Bytes = list.with_capacity(256)
+    list.fill(mut out, 256, 0)
+    let mut scratch: Bytes = list.with_capacity(512)
+    list.fill(mut scratch, 512, 0)
+    let mut acc = 0u64
+    toggle(d, clone(fifo), "enable\n")?
+    let t0 = host.mono_ns(clock)
+    for _ in 0u64 .. rounds {
+        for e in batch.entries {
+            let pkt = list.slice(batch.raw, e.lo, e.hi)
+            let n = stun_ice.lite_receive(mut agent, base, peer, pkt, mut out, mut scratch)
+                ?=> |_| "lite_receive failed"
+            let w_fp: u64 = list.word_be::[u64](out, n - 8)
+            acc = mix(acc, n ^ w_fp)
+        }
+    }
+    let ns = host.mono_ns(clock) - t0
+    toggle(d, fifo, "disable\n")?
+    Ok((units, volume, ns, acc))
+}
+
+fn write_req_peer_order(
+    s: WriteReqSpec,
+    key: Bytes,
+    mut buf: Bytes,
+    mut scratch: Bytes,
+) -> Result[u64, String] {
+    let mut b = stun_ice.start(1, Request, s.tx, mut buf) ?=> |_| "start"
+    stun_ice.add(mut b, 0x0006, s.uname, mut buf) ?=> |_| "add username"
+    let mut tie_buf: Bytes = list.with_capacity(8)
+    list.put_word_be::[u64](mut tie_buf, s.check.role.tie)
+    let role_kind: u16 = match s.check.role.role {
+        Controlling => 0x802a,
+        Controlled => 0x8029,
+    }
+    stun_ice.add(mut b, role_kind, tie_buf, mut buf) ?=> |_| "add role"
+    let mut prio_buf: Bytes = list.with_capacity(4)
+    list.put_word_be::[u32](mut prio_buf, s.check.priority)
+    stun_ice.add(mut b, 0x0024, prio_buf, mut buf) ?=> |_| "add prio"
+    if s.check.nominate {
+        stun_ice.add(mut b, 0x0025, b"", mut buf) ?=> |_| "add use-candidate"
+    }
+    Ok(stun_ice.finish(take b, Sha1, Short(clone(key)), true, mut buf, mut scratch) ?=> |_| "finish")
+}
+
+fn run_check(d: Dir) -> Result[(), String] waits {
+    let keys = load_keys(d)?
+    let mut scratch: Bytes = list.with_capacity(512)
+    list.fill(mut scratch, 512, 0)
+    let mut buf: Bytes = list.with_capacity(256)
+    list.fill(mut buf, 256, 0)
+
+    // 0. RFC 5769 test vectors
+    let rfc_req = b"\x00\x01\x00\x58\x21\x12\xa4\x42\xb7\xe7\xa7\x01\xbc\x34\xd6\x86\xfa\x87\xdf\xae\x80\x22\x00\x10\x53\x54\x55\x4e\x20\x74\x65\x73\x74\x20\x63\x6c\x69\x65\x6e\x74\x00\x24\x00\x04\x6e\x00\x01\xff\x80\x29\x00\x08\x93\x2f\xf9\xb1\x51\x26\x3b\x36\x00\x06\x00\x09\x65\x76\x74\x6a\x3a\x68\x36\x76\x59\x20\x20\x20\x00\x08\x00\x14\x9a\xea\xa7\x0c\xbf\xd8\xcb\x56\x78\x1e\xf2\xb5\xb2\xd3\xf2\x49\xc1\xb5\x71\xa2\x80\x28\x00\x04\xe5\x7a\x3b\xcf"
+    let m_req = stun_ice.verify(rfc_req, b"VOkJxbRl1RmTxUk/WvJxBt", mut scratch)
+        ?=> |_| "RFC 5769 req verify failed"
+    if m_req.priority != Some(0x6e0001ffu32) {
+        return Error("RFC 5769 req priority mismatch")
+    }
+    let rfc_v4 = b"\x01\x01\x00\x3c\x21\x12\xa4\x42\xb7\xe7\xa7\x01\xbc\x34\xd6\x86\xfa\x87\xdf\xae\x80\x22\x00\x0b\x74\x65\x73\x74\x20\x76\x65\x63\x74\x6f\x72\x20\x00\x20\x00\x08\x00\x01\xa1\x47\xe1\x12\xa6\x43\x00\x08\x00\x14\x2b\x91\xf5\x99\xfd\x9e\x90\xc3\x8c\x74\x89\xf9\x2a\xf9\xba\x53\xf0\x6b\xe7\xd7\x80\x28\x00\x04\xc0\x7d\x4c\x96"
+    let m_v4 = stun_ice.verify(rfc_v4, b"VOkJxbRl1RmTxUk/WvJxBt", mut scratch)
+        ?=> |_| "RFC 5769 v4 verify failed"
+    if m_v4.mapped != Some(Addr(ip: V4(192, 0, 2, 1), port: 32853)) {
+        return Error("RFC 5769 v4 addr mismatch")
+    }
+    let rfc_v6 = b"\x01\x01\x00\x48\x21\x12\xa4\x42\xb7\xe7\xa7\x01\xbc\x34\xd6\x86\xfa\x87\xdf\xae\x80\x22\x00\x0b\x74\x65\x73\x74\x20\x76\x65\x63\x74\x6f\x72\x20\x00\x20\x00\x14\x00\x02\xa1\x47\x01\x13\xa9\xfa\xa5\xd3\xf1\x79\xbc\x25\xf4\xb5\xbe\xd2\xb9\xd9\x00\x08\x00\x14\xa3\x82\x95\x4e\x4b\xe6\x7b\xf1\x17\x84\xc9\x7c\x82\x92\xc2\x75\xbf\xe3\xed\x41\x80\x28\x00\x04\xc8\xfb\x0b\x4c"
+    let m_v6 = stun_ice.verify(rfc_v6, b"VOkJxbRl1RmTxUk/WvJxBt", mut scratch)
+        ?=> |_| "RFC 5769 v6 verify failed"
+    if m_v6.mapped != Some(Addr(ip: std.net.from_v6_bits(0x20010db812345678, 0x0011223344556677), port: 32853)) {
+        return Error("RFC 5769 v6 addr mismatch")
+    }
+
+    // 1. Verify refuse.bin: all 1,024 rejected
+    let refuse = load_pkts(d, "refuse.bin")?
+    for e in refuse.entries {
+        let pkt = list.slice(refuse.raw, e.lo, e.hi)
+        if let Ok(_) = stun_ice.verify(pkt, keys.short_keys[e.key_idx], mut scratch) {
+            return Error("refuse.bin packet accepted by hirsel")
+        }
+    }
+
+    // 2. Verify refuse_rfc.bin: RFC 8489 classification
+    let rfc_div = load_pkts(d, "refuse_rfc.bin")?
+    for i in 0u64 .. list.len(rfc_div.entries) {
+        let e = rfc_div.entries[i]
+        let pkt = list.slice(rfc_div.raw, e.lo, e.hi)
+        let cls = i % 8
+        let ok = result.is_ok(stun_ice.decode(pkt))
+        let want_ok = cls == 3 || cls == 4 || cls == 5
+        if ok != want_ok {
+            return Error("refuse_rfc class \(cls) decode=\(ok) want=\(want_ok)")
+        }
+    }
+
+    // 3. Verify write-ok matches peer.write-ok.bin byte-for-byte
+    let wok = load_write_ok(d)?
+    let mut want_ok: Bytes = list.new()
+    std.file.read(d, mut want_ok, "peer.write-ok.bin") ?=> |_| "cannot read peer.write-ok.bin"
+    let mut got_ok: Bytes = list.with_capacity(list.len(want_ok))
+    for s in wok {
+        let n = stun_ice.binding_success(
+            s.tx,
+            s.addr,
+            Sha1,
+            true,
+            keys.short_keys[s.key_idx],
+            mut buf,
+            mut scratch,
+        ) ?=> |_| "binding_success check"
+        list.append(mut got_ok, list.slice(buf, 0, n))
+    }
+    if list.compare_bytes(got_ok, want_ok) != Equal {
+        return Error("write-success bytes differ from str0m")
+    }
+
+    // 4. Verify write-req in peer order matches peer.write-req.bin byte-for-byte,
+    //    AND write native binding_request packets to hirsel.write-req.bin for peer cross-check
+    let wreq = load_write_req(d)?
+    let mut want_req: Bytes = list.new()
+    std.file.read(d, mut want_req, "peer.write-req.bin") ?=> |_| "cannot read peer.write-req.bin"
+    let mut got_req: Bytes = list.with_capacity(list.len(want_req))
+    let mut native_req: Bytes = list.with_capacity(list.len(want_req) + list.len(wreq) * 2)
+    for s in wreq {
+        let n_peer = write_req_peer_order(s, keys.short_keys[s.key_idx], mut buf, mut scratch)?
+        list.append(mut got_req, list.slice(buf, 0, n_peer))
+        let n_nat = stun_ice.binding_request(
+            s.tx,
+            s.uname,
+            Some(s.check),
+            Sha1,
+            true,
+            keys.short_keys[s.key_idx],
+            mut buf,
+            mut scratch,
+        ) ?=> |_| "binding_request native check"
+        list.put_word_le::[u16](mut native_req, int.narrow(n_nat))
+        list.append(mut native_req, list.slice(buf, 0, n_nat))
+    }
+    if list.compare_bytes(got_req, want_req) != Equal {
+        return Error("write-request (peer order) bytes differ from str0m")
+    }
+    std.file.write(d, "hirsel.write-req.bin", native_req)
+        ?=> |_| "cannot write hirsel.write-req.bin"
+    Ok(())
+}
+
+fn run(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let Some(op) = args.get(argv, 0) else {
+        return Error("usage: hirsel <op> [rounds] [--perf-fifo ctl ack]")
+    }
+    if op == "check" {
+        run_check(d)?
+        stdout.write(out, "{\"check\":\"ok\"}\n") ?=> |_| "stdout"
+        return Ok(())
+    }
+    let Some(r_str) = args.get(argv, 1) else {
+        return Error("missing rounds")
+    }
+    let rounds: u64 = int.parse(r_str) ?=> |_| "invalid rounds"
+    let mut fifo: Option[(String, String)] = None
+    if let (
+        Some("--perf-fifo"),
+        Some(ctl),
+        Some(ack),
+    ) = (args.get(argv, 2), args.get(argv, 3), args.get(argv, 4)) {
+        fifo = perf_fifo_ready(d, Some((clone(ctl), clone(ack))))
+    }
+    if op == "decode-request" {
+        let (u, b, ns, digest) = run_decode(d, clock, fifo, "req.bin", rounds)?
+        stdout.write(
+            out,
+            "{\"op\":\"\(op)\",\"units\":\(u),\"bytes\":\(b),\"kernel_ns\":\(ns),\"digest\":\"\(hex64(digest))\"}\n",
+        ) ?=> |_| "stdout"
+    } else if op == "decode-success-v4" {
+        let (u, b, ns, digest) = run_decode(d, clock, fifo, "ok_v4.bin", rounds)?
+        stdout.write(
+            out,
+            "{\"op\":\"\(op)\",\"units\":\(u),\"bytes\":\(b),\"kernel_ns\":\(ns),\"digest\":\"\(hex64(digest))\"}\n",
+        ) ?=> |_| "stdout"
+    } else if op == "decode-success-v6" {
+        let (u, b, ns, digest) = run_decode(d, clock, fifo, "ok_v6.bin", rounds)?
+        stdout.write(
+            out,
+            "{\"op\":\"\(op)\",\"units\":\(u),\"bytes\":\(b),\"kernel_ns\":\(ns),\"digest\":\"\(hex64(digest))\"}\n",
+        ) ?=> |_| "stdout"
+    } else if op == "decode-error" {
+        let (u, b, ns, digest) = run_decode(d, clock, fifo, "err.bin", rounds)?
+        stdout.write(
+            out,
+            "{\"op\":\"\(op)\",\"units\":\(u),\"bytes\":\(b),\"kernel_ns\":\(ns),\"digest\":\"\(hex64(digest))\"}\n",
+        ) ?=> |_| "stdout"
+    } else if op == "decode-unknown" {
+        let (u, b, ns, digest) = run_decode(d, clock, fifo, "unk.bin", rounds)?
+        stdout.write(
+            out,
+            "{\"op\":\"\(op)\",\"units\":\(u),\"bytes\":\(b),\"kernel_ns\":\(ns),\"digest\":\"\(hex64(digest))\"}\n",
+        ) ?=> |_| "stdout"
+    } else if op == "verify-request" {
+        let (u, b, ns, digest) = run_verify(d, clock, fifo, "req.bin", rounds)?
+        stdout.write(
+            out,
+            "{\"op\":\"\(op)\",\"units\":\(u),\"bytes\":\(b),\"kernel_ns\":\(ns),\"digest\":\"\(hex64(digest))\"}\n",
+        ) ?=> |_| "stdout"
+    } else if op == "verify-success" {
+        let (u, b, ns, digest) = run_verify(d, clock, fifo, "ok_v4.bin", rounds)?
+        stdout.write(
+            out,
+            "{\"op\":\"\(op)\",\"units\":\(u),\"bytes\":\(b),\"kernel_ns\":\(ns),\"digest\":\"\(hex64(digest))\"}\n",
+        ) ?=> |_| "stdout"
+    } else if op == "verify-long-sha1" {
+        let (u, b, ns, digest) = run_verify_long_sha1(d, clock, fifo, rounds)?
+        stdout.write(
+            out,
+            "{\"op\":\"\(op)\",\"units\":\(u),\"bytes\":\(b),\"kernel_ns\":\(ns),\"digest\":\"\(hex64(digest))\"}\n",
+        ) ?=> |_| "stdout"
+    } else if op == "verify-sha256" {
+        let (u, b, ns, digest) = run_verify(d, clock, fifo, "sha256.bin", rounds)?
+        stdout.write(
+            out,
+            "{\"op\":\"\(op)\",\"units\":\(u),\"bytes\":\(b),\"kernel_ns\":\(ns),\"digest\":\"\(hex64(digest))\"}\n",
+        ) ?=> |_| "stdout"
+    } else if op == "write-request" {
+        let (u, lsum, ns, digest) = run_write_req(d, clock, fifo, rounds)?
+        stdout.write(
+            out,
+            "{\"op\":\"\(op)\",\"units\":\(u),\"bytes\":\(lsum),\"length_sum\":\(lsum),\"kernel_ns\":\(ns),\"digest\":\"\(hex64(digest))\"}\n",
+        ) ?=> |_| "stdout"
+    } else if op == "write-success" {
+        let (u, lsum, ns, digest) = run_write_ok(d, clock, fifo, rounds)?
+        stdout.write(
+            out,
+            "{\"op\":\"\(op)\",\"units\":\(u),\"bytes\":\(lsum),\"length_sum\":\(lsum),\"kernel_ns\":\(ns),\"digest\":\"\(hex64(digest))\"}\n",
+        ) ?=> |_| "stdout"
+    } else if op == "refusals" {
+        let (u, b, ns, digest) = run_refusals(d, clock, fifo, rounds)?
+        stdout.write(
+            out,
+            "{\"op\":\"\(op)\",\"units\":\(u),\"bytes\":\(b),\"kernel_ns\":\(ns),\"digest\":\"\(hex64(digest))\"}\n",
+        ) ?=> |_| "stdout"
+    } else if op == "ice-check" {
+        let (u, b, ns, digest) = run_ice_check(d, clock, fifo, rounds)?
+        stdout.write(
+            out,
+            "{\"op\":\"\(op)\",\"units\":\(u),\"bytes\":\(b),\"kernel_ns\":\(ns),\"digest\":\"\(hex64(digest))\"}\n",
+        ) ?=> |_| "stdout"
+    } else {
+        return Error("unknown op: \(op)")
+    }
+    Ok(())
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), Exit] waits {
+    if let Error(why) = run(argv, d, clock, out) {
+        stdout.write(out, "\(why)\n") ?=> |_| Exit(status: 1)
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}

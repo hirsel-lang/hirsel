@@ -172,6 +172,7 @@ Workloads outside the catalog, such as your own, stay in `results/`.
 | [`ws-fanout`](workloads/ws-fanout/README.md) | WebSocket messages from one publisher to 50 and 500 subscribers, against C |
 | [`dns`](workloads/dns/README.md) | An authoritative DNS server over UDP with `hirsel.ai/dns`, against C |
 | [`dns-message-codec`](workloads/dns-message-codec/README.md) | Owned decoding, compressed encoding, refusals, scans and DoH framing of DNS messages with `hirsel.ai/dns` against hickory-proto 0.26.4 |
+| [`stun-ice-codec`](workloads/stun-ice-codec/README.md) | RFC 5389/8489 STUN decode, FINGERPRINT CRC-32 and HMAC-SHA1/SHA-256 authentication, Binding request/success serialization, refusals and ICE-Lite checks with `hirsel.ai/stun_ice` against str0m `is` 0.10.0 |
 | [`s3-client`](workloads/s3-client/README.md) | Signing, listing, puts, gets, ranges, a multipart upload and TLS with `hirsel.ai/s3`, against `object_store` and `aws-sdk-s3` |
 | [`proxy-stream`](workloads/proxy-stream/README.md) | A reverse proxy that streams 64 KiB and 1 MiB bodies, against C |
 | [`wal-commit`](workloads/wal-commit/README.md) | A write-ahead log that syncs one record, or one from each of 16 writers, before it wakes them, against C |
