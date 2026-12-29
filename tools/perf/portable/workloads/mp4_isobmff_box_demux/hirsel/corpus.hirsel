@@ -1,0 +1,744 @@
+const VOD_STANDARD: u64 = 20
+
+const VOD_FASTSTART: u64 = 20
+
+const VOD_TOTAL: u64 = 40
+
+const FMP4_START: u64 = 40
+
+const FMP4_COUNT: u64 = 24
+
+const VALID_TOTAL: u64 = 64
+
+const BAD_VOD_COUNT: u64 = 64
+
+const BAD_FMP4_COUNT: u64 = 64
+
+const MUX_CLIPS: u64 = 24
+
+const TOP_BOX_LIMIT: u64 = 2048
+
+const BOX_SIDX: u32 = 0x73696478
+
+type MuxSampleSpec {
+    duration: u32,
+    size: u32,
+    flags: u32,
+    cto: i32,
+    payload_off: u64
+}
+
+type MuxFragSpec {
+    sequence: u32,
+    decode_time: u64,
+    samples: List[MuxSampleSpec],
+    mp4_samples: List[media_container.mp4.Sample]
+}
+
+type MuxClipSpec {
+    track_id: u32,
+    timescale: u32,
+    is_video: bool,
+    width: u16,
+    height: u16,
+    sap_type: u8,
+    base_pts: u64,
+    sample_entry: Bytes,
+    frags: List[MuxFragSpec]
+}
+
+type MuxCorpus {
+    raw: Bytes,
+    clips: List[MuxClipSpec],
+    total_payload_bytes: u64
+}
+
+fn read_bytes(d: Dir, path: String) -> Result[Bytes, String] waits {
+    let mut b: Bytes = list.new()
+    std.file.read_bounded(d, mut b, path, 67108864) ?=> |_| "cannot read \(path)"
+    Ok(take b)
+}
+
+fn write_bytes(d: Dir, path: String, data: Bytes) -> Result[(), String] waits {
+    std.file.write(d, clone(path), data) ?=> |_| "cannot write \(path)"
+    Ok(())
+}
+
+fn write_text(d: Dir, path: String, text: String) -> Result[(), String] waits {
+    write_bytes(d, path, string.as_bytes(text))
+}
+
+fn sha_add_u64_le(mut s: std.sha256.Sha256, v: u64) {
+    let mut tmp: Bytes = list.with_capacity(8)
+    list.put_word_le(mut tmp, v)
+    std.sha256.add(mut s, tmp, 0, 8)
+}
+
+fn crc_u64(crc: u32, v: u64, mut scratch: Bytes) -> u32 {
+    list.clear(mut scratch)
+    list.put_word_le(mut scratch, v)
+    std.crc32.update(crc, scratch, 0, 8)
+}
+
+fn crc_vod_sample(
+    crc: u32,
+    track_id: u32,
+    s: media_container.mp4.VodSample,
+    mut scratch: Bytes,
+) -> u32 {
+    list.clear(mut scratch)
+    let tid: u64 = int.widen(track_id)
+    let sz: u64 = int.widen(s.size)
+    let dur: u64 = int.widen(s.duration)
+    let cto_bits: u64 = int.truncate(s.composition_offset)
+    list.put_word_le(mut scratch, tid)
+    list.put_word_le(mut scratch, s.offset)
+    list.put_word_le(mut scratch, sz)
+    list.put_word_le(mut scratch, s.decode_time)
+    list.put_word_le(mut scratch, dur)
+    list.put_word_le(mut scratch, cto_bits)
+    list.push(
+        mut scratch,
+        if s.sync {
+            1u8
+        } else {
+            0u8
+        },
+    )
+    std.crc32.update(crc, scratch, 0, 49)
+}
+
+fn crc_sidx_ref(
+    crc: u32,
+    r: media_container.mp4.SegmentReference,
+    range: media_container.mp4.FileRange,
+    pts: u64,
+    mut scratch: Bytes,
+) -> u32 {
+    list.clear(mut scratch)
+    let sz: u64 = int.widen(r.size)
+    let dur: u64 = int.widen(r.duration)
+    list.put_word_le(mut scratch, sz)
+    list.put_word_le(mut scratch, dur)
+    list.put_word_le(mut scratch, range.start)
+    list.put_word_le(mut scratch, pts)
+    list.push(mut scratch, r.sap_type)
+    std.crc32.update(crc, scratch, 0, 33)
+}
+
+fn crc_fmp4_sample(
+    crc: u32,
+    t: media_container.mp4.Timing,
+    payload: Bytes,
+    mut scratch: Bytes,
+) -> u32 {
+    list.clear(mut scratch)
+    let tid: u64 = int.widen(t.track)
+    let dur: u64 = int.widen(t.duration)
+    let fl: u64 = int.widen(t.flags)
+    let cto_bits: u64 = int.truncate(t.composition_offset)
+    let n = list.len(payload)
+    list.put_word_le(mut scratch, tid)
+    list.put_word_le(mut scratch, t.decode_time)
+    list.put_word_le(mut scratch, dur)
+    list.put_word_le(mut scratch, fl)
+    list.put_word_le(mut scratch, cto_bits)
+    list.put_word_le(mut scratch, n)
+    if n > 0 {
+        list.push(mut scratch, payload[0])
+        list.push(mut scratch, payload[n - 1])
+    }
+    std.crc32.update(crc, scratch, 0, list.len(scratch))
+}
+
+fn vod_limits() -> media_container.mp4.VodLimits {
+    media_container.mp4.VodLimits(metadata_bytes: 16777216, top_boxes: TOP_BOX_LIMIT, tracks: 64)
+}
+
+fn vod_slice_reader(buf: Bytes, at: u64, n: u64) -> Result[Bytes, media_container.mp4.VodError] {
+    let total = list.len(buf)
+    if at > total || n > total - at {
+        return Error(ReadFailed)
+    }
+    let mut out: Bytes = list.with_capacity(n)
+    list.append(mut out, list.slice(buf, at, at + n))
+    Ok(take out)
+}
+
+fn check_moov_before_mdat(buf: Bytes) -> Result[bool, String] {
+    let total = list.len(buf)
+    let mut at = 0u64
+    let mut seen_moov = false
+    let mut seen_mdat = false
+    while at < total {
+        let b = media_container.mp4.read_box(buf, at, total, true) ?=> |_| "box"
+        let k = media_container.mp4.box_kind(b)
+        if k == media_container.mp4.MOOV {
+            if seen_mdat {
+                return Ok(false)
+            }
+            seen_moov = true
+        } else if k == media_container.mp4.MDAT {
+            seen_mdat = true
+        }
+        at = media_container.mp4.box_next(b)
+    }
+    Ok(seen_moov && seen_mdat)
+}
+
+fn verify_one_vod(
+    buf: Bytes,
+    clip_id: u64,
+    prefix: String,
+    require_moov_first: bool,
+) -> Result[String, String] waits {
+    let total = list.len(buf)
+    if require_moov_first {
+        let ok = check_moov_before_mdat(buf)?
+        if !ok {
+            return Error("moov is not before mdat on clip \(clip_id)")
+        }
+    }
+    let vod = media_container.mp4.video_probe(
+        total,
+        vod_limits(),
+        scoped fn(at: u64, n: u64) -> Result[Bytes, media_container.mp4.VodError] waits {
+            vod_slice_reader(buf, at, n)
+        },
+    )
+        ?=> |_| "video_probe failed on clip \(clip_id)"
+    let info = media_container.mp4.vod_info(vod)
+    let nt = media_container.mp4.vod_tracks(vod)
+    let mut sha = std.sha256.start()
+    let mut total_samples = 0u64
+    for ti in 0u64 .. nt {
+        let tr = media_container.mp4.vod_track(vod, ti) ?=> |_| "vod_track failed"
+        let (kind_tag, dim_a, dim_b) = match tr.kind {
+            Video(width, height, ..) => (1u64, width, height),
+            Audio(channels, sample_rate) => {
+                let sr: u64 = match sample_rate {
+                    Some(v) => {
+                        let conv: Result[u64, FloatError] = float.to_int(v)
+                        result.unwrap(conv)
+                    },
+                    None => 0u64,
+                }
+                (2u64, channels, sr)
+            },
+            Other(v) => (v, 0u64, 0u64),
+        }
+        sha_add_u64_le(mut sha, int.widen(tr.id))
+        sha_add_u64_le(mut sha, kind_tag)
+        sha_add_u64_le(mut sha, int.widen(tr.codec))
+        sha_add_u64_le(mut sha, int.widen(tr.timescale))
+        sha_add_u64_le(mut sha, tr.media_duration)
+        sha_add_u64_le(mut sha, int.widen(tr.sample_count))
+        sha_add_u64_le(mut sha, tr.decode_duration)
+        sha_add_u64_le(mut sha, dim_a)
+        sha_add_u64_le(mut sha, dim_b)
+        let tid: u64 = int.widen(tr.id)
+        media_container.mp4.vod_samples(
+            vod,
+            ti,
+            1000000,
+            scoped fn(
+                s: media_container.mp4.VodSample,
+            ) -> Result[(), media_container.mp4.VodError] {
+                let sz: u64 = int.widen(s.size)
+                let dur: u64 = int.widen(s.duration)
+                let cto_bits: u64 = int.truncate(s.composition_offset)
+                sha_add_u64_le(mut sha, tid)
+                sha_add_u64_le(mut sha, s.offset)
+                sha_add_u64_le(mut sha, sz)
+                sha_add_u64_le(mut sha, s.decode_time)
+                sha_add_u64_le(mut sha, dur)
+                sha_add_u64_le(mut sha, cto_bits)
+                std.sha256.add_byte(
+                    mut sha,
+                    if s.sync {
+                        1u8
+                    } else {
+                        0u8
+                    },
+                )
+                if s.offset > total || sz > total - s.offset {
+                    return Error(ReadFailed)
+                }
+                std.sha256.add(mut sha, buf, s.offset, s.offset + sz)
+                total_samples += 1
+                Ok(())
+            },
+        )
+            ?=> |_| "vod_samples failed on clip \(clip_id)"
+    }
+    let hex = std.digest.to_hex(std.sha256.finish(sha))
+    if require_moov_first {
+        Ok(
+            "\(prefix) \(clip_id) moov_first=1 size=\(total) timescale=\(info.timescale) dur=\(info.duration) tracks=\(nt) samples=\(total_samples) sha256=\(hex)\n",
+        )
+    } else {
+        Ok(
+            "\(prefix) \(clip_id) vod size=\(total) timescale=\(info.timescale) dur=\(info.duration) tracks=\(nt) samples=\(total_samples) sha256=\(hex)\n",
+        )
+    }
+}
+
+fn verify_one_fmp4(
+    buf: Bytes,
+    prefix: String,
+    clip_id: u64,
+    is_mux_verdict: bool,
+) -> Result[String, String] {
+    let total = list.len(buf)
+    let mut track_id = 0u32
+    let mut timescale = 0u32
+    let mut is_video = false
+    let mut width = 0u16
+    let mut height = 0u16
+    let mut defaults = media_container.mp4.Defaults(duration: 0, size: 0, flags: 0)
+    let mut se_copy: Bytes = list.new()
+    let mut ntracks = 0u64
+
+    let after_init = media_container.mp4.read_init(
+        buf,
+        0,
+        true,
+        scoped fn(t: media_container.mp4.Track, d: media_container.mp4.Defaults, se: Bytes) {
+            track_id = t.id
+            timescale = t.timescale
+            defaults = d
+            match t.media {
+                Audio => {
+                    is_video = false
+                    width = 0
+                    height = 0
+                },
+                Video(w, h) => {
+                    is_video = true
+                    width = w
+                    height = h
+                },
+            }
+            list.clear(mut se_copy)
+            list.append(mut se_copy, se)
+            ntracks += 1
+        },
+    )
+        ?=> |_| "read_init failed on clip \(clip_id)"
+    if ntracks != 1 {
+        return Error("expected 1 track in fmp4 clip \(clip_id)")
+    }
+
+    let mut sha = std.sha256.start()
+    sha_add_u64_le(mut sha, int.widen(track_id))
+    sha_add_u64_le(mut sha, int.widen(timescale))
+    std.sha256.add_byte(
+        mut sha,
+        if is_video {
+            1u8
+        } else {
+            0u8
+        },
+    )
+    sha_add_u64_le(mut sha, int.widen(width))
+    sha_add_u64_le(mut sha, int.widen(height))
+    sha_add_u64_le(mut sha, list.len(se_copy))
+    std.sha256.add(mut sha, se_copy, 0, list.len(se_copy))
+
+    let sidx_box = media_container.mp4.read_box(buf, after_init, total, true)
+        ?=> |_| "missing sidx box"
+    if media_container.mp4.box_kind(sidx_box) != BOX_SIDX {
+        return Error("expected sidx after init")
+    }
+    let mut ref_starts: List[u64] = list.new()
+    let mut ref_ends: List[u64] = list.new()
+    let mut refs_raw: List[
+        (media_container.mp4.SegmentReference, media_container.mp4.FileRange, u64),
+    ] = list.new()
+    let sidx = media_container.mp4.read_sidx(
+        buf,
+        after_init,
+        after_init,
+        total,
+        scoped fn(
+            r: media_container.mp4.SegmentReference,
+            range: media_container.mp4.FileRange,
+            pts: u64,
+        ) {
+            list.push(mut ref_starts, range.start)
+            list.push(mut ref_ends, range.end)
+            list.push(mut refs_raw, (r, range, pts))
+        },
+    )
+        ?=> |_| "read_sidx failed on clip \(clip_id)"
+
+    sha_add_u64_le(mut sha, int.widen(sidx.reference_id))
+    sha_add_u64_le(mut sha, int.widen(sidx.timescale))
+    sha_add_u64_le(mut sha, sidx.earliest_presentation)
+    sha_add_u64_le(mut sha, sidx.first_offset)
+    let nrefs = list.len(refs_raw)
+    for ri in 0u64 .. nrefs {
+        let (r, range, pts) = refs_raw[ri]
+        std.sha256.add_byte(
+            mut sha,
+            if r.index {
+                1u8
+            } else {
+                0u8
+            },
+        )
+        if !is_mux_verdict {
+            sha_add_u64_le(mut sha, int.widen(r.size))
+        }
+        sha_add_u64_le(mut sha, int.widen(r.duration))
+        std.sha256.add_byte(
+            mut sha,
+            if r.starts_with_sap {
+                1u8
+            } else {
+                0u8
+            },
+        )
+        std.sha256.add_byte(mut sha, r.sap_type)
+        sha_add_u64_le(mut sha, int.widen(r.sap_delta))
+        if !is_mux_verdict {
+            sha_add_u64_le(mut sha, range.start)
+            sha_add_u64_le(mut sha, range.end)
+        }
+        sha_add_u64_le(mut sha, pts)
+    }
+
+    let mut at = media_container.mp4.box_next(sidx_box)
+    let mut nfrags = 0u64
+    let mut total_samples = 0u64
+    while at < total {
+        let frag_start = at
+        let next_at = media_container.mp4.read_fragment(
+            buf,
+            at,
+            true,
+            defaults,
+            scoped fn(t: media_container.mp4.Timing, payload: Bytes) {
+                let dur: u64 = int.widen(t.duration)
+                let fl: u64 = int.widen(t.flags)
+                let cto_bits: u64 = int.truncate(t.composition_offset)
+                let n = list.len(payload)
+                sha_add_u64_le(mut sha, int.widen(t.track))
+                sha_add_u64_le(mut sha, t.decode_time)
+                sha_add_u64_le(mut sha, dur)
+                sha_add_u64_le(mut sha, fl)
+                sha_add_u64_le(mut sha, cto_bits)
+                sha_add_u64_le(mut sha, n)
+                std.sha256.add(mut sha, payload, 0, n)
+                total_samples += 1
+            },
+        )
+            ?=> |_| "read_fragment failed on clip \(clip_id)"
+        if is_mux_verdict {
+            if nfrags >= nrefs || ref_starts[nfrags] != frag_start || ref_ends[nfrags] != next_at {
+                return Error("sidx range mismatch on mux clip \(clip_id)")
+            }
+        }
+        nfrags += 1
+        at = next_at
+    }
+    if nfrags == 0 {
+        return Error("no fragments in clip \(clip_id)")
+    }
+
+    let hex = std.digest.to_hex(std.sha256.finish(sha))
+    if is_mux_verdict {
+        Ok(
+            "\(prefix) \(clip_id) track=\(track_id) timescale=\(timescale) sidx_refs=\(nrefs) frags=\(nfrags) samples=\(total_samples) sha256=\(hex)\n",
+        )
+    } else {
+        Ok(
+            "\(prefix) \(clip_id) fmp4 size=\(total) track=\(track_id) timescale=\(timescale) sidx_refs=\(nrefs) frags=\(nfrags) samples=\(total_samples) sha256=\(hex)\n",
+        )
+    }
+}
+
+fn load_mux_corpus(d: Dir) -> Result[MuxCorpus, String] waits {
+    let b = read_bytes(d, "mux_queue.bin")?
+    let mut p = 0u64
+    let magic: u32 = list.word_be(b, p)
+    p += 4
+    if magic != 0x4d50344d {
+        return Error("bad mux_queue.bin magic")
+    }
+    let nclips_u32: u32 = list.word_be(b, p)
+    p += 4
+    let nclips: u64 = int.widen(nclips_u32)
+    let raw_size: u64 = list.word_be(b, p)
+    p += 8
+    let mut raw: Bytes = list.with_capacity(raw_size)
+    list.append(mut raw, list.slice(b, p, p + raw_size))
+    p += raw_size
+
+    let mut clips: List[MuxClipSpec] = list.with_capacity(nclips)
+    let mut total_payload = 0u64
+    for _ in 0u64 .. nclips {
+        let track_id: u32 = list.word_be(b, p)
+        p += 4
+        let timescale: u32 = list.word_be(b, p)
+        p += 4
+        let is_video = b[p] != 0
+        p += 1
+        let width: u16 = list.word_be(b, p)
+        p += 2
+        let height: u16 = list.word_be(b, p)
+        p += 2
+        let sap_type = b[p]
+        p += 1
+        let base_pts: u64 = list.word_be(b, p)
+        p += 8
+        let se_len_u32: u32 = list.word_be(b, p)
+        p += 4
+        let se_len: u64 = int.widen(se_len_u32)
+        let mut sample_entry: Bytes = list.with_capacity(se_len)
+        list.append(mut sample_entry, list.slice(b, p, p + se_len))
+        p += se_len
+        let nfrags_u32: u32 = list.word_be(b, p)
+        p += 4
+        let nfrags: u64 = int.widen(nfrags_u32)
+        let mut frags: List[MuxFragSpec] = list.with_capacity(nfrags)
+        for _ in 0u64 .. nfrags {
+            let sequence: u32 = list.word_be(b, p)
+            p += 4
+            let decode_time: u64 = list.word_be(b, p)
+            p += 8
+            let nsamp_u32: u32 = list.word_be(b, p)
+            p += 4
+            let nsamp: u64 = int.widen(nsamp_u32)
+            let mut samples: List[MuxSampleSpec] = list.with_capacity(nsamp)
+            let mut mp4_samples: List[media_container.mp4.Sample] = list.with_capacity(nsamp)
+            for _ in 0u64 .. nsamp {
+                let dur: u32 = list.word_be(b, p)
+                p += 4
+                let sz: u32 = list.word_be(b, p)
+                p += 4
+                let fl: u32 = list.word_be(b, p)
+                p += 4
+                let cto_raw: u32 = list.word_be(b, p)
+                p += 4
+                let cto: i32 = int.truncate(cto_raw)
+                let poff: u64 = list.word_be(b, p)
+                p += 8
+                total_payload += int.widen(sz)
+                list.push(
+                    mut samples,
+                    MuxSampleSpec(duration: dur, size: sz, flags: fl, cto: cto, payload_off: poff),
+                )
+                list.push(
+                    mut mp4_samples,
+                    media_container.mp4.Sample(
+                        duration: dur,
+                        size: sz,
+                        flags: fl,
+                        composition_offset: cto,
+                    ),
+                )
+            }
+            list.push(
+                mut frags,
+                MuxFragSpec(
+                    sequence: sequence,
+                    decode_time: decode_time,
+                    samples: take samples,
+                    mp4_samples: take mp4_samples,
+                ),
+            )
+        }
+        list.push(
+            mut clips,
+            MuxClipSpec(
+                track_id: track_id,
+                timescale: timescale,
+                is_video: is_video,
+                width: width,
+                height: height,
+                sap_type: sap_type,
+                base_pts: base_pts,
+                sample_entry: take sample_entry,
+                frags: take frags,
+            ),
+        )
+    }
+    Ok(MuxCorpus(raw: take raw, clips: take clips, total_payload_bytes: total_payload))
+}
+
+fn mux_one_clip(
+    raw: Bytes,
+    clip: MuxClipSpec,
+    mut out: Bytes,
+    mut init_buf: Bytes,
+    mut sidx_buf: Bytes,
+    mut frag_buf: Bytes,
+) -> Result[(), String] {
+    list.clear(mut out)
+    let media: media_container.mp4.Media = if clip.is_video {
+        Video(clip.width, clip.height)
+    } else {
+        Audio
+    }
+    let track = media_container.mp4.Track(
+        id: clip.track_id,
+        timescale: clip.timescale,
+        media: media,
+    )
+    media_container.mp4.write_init(mut init_buf, track, clip.sample_entry) ?=> |_| "write_init"
+    list.append(mut out, init_buf)
+
+    let nfrags = list.len(clip.frags)
+    let sidx_pos = list.len(out)
+    let sidx_wide = clip.base_pts > 0xffffffff
+    let sidx_size = (
+        if sidx_wide {
+            40u64
+        } else {
+            32u64
+        }
+    )
+        + 12 * nfrags
+    list.fill(mut out, sidx_size, 0)
+
+    let mut refs: List[media_container.mp4.SegmentReference] = list.with_capacity(nfrags)
+    for fi in 0u64 .. nfrags {
+        let f = view clip.frags[fi]
+        let frag_start = list.len(out)
+        media_container.mp4.write_fragment(
+            mut frag_buf,
+            clip.track_id,
+            f.sequence,
+            f.decode_time,
+            f.mp4_samples,
+        )
+            ?=> |_| "write_fragment"
+        list.append(mut out, frag_buf)
+        let mut fdur = 0u32
+        for si in 0u64 .. list.len(f.samples) {
+            let s = f.samples[si]
+            let sz: u64 = int.widen(s.size)
+            list.append(mut out, list.slice(raw, s.payload_off, s.payload_off + sz))
+            fdur += s.duration
+        }
+        let frag_size: u32 = int.narrow(list.len(out) - frag_start)
+        list.push(
+            mut refs,
+            media_container.mp4.SegmentReference(
+                index: false,
+                size: frag_size,
+                duration: fdur,
+                starts_with_sap: true,
+                sap_type: clip.sap_type,
+                sap_delta: 0,
+            ),
+        )
+    }
+
+    let index = media_container.mp4.SegmentIndex(
+        reference_id: clip.track_id,
+        timescale: clip.timescale,
+        earliest_presentation: clip.base_pts,
+        first_offset: 0,
+    )
+    media_container.mp4.write_sidx(mut sidx_buf, index, refs) ?=> |_| "write_sidx"
+    if list.len(sidx_buf) != sidx_size {
+        return Error("sidx size mismatch")
+    }
+    for i in 0u64 .. sidx_size {
+        out[sidx_pos + i] = sidx_buf[i]
+    }
+    Ok(())
+}
+
+fn verify(d: Dir) -> Result[(), String] waits {
+    let mut verdicts = string.new()
+    let mut fs_verdicts = string.new()
+
+    for i in 0u64 .. VOD_TOTAL {
+        let buf = read_bytes(d, "clip\(i).mp4")?
+        let line = verify_one_vod(buf, i, "clip", false)?
+        string.push(mut verdicts, line)
+        if i >= VOD_STANDARD {
+            let total = list.len(buf)
+            let vod = media_container.mp4.video_probe(
+                total,
+                vod_limits(),
+                scoped fn(at: u64, n: u64) -> Result[Bytes, media_container.mp4.VodError] waits {
+                    vod_slice_reader(buf, at, n)
+                },
+            )
+                ?=> |_| "video_probe for faststart failed on clip \(i)"
+            let fs = media_container.mp4.faststart(vod, 16777216)
+                ?=> |_| "faststart failed on clip \(i)"
+            let mut relocated: Bytes = list.with_capacity(total + 65536)
+            list.append(mut relocated, list.slice(buf, fs.prefix.start, fs.prefix.end))
+            list.append(mut relocated, fs.metadata)
+            list.append(mut relocated, list.slice(buf, fs.middle.start, fs.middle.end))
+            list.append(mut relocated, list.slice(buf, fs.suffix.start, fs.suffix.end))
+            write_bytes(d, "faststart_\(i).mp4", relocated)?
+            let fs_line = verify_one_vod(relocated, i, "faststart", true)?
+            string.push(mut fs_verdicts, fs_line)
+        }
+    }
+
+    for i in FMP4_START .. VALID_TOTAL {
+        let buf = read_bytes(d, "clip\(i).mp4")?
+        let line = verify_one_fmp4(buf, "clip", i, false)?
+        string.push(mut verdicts, line)
+    }
+
+    for i in 0u64 .. BAD_VOD_COUNT {
+        let buf = read_bytes(d, "bad\(i).mp4")?
+        if result.is_ok(verify_one_vod(buf, i, "bad", false)) {
+            return Error("Hirsel ACCEPTED bad VOD \(i)")
+        }
+        string.push(mut verdicts, "bad \(i) REJECT\n")
+    }
+
+    for i in 0u64 .. BAD_FMP4_COUNT {
+        let id = BAD_VOD_COUNT + i
+        let buf = read_bytes(d, "bad\(id).mp4")?
+        if result.is_ok(verify_one_fmp4(buf, "bad", id, false)) {
+            return Error("Hirsel ACCEPTED bad fMP4 \(id)")
+        }
+        string.push(mut verdicts, "bad \(id) REJECT\n")
+    }
+
+    write_text(d, "hirsel.verdicts", verdicts)?
+    write_text(d, "hirsel_faststart.verdicts", fs_verdicts)?
+
+    let corpus = load_mux_corpus(d)?
+    let mut self_mux = string.new()
+    let mut out: Bytes = list.with_capacity(2097152)
+    let mut init_buf: Bytes = list.with_capacity(4096)
+    let mut sidx_buf: Bytes = list.with_capacity(4096)
+    let mut frag_buf: Bytes = list.with_capacity(8192)
+    for i in 0u64 .. list.len(corpus.clips) {
+        mux_one_clip(
+            corpus.raw,
+            corpus.clips[i],
+            mut out,
+            mut init_buf,
+            mut sidx_buf,
+            mut frag_buf,
+        )?
+        write_bytes(d, "hirsel_mux_\(i).mp4", out)?
+        let line = verify_one_fmp4(out, "mux", i, true)?
+        string.push(mut self_mux, line)
+    }
+    write_text(d, "hirsel_self_mux.verdicts", self_mux)?
+    Ok(())
+}
+
+fn cross(d: Dir) -> Result[(), String] waits {
+    let mut mux_cross = string.new()
+    for i in 0u64 .. MUX_CLIPS {
+        let buf = read_bytes(d, "peer_mux_\(i).mp4")?
+        let line = verify_one_fmp4(buf, "mux", i, true)?
+        string.push(mut mux_cross, line)
+    }
+    write_text(d, "hirsel_cross.verdicts", mux_cross)?
+    Ok(())
+}

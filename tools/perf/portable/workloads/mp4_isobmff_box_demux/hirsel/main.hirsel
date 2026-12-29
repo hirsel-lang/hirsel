@@ -1,0 +1,221 @@
+fn run_vod(d: Dir, argv: Args, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let fifo = counted(d, argv, 1)
+    let passes = if word_at(argv, 1) == "profile" {
+        20u64
+    } else {
+        1u64
+    }
+    let mut clips: List[Bytes] = list.with_capacity(VOD_TOTAL)
+    for i in 0u64 .. VOD_TOTAL {
+        list.push(mut clips, read_bytes(d, "clip\(i).mp4")?)
+    }
+    let limits = vod_limits()
+    let mut scratch: Bytes = list.with_capacity(64)
+    let mut crc = 0u32
+    let mut total_samples = 0u64
+
+    perf_ctl(d, fifo, "enable\n")?
+    let begin = host.mono_ns(clock)
+    for _ in 0u64 .. passes {
+        let mut pass_crc = 0u32
+        for clip in clips {
+            let vod = result
+                .unwrap(media_container.mp4.video_probe(
+                list.len(clip),
+                limits,
+                scoped fn(at: u64, n: u64) -> Result[Bytes, media_container.mp4.VodError] waits {
+                    vod_slice_reader(clip, at, n)
+                },
+            ))
+            let info = media_container.mp4.vod_info(vod)
+            pass_crc = crc_u64(pass_crc, int.widen(info.timescale), mut scratch)
+            pass_crc = crc_u64(pass_crc, info.duration, mut scratch)
+            let nt = media_container.mp4.vod_tracks(vod)
+            pass_crc = crc_u64(pass_crc, nt, mut scratch)
+            for ti in 0u64 .. nt {
+                let tr = result.unwrap(media_container.mp4.vod_track(vod, ti))
+                pass_crc = crc_u64(pass_crc, int.widen(tr.id), mut scratch)
+                pass_crc = crc_u64(pass_crc, int.widen(tr.timescale), mut scratch)
+                pass_crc = crc_u64(pass_crc, int.widen(tr.sample_count), mut scratch)
+                let tid = tr.id
+                result
+                    .unwrap(media_container.mp4.vod_samples(
+                    vod,
+                    ti,
+                    1000000,
+                    scoped fn(
+                        s: media_container.mp4.VodSample,
+                    ) -> Result[(), media_container.mp4.VodError] {
+                        pass_crc = crc_vod_sample(pass_crc, tid, s, mut scratch)
+                        total_samples += 1
+                        Ok(())
+                    },
+                ))
+            }
+        }
+        crc = pass_crc
+    }
+    let ns = host.mono_ns(clock) - begin
+    perf_ctl(d, fifo, "disable\n")?
+
+    stdout.write(
+        out, "{\"op\":\"vod\",\"units\":\(total_samples),\"crc\":\(crc),\"kernel_ns\":\(ns)}\n",
+    )
+        ?=> |_| "stdout"
+    Ok(())
+}
+
+fn run_fmp4(d: Dir, argv: Args, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let fifo = counted(d, argv, 1)
+    let passes = if word_at(argv, 1) == "profile" {
+        256u64
+    } else {
+        12u64
+    }
+    let mut clips: List[Bytes] = list.with_capacity(FMP4_COUNT)
+    let mut total_bytes = 0u64
+    for i in 0u64 .. FMP4_COUNT {
+        let b = read_bytes(d, "clip\(FMP4_START + i).mp4")?
+        total_bytes += list.len(b)
+        list.push(mut clips, take b)
+    }
+    let mut scratch: Bytes = list.with_capacity(64)
+    let mut crc = 0u32
+
+    perf_ctl(d, fifo, "enable\n")?
+    let begin = host.mono_ns(clock)
+    for _ in 0u64 .. passes {
+        let mut pass_crc = 0u32
+        for clip in clips {
+            let total = list.len(clip)
+            let mut defaults = media_container.mp4.Defaults(duration: 0, size: 0, flags: 0)
+            let mut tid = 0u32
+            let mut tscale = 0u32
+            let after_init = result
+                .unwrap(media_container.mp4.read_init(
+                clip,
+                0,
+                true,
+                scoped fn(
+                    t: media_container.mp4.Track,
+                    d: media_container.mp4.Defaults,
+                    _se: Bytes,
+                ) {
+                    tid = t.id
+                    tscale = t.timescale
+                    defaults = d
+                },
+            ))
+            pass_crc = crc_u64(pass_crc, int.widen(tid), mut scratch)
+            pass_crc = crc_u64(pass_crc, int.widen(tscale), mut scratch)
+
+            let sidx_box = result
+                .unwrap(media_container.mp4.read_box(clip, after_init, total, true))
+            let _ = result
+                .unwrap(media_container.mp4.read_sidx(
+                clip,
+                after_init,
+                after_init,
+                total,
+                scoped fn(
+                    r: media_container.mp4.SegmentReference,
+                    range: media_container.mp4.FileRange,
+                    pts: u64,
+                ) {
+                    pass_crc = crc_sidx_ref(pass_crc, r, range, pts, mut scratch)
+                },
+            ))
+
+            let mut at = media_container.mp4.box_next(sidx_box)
+            while at < total {
+                at = result
+                    .unwrap(media_container.mp4.read_fragment(
+                    clip,
+                    at,
+                    true,
+                    defaults,
+                    scoped fn(t: media_container.mp4.Timing, payload: Bytes) {
+                        pass_crc = crc_fmp4_sample(pass_crc, t, payload, mut scratch)
+                    },
+                ))
+            }
+        }
+        crc = pass_crc
+    }
+    let ns = host.mono_ns(clock) - begin
+    perf_ctl(d, fifo, "disable\n")?
+
+    stdout.write(
+        out, "{\"op\":\"fmp4\",\"units\":\(total_bytes * passes),\"crc\":\(crc),\"kernel_ns\":\(ns)}\n",
+    )
+        ?=> |_| "stdout"
+    Ok(())
+}
+
+fn run_mux(d: Dir, argv: Args, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let fifo = counted(d, argv, 1)
+    let passes = if word_at(argv, 1) == "profile" {
+        48u64
+    } else {
+        4u64
+    }
+    let corpus = load_mux_corpus(d)?
+    let nclips = list.len(corpus.clips)
+    let mut outputs: List[Bytes] = list.with_capacity(nclips)
+    for _ in 0u64 .. nclips {
+        list.push(mut outputs, list.with_capacity(2097152))
+    }
+    let mut init_buf: Bytes = list.with_capacity(4096)
+    let mut sidx_buf: Bytes = list.with_capacity(4096)
+    let mut frag_buf: Bytes = list.with_capacity(8192)
+
+    perf_ctl(d, fifo, "enable\n")?
+    let begin = host.mono_ns(clock)
+    for _ in 0u64 .. passes {
+        for i in 0u64 .. nclips {
+            result
+                .unwrap(mux_one_clip(
+                corpus.raw,
+                corpus.clips[i],
+                mut outputs[i],
+                mut init_buf,
+                mut sidx_buf,
+                mut frag_buf,
+            ))
+        }
+    }
+    let ns = host.mono_ns(clock) - begin
+    perf_ctl(d, fifo, "disable\n")?
+
+    let mut crc = 0u32
+    for i in 0u64 .. nclips {
+        let v = verify_one_fmp4(outputs[i], "mux", i, true)?
+        let vb = string.as_bytes(v)
+        crc = std.crc32.update(crc, vb, 0, list.len(vb))
+    }
+    stdout.write(
+        out, "{\"op\":\"mux\",\"units\":\(corpus.total_payload_bytes * passes),\"crc\":\(crc),\"kernel_ns\":\(ns)}\n",
+    )
+        ?=> |_| "stdout"
+    Ok(())
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let op = word_at(argv, 0)
+    if op == "verify" {
+        return verify(d)
+    }
+    if op == "cross" {
+        return cross(d)
+    }
+    if op == "vod" {
+        return run_vod(d, argv, clock, out)
+    }
+    if op == "fmp4" {
+        return run_fmp4(d, argv, clock, out)
+    }
+    if op == "mux" {
+        return run_mux(d, argv, clock, out)
+    }
+    Error("expected verify, cross, vod, fmp4 or mux")
+}
