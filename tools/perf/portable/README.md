@@ -201,6 +201,7 @@ Workloads outside the catalog, such as your own, stay in `results/`.
 | [Mustache templates](workloads/mustache-template-render/) | Compile 128 reports and render 1,000-row tables as HTML and text with `hirsel.ai/template` and kainjow/Mustache 4.1 |
 | [Mesh vertex order](workloads/mesh-fetch/) | Vertex deduplication and vertex-fetch order with the `gfx` package against meshoptimizer |
 | [Sound](workloads/sound/) | Stereo mixer and graph against miniaudio, and spatial FIR and reverb against scalar and AVX2 references |
+| [`object-elf-parse`](workloads/object-elf-parse/README.md) | ELF64 full parse and header, section and symbol scans on x86-64 and AArch64 images against gimli-rs/object 0.41.1 |
 | [`odiff`](workloads/odiff/) | RGBA comparison, antialiasing and complete PNG and JPEG file jobs against odiff |
 | [`image-resize`](workloads/image-resize/README.md) | Separable RGBA8 image resampling with `hirsel.ai/image_core` (`Encoded` 8-bit and `Linear` 16-bit light, reused and new plans, opaque and premultiplied alpha) against `fast_image_resize` 6.2.0 (`AVX2`, single-threaded) |
 | [`yaml-tree-drop`](workloads/yaml-tree-drop/) | YAML 1.2 Core Schema owned `Value` parse, prune, replace and recursive teardown with `hirsel.ai/yaml` against rapidyaml and an owned C++ tree |
