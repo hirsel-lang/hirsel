@@ -45,7 +45,23 @@ type Op =
     | Field
     | Column(u64)
     | Element(u64)
-    | Indexed(u64, u64)
+    // An element whose key is under the value to store, on top, or dropped.
+    | Keep(u64, Option[Binary])
+    | Step(u64, bool, bool)
+    | Remove(u64)
+    | Indexed(u64, Key)
+    // Copies an element to a variable, or a variable to an element.
+    | Fetch(u64, u64, Key)
+    | Copy(u64, Key, u64)
+    // Combines arithmetic into an element, or steps one.
+    | Gather(u64, Key, Option[Binary], List[Term])
+    | Tally(u64, Key, bool)
+    // Jump unless there is an element, a place is true, or a pattern matches the record or a
+    // text. With false they jump if so.
+    | Within(u64, Key, bool, u64)
+    | Holds(Place, bool, u64)
+    | Matches(u64, bool, u64)
+    | Suits(Key, u64, bool, u64)
     | Append(u64, List[u64])
     | BinaryOp(Binary)
     | WithNumber(Binary, f64)
@@ -58,7 +74,11 @@ type Op =
     | Into(u64, Option[Binary])
     | Arithmetic(List[Term])
     | Test(u64, Binary, f64, u64)
-    | Compare(u64, Binary, u64, u64)
+    | Compare(Place, Binary, Place, u64)
+    // Jumps unless a field stands in a relation to a variable.
+    | Contrast(u64, Binary, u64, u64)
+    // Joins texts into a variable.
+    | Join(u64, List[Key])
     | Count(u64, bool)
     // Jumps unless the arithmetic stands in a relation to a number.
     | Check(List[Term], Binary, f64, u64)
@@ -66,6 +86,7 @@ type Op =
     | Slice(u64, f64, f64)
     | Jump(u64)
     | Unless(u64)
+    | When(u64)
     | Short(bool, u64)
     | Print(bool, u64)
     | Call(Builtin, u64)
@@ -81,10 +102,17 @@ type Op =
     | Exit(bool)
     | NextRecord
 
+/// A key or a text: that of a variable or of a field.
+type Key: plain = Named(u64) | Column(u64)
+
+/// A variable or an element.
+type Place: plain = Global(u64) | Entry(u64, Key)
+
 /// A step of arithmetic on a stack of numbers.
 type Term: plain =
     Constant(f64)
     | Global(u64)
+    | Entry(u64, Key)
     | Input(u64)
     // The length of a field.
     | Measure(u64)
@@ -112,6 +140,8 @@ type Function {
     start: u64,
     stop: u64,
     parameters: List[Parameter],
+    // Whether a parameter may name an array.
+    tables: bool,
     // The most arguments a call gives it.
     given: u64,
 }
@@ -171,6 +201,7 @@ fn function(mut c: Compiler, name: String) -> u64 {
                 start: 0,
                 stop: 0,
                 parameters: list.new(),
+                tables: false,
                 given: 0,
             ),
         )
@@ -238,6 +269,8 @@ fn pure(code: List[Op], from: u64) -> bool {
         if let Assign(_)
             | Into(_, _)
             | Inc(_, _)
+            | Keep(_, _)
+            | Step(_, _, _)
             | Invoke(_, _)
             | Call(Split | Sub | Gsub | Locate, _) = code[i] {
             return false
@@ -256,6 +289,43 @@ fn names_field(code: List[Op], from: u64) -> bool {
         }
     }
     false
+}
+
+/// Takes back the instruction that finds the element compiled from a position on, which leaves
+/// its key, unless the element is one of several.
+fn element_table(mut c: Compiler, from: u64) -> Option[u64] {
+    let last = list.len(c.code) - 1
+    let Element(table) = c.code[last] else {
+        return None
+    }
+    for i in from .. last {
+        if let Some(end) = target(c.code[i]) {
+            if end > last {
+                return None
+            }
+        }
+    }
+    let _ = list.pop(mut c.code)
+    Some(table)
+}
+
+/// Whether code from a position on finds an element.
+fn names_element(code: List[Op], from: u64) -> bool {
+    for i in from .. list.len(code) {
+        if let Element(_) = code[i] {
+            return true
+        }
+    }
+    false
+}
+
+/// Steps what is compiled from a position on.
+fn emit_step(mut c: Compiler, from: u64, up: bool, post: bool) {
+    if let Some(table) = element_table(mut c, from) {
+        emit(mut c, Step(table, up, post))
+    } else {
+        emit(mut c, Inc(up, post))
+    }
 }
 
 /// Removes the instruction at a position no jump crosses from before.
@@ -383,7 +453,7 @@ fn arguments(mut c: Compiler, refs: bool) -> Result[u64, String] {
             let _ = note_table(mut c, at)
         }
         count += 1
-        if !refs && is(c, ",") {
+        if (!refs || names_element(c.code, at)) && is(c, ",") {
             list.push(mut loads, list.len(c.code))
             emit(mut c, Load)
         }
@@ -409,7 +479,7 @@ fn prefix(mut c: Compiler) -> Result[(), String] {
     c.pos += 1
     match kind {
         Decimal => {
-            let x = std.float.parse64(s) ?=> |_| "invalid number"
+            let x = parse_number(s) ?=> "invalid number"
             emit(mut c, Number(x))
         },
         Quoted => emit(mut c, Text(take s)),
@@ -481,7 +551,7 @@ fn prefix(mut c: Compiler) -> Result[(), String] {
                 let start = list.len(c.code)
                 expression(mut c, 14)?
                 c.edits = c.edits || names_field(c.code, start)
-                emit(mut c, Inc(s == "++", false))
+                emit_step(mut c, start, s == "++", false)
             },
             _ => return Error("unexpected token \(s)"),
         },
@@ -568,7 +638,7 @@ fn expression(mut c: Compiler, min: u64) -> Result[(), String] {
             c.edits = c.edits || names_field(c.code, start)
         }
         if rank == 13 {
-            emit(mut c, Inc(op == "++", true))
+            emit_step(mut c, start, op == "++", true)
         } else if rank == 2 {
             let no = hole(mut c)
             expression(mut c, 1)?
@@ -584,8 +654,14 @@ fn expression(mut c: Compiler, min: u64) -> Result[(), String] {
             let end = list.len(c.code)
             c.code[i] = Short(rank == 3, end)
         } else {
+            let table = if rank == 1 {
+                element_table(mut c, start)
+            } else {
+                None
+            }
             let at = list.len(c.code)
-            if rank != 1 {
+            let loaded = rank != 1 || option.is_some(table)
+            if loaded {
                 emit(mut c, Load)
             }
             expression(
@@ -596,7 +672,8 @@ fn expression(mut c: Compiler, min: u64) -> Result[(), String] {
                     rank + 1
                 },
             )?
-            if rank != 1 && pure(c.code, at) {
+            let settled = pure(c.code, at)
+            if loaded && settled {
                 erase(mut c, at)
             }
             if rank == 1 {
@@ -604,6 +681,16 @@ fn expression(mut c: Compiler, min: u64) -> Result[(), String] {
                     None
                 } else {
                     Some(binary(op))
+                }
+                if let Some(i) = table {
+                    emit(mut c, Keep(i, b))
+                    continue
+                }
+                if let Element(_) = c.code[at - 1] {
+                    // A call could delete the element that the condition chose.
+                    if !settled {
+                        return Error("expected an assignable expression")
+                    }
                 }
                 if at == start + 1 {
                     if let Var(i) = c.code[start] {
@@ -792,19 +879,28 @@ fn for_loop(mut c: Compiler) -> Result[(), String] {
     }
     expect(mut c, ";")?
     let end = hole(mut c)
-    let enter = hole(mut c)
-    let step = list.len(c.code)
+    let from = list.len(c.code)
     if !is(c, ")") {
         expression(mut c, 1)?
         emit(mut c, Discard)
     }
     expect(mut c, ")")?
-    emit(mut c, Jump(top))
-    patch(mut c, enter, false)
+    // The step runs after the body that is written behind it.
+    let mut step: List[Op] = list.new()
+    for i in from .. list.len(c.code) {
+        list.push(mut step, replace(mut c.code[i], Discard))
+    }
+    list.truncate(mut c.code, from)
     let around = body(mut c, false)?
-    emit(mut c, Jump(step))
+    let turn = list.len(c.code)
+    for i in 0 .. list.len(step) {
+        let mut op = replace(mut step[i], Discard)
+        shift(mut op, turn - from)
+        emit(mut c, take op)
+    }
+    emit(mut c, Jump(top))
     patch(mut c, end, true)
-    settle_loop(mut c, around, step)
+    settle_loop(mut c, around, turn)
     Ok(())
 }
 
@@ -858,7 +954,11 @@ fn statement(mut c: Compiler) -> Result[(), String] {
         let at = list.len(c.code)
         prefix(mut c)?
         let _ = note_table(mut c, at)
-        emit(mut c, Delete)
+        if let Some(i) = element_table(mut c, at) {
+            emit(mut c, Remove(i))
+        } else {
+            emit(mut c, Delete)
+        }
     } else if eat(mut c, "exit") {
         let bare = ends(c)
         if !bare {
@@ -1041,7 +1141,9 @@ fn parse(source: String) -> Result[Compiler, String] {
         }
         for k in 0 .. list.len(c.functions[i].parameters) {
             let slot = c.functions[i].parameters[k].slot
-            c.functions[i].parameters[k].table = map.contains(c.tables, slot)
+            let table = map.contains(c.tables, slot)
+            c.functions[i].parameters[k].table = table
+            c.functions[i].tables = c.functions[i].tables || table
         }
     }
     Ok(take c)
@@ -1074,10 +1176,16 @@ const DEPTH: u64 = 8
 fn target(op: Op) -> Option[u64] {
     if let Jump(end)
         | Unless(end)
+        | When(end)
         | Short(_, end)
         | NextKey(_, end)
         | Test(_, _, _, end)
         | Compare(_, _, _, end)
+        | Contrast(_, _, _, end)
+        | Within(_, _, _, end)
+        | Holds(_, _, end)
+        | Matches(_, _, end)
+        | Suits(_, _, _, end)
         | Check(_, _, _, end) = op {
         return Some(end)
     }
@@ -1085,14 +1193,33 @@ fn target(op: Op) -> Option[u64] {
 }
 
 fn aim(mut op: Op, moved: List[u64]) {
+    if let Some(end) = target(op) {
+        retarget(mut op, moved[end])
+    }
+}
+
+/// Moves the jump of an instruction on.
+fn shift(mut op: Op, by: u64) {
+    if let Some(end) = target(op) {
+        retarget(mut op, end + by)
+    }
+}
+
+fn retarget(mut op: Op, to: u64) {
     if let Jump(mut end)
         | Unless(mut end)
+        | When(mut end)
         | Short(_, mut end)
         | NextKey(_, mut end)
         | Test(_, _, _, mut end)
         | Compare(_, _, _, mut end)
+        | Contrast(_, _, _, mut end)
+        | Within(_, _, _, mut end)
+        | Holds(_, _, mut end)
+        | Matches(_, _, mut end)
+        | Suits(_, _, _, mut end)
         | Check(_, _, _, mut end) = op {
-        end = moved[end]
+        end = to
     }
 }
 
@@ -1118,6 +1245,28 @@ fn joined(crossed: List[bool], start: u64, count: u64) -> bool {
         }
     }
     true
+}
+
+/// The key an instruction gives.
+fn key_of(op: Op) -> Option[Key] {
+    if let Var(i) = op {
+        return Some(Named(i))
+    }
+    if let Column(i) = op {
+        return Some(Column(i))
+    }
+    None
+}
+
+/// The element that two instructions find.
+fn entry(code: List[Op], crossed: List[bool], at: u64) -> Option[(u64, Key)] {
+    if at + 1 >= list.len(code) || crossed[at + 1] {
+        return None
+    }
+    let Element(table) = code[at + 1] else {
+        return None
+    }
+    Some((table, key_of(code[at])?))
 }
 
 /// The term that a call on a field amounts to, and how many instructions it takes.
@@ -1169,6 +1318,20 @@ fn term(op: Op) -> Option[Term] {
     None
 }
 
+/// Whether an instruction gives a value of its own, which arithmetic can take.
+fn gives(op: Op) -> bool {
+    if let Number(_) = op {
+        return true
+    }
+    if let Var(_) = op {
+        return true
+    }
+    if let Column(_) = op {
+        return true
+    }
+    false
+}
+
 /// The terms of the longest run of arithmetic from a position on, and where it ends.
 fn terms(code: List[Op], crossed: List[bool], start: u64) -> (List[Term], u64) {
     let mut run: List[Term] = list.new()
@@ -1183,13 +1346,16 @@ fn terms(code: List[Op], crossed: List[bool], start: u64) -> (List[Term], u64) {
             width = taken
             called = true
             x
+        } else if let Some((table, key)) = entry(code, crossed, i) {
+            width = 2
+            Entry(table, key)
         } else if let Some(x) = term(code[i]) {
             x
         } else {
             break
         }
         match step {
-            Constant(_) | Global(_) | Input(_) | Measure(_) | Where(_, _) => {
+            Constant(_) | Global(_) | Entry(_, _) | Input(_) | Measure(_) | Where(_, _) => {
                 depth += 1
             },
             Combine(_) => {
@@ -1216,21 +1382,290 @@ fn terms(code: List[Op], crossed: List[bool], start: u64) -> (List[Term], u64) {
     (take run, end)
 }
 
-fn comparison(code: List[Op], at: u64) -> Option[Op] {
-    let Var(left) = code[at] else {
+fn comparison(b: Binary) -> bool {
+    match b {
+        EqualTo | Unequal | LessThan | AtMost | GreaterThan | AtLeast => true,
+        Add
+            | Subtract
+            | Multiply
+            | Divide
+            | Modulo
+            | Power
+            | Match
+            | NoMatch
+            | Concat
+            | Member => false,
+    }
+}
+
+/// The relation that numbers and texts stand in just when they do not stand in another.
+fn opposite(b: Binary) -> Binary {
+    match b {
+        EqualTo => Unequal,
+        Unequal => EqualTo,
+        LessThan => AtLeast,
+        AtLeast => LessThan,
+        GreaterThan => AtMost,
+        AtMost => GreaterThan,
+        Match => NoMatch,
+        NoMatch => Match,
+        Add | Subtract | Multiply | Divide | Modulo | Power | Concat | Member => b,
+    }
+}
+
+/// Where a branch on the value above the stack jumps to, and whether it does if that is true.
+fn choice(op: Op) -> Option[(bool, u64)] {
+    if let Unless(end) = op {
+        return Some((false, end))
+    }
+    if let When(end) = op {
+        return Some((true, end))
+    }
+    None
+}
+
+/// The jump that a condition cut short makes past those that only test its value again.
+fn aimed(code: List[Op], test: bool, start: u64) -> Op {
+    let mut at = start
+    let mut known = test
+    while at < list.len(code) {
+        if let Boolean = code[at] {
+            at += 1
+        } else if let Not = code[at] {
+            known = !known
+            at += 1
+        } else if let Short(other, end) = code[at] && known == other {
+            at = end
+        } else {
+            let to = if let Short(_, _) = code[at] {
+                at + 1
+            } else if let Unless(end) = code[at] {
+                if known {
+                    at + 1
+                } else {
+                    end
+                }
+            } else {
+                break
+            }
+            return if test {
+                When(to)
+            } else {
+                Unless(to)
+            }
+        }
+    }
+    Short(test, start)
+}
+
+/// Whether an instruction only tests the value on top of the stack.
+fn tests(op: Op) -> bool {
+    if let Unless(_) | When(_) | Short(_, _) | Not | Boolean = op {
+        return true
+    }
+    false
+}
+
+/// Turns the conditions that only choose where to go on into jumps.
+fn branch_early(
+    take code: List[Op],
+    mut rules: List[Rule],
+    mut functions: List[Function],
+) -> List[Op] {
+    let n = list.len(code)
+    for i in 0 .. n {
+        if let Short(test, end) = code[i] {
+            code[i] = aimed(code, test, end)
+        }
+    }
+    let crossed = landings(code, rules, functions)
+    let mut out: List[Op] = list.with_capacity(n)
+    let mut moved: List[u64] = list.filled(n + 1, 0)
+    let mut i = 0u64
+    while i < n {
+        moved[i] = list.len(out)
+        i += 1
+        if i < n {
+            if let Boolean = code[i - 1] && tests(code[i]) {
+                continue
+            }
+            if let Not = code[i - 1] && !crossed[i] {
+                if let Some((test, end)) = choice(code[i]) {
+                    list.push(
+                        mut out,
+                        if test {
+                            Unless(end)
+                        } else {
+                            When(end)
+                        },
+                    )
+                    i += 1
+                    continue
+                }
+            }
+        }
+        list.push(mut out, replace(mut code[i - 1], Discard))
+    }
+    moved[n] = list.len(out)
+    move_targets(mut out, moved, mut rules, mut functions)
+    take out
+}
+
+/// The variable or element that instructions from a position on name, and how many they are.
+fn named_place(code: List[Op], crossed: List[bool], at: u64) -> Option[(Place, u64)] {
+    if let Some((table, key)) = entry(code, crossed, at) {
+        return Some((Entry(table, key), 2))
+    }
+    if at < list.len(code) {
+        if let Var(i) = code[at] {
+            return Some((Global(i), 1))
+        }
+    }
+    None
+}
+
+/// The branch on places, a field or a pattern that starts at a position, and where it ends.
+fn branch(code: List[Op], crossed: List[bool], at: u64) -> Option[(Op, u64)] {
+    let n = list.len(code)
+    let mut from = at + 1
+    let mut left: Option[Place] = None
+    if let Some((x, width)) = named_place(code, crossed, at) {
+        left = Some(x)
+        from = at + width
+    }
+    if from >= n || !joined(crossed, at, from + 1 - at) {
         return None
     }
-    let Var(right) = code[at + 1] else {
+    if let Some((test, end)) = choice(code[from]) {
+        if let Pattern(i) = code[at] {
+            return Some((Matches(i, !test, end), from + 1))
+        }
+        return Some((Holds(left?, !test, end), from + 1))
+    }
+    let mut next = from + 1
+    let mut right: Option[Place] = None
+    let mut pattern: Option[u64] = None
+    if let Pattern(i) = code[from] {
+        pattern = Some(i)
+    } else {
+        let (x, width) = named_place(code, crossed, from)?
+        right = Some(x)
+        next = from + width
+    }
+    if next + 1 >= n || !joined(crossed, at, next + 2 - at) {
         return None
     }
-    let BinaryOp(op) = code[at + 2] else {
+    let BinaryOp(b) = code[next] else {
         return None
     }
-    let Unless(end) = code[at + 3] else {
+    let (test, end) = choice(code[next + 1])?
+    let stop = next + 2
+    if let Some(i) = pattern {
+        if from != at + 1 || (b != Match && b != NoMatch) {
+            return None
+        }
+        return Some((Suits(key_of(code[at])?, i, (b == Match) != test, end), stop))
+    }
+    let other = right?
+    if b == Member && from == at + 1 {
+        if let Global(table) = other {
+            return Some((Within(table, key_of(code[at])?, !test, end), stop))
+        }
+    }
+    if !comparison(b) {
         return None
     }
-    if let EqualTo | Unequal | LessThan | AtMost | GreaterThan | AtLeast = op {
-        return Some(Compare(left, op, right, end))
+    let wanted = if test {
+        opposite(b)
+    } else {
+        b
+    }
+    if let Some(x) = left {
+        return Some((Compare(x, wanted, other, end), stop))
+    }
+    if let Column(i) = code[at] {
+        if let Global(k) = other {
+            return Some((Contrast(i, wanted, k, end), stop))
+        }
+    }
+    None
+}
+
+/// The statement that sets or steps an element from its key at a position on, and where it ends.
+fn element_statement(code: List[Op], crossed: List[bool], at: u64) -> Option[(Op, u64)] {
+    let key = key_of(code[at])?
+    let n = list.len(code)
+    if at + 2 >= n || crossed[at + 1] {
+        return None
+    }
+    if let Step(table, up, _) = code[at + 1] {
+        if crossed[at + 2] {
+            return None
+        }
+        let Discard = code[at + 2] else {
+            return None
+        }
+        return Some((Tally(table, key, up), at + 3))
+    }
+    if let Element(table) = code[at + 1] {
+        if at + 3 >= n || !joined(crossed, at, 4) {
+            return None
+        }
+        if let Into(dest, None) = code[at + 2] {
+            if let Discard = code[at + 3] {
+                return Some((Fetch(dest, table, key), at + 4))
+            }
+        }
+        return None
+    }
+    let (mut run, end) = terms(code, crossed, at + 1)
+    let mut next = end
+    if next == at + 1 {
+        if !gives(code[next]) {
+            return None
+        }
+        list.push(mut run, term(code[next])?)
+        next += 1
+    }
+    if next + 1 >= n || crossed[next] || crossed[next + 1] {
+        return None
+    }
+    let Keep(table, b) = code[next] else {
+        return None
+    }
+    let Discard = code[next + 1] else {
+        return None
+    }
+    if list.len(run) == 1 && option.is_none(b) {
+        if let Global(k) = run[0] {
+            return Some((Copy(table, key, k), next + 2))
+        }
+        if let Input(_) = run[0] {
+            return None
+        }
+    }
+    Some((Gather(table, key, b, take run), next + 2))
+}
+
+/// The assignment to a variable of texts joined from a position on, and where it ends.
+fn joining(code: List[Op], crossed: List[bool], at: u64) -> Option[(Op, u64)] {
+    let mut parts: List[Key] = [key_of(code[at])?]
+    let mut i = at + 1
+    while i + 1 < list.len(code) && !crossed[i] && !crossed[i + 1] {
+        if let Into(dest, None) = code[i] {
+            let Discard = code[i + 1] else {
+                return None
+            }
+            if list.len(parts) == 1 {
+                return None
+            }
+            return Some((Join(dest, take parts), i + 2))
+        }
+        let BinaryOp(Concat) = code[i + 1] else {
+            return None
+        }
+        list.push(mut parts, key_of(code[i])?)
+        i += 2
     }
     None
 }
@@ -1259,10 +1694,9 @@ fn append_end(code: List[Op], crossed: List[bool], at: u64, dest: u64) -> u64 {
     at
 }
 
-/// Joins instructions that often run together, where no jump lands between them.
-fn fuse(take code: List[Op], mut rules: List[Rule], mut functions: List[Function]) -> List[Op] {
-    let n = list.len(code)
-    let mut crossed: List[bool] = list.filled(n + 1, false)
+/// The instructions that jumps land on, or that a rule or a function starts with.
+fn landings(code: List[Op], rules: List[Rule], functions: List[Function]) -> List[bool] {
+    let mut crossed: List[bool] = list.filled(list.len(code) + 1, false)
     for op in code {
         if let Some(end) = target(op) {
             crossed[end] = true
@@ -1274,11 +1708,45 @@ fn fuse(take code: List[Op], mut rules: List[Rule], mut functions: List[Function
     for f in functions {
         crossed[f.start] = true
     }
+    take crossed
+}
+
+/// Aims the jumps, rules and functions of moved code.
+fn move_targets(
+    mut code: List[Op],
+    moved: List[u64],
+    mut rules: List[Rule],
+    mut functions: List[Function],
+) {
+    for k in 0 .. list.len(code) {
+        aim(mut code[k], moved)
+    }
+    for k in 0 .. list.len(rules) {
+        let (start, stop) = (rules[k].start, rules[k].stop)
+        rules[k].start = moved[start]
+        rules[k].stop = moved[stop]
+    }
+    for k in 0 .. list.len(functions) {
+        let (start, stop) = (functions[k].start, functions[k].stop)
+        functions[k].start = moved[start]
+        functions[k].stop = moved[stop]
+    }
+}
+
+/// Joins instructions that often run together, where no jump lands between them.
+fn fuse(take code: List[Op], mut rules: List[Rule], mut functions: List[Function]) -> List[Op] {
+    let n = list.len(code)
+    let crossed = landings(code, rules, functions)
     let mut out: List[Op] = list.with_capacity(n)
     let mut moved: List[u64] = list.filled(n + 1, 0)
     let mut i = 0u64
     while i < n {
         moved[i] = list.len(out)
+        if let Some((take op, next)) = element_statement(code, crossed, i) {
+            list.push(mut out, take op)
+            i = next
+            continue
+        }
         let (run, end) = terms(code, crossed, i)
         if end != i {
             let mut op = EqualTo
@@ -1296,7 +1764,10 @@ fn fuse(take code: List[Op], mut rules: List[Rule], mut functions: List[Function
             }
             i = end
             if next < n && !crossed[next] {
-                if let Unless(to) = code[next] {
+                if let Some((test, to)) = choice(code[next]) {
+                    if test {
+                        op = opposite(op)
+                    }
                     list.push(mut out, Check(take run, op, rhs, to))
                     i = next + 1
                     continue
@@ -1305,12 +1776,12 @@ fn fuse(take code: List[Op], mut rules: List[Rule], mut functions: List[Function
             list.push(mut out, Arithmetic(take run))
             continue
         }
+        if let Some((take op, next)) = branch(code, crossed, i) {
+            list.push(mut out, take op)
+            i = next
+            continue
+        }
         if i + 3 < n && joined(crossed, i, 4) {
-            if let Some(take test) = comparison(code, i) {
-                list.push(mut out, take test)
-                i += 4
-                continue
-            }
             if let Column(k) = code[i] {
                 if let Number(first) = code[i + 1] {
                     if let Number(count) = code[i + 2] {
@@ -1338,17 +1809,15 @@ fn fuse(take code: List[Op], mut rules: List[Rule], mut functions: List[Function
                 i = end + 2
                 continue
             }
-            if i + 1 < n && !crossed[i + 1] {
-                if let Element(table) = code[i + 1] {
-                    list.push(mut out, Indexed(table, k))
-                    i += 2
-                    continue
-                }
-            }
             if i + 2 < n && !crossed[i + 1] && !crossed[i + 2] {
                 if let WithNumber(b, y) = code[i + 1] {
-                    if let Unless(end) = code[i + 2] {
-                        list.push(mut out, Test(k, b, y, end))
+                    if let Some((test, end)) = choice(code[i + 2]) && comparison(b) {
+                        let wanted = if test {
+                            opposite(b)
+                        } else {
+                            b
+                        }
+                        list.push(mut out, Test(k, wanted, y, end))
                         i += 3
                         continue
                     }
@@ -1364,22 +1833,73 @@ fn fuse(take code: List[Op], mut rules: List[Rule], mut functions: List[Function
                 }
             }
         }
+        if let Some((take op, next)) = joining(code, crossed, i) {
+            list.push(mut out, take op)
+            i = next
+            continue
+        }
+        if let Some((table, key)) = entry(code, crossed, i) {
+            list.push(mut out, Indexed(table, key))
+            i += 2
+            continue
+        }
         list.push(mut out, replace(mut code[i], Discard))
         i += 1
     }
     moved[n] = list.len(out)
-    for k in 0 .. list.len(out) {
-        aim(mut out[k], moved)
-    }
-    for k in 0 .. list.len(rules) {
-        let (start, stop) = (rules[k].start, rules[k].stop)
-        rules[k].start = moved[start]
-        rules[k].stop = moved[stop]
-    }
-    for k in 0 .. list.len(functions) {
-        let (start, stop) = (functions[k].start, functions[k].stop)
-        functions[k].start = moved[start]
-        functions[k].stop = moved[stop]
-    }
+    move_targets(mut out, moved, mut rules, mut functions)
     take out
+}
+
+/// The branch that jumps to a place just when another one does not jump.
+fn inverted(op: Op, to: u64) -> Option[Op] {
+    if let Test(k, b, y, _) = op {
+        return Some(Test(k, opposite(b), y, to))
+    }
+    if let Compare(x, b, y, _) = op {
+        return Some(Compare(x, opposite(b), y, to))
+    }
+    if let Contrast(i, b, k, _) = op {
+        return Some(Contrast(i, opposite(b), k, to))
+    }
+    if let Holds(x, wanted, _) = op {
+        return Some(Holds(x, !wanted, to))
+    }
+    if let Within(table, key, wanted, _) = op {
+        return Some(Within(table, key, !wanted, to))
+    }
+    if let Check(terms, b, y, _) = op {
+        return Some(Check(clone(terms), opposite(b), y, to))
+    }
+    None
+}
+
+/// Takes jumps past others, and tests the condition of a loop where its turns end.
+fn shorten(mut code: List[Op]) {
+    let n = list.len(code)
+    for i in 0 .. n {
+        let mut test: Option[Op] = None
+        if let Jump(top) = code[i] {
+            if top < i && target(code[top]) == Some(i + 1) {
+                test = inverted(code[top], top + 1)
+            }
+        }
+        if let Some(take op) = test {
+            code[i] = take op
+        }
+    }
+    for i in 0 .. n {
+        if let Some(end) = target(code[i]) {
+            let mut to = end
+            let mut left = 8u64
+            while left != 0 && to < n {
+                let Jump(next) = code[to] else {
+                    break
+                }
+                to = next
+                left -= 1
+            }
+            retarget(mut code[i], to)
+        }
+    }
 }
