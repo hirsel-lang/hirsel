@@ -121,18 +121,15 @@ fn flush_state[S, M](mut room: Membership[S, M]) -> Result[(), Error] {
     if room.member.you == None {
         return Ok(())
     }
-    let value: Option[Bytes] = match room.stored {
-        Some(kept) => clone(kept),
-        None => return Ok(()),
+    let Some(value) = view room.stored else {
+        return Ok(())
     }
-    let mut held = match replace(mut room.held, None) {
-        Some(take h) => take h,
-        None => return Error(Room(Closed)),
+    if let Some(mut held) = room.held {
+        runner.local_set(mut held, value) ?=> |_| Malformed
+        Ok(())
+    } else {
+        Error(Room(Closed))
     }
-    let done = runner.local_set(mut held, value)
-    room.held = Some(take held)
-    done ?=> |_| Malformed
-    Ok(())
 }
 
 pub fn set[S: codec, M](mut room: Membership[S, M], take state: Option[S]) -> Result[(), Error] {
@@ -159,28 +156,16 @@ pub fn send[S: codec, M: codec](
     }
     let mut raw: Bytes = list.new()
     std.codec.encode(room.message, mut raw, value) ?=> |e| Room(Encode(e))
-    let mut held = match replace(mut room.held, None) {
-        Some(take h) => take h,
-        None => return Error(Room(Closed)),
-    }
-    let mut outcome: Result[(), Error] = Ok(())
-    loop {
-        match runner.local_send(mut held, to, raw) {
-            Ok(true) => break,
-            Ok(false) => {
-                if !runner.local_wait(mut held) {
-                    outcome = Error(Room(Closed))
-                    break
-                }
-            },
-            Error(_) => {
-                outcome = Error(Malformed)
-                break
-            },
+    if let Some(mut held) = room.held {
+        while !(runner.local_send(mut held, to, raw) ?=> |_| Malformed) {
+            if !runner.local_wait(mut held) {
+                return Error(Room(Closed))
+            }
         }
+        Ok(())
+    } else {
+        Error(Room(Closed))
     }
-    room.held = Some(take held)
-    take outcome
 }
 
 pub fn peers[S, M](room: Membership[S, M]) -> View[List[room_client.Peer[S]]] in room {
@@ -214,36 +199,47 @@ fn turn[S: codec, M: codec](
     mut into: List[room_client.RoomIn[S, M]],
     wait: bool,
 ) -> Result[Option[bool], Error] waits {
-    let mut held = match replace(mut room.held, None) {
-        Some(take h) => take h,
-        None => return Ok(Some(false)),
-    }
-    list.clear(mut room.parts)
-    let mut found = runner.local_take(mut held, mut room.parts)
-    if found == Quiet && wait {
-        if runner.local_wait(mut held) {
-            found = runner.local_take(mut held, mut room.parts)
-            if found == Quiet {
-                found = Told
+    let (found, grant) = if let Some(mut held) = room.held {
+        list.clear(mut room.parts)
+        let mut found = runner.local_take(mut held, mut room.parts)
+        if found == Quiet && wait {
+            if runner.local_wait(mut held) {
+                found = runner.local_take(mut held, mut room.parts)
+                if found == Quiet {
+                    found = Told
+                }
+            } else {
+                found = Ended
             }
-        } else {
-            found = Ended
         }
+        (found, runner.local_grant(held))
+    } else {
+        return Ok(Some(false))
     }
-    let grant = runner.local_grant(held)
-    room.held = Some(take held)
     if found == Quiet {
         return Ok(None)
     }
-    if grant == Some(Denied) && room.grant != grant {
-        if room.grant != None || room.member.roster.incarnation != None || room.member.full {
+    finish_turn(mut room, mut into, grant, found)
+}
+
+fn finish_turn[S: codec, M: codec](
+    mut room: Membership[S, M],
+    mut into: List[room_client.RoomIn[S, M]],
+    grant: Option[runner.Grant],
+    found: runner.LocalTurn,
+) -> Result[Option[bool], Error] waits {
+    let denied = grant == Some(Denied) && room.grant != grant
+    let lost = denied
+        && (room.grant != None || room.member.roster.incarnation != None || room.member.full)
+    if denied {
+        if lost {
             list.push(mut into, Lost)
         }
         room.member = room_client.new_member()
     }
     room.grant = grant
     let mut admitted = false
-    let mut failed: Option[room_client.RoomError] = None
+    let mut failed: Option[Error] = None
     for part in room.parts {
         if runner.part_sub(part) != 0u32 {
             continue
@@ -251,31 +247,97 @@ fn turn[S: codec, M: codec](
         if let Error(
             take e,
         ) = room_client.take_part(mut room.member, room.state, room.message, part, mut into) {
-            failed = Some(take e)
+            failed = Some(Room(take e))
             break
         }
         if let Complete(_, Some(_), _) = part {
             admitted = true
         }
     }
-    if let Some(take e) = take failed {
-        release(mut room)
-        list.push(mut into, Lost)
-        return Error(Room(take e))
+    if option.is_none(failed) && found != Ended && admitted {
+        if let Error(take why) = flush_state(mut room) {
+            failed = Some(take why)
+        }
     }
-    if found == Ended {
+    if found == Ended || option.is_some(failed) {
         release(mut room)
-        list.push(mut into, Lost)
+        if !lost {
+            list.push(mut into, Lost)
+        }
+        if let Some(take why) = take failed {
+            return Error(take why)
+        }
         return Ok(Some(false))
-    }
-    if admitted {
-        flush_state(mut room)?
     }
     Ok(Some(true))
 }
 
-pub fn leave[S, M](take room: Membership[S, M]) -> runner.RoomHandle waits {
+pub fn leave[S, M](take room: Membership[S, M]) -> Option[runner.RoomHandle] waits {
     release(mut room)
     let Membership(handle: take handle, ..) = take room
-    option.unwrap(take handle)
+    take handle
+}
+
+@test
+fn local_room_loss_transitions(random: Random) -> Result[(), String] waits {
+    let grants: List[runner.Grant] = [Join, Watch, Spoke]
+    for previous in grants {
+        for ended in [true, false] {
+            for malformed in [true, false] {
+                let mut room: Membership[u32, u32] = membership(None, random, b"", b"", None)
+                room.grant = Some(previous)
+                room.member.you = Some(7u32)
+                room.member.roster.incarnation = Some((1u64, 2u64))
+                let mut into: List[room_client.RoomIn[u32, u32]] = [Gap(3u32)]
+                if malformed {
+                    list.push(
+                        mut room.parts,
+                        runner.Delta(
+                            0u32,
+                            runner.RoomUpdate(
+                                incarnation: (1u64, 2u64),
+                                revision: 1u64,
+                                snapshot: false,
+                                joined: [],
+                                states: [(7u32, Some(b"x"))],
+                                msgs: [],
+                                left: [],
+                                gap: 0u32,
+                                lost: 0u32,
+                            ),
+                        ),
+                    )
+                }
+                let found: runner.LocalTurn = if ended {
+                    Ended
+                } else {
+                    Told
+                }
+                let disposition = finish_turn(mut room, mut into, Some(Denied), found)
+                if malformed {
+                    let Error(Room(Decode(_))) = disposition else {
+                        return Error("missing malformed part error")
+                    }
+                } else {
+                    let Ok(Some(live)) = disposition else {
+                        return Error("missing terminal disposition")
+                    }
+                    assert(live != ended)
+                }
+                assert(list.len(into) == 2u64)
+                let Lost = view into[1] else {
+                    return Error("missing loss")
+                }
+                assert(room.member.you == None && room.member.roster.incarnation == None)
+                if !ended && !malformed {
+                    let _ = result.unwrap(finish_turn(mut room, mut into, Some(Denied), Told))
+                    assert(list.len(into) == 2u64)
+                } else {
+                    assert(room.grant == None)
+                }
+                assert(option.is_none(leave(take room)))
+            }
+        }
+    }
+    Ok(())
 }

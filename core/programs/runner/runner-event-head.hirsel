@@ -12,48 +12,8 @@ fn group_answers(
     prefix: prof.Word,
     mut calls: List[TriggerAnswer],
 ) -> Owed {
-    if list.len(group) == 1u64 {
-        let mut single = take group
-        match list.pop(mut single) {
-            Some(take only) => if let QueuedBatch(_) = view only {
-                let QueuedBatch(take deliveries) = take only else {
-                    fail("unreachable")
-                }
-                if prof.enabled() {
-                    queued_released(deliveries, prefix)
-                }
-                return Owed(
-                    spans: list.new(),
-                    outcomes: list.new(),
-                    relay: list.new(),
-                    queued: take deliveries,
-                    progress: list.new(),
-                )
-            } else {
-                list.push(mut single, take only)
-                return group_answers_slow(mut busy, ports, db, take single, prefix, mut calls)
-            },
-            None => return no_owed(),
-        }
-    }
-    group_answers_slow(mut busy, ports, db, take group, prefix, mut calls)
-}
-
-fn group_answers_slow(
-    mut busy: Map[Bytes, Worker],
-    ports: HeadPorts,
-    db: store.Db,
-    take group: List[GroupReply],
-    prefix: prof.Word,
-    mut calls: List[TriggerAnswer],
-) -> Owed {
-    let mut answers = Owed(
-        spans: list.new(),
-        outcomes: list.with_capacity(group_recipients(busy, group)),
-        relay: list.new(),
-        queued: list.new(),
-        progress: list.new(),
-    )
+    let mut answers = no_owed()
+    let width = list.len(group)
     for take answer in group {
         let stream = match take answer {
             StagedReplies(take route) => {
@@ -71,6 +31,9 @@ fn group_answers_slow(
             },
             StreamReply(take stream) => take stream,
             LocalReply(take row) => {
+                if let CallAnswer(..) = view row && list.capacity(answers.outcomes) == 0u64 {
+                    list.reserve(mut answers.outcomes, width)
+                }
                 owe_group_answer(mut answers, ports, take row, prefix)
                 continue
             },
@@ -109,14 +72,13 @@ fn group_answers_slow(
         ) = take w
         store.record_wait_reply(db, version)
         let mut pending = take waiters
-        list.reverse(mut pending)
-        let Some(take first) = list.pop(mut pending) else {
+        let Some(take last) = list.pop(mut pending) else {
             continue
         }
-        let mut last = take first
-        list.reverse(mut pending)
-        for take next in pending {
-            let recipient = replace(mut last, take next)
+        if list.capacity(answers.outcomes) == 0u64 {
+            list.reserve(mut answers.outcomes, order.max(width, list.len(pending) + 1u64))
+        }
+        for take recipient in pending {
             let mut answer = call_answer(take recipient, stream, p, clone(outcome), false)
             if prof.enabled() {
                 stamp_answer(mut answer, request)
@@ -172,52 +134,35 @@ type PendingEvent {
 
 const EVENT_WINDOW: u64 = 8
 
+fn event_charge(cost: Option[u64]) -> u64 noalloc {
+    option.unwrap_or(cost, int.U64_MAX)
+}
+
 fn event_answer_bytes(maximum: u64) -> u64 {
-    let stream = option.unwrap(charge.seq(1u64, SUBJECT_MAX + 18u64))
-    return option.unwrap(charge.seq(bytes[CallAnswer], 1u64))
-        + stream
-        + option.unwrap(charge.seq(1u64, maximum))
-        + option.unwrap(charge.seq(bytes[CallWaiter], 4u64))
+    let stream = event_charge(charge.seq(1u64, SUBJECT_MAX + 18u64))
+    let fixed = int.saturating_add(
+        event_charge(charge.seq(bytes[CallAnswer], 1u64)),
+        event_charge(charge.seq(bytes[CallWaiter], 4u64)),
+    )
+    int.saturating_add(int.saturating_add(fixed, stream), event_charge(charge.seq(1u64, maximum)))
 }
 
 fn event_reservation(max_emission: u64, maximum: u64) -> u64 {
-    let snapshot = store.snapshot_backing_bytes()
-    let transfer = option.unwrap(charge.boxed(bytes[EventBoundary]))
-    let retained = option.unwrap(charge.boxed(bytes[PendingEvent]))
-    let ledger = option.unwrap(charge.seq(bytes[GroupReply], 4u64))
-        + option.unwrap(charge.seq(bytes[Held], 4u64))
-        + option.unwrap(charge.map(bytes[Bytes], bytes[Worker], 4u64))
-    return 2 * snapshot
-        + bytes[store.Snapshot]
-        + transfer
-        + retained
-        + ledger
-        + 2u64 * event_answer_bytes(maximum)
-        + max_emission
-}
-
-fn group_recipients(busy: Map[Bytes, Worker], group: List[GroupReply]) -> u64 {
-    let mut count = 0u64
-    for answer in group {
-        match answer {
-            StreamReply(stream) => {
-                if let Some(w) = map.get(busy, stream) {
-                    count += list.len(w.waiters)
-                }
-            },
-            LocalReply(_) => {
-                count += 1u64
-            },
-            QueuedBatch(_) | TriggerReply(_) | StagedReplies(_) => (),
-        }
-    }
-    count
+    let mut cost = int.saturating_mul(2u64, store.snapshot_backing_bytes())
+    cost = int.saturating_add(cost, bytes[store.Snapshot])
+    cost = int.saturating_add(cost, event_charge(charge.boxed(bytes[EventBoundary])))
+    cost = int.saturating_add(cost, event_charge(charge.boxed(bytes[PendingEvent])))
+    cost = int.saturating_add(cost, event_charge(charge.seq(bytes[GroupReply], 4u64)))
+    cost = int.saturating_add(cost, event_charge(charge.seq(bytes[Held], 4u64)))
+    cost = int.saturating_add(cost, event_charge(charge.map(bytes[Bytes], bytes[Worker], 4u64)))
+    cost = int.saturating_add(cost, int.saturating_mul(2u64, event_answer_bytes(maximum)))
+    int.saturating_add(cost, max_emission)
 }
 
 fn delivery_bytes(outcome: DeliveryOutcome) -> u64 {
     match outcome {
         Immediate(value) => wire_done_size(value),
-        EncodedOutcome(raw) => DONE_POSITION_BYTES + list.len(raw),
+        EncodedOutcome(raw) => int.saturating_add(DONE_POSITION_BYTES, list.len(raw)),
     }
 }
 
@@ -225,7 +170,9 @@ fn answer_bytes(answer: CallAnswer) -> u64 {
     match answer {
         CallAnswer(row: row, ..) => owed_row_bytes(row),
         RelayAnswer(done) => done.size,
-        OrderedAnswer(done) => DONE_POSITION_BYTES + queue_body_bytes(done.payload),
+        OrderedAnswer(
+            done,
+        ) => int.saturating_add(DONE_POSITION_BYTES, queue_body_bytes(done.payload)),
     }
 }
 
@@ -242,19 +189,25 @@ fn owed_window_charge(owed: Owed, reserved: u64) -> u64 {
     let mut first = true
     for row in owed.outcomes {
         if !first {
-            used += event_answer_bytes(owed_row_bytes(row))
+            used = int.saturating_add(used, event_answer_bytes(owed_row_bytes(row)))
         }
         first = false
     }
     for queued in owed.queued {
         if !first {
-            used += event_answer_bytes(DONE_POSITION_BYTES + queue_body_bytes(queued.payload))
+            used = int.saturating_add(
+                used,
+                event_answer_bytes(int.saturating_add(
+                    DONE_POSITION_BYTES,
+                    queue_body_bytes(queued.payload),
+                )),
+            )
         }
         first = false
     }
     for done in owed.relay {
         if !first {
-            used += event_answer_bytes(done.size)
+            used = int.saturating_add(used, event_answer_bytes(done.size))
         }
         first = false
     }
@@ -267,37 +220,40 @@ fn group_window_charge(busy: Map[Bytes, Worker], group: List[GroupReply], reserv
     for answer in group {
         match answer {
             StagedReplies(route) => {
-                used += route.retained
-            },
-            LocalReply(row) => {
-                used += int.saturating_sub(1u64, included) * event_answer_bytes(answer_bytes(row))
-                included = int.saturating_sub(included, 1u64)
+                used = int.saturating_add(used, route.retained)
             },
             StreamReply(key) => {
-                let (count, maximum) = match map.get(busy, key) {
-                    Some(w) => (1u64 + list.len(w.waiters), delivery_bytes(w.outcome)),
-                    None => (0u64, 0u64),
+                if let Some(w) = map.get(busy, key) {
+                    let count = int.saturating_add(1u64, list.len(w.waiters))
+                    if count > included {
+                        let one = event_answer_bytes(delivery_bytes(w.outcome))
+                        used = int.saturating_add(used, int.saturating_mul(count - included, one))
+                    }
+                    included = int.saturating_sub(included, count)
                 }
-                used += int.saturating_sub(count, included) * event_answer_bytes(maximum)
-                included = int.saturating_sub(included, count)
+            },
+            LocalReply(_) | TriggerReply(_) if included != 0u64 => {
+                included -= 1u64
+            },
+            LocalReply(row) => {
+                used = int.saturating_add(used, event_answer_bytes(answer_bytes(row)))
             },
             TriggerReply(call) => {
                 let maximum = match call.reply {
                     Ok(value) => wire_done_size(value),
                     Error(_) => REFUSAL_ROW_BYTES,
                 }
-                used += int.saturating_sub(1u64, included) * event_answer_bytes(maximum)
-                included = int.saturating_sub(included, 1u64)
+                used = int.saturating_add(used, event_answer_bytes(maximum))
             },
             QueuedBatch(deliveries) => {
-                for done in deliveries {
-                    if included != 0u64 {
-                        included -= 1u64
-                    } else {
-                        used += event_answer_bytes(
-                            DONE_POSITION_BYTES + queue_body_bytes(done.payload),
-                        )
-                    }
+                let skip = order.min(included, list.len(deliveries))
+                included -= skip
+                for i in skip .. list.len(deliveries) {
+                    let size = int.saturating_add(
+                        DONE_POSITION_BYTES,
+                        queue_body_bytes(deliveries[i].payload),
+                    )
+                    used = int.saturating_add(used, event_answer_bytes(size))
                 }
             },
         }
@@ -339,17 +295,21 @@ fn reserve_event_turn[G: send, H: shareable + inert + send](
     } else {
         return Ok(())
     }
-    let cap = hd.r.event_width * hd.r.event_bytes
+    let needed = add_place_bytes(entry, required) ?=> |why| Full(Allocation(why))
     if unreleased(hd) {
-        let total = int.saturating_add(window_charge(hd), required)
-        if total > cap || !window_fits(int.saturating_add(entry, total)) {
-            gate(mut hd)?
-            if hd.cut {
-                return Error(Io(Closed))
+        let cap = int.saturating_mul(hd.r.event_width, hd.r.event_bytes)
+        let minimum = int.saturating_mul(deque.len(hd.held), hd.r.event_bytes)
+        if int.saturating_add(minimum, required) <= cap {
+            let total = int.saturating_add(window_charge(hd), required)
+            if total <= cap && window_fits(int.saturating_add(entry, total)) {
+                return Ok(())
             }
         }
+        gate(mut hd)?
+        if hd.cut {
+            return Error(Io(Closed))
+        }
     }
-    let needed = int.saturating_add(entry, required)
     let _ = (bound bytes needed {}) ?=> |why| Full(Allocation(why))
     Ok(())
 }
@@ -362,6 +322,9 @@ fn window_fits(amount: u64) -> bool {
 }
 
 fn event_width(reservation: u64, funded: u64) -> u64 {
+    if reservation == 0u64 {
+        return 0u64
+    }
     order.min(EVENT_WINDOW, funded / reservation)
 }
 
@@ -390,7 +353,8 @@ fn seal_event[G: send, H: shareable + inert + send](
         group: replace(mut hd.group, list.new()),
     )
     deque.push_back(mut hd.held, EventSealed(box.new(take pending)))
-    if !store.is_disk(hd.db) || held_events(hd.held) >= hd.r.event_width {
+    if !store.is_disk(hd.db)
+        || (deque.len(hd.held) >= hd.r.event_width && held_events(hd.held) >= hd.r.event_width) {
         release_held(mut hd, true)?
     }
     Ok(())
@@ -428,7 +392,6 @@ fn ticket_in_prefix(ticket: store.Ticket, covered: Option[store.Ticket]) -> bool
 fn handoff_confirmed[G: send, H: shareable + inert + send](
     mut hd: Head[G, H],
 ) -> Result[bool, store.Error] waits {
-    let mut advanced = false
     let covered = if deque.len(hd.held) > 1u64 {
         match newest_held_ticket(hd.held) {
             Some(ticket) => match store.ticket_acknowledged(hd.db, ticket) {
@@ -440,6 +403,14 @@ fn handoff_confirmed[G: send, H: shareable + inert + send](
     } else {
         None
     }
+    handoff_prefix(mut hd, covered)
+}
+
+fn handoff_prefix[G: send, H: shareable + inert + send](
+    mut hd: Head[G, H],
+    covered: Option[store.Ticket],
+) -> Result[bool, store.Error] waits {
+    let mut advanced = false
     while !hd.cut {
         if let Some(EventSealed(pending)) = deque.front(hd.held) {
             if !ticket_in_prefix(pending.ticket, covered)
@@ -545,16 +516,13 @@ fn only_staged(group: List[GroupReply]) -> bool noalloc {
 }
 
 fn handoff_run[G: send, H: shareable + inert + send](mut hd: Head[G, H], run: HeldRun) waits {
-    if let Some(at) = run.version {
-        watermark_released(mut hd, at)
-    }
     let mut ready = Release(version: None, snapshot: None, owed: no_owed())
     let mut calls: List[TriggerAnswer] = list.new()
     let mut marks: List[(prof.Word, prof.Word)] = list.new()
     let mut joined = 0u64
     let mut refused = false
     while joined != run.count {
-        let mut group_calls: List[TriggerAnswer] = list.new()
+        let prior_calls = list.len(calls)
         let mut next = match pop_held(mut hd) {
             Loose(take release) => take release,
             Sealed(
@@ -600,18 +568,16 @@ fn handoff_run[G: send, H: shareable + inert + send](mut hd: Head[G, H], run: He
                     hd.db,
                     take group,
                     prefix,
-                    mut group_calls,
+                    mut calls,
                 )
                 durable_release(take at, take answers)
             },
             EventSealed(_) => fail("runner: an event boundary joined a reply run"),
         }
         if !confirm_head_replies(mut hd.db, mut hd.ports, mut next.owed) {
+            list.truncate(mut calls, prior_calls)
             refused = true
             break
-        }
-        for take call in group_calls {
-            list.push(mut calls, take call)
         }
         if joined == 0u64 {
             ready = take next
@@ -625,7 +591,13 @@ fn handoff_run[G: send, H: shareable + inert + send](mut hd: Head[G, H], run: He
         joined += 1u64
     }
     if joined != 0u64 {
+        let version = ready.version
         send_release(mut hd, take ready)
+        if !hd.cut {
+            if let Some(at) = version {
+                watermark_released(mut hd, at)
+            }
+        }
         if prof.enabled() {
             for (prefix, width) in marks {
                 mark_handoff(prof.EDGE_END, prefix, width, prof.REASON_COMMIT)
@@ -660,7 +632,6 @@ fn handoff_event[G: send, H: shareable + inert + send](mut hd: Head[G, H]) waits
         mark_handoff(prof.EDGE_BEGIN, prefix, width, prof.REASON_NONE)
     }
     let version = store.version(image)
-    watermark_released(mut hd, version)
     let mut calls: List[TriggerAnswer] = list.new()
     let mut owed = group_answers(mut hd.busy, hd.ports, hd.db, take group, prefix, mut calls)
     if !confirm_head_replies(mut hd.db, mut hd.ports, mut owed) {
@@ -671,6 +642,7 @@ fn handoff_event[G: send, H: shareable + inert + send](mut hd: Head[G, H]) waits
     if let Error(_) = send_boundary(hd.out, box.new(take boundary)) {
         hd.cut = true
     } else {
+        watermark_released(mut hd, version)
         hint_released(hd, version)
     }
     if prof.enabled() {
@@ -700,32 +672,37 @@ fn release_held[G: send, H: shareable + inert + send](
     mut hd: Head[G, H],
     wait: bool,
 ) -> Result[(), store.Error] waits {
-    let taken = if !wait {
-        store.acknowledge(mut hd.db)
-    } else if let Some(t) = newest_held_ticket(hd.held) {
-        store.durable(mut hd.db, t)
+    let advanced = if wait {
+        let newest = newest_held_ticket(hd.held)
+        if let Some(ticket) = newest {
+            if let Error(take why) = store.durable(mut hd.db, ticket) {
+                if hd.r.event_width != 0u64 && held_events(hd.held) != 0u64 {
+                    // A failed sync can still have acknowledged an earlier event prefix.
+                    let _ = handoff_prefix(mut hd, None)
+                }
+                return Error(take why)
+            }
+        }
+        handoff_prefix(mut hd, newest)?
     } else {
-        Ok(())
-    }
-    // Inline journal relief can make the current group durable before the
-    // Head seals it. Its only SyncWake may arrive among the inputs being
-    // absorbed. Include that group in this handoff once its ticket is covered.
-    if !wait {
+        let taken = store.acknowledge(mut hd.db)
+        // Inline journal relief can acknowledge a group before its only SyncWake.
+        if let Error(take why) = take taken {
+            if let Some(last) = hd.last {
+                if let Ok(true) = store.ticket_acknowledged(hd.db, last) {
+                    let _ = close_group(mut hd)
+                }
+            }
+            let _ = handoff_prefix(mut hd, None)
+            return Error(take why)
+        }
         if let Some(last) = hd.last {
             if store.ticket_acknowledged(hd.db, last)? {
                 close_group(mut hd)?
             }
         }
+        handoff_confirmed(mut hd)?
     }
-    if wait && (hd.r.event_width == 0u64 || held_events(hd.held) == 0u64) {
-        (take taken)?
-        if handoff_confirmed(mut hd)? && !hd.cut {
-            after_release(mut hd)?
-        }
-        return Ok(())
-    }
-    let advanced = handoff_confirmed(mut hd)?
-    (take taken)?
     if advanced && !hd.cut {
         after_release(mut hd)?
     }
@@ -745,7 +722,7 @@ fn execute_event[G: send, H: shareable + inert + send](
             let plan = store.Plan(
                 n_e: n,
                 s_e: s,
-                reply_max: entry_reply_max(hd.r, q.key) - DONE_POSITION_BYTES,
+                reply_max: int.saturating_sub(entry_reply_max(hd.r, q.key), DONE_POSITION_BYTES),
                 trace: None,
             )
             let ran = (go.serve)(
@@ -872,16 +849,18 @@ fn prepare_event_writers_with_policy[G: send, H: shareable + inert + send](
         return Ok(())
     }
     let reserved = event_reservation(maximum, template_reply_max(reg.t))
-    reg.event_bytes = reserved
-    let requested = int.saturating_add(entry, EVENT_WINDOW * reserved)
+    let minimum = add_place_bytes(entry, reserved)?
+    let requested = int.saturating_add(entry, int.saturating_mul(EVENT_WINDOW, reserved))
     let available = match (bound bytes requested {}) {
         Ok(()) => requested,
         Error(cap) => cap.available,
     }
-    reg.event_width = event_width(reserved, int.saturating_sub(available, entry))
-    if reg.event_width == 0u64 {
-        return Error(Capacity(requested: int.saturating_add(entry, reserved), available))
+    let width = event_width(reserved, int.saturating_sub(available, entry))
+    if width == 0u64 {
+        return Error(Capacity(requested: minimum, available))
     }
+    reg.event_bytes = reserved
+    reg.event_width = width
     let declared = event_directory(reg)
     for i in 0 .. list.len(reg.writers) {
         if let Emitting(_, _, mut writer) = reg.writers[i] {
@@ -928,13 +907,18 @@ fn settle_event_claim[G: send, H: shareable + inert + send](
 ) -> Result[(), store.Error] waits {
     let served: Result[store.Served, store.ServeError] = match take decided {
         Ok(CommittedOutput(take receipt, Some(take tail))) => {
-            recovery_replied(mut state.queue, run.claim)
-            seal_before_events(mut hd, take before)
-            hd.last = Some(receipt.ticket)
-            if list.len(run.waiters) != 0u64 {
+            let reply = if list.is_empty(run.waiters) {
+                None
+            } else {
                 let codec: std.codec.Codec[Outcome] = std.codec.of()
                 let outcome = std.codec.decode(codec, receipt.reply) ?=> |take why| Decode(take why)
                 let expires = claim_expiry_ms(store.claim_reply_expiry(hd.db, run.claim)?)
+                Some((take outcome, expires))
+            }
+            recovery_replied(mut state.queue, run.claim)
+            seal_before_events(mut hd, take before)
+            hd.last = Some(receipt.ticket)
+            if let Some((take outcome, expires)) = take reply {
                 let ClaimRun(waiters: take waiters, ..) = take run
                 // A parked keyed HTTP call can have an arbitrary number of funded relay
                 // recipients. Drain its event first, then fill their reserved positions
@@ -944,7 +928,8 @@ fn settle_event_claim[G: send, H: shareable + inert + send](
                     gate(mut hd)?
                     return answer_claim_waiters(mut hd, take waiters, outcome, expires)
                 }
-                for take req in waiters {
+                let mut single = take waiters
+                if let Some(take req) = list.pop(mut single) {
                     let owner = latest.read(req.identity).number
                     let mut request = prof.word(NO_REQUEST)
                     if prof.enabled() {
@@ -955,7 +940,7 @@ fn settle_event_claim[G: send, H: shareable + inert + send](
                         CallWaiter(owner: owner, origin: take from),
                         stream,
                         p,
-                        Immediate(clone(outcome)),
+                        Immediate(take outcome),
                         false,
                         expires,
                     )

@@ -115,3 +115,212 @@ fn event_full_handoff(
     result.unwrap(store.close(take finished))
     Ok(())
 }
+
+fn event_law_commit(mut db: store.Db) -> store.Ticket waits {
+    let Committed(
+        done,
+    ) = result.unwrap(store.run(
+        mut db,
+        None,
+        (),
+        fn(mut tx, _unit) -> Result[(), ()] {
+            let _ = store.info(mut tx)
+            Ok(())
+        },
+    )) else {
+        fail("missing commit ticket")
+    }
+    done.ticket
+}
+
+@test
+fn event_claim_decode_preserves_recovery_and_groups(
+    clock: Clock,
+    random: Random,
+    sink: Telemetry,
+) -> Result[(), String] waits {
+    let db = result
+        .unwrap(store.memory(
+        clock,
+        random,
+        store.writer_opening(Memory, 67108864u64, store.default_settings()),
+    ))
+    let (take out, inbox) = publisher_channel(8u64, WithEvents)
+    let mut hd: Head[
+        (),
+        (),
+    ] = law_head(take db, registry(), arc.new(()), take out, head_telemetry(sink, random, 1000000))
+    let prior = event_law_commit(mut hd.db)
+    let ticket = event_law_commit(mut hd.db)
+    let (to, _receiver): (Sender[WireEvent], Receiver[WireEvent]) = channel.new(1u64)
+    for count in [1u64, 3u64] {
+        for raw in [b"", b"\xff\xff\xff\xff", b"\0\0\0\0\xfe"] {
+            let mut state = RecoverClaims(
+                queue: new_claim_queue(operator.defaults()),
+                parked: list.new(),
+                sweep: store.claim_sweep_start(),
+                timing: operator.recovery_timing(operator.defaults()),
+            )
+            enqueue_recovery(mut state.queue, b"before")
+            enqueue_recovery(mut state.queue, b"claim")
+            enqueue_recovery(mut state.queue, b"after")
+            let mut waiters: List[Request] = list.new()
+            for n in 0u64 .. count {
+                let mut requests = head_request(
+                    law_caller(1u64),
+                    store.StreamId(t: store.keyed_time(hd.db), n),
+                    0u64,
+                    b"entry",
+                    b"",
+                    wire_port(channel.sender(to)),
+                )
+                let Some(Requested(take req)) = list.pop(mut requests.items) else {
+                    return Error("missing waiter")
+                }
+                list.push(mut waiters, take req)
+            }
+            let run = ClaimRun(
+                claim: b"claim",
+                entry: b"entry",
+                caller: law_caller(1u64),
+                arguments: b"",
+                attempt_deadline: int.U64_MAX,
+                waiters: take waiters,
+                background: false,
+            )
+            hd.last = Some(prior)
+            hd.group = [StreamReply(b"prior")]
+            let before = store.snapshot(hd.db)
+            let receipt = store.Receipt(ticket, reply: clone(raw))
+            let Error(
+                Decode(_),
+            ) = settle_event_claim(
+                mut hd,
+                mut state,
+                take run,
+                take before,
+                Ok(CommittedOutput(take receipt, Some(gap_law_tail(65u8)))),
+            ) else {
+                return Error("malformed claim reply was not refused")
+            }
+            assert(recovery_law_order(mut state.queue) == [b"before", b"claim", b"after"])
+            assert(deque.is_empty(hd.held) && list.len(hd.group) == 1u64 && !hd.cut)
+            let StreamReply(stream) = view hd.group[0] else {
+                return Error("previous reply displaced")
+            }
+            assert(
+                stream == b"prior" && ticket_frame(option.unwrap(hd.last)) == ticket_frame(prior),
+            )
+            assert(channel.depth(event_messages(inbox)) == 0u64)
+        }
+    }
+    let Head(db: take finished, ..) = take hd
+    result.unwrap(store.close(take finished))
+    Ok(())
+}
+
+fn event_stale_route() -> GroupReply {
+    StagedReplies(box
+        .new(PendingReplies(
+        id: 1u64,
+        worker: 0u64,
+        generation: 1u64,
+        count: 1u64,
+        checks: list.new(),
+        unsent: list.new(),
+        retained: 0u64,
+    )))
+}
+
+@test
+fn event_handoff_watermarks_follow_only_sent_prefixes(
+    clock: Clock,
+    random: Random,
+    sink: Telemetry,
+) -> Result[(), String] waits {
+    for boundary in [false, true] {
+        for closed in [false, true] {
+            let db = result
+                .unwrap(store.memory(
+                clock,
+                random,
+                store.writer_opening(Memory, 67108864u64, store.default_settings()),
+            ))
+            let (take out, take inbox) = publisher_channel(4u64, WithEvents)
+            let mut hd: Head[
+                (),
+                (),
+            ] = law_head(
+                take db,
+                registry(),
+                arc.new(()),
+                take out,
+                head_telemetry(sink, random, 1000000),
+            )
+            let (take publisher, reader) = result.unwrap(new_watermark_register(2u64))
+            hd.ports.posted_watermark = Some(take publisher)
+            let released = release_watermark()
+            hd.ports.released = Some(latest.handle(released))
+            let (
+                to,
+                seen,
+            ): (
+                Sender[Result[Outcome, TriggerCallError]],
+                Receiver[Result[Outcome, TriggerCallError]],
+            ) = channel.new(2u64)
+            let first = event_law_commit(mut hd.db)
+            let base = store.main_commit_version(hd.db)
+            deque.push_back(
+                mut hd.held,
+                Sealed(
+                    first,
+                    VersionAt(base),
+                    [
+                        TriggerReply(TriggerAnswer(
+                            to: channel.sender(to),
+                            reply: Ok(Returned(b"prefix")),
+                        )),
+                    ],
+                ),
+            )
+            if boundary || closed {
+                result.unwrap(release_held(mut hd, true))
+                assert(posted.read(reader).value.durable_version == base)
+            }
+            let second = event_law_commit(mut hd.db)
+            assert(store.main_commit_version(hd.db) > base)
+            let mut group: List[
+                GroupReply,
+            ] = [TriggerReply(TriggerAnswer(to: take to, reply: Ok(Returned(b"refused"))))]
+            if closed {
+                drop(take inbox)
+            } else {
+                list.push(mut group, event_stale_route())
+            }
+            if boundary {
+                let pending = PendingEvent(
+                    ticket: second,
+                    image: store.snapshot(hd.db),
+                    tail: gap_law_tail(66u8),
+                    group: take group,
+                )
+                deque.push_back(mut hd.held, EventSealed(box.new(take pending)))
+            } else {
+                deque.push_back(
+                    mut hd.held,
+                    Sealed(second, VersionAt(store.main_commit_version(hd.db)), take group),
+                )
+            }
+            result.unwrap(release_held(mut hd, true))
+            assert(hd.cut && posted.read(reader).value.durable_version == base)
+            assert(released_at(latest.read(released)) == base)
+            let Ok(Ok(Returned(raw))) = channel.try_receive(seen) else {
+                return Error("lost the prefix's trigger")
+            }
+            assert(raw == b"prefix" && channel.depth(seen) == 0u64)
+            let Head(db: take finished, ..) = take hd
+            result.unwrap(store.close(take finished))
+        }
+    }
+    Ok(())
+}
