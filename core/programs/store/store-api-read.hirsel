@@ -16,20 +16,10 @@ fn plain_reader(id: StoreId, opened: OpenToken) -> Result[Reader, Error] {
     wrap_reader(read.plain_reader(StoreId(hi: id.hi, lo: id.lo), opened))
 }
 
-fn wrap_reader_with_cache(take inner: read.ReaderState, with_cache: bool) -> Result[Reader, Error] {
-    let cache = if with_cache {
-        Some(
-            manifest.disk_allocation(
-                scoped fn() -> Result[ReaderHandleCache, Error] {
-                    let cache_spare = arc.new(catalog.new_reader_cache())
-                    let cache_slot = latest.new(arc.new(catalog.new_reader_cache()))
-                    Ok(ReaderHandleCache(cache: take cache_slot, spare: take cache_spare))
-                },
-            )?,
-        )
-    } else {
-        None
-    }
+fn wrap_reader_with_cache(
+    take inner: read.ReaderState,
+    take cache: Option[ReaderHandleCache],
+) -> Result[Reader, Error] {
     match Reader(
         inner: take inner,
         hydrated: None,
@@ -46,7 +36,8 @@ fn wrap_reader_with_cache(take inner: read.ReaderState, with_cache: bool) -> Res
 }
 
 fn wrap_reader(take inner: read.ReaderState) -> Result[Reader, Error] {
-    wrap_reader_with_cache(take inner, true)
+    let cache = ready_reader_cache()?
+    wrap_reader_with_cache(take inner, Some(take cache))
 }
 
 fn resolve_reader_tree(r: Reader, tree: pages.PageTree) -> pages.PageTree {
@@ -239,6 +230,32 @@ type ReaderHandleCache: send {
     spare: Arc[catalog.ReaderCache],
 }
 
+fn ready_reader_cache() -> Result[ReaderHandleCache, Error] {
+    manifest.disk_allocation(
+        scoped fn() -> Result[ReaderHandleCache, Error] {
+            Ok(ReaderHandleCache(
+                cache: latest.new(arc.new(catalog.new_reader_cache())),
+                spare: arc.new(catalog.empty_reader_cache()),
+            ))
+        },
+    )
+}
+
+// ReaderSource copies for a grant share only the publication slot for
+// validated bindings on this open. The empty value owns no entries.
+fn deferred_bindings() -> Option[ReaderHandleCache] {
+    let room = option.unwrap(charge.latest())
+        + option.unwrap(charge.counted(bytes[catalog.ReaderCache]))
+    let slot = bound bytes room {
+        let empty = arc.new(catalog.empty_reader_cache())
+        ReaderHandleCache(cache: latest.new(arc.share(empty)), spare: take empty)
+    }
+    match take slot {
+        Ok(take cache) => Some(take cache),
+        Error(_) => None,
+    }
+}
+
 // `domain` is 0 outside an overlay.
 pub opaque resource type Reader: send {
     inner: read.ReaderState,
@@ -249,7 +266,12 @@ pub opaque resource type Reader: send {
     retiring: Option[Sender[()]],
     app: bool,
     domain: u64
-} drop(owned_reader) {}
+} drop(owned_reader) {
+    // Don't leave a call's allocation charged to the long-lived source.
+    if let Some(slot) = view owned_reader.cache {
+        latest.publish(slot.cache, arc.share(slot.spare))
+    }
+}
 
 /// Whether this open reserves pin bytes when creating a Reader.
 pub fn reader_pins_active(db: Db) -> bool {
@@ -305,6 +327,7 @@ pub fn db_share_after(
 /// The read side of one open. A worker can obtain its own Reader without
 /// reserving pins, allocating caches or waiting for the pager on the writer.
 pub opaque type ReaderSource: send {
+    bindings: Option[ReaderHandleCache],
     store: StoreId,
     opened: OpenToken,
     pin_bytes: u64,
@@ -317,7 +340,12 @@ pub opaque type ReaderSource: send {
 }
 
 pub fn reader_source(db: Db) -> ReaderSource {
+    live_reader_source(db, deferred_bindings())
+}
+
+fn live_reader_source(db: Db, take bindings: Option[ReaderHandleCache]) -> ReaderSource {
     let mut source = ReaderSource(
+        bindings: take bindings,
         store: db.store,
         opened: open_token(db),
         pin_bytes: pager.reader_pins(db.pager),
@@ -346,6 +374,12 @@ pub fn reader_source(db: Db) -> ReaderSource {
 
 pub fn copy_reader_source(source: ReaderSource) -> ReaderSource {
     ReaderSource(
+        bindings: match source.bindings {
+            Some(
+                h,
+            ) => Some(ReaderHandleCache(cache: latest.handle(h.cache), spare: arc.share(h.spare))),
+            None => None,
+        },
         store: source.store,
         opened: source.opened,
         pin_bytes: source.pin_bytes,
@@ -370,9 +404,9 @@ pub fn copy_reader_source(source: ReaderSource) -> ReaderSource {
 fn reader_with_open_state(
     source: ReaderSource,
     take inner: read.ReaderState,
-    with_cache: bool,
+    take bindings: Option[ReaderHandleCache],
 ) -> Result[Reader, Error] {
-    let mut r = wrap_reader_with_cache(take inner, with_cache)?
+    let mut r = wrap_reader_with_cache(take inner, take bindings)?
     if let Some(h) = view source.hydrated {
         r.hydrated = Some(latest.handle(h))
     }
@@ -388,6 +422,7 @@ fn reader_with_open_state(
 /// An application Reader that reserves its own pins on its first Tiered read.
 pub fn deferred_app_reader(take source: ReaderSource) -> Result[Reader, Error] {
     let mut owned = take source
+    let bindings = replace(mut owned.bindings, None)
     let requests = replace(mut owned.requests, None)
     let witness = replace(mut owned.witness, Unwitnessed)
     let input = read.ReaderInput(
@@ -399,7 +434,7 @@ pub fn deferred_app_reader(take source: ReaderSource) -> Result[Reader, Error] {
         reader_with_open_state(
             owned,
             read.demand_reader(input, take requests, take witness)?,
-            false,
+            take bindings,
         )?,
     ))
 }
@@ -407,14 +442,18 @@ pub fn deferred_app_reader(take source: ReaderSource) -> Result[Reader, Error] {
 /// A Reader on this open. On a funded pager it reserves the open's
 /// `store.readers` bytes (§13.4); before that it reserves nothing.
 pub fn reader(db: Db) -> Result[Reader, Error] waits {
-    let mut source = reader_source(db)
+    let mut source = live_reader_source(db, None)
     let witness = replace(mut source.witness, Unwitnessed)
     let input = read.ReaderInput(
         store: source.store,
         opened: source.opened,
         pin_bytes: source.pin_bytes,
     )
-    reader_with_open_state(source, read.open_reader(input, source.requests, take witness)?, true)
+    reader_with_open_state(
+        source,
+        read.open_reader(input, source.requests, take witness)?,
+        Some(ready_reader_cache()?),
+    )
 }
 
 pub fn follower_reader(f: Follower, pin_bytes: u64) -> Result[Reader, Error] waits {

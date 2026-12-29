@@ -5,12 +5,14 @@ pkg type ReaderInput {
 }
 
 type ReaderPins: shareable + send {
-    held: Option[Arc[pager.TieredReaderGrant]]
+    held: Option[Arc[pager.TieredReaderGrant]],
+    // At most one map. Its backing is admitted only after a Tiered read.
+    saved: Option[Box[pager.TieredPins]]
 }
 
 type ReaderReservation: send =
     ReservedPins(Arc[pager.TieredReaderGrant])
-    | DemandPins(Latest[ReaderPins])
+    | DemandPins(Latest[ReaderPins], Arc[ReaderPins])
 
 type ReaderPool: send {
     requests: pager.PagerPort,
@@ -84,13 +86,12 @@ pkg fn demand_reader(
             take port,
         ) => Some(ReaderPool(
             requests: take port,
-            grant: DemandPins(
-                manifest.disk_allocation(
-                    scoped fn() -> Result[Latest[ReaderPins], store.Error] {
-                        Ok(latest.new(arc.new(ReaderPins(held: None))))
-                    },
-                )?,
-            ),
+            grant: manifest.disk_allocation(
+                scoped fn() -> Result[ReaderReservation, store.Error] {
+                    let empty = arc.new(ReaderPins(held: None, saved: None))
+                    Ok(DemandPins(latest.new(arc.share(empty)), take empty))
+                },
+            )?,
         )),
         None => None,
     }
@@ -154,6 +155,31 @@ fn no_reader_pins() -> pager.TieredPins {
     pager.empty_tiered_pins(root, 0)
 }
 
+// The reservation already supplies a private publication slot. Leave it
+// empty only while exchanging the map, never across a read or a wait.
+fn exchange_demand_pins(
+    r: ReaderState,
+    take incoming: Option[Box[pager.TieredPins]],
+) -> Option[Box[pager.TieredPins]] {
+    let LiveReader(Some(pool), _) = view r.backend else {
+        return None
+    }
+    let DemandPins(slot, spare) = view pool.grant else {
+        return None
+    }
+    let mut held = latest.read(slot)
+    latest.publish(slot, arc.share(spare))
+    let mut next = take incoming
+    let _ = arc.with_unique(
+        mut held,
+        scoped fn(mut current: ReaderPins) {
+            next = replace(mut current.saved, replace(mut next, None))
+        },
+    )
+    latest.publish(slot, take held)
+    take next
+}
+
 // Takes the Reader's pin map for one read at `root`: its frames are kept
 // when the read's root and partition match the map's. A read nested inside
 // another, which finds the map taken, starts an empty one.
@@ -172,7 +198,12 @@ pkg fn take_reader_pins(
                 Error(_) => pager.tiered_carry_pins(no_reader_pins(), root, partition, demands),
             }
         },
-        None => pager.tiered_carry_pins(no_reader_pins(), root, partition, demands),
+        None => match exchange_demand_pins(r, None) {
+            Some(
+                take pins,
+            ) => pager.tiered_carry_pins(box.unbox(take pins), root, partition, demands),
+            None => pager.tiered_carry_pins(no_reader_pins(), root, partition, demands),
+        },
     }
 }
 
@@ -180,6 +211,10 @@ pkg fn take_reader_pins(
 pkg fn keep_reader_pins(r: ReaderState, take pins: pager.TieredPins) {
     if let Some(held_pins) = view r.pins {
         latest.publish(held_pins.pins, arc.new(take pins))
+    } else if let LiveReader(Some(_), _) = view r.backend {
+        let _ = bound bytes option.unwrap(charge.boxed(bytes[pager.TieredPins])) {
+            let _ = exchange_demand_pins(r, Some(box.new(take pins)))
+        }
     }
 }
 
@@ -808,6 +843,32 @@ pkg fn snapshot_point_with_shared[R](
     if let Some(
         (take source, take witness, take grant, root),
     ) = snapshot_point_tiered(r, lease, tree, opened, branch, logical)? {
+        // A repeated point read can work directly in the saved box.
+        // Leave the grant in place across waits and nested reads. The
+        // source already owns the pager port needed on a miss.
+        if let Some(mut saved) = exchange_demand_pins(r, None) {
+            pager.tiered_prepare_carried(mut saved, root, grant.pin_bytes, 0)
+            let mut access = take source
+            let backend: pager.TieredPageBackend = match replace(mut access.pager, None) {
+                Some(take port) => PagerTask(take port),
+                None => pager.page_backend(access),
+            }
+            let read = read_tiered_point_witnessed(
+                backend,
+                access.packs,
+                access.next_stamp,
+                access.deadline,
+                witness,
+                grant,
+                root,
+                mut saved,
+                tree,
+                logical,
+                decode_row,
+            )
+            let _ = exchange_demand_pins(r, Some(take saved))
+            return take read
+        }
         let mut pins = take_reader_pins(r, root, grant.pin_bytes, 0)
         let read = read_tiered_point_pinned(
             source,
@@ -1022,7 +1083,7 @@ pkg fn reader_grant(r: ReaderState) -> Option[View[Arc[pager.TieredReaderGrant]]
     match view r.backend {
         LiveReader(Some(pool), _) | ObservedReader(pool, _) => match view pool.grant {
             ReservedPins(held) => Some(view held),
-            DemandPins(_) => None,
+            DemandPins(..) => None,
         },
         LocalReader(own, _) => Some(view own.grant),
         ObjectReader(own, _) => Some(view own.grant),
@@ -1034,13 +1095,18 @@ pkg fn acquire_reader_grant(
     r: ReaderState,
 ) -> Result[Option[Arc[pager.TieredReaderGrant]], store.Error] waits {
     if let LiveReader(Some(pool), _) = view r.backend {
-        if let DemandPins(slot) = view pool.grant {
+        if let DemandPins(slot, _) = view pool.grant {
             let current = latest.read(slot)
             if let Some(held) = view current.held {
                 return Ok(Some(arc.share(held)))
             }
             let grant = pager.pager_reader_grant(pool.requests, r.checkpoint_pin_bytes)?
-            latest.publish(slot, arc.new(ReaderPins(held: Some(arc.share(grant)))))
+            let ready = manifest.disk_allocation(
+                scoped fn() -> Result[Arc[ReaderPins], store.Error] {
+                    Ok(arc.new(ReaderPins(held: Some(arc.share(grant)), saved: None)))
+                },
+            )?
+            latest.publish(slot, take ready)
             return Ok(Some(take grant))
         }
     }

@@ -257,12 +257,18 @@ const EMPTY_HANDLE_CACHE_ENTRY: HandleCacheEntry = HandleCacheEntry(
     key_len: 0,
 )
 
-pkg type ReaderCache: shareable + send {
-    entries: Inline[HandleCacheEntry, 8],
+pkg opaque type ReaderCache: shareable + send {
+    entries: List[HandleCacheEntry]
+}
+
+pkg fn empty_reader_cache() -> ReaderCache noalloc {
+    ReaderCache(entries: list.new())
 }
 
 pkg fn new_reader_cache() -> ReaderCache {
-    ReaderCache(entries: [EMPTY_HANDLE_CACHE_ENTRY; 8])
+    let mut entries: List[HandleCacheEntry] = list.with_capacity(8)
+    list.fill(mut entries, 8, EMPTY_HANDLE_CACHE_ENTRY)
+    ReaderCache(entries: take entries)
 }
 
 fn handle_cache_flags(app: bool, is_shared: bool) -> u8 noalloc {
@@ -362,7 +368,7 @@ pkg fn handle_cache_hit(
     app: bool,
     is_shared: bool,
 ) -> bool noalloc {
-    if catalog_stamp == 0 {
+    if catalog_stamp == 0 || list.is_empty(cache.entries) {
         return false
     }
     let slot = handle_cache_slot(catalog_stamp, id)
@@ -392,7 +398,9 @@ pkg fn handle_cache_hit(
 }
 
 pkg fn handle_cache_put(
-    mut cache: ReaderCache,
+    slot: Latest[ReaderCache],
+    spare: Arc[ReaderCache],
+    take current: Arc[ReaderCache],
     catalog_stamp: u64,
     store_hi: u64,
     store_lo: u64,
@@ -400,17 +408,15 @@ pkg fn handle_cache_put(
     name: CatalogName,
     app: bool,
     is_shared: bool,
-) noalloc {
+) {
     if catalog_stamp == 0 {
         return ()
     }
     let Some((key_len, key_words)) = pack_handle_key(name.key) else {
         return ()
     }
-    let slot = handle_cache_slot(catalog_stamp, id)
-    cache.entries[
-        slot
-    ] = HandleCacheEntry(
+    let index = handle_cache_slot(catalog_stamp, id)
+    let entry = HandleCacheEntry(
         catalog_stamp: catalog_stamp,
         store_hi: store_hi,
         store_lo: store_lo,
@@ -421,4 +427,26 @@ pkg fn handle_cache_put(
         flags: handle_cache_flags(app, is_shared),
         key_len: key_len,
     )
+    // A deferred reader starts on the shared empty value. Admit the whole
+    // cache only after a successful, cacheable binding. A miss costs no bytes
+    // when the reservation is refused.
+    if list.is_empty(current.entries) {
+        let room = option.unwrap(charge.counted(bytes[ReaderCache]))
+            + option.unwrap(charge.seq(bytes[HandleCacheEntry], 8))
+        let _ = bound bytes room {
+            let mut cache = new_reader_cache()
+            cache.entries[index] = entry
+            latest.publish(slot, arc.new(take cache))
+        }
+        return ()
+    }
+    let mut held = take current
+    latest.publish(slot, arc.share(spare))
+    let _ = arc.with_unique(
+        mut held,
+        scoped fn(mut cache: ReaderCache) {
+            cache.entries[index] = entry
+        },
+    )
+    latest.publish(slot, take held)
 }
