@@ -57,11 +57,12 @@ Slots are masked to the 8192-slot stack. The mask never changes one, because
 a call is refused unless the callee's whole frame fits. A frame reserves one
 slot for each constant, up to 64, whether or not it became an immediate.
 
-Four fused forms cover sequences that Clang emits for ordinary loops and
-arrays: a loop counter step with its compare and branch, an index shifted by
-the element size and loaded, a 32-bit sum of three terms or of a base and a
-shifted index, and a double-precision product added to or subtracted from a
-third value with both roundings kept.
+The translator combines a loop counter step with its comparison and
+branch, including a counter on either side of `!=`. It can also combine a
+scaled index with a load, a 32-bit add with another add or a shift, a
+logical right shift by a constant with XOR, and a 64-bit integer product
+with an add. Double-precision multiply followed by add or subtract and
+subtract followed by add keep both roundings.
 
 `interpret` calls nothing that returns to its loop, so the program counter,
 frame base and code pointer stay in registers. Float to integer truncation
