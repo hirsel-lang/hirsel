@@ -196,6 +196,201 @@ fn put_window_entry(
     let _ = bytebuf.append_within(mut head, list.slice(reply, 0, first))
 }
 
+pkg fn take_owned_refusal(mut owned: TxOwned) -> Option[BodyRefusal] {
+    if let RefusedBody(problem) = owned.abort {
+        owned.abort = NoAbort
+        Some(problem)
+    } else {
+        None
+    }
+}
+
+pkg fn owned_abort(owned: TxOwned) -> View[TxAbortState] in owned noalloc {
+    view owned.abort
+}
+
+fn hold_owned_ids(mut owned: TxOwned, track: core.Cell[TxTrack], end: u64) {
+    let held = cell.get(track)
+    if end > held.issued {
+        cell.set(track, TxTrack(issued: end, observed_info: held.observed_info))
+    }
+    owned.ids = end
+}
+
+fn take_window_bufs_warm(warm: WriterWarm, need: WindowBufs) -> (Bytes, Bytes, bool) {
+    cell.with(
+        warm.window,
+        need,
+        fn(mut spare: pages.SpareRows, take need: WindowBufs) -> (Bytes, Bytes, bool) {
+            let key = pages.spare_buf(mut spare.keys, pages.SPARE_KEY_CAP, need.key)
+            let value = pages.spare_buf(mut spare.values, pages.SPARE_VALUE_CAP, need.value)
+            if list.is_empty(spare.values) {
+                let mut head: Bytes = list.new()
+                if result.is_ok(list.try_reserve(mut head, pages.SPARE_VALUE_CAP)) {
+                    list.push(mut spare.values, take head)
+                }
+            }
+            let spared = pages.spares_window(
+                spare,
+                need.key + format.STREAM_ENTRY_EXTRA,
+                need.trimmed,
+            )
+            (take key, take value, spared)
+        },
+    )
+}
+
+fn apply_ordered_trim(
+    mut header: format.QueueWindow,
+    trim: StreamTrim,
+) -> Result[Option[(u64, u64)], store.Error] {
+    if unpack_entry_parts(trim.first_slot) != 1 {
+        return Ok(None)
+    }
+    let mut debit = unpack_entry_charge(trim.first_slot)
+    for slot in trim.extra_slots {
+        if unpack_entry_parts(slot) != 1 {
+            return Ok(None)
+        }
+        debit += unpack_entry_charge(slot)
+    }
+    if header.epoch != trim.epoch || header.cursor != trim.base {
+        return Error(Missing("queue reservation"))
+    }
+    if prefix_below(latest_position(header), Some(trim.through)) {
+        return Error(Missing("queue cursor"))
+    }
+    let first = option.unwrap(next_position(trim.base))
+    let trimmed = trim.through - first + 1
+    let Some(remaining) = int.checked_sub(header.retained_bytes, debit) else {
+        return Error(pages.malformed(0))
+    }
+    if debit != trim.charge {
+        return Error(pages.malformed(0))
+    }
+    header.retained_bytes = remaining
+    header.cursor = Some(trim.through)
+    Ok(Some((trimmed, debit)))
+}
+
+/// Stage a one-row ordered reply directly onto `owned` without building a `TxState`.
+/// Returns `Ok(true)` when staged, or `Ok(false)` when the caller must fall back to `append_window`.
+pkg fn stage_ordered_window_owned(
+    mut owned: TxOwned,
+    streams: pages.PageTree,
+    warm: WriterWarm,
+    track: core.Cell[TxTrack],
+    stream: Bytes,
+    grant: WindowGrant,
+    p: u64,
+    digest: Inline[u8, 32],
+    entry_key: Bytes,
+    bound: u64,
+    disposition: u8,
+    reply: Bytes,
+) -> Result[bool, store.Error] {
+    if grant.digest != digest
+        || grant.header.binding != grant.binding
+        || grant.header.epoch != grant.epoch
+        || latest_position(grant.header) != grant.predecessor
+        || next_position(grant.predecessor) != Some(p) {
+        return Error(Missing("queue reservation"))
+    }
+    let clean = match view owned.stream_ops {
+        Some(ops) => pages.data_row_count(ops.rows) == 0u64,
+        None => true,
+    }
+        && list.is_empty(owned.below)
+        && option.is_none(view owned.roots)
+    let trim_count = list.len(grant.trims)
+    if !clean
+        || list.len(reply) > format.STREAM_CHUNK_BYTES
+        || trim_count > 1
+        || (trim_count == 1 && grant.trims[0].stream != stream) {
+        return Ok(false)
+    }
+    let mut header = grant.header
+    let size = list.len(reply)
+    let width = order.min(list.len(entry_key), WINDOW_CALL_KEY_MAX)
+    let key_size = list.len(stream) + format.STREAM_ENTRY_EXTRA
+    let value_size = format.WINDOW_ENTRY_HEADER + width + size
+    if value_size > streams.inline {
+        return Ok(false)
+    }
+    let mut trimmed = 0u64
+    let mut debit = 0u64
+    let mut staged = 5
+        + 9
+        + list.len(stream)
+        + format.QUEUE_WINDOW_BYTES
+        + 9
+        + key_size
+        + value_size
+    if trim_count == 1 {
+        let Some((t, d)) = apply_ordered_trim(mut header, grant.trims[0])? else {
+            return Ok(false)
+        }
+        trimmed = t
+        debit = d
+        staged += trimmed * (5 + key_size)
+    }
+    if size > bound || disposition >= format.QUEUE_HEADER_TAG {
+        return Error(Limit(Value))
+    }
+    let mut extra = 0u64
+    if let Some(frame) = owned.frame_bytes {
+        extra = int.saturating_add(owned.extra_bytes, staged)
+        let empty = if data_stage_count(owned.counts) == 0 {
+            5u64
+        } else {
+            0u64
+        }
+        if int.saturating_add(frame, extra) - empty - 16 > types.transaction_limit(owned.limits) {
+            return Error(Limit(Transaction))
+        }
+    }
+    let height: u64 = int.widen(page_layout.level(page_layout.image_of(streams.root))) + 1u64
+    let Some(end) = int.checked_add(owned.ids, (2 + trimmed) * (6 * height + 2)) else {
+        return Error(Limit(Ids))
+    }
+    let need = WindowBufs(key: list.len(stream), value: value_size, trimmed)
+    let (take held, take row, spared) = take_window_bufs_warm(warm, need)
+    if !spared {
+        return Ok(false)
+    }
+    hold_owned_ids(mut owned, track, end)
+    let charge = window_entry_charge(stream, width, size)
+    header.latest = Some((p, digest))
+    header.retained_bytes += charge
+    let mut key = take held
+    let _ = bytebuf.append_within(mut key, stream)
+    let mut entry_row = take row
+    put_window_entry(mut entry_row, digest, entry_key, bound, disposition, reply)
+    owned.resident = if owned.retain_old {
+        int.saturating_add(
+            owned.resident,
+            charge + entry_len(list.len(stream), format.QUEUE_WINDOW_BYTES),
+        )
+    } else {
+        int.saturating_add(int.saturating_sub(owned.resident, debit), charge)
+    }
+    owned.extra_bytes = extra
+    owned.counts.streams += 2 + trimmed
+    owned.wrote = true
+    owned
+        .window_commit = Some(WindowCommit(
+        slot: grant.slot,
+        header,
+        added_charge: charge,
+        added_parts: 1,
+        self_trimmed_count: trimmed,
+        self_trimmed_charge: debit,
+        donors: None,
+        staged: Some(pages.StagedWindow(stream: take key, entry: take entry_row)),
+    ))
+    Ok(true)
+}
+
 // `append_window` for a one-row entry over a clean draft that trims at most `SPARE_TRIMS`
 // one-row entries, of its own stream. The rows, bounds and charges are the ones the general path stages.
 fn append_window_row[Event: inert + shareable + send](
@@ -328,6 +523,12 @@ fn take_window_bufs[Event: inert + shareable + send](
         fn(mut spare: pages.SpareRows, take need: WindowBufs) -> (Bytes, Bytes, bool) {
             let key = pages.spare_buf(mut spare.keys, pages.SPARE_KEY_CAP, need.key)
             let value = pages.spare_buf(mut spare.values, pages.SPARE_VALUE_CAP, need.value)
+            if list.is_empty(spare.values) {
+                let mut head: Bytes = list.new()
+                if result.is_ok(list.try_reserve(mut head, pages.SPARE_VALUE_CAP)) {
+                    list.push(mut spare.values, take head)
+                }
+            }
             let spared = pages.spares_window(
                 spare,
                 need.key + format.STREAM_ENTRY_EXTRA,

@@ -335,6 +335,10 @@ const EMPTY_HOT_ROWS: TxHotRows = TxHotRows(row0: EMPTY_HOT_ROW, row1: EMPTY_HOT
 // length too, so equal words mean equal bytes.
 fn short_words(raw: Bytes) -> Inline[u64, 4] noalloc {
     let n = list.len(raw)
+    if n == 8 {
+        let w: u64 = list.word_le(raw, 0)
+        return [w, w, 0u64, 0u64]
+    }
     if n < 8 {
         return [pack_tail_u64(raw, 0, n), 0u64, 0u64, 0u64]
     }
@@ -551,6 +555,188 @@ fn begin_writer_row(warm: WriterWarm, hash: u64) -> (HotRows, Option[page_inline
     )
 }
 
+fn learn_and_remember_writer_row(warm: WriterWarm, hash: u64, learn: bool, row: TxHotRow) {
+    cell.with(
+        warm.reads,
+        (hash, learn, row),
+        fn(mut reads: WarmReads, take item: (u64, bool, TxHotRow)) {
+            let (hash, learn, row) = item
+            if learn {
+                learn_point(mut reads.point, hash, row.place.path)
+            }
+            let same = (reads.last >> 1) == row.stamp
+            let slot = if same {
+                (reads.last & 1) ^ 1
+            } else {
+                0u64
+            }
+            if slot == 0 {
+                reads.row0 = row
+            } else {
+                reads.row1 = row
+            }
+            reads.last = (row.stamp << 1) | slot
+        },
+    )
+}
+
+// Cold miss path for `writer_row_fast`: keeps `resident_point` (`walk_cell`) and `point_learn`
+// out of the hot resident-hit body.
+fn writer_row_miss(
+    warm: WriterWarm,
+    top: Arc[page_layout.Page],
+    slot: u64,
+    shared: page_layout.PlacedTop,
+    stamp: u64,
+    key: Bytes,
+    inner: Bytes,
+    hash: u64,
+    hint: Option[page_inline.RowPath],
+    try_hint: bool,
+) -> Result[Option[View[Bytes]], ()] in top {
+    let start_hint = if try_hint {
+        match hint {
+            Some(path) => path,
+            None => page_inline.EMPTY_ROW_PATH,
+        }
+    } else {
+        page_inline.EMPTY_ROW_PATH
+    }
+    match page_layout.resident_point(top, slot, shared, inner, start_hint) {
+        Ok(Some((value, place))) => {
+            learn_and_remember_writer_row(
+                warm,
+                hash,
+                hint != Some(place.path),
+                TxHotRow(
+                    stamp: stamp,
+                    words: short_words(key),
+                    place: place,
+                    prior: int.truncate(1 + list.len(value)),
+                    len: int.truncate(list.len(key)),
+                ),
+            )
+            Ok(Some(value))
+        },
+        Ok(None) => {
+            if option.is_some(hint) {
+                point_learn(warm, hash, page_inline.EMPTY_ROW_PATH)
+            }
+            Ok(None)
+        },
+        Error(_) => Error(()),
+    }
+}
+
+fn fetch_logical_view_slow[Event: inert + shareable + send](
+    tx: TxState[Event],
+    warm: WriterWarm,
+    key: Bytes,
+    collection: u32,
+    inner: Bytes,
+    hash: u64,
+    held: HotRows,
+    hint: Option[page_inline.RowPath],
+    point_event: fn(take Bytes) -> Event,
+) -> Result[Option[View[Bytes]], store.Error] in tx {
+    let root = view tx.base.collections.root
+    let stamp = tx.marks.collections
+    let known = stamp != 0 && held.stamp == stamp && held.collection == collection
+    let mut shared = held.top
+    let resolved = if known {
+        page_layout.known_rows(root, int.widen(held.slot))
+    } else {
+        page_layout.resident_rows(root, key, int.widen(held.slot))
+    }
+    if let Some((top, slot)) = resolved {
+        if !known {
+            shared = page_layout.placed_top(top)
+            remember_writer_rows(
+                warm,
+                HotRows(
+                    stamp: stamp,
+                    collection: collection,
+                    slot: int.truncate(slot),
+                    top: shared,
+                ),
+            )
+        }
+        if let Ok(
+            found,
+        ) = writer_row_miss(warm, top, slot, shared, stamp, key, inner, hash, hint, !known) {
+            return Ok(found)
+        }
+    }
+    fetch_logical(tx, clone(key), point_event)
+}
+
+/// Borrowed-key fast path for `store.fetch_bytes`: avoids recycling a heap key buffer on
+/// resident hits, keeps only the known-collection hint-hit descent hot, and splits all cold
+/// paths (`resident_rows`, `walk_cell`, `point_learn`, `fetch_logical`) out of line.
+pkg fn fetch_logical_view[Event: inert + shareable + send](
+    tx: TxState[Event],
+    key: Bytes,
+    point_event: fn(take Bytes) -> Event,
+) -> Result[Option[View[Bytes]], store.Error] in tx {
+    if tx.owned.plain
+        && option.is_none(tx.reads)
+        && tx.owned.ops.rows.count_word == 0
+        && list.is_empty(tx.owned.below) {
+        if let WriterCache(_, _, warm) = tx.cache {
+            let n = list.len(key)
+            if n >= 4 && n <= 4 + POINT_INDEX_KEY_MAX {
+                let stamp = tx.marks.collections
+                let collection: u32 = list.word_be(key, 0)
+                let inner = list.slice(key, 4, n)
+                let hash = point_hash(collection, inner)
+                let (held, hint) = begin_writer_row(warm, hash)
+                if stamp != 0 && held.stamp == stamp && held.collection == collection {
+                    if let Some(path) = hint {
+                        let slot: u64 = int.widen(held.slot)
+                        if let Some(
+                            (top, resolved_slot),
+                        ) = page_layout.known_rows(view tx.base.collections.root, slot) {
+                            if let Ok(
+                                Some((value, place)),
+                            ) = page_layout.resident_point_hint(
+                                top,
+                                resolved_slot,
+                                held.top,
+                                inner,
+                                path,
+                            ) {
+                                remember_writer_row(
+                                    warm,
+                                    TxHotRow(
+                                        stamp: stamp,
+                                        words: short_words(key),
+                                        place: place,
+                                        prior: int.truncate(1 + list.len(value)),
+                                        len: int.truncate(n),
+                                    ),
+                                )
+                                return Ok(Some(value))
+                            }
+                        }
+                    }
+                }
+                return fetch_logical_view_slow(
+                    tx,
+                    warm,
+                    key,
+                    collection,
+                    inner,
+                    hash,
+                    held,
+                    hint,
+                    point_event,
+                )
+            }
+        }
+    }
+    fetch_logical(tx, clone(key), point_event)
+}
+
 fn point_index_store[Event: inert + shareable + send](
     tx: TxState[Event],
     collection: u32,
@@ -734,12 +920,13 @@ pkg fn coalesce_warm(warm: WriterWarm, mut ix: pages.StreamIndex, mut rows: page
 pkg fn coalesce_window_warm(
     warm: WriterWarm,
     mut ix: pages.StreamIndex,
+    slot: u64,
     take staged: pages.StagedWindow,
     header: format.QueueWindow,
     trimmed: u64,
 ) {
     let mut spare = cell.replace(warm.window, pages.no_spare_rows())
-    pages.coalesce_window(mut ix, take staged, header, trimmed, mut spare)
+    pages.coalesce_window(mut ix, slot, take staged, header, trimmed, mut spare)
     cell.set(warm.window, take spare)
 }
 

@@ -567,23 +567,7 @@ fn prepare_turn_streams(
     mut streams: pages.PageTree,
     stamp: u64,
 ) -> Result[u64, Error] {
-    let count = pages.stream_index_rows(tb)
-    if count == 0u64 {
-        return Ok(stamp)
-    }
-    let mut next_stamp = catalog.stamp_after(stamp)?
-    pages
-        .page_result(page_layout.apply_sorted_source(
-        mut streams.root,
-        tb,
-        pages.visit_index_edit,
-        0u64,
-        count,
-        streams.inline,
-        mut next_stamp,
-    ))?
-    pages.canonical_tree(mut streams)?
-    Ok(next_stamp - 1u64)
+    pages.apply_turn_streams(tb, mut streams, stamp)
 }
 
 fn defer_turn_follower(mut db: Db) -> bool {
@@ -629,10 +613,7 @@ fn turn_stream_slot(db: Db, key: Bytes) -> Option[u64] {
     let BatchActive(active) = view db.turn_batch else {
         return None
     }
-    match pages.stream_index_place(active.streams, key, 0) {
-        Ok(at) => Some(pages.stream_index_slot(active.streams, at)),
-        Error(_) => None,
-    }
+    pages.stream_index_find(active.streams, key)
 }
 
 fn stage_turn_streams(
@@ -824,6 +805,23 @@ fn turn_streams_admitted(mut db: Db, mut draft: txn.Prepared, rows: u64) -> bool
     if result.is_err(prepare_stream_cache_commit(mut db, mut draft)) {
         return false
     }
+    if let Some(wc) = view draft.window_commit {
+        if let Some(staged) = view wc.staged {
+            let (first, latest) = format.window_positions(wc.header, wc.self_trimmed_count)
+            if let BatchActive(mut active) = db.turn_batch {
+                return result
+                    .is_ok(pages.reserve_stream_window(
+                    mut active.streams,
+                    wc.slot,
+                    staged.stream,
+                    first,
+                    latest,
+                    rows,
+                ))
+            }
+            return false
+        }
+    }
     if let BatchActive(mut active) = db.turn_batch {
         return result.is_ok(pages.reserve_stream_index(mut active.streams, rows))
     }
@@ -887,6 +885,7 @@ fn stage_turn_window(mut db: Db, take staged: pages.StagedWindow, wc: txn.Window
         txn.coalesce_window_warm(
             scratch.warm,
             mut active.streams,
+            wc.slot,
             take staged,
             wc.header,
             wc.self_trimmed_count,
@@ -1745,6 +1744,29 @@ fn finish_draft_in_turn[R, A](
     }
 }
 
+fn frame_unplaced_draft_in_turn[R, A](
+    db: Db,
+    roots: pages.Roots,
+    ci: CallInfo,
+    track: core.Cell[txn.TxTrack],
+    no_pins: Map[pager.TieredCacheKey, Arc[format.TieredFrame]],
+    take value: Result[R, A],
+    take draft: Box[txn.Prepared],
+) -> Finished[R, A] {
+    let mut prepared = take draft
+    match prepare_writer_pages(db, roots, track, None, no_pins, mut prepared) {
+        Ok(()) => match frame_draft(db, roots.collections, ci, false, take prepared) {
+            Ok(take framed) => Prepared(take value, take framed),
+            Error(problem) => RolledBack(Refused(Allocation(problem))),
+        },
+        Error(take problem) => if let Full(problem) = view problem {
+            RolledBack(Refused(problem))
+        } else {
+            DraftFault(take problem)
+        },
+    }
+}
+
 fn run_draft_in_turn_once[R, A](
     mut db: Db,
     ci: CallInfo,
@@ -1771,55 +1793,39 @@ fn run_draft_in_turn_once[R, A](
             let finished: Finished[
                 R,
                 A,
-            ] = match execute_draft(
+            ] = match execute_resident_turn(
                 tx_start(db),
                 pages.holder_bases(db.holders),
                 db.accounting.tiered,
                 indexes.index_registry(db.indexes),
                 head.roots,
-                Some(view head.bank),
+                head.bank,
                 ci,
-                None,
-                None,
                 track,
-                Some(scratch),
-                None,
+                scratch,
                 no_pins,
-                false,
-                true,
-                None,
                 body,
             ) {
-                CheckedDraft(Prepared(take value, take draft)) => {
-                    let mut prepared = take draft
-                    let placed = prepared.placed
-                    let paged = if placed {
-                        Ok(())
-                    } else {
-                        prepare_writer_pages(db, head.roots, track, None, no_pins, mut prepared)
-                    }
-                    match take paged {
-                        Ok(()) => match (
-                            if placed {
-                                frame_placed(db, head.roots.collections, ci, take prepared)
-                            } else {
-                                frame_draft(db, head.roots.collections, ci, false, take prepared)
-                            }
-                        ) {
-                            Ok(take framed) => Prepared(take value, take framed),
-                            Error(problem) => RolledBack(Refused(Allocation(problem))),
-                        },
-                        Error(take problem) => if let Full(problem) = view problem {
-                            RolledBack(Refused(problem))
-                        } else {
-                            DraftFault(take problem)
-                        },
+                Prepared(take value, take draft) if draft.placed => {
+                    match frame_placed(db, head.roots.collections, ci, take draft) {
+                        Ok(take framed) => Prepared(take value, take framed),
+                        Error(problem) => RolledBack(Refused(Allocation(problem))),
                     }
                 },
-                CheckedDraft(RolledBack(take o)) => RolledBack(take o),
-                CheckedDraft(DraftFault(take problem)) => DraftFault(take problem),
-                CheckedDraft(Drifted(take name, take seen)) => Drifted(take name, take seen),
-                Untouched(_) => fail("store: caller requested a sealed draft"),
+                Prepared(take value, take draft) => {
+                    frame_unplaced_draft_in_turn(
+                        db,
+                        head.roots,
+                        ci,
+                        track,
+                        no_pins,
+                        take value,
+                        take draft,
+                    )
+                },
+                RolledBack(take o) => RolledBack(take o),
+                DraftFault(take problem) => DraftFault(take problem),
+                Drifted(take name, take seen) => Drifted(take name, take seen),
             }
             (take finished, txn.tx_track_issued(track))
         }

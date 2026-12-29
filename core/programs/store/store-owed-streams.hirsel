@@ -7,29 +7,43 @@ pkg const OWED_BYTES_MAX: u64 = 1048576
 
 pkg const NO_SLOT: u32 = 4294967295
 
+// Marks a live slot in `stream_edits`; any other value links the `vacant` free-list.
+const LIVE_SLOT: u32 = 4294967294
+
+const QUEUE_RING_MIN: u64 = 64
+
 pkg type StreamEdit: shareable + send {
     key: Bytes,
     value: Option[page_layout.BatchValue],
     created_entry: bool,
-    // The next vacant slot, while this one is vacant.
-    next_vacant: u32
+    // `LIVE_SLOT` while occupied; otherwise the next vacant slot (or `NO_SLOT`).
+    next_vacant: u32,
+    // When != `NO_SLOT`, this is a lazy part-0 window entry at `entry_p` for the stream
+    // whose header key lives at `stream_edits[owner_header].key`, and `key` is empty.
+    owner_header: u32,
+    entry_p: u64
 }
 
-/// The net edit of each key, in key order. An open turn edits one, and main keeps it as
-/// an owed run between turns.
+// Per-queue direct O(1) slot ring for window headers and part-0 entries in an open turn.
+pkg type QueueRing: shareable + send {
+    header_slot: u32,
+    ring_first: u64,
+    ring_next: u64,
+    ring: List[u32]
+}
+
+/// The net edit of each key in an open turn, and main's owed run between turns.
+/// Windowed queues index directly by queue slot (`queues[slot]`) and position ring
+/// (`ring[p & mask]`) in O(1); all other stream edits live in `other_order`.
 pkg type StreamIndex: shareable + send {
     stream_edits: List[StreamEdit],
-    // Slots in key order. The `gap` words from `gap_at` on hold nothing, so a run of
-    // edits at one place moves no other slot.
-    stream_order: List[u32],
-    gap_at: u64,
-    gap: u64,
+    queues: List[QueueRing],
+    active_queues: List[u32],
+    // Sorted slot indices for non-ring edits (empty during steady-state windowed turns).
+    other_order: List[u32],
     vacant: u32,
-    // A missed hint falls back to the full-width ordered lookup.
-    last_header: u32,
-    // A sliding window advances two ordered runs, settlements and new replies.
-    settle_place: u64,
-    append_place: u64,
+    vacant_count: u64,
+    live_rows: u64,
     held_bytes: u64
 }
 
@@ -87,16 +101,19 @@ type OwedOrder {
     refs: List[OwedRef]
 }
 
+fn empty_queue_ring() -> QueueRing noalloc {
+    QueueRing(header_slot: NO_SLOT, ring_first: 0, ring_next: 0, ring: list.new())
+}
+
 pkg fn empty_stream_index() -> StreamIndex noalloc {
     StreamIndex(
         stream_edits: list.new(),
-        stream_order: list.new(),
-        gap_at: 0,
-        gap: 0,
+        queues: list.new(),
+        active_queues: list.new(),
+        other_order: list.new(),
         vacant: NO_SLOT,
-        last_header: NO_SLOT,
-        settle_place: 0,
-        append_place: 0,
+        vacant_count: 0,
+        live_rows: 0,
         held_bytes: 0,
     )
 }
@@ -127,8 +144,10 @@ pkg fn spare_buf(mut held: List[Bytes], cap: u64, need: u64) -> Bytes {
 }
 
 /// Whether `coalesce_window` can index a window of `trimmed` trims from `spare` alone.
-pkg fn spares_window(spare: SpareRows, key_size: u64, trimmed: u64) -> bool noalloc {
-    key_size <= SPARE_KEY_CAP && list.len(spare.keys) > trimmed && !list.is_empty(spare.values)
+/// Entry keys are lazy (zero allocation); at most one spare value buffer is needed for a
+/// queue's first header in the turn.
+pkg fn spares_window(spare: SpareRows, _key_size: u64, _trimmed: u64) -> bool noalloc {
+    !list.is_empty(spare.values)
 }
 
 fn spare_key(mut spare: SpareRows, take key: Bytes) {
@@ -149,33 +168,38 @@ fn spare_value(mut spare: SpareRows, take value: Option[page_layout.BatchValue])
     }
 }
 
-/// Drop every edit and keep both lists' room.
+/// Drop every edit and keep every backing list's room.
 pkg fn clear_stream_index(mut ix: StreamIndex) {
-    if list.is_empty(ix.stream_edits) {
+    if list.is_empty(ix.stream_edits) && list.is_empty(ix.active_queues) {
         return
     }
+    for i in 0 .. list.len(ix.active_queues) {
+        let q_idx: u64 = int.widen(ix.active_queues[i])
+        let ring_len = list.len(ix.queues[q_idx].ring)
+        if ring_len != 0 {
+            let mask = ring_len - 1
+            let mut p = ix.queues[q_idx].ring_first
+            let end = ix.queues[q_idx].ring_next
+            while p < end forever {
+                ix.queues[q_idx].ring[p & mask] = NO_SLOT
+                p += 1
+            }
+        }
+        ix.queues[q_idx].header_slot = NO_SLOT
+        ix.queues[q_idx].ring_first = 0
+        ix.queues[q_idx].ring_next = 0
+    }
+    list.clear(mut ix.active_queues)
     list.clear(mut ix.stream_edits)
-    ix.gap_at = 0
-    ix.gap = list.len(ix.stream_order)
+    list.clear(mut ix.other_order)
     ix.vacant = NO_SLOT
-    ix.last_header = NO_SLOT
-    ix.settle_place = 0
-    ix.append_place = 0
+    ix.vacant_count = 0
+    ix.live_rows = 0
     ix.held_bytes = 0
 }
 
 pkg fn stream_index_rows(ix: StreamIndex) -> u64 noalloc {
-    list.len(ix.stream_order) - ix.gap
-}
-
-/// The slot of the edit at `at` in key order.
-pkg fn stream_index_slot(ix: StreamIndex, at: u64) -> u64 noalloc {
-    let word = if at < ix.gap_at {
-        at
-    } else {
-        at + ix.gap
-    }
-    int.widen(ix.stream_order[word])
+    ix.live_rows
 }
 
 pkg fn stream_edit_bytes(value: Option[page_layout.BatchValue]) -> Option[View[Bytes]] in value {
@@ -188,66 +212,115 @@ pkg fn stream_edit_bytes(value: Option[page_layout.BatchValue]) -> Option[View[B
     }
 }
 
-fn held_edit_bytes(key: Bytes, value: Option[page_layout.BatchValue]) -> u64 {
+fn held_edit_bytes_len(key_len: u64, value: Option[page_layout.BatchValue]) -> u64 {
     let held = match stream_edit_bytes(value) {
         Some(raw) => list.len(raw),
         None => 0u64,
     }
-    2 * (bytes[StreamEdit] + 4) + list.len(key) + held
+    2 * (bytes[StreamEdit] + 4) + key_len + held
 }
 
-/// Room for `extra` more edits, so that adding them cannot be refused.
-pkg fn reserve_stream_index(mut ix: StreamIndex, extra: u64) -> Result[(), Capacity] {
-    list.try_reserve(mut ix.stream_edits, extra)?
-    if ix.gap >= extra {
+fn edit_logical_key_len(ix: StreamIndex, edit: StreamEdit) -> u64 noalloc {
+    if edit.owner_header != NO_SLOT {
+        list.len(ix.stream_edits[int.widen(edit.owner_header)].key) + format.STREAM_ENTRY_EXTRA
+    } else {
+        list.len(edit.key)
+    }
+}
+
+fn alloc_stream_slot(
+    mut ix: StreamIndex,
+    take key: Bytes,
+    take value: Option[page_layout.BatchValue],
+    created_entry: bool,
+    owner_header: u32,
+    entry_p: u64,
+    key_len: u64,
+) -> u32 {
+    ix.held_bytes += held_edit_bytes_len(key_len, value)
+    ix.live_rows += 1
+    let edit = StreamEdit(
+        key: take key,
+        value: take value,
+        created_entry,
+        next_vacant: LIVE_SLOT,
+        owner_header,
+        entry_p,
+    )
+    if ix.vacant == NO_SLOT {
+        let next: u32 = int.narrow(list.len(ix.stream_edits))
+        list.push(mut ix.stream_edits, take edit)
+        next
+    } else {
+        let free = ix.vacant
+        let at_slot: u64 = int.widen(free)
+        ix.vacant = ix.stream_edits[at_slot].next_vacant
+        ix.vacant_count -= 1
+        ix.stream_edits[at_slot] = take edit
+        free
+    }
+}
+
+fn free_stream_slot(mut ix: StreamIndex, slot: u64) -> StreamEdit {
+    let key_len = edit_logical_key_len(ix, ix.stream_edits[slot])
+    let edit = replace(
+        mut ix.stream_edits[slot],
+        StreamEdit(
+            key: list.new(),
+            value: None,
+            created_entry: false,
+            next_vacant: ix.vacant,
+            owner_header: NO_SLOT,
+            entry_p: 0,
+        ),
+    )
+    ix.held_bytes -= held_edit_bytes_len(key_len, edit.value)
+    ix.live_rows -= 1
+    ix.vacant = int.narrow(slot)
+    ix.vacant_count += 1
+    take edit
+}
+
+fn pow2_at_least(n: u64) -> u64 noalloc {
+    let mut cap = QUEUE_RING_MIN
+    while cap < n limit 32 {
+        cap = cap << 1
+    }
+    cap
+}
+
+fn grow_queue_ring(mut q: QueueRing, need: u64) -> Result[(), Capacity] {
+    let cap = pow2_at_least(need)
+    let old_len = list.len(q.ring)
+    if old_len >= cap {
         return Ok(())
     }
-    let more = order.max(extra, stream_index_rows(ix))
-    list.try_reserve(mut ix.stream_order, more)?
-    let held = list.len(ix.stream_order)
-    let tail = ix.gap_at + ix.gap
-    list.fill(mut ix.stream_order, more, 0u32)
-    if tail != held {
-        list.copy_within(mut ix.stream_order, tail, tail + more, held - tail)
+    let mut next_ring: List[u32] = list.new()
+    list.try_reserve(mut next_ring, cap)?
+    list.fill(mut next_ring, cap, NO_SLOT)
+    if old_len != 0 {
+        let old_mask = old_len - 1
+        let new_mask = cap - 1
+        let mut p = q.ring_first
+        while p < q.ring_next forever {
+            let es = q.ring[p & old_mask]
+            if es != NO_SLOT {
+                next_ring[p & new_mask] = es
+            }
+            p += 1
+        }
     }
-    ix.gap += more
+    q.ring = take next_ring
     Ok(())
 }
 
-fn move_gap(mut ix: StreamIndex, at: u64) {
-    if at < ix.gap_at {
-        list.copy_within(mut ix.stream_order, at, at + ix.gap, ix.gap_at - at)
-    } else if at > ix.gap_at {
-        list.copy_within(mut ix.stream_order, ix.gap_at + ix.gap, ix.gap_at, at - ix.gap_at)
-    }
-    ix.gap_at = at
-}
-
-fn compare_edit(ix: StreamIndex, at: u64, key: Bytes) -> Order {
-    list.compare_bytes(ix.stream_edits[stream_index_slot(ix, at)].key, key)
-}
-
-/// The place of `key` in key order, or the place it would take. `near` is a hint.
-pkg fn stream_index_place(ix: StreamIndex, key: Bytes, near: u64) -> Result[u64, u64] {
-    let count = stream_index_rows(ix)
-    if near <= count {
-        let after = if near == count {
-            Greater
-        } else {
-            compare_edit(ix, near, key)
-        }
-        if after == Equal {
-            return Ok(near)
-        }
-        if after == Greater && (near == 0 || compare_edit(ix, near - 1, key) == Less) {
-            return Error(near)
-        }
-    }
+fn other_place(ix: StreamIndex, key: Bytes) -> Result[u64, u64] {
     let mut lo = 0u64
-    let mut hi = count
+    let mut hi = list.len(ix.other_order)
     while lo < hi limit 64 {
         let mid = lo + (hi - lo) / 2
-        match compare_edit(ix, mid, key) {
+        let slot: u64 = int.widen(ix.other_order[mid])
+        match list.compare_bytes(ix.stream_edits[slot].key, key) {
             Less => {
                 lo = mid + 1
             },
@@ -260,44 +333,236 @@ pkg fn stream_index_place(ix: StreamIndex, key: Bytes, near: u64) -> Result[u64,
     Error(lo)
 }
 
-fn insert_stream_edit(
-    mut ix: StreamIndex,
-    at: u64,
-    take key: Bytes,
-    take value: Option[page_layout.BatchValue],
-    created_entry: bool,
-) -> u32 {
-    ix.held_bytes += held_edit_bytes(key, value)
-    let edit = StreamEdit(key: take key, value: take value, created_entry, next_vacant: NO_SLOT)
-    let slot = if ix.vacant == NO_SLOT {
-        let next: u32 = int.narrow(list.len(ix.stream_edits))
-        list.push(mut ix.stream_edits, take edit)
-        next
-    } else {
-        let free = ix.vacant
-        let at_slot: u64 = int.widen(free)
-        ix.vacant = ix.stream_edits[at_slot].next_vacant
-        ix.stream_edits[at_slot] = take edit
-        free
+fn insert_other_order(mut ix: StreamIndex, at: u64, slot: u32) {
+    let n = list.len(ix.other_order)
+    list.push(mut ix.other_order, slot)
+    if at < n {
+        list.copy_within(mut ix.other_order, at, at + 1, n - at)
+        ix.other_order[at] = slot
     }
-    move_gap(mut ix, at)
-    ix.stream_order[at] = slot
-    ix.gap_at += 1
-    ix.gap -= 1
+}
+
+fn remove_other_order(mut ix: StreamIndex, at: u64) -> u32 {
+    let slot = ix.other_order[at]
+    let last = list.len(ix.other_order) - 1
+    if at < last {
+        list.copy_within(mut ix.other_order, at + 1, at, last - at)
+    }
+    let _ = list.pop(mut ix.other_order)
     slot
 }
 
-fn remove_stream_edit(mut ix: StreamIndex, at: u64) -> StreamEdit {
-    let slot = stream_index_slot(ix, at)
-    move_gap(mut ix, at)
-    ix.gap += 1
-    let edit = replace(
-        mut ix.stream_edits[slot],
-        StreamEdit(key: list.new(), value: None, created_entry: false, next_vacant: ix.vacant),
-    )
-    ix.held_bytes -= held_edit_bytes(edit.key, edit.value)
-    ix.vacant = int.narrow(slot)
-    take edit
+// Move a queue ring's live edits into `other_order` (called only from `reserve_stream_window`
+// when a queue slot is reused by a different stream within the same turn).
+fn demote_queue_ring(mut ix: StreamIndex, slot: u64) -> Result[(), Capacity] {
+    let h = ix.queues[slot].header_slot
+    if h == NO_SLOT {
+        return Ok(())
+    }
+    let h_idx: u64 = int.widen(h)
+    let mut live_entries = 0u64
+    let ring_len = list.len(ix.queues[slot].ring)
+    if ring_len != 0 {
+        let mask = ring_len - 1
+        let mut p = ix.queues[slot].ring_first
+        while p < ix.queues[slot].ring_next forever {
+            if ix.queues[slot].ring[p & mask] != NO_SLOT {
+                live_entries += 1
+            }
+            p += 1
+        }
+    }
+    list.try_reserve(mut ix.other_order, 1 + live_entries)?
+    // Materialize lazy entry keys before mutating `other_order` so allocation failure leaves `ix` valid.
+    let mut keys: List[(u32, Bytes)] = list.new()
+    if live_entries != 0 {
+        list.try_reserve(mut keys, live_entries)?
+        let header_key = view ix.stream_edits[h_idx].key
+        let mask = ring_len - 1
+        let mut p = ix.queues[slot].ring_first
+        while p < ix.queues[slot].ring_next forever {
+            let es = ix.queues[slot].ring[p & mask]
+            if es != NO_SLOT {
+                let mut k: Bytes = list.new()
+                list.try_reserve(mut k, list.len(header_key) + format.STREAM_ENTRY_EXTRA)?
+                format.put_stream_entry_key(mut k, header_key, p, 0)
+                list.push(mut keys, (es, take k))
+            }
+            p += 1
+        }
+    }
+    // Commit demotion (infallible from here).
+    let mask = if ring_len == 0 {
+        0u64
+    } else {
+        ring_len - 1
+    }
+    let mut p = ix.queues[slot].ring_first
+    while p < ix.queues[slot].ring_next forever {
+        ix.queues[slot].ring[p & mask] = NO_SLOT
+        p += 1
+    }
+    for i in 0 .. list.len(keys) {
+        let (es, take k) = replace(mut keys[i], (NO_SLOT, list.new()))
+        let es_idx: u64 = int.widen(es)
+        let at = match other_place(ix, k) {
+            Ok(at) | Error(at) => at,
+        }
+        ix.stream_edits[es_idx].key = take k
+        ix.stream_edits[es_idx].owner_header = NO_SLOT
+        ix.stream_edits[es_idx].entry_p = 0
+        insert_other_order(mut ix, at, es)
+    }
+    let h_at = match other_place(ix, ix.stream_edits[h_idx].key) {
+        Ok(at) | Error(at) => at,
+    }
+    insert_other_order(mut ix, h_at, h)
+    ix.queues[slot].header_slot = NO_SLOT
+    ix.queues[slot].ring_first = 0
+    ix.queues[slot].ring_next = 0
+    let target: u32 = int.narrow(slot)
+    for i in 0 .. list.len(ix.active_queues) {
+        if ix.active_queues[i] == target {
+            let last = list.len(ix.active_queues) - 1
+            if i != last {
+                ix.active_queues[i] = ix.active_queues[last]
+            }
+            let _ = list.pop(mut ix.active_queues)
+            break
+        }
+    }
+    Ok(())
+}
+
+/// Room for `extra` more general edits, so that adding them cannot be refused.
+pkg fn reserve_stream_index(mut ix: StreamIndex, extra: u64) -> Result[(), Capacity] {
+    if ix.vacant_count < extra {
+        list.try_reserve(mut ix.stream_edits, extra - ix.vacant_count)?
+    }
+    list.try_reserve(mut ix.other_order, extra)?
+    Ok(())
+}
+
+/// Room for a windowed call on queue `slot` touching positions `[first ..= latest]`.
+pkg fn reserve_stream_window(
+    mut ix: StreamIndex,
+    slot: u64,
+    stream: Bytes,
+    first: u64,
+    latest: u64,
+    extra: u64,
+) -> Result[(), Capacity] {
+    // Fast path: queue is already active at `slot`, ring covers `[first ..= latest]`,
+    // and `stream_edits` has room.
+    if slot < list.len(ix.queues) {
+        let h = ix.queues[slot].header_slot
+        if h != NO_SLOT && ix.stream_edits[int.widen(h)].key == stream {
+            let ring_len = list.len(ix.queues[slot].ring)
+            let mut rf = ix.queues[slot].ring_first
+            let rn = ix.queues[slot].ring_next
+            if ring_len != 0 && rf < rn && ix.queues[slot].ring[rf & (ring_len - 1)] == NO_SLOT {
+                let mask = ring_len - 1
+                while rf < rn && ix.queues[slot].ring[rf & mask] == NO_SLOT forever {
+                    rf += 1
+                }
+                ix.queues[slot].ring_first = rf
+            }
+            let covers = if rf == rn {
+                latest - first + 1 <= ring_len
+            } else {
+                let lo = order.min(rf, first)
+                latest - lo + 1 <= ring_len
+            }
+            if covers
+                && ix.vacant_count + (list.capacity(ix.stream_edits) - list.len(ix.stream_edits))
+                    >= extra {
+                return Ok(())
+            }
+        }
+    }
+    if ix.vacant_count < extra {
+        list.try_reserve(mut ix.stream_edits, extra - ix.vacant_count)?
+    }
+    if slot >= list.len(ix.queues) {
+        let add = slot + 1 - list.len(ix.queues)
+        list.try_reserve(mut ix.queues, add)?
+        for _ in 0 .. add {
+            list.push(mut ix.queues, empty_queue_ring())
+        }
+    }
+    let existing = ix.queues[slot].header_slot
+    if existing != NO_SLOT && ix.stream_edits[int.widen(existing)].key != stream {
+        demote_queue_ring(mut ix, slot)?
+    }
+    if ix.queues[slot].header_slot == NO_SLOT {
+        list.try_reserve(mut ix.active_queues, 1u64)?
+        let span = latest - first + 1
+        grow_queue_ring(mut ix.queues[slot], span)?
+    } else {
+        let rf = ix.queues[slot].ring_first
+        let rn = ix.queues[slot].ring_next
+        let span = if rf == rn {
+            latest - first + 1
+        } else {
+            latest - order.min(rf, first) + 1
+        }
+        grow_queue_ring(mut ix.queues[slot], span)?
+    }
+    Ok(())
+}
+
+fn find_active_queue(ix: StreamIndex, stream: Bytes) -> Option[u64] {
+    for i in 0 .. list.len(ix.active_queues) {
+        let q_idx: u64 = int.widen(ix.active_queues[i])
+        let h = ix.queues[q_idx].header_slot
+        if h != NO_SLOT && ix.stream_edits[int.widen(h)].key == stream {
+            return Some(q_idx)
+        }
+    }
+    None
+}
+
+/// Find the slot in `ix.stream_edits` holding `key`, or None.
+pkg fn stream_index_find(ix: StreamIndex, key: Bytes) -> Option[u64] {
+    if !list.is_empty(ix.other_order) {
+        if let Ok(at) = other_place(ix, key) {
+            return Some(int.widen(ix.other_order[at]))
+        }
+    }
+    if list.is_empty(ix.active_queues) {
+        return None
+    }
+    if !format.stream_entry_index(key) {
+        let q_idx = find_active_queue(ix, key)?
+        let h = ix.queues[q_idx].header_slot
+        return if h != NO_SLOT {
+            Some(int.widen(h))
+        } else {
+            None
+        }
+    }
+    let n = list.len(key)
+    let part: u32 = list.word_be(key, n - 4)
+    if part != 0u32 {
+        return None
+    }
+    let stream = list.slice(key, 2, n - 12)
+    let q_idx = find_active_queue(ix, stream)?
+    let q = view ix.queues[q_idx]
+    let p: u64 = list.word_be(key, n - 12)
+    if p < q.ring_first || p >= q.ring_next {
+        return None
+    }
+    let ring_len = list.len(q.ring)
+    if ring_len == 0 {
+        return None
+    }
+    let es = q.ring[p & (ring_len - 1)]
+    if es != NO_SLOT {
+        Some(int.widen(es))
+    } else {
+        None
+    }
 }
 
 fn stream_edit_value(take staged: Option[format.StagedValue]) -> Option[page_layout.BatchValue] {
@@ -329,150 +594,261 @@ fn replace_stream_value(
     spare_value(mut spare, take prior)
 }
 
-fn coalesce_stream_edit(mut ix: StreamIndex, take row: format.DataOp, mut spare: SpareRows) {
-    let format.DataOp(key: take key, value: take staged, ..) = take row
-    let value = stream_edit_value(take staged)
-    if !format.stream_entry_index(key) {
-        if let Some(slot) = header_slot(ix, key) {
-            ix.last_header = int.narrow(slot)
-            replace_stream_value(mut ix, slot, take value, mut spare)
-            spare_key(mut spare, take key)
-        } else {
-            insert_header(mut ix, take key, take value)
-        }
+fn remove_from_other_if_present(mut ix: StreamIndex, key: Bytes, mut spare: SpareRows) {
+    if list.is_empty(ix.other_order) {
         return
     }
-    if option.is_some(value) {
-        add_entry(mut ix, take key, take value, mut spare)
-        return
+    if let Ok(at) = other_place(ix, key) {
+        let slot: u64 = int.widen(remove_other_order(mut ix, at))
+        let StreamEdit(key: take held, value: take old, ..) = free_stream_slot(mut ix, slot)
+        spare_key(mut spare, take held)
+        spare_value(mut spare, take old)
     }
-    if settle_entry(mut ix, key, mut spare) {
-        spare_key(mut spare, take key)
+}
+
+fn settle_other_if_present(mut ix: StreamIndex, key: Bytes, mut spare: SpareRows) -> bool {
+    if list.is_empty(ix.other_order) {
+        return false
+    }
+    let Ok(at) = other_place(ix, key) else {
+        return false
+    }
+    let slot: u64 = int.widen(ix.other_order[at])
+    if ix.stream_edits[slot].created_entry {
+        let _ = remove_other_order(mut ix, at)
+        let StreamEdit(key: take held, value: take old, ..) = free_stream_slot(mut ix, slot)
+        spare_key(mut spare, take held)
+        spare_value(mut spare, take old)
     } else {
-        insert_settlement(mut ix, take key)
-    }
-}
-
-fn header_slot(ix: StreamIndex, key: Bytes) -> Option[u64] {
-    let last: u64 = int.widen(ix.last_header)
-    if last < list.len(ix.stream_edits) && ix.stream_edits[last].key == key {
-        return Some(last)
-    }
-    match stream_index_place(ix, key, 0) {
-        Ok(at) => Some(stream_index_slot(ix, at)),
-        Error(_) => None,
-    }
-}
-
-fn insert_header(mut ix: StreamIndex, take key: Bytes, take value: Option[page_layout.BatchValue]) {
-    let at = match stream_index_place(ix, key, 0) {
-        Ok(at) | Error(at) => at,
-    }
-    let slot = insert_stream_edit(mut ix, at, take key, take value, false)
-    ix.last_header = slot
-    if at < ix.append_place {
-        ix.append_place += 1
-    }
-    if at < ix.settle_place {
-        ix.settle_place += 1
-    }
-}
-
-fn add_entry(
-    mut ix: StreamIndex,
-    take key: Bytes,
-    take value: Option[page_layout.BatchValue],
-    mut spare: SpareRows,
-) {
-    match stream_index_place(ix, key, ix.append_place) {
-        Ok(at) => {
-            let slot = stream_index_slot(ix, at)
-            replace_stream_value(mut ix, slot, take value, mut spare)
-            spare_key(mut spare, take key)
-        },
-        Error(at) => {
-            let _ = insert_stream_edit(mut ix, at, take key, take value, true)
-            ix.append_place = at + 1
-            if at < ix.settle_place {
-                ix.settle_place += 1
-            }
-        },
-    }
-}
-
-// False leaves an entry the index does not hold to `insert_settlement`.
-fn settle_entry(mut ix: StreamIndex, key: Bytes, mut spare: SpareRows) -> bool {
-    let at = match stream_index_place(ix, key, ix.settle_place) {
-        Ok(found) => found,
-        Error(place) => {
-            ix.settle_place = place
-            return false
-        },
-    }
-    let slot = stream_index_slot(ix, at)
-    if !ix.stream_edits[slot].created_entry {
         replace_stream_value(mut ix, slot, None, mut spare)
-        return true
-    }
-    // An entry created and settled in one run leaves nothing to write.
-    let StreamEdit(key: take held, value: take settled, ..) = remove_stream_edit(mut ix, at)
-    spare_key(mut spare, take held)
-    spare_value(mut spare, take settled)
-    ix.settle_place = at
-    if at < ix.append_place {
-        ix.append_place -= 1
     }
     true
 }
 
-// `settle_entry` left the key's place in `settle_place`.
-fn insert_settlement(mut ix: StreamIndex, take key: Bytes) {
-    let at = ix.settle_place
-    let _ = insert_stream_edit(mut ix, at, take key, None, false)
-    ix.settle_place = at + 1
-    if at < ix.append_place {
-        ix.append_place += 1
+fn coalesce_stream_edit(mut ix: StreamIndex, take row: format.DataOp, mut spare: SpareRows) {
+    let format.DataOp(key: take key, value: take staged, ..) = take row
+    let value = stream_edit_value(take staged)
+    let is_entry = format.stream_entry_index(key)
+    if !list.is_empty(ix.active_queues) {
+        if !is_entry {
+            if let Some(q_idx) = find_active_queue(ix, key) {
+                let h: u64 = int.widen(ix.queues[q_idx].header_slot)
+                replace_stream_value(mut ix, h, take value, mut spare)
+                spare_key(mut spare, take key)
+                return
+            }
+        } else {
+            let n = list.len(key)
+            let part: u32 = list.word_be(key, n - 4)
+            if part == 0u32 {
+                let stream = list.slice(key, 2, n - 12)
+                if let Some(q_idx) = find_active_queue(ix, stream) {
+                    let p: u64 = list.word_be(key, n - 12)
+                    let ring_len = list.len(ix.queues[q_idx].ring)
+                    if ring_len != 0
+                        && p >= ix.queues[q_idx].ring_first
+                        && p < ix.queues[q_idx].ring_next {
+                        let idx = p & (ring_len - 1)
+                        let es = ix.queues[q_idx].ring[idx]
+                        if es != NO_SLOT {
+                            let es_idx: u64 = int.widen(es)
+                            if option.is_some(value) {
+                                replace_stream_value(mut ix, es_idx, take value, mut spare)
+                                spare_key(mut spare, take key)
+                            } else if ix.stream_edits[es_idx].created_entry {
+                                ix.queues[q_idx].ring[idx] = NO_SLOT
+                                let StreamEdit(
+                                    key: take held,
+                                    value: take settled,
+                                    ..,
+                                ) = free_stream_slot(mut ix, es_idx)
+                                spare_key(mut spare, take held)
+                                spare_value(mut spare, take settled)
+                                spare_key(mut spare, take key)
+                            } else {
+                                replace_stream_value(mut ix, es_idx, None, mut spare)
+                                spare_key(mut spare, take key)
+                            }
+                            return
+                        }
+                    }
+                }
+            }
+        }
+    }
+    match other_place(ix, key) {
+        Ok(at) => {
+            let slot: u64 = int.widen(ix.other_order[at])
+            if is_entry && option.is_none(value) && ix.stream_edits[slot].created_entry {
+                let _ = remove_other_order(mut ix, at)
+                let StreamEdit(
+                    key: take held,
+                    value: take settled,
+                    ..,
+                ) = free_stream_slot(mut ix, slot)
+                spare_key(mut spare, take held)
+                spare_value(mut spare, take settled)
+                spare_key(mut spare, take key)
+            } else {
+                replace_stream_value(mut ix, slot, take value, mut spare)
+                spare_key(mut spare, take key)
+            }
+        },
+        Error(at) => {
+            let key_len = list.len(key)
+            let created = is_entry && option.is_some(value)
+            let slot = alloc_stream_slot(mut ix, take key, take value, created, NO_SLOT, 0, key_len)
+            insert_other_order(mut ix, at, slot)
+        },
     }
 }
 
-/// `coalesce_stream_edits` for a `staged` window that `spares_window` admitted.
+fn init_window_header_cold(
+    mut ix: StreamIndex,
+    slot: u64,
+    take stream: Bytes,
+    header: format.QueueWindow,
+    first: u64,
+    has_other: bool,
+    mut spare: SpareRows,
+) -> u32 {
+    if has_other {
+        if let Ok(at) = other_place(ix, stream) {
+            let h = remove_other_order(mut ix, at)
+            put_header(mut ix, int.widen(h), header, mut spare)
+            spare_key(mut spare, take stream)
+            ix.queues[slot].header_slot = h
+            ix.queues[slot].ring_first = first
+            ix.queues[slot].ring_next = first
+            list.push(mut ix.active_queues, int.narrow(slot))
+            return h
+        }
+    }
+    let stream_len = list.len(stream)
+    let mut raw = spare_buf(mut spare.values, SPARE_VALUE_CAP, format.QUEUE_WINDOW_BYTES)
+    format.put_queue_window(mut raw, header)
+    let h = alloc_stream_slot(
+        mut ix,
+        take stream,
+        Some(BatchBytes(take raw)),
+        false,
+        NO_SLOT,
+        0,
+        stream_len,
+    )
+    ix.queues[slot].header_slot = h
+    ix.queues[slot].ring_first = first
+    ix.queues[slot].ring_next = first
+    list.push(mut ix.active_queues, int.narrow(slot))
+    h
+}
+
+fn settle_other_entry_cold(mut ix: StreamIndex, h_slot: u32, p: u64, mut spare: SpareRows) -> bool {
+    let mut k_buf: Inline[u8, 128] = [0u8; 128]
+    let h_key = view ix.stream_edits[int.widen(h_slot)].key
+    if list.len(h_key) <= 114 {
+        let k_len = format_lazy_inline(h_key, p, mut k_buf)
+        settle_other_if_present(mut ix, bytebuf.view_inline(k_buf, 0, k_len), mut spare)
+    } else {
+        let k = format.stream_entry_key(h_key, p, 0)
+        settle_other_if_present(mut ix, k, mut spare)
+    }
+}
+
+fn remove_other_entry_cold(mut ix: StreamIndex, h_slot: u32, p: u64, mut spare: SpareRows) {
+    let mut k_buf: Inline[u8, 128] = [0u8; 128]
+    let h_key = view ix.stream_edits[int.widen(h_slot)].key
+    if list.len(h_key) <= 114 {
+        let k_len = format_lazy_inline(h_key, p, mut k_buf)
+        remove_from_other_if_present(mut ix, bytebuf.view_inline(k_buf, 0, k_len), mut spare)
+    } else {
+        let k = format.stream_entry_key(h_key, p, 0)
+        remove_from_other_if_present(mut ix, k, mut spare)
+    }
+}
+
+/// `coalesce_stream_edits` for a `staged` window that `reserve_stream_window` admitted.
+/// Direct O(1) slot-indexed header update and ring trim/append, with lazy entry keys.
 pkg fn coalesce_window(
     mut ix: StreamIndex,
+    slot: u64,
     take staged: StagedWindow,
     header: format.QueueWindow,
     trimmed: u64,
     mut spare: SpareRows,
 ) {
     let StagedWindow(stream: take stream, entry: take entry) = take staged
-    let mut key = spare_buf(
-        mut spare.keys,
-        SPARE_KEY_CAP,
-        list.len(stream) + format.STREAM_ENTRY_EXTRA,
-    )
     let (first, latest) = format.window_positions(header, trimmed)
-    format.put_stream_entry_key(mut key, stream, first, 0)
-    let position = list.len(stream) + 2
-    if let Some(slot) = header_slot(ix, stream) {
-        ix.last_header = int.narrow(slot)
-        put_header(mut ix, slot, header, mut spare)
+    let entry_key_len = list.len(stream) + format.STREAM_ENTRY_EXTRA
+    let has_other = !list.is_empty(ix.other_order)
+    let h_slot: u32 = if ix.queues[slot].header_slot != NO_SLOT {
+        let h = ix.queues[slot].header_slot
+        put_header(mut ix, int.widen(h), header, mut spare)
         spare_key(mut spare, take stream)
+        h
     } else {
-        let mut raw = spare_buf(mut spare.values, SPARE_VALUE_CAP, format.QUEUE_WINDOW_BYTES)
-        format.put_queue_window(mut raw, header)
-        insert_header(mut ix, take stream, Some(BatchBytes(take raw)))
+        init_window_header_cold(mut ix, slot, take stream, header, first, has_other, mut spare)
+    }
+    let mask = list.len(ix.queues[slot].ring) - 1
+    if ix.queues[slot].ring_first == ix.queues[slot].ring_next {
+        ix.queues[slot].ring_first = first
+        ix.queues[slot].ring_next = first
+    } else if first < ix.queues[slot].ring_first {
+        ix.queues[slot].ring_first = first
     }
     for i in 0 .. trimmed {
-        if i != 0 {
-            list.set_word_be(mut key, position, first + i)
-        }
-        if !settle_entry(mut ix, key, mut spare) {
-            let mut held = spare_buf(mut spare.keys, SPARE_KEY_CAP, list.len(key))
-            let _ = bytebuf.append_within(mut held, key)
-            insert_settlement(mut ix, take held)
+        let p = first + i
+        let idx = p & mask
+        let es = ix.queues[slot].ring[idx]
+        if p < ix.queues[slot].ring_next && es != NO_SLOT {
+            let es_idx: u64 = int.widen(es)
+            if ix.stream_edits[es_idx].created_entry {
+                ix.queues[slot].ring[idx] = NO_SLOT
+                let StreamEdit(value: take settled, ..) = free_stream_slot(mut ix, es_idx)
+                spare_value(mut spare, take settled)
+            } else {
+                replace_stream_value(mut ix, es_idx, None, mut spare)
+            }
+        } else if !has_other || !settle_other_entry_cold(mut ix, h_slot, p, mut spare) {
+            let tomb = alloc_stream_slot(mut ix, list.new(), None, false, h_slot, p, entry_key_len)
+            ix.queues[slot].ring[idx] = tomb
+            if p + 1 > ix.queues[slot].ring_next {
+                ix.queues[slot].ring_next = p + 1
+            }
         }
     }
-    list.set_word_be(mut key, position, latest)
-    add_entry(mut ix, take key, Some(BatchBytes(take entry)), mut spare)
+    if ix.queues[slot].ring_first < ix.queues[slot].ring_next
+        && ix.queues[slot].ring[ix.queues[slot].ring_first & mask] == NO_SLOT {
+        while ix.queues[slot].ring_first < ix.queues[slot].ring_next
+            && ix.queues[slot].ring[ix.queues[slot].ring_first & mask] == NO_SLOT forever {
+            ix.queues[slot].ring_first += 1
+        }
+    }
+    if has_other {
+        remove_other_entry_cold(mut ix, h_slot, latest, mut spare)
+    }
+    let idx = latest & mask
+    let existing = ix.queues[slot].ring[idx]
+    if latest < ix.queues[slot].ring_next && existing != NO_SLOT {
+        replace_stream_value(mut ix, int.widen(existing), Some(BatchBytes(take entry)), mut spare)
+    } else {
+        let added = alloc_stream_slot(
+            mut ix,
+            list.new(),
+            Some(BatchBytes(take entry)),
+            true,
+            h_slot,
+            latest,
+            entry_key_len,
+        )
+        ix.queues[slot].ring[idx] = added
+        if ix.queues[slot].ring_first == ix.queues[slot].ring_next {
+            ix.queues[slot].ring_first = latest
+        }
+        if latest + 1 > ix.queues[slot].ring_next {
+            ix.queues[slot].ring_next = latest + 1
+        }
+    }
 }
 
 fn put_header(mut ix: StreamIndex, slot: u64, header: format.QueueWindow, mut spare: SpareRows) {
@@ -511,12 +887,239 @@ pkg fn coalesce_stream_edits(mut ix: StreamIndex, mut rows: DataRows, mut spare:
     rows.count_word = 0
 }
 
-pkg fn visit_index_edit(
-    ix: StreamIndex,
-    at: u64,
-    visit: scoped fn(page_layout.SourceEdit) -> Result[(), page_layout.Error],
-) -> Result[(), page_layout.Error] {
-    visit_stream_edit(ix.stream_edits[stream_index_slot(ix, at)], visit)
+fn write_be_u64(mut buf: Inline[u8, 128], at: u64, v: u64) noalloc {
+    buf[at] = int.truncate(v >> 56)
+    buf[at + 1] = int.truncate(v >> 48)
+    buf[at + 2] = int.truncate(v >> 40)
+    buf[at + 3] = int.truncate(v >> 32)
+    buf[at + 4] = int.truncate(v >> 24)
+    buf[at + 5] = int.truncate(v >> 16)
+    buf[at + 6] = int.truncate(v >> 8)
+    buf[at + 7] = int.truncate(v)
+}
+
+fn format_lazy_inline(header_key: Bytes, p: u64, mut buf: Inline[u8, 128]) -> u64 noalloc {
+    let n = list.len(header_key)
+    buf[0] = 255u8
+    buf[1] = 255u8
+    for i in 0 .. n {
+        buf[2 + i] = header_key[i]
+    }
+    write_be_u64(mut buf, 2 + n, p)
+    buf[10 + n] = 0u8
+    buf[11 + n] = 0u8
+    buf[12 + n] = 0u8
+    buf[13 + n] = 0u8
+    n + format.STREAM_ENTRY_EXTRA
+}
+
+fn cmp_inline_bytes(buf: Inline[u8, 128], len: u64, other: Bytes) -> Order noalloc {
+    let m = order.min(len, list.len(other))
+    for i in 0 .. m {
+        let a = buf[i]
+        let b = other[i]
+        if a < b {
+            return Less
+        }
+        if a > b {
+            return Greater
+        }
+    }
+    order.compare(len, list.len(other))
+}
+
+fn cmp_inline_inline(a: Inline[u8, 128], la: u64, b: Inline[u8, 128], lb: u64) -> Order noalloc {
+    let m = order.min(la, lb)
+    for i in 0 .. m {
+        if a[i] < b[i] {
+            return Less
+        }
+        if a[i] > b[i] {
+            return Greater
+        }
+    }
+    order.compare(la, lb)
+}
+
+fn compare_lazy_vs_explicit(header_key: Bytes, p: u64, explicit: Bytes) -> Order {
+    if list.len(explicit) < 2 || explicit[0] != 255u8 || explicit[1] != 255u8 {
+        return Greater
+    }
+    if list.len(header_key) <= 114 {
+        let mut buf: Inline[u8, 128] = [0u8; 128]
+        let len = format_lazy_inline(header_key, p, mut buf)
+        return cmp_inline_bytes(buf, len, explicit)
+    }
+    let full = format.stream_entry_key(header_key, p, 0)
+    list.compare_bytes(full, explicit)
+}
+
+fn compare_stream_edits(ix_a: StreamIndex, slot_a: u64, ix_b: StreamIndex, slot_b: u64) -> Order {
+    let a = view ix_a.stream_edits[slot_a]
+    let b = view ix_b.stream_edits[slot_b]
+    let a_lazy = a.owner_header != NO_SLOT
+    let b_lazy = b.owner_header != NO_SLOT
+    if a_lazy && b_lazy {
+        let ha = view ix_a.stream_edits[int.widen(a.owner_header)].key
+        let hb = view ix_b.stream_edits[int.widen(b.owner_header)].key
+        if list.len(ha) == list.len(hb) {
+            match list.compare_bytes(ha, hb) {
+                Equal => return order.compare(a.entry_p, b.entry_p),
+                Less => return Less,
+                Greater => return Greater,
+            }
+        }
+        if list.len(ha) <= 114 && list.len(hb) <= 114 {
+            let mut ba: Inline[u8, 128] = [0u8; 128]
+            let mut bb: Inline[u8, 128] = [0u8; 128]
+            let la = format_lazy_inline(ha, a.entry_p, mut ba)
+            let lb = format_lazy_inline(hb, b.entry_p, mut bb)
+            return cmp_inline_inline(ba, la, bb, lb)
+        }
+        return list.compare_bytes(
+            format.stream_entry_key(ha, a.entry_p, 0),
+            format.stream_entry_key(hb, b.entry_p, 0),
+        )
+    }
+    if a_lazy {
+        let ha = view ix_a.stream_edits[int.widen(a.owner_header)].key
+        return compare_lazy_vs_explicit(ha, a.entry_p, b.key)
+    }
+    if b_lazy {
+        let hb = view ix_b.stream_edits[int.widen(b.owner_header)].key
+        return match compare_lazy_vs_explicit(hb, b.entry_p, a.key) {
+            Less => Greater,
+            Equal => Equal,
+            Greater => Less,
+        }
+    }
+    list.compare_bytes(a.key, b.key)
+}
+
+/// Logical key of a live slot in `ix` (allocates for lazy window entries; cold/test helper).
+pkg fn stream_edit_key(ix: StreamIndex, slot: u64) -> Bytes {
+    let edit = view ix.stream_edits[slot]
+    if edit.owner_header != NO_SLOT {
+        format.stream_entry_key(ix.stream_edits[int.widen(edit.owner_header)].key, edit.entry_p, 0)
+    } else {
+        clone(edit.key)
+    }
+}
+
+fn sorted_stream_slots_general(ix: StreamIndex) -> List[u32] {
+    let mut slots: List[u32] = list.with_capacity(ix.live_rows)
+    for i in 0 .. list.len(ix.stream_edits) {
+        if ix.stream_edits[i].next_vacant == LIVE_SLOT {
+            list.push(mut slots, int.narrow(i))
+        }
+    }
+    list.sort(
+        mut slots,
+        scoped fn(a: u32, b: u32) -> Order {
+            compare_stream_edits(ix, int.widen(a), ix, int.widen(b))
+        },
+    )
+    take slots
+}
+
+/// All live slot indices of `ix`, sorted in logical key order.
+/// When `other_order` is empty and all active queue headers share a byte length and do not
+/// start with `[255, 255]`, every header sorts strictly before every entry (`[255, 255, ...]`),
+/// entries across queues follow header order, and each queue ring is already sorted by `p`.
+pkg fn sorted_stream_slots(ix: StreamIndex) -> List[u32] {
+    let k = list.len(ix.active_queues)
+    if list.is_empty(ix.other_order) && k != 0 {
+        let mut fast = true
+        let mut common_len = 0u64
+        for i in 0 .. k {
+            let q_idx: u64 = int.widen(ix.active_queues[i])
+            let h = ix.queues[q_idx].header_slot
+            if h == NO_SLOT {
+                fast = false
+                break
+            }
+            let hk = view ix.stream_edits[int.widen(h)].key
+            let n = list.len(hk)
+            if (n >= 2 && hk[0u64] == 255u8 && hk[1u64] == 255u8) || (i != 0 && n != common_len) {
+                fast = false
+                break
+            }
+            common_len = n
+        }
+        if fast {
+            let mut q_order: List[u32] = list.with_capacity(k)
+            for i in 0 .. k {
+                list.push(mut q_order, ix.active_queues[i])
+            }
+            if k > 1 {
+                list.sort(
+                    mut q_order,
+                    scoped fn(a: u32, b: u32) -> Order {
+                        let ha: u64 = int.widen(ix.queues[int.widen(a)].header_slot)
+                        let hb: u64 = int.widen(ix.queues[int.widen(b)].header_slot)
+                        list.compare_bytes(ix.stream_edits[ha].key, ix.stream_edits[hb].key)
+                    },
+                )
+            }
+            let mut slots: List[u32] = list.with_capacity(ix.live_rows)
+            for i in 0 .. k {
+                let q_idx: u64 = int.widen(q_order[i])
+                list.push(mut slots, ix.queues[q_idx].header_slot)
+            }
+            for i in 0 .. k {
+                let q = view ix.queues[int.widen(q_order[i])]
+                let ring_len = list.len(q.ring)
+                if ring_len != 0 {
+                    let mask = ring_len - 1
+                    let mut p = q.ring_first
+                    let end = q.ring_next
+                    while p < end forever {
+                        let es = q.ring[p & mask]
+                        if es != NO_SLOT {
+                            list.push(mut slots, es)
+                        }
+                        p += 1
+                    }
+                }
+            }
+            return take slots
+        }
+    }
+    sorted_stream_slots_general(ix)
+}
+
+/// Apply all live edits in `tb` to `streams` in key order, drawing stamps after `stamp`.
+pkg fn apply_turn_streams(
+    tb: StreamIndex,
+    mut streams: PageTree,
+    stamp: u64,
+) -> Result[u64, store.Error] {
+    let count = stream_index_rows(tb)
+    if count == 0u64 {
+        return Ok(stamp)
+    }
+    let Some(first) = int.checked_add(stamp, 1u64) else {
+        return Error(Limit(Ids))
+    }
+    let slots = sorted_stream_slots(tb)
+    let mut next_stamp = first
+    page_result(page_layout.apply_sorted_source(
+        mut streams.root,
+        tb,
+        scoped fn(
+            ix: StreamIndex,
+            i: u64,
+            visit: scoped fn(page_layout.SourceEdit) -> Result[(), page_layout.Error],
+        ) -> Result[(), page_layout.Error] {
+            visit_stream_edit(ix, int.widen(slots[i]), visit)
+        },
+        0u64,
+        count,
+        streams.inline,
+        mut next_stamp,
+    ))?
+    canonical_tree(mut streams)?
+    Ok(next_stamp - 1u64)
 }
 
 /// The stamp that names a holder's logical streams tree.
@@ -534,8 +1137,8 @@ pkg fn stream_row(roots: PageRoots, key: Bytes) -> Option[View[Bytes]] in roots 
         while left != 0 forever {
             left -= 1
             let run = view owed.runs[left]
-            if let Ok(at) = stream_index_place(run, key, 0) {
-                return stream_edit_bytes(run.stream_edits[stream_index_slot(run, at)].value)
+            if let Some(slot) = stream_index_find(run, key) {
+                return stream_edit_bytes(run.stream_edits[slot].value)
             }
         }
     }
@@ -629,29 +1232,37 @@ fn owed_order(owed: OwedStreams) -> List[OwedRef] {
     let mut refs: List[OwedRef] = list.with_capacity(owed.rows)
     for run in 0 .. list.len(owed.runs) {
         let ix = view owed.runs[run]
-        for at in 0 .. stream_index_rows(ix) {
-            list.push(mut refs, OwedRef(run, slot: stream_index_slot(ix, at)))
+        for slot in 0 .. list.len(ix.stream_edits) {
+            if ix.stream_edits[slot].next_vacant == LIVE_SLOT {
+                list.push(mut refs, OwedRef(run, slot))
+            }
         }
-    }
-    if list.len(owed.runs) < 2 {
-        return take refs
     }
     list.sort(
         mut refs,
         scoped fn(a: OwedRef, b: OwedRef) -> Order {
-            match list.compare_bytes(owed_at(owed, a).key, owed_at(owed, b).key) {
+            match compare_stream_edits(owed.runs[a.run], a.slot, owed.runs[b.run], b.slot) {
                 Equal => order.compare(a.run, b.run),
                 Less => Less,
                 Greater => Greater,
             }
         },
     )
+    if list.len(owed.runs) < 2 {
+        return take refs
+    }
     let mut kept = 0u64
     let mut at = 0u64
     while at < list.len(refs) forever {
         let mut last = at
         while last + 1 < list.len(refs)
-            && owed_at(owed, refs[last + 1]).key == owed_at(owed, refs[at]).key forever {
+            && compare_stream_edits(
+                owed.runs[refs[last + 1].run],
+                refs[last + 1].slot,
+                owed.runs[refs[at].run],
+                refs[at].slot,
+            )
+                == Equal forever {
             last += 1
         }
         let settled = last != at
@@ -672,19 +1283,40 @@ fn visit_owed_edit(
     i: u64,
     visit: scoped fn(page_layout.SourceEdit) -> Result[(), page_layout.Error],
 ) -> Result[(), page_layout.Error] {
-    visit_stream_edit(owed_at(source.owed, source.refs[i]), visit)
+    let at = source.refs[i]
+    visit_stream_edit(source.owed.runs[at.run], at.slot, visit)
+}
+
+fn visit_key_edit(
+    key: Bytes,
+    value: Option[(View[Bytes], Option[View[Arc[Bytes]]])],
+    visit: scoped fn(page_layout.SourceEdit) -> Result[(), page_layout.Error],
+) -> Result[(), page_layout.Error] {
+    visit(page_layout.SourceEdit(key: view key, value, prior: None))
 }
 
 fn visit_stream_edit(
-    edit: StreamEdit,
+    ix: StreamIndex,
+    slot: u64,
     visit: scoped fn(page_layout.SourceEdit) -> Result[(), page_layout.Error],
 ) -> Result[(), page_layout.Error] {
+    let edit = view ix.stream_edits[slot]
     let value: Option[(View[Bytes], Option[View[Arc[Bytes]]])] = match view edit.value {
         Some(BatchBytes(raw)) => Some((raw, None)),
         Some(BatchShared(raw)) => Some((view raw, Some(raw))),
         None => None,
     }
-    visit(page_layout.SourceEdit(key: view edit.key, value, prior: None))
+    if edit.owner_header == NO_SLOT {
+        return visit(page_layout.SourceEdit(key: view edit.key, value, prior: None))
+    }
+    let header_key = view ix.stream_edits[int.widen(edit.owner_header)].key
+    if list.len(header_key) <= 114 {
+        let mut buf: Inline[u8, 128] = [0u8; 128]
+        let len = format_lazy_inline(header_key, edit.entry_p, mut buf)
+        return visit_key_edit(bytebuf.view_inline(buf, 0, len), value, visit)
+    }
+    let full = format.stream_entry_key(header_key, edit.entry_p, 0)
+    visit(page_layout.SourceEdit(key: view full, value, prior: None))
 }
 
 /// Write the owed edits into `streams`, drawing stamps after `last`. Returns the last
