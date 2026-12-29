@@ -55,9 +55,7 @@ fn parse_anchor(der: Bytes) -> Result[(Bytes, Anchor), ()] {
     }
     if body(der, cert.version) != b"\x02\x01\x02"
         || cert.unique_ids
-        || body(der, cert.algorithm) != body(der, cert.signed_algorithm)
-        || cert.signature.end - cert.signature.start < 2
-        || der[cert.signature.start] != 0 {
+        || !signature_fields_valid(der, cert) {
         return Error(())
     }
     let mut name_constraints: Option[Bytes] = None
@@ -78,7 +76,7 @@ fn parse_anchor(der: Bytes) -> Result[(Bytes, Anchor), ()] {
             if !add_oid(der, mut seen, oid) {
                 return Error(())
             }
-            let _ = der_bool(der, mut inner, ext.end)?
+            let _ = default_false(der, mut inner, ext.end)?
             let content = field(der, mut inner, ext.end, 0x04)?
             if inner != ext.end {
                 return Error(())
@@ -91,11 +89,7 @@ fn parse_anchor(der: Bytes) -> Result[(Bytes, Anchor), ()] {
                 }
                 name_constraints = Some(clone(body(der, seq)))
             } else if id == b"\x55\x1d\x0f" {
-                let signs = match key_usage(body(der, content)) {
-                    Ok(bits) => (bits & KEY_CERT_SIGN) != 0,
-                    Error(()) => false,
-                }
-                if !signs {
+                if (key_usage(body(der, content))? & KEY_CERT_SIGN) == 0 {
                     only = Some(clone(der))
                 }
             }
@@ -225,114 +219,83 @@ pub fn anchors_from_pem_parsable(bundle: Bytes) -> (AnchorSet, u64) {
     (take anchors, skipped)
 }
 
-// Returns the supported message hash for a strict RSASSA-PSS AlgorithmIdentifier.
-// RFC 4055 permits the NULL parameters of each SHA-2 AlgorithmIdentifier to be
-// absent. The PSS fields themselves remain explicit here because the RSA
-// verifier has fixed hash, MGF1 hash, and salt-length entry points.
-fn rsa_pss_hash(alg: Bytes) -> Option[u8] noalloc {
-    let end = list.len(alg)
-    let mut at = 0u64
-    let Ok(oid) = field(alg, mut at, end, 0x06) else {
-        return None
-    }
-    if body(alg, oid) != b"\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0a" {
-        return None
-    }
-    let Ok(params) = field(alg, mut at, end, 0x30) else {
-        return None
-    }
-    if at != end {
-        return None
-    }
-
-    let mut p = params.start
-    let Ok(hash_field) = field(alg, mut p, params.end, 0xa0) else {
-        return None
-    }
-    let mut hash_at = hash_field.start
-    let Ok(hash_algorithm) = field(alg, mut hash_at, hash_field.end, 0x30) else {
-        return None
-    }
-    if hash_at != hash_field.end {
-        return None
-    }
-    let Some(hash) = rsa_pss_hash_algorithm(alg, hash_algorithm) else {
-        return None
-    }
-
-    let Ok(mgf_field) = field(alg, mut p, params.end, 0xa1) else {
-        return None
-    }
-    let mut mgf_at = mgf_field.start
-    let Ok(mgf_algorithm) = field(alg, mut mgf_at, mgf_field.end, 0x30) else {
-        return None
-    }
-    if mgf_at != mgf_field.end {
-        return None
-    }
-    let mut mgf_body = mgf_algorithm.start
-    let Ok(mgf_oid) = field(alg, mut mgf_body, mgf_algorithm.end, 0x06) else {
-        return None
-    }
-    if body(alg, mgf_oid) != b"\x2a\x86\x48\x86\xf7\x0d\x01\x01\x08" {
-        return None
-    }
-    let Ok(mgf_hash_algorithm) = field(alg, mut mgf_body, mgf_algorithm.end, 0x30) else {
-        return None
-    }
-    if mgf_body != mgf_algorithm.end
-        || rsa_pss_hash_algorithm(alg, mgf_hash_algorithm) != Some(hash) {
-        return None
-    }
-
-    let Ok(salt_field) = field(alg, mut p, params.end, 0xa2) else {
-        return None
-    }
-    let mut salt_at = salt_field.start
-    let Ok(salt) = der_u8(alg, mut salt_at, salt_field.end) else {
-        return None
-    }
-    if salt_at != salt_field.end || p != params.end {
-        return None
-    }
-    if salt
-        != (
-            match hash {
-                1u8 => 32u64,
-                2u8 => 48u64,
-                3u8 => 64u64,
-                _ => return None,
-            }
-        ) {
-        return None
-    }
-    Some(hash)
+type PssParameters {
+    hash: SignatureHash,
+    mgf_hash: SignatureHash,
+    salt: Option[Body]
 }
 
-fn rsa_pss_hash_algorithm(alg: Bytes, value: Body) -> Option[u8] noalloc {
+fn explicit_algorithm(alg: Bytes, mut at: u64, end: u64, tag: u8) -> Result[Body, ()] noalloc {
+    let wrapper = field(alg, mut at, end, tag)?
+    let mut inner = wrapper.start
+    let seq = field(alg, mut inner, wrapper.end, 0x30)?
+    if inner != wrapper.end {
+        return Error(())
+    }
+    Ok(seq)
+}
+
+fn pss_hash_algorithm(alg: Bytes, value: Body) -> Result[SignatureHash, ()] noalloc {
     let mut at = value.start
-    let Ok(oid) = field(alg, mut at, value.end, 0x06) else {
-        return None
+    let oid = body(alg, field(alg, mut at, value.end, 0x06)?)
+    if at != value.end && list.slice(alg, at, value.end) != b"\x05\x00" {
+        return Error(())
     }
-    let hash = if body(alg, oid) == b"\x60\x86\x48\x01\x65\x03\x04\x02\x01" {
-        1u8
-    } else if body(alg, oid) == b"\x60\x86\x48\x01\x65\x03\x04\x02\x02" {
-        2u8
-    } else if body(alg, oid) == b"\x60\x86\x48\x01\x65\x03\x04\x02\x03" {
-        3u8
+    if oid == b"\x2b\x0e\x03\x02\x1a" {
+        Ok(Sha1)
+    } else if oid == b"\x60\x86\x48\x01\x65\x03\x04\x02\x01" {
+        Ok(Sha256)
+    } else if oid == b"\x60\x86\x48\x01\x65\x03\x04\x02\x02" {
+        Ok(Sha384)
+    } else if oid == b"\x60\x86\x48\x01\x65\x03\x04\x02\x03" {
+        Ok(Sha512)
     } else {
-        return None
+        Error(())
     }
-    if at < value.end {
-        if value.end - at != 2 || alg[at] != 0x05 || alg[at + 1] != 0 {
-            return None
+}
+
+fn pss_parameters(alg: Bytes, start: u64) -> Result[PssParameters, ()] noalloc {
+    let mut params = PssParameters(hash: Sha1, mgf_hash: Sha1, salt: None)
+    let end = list.len(alg)
+    if start == end {
+        return Ok(params)
+    }
+    let mut at = start
+    let seq = field(alg, mut at, end, 0x30)?
+    if at != end {
+        return Error(())
+    }
+    at = seq.start
+    if at < end && alg[at] == 0xa0 {
+        let hash = explicit_algorithm(alg, mut at, end, 0xa0)?
+        params.hash = pss_hash_algorithm(alg, hash)?
+    }
+    if at < end && alg[at] == 0xa1 {
+        let mgf = explicit_algorithm(alg, mut at, end, 0xa1)?
+        let mut inner = mgf.start
+        let oid = field(alg, mut inner, mgf.end, 0x06)?
+        let hash = field(alg, mut inner, mgf.end, 0x30)?
+        if inner != mgf.end || body(alg, oid) != b"\x2a\x86\x48\x86\xf7\x0d\x01\x01\x08" {
+            return Error(())
         }
-        at += 2
+        params.mgf_hash = pss_hash_algorithm(alg, hash)?
     }
-    if at != value.end {
-        return None
+    if at < end && alg[at] == 0xa2 {
+        let wrapper = field(alg, mut at, end, 0xa2)?
+        let mut inner = wrapper.start
+        let salt = field(alg, mut inner, wrapper.end, 0x02)?
+        if inner != wrapper.end
+            || salt.start == salt.end
+            || alg[salt.start] >= 128
+            || (salt.end - salt.start > 1 && alg[salt.start] == 0 && alg[salt.start + 1] < 128) {
+            return Error(())
+        }
+        params.salt = Some(salt)
     }
-    Some(hash)
+    if at != end {
+        return Error(())
+    }
+    Ok(params)
 }
 
 fn rsa_signature(
@@ -354,11 +317,27 @@ fn rsa_signature(
         || alg == b"\x06\x09\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0d" {
         return rsa.verify_pkcs1_sha512(modulus, exponent, msg, sig)
     }
-    match rsa_pss_hash(alg) {
-        Some(1u8) => rsa.verify_pss_sha256(modulus, exponent, msg, sig),
-        Some(2u8) => rsa.verify_pss_sha384(modulus, exponent, msg, sig),
-        Some(3u8) => rsa.verify_pss_sha512(modulus, exponent, msg, sig),
-        None | Some(..) => false,
+    let mut at = 0u64
+    let Ok(oid) = field(alg, mut at, list.len(alg), 0x06) else {
+        return false
+    }
+    if body(alg, oid) != b"\x2a\x86\x48\x86\xf7\x0d\x01\x01\x0a" {
+        return false
+    }
+    let Ok(params) = pss_parameters(alg, at) else {
+        return false
+    }
+    let Some(salt) = params.salt else {
+        return false
+    }
+    if params.hash != params.mgf_hash {
+        return false
+    }
+    match params.hash {
+        Sha256 => body(alg, salt) == b"\x20" && rsa.verify_pss_sha256(modulus, exponent, msg, sig),
+        Sha384 => body(alg, salt) == b"\x30" && rsa.verify_pss_sha384(modulus, exponent, msg, sig),
+        Sha512 => body(alg, salt) == b"\x40" && rsa.verify_pss_sha512(modulus, exponent, msg, sig),
+        Md5 | Sha1 => false,
     }
 }
 
@@ -404,9 +383,7 @@ fn check_cert(
     if list.len(der) > 65535
         || cert.unique_ids
         || distrusted(body(der, cert.spki))
-        || body(der, cert.algorithm) != body(der, cert.signed_algorithm)
-        || cert.signature.end - cert.signature.start < 2
-        || der[cert.signature.start] != 0 {
+        || !signature_fields_valid(der, cert) {
         return Error(Invalid)
     }
     let (start_ms, end_ms) = window(der, cert) ?=> |_| Invalid
@@ -537,20 +514,23 @@ pub fn verify_chain(
             || repeated(chain, path, issuer, ca) {
             continue
         }
+        if signatures == 0 {
+            return Error(Invalid)
+        }
+        signatures -= 1
+        if list.len(issuer) > 65535
+            || !verify_signature_spki(child, step.cert, body(issuer, ca.spki), true) {
+            if let UnknownIssuer = failure {
+                failure = Invalid
+            }
+            continue
+        }
         let info = match check_cert(issuer, ca, depth, role, now_s) {
             Ok(x) => x,
             Error(reason) => {
                 failure = reason
                 continue
             },
-        }
-        if signatures == 0 {
-            return Error(Invalid)
-        }
-        signatures -= 1
-        if !verify_signature_spki(child, step.cert, body(issuer, ca.spki), true) {
-            failure = Invalid
-            continue
         }
         if let Some(limits) = info.limits {
             if result.is_err(constrain_path(chain, path, issuer, limits, mut comparisons)) {

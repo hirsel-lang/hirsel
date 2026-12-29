@@ -338,6 +338,12 @@ fn malformed_client_and_server_hello() {
     let mut ch_dup_ks: Bytes = list.new()
     append_ext(mut ch_dup_ks, 51, b"\x00\x06\x00\x1d\x00\x02\xaa\xbb")
     append_ext(mut ch_dup_ks, 51, b"\x00\x06\x00\x1d\x00\x02\xcc\xdd")
+    let mut duplicate_group: Bytes = []
+    append_ext(
+        mut duplicate_group,
+        51,
+        b"\x00\x0f\x00\x1d\x00\x01a\x00\x17\x00\x01b\x00\x1d\x00\x01c",
+    )
     let mut ch_early: Bytes = list.new()
     append_ext(mut ch_early, 42, b"")
     let mut ch_sv_empty: Bytes = list.new()
@@ -371,6 +377,14 @@ fn malformed_client_and_server_hello() {
         ),
         (
             client_hello_with(std.tls_record.TLS12_VERSION, b"\x01\x00", Some(take ch_dup_ks)),
+            IllegalParameter,
+        ),
+        (
+            client_hello_with(
+                std.tls_record.TLS12_VERSION,
+                b"\x01\x00",
+                Some(take duplicate_group),
+            ),
             IllegalParameter,
         ),
         (
@@ -496,6 +510,7 @@ fn malformed_client_and_server_hello() {
             server_hello_with(std.tls_record.TLS12_VERSION, normal_rnd, 0, sh_unknown_ext),
             UnsupportedExtension,
         ),
+        (server_hello_with(std.tls_record.TLS12_VERSION, hrr_rnd, 0, sh_only_sv), MissingExtension),
         (server_hello_with(std.tls_record.TLS12_VERSION, hrr_rnd, 0, hrr_bad_ks), DecodeError),
     ]
     for (wire, expected) in sh_cases {
@@ -520,6 +535,140 @@ fn malformed_client_and_server_hello() {
             && hrr_parsed.retry_group == Some(std.tls_record.GROUP_X25519)
             && hrr_parsed.cookie == Some(b"ck"),
     )
+}
+
+fn server_message(retry: bool, n: u64) -> std.tls_handshake.ServerHello {
+    let random = if retry {
+        b"\xcf\x21\xad\x74\xe5\x9a\x61\x11\xbe\x1d\x8c\x02\x1e\x65\xb8\x91\xc2\xa2\x11\x16\x7a\xbb\x8c\x5e\x07\x9e\x09\xe2\xc8\xa8\x33\x9c"
+    } else {
+        list.filled(32, 0x11u8)
+    }
+    std.tls_handshake.ServerHello(
+        random: take random,
+        legacy_session_id_echo: b"",
+        suite: std.tls_record.SUITE_AES_128_GCM_SHA256,
+        is_retry: retry,
+        key_share: if retry {
+            None
+        } else {
+            Some(std.tls_handshake.KeyShareEntry(group: 29, exchange: list.filled(n, 1u8)))
+        },
+        retry_group: None,
+        cookie: if retry {
+            Some(list.filled(n, 2u8))
+        } else {
+            None
+        },
+    )
+}
+
+@test
+fn retry_accepts_only_selected_group_or_cookie() {
+    let mut hello = server_message(true, 4)
+    let mut wire = b"\xaa"
+    hello.key_share = Some(std.tls_handshake.KeyShareEntry(group: 29, exchange: b"x"))
+    assert(std.tls_handshake.encode_server_hello(hello, mut wire) == Error(IllegalParameter))
+    hello.key_share = None
+    hello.cookie = None
+    assert(std.tls_handshake.encode_server_hello(hello, mut wire) == Error(MissingExtension))
+    hello.retry_group = Some(29)
+    hello.is_retry = false
+    assert(std.tls_handshake.encode_server_hello(hello, mut wire) == Error(IllegalParameter))
+    assert(wire == b"\xaa")
+    hello.is_retry = true
+    assert(std.tls_handshake.encode_server_hello(hello, mut wire) == Ok(()))
+    let parsed = result
+        .unwrap(std.tls_handshake.decode_server_hello(list.slice(wire, 5, list.len(wire))))
+    assert(parsed.is_retry && parsed.retry_group == Some(29) && option.is_none(parsed.cookie))
+}
+
+fn check_handshake_limit(
+    status: Result[(), std.tls_handshake.HandshakeError],
+    wire: Bytes,
+    over: u64,
+) {
+    if over == 0 {
+        assert(status == Ok(()) && list.len(wire) == 65540)
+        assert(wire[0] == 0xaa && list.slice(wire, 2, 5) == b"\x00\xff\xff")
+    } else {
+        assert(status == Error(DecodeError) && wire == b"\xaa")
+    }
+}
+
+@test
+fn handshake_encoders_check_lengths_before_writing() {
+    for over in [0u64, 1u64, 256u64] {
+        for retry in [false, true] {
+            let n = if retry {
+                65483u64
+            } else {
+                65481u64
+            }
+            let hello = server_message(retry, n + over)
+            let mut wire = b"\xaa"
+            let status = std.tls_handshake.encode_server_hello(hello, mut wire)
+            check_handshake_limit(status, wire, over)
+            if over == 0 {
+                let parsed = result
+                    .unwrap(std
+                    .tls_handshake
+                    .decode_server_hello(list.slice(wire, 5, list.len(wire))))
+                assert(parsed.is_retry == retry)
+                if retry {
+                    assert(parsed.cookie == hello.cookie)
+                } else {
+                    let Some(share) = parsed.key_share else {
+                        fail("missing key share")
+                    }
+                    assert(share.group == 29 && share.exchange == list.filled(n, 1u8))
+                }
+            }
+        }
+        let cert = std.tls_handshake.CertificateMessage(
+            context: b"",
+            chain: [b"a", list.filled(65520 + over, 2u8)],
+        )
+        let mut chain = b"\xaa"
+        let cert_status = std.tls_handshake.encode_certificate(cert, mut chain)
+        check_handshake_limit(cert_status, chain, over)
+        let req = std.tls_handshake.CertificateRequest(
+            context: b"",
+            signature_algorithms: list.filled(32763 + over, 0x0403u16),
+        )
+        let mut request = b"\xaa"
+        let req_status = std.tls_handshake.encode_certificate_request(req, mut request)
+        check_handshake_limit(req_status, request, over)
+        let cv = std.tls_handshake.CertificateVerify(
+            scheme: 0x0403,
+            signature: list.filled(65531 + over, 3u8),
+        )
+        let mut verify = b"\xaa"
+        let _ = std.tls_handshake.encode_certificate_verify(cv, mut verify)
+        if over == 0 {
+            let mut expected = b"\xaa\x0f\x00\xff\xff\x04\x03\xff\xfb"
+            list.append(mut expected, cv.signature)
+            assert(verify == expected)
+            let decoded = result
+                .unwrap(std.tls_handshake.decode_certificate(list.slice(chain, 5, list.len(chain))))
+            assert(decoded.chain == cert.chain)
+            let requested = result
+                .unwrap(std
+                .tls_handshake
+                .decode_certificate_request(list.slice(request, 5, list.len(request))))
+            assert(requested.signature_algorithms == req.signature_algorithms)
+            let signed = result
+                .unwrap(std
+                .tls_handshake
+                .decode_certificate_verify(list.slice(verify, 5, list.len(verify))))
+            assert(signed.signature == cv.signature)
+        } else {
+            assert(verify == b"\xaa")
+        }
+    }
+    let empty = std.tls_handshake.CertificateVerify(scheme: 0x0403, signature: b"")
+    let mut wire = b"\xaa"
+    let _ = std.tls_handshake.encode_certificate_verify(empty, mut wire)
+    assert(wire == b"\xaa")
 }
 
 /// RFC 8446 §4.4.3 CertificateVerify encode/decode refusals and cryptographic verification
@@ -598,7 +747,7 @@ fn certificate_verify_codec_and_verification() {
             signature: clone(der_sig),
         )
         let mut wire: Bytes = list.new()
-        std.tls_handshake.encode_certificate_verify(cv, mut wire)
+        let _ = std.tls_handshake.encode_certificate_verify(cv, mut wire)
         assert(wire[0] == std.tls_handshake.CERTIFICATE_VERIFY)
         let body = list.slice(wire, 4, list.len(wire))
         let decoded = result.unwrap(std.tls_handshake.decode_certificate_verify(clone(body)))
@@ -687,7 +836,7 @@ fn certificate_verify_codec_and_verification() {
             signature: clone(ed_sig),
         )
         let mut wire: Bytes = list.new()
-        std.tls_handshake.encode_certificate_verify(cv, mut wire)
+        let _ = std.tls_handshake.encode_certificate_verify(cv, mut wire)
         let decoded = result
             .unwrap(std
             .tls_handshake
@@ -1681,7 +1830,7 @@ fn run_tls13_handshake(
         (std.tls_handshake.SIG_ECDSA_P256_SHA256, take der)
     }
     let mut scv_wire: Bytes = list.new()
-    std.tls_handshake.encode_certificate_verify(
+    let _ = std.tls_handshake.encode_certificate_verify(
         std.tls_handshake.CertificateVerify(scheme: sv_scheme, signature: take sv_sig),
         mut scv_wire,
     )
@@ -1771,7 +1920,7 @@ fn run_tls13_handshake(
         let mut der_cv: Bytes = list.new()
         assert(std.x509_build.p256_signature_der(mut der_cv, raw_cv))
         let mut ccv_wire: Bytes = list.new()
-        std.tls_handshake.encode_certificate_verify(
+        let _ = std.tls_handshake.encode_certificate_verify(
             std.tls_handshake.CertificateVerify(
                 scheme: std.tls_handshake.SIG_ECDSA_P256_SHA256,
                 signature: take der_cv,

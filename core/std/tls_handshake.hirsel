@@ -458,6 +458,15 @@ pub fn encode_handshake_header(msg_type: u8, body_len: u64, mut out: Bytes) {
     list.push(mut out, int.truncate(body_len))
 }
 
+fn begin_handshake(msg_type: u8, body_len: u64, mut out: Bytes) -> Result[(), HandshakeError] {
+    if body_len > tls_record.MAX_HANDSHAKE_MSG || body_len > 0xffffff {
+        return Error(DecodeError)
+    }
+    list.reserve(mut out, 4 + body_len)
+    encode_handshake_header(msg_type, body_len, mut out)
+    Ok(())
+}
+
 fn push_u16(mut out: Bytes, v: u16) {
     list.push(mut out, int.truncate(v >> 8))
     list.push(mut out, int.truncate(v))
@@ -599,11 +608,7 @@ pub fn encode_client_hello(hello: ClientHello, mut out: Bytes) -> Result[(), Han
     }
     exts_len += 6 + ks_inner_len
     let body_len = 41 + sid_len + 2 * suites_len + exts_len
-    if body_len > tls_record.MAX_HANDSHAKE_MSG {
-        return Error(DecodeError)
-    }
-    list.reserve(mut out, 4 + body_len)
-    encode_handshake_header(CLIENT_HELLO, body_len, mut out)
+    begin_handshake(CLIENT_HELLO, body_len, mut out)?
     push_u16(mut out, tls_record.TLS12_VERSION)
     list.append(mut out, hello.random)
     list.push(mut out, int.truncate(sid_len))
@@ -790,11 +795,15 @@ pub fn decode_client_hello(body: Bytes) -> Result[ClientHello, HandshakeError] {
                     return Error(DecodeError)
                 }
                 let mut ka = ks
+                let mut shared: set.Set[u16] = set.new()
                 while ka < ke {
                     let grp = read_u16(body, mut ka, ke)?
                     let (xs, xe) = read_vec2(body, mut ka, ke)?
                     if xs == xe {
                         return Error(DecodeError)
+                    }
+                    if !set.insert(mut shared, grp) {
+                        return Error(IllegalParameter)
                     }
                     list.push(
                         mut key_shares,
@@ -899,7 +908,7 @@ pub fn decode_server_hello(body: Bytes) -> Result[ServerHello, HandshakeError] {
     if !has_v13 {
         return Error(ProtocolVersion)
     }
-    if !is_retry && option.is_none(key_share) {
+    if option.is_none(key_share) && option.is_none(retry_group) && option.is_none(cookie) {
         return Error(MissingExtension)
     }
     Ok(ServerHello(
@@ -1002,25 +1011,38 @@ fn read_alpn(b: Bytes, start: u64, end: u64) -> Result[Bytes, HandshakeError] {
 
 pub fn encode_server_hello(hello: ServerHello, mut out: Bytes) -> Result[(), HandshakeError] {
     let sid_len = list.len(hello.legacy_session_id_echo)
-    if list.len(hello.random) != 32 || sid_len > 32 {
+    if list.len(hello.random) != 32
+        || sid_len > 32
+        || hello.is_retry != is_hrr_random(hello.random) {
         return Error(IllegalParameter)
     }
     let mut exts_len = 6u64
     if let Some(ks) = hello.key_share {
+        if hello.is_retry || list.len(ks.exchange) == 0 {
+            return Error(IllegalParameter)
+        }
         exts_len += 8 + list.len(ks.exchange)
-    } else if hello.is_retry {
-        if option.is_some(hello.retry_group) {
-            exts_len += 6
-        }
+    } else if !hello.is_retry
+        || (option.is_none(hello.retry_group) && option.is_none(hello.cookie)) {
+        return Error(MissingExtension)
     }
-    if hello.is_retry {
-        if let Some(ck) = hello.cookie {
-            exts_len += 6 + list.len(ck)
+    if option.is_some(hello.retry_group) {
+        if !hello.is_retry {
+            return Error(IllegalParameter)
         }
+        exts_len += 6
+    }
+    if let Some(ck) = hello.cookie {
+        if !hello.is_retry || list.len(ck) == 0 {
+            return Error(IllegalParameter)
+        }
+        exts_len += 6 + list.len(ck)
+    }
+    if exts_len > 0xffff {
+        return Error(DecodeError)
     }
     let body_len = 40 + sid_len + exts_len
-    list.reserve(mut out, 4 + body_len)
-    encode_handshake_header(SERVER_HELLO, body_len, mut out)
+    begin_handshake(SERVER_HELLO, body_len, mut out)?
     push_u16(mut out, tls_record.TLS12_VERSION)
     list.append(mut out, hello.random)
     list.push(mut out, int.truncate(sid_len))
@@ -1034,21 +1056,15 @@ pub fn encode_server_hello(hello: ServerHello, mut out: Bytes) -> Result[(), Han
         push_u16(mut out, int.truncate(4 + list.len(ks.exchange)))
         push_u16(mut out, ks.group)
         push_vec16(mut out, ks.exchange)
-    } else if hello.is_retry {
-        if let Some(rg) = hello.retry_group {
-            push_u16(mut out, EXT_KEY_SHARE)
-            push_u16(mut out, 2)
-            push_u16(mut out, rg)
-        }
+    } else if let Some(rg) = hello.retry_group {
+        push_u16(mut out, EXT_KEY_SHARE)
+        push_u16(mut out, 2)
+        push_u16(mut out, rg)
     }
-    if hello.is_retry {
-        if let Some(ck) = hello.cookie {
-            let ck_len = list.len(ck)
-            push_u16(mut out, EXT_COOKIE)
-            push_u16(mut out, int.truncate(2 + ck_len))
-            push_u16(mut out, int.truncate(ck_len))
-            list.append(mut out, ck)
-        }
+    if let Some(ck) = hello.cookie {
+        push_u16(mut out, EXT_COOKIE)
+        push_u16(mut out, int.truncate(2 + list.len(ck)))
+        push_vec16(mut out, ck)
     }
     Ok(())
 }
@@ -1205,12 +1221,21 @@ pub fn decode_certificate_verify(body: Bytes) -> Result[CertificateVerify, Hands
     Ok(CertificateVerify(scheme, signature: clone(list.slice(body, ss, se))))
 }
 
-pub fn encode_certificate_verify(cv: CertificateVerify, mut out: Bytes) {
-    let body_len = 4 + list.len(cv.signature)
-    list.reserve(mut out, 4 + body_len)
-    encode_handshake_header(CERTIFICATE_VERIFY, body_len, mut out)
+pub fn encode_certificate_verify(
+    cv: CertificateVerify,
+    mut out: Bytes,
+) -> Result[(), HandshakeError] {
+    let n = list.len(cv.signature)
+    if n == 0 {
+        return Error(IllegalParameter)
+    }
+    if n > 0xffff {
+        return Error(DecodeError)
+    }
+    begin_handshake(CERTIFICATE_VERIFY, 4 + n, mut out)?
     push_u16(mut out, cv.scheme)
     push_vec16(mut out, cv.signature)
+    Ok(())
 }
 
 /// Build the RFC 8446 §4.4.3 CertificateVerify signed content.
@@ -1493,8 +1518,7 @@ pub fn encode_certificate(cert: CertificateMessage, mut out: Bytes) -> Result[()
         entries_len += 5 + n
     }
     let body_len = 4 + ctx_len + entries_len
-    list.reserve(mut out, 4 + body_len)
-    encode_handshake_header(CERTIFICATE, body_len, mut out)
+    begin_handshake(CERTIFICATE, body_len, mut out)?
     list.push(mut out, int.truncate(ctx_len))
     list.append(mut out, cert.context)
     push_u24(mut out, entries_len)
@@ -1517,9 +1541,11 @@ pub fn encode_certificate_request(
     }
     let sigs_len = 2 + 2 * sig_len
     let exts_len = 4 + sigs_len
+    if exts_len > 0xffff {
+        return Error(DecodeError)
+    }
     let body_len = 3 + ctx_len + exts_len
-    list.reserve(mut out, 4 + body_len)
-    encode_handshake_header(CERTIFICATE_REQUEST, body_len, mut out)
+    begin_handshake(CERTIFICATE_REQUEST, body_len, mut out)?
     list.push(mut out, int.truncate(ctx_len))
     list.append(mut out, req.context)
     push_u16(mut out, int.truncate(exts_len))

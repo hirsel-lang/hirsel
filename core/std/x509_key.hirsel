@@ -141,14 +141,7 @@ fn subject_dns_names(data: Bytes, mut out: List[String]) -> Result[(), ()] {
         let extension = field(data, mut at, all.end, 0x30)?
         let mut inner = extension.start
         let oid = field(data, mut inner, extension.end, 0x06)?
-        // X.690 sections 11.1 and 11.5: critical is absent when FALSE, its
-        // default, and TRUE is the single octet ff.
-        if inner < extension.end && data[inner] == 0x01 {
-            let critical = field(data, mut inner, extension.end, 0x01)?
-            if critical.end - critical.start != 1 || data[critical.start] != 0xff {
-                return Error(())
-            }
-        }
+        let _ = default_false(data, mut inner, extension.end)?
         let value = field(data, mut inner, extension.end, 0x04)?
         if inner != extension.end {
             return Error(())
@@ -405,21 +398,15 @@ fn tls_usage(value: Bytes, client: bool) -> Result[(), ()] {
     Ok(())
 }
 
-fn der_bool(data: Bytes, mut at: u64, end: u64) -> Result[bool, ()] noalloc {
+fn default_false(data: Bytes, mut at: u64, end: u64) -> Result[bool, ()] noalloc {
     if at >= end || data[at] != 0x01 {
         return Ok(false)
     }
     let flag = field(data, mut at, end, 0x01)?
-    if flag.end - flag.start != 1 {
+    if flag.end - flag.start != 1 || data[flag.start] != 0xff {
         return Error(())
     }
-    if data[flag.start] == 0xff {
-        return Ok(true)
-    }
-    if data[flag.start] == 0x00 {
-        return Ok(false)
-    }
-    Error(())
+    Ok(true)
 }
 
 fn der_u8(data: Bytes, mut at: u64, end: u64) -> Result[u64, ()] noalloc {
@@ -434,30 +421,21 @@ fn der_u8(data: Bytes, mut at: u64, end: u64) -> Result[u64, ()] noalloc {
     Error(())
 }
 
-fn constraints(value: Bytes, depth: u64, pinned: bool) -> Result[(), ()] {
+fn constraints(value: Bytes, depth: u64) -> Result[(), ()] noalloc {
     let mut at = 0u64
     let sequence = field(value, mut at, list.len(value), 0x30)?
     if at != list.len(value) {
         return Error(())
     }
     at = sequence.start
-    if depth > 0 {
-        let ca = field(value, mut at, sequence.end, 0x01)?
-        if body(value, ca) != b"\xff" {
+    let ca = default_false(value, mut at, sequence.end)?
+    if ca != (depth > 0) {
+        return Error(())
+    }
+    if ca && at < sequence.end {
+        let max_depth = der_u8(value, mut at, sequence.end)?
+        if depth - 1 > max_depth {
             return Error(())
-        }
-        if at < sequence.end {
-            let max_depth = der_u8(value, mut at, sequence.end)?
-            if depth - 1 > max_depth {
-                return Error(())
-            }
-        }
-    } else if !pinned {
-        if der_bool(value, mut at, sequence.end)? {
-            return Error(())
-        }
-        if at < sequence.end {
-            let _ = der_u8(value, mut at, sequence.end)?
         }
     }
     if at != sequence.end {
@@ -495,7 +473,7 @@ fn key_usage(value: Bytes) -> Result[u8, ()] noalloc {
     if at != list.len(value)
         || bits.end - bits.start < 2
         || value[bits.start] > 7
-        || (value[at - 1] & ((1u8 << value[bits.start]) - 1)) != 0 {
+        || int.trailing_zeros(value[at - 1]) != int.widen(value[bits.start]) {
         return Error(())
     }
     Ok(value[bits.start + 1])
@@ -525,18 +503,7 @@ fn usage(data: Bytes, cert: Fields, depth: u64, role: Role) -> Result[Extensions
         if !add_oid(data, mut seen, oid) {
             return Error(())
         }
-        let critical = if role == Pinned {
-            let present = inner < ext.end && data[inner] == 0x01
-            if present {
-                let flag = field(data, mut inner, ext.end, 0x01)?
-                if body(data, flag) != b"\xff" {
-                    return Error(())
-                }
-            }
-            present
-        } else {
-            der_bool(data, mut inner, ext.end)?
-        }
+        let critical = default_false(data, mut inner, ext.end)?
         let content = field(data, mut inner, ext.end, 0x04)?
         if inner != ext.end {
             return Error(())
@@ -558,7 +525,7 @@ fn usage(data: Bytes, cert: Fields, depth: u64, role: Role) -> Result[Extensions
             found.limits = Some(seq)
         } else if id == b"\x55\x1d\x13" {
             has_bc = true
-            constraints(value, depth, role == Pinned)?
+            constraints(value, depth)?
         } else if id == b"\x55\x1d\x0f" {
             let bits = key_usage(value)?
             let required = if depth == 0 {
@@ -594,15 +561,63 @@ fn usage(data: Bytes, cert: Fields, depth: u64, role: Role) -> Result[Extensions
     Ok(found)
 }
 
+fn signature_fields_valid(der: Bytes, cert: Fields) -> bool noalloc {
+    body(der, cert.signed_algorithm) == body(der, cert.algorithm)
+        && cert.signature.end - cert.signature.start >= 2
+        && der[cert.signature.start] == 0
+}
+
+pkg type SignatureHash: key = Md5 | Sha1 | Sha256 | Sha384 | Sha512
+
+pkg fn signature_hash(der: Bytes) -> Result[SignatureHash, ()] noalloc {
+    let cert = fields(der)?
+    if !signature_fields_valid(der, cert) {
+        return Error(())
+    }
+    let alg = body(der, cert.algorithm)
+    let mut at = 0u64
+    let oid = body(alg, field(alg, mut at, list.len(alg), 0x06)?)
+    if list.len(oid) == 9 && list.starts_with(oid, b"\x2a\x86\x48\x86\xf7\x0d\x01\x01") {
+        if oid[8] == 0x0a {
+            let params = pss_parameters(alg, at)?
+            return Ok(params.hash)
+        }
+        if at != list.len(alg) && list.slice(alg, at, list.len(alg)) != b"\x05\x00" {
+            return Error(())
+        }
+        return match oid[8] {
+            0x04 => Ok(Md5),
+            0x05 => Ok(Sha1),
+            0x0b => Ok(Sha256),
+            0x0c => Ok(Sha384),
+            0x0d => Ok(Sha512),
+            _ => Error(()),
+        }
+    }
+    if at != list.len(alg) {
+        return Error(())
+    }
+    if oid == b"\x2a\x86\x48\xce\x3d\x04\x01" {
+        return Ok(Sha1)
+    }
+    if list.len(oid) != 8 || !list.starts_with(oid, b"\x2a\x86\x48\xce\x3d\x04\x03") {
+        return Error(())
+    }
+    match oid[7] {
+        2 => Ok(Sha256),
+        3 => Ok(Sha384),
+        4 => Ok(Sha512),
+        _ => Error(()),
+    }
+}
+
 fn verify_signature_spki(
     der: Bytes,
     cert: Fields,
     issuer_spki: Bytes,
     allow_rsa: bool,
 ) -> bool noalloc {
-    if body(der, cert.signed_algorithm) != body(der, cert.algorithm)
-        || cert.signature.end - cert.signature.start < 2
-        || der[cert.signature.start] != 0 {
+    if !signature_fields_valid(der, cert) {
         return false
     }
     let algorithm = body(der, cert.algorithm)
@@ -717,7 +732,7 @@ pub fn verify_issuer(
         if now < start {
             return Error(NotYetValid)
         }
-        if now >= end {
+        if now > end {
             return Error(Expired)
         }
         expiry = order.min(expiry, end)
