@@ -6,9 +6,8 @@
 //   * internal_vals: List[Inline[i64, 31]] (248 B; touched only on internal hit/mutation)
 //   Splitting hot search keys from cold values halves the leaf search working set and
 //   keeps all internal routing nodes tightly packed inside L2 cache (~76 KiB at n = 100k).
-// - Branchless lower-bound search: 5-step parallel lea+cmp+cmov for non-root nodes
-//   (15 <= n <= 31) and unrolled branchless count for small roots (n < 15), with
-//   statically provable in-bounds indexing.
+// - Lower-bound search in five steps without data branches. Slots past the last key hold
+//   the largest key, so one search fits every node and never reads n.
 // - Iterative bottom-up insert/remove with compact stack path (Inline[u32, 10] + Inline[u8, 10]),
 //   in-place splits (16/15 split for sequential efficiency), predecessor leaf-tail swap,
 //   and balanced sibling redistribution.
@@ -17,6 +16,9 @@
 const MIN_KEYS: u64 = 15
 
 const MAX_KEYS: u64 = 31
+
+// Fills the slots after the last key. No target is above it.
+const NO_KEY: i64 = 0x7fffffffffffffff
 
 type KeyBlock {
     keys: Inline[i64, 31],
@@ -46,7 +48,7 @@ pub type BTree {
 }
 
 fn empty_key_block() -> KeyBlock {
-    KeyBlock(keys: [0; 31], n: 0)
+    KeyBlock(keys: [NO_KEY; 31], n: 0)
 }
 
 fn empty_val_block() -> ValBlock {
@@ -54,7 +56,7 @@ fn empty_val_block() -> ValBlock {
 }
 
 fn empty_internal() -> Internal {
-    Internal(kb: KeyBlock(keys: [0; 31], n: 0), children: [0; 32])
+    Internal(kb: empty_key_block(), children: [0; 32])
 }
 
 fn alloc_leaf_slot(mut t: BTree) -> u32 {
@@ -82,45 +84,54 @@ fn alloc_internal_slot(mut t: BTree) -> u32 {
 }
 
 fn free_leaf(mut t: BTree, idx: u32) {
+    let i: u64 = int.widen(idx)
+    trim(mut t.leaf_keys[i], 0)
     list.push(mut t.free_leaves, idx)
 }
 
 fn free_internal(mut t: BTree, idx: u32) {
+    let i: u64 = int.widen(idx)
+    trim(mut t.internals[i].kb, 0)
     list.push(mut t.free_internals, idx)
 }
 
-// Lower-bound search: first index i in 0..=count with keys[i] >= target (or count).
-fn search_keys(keys: Inline[i64, 31], count: u64, target: i64) -> u64 {
-    let n = count & 31
-    if n >= 15 {
-        let mut base: u64 = 0
-        if n > 15 {
-            let first = int.wrapping_sub(n, 16)
-            if keys[first] < target {
-                base = int.wrapping_add(first, 1)
-            }
-        }
-        if keys[int.wrapping_add(base, 7)] < target {
-            base = int.wrapping_add(base, 8)
-        }
-        if keys[int.wrapping_add(base, 3)] < target {
-            base = int.wrapping_add(base, 4)
-        }
-        if keys[int.wrapping_add(base, 1)] < target {
-            base = int.wrapping_add(base, 2)
-        }
-        if keys[base] < target {
-            base = int.wrapping_add(base, 1)
-        }
-        return base
+// Lower bound: how many keys are below target. Every slot past the last key holds
+// NO_KEY, so five steps over all 31 slots answer for any node without reading n.
+fn search_keys(keys: Inline[i64, 31], target: i64) -> u64 {
+    let mut base: u64 = 0
+    if keys[15] < target {
+        base = 16
     }
-    let mut pos: u64 = 0
-    for i in 0u64 .. n {
-        if keys[i] < target {
-            pos = int.wrapping_add(pos, 1)
-        }
+    if keys[base + 7] < target {
+        base = base + 8
     }
-    pos & 31
+    if keys[base + 3] < target {
+        base = base + 4
+    }
+    if keys[base + 1] < target {
+        base = base + 2
+    }
+    if keys[base] < target {
+        base = base + 1
+    }
+    base
+}
+
+// Ascending inserts always land after the last key, so that is tried first.
+fn insert_position(keys: Inline[i64, 31], n: u64, target: i64) -> u64 {
+    if n > 0 && keys[n - 1] < target {
+        n
+    } else {
+        search_keys(keys, target)
+    }
+}
+
+// Sets the key count of a node that shrank and clears the slots it gave up.
+fn trim(mut kb: KeyBlock, n: u64) {
+    for i in n .. MAX_KEYS {
+        kb.keys[i] = NO_KEY
+    }
+    kb.n = n
 }
 
 pub fn new() -> BTree {
@@ -154,7 +165,7 @@ pub fn get(t: BTree, key: i64) -> Option[i64] {
     while lvl > 1 {
         let idx: u64 = int.widen(cur)
         let n = t.internals[idx].kb.n & 31
-        let pos = search_keys(t.internals[idx].kb.keys, n, key)
+        let pos = search_keys(t.internals[idx].kb.keys, key)
         if pos < n && t.internals[idx].kb.keys[pos] == key {
             return Some(t.internal_vals[idx][pos])
         }
@@ -163,7 +174,7 @@ pub fn get(t: BTree, key: i64) -> Option[i64] {
     }
     let lidx: u64 = int.widen(cur)
     let ln = t.leaf_keys[lidx].n & 31
-    let lpos = search_keys(t.leaf_keys[lidx].keys, ln, key)
+    let lpos = search_keys(t.leaf_keys[lidx].keys, key)
     if lpos < ln && t.leaf_keys[lidx].keys[lpos] == key {
         Some(t.leaf_vals[lidx].vals[lpos])
     } else {
@@ -173,17 +184,9 @@ pub fn get(t: BTree, key: i64) -> Option[i64] {
 
 fn leaf_insert_nonfull(mut kb: KeyBlock, mut vb: ValBlock, pos: u64, key: i64, value: i64) {
     let n = kb.n & 31
-    let mut i = n
-    while i > pos {
-        let prev = int.wrapping_sub(i, 1)
-        kb.keys[i] = kb.keys[prev]
-        i = prev
-    }
-    let mut j = n
-    while j > pos {
-        let prev = int.wrapping_sub(j, 1)
-        vb.vals[j] = vb.vals[prev]
-        j = prev
+    if pos < n {
+        inline.copy_within(mut kb.keys, pos, pos + 1, n - pos)
+        inline.copy_within(mut vb.vals, pos, pos + 1, n - pos)
     }
     kb.keys[pos] = key
     vb.vals[pos] = value
@@ -222,7 +225,7 @@ fn split_leaf_in_place(mut t: BTree, lidx: u64, pos: u64, key: i64, value: i64) 
         }
         t.leaf_keys[lidx].keys[pos] = key
         t.leaf_vals[lidx].vals[pos] = value
-        t.leaf_keys[lidx].n = 16
+        trim(mut t.leaf_keys[lidx], 16)
         (med_k, med_v, right_id)
     } else if pos == 16 {
         for i in 0u64 .. 15u64 {
@@ -233,7 +236,7 @@ fn split_leaf_in_place(mut t: BTree, lidx: u64, pos: u64, key: i64, value: i64) 
             let v = t.leaf_vals[lidx].vals[int.wrapping_add(16, i)]
             t.leaf_vals[ridx].vals[i] = v
         }
-        t.leaf_keys[lidx].n = 16
+        trim(mut t.leaf_keys[lidx], 16)
         (key, value, right_id)
     } else {
         let med_k = t.leaf_keys[lidx].keys[16]
@@ -257,7 +260,7 @@ fn split_leaf_in_place(mut t: BTree, lidx: u64, pos: u64, key: i64, value: i64) 
             let v = t.leaf_vals[lidx].vals[int.wrapping_add(17, i)]
             t.leaf_vals[ridx].vals[int.wrapping_add(i, 1)] = v
         }
-        t.leaf_keys[lidx].n = 16
+        trim(mut t.leaf_keys[lidx], 16)
         (med_k, med_v, right_id)
     }
 }
@@ -335,7 +338,7 @@ fn split_internal_in_place(
         t.internals[lidx].kb.keys[pos] = key
         t.internal_vals[lidx][pos] = value
         t.internals[lidx].children[int.wrapping_add(pos, 1)] = right_child
-        t.internals[lidx].kb.n = 16
+        trim(mut t.internals[lidx].kb, 16)
         (med_k, med_v, right_id)
     } else if pos == 16 {
         for i in 0u64 .. 15u64 {
@@ -351,7 +354,7 @@ fn split_internal_in_place(
             let ch = t.internals[lidx].children[int.wrapping_add(17, i)]
             t.internals[ridx].children[int.wrapping_add(1, i)] = ch
         }
-        t.internals[lidx].kb.n = 16
+        trim(mut t.internals[lidx].kb, 16)
         (key, value, right_id)
     } else {
         let med_k = t.internals[lidx].kb.keys[16]
@@ -385,7 +388,7 @@ fn split_internal_in_place(
             let ch = t.internals[lidx].children[int.wrapping_add(18, i)]
             t.internals[ridx].children[int.wrapping_add(i, 2)] = ch
         }
-        t.internals[lidx].kb.n = 16
+        trim(mut t.internals[lidx].kb, 16)
         (med_k, med_v, right_id)
     }
 }
@@ -412,7 +415,7 @@ pub fn insert(mut t: BTree, key: i64, value: i64) -> bool {
     while lvl > 1 {
         let idx: u64 = int.widen(cur)
         let n = t.internals[idx].kb.n & 31
-        let pos = search_keys(t.internals[idx].kb.keys, n, key)
+        let pos = insert_position(t.internals[idx].kb.keys, n, key)
         if pos < n && t.internals[idx].kb.keys[pos] == key {
             t.internal_vals[idx][pos] = value
             return false
@@ -426,7 +429,7 @@ pub fn insert(mut t: BTree, key: i64, value: i64) -> bool {
 
     let lidx: u64 = int.widen(cur)
     let ln = t.leaf_keys[lidx].n & 31
-    let lpos = search_keys(t.leaf_keys[lidx].keys, ln, key)
+    let lpos = insert_position(t.leaf_keys[lidx].keys, ln, key)
     if lpos < ln && t.leaf_keys[lidx].keys[lpos] == key {
         t.leaf_vals[lidx].vals[lpos] = value
         return false
@@ -480,12 +483,11 @@ pub fn insert(mut t: BTree, key: i64, value: i64) -> bool {
 fn leaf_remove_at(mut kb: KeyBlock, mut vb: ValBlock, pos: u64) {
     let n = kb.n & 31
     let last = int.wrapping_sub(n, 1)
-    for i in pos .. last {
-        kb.keys[i] = kb.keys[int.wrapping_add(i, 1)]
+    if pos < last {
+        inline.copy_within(mut kb.keys, pos + 1, pos, last - pos)
+        inline.copy_within(mut vb.vals, pos + 1, pos, last - pos)
     }
-    for i in pos .. last {
-        vb.vals[i] = vb.vals[int.wrapping_add(i, 1)]
-    }
+    kb.keys[last] = NO_KEY
     kb.n = last
 }
 
@@ -501,6 +503,7 @@ fn internal_remove_at(mut node: Internal, mut ivals: Inline[i64, 31], kpos: u64,
     for i in cpos .. n {
         node.children[i] = node.children[int.wrapping_add(i, 1)]
     }
+    node.kb.keys[last] = NO_KEY
     node.kb.n = last
 }
 
@@ -545,7 +548,7 @@ fn fix_leaf_underflow(mut t: BTree, parent_id: u32, cpos: u64) -> bool {
             }
             t.internals[pidx].kb.keys[sep] = t.leaf_keys[lidx].keys[new_llen]
             t.internal_vals[pidx][sep] = t.leaf_vals[lidx].vals[new_llen]
-            t.leaf_keys[lidx].n = new_llen
+            trim(mut t.leaf_keys[lidx], new_llen)
             t.leaf_keys[cidx].n = int.wrapping_add(14, take_n)
             return false
         }
@@ -580,7 +583,7 @@ fn fix_leaf_underflow(mut t: BTree, parent_id: u32, cpos: u64) -> bool {
                 t.leaf_vals[ridx].vals[j] = v
             }
             t.leaf_keys[cidx].n = int.wrapping_add(14, take_n)
-            t.leaf_keys[ridx].n = new_rlen
+            trim(mut t.leaf_keys[ridx], new_rlen)
             return false
         }
     }
@@ -672,7 +675,7 @@ fn fix_internal_underflow(mut t: BTree, parent_id: u32, cpos: u64) -> bool {
             let lv = t.internal_vals[lidx][new_llen]
             t.internals[pidx].kb.keys[sep] = lk
             t.internal_vals[pidx][sep] = lv
-            t.internals[lidx].kb.n = new_llen
+            trim(mut t.internals[lidx].kb, new_llen)
             t.internals[cidx].kb.n = int.wrapping_add(14, take_n)
             return false
         }
@@ -717,7 +720,7 @@ fn fix_internal_underflow(mut t: BTree, parent_id: u32, cpos: u64) -> bool {
                 ] = t.internals[ridx].children[int.wrapping_add(j, take_n)]
             }
             t.internals[cidx].kb.n = int.wrapping_add(14, take_n)
-            t.internals[ridx].kb.n = new_rlen
+            trim(mut t.internals[ridx].kb, new_rlen)
             return false
         }
     }
@@ -812,7 +815,7 @@ pub fn remove(mut t: BTree, key: i64) -> bool {
     while lvl > 1 {
         let idx: u64 = int.widen(cur)
         let n = t.internals[idx].kb.n & 31
-        let pos = search_keys(t.internals[idx].kb.keys, n, key)
+        let pos = search_keys(t.internals[idx].kb.keys, key)
         if pos < n && t.internals[idx].kb.keys[pos] == key {
             path_nodes[depth] = cur
             path_pos[depth] = int.truncate(pos)
@@ -831,6 +834,7 @@ pub fn remove(mut t: BTree, key: i64) -> bool {
             let last = int.wrapping_sub(t.leaf_keys[plidx].n & 31, 1)
             t.internals[idx].kb.keys[pos] = t.leaf_keys[plidx].keys[last]
             t.internal_vals[idx][pos] = t.leaf_vals[plidx].vals[last]
+            t.leaf_keys[plidx].keys[last] = NO_KEY
             t.leaf_keys[plidx].n = last
             t.cnt = int.wrapping_sub(t.cnt, 1)
             if last < MIN_KEYS {
@@ -847,7 +851,7 @@ pub fn remove(mut t: BTree, key: i64) -> bool {
 
     let lidx: u64 = int.widen(cur)
     let ln = t.leaf_keys[lidx].n & 31
-    let lpos = search_keys(t.leaf_keys[lidx].keys, ln, key)
+    let lpos = search_keys(t.leaf_keys[lidx].keys, key)
     if lpos >= ln || t.leaf_keys[lidx].keys[lpos] != key {
         return false
     }
@@ -967,7 +971,7 @@ fn emit_leaf_lohi(
         return (written, true)
     }
     let n = lkeys[lidx].n & 31
-    let start = search_keys(lkeys[lidx].keys, n, lo)
+    let start = search_keys(lkeys[lidx].keys, lo)
     let avail = lim - written
     let rem = n - start
     let max_i = if rem < avail {
@@ -1159,7 +1163,7 @@ fn range_subtree_lohi(
     }
     let idx: u64 = int.widen(node_id)
     let n = t.internals[idx].kb.n & 31
-    let start = search_keys(t.internals[idx].kb.keys, n, lo)
+    let start = search_keys(t.internals[idx].kb.keys, lo)
     let mut w = written
     let child_lvl = int.wrapping_sub(lvl, 1)
 
