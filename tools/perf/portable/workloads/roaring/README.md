@@ -2,7 +2,7 @@
 
 Run `bash hirsel-perf/run --rows roaring` in the unpacked x86-64 Linux bundle.
 GCC, GNU Make and coreutils are required. The driver uses
-[collections](https://github.com/hirsel-lang/collections/tree/3e1c85d7814f7c1f79d91cf1c7e6816832912dde)
+[collections](https://github.com/hirsel-lang/collections/tree/ad5303d59328e15980f552ef7f85b761f3d97926)
 from the bundled `hirsel/collections.hpkg`. Setup pins the archive by root in
 the isolated driver before the frozen build. The shared performance workspace
 keeps its existing collections dependency. To refresh the archive, run
