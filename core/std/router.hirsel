@@ -887,44 +887,73 @@ fn decoded_path(raw: Bytes) -> Result[Path, TargetError] in raw {
     Ok(Path(data: Decoded(take values), ends: [0; 16], count))
 }
 
-fn escaped_path(raw: Bytes) -> Result[Path, TargetError] in raw {
+fn escaped_byte(raw: Bytes, at: u64, end: u64) -> Option[u8] noalloc {
+    if end - at < 3 {
+        return None
+    }
+    let hi = route_hex_digit(raw[at + 1])
+    let lo = route_hex_digit(raw[at + 2])
+    if (hi | lo) > 15 {
+        return None
+    }
+    Some((hi << 4) | lo)
+}
+
+// Everything before the first percent sign has already been scanned.
+// Compact the rest in one buffer. Only raw slashes end a segment.
+fn escaped_path(
+    raw: Bytes,
+    first: u64,
+    from: u64,
+    done: u64,
+    prev: Inline[u8, 16],
+) -> Result[Path, TargetError] in raw {
     let n = list.len(raw)
+    let Some(byte) = escaped_byte(raw, first, n) else {
+        return Error(BadTarget)
+    }
     let mut bytes_out: Bytes = list.new()
     if let Error(c) = list.try_reserve(mut bytes_out, n) {
         return Error(TargetCapacity(c.requested, c.available))
     }
-    let mut ends: Inline[u8, 16] = [0; 16]
-    let mut count = 0u64
-    let mut at = 0u64
-    loop {
-        if count == 16 {
-            return decoded_path(raw)
-        }
-        let start = list.len(bytes_out) + 1
-        list.push(mut bytes_out, b'/')
-        at += 1
-        while at < n && raw[at] != b'/' {
-            if raw[at] == b'%' {
-                let Ok((byte, next)) = uri.decode_next(raw, at, n) else {
+    list.append(mut bytes_out, raw)
+    bytes_out[first] = byte
+    let mut written = first + 1
+    let mut ends = prev
+    let mut count = done
+    let mut start = from
+    let mut at = first + 3
+    while at < n {
+        let c = raw[at]
+        if c == b'%' {
+            let Some(v) = escaped_byte(raw, at, n) else {
+                return Error(BadTarget)
+            }
+            bytes_out[written] = v
+            at += 3
+        } else {
+            if c == b'/' {
+                if written == start || dot_segment(bytes_out, start, written) {
                     return Error(BadTarget)
                 }
-                list.push(mut bytes_out, byte)
-                at = next
-            } else {
-                list.push(mut bytes_out, raw[at])
-                at += 1
+                if count == 15 {
+                    return decoded_path(raw)
+                }
+                ends[count] = int.narrow(written)
+                count += 1
+                start = written + 1
             }
+            bytes_out[written] = c
+            at += 1
         }
-        let end = list.len(bytes_out)
-        if end == start && at < n || dot_segment(bytes_out, start, end) {
-            return Error(BadTarget)
-        }
-        ends[count] = int.narrow(end)
-        count += 1
-        if at == n {
-            break
-        }
+        written += 1
     }
+    if dot_segment(bytes_out, start, written) {
+        return Error(BadTarget)
+    }
+    ends[count] = int.narrow(written)
+    count += 1
+    list.truncate(mut bytes_out, written)
     let Ok(take text) = string.from_utf8(take bytes_out) else {
         return Error(BadTarget)
     }
@@ -933,38 +962,33 @@ fn escaped_path(raw: Bytes) -> Result[Path, TargetError] in raw {
 
 // At most 64 bytes. The two overlapping loads cover the path exactly.
 // A percent sign requires decoding even if the lookup will miss.
-fn separators(raw: Bytes) -> Option[u64] noalloc {
+fn separators(raw: Bytes) -> u64 noalloc {
     let n = list.len(raw)
     if n >= 32 {
         let a: Simd[u8, 32] = list.lanes(raw, 0)
         let b: Simd[u8, 32] = list.lanes(raw, n - 32)
         let percent: Simd[u8, 32] = simd.splat(b'%')
-        if simd.bitmask(simd.eq(a, percent) | simd.eq(b, percent)) != 0 {
-            return None
-        }
         let slash: Simd[u8, 32] = simd.splat(b'/')
-        return Some(simd.bitmask(simd.eq(a, slash)) | (simd.bitmask(simd.eq(b, slash)) << (n - 32)))
+        let lo = simd.bitmask(simd.eq(a, percent) | simd.eq(a, slash))
+        let hi = simd.bitmask(simd.eq(b, percent) | simd.eq(b, slash))
+        return lo | (hi << (n - 32))
     }
     if n >= 16 {
         let a: Simd[u8, 16] = list.lanes(raw, 0)
         let b: Simd[u8, 16] = list.lanes(raw, n - 16)
         let percent: Simd[u8, 16] = simd.splat(b'%')
-        if simd.bitmask(simd.eq(a, percent) | simd.eq(b, percent)) != 0 {
-            return None
-        }
         let slash: Simd[u8, 16] = simd.splat(b'/')
-        return Some(simd.bitmask(simd.eq(a, slash)) | (simd.bitmask(simd.eq(b, slash)) << (n - 16)))
+        let lo = simd.bitmask(simd.eq(a, percent) | simd.eq(a, slash))
+        let hi = simd.bitmask(simd.eq(b, percent) | simd.eq(b, slash))
+        return lo | (hi << (n - 16))
     }
     let mut mask = 0u64
     for i in 0u64 .. n {
-        if raw[i] == b'%' {
-            return None
-        }
-        if raw[i] == b'/' {
+        if raw[i] == b'/' || raw[i] == b'%' {
             mask |= 1u64 << i
         }
     }
-    Some(mask)
+    mask
 }
 
 fn request_path(raw: Bytes) -> Result[Path, TargetError] in raw {
@@ -972,39 +996,52 @@ fn request_path(raw: Bytes) -> Result[Path, TargetError] in raw {
     if n > 0 && raw[0] != b'/' {
         return Error(BadTarget)
     }
-    if n > 64 {
-        if n <= 255 && list.find_byte(raw, 0, n, b'%') != None {
-            return escaped_path(raw)
-        }
+    // Each recorded end is a byte offset. Scan one mask at a time.
+    if n > 255 {
         return decoded_path(raw)
     }
     let mut ends: Inline[u8, 16] = [0; 16]
     let mut count = 0u64
     if n > 1 {
-        let Some(slashes) = separators(raw) else {
-            return escaped_path(raw)
+        let mut start = 1u64
+        let mut base = 0u64
+        loop {
+            let stop = order.min(n, base + 64)
+            let breaks = separators(list.slice(raw, base, stop))
+            let mut left = if base == 0 {
+                breaks ^ 1u64
+            } else {
+                breaks
+            }
+            while left != 0 {
+                if count == 16 {
+                    return decoded_path(raw)
+                }
+                let end = base + int.widen::[u32, u64](int.trailing_zeros(left))
+                if raw[end] == b'%' {
+                    return escaped_path(raw, end, start, count, ends)
+                }
+                if end == start || dot_segment(raw, start, end) {
+                    return Error(BadTarget)
+                }
+                ends[count] = int.narrow(end)
+                count += 1
+                start = end + 1
+                left &= left - 1
+            }
+            if stop == n {
+                break
+            }
+            base = stop
         }
-        if slashes & (slashes >> 1) != 0 {
+        if count == 16 {
+            return decoded_path(raw)
+        }
+        if dot_segment(raw, start, n) {
             return Error(BadTarget)
         }
-        let mut left = slashes
-        while left != 0 {
-            if count == 16 {
-                return decoded_path(raw)
-            }
-            let start: u64 = int.widen::[u32, u64](int.trailing_zeros(left)) + 1
-            left &= left - 1
-            let end: u64 = if left == 0 {
-                n
-            } else {
-                int.widen(int.trailing_zeros(left))
-            }
-            if dot_segment(raw, start, end) {
-                return Error(BadTarget)
-            }
-            ends[count] = int.narrow(end)
-            count += 1
-        }
+        ends[count] = int.narrow(n)
+        count += 1
     }
     let Some(text) = string.view_utf8(raw) else {
         return Error(BadTarget)
@@ -1328,15 +1365,10 @@ fn segment(take room: Bytes, b: Bytes) -> Result[String, TargetError] {
             at = next
             continue
         }
-        if end - at < 3 {
+        let Some(byte) = escaped_byte(b, at, end) else {
             return Error(BadTarget)
         }
-        let hi = route_hex_digit(b[at + 1])
-        let lo = route_hex_digit(b[at + 2])
-        if (hi | lo) > 15 {
-            return Error(BadTarget)
-        }
-        list.push(mut decoded, (hi << 4) | lo)
+        list.push(mut decoded, byte)
         at += 3
     }
     if decoded == string.as_bytes(".") || decoded == string.as_bytes("..") {
