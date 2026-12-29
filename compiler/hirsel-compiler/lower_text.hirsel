@@ -1538,8 +1538,11 @@ fn same_literal_word(
     compare(mut l, ir.Eq, types.U64, word, want)
 }
 
-fn same_short_literal(mut l: Lower, h: ir.ValueId, data: Bytes) -> ir.ValueId {
+fn same_short_literal_ptr(mut l: Lower, ptr: ir.ValueId, data: Bytes) -> ir.ValueId {
     let n = list.len(data)
+    if n == 0 {
+        return constant(mut l, 1)
+    }
     let width = if n >= 8 {
         8u64
     } else if n >= 4 {
@@ -1549,7 +1552,6 @@ fn same_short_literal(mut l: Lower, h: ir.ValueId, data: Bytes) -> ir.ValueId {
     } else {
         1u64
     }
-    let ptr = read_word(mut l, h, 0)
     let mut same = same_literal_word(mut l, ptr, data, 0, width)
     let mut end = width
     while end < n {
@@ -1558,6 +1560,11 @@ fn same_short_literal(mut l: Lower, h: ir.ValueId, data: Bytes) -> ir.ValueId {
         same = wrap(mut l, ir.BitAnd, same, word)
     }
     same
+}
+
+fn same_short_literal(mut l: Lower, h: ir.ValueId, data: Bytes) -> ir.ValueId {
+    let ptr = read_word(mut l, h, 0)
+    same_short_literal_ptr(mut l, ptr, data)
 }
 
 fn same_octets(
@@ -1685,16 +1692,20 @@ fn same_contents(
         let size = element_size(m, c, el)
         let count = read_word(mut l, a[0], 1)
         let other = read_word(mut l, b[0], 1)
-        let s = slots_for(mut l, 1)
-        let start = slot_address(mut l, s)
-        emit(mut l, ir.Store(address: start, value: zero))
-        let head = block(mut l, 0)
+        let start = block(mut l, 0)
         let lens = compare(mut l, ir.Eq, types.U64, count, other)
-        branch(mut l, lens, head, differ)
+        branch(mut l, lens, start, differ)
+        l.cur = Some(start)
+        let left = read_word(mut l, a[0], 0)
+        let right = read_word(mut l, b[0], 0)
+        let head = block(mut l, 3)
+        jump(mut l, head, [left, right, count])
         l.cur = Some(head)
-        let ha = slot_address(mut l, s)
-        let i = load(mut l, ha)
-        let more = compare(mut l, ir.Lt, types.U64, i, count)
+        let params = params_of(l, head)
+        let pa = params[0]
+        let pb = params[1]
+        let rem = params[2]
+        let more = compare(mut l, ir.Ne, types.U64, rem, zero)
         let body = block(mut l, 0)
         let done = block(mut l, 0)
         branch(mut l, more, body, done)
@@ -1702,22 +1713,18 @@ fn same_contents(
         let all = constant(mut l, 1)
         jump1(mut l, join, all)
         l.cur = Some(body)
-        let sz = constant(mut l, size)
-        let pa = one(runtime3(mut l, "list_at", a[0], i, sz, 1, true))
-        let pb = one(runtime3(mut l, "list_at", b[0], i, sz, 1, true))
         let x = element(m, c, mut l, el, pa)
         let y = element(m, c, mut l, el, pb)
         let r = same_value(m, c, mut l, el, x, y)?
         let step = block(mut l, 0)
         branch(mut l, r, step, differ)
         l.cur = Some(step)
+        let stride = constant(mut l, size)
+        let next_a = wrap(mut l, ir.Add, pa, stride)
+        let next_b = wrap(mut l, ir.Add, pb, stride)
         let unit = constant(mut l, 1)
-        let ia = slot_address(mut l, s)
-        let again = load(mut l, ia)
-        let next = binary_op(mut l, ir.Add, types.U64, again, unit)
-        let na = slot_address(mut l, s)
-        emit(mut l, ir.Store(address: na, value: next))
-        jump0(mut l, head)
+        let next_rem = wrap(mut l, ir.Sub, rem, unit)
+        jump(mut l, head, [next_a, next_b, next_rem])
     }
     l.cur = Some(differ)
     jump1(mut l, join, zero)
@@ -1735,15 +1742,30 @@ fn same_fields(
     b: List[ir.ValueId],
     from: u64,
 ) -> Option[ir.ValueId] {
-    let mut all = constant(mut l, 1)
-    let mut at = from
-    for f in 0u64 .. list.len(fs) {
-        let n = words(m, c, fs[f])
-        let r = same_value(m, c, mut l, fs[f], slice(a, at, n), slice(b, at, n))?
-        all = binary_op(mut l, ir.BitAnd, types.I64, all, r)
-        at += n
+    if list.is_empty(fs) {
+        return Some(constant(mut l, 1))
     }
-    Some(all)
+    let mut at = from
+    let mut n = words(m, c, fs[0])
+    let mut same = same_value(m, c, mut l, fs[0], slice(a, at, n), slice(b, at, n))?
+    if list.len(fs) == 1 {
+        return Some(same)
+    }
+    let join = block(mut l, 1)
+    let zero = constant(mut l, 0)
+    for f in 1u64 .. list.len(fs) {
+        let next = block(mut l, 0)
+        let yes = edge(mut l, next, ir.empty_list())
+        let no = edge(mut l, join, [zero])
+        close(mut l, ir.Branch(condition: same, yes: yes, no: no))
+        l.cur = Some(next)
+        at += n
+        n = words(m, c, fs[f])
+        same = same_value(m, c, mut l, fs[f], slice(a, at, n), slice(b, at, n))?
+    }
+    jump1(mut l, join, same)
+    l.cur = Some(join)
+    Some(params_of(l, join)[0])
 }
 
 fn inline_base(mut l: Lower, xs: List[ir.ValueId]) -> ir.ValueId {
@@ -3211,25 +3233,59 @@ fn rsplit_parts(
     params_of(l, done)
 }
 
-fn starts_with_at(mut l: Lower, ptr: ir.ValueId, at: ir.ValueId, prefix: ir.ValueId) -> ir.ValueId {
+fn prefix_window(
+    mut l: Lower,
+    ptr: ir.ValueId,
+    at: ir.ValueId,
+    len: ir.ValueId,
+) -> (u32, ir.ValueId) {
     let n = read_word(mut l, ptr, 1)
-    let len = read_word(mut l, prefix, 1)
     let valid = compare(mut l, ir.Le, types.U64, at, n)
     let room = wrap(mut l, ir.Sub, n, at)
     let enough = compare(mut l, ir.Le, types.U64, len, room)
     let fits = wrap(mut l, ir.BitAnd, valid, enough)
     let head = block(mut l, 0)
-    let miss = block(mut l, 0)
     let done = block(mut l, 1)
-    branch(mut l, fits, head, miss)
-    l.cur = Some(miss)
     let zero = constant(mut l, 0)
-    jump1(mut l, done, zero)
+    let yes = edge(mut l, head, ir.empty_list())
+    let no = edge(mut l, done, [zero])
+    close(mut l, ir.Branch(condition: fits, yes: yes, no: no))
     l.cur = Some(head)
     let data = read_word(mut l, ptr, 0)
-    let first = wrap(mut l, ir.Add, data, at)
+    (done, wrap(mut l, ir.Add, data, at))
+}
+
+fn starts_with_at(mut l: Lower, ptr: ir.ValueId, at: ir.ValueId, prefix: ir.ValueId) -> ir.ValueId {
+    let len = read_word(mut l, prefix, 1)
+    let (done, first) = prefix_window(mut l, ptr, at, len)
     let header = local_slice(mut l, first, len)
     let same = same_list(mut l, header, prefix, 1)
+    jump1(mut l, done, same)
+    l.cur = Some(done)
+    one(params_of(l, done))
+}
+
+fn starts_with_literal_at(
+    c: check.Checked,
+    mut l: Lower,
+    ptr: ir.ValueId,
+    at: ir.ValueId,
+    prefix: ir.ValueId,
+) -> ir.ValueId {
+    let Some((literal, _)) = byte_literal(c, l, prefix, prefix) else {
+        return starts_with_at(mut l, ptr, at, prefix)
+    }
+    let data = view check.pooled(c, literal)
+    if list.len(data) > 16 {
+        return starts_with_at(mut l, ptr, at, prefix)
+    }
+    if list.is_empty(data) {
+        let n = read_word(mut l, ptr, 1)
+        return compare(mut l, ir.Le, types.U64, at, n)
+    }
+    let len = constant(mut l, list.len(data))
+    let (done, first) = prefix_window(mut l, ptr, at, len)
+    let same = same_short_literal_ptr(mut l, first, data)
     jump1(mut l, done, same)
     l.cur = Some(done)
     one(params_of(l, done))
