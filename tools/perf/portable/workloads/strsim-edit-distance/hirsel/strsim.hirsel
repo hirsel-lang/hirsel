@@ -1,0 +1,1986 @@
+//! Zero-authority Unicode string similarity, edit distance, and typo-suggestion library.
+//!
+//! All metrics operate over Unicode scalar values (`char`), never raw UTF-8 bytes,
+//! matching `rapidfuzz/strsim-rs` semantics.
+
+/// Error returned by string similarity metrics on invalid arguments.
+pub type Error: key = DifferentLengthArgs(left: u64, right: u64)
+
+/// A ranked typo-suggestion match returned by `suggest` and `best_match`.
+pub type Suggestion: key {
+    candidate: String,
+    distance: u64,
+}
+
+fn min2(a: u64, b: u64) -> u64 noalloc {
+    if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+fn max2(a: u64, b: u64) -> u64 noalloc {
+    if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+fn min3(a: u64, b: u64, c: u64) -> u64 noalloc {
+    min2(a, min2(b, c))
+}
+
+fn min2_u8(a: u8, b: u8) -> u8 noalloc {
+    if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+fn min3_u8(a: u8, b: u8, c: u8) -> u8 noalloc {
+    min2_u8(a, min2_u8(b, c))
+}
+
+fn collect_chars(s: String) -> List[char] {
+    let mut out: List[char] = list.with_capacity(string.scalar_count(s))
+    let mut at: u64 = 0
+    while let Some((c, next)) = string.next_scalar(s, at) {
+        list.push(mut out, c)
+        at = next
+    }
+    out
+}
+
+fn continues_scalar(data: Bytes, at: u64) -> bool noalloc {
+    at < list.len(data) && data[at] & 0xc0 == 0x80
+}
+
+fn differing_range_simd_prefix(left: Bytes, right: Bytes, shorter: u64) -> u64 noalloc {
+    let mut start: u64 = 0
+    while shorter - start >= 16 {
+        let a: Simd[u8, 16] = list.lanes(left, start)
+        let b: Simd[u8, 16] = list.lanes(right, start)
+        let mask = simd.bitmask(simd.eq(a, b))
+        if mask != 0xffff {
+            return int.wrapping_add(start, int.widen(int.trailing_zeros(~mask)))
+        }
+        start = int.wrapping_add(start, 16)
+    }
+    start
+}
+
+fn differing_range_simd_suffix(
+    left: Bytes,
+    right: Bytes,
+    start: u64,
+    end_a_in: u64,
+    end_b_in: u64,
+) -> (u64, u64) noalloc {
+    let mut end_a = end_a_in
+    let mut end_b = end_b_in
+    while end_a - start >= 16 && end_b - start >= 16 {
+        let a: Simd[u8, 16] = list.lanes(left, end_a - 16)
+        let b: Simd[u8, 16] = list.lanes(right, end_b - 16)
+        let mask = simd.bitmask(simd.eq(a, b))
+        if mask != 0xffff {
+            let diff = (~mask) & 0xffff
+            let matched: u64 = int.widen(int.leading_zeros(diff)) - 48
+            return (end_a - matched, end_b - matched)
+        }
+        end_a -= 16
+        end_b -= 16
+    }
+    (end_a, end_b)
+}
+
+/// The byte ranges (start, end in `a`, end in `b`) left after removing the scalars both
+/// strings start with and then the scalars both remainders end with.
+///
+/// Every edit distance here is unchanged by this: an optimal alignment can always match
+/// a shared first or last scalar with itself.
+fn differing_range(a: String, b: String) -> (u64, u64, u64) noalloc {
+    let left = string.as_bytes(a)
+    let right = string.as_bytes(b)
+    let mut end_a = list.len(left)
+    let mut end_b = list.len(right)
+    let shorter = min2(end_a, end_b)
+    let mut start: u64 = 0
+    if shorter >= 16 && left[0] == right[0] {
+        start = differing_range_simd_prefix(left, right, shorter)
+    }
+    if shorter - start >= 8 {
+        let lw: u64 = list.word_le(left, start)
+        let rw: u64 = list.word_le(right, start)
+        let diff = lw ^ rw
+        if diff == 0 {
+            start += 8
+        } else {
+            start += int.widen(int.trailing_zeros(diff)) >> 3
+        }
+    }
+    while start < shorter && left[start] == right[start] {
+        start += 1
+    }
+    while start > 0 && (continues_scalar(left, start) || continues_scalar(right, start)) {
+        start -= 1
+    }
+    if end_a - start >= 16 && end_b - start >= 16 && left[end_a - 1] == right[end_b - 1] {
+        let (na, nb) = differing_range_simd_suffix(left, right, start, end_a, end_b)
+        end_a = na
+        end_b = nb
+    }
+    if end_a - start >= 8 && end_b - start >= 8 {
+        let lw: u64 = list.word_le(left, end_a - 8)
+        let rw: u64 = list.word_le(right, end_b - 8)
+        let diff = lw ^ rw
+        if diff == 0 {
+            end_a -= 8
+            end_b -= 8
+        } else {
+            let matched: u64 = int.widen(int.leading_zeros(diff)) >> 3
+            end_a -= matched
+            end_b -= matched
+        }
+    }
+    while end_a > start && end_b > start && left[end_a - 1] == right[end_b - 1] {
+        end_a -= 1
+        end_b -= 1
+    }
+    while continues_scalar(left, end_a) || continues_scalar(right, end_b) {
+        end_a += 1
+        end_b += 1
+    }
+    (start, end_a, end_b)
+}
+
+fn single_scalar_distance(long: String, long_len: u64, ch: char) -> u64 noalloc {
+    if long_len <= 1 {
+        return long_len
+    }
+    let code = char.to_u32(ch)
+    if code < 128 {
+        let b = string.as_bytes(long)
+        let target: u8 = int.narrow(code)
+        if option.is_some(list.find_byte(b, 0, list.len(b), target)) {
+            return long_len - 1
+        }
+        return long_len
+    }
+    let mut at: u64 = 0
+    while let Some((c, next)) = string.next_scalar(long, at) {
+        if c == ch {
+            return long_len - 1
+        }
+        at = next
+    }
+    long_len
+}
+
+fn levenshtein_ascii_tiny(long: Bytes, short: Bytes) -> u64 noalloc {
+    let long_len = list.len(long)
+    let short_len = list.len(short)
+    let mut row: Inline[u64, 16] = [0; 16]
+    for j in 0u64 .. short_len {
+        row[j] = j + 1
+    }
+    for i in 0u64 .. long_len {
+        let a_ch = long[i]
+        let mut prev_diag = i
+        let mut left = i + 1
+        for j in 0u64 .. short_len {
+            let up = row[j]
+            let sub = if a_ch == short[j] {
+                prev_diag
+            } else {
+                prev_diag + 1
+            }
+            let d = min3(up + 1, left + 1, sub)
+            prev_diag = up
+            row[j] = d
+            left = d
+        }
+    }
+    row[short_len - 1]
+}
+
+fn levenshtein_ascii_myers64(long: Bytes, short: Bytes) -> u64 noalloc {
+    let short_len = list.len(short)
+    let long_len = list.len(long)
+    let mut peq: Inline[u64, 128] = [0; 128]
+    for j in 0u64 .. short_len {
+        let idx: u64 = int.widen(short[j])
+        peq[idx] = peq[idx] | (1u64 << j)
+    }
+    let mut pv: u64 = 0xffffffffffffffff
+    let mut mv: u64 = 0
+    let mut score = short_len
+    let high_bit = 1u64 << (short_len - 1)
+    for i in 0u64 .. long_len {
+        let eq = peq[int.widen(long[i])]
+        let xv = eq | mv
+        let xh = (int.wrapping_add(eq & pv, pv) ^ pv) | eq
+        let mut ph = mv | ~(xh | pv)
+        let mut mh = pv & xh
+        if (ph & high_bit) != 0 {
+            score += 1
+        } else if (mh & high_bit) != 0 {
+            score -= 1
+        }
+        ph = (ph << 1) | 1
+        mh = mh << 1
+        pv = mh | ~(xv | ph)
+        mv = ph & xv
+    }
+    score
+}
+
+fn levenshtein_ascii_myers_multi(long: Bytes, short: Bytes) -> u64 {
+    let short_len = list.len(short)
+    let long_len = list.len(long)
+    let blocks = (short_len + 63) / 64
+    let mut peq: List[u64] = list.with_capacity(blocks * 128)
+    list.fill(mut peq, blocks * 128, 0u64)
+    for j in 0u64 .. short_len {
+        let b = j >> 6
+        let bit = j & 63
+        let idx = (b << 7) + int.widen(short[j])
+        peq[idx] = peq[idx] | (1u64 << bit)
+    }
+    let mut pvs: List[u64] = list.with_capacity(blocks)
+    list.fill(mut pvs, blocks, 0xffffffffffffffffu64)
+    let mut mvs: List[u64] = list.with_capacity(blocks)
+    list.fill(mut mvs, blocks, 0u64)
+    let mut score = short_len
+    let last_block = blocks - 1
+    let high_bit = 1u64 << ((short_len - 1) & 63)
+    for i in 0u64 .. long_len {
+        let ch: u64 = int.widen(long[i])
+        let mut ph_in: u64 = 1
+        let mut mh_in: u64 = 0
+        for b in 0u64 .. blocks {
+            let pv = pvs[b]
+            let mv = mvs[b]
+            let eq = peq[(b << 7) + ch]
+            let xv = eq | mv
+            let a = eq | mh_in
+            let xh = (int.wrapping_add(a & pv, pv) ^ pv) | a
+            let ph = mv | ~(xh | pv)
+            let mh = pv & xh
+            if b == last_block {
+                if (ph & high_bit) != 0 {
+                    score += 1
+                } else if (mh & high_bit) != 0 {
+                    score -= 1
+                }
+            }
+            let next_ph = ph >> 63
+            let next_mh = mh >> 63
+            let ph_s = (ph << 1) | ph_in
+            let mh_s = (mh << 1) | mh_in
+            pvs[b] = mh_s | ~(xv | ph_s)
+            mvs[b] = ph_s & xv
+            ph_in = next_ph
+            mh_in = next_mh
+        }
+    }
+    score
+}
+
+/// Calculates the minimum number of single-scalar insertions, deletions, and
+/// substitutions required to transform `a` into `b`.
+///
+/// Runs in `O(m * n)` time and `O(min(m, n))` memory using bit-parallel rows,
+/// where `m` and `n` exclude any common prefix and suffix.
+pub fn levenshtein(a: String, b: String) -> u64 {
+    let (start, end_a, end_b) = differing_range(a, b)
+    let a_bytes = end_a - start
+    let b_bytes = end_b - start
+    if a_bytes == 0 && b_bytes == 0 {
+        return 0
+    }
+    let a_mid = string.slice(a, start, end_a)
+    let b_mid = string.slice(b, start, end_b)
+    let a_len = string.scalar_count(a_mid)
+    let b_len = string.scalar_count(b_mid)
+    if a_len == 0 {
+        return b_len
+    }
+    if b_len == 0 {
+        return a_len
+    }
+    if a_len == 1 {
+        let (ch, _) = option.unwrap(string.next_scalar(a_mid, 0))
+        return single_scalar_distance(b_mid, b_len, ch)
+    }
+    if b_len == 1 {
+        let (ch, _) = option.unwrap(string.next_scalar(b_mid, 0))
+        return single_scalar_distance(a_mid, a_len, ch)
+    }
+    if a_len == a_bytes && b_len == b_bytes {
+        let ab = string.as_bytes(a_mid)
+        let bb = string.as_bytes(b_mid)
+        if a_len >= b_len {
+            if b_len <= 16 && a_len * b_len <= 64 {
+                return levenshtein_ascii_tiny(ab, bb)
+            }
+            if b_len <= 64 {
+                return levenshtein_ascii_myers64(ab, bb)
+            }
+            return levenshtein_ascii_myers_multi(ab, bb)
+        }
+        if a_len <= 16 && a_len * b_len <= 64 {
+            return levenshtein_ascii_tiny(bb, ab)
+        }
+        if a_len <= 64 {
+            return levenshtein_ascii_myers64(bb, ab)
+        }
+        return levenshtein_ascii_myers_multi(bb, ab)
+    }
+    let (long, short, short_len) = if a_len >= b_len {
+        (a_mid, b_mid, b_len)
+    } else {
+        (b_mid, a_mid, a_len)
+    }
+    if short_len <= 64 {
+        return levenshtein_scalars_myers64(long, short, short_len)
+    }
+    levenshtein_unicode_myers(long, short, short_len)
+}
+
+// The rows of a short string of at most 64 scalars that hold each scalar, as an
+// open-addressed table: an empty slot's mask is 0, which is also the answer for
+// a scalar that is absent.
+type RowMasks: plain {
+    codes: Inline[u32, 128],
+    masks: Inline[u64, 128],
+}
+
+fn row_masks(short: String) -> RowMasks noalloc {
+    let mut rows = RowMasks(codes: [0; 128], masks: [0; 128])
+    let mut at = 0u64
+    let mut bit = 1u64
+    while let Some((ch, next)) = string.next_scalar(short, at) {
+        let code = char.to_u32(ch)
+        let slot = row_slot(rows, code)
+        rows.codes[slot] = code
+        rows.masks[slot] = rows.masks[slot] | bit
+        bit = bit << 1
+        at = next
+    }
+    rows
+}
+
+fn row_slot(rows: View[RowMasks], code: u32) -> u64 noalloc {
+    let mut slot: u64 = int.widen(code & 127)
+    while rows.masks[slot] != 0 && rows.codes[slot] != code {
+        slot = (slot + 1) & 127
+    }
+    slot
+}
+
+fn levenshtein_scalars_myers64(long: String, short: String, short_len: u64) -> u64 noalloc {
+    let rows = row_masks(short)
+    let mut pv: u64 = 0xffffffffffffffff
+    let mut mv: u64 = 0
+    let mut score = short_len
+    let high_bit = 1u64 << (short_len - 1)
+    let mut at = 0u64
+    while let Some((ch, next)) = string.next_scalar(long, at) {
+        let eq = rows.masks[row_slot(rows, char.to_u32(ch))]
+        let xv = eq | mv
+        let xh = (int.wrapping_add(eq & pv, pv) ^ pv) | eq
+        let ph = mv | ~(xh | pv)
+        let mh = pv & xh
+        if (ph & high_bit) != 0 {
+            score += 1
+        } else if (mh & high_bit) != 0 {
+            score -= 1
+        }
+        let ph_s = (ph << 1) | 1
+        pv = (mh << 1) | ~(xv | ph_s)
+        mv = ph_s & xv
+        at = next
+    }
+    score
+}
+
+/// Calculates a normalized Levenshtein similarity score in `[0.0, 1.0]`,
+/// where `1.0` means the strings are identical and `0.0` means completely disjoint.
+///
+/// Two empty strings have similarity `1.0`.
+pub fn normalized_levenshtein(a: String, b: String) -> f64 {
+    if a == b {
+        return 1.0
+    }
+    let a_len = string.scalar_count(a)
+    let b_len = string.scalar_count(b)
+    let dist = levenshtein(a, b)
+    1.0 - float.from_int(dist) / float.from_int(max2(a_len, b_len))
+}
+
+fn osa_ascii_hyyro64(long: Bytes, short: Bytes) -> u64 noalloc {
+    let short_len = list.len(short)
+    let long_len = list.len(long)
+    let mut peq: Inline[u64, 128] = [0; 128]
+    for j in 0u64 .. short_len {
+        let idx: u64 = int.widen(short[j])
+        peq[idx] = peq[idx] | (1u64 << j)
+    }
+    let mut vp: u64 = 0xffffffffffffffff
+    let mut vn: u64 = 0
+    let mut d0: u64 = 0
+    let mut prev_eq: u64 = 0
+    let mut score = short_len
+    let high_bit = 1u64 << (short_len - 1)
+    for i in 0u64 .. long_len {
+        let eq = peq[int.widen(long[i])]
+        let tr = (((~d0) & eq) << 1) & prev_eq
+        let eq_eff = eq | tr
+        d0 = (int.wrapping_add(eq_eff & vp, vp) ^ vp) | eq_eff | vn
+        let mut hp = vn | ~(d0 | vp)
+        let mut hn = vp & d0
+        if (hp & high_bit) != 0 {
+            score += 1
+        } else if (hn & high_bit) != 0 {
+            score -= 1
+        }
+        hp = (hp << 1) | 1
+        hn = hn << 1
+        vp = hn | ~(d0 | hp)
+        vn = hp & d0
+        prev_eq = eq
+    }
+    score
+}
+
+fn osa_ascii_tiny(long: Bytes, short: Bytes) -> u64 noalloc {
+    let long_len = list.len(long)
+    let short_len = list.len(short)
+    let mut prev_two: Inline[u64, 17] = [0; 17]
+    let mut prev: Inline[u64, 17] = [0; 17]
+    let mut curr: Inline[u64, 17] = [0; 17]
+    for j in 0u64 .. short_len + 1 {
+        prev_two[j] = j
+        prev[j] = j
+    }
+    let mut prev_a: u8 = 0
+    for i in 0u64 .. long_len {
+        let a_ch = long[i]
+        curr[0] = i + 1
+        let mut prev_b: u8 = 0
+        for j in 0u64 .. short_len {
+            let b_ch = short[j]
+            let sub = if a_ch == b_ch {
+                prev[j]
+            } else {
+                prev[j] + 1
+            }
+            let mut d = min3(curr[j] + 1, prev[j + 1] + 1, sub)
+            if i > 0 && j > 0 && a_ch != b_ch && a_ch == prev_b && b_ch == prev_a {
+                d = min2(d, prev_two[j - 1] + 1)
+            }
+            curr[j + 1] = d
+            prev_b = b_ch
+        }
+        for j in 0u64 .. short_len + 1 {
+            prev_two[j] = prev[j]
+            prev[j] = curr[j]
+        }
+        prev_a = a_ch
+    }
+    prev[short_len]
+}
+
+fn osa_ascii_blocks(long: Bytes, short: Bytes) -> u64 {
+    let mut long_ids: List[u32] = list.with_capacity(list.len(long))
+    for byte in long {
+        list.push(mut long_ids, int.widen(byte))
+    }
+    let mut short_ids: List[u32] = list.with_capacity(list.len(short))
+    for byte in short {
+        list.push(mut short_ids, int.widen(byte))
+    }
+    osa_blocks(long_ids, short_ids, 128)
+}
+
+/// Calculates the Optimal String Alignment (OSA / restricted Damerau-Levenshtein)
+/// distance between `a` and `b`.
+///
+/// Allows insertions, deletions, substitutions, and adjacent transpositions,
+/// with the restriction that no substring is edited more than once.
+/// Runs in `O(m * n)` time and `O(min(m, n))` memory, where `m` and `n` exclude any
+/// common prefix and suffix.
+pub fn osa_distance(a: String, b: String) -> u64 {
+    let (start, end_a, end_b) = differing_range(a, b)
+    let a_bytes = end_a - start
+    let b_bytes = end_b - start
+    if a_bytes == 0 && b_bytes == 0 {
+        return 0
+    }
+    let a_mid = string.slice(a, start, end_a)
+    let b_mid = string.slice(b, start, end_b)
+    let a_len = string.scalar_count(a_mid)
+    let b_len = string.scalar_count(b_mid)
+    if a_len == 0 {
+        return b_len
+    }
+    if b_len == 0 {
+        return a_len
+    }
+    if a_len == 1 {
+        let (ch, _) = option.unwrap(string.next_scalar(a_mid, 0))
+        return single_scalar_distance(b_mid, b_len, ch)
+    }
+    if b_len == 1 {
+        let (ch, _) = option.unwrap(string.next_scalar(b_mid, 0))
+        return single_scalar_distance(a_mid, a_len, ch)
+    }
+    if a_len == a_bytes && b_len == b_bytes {
+        let ab = string.as_bytes(a_mid)
+        let bb = string.as_bytes(b_mid)
+        if a_len >= b_len {
+            if b_len <= 16 && a_len * b_len <= 48 {
+                return osa_ascii_tiny(ab, bb)
+            }
+            if b_len <= 64 {
+                return osa_ascii_hyyro64(ab, bb)
+            }
+            return osa_ascii_blocks(ab, bb)
+        }
+        if a_len <= 16 && a_len * b_len <= 48 {
+            return osa_ascii_tiny(bb, ab)
+        }
+        if a_len <= 64 {
+            return osa_ascii_hyyro64(bb, ab)
+        }
+        return osa_ascii_blocks(bb, ab)
+    }
+    let (long, short, short_len) = if a_len >= b_len {
+        (a_mid, b_mid, b_len)
+    } else {
+        (b_mid, a_mid, a_len)
+    }
+    if short_len <= 64 {
+        return osa_scalars_hyyro64(long, short, short_len)
+    }
+    let (long_ids, short_ids, ids) = scalar_ids(long, short, short_len)
+    osa_blocks(long_ids, short_ids, ids)
+}
+
+fn osa_scalars_hyyro64(long: String, short: String, short_len: u64) -> u64 noalloc {
+    let rows = row_masks(short)
+    let mut vp: u64 = 0xffffffffffffffff
+    let mut vn: u64 = 0
+    let mut d0: u64 = 0
+    let mut prev_eq: u64 = 0
+    let mut score = short_len
+    let high_bit = 1u64 << (short_len - 1)
+    let mut at = 0u64
+    while let Some((ch, next)) = string.next_scalar(long, at) {
+        let eq = rows.masks[row_slot(rows, char.to_u32(ch))]
+        let tr = (((~d0) & eq) << 1) & prev_eq
+        d0 = (int.wrapping_add(eq & vp, vp) ^ vp) | eq | vn | tr
+        let hp = vn | ~(d0 | vp)
+        let hn = vp & d0
+        if (hp & high_bit) != 0 {
+            score += 1
+        } else if (hn & high_bit) != 0 {
+            score -= 1
+        }
+        let hp_s = (hp << 1) | 1
+        vp = (hn << 1) | ~(d0 | hp_s)
+        vn = hp_s & d0
+        prev_eq = eq
+        at = next
+    }
+    score
+}
+
+// Hyyro's bit-parallel OSA distance over scalar ids below `ids`, one 64-row block
+// of `short` at a time. `carry` holds what each column passes down: 1 for +1, 2 for
+// -1, and 4 when a transposition may end on the next block's first row.
+fn osa_blocks(long_ids: View[List[u32]], short_ids: View[List[u32]], ids: u64) -> u64 {
+    let long_len = list.len(long_ids)
+    let short_len = list.len(short_ids)
+    let mut peq: List[u64] = list.new()
+    list.fill(mut peq, ids, 0u64)
+    let mut carry: Bytes = list.new()
+    list.fill(mut carry, long_len, 1u8)
+    let mut start = 0u64
+    while start < short_len {
+        let rows = min2(short_len - start, 64)
+        for j in 0u64 .. rows {
+            let id: u64 = int.widen(short_ids[start + j])
+            peq[id] = peq[id] | (1u64 << j)
+        }
+        let mut vp = 0xffffffffffffffffu64
+        let mut vn = 0u64
+        let mut d0 = 0u64
+        let mut prev_eq = 0u64
+        for i in 0u64 .. long_len {
+            let eq = peq[int.widen(long_ids[i])]
+            let above: u64 = int.widen(carry[i])
+            let swap = (~d0) & eq
+            let tr = ((swap << 1) | (above >> 2)) & prev_eq
+            let x = eq | ((above >> 1) & 1)
+            d0 = (int.wrapping_add(x & vp, vp) ^ vp) | x | vn | tr
+            let hp = vn | ~(d0 | vp)
+            let hn = vp & d0
+            carry[
+                i
+            ] = int.truncate(
+                ((hp >> (rows - 1)) & 1) | (((hn >> (rows - 1)) & 1) << 1) | ((swap >> 63) << 2),
+            )
+            let hp_s = (hp << 1) | (above & 1)
+            let hn_s = (hn << 1) | ((above >> 1) & 1)
+            vp = hn_s | ~(d0 | hp_s)
+            vn = hp_s & d0
+            prev_eq = eq
+        }
+        for j in 0u64 .. rows {
+            peq[int.widen(short_ids[start + j])] = 0
+        }
+        start += rows
+    }
+    let mut score = short_len
+    for step in carry {
+        if step & 1 != 0 {
+            score += 1
+        } else if step & 2 != 0 {
+            score -= 1
+        }
+    }
+    score
+}
+
+// A table from scalars to nonzero slots, 0 when absent.
+fn slot_get(ascii: View[Inline[u64, 256]], extra: Map[char, u64], c: char) -> u64 noalloc {
+    let code = char.to_u32(c)
+    if code <= 255 {
+        let idx: u64 = int.widen(code)
+        ascii[idx]
+    } else if map.is_empty(extra) {
+        0
+    } else {
+        match map.get(extra, c) {
+            Some(v) => v,
+            None => 0,
+        }
+    }
+}
+
+fn slot_set(mut ascii: Inline[u64, 256], mut extra: Map[char, u64], c: char, val: u64) {
+    let code = char.to_u32(c)
+    if code <= 255 {
+        let idx: u64 = int.widen(code)
+        ascii[idx] = val
+    } else {
+        map.insert(mut extra, c, val)
+    }
+}
+
+fn dl_ascii_row_u8(
+    ch1: u8,
+    i: u64,
+    b: Bytes,
+    len2: u64,
+    band: u64,
+    max_val: u8,
+    ascii_rows: View[Inline[u8, 128]],
+    mut fr: Inline[u8, 66],
+    r1: View[Inline[u8, 66]],
+    mut r: Inline[u8, 66],
+) -> u8 noalloc {
+    let mut last_col_plus1: u8 = 0
+    let first = max2(1, int.saturating_sub(i, band))
+    let last = min2(len2, i + band)
+    let mut last_i2l1 = r[first]
+    r[first] = if first == 1 {
+        min2_u8(int.narrow(i), max_val)
+    } else {
+        max_val
+    }
+    let mut best = r[first]
+    let mut t = max_val
+    let i_plus1: u8 = int.narrow(i + 1)
+
+    for j0 in first - 1 .. last {
+        let j = j0 + 1
+        let ch2 = b[j0]
+        let diag = if ch1 == ch2 {
+            r1[j]
+        } else {
+            r1[j] + 1
+        }
+        let left = r[j] + 1
+        let up = r1[j + 1] + 1
+        let mut temp = min3_u8(diag, left, up)
+
+        if ch1 == ch2 {
+            last_col_plus1 = int.narrow(j + 1)
+            fr[j + 1] = r1[j - 1]
+            t = last_i2l1
+        } else {
+            let k_plus1 = ascii_rows[int.widen(ch2)]
+            let j_diff = int.narrow(j + 1) - last_col_plus1
+            let i_diff = i_plus1 - k_plus1
+            if j_diff == 1 {
+                let transpose = fr[j + 1] + i_diff
+                temp = min2_u8(temp, transpose)
+            } else if i_diff == 1 {
+                let transpose = t + j_diff
+                temp = min2_u8(temp, transpose)
+            }
+        }
+
+        last_i2l1 = r[j + 1]
+        r[j + 1] = temp
+        best = min2_u8(best, temp)
+    }
+    if last < len2 {
+        r[last + 2] = max_val
+    }
+    best
+}
+
+fn dl_ascii_small(a: Bytes, b: Bytes, band: u64) -> u64 noalloc {
+    let len1 = list.len(a)
+    let len2 = list.len(b)
+    let max_val: u8 = int.narrow(band + 1)
+    let band_u8: u8 = int.narrow(band)
+    let mut ascii_rows: Inline[u8, 128] = [0; 128]
+    let mut fr: Inline[u8, 66] = [max_val; 66]
+    let mut r0: Inline[u8, 66] = [max_val; 66]
+    let mut r1: Inline[u8, 66] = [max_val; 66]
+    for j in 0u64 .. len2 + 1 {
+        r1[j + 1] = min2_u8(int.narrow(j), max_val)
+    }
+    for i0 in 0u64 .. len1 {
+        let i = i0 + 1
+        let ch1 = a[i0]
+        let best = if (i & 1) == 1 {
+            dl_ascii_row_u8(
+                ch1,
+                i,
+                b,
+                len2,
+                band,
+                max_val,
+                view ascii_rows,
+                mut fr,
+                view r1,
+                mut r0,
+            )
+        } else {
+            dl_ascii_row_u8(
+                ch1,
+                i,
+                b,
+                len2,
+                band,
+                max_val,
+                view ascii_rows,
+                mut fr,
+                view r0,
+                mut r1,
+            )
+        }
+        if best > band_u8 {
+            return int.widen(max_val)
+        }
+        ascii_rows[int.widen(ch1)] = int.narrow(i + 1)
+    }
+    let ans = if (len1 & 1) == 1 {
+        r0[len2 + 1]
+    } else {
+        r1[len2 + 1]
+    }
+    int.widen(min2_u8(ans, max_val))
+}
+
+fn dl_ascii_large(a: Bytes, b: Bytes, band: u64) -> u64 {
+    let len1 = list.len(a)
+    let len2 = list.len(b)
+    let max_val = band + 1
+    let size = len2 + 2
+    let mut ascii_rows: Inline[u64, 128] = [0; 128]
+    let mut fr: List[u64] = list.with_capacity(size)
+    list.fill(mut fr, size, max_val)
+    let mut r1: List[u64] = list.with_capacity(size)
+    list.fill(mut r1, size, max_val)
+    let mut r: List[u64] = list.with_capacity(size)
+    list.push(mut r, max_val)
+    for j in 0u64 .. len2 + 1 {
+        list.push(mut r, min2(j, max_val))
+    }
+
+    for i0 in 0u64 .. len1 {
+        let i = i0 + 1
+        let ch1 = a[i0]
+        let tmp = replace(mut r, take r1)
+        r1 = take tmp
+        let mut last_col_plus1: u64 = 0
+        let first = max2(1, int.saturating_sub(i, band))
+        let last = min2(len2, i + band)
+        let mut last_i2l1 = r[first]
+        r[first] = if first == 1 {
+            min2(i, max_val)
+        } else {
+            max_val
+        }
+        let mut best = r[first]
+        let mut t = max_val
+
+        for j0 in first - 1 .. last {
+            let j = j0 + 1
+            let ch2 = b[j0]
+            let diag = if ch1 == ch2 {
+                r1[j]
+            } else {
+                r1[j] + 1
+            }
+            let left = r[j] + 1
+            let up = r1[j + 1] + 1
+            let mut temp = min3(diag, left, up)
+
+            if ch1 == ch2 {
+                last_col_plus1 = j + 1
+                fr[j + 1] = r1[j - 1]
+                t = last_i2l1
+            } else {
+                let k_plus1 = ascii_rows[int.widen(ch2)]
+                let j_diff = (j + 1) - last_col_plus1
+                let i_diff = (i + 1) - k_plus1
+                if j_diff == 1 {
+                    let transpose = fr[j + 1] + i_diff
+                    temp = min2(temp, transpose)
+                } else if i_diff == 1 {
+                    let transpose = t + j_diff
+                    temp = min2(temp, transpose)
+                }
+            }
+
+            last_i2l1 = r[j + 1]
+            r[j + 1] = temp
+            best = min2(best, temp)
+        }
+        if best > band {
+            return max_val
+        }
+        if last < len2 {
+            r[last + 2] = max_val
+        }
+
+        ascii_rows[int.widen(ch1)] = i + 1
+    }
+
+    min2(r[len2 + 1], max_val)
+}
+
+/// Calculates the true unrestricted Damerau-Levenshtein distance between `a` and `b`.
+///
+/// Unlike `osa_distance`, substrings may be edited more than once and the
+/// triangle inequality holds (e.g. `damerau_levenshtein("ca", "abc") == 2`,
+/// whereas `osa_distance("ca", "abc") == 3`).
+///
+/// Uses the linear-space Zhao & Sahni algorithm (`O(m * n)` time, `O(m + n)` space,
+/// where `m` and `n` exclude any common prefix and suffix).
+pub fn damerau_levenshtein(a: String, b: String) -> u64 {
+    damerau_levenshtein_within(a, b, UNLIMITED)
+}
+
+const UNLIMITED: u64 = 0xffffffffffffffff
+
+/// The distance capped at cutoff + 1, with UNLIMITED selecting the full matrix.
+pkg fn damerau_levenshtein_within(full_a: String, full_b: String, cutoff: u64) -> u64 {
+    if cutoff == 0 {
+        return if full_a == full_b {
+            0
+        } else {
+            1
+        }
+    }
+    let (start, end_a, end_b) = differing_range(full_a, full_b)
+    let a_bytes = end_a - start
+    let b_bytes = end_b - start
+    if a_bytes == 0 && b_bytes == 0 {
+        return 0
+    }
+    let a = string.slice(full_a, start, end_a)
+    let b = string.slice(full_b, start, end_b)
+    let len1 = string.scalar_count(a)
+    let len2 = string.scalar_count(b)
+    let longest = max2(len1, len2)
+    let band = min2(longest, cutoff)
+    let max_val = band + 1
+    if longest - min2(len1, len2) > band {
+        return max_val
+    }
+    if len1 == 0 || len2 == 0 {
+        return longest
+    }
+    if band == 1 {
+        if len1 == 1 && len2 == 1 {
+            return 1
+        }
+        if len1 == 2 && len2 == 2 {
+            let (a0, na) = option.unwrap(string.next_scalar(a, 0))
+            let (a1, _) = option.unwrap(string.next_scalar(a, na))
+            let (b0, nb) = option.unwrap(string.next_scalar(b, 0))
+            let (b1, _) = option.unwrap(string.next_scalar(b, nb))
+            if a0 == b1 && a1 == b0 {
+                return 1
+            }
+        }
+        return 2
+    }
+    if len1 == 1 {
+        let (ch, _) = option.unwrap(string.next_scalar(a, 0))
+        return min2(single_scalar_distance(b, len2, ch), max_val)
+    }
+    if len2 == 1 {
+        let (ch, _) = option.unwrap(string.next_scalar(b, 0))
+        return min2(single_scalar_distance(a, len1, ch), max_val)
+    }
+    if len1 == a_bytes && len2 == b_bytes {
+        let ab = string.as_bytes(a)
+        let bb = string.as_bytes(b)
+        if len1 <= 64 && len2 <= 64 {
+            return if len1 >= len2 {
+                dl_ascii_small(ab, bb, band)
+            } else {
+                dl_ascii_small(bb, ab, band)
+            }
+        }
+        return if len1 >= len2 {
+            dl_ascii_large(ab, bb, band)
+        } else {
+            dl_ascii_large(bb, ab, band)
+        }
+    }
+    let b_chars = collect_chars(b)
+    let size = len2 + 2
+
+    let mut ascii_rows: Inline[u64, 256] = [0; 256]
+    let mut extra_rows: Map[char, u64] = map.new()
+
+    let mut fr: List[u64] = list.with_capacity(size)
+    list.fill(mut fr, size, max_val)
+    let mut r1: List[u64] = list.with_capacity(size)
+    list.fill(mut r1, size, max_val)
+    let mut r: List[u64] = list.with_capacity(size)
+    list.push(mut r, max_val)
+    for j in 0u64 .. len2 + 1 {
+        list.push(mut r, min2(j, max_val))
+    }
+
+    let mut at_a: u64 = 0
+    let mut i: u64 = 1
+    while let Some((ch1, next_a)) = string.next_scalar(a, at_a) {
+        let tmp = replace(mut r, take r1)
+        r1 = take tmp
+        // Row and column indices are stored shifted by +1 (0 = unseen) so all
+        // distance differences remain strictly positive unsigned u64 values.
+        let mut last_col_plus1: u64 = 0
+        let first = max2(1, int.saturating_sub(i, band))
+        let last = min2(len2, i + band)
+        // Save D[i-2, first-1] before overwriting the left guard. A transpose
+        // starting farther left already costs more than the band permits.
+        let mut last_i2l1 = r[first]
+        r[first] = if first == 1 {
+            min2(i, max_val)
+        } else {
+            max_val
+        }
+        let mut best = r[first]
+        let mut t = max_val
+
+        for j0 in first - 1 .. last {
+            let j = j0 + 1
+            let ch2 = b_chars[j0]
+            let cost: u64 = if ch1 == ch2 {
+                0
+            } else {
+                1
+            }
+            let diag = r1[j] + cost
+            let left = r[j] + 1
+            let up = r1[j + 1] + 1
+            let mut temp = min3(diag, left, up)
+
+            if ch1 == ch2 {
+                last_col_plus1 = j + 1
+                fr[j + 1] = r1[j - 1]
+                t = last_i2l1
+            } else {
+                let k_plus1 = slot_get(view ascii_rows, extra_rows, ch2)
+                let j_diff = (j + 1) - last_col_plus1
+                let i_diff = (i + 1) - k_plus1
+                if j_diff == 1 {
+                    let transpose = fr[j + 1] + i_diff
+                    temp = min2(temp, transpose)
+                } else if i_diff == 1 {
+                    let transpose = t + j_diff
+                    temp = min2(temp, transpose)
+                }
+            }
+
+            last_i2l1 = r[j + 1]
+            r[j + 1] = temp
+            best = min2(best, temp)
+        }
+        if best > band {
+            return max_val
+        }
+        if last < len2 {
+            r[last + 2] = max_val
+        }
+
+        slot_set(mut ascii_rows, mut extra_rows, ch1, i + 1)
+        at_a = next_a
+        i += 1
+    }
+
+    min2(r[len2 + 1], max_val)
+}
+
+/// Calculates a normalized unrestricted Damerau-Levenshtein similarity score
+/// in `[0.0, 1.0]`, where `1.0` means the strings are identical.
+///
+/// Two empty strings have similarity `1.0`.
+pub fn normalized_damerau_levenshtein(a: String, b: String) -> f64 {
+    if a == b {
+        return 1.0
+    }
+    let len1 = string.scalar_count(a)
+    let len2 = string.scalar_count(b)
+    let dist = damerau_levenshtein(a, b)
+    1.0 - float.from_int(dist) / float.from_int(max2(len1, len2))
+}
+
+fn hamming_ascii_simd(ab: Bytes, bb: Bytes, n: u64) -> (u64, u64) noalloc {
+    let mut i: u64 = 0
+    let mut diff: u64 = 0
+    while n - i >= 16 {
+        let va: Simd[u8, 16] = list.lanes(ab, i)
+        let vb: Simd[u8, 16] = list.lanes(bb, i)
+        if simd.bitmask(va | vb) != 0 {
+            return (i, diff)
+        }
+        let eq_mask = simd.bitmask(simd.eq(va, vb))
+        diff = int.wrapping_add(diff, 16 - int.widen(int.count_ones(eq_mask)))
+        i = int.wrapping_add(i, 16)
+    }
+    (i, diff)
+}
+
+/// Calculates the Hamming distance (number of positions where Unicode scalars
+/// differ) between two equal-length strings.
+///
+/// Returns `Error(DifferentLengthArgs(left, right))` when the two strings have
+/// different Unicode scalar lengths. Allocates nothing.
+pub fn hamming(a: String, b: String) -> Result[u64, Error] noalloc {
+    let ab = string.as_bytes(a)
+    let bb = string.as_bytes(b)
+    let na = list.len(ab)
+    let nb = list.len(bb)
+    let mut at_a: u64 = 0
+    let mut at_b: u64 = 0
+    let mut len_a: u64 = 0
+    let mut len_b: u64 = 0
+    let mut diff: u64 = 0
+    if na == nb {
+        let mut i: u64 = 0
+        if na >= 16 {
+            let (ni, nd) = hamming_ascii_simd(ab, bb, na)
+            i = ni
+            diff = nd
+        }
+        let mut hit_non_ascii = false
+        while i < na {
+            let ba = ab[i]
+            let bbi = bb[i]
+            if (ba | bbi) >= 128 {
+                hit_non_ascii = true
+                break
+            }
+            if ba != bbi {
+                diff = int.wrapping_add(diff, 1)
+            }
+            i = int.wrapping_add(i, 1)
+        }
+        if !hit_non_ascii {
+            return Ok(diff)
+        }
+        at_a = i
+        at_b = i
+        len_a = i
+        len_b = i
+    } else {
+        let la = string.scalar_count(a)
+        let lb = string.scalar_count(b)
+        if la != lb {
+            return Error(DifferentLengthArgs(left: la, right: lb))
+        }
+    }
+    loop {
+        match (string.next_scalar(a, at_a), string.next_scalar(b, at_b)) {
+            (Some((ca, na2)), Some((cb, nb2))) => {
+                if ca != cb {
+                    diff += 1
+                }
+                at_a = na2
+                at_b = nb2
+                len_a += 1
+                len_b += 1
+            },
+            (None, None) => return Ok(diff),
+            (Some((_, na2)), None) => {
+                len_a += 1 + string.scalar_count(string.slice(a, na2, string.byte_len(a)))
+                return Error(DifferentLengthArgs(left: len_a, right: len_b))
+            },
+            (None, Some((_, nb2))) => {
+                len_b += 1 + string.scalar_count(string.slice(b, nb2, string.byte_len(b)))
+                return Error(DifferentLengthArgs(left: len_a, right: len_b))
+            },
+        }
+    }
+}
+
+// Up to this length, scanning the window costs less than building the position table.
+const SCANNED_WINDOW: u64 = 64
+
+// Both matchers pair each scalar of a, in order, with the first unmatched equal scalar of
+// b inside its window, flag the pair and return the number of pairs.
+fn match_by_scan(
+    a_chars: List[char],
+    b_chars: List[char],
+    search_range: u64,
+    mut a_flags: List[bool],
+    mut b_flags: List[bool],
+) -> u64 {
+    let b_len = list.len(b_chars)
+    let mut matches: u64 = 0
+    for i in 0u64 .. list.len(a_chars) {
+        let max_bound = min2(b_len, i + search_range + 1)
+        for j in int.saturating_sub(i, search_range) .. max_bound {
+            if !b_flags[j] && a_chars[i] == b_chars[j] {
+                a_flags[i] = true
+                b_flags[j] = true
+                matches += 1
+                break
+            }
+        }
+    }
+    matches
+}
+
+fn match_by_position(
+    a_chars: List[char],
+    b_chars: List[char],
+    search_range: u64,
+    mut a_flags: List[bool],
+    mut b_flags: List[bool],
+) -> u64 {
+    let b_len = list.len(b_chars)
+    // For each scalar of b, the first position (plus 1) that is unmatched and not yet
+    // behind the window, and from each position the next one holding the same scalar. The
+    // window only moves forward, so a position left behind never matches again.
+    let mut ascii_first: Inline[u64, 256] = [0; 256]
+    let mut extra_first: Map[char, u64] = map.new()
+    let mut following: List[u64] = list.with_capacity(b_len)
+    list.fill(mut following, b_len, 0u64)
+    for back in 0u64 .. b_len {
+        let j = b_len - 1 - back
+        following[j] = slot_get(view ascii_first, extra_first, b_chars[j])
+        slot_set(mut ascii_first, mut extra_first, b_chars[j], j + 1)
+    }
+
+    let mut matches: u64 = 0
+    for i in 0u64 .. list.len(a_chars) {
+        let first = slot_get(view ascii_first, extra_first, a_chars[i])
+        if first == 0 {
+            continue
+        }
+        let min_bound = int.saturating_sub(i, search_range)
+        let max_bound = min2(b_len, i + search_range + 1)
+        let mut slot = first
+        while slot != 0 && slot <= min_bound {
+            slot = following[slot - 1]
+        }
+        if slot != 0 && slot <= max_bound {
+            a_flags[i] = true
+            b_flags[slot - 1] = true
+            matches += 1
+            slot = following[slot - 1]
+        }
+        if slot != first {
+            slot_set(mut ascii_first, mut extra_first, a_chars[i], slot)
+        }
+    }
+    matches
+}
+
+fn jaro_ascii_small_scan(ab: Bytes, bb: Bytes) -> f64 noalloc {
+    let a_len = list.len(ab)
+    let b_len = list.len(bb)
+    let search_range = int.saturating_sub(max2(a_len, b_len) / 2, 1)
+    let mut a_mask: u64 = 0
+    let mut b_mask: u64 = 0
+    let mut matches: u64 = 0
+    for i in 0u64 .. a_len {
+        let lo = int.saturating_sub(i, search_range)
+        if lo >= b_len {
+            break
+        }
+        let hi = min2(b_len, i + search_range + 1)
+        let ch = ab[i]
+        for j in lo .. hi {
+            let bit = 1u64 << j
+            if (b_mask & bit) == 0 && bb[j] == ch {
+                a_mask = a_mask | (1u64 << i)
+                b_mask = b_mask | bit
+                matches += 1
+                break
+            }
+        }
+    }
+    if matches == 0 {
+        return 0.0
+    }
+    let mut transpositions: u64 = 0
+    let mut am = a_mask
+    let mut bm = b_mask
+    while am != 0 {
+        let i: u64 = int.widen(int.trailing_zeros(am))
+        let k: u64 = int.widen(int.trailing_zeros(bm))
+        if ab[i] != bb[k] {
+            transpositions += 1
+        }
+        am = am & (am - 1)
+        bm = bm & (bm - 1)
+    }
+    transpositions /= 2
+    let m: f64 = float.from_int(matches)
+    let m_minus_t: f64 = float.from_int(matches - transpositions)
+    (m / float.from_int(a_len) + m / float.from_int(b_len) + m_minus_t / m) / 3.0
+}
+
+fn jaro_ascii_bit64(ab: Bytes, bb: Bytes) -> f64 noalloc {
+    let a_len = list.len(ab)
+    let b_len = list.len(bb)
+    let search_range = int.saturating_sub(max2(a_len, b_len) / 2, 1)
+    let mut peq: Inline[u64, 128] = [0; 128]
+    for j in 0u64 .. b_len {
+        let idx: u64 = int.widen(bb[j])
+        peq[idx] = peq[idx] | (1u64 << j)
+    }
+    let mut a_mask: u64 = 0
+    let mut b_mask: u64 = 0
+    let mut matches: u64 = 0
+    for i in 0u64 .. a_len {
+        let lo = int.saturating_sub(i, search_range)
+        if lo >= b_len {
+            break
+        }
+        let hi = min2(b_len, i + search_range + 1)
+        let hi_mask: u64 = if hi == 64 {
+            0xffffffffffffffff
+        } else {
+            (1u64 << hi) - 1
+        }
+        let lo_mask: u64 = (1u64 << lo) - 1
+        let win = hi_mask ^ lo_mask
+        let cand = peq[int.widen(ab[i])] & (~b_mask) & win
+        if cand != 0 {
+            let bit = cand & int.wrapping_sub(0u64, cand)
+            a_mask = a_mask | (1u64 << i)
+            b_mask = b_mask | bit
+            matches += 1
+        }
+    }
+    if matches == 0 {
+        return 0.0
+    }
+    let mut transpositions: u64 = 0
+    let mut am = a_mask
+    let mut bm = b_mask
+    while am != 0 {
+        let i: u64 = int.widen(int.trailing_zeros(am))
+        let k: u64 = int.widen(int.trailing_zeros(bm))
+        if ab[i] != bb[k] {
+            transpositions += 1
+        }
+        am = am & (am - 1)
+        bm = bm & (bm - 1)
+    }
+    transpositions /= 2
+    let m: f64 = float.from_int(matches)
+    let m_minus_t: f64 = float.from_int(matches - transpositions)
+    (m / float.from_int(a_len) + m / float.from_int(b_len) + m_minus_t / m) / 3.0
+}
+
+fn jaro_ascii_large(ab: Bytes, bb: Bytes) -> f64 {
+    let a_len = list.len(ab)
+    let b_len = list.len(bb)
+    let search_range = int.saturating_sub(max2(a_len, b_len) / 2, 1)
+    let mut a_flags: List[u8] = list.with_capacity(a_len)
+    list.fill(mut a_flags, a_len, 0u8)
+    let mut b_flags: List[u8] = list.with_capacity(b_len)
+    list.fill(mut b_flags, b_len, 0u8)
+
+    let mut ascii_first: Inline[u64, 128] = [0; 128]
+    let mut following: List[u64] = list.with_capacity(b_len)
+    list.fill(mut following, b_len, 0u64)
+    for back in 0u64 .. b_len {
+        let j = b_len - 1 - back
+        let idx: u64 = int.widen(bb[j])
+        following[j] = ascii_first[idx]
+        ascii_first[idx] = j + 1
+    }
+
+    let mut matches: u64 = 0
+    for i in 0u64 .. a_len {
+        let idx: u64 = int.widen(ab[i])
+        let first = ascii_first[idx]
+        if first == 0 {
+            continue
+        }
+        let min_bound = int.saturating_sub(i, search_range)
+        let max_bound = min2(b_len, i + search_range + 1)
+        let mut slot = first
+        while slot != 0 && slot <= min_bound {
+            slot = following[slot - 1]
+        }
+        if slot != 0 && slot <= max_bound {
+            a_flags[i] = 1
+            b_flags[slot - 1] = 1
+            matches += 1
+            slot = following[slot - 1]
+        }
+        if slot != first {
+            ascii_first[idx] = slot
+        }
+    }
+
+    if matches == 0 {
+        return 0.0
+    }
+
+    let mut transpositions: u64 = 0
+    let mut k: u64 = 0
+    for i in 0u64 .. a_len {
+        if a_flags[i] != 0 {
+            while b_flags[k] == 0 {
+                k += 1
+            }
+            if ab[i] != bb[k] {
+                transpositions += 1
+            }
+            k += 1
+        }
+    }
+    transpositions /= 2
+    let m: f64 = float.from_int(matches)
+    let m_minus_t: f64 = float.from_int(matches - transpositions)
+    (m / float.from_int(a_len) + m / float.from_int(b_len) + m_minus_t / m) / 3.0
+}
+
+/// Calculates the Jaro similarity between `a` and `b` in `[0.0, 1.0]`.
+///
+/// Two empty strings have similarity `1.0`; an empty string compared with a
+/// non-empty string has similarity `0.0`. Runs in `O(m + n)` time and memory.
+pub fn jaro(a: String, b: String) -> f64 {
+    if a == b {
+        return 1.0
+    }
+    if string.is_empty(a) || string.is_empty(b) {
+        return 0.0
+    }
+    let ab = string.as_bytes(a)
+    let bb = string.as_bytes(b)
+    if is_ascii_bytes(ab) && is_ascii_bytes(bb) {
+        let a_len = list.len(ab)
+        let b_len = list.len(bb)
+        if a_len <= 64 && b_len <= 64 {
+            if b_len <= 16 {
+                return jaro_ascii_small_scan(ab, bb)
+            }
+            return jaro_ascii_bit64(ab, bb)
+        }
+        return jaro_ascii_large(ab, bb)
+    }
+    let a_chars = collect_chars(a)
+    let b_chars = collect_chars(b)
+    let a_len = list.len(a_chars)
+    let b_len = list.len(b_chars)
+
+    let search_range = int.saturating_sub(max2(a_len, b_len) / 2, 1)
+
+    let mut a_flags: List[bool] = list.with_capacity(a_len)
+    list.fill(mut a_flags, a_len, false)
+    let mut b_flags: List[bool] = list.with_capacity(b_len)
+    list.fill(mut b_flags, b_len, false)
+
+    let matches = if b_len <= SCANNED_WINDOW {
+        match_by_scan(a_chars, b_chars, search_range, mut a_flags, mut b_flags)
+    } else {
+        match_by_position(a_chars, b_chars, search_range, mut a_flags, mut b_flags)
+    }
+
+    if matches == 0 {
+        return 0.0
+    }
+
+    let mut transpositions: u64 = 0
+    let mut k: u64 = 0
+    for i in 0u64 .. a_len {
+        if a_flags[i] {
+            while !b_flags[k] {
+                k += 1
+            }
+            if a_chars[i] != b_chars[k] {
+                transpositions += 1
+            }
+            k += 1
+        }
+    }
+    transpositions /= 2
+
+    let m: f64 = float.from_int(matches)
+    let m_minus_t: f64 = float.from_int(matches - transpositions)
+    (m / float.from_int(a_len) + m / float.from_int(b_len) + m_minus_t / m) / 3.0
+}
+
+/// Calculates the Jaro-Winkler similarity between `a` and `b` using a
+/// caller-specified `prefix_scale` (clamped to `[0.0, 0.25]`, with `NaN`
+/// treated as `0.0` so the result always lies in `[0.0, 1.0]`).
+///
+/// Uses the standard Winkler threshold (`0.7`) and maximum prefix length (`4`).
+pub fn jaro_winkler_with_prefix_scale(a: String, b: String, prefix_scale: f64) -> f64 {
+    let sim = jaro(a, b)
+    if !float.gt(sim, 0.7) {
+        return sim
+    }
+    let scale: f64 = if !float.ge(prefix_scale, 0.0) {
+        0.0
+    } else if float.gt(prefix_scale, 0.25) {
+        0.25
+    } else {
+        prefix_scale
+    }
+    let ab = string.as_bytes(a)
+    let bb = string.as_bytes(b)
+    let na = list.len(ab)
+    let nb = list.len(bb)
+    let mut prefix_len: u64 = 0
+    let mut at_a: u64 = 0
+    let mut at_b: u64 = 0
+    while prefix_len < 4 {
+        if at_a < na && at_b < nb && ab[at_a] < 128 && bb[at_b] < 128 {
+            if ab[at_a] != bb[at_b] {
+                break
+            }
+            prefix_len += 1
+            at_a += 1
+            at_b += 1
+            continue
+        }
+        match (string.next_scalar(a, at_a), string.next_scalar(b, at_b)) {
+            (Some((ca, na2)), Some((cb, nb2))) if ca == cb => {
+                prefix_len += 1
+                at_a = na2
+                at_b = nb2
+            },
+            (None | Some(..), None | Some(..)) => break,
+        }
+    }
+    sim + scale * float.from_int(prefix_len) * (1.0 - sim)
+}
+
+/// Calculates the Jaro-Winkler similarity between `a` and `b` using the
+/// standard Winkler prefix scale (`0.1`), maximum prefix length (`4`), and
+/// boost threshold (`0.7`).
+pub fn jaro_winkler(a: String, b: String) -> f64 {
+    jaro_winkler_with_prefix_scale(a, b, 0.1)
+}
+
+fn is_ascii_ws(b: u8) -> bool noalloc {
+    b == 32 || (b >= 9 && b <= 13)
+}
+
+fn bigram_key(a: char, b: char) -> u64 noalloc {
+    let hi: u64 = int.widen(char.to_u32(a))
+    let lo: u64 = int.widen(char.to_u32(b))
+    (hi << 32) | lo
+}
+
+fn next_non_whitespace(s: String, start: u64) -> Option[(char, u64)] noalloc {
+    let mut at = start
+    while let Some((c, next)) = string.next_scalar(s, at) {
+        if !std.char.is_whitespace(c) {
+            return Some((c, next))
+        }
+        at = next
+    }
+    None
+}
+
+fn equal_ignoring_whitespace(a: String, b: String) -> bool noalloc {
+    let mut at_a: u64 = 0
+    let mut at_b: u64 = 0
+    loop {
+        match (next_non_whitespace(a, at_a), next_non_whitespace(b, at_b)) {
+            (Some((ca, na)), Some((cb, nb))) => {
+                if ca != cb {
+                    return false
+                }
+                at_a = na
+                at_b = nb
+            },
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+}
+
+fn sorensen_dice_ascii_tiny(ab: Bytes, bb: Bytes) -> f64 noalloc {
+    let na = list.len(ab)
+    let nb = list.len(bb)
+    let mut a_bg: Inline[u16, 24] = [0; 24]
+    let mut len1: u64 = 0
+    let mut prev_a: u8 = 0
+    for i in 0u64 .. na {
+        let b = ab[i]
+        if is_ascii_ws(b) {
+            continue
+        }
+        if len1 > 0 {
+            let hi: u16 = int.widen(prev_a)
+            let lo: u16 = int.widen(b)
+            a_bg[len1 - 1] = (hi << 8) | lo
+        }
+        prev_a = b
+        len1 += 1
+    }
+    if len1 < 2 {
+        let mut len2: u64 = 0
+        let mut only_b: u8 = 0
+        for i in 0u64 .. nb {
+            let b = bb[i]
+            if is_ascii_ws(b) {
+                continue
+            }
+            only_b = b
+            len2 += 1
+            if len2 > len1 {
+                return 0.0
+            }
+        }
+        if len1 == 0 {
+            return if len2 == 0 {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        return if len2 == 1 && only_b == prev_a {
+            1.0
+        } else {
+            0.0
+        }
+    }
+    let n_bg = len1 - 1
+    let mut used: u32 = 0
+    let mut intersection: u64 = 0
+    let mut len2: u64 = 0
+    let mut prev_b: u8 = 0
+    for i in 0u64 .. nb {
+        let b = bb[i]
+        if is_ascii_ws(b) {
+            continue
+        }
+        if len2 > 0 {
+            let hi: u16 = int.widen(prev_b)
+            let lo: u16 = int.widen(b)
+            let key: u16 = (hi << 8) | lo
+            for j in 0u64 .. n_bg {
+                let bit = 1u32 << int.narrow(j)
+                if (used & bit) == 0 && a_bg[j] == key {
+                    used = used | bit
+                    intersection += 1
+                    break
+                }
+            }
+        }
+        prev_b = b
+        len2 += 1
+    }
+    if len2 < 2 {
+        return 0.0
+    }
+    float.from_int(2 * intersection) / float.from_int(len1 + len2 - 2)
+}
+
+fn sorensen_dice_ascii_medium(ab: Bytes, bb: Bytes) -> f64 noalloc {
+    let na = list.len(ab)
+    let nb = list.len(bb)
+    let mut table: Inline[u32, 256] = [0; 256]
+    let mut len1: u64 = 0
+    let mut prev_a: u8 = 0
+    for i in 0u64 .. na {
+        let b = ab[i]
+        if is_ascii_ws(b) {
+            continue
+        }
+        if len1 > 0 {
+            let tag: u32 = ((int.widen(prev_a) << 8) | int.widen(b)) + 1
+            let mut slot: u64 = int.widen(int.wrapping_mul(tag, 2654435761u32) >> 24)
+            loop {
+                let entry = table[slot]
+                if entry == 0 {
+                    table[slot] = (tag << 16) | 1
+                    break
+                }
+                if (entry >> 16) == tag {
+                    table[slot] = entry + 1
+                    break
+                }
+                slot = (slot + 1) & 255
+            }
+        }
+        prev_a = b
+        len1 += 1
+    }
+    if len1 < 2 {
+        let mut len2: u64 = 0
+        let mut only_b: u8 = 0
+        for i in 0u64 .. nb {
+            let b = bb[i]
+            if is_ascii_ws(b) {
+                continue
+            }
+            only_b = b
+            len2 += 1
+            if len2 > len1 {
+                return 0.0
+            }
+        }
+        if len1 == 0 {
+            return if len2 == 0 {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        return if len2 == 1 && only_b == prev_a {
+            1.0
+        } else {
+            0.0
+        }
+    }
+    let mut intersection: u64 = 0
+    let mut len2: u64 = 0
+    let mut prev_b: u8 = 0
+    for i in 0u64 .. nb {
+        let b = bb[i]
+        if is_ascii_ws(b) {
+            continue
+        }
+        if len2 > 0 {
+            let tag: u32 = ((int.widen(prev_b) << 8) | int.widen(b)) + 1
+            let mut slot: u64 = int.widen(int.wrapping_mul(tag, 2654435761u32) >> 24)
+            loop {
+                let entry = table[slot]
+                if entry == 0 {
+                    break
+                }
+                if (entry >> 16) == tag {
+                    if (entry & 0xffff) > 0 {
+                        table[slot] = entry - 1
+                        intersection += 1
+                    }
+                    break
+                }
+                slot = (slot + 1) & 255
+            }
+        }
+        prev_b = b
+        len2 += 1
+    }
+    if len2 < 2 {
+        return 0.0
+    }
+    float.from_int(2 * intersection) / float.from_int(len1 + len2 - 2)
+}
+
+fn sorensen_dice_ascii_large(ab: Bytes, bb: Bytes) -> f64 {
+    let na = list.len(ab)
+    let nb = list.len(bb)
+    let mut a_bigrams: Map[u64, u64] = map.new()
+    let mut len1: u64 = 0
+    let mut prev_a: u8 = 0
+    for i in 0u64 .. na {
+        let b = ab[i]
+        if is_ascii_ws(b) {
+            continue
+        }
+        if len1 > 0 {
+            let key: u64 = (int.widen(prev_a) << 8) | int.widen(b)
+            map.update_or_insert(
+                mut a_bigrams,
+                key,
+                0u64,
+                fn(mut count: u64) {
+                    count += 1
+                },
+            )
+        }
+        prev_a = b
+        len1 += 1
+    }
+    if len1 < 2 {
+        let mut len2: u64 = 0
+        let mut only_b: u8 = 0
+        for i in 0u64 .. nb {
+            let b = bb[i]
+            if is_ascii_ws(b) {
+                continue
+            }
+            only_b = b
+            len2 += 1
+            if len2 > len1 {
+                return 0.0
+            }
+        }
+        if len1 == 0 {
+            return if len2 == 0 {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        return if len2 == 1 && only_b == prev_a {
+            1.0
+        } else {
+            0.0
+        }
+    }
+    let mut intersection: u64 = 0
+    let mut len2: u64 = 0
+    let mut prev_b: u8 = 0
+    for i in 0u64 .. nb {
+        let b = bb[i]
+        if is_ascii_ws(b) {
+            continue
+        }
+        if len2 > 0 {
+            let key: u64 = (int.widen(prev_b) << 8) | int.widen(b)
+            let hit = match map.update(
+                mut a_bigrams,
+                key,
+                fn(mut count: u64) -> bool {
+                    if count > 0 {
+                        count -= 1
+                        true
+                    } else {
+                        false
+                    }
+                },
+            ) {
+                Some(matched) => matched,
+                None => false,
+            }
+            if hit {
+                intersection += 1
+            }
+        }
+        prev_b = b
+        len2 += 1
+    }
+    if len2 < 2 {
+        return 0.0
+    }
+    float.from_int(2 * intersection) / float.from_int(len1 + len2 - 2)
+}
+
+/// Calculates the bigram Sørensen-Dice similarity coefficient between `a` and
+/// `b` in `[0.0, 1.0]`, ignoring Unicode whitespace scalars to match
+/// `rapidfuzz/strsim-rs`.
+pub fn sorensen_dice(a: String, b: String) -> f64 {
+    let ab = string.as_bytes(a)
+    let bb = string.as_bytes(b)
+    if is_ascii_bytes(ab) && is_ascii_bytes(bb) {
+        let na = list.len(ab)
+        if na <= 25 {
+            return sorensen_dice_ascii_tiny(ab, bb)
+        }
+        if na <= 128 {
+            return sorensen_dice_ascii_medium(ab, bb)
+        }
+        return sorensen_dice_ascii_large(ab, bb)
+    }
+    let mut a_bigrams: Map[u64, u64] = map.new()
+    let mut len1: u64 = 0
+    let mut prev_a: char = '\0'
+    let mut has_prev_a = false
+    let mut at_a: u64 = 0
+    while let Some((c, next)) = next_non_whitespace(a, at_a) {
+        if has_prev_a {
+            let key = bigram_key(prev_a, c)
+            map.update_or_insert(
+                mut a_bigrams,
+                key,
+                0u64,
+                fn(mut count: u64) {
+                    count += 1
+                },
+            )
+        }
+        prev_a = c
+        has_prev_a = true
+        len1 += 1
+        at_a = next
+    }
+
+    if len1 < 2 {
+        return if equal_ignoring_whitespace(a, b) {
+            1.0
+        } else {
+            0.0
+        }
+    }
+
+    let mut intersection: u64 = 0
+    let mut len2: u64 = 0
+    let mut prev_b: char = '\0'
+    let mut has_prev_b = false
+    let mut at_b: u64 = 0
+    while let Some((c, next)) = next_non_whitespace(b, at_b) {
+        if has_prev_b {
+            let key = bigram_key(prev_b, c)
+            let hit = match map.update(
+                mut a_bigrams,
+                key,
+                fn(mut count: u64) -> bool {
+                    if count > 0 {
+                        count -= 1
+                        true
+                    } else {
+                        false
+                    }
+                },
+            ) {
+                Some(matched) => matched,
+                None => false,
+            }
+            if hit {
+                intersection += 1
+            }
+        }
+        prev_b = c
+        has_prev_b = true
+        len2 += 1
+        at_b = next
+    }
+
+    if len2 < 2 {
+        return 0.0
+    }
+
+    float.from_int(2 * intersection) / float.from_int(len1 + len2 - 2)
+}
+
+// The scalars of both strings numbered from 1 in the order `short` first holds them,
+// with 0 for one that only `long` holds, and the count of numbers in use.
+fn scalar_ids(long: String, short: String, short_len: u64) -> (List[u32], List[u32], u64) {
+    // Open-addressed and at most half full. A free slot's id is 0.
+    let mut size = 128u64
+    while size < 2 * short_len {
+        size *= 2
+    }
+    let mut codes: List[u32] = list.filled(size, 0u32)
+    let mut ids: List[u32] = list.filled(size, 0u32)
+    let mut unique = 0u32
+    let mut short_ids: List[u32] = list.with_capacity(short_len)
+    let mut at = 0u64
+    while let Some((ch, next)) = string.next_scalar(short, at) {
+        let code = char.to_u32(ch)
+        let slot = id_slot(codes, ids, code)
+        if ids[slot] == 0 {
+            unique += 1
+            codes[slot] = code
+            ids[slot] = unique
+        }
+        list.push(mut short_ids, ids[slot])
+        at = next
+    }
+    let mut long_ids: List[u32] = list.with_capacity(string.scalar_count(long))
+    at = 0
+    while let Some((ch, next)) = string.next_scalar(long, at) {
+        list.push(mut long_ids, ids[id_slot(codes, ids, char.to_u32(ch))])
+        at = next
+    }
+    (take long_ids, take short_ids, int.widen(unique) + 1)
+}
+
+fn id_slot(codes: View[List[u32]], ids: View[List[u32]], code: u32) -> u64 noalloc {
+    let mask = list.len(ids) - 1
+    let mut slot = int.widen(code) & mask
+    while ids[slot] != 0 && codes[slot] != code {
+        slot = (slot + 1) & mask
+    }
+    slot
+}
+
+// Myers' bit-parallel distance over scalar ids, one 64-row block of `short` at
+// a time. `carry` holds what each column passes down: 1 for +1, 2 for -1.
+cold fn levenshtein_unicode_myers(long: String, short: String, short_len: u64) -> u64 {
+    let (long_ids, short_ids, ids) = scalar_ids(long, short, short_len)
+    let long_len = list.len(long_ids)
+    let mut peq: List[u64] = list.new()
+    list.fill(mut peq, ids, 0u64)
+    let mut carry: Bytes = list.new()
+    list.fill(mut carry, long_len, 1u8)
+    let mut start = 0u64
+    while start < short_len {
+        let rows = min2(short_len - start, 64)
+        for j in 0u64 .. rows {
+            let id: u64 = int.widen(short_ids[start + j])
+            peq[id] = peq[id] | (1u64 << j)
+        }
+        let mut pv = 0xffffffffffffffffu64
+        let mut mv = 0u64
+        for i in 0u64 .. long_len {
+            let id: u64 = int.widen(long_ids[i])
+            let eq = peq[id]
+            let above: u64 = int.widen(carry[i])
+            let xv = eq | mv
+            let a = eq | (above >> 1)
+            let xh = (int.wrapping_add(a & pv, pv) ^ pv) | a
+            let ph = mv | ~(xh | pv)
+            let mh = pv & xh
+            carry[i] = int.truncate(((ph >> (rows - 1)) & 1) | (((mh >> (rows - 1)) & 1) << 1))
+            let ph_s = (ph << 1) | (above & 1)
+            let mh_s = (mh << 1) | (above >> 1)
+            pv = mh_s | ~(xv | ph_s)
+            mv = ph_s & xv
+        }
+        for j in 0u64 .. rows {
+            peq[int.widen(short_ids[start + j])] = 0
+        }
+        start += rows
+    }
+    let mut score = short_len
+    for step in carry {
+        if step == 1 {
+            score += 1
+        } else if step == 2 {
+            score -= 1
+        }
+    }
+    score
+}

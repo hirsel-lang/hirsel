@@ -1,0 +1,143 @@
+fn perf_ctl(d: Dir, dir: Option[String], command: String) -> Result[(), String] waits {
+    let Some(at) = dir else {
+        return Ok(())
+    }
+    let mut ctl = std.file.open(d, "\(at)/perf.ctl", Write) ?=> |_| "cannot open perf.ctl"
+    std.file.write_all(mut ctl, string.as_bytes(command)) ?=> |_| "cannot write perf.ctl"
+    std.file.close(take ctl) ?=> |_| "cannot close perf.ctl"
+    let mut ack = std.file.open(d, "\(at)/perf.ack", Read) ?=> |_| "cannot open perf.ack"
+    let mut got: Bytes = list.with_capacity(5)
+    while list.len(got) < 5 limit 5 {
+        let n = std.file.read_into(mut ack, mut got) ?=> |_| "cannot read perf.ack"
+        if n == 0 {
+            return Error("perf.ack closed")
+        }
+    }
+    std.file.close(take ack) ?=> |_| "cannot close perf.ack"
+    if got != b"ack\n\x00" {
+        return Error("perf did not acknowledge")
+    }
+    Ok(())
+}
+
+fn counted(d: Dir, argv: Args, at: u64) -> Option[String] waits {
+    let Some(dir) = args.get(argv, at) else {
+        return None
+    }
+    if result.is_ok(std.dir.stat(d, "\(dir)/perf.ctl")) {
+        Some(clone(dir))
+    } else {
+        None
+    }
+}
+
+fn word_at(argv: Args, at: u64) -> String {
+    match args.get(argv, at) {
+        Some(text) => clone(text),
+        None => "",
+    }
+}
+
+const OPS: Inline[String, 4] = ["levenshtein", "osa", "damerau", "jaro-winkler"]
+
+type Metric = Levenshtein | Osa | Damerau | JaroWinkler
+
+fn metric(name: String) -> Result[Metric, String] {
+    match name {
+        "levenshtein" => Ok(Levenshtein),
+        "osa" => Ok(Osa),
+        "damerau" => Ok(Damerau),
+        "jaro-winkler" => Ok(JaroWinkler),
+        _ => Error("unknown metric"),
+    }
+}
+
+fn sweep(op: Metric, pairs: List[Pair], mut answers: List[u64], base: u64) {
+    for i in 0u64 .. list.len(pairs) {
+        let p = view pairs[i]
+        answers[base + i] = match op {
+            Levenshtein => strsim.levenshtein(p.left, p.right),
+            Osa => strsim.osa_distance(p.left, p.right),
+            Damerau => strsim.damerau_levenshtein(p.left, p.right),
+            JaroWinkler => float.to_bits64(strsim.jaro_winkler(p.left, p.right)),
+        }
+    }
+}
+
+fn buffer(n: u64) -> List[u64] {
+    let mut dst: List[u64] = list.with_capacity(n)
+    list.fill(mut dst, n, 0)
+    take dst
+}
+
+fn encode(xs: List[u64]) -> Bytes {
+    let mut raw: Bytes = list.with_capacity(list.len(xs) * 8)
+    for x in xs {
+        list.put_word_le(mut raw, x)
+    }
+    take raw
+}
+
+fn rankings(pairs: List[Pair]) -> Result[String, String] {
+    let mut report = string.new()
+    for b in 0u64 .. 4u64 {
+        let mut words: List[String] = list.with_capacity(BATCH)
+        for i in 0u64 .. BATCH {
+            list.push(mut words, clone(pairs[b * BATCH + i].right))
+        }
+        let first = view pairs[b * BATCH]
+        for query in [clone(first.left), clone(first.right)] {
+            let ranked = strsim.suggest(query, words, 3, 8)
+            let best = strsim.best_match(query, words, 3)
+            if list.len(ranked) != 8 || best != Some(clone(ranked[0])) {
+                return Error("inconsistent best match in batch \(b)")
+            }
+            for r in ranked {
+                string.push(mut report, "\(b)\t\(query)\t\(r.distance)\t\(r.candidate)\n")
+            }
+        }
+    }
+    Ok(take report)
+}
+
+fn check(d: Dir, pairs: List[Pair]) -> Result[(), String] waits {
+    for name in OPS {
+        let mut answers = buffer(COUNT)
+        sweep(metric(name)?, pairs, mut answers, 0)
+        std.file.write(d, "\(name).bits", encode(answers)) ?=> |_| "cannot write \(name)"
+    }
+    let top = rankings(pairs)?
+    std.file.write(d, "suggestions.tsv", string.as_bytes(top)) ?=> |_| "cannot write suggestions"
+    Ok(())
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    match word_at(argv, 0) {
+        "generate" => return generate(d),
+        "check" => return check(d, inputs(d)?),
+        "run" => (),
+        _ => return Error("expected generate, check or run"),
+    }
+    let name = word_at(argv, 1)
+    let op = metric(name)?
+    let passes = std.int.parse_uint(word_at(argv, 2), 10) ?=> |_| "invalid pass count"
+    if passes == 0 || passes > 64 {
+        return Error("expected 1 to 64 passes")
+    }
+    let dir = counted(d, argv, 3)
+    let pairs = inputs(d)?
+    let mut dst = buffer(COUNT * passes)
+    perf_ctl(d, dir, "enable\n")?
+    let start = host.mono_ns(clock)
+    for p in 0u64 .. passes {
+        sweep(op, pairs, mut dst, p * COUNT)
+    }
+    let ns = host.mono_ns(clock) - start
+    perf_ctl(d, dir, "disable\n")?
+    let digest = std.sha256.hex(encode(dst))
+    stdout.write(
+        out, "{\"op\":\"\(name)\",\"pairs\":\(COUNT * passes),\"passes\":\(passes),\"digest\":\"\(digest)\",\"kernel_ns\":\(ns)}\n",
+    )
+        ?=> |_| "stdout"
+    Ok(())
+}

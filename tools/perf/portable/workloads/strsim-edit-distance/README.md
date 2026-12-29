@@ -1,0 +1,103 @@
+# Unicode edit distance and ranked suggestions
+
+[Candidate 65](../../../mine/candidates/strsim_edit_distance.json) compares four public
+`hirsel.ai/strsim` functions with the corresponding RapidFuzz C++ distance and
+similarity functions. Suggestions exercise the same data in the untimed oracle.
+
+## Sources
+
+The [Hirsel driver](hirsel/main.hirsel) builds the unmodified `strsim.hirsel`,
+`suggest.hirsel` and `fuzzy.hirsel` from
+[hirsel-lang/strsim at 1ebd48c9](https://github.com/hirsel-lang/strsim/tree/1ebd48c9a7d7a39cb0feed76c9244213a9e15606)
+as one module. The fuzzy matcher file supplies the shared ASCII check.
+See [LICENSE](LICENSE) and [NOTICES.md](NOTICES.md).
+
+[peer.cpp](peer.cpp) calls the single-pair APIs from `rapidfuzz/distance/` at
+[rapidfuzz-cpp v4.2.0](https://github.com/rapidfuzz/rapidfuzz-cpp/tree/f2c8cb2e6a961ec997d2f9e2c61f0fc347bc569d).
+The [Makefile](Makefile) verifies the [source archive](rapidfuzz.sha256) before
+compiling with `c++ -O3 -DNDEBUG -march=x86-64-v3 -std=c++17` and links
+`libcrypto` for SHA-256. To prepare the archive for offline use, run the
+[portfolio entry](../../../mine/portfolio/strsim-edit-distance.hdata)'s
+`peer_build_cmd` once on the target host.
+
+## Corpus and oracle
+
+[corpus.hirsel](hirsel/corpus.hirsel) advances one SplitMix64 stream from
+`0x53545253`. Four UTF-8 files each contain 4,096 pairs, one per line, with a
+single tab between operands and an LF after each pair. The [four SHA-256
+digests](corpus.sha256) cover the serialized bytes, including empty fields.
+
+| Pair family | Pairs | Scalars per operand |
+|---|---:|---:|
+| CLI names and identifiers | 8,160 | 4–32 |
+| Symbol paths | 4,080 | 32–128 |
+| Prose and diffs | 4,080 | 128–512 |
+| Dictionary tie cases, empty operands and `ca` vs `abc` | 64 | 0–8 |
+
+The stream mixes adjacent swaps, insertions, deletions, substitutions and
+independently generated text. Of 16,384 pairs, 8,086 contain non-ASCII text,
+1,036 are equal and 12 have an empty operand. No normalization or case folding
+is applied. Hirsel uses its UTF-8 `String` API. RapidFuzz receives the same
+scalar sequences as `std::u32string` values decoded before timing.
+
+`make check` compares every answer in order. The three integer distances
+must agree exactly. Jaro–Winkler uses the default 0.1 prefix weight and an
+absolute error limit of `1e-12`. The largest observed error was
+`1.1102230246251565e-16`. [answers.txt](answers.txt) pins the peer's single-pass
+SHA-256 digests of little-endian 64-bit results and the ordered suggestion TSV.
+[workload.json](workload.json) also pins the digest over every timed pass,
+with separate binary64 digests for the two engines.
+
+Each file's right column forms a 4,096-entry dictionary. The two queries are
+the first pair's left and right operands. The latter is a duplicated exact
+match. The peer computes unrestricted Damerau distance for every candidate,
+keeps distances at most three and orders distinct results by distance then
+Unicode scalar order. Ties cross the eighth place. All 64 ranked results
+matched byte for byte and `best_match` agreed with the first result for all
+eight queries.
+
+## P-core measurements
+
+Run `bash hirsel-perf/run --rows strsim-edit-distance` from a portable bundle.
+The setup builds Hirsel with `--release --frozen --target-cpu x86-64-v3`.
+Both drivers preload their inputs and allocate an output slot per comparison
+before opening the `perf stat -D -1 --control=fifo` window. The monotonic clock
+covers only the sweeps. Startup, generation, input decoding by the harness,
+oracle checks, hashing and output are outside the window. Any scalar decoding
+inside the public Hirsel functions remains part of their cost.
+
+Measured on `bazelbox-05` (Core i9-13900, `taskset -c 9`, `setarch x86_64 -R`,
+`HIRSEL_NO_RESIDENT=1`), Hirsel `de506201b406d9cdf4c83efb5ad59bc731839387`
+and GCC 15.2.0. All 48 invocations reported `cpu_atom` as `<not counted>` and
+100% coverage on `cpu_core`. Each cell below is the median of five samples
+after one warmup, alternating engine order. Values are totals for the listed
+passes. Each pair of values is **Hirsel / RapidFuzz**.
+
+| Kernel | Passes | Wall ms | Instructions (M) | Cycles (M) | Branch misses (M) |
+|---|---:|---:|---:|---:|---:|
+| Levenshtein | 8 | 205.33 / 146.39 | 3,566.23 / 2,554.52 | 828.67 / 581.23 | 5.611 / 1.908 |
+| OSA | 4 | 124.03 / 81.30 | 2,166.34 / 1,556.10 | 502.42 / 326.87 | 3.181 / 0.969 |
+| Unrestricted Damerau | 1 | 1,559.20 / 27.24 | 26,226.91 / 460.31 | 5,866.27 / 97.43 | 43.830 / 0.230 |
+| Jaro–Winkler | 4 | 157.03 / 66.92 | 1,439.86 / 614.66 | 541.60 / 256.25 | 5.879 / 3.030 |
+
+This was a shared host. Wall time varied most on Jaro–Winkler (110.82–214.28 ms
+for Hirsel, 64.60–134.17 ms for RapidFuzz) and RapidFuzz Damerau (23.74–54.42 ms).
+
+## Isolated compiler gap
+
+The unrestricted Damerau comparison includes a large algorithmic difference.
+RapidFuzz updates blocks of 64 cells with bit-parallel operations. Hirsel
+updates individual cells in the Zhao–Sahni recurrence. A separate five-pass
+`hirsel prof exec` capture attributed 9,163 cycle samples, with 38.2% of
+sampled cycles in `damerau_levenshtein_within` itself and 31.2% in
+`dl_ascii_large`. The capture sampled 82.4% of counted cycles.
+
+At [the left neighbor read](hirsel/strsim.hirsel#L1010), Hirsel reloads the
+value stored by [the preceding iteration](hirsel/strsim.hirsel#L1032).
+[x64-distance-row-reload](../../../mine/veins/x64-distance-row-reload/)
+isolates this dependence in a 256-column loop. In the bounds-check-free loop,
+Hirsel stores the new distance and loads it back on the next iteration. GCC
+keeps it in `rsi`. Seven paired runs at each of 100, 200,100 and 400,100 rows
+gave ratios of **1.140× instructions and 1.732× cycles** on the median counter
+slopes. Every ordered output matched, and swapping the diagonal operand in
+the C control changed all three outputs.

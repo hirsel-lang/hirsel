@@ -1,0 +1,1105 @@
+/// A reusable subsequence query. Case-insensitive matching uses simple lowercase mappings.
+pub opaque type FuzzyPattern {
+    chars: List[char],
+    ignore_case: bool,
+    ascii: bool,
+}
+
+/// Positions are ascending UTF-8 byte offsets into the original candidate.
+pub type FuzzyMatch: key {
+    score: i64,
+    positions: List[u64],
+}
+
+fn folded(c: char, ignore_case: bool) -> char {
+    if !ignore_case {
+        return c
+    }
+    if char.to_u32(c) < 128 {
+        return char.to_ascii_lower(c)
+    }
+    if !char.is_uppercase(c) {
+        return c
+    }
+    let mut lower = string.new()
+    string.push_char_lower(mut lower, c)
+    let (first, _) = option.unwrap(string.next_scalar(lower, 0))
+    first
+}
+
+fn is_ascii_bytes_simd(data: Bytes, n: u64) -> bool noalloc {
+    let mut i: u64 = 0
+    while n - i >= 32 {
+        let a: Simd[u8, 16] = list.lanes(data, i)
+        let b: Simd[u8, 16] = list.lanes(data, int.wrapping_add(i, 16))
+        if simd.bitmask(a | b) != 0 {
+            return false
+        }
+        i = int.wrapping_add(i, 32)
+    }
+    if n - i >= 16 {
+        let a: Simd[u8, 16] = list.lanes(data, i)
+        if simd.bitmask(a) != 0 {
+            return false
+        }
+        i = int.wrapping_add(i, 16)
+    }
+    if i < n {
+        let tail: Simd[u8, 16] = list.lanes(data, n - 16)
+        if simd.bitmask(tail) != 0 {
+            return false
+        }
+    }
+    true
+}
+
+fn is_ascii_bytes(data: Bytes) -> bool noalloc {
+    let n = list.len(data)
+    if n >= 16 {
+        return is_ascii_bytes_simd(data, n)
+    }
+    let mut acc: u8 = 0
+    for i in 0u64 .. n {
+        acc = acc | data[i]
+    }
+    acc < 128
+}
+
+fn simd_ascii_lower16(v: Simd[u8, 16]) -> Simd[u8, 16] noalloc {
+    let off: Simd[i8, 16] = simd.cast(simd.wrapping_add(v, simd.splat(63u8)))
+    let is_upper: Simd[u8, 16] = simd.cast(simd.lt(off, simd.splat(-102i8)))
+    v | (is_upper & simd.splat(32u8))
+}
+
+fn subseq_ascii_16_32(chars: List[char], data: Bytes, len: u64) -> bool noalloc {
+    let head: Simd[u8, 16] = list.lanes(data, 0)
+    let shift = len - 16
+    let tail: Simd[u8, 16] = list.lanes(data, shift)
+    let mut at: u64 = 0
+    for c in chars {
+        if at >= len {
+            return false
+        }
+        let v: Simd[u8, 16] = simd.splat(int.narrow(char.to_u32(c)))
+        let mask = (simd.bitmask(simd.eq(head, v)) | (simd.bitmask(simd.eq(tail, v)) << shift))
+            >> at
+        if mask == 0 {
+            return false
+        }
+        at = int.wrapping_add(at, int.wrapping_add(int.widen(int.trailing_zeros(mask)), 1))
+    }
+    true
+}
+
+fn subseq_ascii_33_64(chars: List[char], data: Bytes, len: u64) -> bool noalloc {
+    let v0: Simd[u8, 16] = list.lanes(data, 0)
+    let v1: Simd[u8, 16] = list.lanes(data, 16)
+    let s2 = len - 32
+    let s3 = len - 16
+    let v2: Simd[u8, 16] = list.lanes(data, s2)
+    let v3: Simd[u8, 16] = list.lanes(data, s3)
+    let mut at: u64 = 0
+    for c in chars {
+        if at >= len {
+            return false
+        }
+        let v: Simd[u8, 16] = simd.splat(int.narrow(char.to_u32(c)))
+        let lo = simd.bitmask(simd.eq(v0, v)) | (simd.bitmask(simd.eq(v1, v)) << 16)
+        let hi = (simd.bitmask(simd.eq(v2, v)) << s2) | (simd.bitmask(simd.eq(v3, v)) << s3)
+        let mask = (lo | hi) >> at
+        if mask == 0 {
+            return false
+        }
+        at = int.wrapping_add(at, int.wrapping_add(int.widen(int.trailing_zeros(mask)), 1))
+    }
+    true
+}
+
+fn subseq_ascii_65_128(chars: List[char], data: Bytes, len: u64) -> bool noalloc {
+    let a0: Simd[u8, 16] = list.lanes(data, 0)
+    let a1: Simd[u8, 16] = list.lanes(data, 16)
+    let a2: Simd[u8, 16] = list.lanes(data, 32)
+    let a3: Simd[u8, 16] = list.lanes(data, 48)
+    let tail_off = len - 64
+    let b0: Simd[u8, 16] = list.lanes(data, tail_off)
+    let b1: Simd[u8, 16] = list.lanes(data, int.wrapping_add(tail_off, 16))
+    let b2: Simd[u8, 16] = list.lanes(data, int.wrapping_add(tail_off, 32))
+    let b3: Simd[u8, 16] = list.lanes(data, int.wrapping_add(tail_off, 48))
+    let mut at: u64 = 0
+    for c in chars {
+        if at >= len {
+            return false
+        }
+        let v: Simd[u8, 16] = simd.splat(int.narrow(char.to_u32(c)))
+        if at < 64 {
+            let m01 = simd.bitmask(simd.eq(a0, v)) | (simd.bitmask(simd.eq(a1, v)) << 16)
+            let m23 = (simd.bitmask(simd.eq(a2, v)) << 32) | (simd.bitmask(simd.eq(a3, v)) << 48)
+            let mask = (m01 | m23) >> at
+            if mask != 0 {
+                at = int.wrapping_add(at, int.wrapping_add(int.widen(int.trailing_zeros(mask)), 1))
+                continue
+            }
+            at = 64
+        }
+        let rel = at - tail_off
+        let n01 = simd.bitmask(simd.eq(b0, v)) | (simd.bitmask(simd.eq(b1, v)) << 16)
+        let n23 = (simd.bitmask(simd.eq(b2, v)) << 32) | (simd.bitmask(simd.eq(b3, v)) << 48)
+        let mask2 = (n01 | n23) >> rel
+        if mask2 == 0 {
+            return false
+        }
+        at = int.wrapping_add(at, int.wrapping_add(int.widen(int.trailing_zeros(mask2)), 1))
+    }
+    true
+}
+
+fn subseq_ascii_icase_16_32(chars: List[char], data: Bytes, len: u64) -> i64 noalloc {
+    let raw_head: Simd[u8, 16] = list.lanes(data, 0)
+    let shift = len - 16
+    let raw_tail: Simd[u8, 16] = list.lanes(data, shift)
+    if simd.bitmask(raw_head | raw_tail) != 0 {
+        return -1
+    }
+    let head = simd_ascii_lower16(raw_head)
+    let tail = simd_ascii_lower16(raw_tail)
+    let mut at: u64 = 0
+    for c in chars {
+        if at >= len {
+            return 0
+        }
+        let v: Simd[u8, 16] = simd.splat(int.narrow(char.to_u32(c)))
+        let mask = (simd.bitmask(simd.eq(head, v)) | (simd.bitmask(simd.eq(tail, v)) << shift))
+            >> at
+        if mask == 0 {
+            return 0
+        }
+        at = int.wrapping_add(at, int.wrapping_add(int.widen(int.trailing_zeros(mask)), 1))
+    }
+    1
+}
+
+fn subseq_ascii_icase_33_64(chars: List[char], data: Bytes, len: u64) -> i64 noalloc {
+    let r0: Simd[u8, 16] = list.lanes(data, 0)
+    let r1: Simd[u8, 16] = list.lanes(data, 16)
+    let s2 = len - 32
+    let s3 = len - 16
+    let r2: Simd[u8, 16] = list.lanes(data, s2)
+    let r3: Simd[u8, 16] = list.lanes(data, s3)
+    if simd.bitmask((r0 | r1) | (r2 | r3)) != 0 {
+        return -1
+    }
+    let v0 = simd_ascii_lower16(r0)
+    let v1 = simd_ascii_lower16(r1)
+    let v2 = simd_ascii_lower16(r2)
+    let v3 = simd_ascii_lower16(r3)
+    let mut at: u64 = 0
+    for c in chars {
+        if at >= len {
+            return 0
+        }
+        let v: Simd[u8, 16] = simd.splat(int.narrow(char.to_u32(c)))
+        let lo = simd.bitmask(simd.eq(v0, v)) | (simd.bitmask(simd.eq(v1, v)) << 16)
+        let hi = (simd.bitmask(simd.eq(v2, v)) << s2) | (simd.bitmask(simd.eq(v3, v)) << s3)
+        let mask = (lo | hi) >> at
+        if mask == 0 {
+            return 0
+        }
+        at = int.wrapping_add(at, int.wrapping_add(int.widen(int.trailing_zeros(mask)), 1))
+    }
+    1
+}
+
+fn subseq_ascii_icase_65_128(chars: List[char], data: Bytes, len: u64) -> i64 noalloc {
+    let ra0: Simd[u8, 16] = list.lanes(data, 0)
+    let ra1: Simd[u8, 16] = list.lanes(data, 16)
+    let ra2: Simd[u8, 16] = list.lanes(data, 32)
+    let ra3: Simd[u8, 16] = list.lanes(data, 48)
+    let tail_off = len - 64
+    let rb0: Simd[u8, 16] = list.lanes(data, tail_off)
+    let rb1: Simd[u8, 16] = list.lanes(data, int.wrapping_add(tail_off, 16))
+    let rb2: Simd[u8, 16] = list.lanes(data, int.wrapping_add(tail_off, 32))
+    let rb3: Simd[u8, 16] = list.lanes(data, int.wrapping_add(tail_off, 48))
+    if simd.bitmask(((ra0 | ra1) | (ra2 | ra3)) | ((rb0 | rb1) | (rb2 | rb3))) != 0 {
+        return -1
+    }
+    let a0 = simd_ascii_lower16(ra0)
+    let a1 = simd_ascii_lower16(ra1)
+    let a2 = simd_ascii_lower16(ra2)
+    let a3 = simd_ascii_lower16(ra3)
+    let b0 = simd_ascii_lower16(rb0)
+    let b1 = simd_ascii_lower16(rb1)
+    let b2 = simd_ascii_lower16(rb2)
+    let b3 = simd_ascii_lower16(rb3)
+    let mut at: u64 = 0
+    for c in chars {
+        if at >= len {
+            return 0
+        }
+        let v: Simd[u8, 16] = simd.splat(int.narrow(char.to_u32(c)))
+        if at < 64 {
+            let m01 = simd.bitmask(simd.eq(a0, v)) | (simd.bitmask(simd.eq(a1, v)) << 16)
+            let m23 = (simd.bitmask(simd.eq(a2, v)) << 32) | (simd.bitmask(simd.eq(a3, v)) << 48)
+            let mask = (m01 | m23) >> at
+            if mask != 0 {
+                at = int.wrapping_add(at, int.wrapping_add(int.widen(int.trailing_zeros(mask)), 1))
+                continue
+            }
+            at = 64
+        }
+        let rel = at - tail_off
+        let n01 = simd.bitmask(simd.eq(b0, v)) | (simd.bitmask(simd.eq(b1, v)) << 16)
+        let n23 = (simd.bitmask(simd.eq(b2, v)) << 32) | (simd.bitmask(simd.eq(b3, v)) << 48)
+        let mask2 = (n01 | n23) >> rel
+        if mask2 == 0 {
+            return 0
+        }
+        at = int.wrapping_add(at, int.wrapping_add(int.widen(int.trailing_zeros(mask2)), 1))
+    }
+    1
+}
+
+pub fn fuzzy_pattern(query: String, ignore_case: bool) -> FuzzyPattern {
+    let data = string.as_bytes(query)
+    let n = list.len(data)
+    let mut chars: List[char] = list.with_capacity(n)
+    if is_ascii_bytes(data) {
+        if ignore_case {
+            for i in 0u64 .. n {
+                let mut b = data[i]
+                if b >= 65 && b <= 90 {
+                    b = b | 32
+                }
+                let ch = option.unwrap(char.from_u32(int.widen(b)))
+                list.push(mut chars, ch)
+            }
+        } else {
+            for i in 0u64 .. n {
+                let ch = option.unwrap(char.from_u32(int.widen(data[i])))
+                list.push(mut chars, ch)
+            }
+        }
+        return FuzzyPattern(chars: take chars, ignore_case, ascii: true)
+    }
+    let mut ascii = true
+    let mut at = 0u64
+    while let Some((c, next)) = string.next_scalar(query, at) {
+        let q = folded(c, ignore_case)
+        ascii = ascii && char.to_u32(q) < 128
+        list.push(mut chars, q)
+        at = next
+    }
+    FuzzyPattern(chars: take chars, ignore_case, ascii)
+}
+
+fn subseq_ascii_cs_mid(chars: List[char], data: Bytes, len: u64) -> bool noalloc {
+    if len <= 32 {
+        return subseq_ascii_16_32(chars, data, len)
+    }
+    if len <= 64 {
+        return subseq_ascii_33_64(chars, data, len)
+    }
+    subseq_ascii_65_128(chars, data, len)
+}
+
+fn subseq_ascii_cs_long_simd(chars: List[char], data: Bytes, len: u64) -> bool noalloc {
+    let mut at: u64 = 0
+    for c in chars {
+        if at >= len {
+            return false
+        }
+        let target: u8 = int.narrow(char.to_u32(c))
+        let rem = len - at
+        if rem >= 32 {
+            let v0: Simd[u8, 32] = simd.splat(target)
+            let mut found = false
+            while len - at >= 128 {
+                let x0: Simd[u8, 32] = list.lanes(data, at)
+                let m0 = simd.eq(x0, v0)
+                let x1: Simd[u8, 32] = list.lanes(data, int.wrapping_add(at, 32))
+                let m1 = simd.eq(x1, v0)
+                let x2: Simd[u8, 32] = list.lanes(data, int.wrapping_add(at, 64))
+                let m2 = simd.eq(x2, v0)
+                let x3: Simd[u8, 32] = list.lanes(data, int.wrapping_add(at, 96))
+                let m3 = simd.eq(x3, v0)
+                if simd.bitmask((m0 | m1) | (m2 | m3)) != 0 {
+                    let low = simd.bitmask(m0) | (simd.bitmask(m1) << 32)
+                    if low != 0 {
+                        at = int.wrapping_add(
+                            at,
+                            int.wrapping_add(int.widen(int.trailing_zeros(low)), 1),
+                        )
+                    } else {
+                        let high = simd.bitmask(m2) | (simd.bitmask(m3) << 32)
+                        at = int.wrapping_add(
+                            int.wrapping_add(at, 64),
+                            int.wrapping_add(int.widen(int.trailing_zeros(high)), 1),
+                        )
+                    }
+                    found = true
+                    break
+                }
+                at = int.wrapping_add(at, 128)
+            }
+            if found {
+                continue
+            }
+            while len - at >= 32 {
+                let x: Simd[u8, 32] = list.lanes(data, at)
+                let mask = simd.bitmask(simd.eq(x, v0))
+                if mask != 0 {
+                    at = int.wrapping_add(
+                        at,
+                        int.wrapping_add(int.widen(int.trailing_zeros(mask)), 1),
+                    )
+                    found = true
+                    break
+                }
+                at = int.wrapping_add(at, 32)
+            }
+            if found {
+                continue
+            }
+            if at < len {
+                let tail_at = len - 32
+                let skip = at - tail_at
+                let x: Simd[u8, 32] = list.lanes(data, tail_at)
+                let mask = simd.bitmask(simd.eq(x, v0)) >> skip
+                if mask != 0 {
+                    at = int.wrapping_add(
+                        at,
+                        int.wrapping_add(int.widen(int.trailing_zeros(mask)), 1),
+                    )
+                    continue
+                }
+            }
+            return false
+        }
+        let Some(i) = list.find_byte(data, at, len, target) else {
+            return false
+        }
+        at = i + 1
+    }
+    true
+}
+
+fn subseq_ascii_ci(chars: List[char], data: Bytes, len: u64) -> i64 noalloc {
+    if len < 16 {
+        let mut acc: u8 = 0
+        for i in 0u64 .. len {
+            acc = acc | data[i]
+        }
+        if acc >= 128 {
+            return -1
+        }
+        let mut at: u64 = 0
+        for c in chars {
+            let target: u8 = int.narrow(char.to_u32(c))
+            loop {
+                if at >= len {
+                    return 0
+                }
+                let mut b = data[at]
+                at = int.wrapping_add(at, 1)
+                if b >= 65 && b <= 90 {
+                    b = b | 32
+                }
+                if b == target {
+                    break
+                }
+            }
+        }
+        return 1
+    }
+    if len <= 32 {
+        return subseq_ascii_icase_16_32(chars, data, len)
+    }
+    if len <= 64 {
+        return subseq_ascii_icase_33_64(chars, data, len)
+    }
+    if len <= 128 {
+        return subseq_ascii_icase_65_128(chars, data, len)
+    }
+    if !is_ascii_bytes_simd(data, len) {
+        return -1
+    }
+    let mut at: u64 = 0
+    for c in chars {
+        let target: u8 = int.narrow(char.to_u32(c))
+        let found = if target >= 97 && target <= 122 {
+            list.find_byte2(data, at, len, target, target ^ 32)
+        } else {
+            list.find_byte(data, at, len, target)
+        }
+        let Some(i) = found else {
+            return 0
+        }
+        at = i + 1
+    }
+    1
+}
+
+pub fn subsequence(p: FuzzyPattern, text: String) -> bool {
+    let mut at = 0u64
+    if p.ascii && !p.ignore_case {
+        let data = string.as_bytes(text)
+        let len = list.len(data)
+        if len < 16 {
+            for c in p.chars {
+                let target: u8 = int.narrow(char.to_u32(c))
+                loop {
+                    if at >= len {
+                        return false
+                    }
+                    let b = data[at]
+                    at = int.wrapping_add(at, 1)
+                    if b == target {
+                        break
+                    }
+                }
+            }
+            return true
+        }
+        if len <= 128 {
+            return subseq_ascii_cs_mid(p.chars, data, len)
+        }
+        return subseq_ascii_cs_long_simd(p.chars, data, len)
+    }
+    if p.ascii {
+        let data = string.as_bytes(text)
+        let r = subseq_ascii_ci(p.chars, data, list.len(data))
+        if r >= 0 {
+            return r == 1
+        }
+    }
+    for q in p.chars {
+        loop {
+            let Some((c, next)) = string.next_scalar(text, at) else {
+                return false
+            }
+            at = next
+            if folded(c, p.ignore_case) == q {
+                break
+            }
+        }
+    }
+    true
+}
+
+const ASCII_CLASS: Inline[
+    u8,
+    128,
+] = [
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    0,
+    0,
+    0,
+    0,
+    0,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    0,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    1,
+    2,
+    2,
+    1,
+    6,
+    6,
+    6,
+    6,
+    6,
+    6,
+    6,
+    6,
+    6,
+    6,
+    1,
+    1,
+    2,
+    2,
+    2,
+    2,
+    2,
+    4,
+    4,
+    4,
+    4,
+    4,
+    4,
+    4,
+    4,
+    4,
+    4,
+    4,
+    4,
+    4,
+    4,
+    4,
+    4,
+    4,
+    4,
+    4,
+    4,
+    4,
+    4,
+    4,
+    4,
+    4,
+    4,
+    2,
+    2,
+    2,
+    2,
+    2,
+    2,
+    3,
+    3,
+    3,
+    3,
+    3,
+    3,
+    3,
+    3,
+    3,
+    3,
+    3,
+    3,
+    3,
+    3,
+    3,
+    3,
+    3,
+    3,
+    3,
+    3,
+    3,
+    3,
+    3,
+    3,
+    3,
+    3,
+    2,
+    1,
+    2,
+    2,
+    2,
+]
+
+const BOUNDARY_TABLE: Inline[
+    i64,
+    49,
+] = [
+    10,
+    10,
+    8,
+    10,
+    10,
+    10,
+    10,
+    10,
+    9,
+    8,
+    9,
+    9,
+    9,
+    9,
+    10,
+    8,
+    8,
+    8,
+    8,
+    8,
+    8,
+    10,
+    8,
+    8,
+    0,
+    7,
+    0,
+    7,
+    10,
+    8,
+    8,
+    0,
+    0,
+    0,
+    7,
+    10,
+    8,
+    8,
+    0,
+    0,
+    0,
+    7,
+    10,
+    8,
+    8,
+    0,
+    0,
+    0,
+    0,
+]
+
+fn classify_code(c: char) -> u64 noalloc {
+    let code = char.to_u32(c)
+    if code < 128 {
+        return int.widen(ASCII_CLASS[int.widen(code)])
+    }
+    if char.is_whitespace(c) {
+        return 0
+    }
+    if char.is_lowercase(c) {
+        return 3
+    }
+    if char.is_uppercase(c) {
+        return 4
+    }
+    if char.is_numeric(c) {
+        return 6
+    }
+    if char.is_alphabetic(c) {
+        return 5
+    }
+    2
+}
+
+fn find_first_ascii(data: Bytes, n: u64, target: u8, ignore_case: bool) -> u64 noalloc {
+    let found = if ignore_case && target >= 97 && target <= 122 {
+        list.find_byte2(data, 0, n, target, target ^ 32)
+    } else {
+        list.find_byte(data, 0, n, target)
+    }
+    match found {
+        Some(i) => i,
+        None => n,
+    }
+}
+
+fn find_last_ascii(data: Bytes, lo: u64, n: u64, target: u8, ignore_case: bool) -> u64 noalloc {
+    if !ignore_case || target < 97 || target > 122 {
+        return match list.rfind_byte(data, lo, n, target) {
+            Some(i) => i,
+            None => n,
+        }
+    }
+    let upper = target ^ 32
+    let mut i = n
+    while i > lo {
+        i -= 1
+        let b = data[i]
+        if b == target || b == upper {
+            return i
+        }
+    }
+    n
+}
+
+type Cell: plain {
+    score: i64,
+    run: i64,
+    link: u64,
+}
+
+type Link: plain {
+    at: u64,
+    prev: u64,
+}
+
+fn align_ascii_score_small(
+    p: FuzzyPattern,
+    data: Bytes,
+    start_at: u64,
+    end_at: u64,
+) -> i64 noalloc {
+    let n = list.len(p.chars)
+    let mut pat: Inline[u8, 64] = [0; 64]
+    for i in 0u64 .. n {
+        pat[i] = int.narrow(char.to_u32(p.chars[i]))
+    }
+    let mut scores: Inline[i64, 64] = [0; 64]
+    let mut runs: Inline[i64, 64] = [-1; 64]
+    let mut best: i64 = 0
+    let mut reached: u64 = 0
+    let mut prev: u64 = if start_at == 0 {
+        0
+    } else {
+        int.widen(ASCII_CLASS[int.widen(data[start_at - 1])])
+    }
+    let ignore_case = p.ignore_case
+    let last_idx = n - 1
+    for at in start_at .. end_at + 1 {
+        let b = data[at]
+        let current: u64 = int.widen(ASCII_CLASS[int.widen(b)])
+        let bonus = BOUNDARY_TABLE[prev * 7 + current]
+        let want = if ignore_case && b >= 65 && b <= 90 {
+            b | 32
+        } else {
+            b
+        }
+        let mut j = if reached < last_idx {
+            reached + 1
+        } else {
+            n
+        }
+        while j > 0 {
+            j -= 1
+            let last_score = scores[j]
+            let last_run = runs[j]
+            let penalty: i64 = if last_run < 0 {
+                1
+            } else {
+                3
+            }
+            let gap = if last_score > penalty {
+                last_score - penalty
+            } else {
+                0
+            }
+            if pat[j] == want {
+                let mut run = bonus
+                let mut extra = bonus
+                let diag_score: i64 = if j == 0 {
+                    extra = 2 * bonus
+                    0
+                } else {
+                    let dr = runs[j - 1]
+                    if dr >= 0 && !(bonus >= 8 && bonus > dr) {
+                        run = dr
+                        let m = if bonus > run {
+                            bonus
+                        } else {
+                            run
+                        }
+                        extra = if m > 4 {
+                            m
+                        } else {
+                            4
+                        }
+                    }
+                    scores[j - 1]
+                }
+                let score = diag_score + 16 + extra
+                if j == 0 || score >= gap {
+                    scores[j] = score
+                    runs[j] = run
+                    if j == reached {
+                        reached += 1
+                    }
+                    if j == last_idx && score > best {
+                        best = score
+                    }
+                    continue
+                }
+            }
+            scores[j] = gap
+            runs[j] = -1
+        }
+        prev = current
+    }
+    best
+}
+
+fn align_ascii_match_small(p: FuzzyPattern, data: Bytes, start_at: u64, end_at: u64) -> FuzzyMatch {
+    let n = list.len(p.chars)
+    let mut pat: Inline[u8, 64] = [0; 64]
+    for i in 0u64 .. n {
+        pat[i] = int.narrow(char.to_u32(p.chars[i]))
+    }
+    let mut scores: Inline[i64, 64] = [0; 64]
+    let mut runs: Inline[i64, 64] = [-1; 64]
+    let mut cell_links: Inline[u64, 64] = [0; 64]
+    let mut links: List[Link] = list.with_capacity(n * 2)
+    let mut best_score: i64 = 0
+    let mut best_link: u64 = 0
+    let mut reached: u64 = 0
+    let mut prev: u64 = if start_at == 0 {
+        0
+    } else {
+        int.widen(ASCII_CLASS[int.widen(data[start_at - 1])])
+    }
+    let ignore_case = p.ignore_case
+    let last_idx = n - 1
+    for at in start_at .. end_at + 1 {
+        let b = data[at]
+        let current: u64 = int.widen(ASCII_CLASS[int.widen(b)])
+        let bonus = BOUNDARY_TABLE[prev * 7 + current]
+        let want = if ignore_case && b >= 65 && b <= 90 {
+            b | 32
+        } else {
+            b
+        }
+        let mut j = if reached < last_idx {
+            reached + 1
+        } else {
+            n
+        }
+        while j > 0 {
+            j -= 1
+            let last_score = scores[j]
+            let last_run = runs[j]
+            let penalty: i64 = if last_run < 0 {
+                1
+            } else {
+                3
+            }
+            let gap = if last_score > penalty {
+                last_score - penalty
+            } else {
+                0
+            }
+            if pat[j] == want {
+                let mut run = bonus
+                let mut extra = bonus
+                let mut diag_score: i64 = 0
+                let mut diag_link: u64 = 0
+                if j == 0 {
+                    extra = 2 * bonus
+                } else {
+                    diag_score = scores[j - 1]
+                    diag_link = cell_links[j - 1]
+                    let dr = runs[j - 1]
+                    if dr >= 0 && !(bonus >= 8 && bonus > dr) {
+                        run = dr
+                        let m = if bonus > run {
+                            bonus
+                        } else {
+                            run
+                        }
+                        extra = if m > 4 {
+                            m
+                        } else {
+                            4
+                        }
+                    }
+                }
+                let score = diag_score + 16 + extra
+                if j == 0 || score >= gap {
+                    list.push(mut links, Link(at, prev: diag_link))
+                    let link_id = list.len(links)
+                    scores[j] = score
+                    runs[j] = run
+                    cell_links[j] = link_id
+                    if j == reached {
+                        reached += 1
+                    }
+                    if j == last_idx && score > best_score {
+                        best_score = score
+                        best_link = link_id
+                    }
+                    continue
+                }
+            }
+            scores[j] = gap
+            runs[j] = -1
+        }
+        prev = current
+    }
+    let mut positions: List[u64] = list.with_capacity(n)
+    let mut link = best_link
+    while link != 0 {
+        let step = links[link - 1]
+        list.push(mut positions, step.at)
+        link = step.prev
+    }
+    list.reverse(mut positions)
+    FuzzyMatch(score: best_score, positions: take positions)
+}
+
+fn align_ascii_single(
+    target: u8,
+    ignore_case: bool,
+    data: Bytes,
+    start_at: u64,
+    end_at: u64,
+) -> (i64, u64) noalloc {
+    let mut best_score: i64 = 0
+    let mut best_at: u64 = start_at
+    let mut prev: u64 = if start_at == 0 {
+        0
+    } else {
+        int.widen(ASCII_CLASS[int.widen(data[start_at - 1])])
+    }
+    for at in start_at .. end_at + 1 {
+        let b = data[at]
+        let current: u64 = int.widen(ASCII_CLASS[int.widen(b)])
+        let want = if ignore_case && b >= 65 && b <= 90 {
+            b | 32
+        } else {
+            b
+        }
+        if want == target {
+            let score = 16 + 2 * BOUNDARY_TABLE[prev * 7 + current]
+            if score > best_score {
+                best_score = score
+                best_at = at
+            }
+        }
+        prev = current
+    }
+    (best_score, best_at)
+}
+
+// One fzf-v2 column. Right-to-left updates keep the previous diagonal live.
+// A negative run marks a gap. Otherwise run holds the first character's bonus.
+fn align(p: FuzzyPattern, text: String, trace: bool) -> Option[FuzzyMatch] {
+    let n = list.len(p.chars)
+    if n == 0 {
+        return Some(FuzzyMatch(score: 0, positions: []))
+    }
+    if !subsequence(p, text) {
+        return None
+    }
+    let data = string.as_bytes(text)
+    let len = list.len(data)
+    if p.ascii && n <= 64 && is_ascii_bytes(data) {
+        let first_b: u8 = int.narrow(char.to_u32(p.chars[0]))
+        let last_b: u8 = int.narrow(char.to_u32(p.chars[n - 1]))
+        let start_at = find_first_ascii(data, len, first_b, p.ignore_case)
+        let end_at = find_last_ascii(data, start_at, len, last_b, p.ignore_case)
+        if n == 1 {
+            let (score, at) = align_ascii_single(first_b, p.ignore_case, data, start_at, end_at)
+            if !trace {
+                return Some(FuzzyMatch(score, positions: []))
+            }
+            return Some(FuzzyMatch(score, positions: [at]))
+        }
+        if !trace {
+            return Some(FuzzyMatch(
+                score: align_ascii_score_small(p, data, start_at, end_at),
+                positions: [],
+            ))
+        }
+        return Some(align_ascii_match_small(p, data, start_at, end_at))
+    }
+    let mut cells: List[Cell] = list.with_capacity(n)
+    let mut links: List[Link] = []
+    let empty = Cell(score: 0, run: -1, link: 0)
+    list.fill(mut cells, n, empty)
+    let mut best = empty
+    let mut reached = 0u64
+    let mut prev: u64 = 0
+    let mut at = 0u64
+    while let Some((c, next)) = string.next_scalar(text, at) {
+        let current = classify_code(c)
+        let bonus = BOUNDARY_TABLE[prev * 7 + current]
+        let want = folded(c, p.ignore_case)
+        let mut j = order.min(reached + 1, n)
+        while j > 0 {
+            j -= 1
+            let last = cells[j]
+            let penalty = if last.run < 0 {
+                1i64
+            } else {
+                3i64
+            }
+            let gap = order.max(0i64, last.score - penalty)
+            if p.chars[j] == want {
+                let diag = if j == 0 {
+                    empty
+                } else {
+                    cells[j - 1]
+                }
+                let mut run = bonus
+                let mut extra = bonus
+                if j == 0 {
+                    extra = 2 * bonus
+                } else if diag.run >= 0 && !(bonus >= 8 && bonus > diag.run) {
+                    run = diag.run
+                    extra = order.max(4i64, order.max(bonus, run))
+                }
+                let score = diag.score + 16 + extra
+                if j == 0 || score >= gap {
+                    if trace {
+                        list.push(mut links, Link(at, prev: diag.link))
+                    }
+                    let matched = Cell(score, run, link: list.len(links))
+                    cells[j] = matched
+                    if j == reached {
+                        reached += 1
+                    }
+                    if j + 1 == n && score > best.score {
+                        best = matched
+                    }
+                    continue
+                }
+            }
+            cells[j] = Cell(score: gap, run: -1, link: last.link)
+        }
+        prev = current
+        at = next
+    }
+    let mut positions: List[u64] = []
+    let mut link = best.link
+    while link != 0 {
+        let step = links[link - 1]
+        list.push(mut positions, step.at)
+        link = step.prev
+    }
+    list.reverse(mut positions)
+    Some(FuzzyMatch(score: best.score, positions: take positions))
+}
+
+pub fn fuzzy_score(p: FuzzyPattern, text: String) -> Option[i64] {
+    let n = list.len(p.chars)
+    if n == 0 {
+        return Some(0)
+    }
+    if !subsequence(p, text) {
+        return None
+    }
+    let data = string.as_bytes(text)
+    let len = list.len(data)
+    if p.ascii && n <= 64 && is_ascii_bytes(data) {
+        let first_b: u8 = int.narrow(char.to_u32(p.chars[0]))
+        let last_b: u8 = int.narrow(char.to_u32(p.chars[n - 1]))
+        let start_at = find_first_ascii(data, len, first_b, p.ignore_case)
+        let end_at = find_last_ascii(data, start_at, len, last_b, p.ignore_case)
+        if n == 1 {
+            let (score, _) = align_ascii_single(first_b, p.ignore_case, data, start_at, end_at)
+            return Some(score)
+        }
+        return Some(align_ascii_score_small(p, data, start_at, end_at))
+    }
+    let Some(found) = align(p, text, false) else {
+        return None
+    }
+    Some(found.score)
+}
+
+pub fn fuzzy_match(p: FuzzyPattern, text: String) -> Option[FuzzyMatch] {
+    align(p, text, true)
+}
