@@ -32,11 +32,22 @@ void __libc_free(void *p);
 static struct { uintptr_t from, to; bool marked; } lent[4096];
 static size_t lent_count;
 static pthread_mutex_t books = PTHREAD_MUTEX_INITIALIZER;
+static _Thread_local struct {
+    uintptr_t context;
+    void *block;
+    size_t size;
+} recycle;
 
 static bool embeds(void) { return hirsel_embed_archive_start != NULL; }
 
 void *calloc(size_t count, size_t size) {
-    void *p = __libc_calloc(count, size);
+    void *p;
+    if (recycle.block && count == 1 && size == recycle.size) {
+        p = memset(recycle.block, 0, size);
+        recycle.block = NULL;
+    } else {
+        p = __libc_calloc(count, size);
+    }
     if (!p) return NULL;
     pthread_mutex_lock(&books);
     if (lent_count == sizeof lent / sizeof *lent) abort();
@@ -50,7 +61,16 @@ void *calloc(size_t count, size_t size) {
 void free(void *p) {
     pthread_mutex_lock(&books);
     for (size_t i = 0; p && i < lent_count; ++i)
-        if (lent[i].from == (uintptr_t)p) { lent[i] = lent[--lent_count]; break; }
+        if (lent[i].from == (uintptr_t)p) {
+            if (lent[i].from <= recycle.context && recycle.context < lent[i].to) {
+                recycle.block = p;
+                recycle.size = lent[i].to - lent[i].from;
+                recycle.context = 0;
+                p = NULL;
+            }
+            lent[i] = lent[--lent_count];
+            break;
+        }
     pthread_mutex_unlock(&books);
     __libc_free(p);
 }
@@ -1279,6 +1299,11 @@ static void verify_context_aba_reuse(const size_t *slots) {
         mark_block(zero_blk);
 #endif
 #endif
+        uintptr_t old_address = (uintptr_t)old_ctx;
+#if defined(__x86_64__) && defined(NO_EMITTERS)
+        // The embedded allocator lends the same backing block to the next root.
+        if (embeds()) recycle.context = old_address;
+#endif
         hirsel_core_context_free(old_ctx);
 
         // With TLS cleared to 0 after context_free, freeing a closed active-slab slot must
@@ -1287,7 +1312,13 @@ static void verify_context_aba_reuse(const size_t *slots) {
 
         Context *new_ctx = block_context(room);
         hirsel_core_task_bind(new_ctx);
-        if (new_ctx == old_ctx) ++aba_hits;
+#if defined(__x86_64__) && defined(NO_EMITTERS)
+        if (embeds()) {
+            assert(!recycle.context && !recycle.block);
+            assert((uintptr_t)new_ctx == old_address);
+        }
+#endif
+        if ((uintptr_t)new_ctx == old_address) ++aba_hits;
 
         // Warm up new_ctx so its own fast path is live before testing old_ctx's slabs.
         uint64_t *warm = stamped(new_ctx, SIZE, 0x7777ULL + round);
