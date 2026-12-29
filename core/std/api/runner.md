@@ -615,8 +615,11 @@ reports is not listed.
 ### Store triggers
 
 A place enables the trigger library by calling `triggers.declare_tables` in its
-schema declaration and setting `PlaceConfig.triggers` before calling
-`runner.operate`. The `TriggerConfig` supplies the entry list and the
+schema declaration, binding the handle selector and trigger behavior together
+with `runner.use_trigger_tables(mut reg, selector)` during place registration,
+and setting `PlaceConfig.triggers` before calling `runner.operate`. Places that
+do not declare trigger tables omit `runner.use_trigger_tables` and pay no
+trigger startup or runtime cost. The `TriggerConfig` supplies the entry list and the
 Caller for triggered transactions. A granted entry's `G` for each attempt comes from
 `PlaceConfig.grants.attempt`, a `Mint` whose function
 `fn(S, H, TriggerContext) -> Result[G, Capacity]` runs in its own task under
@@ -625,8 +628,9 @@ refuses the open with `TriggerNoGrant`; a list of transact entries alone needs n
 its triggers run.
 Without entries or an attempt mint, the head leaves pending rows in place.
 With an attempt mint and no entries, it can settle a local pending row as `Gone`.
-For recurring jobs, pass the trigger tables to `schedule.declare_tables` before using
-`schedule.every`. `schedule.every` and `schedule.cron` return the schedule's
+For recurring jobs, pass the trigger tables to `schedule.declare_tables` and bind
+the schedule handle selector with `runner.use_schedule_tables(mut reg, selector)`
+before using `schedule.every`. `schedule.every` and `schedule.cron` return the schedule's
 `schedule.Registration`; keep it to remove that registration later with
 `schedule.remove(mut tx, tables, name, registration)`. The removal answers `Removed`,
 `Absent` when no schedule has the name, or `Changed` when the name was registered again

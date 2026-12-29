@@ -235,6 +235,12 @@ fn head_prepare_bound[G: send, H: shareable + inert + send](
         } else {
             open_place_schema(mut db, schema) ?=> Store
         }
+        check_snapshot_trigger_selectors(
+            option.is_some(registry_trigger_binding(reg)),
+            registry_has_schedule_selector(reg),
+            store.snapshot(db),
+        )
+            ?=> Store
         let release = contract_release(
             reg.t.exported,
             reg.t.bindings,
@@ -304,6 +310,12 @@ fn head_prepare_bound[G: send, H: shareable + inert + send](
     complete_migration(mut declaration)?
     let stage = store.finish_migration(db, take declaration) ?=> Migrate
     store.validate_migration(db, stage) ?=> Migrate
+    check_snapshot_trigger_selectors(
+        option.is_some(registry_trigger_binding(reg)),
+        registry_has_schedule_selector(reg),
+        store.staged_install_snapshot(db, stage),
+    )
+        ?=> Store
     let _ = commit_registered(
         mut db,
         take stage,
@@ -329,6 +341,12 @@ fn opened_description[G: send, H: shareable + inert + send](
     hosted: bool,
 ) -> Result[(Bytes, String), OpenError] {
     let tables = store.describe_declarations(schema) ?=> Migrate
+    check_declared_trigger_selectors(
+        option.is_some(registry_trigger_binding(r)),
+        registry_has_schedule_selector(r),
+        tables,
+    )
+        ?=> Store
     let description = describe_of(r, n_place, take tables, release_image(fields))
     let deployment = match fields.images {
         ExecutableAndAssets(
@@ -358,6 +376,12 @@ fn stage_resident[G: send, H: shareable + inert + send](
     }
     let reg = placed(place, n_place) ?=> Place
     let tables = store.describe_declarations(schema) ?=> Migrate
+    check_declared_trigger_selectors(
+        option.is_some(registry_trigger_binding(reg)),
+        registry_has_schedule_selector(reg),
+        tables,
+    )
+        ?=> Store
     let (
         take description,
         take record,
@@ -625,6 +649,65 @@ fn park_store(take db: store.Db) -> Result[(), OpenError] waits {
     }
 }
 
+const TRIGGER_PENDING_TABLE: String = "store.triggers.pending"
+
+const SCHEDULE_ROWS_TABLE: String = "runner.schedules"
+
+fn declared_collection_present(tables: List[store.DeclaredCollection], name: String) -> bool {
+    for item in tables {
+        if item.name == name {
+            return true
+        }
+    }
+    false
+}
+
+fn check_declared_trigger_selectors(
+    has_triggers: bool,
+    has_schedules: bool,
+    tables: List[store.DeclaredCollection],
+) -> Result[(), store.Error] {
+    if !has_triggers && declared_collection_present(tables, TRIGGER_PENDING_TABLE) {
+        return Error(Missing("trigger table selector"))
+    }
+    if !has_schedules && declared_collection_present(tables, SCHEDULE_ROWS_TABLE) {
+        return Error(Missing("schedule table selector"))
+    }
+    Ok(())
+}
+
+fn check_configured_trigger_selector(
+    has_triggers: bool,
+    configured: PlaceTriggers,
+) -> Option[OpenError] {
+    let has_entries = match view configured {
+        ServeTriggers(Some(cfg)) => !triggers.is_empty(cfg.entries),
+        ServeTriggers(None) => false,
+        PrepareTriggers(entries) => !triggers.is_empty(entries),
+    }
+    if has_entries && !has_triggers {
+        return Some(Store(Missing("trigger table selector")))
+    }
+    None
+}
+
+fn check_snapshot_trigger_selectors(
+    has_triggers: bool,
+    has_schedules: bool,
+    snap: store.Snapshot,
+) -> Result[(), store.Error] waits {
+    if !has_triggers {
+        if trigger_tables_present(snap)? {
+            return Error(Missing("trigger table selector"))
+        }
+        return Ok(())
+    }
+    if !has_schedules && schedule_tables_present(snap)? {
+        return Error(Missing("schedule table selector"))
+    }
+    Ok(())
+}
+
 fn settle_held[G: send, H: shareable + inert + send](
     db: store.Db,
     mut stage: store.StagedMigration,
@@ -634,8 +717,16 @@ fn settle_held[G: send, H: shareable + inert + send](
     current: Option[Bytes],
     binding: Bytes,
 ) -> Result[(), OpenError] waits {
-    if let Some(ops) = registry_trigger_ops(reg) {
-        return (ops.settle_held)(db, mut stage, selection, reg, h, current, binding)
+    if let Some(bound) = registry_trigger_binding(reg) {
+        return (bound.ops.settle_held)(
+            db,
+            mut stage,
+            selection,
+            reg,
+            (bound.select)(h),
+            current,
+            binding,
+        )
     }
     if trigger_tables_present(store.snapshot(db)) ?=> Store {
         return Error(Store(Missing("trigger table selector")))
@@ -644,7 +735,11 @@ fn settle_held[G: send, H: shareable + inert + send](
 }
 
 fn trigger_tables_present(snap: store.Snapshot) -> Result[bool, store.Error] waits {
-    store.has_table(snap, "store.triggers.pending")
+    store.has_table(snap, TRIGGER_PENDING_TABLE)
+}
+
+fn schedule_tables_present(snap: store.Snapshot) -> Result[bool, store.Error] waits {
+    store.has_table(snap, SCHEDULE_ROWS_TABLE)
 }
 
 fn settle_held_triggers[G: send, H: shareable + inert + send](
@@ -652,13 +747,10 @@ fn settle_held_triggers[G: send, H: shareable + inert + send](
     mut stage: store.StagedMigration,
     selection: Selection,
     reg: Registry[G, H],
-    h: H,
+    tables: triggers.Tables,
     current: Option[Bytes],
     binding: Bytes,
 ) -> Result[(), OpenError] waits {
-    let Some(tables) = (declared_triggers(reg, h, store.snapshot(db)) ?=> Store) else {
-        return Ok(())
-    }
     let mut registered: List[Bytes] = list.new()
     for entry in reg.t.exported {
         list.push(mut registered, triggers.identity_path(entry.described.identity))
