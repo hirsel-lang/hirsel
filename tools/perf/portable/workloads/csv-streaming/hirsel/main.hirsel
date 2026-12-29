@@ -1,0 +1,315 @@
+type Columns {
+    text: Bytes,
+    ends: List[u64],
+    rows: List[u64]
+}
+
+fn word(argv: Args, at: u64) -> String {
+    match args.get(argv, at) {
+        Some(text) => clone(text),
+        None => "",
+    }
+}
+
+fn perf_ctl(d: Dir, dir: String, command: String) -> Result[(), String] waits {
+    if result.is_err(std.dir.stat(d, "\(dir)/perf.ctl")) {
+        return Ok(())
+    }
+    let mut ctl = std.file.open(d, "\(dir)/perf.ctl", Write) ?=> |_| "open perf.ctl"
+    std.file.write_all(mut ctl, string.as_bytes(command)) ?=> |_| "write perf.ctl"
+    std.file.close(take ctl) ?=> |_| "close perf.ctl"
+    let mut ack = std.file.open(d, "\(dir)/perf.ack", Read) ?=> |_| "open perf.ack"
+    let mut got: Bytes = list.with_capacity(5)
+    while list.len(got) < 5 limit 5 {
+        let n = std.file.read_into(mut ack, mut got) ?=> |_| "read perf.ack"
+        if n == 0 {
+            return Error("perf.ack closed")
+        }
+    }
+    std.file.close(take ack) ?=> |_| "close perf.ack"
+    if got == b"ack\n\x00" {
+        Ok(())
+    } else {
+        Error("perf did not acknowledge")
+    }
+}
+
+fn load(d: Dir, name: String) -> Result[Bytes, String] waits {
+    let mut text: Bytes = []
+    std.file.read_bounded(d, mut text, "\(name).csv", PROFILE_BYTES) ?=> |_| "read \(name).csv"
+    if list.len(text) != PROFILE_BYTES {
+        return Error("\(name).csv has the wrong length")
+    }
+    Ok(take text)
+}
+
+fn columns() -> Columns {
+    Columns(
+        text: list.with_capacity(PROFILE_BYTES + 8192),
+        ends: list.with_capacity(PROFILE_BYTES / 2),
+        rows: list.with_capacity(PROFILE_BYTES / 8),
+    )
+}
+
+fn read(text: Bytes, step: u64, mut into: Columns) -> Result[(), csv.Error] {
+    list.clear(mut into.text)
+    list.clear(mut into.ends)
+    list.clear(mut into.rows)
+    let mut r = csv.flat_reader(b',')
+    let mut at = 0u64
+    while at < list.len(text) {
+        let end = order.min(at + step, list.len(text))
+        csv.flat_feed(
+            mut r,
+            list.slice(text, at, end),
+            mut into.text,
+            mut into.ends,
+            mut into.rows,
+        )?
+        at = end
+    }
+    csv.flat_finish(mut r, into.text, mut into.ends, mut into.rows)
+}
+
+fn write(text: String, ends: List[u64], rows: List[u64], crlf: bool, mut out: String) {
+    string.clear(mut out)
+    let mut w = csv.writer(csv.Dialect(delimiter: b',', crlf))
+    let mut at = 0u64
+    let mut i = 0u64
+    for row_end in rows {
+        while i < row_end {
+            let end = ends[i]
+            csv.field(mut w, mut out, string.slice(text, at, end))
+            at = end
+            i += 1
+        }
+        csv.end(mut w, mut out)
+    }
+}
+
+fn flat_write(c: Columns, crlf: bool, mut out: Bytes) {
+    list.clear(mut out)
+    csv.flat_write(csv.Dialect(delimiter: b',', crlf), c.text, c.ends, c.rows, mut out)
+}
+
+// The peer's columns: where each field ends within its record, and each record's field count.
+fn record_columns(c: Columns) -> (Bytes, Bytes) {
+    let mut ends: Bytes = list.with_capacity(list.len(c.ends) * 8)
+    let mut counts: Bytes = list.with_capacity(list.len(c.rows) * 8)
+    let mut i = 0u64
+    let mut base = 0u64
+    for row_end in c.rows {
+        list.put_word_le(mut counts, row_end - i)
+        while i < row_end {
+            list.put_word_le(mut ends, c.ends[i] - base)
+            i += 1
+        }
+        if i > 0 {
+            base = c.ends[i - 1]
+        }
+    }
+    (take ends, take counts)
+}
+
+fn fold(seed: u64, data: Bytes) -> u64 noalloc {
+    let mut h = seed
+    for b in data {
+        h = int.wrapping_mul(h ^ int.widen(b), 0x100000001b3)
+    }
+    h
+}
+
+fn profile_at(name: String) -> Result[u64, String] {
+    for i in 0u64 .. 4 {
+        if PROFILES[i] == name {
+            return Ok(i)
+        }
+    }
+    Error("unknown profile \(name)")
+}
+
+fn step_of(profile: u64) -> u64 {
+    if profile == 3 {
+        CHUNK
+    } else {
+        PROFILE_BYTES
+    }
+}
+
+fn save(d: Dir, name: String, data: Bytes) -> Result[(), String] waits {
+    std.file.write(d, name, data) ?=> |_| "write \(name)"
+    Ok(())
+}
+
+fn dump(d: Dir) -> Result[(), String] waits {
+    for i in 0u64 .. 4 {
+        let name = PROFILES[i]
+        let text = load(d, name)?
+        let mut c = columns()
+        read(text, step_of(i), mut c) ?=> |_| "\(name).csv was refused"
+        let (ends, counts) = record_columns(c)
+        save(d, "\(name).hirsel.text", c.text)?
+        save(d, "\(name).hirsel.ends", ends)?
+        save(d, "\(name).hirsel.counts", counts)?
+        let Some(values) = string.view_utf8(c.text) else {
+            return Error("\(name) values are not UTF-8")
+        }
+        let mut out = string.with_capacity(PROFILE_BYTES + 64)
+        write(values, c.ends, c.rows, i % 2 == 1, mut out)
+        let mut flat: Bytes = list.with_capacity(PROFILE_BYTES + 8192)
+        flat_write(c, i % 2 == 1, mut flat)
+        if flat != string.as_bytes(out) {
+            return Error("\(name) is written differently from its columns and its fields")
+        }
+        save(d, "\(name).hirsel.csv", flat)?
+    }
+    Ok(())
+}
+
+// Each refused offset is read off RFC 4180: the quote or stray byte that no rule allows,
+// the CR that no LF follows, or the quote left open.
+fn refusals() -> Result[(), String] {
+    let cases: List[
+        (Bytes, u64),
+    ] = [
+        (clone(b"a\"b,c\n"), 1),
+        (clone(b"\"a\"b,c\n"), 3),
+        (clone(b"\"a\" ,c\n"), 3),
+        (clone(b"a,\"b\nc"), 2),
+        (clone(b"\"a\"\"\n"), 0),
+        (clone(b"a\rb\n"), 1),
+        (clone(b"a,b\r"), 3),
+        (clone(b"\"a\"\r\"b\"\n"), 3),
+        (clone(b"a, \"b\"\n"), 3),
+        (clone(b"a,b\nc,\"d\"\"e\"f\n"), 12),
+    ]
+    let mut c = columns()
+    for pad in [0u64, 61u64, 62u64, 63u64, 64u64, 4095u64, 4096u64] {
+        for (text, at) in cases {
+            let mut long: Bytes = list.filled(pad, b'x')
+            list.push(mut long, b'\n')
+            list.append(mut long, text)
+            for step in [1u64, 2u64, 3u64, 63u64, 64u64, 65u64, CHUNK, PROFILE_BYTES] {
+                if read(long, step, mut c) != Error(csv.Invalid(at + pad + 1)) {
+                    return Error(
+                        "malformed text not refused at \(at + pad + 1) in steps of \(step)",
+                    )
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn time_read(
+    d: Dir,
+    clock: Clock,
+    profile: u64,
+    rounds: u64,
+    dir: String,
+) -> Result[(u64, u64, u64, u64, u64), String] waits {
+    let text = load(d, PROFILES[profile])?
+    let mut c = columns()
+    read(text, step_of(profile), mut c) ?=> |_| "refused"
+    let mut ok = true
+    perf_ctl(d, dir, "enable\n")?
+    let start = host.mono_ns(clock)
+    for _ in 0u64 .. rounds {
+        ok = result.is_ok(read(text, step_of(profile), mut c)) && ok
+    }
+    let ns = host.mono_ns(clock) - start
+    perf_ctl(d, dir, "disable\n")?
+    if !ok {
+        return Error("refused")
+    }
+    let (ends, counts) = record_columns(c)
+    let digest = fold(fold(fold(0xcbf29ce484222325, c.text), ends), counts)
+    Ok((list.len(c.text), list.len(c.ends), list.len(c.rows), digest, ns))
+}
+
+fn time_write(
+    d: Dir,
+    clock: Clock,
+    profile: u64,
+    rounds: u64,
+    dir: String,
+) -> Result[(u64, u64, u64, u64, u64), String] waits {
+    let text = load(d, PROFILES[profile])?
+    let mut c = columns()
+    read(text, step_of(profile), mut c) ?=> |_| "refused"
+    let Some(values) = string.view_utf8(c.text) else {
+        return Error("values are not UTF-8")
+    }
+    let crlf = profile % 2 == 1
+    let mut out = string.with_capacity(PROFILE_BYTES + 64)
+    write(values, c.ends, c.rows, crlf, mut out)
+    perf_ctl(d, dir, "enable\n")?
+    let start = host.mono_ns(clock)
+    for _ in 0u64 .. rounds {
+        write(values, c.ends, c.rows, crlf, mut out)
+    }
+    let ns = host.mono_ns(clock) - start
+    perf_ctl(d, dir, "disable\n")?
+    let digest = fold(0xcbf29ce484222325, string.as_bytes(out))
+    Ok((string.byte_len(out), list.len(c.ends), list.len(c.rows), digest, ns))
+}
+
+fn time_flat_write(
+    d: Dir,
+    clock: Clock,
+    profile: u64,
+    rounds: u64,
+    dir: String,
+) -> Result[(u64, u64, u64, u64, u64), String] waits {
+    let text = load(d, PROFILES[profile])?
+    let mut c = columns()
+    read(text, step_of(profile), mut c) ?=> |_| "refused"
+    let crlf = profile % 2 == 1
+    let mut out: Bytes = list.with_capacity(PROFILE_BYTES + 8192)
+    flat_write(c, crlf, mut out)
+    perf_ctl(d, dir, "enable\n")?
+    let start = host.mono_ns(clock)
+    for _ in 0u64 .. rounds {
+        flat_write(c, crlf, mut out)
+    }
+    let ns = host.mono_ns(clock) - start
+    perf_ctl(d, dir, "disable\n")?
+    Ok((list.len(out), list.len(c.ends), list.len(c.rows), fold(0xcbf29ce484222325, out), ns))
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let mode = word(argv, 0)
+    if mode == "corpus" {
+        for i in 0u64 .. 4 {
+            save(d, "\(PROFILES[i]).csv", string.as_bytes(corpus(i)))?
+        }
+        return Ok(())
+    }
+    if mode == "dump" {
+        return dump(d)
+    }
+    if mode == "refusals" {
+        return refusals()
+    }
+    if mode != "read" && mode != "write" && mode != "flat-write" {
+        return Error("expected corpus, dump, refusals, read, write or flat-write")
+    }
+    let profile = profile_at(word(argv, 1))?
+    let rounds: u64 = int.parse(word(argv, 2)) ?=> |_| "rounds must be a number"
+    let dir = word(argv, 3)
+    let (size, fields, records, digest, ns) = if mode == "read" {
+        time_read(d, clock, profile, rounds, dir)?
+    } else if mode == "flat-write" {
+        time_flat_write(d, clock, profile, rounds, dir)?
+    } else {
+        time_write(d, clock, profile, rounds, dir)?
+    }
+    let mut hex = string.new()
+    string.push_radix(mut hex, digest, 16, 16, '0')
+    let read_bytes = rounds * PROFILE_BYTES
+    stdout.write(
+        out, "{\"rounds\":\(rounds),\"bytes\":\(read_bytes),\"out_bytes\":\(size),\"fields\":\(fields),\"records\":\(records),\"digest\":\"\(hex)\",\"kernel_ns\":\(ns)}\n",
+    )
+        ?=> |_| "stdout"
+    Ok(())
+}
