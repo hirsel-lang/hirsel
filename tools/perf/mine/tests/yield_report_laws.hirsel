@@ -23,6 +23,8 @@ fn report() -> yield_report.YieldReport {
         measured_at: 1798501020u64,
         kit_sha: "6ceb70bdeb91ae8cd796d9d9a77a6328f0fe34a1",
         prior_kit_sha: None,
+        unique_validated_mechanisms_opened: None,
+        unique_validated_mechanisms_closed: None,
         app_cycles_saved_dedup: None,
         distinct_consumers_improved: None,
         compile_delta_pct: None,
@@ -70,6 +72,9 @@ fn nullable_yield_facts_round_trip_without_turning_unknown_into_zero() -> Result
         let compile = std.json.opt_f64_field(doc, "compile_delta_pct")
             ?=> |_| "missing compile_delta_pct"
         assert(cycles == None)
+        for key in ["unique_validated_mechanisms_closed", "size_delta_pct", "prior_kit_sha"] {
+            assert(option.is_some(std.json.field(doc, key)))
+        }
         match compile {
             None => (),
             Some(_) => fail("compile delta was invented"),
@@ -149,5 +154,124 @@ fn baseline_anchor_validation_rejects_wrong_schema_and_zero_timestamp() -> Resul
     got.schema = yield_report.ANCHOR_SCHEMA
     got.measured_at = 0u64
     assert(result.is_err(yield_report.validate_anchor(got)))
+    Ok(())
+}
+
+fn change(id: String, head: String, body: String) -> String {
+    let path = "tools/perf/mine/veins/\(id)/baseline.hdata"
+    "diff --git a/\(path) b/\(path)\n\(head)--- a/\(path)\n+++ b/\(path)\n\(body)\n"
+}
+
+fn admitted(id: String, geometry: String, ppm: u64, state: String) -> String {
+    change(
+        id,
+        "new file mode 100644\n", "+    geometry_sha256: \"\(geometry)\",\n+    insn_ratio_ppm: \(ppm),\n+    cycle_ratio_ppm: 1000000,\n+    state: \(state),",
+    )
+}
+
+fn moved(id: String, before: String, after: String) -> String {
+    change(id, "", "-    state: \(before),\n+    state: \(after),")
+}
+
+@test
+fn mechanism_history_counts_each_validated_repro_once_by_where_it_ends() {
+    let gone = "RetiredToRegressionGuard"
+    let open_vein = admitted("a", "g1", 1500000, "Open")
+    let retire = moved("a", "Open", gone)
+    let reopen = moved("a", gone, "Open")
+    let twin = admitted("b", "g1", 1500000, "Open")
+    let withdraw = change("a", "deleted file mode 100644\n", "-    state: Open,")
+    let rename = change(
+        "b",
+        "rename from tools/perf/mine/veins/a/baseline.hdata\n", "-    state: Open,\n+    state: \(gone),",
+    )
+    let cases: List[
+        (String, u64, u64),
+    ] = [
+        ("", 0, 0),
+        (admitted("a", "g1", 1080001, "Open"), 1, 0),
+        (admitted("a", "g1", 1080000, "Open"), 0, 0),
+        (admitted("a", "g1", 1500000, gone), 0, 0),
+        ("\(open_vein)\(twin)", 1, 0),
+        ("\(open_vein)\(retire)", 1, 1),
+        (clone(retire), 0, 1),
+        ("\(retire)\(reopen)", 0, 0),
+        ("\(reopen)\(retire)", 0, 0),
+        (change("a", "", "-    insn_ratio_ppm: 1500000,\n+    insn_ratio_ppm: 1400000,"), 0, 0),
+        ("\(open_vein)\(withdraw)", 0, 0),
+        ("\(open_vein)\(rename)", 1, 1),
+    ]
+    for (log, opened, closed) in cases {
+        assert(
+            yield_report.mechanisms(log)
+                == Ok(yield_report.Mechanisms(opened: opened, closed: closed)),
+        )
+    }
+    assert(result.is_err(yield_report.mechanisms("fatal: bad revision\n")))
+}
+
+fn mca_target(arch: String, parity: u64) -> String {
+    "{\"arch\":\"\(arch)\",\"total\":10,\"analyzed\":7,\"gaps\":4,\"parity\":\(parity),\"unknown\":3,\"clang_peer_analyzed\":6,\"clang_peer_gaps\":1,\"clang_peer_unknown\":2}"
+}
+
+fn mca_receipt(cc: String, targets: String) -> String {
+    "{\"schema_version\":2,\"cc\":\"\(cc)\",\"targets\":[\(targets)]}"
+}
+
+@test
+fn anchor_parity_accounts_for_every_kernel_and_leaves_unswept_targets_unknown() -> Result[
+    (),
+    String,
+] {
+    let got = yield_report.parity(mca_receipt("both", mca_target("aarch64", 3)))?
+    let counts = fn(ties: u64, losses: u64, missing: u64) -> yield_report.ParityCounts {
+        yield_report.ParityCounts(
+            wins: None,
+            ties: Some(ties),
+            losses: Some(losses),
+            missing_evidence: Some(missing),
+        )
+    }
+    assert(got.native_arm64.gcc == counts(3, 4, 3))
+    assert(got.native_arm64.clang == counts(5, 1, 4))
+    assert(got.native_x86_64_v3 == empty_compilers())
+    let gcc_only = yield_report.parity(mca_receipt("gcc", mca_target("x86-64-v3", 3)))?
+    assert(gcc_only.native_x86_64_v3.clang == empty_parity())
+    assert(result.is_err(yield_report.parity(mca_receipt("both", mca_target("aarch64", 2)))))
+    assert(result.is_err(yield_report.parity(mca_receipt("clang", mca_target("aarch64", 3)))))
+    Ok(())
+}
+
+@test
+fn reports_count_each_row_once_and_ignore_rejections_without_a_current_count() -> Result[
+    (),
+    String,
+] {
+    let kit = "6ceb70bdeb91ae8cd796d9d9a77a6328f0fe34a1"
+    let now = 1798511134u64
+    let status = fn(schema: u64, at: u64) -> String {
+        "{\"schema\":\"hirsel.perf.sweep_status/\(schema)\",\"recorded_at\":\(at),\"rejections_24h\":5}"
+    }
+    let (
+        got,
+        anchor,
+    ) = yield_report
+        .build(yield_report.Evidence(
+        now: now,
+        coverage: "{\"kit_sha\":\"\(kit)\",\"active_workloads\":9,\"ranking\":{\"rows\":[{\"reasons\":[]},{\"reasons\":[\"load_contaminated\"]},{\"reasons\":[\"missing_peer\",\"missing_consumer_impact\",\"load_contaminated\"]}]}}",
+        mca: mca_receipt("both", "\(mca_target("aarch64", 3)),\(mca_target("x86-64-v3", 3))"),
+        status: status(2, now - 10),
+        vein_log: moved("a", "Open", "RetiredToRegressionGuard"),
+        screened: 4,
+        controls: 2,
+    ))?
+    assert(got.unique_validated_mechanisms_opened == Some(0u64))
+    assert(got.unique_validated_mechanisms_closed == Some(1u64))
+    assert(got.rejections_24h == Some(5u64) && got.app_cycles_saved_dedup == None)
+    assert(anchor.load_contaminated_rows == Some(2u64))
+    assert(anchor.missing_evidence_count == Some(1u64))
+    assert(anchor.discovery.verified_gaps == Some(8u64))
+    assert(yield_report.rejections(status(1, now), now) == None)
+    assert(yield_report.rejections(status(2, now - yield_report.WINDOW_S), now) == None)
     Ok(())
 }
