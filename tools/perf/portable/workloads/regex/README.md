@@ -41,11 +41,13 @@ matches the empty string. All alternatives have leftmost-first semantics.
 | pcre-partitions | A failing nested repetition enumerates partitions before the other branch succeeds |
 | compile-branches | Compile the twelve alternatives repeatedly and search with the final program |
 
-Hirsel uses the public API of [regex](https://github.com/hirsel-lang/regex/tree/19e9762ab33d8665559a5e849443bb5cae1c6f5c).
-The store root in `hirsel/hirsel.hdata` pins the library packed from this
-commit, including its Unicode dependency. To check selection, a separate
-diagnostic build counted entries to `dfa_search` in both directions, cache
-clears, retries and entries to `pike_run`. The measured builds contain no
+The portable runner uses [regex 2.8.6](https://github.com/hirsel-lang/regex/tree/7dcc224e27aad442a1b86d58fd087dae409ae0c6).
+Its [workspace](package/workspace.hdata) pins the library and its Unicode
+dependency in `package/regex.hpkg`. The [aggregate workspace](../../../hirsel.hdata)
+keeps the regex root shared by AWK and the query evaluator.
+
+The original diagnostic build counted entries to `dfa_search` in both
+directions, cache clears, retries and entries to `pike_run`. The measured builds contain no
 probes. The four DFA, three Pike, boundary and classes patterns had
 `NoPrefilter`. Both PCRE patterns had no
 lead literal, final literal, literal-only path or follow sieve.
