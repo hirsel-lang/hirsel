@@ -462,27 +462,90 @@ fn places_members(
     Ok(take members)
 }
 
+/// The key that a policy knows a member by, found by the birth of its own namespace: "" for the
+/// member that carries the line.
 fn hosted_holder(
     tx: store.Tx,
     t: Tables,
-    id: PlacesId,
+    hub: String,
     birth: Inline[u8, 41],
-) -> Result[String, PlaceStop] {
-    for (key, name) in places_members(tx, t, id.root)? {
+) -> Result[Option[String], PlaceStop] {
+    for (key, name) in places_members(tx, t, hub)? {
         let Some(g) = pst(store.fetch(tx, t.groups, name))? else {
             continue
         }
-        if name == id.root || group_is_place(g) || option.is_some(g.retiring) {
+        if group_is_place(g) || option.is_some(g.retiring) {
             continue
         }
         let Some(space) = pst(store.fetch(tx, t.places.namespaces, g.generation))? else {
             continue
         }
         if space.birth == birth && space.root == group_of(name, g.incarnation) {
-            return Ok("@\(key)")
+            return Ok(Some(
+                if name == hub {
+                    ""
+                } else {
+                    "@\(key)"
+                },
+            ))
         }
     }
-    Error(PlaceDenied)
+    Ok(None)
+}
+
+/// The record of a Place that asks for `id`. Its own configuration may be registered elsewhere.
+fn asking_place(
+    tx: store.Tx,
+    t: Tables,
+    id: PlacesId,
+    birth: Inline[u8, 41],
+) -> Result[Option[PlaceRecord], PlaceStop] {
+    let at = place_identity(id.generation, birth)
+    if let Some(record) = pst(store.fetch(tx, t.places.records, at))? {
+        return Ok(Some(record))
+    }
+    for (other, _) in rst(registered_places(tx, t, id.root))? {
+        let at = place_identity(other.generation, birth)
+        if let Some(record) = pst(store.fetch(tx, t.places.records, at))? {
+            return Ok(Some(record))
+        }
+    }
+    Ok(None)
+}
+
+/// Whether a request comes from the member that carries the line.
+fn asked_by_hub(
+    tx: store.Tx,
+    t: Tables,
+    id: PlacesId,
+    row: PlacesRow,
+    holder: Option[Inline[u8, 41]],
+) -> Result[bool, PlaceStop] {
+    if option.is_none(row.hub) {
+        return Ok(option.is_none(holder))
+    }
+    let birth = holding_birth(tx, t, id, holder)?
+    if option.is_some(asking_place(tx, t, id, birth)?) {
+        return Ok(false)
+    }
+    Ok(hosted_holder(tx, t, hub_of(id, row), birth)? == Some(""))
+}
+
+/// A request without a holder comes from the group whose namespace holds the registration.
+fn holding_birth(
+    tx: store.Tx,
+    t: Tables,
+    id: PlacesId,
+    holder: Option[Inline[u8, 41]],
+) -> Result[Inline[u8, 41], PlaceStop] {
+    match holder {
+        Some(birth) => Ok(birth),
+        None => {
+            let space = pst(store.fetch(tx, t.places.namespaces, id.generation))?
+                ?=> |_| PlaceDenied
+            Ok(space.birth)
+        },
+    }
 }
 
 fn app_class(line: operator.ClassSpec) -> bool {
@@ -505,7 +568,7 @@ fn holders_permit(
     false
 }
 
-/// What `place_permitted` decides for the class's own root.
+/// What `place_permitted` decides for the member that carries the line.
 fn root_permitted(row: PlacesRow, right: operator.PlaceRight) -> bool {
     if let Some(policy) = view row.line.delegation {
         if let Some(holders) = view policy.holders {
@@ -525,7 +588,7 @@ fn place_permitted(
     holder: Option[Inline[u8, 41]],
     right: operator.PlaceRight,
 ) -> Result[(), PlaceStop] {
-    let Some(caller) = holder else {
+    if asked_by_hub(tx, t, id, row, holder)? {
         return if root_permitted(row, right) {
             Ok(())
         } else {
@@ -538,14 +601,14 @@ fn place_permitted(
     if !row.open {
         return Error(PlaceDenied)
     }
-    let at = place_identity(id.generation, caller)
-    let key = if let Some(record) = pst(store.fetch(tx, t.places.records, at))? {
+    let caller = holding_birth(tx, t, id, holder)?
+    let key = if let Some(record) = asking_place(tx, t, id, caller)? {
         if record.state != PlaceLive {
             return Error(PlaceGone)
         }
         clone(record.param)
     } else {
-        hosted_holder(tx, t, id, caller)?
+        hosted_holder(tx, t, hub_of(id, row), caller)? ?=> |_| PlaceDenied
     }
     if holders_permit(holders, key, right) {
         Ok(())
@@ -943,8 +1006,9 @@ fn inspect_place(
 }
 
 /// Who sent a frame: the group the launcher stamped, its own identity, and the
-/// parameters its approved launch gave it. `holder` is `None` for a root.
-/// `slots` are the classes of a root's own release, by parameter slot.
+/// parameters its approved launch gave it. `holder` is the birth of a Place that asks, and
+/// `None` for a member until `caller_for` names the registration it works on.
+/// `slots` are the classes of a member's own release, by parameter slot.
 pub type PlacesCaller: codec + send {
     group: launcher.Group,
     root: String,
@@ -986,13 +1050,9 @@ fn places_parameter(
     if let Some(slots) = view caller.slots {
         for (param, index) in slots {
             if int.widen(index) == slot {
-                let id = PlacesId(
-                    root: clone(caller.root),
-                    generation: caller.at.namespace_generation,
-                    param: clone(param),
-                )
+                let id = rst(config_id(tx, t, caller.group.name, caller.wire_generation, param))?
                 let row = place_config(tx, t, id)?
-                if !row.open || (option.is_some(caller.holder) && !app_class(row.line)) {
+                if !row.open || (!carries(caller, id, row) && !app_class(row.line)) {
                     return Error(PlaceDenied)
                 }
                 return Ok(take id)
@@ -1003,73 +1063,47 @@ fn places_parameter(
     if option.is_some(caller.holder) {
         for b in caller.bindings {
             if b.kind == Places && int.widen(b.slot) == slot && list.len(b.values) == 1u64 {
-                return Ok(PlacesId(
+                let own = PlacesId(
                     root: string.from(caller.root),
                     generation: caller.at.namespace_generation,
                     param: string.from(b.values[0u64]),
-                ))
+                )
+                if option.is_some(pst(store.fetch(tx, t.place_configs, own))?) {
+                    return Ok(take own)
+                }
+                return Ok(rst(config_id(tx, t, own.root, own.generation, own.param))?)
             }
         }
         return Error(PlaceDenied)
     }
-    let first = PlacesId(
-        root: string.from(caller.root),
-        generation: caller.at.namespace_generation,
-        param: "",
-    )
-    let mut rows = store.range(tx, t.place_configs, Included(first), Unbounded)
-        ?=> |e| PlaceStore(Store(take e))
-    while let Some((id, row)) = pst(store.next_in(tx, mut rows))? {
-        if id.root != caller.root || id.generation != caller.at.namespace_generation {
-            break
-        }
+    let g = pst(store.fetch(tx, t.groups, caller.group.name))? ?=> |_| PlaceDenied
+    for (id, row) in rst(carried_places(tx, t, caller.group.name, g))? {
         if row.open && int.widen(row.slot) == slot {
-            return Ok(id)
+            return Ok(clone(id))
         }
     }
     Error(PlaceDenied)
 }
 
-fn shared_registration(
-    tx: store.Tx,
-    t: Tables,
-    name: String,
-    parameters: List[(String, u32)],
-) -> Result[Option[(String, u64)], PlaceStop] {
-    let members = places_members(tx, t, name)?
-    for (key, who) in members {
-        if who != name {
-            continue
-        }
-        let held = "@\(key)"
-        for (_, peer) in members {
-            if peer == name {
-                continue
-            }
-            let Some(g) = pst(store.fetch(tx, t.groups, peer))? else {
-                continue
-            }
-            if group_is_place(g) || option.is_some(g.retiring) || g.generation == 0 {
-                continue
-            }
-            for (param, _) in parameters {
-                let id = PlacesId(root: clone(peer), generation: g.generation, param: clone(param))
-                let Some(row) = pst(store.fetch(tx, t.place_configs, id))? else {
-                    continue
-                }
-                if let Some(policy) = view row.line.delegation && row.open {
-                    if let Some(holders) = view policy.holders {
-                        for (holder, _) in holders {
-                            if holder == held {
-                                return Ok(Some((clone(peer), g.generation)))
-                            }
-                        }
-                    }
-                }
-            }
-        }
+/// Whether the caller is the member that carries the line of this configuration.
+fn carries(caller: PlacesCaller, id: PlacesId, row: PlacesRow) -> bool {
+    match view row.hub {
+        Some(hub) => launcher.same_group(hub, caller.group),
+        None => option.is_none(caller.holder) && caller.wire_generation == id.generation,
     }
-    Ok(None)
+}
+
+/// The caller as the registration `id` knows it. A member keeps this identity for as long as it
+/// is installed, whichever member carries the line, so a repeated request is the same request.
+fn caller_for(caller: PlacesCaller, id: PlacesId) -> PlacesCaller {
+    let mut who = clone(caller)
+    if option.is_some(caller.holder) || caller.wire_generation == id.generation {
+        return who
+    }
+    who.root = clone(id.root)
+    who.at = place_identity(id.generation, caller.at.birth)
+    who.holder = Some(caller.at.birth)
+    who
 }
 
 /// The birth behind a launcher-stamped child, or the status that refuses it.
@@ -1168,26 +1202,6 @@ fn root_caller(
     let slots = match view drained {
         Some(old) => clone(old.slots),
         None => clone(space.parameters),
-    }
-    if let Some(parameters) = view slots && !list.is_empty(parameters) {
-        let shared = place_look(
-            h,
-            scoped fn(tx: store.Tx, t: Tables) -> Result[Option[(String, u64)], PlaceStop] {
-                shared_registration(tx, t, name, parameters)
-            },
-        )
-            ?=> |stop| place_stop_status(stop)
-        if let Some((take hub, generation)) = take shared {
-            return Ok(PlacesCaller(
-                group: clone(child.group),
-                root: take hub,
-                at: place_identity(generation, space.birth),
-                wire_generation: row.generation,
-                holder: Some(space.birth),
-                bindings: [],
-                slots: clone(slots),
-            ))
-        }
     }
     Ok(PlacesCaller(
         group: clone(child.group),

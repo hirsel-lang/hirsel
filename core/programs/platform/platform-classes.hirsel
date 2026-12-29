@@ -60,6 +60,16 @@ type PlacesRow: codec + send {
     published: List[HeldTemplate],
     template_clock: u64,
     pending: Option[(Bytes, operator.ClassSpec)],
+    /// The member that carries the line now, when it is not the group whose namespace holds the
+    /// registration. That group may be long gone.
+    hub: Option[launcher.Group] = None,
+}
+
+/// What names the Places configuration of an App: chosen at its first install and never moved,
+/// whichever members the App has later. `root` is the name of the namespace's own group.
+type PlacesRegistration: codec + send {
+    root: String,
+    generation: u64,
 }
 
 /// Identities for a root's first `Places` line, drawn before its transaction.
@@ -196,12 +206,9 @@ fn class_approve_turn(
                     Pinned(recipe) => Some(harness_class_image(recipe)),
                     Published(_, _) => None,
                 }
-                let id = PlacesId(
-                    root: string.from(env.0),
-                    generation: open_root(mut tx, env.3, env.0, env.4)?,
-                    param: string.from(env.1),
-                )
-                class_put(mut tx, env.3, id, env.2, harness, env.5)?
+                let generation = open_root(mut tx, env.3, env.0, env.4)?
+                let id = register_config(mut tx, env.3, env.0, generation, env.1)?
+                class_put(mut tx, env.3, id, env.0, env.2, harness, env.5)?
                 Ok(id)
             },
         )
@@ -316,10 +323,12 @@ fn config_refusal(
     }
 }
 
+/// Gives a configuration the line that the member `name` carries.
 fn class_put(
     mut tx: store.Tx,
     t: Tables,
     class: PlacesId,
+    name: String,
     line: operator.ClassSpec,
     built: Option[ClassImage],
     fleet: bool,
@@ -329,18 +338,19 @@ fn class_put(
             return Error(Missing("class template"))
         }
     }
-    let root = st(store.fetch(tx, t.groups, class.root))? ?=> |_| Unknown
-    if group_is_place(root) || root.generation != class.generation {
+    let root = st(store.fetch(tx, t.groups, name))? ?=> |_| Unknown
+    let space = st(store.fetch(tx, t.places.namespaces, class.generation))? ?=> |_| Unknown
+    if group_is_place(root) || root.tenant != space.tenant {
         return Error(Denied("the root of this Places configuration changed"))
     }
     let origin: Option[operator.ClassOrigin] = match view line.origin {
-        Some(Suffix(name)) => {
-            let suffix = if option.is_some(st(store.fetch(tx, t.dev_members, class.root))?) {
+        Some(Suffix(asked)) => {
+            let suffix = if option.is_some(st(store.fetch(tx, t.dev_members, name))?) {
                 string.from(
-                    class_origin_suffix(name) ?=> |_| Denied(string.from(CLASS_ORIGIN_INVALID)),
+                    class_origin_suffix(asked) ?=> |_| Denied(string.from(CLASS_ORIGIN_INVALID)),
                 )
             } else {
-                checked_class_origin(name, root.fronts) ?=> |why| Denied(take why)
+                checked_class_origin(asked, root.fronts) ?=> |why| Denied(take why)
             }
             Some(Suffix("*.\(suffix)"))
         },
@@ -360,6 +370,11 @@ fn class_put(
         published: list.new(),
         template_clock: 0u64,
         pending: None,
+        hub: if name == class.root && root.generation == class.generation {
+            None
+        } else {
+            Some(group_of(name, root.incarnation))
+        },
     )
     if let Some(old) = st(store.fetch(tx, t.place_configs, class))? {
         if let Some(
@@ -382,6 +397,9 @@ fn class_put(
         row.retirement_revision = int.checked_add(old.retirement_revision, 1u64) ?=> |_| Busy(0u64)
         row.template_clock = old.template_clock
         class_keep_templates(mut tx, t, class, root.tenant, old, mut row)?
+        if old.hub != row.hub {
+            hand_services(mut tx, t, class, group_of(name, root.incarnation))?
+        }
         if option.is_none(built) && same_class_template(old, line) {
             row.image = clone(old.image)
             // Under other limits the same release is a new attempt, so what failed can succeed.
@@ -395,6 +413,29 @@ fn class_put(
     }
     st(open_budget(mut tx, t, class, row.line))?
     st(store.put(mut tx, t.place_configs, class, row))
+}
+
+/// Makes `hub` the issuer of every publication of a configuration that it carries from now on.
+fn hand_services(
+    mut tx: store.Tx,
+    t: Tables,
+    class: PlacesId,
+    hub: launcher.Group,
+) -> Result[(), Refused] {
+    let mut held: List[((PlacesId, String), BirthService)] = list.new()
+    {
+        let mut rows = store.range_prefix(tx, t.place_services, class, places_id_key())
+            ?=> |e| Store(take e)
+        while let Some((key, service)) = st(store.next_in(tx, mut rows))? {
+            list.push(mut held, (clone(key), clone(service)))
+        }
+    }
+    for (key, found) in held {
+        let mut service = clone(found)
+        service.issuer = clone(hub)
+        st(store.put(mut tx, t.place_services, key, service))?
+    }
+    Ok(())
 }
 
 /// The slot that serves each class a program may create.
@@ -470,11 +511,7 @@ fn select_parameters(
     let mut space = st(store.fetch(tx, t.places.namespaces, g.generation))? ?=> |_| Unknown
     space.parameters = Some(clone(slots))
     for (param, slot) in slots {
-        let id = PlacesId(
-            root: clone(space.root.name),
-            generation: g.generation,
-            param: string.from(param),
-        )
+        let id = config_id(tx, t, space.root.name, g.generation, param)?
         if let Some(mut class) = st(store.fetch(tx, t.place_configs, id))? {
             if class.slot != slot {
                 class.slot = slot
@@ -551,7 +588,7 @@ fn stage_classes(
             if is_published(line.code) {
                 continue
             }
-            let id = PlacesId(root: clone(name), generation, param: clone(line.param))
+            let id = register_config(mut tx, t, name, generation, line.param)?
             if let Some(found) = st(store.fetch(tx, t.place_configs, id))? {
                 let mut c = found
                 let next = operator.class_spec(line)
@@ -582,7 +619,7 @@ fn install_classes(
     fleet: bool,
 ) -> Result[(), Refused] {
     let root = st(store.fetch(tx, t.groups, name))? ?=> |_| Unknown
-    for (id, c) in root_places(tx, t, name, root.generation)? {
+    for (id, c) in carried_places(tx, t, name, root)? {
         if c.open
             && !list.any(
                 lines,
@@ -590,11 +627,11 @@ fn install_classes(
                     line.param == id.param
                 },
             ) {
-            let _ = close_places(mut tx, t, name, root.generation, Some(clone(id.param)))?
+            let _ = close_place_class(mut tx, t, id, c, false)?
         }
     }
     for line in lines {
-        let id = PlacesId(root: clone(name), generation: root.generation, param: clone(line.param))
+        let id = register_config(mut tx, t, name, root.generation, line.param)?
         let mut built: Option[ClassImage] = None
         for (next, image) in approval.templates {
             if next.param == line.param {
@@ -604,7 +641,7 @@ fn install_classes(
                 built = Some(clone(ready))
             }
         }
-        class_put(mut tx, t, id, operator.class_spec(line), built, fleet)?
+        class_put(mut tx, t, id, name, operator.class_spec(line), built, fleet)?
     }
     Ok(())
 }
@@ -612,11 +649,15 @@ fn install_classes(
 fn discard_class_replacements(
     mut tx: store.Tx,
     t: Tables,
-    root: String,
+    name: String,
     generation: u64,
     request: Bytes,
 ) -> Result[(), Refused] {
-    for (class, found) in root_places(tx, t, root, generation)? {
+    let mut held = root_places(tx, t, name, generation)?
+    for entry in registered_places(tx, t, name)? {
+        list.push(mut held, clone(entry))
+    }
+    for (class, found) in held {
         let mut c: PlacesRow = clone(found)
         let ours = match view c.pending {
             Some((id, _)) => id == request,
@@ -653,6 +694,343 @@ fn root_places(
     Ok(take out)
 }
 
+/// The configurations registered for the App of `name`, whichever member carries them.
+fn registered_places(
+    tx: store.Tx,
+    t: Tables,
+    name: String,
+) -> Result[List[(PlacesId, PlacesRow)], Refused] {
+    let mut out: List[(PlacesId, PlacesRow)] = list.new()
+    let Some(app) = st(store.fetch(tx, t.deployment_groups, name))? else {
+        return Ok(take out)
+    }
+    let mut rows = store.range(tx, t.place_registrations, Included((clone(app), "")), Unbounded)
+        ?=> |e| Store(take e)
+    while let Some((key, held)) = st(store.next_in(tx, mut rows))? {
+        if key.0 != app {
+            break
+        }
+        let id = PlacesId(root: clone(held.root), generation: held.generation, param: clone(key.1))
+        if let Some(row) = st(store.fetch(tx, t.place_configs, id))? {
+            list.push(mut out, (take id, row))
+        }
+    }
+    Ok(take out)
+}
+
+/// The configurations whose line the member `name` carries, closed ones included. The others of
+/// its namespace belong to the App, and nothing this member does closes them.
+fn carried_places(
+    tx: store.Tx,
+    t: Tables,
+    name: String,
+    g: GroupRow,
+) -> Result[List[(PlacesId, PlacesRow)], Refused] {
+    let mut out: List[(PlacesId, PlacesRow)] = list.new()
+    for (id, row) in root_places(tx, t, name, g.generation)? {
+        if option.is_none(row.hub) {
+            list.push(mut out, (clone(id), clone(row)))
+        }
+    }
+    for (id, row) in registered_places(tx, t, name)? {
+        if row.hub == Some(group_of(name, g.incarnation)) {
+            list.push(mut out, (clone(id), clone(row)))
+        }
+    }
+    Ok(take out)
+}
+
+/// The registration of the configuration `param` for a member. An App has one for all its
+/// members, and `generation` is the member's own namespace, for one that has none yet.
+fn config_id(
+    tx: store.Tx,
+    t: Tables,
+    name: String,
+    generation: u64,
+    param: String,
+) -> Result[PlacesId, Refused] {
+    let own = PlacesId(root: string.from(name), generation, param: string.from(param))
+    let Some(app) = st(store.fetch(tx, t.deployment_groups, name))? else {
+        return Ok(take own)
+    }
+    if let Some(held) = st(store.fetch(tx, t.place_registrations, (clone(app), clone(param))))? {
+        return Ok(PlacesId(
+            root: clone(held.root),
+            generation: held.generation,
+            param: string.from(param),
+        ))
+    }
+    if option.is_some(st(store.fetch(tx, t.place_configs, own))?) {
+        return Ok(take own)
+    }
+    // The App's later configurations share the namespace of its first.
+    let mut rows = store.range(tx, t.place_registrations, Included((clone(app), "")), Unbounded)
+        ?=> |e| Store(take e)
+    if let Some((key, held)) = st(store.next_in(tx, mut rows))? {
+        if key.0 == app {
+            return Ok(PlacesId(
+                root: clone(held.root),
+                generation: held.generation,
+                param: string.from(param),
+            ))
+        }
+    }
+    Ok(take own)
+}
+
+/// The same, recorded for good when the member belongs to an App.
+fn register_config(
+    mut tx: store.Tx,
+    t: Tables,
+    name: String,
+    generation: u64,
+    param: String,
+) -> Result[PlacesId, Refused] {
+    let id = config_id(tx, t, name, generation, param)?
+    if let Some(app) = st(store.fetch(tx, t.deployment_groups, name))? {
+        let key = (clone(app), clone(param))
+        if option.is_none(st(store.fetch(tx, t.place_registrations, key))?) {
+            let made = PlacesRegistration(root: clone(id.root), generation: id.generation)
+            st(store.put(mut tx, t.place_registrations, key, made))?
+        }
+    }
+    Ok(take id)
+}
+
+/// One registration of a configuration in a Catalog from before Apps owned them.
+type EarlierRegistration {
+    id: PlacesId,
+    open: bool,
+    /// The incarnation of the group it was made under.
+    root: u64,
+}
+
+/// Names one registration for each configuration of an App in a Catalog that has only those of
+/// the members. The others close: their Places stay, on their own account, and get no new ones.
+/// A configuration that has its registration is left alone.
+fn adopt_registrations(mut tx: store.Tx, t: Tables) -> Result[(), Refused] {
+    let mut earlier: Map[(String, String), List[EarlierRegistration]] = map.new()
+    {
+        let mut rows = store.range(tx, t.place_configs, Unbounded, Unbounded) ?=> |e| Store(take e)
+        while let Some((id, row)) = st(store.next_in(tx, mut rows))? {
+            let Some(app) = st(store.fetch(tx, t.deployment_groups, id.root))? else {
+                continue
+            }
+            let key = (clone(app), clone(id.param))
+            if option.is_some(st(store.fetch(tx, t.place_registrations, key))?) {
+                continue
+            }
+            let Some(space) = st(store.fetch(tx, t.places.namespaces, id.generation))? else {
+                continue
+            }
+            let mut same = option.unwrap_or(map.remove(mut earlier, key), list.new())
+            list.push(
+                mut same,
+                EarlierRegistration(id: clone(id), open: row.open, root: space.root.incarnation),
+            )
+            map.insert(mut earlier, take key, take same)
+        }
+    }
+    for (key, found) in earlier {
+        let id = chosen_registration(tx, t, key.0, key.1, found)?
+        let made = PlacesRegistration(root: clone(id.root), generation: id.generation)
+        st(store.put(mut tx, t.place_registrations, key, made))?
+        for other in found {
+            if !other.open || other.id.generation == id.generation {
+                continue
+            }
+            let mut row = clone(st(store.fetch(tx, t.place_configs, other.id))? ?=> |_| Unknown)
+            row.open = false
+            row.pending = None
+            row
+                .retirement_revision = int.checked_add(row.retirement_revision, 1u64)
+                ?=> |_| Busy(0u64)
+            settle_config(mut tx, t, other.id, take row)?
+        }
+    }
+    Ok(())
+}
+
+/// The open registration. Among several, or with none open, that of the member which the App's
+/// latest revision with this configuration declares it for.
+fn chosen_registration(
+    tx: store.Tx,
+    t: Tables,
+    app: String,
+    param: String,
+    found: List[EarlierRegistration],
+) -> Result[PlacesId, Refused] {
+    let any_open = list.any(
+        found,
+        scoped fn(r: EarlierRegistration) -> bool {
+            r.open
+        },
+    )
+    let mut left: Map[String, EarlierRegistration] = map.new()
+    let mut newest = view found[0u64]
+    for r in found {
+        if any_open && !r.open {
+            continue
+        }
+        if (any_open && !newest.open) || r.root > newest.root {
+            newest = r
+        }
+        let later = match map.get(left, r.id.root) {
+            Some(held) => r.root > held.root,
+            None => true,
+        }
+        if later {
+            map.insert(mut left, clone(r.id.root), clone(r))
+        }
+    }
+    if map.len(left) > 1u64 {
+        let mut next: Option[Bytes] = st(store.fetch(tx, t.deployment_heads, app))?
+        while let Some(take digest) = replace(mut next, None) {
+            let Some(revision) = st(store.fetch(tx, t.deployment_revisions, digest))? else {
+                break
+            }
+            for request in revision.requests {
+                let Some(member) = st(store.fetch(tx, t.deployment_members, request))? else {
+                    continue
+                }
+                if let Some(held) = map.get(left, member.name) {
+                    if declares_places(member.begin, param) {
+                        return Ok(clone(held.id))
+                    }
+                }
+            }
+            next = clone(revision.previous)
+        }
+    }
+    Ok(clone(newest.id))
+}
+
+/// Whether a saved request declares the Places configuration `param`.
+fn declares_places(body: Bytes, param: String) -> bool {
+    if let Some(BeginAsk(_, _, _, _, _, spec, _))
+        | Some(RegisterAsk(_, spec, _, _, _, _, _)) = decode_deploy(body) {
+        return list.any(
+            spec.classes,
+            scoped fn(c: operator.ClassLine) -> bool {
+                c.param == param
+            },
+        )
+    }
+    false
+}
+
+/// Forgets the registrations in a namespace that is deleted with everything it held.
+fn forget_registrations(
+    mut tx: store.Tx,
+    t: Tables,
+    name: String,
+    generation: u64,
+) -> Result[(), Refused] {
+    let mut keys: List[(String, String)] = list.new()
+    if let Some(app) = st(store.fetch(tx, t.deployment_groups, name))? {
+        let mut rows = store.range(tx, t.place_registrations, Included((clone(app), "")), Unbounded)
+            ?=> |e| Store(take e)
+        while let Some((key, held)) = st(store.next_in(tx, mut rows))? {
+            if key.0 != app {
+                break
+            }
+            if held.generation == generation {
+                list.push(mut keys, clone(key))
+            }
+        }
+    }
+    for key in keys {
+        let _ = st(store.delete(mut tx, t.place_registrations, key))?
+    }
+    Ok(())
+}
+
+/// Records what a group registered before it joined an App.
+fn register_member(mut tx: store.Tx, t: Tables, name: String) -> Result[(), Refused] {
+    let Some(g) = st(store.fetch(tx, t.groups, name))? else {
+        return Ok(())
+    }
+    if group_is_place(g) {
+        return Ok(())
+    }
+    for (id, row) in root_places(tx, t, name, g.generation)? {
+        if row.open && option.is_none(row.hub) {
+            let _ = register_config(mut tx, t, name, g.generation, id.param)?
+        }
+    }
+    Ok(())
+}
+
+/// Where a member's configuration `param` is registered.
+fn registered_config(
+    h: Host,
+    name: String,
+    generation: u64,
+    param: String,
+) -> Result[PlacesId, Refused] waits {
+    let t = view h.t
+    let read = st(store.look_scoped(
+        st(store.reader(h.db))?,
+        store.snapshot(h.db),
+        None,
+        scoped fn(tx: store.Tx) -> Result[PlacesId, Refused] {
+            config_id(tx, t, name, generation, param)
+        },
+    ))?
+    let Seen(take seen) = take read else {
+        return Error(Busy(0u64))
+    }
+    let store.Seen(value: take found, ..) = take seen
+    found
+}
+
+fn hub_of(id: PlacesId, row: PlacesRow) -> String {
+    match view row.hub {
+        Some(member) => clone(member.name),
+        None => clone(id.root),
+    }
+}
+
+/// Whether `g`, found under the name of the hub, is still the group that carries the line.
+fn is_hub(id: PlacesId, row: PlacesRow, g: GroupRow) -> bool {
+    match view row.hub {
+        Some(member) => g.incarnation == member.incarnation,
+        None => g.generation == id.generation,
+    }
+}
+
+/// The member that carries the line of a configuration, `None` once it is gone.
+fn hub_row(
+    tx: store.Tx,
+    t: Tables,
+    id: PlacesId,
+    row: PlacesRow,
+) -> Result[Option[GroupRow], Refused] {
+    let Some(g) = st(store.fetch(tx, t.groups, hub_of(id, row)))? else {
+        return Ok(None)
+    }
+    if is_hub(id, row, g) {
+        Ok(Some(g))
+    } else {
+        Ok(None)
+    }
+}
+
+fn hub_group(h: Host, id: PlacesId, row: PlacesRow) -> Result[Option[GroupRow], Refused] waits {
+    match group_row(h, hub_of(id, row))? {
+        Some(take g) if is_hub(id, row, g) => Ok(Some(take g)),
+        None | Some(..) => Ok(None),
+    }
+}
+
+/// The hub's name for an id alone. A configuration that is gone has only its registering group.
+fn hub_named(h: Host, id: PlacesId) -> Result[String, Refused] waits {
+    match places_config_row(h, id)? {
+        Some(row) => Ok(hub_of(id, row)),
+        None => Ok(clone(id.root)),
+    }
+}
+
 fn pending_line(param: String, line: operator.ClassSpec) -> operator.ClassLine {
     operator.class_line(param, line)
 }
@@ -661,30 +1039,30 @@ fn row_line(param: String, c: PlacesRow) -> operator.ClassLine {
     operator.class_line(param, c.line)
 }
 
-/// The open configurations of a root's current namespace, by parameter.
-fn live_classes(h: Host, root: String) -> Result[List[(String, PlacesRow)], Refused] waits {
-    let mut live: List[(String, PlacesRow)] = list.new()
-    let generation = match group_row(h, root)? {
-        Some(g) if !group_is_place(g) => g.generation,
-        None | Some(..) => 0u64,
-    }
-    if generation == 0u64 {
-        return Ok(take live)
+/// The open configurations whose line a member carries.
+fn live_classes(h: Host, name: String) -> Result[List[(PlacesId, PlacesRow)], Refused] waits {
+    let mut live: List[(PlacesId, PlacesRow)] = list.new()
+    let g = match group_row(h, name)? {
+        Some(take g) if !group_is_place(g) => take g,
+        None | Some(..) => return Ok(take live),
     }
     let reader = st(store.reader(h.db))?
-    let mut rows = st(store.scan(
+    let t = view h.t
+    let read = st(store.look_scoped(
         reader,
         store.snapshot(h.db),
-        h.t.place_configs,
-        Included(PlacesId(root: string.from(root), generation, param: "")),
-        Unbounded,
+        None,
+        scoped fn(tx: store.Tx) -> Result[List[(PlacesId, PlacesRow)], Refused] {
+            carried_places(tx, t, name, g)
+        },
     ))?
-    while let Some((k, c)) = st(store.next(reader, mut rows))? {
-        if k.root != root || k.generation != generation {
-            break
-        }
-        if c.open {
-            list.push(mut live, (string.from(k.param), clone(c)))
+    let Seen(take seen) = take read else {
+        return Error(Busy(0u64))
+    }
+    let store.Seen(value: take found, ..) = take seen
+    for (id, row) in found? {
+        if row.open {
+            list.push(mut live, (clone(id), clone(row)))
         }
     }
     Ok(take live)
@@ -728,15 +1106,20 @@ fn config_groups(h: Host, id: PlacesId) -> Result[List[(String, GroupRow)], Refu
 }
 
 /// Whether the controller may still send Places of this root here.
-fn places_may_follow(tx: store.Tx, t: Tables, id: PlacesId) -> Result[bool, Refused] {
-    let Some(root) = st(store.fetch(tx, t.groups, id.root))? else {
+fn places_may_follow(
+    tx: store.Tx,
+    t: Tables,
+    id: PlacesId,
+    row: PlacesRow,
+) -> Result[bool, Refused] {
+    let Some(root) = hub_row(tx, t, id, row)? else {
         return Ok(false)
     }
-    if root.generation != id.generation || option.is_some(root.retiring) {
+    if option.is_some(root.retiring) {
         return Ok(false)
     }
     Ok(
-        match st(store.fetch(tx, t.assignments, id.root))? {
+        match st(store.fetch(tx, t.assignments, hub_of(id, row)))? {
             Some(seat) => seat.group_incarnation == root.incarnation,
             None => false,
         },
@@ -753,7 +1136,7 @@ fn settle_config(
     if row.open || row.held != 0u64 || row.draining != 0u32 {
         return st(store.put(mut tx, t.place_configs, id, row))
     }
-    if places_may_follow(tx, t, id)? {
+    if places_may_follow(tx, t, id, row)? {
         return st(store.put(mut tx, t.place_configs, id, row))
     }
     end_class(mut tx, t, id, row)
@@ -771,49 +1154,52 @@ fn child_drained(mut tx: store.Tx, t: Tables, id: PlacesId) -> Result[(), Refuse
     settle_config(mut tx, t, id, take c)
 }
 
-/// Withdraws a root's authority to create through one parameter, or through all
-/// of them as the root itself goes. Live Places stay until someone removes them.
-fn close_places(
+/// Withdraws the authority to create through every configuration whose line a member carries, as
+/// the member itself goes. Live Places stay until someone removes them.
+fn close_places(mut tx: store.Tx, t: Tables, name: String, g: GroupRow) -> Result[(), Refused] {
+    for (id, found) in carried_places(tx, t, name, g)? {
+        if !found.open && found.held == 0u64 && found.draining == 0u32 {
+            end_class(mut tx, t, id, found)?
+        } else {
+            let _ = close_place_class(mut tx, t, id, found, true)?
+        }
+    }
+    Ok(())
+}
+
+/// The same for one configuration, whose member stays unless it is `leaving`.
+fn close_place_class(
     mut tx: store.Tx,
     t: Tables,
-    root: String,
-    generation: u64,
-    only: Option[String],
-) -> Result[u64, Refused] {
-    let mut closed = 0u64
-    for (id, found) in root_places(tx, t, root, generation)? {
-        let unheld = found.held == 0u64 && found.draining == 0u32
-        if !found.open && option.is_none(only) && unheld {
-            end_class(mut tx, t, id, found)?
-            continue
-        }
-        if !found.open || (option.is_some(only) && only != Some(string.from(id.param))) {
-            continue
-        }
-        {
-            let mut owed = store.lookup(
-                tx,
-                t.unsettled_services,
-                Included(clone(id)),
-                Included(clone(id)),
-            )
-                ?=> |e| Store(take e)
-            if option.is_some(st(store.next_indexed(mut owed))?) {
-                return Error(Busy(0u64))
-            }
-        }
-        let mut c: PlacesRow = clone(found)
-        c.open = false
-        c.pending = None
-        c.retirement_revision = int.checked_add(c.retirement_revision, 1u64) ?=> |_| Busy(0u64)
-        if option.is_none(only) && unheld {
-            end_class(mut tx, t, id, c)?
-        } else {
-            settle_config(mut tx, t, id, take c)?
-        }
-        closed += 1u64
+    id: PlacesId,
+    found: PlacesRow,
+    leaving: bool,
+) -> Result[bool, Refused] {
+    if !found.open {
+        return Ok(false)
     }
-    Ok(closed)
+    {
+        let mut owed = store.lookup(
+            tx,
+            t.unsettled_services,
+            Included(clone(id)),
+            Included(clone(id)),
+        )
+            ?=> |e| Store(take e)
+        if option.is_some(st(store.next_indexed(mut owed))?) {
+            return Error(Busy(0u64))
+        }
+    }
+    let mut c: PlacesRow = clone(found)
+    c.open = false
+    c.pending = None
+    c.retirement_revision = int.checked_add(c.retirement_revision, 1u64) ?=> |_| Busy(0u64)
+    if leaving && found.held == 0u64 && found.draining == 0u32 {
+        end_class(mut tx, t, id, c)?
+    } else {
+        settle_config(mut tx, t, id, take c)?
+    }
+    Ok(true)
 }
 
 pub fn class_end(mut h: Host, id: PlacesId) -> Result[(), Refused] waits {
@@ -824,8 +1210,8 @@ pub fn class_end(mut h: Host, id: PlacesId) -> Result[(), Refused] waits {
             None,
             (store.copy_env(id), store.copy_env(t)),
             fn(mut tx, env) -> Result[(), Refused] {
-                let only = Some(string.from(env.0.param))
-                if close_places(mut tx, env.1, env.0.root, env.0.generation, only)? == 0u64 {
+                let row = st(store.fetch(tx, env.1.place_configs, env.0))? ?=> |_| Unknown
+                if !close_place_class(mut tx, env.1, env.0, row, false)? {
                     return Error(Unknown)
                 }
                 Ok(())
@@ -839,11 +1225,11 @@ pub fn class_end(mut h: Host, id: PlacesId) -> Result[(), Refused] waits {
 
 /// What dropping lines leaves running, for the operator to read before approval.
 fn dropped_counts(
-    live: List[(String, PlacesRow)],
+    live: List[(PlacesId, PlacesRow)],
     dropped: List[String],
 ) -> List[operator.ClassCount] {
     let mut out: List[operator.ClassCount] = list.new()
-    for (param, c) in live {
+    for (PlacesId(param, ..), c) in live {
         if list.contains(dropped, param) {
             list.push(
                 mut out,
@@ -859,29 +1245,24 @@ fn dropped_counts(
 
 fn config_refusals(
     h: Host,
-    live: List[(String, PlacesRow)],
+    live: List[(PlacesId, PlacesRow)],
     lines: List[operator.ClassLine],
     g: GroupRow,
-    root: String,
 ) -> Result[Option[String], Refused] waits {
     let fleet = option.is_some(fleet_bucket(h))
     let reader = st(store.reader(h.db))?
     let snap = store.snapshot(h.db)
     for line in lines {
-        for (param, c) in live {
+        for (id, c) in live {
+            let param = view id.param
             if param == line.param {
                 let moved = plan_bytes(row_line(param, c).origin) != plan_bytes(line.origin)
-                let id = PlacesId(
-                    root: string.from(root),
-                    generation: g.generation,
-                    param: string.from(param),
-                )
                 let followed = option.is_some(
                     st(store.get(reader, snap, h.t.followed_classes, id))?,
                 )
                 if let Some(
                     why,
-                ) = config_refusal(param, c, followed, line, moved, g.tenant, root, fleet) {
+                ) = config_refusal(param, c, followed, line, moved, g.tenant, id.root, fleet) {
                     return Ok(Some(why))
                 }
             }
@@ -900,14 +1281,13 @@ fn is_published(t: operator.Code) -> bool noalloc {
 fn class_changes(
     h: Host,
     hub: String,
-    generation: u64,
-    live: List[(String, PlacesRow)],
+    live: List[(PlacesId, PlacesRow)],
     tenant: String,
     lines: List[operator.ClassLine],
 ) -> Result[(launcher.Grants, List[String]), Refused] waits {
     let mut g = launcher.no_grants()
     let mut dropped: List[String] = list.new()
-    for (param, c) in live {
+    for (PlacesId(param, ..), c) in live {
         let old = row_line(param, c)
         if list.any(
             lines,
@@ -930,19 +1310,14 @@ fn class_changes(
     for line in lines {
         let same = list.any(
             live,
-            fn(entry: (String, PlacesRow)) -> bool {
-                plan_bytes(row_line(entry.0, entry.1)) == plan_bytes(line)
+            fn(entry: (PlacesId, PlacesRow)) -> bool {
+                plan_bytes(row_line(entry.0.param, entry.1)) == plan_bytes(line)
             },
         )
         if !same {
             let mut shown = class_line(line, tenant, hub, h.policy.place_pack_processes)
-            for (param, row) in live {
-                if param == line.param {
-                    let class = PlacesId(
-                        root: string.from(hub),
-                        generation: generation,
-                        param: string.from(param),
-                    )
+            for (class, row) in live {
+                if class.param == line.param {
                     string.push(mut shown, narrowed_class(h, class, tenant, row, line)?)
                 }
             }
@@ -1010,11 +1385,11 @@ fn class_plan_change(plan: operator.Decision, current: operator.Decision) -> Opt
 
 /// Names the classes that are open with other settings than `lines` gives them.
 fn other_classes(
-    live: List[(String, PlacesRow)],
+    live: List[(PlacesId, PlacesRow)],
     lines: List[operator.ClassLine],
 ) -> Option[String] {
     let mut names: List[String] = list.new()
-    for (param, c) in live {
+    for (PlacesId(param, ..), c) in live {
         let actual = plan_bytes(row_line(param, c))
         if !list.any(
             lines,
@@ -1028,8 +1403,8 @@ fn other_classes(
     for line in lines {
         if !list.any(
             live,
-            fn(entry: (String, PlacesRow)) -> bool {
-                entry.0 == line.param
+            fn(entry: (PlacesId, PlacesRow)) -> bool {
+                entry.0.param == line.param
             },
         ) {
             list.push(mut names, "`\(line.param)`")
@@ -1077,13 +1452,13 @@ fn class_approval_facts(
     lines: List[operator.ClassLine],
 ) -> Result[(launcher.Grants, List[operator.ClassCount], Bytes), Refused] waits {
     let live = live_classes(h, name)?
-    if let Some(why) = config_refusals(h, live, lines, g, name)? {
+    if let Some(why) = config_refusals(h, live, lines, g)? {
         return Error(Invalid(why))
     }
-    let (diff, dropped) = class_changes(h, name, g.generation, live, g.tenant, lines)?
+    let (diff, dropped) = class_changes(h, name, live, g.tenant, lines)?
     let mut installed: List[operator.ClassLine] = []
-    for (param, row) in live {
-        list.push(mut installed, row_line(param, row))
+    for (id, row) in live {
+        list.push(mut installed, row_line(id.param, row))
     }
     Ok((take diff, dropped_counts(live, dropped), digest_of(plan_bytes(installed))))
 }
@@ -1237,10 +1612,11 @@ fn propose_classes_again(
         return Error(Missing("class proposal"))
     }
     if list.is_empty(approval.templates) {
-        let mut live: List[(String, PlacesRow)] = list.new()
-        for (id, c) in root_places(tx, t, name, generation)? {
+        let g = st(store.fetch(tx, t.groups, name))? ?=> |_| Unknown
+        let mut live: List[(PlacesId, PlacesRow)] = list.new()
+        for (id, c) in carried_places(tx, t, name, g)? {
             if c.open {
-                list.push(mut live, (clone(id.param), clone(c)))
+                list.push(mut live, (clone(id), clone(c)))
             }
         }
         if option.is_none(other_classes(live, spec.classes)) {
@@ -1299,6 +1675,19 @@ fn line_packed(id: PlacesId, tenant: String, c: PlacesRow) -> bool {
         Pool(_) | ScopedPool(..) => true,
         Process => false,
     }
+}
+
+/// The room of a birth, named after the group whose namespace holds the registration, so it
+/// stays when another member carries the line.
+fn config_birth_room(
+    tx: store.Tx,
+    t: Tables,
+    id: PlacesId,
+    c: PlacesRow,
+    place: String,
+) -> Result[runner.ResolvedRoom, Refused] {
+    let space = st(store.fetch(tx, t.places.namespaces, id.generation))? ?=> |_| Unknown
+    Ok(line_birth_room(id, space.tenant, space.root.incarnation, c, place))
 }
 
 /// The Room of a birth. A partitioned configuration isolates every birth, so no two of its

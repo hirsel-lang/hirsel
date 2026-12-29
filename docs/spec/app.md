@@ -162,11 +162,13 @@ The operator approves each parameter, vault name and set of uses with the App. A
 
 #### Places authority at run time
 
-Each configuration belongs to the App. The hosted creator with the smallest key registers the connected set of configurations, so the order of declarations changes nothing. Connections include creation, management and publication. Only the parameters a caller uses need to be bound in its program. A registrar gains no rights over the other configurations in a chain.
+Each configuration belongs to the App's installation. The host registers it once, when the App first installs it: the registration names its Places, their keys, the published versions and the budget, and it stays the same whichever members the App has later. Every member with rights to the configuration works on the same Places and the same budget.
+
+One hosted creator's release carries the declaration for a connected set of configurations, where connections include creation, management and publication. The packer picks the smallest member key, so the order of declarations changes nothing, and a later release can name another member without changing the registration. Only the parameters a caller uses need to be bound in its program. Carrying a declaration gives no rights over the other configurations in a chain.
 
 - The host checks the active configuration on every request. It identifies the serving member or live birth and checks its own rights, independently of the rights of its creator. A grant to a configuration applies to every live birth of that configuration.
 - `app.create` permits ensuring. `List` permits listing and inspection. `Link` opens a link and `Refer` confirms a reference.
-- `Control` exposes a service or reopens its route, `Grant` issues an instance, `End` ends it and `Status` reads its status or resolves its endpoint. The registering group handles admission for a surface that requests it.
+- `Control` exposes a service or reopens its route, `Grant` issues an instance, `End` ends it and `Status` reads its status or resolves its endpoint. The member whose release carries the declaration handles admission for a surface that requests it.
 - A program's `Places` parameters take effect when its release installs. Until then, and after a refusal, the serving release keeps the ones it was installed with.
 - `Remove` retires a birth, `Upgrade` changes its version, and `Fork` permits cuts and forks. Only a publisher may stage files or publish. Creators and upgraders can select a version that another holder published within this configuration.
 - All holders address the same birth by key. Each live birth occupies one slot in the configuration, including while its creator is absent. Repeating an ensure for the same birth spends no second slot. Retirement returns the slot. The publication limit likewise bounds the retained versions of the whole configuration.
