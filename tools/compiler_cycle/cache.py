@@ -339,7 +339,8 @@ def stage_hirsel(target: Path, *, root: Path, seed: Path, tasks_shell: bytes | N
                  launcher_shell: bytes | None = None, exec_runtime: tuple[bytes, bytes] | None = None,
                  recording_shell: bytes | None = None, memory_shell: bytes | None = None,
                  observing_shell: bytes | None = None, windows_session: bytes | None = None,
-                 remote_client: bytes | None = None, compiler_kit: bool = False) -> dict:
+                 remote_client: bytes | None = None, compiler_kit: bool = False,
+                 skip_fixpoint: bool = False) -> dict:
     if compiler_kit and any(x is not None for x in (recording_shell, memory_shell, observing_shell,
                                                     windows_session, remote_client)):
         raise Refused("--compiler-kit does not accept variant shells, Windows session or remote client")
@@ -347,6 +348,8 @@ def stage_hirsel(target: Path, *, root: Path, seed: Path, tasks_shell: bytes | N
     cmd = [str(seed), "self-host", "stage"]
     if compiler_kit:
         cmd.append("--compiler-kit")
+    elif skip_fixpoint:
+        cmd.append("--skip-fixpoint")
     cmd.extend(["--out", out_rel, "--no-refresh-units"])
     with ExitStack() as staging:
         def local(data: bytes) -> str:
@@ -373,6 +376,10 @@ def stage_hirsel(target: Path, *, root: Path, seed: Path, tasks_shell: bytes | N
         if remote_client is not None:
             cmd.extend(["--remote-client", local(remote_client)])
         proc = subprocess.run(cmd, cwd=root, capture_output=True, text=True)
+        if (proc.returncode != 0 and skip_fixpoint and not compiler_kit
+                and "--skip-fixpoint" in proc.stderr):
+            proc = subprocess.run([arg for arg in cmd if arg != "--skip-fixpoint"],
+                                  cwd=root, capture_output=True, text=True)
     if proc.returncode != 0:
         detail = proc.stderr.strip()
         message = f"hirsel self-host stage failed ({proc.returncode}): {detail}"
@@ -676,6 +683,34 @@ def _link_core_shells(cli: Path, root: Path) -> Shells:
         return {"launcher_shell": launcher.result(), "tasks_shell": tasks, "exec_runtime": exec_runtime}
 
 
+def _link_variant_shells(cli: Path, root: Path) -> Shells:
+    """Link only the full-kit variant shells and Windows session with `cli`."""
+    with _linker_work(root, "variant-shell-driver") as work, ThreadPoolExecutor(max(4, _cycle_jobs())) as pool:
+        runtime = _runtime_driver(root, cli, work)
+        recording, memory, observing = (pool.submit(build_variant_shell, cli, root, runtime, variant)
+                                        for variant in ("recording", "memory", "profile"))
+        session = pool.submit(build_windows_session, cli, root, runtime)
+        return {"recording_shell": recording.result(), "memory_shell": memory.result(),
+                "observing_shell": observing.result(), "windows_session": session.result()}
+
+
+def link_variant_shells(cli: Path, root: Path = ROOT) -> Shells:
+    """Link and cache only the variant shells missing from a minimal compiler-kit."""
+    if not _links_every_shell():
+        return {}
+
+    def key() -> str:
+        return _key("linked-variant-shells", _files_digest(_cli_files(cli)), _files_digest(_tree_files(root, SHELL_TREES)))
+
+    asked = key()
+    if (held := _recall("linked-shells", asked)) is not None:
+        return {name: data for name, (_, data) in held.items()}
+    shells = _link_variant_shells(cli, root)
+    if key() == asked:
+        _keep("linked-shells", asked, {name: (0o400, data) for name, data in shells.items()})
+    return shells
+
+
 def _link_every_shell(cli: Path, root: Path) -> Shells:
     with _linker_work(root, "shell-driver") as work, ThreadPoolExecutor(max(6, _cycle_jobs())) as pool:
         runtime = _runtime_driver(root, cli, work)
@@ -748,13 +783,13 @@ def stage_shell_kit(dest: Path, *, root: Path = ROOT, seed: Path, reuse: Path | 
     guess = None
     if _links_every_shell():
         if compiler_kit:
-            guess = next(filter(None, (_held_core_shells(kit) for kit in (reuse, dest, seed.parent) if kit)), None)
+            guess = next(filter(None, (_held_core_shells(kit) for kit in (seed.parent, reuse, dest) if kit)), None)
         else:
-            guess = next(filter(None, (_held_shells(kit) for kit in (reuse, dest, seed.parent) if kit)), None)
+            guess = next(filter(None, (_held_shells(kit) for kit in (seed.parent, reuse, dest) if kit)), None)
             if guess is None:
                 # Seeding a full kit from a minimal compiler-kit still gives launcher/tasks/exec shells so the
                 # first-stage CLI can link the full shell set without falling back to a bare stage.
-                guess = next(filter(None, (_held_core_shells(kit) for kit in (reuse, dest, seed.parent) if kit)), None)
+                guess = next(filter(None, (_held_core_shells(kit) for kit in (seed.parent, reuse, dest) if kit)), None)
 
     def link(for_cli: Path) -> Shells:
         return link_shells(for_cli, root, compiler_kit=True) if compiler_kit else link_shells(for_cli, root)
@@ -1059,6 +1094,14 @@ def _unlike(kit: Path, inputs: bytes, *, compiler_kit: bool = False) -> str | No
     return f"its record.json has another {damaged[0]}" if damaged else None
 
 
+def _chmod_dirs_writable(root: Path) -> None:
+    for dirpath, _, _ in os.walk(root):
+        path = Path(dirpath)
+        mode = stat.S_IMODE(path.lstat().st_mode)
+        if not (mode & stat.S_IWUSR):
+            path.chmod(mode | stat.S_IWUSR)
+
+
 def _reuse_core(held: Path, kit: Path, inputs: bytes, remote: bytes | None, work: Path, *,
                 compiler_kit: bool = False) -> str | None:
     """Put what the finished kit `held` was before it got its commit, programs and docs in the new directory `kit`,
@@ -1079,9 +1122,283 @@ def _reuse_core(held: Path, kit: Path, inputs: bytes, remote: bytes | None, work
                 or here == programs and name not in STAGE_PROGRAMS}
 
     shutil.copytree(held, kit, ignore=added)
+    _chmod_dirs_writable(kit)
     _restamp(kit, release_images(work, held / "hirsel"), "clear")
     atomic_write_bytes(kit / KIT_INPUTS, _input_list(kit, inputs), mode=0o400)
     return None
+
+
+def _is_compiler_kit(kit: Path) -> bool:
+    try:
+        record = json.loads(_read_regular_nofollow(kit / "record.json"))
+    except (OSError, Refused, ValueError):
+        return False
+    return isinstance(record, dict) and record.get("stage_mode") == "compiler-kit"
+
+
+def _upgrade_compiler_kit(held: Path, kit: Path, inputs: bytes, remote: bytes | None, *,
+                          root: Path) -> str | None:
+    """Build a full kit at `kit` on top of the verified compiler-kit `held` without repeating C3 or core shells."""
+    try:
+        if (why := _unlike(held, inputs, compiler_kit=True)) is not None:
+            return why
+        record = json.loads(_read_regular_nofollow(held / "record.json"))
+        if record.get("stage_mode", "full") != "compiler-kit":
+            return f"expected compiler-kit, got {record.get('stage_mode', 'full')}"
+        expected_driver = record.get("driver_digest")
+        if not expected_driver or _compiler_digest(held / "hirsel") != expected_driver:
+            return "its compiler digest does not match record.json"
+        core_shells: Shells = {}
+        if _links_every_shell():
+            found = _held_core_shells(held)
+            if found is None:
+                return "it lacks a core shell"
+            core_shells = found
+    except (OSError, Refused, ValueError) as exc:
+        return str(exc)
+
+    cli = held / "hirsel"
+    t_var = time.monotonic()
+    _log_phase("variant_shells", "start")
+    try:
+        variant_shells = link_variant_shells(cli, root)
+    except BaseException:
+        _log_phase("variant_shells", "failed", wall_s=time.monotonic() - t_var)
+        raise
+    _log_phase("variant_shells", "done", wall_s=time.monotonic() - t_var)
+
+    all_shells: Shells = {**core_shells, **variant_shells}
+    remote_kw = {} if remote is None else {"remote_client": remote}
+    t_stage = time.monotonic()
+    _log_phase("upgrade_stage", "start")
+    try:
+        receipt = stage_hirsel(kit, root=root, seed=cli, skip_fixpoint=True, **all_shells, **remote_kw)
+    except BaseException:
+        _log_phase("upgrade_stage", "failed", wall_s=time.monotonic() - t_stage)
+        raise
+    _log_phase("upgrade_stage", "done", wall_s=time.monotonic() - t_stage, detail=_receipt_detail(receipt))
+
+    if _compiler_digest(kit / "hirsel") != expected_driver:
+        raise Refused("upgraded full kit compiler digest differs from reused compiler-kit")
+    programs_dir = kit / KIT_PROGRAMS
+    if programs_dir.is_dir():
+        for each in programs_dir.iterdir():
+            if each.name not in STAGE_PROGRAMS:
+                each.unlink()
+    return None
+
+
+def _input_rows(text: bytes) -> dict[str, bytes]:
+    return {os.fsdecode(row[66:]): row[:64] for row in text.splitlines() if len(row) > 66}
+
+
+def _compiler_linked_packages(root: Path) -> set[str]:
+    linked = {"source", "hcompiler", "unicode_text", "workspace_analysis"}
+    pkg_re = re.compile(r'\bpackage:\s*"([a-z0-9_]+)"')
+    queue: list[str] = []
+    for manifest in sorted((root / "compiler").glob("*/hirsel.hdata")):
+        for name in pkg_re.findall(manifest.read_text()):
+            if name not in linked:
+                linked.add(name)
+                queue.append(name)
+    for name in list(linked):
+        if name not in queue:
+            queue.append(name)
+    idx = 0
+    while idx < len(queue):
+        manifest = root / "core/programs" / queue[idx] / "hirsel.hdata"
+        idx += 1
+        if not manifest.is_file():
+            continue
+        for dep in pkg_re.findall(manifest.read_text()):
+            if dep not in linked:
+                linked.add(dep)
+                queue.append(dep)
+    return linked
+
+
+def _package_only_changes(live: Path, inputs: bytes, root: Path) -> list[str] | None:
+    """Return changed paths if `live` and `root` differ only in non-compiler core/programs packages, else None."""
+    try:
+        listed = _read_regular_nofollow(live / KIT_INPUTS)
+    except (OSError, Refused):
+        return None
+    before = _input_rows(listed.partition(b"\n")[2])
+    after = _input_rows(inputs)
+    changed = sorted(p for p in before.keys() | after.keys() if before.get(p) != after.get(p))
+    if not changed:
+        return None
+    linked = _compiler_linked_packages(root)
+    ref_re = re.compile(r"core/programs/[A-Za-z0-9_./-]+")
+    referenced: set[str] = set()
+    for tree in KIT_TREES:
+        if tree.startswith("core/programs/"):
+            continue
+        base = root / tree
+        files = [base] if base.is_file() else sorted(base.rglob("*")) if base.is_dir() else []
+        for path in files:
+            if path.is_file() and not path.is_symlink():
+                try:
+                    referenced.update(ref_re.findall(path.read_text(errors="ignore")))
+                except OSError:
+                    continue
+    for path in changed:
+        if path in ("core/programs/toolchain-packages.hdata",) or path.endswith("/hirsel.lock"):
+            return None
+        if not path.startswith("core/programs/"):
+            return None
+        pkg_name = path.removeprefix("core/programs/").split("/", 1)[0]
+        if pkg_name in linked or path in referenced:
+            return None
+    return changed
+
+
+def _derive_core_packages(live: Path, kit: Path, inputs: bytes, remote: bytes | None, work: Path, *,
+                          root: Path, compiler_kit: bool) -> int | None:
+    """Repack only changed non-compiler packages from `live` into `kit`, or return None if not applicable."""
+    changed = _package_only_changes(live, inputs, root)
+    if not changed:
+        return None
+    wanted = _read_regular_nofollow(live / KIT_INPUTS).partition(b"\n")[2]
+    if _reuse_core(live, kit, wanted, remote, work, compiler_kit=compiler_kit) is not None:
+        return None
+    t_derive = time.monotonic()
+    _log_phase("derive_core", "start")
+    try:
+        packages = re.findall(r'^\s+"(\w+)",$', (root / "core/programs/toolchain-packages.hdata").read_text(), re.M)
+        seed_cli = live / "hirsel"
+        archives = kit / "core-packages"
+        derive_work = work / "derive"
+        derive_work.mkdir()
+
+        def described(name: str) -> dict:
+            at = derive_work / f"{name}.manifest"
+            at.mkdir()
+            shutil.copy(root / f"core/programs/{name}/hirsel.hdata", at)
+            reply = subprocess.run([seed_cli, "config", "export", "./hirsel.hdata", "--json"],
+                                   cwd=at, check=True, capture_output=True)
+            return json.loads(reply.stdout)["result"]["value"]
+
+        with ThreadPoolExecutor(min(8, max(1, len(packages)))) as pool:
+            manifests = dict(zip(packages, pool.map(described, packages)))
+        pkg_set = set(packages)
+        needs = {name: {row[0] for row in manifests[name]["dependencies"]} & pkg_set for name in packages}
+        dirty = {name for name in packages if any(path.startswith(f"core/programs/{name}/") for path in changed)}
+        while more := {name for name in packages if name not in dirty and needs[name] & dirty}:
+            dirty |= more
+
+        from concurrent.futures import Future
+        packed: dict[str, Future] = {name: Future() for name in dirty}
+
+        def pack_one(name: str) -> None:
+            for need in needs[name] & dirty:
+                packed[need].result()
+            at, manifest = derive_work / name, manifests[name]
+            at.mkdir()
+            shutil.copy(root / f"core/programs/{name}/hirsel.hdata", at)
+            for source, *_ in manifest["sources"]:
+                (at / source).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(root / f"core/programs/{name}/{source}", at / source)
+            if any(isinstance(row[1], dict) and row[1].get("case") == "Open" for row in manifest["dependencies"]):
+                shutil.copytree(root / f"core/programs/{name}/fixtures/example_client", at / "closed-example")
+            shutil.copytree(root / "core/vendor", at / "vendor")
+            for archive in archives.glob("*.hpkg"):
+                if archive.name != f"{name}-1.hpkg":
+                    shutil.copy(archive, at)
+            run = subprocess.run([seed_cli, "self-host", "pack-toolchain", name],
+                                 cwd=at, capture_output=True, text=True)
+            if run.returncode:
+                raise Refused(f"{name} did not pack: {run.stderr[-2000:]}")
+            new = archives / f"{name}-1.hpkg.new"
+            shutil.copyfile(at / f"{name}-1.hpkg", new)
+            new.chmod(0o400)
+            new.replace(archives / f"{name}-1.hpkg")
+
+        if dirty:
+            with ThreadPoolExecutor(min(_cycle_jobs(), len(dirty))) as pool:
+                def settle(name: str) -> None:
+                    try:
+                        packed[name].set_result(pack_one(name))
+                    except BaseException as exc:
+                        packed[name].set_exception(exc)
+
+                for name in dirty:
+                    pool.submit(settle, name)
+            for fut in packed.values():
+                fut.result()
+
+        check_compiler_library(kit, root=root)
+        atomic_write_bytes(kit / KIT_INPUTS, _input_list(kit, inputs), mode=0o400)
+    except BaseException:
+        shutil.rmtree(kit, ignore_errors=True)
+        _log_phase("derive_core", "failed", wall_s=time.monotonic() - t_derive)
+        return None
+    _log_phase("derive_core", "done", wall_s=time.monotonic() - t_derive, detail=f"packages={len(dirty)}")
+    return len(dirty)
+
+
+def _resolve_seed(seed: Path | None, root: Path) -> Path:
+    if seed is None:
+        return find_hirsel_seed(root)
+    cand = seed / "hirsel" if seed.is_dir() else seed
+    if not _has_self_host_seed(cand):
+        raise Refused(f"--seed names {seed}, which is not an executable hirsel with its toolchain/ beside it")
+    return cand
+
+
+def fetch_core(out: Path, *, compiler_kit: bool = False, remote_client: Path | None = None,
+               root: Path = ROOT, seed: Path | None = None) -> Path:
+    """Fetch a verified unstamped core kit from the Depot to `out`, or refuse on miss/offline."""
+    if compiler_kit and remote_client is not None:
+        raise Refused("--compiler-kit cannot be combined with --remote-client")
+    seed_cli = _resolve_seed(seed, root)
+    remote = None if remote_client is None else _read_regular_nofollow(remote_client, max_bytes=16 << 20)
+    compiler = _compiler_digest(seed_cli)
+    key = kit_key(compiler, root, remote, compiler_kit=compiler_kit)
+    if key is None:
+        raise Refused("cannot fetch Depot core for dirty KIT_TREES")
+    if _offline():
+        raise Refused(OFFLINE)
+    inputs = _kit_inputs(root)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    inside = out.resolve().is_relative_to(root.resolve())
+    stage_parent = out.parent if inside else root / "target"
+    stage_parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=stage_parent, prefix=".fetch-core-") as held:
+        work = Path(held)
+        kit, archive = work / "kit", work / "archive"
+        why = _fetch_kit(kit, key, root=root, seed=seed_cli, compiler=compiler, archive=archive,
+                         compiler_kit=compiler_kit)
+        if why is not None:
+            raise Refused(f"Depot miss for {key}: {why}")
+        if (diff := _unlike(kit, inputs, compiler_kit=compiler_kit)) is not None:
+            raise Refused(f"Depot core {key} does not match checkout: {diff}")
+        _install_kit(kit, out)
+    return out
+
+
+def publish_core(kit: Path, *, compiler_kit: bool = False, remote_client: Path | None = None,
+                 root: Path = ROOT, seed: Path | None = None) -> str:
+    """Publish verified core `kit` to the Depot under the checkout + seed key."""
+    if compiler_kit and remote_client is not None:
+        raise Refused("--compiler-kit cannot be combined with --remote-client")
+    if _offline():
+        raise Refused(OFFLINE)
+    seed_cli = _resolve_seed(seed, root)
+    remote = None if remote_client is None else _read_regular_nofollow(remote_client, max_bytes=16 << 20)
+    compiler = _compiler_digest(seed_cli)
+    key = kit_key(compiler, root, remote, compiler_kit=compiler_kit)
+    if key is None:
+        raise Refused("cannot publish Depot core for dirty KIT_TREES")
+    inputs = _kit_inputs(root)
+    if (diff := _unlike(kit, inputs, compiler_kit=compiler_kit)) is not None:
+        raise Refused(f"{kit} does not match checkout: {diff}")
+    (root / "target").mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=root / "target", prefix=".pub-core-") as held:
+        unsent = _publish_kit(kit, key, root=root, compiler=compiler, archive=Path(held) / "archive")
+    if unsent is not None:
+        raise Refused(f"Depot publish failed: {unsent}")
+    return key
 
 
 def check_compiler_library(kit: Path, *, root: Path = ROOT) -> None:
@@ -1488,7 +1805,7 @@ def stage_kit(out: Path, *programs: str, remote_client: Path | None = None, reus
     if compiler_kit and (remote_client is not None or programs):
         raise Refused("--compiler-kit cannot be combined with --remote-client or extra programs")
     start = time.monotonic()
-    seed = seed or find_hirsel_seed(root)
+    seed = _resolve_seed(seed, root)
     if out.exists() and not _is_kit(out):
         raise Refused(f"{out} exists and is not a kit")
     remote = None if remote_client is None else _read_regular_nofollow(remote_client, max_bytes=16 << 20)
@@ -1503,15 +1820,26 @@ def stage_kit(out: Path, *programs: str, remote_client: Path | None = None, reus
     with tempfile.TemporaryDirectory(dir=stage_parent, prefix=".kit-") as held:
         work = Path(held)
         kit, archive = work / "kit", work / "archive"
-        held_kits = [each for each in (reuse_core_kit, out, seed.parent) if each and _is_kit(each)]
+        held_kits = [each for each in (reuse_core_kit, seed.parent, out) if each and _is_kit(each)]
         local_tag = "compiler-core-kit" if compiler_kit else "core-kit"
         local = _key(local_tag, _files_digest(_cli_files(seed)), inputs, remote or b"")
         t_cache = time.monotonic()
+        upgraded = False
+        derived = False
         if reuse_core_kit is not None:
-            if (why := _reuse_core(reuse_core_kit, kit, inputs, remote, work, compiler_kit=compiler_kit)) is not None:
-                _log_phase("cache_check", "failed", wall_s=time.monotonic() - t_cache, detail="result=reuse_failed")
-                raise Refused(f"cannot reuse the core of {reuse_core_kit}: {why}")
-            kept = f"reused from {reuse_core_kit}"
+            if not compiler_kit and _is_compiler_kit(reuse_core_kit):
+                up_why = _upgrade_compiler_kit(reuse_core_kit, kit, inputs, remote, root=root)
+                if up_why is not None:
+                    _log_phase("cache_check", "failed", wall_s=time.monotonic() - t_cache, detail="result=upgrade_failed")
+                    raise Refused(f"cannot upgrade compiler-kit {reuse_core_kit}: {up_why}")
+                kept = f"upgraded from {reuse_core_kit}"
+                upgraded = True
+            else:
+                why = _reuse_core(reuse_core_kit, kit, inputs, remote, work, compiler_kit=compiler_kit)
+                if why is not None:
+                    _log_phase("cache_check", "failed", wall_s=time.monotonic() - t_cache, detail="result=reuse_failed")
+                    raise Refused(f"cannot reuse the core of {reuse_core_kit}: {why}")
+                kept = f"reused from {reuse_core_kit}"
         elif _recall_kit(local, kit, inputs, compiler_kit=compiler_kit):
             kept = "kept"
         else:
@@ -1520,22 +1848,33 @@ def stage_kit(out: Path, *programs: str, remote_client: Path | None = None, reus
         missed = (None if kept else "the checkout edits its sources" if key is None else OFFLINE if _offline()
                   else _fetch_kit(kit, key, root=root, seed=seed, compiler=compiler, archive=archive,
                                   compiler_kit=compiler_kit))
-        cache_result = "reused" if kept else ("fetched" if missed is None else "miss")
+        if missed is not None and _reads_local():
+            for cand in held_kits:
+                repacked = _derive_core_packages(cand, kit, inputs, remote, work, root=root, compiler_kit=compiler_kit)
+                if repacked is not None:
+                    kept = f"derived from {cand} ({repacked} packages)"
+                    derived = True
+                    missed = None
+                    break
+        cache_result = ("upgraded" if upgraded else "derived" if derived else "reused" if kept
+                        else ("fetched" if missed is None else "miss"))
         _log_phase("cache_check", "done", wall_s=time.monotonic() - t_cache, detail=f"result={cache_result}")
         unsent = None
-        if missed is not None:
-            if compiler_kit:
-                stage_shell_kit(kit, root=root, seed=seed, reuse=out, compiler_kit=True)
-            else:
-                stage_shell_kit(kit, root=root, seed=seed, reuse=out, remote_client=remote)
-            t_verify = time.monotonic()
-            _log_phase("verify_library", "start")
-            try:
-                check_compiler_library(kit, root=root)
-            except BaseException:
-                _log_phase("verify_library", "failed", wall_s=time.monotonic() - t_verify)
-                raise
-            _log_phase("verify_library", "done", wall_s=time.monotonic() - t_verify)
+        if missed is not None or upgraded or derived:
+            if missed is not None:
+                if compiler_kit:
+                    stage_shell_kit(kit, root=root, seed=seed, reuse=out, compiler_kit=True)
+                else:
+                    stage_shell_kit(kit, root=root, seed=seed, reuse=out, remote_client=remote)
+            if not derived:
+                t_verify = time.monotonic()
+                _log_phase("verify_library", "start")
+                try:
+                    check_compiler_library(kit, root=root)
+                except BaseException:
+                    _log_phase("verify_library", "failed", wall_s=time.monotonic() - t_verify)
+                    raise
+                _log_phase("verify_library", "done", wall_s=time.monotonic() - t_verify)
             if _kit_inputs(root) != inputs:
                 raise Refused("the kit's sources changed while it was staged")
             t_pack = time.monotonic()
