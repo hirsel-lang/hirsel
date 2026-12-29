@@ -1,0 +1,660 @@
+// Scalar x86-64 instruction selection, division, carry-flag, comparison, and peephole laws.
+
+// The shapes a signed division by a constant is selected as: which divide, and how the
+// quotient or the remainder reaches rax.
+@test
+fn rewritten_signed_divisions_give_the_words_the_divide_gave() {
+    let ax = machine.Reg(machine.RAX)
+    let dx = machine.Reg(machine.RDX)
+    let words: List[
+        (u64, u64),
+    ] = [
+        (0u64, 1u64),
+        (0u64, 2u64),
+        (0u64, 255u64),
+        (0u64, 256u64),
+        (0u64, 257u64),
+        (0u64, 0x7FFFFFFFu64),
+        (1u64, 0u64),
+        (1u64, 0x7FFFFFFFu64),
+        (1u64, 0x80000000u64),
+        (1u64, 1u64 << 62),
+        (1u64, MIN),
+    ]
+    let mut edges: List[u64] = [0]
+    for (less, power) in words {
+        list.push(mut edges, int.wrapping_sub(power, less))
+        list.push(mut edges, minus(int.wrapping_sub(power, less)))
+    }
+    for (
+        op,
+        narrow,
+        after,
+    ) in [
+        (machine.SDiv, false, br_move(machine.RAX, machine.RAX)),
+        (machine.SDiv, false, machine.Move(dst: ax, src: dx)),
+        (machine.SDiv, false, machine.Arith(op: machine.Xor, dst: machine.RAX, src: machine.RDX)),
+        (
+            machine.SDiv,
+            true,
+            machine.Extend(dst: machine.RAX, src: machine.RDX, width: 4, signed: true),
+        ),
+        (
+            machine.SDiv32,
+            true,
+            machine.Extend(dst: machine.RAX, src: machine.RAX, width: 4, signed: true),
+        ),
+        (
+            machine.SDiv32,
+            true,
+            machine.Extend(dst: machine.RAX, src: machine.RDX, width: 4, signed: true),
+        ),
+    ] {
+        for divisor in [
+            1u64,
+            2u64,
+            3u64,
+            4u64,
+            256u64,
+            1u64 << 30,
+            1u64 << 31,
+            1u64 << 32,
+            1u64 << 62,
+            MIN,
+            ALL,
+            minus(2),
+            minus(256),
+            minus(1u64 << 31),
+            0xFFFFFFFFu64,
+            5u64,
+            7u64,
+            10u64,
+            255u64,
+            0x7FFFFFFFu64,
+            6700417u64,
+            (1u64 << 40) + 1,
+            minus(3),
+            minus(5),
+            minus(7),
+            minus(10),
+            minus(0x7FFFFFFF),
+        ] {
+            let start = word_sequence([
+                machine.Origin(inst: 0),
+                br_move(machine.RAX, machine.RDI),
+                machine.Imm(dst: machine.R10, bits: divisor),
+                machine.Wide(op: op),
+                after,
+            ])
+            let by = if op == machine.SDiv32 {
+                sign_of(divisor & 0xFFFFFFFF, 32)
+            } else {
+                divisor
+            }
+            let (size, _) = as_size(by)
+            for span in [63u64, 40u64, 31u64, 9u64] {
+                let mut done = clone(start)
+                x86_64.signed_constant_divisions([span], mut done.blocks[1].ops)
+                if op == machine.SDiv && size > 1 && size < 256 && span != 40 {
+                    let power = size & (size - 1) == 0
+                    let both = if let machine.Arith(..) = after {
+                        true
+                    } else {
+                        false
+                    }
+                    let kept = both || span == 63 && !power
+                    assert(as_divides(done) == kept, "\(divisor) in \(span)")
+                }
+                // The last multiple of the divisor in the span is where a factor is worst.
+                let end = 1u64 << span
+                let mut dividends = clone(edges)
+                list.push(mut dividends, end - 1)
+                list.push(mut dividends, int.wrapping_sub(0, end))
+                if size != 0 {
+                    let last = (end - 1) / size * size
+                    for near in [int.wrapping_sub(last, 1), last, last + 1] {
+                        list.push(mut dividends, near)
+                        list.push(mut dividends, int.wrapping_sub(0, near))
+                    }
+                }
+                for x in dividends {
+                    let dividend = if narrow {
+                        sign_of(x & 0xFFFFFFFF, 32)
+                    } else {
+                        x
+                    }
+                    let least = if op == machine.SDiv32 {
+                        minus(1u64 << 31)
+                    } else {
+                        MIN
+                    }
+                    let outside = span < 63 && int.wrapping_add(dividend, end) >= end * 2
+                    if outside || by == 0 || by == ALL && dividend == least {
+                        continue
+                    }
+                    let want = x86_run(start, [dividend])
+                    let got = x86_run(done, [dividend])
+                    assert(got == want, "\(dividend) by \(divisor): \(got.0), not \(want.0)")
+                }
+            }
+        }
+    }
+}
+
+fn as_size(bits: u64) -> (u64, bool) {
+    if bits >> 63 == 1 {
+        (minus(bits), true)
+    } else {
+        (bits, false)
+    }
+}
+
+fn as_divides(p: machine.Plan) -> bool {
+    for o in p.blocks[1].ops {
+        if let machine.Wide(..) = o {
+            return true
+        }
+    }
+    false
+}
+
+fn as_quotient(a: i64, d: i64) -> i64 {
+    a / d
+}
+
+fn as_remainder(a: i64, d: i64) -> i64 {
+    a % d
+}
+
+// What the bytes for a whole signed word do, at the ends of the word and beside the multiples of
+// the divisor, against a divide whose divisor is not known.
+@test
+fn a_signed_word_is_divided_by_a_constant_as_the_processor_divides_it() {
+    let least: i64 = -9223372036854775807 - 1
+    for d in [
+        1i64,
+        2,
+        3,
+        5,
+        6,
+        7,
+        10,
+        255,
+        1000000007,
+        2147483647,
+        -2,
+        -3,
+        -5,
+        -7,
+        -10,
+        -256,
+        -6700417,
+        -2147483647,
+    ] {
+        let last = as_quotient(9223372036854775807, d) * d
+        let mut dividends: List[
+            i64,
+        ] = [least, least + 1, -1, 0, 1, 9223372036854775807, last - 1, last, -last, 1 - last]
+        for near in [d - 1, d, d + 1] {
+            list.push(mut dividends, near)
+            list.push(mut dividends, -near)
+        }
+        for rem in [false, true] {
+            let op = if rem {
+                "%"
+            } else {
+                "/"
+            }
+            let m = as_stock(as_body("fn f(a: i64) -> i64 { return a \(op) \(d) }"))
+            assert(!as_has_divide(m.bytes), "\(op) \(d)")
+            for x in dividends {
+                let want = if rem {
+                    as_remainder(x, d)
+                } else {
+                    as_quotient(x, d)
+                }
+                let got: i64 = int.truncate(word_result(m.bytes, int.truncate(x), 0))
+                assert(got == want, "\(x) \(op) \(d): \(got), not \(want)")
+            }
+        }
+    }
+}
+
+// 48 F7 /7 or 49 F7 /7, an `idiv` of a whole word.
+fn as_has_divide(code: Bytes) -> bool {
+    for i in result.unwrap(direct_check.decode(code)) {
+        if i.opcode == 0xF7 && code[i.at] & 0xF0 == 0x40 && code[i.at + 2] >> 3 & 7 == 7 {
+            return true
+        }
+    }
+    false
+}
+
+// How long a dividend is has to come from what made it: each of these is as long as its kind
+// allows, and a factor for a shorter one is wrong there.
+@test
+fn a_dividend_is_as_long_as_what_made_it() {
+    let edges: List[i64] = [-32768, -32767, -1, 0, 1, 32766, 32767]
+    let mul = "int.wrapping_mul"
+    let add = "int.wrapping_add"
+    let sub = "int.wrapping_sub"
+    for (
+        kind,
+        text,
+    ) in [
+        (0u64, "\(mul)(x, y)"),
+        (1u64, "\(add)(x, y)"),
+        (2u64, "\(sub)(x, y)"),
+        (3u64, "\(mul)(x ^ y, 3)"),
+        (4u64, "\(mul)(x, y) >> 7"),
+        (5u64, "\(mul)(x, y) % 1000003"),
+    ] {
+        for d in [7i64, -10i64] {
+            let m = as_stock(as_body(
+                "fn f(a: i64, b: i64) -> i64 { let x = a >> 48\n let y = b >> 48\n return (\(text)) / \(d) }",
+            ))
+            assert(!as_has_divide(m.bytes), text)
+            for x in edges {
+                for y in edges {
+                    let made: i64 = if kind == 0 {
+                        x * y
+                    } else if kind == 1 {
+                        x + y
+                    } else if kind == 2 {
+                        x - y
+                    } else if kind == 3 {
+                        (x ^ y) * 3
+                    } else if kind == 4 {
+                        x * y >> 7
+                    } else {
+                        as_remainder(x * y, 1000003)
+                    }
+                    let a: u64 = int.truncate(x << 48 | 0xFFFFFFFFFFFF)
+                    let c: u64 = int.truncate(y << 48)
+                    let got: i64 = int.truncate(word_result(m.bytes, a, c))
+                    assert(got == as_quotient(made, d), "\(text) of \(x), \(y) by \(d)")
+                }
+            }
+        }
+    }
+}
+
+// The checker decides each of these for every word, so a carry that a later instruction
+// changed, or one that a limb left out, is a difference it finds.
+@test
+fn x86_limbs_take_the_carry_from_the_flag_only_while_it_is_there() {
+    for (op, one, more) in [("add_carry", "add ", "adc "), ("sub_borrow", "sub ", "sbb ")] {
+        let rest = "\(more)\(more)\(more)"
+        as_carries(as_limbs(op, 4, "false", "", "s3"), 3, Some("\(one)\(rest)"))
+        as_carries(as_limbs(op, 4, "true", "", "s3"), 3, Some("stc \(more)\(rest)"))
+        as_carries(as_limbs(op, 4, "c < b", "", "s3"), 3, Some("cmp \(more)\(rest)"))
+        as_carries(as_limbs(op, 2, "false", "", "s0 ^ s1"), 3, Some("\(one)\(more)"))
+        // A carry that something else reads is a word as well.
+        let word = "if p4 { 1 } else { 0 }"
+        as_carries(as_limbs(op, 4, "false", "", word), 3, Some("\(one)\(rest)set "))
+        for carry in ["p1", "p2"] {
+            let both = "s2 ^ (if \(carry) { 1 } else { 0 })"
+            as_carries(as_limbs(op, 3, "false", "", both), 3, None)
+            as_carries(as_limbs(op, 3, "false", "", "if \(carry) { s2 } else { b }"), 3, None)
+        }
+        // Each of these changes the flag between the limbs.
+        for other in [
+            "s0 ^ c",
+            "int.wrapping_add(s0, c)",
+            "s0 << 3",
+            "s0 >> 1",
+            "if s0 < c { a } else { b }",
+        ] {
+            as_carries(as_limbs(op, 2, "false", "let z = \(other)\n", "s1 ^ z"), 3, None)
+        }
+        // Two limbs take the same carry.
+        let head = "fn f(a: u64, b: u64, c: u64) -> u64 { let (_, p) = int.\(op)(a, b, false)\n"
+        as_carries(
+            "\(head)let (t, _) = int.\(op)(b, c, p)\nlet (u, _) = int.\(op)(c, a, p)\nreturn t ^ u }",
+            3,
+            None,
+        )
+    }
+}
+
+// A choice that asks whether a sum wrapped takes the carry the add left, unless it asks about
+// another word or something changed the flag.
+@test
+fn x86_a_wrapped_sum_is_asked_of_its_own_carry() {
+    let max = "18446744073709551615"
+    let sum = "fn f(a: u64, b: u64) -> u64 { let s = int.wrapping_add(a, b)\n"
+    for asked in ["s < a", "b > s", "s >= a", "a <= s"] {
+        as_carries("\(sum)return if \(asked) { \(max) } else { s } }", 2, Some("add load "))
+    }
+    for other in ["s <= a", "a < b", "s < a ^ b", "s < int.wrapping_add(a, 1)", "s == a"] {
+        as_carries("\(sum)return if \(other) { \(max) } else { s } }", 2, None)
+    }
+    as_carries("\(sum)let t = s ^ b\nreturn if s < a { t } else { s } }", 2, None)
+    as_carries("\(sum)let t = s << 1\nreturn if s < b { a } else { t } }", 2, None)
+    for n in ["1", "7", "35000", "2147483648", "18446744073709551609", "18446744073709551615"] {
+        let near = "fn f(a: u64) -> u64 { let s = int.wrapping_add(a, \(n))\n"
+        for asked in ["s < a", "s < \(n)", "s <= \(n)", "s >= a"] {
+            as_carries("\(near)return if \(asked) { \(max) } else { s } }", 1, None)
+        }
+    }
+}
+
+// The checker cannot decide a product of two words, so these are products worked out by hand on
+// both sides of the word's end.
+@test
+fn x86_an_overflowed_product_is_asked_of_its_own_carry() {
+    let products: List[
+        (u64, u64, u64, u64),
+    ] = [
+        (0, int.U64_MAX, 0, 0),
+        (1, int.U64_MAX, 0, int.U64_MAX),
+        (2, int.U64_MAX, 1, int.U64_MAX - 1),
+        (3, 0x5555555555555555, 0, int.U64_MAX),
+        (3, 0x5555555555555556, 1, 2),
+        (1u64 << 32, (1u64 << 32) - 1, 0, 0xFFFFFFFF00000000),
+        (1u64 << 32, 1u64 << 32, 1, 0),
+        (int.U64_MAX, int.U64_MAX, int.U64_MAX - 1, 1),
+    ]
+    let head = "fn f(a: u64, b: u64) -> u64 { let (high, low) = int.mul_wide(a, b)\n"
+    for (
+        asked,
+        on_high,
+        equal,
+    ) in [
+        ("high != 0", true, false),
+        ("high == 0", true, true),
+        ("low != 0", false, false),
+        ("low == 0", false, true),
+    ] {
+        for (yes, no) in [("18446744073709551615", "low"), ("b", "high ^ low")] {
+            let b = as_body("\(head)return if \(asked) { \(yes) } else { \(no) } }")
+            let plans = x86_selections(b)
+            for (x, y, high, low) in products {
+                let word = if on_high {
+                    high
+                } else {
+                    low
+                }
+                let want = if (word == 0) == equal {
+                    if yes == "b" {
+                        y
+                    } else {
+                        int.U64_MAX
+                    }
+                } else if no == "low" {
+                    low
+                } else {
+                    high ^ low
+                }
+                for p in plans {
+                    assert(x86_run(p, [x, y]).0 == want)
+                }
+            }
+        }
+    }
+}
+
+// One where there is no carry, added and taken away without making the word.
+@test
+fn x86_the_opposite_of_a_carry_is_added_from_the_flag() {
+    let head = "fn f(a: u64, b: u64, c: u64) -> u64 { let k: u64 = if a >= b { 1 } else { 0 }\n"
+    as_carries("\(head)return int.wrapping_add(c, k) }", 3, Some("cmp sbb "))
+    as_carries("\(head)return int.wrapping_sub(c, k) }", 3, Some("cmp adc "))
+    as_carries("\(head)return int.wrapping_add(c, k) ^ k }", 3, None)
+    as_carries("\(head)return int.wrapping_add(c, k) ^ c }", 3, None)
+    as_carries("\(head)return int.wrapping_sub(int.wrapping_sub(c, a), k) }", 3, None)
+    as_carries(
+        "\(head)let (d, p) = int.sub_borrow(c, a, k != 0)\nreturn if p { d } else { b } }",
+        3,
+        None,
+    )
+}
+
+// The two comparisons that leave their answer in the carry only once their sides trade places, or
+// once a constant gives way to the next. The greatest word has no next one.
+@test
+fn x86_a_comparison_that_holds_for_equal_words_is_added_from_the_carry() {
+    let head = "fn f(a: u64, b: u64, c: u64) -> u64 { let k: u64 = if"
+    for (asked, plus, minus) in [("a <= b", "sbb ", "adc "), ("a > b", "adc ", "sbb ")] {
+        let k = "\(head) \(asked) { 1 } else { 0 }\n"
+        as_carries("\(k)return int.wrapping_add(c, k) }", 3, Some("cmp \(plus)"))
+        as_carries("\(k)return int.wrapping_sub(c, k) }", 3, Some("cmp \(minus)"))
+        as_carries("\(k)return int.wrapping_add(c, k) ^ k }", 3, None)
+        as_carries("\(k)return int.wrapping_add(a, k) ^ b }", 3, None)
+        as_carries("\(k)return if a == b { int.wrapping_add(c, k) } else { k } }", 3, None)
+        as_carries("\(k)return int.wrapping_add(c, k) ^ (if a < b { a } else { b }) }", 3, None)
+    }
+    for n in [
+        "0",
+        "1",
+        "127",
+        "128",
+        "2147483646",
+        "2147483647",
+        "2147483648",
+        "9223372036854775807",
+        "18446744071562067967",
+        "18446744071562067968",
+        "18446744073709551614",
+        "18446744073709551615",
+    ] {
+        for asked in ["a <= \(n)", "a > \(n)", "\(n) <= a", "\(n) > a"] {
+            let k = "\(head) \(asked) { 1 } else { 0 }\n"
+            as_carries("\(k)return int.wrapping_add(c, k) }", 3, None)
+            as_carries("\(k)return int.wrapping_sub(c, k) ^ b }", 3, None)
+        }
+    }
+    for kind in ["i64", "u32"] {
+        for asked in ["x <= y", "x > y"] {
+            let words = "let x: \(kind) = int.truncate(a)\nlet y: \(kind) = int.truncate(b)\n"
+            as_carries(
+                "fn f(a: u64, b: u64, c: u64) -> u64 { \(words)let k: u64 = if \(asked) { 1 } else { 0 }\nreturn int.wrapping_add(c, k) }",
+                3,
+                None,
+            )
+        }
+    }
+}
+
+// Adding nothing but the carry of a sum, whose constants then have no reader.
+@test
+fn x86_the_carry_of_a_sum_is_added_without_its_constants() {
+    let head = "fn f(high: u64, low: u64, x: u64) -> u64 { let sum = int.wrapping_add(low, x)\n"
+    as_carries(
+        "\(head)let (h, _) = int.add_carry(high, 0, sum < x)\nreturn h ^ sum }",
+        3,
+        Some("add adc "),
+    )
+    as_carries(
+        "\(head)let (h, _) = int.add_carry(high, 0, sum < x)\nlet all = int.wrapping_add(sum, high)\nlet (k, _) = int.add_carry(h, 0, all < high)\nreturn k ^ all }",
+        3,
+        Some("add adc add adc "),
+    )
+    as_carries(
+        "\(head)let (h, c) = int.add_carry(high, 0, sum < x)\nreturn h ^ sum ^ (if c { 1 } else { 0 }) }",
+        3,
+        Some("add adc set "),
+    )
+    // The comparison that is no carry of the sum, and the sum changed before it is asked.
+    as_carries("\(head)let (h, _) = int.add_carry(high, 0, sum < high)\nreturn h ^ sum }", 3, None)
+    as_carries(
+        "\(head)let z = sum ^ high\nlet (h, _) = int.add_carry(high, 0, sum < x)\nreturn h ^ (z << 1) }",
+        3,
+        None,
+    )
+}
+
+// Every choice made from one comparison asks its flags, with the words between them worked out
+// ahead of it. The checker decides each for every word, so a flag that something changed first
+// is a difference it finds.
+@test
+fn x86_choices_from_one_comparison_ask_it_once() {
+    let bit = "(if above { 1 } else { 0 })"
+    for asked in ["low >= split", "low < split", "low == split", "low > 77"] {
+        let head = "fn f(low: u64, high: u64, split: u64) -> u64 { let above = \(asked)\nlet h = if above { int.wrapping_sub(high, split) } else { split }\n"
+        for rest in [
+            "let l = if above { int.wrapping_sub(low, split) } else { low }\nreturn h ^ l ^ \(bit)", "let l = if above { (low << 3) ^ high } else { low }\nreturn h ^ l ^ \(bit)",
+            "let l = if above { high >> 3 } else { high & 255 }\nreturn (h << 1) ^ l",
+        ] {
+            let source = "\(head)\(rest) }"
+            as_carries(source, 3, None)
+            let again = as_retests(as_frameless(as_body(source)))
+            if again != 0 {
+                fail("\(again) more tests in \(source)")
+            }
+        }
+        // Between the choices, a word made from the first of them, from the answer itself, or by
+        // another comparison cannot be ready before the comparison.
+        for rest in [
+            "let l = if above { h ^ low } else { low }\nreturn h ^ (l << 1) ^ \(bit)", "let l = if above { int.wrapping_add(high, \(bit)) } else { h }\nreturn l ^ \(bit)", "let g: u64 = if h > high { 1 } else { 0 }\nlet l = if above { int.wrapping_sub(low, g) } else { g }\nreturn h ^ (l << 1) ^ \(bit)",
+        ] {
+            as_carries("\(head)\(rest) }", 3, None)
+        }
+    }
+}
+
+// A branch on an answer takes the flags it came from. Every return counts as a reader of the
+// register such an answer is left in, so the answer itself used to stay behind, made each turn.
+@test
+fn x86_an_answer_that_only_a_branch_reads_is_not_made() {
+    let source =
+        #|fn f(n: u64, radix: u32, mut digits: Inline[u8, 64]) -> u64 noalloc {
+        #|    if radix == 10 {
+        #|        return other(n, mut digits)
+        #|    }
+        #|    if radix == 16 {
+        #|        return other(n ^ 1, mut digits)
+        #|    }
+        #|    let base: u64 = int.widen(radix)
+        #|    let mut start: u64 = 64
+        #|    let mut value = n
+        #|    loop {
+        #|        let digit: u8 = int.narrow(value % base)
+        #|        start -= 1
+        #|        digits[start] = if digit < 10 { b'0' + digit } else { b'a' + (digit - 10) }
+        #|        value /= base
+        #|        if value == 0 {
+        #|            return start
+        #|        }
+        #|    }
+        #|}
+        #|fn other(n: u64, mut digits: Inline[u8, 64]) -> u64 noalloc {
+        #|    digits[n & 63] = 7
+        #|    n
+        #|}
+        #|
+    let b = compiled_packed_body(source)
+    let code = code_of(result.unwrap(native.compile_target(b, 0, member.X86_64Linux)))
+    for insn in decoded(code) {
+        assert(insn.opcode & 0xFFF0 != 0x0F90, "an answer at \(insn.at)")
+    }
+}
+
+// Words of a local array are read and written where they lie in the frame. The address of the
+// first word used to be made again each turn, also when only the array's first words are vectors.
+@test
+fn x86_words_of_a_local_array_are_reached_from_the_frame() {
+    let rest =
+        #|    for round in 0u64 .. n {
+        #|        let at = round % 8
+        #|        let mixed = int.wrapping_sub(lanes[at] / 256, lanes[(at + 3) % 8])
+        #|        lanes[at] = int.wrapping_add(int.wrapping_mul(mixed, 31), 77)
+        #|    }
+        #|    let mut sum = 0i64
+        #|    for lane in lanes {
+        #|        sum = int.wrapping_add(int.wrapping_mul(sum, 31), int.widen(lane))
+        #|    }
+        #|    sum
+        #|}
+        #|
+    for words in ["a, b, 3, a, 5, b, 7, a", "-70001, 5003, -911, 40009, -13, 65537, -300007, 21"] {
+        let first = "fn f(n: u64, a: i32, b: i32) -> i64 {\n    let mut lanes: Inline[i32, 8] = "
+        let b = compiled_packed_body("\(first)[\(words)]\n\(rest)")
+        let code = code_of(result.unwrap(native.compile_target(b, 0, member.X86_64Linux)))
+        let insns = decoded(code)
+        let mut turns = 0u64
+        for back in view insns {
+            let Some(by) = back.rel else {
+                continue
+            }
+            if by >= 0 {
+                continue
+            }
+            turns += 1
+            let head = int.narrow::[u64, i64](back.at + back.len) + by
+            for insn in view insns {
+                if int.narrow::[u64, i64](insn.at) < head
+                    || insn.at >= back.at
+                    || insn.opcode != 0x8D {
+                    continue
+                }
+                let place = code[insn.at + 2]
+                let base = if place & 7 == 4 {
+                    code[insn.at + 3] & 7
+                } else {
+                    place & 7
+                }
+                assert(
+                    base != 5
+                        || code[insn.at] & 1 != 0
+                        || place >> 6 == 0, "an address in the frame at \(insn.at)",
+                )
+            }
+        }
+        assert(turns != 0)
+    }
+}
+
+// How often the code of `source` compares two registers.
+fn as_compares(source: String) -> u64 {
+    let mut n = 0u64
+    for insn in result.unwrap(x86_model.decode(as_frameless(as_body(source)))) {
+        if let x86_model.Alu(op: 7, src: x86_model.Register(_), ..) = insn.op {
+            n += 1
+        }
+    }
+    n
+}
+
+// The flags of one comparison answer each question about its two words, also behind a branch
+// that asked them. Arithmetic in between, another way into the question or a changed word asks
+// for the comparison again. The checker decides each for every word.
+@test
+fn x86_two_words_are_compared_once_while_the_flags_last() {
+    let head = "fn f(a: u64, b: u64, c: u64) -> u64 {"
+    let mut found = ""
+    for (
+        rest,
+        want,
+    ) in [
+        ("if a < b { return c }\nif a == b { return a ^ (c << 1) }\nreturn b", 1u64),
+        ("if a > b { return c }\nif a >= b { return 7 }\nreturn b", 1u64),
+        (
+            "let x = if a < b { c } else { b }\nlet y = if a == b { x } else { c }\nreturn x ^ y",
+            1u64,
+        ),
+        (
+            "let mut at = c\nlet mut hit = false\nif a < b { at = (c ^ 5) & (b | 77) } else { hit = a <= b }\nlet o = b ^ at\nif hit { return o ^ a }\nreturn o & at",
+            1u64,
+        ),
+        (
+            "let x = if a < b { c } else { b }\nlet y = if a == b { x ^ 77 } else { c }\nreturn x ^ y",
+            2u64,
+        ),
+        ("let mut d = b\nif a < b { d = c }\nif a == d { return c ^ 5 }\nreturn d", 2u64),
+        (
+            "let mut d = c\nif a < b { d = ((((c ^ a) & (b | 77)) ^ (a | 1234)) & (c | b)) ^ (((b ^ 99) | (c & a)) & (a ^ 555)) }\nif a == b { return d ^ 5 }\nreturn d",
+            2u64,
+        ),
+    ] {
+        let source = "\(head) \(rest) }"
+        as_carries(source, 3, None)
+        let made = as_compares(source)
+        if made != want {
+            string.push(mut found, "\(made) comparisons, not \(want), in \(source)\n")
+        }
+    }
+    if found != "" {
+        fail(found)
+    }
+}
