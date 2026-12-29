@@ -369,6 +369,128 @@ fn test_l62_reader_reservation(d: Dir, c: Clock, tasks: Tasks) -> Result[(), Err
     admitted
 }
 
+fn deferred_app_reader_probe(db: Db, limit: u64) -> Result[Option[Reader], Error] {
+    let src = reader_source(db)
+    let made = bound bytes limit {
+        deferred_app_reader(take src)
+    }
+    let Ok(take outcome) = take made else {
+        fail("deferred_app_reader raised Capacity instead of returning Full(Allocation)")
+    }
+    match take outcome {
+        Ok(take r) => Ok(Some(take r)),
+        Error(take why) => {
+            if let Full(Allocation(_)) = why {
+                Ok(None)
+            } else {
+                Error(take why)
+            }
+        },
+    }
+}
+
+fn deferred_app_reader_boundary(db: Db, ceiling: u64) -> Result[(u64, Reader), Error] {
+    if let Some(_) = deferred_app_reader_probe(db, 0u64)? {
+        fail("deferred_app_reader unexpectedly succeeded with 0 bytes")
+    }
+    let Some(_) = deferred_app_reader_probe(db, ceiling)? else {
+        let src = reader_source(db)
+        let probe = bound bytes ceiling {
+            deferred_app_reader(take src)
+        }
+        if let Ok(Error(Full(Allocation(cap)))) = take probe {
+            fail(
+                "deferred_app_reader exceeded ceiling \(ceiling): requested=\(cap.requested) available=\(cap.available)",
+            )
+        }
+        fail("deferred_app_reader exceeded its small byte ceiling \(ceiling)")
+    }
+    let mut low = 1u64
+    let mut high = ceiling
+    while low < high limit int.saturating_sub(high, low) {
+        let mid = low + (high - low) / 2
+        if let Some(_) = deferred_app_reader_probe(db, mid)? {
+            high = mid
+        } else {
+            low = mid + 1
+        }
+    }
+    if let Some(_) = deferred_app_reader_probe(db, high - 1)? {
+        fail("deferred_app_reader boundary T - 1 unexpectedly succeeded")
+    }
+    let Some(take r) = deferred_app_reader_probe(db, high)? else {
+        fail("deferred_app_reader boundary T unexpectedly failed")
+    }
+    Ok((high, take r))
+}
+
+@test
+fn test_deferred_app_reader_small_budget_and_allocation_error(
+    d: Dir,
+    c: Clock,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let mut db = test_db(c, 2147483648)
+    law_table(mut db, "deferred-reader-law", std.codec.key_u64(), std.codec.of_u64())?
+    let t = table(mut db, "deferred-reader-law", std.codec.key_u64(), std.codec.of_u64())?
+    let seeded = run(
+        mut db,
+        None,
+        copy_env(t),
+        fn(mut tx, env) -> Result[(), Error] {
+            put(mut tx, env, 42u64, 84u64)
+        },
+    )?
+    if let Committed(_) = seeded {} else {
+        fail("deferred_app_reader law failed to seed row")
+    }
+    let snap = snapshot(db)
+    let (mem_bytes, take mem_reader) = deferred_app_reader_boundary(db, 1024u64)?
+    assert(mem_bytes > 0u64 && mem_bytes <= 1024u64)
+    if get(mem_reader, snap, t, 42u64)? != Some(84u64) {
+        fail("deferred_app_reader failed to read a committed row without a handle cache")
+    }
+    drop(take mem_reader)
+    let (
+        take requests,
+        take worker,
+    ) = object_writer.start_tiered_pager(
+        tasks,
+        db.store,
+        open_token(db),
+        PagerDirectory(d),
+        Own,
+        None,
+        pager.TieredPagerFunding(
+            queue_slots: DEFAULT_PAGER_QUEUE,
+            cache_bytes: READER_PIN_MIN,
+            writer_pin_bytes: 0,
+            pager_task_bytes: 1048576,
+            cut_pins: false,
+        ),
+    )?
+    let _ = pager.replace_requests(mut db.pager, Some(take requests))
+    let tiered_check = deferred_app_reader_boundary(db, 1024u64)
+    let checked = match take tiered_check {
+        Ok((tiered_bytes, take tiered_reader)) => {
+            assert(tiered_bytes >= mem_bytes && tiered_bytes <= 1024u64)
+            let Some(grant) = read.acquire_reader_grant(tiered_reader.inner)? else {
+                fail("deferred_app_reader on tiered pager did not acquire grant on demand")
+            }
+            assert(grant.pin_bytes == READER_PIN_MIN)
+            if get(tiered_reader, snap, t, 42u64)? != Some(84u64) {
+                fail("tiered deferred_app_reader failed to read a committed row")
+            }
+            drop(take tiered_reader)
+            Ok(())
+        },
+        Error(take e) => Error(take e),
+    }
+    let _ = take db
+    let _ = result.unwrap(task.join(take worker))
+    checked
+}
+
 @test
 fn test_l68_fold_reuses_cold_edges() -> Result[(), Error] {
     let dropped = page_layout.BlobRef(

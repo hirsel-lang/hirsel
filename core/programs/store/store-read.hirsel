@@ -32,14 +32,18 @@ type ReaderBackend: send =
     | LocalReader(DirectRead, Dir)
     | ObjectReader(DirectRead, Option[PlaceMountWitness])
 
+type ReaderPinCache: send {
+    pins: Latest[pager.TieredPins],
+    spare: Arc[pager.TieredPins],
+}
+
 pkg opaque type ReaderState: send {
     checkpoint_pin_bytes: u64,
     access: ReadAccess,
     backend: ReaderBackend,
     // The Reader's pin map (§13.3 "The Reader's pin map"): a read takes it,
     // leaving `spare` behind, and returns it when it ends.
-    pins: Latest[pager.TieredPins],
-    spare: Arc[pager.TieredPins]
+    pins: Option[ReaderPinCache],
 }
 
 type ReadAccess {
@@ -65,7 +69,7 @@ pkg fn open_reader(
         input.opened,
         None,
         LiveReader(take pool, take witness),
-    )
+    )?
     reader.checkpoint_pin_bytes = input.pin_bytes
     Ok(take reader)
 }
@@ -74,19 +78,35 @@ pkg fn demand_reader(
     input: ReaderInput,
     take requests: Option[pager.PagerPort],
     take witness: LiveWitness,
-) -> ReaderState {
+) -> Result[ReaderState, store.Error] {
     let pool = match take requests {
         Some(
             take port,
         ) => Some(ReaderPool(
             requests: take port,
-            grant: DemandPins(latest.new(arc.new(ReaderPins(held: None)))),
+            grant: DemandPins(
+                manifest.disk_allocation(
+                    scoped fn() -> Result[Latest[ReaderPins], store.Error] {
+                        Ok(latest.new(arc.new(ReaderPins(held: None))))
+                    },
+                )?,
+            ),
         )),
         None => None,
     }
-    let mut r = make_reader(input.store, input.opened, None, LiveReader(take pool, take witness))
-    r.checkpoint_pin_bytes = input.pin_bytes
-    take r
+    Ok(ReaderState(
+        checkpoint_pin_bytes: input.pin_bytes,
+        access: ReadAccess(store: input.store, opened: input.opened, capture_id: None),
+        backend: LiveReader(take pool, take witness),
+        pins: None,
+    ))
+}
+
+fn backend_uses_pin_cache(backend: ReaderBackend) -> bool noalloc {
+    match backend {
+        LiveReader(None, _) => false,
+        LiveReader(Some(..), _) | ObservedReader(..) | LocalReader(..) | ObjectReader(..) => true,
+    }
 }
 
 fn make_reader(
@@ -94,14 +114,27 @@ fn make_reader(
     opened: store.OpenToken,
     capture_id: Option[Unique],
     take backend: ReaderBackend,
-) -> ReaderState {
-    ReaderState(
+) -> Result[ReaderState, store.Error] {
+    let pins = if backend_uses_pin_cache(backend) {
+        Some(
+            manifest.disk_allocation(
+                scoped fn() -> Result[ReaderPinCache, store.Error] {
+                    Ok(ReaderPinCache(
+                        pins: latest.new(arc.new(no_reader_pins())),
+                        spare: arc.new(no_reader_pins()),
+                    ))
+                },
+            )?,
+        )
+    } else {
+        None
+    }
+    Ok(ReaderState(
         checkpoint_pin_bytes: 0,
         access: ReadAccess(store: store, opened: opened, capture_id: capture_id),
         backend: take backend,
-        pins: latest.new(arc.new(no_reader_pins())),
-        spare: arc.new(no_reader_pins()),
-    )
+        pins: take pins,
+    ))
 }
 
 pkg fn checkpoint_pin_bytes(r: ReaderState) -> u64 {
@@ -130,17 +163,24 @@ pkg fn take_reader_pins(
     partition: u64,
     demands: u64,
 ) -> pager.TieredPins {
-    let held = latest.read(r.pins)
-    latest.publish(r.pins, arc.share(r.spare))
-    match arc.try_unwrap(take held) {
-        Ok(take pins) => pager.tiered_carry_pins(take pins, root, partition, demands),
-        Error(_) => pager.tiered_carry_pins(no_reader_pins(), root, partition, demands),
+    match view r.pins {
+        Some(held_pins) => {
+            let held = latest.read(held_pins.pins)
+            latest.publish(held_pins.pins, arc.share(held_pins.spare))
+            match arc.try_unwrap(take held) {
+                Ok(take pins) => pager.tiered_carry_pins(take pins, root, partition, demands),
+                Error(_) => pager.tiered_carry_pins(no_reader_pins(), root, partition, demands),
+            }
+        },
+        None => pager.tiered_carry_pins(no_reader_pins(), root, partition, demands),
     }
 }
 
 // Returns a read's pin map to its Reader, however the read ended.
 pkg fn keep_reader_pins(r: ReaderState, take pins: pager.TieredPins) {
-    latest.publish(r.pins, arc.new(take pins))
+    if let Some(held_pins) = view r.pins {
+        latest.publish(held_pins.pins, arc.new(take pins))
+    }
 }
 
 // `tiered` is whether the capture holds a Tiered collection: only then is a
@@ -164,7 +204,7 @@ pkg fn open_direct_reader(
         },
     )?
     let direct = DirectRead(pages: pager.DirectLocalPages(d, input.store), grant: take grant)
-    Ok(make_reader(input.store, input.opened, None, LocalReader(take direct, d)))
+    make_reader(input.store, input.opened, None, LocalReader(take direct, d))
 }
 
 // A shared capture's Reader (STORE-SPEC §11.19 L92): binds the capture's unique
@@ -184,7 +224,7 @@ pkg fn open_shared_reader(
     if tiered {
         pager.check_reader_pin_bytes(input.pin_bytes)?
     }
-    Ok(make_reader(input.store, input.opened, Some(capture_id), LiveReader(None, Unwitnessed)))
+    make_reader(input.store, input.opened, Some(capture_id), LiveReader(None, Unwitnessed))
 }
 
 // A Replay mount's direct object Reader (§15.3): reads Cold pages directly
@@ -214,7 +254,7 @@ pkg fn open_direct_object_reader(
         pages: pager.DirectObjectPages(take reach, op_ms, ops),
         grant: take grant,
     )
-    Ok(make_reader(input.store, input.opened, None, ObjectReader(take direct, take witness)))
+    make_reader(input.store, input.opened, None, ObjectReader(take direct, take witness))
 }
 
 pkg fn observed_reader(
@@ -229,7 +269,7 @@ pkg fn observed_reader(
         input.opened,
         None,
         ObservedReader(take pool, pages.share_observations(shared)),
-    )
+    )?
     r.checkpoint_pin_bytes = input.pin_bytes
     Ok(take r)
 }
@@ -843,7 +883,12 @@ pkg fn visit_resident_rows[E](
 }
 
 pkg fn plain_reader(store: store.StoreId, opened: store.OpenToken) -> ReaderState {
-    make_reader(store, opened, None, LiveReader(None, Unwitnessed))
+    ReaderState(
+        checkpoint_pin_bytes: 0,
+        access: ReadAccess(store: store, opened: opened, capture_id: None),
+        backend: LiveReader(None, Unwitnessed),
+        pins: None,
+    )
 }
 
 pkg fn shared_memory_span_step(
