@@ -11,8 +11,7 @@ pub type FeedProgress: key = Consumed(u64) | Stopped(u64)
 pub type FeedError[E] = Decode(SseError, u64) | Callback(E, u64)
 
 pub fn buffer(size: u64) -> EventBuf {
-    let data: Bytes = list.with_capacity(size)
-    EventBuf(data: take data)
+    EventBuf(data: list.with_capacity(size))
 }
 
 pub fn as_bytes(out: EventBuf) -> View[Bytes] in out noalloc {
@@ -24,26 +23,37 @@ pub fn into_bytes(take out: EventBuf) -> Bytes noalloc {
     take data
 }
 
-fn valid_field(value: String, id_field: bool) -> bool noalloc {
-    let b = string.as_bytes(value)
-    let n = list.len(b)
-    if id_field {
-        list.find_byte3(b, 0, n, b'\r', b'\n', 0u8) == None
-    } else {
-        list.find_byte2(b, 0, n, b'\r', b'\n') == None
-    }
-}
-
-fn line(raw: Bytes, from: u64) -> (u64, u64) noalloc {
+fn scan_line(raw: Bytes, from: u64) -> (u64, bool) noalloc {
     let n = list.len(raw)
-    let Some(end) = list.find_byte2(raw, from, n, b'\r', b'\n') else {
-        return (n, n)
+    if n - from >= 32 {
+        let cr: Simd[u8, 32] = simd.splat(b'\r')
+        let lf: Simd[u8, 32] = simd.splat(b'\n')
+        let mut high: Simd[u8, 32] = simd.splat(0)
+        let last = n - 32
+        let mut at = from
+        while at < n {
+            let pos = order.min(at, last)
+            let lane: Simd[u8, 32] = list.lanes(raw, pos)
+            let sep = simd.bitmask(simd.eq(lane, cr) | simd.eq(lane, lf))
+            if sep != 0 {
+                let before = (sep ^ int.wrapping_sub(sep, 1)) >> 1
+                let ascii = simd.bitmask(high) == 0 && (simd.bitmask(lane) & before) == 0
+                return (int.wrapping_add(pos, int.widen(int.trailing_zeros(sep))), ascii)
+            }
+            high = high | lane
+            at = int.wrapping_add(pos, 32)
+        }
+        return (n, simd.bitmask(high) == 0)
     }
-    if raw[end] == b'\r' && end + 1 < n && raw[end + 1] == b'\n' {
-        (end, end + 2)
-    } else {
-        (end, end + 1)
+    let mut high = 0u8
+    for at in from .. n {
+        let byte = raw[at]
+        if byte == b'\r' || byte == b'\n' {
+            return (at, high & 0x80 == 0)
+        }
+        high |= byte
     }
+    (n, high & 0x80 == 0)
 }
 
 fn push_line(mut data: Bytes, prefix: String, value: Bytes) {
@@ -52,27 +62,26 @@ fn push_line(mut data: Bytes, prefix: String, value: Bytes) {
     let _ = list.push(mut data, b'\n')
 }
 
-fn push_lines(mut data: Bytes, prefix: String, raw: Bytes, rollback: u64) -> Result[(), SseError] {
+fn push_lines(mut out: Bytes, pre: String, raw: Bytes, mark: u64) -> Result[(), SseError] {
     let n = list.len(raw)
-    let overhead = string.byte_len(prefix) + 2
-    let mut start = 0u64
+    let overhead = string.byte_len(pre) + 2
+    let mut at = 0u64
     loop {
-        let (end, next) = line(raw, start)
-        if int.saturating_add(end - start, overhead) > list.capacity(data) - list.len(data) {
-            list.truncate(mut data, rollback)
+        let end = option.unwrap_or(list.find_byte2(raw, at, n, b'\r', b'\n'), n)
+        if int.saturating_add(end - at, overhead) > list.capacity(out) - list.len(out) {
+            list.truncate(mut out, mark)
             return Error(TooLarge)
         }
-        push_line(mut data, prefix, list.slice(raw, start, end))
+        push_line(mut out, pre, list.slice(raw, at, end))
         if end == n {
-            list.push(mut data, b'\n')
+            let _ = list.push(mut out, b'\n')
             return Ok(())
         }
-        start = next
+        at = end + 1
+        if raw[end] == b'\r' && at < n && raw[at] == b'\n' {
+            at += 1
+        }
     }
-}
-
-fn spare(out: EventBuf) -> u64 noalloc {
-    list.capacity(out.data) - list.len(out.data)
 }
 
 pub fn event(
@@ -81,23 +90,30 @@ pub fn event(
     id: Option[String],
     data: Bytes,
 ) -> Result[(), SseError] {
-    let mut size = int.saturating_add(list.len(data), 8)
+    let n = list.len(data)
+    let mut size = int.saturating_add(n, 8)
     if let Some(value) = name {
-        if !valid_field(value, false) {
+        let b = string.as_bytes(value)
+        if list.find_byte2(b, 0, list.len(b), b'\r', b'\n') != None {
             return Error(Field)
         }
-        size = int.saturating_add(size, int.saturating_add(string.byte_len(value), 8))
+        size = int.saturating_add(size, int.saturating_add(list.len(b), 8))
     }
     if let Some(value) = id {
-        if !valid_field(value, true) {
+        let b = string.as_bytes(value)
+        if list.find_byte3(b, 0, list.len(b), b'\r', b'\n', 0u8) != None {
             return Error(Field)
         }
-        size = int.saturating_add(size, int.saturating_add(string.byte_len(value), 5))
+        size = int.saturating_add(size, int.saturating_add(list.len(b), 5))
     }
-    if !string.is_utf8(data) {
+    let (first_end, first_ascii) = scan_line(data, 0)
+    if !first_ascii && !string.is_utf8(data) {
         return Error(Utf8)
     }
-    if size > spare(out) {
+    if first_ascii && first_end < n && !string.is_utf8(list.slice(data, first_end + 1, n)) {
+        return Error(Utf8)
+    }
+    if size > list.capacity(out.data) - list.len(out.data) {
         return Error(TooLarge)
     }
     let rollback = list.len(out.data)
@@ -107,23 +123,31 @@ pub fn event(
     if let Some(value) = id {
         push_line(mut out.data, "id: ", string.as_bytes(value))
     }
-    push_lines(mut out.data, "data: ", data, rollback)
+    if first_end == n {
+        let _ = list.append(mut out.data, string.as_bytes("data: "))
+        let _ = list.append(mut out.data, data)
+        let _ = list.append(mut out.data, string.as_bytes("\n\n"))
+        return Ok(())
+    }
+    push_line(mut out.data, "data: ", list.slice(data, 0, first_end))
+    let mut next = first_end + 1
+    if data[first_end] == b'\r' && next < n && data[next] == b'\n' {
+        next += 1
+    }
+    push_lines(mut out.data, "data: ", list.slice(data, next, n), rollback)
 }
 
 pub fn comment(mut out: EventBuf, text: String) -> Result[(), SseError] {
-    let prefix = if text == "" {
-        ":"
-    } else {
-        ": "
+    if text == "" {
+        return push_lines(mut out.data, ":", string.as_bytes(text), list.len(out.data))
     }
-    let rollback = list.len(out.data)
-    push_lines(mut out.data, prefix, string.as_bytes(text), rollback)
+    push_lines(mut out.data, ": ", string.as_bytes(text), list.len(out.data))
 }
 
 pub fn retry(mut out: EventBuf, milliseconds: u64) -> Result[(), SseError] {
     let mut digits: Inline[u8, 64] = [0; 64]
     let start = int.radix_digits(milliseconds, 10, mut digits)
-    if 9 + (64 - start) > spare(out) {
+    if 9 + (64 - start) > list.capacity(out.data) - list.len(out.data) {
         return Error(TooLarge)
     }
     let _ = list.append(mut out.data, string.as_bytes("retry: "))
@@ -143,7 +167,9 @@ pub opaque type Decoder: send {
     retry: Option[u64],
     first_line: bool,
     skip_lf: bool,
-    stopped: bool
+    stopped: bool,
+    line_ascii: bool,
+    comment_bytes: u64
 }
 
 /// Grows its buffers as input arrives, up to `max_bytes` of content per buffer.
@@ -160,6 +186,8 @@ pub fn decoder(max_bytes: u64) -> Decoder noalloc {
         first_line: true,
         skip_lf: false,
         stopped: false,
+        line_ascii: true,
+        comment_bytes: 0,
     )
 }
 
@@ -171,21 +199,19 @@ pub fn retry_ms(d: Decoder) -> Option[u64] noalloc {
     d.retry
 }
 
-fn bounded_append(mut out: Bytes, raw: Bytes, max: u64) -> Result[(), SseError] {
-    if list.len(raw) > max - list.len(out) {
-        return Error(TooLarge)
+// ASCII values append directly; non-ASCII values run the shared UTF-8 repair pass.
+fn append_value(mut out: Bytes, raw: Bytes, max: u64, ascii: bool) -> Result[(), SseError] {
+    if ascii {
+        if list.len(raw) > max - list.len(out) {
+            return Error(TooLarge)
+        }
+        let _ = list.append(mut out, raw)
+        Ok(())
+    } else if string.append_utf8_lossy_bytes(mut out, raw, max) {
+        Ok(())
+    } else {
+        Error(TooLarge)
     }
-    let _ = list.append(mut out, raw)
-    Ok(())
-}
-
-// ASCII separators cannot be part of a UTF-8 continuation. Decode complete
-// field values, using one replacement per invalid UTF-8 unit.
-fn append_utf8(mut out: Bytes, raw: Bytes, max: u64) -> Result[(), SseError] {
-    if !string.append_utf8_lossy_bytes(mut out, raw, max) {
-        return Error(TooLarge)
-    }
-    Ok(())
 }
 
 fn dispatch[E](
@@ -198,101 +224,94 @@ fn dispatch[E](
         list.clear(mut d.pending_id)
         d.id_changed = false
     }
-    let control = if list.len(d.data) != 0 {
-        let name = if list.len(d.name) == 0 {
-            string.as_bytes("message")
-        } else {
-            view d.name
+    let mut control: FeedControl[E] = Continue
+    if list.len(d.data) != 0 {
+        let mut name = string.as_bytes("message")
+        if list.len(d.name) != 0 {
+            name = view d.name
         }
-        let control = on_event(name, list.slice(d.data, 0, list.len(d.data) - 1), d.last_id)
+        control = on_event(name, list.slice(d.data, 0, list.len(d.data) - 1), d.last_id)
         list.clear(mut d.data)
-        take control
-    } else {
-        Continue
     }
     list.clear(mut d.name)
     take control
 }
 
-// WHATWG HTML, "Interpreting an event stream". Field names are case-sensitive.
-fn field_val(raw: Bytes, after_name: u64, end: u64) -> Option[u64] noalloc {
-    if after_name == end {
+fn field_val(raw: Bytes, after: u64, end: u64) -> Option[u64] noalloc {
+    if after == end {
         return Some(end)
     }
-    if raw[after_name] != b':' {
+    if raw[after] != b':' {
         return None
     }
-    let at = after_name + 1
+    let mut at = after + 1
     if at < end && raw[at] == b' ' {
-        Some(at + 1)
-    } else {
-        Some(at)
+        at += 1
     }
+    Some(at)
 }
 
-fn append_data(mut d: Decoder, value: Bytes) -> Result[(), SseError] {
-    if d.max_bytes == 0 || list.len(d.data) >= d.max_bytes {
-        return Error(TooLarge)
+// WHATWG HTML, "Interpreting an event stream". Empty lines dispatch in `feed`.
+fn decode_line(mut d: Decoder, raw: Bytes, ascii: bool) -> Result[(), SseError] {
+    let end = list.len(raw)
+    let mut start: u64 = 0
+    if d.first_line {
+        d.first_line = false
+        if end >= 3 && raw[0] == 0xef && raw[1] == 0xbb && raw[2] == 0xbf {
+            if end == 3 {
+                return Ok(())
+            }
+            start = 3
+        }
     }
-    let limit = d.max_bytes - 1
-    if !string.append_utf8_lossy_bytes(mut d.data, value, limit) {
-        return Error(TooLarge)
+    let rem = end - start
+    match raw[start] {
+        b'd' => if rem >= 4 && list.word_le::[u32](raw, start) == 0x61746164 {
+            if let Some(at) = field_val(raw, start + 4, end) {
+                if d.max_bytes == 0 || list.len(d.data) >= d.max_bytes {
+                    return Error(TooLarge)
+                }
+                append_value(mut d.data, list.slice(raw, at, end), d.max_bytes - 1, ascii)?
+                let _ = list.push(mut d.data, b'\n')
+            }
+        },
+        b'e' => if rem >= 5 && list.word_le::[u32](raw, start + 1) == 0x746e6576 {
+            if let Some(at) = field_val(raw, start + 5, end) {
+                list.clear(mut d.name)
+                append_value(mut d.name, list.slice(raw, at, end), d.max_bytes, ascii)?
+            }
+        },
+        b'i' => if rem >= 2 && raw[start + 1] == b'd' {
+            if let Some(at) = field_val(raw, start + 2, end) {
+                if list.find_byte(raw, at, end, 0) == None {
+                    list.clear(mut d.pending_id)
+                    append_value(mut d.pending_id, list.slice(raw, at, end), d.max_bytes, ascii)?
+                    d.id_changed = true
+                }
+            }
+        },
+        b'r' => if rem >= 5 && list.word_le::[u32](raw, start + 1) == 0x79727465 {
+            if let Some(at) = field_val(raw, start + 5, end) {
+                if at < end {
+                    if let Ok(n) = int.parse_decimal_span(raw, at, end, 18446744073709551615) {
+                        d.retry = Some(n)
+                    }
+                }
+            }
+        },
+        _ => (),
     }
-    let _ = list.push(mut d.data, b'\n')
     Ok(())
 }
 
-fn decode_line[E](
-    mut d: Decoder,
-    raw_line: Bytes,
-    on_event: scoped fn(Bytes, Bytes, Bytes) -> FeedControl[E],
-) -> Result[FeedControl[E], SseError] {
-    let end = list.len(raw_line)
-    let mut start: u64 = 0
-    if d.first_line {
-        if end >= 3 && raw_line[0] == 0xef && raw_line[1] == 0xbb && raw_line[2] == 0xbf {
-            start = 3
-        }
-        d.first_line = false
+fn advance_eol(mut d: Decoder, input: Bytes, at: u64, end: u64) -> u64 noalloc {
+    let next = at + 1
+    if input[at] == b'\r' && next == end {
+        d.skip_lf = true
+    } else if input[at] == b'\r' && input[next] == b'\n' {
+        return next + 1
     }
-    if start == end {
-        return Ok(dispatch(mut d, on_event))
-    }
-    if raw_line[start] == b':' {
-        return Ok(Continue)
-    }
-    let rem = end - start
-    if raw_line[start] == b'd' && rem >= 4 && list.word_le::[u32](raw_line, start) == 0x61746164 {
-        if let Some(at) = field_val(raw_line, start + 4, end) {
-            append_data(mut d, list.slice(raw_line, at, end))?
-        }
-    } else if raw_line[start] == b'e' && rem >= 5
-        && list.word_le::[u32](raw_line, start + 1) == 0x746e6576 {
-        if let Some(at) = field_val(raw_line, start + 5, end) {
-            list.clear(mut d.name)
-            append_utf8(mut d.name, list.slice(raw_line, at, end), d.max_bytes)?
-        }
-    } else if raw_line[start] == b'i' && rem >= 2 && raw_line[start + 1] == b'd' {
-        if let Some(at) = field_val(raw_line, start + 2, end) {
-            let value = list.slice(raw_line, at, end)
-            if list.find_byte(value, 0, list.len(value), 0) == None {
-                list.clear(mut d.pending_id)
-                append_utf8(mut d.pending_id, value, d.max_bytes)?
-                d.id_changed = true
-            }
-        }
-    } else if raw_line[start] == b'r' && rem >= 5
-        && list.word_le::[u32](raw_line, start + 1) == 0x79727465 {
-        if let Some(at) = field_val(raw_line, start + 5, end) {
-            let value = list.slice(raw_line, at, end)
-            if list.len(value) != 0 {
-                if let Ok(n) = int.parse_decimal_span(value, 0, list.len(value), 18446744073709551615) {
-                    d.retry = Some(n)
-                }
-            }
-        }
-    }
-    Ok(Continue)
+    next
 }
 
 /// Emits complete events until input ends or on_event returns Stop or Fail.
@@ -314,62 +333,59 @@ pub fn feed[E](
         }
     }
     while consumed < end {
-        let found = list.find_byte2(input, consumed, end, b'\n', b'\r')
-        let seg_end = match found {
-            Some(at) => at,
-            None => end,
-        }
-        let seg_len = seg_end - consumed
         let buffered = list.len(d.line)
-        let avail = d.max_bytes - buffered
-        if seg_len > avail {
-            consumed += avail
-            d.stopped = true
-            return Error(Decode(TooLarge, consumed))
-        }
-        match found {
-            None => {
-                if seg_len > 0 {
-                    let _ = list.append(mut d.line, list.slice(input, consumed, seg_end))
-                }
+        if d.comment_bytes != 0 || (buffered == 0 && input[consumed] == b':') {
+            d.first_line = false
+            let seg_end = option.unwrap_or(list.find_byte2(input, consumed, end, b'\r', b'\n'), end)
+            if seg_end - consumed > d.max_bytes - d.comment_bytes {
+                d.stopped = true
+                return Error(Decode(TooLarge, consumed + (d.max_bytes - d.comment_bytes)))
+            }
+            if seg_end == end {
+                d.comment_bytes += seg_end - consumed
                 return Ok(Consumed(end))
-            },
-            Some(at) => {
-                let c = input[at]
-                let mut next = at + 1
-                if c == b'\r' {
-                    if next == end {
-                        d.skip_lf = true
-                    } else if input[next] == b'\n' {
-                        next += 1
-                    }
-                }
-                let result = if buffered == 0 {
-                    decode_line(mut d, list.slice(input, consumed, at), on_event)
-                } else {
-                    if seg_len > 0 {
-                        let _ = list.append(mut d.line, list.slice(input, consumed, at))
-                    }
-                    let line_buf = replace(mut d.line, list.new())
-                    let res = decode_line(mut d, line_buf, on_event)
-                    d.line = take line_buf
-                    list.clear(mut d.line)
-                    take res
-                }
-                consumed = next
-                let control = match take result {
-                    Ok(take control) => take control,
-                    Error(e) => {
-                        d.stopped = true
-                        return Error(Decode(e, consumed))
-                    },
-                }
-                match control {
-                    Continue => (),
-                    Stop => return Ok(Stopped(consumed)),
-                    Fail(take e) => return Error(Callback(take e, consumed)),
-                }
-            },
+            }
+            d.comment_bytes = 0
+            consumed = advance_eol(mut d, input, seg_end, end)
+            continue
+        }
+        if buffered == 0 && (input[consumed] == b'\n' || input[consumed] == b'\r') {
+            d.first_line = false
+            consumed = advance_eol(mut d, input, consumed, end)
+            if list.len(d.data) == 0 && !d.id_changed && list.len(d.name) == 0 {
+                continue
+            }
+            match dispatch(mut d, on_event) {
+                Continue => continue,
+                Stop => return Ok(Stopped(consumed)),
+                Fail(take e) => return Error(Callback(take e, consumed)),
+            }
+        }
+        let (seg_end, segment_ascii) = scan_line(input, consumed)
+        if seg_end - consumed > d.max_bytes - buffered {
+            d.stopped = true
+            return Error(Decode(TooLarge, consumed + (d.max_bytes - buffered)))
+        }
+        if seg_end == end {
+            let _ = list.append(mut d.line, list.slice(input, consumed, seg_end))
+            d.line_ascii = d.line_ascii && segment_ascii
+            return Ok(Consumed(end))
+        }
+        let result = if buffered == 0 {
+            decode_line(mut d, list.slice(input, consumed, seg_end), segment_ascii)
+        } else {
+            let _ = list.append(mut d.line, list.slice(input, consumed, seg_end))
+            let line_buf = replace(mut d.line, list.new())
+            let res = decode_line(mut d, line_buf, d.line_ascii && segment_ascii)
+            d.line = take line_buf
+            list.clear(mut d.line)
+            d.line_ascii = true
+            take res
+        }
+        consumed = advance_eol(mut d, input, seg_end, end)
+        if let Error(e) = result {
+            d.stopped = true
+            return Error(Decode(e, consumed))
         }
     }
     Ok(Consumed(consumed))
@@ -382,6 +398,7 @@ pub fn finish(mut d: Decoder) {
     list.clear(mut d.name)
     list.clear(mut d.pending_id)
     d.id_changed = false
+    d.comment_bytes = 0
     d.stopped = true
 }
 
@@ -399,17 +416,13 @@ pub fn head_defaults(fields: List[(Bytes, Bytes)]) -> HeadDefaults noalloc {
     let mut cache_control = false
     let mut accel_buffering = false
     for (name, value) in fields {
-        match list.len(name) {
-            12 => if http1.equal_ascii(name, string.as_bytes("content-type")) {
-                sse = sse || event_stream(value)
-            },
-            13 => if http1.equal_ascii(name, string.as_bytes("cache-control")) {
-                cache_control = true
-            },
-            17 => if http1.equal_ascii(name, string.as_bytes("x-accel-buffering")) {
-                accel_buffering = true
-            },
-            _ => {}
+        let n = list.len(name)
+        if n == 12 && http1.equal_ascii(name, string.as_bytes("content-type")) {
+            sse = sse || event_stream(value)
+        } else if n == 13 && http1.equal_ascii(name, string.as_bytes("cache-control")) {
+            cache_control = true
+        } else if n == 17 && http1.equal_ascii(name, string.as_bytes("x-accel-buffering")) {
+            accel_buffering = true
         }
     }
     HeadDefaults(
