@@ -2490,10 +2490,1164 @@ fn read_captures(mut w: ir.Body) -> bool {
     changed
 }
 
+// A list literal of a few words that never leaves its body, and never grows, needs no block of
+// its own. Where every index is known its words become private slots. Any other index reads the
+// same words from the frame. The byte limit still answers for the block at the place the block
+// was made, so what else asks the limit must not run while one of these lists is held.
+const FIXED_WORDS: u64 = 8
+
+const FIXED_LISTS: u64 = 8
+
+const FIXED_CELLS: u64 = 65536
+
+const FIXED_ROUNDS: u64 = 24
+
+// What a word is known to be: a number, a list's header, a place in a list's words (at a known
+// byte or not), the address of a slot, or one of these on some paths only.
+type FixedWord: key =
+    Unmet
+    | Opaque
+    | Fixed(u64)
+    | Header(u64)
+    | Within(list: u64, at: u64)
+    | Somewhere(u64)
+    | FrameSlot(u64)
+    | Blurred
+
+type FixedSpot: key =
+    Outside
+    | LimitWord
+    | InSlot(u64)
+    | DataWord(u64)
+    | LengthWord(u64)
+    | RoomWord(u64)
+    | Element(list: u64, index: u64)
+    | SomeElement(u64)
+
+type FixedList: plain {
+    init: u64,
+    count: u64,
+    held: u64,
+    met: bool,
+    banned: bool,
+    indexed: bool
+}
+
+type FixedRun {
+    lists: List[FixedList],
+    number: List[u64],
+    exposed: List[bool],
+    values: List[FixedWord],
+    // A block's slots, then the length of each list, then whether each is held.
+    cells: List[FixedWord],
+    entry: List[List[FixedWord]],
+    changed: bool,
+    stale: bool,
+    refused: bool
+}
+
+fn fixed_join(a: FixedWord, b: FixedWord) -> FixedWord {
+    if a == b || b == Unmet {
+        return a
+    }
+    if a == Unmet {
+        return b
+    }
+    if fixed_loose(a) && fixed_loose(b) {
+        Opaque
+    } else {
+        Blurred
+    }
+}
+
+// Whether losing track of `w` loses no list or slot.
+fn fixed_loose(w: FixedWord) -> bool {
+    match w {
+        Unmet | Opaque | Fixed(_) => true,
+        Header(_) | Within(..) | Somewhere(_) | FrameSlot(_) | Blurred => false,
+    }
+}
+
+fn fixed_number(w: FixedWord) -> Option[u64] {
+    if let Fixed(n) = w {
+        Some(n)
+    } else {
+        None
+    }
+}
+
+fn fixed_ban(mut run: FixedRun, l: u64) {
+    if !run.lists[l].banned {
+        run.lists[l].banned = true
+        run.stale = true
+    }
+}
+
+fn fixed_expose(mut run: FixedRun, top: u64) {
+    for s in 0u64 .. top + 1 {
+        if !run.exposed[s] {
+            run.exposed[s] = true
+            run.stale = true
+        }
+    }
+}
+
+fn fixed_escape(mut run: FixedRun, w: FixedWord) {
+    match w {
+        Header(l) | Somewhere(l) => fixed_ban(mut run, l),
+        Within(list: l, ..) => fixed_ban(mut run, l),
+        FrameSlot(s) => fixed_expose(mut run, s),
+        Blurred => {
+            run.refused = true
+        }
+        Unmet | Opaque | Fixed(_) => {}
+    }
+}
+
+// What an address starts from and steps by, given to code that may keep it.
+fn fixed_lost(b: ir.Body, mut run: FixedRun, a: ir.AddressId) {
+    let mut uses: List[u64] = []
+    let mut pending: List[u64] = [int.widen(a.id)]
+    while let Some(at) = ir.pop(mut pending) {
+        ir.clear(mut uses)
+        ir.address_operands(b, ir.AddressId(id: ir.narrow(at)), mut uses)
+        for x in uses {
+            if x < int.widen(b.values) {
+                let w = run.values[x]
+                fixed_escape(mut run, w)
+            } else {
+                ir.push(mut pending, x - int.widen(b.values))
+            }
+        }
+    }
+}
+
+// The slots something other than a read, a store or a taken address names. Fields of a slot
+// lie in the slots below it.
+fn fixed_exposed(b: ir.Body) -> List[bool] {
+    let slots = pr_slots(b)
+    let mut out: List[bool] = []
+    ir.fill(mut out, slots, false)
+    let mut slot_of: List[u64] = []
+    ir.fill(mut slot_of, list.len(b.addresses), PR_NONE)
+    for i in 0u64 .. list.len(b.addresses) {
+        if let ir.SlotBase(s) = b.addresses[i].base {
+            slot_of[i] = int.widen(s.id)
+            if b.addresses[i].steps.len != 0 {
+                out[int.widen(s.id)] = true
+            }
+        }
+    }
+    for row in b.addresses {
+        if let ir.BaseAddress(x) = row.base {
+            pr_taint(mut out, slot_of, x)
+        }
+    }
+    for inst in view b.insts {
+        match inst {
+            ir.Place(address: a, fail: Some(_)) | ir.Drop(address: a, ..) => {
+                pr_taint(mut out, slot_of, a)
+            }
+            ir.Call(call: c) => {
+                let row = b.calls[int.widen(c.id)]
+                if let ir.Closure(a) = row.callee {
+                    pr_taint(mut out, slot_of, a)
+                }
+                for i in int.widen(row.args.start) .. ir.end(row.args) {
+                    if let ir.ByAddress(a) = b.args[i] {
+                        pr_taint(mut out, slot_of, a)
+                    }
+                }
+            }
+            ir.Const(..)
+                | ir.Literal(..)
+                | ir.Binary(..)
+                | ir.Compare(..)
+                | ir.Place(..)
+                | ir.Read(..)
+                | ir.Locate(..)
+                | ir.Store(..)
+                | ir.Tick(..) => {}
+        }
+    }
+    let mut uses: List[u64] = []
+    for t in 0u64 .. list.len(b.blocks) {
+        if let ir.Raise(..) = b.blocks[t].term {
+            ir.terminator_uses(b, t, mut uses)
+        }
+    }
+    for x in uses {
+        if x >= int.widen(b.values) {
+            pr_taint(mut out, slot_of, ir.AddressId(id: ir.narrow(x - int.widen(b.values))))
+        }
+    }
+    let mut above = false
+    let mut s = slots
+    while s > 0 {
+        s -= 1
+        above = above || out[s]
+        out[s] = above || s < list.len(b.slot_words) && b.slot_words[s] > 1
+    }
+    out
+}
+
+// Whether the word `far` words past the fixed address `at` is one that counts the byte limit.
+fn fixed_limit_word(at: u64, far: u64) -> bool {
+    let word = at / 8 + far
+    word >= native.LIMIT / 8 && word <= native.EPOCH / 8 || word == native.ROOT_LIMIT / 8
+}
+
+fn fixed_spot(b: ir.Body, run: FixedRun, a: ir.AddressId) -> Option[FixedSpot] {
+    let row = b.addresses[int.widen(a.id)]
+    match row.base {
+        ir.SlotBase(s) => if row.steps.len == 0 && !run.exposed[int.widen(s.id)] {
+            Some(InSlot(int.widen(s.id)))
+        } else {
+            Some(Outside)
+        },
+        ir.ValueBase(v) => {
+            let w = run.values[ir.value_name(v)]
+            if fixed_loose(w) {
+                if let Fixed(at) = w && at <= native.EMPTY_LIST {
+                    let far = option.unwrap_or(bare_word(b, ir.value_name(v), a), 0)
+                    if fixed_limit_word(at, far) {
+                        return Some(LimitWord)
+                    }
+                }
+                return Some(Outside)
+            }
+            let n = bare_word(b, ir.value_name(v), a)?
+            match w {
+                Header(l) => match n {
+                    0 => Some(DataWord(l)),
+                    1 => Some(LengthWord(l)),
+                    2 => Some(RoomWord(l)),
+                    _ => None,
+                },
+                Within(list: l, at: at) => if at % 8 == 0 && at / 8 + n < run.lists[l].count {
+                    Some(Element(list: l, index: at / 8 + n))
+                } else {
+                    None
+                },
+                Somewhere(l) => Some(SomeElement(l)),
+                FrameSlot(s) => if n <= s && !run.exposed[s - n] {
+                    Some(InSlot(s - n))
+                } else {
+                    None
+                },
+                Unmet | Opaque | Fixed(_) | Blurred => None,
+            }
+        }
+        ir.BaseAddress(_)
+            | ir.FunctionBase(_)
+            | ir.DataBase(_)
+            | ir.StackBase
+            | ir.ContextBase => Some(Outside),
+    }
+}
+
+// Every list still held is refused: something else is about to use or read the limit.
+fn fixed_observe(mut run: FixedRun, slots: u64) {
+    let n = list.len(run.lists)
+    for l in 0u64 .. n {
+        if run.cells[slots + n + l] != Fixed(0) {
+            fixed_ban(mut run, l)
+        }
+    }
+}
+
+fn fixed_flow(mut run: FixedRun, t: u64) {
+    if list.is_empty(run.entry[t]) {
+        run.entry[t] = clone(run.cells)
+        run.changed = true
+        return
+    }
+    for i in 0u64 .. list.len(run.cells) {
+        let was = run.entry[t][i]
+        let now = fixed_join(was, run.cells[i])
+        if now != was {
+            run.entry[t][i] = now
+            run.changed = true
+        }
+    }
+}
+
+fn fixed_know(mut run: FixedRun, v: ir.ValueId, w: FixedWord) {
+    let x = ir.value_name(v)
+    if run.values[x] != w {
+        run.values[x] = w
+        run.changed = true
+    }
+}
+
+fn fixed_edge(b: ir.Body, mut run: FixedRun, e: ir.EdgeId) {
+    let edge = b.edges[int.widen(e.id)]
+    let to: u64 = int.widen(edge.target.id)
+    for i in 0u64 .. int.widen(edge.args.len) {
+        let given = run.values[ir.value_name(b.pool[int.widen(edge.args.start) + i])]
+        let p = ir.param(b, to, i)
+        let w = fixed_join(run.values[ir.value_name(p)], given)
+        fixed_know(mut run, p, w)
+    }
+    fixed_flow(mut run, to)
+}
+
+fn fixed_binary(b: ir.Body, mut run: FixedRun, inst: ir.Inst) -> FixedWord {
+    let ir.Binary(op: op, ty: ty, left: x, right: y, fail: f, ..) = inst else {
+        return Opaque
+    }
+    let l = run.values[ir.value_name(x)]
+    let r = run.values[ir.value_name(y)]
+    if let (Fixed(p), Fixed(q)) = (l, r) {
+        return match rw_binary(op, ty, f != None, p, q) {
+            Ok(Some(w)) => Fixed(w),
+            Ok(None) | Error(_) => Opaque,
+        }
+    }
+    if op == ir.Add && f == None && (ty == ir.I64 || ty == ir.U64) {
+        let (at, far) = if fixed_loose(l) {
+            (r, l)
+        } else {
+            (l, r)
+        }
+        if let Within(list: n, at: from) = at && fixed_loose(far) {
+            if let Fixed(k) = far && k <= FIXED_WORDS * 8 && from + k <= run.lists[n].count * 8 {
+                return Within(list: n, at: from + k)
+            }
+            return Somewhere(n)
+        }
+        if let Somewhere(n) = at && fixed_loose(far) {
+            return Somewhere(n)
+        }
+    }
+    fixed_escape(mut run, l)
+    fixed_escape(mut run, r)
+    Opaque
+}
+
+fn fixed_compare(b: ir.Body, mut run: FixedRun, inst: ir.Inst) -> FixedWord {
+    let ir.Compare(op: op, ty: ty, left: x, right: y, ..) = inst else {
+        return Opaque
+    }
+    let l = run.values[ir.value_name(x)]
+    let r = run.values[ir.value_name(y)]
+    if let (Fixed(p), Fixed(q)) = (l, r) {
+        return match rw_compare(op, ty, p, q) {
+            Ok(true) => Fixed(1),
+            Ok(false) => Fixed(0),
+            Error(_) => Opaque,
+        }
+    }
+    // Only the header lists share lies this low.
+    if let (Header(_), Fixed(q)) = (l, r) {
+        if op == ir.Le && ty == ir.U64 && q <= native.EMPTY_LIST {
+            return Fixed(0)
+        }
+    }
+    fixed_escape(mut run, l)
+    fixed_escape(mut run, r)
+    Opaque
+}
+
+fn fixed_argument(b: ir.Body, run: FixedRun, row: ir.CallRow, i: u64) -> FixedWord {
+    if let ir.ByValue(v) = b.args[int.widen(row.args.start) + i] {
+        run.values[ir.value_name(v)]
+    } else {
+        Blurred
+    }
+}
+
+// Whether `row` copies whole words between known places in these lists.
+fn fixed_copy(b: ir.Body, run: FixedRun, row: ir.CallRow) -> Option[(FixedWord, FixedWord, u64)] {
+    let ir.Runtime(r) = row.callee else {
+        return None
+    }
+    if row.args.len != 3 || row.results.len != 0 || !ir.spelled(b, r, "move_bytes") {
+        return None
+    }
+    let Fixed(n) = fixed_argument(b, run, row, 2) else {
+        return None
+    }
+    if n % 8 != 0 {
+        return None
+    }
+    let to = fixed_argument(b, run, row, 0)
+    let from = fixed_argument(b, run, row, 1)
+    for w in [to, from] {
+        let Within(list: l, at: at) = w else {
+            return None
+        }
+        if at % 8 != 0 || at + n > run.lists[l].count * 8 {
+            return None
+        }
+    }
+    Some((to, from, n / 8))
+}
+
+fn fixed_make(b: ir.Body, mut run: FixedRun, slots: u64, l: u64, row: ir.CallRow) -> bool {
+    let n = list.len(run.lists)
+    if run.lists[l].banned || row.args.len != 4 || row.results.len != 1 {
+        return false
+    }
+    let Fixed(count) = fixed_argument(b, run, row, 1) else {
+        return false
+    }
+    let Fixed(align) = fixed_argument(b, run, row, 3) else {
+        return false
+    }
+    if fixed_argument(b, run, row, 0) != Fixed(8)
+        || fixed_argument(b, run, row, 2) != Fixed(8)
+        || align > 8
+        || count == 0
+        || count > FIXED_WORDS
+        || run.cells[slots + n + l] != Fixed(0) {
+        return false
+    }
+    let mut held = 0u64
+    for other in 0u64 .. n {
+        match run.cells[slots + n + other] {
+            Fixed(0) => {}
+            Fixed(_) => {
+                held += 8 * run.lists[other].count
+            }
+            Unmet
+                | Opaque
+                | Header(_)
+                | Within(..)
+                | Somewhere(_)
+                | FrameSlot(_)
+                | Blurred => fixed_ban(mut run, other),
+        }
+    }
+    run.lists[l].count = count
+    run.lists[l].held = held
+    run.lists[l].met = true
+    run.cells[slots + l] = Fixed(count)
+    run.cells[slots + n + l] = Fixed(1)
+    true
+}
+
+fn fixed_call(b: ir.Body, mut run: FixedRun, slots: u64, k: u64, row: ir.CallRow) {
+    let n = list.len(run.lists)
+    // A handler can be entered from any later place.
+    if ir.opens_handler(b, k) {
+        run.refused = true
+        return
+    }
+    let l = run.number[k]
+    if l != PR_NONE {
+        if fixed_make(b, mut run, slots, l, row) {
+            fixed_know(mut run, b.pool[int.widen(row.results.start)], Header(l))
+            return
+        }
+        fixed_ban(mut run, l)
+    }
+    if frees_list(b, row) && row.args.len == 1 && row.results.len == 0 && row.fail == None {
+        if let Header(freed) = fixed_argument(b, run, row, 0) {
+            if run.cells[slots + n + freed] != Fixed(1) {
+                fixed_ban(mut run, freed)
+            }
+            run.cells[slots + n + freed] = Fixed(0)
+            return
+        }
+    }
+    if fixed_copy(b, run, row) != None {
+        return
+    }
+    let mut uses: List[u64] = []
+    let mut made: List[u64] = []
+    ir.operands(b, b.insts[k], mut uses, mut made)
+    for x in uses {
+        if x < int.widen(b.values) {
+            let w = run.values[x]
+            fixed_escape(mut run, w)
+        } else {
+            fixed_lost(b, mut run, ir.AddressId(id: ir.narrow(x - int.widen(b.values))))
+        }
+    }
+    for x in made {
+        fixed_know(mut run, value_of(x), Opaque)
+    }
+    let quiet = if let ir.Runtime(r) = row.callee {
+        ir.spelled(b, r, "move_bytes")
+    } else {
+        false
+    }
+    if !quiet {
+        fixed_observe(mut run, slots)
+    }
+}
+
+fn fixed_inst(b: ir.Body, mut run: FixedRun, slots: u64, k: u64) {
+    match b.insts[k] {
+        ir.Const(result: r, bits: x) => fixed_know(mut run, r, Fixed(x)),
+        ir.Literal(result: r, ..) => fixed_know(mut run, r, Opaque),
+        ir.Binary(result: r, ..) => {
+            let w = fixed_binary(b, mut run, b.insts[k])
+            fixed_know(mut run, r, w)
+        }
+        ir.Compare(result: r, ..) => {
+            let w = fixed_compare(b, mut run, b.insts[k])
+            fixed_know(mut run, r, w)
+        }
+        ir.Place(address: a, fail: f) => if f != None {
+            fixed_lost(b, mut run, a)
+        },
+        ir.Read(result: r, address: a) => {
+            let w = match fixed_spot(b, run, a) {
+                Some(InSlot(s)) => run.cells[s],
+                Some(DataWord(l)) => Within(list: l, at: 0),
+                Some(RoomWord(l)) => Fixed(run.lists[l].count),
+                Some(LengthWord(l)) => {
+                    let held = run.cells[slots + l]
+                    if fixed_number(held) == None {
+                        fixed_ban(mut run, l)
+                    }
+                    held
+                }
+                Some(LimitWord) => {
+                    fixed_observe(mut run, slots)
+                    Opaque
+                }
+                Some(Outside | Element(..) | SomeElement(_)) => Opaque,
+                None => {
+                    fixed_lost(b, mut run, a)
+                    Opaque
+                }
+            }
+            fixed_know(mut run, r, w)
+        }
+        ir.Locate(result: r, address: a) => {
+            let w = match fixed_spot(b, run, a) {
+                Some(InSlot(s)) => FrameSlot(s),
+                Some(Element(list: l, index: i)) => Within(list: l, at: 8 * i),
+                Some(SomeElement(l)) => Somewhere(l),
+                Some(Outside) => Opaque,
+                Some(LimitWord | DataWord(_) | LengthWord(_) | RoomWord(_)) | None => {
+                    fixed_lost(b, mut run, a)
+                    fixed_observe(mut run, slots)
+                    Opaque
+                }
+            }
+            fixed_know(mut run, r, w)
+        }
+        ir.Store(address: a, value: x) => {
+            let w = run.values[ir.value_name(x)]
+            match fixed_spot(b, run, a) {
+                Some(InSlot(s)) => {
+                    run.cells[s] = w
+                }
+                Some(LengthWord(l)) => {
+                    let n = option.unwrap_or(fixed_number(w), FIXED_WORDS + 1)
+                    if n > run.lists[l].count {
+                        fixed_escape(mut run, w)
+                        fixed_ban(mut run, l)
+                    }
+                    run.cells[slots + l] = w
+                }
+                Some(LimitWord) => {
+                    fixed_escape(mut run, w)
+                    fixed_observe(mut run, slots)
+                }
+                Some(Outside | Element(..) | SomeElement(_)) => fixed_escape(mut run, w),
+                Some(DataWord(_) | RoomWord(_)) | None => {
+                    fixed_escape(mut run, w)
+                    fixed_lost(b, mut run, a)
+                }
+            }
+        }
+        ir.Drop(address: a, ..) => {
+            fixed_lost(b, mut run, a)
+            fixed_observe(mut run, slots)
+        }
+        ir.Tick(..) => {}
+        ir.Call(call: c) => fixed_call(b, mut run, slots, k, b.calls[int.widen(c.id)]),
+    }
+}
+
+// The edge a branch on a known word takes.
+fn fixed_choice(b: ir.Body, run: FixedRun, t: u64) -> Option[ir.EdgeId] {
+    let term = b.blocks[t].term
+    let c = match term {
+        ir.Branch(condition: c, ..) | ir.Switch(value: c, ..) => c,
+        ir.Jump(..) | ir.Raise(..) | ir.Return(..) | ir.Propagate | ir.Unreachable => return None,
+    }
+    let Fixed(bits) = run.values[ir.value_name(c)] else {
+        return None
+    }
+    pr_chosen(b, term, bits)
+}
+
+fn fixed_leave(b: ir.Body, mut run: FixedRun, slots: u64, t: u64) {
+    if let Some(e) = fixed_choice(b, run, t) {
+        fixed_edge(b, mut run, e)
+        return
+    }
+    match b.blocks[t].term {
+        ir.Jump(e) => fixed_edge(b, mut run, e),
+        ir.Branch(condition: c, yes: y, no: n) => {
+            let w = run.values[ir.value_name(c)]
+            fixed_escape(mut run, w)
+            fixed_edge(b, mut run, y)
+            fixed_edge(b, mut run, n)
+        }
+        ir.Switch(value: c, arms: arms, otherwise: o) => {
+            let w = run.values[ir.value_name(c)]
+            fixed_escape(mut run, w)
+            for i in int.widen(arms.start) .. ir.end(arms) {
+                fixed_edge(b, mut run, b.arms[i].edge)
+            }
+            fixed_edge(b, mut run, o)
+        }
+        ir.Raise(..) | ir.Return(..) | ir.Propagate => {
+            let mut uses: List[u64] = []
+            ir.terminator_uses(b, t, mut uses)
+            for x in uses {
+                if x < int.widen(b.values) {
+                    let w = run.values[x]
+                    fixed_escape(mut run, w)
+                } else {
+                    fixed_lost(b, mut run, ir.AddressId(id: ir.narrow(x - int.widen(b.values))))
+                }
+            }
+            if let ir.Raise(cleanup: Some(to), ..) = b.blocks[t].term {
+                fixed_flow(mut run, int.widen(to.id))
+            } else {
+                fixed_observe(mut run, slots)
+            }
+        }
+        ir.Unreachable => {}
+    }
+}
+
+// One settled account of the body, or None when a list or slot had to be given up on the way.
+fn fixed_settle(b: ir.Body, f: PrFlow, mut run: FixedRun, slots: u64) -> bool {
+    ir.clear(mut run.values)
+    ir.fill(mut run.values, int.widen(b.values), Unmet)
+    for t in 0u64 .. list.len(b.blocks) {
+        run.entry[t] = []
+    }
+    let mut first: List[FixedWord] = []
+    ir.fill(mut first, slots, Opaque)
+    ir.fill(mut first, 2 * list.len(run.lists), Fixed(0))
+    run.entry[0] = take first
+    for i in int.widen(b.blocks[0].params.start) .. ir.end(b.blocks[0].params) {
+        run.values[ir.value_name(b.pool[i])] = Opaque
+    }
+    run.stale = false
+    for _ in 0u64 .. FIXED_ROUNDS {
+        run.changed = false
+        for t in f.order {
+            if list.is_empty(run.entry[t]) {
+                continue
+            }
+            run.cells = clone(run.entry[t])
+            let r = b.blocks[t].insts
+            for k in int.widen(r.start) .. ir.end(r) {
+                if let Some(to) = ir.fail_of(b, b.insts[k]) {
+                    fixed_flow(mut run, int.widen(to.id))
+                }
+                fixed_inst(b, mut run, slots, k)
+            }
+            fixed_leave(b, mut run, slots, t)
+            if run.refused {
+                return false
+            }
+        }
+        if run.stale {
+            return true
+        }
+        if !run.changed {
+            return true
+        }
+    }
+    run.refused = true
+    false
+}
+
+// The lists to keep apart from the heap, once nothing more has to be given up.
+fn fixed_run(b: ir.Body, mut known: Known) -> Option[FixedRun] {
+    // Only a body whose program has no tasks counts its blocks at `native.LIMIT`.
+    if b.source == 0 || b.task_base != 0 || b.packed.len != 0 {
+        return None
+    }
+    let mut kept: List[bool] = []
+    let mut any = false
+    let mut freed = false
+    for row in b.calls {
+        freed = freed || frees_list(b, row)
+        if let ir.Runtime(r) = row.callee {
+            any = any || ir.spelled(b, r, "list_one_block")
+        }
+    }
+    if !any || !freed {
+        return None
+    }
+    // A header handed straight to another function is not worth following.
+    ir.fill(mut kept, int.widen(b.values), true)
+    for row in b.calls {
+        if let ir.Direct(_) = row.callee {
+            for i in int.widen(row.args.start) .. ir.end(row.args) {
+                if let ir.ByValue(v) = b.args[i] {
+                    kept[ir.value_name(v)] = false
+                }
+            }
+        }
+    }
+    let mut lists: List[FixedList] = []
+    let mut number: List[u64] = []
+    ir.fill(mut number, list.len(b.insts), PR_NONE)
+    for k in 0u64 .. list.len(b.insts) {
+        if !runtime_named(b, k, "list_one_block") {
+            continue
+        }
+        let ir.Call(call: c) = b.insts[k] else {
+            continue
+        }
+        let row = b.calls[int.widen(c.id)]
+        if row.results.len == 1 && kept[ir.value_name(b.pool[int.widen(row.results.start)])] {
+            if list.len(lists) == FIXED_LISTS {
+                return None
+            }
+            number[k] = list.len(lists)
+            ir.push(
+                mut lists,
+                FixedList(init: k, count: 0, held: 0, met: false, banned: false, indexed: false),
+            )
+        }
+    }
+    if list.is_empty(lists) || !know_flow(b, mut known) {
+        return None
+    }
+    let Some(f) = view known.flow else {
+        return None
+    }
+    for a in b.addresses {
+        if a.base == ir.StackBase {
+            return None
+        }
+    }
+    let slots = pr_slots(b)
+    if (slots + 2 * list.len(lists)) * list.len(b.blocks) > FIXED_CELLS
+        || option.is_none(bound_defs(b, f)) {
+        return None
+    }
+    let mut run = FixedRun(
+        lists: take lists,
+        number: take number,
+        exposed: fixed_exposed(b),
+        values: [],
+        cells: [],
+        entry: list.with_capacity(list.len(b.blocks)),
+        changed: false,
+        stale: true,
+        refused: false,
+    )
+    for _ in b.blocks {
+        list.push(mut run.entry, [])
+    }
+    while run.stale {
+        let mut left = false
+        for l in 0u64 .. list.len(run.lists) {
+            run.lists[l].met = false
+            left = left || !run.lists[l].banned
+        }
+        if !left || !fixed_settle(b, f, mut run, slots) {
+            return None
+        }
+    }
+    let mut met = false
+    for l in run.lists {
+        met = met || l.met
+    }
+    if !met {
+        return None
+    }
+    Some(take run)
+}
+
+type FixedOut {
+    w: ir.Body,
+    parts: List[SplitOut],
+    here: u64,
+    // The slot of the first word of each list, and the step to the next.
+    base: List[u64]
+}
+
+// Fields run down from the first word of a list the frame holds.
+fn fixed_word_slot(run: FixedRun, base: List[u64], l: u64, i: u64) -> u64 {
+    if run.lists[l].indexed {
+        base[l] - i
+    } else {
+        base[l] + i
+    }
+}
+
+fn fixed_put(mut o: FixedOut, inst: ir.Inst) {
+    let at = o.here
+    sp_put(mut o.parts[at], inst)
+}
+
+fn fixed_value(mut o: FixedOut) -> ir.ValueId {
+    let v = ir.ValueId(id: o.w.values)
+    o.w.values += 1
+    v
+}
+
+fn fixed_bits(mut o: FixedOut, bits: u64) -> ir.ValueId {
+    let v = fixed_value(mut o)
+    fixed_put(mut o, ir.Const(result: v, bits: bits))
+    v
+}
+
+fn fixed_place(mut o: FixedOut, row: ir.AddressRow) -> ir.AddressId {
+    let a = ir.AddressId(id: ir.narrow(list.len(o.w.addresses)))
+    ir.push(mut o.w.addresses, row)
+    fixed_put(mut o, ir.Place(address: a, fail: None))
+    a
+}
+
+fn fixed_state_word(mut o: FixedOut, at: u64) -> ir.AddressId {
+    let base = fixed_bits(mut o, at)
+    let steps = pk_range(list.len(o.w.steps), list.len(o.w.steps) + 1)
+    ir.push(mut o.w.steps, ir.Field(0))
+    fixed_place(mut o, ir.AddressRow(base: ir.ValueBase(base), steps: steps))
+}
+
+fn fixed_state_read(mut o: FixedOut, at: u64) -> ir.ValueId {
+    let a = fixed_state_word(mut o, at)
+    let v = fixed_value(mut o)
+    fixed_put(mut o, ir.Read(result: v, address: a))
+    v
+}
+
+fn fixed_block(mut o: FixedOut) -> u64 {
+    let t = list.len(o.w.blocks)
+    let none = ir.Range(start: 0, len: 0)
+    ir.push(mut o.w.blocks, ir.Block(params: none, insts: none, term: ir.Unreachable))
+    let origin = o.parts[o.here].origin
+    list.push(mut o.parts, SplitOut(insts: [], origins: [], origin: origin, next: 0))
+    t
+}
+
+fn fixed_to(mut o: FixedOut, t: u64) -> ir.EdgeId {
+    let e = ir.EdgeId(id: ir.narrow(list.len(o.w.edges)))
+    let to = ir.BlockId(id: ir.narrow(t))
+    ir.push(mut o.w.edges, ir.Edge(target: to, args: ir.Range(start: 0, len: 0)))
+    e
+}
+
+// The test the allocator makes, and its refusal: the same request, room and site. While other
+// threads run, the limit at this address is not the one a block of this thread counts against.
+fn fixed_guard(mut o: FixedOut, made: FixedList, fail: Option[ir.BlockId]) {
+    let max = 18446744073709551615u64
+    let charge = 8 * made.count
+    let used = fixed_state_read(mut o, native.LIMIT)
+    let most = fixed_bits(mut o, max - charge - made.held)
+    let over = fixed_value(mut o)
+    fixed_put(mut o, ir.Compare(op: ir.Gt, ty: ir.U64, result: over, left: used, right: most))
+    let from = o.here
+    let cold = fixed_block(mut o)
+    let refuse = fixed_block(mut o)
+    let rest = fixed_block(mut o)
+    let no = fixed_to(mut o, rest)
+    let yes = fixed_to(mut o, cold)
+    o.w.blocks[from].term = ir.Branch(condition: over, yes: yes, no: no)
+    o.here = cold
+    let shared = fixed_state_read(mut o, native.MT_FLAG)
+    let on = fixed_to(mut o, rest)
+    let off = fixed_to(mut o, refuse)
+    o.w.blocks[cold].term = ir.Branch(condition: shared, yes: on, no: off)
+    o.here = refuse
+    let ones = fixed_bits(mut o, max)
+    let mut room = fixed_value(mut o)
+    fixed_put(
+        mut o,
+        ir.Binary(op: ir.BitXor, ty: ir.U64, result: room, left: used, right: ones, fail: None),
+    )
+    if made.held != 0 {
+        let held = fixed_bits(mut o, made.held)
+        let less = fixed_value(mut o)
+        fixed_put(
+            mut o,
+            ir.Binary(op: ir.Sub, ty: ir.I64, result: less, left: room, right: held, fail: None),
+        )
+        room = less
+    }
+    let wanted = fixed_bits(mut o, charge)
+    let asked = fixed_state_word(mut o, native.CAUSE_REQ)
+    fixed_put(mut o, ir.Store(address: asked, value: wanted))
+    let had = fixed_state_word(mut o, native.CAUSE_REQ + 8)
+    fixed_put(mut o, ir.Store(address: had, value: room))
+    let cause = ir.Capacity(requested: wanted, available: room)
+    o.w.blocks[refuse].term = ir.Raise(cause: cause, cleanup: fail)
+    let site = o.parts[refuse].origin.site
+    while list.len(o.w.raises) < list.len(o.w.blocks) {
+        ir.push(mut o.w.raises, 0)
+    }
+    o.w.raises[refuse] = site
+    o.here = rest
+}
+
+fn fixed_apply(b: ir.Body, take run: FixedRun, mut known: Known) -> Option[ir.Body] {
+    let mut run = take run
+    let slots = pr_slots(b)
+    for i in 0u64 .. list.len(run.values) {
+        match run.values[i] {
+            Somewhere(l) => {
+                run.lists[l].indexed = true
+            }
+            Within(list: l, at: at) => if at % 8 != 0 || at == 8 * run.lists[l].count {
+                run.lists[l].indexed = true
+            },
+            Unmet | Opaque | Fixed(_) | Header(_) | FrameSlot(_) | Blurred => {}
+        }
+    }
+    // The words the frame holds go below every other slot, where taking their address
+    // exposes no slot but theirs.
+    let mut base: List[u64] = []
+    let mut below = 0u64
+    for l in run.lists {
+        if l.met && l.indexed {
+            below += l.count
+            ir.push(mut base, below - 1)
+        } else {
+            ir.push(mut base, 0)
+        }
+    }
+    let mut next = slots + below
+    for l in 0u64 .. list.len(run.lists) {
+        if run.lists[l].met && !run.lists[l].indexed {
+            base[l] = next
+            next += run.lists[l].count
+        }
+    }
+    let mut w = ir.dup(b)
+    if !list.is_empty(b.slot_words) {
+        let mut words: List[u32] = []
+        ir.fill(mut words, below, 1u32)
+        ir.extend(mut words, b.slot_words)
+        w.slot_words = take words
+    }
+    // An address of a word that has a slot now names the slot.
+    let mut left: List[bool] = []
+    ir.fill(mut left, slots, false)
+    let mut spots: List[Option[FixedSpot]] = []
+    for i in 0u64 .. list.len(b.addresses) {
+        let spot = fixed_spot(b, run, ir.AddressId(id: ir.narrow(i)))
+        ir.push(mut spots, spot)
+        match spot {
+            Some(InSlot(s)) => {
+                w.addresses[i] = small_slot(s + below)
+            }
+            Some(Element(list: l, index: at)) => {
+                w.addresses[i] = small_slot(fixed_word_slot(run, base, l, at))
+            }
+            Some(Outside | LimitWord | DataWord(_) | LengthWord(_) | RoomWord(_) | SomeElement(_))
+                | None => if let ir.SlotBase(s) = b.addresses[i].base {
+                w.addresses[i].base = ir.SlotBase(ir.SlotId(id: s.id + ir.narrow(below)))
+            },
+        }
+    }
+    // A slot every read of which is known already keeps no store.
+    for t in 0u64 .. list.len(b.blocks) {
+        if list.is_empty(run.entry[t]) {
+            continue
+        }
+        for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            if let ir.Read(result: r, address: a) = b.insts[k] {
+                if let Some(InSlot(s)) = spots[int.widen(a.id)] {
+                    if !fixed_known(run, run.values[ir.value_name(r)]) {
+                        left[s] = true
+                    }
+                }
+            }
+        }
+    }
+    let mut o = FixedOut(w: take w, parts: [], here: 0, base: take base)
+    for _ in b.blocks {
+        list.push(
+            mut o.parts,
+            SplitOut(insts: [], origins: [], origin: ir.origin(0, false, 0), next: 0),
+        )
+    }
+    for t in 0u64 .. list.len(b.blocks) {
+        o.here = t
+        let live = !list.is_empty(run.entry[t])
+        for k in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            let here = o.here
+            o.parts[here].origin = b.origins[k]
+            if live {
+                fixed_rewrite(b, run, spots, left, mut o, k)?
+            } else {
+                fixed_put(mut o, b.insts[k])
+            }
+        }
+        let here = o.here
+        let mut term = b.blocks[t].term
+        if live {
+            if let Some(e) = fixed_choice(b, run, t) {
+                term = ir.Jump(e)
+            }
+        }
+        o.w.blocks[here].term = term
+        if here != t && t < list.len(o.w.raises) {
+            o.w.raises[here] = o.w.raises[t]
+            o.w.raises[t] = 0
+        }
+    }
+    let FixedOut(w: take body, parts: take parts, ..) = take o
+    let mut w = take body
+    let mut insts: List[ir.Inst] = list.with_capacity(list.len(b.insts))
+    let mut origins: List[ir.Origin] = list.with_capacity(list.len(b.insts))
+    for t in 0u64 .. list.len(parts) {
+        let first = list.len(insts)
+        ir.extend(mut insts, parts[t].insts)
+        ir.extend(mut origins, parts[t].origins)
+        w.blocks[t].insts = pk_range(first, list.len(insts))
+    }
+    w.insts = take insts
+    w.origins = take origins
+    if let Some(take live) = without_unreached(w, mut known) {
+        w = take live
+    }
+    if !know_flow(w, mut known) {
+        return None
+    }
+    if let Some(flow) = view known.flow {
+        let _ = drop_unused(mut w, flow)
+    }
+    Some(take w)
+}
+
+// Whether what holds `w` is written anew where it is read.
+fn fixed_known(run: FixedRun, w: FixedWord) -> bool {
+    match w {
+        Fixed(_) | Header(_) | FrameSlot(_) => true,
+        Within(list: l, at: at) => at % 8 == 0 && at < 8 * run.lists[l].count,
+        Unmet | Opaque | Somewhere(_) | Blurred => false,
+    }
+}
+
+fn fixed_rewrite(
+    b: ir.Body,
+    run: FixedRun,
+    spots: List[Option[FixedSpot]],
+    left: List[bool],
+    mut o: FixedOut,
+    k: u64,
+) -> Option[()] {
+    match b.insts[k] {
+        ir.Place(address: a, ..) => match spots[int.widen(a.id)] {
+            Some(DataWord(_) | LengthWord(_) | RoomWord(_)) => return Some(()),
+            Some(Outside | LimitWord | InSlot(_) | Element(..) | SomeElement(_)) | None => {}
+        },
+        ir.Store(address: a, ..) => match spots[int.widen(a.id)] {
+            Some(LengthWord(_)) => return Some(()),
+            Some(InSlot(s)) if !left[s] => return Some(()),
+            Some(
+                Outside
+                    | LimitWord
+                    | InSlot(_)
+                    | DataWord(_)
+                    | RoomWord(_)
+                    | Element(..)
+                    | SomeElement(_),
+            )
+                | None => {}
+        },
+        ir.Binary(result: r, ..) | ir.Compare(result: r, ..) | ir.Read(result: r, ..) => {
+            let known = run.values[ir.value_name(r)]
+            if fixed_known(run, known) {
+                fixed_again(run, mut o, r, known)
+                return Some(())
+            }
+        }
+        ir.Call(call: c) => {
+            let row = b.calls[int.widen(c.id)]
+            let l = run.number[k]
+            if l != PR_NONE && run.lists[l].met && !run.lists[l].banned {
+                fixed_guard(mut o, run.lists[l], row.fail)
+                let zero = b.pool[int.widen(row.results.start)]
+                fixed_put(mut o, ir.Const(result: zero, bits: 0))
+                if !run.lists[l].indexed {
+                    for i in 0u64 .. run.lists[l].count {
+                        let slot = fixed_word_slot(run, o.base, l, i)
+                        let a = fixed_place(mut o, small_slot(slot))
+                        fixed_put(mut o, ir.Store(address: a, value: zero))
+                    }
+                }
+                return Some(())
+            }
+            if frees_list(b, row) {
+                if let Header(_) = fixed_argument(b, run, row, 0) {
+                    return Some(())
+                }
+            }
+            if let Some((to, from, n)) = fixed_copy(b, run, row) {
+                let Within(list: into, at: low) = to else {
+                    return None
+                }
+                let Within(list: source, at: high) = from else {
+                    return None
+                }
+                let mut held: List[ir.ValueId] = []
+                for i in 0u64 .. n {
+                    let slot = fixed_word_slot(run, o.base, source, high / 8 + i)
+                    let a = fixed_place(mut o, small_slot(slot))
+                    let v = fixed_value(mut o)
+                    fixed_put(mut o, ir.Read(result: v, address: a))
+                    ir.push(mut held, v)
+                }
+                for i in 0u64 .. n {
+                    let slot = fixed_word_slot(run, o.base, into, low / 8 + i)
+                    let a = fixed_place(mut o, small_slot(slot))
+                    fixed_put(mut o, ir.Store(address: a, value: held[i]))
+                }
+                return Some(())
+            }
+        }
+        ir.Const(..) | ir.Literal(..) | ir.Locate(..) | ir.Drop(..) | ir.Tick(..) => {}
+    }
+    fixed_put(mut o, b.insts[k])
+    Some(())
+}
+
+// `r` made again from what is known of it.
+fn fixed_again(run: FixedRun, mut o: FixedOut, r: ir.ValueId, w: FixedWord) {
+    let mut bits = 0u64
+    if let Fixed(n) = w {
+        bits = n
+    }
+    if let Within(list: l, at: at) = w && run.lists[l].indexed {
+        let slot = fixed_word_slot(run, o.base, l, at / 8)
+        let a = fixed_place(mut o, small_slot(slot))
+        fixed_put(mut o, ir.Locate(result: r, address: a))
+        return
+    }
+    fixed_put(mut o, ir.Const(result: r, bits: bits))
+}
+
+fn fixed_lists(b: ir.Body, mut known: Known) -> Option[ir.Body] {
+    let run = fixed_run(b, mut known)?
+    fixed_apply(b, take run, mut known)
+}
+
 fn small_lists(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     if b.packed.len != 0 || list.is_empty(b.insts) {
         return None
     }
+    let fixed = fixed_lists(b, mut known)
+    match view fixed {
+        Some(w) => match own_lists(w, mut known) {
+            Some(take more) => Some(take more),
+            None => take fixed,
+        },
+        None => own_lists(b, mut known),
+    }
+}
+
+fn own_lists(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     let named = without_captures(b, mut known)
     let homed = match view named {
         Some(w) => own_headers(w, mut known),
