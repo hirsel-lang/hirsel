@@ -1,0 +1,183 @@
+fn arithmetic(shape: arith_overflow.Shape, x: u64, y: u64) -> arith_overflow.Pair {
+    arith_overflow.emit(arith_overflow.Input(seed: 0, shape: shape, x: x, y: y, fold: false))
+}
+
+@test
+fn arith_overflow_only_reachable_traps_become_controls() {
+    let high = 1u64 << 63
+    let max = int.U64_MAX
+    for (
+        op,
+        x,
+        y,
+        value,
+        cause,
+    ) in [
+        (arith_overflow.Add, high, high, high, witness.Overflow),
+        (arith_overflow.Sub, 3u64, 5u64, 2u64, witness.Overflow),
+        (arith_overflow.Mul, max, max, 0xfffffffe00000001u64, witness.Overflow),
+        (arith_overflow.Div, max, 0u64, max, witness.Division),
+        (arith_overflow.Rem, max, 0u64, 0u64, witness.Division),
+        (arith_overflow.Shift, 1u64, 64u64, 0u64, witness.Overflow),
+        (arith_overflow.Shift, 1u64, 0x100000001u64, 2u64, witness.Overflow),
+    ] {
+        let pair = arithmetic(arith_overflow.Checked(op), x, y)
+        assert(pair.target.trial.expected == witness.Ok(value))
+        let control = option.unwrap(clone(pair.control))
+        assert(control.trial.expected == witness.Trap(clone(cause)))
+        assert(control.trial.mechanism == pair.target.trial.mechanism)
+        assert(control.trial.source != pair.target.trial.source)
+        assert(control.trial.peer_c != pair.target.trial.peer_c)
+        assert(control.peer_rust != pair.target.peer_rust)
+    }
+    for (
+        op,
+        x,
+        y,
+    ) in [
+        (arith_overflow.Add, max - 1, 1u64),
+        (arith_overflow.Sub, 7u64, 7u64),
+        (arith_overflow.Mul, max, 1u64),
+        (arith_overflow.Div, max, 1u64),
+        (arith_overflow.Rem, 0u64, max),
+        (arith_overflow.Shift, max, 63u64),
+    ] {
+        let pair = arithmetic(arith_overflow.Checked(op), x, y)
+        assert(option.is_none(pair.control))
+    }
+}
+
+@test
+fn arith_overflow_range_clamps_divmod_and_carry_boundaries() {
+    let max = int.U64_MAX
+    for (
+        shape,
+        x,
+        y,
+        result,
+    ) in [
+        (arith_overflow.RowOffset, max, max, 0xffffffff0001u64),
+        (arith_overflow.ClampWrap, 10u64, 27u64, 10u64),
+        (arith_overflow.ClampWrap, max, 1u64, max - 135201),
+        (arith_overflow.DecimalBuckets, 3007u64, 0u64, (7u64 << 32) | 3),
+        (arith_overflow.PageOffset, 8192u64, 4095u64, (4095u64 << 32) | 2),
+        (arith_overflow.CarryChain, 2u64, 5u64, 0u64),
+        (arith_overflow.CarryChain, max, 1u64, max - 2),
+        (arith_overflow.CarryChain, 1u64, max, 2u64),
+        (arith_overflow.CarryChain, max, max, max - 1),
+    ] {
+        let pair = arithmetic(shape, x, y)
+        assert(pair.target.trial.expected == witness.Ok(result))
+        assert(option.is_none(pair.control))
+    }
+    for seed in 0u64 .. 128 {
+        let x = std.rand.derive(seed, 17)
+        let y = std.rand.derive(seed, 19)
+        let (hi, lo) = int.mul_wide(x, y)
+        let wide = arithmetic(arith_overflow.FoldProduct, x, y)
+        assert(wide.target.trial.expected == witness.Ok(hi ^ lo))
+    }
+}
+
+fn arithmetic_roundtrip(s: arith_overflow.Sample, role: String) {
+    let raw = arith_overflow.hdata(s)
+    let decoded = result.unwrap(witness.decode(raw, "arith_overflow", s.slug))
+    assert(witness.same_oracle(decoded, s.trial))
+    assert(decoded.source == s.trial.source && decoded.peer_c == s.trial.peer_c)
+    assert(decoded.role == role && decoded.semantics == "matched_external")
+    assert(string.contains(decoded.source, "fn compute() -> u64"))
+    assert(string.contains(option.unwrap(clone(decoded.peer_c)), "int main(void)"))
+    assert(string.contains(s.peer_rust, "fn main()"))
+}
+
+@test
+fn arith_overflow_seed_replay_preserves_both_peers_and_wire_identity() {
+    for seed in 0u64 .. 48 {
+        let pair = arith_overflow.emit(arith_overflow.generate(seed))
+        let replay = arith_overflow.emit(arith_overflow.generate(seed))
+        assert(pair.target.trial.seed == seed && pair.target.trial.generator_version == 1)
+        assert(arith_overflow.hdata(pair.target) == arith_overflow.hdata(replay.target))
+        assert(pair.target.peer_rust == replay.target.peer_rust)
+        arithmetic_roundtrip(pair.target, "target")
+        if let Some(control) = pair.control {
+            arithmetic_roundtrip(control, "control")
+            assert(control.slug == "\(pair.target.slug)-control")
+            let again = option.unwrap(clone(replay.control))
+            assert(arith_overflow.hdata(control) == arith_overflow.hdata(again))
+            assert(control.peer_rust == again.peer_rust)
+        }
+    }
+}
+
+@test
+fn arith_overflow_reducer_respects_mechanism_and_initial_refusal() waits {
+    let input = arith_overflow.generate(0)
+    let refused = arith_overflow.minimize(
+        input,
+        scoped fn(p: arith_overflow.Pair) -> bool waits {
+            p.target.trial.expected == witness.Trap(witness.Division)
+        },
+    )
+    assert(refused == None)
+    let keep_fold = option
+        .unwrap(arith_overflow.minimize(
+        input,
+        scoped fn(p: arith_overflow.Pair) -> bool waits {
+            string.contains(p.target.trial.source, "x ^ (x >> 32)")
+        },
+    ))
+    assert(keep_fold.fold && keep_fold.y < input.y)
+}
+
+fn arithmetic_inventory(
+    root: Dir,
+    full: arith_overflow.Sample,
+    small: arith_overflow.Sample,
+) waits {
+    let path = "arith_overflow/\(small.slug).hdata"
+    assert(string.byte_len(small.trial.source) < string.byte_len(full.trial.source))
+    put(root, "generated/\(path)", arith_overflow.hdata(full))
+    put(root, "cases/\(path)", arith_overflow.hdata(small))
+    let row = result.unwrap(normalized_case(root, "arith_overflow", small.slug))
+    assert(row.reduced_witness_path == Some("cases/\(path)"))
+    assert(row.role == full.trial.role && row.expected == full.trial.expected)
+    assert(option.is_some(row.geometry_sha256))
+}
+
+@test
+fn arith_overflow_minimized_pairs_enter_discovery_with_their_trap_causes(root: Dir) waits {
+    let _ = result.unwrap(std.dir.create_dir_all(root, "generated/arith_overflow"))
+    let _ = result.unwrap(std.dir.create_dir_all(root, "cases/arith_overflow"))
+    for (
+        seed,
+        slug,
+        value,
+        cause,
+    ) in [
+        (0u64, "bounded-add-0", 1u64 << 63, witness.Overflow),
+        (1u64, "odd-divisor-1", 7u64, witness.Division),
+    ] {
+        let input = arith_overflow.generate(seed)
+        let full = arith_overflow.emit(input)
+        let minimal = option
+            .unwrap(arith_overflow.minimize(
+            input,
+            scoped fn(p: arith_overflow.Pair) -> bool waits {
+                option.is_some(p.control)
+            },
+        ))
+        assert(!minimal.fold)
+        let small = arith_overflow.emit(minimal)
+        assert(small.target.slug == slug && small.target.trial.expected == witness.Ok(value))
+        arithmetic_inventory(root, full.target, small.target)
+        let control = option.unwrap(clone(small.control))
+        assert(
+            control.slug == "\(slug)-control"
+                && control.trial.expected == witness.Trap(clone(cause)),
+        )
+        arithmetic_inventory(root, option.unwrap(clone(full.control)), control)
+    }
+    let mut report = empty_report()
+    discover_coverage(root, mut report, None)
+    assert(list.is_empty(report.quarantine) && list.len(report.coverage.ledger) == 4)
+}

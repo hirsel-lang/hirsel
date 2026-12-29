@@ -1,0 +1,438 @@
+pub type Operation: plain + key = Add | Div | Sub | Mul | Rem | Shift
+
+pub type Shape: plain + key =
+    Checked(Operation)
+    | RowOffset
+    | ClampWrap
+    | FoldProduct
+    | DecimalBuckets
+    | PageOffset
+    | CarryChain
+
+pub type Input: plain + key {
+    seed: u64,
+    shape: Shape,
+    x: u64,
+    y: u64,
+    fold: bool,
+}
+
+pub type Sample {
+    slug: String,
+    trial: witness.MiningCase,
+    peer_rust: String,
+}
+
+pub type Pair {
+    target: Sample,
+    control: Option[Sample],
+}
+
+const TOP: u64 = 0x8000000000000000
+
+pub fn generate(seed: u64) -> Input {
+    let shape = match seed % 12 {
+        0 => Checked(Add),
+        1 => Checked(Div),
+        2 => Checked(Sub),
+        3 => Checked(Mul),
+        4 => Checked(Rem),
+        5 => Checked(Shift),
+        6 => RowOffset,
+        7 => ClampWrap,
+        8 => FoldProduct,
+        9 => DecimalBuckets,
+        10 => PageOffset,
+        _ => CarryChain,
+    }
+    let a = std.rand.derive(seed, 1)
+    let b = std.rand.derive(seed, 2)
+    let (x, y) = match (shape, (seed / 12) % 4) {
+        (Checked(Add), 0) if seed == 0 => (TOP + 0x80000001, TOP + 1),
+        (Checked(Div), 0) if seed == 1 => (7u64, 0u64),
+        (Checked(Add), 0) => (a | TOP, b | TOP),
+        (Checked(Div) | Checked(Rem), 0) => (a & 65535, 0u64),
+        (Checked(Sub), 0) => (a >> 1, b | TOP),
+        (Checked(Mul), 0) => (a | TOP, 2u64),
+        (Checked(Shift), 0) => (a, 64u64),
+        (Checked(Shift), 1) => (a, 63u64),
+        (Checked(Shift), 2) => (a, b & 63),
+        (ClampWrap, 0) => (a & 1023, b & 1023),
+        (CarryChain, 0) => (a | 1, int.U64_MAX),
+        (CarryChain, 1) => (a >> 1, b >> 1),
+        (CarryChain, 2) => (a | TOP, b | TOP),
+        (
+            Checked(..)
+                | RowOffset
+                | ClampWrap
+                | FoldProduct
+                | DecimalBuckets
+                | PageOffset
+                | CarryChain,
+            _
+        ) => (a, b),
+    }
+    Input(seed: seed, shape: shape, x: x, y: y, fold: true)
+}
+
+fn name(shape: Shape) -> String {
+    match shape {
+        Checked(Add) => "bounded-add",
+        Checked(Div) => "odd-divisor",
+        Checked(Sub) => "subset-sub",
+        Checked(Mul) => "bounded-mul",
+        Checked(Rem) => "odd-remainder",
+        Checked(Shift) => "shift-window",
+        RowOffset => "row-offset",
+        ClampWrap => "clamp-wrap",
+        FoldProduct => "fold-product",
+        DecimalBuckets => "decimal-buckets",
+        PageOffset => "page-offset",
+        CarryChain => "limb-carry",
+    }
+}
+
+fn first(p: Input) -> u64 {
+    if p.fold {
+        p.x ^ (p.x >> 32)
+    } else {
+        p.x
+    }
+}
+
+fn checked_result(op: Operation, x: u64, y: u64, control: bool) -> witness.DoOutcome {
+    let (a, b) = if control {
+        (x, y)
+    } else {
+        match op {
+            Add => (x >> 1, y >> 1),
+            Div | Rem => (x, y | 1),
+            Sub => (x, x & y),
+            Mul => (x >> 32, y >> 32),
+            Shift => (x, y & 63),
+        }
+    }
+    if (op == Div || op == Rem) && b == 0 {
+        return witness.Trap(witness.Division)
+    }
+    let value = match op {
+        Add => int.checked_add(a, b),
+        Div => int.checked_div(a, b),
+        Sub => int.checked_sub(a, b),
+        Mul => int.checked_mul(a, b),
+        Rem => int.checked_rem(a, b),
+        Shift => if b < 64 {
+            Some((a << b) ^ (a >> b))
+        } else {
+            None
+        },
+    }
+    match value {
+        Some(n) => witness.Ok(n),
+        None => witness.Trap(witness.Overflow),
+    }
+}
+
+fn product_fold(x: u64, y: u64) -> u64 {
+    let mask = 0xffffffffu64
+    let a = x >> 32
+    let b = x & mask
+    let c = y >> 32
+    let d = y & mask
+    let carry = ((b * d) >> 32) + ((a * d) & mask) + ((b * c) & mask)
+    let hi = a * c + ((a * d) >> 32) + ((b * c) >> 32) + (carry >> 32)
+    hi ^ int.wrapping_mul(x, y)
+}
+
+fn expected(p: Input) -> witness.DoOutcome {
+    let x = first(p)
+    let y = p.y
+    let value = match p.shape {
+        Checked(op) => return checked_result(op, x, y, false),
+        RowOffset => ((x & 0xffffffff) + 1) * ((y & 65535) + 1) - (x & y & 65535),
+        ClampWrap => {
+            let sum = option.unwrap_or(int.checked_add(x, y), int.U64_MAX)
+            let left = option.unwrap_or(int.checked_sub(sum, 4096), 0)
+            int.wrapping_add(int.wrapping_mul(left, 33), x)
+        },
+        FoldProduct => product_fold(x, y),
+        DecimalBuckets => {
+            let n = x ^ y
+            let q = n / 1000
+            q ^ ((n - q * 1000) << 32)
+        },
+        PageOffset => {
+            let n = x ^ y
+            (n >> 12) ^ ((n & 4095) << 32)
+        },
+        CarryChain => {
+            let carry = x > int.U64_MAX - y
+            let middle = if carry {
+                int.wrapping_add(y, 1)
+            } else {
+                y
+            }
+            let high = if carry && middle == 0 {
+                int.wrapping_add(x, 1)
+            } else {
+                x
+            }
+            int.wrapping_add(x, y) ^ middle ^ high
+        },
+    }
+    witness.Ok(value)
+}
+
+type Bodies {
+    hirsel: String,
+    c: String,
+    rust: String,
+}
+
+fn checked_bodies(op: Operation, control: bool) -> Bodies {
+    let (a, rhs) = if control {
+        ("x", "y")
+    } else {
+        match op {
+            Add => ("(x >> 1)", "y >> 1"),
+            Div | Rem => ("x", "y | 1"),
+            Sub => ("x", "x & y"),
+            Mul => ("(x >> 32)", "y >> 32"),
+            Shift => ("x", "y & 63"),
+        }
+    }
+    let b = if control {
+        "y"
+    } else {
+        "(\(rhs))"
+    }
+    let (symbol, method) = match op {
+        Add => ("+", "add"),
+        Sub => ("-", "sub"),
+        Mul => ("*", "mul"),
+        Div => ("/", "div"),
+        Rem => ("%", "rem"),
+        Shift => {
+            return Bodies(
+                hirsel: "let k = \(rhs)\n    (x << k) ^ (x >> k)",
+                c: "uint64_t k = \(rhs);\n    if (k >= 64) return OVERFLOW;\n    *out = (x << k) ^ (x >> k);",
+                rust: "let k = \(rhs);\n    if k >= 64 { return Err(\"Overflow\"); }\n    Ok((x << k) ^ (x >> k))",
+            )
+        },
+    }
+    let division = op == Div || op == Rem
+    let cause = if division {
+        "Division"
+    } else {
+        "Overflow"
+    }
+    Bodies(
+        hirsel: "\(a) \(symbol) \(b)",
+        c: if division {
+            "uint64_t d = \(rhs);\n    if (d == 0) return DIVISION;\n    *out = x \(symbol) d;"
+        } else {
+            "if (__builtin_\(method)_overflow(\(a), \(b), out)) return OVERFLOW;"
+        },
+        rust: "\(a).checked_\(method)(\(rhs)).ok_or(\"\(cause)\")",
+    )
+}
+
+fn bodies(shape: Shape) -> Bodies {
+    match shape {
+        Checked(op) => checked_bodies(op, false),
+        RowOffset => Bodies(
+            hirsel: "let width = (y & 65535) + 1\n    let row = (x & 0xffffffff) * width\n    row + width - (x & y & 65535)",
+            c: "uint64_t w, row, end;\n    if (__builtin_add_overflow(y & 65535, 1, &w) ||\n        __builtin_mul_overflow(x & 0xffffffff, w, &row) ||\n        __builtin_add_overflow(row, w, &end) ||\n        __builtin_sub_overflow(end, x & y & 65535, out)) return OVERFLOW;",
+            rust: "let w = (y & 65535).checked_add(1).ok_or(\"Overflow\")?;\n    (x & 0xffffffff).checked_mul(w).and_then(|row| row.checked_add(w))\n        .and_then(|end| end.checked_sub(x & y & 65535)).ok_or(\"Overflow\")",
+        ),
+        ClampWrap => Bodies(
+            hirsel: "let left = int.saturating_sub(int.saturating_add(x, y), 4096)\n    int.wrapping_add(int.wrapping_mul(left, 33), x)",
+            c: "uint64_t sum;\n    if (__builtin_add_overflow(x, y, &sum)) sum = UINT64_MAX;\n    *out = (sum < 4096 ? 0 : sum - 4096) * 33 + x;",
+            rust: "Ok(x.saturating_add(y).saturating_sub(4096).wrapping_mul(33).wrapping_add(x))",
+        ),
+        FoldProduct => Bodies(
+            hirsel: "let (hi, lo) = int.mul_wide(x, y)\n    hi ^ lo",
+            c: "__uint128_t wide = (__uint128_t)x * y;\n    *out = (uint64_t)(wide >> 64) ^ (uint64_t)wide;",
+            rust: "let wide = (x as u128) * (y as u128);\n    Ok(((wide >> 64) as u64) ^ (wide as u64))",
+        ),
+        DecimalBuckets | PageOffset => {
+            let d = if shape == DecimalBuckets {
+                1000u64
+            } else {
+                4096u64
+            }
+            let expr = "(n / \(d)) ^ ((n % \(d)) << 32)"
+            Bodies(
+                hirsel: "let n = x ^ y\n    \(expr)",
+                c: "uint64_t n = x ^ y;\n    *out = \(expr);",
+                rust: "let n = x ^ y;\n    Ok(\(expr))",
+            )
+        },
+        CarryChain => Bodies(
+            hirsel: "let (lo, c0) = int.add_carry(x, y, false)\n    if !c0 { return lo ^ y ^ x }\n    let (mid, c1) = int.add_carry(y, 0, true)\n    if !c1 { return lo ^ mid ^ x }\n    lo ^ mid ^ int.wrapping_add(x, 1)",
+            c: "uint64_t lo, mid = y, hi = x;\n    if (__builtin_add_overflow(x, y, &lo)) {\n        if (__builtin_add_overflow(y, 1, &mid)) hi++;\n    }\n    *out = lo ^ mid ^ hi;",
+            rust: "let (lo, c0) = x.overflowing_add(y);\n    if !c0 { return Ok(lo ^ y ^ x); }\n    let (mid, c1) = y.overflowing_add(1);\n    Ok(lo ^ mid ^ if c1 { x.wrapping_add(1) } else { x })",
+        ),
+    }
+}
+
+const C_HEADER: String =
+    #|#include <stdint.h>
+    #|#include <stdio.h>
+    #|enum status { OK, OVERFLOW, DIVISION };
+    #|enum status kernel(uint64_t x, uint64_t y, uint64_t *out) {
+
+const C_REPORT: String =
+    #|    if (status == OVERFLOW) puts("Trap(Overflow)");
+    #|    else if (status == DIVISION) puts("Trap(Division)");
+    #|    else printf("Ok(%llu)\n", (unsigned long long)value);
+    #|    return 0;
+    #|}
+
+const RUST_REPORT: String =
+    #|        Ok(v) => println!("Ok({})", v),
+    #|        Err(cause) => println!("Trap({})", cause),
+    #|    }
+    #|}
+
+fn sample(p: Input, code: Bodies, answer: witness.DoOutcome, control: bool) -> Sample {
+    let a = if p.fold {
+        "x ^ (x >> 32)"
+    } else {
+        "x"
+    }
+    let h = "pub fn kernel(x: u64, y: u64) -> u64 {\n    \(code.hirsel)\n}\nfn compute() -> u64 {\n    let x = \(p.x)u64\n    kernel(\(a), \(p.y)u64)\n}\n"
+    let c = "\(C_HEADER)\n    \(code.c)\n    return OK;\n}\nint main(void) {\n    uint64_t value, x = UINT64_C(\(p.x));\n    enum status status = kernel(\(a), UINT64_C(\(p.y)), &value);\n\(C_REPORT)\n"
+    let rust = "pub fn kernel(x: u64, y: u64) -> Result<u64, &'static str> {\n    \(code.rust)\n}\nfn main() {\n    let x = \(p.x)u64;\n    match kernel(\(a), \(p.y)u64) {\n\(RUST_REPORT)\n"
+    let base = name(p.shape)
+    let suffix = if control {
+        "-control"
+    } else {
+        ""
+    }
+    let slug = "\(base)-\(p.seed)\(suffix)"
+    Sample(
+        slug: clone(slug),
+        trial: witness.MiningCase(
+            schema_version: 1,
+            case_id: "llvm-mine/arith_overflow/\(slug)",
+            family: "arith_overflow",
+            role: if control {
+                "control"
+            } else {
+                "target"
+            },
+            seed: p.seed,
+            generator_version: 1,
+            semantics: "matched_external",
+            mechanism: take base,
+            expected: clone(answer),
+            effect_digest: None,
+            upstream_ref: None,
+            source: take h,
+            peer_c: Some(take c),
+            baseline: None,
+        ),
+        peer_rust: take rust,
+    )
+}
+
+fn negative(p: Input) -> Option[witness.DoOutcome] {
+    if let Checked(op) = p.shape {
+        let answer = checked_result(op, first(p), p.y, true)
+        if let witness.Trap(_) = answer {
+            return Some(take answer)
+        }
+    }
+    None
+}
+
+pub fn emit(p: Input) -> Pair {
+    let mut control: Option[Sample] = None
+    if let Checked(op) = p.shape {
+        if let Some(answer) = negative(p) {
+            control = Some(sample(p, checked_bodies(op, true), answer, true))
+        }
+    }
+    Pair(target: sample(p, bodies(p.shape), expected(p), false), control: take control)
+}
+
+fn candidates(p: Input) -> List[Input] {
+    let mut next: List[Input] = []
+    if p.fold {
+        let mut simpler = p
+        simpler.x = first(p)
+        simpler.fold = false
+        list.push(mut next, simpler)
+    }
+    for left in [true, false] {
+        let n = if left {
+            p.x
+        } else {
+            p.y
+        }
+        if n == 0 {
+            continue
+        }
+        for v in [0u64, 1u64, 2u64, 63u64, 64u64, TOP, n >> 1, n & (n - 1)] {
+            if v >= n {
+                continue
+            }
+            let mut smaller = p
+            if left {
+                smaller.x = v
+            } else {
+                smaller.y = v
+            }
+            list.push(mut next, smaller)
+        }
+    }
+    take next
+}
+
+pub fn minimize(p: Input, reproduces: scoped fn(Pair) -> bool waits) -> Option[Input] waits {
+    if !reproduces(emit(p)) {
+        return None
+    }
+    let want = expected(p)
+    let trap = negative(p)
+    let mut best = p
+    loop {
+        let mut changed = false
+        for next in candidates(best) {
+            if expected(next) == want && negative(next) == trap && reproduces(emit(next)) {
+                best = next
+                changed = true
+                break
+            }
+        }
+        if !changed {
+            return Some(best)
+        }
+    }
+}
+
+fn quoted(s: String) -> String {
+    let mut out = string.new()
+    std.json.push_quoted(mut out, s)
+    take out
+}
+
+pub fn hdata(s: Sample) -> String {
+    let c = view s.trial
+    let mut out = "mine_v1.MiningCase(\n    schema_version: \(c.schema_version),\n"
+    string.push(mut out, "    case_id: \(quoted(c.case_id)),\n    family: \(quoted(c.family)),\n")
+    string.push(
+        mut out, "    role: \(quoted(c.role)),\n    seed: \(c.seed),\n    generator_version: \(c.generator_version),\n",
+    )
+    string.push(
+        mut out, "    semantics: \(quoted(c.semantics)),\n    mechanism: \(quoted(c.mechanism)),\n",
+    )
+    string.push(
+        mut out, "    expected: \(witness.oracle(c.expected)),\n    effect_digest: None,\n    upstream_ref: None,\n",
+    )
+    string.push(
+        mut out, "    source: \(quoted(c.source)),\n    peer_c: Some(\(quoted(option.unwrap(clone(c.peer_c))))),\n    baseline: None,\n)\n",
+    )
+    take out
+}
