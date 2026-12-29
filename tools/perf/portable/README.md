@@ -220,6 +220,7 @@ Workloads outside the catalog, such as your own, stay in `results/`.
 | [`key-projection-rollup`](workloads/key-projection-rollup/README.md) | Sales projection, unique indexing, stable grouping and ordered sums in `hirsel.ai/collections`, direct Hirsel and C++20 with `unordered_dense` |
 | [`columnar-last-seen`](workloads/columnar-last-seen/README.md) | Active-user replay, borrowed timestamp scans, retained IDs and churn in `hirsel.ai/collections` against Map, interner and two C++20 `unordered_dense` layouts |
 | [`tensor-autograd`](workloads/tensor-autograd/README.md) | FP32 view gradients, batched products, reductions and MNIST training against TorchNim, OpenBLAS and strict C, with optional PyTorch CPU. |
+| [`tensor-gpu`](workloads/tensor-gpu/README.md) | Opt-in FP32 matrix product, pointwise chain and reductions on Vulkan hardware and the same host CPU. |
 | [`lru-cache-generic`](workloads/lru-cache-generic/README.md) | The generic `Lru` of `hirsel.ai/collections` on frozen 2,000,000-operation Zipf and scan traces, at 256, 4,096 and 65,536 entries over `(u64, u64)`, `(String, u64)` and `(String, Bytes)`, against `lru-rs` 0.19.3 |
 | [`radix-trie-prefix-scan`](workloads/radix-trie-prefix-scan/README.md) | Building and updating a byte trie and scanning full or bounded prefixes with `hirsel.ai/collections` and Rust `radix_trie` |
 | [`std-float-transcendentals`](workloads/std-float-transcendentals/README.md) | `std.float` `exp`, `exp2`, `ln`, `log2` and `pow` over 1,048,576 frozen `f64` inputs each against Arm optimized-routines v26.07 |
