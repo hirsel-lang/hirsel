@@ -15,14 +15,228 @@ pkg fn build_decides(
     compute_scalar.condition(m, c, x)
 }
 
-type ArmTest {
-    by_key: bool,
-    retry: bool
+type MatchPlan {
+    base: u64,
+    span: u64,
+    present: u64,
+    join: u64,
+    words: List[MatchWord],
+    fallback: Option[MatchResult]
 }
 
-// A resource out of its block: its pattern, its fields and the slots that hold them.
-type Emptied {
-    pattern: source.syntax.PatId,
-    fields: List[ir.ValueId],
-    slot: u32
+fn match_plan(
+    b: ir.Body,
+    arms: ir.Range,
+    other: ir.EdgeId,
+    mut uses: List[u64],
+) -> Option[MatchPlan] {
+    let start: u64 = int.widen(arms.start)
+    let base = b.arms[start].key
+    let last = b.arms[ir.end(arms) - 1].key
+    if last <= base || last - base == int.U64_MAX {
+        return None
+    }
+    let span = last - base + 1
+    let dense = span == int.widen(arms.len)
+    if !dense && (span > 64 || arms.len < 4) {
+        return None
+    }
+    let mut present = 0u64
+    let mut rows: List[MatchResult] = ir.empty_list()
+    for i in start .. ir.end(arms) {
+        let arm = b.arms[i]
+        if arm.key > last || i != start && arm.key <= b.arms[i - 1].key {
+            return None
+        }
+        let row = match_result(b, arm.edge, mut uses)?
+        if i != start && (row.join != rows[0].join || row.count != rows[0].count) {
+            return None
+        }
+        ir.push(mut rows, row)
+        if !dense {
+            present |= 1u64 << (arm.key - base)
+        }
+    }
+    let mut words: List[MatchWord] = ir.empty_list()
+    for column in 0u64 .. int.widen(rows[0].count) {
+        let word = match_word(b, start, rows, column, span)?
+        ir.push(mut words, word)
+    }
+    let mut fallback: Option[MatchResult] = None
+    if let Some(row) = match_result(b, other, mut uses) {
+        if row.join == rows[0].join && row.count == rows[0].count {
+            fallback = Some(row)
+        }
+    }
+    Some(MatchPlan(
+        base: base,
+        span: span,
+        present: present,
+        join: rows[0].join,
+        words: take words,
+        fallback: fallback,
+    ))
+}
+
+fn match_constant(mut w: ir.Body, mut ops: List[ir.Inst], bits: u64) -> ir.ValueId {
+    let v = fresh_value(mut w)
+    ir.push(mut ops, ir.Const(result: v, bits: bits))
+    v
+}
+
+fn match_index(
+    mut w: ir.Body,
+    mut ops: List[ir.Inst],
+    index: ir.ValueId,
+    bits: u64,
+    width: u64,
+) -> ir.ValueId {
+    let offset = if width == 1 {
+        index
+    } else {
+        let stride = match_constant(mut w, mut ops, width)
+        div_word(mut w, mut ops, ir.Mul, index, stride)
+    }
+    let limit = match_constant(mut w, mut ops, 63)
+    let shift = div_word(mut w, mut ops, ir.BitAnd, offset, limit)
+    let table = match_constant(mut w, mut ops, bits)
+    let high = div_word(mut w, mut ops, ir.Shr, table, shift)
+    let mask = match_constant(mut w, mut ops, (1u64 << width) - 1)
+    div_word(mut w, mut ops, ir.BitAnd, high, mask)
+}
+
+fn match_output(
+    mut w: ir.Body,
+    mut ops: List[ir.Inst],
+    subject: ir.ValueId,
+    index: ir.ValueId,
+    valid: ir.ValueId,
+    word: MatchWord,
+    fallback: Option[u64],
+) -> ir.ValueId {
+    if let SameWord(1) = word && fallback == Some(0) {
+        return valid
+    }
+    let value = match word {
+        SubjectWord => subject,
+        OrdinalWord => index,
+        SameWord(n) => match_constant(mut w, mut ops, n),
+        IndexedWord(bits: bits, width: width) => match_index(mut w, mut ops, index, bits, width),
+    }
+    let Some(miss) = fallback else {
+        return value
+    }
+    if let SameWord(n) = word && n == miss {
+        return value
+    }
+    let other = match_constant(mut w, mut ops, miss)
+    let result = fresh_value(mut w)
+    let pick = intrinsic_name(mut w, machine.SELECT_WORD)
+    ir.push(mut ops, pk_call(mut w, pick, [valid, value, other], result))
+    result
+}
+
+fn match_return(b: ir.Body, join: u64, args: List[ir.ValueId]) -> Option[List[ir.ValueId]] {
+    let block = b.blocks[join]
+    let ir.Return(r) = block.term else {
+        return None
+    }
+    if block.insts.len != 0 || r.len != block.params.len {
+        return None
+    }
+    let mut result: List[ir.ValueId] = ir.empty_list()
+    for k in int.widen(r.start) .. ir.end(r) {
+        let i = pr_param_index(b, join, b.pool[k])
+        if i >= list.len(args) {
+            return None
+        }
+        ir.push(mut result, args[i])
+    }
+    Some(take result)
+}
+
+fn emit_match_result(
+    mut w: ir.Body,
+    t: u64,
+    subject: ir.ValueId,
+    other: ir.EdgeId,
+    plan: MatchPlan,
+) {
+    let mut ops: List[ir.Inst] = ir.empty_list()
+    let index = if plan.base == 0 {
+        subject
+    } else {
+        let base = match_constant(mut w, mut ops, plan.base)
+        div_word(mut w, mut ops, ir.Sub, subject, base)
+    }
+    let end = match_constant(mut w, mut ops, plan.span)
+    let mut valid = div_compare(mut w, mut ops, ir.Lt, index, end)
+    if plan.present != 0 {
+        let bit = match_index(mut w, mut ops, index, plan.present, 1)
+        valid = div_word(mut w, mut ops, ir.BitAnd, valid, bit)
+    }
+    let origin = ir.origin(0, false, 0)
+    if option.is_none(plan.fallback) {
+        crc_append(mut w, t, ops, origin)
+        ir.clear(mut ops)
+    }
+    let mut args: List[ir.ValueId] = ir.empty_list()
+    for i in 0u64 .. list.len(plan.words) {
+        let miss = match plan.fallback {
+            Some(row) => Some(row.words[i]),
+            None => None,
+        }
+        let v = match_output(mut w, mut ops, subject, index, valid, plan.words[i], miss)
+        ir.push(mut args, v)
+    }
+    let term = if plan.join == PR_NONE {
+        ir.Return(pk_pool(mut w, args))
+    } else if let Some(result) = match_return(w, plan.join, args) {
+        ir.Return(pk_pool(mut w, result))
+    } else {
+        ir.Jump(fresh_edge(mut w, plan.join, args))
+    }
+    if option.is_some(plan.fallback) {
+        crc_append(mut w, t, ops, origin)
+        w.blocks[t].term = term
+    } else {
+        // A miss still has its own continuation. Keep the lookup off that path.
+        let yes = if let ir.Jump(e) = term && list.is_empty(ops) {
+            e
+        } else {
+            let hit = crc_block(mut w, term)
+            crc_append(mut w, hit, ops, origin)
+            fresh_edge(mut w, hit, [])
+        }
+        w.blocks[t].term = ir.Branch(condition: valid, yes: yes, no: other)
+    }
+}
+
+fn match_results(b: ir.Body) -> Option[ir.Body] {
+    let mut uses: List[u64] = ir.empty_list()
+    let mut changed: Option[ir.Body] = None
+    for t in 0u64 .. list.len(b.blocks) {
+        let ir.Switch(value: subject, arms: arms, otherwise: other) = b.blocks[t].term else {
+            continue
+        }
+        if arms.len < 2 {
+            continue
+        }
+        let Some(plan) = match_plan(b, arms, other, mut uses) else {
+            continue
+        }
+        if option.is_none(view changed) {
+            if !pr_single(b, word_defs(b)) {
+                return None
+            }
+            changed = Some(ir.dup(b))
+        }
+        if let Some(mut w) = changed {
+            emit_match_result(mut w, t, subject, other, plan)
+        }
+    }
+    let Some(take w) = take changed else {
+        return None
+    }
+    Some(keep_reached(w, reached_blocks(w)))
 }
