@@ -12,7 +12,816 @@ const CHECKPOINT_PACK_BULK_AFTER: u64 = 2
 
 const CHECKPOINT_PIN_PACK_BULK_AFTER: u64 = 4
 
+const CHECKPOINT_PIN_INDEX_BULK_AFTER: u64 = 16
+
+const POOL_SCRATCH_CAP: u64 = 4112
+
 pkg const CHECKPOINT_PACK_FDS: u64 = 8
+
+// Generation-scoped pool of read-only immutable checkpoint pack handles.
+// Owned directly by `Db` for writer cold misses (zero task/channel overhead),
+// and wrapped in `CheckpointPackPoolActor` for concurrent `Reader`s.
+type PooledPackFile: send {
+    file: HostFile,
+    size: u64,
+    reads: u64
+}
+
+pkg opaque type CheckpointPackPool: send {
+    d: Dir,
+    store: store.StoreId,
+    index: page_layout.CheckpointRoot,
+    open_order: Inline[u64, 8],
+    open_count: u64,
+    packs: Map[u64, PooledPackFile],
+    scratch: Option[Bytes]
+}
+
+type PoolReadOutcome: send =
+    PoolReadSlice(Bytes)
+    | PoolReadSplit(Bytes, Bytes)
+    | PoolReadWhole(Bytes)
+    | PoolNeedWhole(u64, Bytes)
+    | PoolNeedWholeSplit(u64, Bytes, Bytes)
+
+type PackPoolMsg: send =
+    PoolReadExtent(
+        seq: u64,
+        offset: u64,
+        width: u64,
+        bulk_limit: u64,
+        bulk_after: u64,
+        index: bool,
+        buf: Bytes,
+        reply: Sender[Result[PoolReadOutcome, store.Error]],
+    )
+    | PoolReadSplitReq(
+        seq: u64,
+        offset: u64,
+        width: u64,
+        digest: Inline[u8, 32],
+        bulk_after: u64,
+        head: Bytes,
+        payload: Bytes,
+        reply: Sender[Result[PoolReadOutcome, store.Error]],
+    )
+    | PoolReadWholeReq(
+        seq: u64,
+        buf: Bytes,
+        chunk: Bytes,
+        reply: Sender[Result[Bytes, store.Error]],
+    )
+    | PoolCloseReq(reply: Sender[Result[(), store.Error]])
+
+pkg opaque type CheckpointPackPoolClient: send {
+    store: store.StoreId,
+    index: page_layout.CheckpointRoot,
+    tx: Sender[PackPoolMsg]
+}
+
+pkg opaque type CheckpointPackPoolActor {
+    client: CheckpointPackPoolClient,
+    close_tx: Sender[Result[(), store.Error]],
+    close_rx: Receiver[Result[(), store.Error]],
+    worker: Task[()]
+}
+
+type PackPoolActorInit: send {
+    pool: CheckpointPackPool,
+    inbox: Receiver[PackPoolMsg]
+}
+
+type ReaderPackPool: send =
+    NoPackPool
+    | DirectPackPool(CheckpointPackPool)
+    | SharedPackPool(CheckpointPackPoolClient)
+
+const PACK_POOL_ACTOR_BUDGET: u64 = 131072
+
+pkg fn new_checkpoint_pack_pool(
+    d: Dir,
+    store: store.StoreId,
+    index: page_layout.CheckpointRoot,
+) -> CheckpointPackPool {
+    let mut packs: Map[u64, PooledPackFile] = map.new()
+    let _ = map.try_reserve(mut packs, CHECKPOINT_PACK_FDS)
+    CheckpointPackPool(
+        d,
+        store,
+        index,
+        open_order: [0; 8],
+        open_count: 0,
+        packs: take packs,
+        scratch: None,
+    )
+}
+
+pkg fn pack_pool_matches(
+    pool: CheckpointPackPool,
+    store: store.StoreId,
+    index: page_layout.CheckpointRoot,
+) -> bool noalloc {
+    pool.index.pack != 0
+        && types.same(pool.store.hi, pool.store.lo, store.hi, store.lo)
+        && pool.index == index
+}
+
+fn pack_pool_client_matches(
+    client: CheckpointPackPoolClient,
+    store: store.StoreId,
+    index: page_layout.CheckpointRoot,
+) -> bool noalloc {
+    client.index.pack != 0
+        && types.same(client.store.hi, client.store.lo, store.hi, store.lo)
+        && client.index == index
+}
+
+fn pool_remove_open(mut pool: CheckpointPackPool, seq: u64) noalloc {
+    for i in 0 .. pool.open_count {
+        if pool.open_order[i] == seq {
+            pool.open_count -= 1
+            for j in i .. pool.open_count {
+                pool.open_order[j] = pool.open_order[j + 1]
+            }
+            return ()
+        }
+    }
+}
+
+fn pool_take_pack(
+    mut pool: CheckpointPackPool,
+    seq: u64,
+    offset: u64,
+) -> Result[PooledPackFile, store.Error] waits {
+    if let Some(take pack) = map.remove(mut pool.packs, seq) {
+        pool_remove_open(mut pool, seq)
+        return Ok(take pack)
+    }
+    if pool.open_count == CHECKPOINT_PACK_FDS {
+        let oldest = pool.open_order[0u64]
+        pool_remove_open(mut pool, oldest)
+        let Some(take old) = map.remove(mut pool.packs, oldest) else {
+            fail("checkpoint pack pool: missing open pack")
+        }
+        let PooledPackFile(file: take old_file, ..) = take old
+        disk_io(host.close(take old_file))?
+    }
+    let name = paged_pack_path(seq)?
+    let (take file, size) = reader_open_pack_file(pool.d, name, offset)?
+    Ok(PooledPackFile(file: take file, size, reads: 0))
+}
+
+fn pool_return_pack(mut pool: CheckpointPackPool, seq: u64, take pack: PooledPackFile) waits {
+    if let Ok(()) = map.try_reserve(mut pool.packs, 1) {
+        pool.open_order[pool.open_count] = seq
+        pool.open_count += 1
+        map.insert(mut pool.packs, seq, take pack)
+    } else {
+        let PooledPackFile(file: take file, ..) = take pack
+        let _ = host.close(take file)
+    }
+}
+
+pkg fn close_checkpoint_pack_pool(mut pool: CheckpointPackPool) -> Result[(), store.Error] waits {
+    let mut first: Result[(), store.Error] = Ok(())
+    let count = pool.open_count
+    pool.open_count = 0
+    pool.index = no_checkpoint_root()
+    pool.scratch = None
+    for i in 0 .. count {
+        let Some(take pack) = map.remove(mut pool.packs, pool.open_order[i]) else {
+            fail("checkpoint pack pool: missing open pack on close")
+        }
+        let PooledPackFile(file: take file, ..) = take pack
+        let closed = disk_io(host.close(take file))
+        if result.is_ok(first) {
+            first = take closed
+        }
+    }
+    first
+}
+
+fn read_into_buffer_seq(
+    mut handle: HostFile,
+    seq: u64,
+    offset: u64,
+    size: u64,
+    mut raw: Bytes,
+) -> Result[(), store.Error] waits {
+    list.clear(mut raw)
+    while list.len(raw) < size limit size {
+        let at = offset + list.len(raw)
+        let n = disk_io(host.read_at(mut handle, at, mut raw))?
+        if n == 0 {
+            return Error(format.disk_fault(paged_pack_path(seq)?, at, Truncated))
+        }
+    }
+    if list.len(raw) > size {
+        list.truncate(mut raw, size)
+    }
+    Ok(())
+}
+
+fn read_into_buffer_chunked_seq(
+    mut handle: HostFile,
+    seq: u64,
+    size: u64,
+    mut raw: Bytes,
+    mut chunk: Bytes,
+) -> Result[(), store.Error] waits {
+    if size <= CHECKPOINT_BULK_CHUNK_BYTES {
+        return read_into_buffer_seq(mut handle, seq, 0, size, mut raw)
+    }
+    list.clear(mut raw)
+    let mut pos = 0u64
+    while pos < size limit size {
+        let want = order.min(CHECKPOINT_BULK_CHUNK_BYTES, size - pos)
+        read_into_buffer_seq(mut handle, seq, pos, want, mut chunk)?
+        list.append(mut raw, chunk)
+        pos += want
+    }
+    Ok(())
+}
+
+fn reader_bulk_params(indexed: IndexedCheckpointReader, index: bool) -> (u64, u64) noalloc {
+    if index {
+        if indexed.allow_bulk {
+            (CHECKPOINT_INDEX_BULK_LIMIT, CHECKPOINT_INDEX_BULK_AFTER + 1)
+        } else {
+            (CHECKPOINT_PACK_BULK_LIMIT, CHECKPOINT_PIN_INDEX_BULK_AFTER + 1)
+        }
+    } else {
+        (CHECKPOINT_PACK_BULK_LIMIT, indexed.pack_bulk_after)
+    }
+}
+
+fn pack_pool_want_bulk(
+    index: bool,
+    bulk_limit: u64,
+    bulk_after: u64,
+    size: u64,
+    reads: u64,
+) -> bool noalloc {
+    let tiny = if index {
+        CHECKPOINT_INDEX_TINY_LIMIT
+    } else {
+        CHECKPOINT_PACK_TINY_LIMIT
+    }
+    size <= tiny || (bulk_after != 0u64 && reads + 1 >= bulk_after && size <= bulk_limit)
+}
+
+fn pack_pool_read(
+    mut pool: CheckpointPackPool,
+    seq: u64,
+    offset: u64,
+    width: u64,
+    bulk_limit: u64,
+    bulk_after: u64,
+    index: bool,
+    take buf: Bytes,
+    inline_bulk_limit: u64,
+) -> Result[PoolReadOutcome, store.Error] waits {
+    let mut pack = pool_take_pack(mut pool, seq, offset)?
+    if offset > pack.size || width > pack.size - offset {
+        pool_return_pack(mut pool, seq, take pack)
+        return Error(format.disk_fault(paged_pack_path(seq)?, offset, Truncated))
+    }
+    if pack_pool_want_bulk(index, bulk_limit, bulk_after, pack.size, pack.reads) {
+        if pack.size > inline_bulk_limit {
+            let size = pack.size
+            pool_return_pack(mut pool, seq, take pack)
+            return Ok(PoolNeedWhole(size, take buf))
+        }
+        let name = paged_pack_path(seq)?
+        match read_disk_bytes_chunked(mut pack.file, name, pack.size) {
+            Ok(take whole) => {
+                let PooledPackFile(file: take file, ..) = take pack
+                disk_io(host.close(take file))?
+                return Ok(PoolReadWhole(take whole))
+            },
+            Error(take e) => {
+                if let Full(Allocation(_)) = view e {
+                    ()
+                } else {
+                    pool_return_pack(mut pool, seq, take pack)
+                    return Error(take e)
+                }
+            },
+        }
+    }
+    let mut raw = take buf
+    let read = read_into_buffer_seq(mut pack.file, seq, offset, width, mut raw)
+    pack.reads += 1
+    pool_return_pack(mut pool, seq, take pack)
+    read?
+    Ok(PoolReadSlice(take raw))
+}
+
+fn pack_pool_read_split(
+    mut pool: CheckpointPackPool,
+    seq: u64,
+    offset: u64,
+    width: u64,
+    digest: Inline[u8, 32],
+    bulk_after: u64,
+    take head: Bytes,
+    take payload: Bytes,
+    inline_bulk_limit: u64,
+) -> Result[PoolReadOutcome, store.Error] waits {
+    let total = 16 + width
+    let mut pack = pool_take_pack(mut pool, seq, offset)?
+    if offset > pack.size || total > pack.size - offset {
+        pool_return_pack(mut pool, seq, take pack)
+        return Error(format.disk_fault(paged_pack_path(seq)?, offset, Truncated))
+    }
+    if pack_pool_want_bulk(false, CHECKPOINT_PACK_BULK_LIMIT, bulk_after, pack.size, pack.reads) {
+        if pack.size > inline_bulk_limit {
+            let size = pack.size
+            pool_return_pack(mut pool, seq, take pack)
+            return Ok(PoolNeedWholeSplit(size, take head, take payload))
+        }
+        let name = paged_pack_path(seq)?
+        match read_disk_bytes_chunked(mut pack.file, name, pack.size) {
+            Ok(take whole) => {
+                let PooledPackFile(file: take file, ..) = take pack
+                disk_io(host.close(take file))?
+                return Ok(PoolReadWhole(take whole))
+            },
+            Error(take e) => {
+                if let Full(Allocation(_)) = view e {
+                    ()
+                } else {
+                    pool_return_pack(mut pool, seq, take pack)
+                    return Error(take e)
+                }
+            },
+        }
+    }
+    let mut scratch = match replace(mut pool.scratch, None) {
+        Some(take held) => take held,
+        None => match disk_read_buffer(POOL_SCRATCH_CAP) {
+            Ok(take fresh) => take fresh,
+            Error(take e) => {
+                pool_return_pack(mut pool, seq, take pack)
+                return Error(take e)
+            },
+        },
+    }
+    let read = read_into_buffer_seq(mut pack.file, seq, offset, total, mut scratch)
+    pack.reads += 1
+    pool_return_pack(mut pool, seq, take pack)
+    if let Error(take e) = take read {
+        pool.scratch = Some(take scratch)
+        return Error(take e)
+    }
+    if !verify_checkpoint_frame_digest(seq, offset, scratch, digest) {
+        pool.scratch = Some(take scratch)
+        return Error(format.disk_fault(paged_pack_path(seq)?, offset, Checksum))
+    }
+    let mut out_head = take head
+    let mut out_payload = take payload
+    list.clear(mut out_head)
+    list.append(mut out_head, list.slice(scratch, 0, 16))
+    list.clear(mut out_payload)
+    list.append(mut out_payload, list.slice(scratch, 16, total))
+    pool.scratch = Some(take scratch)
+    Ok(PoolReadSplit(take out_head, take out_payload))
+}
+
+fn pack_pool_read_whole(
+    mut pool: CheckpointPackPool,
+    seq: u64,
+    take buf: Bytes,
+    take chunk: Bytes,
+) -> Result[Bytes, store.Error] waits {
+    let mut pack = pool_take_pack(mut pool, seq, 0)?
+    let mut whole = take buf
+    let mut scratch = take chunk
+    let read = read_into_buffer_chunked_seq(mut pack.file, seq, pack.size, mut whole, mut scratch)
+    match take read {
+        Ok(()) => {
+            let PooledPackFile(file: take file, ..) = take pack
+            disk_io(host.close(take file))?
+            Ok(take whole)
+        },
+        Error(take e) => {
+            pool_return_pack(mut pool, seq, take pack)
+            Error(take e)
+        },
+    }
+}
+
+fn pack_pool_actor_loop(take init: PackPoolActorInit) waits {
+    let PackPoolActorInit(pool: mut pool, inbox: rx) = take init
+    loop forever {
+        let Ok(take msg) = channel.receive(rx) else {
+            let _ = close_checkpoint_pack_pool(mut pool)
+            return ()
+        }
+        match take msg {
+            PoolReadExtent(
+                seq,
+                offset,
+                width,
+                bulk_limit,
+                bulk_after,
+                index,
+                buf: take buf,
+                reply,
+            ) => {
+                let res = pack_pool_read(
+                    mut pool,
+                    seq,
+                    offset,
+                    width,
+                    bulk_limit,
+                    bulk_after,
+                    index,
+                    take buf,
+                    CHECKPOINT_INDEX_TINY_LIMIT,
+                )
+                let _ = channel.send(reply, take res)
+            },
+            PoolReadSplitReq(
+                seq,
+                offset,
+                width,
+                digest,
+                bulk_after,
+                head: take head,
+                payload: take payload,
+                reply,
+            ) => {
+                let res = pack_pool_read_split(
+                    mut pool,
+                    seq,
+                    offset,
+                    width,
+                    digest,
+                    bulk_after,
+                    take head,
+                    take payload,
+                    CHECKPOINT_INDEX_TINY_LIMIT,
+                )
+                let _ = channel.send(reply, take res)
+            },
+            PoolReadWholeReq(seq, buf: take buf, chunk: take chunk, reply) => {
+                let res = pack_pool_read_whole(mut pool, seq, take buf, take chunk)
+                let _ = channel.send(reply, take res)
+            },
+            PoolCloseReq(reply) => {
+                let closed = close_checkpoint_pack_pool(mut pool)
+                let _ = channel.send(reply, take closed)
+                return ()
+            },
+        }
+    }
+}
+
+pkg fn try_spawn_pack_pool(
+    tasks: Tasks,
+    d: Dir,
+    store: store.StoreId,
+    index: page_layout.CheckpointRoot,
+) -> Option[CheckpointPackPoolActor] {
+    if index.pack == 0 {
+        return None
+    }
+    let Ok((take tx, take rx, take close_tx, take close_rx)) = (
+        bound bytes 16384 {
+            let (tx, rx): (Sender[PackPoolMsg], Receiver[PackPoolMsg]) = channel.new(32)
+            let (
+                close_tx,
+                close_rx,
+            ): (Sender[Result[(), store.Error]], Receiver[Result[(), store.Error]]) = channel.new(1)
+            (take tx, take rx, take close_tx, take close_rx)
+        }
+    ) else {
+        return None
+    }
+    let init = PackPoolActorInit(pool: new_checkpoint_pack_pool(d, store, index), inbox: take rx)
+    let Ok(
+        take worker,
+    ) = task.try_spawn(tasks, bytes PACK_POOL_ACTOR_BUDGET, take init, pack_pool_actor_loop) else {
+        return None
+    }
+    Some(CheckpointPackPoolActor(
+        client: CheckpointPackPoolClient(store, index, tx: take tx),
+        close_tx: take close_tx,
+        close_rx: take close_rx,
+        worker: take worker,
+    ))
+}
+
+pkg fn pack_pool_actor_client(actor: CheckpointPackPoolActor) -> CheckpointPackPoolClient noalloc {
+    CheckpointPackPoolClient(
+        store: actor.client.store,
+        index: actor.client.index,
+        tx: channel.sender(actor.client.tx),
+    )
+}
+
+pkg fn share_pack_pool_client(
+    client: Option[CheckpointPackPoolClient],
+) -> Option[CheckpointPackPoolClient] noalloc {
+    match view client {
+        Some(
+            held,
+        ) => Some(CheckpointPackPoolClient(
+            store: held.store,
+            index: held.index,
+            tx: channel.sender(held.tx),
+        )),
+        None => None,
+    }
+}
+
+pkg fn close_pack_pool_actor(take actor: CheckpointPackPoolActor) -> Result[(), store.Error] waits {
+    let CheckpointPackPoolActor(
+        client: take client,
+        close_tx: take close_tx,
+        close_rx: take close_rx,
+        worker: take worker,
+    ) = take actor
+    let closed = if let Ok(()) = channel.send(client.tx, PoolCloseReq(reply: take close_tx)) {
+        match channel.receive(close_rx) {
+            Ok(take res) => take res,
+            Error(_) => Ok(()),
+        }
+    } else {
+        Ok(())
+    }
+    let _ = task.join(take worker)
+    take closed
+}
+
+type PoolClientOutcome: send = PoolClientDone(PoolReadOutcome) | PoolClientClosed
+
+fn pool_client_read_whole(
+    client: CheckpointPackPoolClient,
+    seq: u64,
+    size: u64,
+) -> Result[Option[Result[Bytes, store.Error]], store.Error] waits {
+    let whole_alloc: Result[(Bytes, Bytes), store.Error] = match disk_read_buffer(size) {
+        Ok(take whole_buf) => if size > CHECKPOINT_BULK_CHUNK_BYTES {
+            match disk_read_buffer(CHECKPOINT_BULK_CHUNK_BYTES) {
+                Ok(take chunk_buf) => Ok((take whole_buf, take chunk_buf)),
+                Error(take e) => Error(take e),
+            }
+        } else {
+            Ok((take whole_buf, list.new()))
+        },
+        Error(take e) => Error(take e),
+    }
+    match take whole_alloc {
+        Ok((take whole_buf, take chunk_buf)) => {
+            let (
+                w_tx,
+                w_rx,
+            ): (
+                Sender[Result[Bytes, store.Error]],
+                Receiver[Result[Bytes, store.Error]],
+            ) = disk_allocation(
+                fn() -> Result[
+                    (Sender[Result[Bytes, store.Error]], Receiver[Result[Bytes, store.Error]]),
+                    store.Error,
+                ] {
+                    Ok(channel.new(1))
+                },
+            )?
+            if let Error(
+                _,
+            ) = channel.send(
+                client.tx,
+                PoolReadWholeReq(seq, buf: take whole_buf, chunk: take chunk_buf, reply: take w_tx),
+            ) {
+                return Ok(None)
+            }
+            let Ok(take got) = channel.receive(w_rx) else {
+                return Ok(None)
+            }
+            Ok(Some(Ok((take got)?)))
+        },
+        Error(take e) => {
+            if let Full(Allocation(_)) = view e {
+                Ok(Some(Error(take e)))
+            } else {
+                Error(take e)
+            }
+        },
+    }
+}
+
+fn pool_client_read(
+    client: CheckpointPackPoolClient,
+    seq: u64,
+    offset: u64,
+    width: u64,
+    bulk_limit: u64,
+    bulk_after: u64,
+    index: bool,
+    take buf: Bytes,
+) -> Result[PoolClientOutcome, store.Error] waits {
+    let (
+        reply_tx,
+        reply_rx,
+    ): (
+        Sender[Result[PoolReadOutcome, store.Error]],
+        Receiver[Result[PoolReadOutcome, store.Error]],
+    ) = disk_allocation(
+        fn() -> Result[
+            (
+                Sender[Result[PoolReadOutcome, store.Error]],
+                Receiver[Result[PoolReadOutcome, store.Error]],
+            ),
+            store.Error,
+        ] {
+            Ok(channel.new(1))
+        },
+    )?
+    if let Error(
+        _,
+    ) = channel.send(
+        client.tx,
+        PoolReadExtent(
+            seq,
+            offset,
+            width,
+            bulk_limit,
+            bulk_after,
+            index,
+            buf: take buf,
+            reply: take reply_tx,
+        ),
+    ) {
+        return Ok(PoolClientClosed)
+    }
+    let Ok(take first) = channel.receive(reply_rx) else {
+        return Ok(PoolClientClosed)
+    }
+    let outcome = (take first)?
+    let (size, take orig_buf) = match take outcome {
+        PoolNeedWhole(size, take orig_buf) => (size, take orig_buf),
+        PoolReadSlice(take raw) => return Ok(PoolClientDone(PoolReadSlice(take raw))),
+        PoolReadWhole(take whole) => return Ok(PoolClientDone(PoolReadWhole(take whole))),
+        PoolReadSplit(..) | PoolNeedWholeSplit(..) => {
+            fail("checkpoint pack pool: unexpected split outcome")
+        },
+    }
+    match pool_client_read_whole(client, seq, size)? {
+        None => Ok(PoolClientClosed),
+        Some(Ok(take whole)) => Ok(PoolClientDone(PoolReadWhole(take whole))),
+        Some(Error(_)) => {
+            let (
+                r_tx,
+                r_rx,
+            ): (
+                Sender[Result[PoolReadOutcome, store.Error]],
+                Receiver[Result[PoolReadOutcome, store.Error]],
+            ) = disk_allocation(
+                fn() -> Result[
+                    (
+                        Sender[Result[PoolReadOutcome, store.Error]],
+                        Receiver[Result[PoolReadOutcome, store.Error]],
+                    ),
+                    store.Error,
+                ] {
+                    Ok(channel.new(1))
+                },
+            )?
+            if let Error(
+                _,
+            ) = channel.send(
+                client.tx,
+                PoolReadExtent(
+                    seq,
+                    offset,
+                    width,
+                    bulk_limit: 0,
+                    bulk_after: 0,
+                    index,
+                    buf: take orig_buf,
+                    reply: take r_tx,
+                ),
+            ) {
+                return Ok(PoolClientClosed)
+            }
+            let Ok(take retry) = channel.receive(r_rx) else {
+                return Ok(PoolClientClosed)
+            }
+            Ok(PoolClientDone((take retry)?))
+        },
+    }
+}
+
+fn pool_client_read_split(
+    client: CheckpointPackPoolClient,
+    seq: u64,
+    offset: u64,
+    width: u64,
+    digest: Inline[u8, 32],
+    bulk_after: u64,
+    take head: Bytes,
+    take payload: Bytes,
+) -> Result[PoolClientOutcome, store.Error] waits {
+    let (
+        reply_tx,
+        reply_rx,
+    ): (
+        Sender[Result[PoolReadOutcome, store.Error]],
+        Receiver[Result[PoolReadOutcome, store.Error]],
+    ) = disk_allocation(
+        fn() -> Result[
+            (
+                Sender[Result[PoolReadOutcome, store.Error]],
+                Receiver[Result[PoolReadOutcome, store.Error]],
+            ),
+            store.Error,
+        ] {
+            Ok(channel.new(1))
+        },
+    )?
+    if let Error(
+        _,
+    ) = channel.send(
+        client.tx,
+        PoolReadSplitReq(
+            seq,
+            offset,
+            width,
+            digest,
+            bulk_after,
+            head: take head,
+            payload: take payload,
+            reply: take reply_tx,
+        ),
+    ) {
+        return Ok(PoolClientClosed)
+    }
+    let Ok(take first) = channel.receive(reply_rx) else {
+        return Ok(PoolClientClosed)
+    }
+    let outcome = (take first)?
+    let (size, take orig_head, take orig_payload) = match take outcome {
+        PoolNeedWholeSplit(
+            size,
+            take orig_head,
+            take orig_payload,
+        ) => (size, take orig_head, take orig_payload),
+        PoolReadSplit(
+            take out_head,
+            take out_payload,
+        ) => return Ok(PoolClientDone(PoolReadSplit(take out_head, take out_payload))),
+        PoolReadWhole(take whole) => return Ok(PoolClientDone(PoolReadWhole(take whole))),
+        PoolReadSlice(..) | PoolNeedWhole(..) => {
+            fail("checkpoint pack pool: unexpected non-split outcome")
+        },
+    }
+    match pool_client_read_whole(client, seq, size)? {
+        None => Ok(PoolClientClosed),
+        Some(Ok(take whole)) => Ok(PoolClientDone(PoolReadWhole(take whole))),
+        Some(Error(_)) => {
+            let (
+                r_tx,
+                r_rx,
+            ): (
+                Sender[Result[PoolReadOutcome, store.Error]],
+                Receiver[Result[PoolReadOutcome, store.Error]],
+            ) = disk_allocation(
+                fn() -> Result[
+                    (
+                        Sender[Result[PoolReadOutcome, store.Error]],
+                        Receiver[Result[PoolReadOutcome, store.Error]],
+                    ),
+                    store.Error,
+                ] {
+                    Ok(channel.new(1))
+                },
+            )?
+            if let Error(
+                _,
+            ) = channel.send(
+                client.tx,
+                PoolReadSplitReq(
+                    seq,
+                    offset,
+                    width,
+                    digest,
+                    bulk_after: 0,
+                    head: take orig_head,
+                    payload: take orig_payload,
+                    reply: take r_tx,
+                ),
+            ) {
+                return Ok(PoolClientClosed)
+            }
+            let Ok(take retry) = channel.receive(r_rx) else {
+                return Ok(PoolClientClosed)
+            }
+            Ok(PoolClientDone((take retry)?))
+        },
+    }
+}
 
 type CachedCheckpointPack: send =
     OpenPack(file: HostFile, size: u64, reads: u64)
@@ -24,6 +833,7 @@ type IndexedCheckpointReader: send {
     head: page_layout.CheckpointHead,
     cached: Option[Arc[pages.CheckpointCache]],
     shared: Option[Arc[pages.CheckpointReadCache]],
+    pool: ReaderPackPool,
     promoting: bool,
     promotion_leaf: Option[(u64, u8, Arc[pages.CheckpointCacheNode])],
     allow_bulk: bool,
@@ -118,6 +928,32 @@ fn new_indexed_checkpoint_reader(
     allow_bulk: bool,
     pack_bulk_after: u64,
 ) -> Result[CheckpointReader, store.Error] {
+    new_indexed_checkpoint_reader_pooled(
+        d,
+        id,
+        root,
+        head,
+        next_stamp,
+        take cached,
+        take shared,
+        allow_bulk,
+        pack_bulk_after,
+        NoPackPool,
+    )
+}
+
+fn new_indexed_checkpoint_reader_pooled(
+    d: Dir,
+    id: store.StoreId,
+    root: page_layout.CheckpointRoot,
+    head: page_layout.CheckpointHead,
+    next_stamp: u64,
+    take cached: Option[Arc[pages.CheckpointCache]],
+    take shared: Option[Arc[pages.CheckpointReadCache]],
+    allow_bulk: bool,
+    pack_bulk_after: u64,
+    take pool: ReaderPackPool,
+) -> Result[CheckpointReader, store.Error] {
     Ok(CheckpointReader(
         d,
         id,
@@ -128,6 +964,7 @@ fn new_indexed_checkpoint_reader(
             head,
             cached: take cached,
             shared: take shared,
+            pool: take pool,
             promoting: false,
             promotion_leaf: None,
             allow_bulk,
@@ -239,8 +1076,65 @@ pkg fn open_checkpoint_reader_with_cache_mode(
     allow_bulk: bool,
     pack_bulk_after: u64,
 ) -> Result[CheckpointReader, store.Error] waits {
+    open_checkpoint_reader_pooled(d, tree, take shared_in, allow_bulk, pack_bulk_after, NoPackPool)
+}
+
+fn open_checkpoint_reader_with_client(
+    d: Dir,
+    tree: pages.DirectoryTree,
+    take shared_in: Option[Arc[pages.CheckpointReadCache]],
+    allow_bulk: bool,
+    pack_bulk_after: u64,
+    take client_in: Option[CheckpointPackPoolClient],
+) -> Result[CheckpointReader, store.Error] waits {
+    let pool = match take client_in {
+        Some(take client) => SharedPackPool(take client),
+        None => NoPackPool,
+    }
+    open_checkpoint_reader_pooled(d, tree, take shared_in, allow_bulk, pack_bulk_after, take pool)
+}
+
+fn attach_direct_pack_pool(
+    mut reader: CheckpointReader,
+    take direct: CheckpointPackPool,
+) -> Option[CheckpointPackPool] {
+    let id = reader.id
+    if let IndexedCheckpoint(mut indexed) = reader.mode {
+        if pack_pool_matches(direct, id, indexed.root) {
+            indexed.pool = DirectPackPool(take direct)
+            return None
+        }
+    }
+    Some(take direct)
+}
+
+fn open_checkpoint_reader_pooled(
+    d: Dir,
+    tree: pages.DirectoryTree,
+    take shared_in: Option[Arc[pages.CheckpointReadCache]],
+    allow_bulk: bool,
+    pack_bulk_after: u64,
+    take pool_in: ReaderPackPool,
+) -> Result[CheckpointReader, store.Error] waits {
     let Some(root) = checkpoint_root_option(tree.index) else {
+        if let DirectPackPool(mut direct) = take pool_in {
+            let _ = close_checkpoint_pack_pool(mut direct)
+        }
         return Ok(open_unindexed_checkpoint_reader(d, tree.store, tree.next_stamp))
+    }
+    let matched_pool = match take pool_in {
+        NoPackPool => NoPackPool,
+        DirectPackPool(mut direct) => if pack_pool_matches(direct, tree.store, root) {
+            DirectPackPool(take direct)
+        } else {
+            let _ = close_checkpoint_pack_pool(mut direct)
+            NoPackPool
+        },
+        SharedPackPool(take client) => if pack_pool_client_matches(client, tree.store, root) {
+            SharedPackPool(take client)
+        } else {
+            NoPackPool
+        },
     }
     let shared: Option[Arc[pages.CheckpointReadCache]] = match take shared_in {
         Some(
@@ -254,7 +1148,7 @@ pkg fn open_checkpoint_reader_with_cache_mode(
         _ => None,
     }
     let Some(head) = known else {
-        return open_indexed_checkpoint_reader_mode(
+        let opened = open_indexed_checkpoint_reader_mode(
             d,
             tree.store,
             root,
@@ -262,8 +1156,23 @@ pkg fn open_checkpoint_reader_with_cache_mode(
             allow_bulk,
             pack_bulk_after,
         )
+        let mut reader = match take opened {
+            Ok(take r) => take r,
+            Error(take problem) => {
+                if let DirectPackPool(mut direct) = take matched_pool {
+                    let _ = close_checkpoint_pack_pool(mut direct)
+                }
+                return Error(take problem)
+            },
+        }
+        if let IndexedCheckpoint(mut indexed) = reader.mode {
+            indexed.pool = take matched_pool
+        } else if let DirectPackPool(mut direct) = take matched_pool {
+            let _ = close_checkpoint_pack_pool(mut direct)
+        }
+        return Ok(take reader)
     }
-    new_indexed_checkpoint_reader(
+    new_indexed_checkpoint_reader_pooled(
         d,
         tree.store,
         root,
@@ -273,6 +1182,7 @@ pkg fn open_checkpoint_reader_with_cache_mode(
         take shared,
         allow_bulk,
         pack_bulk_after,
+        take matched_pool,
     )
 }
 
@@ -376,12 +1286,24 @@ fn reader_drain_buffered_cache(mut source: CheckpointReader, units: u64) -> bool
     }
 }
 
-pkg fn close_checkpoint_reader(take source: CheckpointReader) -> Result[(), store.Error] waits {
+fn close_checkpoint_reader_returning_pool(
+    take source: CheckpointReader,
+) -> (Result[(), store.Error], Option[CheckpointPackPool]) waits {
     let CheckpointReader(mode: take mode, ..) = take source
     let IndexedCheckpoint(take indexed) = take mode else {
-        return Ok(())
+        return (Ok(()), None)
     }
-    let IndexedCheckpointReader(packs: take pending, open_order, open_count, ..) = take indexed
+    let IndexedCheckpointReader(
+        packs: take pending,
+        open_order,
+        open_count,
+        pool: take held_pool,
+        ..,
+    ) = take indexed
+    let returned = match take held_pool {
+        DirectPackPool(take direct) => Some(take direct),
+        NoPackPool | SharedPackPool(..) => None,
+    }
     let mut packs = take pending
     let mut first: Result[(), store.Error] = Ok(())
     for i in 0 .. open_count {
@@ -393,7 +1315,18 @@ pkg fn close_checkpoint_reader(take source: CheckpointReader) -> Result[(), stor
             first = take closed
         }
     }
-    first
+    (take first, take returned)
+}
+
+pkg fn close_checkpoint_reader(take source: CheckpointReader) -> Result[(), store.Error] waits {
+    let (take first, take returned) = close_checkpoint_reader_returning_pool(take source)
+    if let Some(mut direct) = take returned {
+        let closed = close_checkpoint_pack_pool(mut direct)
+        if result.is_ok(first) {
+            return take closed
+        }
+    }
+    take first
 }
 
 pkg fn reader_publish_cache(
@@ -864,6 +1797,73 @@ fn reader_extent(
         }
         return take copied
     }
+    let (bulk_limit, bulk_after) = reader_bulk_params(indexed, index)
+    let mut pooled_outcome: Option[PoolReadOutcome] = None
+    let mut drop_shared_pool = false
+    match indexed.pool {
+        NoPackPool => (),
+        DirectPackPool(mut pool) => {
+            let buf = disk_read_buffer(width)?
+            let outcome = pack_pool_read(
+                mut pool,
+                seq,
+                offset,
+                width,
+                bulk_limit,
+                bulk_after,
+                index,
+                take buf,
+                CHECKPOINT_PACK_BULK_LIMIT,
+            )?
+            pooled_outcome = Some(take outcome)
+        },
+        SharedPackPool(client) => {
+            let buf = disk_read_buffer(width)?
+            match pool_client_read(
+                client,
+                seq,
+                offset,
+                width,
+                bulk_limit,
+                bulk_after,
+                index,
+                take buf,
+            )? {
+                PoolClientDone(take outcome) => {
+                    pooled_outcome = Some(take outcome)
+                },
+                PoolClientClosed => {
+                    drop_shared_pool = true
+                },
+            }
+        },
+    }
+    if drop_shared_pool {
+        indexed.pool = NoPackPool
+    }
+    if let Some(take outcome) = take pooled_outcome {
+        match take outcome {
+            PoolReadWhole(take whole) => {
+                let copied = buffered_extent(name, seq, whole, offset, width, digest, index)?
+                reader_cache_buffered_pack(mut indexed, seq, arc.new(take whole))
+                return Ok(take copied)
+            },
+            PoolReadSlice(take raw) => {
+                let ok = if index {
+                    std.sha256.hash(raw) == digest
+                } else {
+                    verify_checkpoint_frame_digest(seq, offset, raw, digest)
+                }
+                if !ok {
+                    return Error(format.disk_fault(name, offset, Checksum))
+                }
+                return Ok(take raw)
+            },
+            PoolReadSplit(..) | PoolNeedWhole(..) | PoolNeedWholeSplit(..) => {
+                fail("checkpoint pack pool: unexpected PoolNeedWhole")
+            },
+        }
+    }
     let pack = reader_take_pack(d, mut indexed, seq, name, offset)?
     match take pack {
         BufferedPack(buf: take whole) => {
@@ -1025,6 +2025,93 @@ fn recovery_frame(
     }
 }
 
+fn reader_page_split(
+    mut indexed: IndexedCheckpointReader,
+    path: String,
+    id: store.StoreId,
+    ptr: page_layout.PagePtr,
+    frame: CheckpointFrame,
+    domain: page_layout.Domain,
+) -> Result[Option[page_layout.Image], store.Error] waits {
+    let place = frame.place
+    let width: u64 = int.widen(place.wire)
+    if place.offset < 72 || width == 0 {
+        return Error(format.disk_fault(path, place.offset, Malformed))
+    }
+    let bulk_after = indexed.pack_bulk_after
+    let mut pooled_outcome: Option[PoolReadOutcome] = None
+    let mut drop_shared_pool = false
+    match indexed.pool {
+        NoPackPool => return Ok(None),
+        DirectPackPool(mut pool) => {
+            let head = disk_read_buffer(16)?
+            let payload = disk_read_buffer(width)?
+            let outcome = pack_pool_read_split(
+                mut pool,
+                place.pack,
+                place.offset,
+                width,
+                frame.digest,
+                bulk_after,
+                take head,
+                take payload,
+                CHECKPOINT_PACK_BULK_LIMIT,
+            )?
+            pooled_outcome = Some(take outcome)
+        },
+        SharedPackPool(client) => {
+            let head = disk_read_buffer(16)?
+            let payload = disk_read_buffer(width)?
+            match pool_client_read_split(
+                client,
+                place.pack,
+                place.offset,
+                width,
+                frame.digest,
+                bulk_after,
+                take head,
+                take payload,
+            )? {
+                PoolClientDone(take outcome) => {
+                    pooled_outcome = Some(take outcome)
+                },
+                PoolClientClosed => {
+                    drop_shared_pool = true
+                },
+            }
+        },
+    }
+    if drop_shared_pool {
+        indexed.pool = NoPackPool
+        return Ok(None)
+    }
+    let Some(take outcome) = take pooled_outcome else {
+        return Ok(None)
+    }
+    match take outcome {
+        PoolReadWhole(take whole) => {
+            let size = list.len(whole)
+            if place.offset > size || 16 + width > size - place.offset {
+                return Error(format.disk_fault(path, place.offset, Truncated))
+            }
+            let slice = list.slice(whole, place.offset, place.offset + 16 + width)
+            if !verify_checkpoint_frame_digest(place.pack, place.offset, slice, frame.digest) {
+                return Error(format.disk_fault(path, place.offset, Checksum))
+            }
+            let image = decode_memory_page_from_frame(path, id, ptr, slice, domain)?
+            reader_cache_buffered_pack(mut indexed, place.pack, arc.new(take whole))
+            Ok(Some(take image))
+        },
+        PoolReadSplit(take head, take payload) => {
+            let image = decode_memory_page_split(path, id, ptr, head, take payload, domain)?
+            Ok(Some(take image))
+        },
+        PoolReadSlice(..) | PoolNeedWhole(..) | PoolNeedWholeSplit(..) => {
+            fail("checkpoint pack pool: unexpected outcome in reader_page_split")
+        },
+    }
+}
+
 fn recovery_page_image_named(
     mut source: CheckpointReader,
     ptr: page_layout.PagePtr,
@@ -1063,6 +2150,13 @@ fn recovery_page_image_named(
                     return Error(format.disk_fault(path, place.offset, Checksum))
                 }
                 return decode_memory_page_from_frame(path, id, ptr, slice, domain)
+            }
+            if ptr.len == ptr.wire && width <= 4096 {
+                if let Some(
+                    take image,
+                ) = reader_page_split(mut indexed, path, id, ptr, frame, domain)? {
+                    return Ok(take image)
+                }
             }
             let raw = reader_frame_bytes(d, mut indexed, path, frame)?
             decode_memory_page(path, id, ptr, take raw, domain)
@@ -1700,7 +2794,17 @@ pkg fn promote_page_tree(
     mut loaded: Map[u64, Arc[page_layout.Page]],
     cache: Option[Latest[pages.CheckpointReadCache]],
 ) -> Result[pages.PageTree, store.Error] waits {
-    hydrate_collections_with(d, tree, None, mut loaded, cache)
+    hydrate_collections_with(d, tree, None, mut loaded, cache, None)
+}
+
+pkg fn promote_page_tree_pooled(
+    d: Dir,
+    tree: pages.PageTree,
+    mut loaded: Map[u64, Arc[page_layout.Page]],
+    cache: Option[Latest[pages.CheckpointReadCache]],
+    take pool: Option[CheckpointPackPoolClient],
+) -> Result[pages.PageTree, store.Error] waits {
+    hydrate_collections_with(d, tree, None, mut loaded, cache, take pool)
 }
 
 /// With a collection key, keep the checkpoint for the untouched siblings.
@@ -1710,7 +2814,7 @@ pkg fn hydrate_collections(
     only: Option[Bytes],
 ) -> Result[pages.PageTree, store.Error] waits {
     let mut loaded: Map[u64, Arc[page_layout.Page]] = map.new()
-    hydrate_collections_with(d, tree, only, mut loaded, None)
+    hydrate_collections_with(d, tree, only, mut loaded, None, None)
 }
 
 fn promotion_reader(
@@ -1718,11 +2822,27 @@ fn promotion_reader(
     tree: pages.DirectoryTree,
     cache: Option[Latest[pages.CheckpointReadCache]],
 ) -> Result[CheckpointReader, store.Error] waits {
+    promotion_reader_pooled(d, tree, cache, None)
+}
+
+fn promotion_reader_pooled(
+    d: Dir,
+    tree: pages.DirectoryTree,
+    cache: Option[Latest[pages.CheckpointReadCache]],
+    take pool: Option[CheckpointPackPoolClient],
+) -> Result[CheckpointReader, store.Error] waits {
     let shared = match view cache {
         Some(slot) => Some(latest.read(slot)),
         None => None,
     }
-    let mut reader = open_checkpoint_reader_with_cache(d, tree, take shared, true)?
+    let mut reader = open_checkpoint_reader_with_client(
+        d,
+        tree,
+        take shared,
+        true,
+        bulk_after(true),
+        take pool,
+    )?
     if let IndexedCheckpoint(mut indexed) = reader.mode {
         indexed.promoting = true
     }
@@ -1735,6 +2855,7 @@ fn hydrate_collections_with(
     only: Option[Bytes],
     mut loaded: Map[u64, Arc[page_layout.Page]],
     cache: Option[Latest[pages.CheckpointReadCache]],
+    take pool: Option[CheckpointPackPoolClient],
 ) -> Result[pages.PageTree, store.Error] waits {
     let Some(backing) = view tree.checkpoint else {
         return Ok(pages.share_page_tree(tree))
@@ -1750,7 +2871,7 @@ fn hydrate_collections_with(
             },
         )?,
     }
-    let reader = promotion_reader(d, backing, cache)?
+    let reader = promotion_reader_pooled(d, backing, cache, take pool)?
     let mut walk = new_hydration(
         take reader,
         None,

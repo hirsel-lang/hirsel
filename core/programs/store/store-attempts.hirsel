@@ -18,106 +18,6 @@ fn drive_inline[R, A](
         settle_writer_cut(mut db, i)?
     }
     settle_lazy_load(mut db)
-    let mut pin_session = manifest.new_checkpoint_pin_session(store_read_cache(db))
-    let result = drive_inline_in_session(
-        mut db,
-        b,
-        i,
-        at,
-        steps,
-        remaining_steps,
-        keep_reply,
-        force_frame,
-        take carry,
-        mut pin_session,
-        body,
-    )
-    let closed = manifest.finish_checkpoint_pin_session(take pin_session)
-    let out = result?
-    closed?
-    Ok(take out)
-}
-
-type RetryInlineOutcome =
-    RetryInlineContinue(txn.CallRun)
-    | RetryInlineRefused(StoreCapacity)
-    | RetryInlineParked(u64)
-
-cold fn retry_inline_stopped(
-    mut db: Db,
-    i: u64,
-    take state: pager.TieredTouchSet,
-    take call_in: txn.CallRun,
-    mut revoked: bool,
-    mut pin_session: manifest.CheckpointPinSession,
-) -> Result[RetryInlineOutcome, Error] waits {
-    let mut call = take call_in
-    match state.record.phase {
-        // A write into a replay overlay waits for the fold cut, then reruns
-        // at the head it publishes (§13.3); fold does not count as an attempt.
-        AttemptLatched(AttemptFold(_)) => {
-            manifest.flush_checkpoint_pin_session(mut pin_session)?
-            match cut_install(mut db, NoHolderChange) {
-                Ok(_) => {
-                    call.attempts -= 1
-                    Ok(RetryInlineContinue(take call))
-                },
-                Error(take problem) => {
-                    if let Full(problem) = view problem {
-                        Ok(RetryInlineRefused(problem))
-                    } else {
-                        Error(take problem)
-                    }
-                },
-            }
-        },
-        AttemptLatched(AttemptMiss(HydrateCheckpoint)) => {
-            manifest.flush_checkpoint_pin_session(mut pin_session)?
-            hydrate_checkpoint_holders(mut db)?
-            call.attempts -= 1
-            Ok(RetryInlineContinue(take call))
-        },
-        AttemptLatched(AttemptMiss(CheckpointDemand(miss))) => {
-            deliver_checkpoint_miss_in_session(
-                log_directory(db)?,
-                miss,
-                state.touched_bytes,
-                mut call.pins,
-                mut pin_session,
-            )?
-            call.attempts -= 1
-            Ok(RetryInlineContinue(take call))
-        },
-        AttemptLatched(AttemptMiss(PackDemand(miss))) => {
-            let source = miss.source
-            match handle_pack_miss(source, mut db, i, take state, take call, mut revoked)? {
-                MissRetried(take retry) => Ok(RetryInlineContinue(take retry)),
-                MissParked(id) => Ok(RetryInlineParked(id)),
-            }
-        },
-        pager.AttemptRunning(..)
-            | pager.AttemptLatched(
-                pager.AttemptMiss(..)
-                    | pager.AttemptFold(..)
-                    | pager.AttemptPinLimit(..)
-                    | pager.AttemptAllocation(..),
-            ) => fail("store: expected a retryable attempt"),
-    }
-}
-
-fn drive_inline_in_session[R, A](
-    mut db: Db,
-    b: Branch,
-    i: u64,
-    at: u64,
-    steps: Option[u64],
-    remaining_steps: Option[u64],
-    keep_reply: Option[fn(A) -> bool],
-    force_frame: bool,
-    take carry: txn.CallRun,
-    mut pin_session: manifest.CheckpointPinSession,
-    body: scoped[view] fn(mut BodyDraft, WriteIndexes) -> Result[R, A],
-) -> Result[InlineStage[R, A], Error] waits {
     let mut call = take carry
     let mut remaining = remaining_steps
     let mut revoked = false
@@ -194,14 +94,7 @@ fn drive_inline_in_session[R, A](
                 )))))
             }
         }
-        match retry_inline_stopped(
-            mut db,
-            i,
-            take state,
-            take call,
-            mut revoked,
-            mut pin_session,
-        )? {
+        match retry_inline_stopped(mut db, i, take state, take call, mut revoked)? {
             RetryInlineContinue(take retry) => {
                 call = take retry
             },
@@ -735,22 +628,72 @@ fn deliver_call_miss(
 
 // Pins the missed frame and the frames its batch added. The batch only saves
 // reruns: a frame it cannot load is left for its own miss, which reports why.
-fn deliver_checkpoint_miss_in_session(
-    d: Dir,
-    miss: pager.CheckpointMiss,
+type RetryInlineOutcome =
+    RetryInlineContinue(txn.CallRun)
+    | RetryInlineRefused(StoreCapacity)
+    | RetryInlineParked(u64)
+
+cold fn retry_inline_stopped(
+    mut db: Db,
+    i: u64,
+    take state: pager.TieredTouchSet,
+    take call_in: txn.CallRun,
+    mut revoked: bool,
+) -> Result[RetryInlineOutcome, Error] waits {
+    let mut call = take call_in
+    match state.record.phase {
+        // A write into a replay overlay waits for the fold cut, then reruns
+        // at the head it publishes (§13.3); fold does not count as an attempt.
+        AttemptLatched(AttemptFold(_)) => {
+            match cut_install(mut db, NoHolderChange) {
+                Ok(_) => {
+                    call.attempts -= 1
+                    Ok(RetryInlineContinue(take call))
+                },
+                Error(take problem) => {
+                    if let Full(problem) = view problem {
+                        Ok(RetryInlineRefused(problem))
+                    } else {
+                        Error(take problem)
+                    }
+                },
+            }
+        },
+        AttemptLatched(AttemptMiss(HydrateCheckpoint)) => {
+            hydrate_checkpoint_holders(mut db)?
+            call.attempts -= 1
+            Ok(RetryInlineContinue(take call))
+        },
+        AttemptLatched(AttemptMiss(CheckpointDemand(miss))) => {
+            deliver_checkpoint_miss_db(mut db, miss, state.touched_bytes, mut call.pins)?
+            call.attempts -= 1
+            Ok(RetryInlineContinue(take call))
+        },
+        AttemptLatched(AttemptMiss(PackDemand(miss))) => {
+            let source = miss.source
+            match handle_pack_miss(source, mut db, i, take state, take call, mut revoked)? {
+                MissRetried(take retry) => Ok(RetryInlineContinue(take retry)),
+                MissParked(id) => Ok(RetryInlineParked(id)),
+            }
+        },
+        pager.AttemptRunning(..)
+            | pager.AttemptLatched(
+                pager.AttemptMiss(..)
+                    | pager.AttemptFold(..)
+                    | pager.AttemptPinLimit(..)
+                    | pager.AttemptAllocation(..),
+            ) => fail("store: expected a retryable attempt"),
+    }
+}
+
+fn install_checkpoint_miss_pins(
     touched_bytes: u64,
     mut pins: pager.TieredPins,
-    mut session: manifest.CheckpointPinSession,
-) -> Result[(), Error] waits {
-    let frame = manifest.checkpoint_pin_in_session(
-        d,
-        miss.tree,
-        miss.domain,
-        miss.target,
-        mut session,
-    )?
+    take primary: Arc[format.TieredFrame],
+    take extras: List[Arc[format.TieredFrame]],
+) -> Result[(), Error] {
     let root = clone(pins.root)
-    if !pager.checkpoint_install_pin(mut pins, root, frame)? {
+    if !pager.checkpoint_install_pin(mut pins, root, primary)? {
         return Error(Full(Cache(Capacity(
             requested: touched_bytes,
             available: pager.tiered_partition(pins),
@@ -758,18 +701,7 @@ fn deliver_checkpoint_miss_in_session(
     }
     pins.faults = int.saturating_add(pins.faults, 1)
     pins.demands = int.saturating_add(pins.demands, 1)
-    for target in miss.frames {
-        let Ok(
-            joined,
-        ) = manifest.checkpoint_pin_in_session(
-            d,
-            miss.tree,
-            miss.domain,
-            target,
-            mut session,
-        ) else {
-            break
-        }
+    for joined in extras {
         let Ok(true) = pager.checkpoint_install_pin(mut pins, root, joined) else {
             break
         }
@@ -778,24 +710,83 @@ fn deliver_checkpoint_miss_in_session(
     Ok(())
 }
 
+fn take_writer_pack_pool(mut db: Db) -> Option[manifest.CheckpointPackPool] {
+    let mut out: Option[manifest.CheckpointPackPool] = None
+    edit_disk(
+        mut db.mode,
+        scoped fn(mut state: DiskState) {
+            if let Some(mut lazy) = state.lazy {
+                out = replace(mut lazy.writer_pool, None)
+            }
+        },
+    )
+    take out
+}
+
+fn restore_writer_pack_pool(mut db: Db, take pool: Option[manifest.CheckpointPackPool]) waits {
+    let Some(take held) = take pool else {
+        return ()
+    }
+    let mut slot = Some(take held)
+    edit_disk(
+        mut db.mode,
+        scoped fn(mut state: DiskState) {
+            if let Some(mut lazy) = state.lazy {
+                if option.is_some(lazy.checkpoint) {
+                    lazy.writer_pool = replace(mut slot, None)
+                }
+            }
+        },
+    )
+    if let Some(mut leftover) = take slot {
+        let _ = manifest.close_checkpoint_pack_pool(mut leftover)
+    }
+}
+
+fn deliver_checkpoint_miss_db(
+    mut db: Db,
+    miss: pager.CheckpointMiss,
+    touched_bytes: u64,
+    mut pins: pager.TieredPins,
+) -> Result[(), Error] waits {
+    let d = log_directory(db)?
+    let read_cache = store_read_cache(db)
+    let mut pool = take_writer_pack_pool(mut db)
+    let loaded = manifest.checkpoint_pin_batch_direct(
+        d,
+        miss.tree,
+        miss.domain,
+        miss.target,
+        miss.frames,
+        read_cache,
+        mut pool,
+    )
+    restore_writer_pack_pool(mut db, take pool)
+    let (take primary, take extras) = (take loaded)?
+    install_checkpoint_miss_pins(touched_bytes, mut pins, take primary, take extras)
+}
+
 fn deliver_checkpoint_miss(
     d: Dir,
     miss: pager.CheckpointMiss,
     touched_bytes: u64,
     mut pins: pager.TieredPins,
-    take read_cache: Option[Latest[pages.CheckpointReadCache]],
+    read_cache: Option[Latest[pages.CheckpointReadCache]],
+    take pool: Option[manifest.CheckpointPackPoolClient],
 ) -> Result[(), Error] waits {
-    let mut session = manifest.new_checkpoint_pin_session(take read_cache)
-    let delivered = deliver_checkpoint_miss_in_session(
+    let (
+        take primary,
+        take extras,
+    ) = manifest.checkpoint_pin_batch(
         d,
-        miss,
-        touched_bytes,
-        mut pins,
-        mut session,
-    )
-    let closed = manifest.finish_checkpoint_pin_session(take session)
-    delivered?
-    closed
+        miss.tree,
+        miss.domain,
+        miss.target,
+        miss.frames,
+        read_cache,
+        take pool,
+    )?
+    install_checkpoint_miss_pins(touched_bytes, mut pins, take primary, take extras)
 }
 
 fn store_read_cache(db: Db) -> Option[Latest[pages.CheckpointReadCache]] {
@@ -1451,16 +1442,7 @@ fn look_with[R](
     if !captured_tiered(snap.roots.collections, snap.bases, snap.branch) {
         return look_resident(r, snap, steps, body, app, origin)
     }
-    let read_cache: Option[Latest[pages.CheckpointReadCache]] = match view r.lazy_cache {
-        Some(slot) => Some(latest.handle(slot)),
-        None => None,
-    }
-    let mut pin_session = manifest.new_checkpoint_pin_session(take read_cache)
-    let result = look_with_session(r, mut snap, steps, mut pin_session, body, app, origin)
-    let closed = manifest.finish_checkpoint_pin_session(take pin_session)
-    let out = result?
-    closed?
-    Ok(take out)
+    look_tiered(r, mut snap, steps, body, app, origin)
 }
 
 fn look_resident[R](
@@ -1519,7 +1501,7 @@ fn load_due_tree(r: Reader, load: pages.LazyLoad, mut snap: Snapshot) waits {
     if let Error(_) = admitted {
         return ()
     }
-    let Ok(take ready) = load_snapshot_trees(load, snap, r.lazy_cache) else {
+    let Ok(take ready) = load_snapshot_trees(load, snap, r.lazy_cache, r.lazy_pool) else {
         return ()
     }
     share_loaded_trees(r, load, take ready)
@@ -1531,12 +1513,19 @@ fn load_snapshot_trees(
     load: pages.LazyLoad,
     snap: Snapshot,
     cache: Option[Latest[pages.CheckpointReadCache]],
+    pool: Option[manifest.CheckpointPackPoolClient],
 ) -> Result[Map[u64, Arc[page_layout.Page]], Error] waits {
     let d = snapshot_checkpoint_dir(snap)?
     let mut loaded: Map[u64, Arc[page_layout.Page]] = map.new()
     pages.collect_loaded_pages(load, mut loaded)?
     let mut out: Map[u64, Arc[page_layout.Page]] = map.new()
-    let head = manifest.promote_page_tree(d, snap.roots.collections, mut loaded, cache)?
+    let head = manifest.promote_page_tree_pooled(
+        d,
+        snap.roots.collections,
+        mut loaded,
+        cache,
+        manifest.share_pack_pool_client(pool),
+    )?
     map.insert(mut out, pages.tree_stamp(snap.roots.collections), arc.share(head.root))
     if let Some(held) = view snap.bases {
         types.capacity(map.try_reserve(mut out, list.len(held)))?
@@ -1547,7 +1536,13 @@ fn load_snapshot_trees(
             if base.branch == snap.branch
                 && option.is_some(tree.checkpoint)
                 && !map.contains(out, stamp) {
-                let ready = manifest.promote_page_tree(d, tree, mut loaded, cache)?
+                let ready = manifest.promote_page_tree_pooled(
+                    d,
+                    tree,
+                    mut loaded,
+                    cache,
+                    manifest.share_pack_pool_client(pool),
+                )?
                 map.insert(mut out, stamp, arc.share(ready.root))
             }
         }
@@ -1555,11 +1550,10 @@ fn load_snapshot_trees(
     Ok(take out)
 }
 
-fn look_with_session[R](
+fn look_tiered[R](
     r: Reader,
     mut snap: Snapshot,
     steps: Option[u64],
-    mut pin_session: manifest.CheckpointPinSession,
     body: scoped[view] fn(Tx) -> R,
     app: bool,
     origin: Option[View[GrantOrigin]],
@@ -1664,7 +1658,6 @@ fn look_with_session[R](
                     fail("store: hydrate request without a checkpoint tree")
                 }
                 pins.checkpoint = None
-                manifest.flush_checkpoint_pin_session(mut pin_session)?
                 let hydrated = manifest.hydrate_page_tree(
                     snapshot_checkpoint_dir(snap)?,
                     snap.roots.collections,
@@ -1689,12 +1682,13 @@ fn look_with_session[R](
                         mut previous_points,
                     )
                 }
-                deliver_checkpoint_miss_in_session(
+                deliver_checkpoint_miss(
                     snapshot_checkpoint_dir(snap)?,
                     miss,
                     state.touched_bytes,
                     mut pins,
-                    mut pin_session,
+                    r.lazy_cache,
+                    manifest.share_pack_pool_client(r.lazy_pool),
                 )?
             },
             AttemptLatched(AttemptMiss(PackDemand(miss))) => {

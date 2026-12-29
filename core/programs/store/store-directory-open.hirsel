@@ -1014,14 +1014,21 @@ fn disk_session(
 }
 
 fn lazy_checkpoint_state(
+    d: Dir,
+    id: StoreId,
     holders: pages.HolderTable,
     take checkpoint: Arc[manifest.PageManifest],
     resident: u64,
+    cache_budget: u64,
 ) -> LazyCheckpointState {
     let mut lazy_lease: Option[Arc[pages.LazyCheckpointLease]] = None
     let mut initial_read_cache: Option[pages.CheckpointReadCache] = None
+    let mut index = manifest.checked_index(checkpoint)
     for head in pages.holder_heads(holders) {
         if let Some(tree) = view head.roots.collections.checkpoint {
+            if index.pack == 0 && tree.index.pack != 0 {
+                index = tree.index
+            }
             if option.is_none(lazy_lease) {
                 if let Some(held) = view tree.lease {
                     lazy_lease = Some(arc.share(held))
@@ -1029,10 +1036,11 @@ fn lazy_checkpoint_state(
             }
             if option.is_none(initial_read_cache) {
                 if let Some(held_cache) = view tree.cache {
-                    initial_read_cache = Some(pages.seed_checkpoint_read_cache(
+                    initial_read_cache = Some(pages.seed_checkpoint_read_cache_with_budget(
                         tree.store,
                         tree.index,
                         arc.share(held_cache),
+                        cache_budget,
                     ))
                 }
             }
@@ -1044,6 +1052,9 @@ fn lazy_checkpoint_state(
     if option.is_none(lazy_lease) || option.is_none(initial_read_cache) {
         for held_pin in pages.holder_pins(holders) {
             if let Some(tree) = view held_pin.roots.collections.checkpoint {
+                if index.pack == 0 && tree.index.pack != 0 {
+                    index = tree.index
+                }
                 if option.is_none(lazy_lease) {
                     if let Some(held) = view tree.lease {
                         lazy_lease = Some(arc.share(held))
@@ -1051,10 +1062,11 @@ fn lazy_checkpoint_state(
                 }
                 if option.is_none(initial_read_cache) {
                     if let Some(held_cache) = view tree.cache {
-                        initial_read_cache = Some(pages.seed_checkpoint_read_cache(
+                        initial_read_cache = Some(pages.seed_checkpoint_read_cache_with_budget(
                             tree.store,
                             tree.index,
                             arc.share(held_cache),
+                            cache_budget,
                         ))
                     }
                 }
@@ -1066,7 +1078,12 @@ fn lazy_checkpoint_state(
     }
     let read_cache = match take initial_read_cache {
         Some(take seeded) => take seeded,
-        None => pages.empty_checkpoint_read_cache(),
+        None => pages.empty_checkpoint_read_cache_with_budget(cache_budget),
+    }
+    let writer_pool = if index.pack != 0 {
+        Some(manifest.new_checkpoint_pack_pool(d, id, index))
+    } else {
+        None
     }
     LazyCheckpointState(
         checkpoint: Some(take checkpoint),
@@ -1075,6 +1092,8 @@ fn lazy_checkpoint_state(
         read_cache: latest.new(arc.new(take read_cache)),
         hydrated_holders: latest.new(arc.new(map.new())),
         load: Some(pages.new_lazy_load(resident)),
+        writer_pool: take writer_pool,
+        reader_pool: None,
     )
 }
 
@@ -1154,6 +1173,10 @@ fn open_started(
     db.call_streams.keyed_credit = credit
     db.accounting.tiered_reserve = writer_pager_reserve(pager_plan, options.dirty_bytes)
     // Refuse cache allocation before starting the pager or the journal.
+    let cache_budget = pages.checkpoint_read_cache_budget(
+        options.resident_limit,
+        options.cache_bytes,
+    )
     let (
         take genesis_manifest,
         take lazy,
@@ -1167,9 +1190,12 @@ fn open_started(
                 manifest.disk_allocation(
                     scoped fn() -> Result[LazyCheckpointState, Error] {
                         Ok(lazy_checkpoint_state(
+                            d,
+                            id,
                             db.holders,
                             arc.share(held_checkpoint),
                             live_bytes,
+                            cache_budget,
                         ))
                     },
                 )?,
@@ -1248,14 +1274,46 @@ fn open_started(
         tasks,
         tiered: take reader_state,
     ))
-    repair_on_open(mut db)?
+    if let Error(take problem) = repair_on_open(mut db) {
+        let _ = close_lazy_pack_pools(mut db)
+        return Error(take problem)
+    }
     if has_lazy_checkpoint(db)
         && option
             .is_some(pages.get_page_row(
             pages.holder_heads(db.holders)[0u64].roots.catalog,
             bytebuf.as_bytes(PUBLICATION_CATALOG_KEY),
         )) {
-        hydrate_checkpoint_holders(mut db)?
+        if let Error(take problem) = hydrate_checkpoint_holders(mut db) {
+            let _ = close_lazy_pack_pools(mut db)
+            return Error(take problem)
+        }
+    }
+    if has_lazy_checkpoint(db) {
+        let mut index: Option[page_layout.CheckpointRoot] = None
+        if let DiskDb(state) = view db.mode {
+            if let Some(lazy_state) = view state.lazy {
+                if let Some(held) = view lazy_state.checkpoint {
+                    index = Some(manifest.checked_index(held))
+                }
+            }
+        }
+        if let Some(root_index) = index {
+            if root_index.pack != 0 {
+                let mut spawned = manifest.try_spawn_pack_pool(tasks, d, id, root_index)
+                edit_disk(
+                    mut db.mode,
+                    scoped fn(mut state: DiskState) {
+                        if let Some(mut lazy_state) = state.lazy {
+                            lazy_state.reader_pool = replace(mut spawned, None)
+                        }
+                    },
+                )
+                if let Some(take leftover) = take spawned {
+                    let _ = manifest.close_pack_pool_actor(take leftover)
+                }
+            }
+        }
     }
     Ok(take db)
 }

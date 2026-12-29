@@ -1042,3 +1042,81 @@ fn checkpoint_cache_index_batches_reuse_sealed_nodes_and_packs() {
         assert(list.len(pack) == 1024 && pack[0u64] == 4)
     }
 }
+
+@test
+fn checkpoint_cache_budget_scales_with_store_memory(
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+) -> Result[(), Error] waits {
+    // Budget derivation from opening resident_limit and explicit cache_bytes.
+    assert(pages.checkpoint_read_cache_budget(0, 0) == pages.CHECKPOINT_READ_CACHE_MAX_BYTES)
+    assert(pages.checkpoint_read_cache_budget(16777216, 0) == 4194304)
+    assert(pages.checkpoint_read_cache_budget(16777216, 536870912) == 4194304)
+    assert(pages.checkpoint_read_cache_budget(1048576, 0) == 262144)
+    assert(pages.checkpoint_read_cache_budget(67108864, 0) == 16777216)
+    assert(pages.checkpoint_read_cache_budget(134217728, 67108864) == 33554432)
+    assert(pages.checkpoint_read_cache_budget(134217728, 8388608) == 8388608)
+    assert(
+        pages.checkpoint_read_cache_budget(4294967296, 0)
+            == pages.CHECKPOINT_READ_CACHE_CEILING_BYTES,
+    )
+
+    // A 16 MiB budget retains > 12 MiB of decoded frames (exceeding both the
+    // old 4 MiB byte cap and the old 48-segment cap) and evicts cleanly at 16 MiB.
+    {
+        let slot = latest.new(arc.new(pages.empty_checkpoint_read_cache_with_budget(16777216)))
+        for i in 0u64 .. 200 {
+            let mut batch = cache_law_batch()
+            list.push(mut batch.blobs, (i, 65536))
+            cache_law_publish(slot, 1, batch)
+        }
+        let warm = latest.read(slot)
+        assert(int.widen(warm.cached_bytes) == 200u64 * 65536)
+        for i in 0u64 .. 200 {
+            assert(option.is_some(pages.checkpoint_frame(warm, (2u64, i))))
+        }
+        for i in 200u64 .. 300 {
+            let mut batch = cache_law_batch()
+            list.push(mut batch.blobs, (i, 65536))
+            cache_law_publish(slot, 1, batch)
+        }
+        let capped = latest.read(slot)
+        assert(int.widen(capped.cached_bytes) <= 16777216u64)
+        assert(option.is_none(pages.checkpoint_frame(capped, (2u64, 0u64))))
+        assert(option.is_some(pages.checkpoint_frame(capped, (2u64, 299u64))))
+    }
+
+    // End-to-end: a 48 MiB resident_limit store gets a 12 MiB read cache
+    // (9 MiB scan allowance) and serves a second full scan of the > 6 MiB
+    // bulk table with 0 FileReads.
+    let shape = adm_inline()
+    let image = adm_image(tasks, c, r, shape)?
+    let mut m = adm_mount(tasks, c, take image)?
+    let mut options = adm_options(shape)
+    options.create = false
+    options.resident_limit = 50331648
+    let mut db = open_funded(tasks, m.store, c, r, options)?
+    if !has_lazy_checkpoint(db) {
+        fail("cache budget law: reopen did not stay lazy")
+    }
+    assert(adm_cache(db).max_bytes == 12582912)
+    let tables = adm_reopened(mut db)?
+    adm_mark(mut m, c)?
+    adm_scan(db, tables.bulk, shape)?
+    let cached_after_first: u64 = int.widen(adm_cache(db).cached_bytes)
+    adm_mark(mut m, c)?
+    adm_scan(db, tables.bulk, shape)?
+    adm_mark(mut m, c)?
+    close(take db)?
+    let phases = adm_phases(take m)
+    if cached_after_first <= pages.CHECKPOINT_READ_CACHE_MAX_BYTES {
+        fail("cache budget law: 12 MiB cache store only cached \(cached_after_first) bytes")
+    }
+    if phases[2u64].reads != 0 {
+        fail(
+            "cache budget law: second full scan read \(phases[2u64].reads) times with 12 MiB cache",
+        )
+    }
+    Ok(())
+}

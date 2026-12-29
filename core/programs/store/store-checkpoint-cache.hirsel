@@ -17,21 +17,25 @@ pkg type CheckpointCache: shareable + send {
     nodes: Map[(u64, u64), Arc[CheckpointCacheNode]]
 }
 
-// Bounded decoded checkpoint read cache shared across readers and cold misses
-// of one immutable lazy checkpoint generation. Holds zero file handles.
+// Default bounded decoded checkpoint read cache ceiling (4 MiB) used by
+// empty_checkpoint_read_cache() and as the baseline reference when no budget
+// is provided. Live stores derive `max_bytes` from their opening memory/cache
+// budget via `checkpoint_read_cache_budget`. Holds zero file handles.
 pkg const CHECKPOINT_READ_CACHE_MAX_BYTES: u64 = 4194304
 
-// What scan and cursor publishes may admit across one generation. The rest of
-// the allowance stays for point reads, so a scan larger than the cache cannot
-// leave every later point read missing.
+// Default scan allowance (3/4 of the default 4 MiB cache). Live caches derive
+// their scan limit as 3/4 of `max_bytes`, keeping 1/4 for point reads.
 pkg const CHECKPOINT_READ_CACHE_SCAN_BYTES: u64 = 3145728
+
+// Lower floor and upper ceiling for budget-derived checkpoint read caches.
+// Fits comfortably in u32 `cached_bytes` / `scan_bytes`.
+pkg const CHECKPOINT_READ_CACHE_MIN_BYTES: u64 = 262144
+
+pkg const CHECKPOINT_READ_CACHE_CEILING_BYTES: u64 = 268435456
 
 const CACHED_PACK_MAX_BYTES: u64 = 524288
 
 const CACHED_BLOB_MAX_BYTES: u64 = 262144
-
-// Keep room for decoded frames even with a large checkpoint index.
-const CHECKPOINT_META_BYTES: u64 = 2097152
 
 // A small writable front for the attempt's pin map, then sealed FIFO
 // segments. One batched demand stays visible together in the front.
@@ -39,11 +43,73 @@ const CHECKPOINT_FRONT: u64 = 32
 
 const CHECKPOINT_FRONT_BYTES: u64 = 131072
 
+const CHECKPOINT_LARGE_FRONT_BYTES: u64 = 262144
+
 const CHECKPOINT_BRANCHES: u64 = 12
 
 const CHECKPOINT_SEGMENTS: u64 = 48
 
+const CHECKPOINT_COALESCE_RUN: u64 = 8
+
+const CHECKPOINT_COALESCE_MAX_FRAMES: u64 = 256
+
 const CHECKPOINT_BATCH: u64 = 512
+
+pkg fn checkpoint_read_cache_budget(resident_limit: u64, cache_bytes: u64) -> u64 noalloc {
+    if resident_limit == 0 {
+        if cache_bytes == 0 {
+            return CHECKPOINT_READ_CACHE_MAX_BYTES
+        }
+        return order.min(
+            CHECKPOINT_READ_CACHE_CEILING_BYTES,
+            order.max(CHECKPOINT_READ_CACHE_MIN_BYTES, cache_bytes),
+        )
+    }
+    let quarter = resident_limit / 4
+    let target = if cache_bytes != 0 {
+        order.min(cache_bytes, quarter)
+    } else {
+        quarter
+    }
+    let floor = order.min(CHECKPOINT_READ_CACHE_MIN_BYTES, resident_limit)
+    let ceiling = order.min(CHECKPOINT_READ_CACHE_CEILING_BYTES, quarter)
+    if ceiling < floor {
+        return floor
+    }
+    order.min(ceiling, order.max(floor, target))
+}
+
+fn cache_max_bytes(max_bytes: u64) -> u64 noalloc {
+    if max_bytes == 0 {
+        CHECKPOINT_READ_CACHE_MAX_BYTES
+    } else {
+        order.min(max_bytes, CHECKPOINT_READ_CACHE_CEILING_BYTES)
+    }
+}
+
+fn cache_scan_limit(max_bytes: u64) -> u64 noalloc {
+    (max_bytes / 4) * 3
+}
+
+fn cache_meta_limit(max_bytes: u64) -> u64 noalloc {
+    max_bytes / 2
+}
+
+fn cache_front_bytes(max_bytes: u64) -> u64 noalloc {
+    if max_bytes > CHECKPOINT_READ_CACHE_MAX_BYTES {
+        CHECKPOINT_LARGE_FRONT_BYTES
+    } else {
+        CHECKPOINT_FRONT_BYTES
+    }
+}
+
+fn cache_max_segments(max_bytes: u64) -> u64 noalloc {
+    if max_bytes <= CHECKPOINT_READ_CACHE_MAX_BYTES {
+        return CHECKPOINT_SEGMENTS
+    }
+    let front = cache_front_bytes(max_bytes)
+    order.max(CHECKPOINT_SEGMENTS, (max_bytes / front) + 32)
+}
 
 type MetadataSegments: shareable + send {
     segments: List[SealedSegment[CheckpointCache]]
@@ -58,7 +124,7 @@ type CheckpointSegment: shareable + send {
 }
 
 type SealedSegment[T: shareable + send]: shareable + send {
-    filter: Inline[u64, 4],
+    filter: Inline[u64, 32],
     segment: Arc[T]
 }
 
@@ -112,19 +178,21 @@ fn checkpoint_read_cache_node_admission(
     held: CheckpointReadCache,
     key: (u64, u64),
     raw: Bytes,
+    max_bytes: u64,
     cached: u64,
     limit: u64,
 ) -> CacheAdmission noalloc {
     if option.is_some(checkpoint_node(held, key)) {
         return Skip
     }
-    read_cache_fit(list.len(raw), CHECKPOINT_READ_CACHE_MAX_BYTES, Stop, cached, limit)
+    read_cache_fit(list.len(raw), max_bytes, Stop, cached, limit)
 }
 
 fn checkpoint_read_cache_frame_admission(
     held: CheckpointReadCache,
     key: (u64, u64),
     frame: format.TieredFrame,
+    max_bytes: u64,
     cached: u64,
     limit: u64,
 ) -> CacheAdmission noalloc {
@@ -136,14 +204,20 @@ fn checkpoint_read_cache_frame_admission(
             page,
         ) => read_cache_fit(
             page_layout.sealed_size(page_layout.image_of(page)),
-            CHECKPOINT_READ_CACHE_MAX_BYTES,
+            max_bytes,
             Stop,
             cached,
             limit,
         ),
         TieredValue(
             raw,
-        ) => read_cache_fit(list.len(raw), CACHED_BLOB_MAX_BYTES, Skip, cached, limit),
+        ) => read_cache_fit(
+            list.len(raw),
+            order.min(CACHED_BLOB_MAX_BYTES, max_bytes),
+            Skip,
+            cached,
+            limit,
+        ),
     }
 }
 
@@ -168,6 +242,7 @@ pkg type CheckpointReadCache: shareable + send {
     front_scan: bool,
     history: Arc[CheckpointHistory],
     meta_bytes: u64,
+    max_bytes: u64,
     cached_bytes: u32,
     // Retained frames from scans and cursors, excluding shared metadata.
     scan_bytes: u32,
@@ -180,6 +255,11 @@ pkg type CheckpointReadCache: shareable + send {
 }
 
 pkg fn empty_checkpoint_read_cache() -> CheckpointReadCache {
+    empty_checkpoint_read_cache_with_budget(CHECKPOINT_READ_CACHE_MAX_BYTES)
+}
+
+pkg fn empty_checkpoint_read_cache_with_budget(budget_bytes: u64) -> CheckpointReadCache {
+    let max_bytes = cache_max_bytes(budget_bytes)
     let zero_extent = page_layout.CheckpointExtent(offset: 0, width: 0, digest: [0; 32])
     let absent = page_layout.CheckpointRoot(pack: 0, node: zero_extent)
     let meta = arc
@@ -198,6 +278,7 @@ pkg fn empty_checkpoint_read_cache() -> CheckpointReadCache {
         front_scan: false,
         history: empty_history(),
         meta_bytes: 0,
+        max_bytes,
         cached_bytes: 0,
         scan_bytes: 0,
         retired: false,
@@ -285,21 +366,23 @@ pkg fn checkpoint_pack(
     None
 }
 
-// A blocked Bloom filter per sealed segment, with two bits in one of four
-// words. Keep the filters together so misses can skip maps without touching
-// them. The exact map key always decides a hit, even on a collision.
+// A blocked Bloom filter per sealed segment, with two bits in one of 32
+// words (2048 bits). Keep the filters together so misses can skip maps
+// without touching them. The exact map key always decides a hit, even on
+// a collision.
 fn segment_bits(key: (u64, u64)) -> (u64, u64) noalloc {
-    let h = int.wrapping_mul(key.0 ^ key.1, 0x9E3779B97F4A7C15u64)
-    (h >> 62, (1u64 << ((h >> 56) & 63)) | (1u64 << ((h >> 50) & 63)))
+    let mixed = key.0 ^ int.wrapping_mul(key.1, 0xBF58476D1CE4E5B9u64)
+    let h = int.wrapping_mul(mixed, 0x9E3779B97F4A7C15u64)
+    (h >> 59, (1u64 << ((h >> 53) & 63)) | (1u64 << ((h >> 47) & 63)))
 }
 
-fn add_segment_key(mut filter: Inline[u64, 4], key: (u64, u64)) noalloc {
+fn add_segment_key(mut filter: Inline[u64, 32], key: (u64, u64)) noalloc {
     let (word, bits) = segment_bits(key)
     filter[word] = filter[word] | bits
 }
 
 fn seal_metadata(take segment: Arc[CheckpointCache]) -> SealedSegment[CheckpointCache] {
-    let mut filter: Inline[u64, 4] = [0; 4]
+    let mut filter: Inline[u64, 32] = [0; 32]
     for (key, _) in segment.nodes {
         add_segment_key(mut filter, key)
     }
@@ -357,6 +440,35 @@ pkg fn decoded_blob(
     }
 }
 
+// Lookup across both the active front and sealed FIFO history segments.
+pkg fn checkpoint_decoded_page(
+    held: CheckpointReadCache,
+    ptr: page_layout.PagePtr,
+) -> Option[Arc[page_layout.Page]] {
+    let id = format.tiered_frame_id(TieredPage(ptr))
+    match checkpoint_frame(held, (id.pack, id.offset)) {
+        Some(frame) if frame.identity == id => match frame.payload {
+            TieredImage(page) => Some(arc.share(page)),
+            TieredValue(_) => None,
+        },
+        None | Some(..) => None,
+    }
+}
+
+pkg fn checkpoint_decoded_blob(
+    held: CheckpointReadCache,
+    body: page_layout.BlobRef,
+) -> Option[Arc[Bytes]] {
+    let id = format.tiered_frame_id(TieredBlob(body))
+    match checkpoint_frame(held, (id.pack, id.offset)) {
+        Some(frame) if frame.identity == id => match frame.payload {
+            TieredValue(raw) => Some(arc.share(raw)),
+            TieredImage(_) => None,
+        },
+        None | Some(..) => None,
+    }
+}
+
 // Records one decoded frame for the next publish. The cache takes no BLOB over
 // its cap, and a frame that cannot be reserved is only not cached.
 pkg fn record_decoded(
@@ -380,19 +492,25 @@ pkg fn seed_checkpoint_read_cache(
     index: page_layout.CheckpointRoot,
     initial: CheckpointCache,
 ) -> CheckpointReadCache {
+    seed_checkpoint_read_cache_with_budget(store, index, initial, CHECKPOINT_READ_CACHE_MAX_BYTES)
+}
+
+pkg fn seed_checkpoint_read_cache_with_budget(
+    store: store.StoreId,
+    index: page_layout.CheckpointRoot,
+    initial: CheckpointCache,
+    budget_bytes: u64,
+) -> CheckpointReadCache {
+    let max_bytes = cache_max_bytes(budget_bytes)
+    let meta_limit = cache_meta_limit(max_bytes)
+    let pack_cap = order.min(CACHED_PACK_MAX_BYTES, meta_limit)
     let mut nodes: Map[(u64, u64), Arc[CheckpointCacheNode]] = map.new()
     let mut packs_raw: Map[u64, Arc[Bytes]] = map.new()
     let mut total_bytes = 0u64
     if map.len(initial.packs_raw) != 0 {
         if let Ok(()) = map.try_reserve(mut packs_raw, map.len(initial.packs_raw)) {
             for (seq, raw) in initial.packs_raw {
-                let fit = read_cache_fit(
-                    list.len(raw),
-                    CACHED_PACK_MAX_BYTES,
-                    Skip,
-                    total_bytes,
-                    CHECKPOINT_META_BYTES,
-                )
+                let fit = read_cache_fit(list.len(raw), pack_cap, Skip, total_bytes, meta_limit)
                 if let Admit(charge) = fit {
                     map.insert(mut packs_raw, seq, arc.share(raw))
                     total_bytes += charge
@@ -402,13 +520,7 @@ pkg fn seed_checkpoint_read_cache(
     }
     if let Ok(()) = map.try_reserve(mut nodes, map.len(initial.nodes)) {
         for (key, node) in initial.nodes {
-            let fit = read_cache_fit(
-                list.len(node.raw),
-                CHECKPOINT_READ_CACHE_MAX_BYTES,
-                Stop,
-                total_bytes,
-                CHECKPOINT_META_BYTES,
-            )
+            let fit = read_cache_fit(list.len(node.raw), max_bytes, Stop, total_bytes, meta_limit)
             let Admit(charge) = fit else {
                 break
             }
@@ -435,6 +547,7 @@ pkg fn seed_checkpoint_read_cache(
         front_scan: false,
         history: empty_history(),
         meta_bytes: total_bytes,
+        max_bytes,
         cached_bytes: int.narrow(total_bytes),
         scan_bytes: 0,
         retired: false,
@@ -444,38 +557,38 @@ pkg fn seed_checkpoint_read_cache(
 
 // The admission ceiling for one publish into a cache holding `cached` bytes,
 // `scanned` of them from scans.
-fn checkpoint_read_cache_limit(cached: u64, scanned: u64, scan: bool) -> u64 noalloc {
+fn checkpoint_read_cache_limit(
+    cached: u64,
+    scanned: u64,
+    scan: bool,
+    max_bytes: u64,
+    scan_limit: u64,
+) -> u64 noalloc {
     if !scan {
-        return CHECKPOINT_READ_CACHE_MAX_BYTES
+        return max_bytes
     }
-    let room = CHECKPOINT_READ_CACHE_SCAN_BYTES -
-        order.min(scanned, CHECKPOINT_READ_CACHE_SCAN_BYTES)
-    order.min(CHECKPOINT_READ_CACHE_MAX_BYTES, cached + room)
+    let room = scan_limit - order.min(scanned, scan_limit)
+    order.min(max_bytes, cached + room)
 }
 
 fn checkpoint_admits_meta(
     held: CheckpointReadCache,
+    max_bytes: u64,
+    pack_cap: u64,
     limit: u64,
     new_packs: Map[u64, Arc[Bytes]],
     new_nodes: Map[(u64, u64), Arc[CheckpointCacheNode]],
 ) -> bool noalloc {
     let cached: u64 = int.widen(held.cached_bytes)
     for (seq, raw) in new_packs {
-        match checkpoint_read_cache_bytes_admission(
-            held,
-            seq,
-            raw,
-            CACHED_PACK_MAX_BYTES,
-            cached,
-            limit,
-        ) {
+        match checkpoint_read_cache_bytes_admission(held, seq, raw, pack_cap, cached, limit) {
             Admit(_) => return true,
             Skip => continue,
             Stop => break,
         }
     }
     for (key, node) in new_nodes {
-        match checkpoint_read_cache_node_admission(held, key, node.raw, cached, limit) {
+        match checkpoint_read_cache_node_admission(held, key, node.raw, max_bytes, cached, limit) {
             Admit(_) => return true,
             Skip => continue,
             Stop => break,
@@ -486,6 +599,7 @@ fn checkpoint_admits_meta(
 
 fn checkpoint_admits_frame(
     held: CheckpointReadCache,
+    max_bytes: u64,
     frame_limit: u64,
     new_frames: DecodedFrames,
 ) -> bool noalloc {
@@ -495,7 +609,14 @@ fn checkpoint_admits_frame(
             if is_blob_frame(frame) != blobs {
                 continue
             }
-            match checkpoint_read_cache_frame_admission(held, key, frame, cached, frame_limit) {
+            match checkpoint_read_cache_frame_admission(
+                held,
+                key,
+                frame,
+                max_bytes,
+                cached,
+                frame_limit,
+            ) {
                 Admit(_) => return true,
                 Skip => continue,
                 Stop => break,
@@ -546,12 +667,70 @@ pkg fn publish_checkpoint_read_cache(
     }
 }
 
+// When the cache budget exceeds the 4 MiB baseline, coalesce runs of small
+// newest segments with the same scan flag into one 256-frame segment so
+// large caches do not linearly scan hundreds of 32-frame segments.
+fn try_coalesce_newest_segments(mut segments: List[SealedSegment[CheckpointSegment]]) {
+    if list.len(segments) < CHECKPOINT_COALESCE_RUN {
+        return ()
+    }
+    let merged_scan = segments[0u64].segment.scan
+    let mut total_frames = 0u64
+    let mut merged_bytes = 0u64
+    for i in 0 .. CHECKPOINT_COALESCE_RUN {
+        let seg = view segments[i].segment
+        let n = map.len(seg.frames)
+        if seg.scan != merged_scan || n > CHECKPOINT_FRONT {
+            return ()
+        }
+        total_frames += n
+        merged_bytes += seg.bytes
+    }
+    if total_frames == 0 || total_frames > CHECKPOINT_COALESCE_MAX_FRAMES {
+        return ()
+    }
+    let mut frames: DecodedFrames = map.new()
+    if let Error(_) = map.try_reserve(mut frames, total_frames) {
+        return ()
+    }
+    let mut filter: Inline[u64, 32] = [0; 32]
+    let mut k = CHECKPOINT_COALESCE_RUN
+    while k != 0 limit CHECKPOINT_COALESCE_RUN {
+        k -= 1
+        let sealed = view segments[k]
+        for w in 0 .. 32u64 {
+            filter[w] = filter[w] | sealed.filter[w]
+        }
+        for (key, frame) in sealed.segment.frames {
+            map.insert(mut frames, key, arc.share(frame))
+        }
+    }
+    let merged = SealedSegment(
+        filter,
+        segment: arc
+            .new(CheckpointSegment(frames: take frames, bytes: merged_bytes, scan: merged_scan)),
+    )
+    let mut next: List[SealedSegment[CheckpointSegment]] = list.new()
+    if let Error(_) = list.try_reserve(mut next, list.len(segments) - CHECKPOINT_COALESCE_RUN + 1) {
+        return ()
+    }
+    list.push(mut next, take merged)
+    for i in CHECKPOINT_COALESCE_RUN .. list.len(segments) {
+        list.push(mut next, clone(segments[i]))
+    }
+    segments = take next
+}
+
 // A point may reclaim either kind of segment. A scan only evicts
 // earlier scans. Subtract the saved charges without walking old frames.
 fn checkpoint_rotate(
     held: CheckpointReadCache,
     mut front: CheckpointSegment,
     ceiling: u64,
+    max_bytes: u64,
+    scan_limit: u64,
+    front_limit: u64,
+    max_segments: u64,
     mut cached: u64,
     mut scan_bytes: u64,
 ) -> Option[Arc[CheckpointHistory]] {
@@ -560,7 +739,7 @@ fn checkpoint_rotate(
         && map.len(held.decoded) != 0
         && (
             (held.front_bytes != 0 && held.front_scan != scan)
-                || held.front_bytes >= CHECKPOINT_FRONT_BYTES
+                || held.front_bytes >= front_limit
                 || map.len(held.decoded) + map.len(front.frames) > CHECKPOINT_FRONT
                 || cached > ceiling
         )
@@ -584,7 +763,7 @@ fn checkpoint_rotate(
         return None
     }
     let mut sealed_bytes = held.front_bytes
-    let mut filter: Inline[u64, 4] = [0; 4]
+    let mut filter: Inline[u64, 32] = [0; 32]
     // Carry the branch path across point batches so pinning a new leaf
     // does not turn the next look into a fresh descent from the root.
     for (key, frame) in held.decoded {
@@ -614,6 +793,9 @@ fn checkpoint_rotate(
     for previous in history.segments {
         list.push(mut segments, clone(previous))
     }
+    if max_bytes > CHECKPOINT_READ_CACHE_MAX_BYTES {
+        try_coalesce_newest_segments(mut segments)
+    }
     let mut retained = history.bytes + sealed_bytes
     let mut from_scans = history.scanned
     if held.front_scan {
@@ -622,9 +804,7 @@ fn checkpoint_rotate(
     let mut i = list.len(segments)
     while i != 0
         && (
-            cached > CHECKPOINT_READ_CACHE_MAX_BYTES
-                || scan_bytes > CHECKPOINT_READ_CACHE_SCAN_BYTES
-                || list.len(segments) > CHECKPOINT_SEGMENTS
+            cached > max_bytes || scan_bytes > scan_limit || list.len(segments) > max_segments
         ) limit list.len(segments) {
         i -= 1
         if scan && !segments[i].segment.scan {
@@ -638,9 +818,7 @@ fn checkpoint_rotate(
             from_scans -= old.segment.bytes
         }
     }
-    if list.len(segments) > CHECKPOINT_SEGMENTS
-        || cached > CHECKPOINT_READ_CACHE_MAX_BYTES
-        || scan_bytes > CHECKPOINT_READ_CACHE_SCAN_BYTES {
+    if list.len(segments) > max_segments || cached > max_bytes || scan_bytes > scan_limit {
         return None
     }
     Some(arc.new(CheckpointHistory(segments: take segments, bytes: retained, scanned: from_scans)))
@@ -665,10 +843,16 @@ fn checkpoint_read_cache_merge(
     if !matched && held.index.pack != 0 {
         return None
     }
+    let max_bytes = cache_max_bytes(held.max_bytes)
+    let scan_limit = cache_scan_limit(max_bytes)
+    let meta_limit = cache_meta_limit(max_bytes)
+    let pack_cap = order.min(CACHED_PACK_MAX_BYTES, meta_limit)
+    let front_limit = cache_front_bytes(max_bytes)
+    let max_segments = cache_max_segments(max_bytes)
     let before: u64 = int.widen(held.cached_bytes)
     let scanned: u64 = int.widen(held.scan_bytes)
-    let ceiling = checkpoint_read_cache_limit(before, scanned, scan)
-    let limit = order.min(ceiling, before + CHECKPOINT_META_BYTES - held.meta_bytes)
+    let ceiling = checkpoint_read_cache_limit(before, scanned, scan, max_bytes, scan_limit)
+    let limit = order.min(ceiling, before + int.saturating_sub(meta_limit, held.meta_bytes))
     let reusable = if scan {
         held.history.scanned
             + if held.front_scan {
@@ -682,13 +866,13 @@ fn checkpoint_read_cache_merge(
     let frame_limit = ceiling + reusable
     let share_meta = matched
         && (
-            list.len(held.sealed_meta.segments) >= CHECKPOINT_SEGMENTS
-                || !checkpoint_admits_meta(held, limit, new_packs, new_nodes)
+            list.len(held.sealed_meta.segments) >= max_segments
+                || !checkpoint_admits_meta(held, max_bytes, pack_cap, limit, new_packs, new_nodes)
         )
     if share_meta && before >= frame_limit && map.len(new_packs) == 0 && map.len(new_nodes) == 0 {
         return None
     }
-    if share_meta && !checkpoint_admits_frame(held, frame_limit, new_frames) {
+    if share_meta && !checkpoint_admits_frame(held, max_bytes, frame_limit, new_frames) {
         return None
     }
     let mut cached = before
@@ -715,7 +899,7 @@ fn checkpoint_read_cache_merge(
                 held,
                 seq,
                 pack_raw,
-                CACHED_PACK_MAX_BYTES,
+                pack_cap,
                 cached,
                 limit,
             ) {
@@ -734,6 +918,7 @@ fn checkpoint_read_cache_merge(
                 held,
                 key,
                 node.raw,
+                max_bytes,
                 cached,
                 limit,
             ) {
@@ -767,6 +952,7 @@ fn checkpoint_read_cache_merge(
                 held,
                 key,
                 frame,
+                max_bytes,
                 cached,
                 frame_limit,
             ) {
@@ -789,7 +975,17 @@ fn checkpoint_read_cache_merge(
         scanned
     }
     let mut front = CheckpointSegment(frames: take decoded, bytes: front_bytes, scan)
-    let history = checkpoint_rotate(held, mut front, ceiling, mut cached, mut scan_bytes)?
+    let history = checkpoint_rotate(
+        held,
+        mut front,
+        ceiling,
+        max_bytes,
+        scan_limit,
+        front_limit,
+        max_segments,
+        mut cached,
+        mut scan_bytes,
+    )?
     let CheckpointSegment(frames: take decoded, bytes: front_bytes, scan: front_scan) = take front
     let (meta, sealed_meta) = if share_meta {
         (arc.share(held.meta), arc.share(held.sealed_meta))
@@ -832,6 +1028,7 @@ fn checkpoint_read_cache_merge(
         front_scan,
         history: take history,
         meta_bytes,
+        max_bytes,
         cached_bytes: int.narrow(cached),
         scan_bytes: int.narrow(scan_bytes),
         retired: false,

@@ -374,9 +374,10 @@ type CheckpointReads: send {
     local: Map[(u64, u64), Arc[format.TieredFrame]]
 }
 
-type CheckpointLookup {
+type CheckpointLookup: send {
     reads: Option[CheckpointReads],
-    shared: Option[Arc[pages.CheckpointReadCache]]
+    shared: Option[Arc[pages.CheckpointReadCache]],
+    pool: Option[CheckpointPackPoolClient]
 }
 
 fn checkpoint_shared(
@@ -388,8 +389,11 @@ fn checkpoint_shared(
     }
 }
 
-fn checkpoint_lookup(slot: Option[Latest[pages.CheckpointReadCache]]) -> CheckpointLookup {
-    CheckpointLookup(reads: None, shared: checkpoint_shared(slot))
+fn checkpoint_lookup(
+    slot: Option[Latest[pages.CheckpointReadCache]],
+    take pool: Option[CheckpointPackPoolClient],
+) -> CheckpointLookup {
+    CheckpointLookup(reads: None, shared: checkpoint_shared(slot), pool: take pool)
 }
 
 fn close_checkpoint_reads(
@@ -409,7 +413,14 @@ fn ensure_lookup_reader(
     tree: pages.DirectoryTree,
 ) -> Result[(), store.Error] waits {
     if option.is_none(lookup.reads) {
-        let reader = open_checkpoint_reader_with_cache(d, tree, clone(lookup.shared), false)?
+        let reader = open_checkpoint_reader_with_client(
+            d,
+            tree,
+            clone(lookup.shared),
+            false,
+            bulk_after(false),
+            replace(mut lookup.pool, None),
+        )?
         lookup.reads = Some(CheckpointReads(reader: take reader, local: map.new()))
     }
     Ok(())
@@ -553,7 +564,7 @@ pkg fn checkpoint_row(
     tree: pages.DirectoryTree,
     key: Bytes,
 ) -> Result[Option[Bytes], store.Error] waits {
-    let mut lookup = checkpoint_lookup(None)
+    let mut lookup = checkpoint_lookup(None, None)
     let found = lookup_leaf_row(d, mut lookup, tree, tree.root, Unprefixed, key)
     finish_lookup(take lookup, None, take found)
 }
@@ -564,7 +575,7 @@ pkg fn checkpoint_collection_child_row(
     child: page_layout.PagePtr,
     inner: Bytes,
 ) -> Result[Option[Bytes], store.Error] waits {
-    checkpoint_collection_child_row_cached(d, tree, child, inner, None)
+    checkpoint_collection_child_row_cached(d, tree, child, inner, None, None)
 }
 
 pkg fn checkpoint_collection_child_row_cached(
@@ -573,11 +584,12 @@ pkg fn checkpoint_collection_child_row_cached(
     child: page_layout.PagePtr,
     inner: Bytes,
     cache_slot: Option[Latest[pages.CheckpointReadCache]],
+    take pool: Option[CheckpointPackPoolClient],
 ) -> Result[Option[Bytes], store.Error] waits {
     if child.stamp == 0 {
         return Ok(None)
     }
-    let mut lookup = checkpoint_lookup(cache_slot)
+    let mut lookup = checkpoint_lookup(cache_slot, take pool)
     let found = lookup_leaf_row(d, mut lookup, tree, child, Collection, inner)
     finish_lookup(take lookup, cache_slot, take found)
 }
@@ -587,7 +599,7 @@ pkg fn checkpoint_blob_row(
     tree: pages.DirectoryTree,
     body: page_layout.BlobRef,
 ) -> Result[Bytes, store.Error] waits {
-    checkpoint_blob_row_cached(d, tree, body, None)
+    checkpoint_blob_row_cached(d, tree, body, None, None)
 }
 
 pkg fn checkpoint_blob_row_cached(
@@ -595,8 +607,9 @@ pkg fn checkpoint_blob_row_cached(
     tree: pages.DirectoryTree,
     body: page_layout.BlobRef,
     cache_slot: Option[Latest[pages.CheckpointReadCache]],
+    take pool: Option[CheckpointPackPoolClient],
 ) -> Result[Bytes, store.Error] waits {
-    let mut lookup = checkpoint_lookup(cache_slot)
+    let mut lookup = checkpoint_lookup(cache_slot, take pool)
     let found = lookup_blob(d, mut lookup, tree, body)
     finish_lookup(take lookup, cache_slot, take found)
 }
@@ -606,7 +619,7 @@ pkg fn checkpoint_collection_row(
     tree: pages.DirectoryTree,
     logical: Bytes,
 ) -> Result[Option[Bytes], store.Error] waits {
-    checkpoint_collection_row_cached(d, tree, logical, None)
+    checkpoint_collection_row_cached(d, tree, logical, None, None)
 }
 
 pkg fn checkpoint_collection_row_cached(
@@ -614,11 +627,12 @@ pkg fn checkpoint_collection_row_cached(
     tree: pages.DirectoryTree,
     logical: Bytes,
     cache_slot: Option[Latest[pages.CheckpointReadCache]],
+    take pool: Option[CheckpointPackPoolClient],
 ) -> Result[Option[Bytes], store.Error] waits {
     if list.len(logical) < 4 {
         return Ok(None)
     }
-    let mut lookup = checkpoint_lookup(cache_slot)
+    let mut lookup = checkpoint_lookup(cache_slot, take pool)
     ensure_lookup_reader(d, mut lookup, tree)?
     let child = match lookup.reads {
         Some(
@@ -727,7 +741,7 @@ pkg fn checkpoint_count(
     high: Option[Bytes],
     total_rows: u64,
 ) -> Result[u64, store.Error] waits {
-    checkpoint_count_cached(d, tree, child, low, high, total_rows, None)
+    checkpoint_count_cached(d, tree, child, low, high, total_rows, None, None)
 }
 
 pkg fn checkpoint_count_cached(
@@ -738,6 +752,7 @@ pkg fn checkpoint_count_cached(
     high: Option[Bytes],
     total_rows: u64,
     cache_slot: Option[Latest[pages.CheckpointReadCache]],
+    take pool: Option[CheckpointPackPoolClient],
 ) -> Result[u64, store.Error] waits {
     if child.stamp == 0 {
         return Ok(0u64)
@@ -746,7 +761,14 @@ pkg fn checkpoint_count_cached(
         Some(slot) => Some(latest.read(slot)),
         None => None,
     }
-    let mut source = open_checkpoint_reader_with_cache(d, tree, take shared, false)?
+    let mut source = open_checkpoint_reader_with_client(
+        d,
+        tree,
+        take shared,
+        false,
+        bulk_after(false),
+        take pool,
+    )?
     let before_res = if list.len(low) == 0 {
         Ok(0u64)
     } else {
@@ -772,6 +794,7 @@ pkg fn checkpoint_count_cached(
 fn checkpoint_mixed_rank(
     d: Dir,
     mut reader: Option[CheckpointReader],
+    mut pool: Option[CheckpointPackPoolClient],
     shared: Option[Arc[pages.CheckpointReadCache]],
     tree: pages.DirectoryTree,
     root: Arc[page_layout.Page],
@@ -803,7 +826,14 @@ fn checkpoint_mixed_rank(
                         None => None,
                     }
                     reader = Some(
-                        open_checkpoint_reader_with_cache(d, tree, take shared_clone, false)?,
+                        open_checkpoint_reader_with_client(
+                            d,
+                            tree,
+                            take shared_clone,
+                            false,
+                            bulk_after(false),
+                            replace(mut pool, None),
+                        )?,
                     )
                 }
                 let tail = match reader {
@@ -824,7 +854,7 @@ pkg fn checkpoint_mixed_count(
     high: Option[Bytes],
     total_rows: u64,
 ) -> Result[u64, store.Error] waits {
-    checkpoint_mixed_count_cached(d, tree, root, low, high, total_rows, None)
+    checkpoint_mixed_count_cached(d, tree, root, low, high, total_rows, None, None)
 }
 
 pkg fn checkpoint_mixed_count_cached(
@@ -835,6 +865,7 @@ pkg fn checkpoint_mixed_count_cached(
     high: Option[Bytes],
     total_rows: u64,
     cache_slot: Option[Latest[pages.CheckpointReadCache]],
+    take pool_in: Option[CheckpointPackPoolClient],
 ) -> Result[u64, store.Error] waits {
     if page_layout.count(page_layout.image_of(root)) == 0 {
         return Ok(0u64)
@@ -844,14 +875,15 @@ pkg fn checkpoint_mixed_count_cached(
         None => None,
     }
     let mut reader: Option[CheckpointReader] = None
+    let mut pool = take pool_in
     let before_res = if list.len(low) == 0 {
         Ok(0u64)
     } else {
-        checkpoint_mixed_rank(d, mut reader, shared, tree, root, low)
+        checkpoint_mixed_rank(d, mut reader, mut pool, shared, tree, root, low)
     }
     let through_res = match view before_res {
         Ok(_) => match high {
-            Some(end) => checkpoint_mixed_rank(d, mut reader, shared, tree, root, end),
+            Some(end) => checkpoint_mixed_rank(d, mut reader, mut pool, shared, tree, root, end),
             None => Ok(total_rows),
         },
         Error(_) => Ok(0u64),
@@ -871,34 +903,31 @@ pkg fn checkpoint_mixed_count_cached(
     Ok(int.saturating_sub(through, before))
 }
 
-pkg opaque type CheckpointPinSession: send {
-    cache_slot: Option[Latest[pages.CheckpointReadCache]],
-    reads: Option[CheckpointReads]
-}
-
-pkg fn new_checkpoint_pin_session(
-    take cache_slot: Option[Latest[pages.CheckpointReadCache]],
-) -> CheckpointPinSession {
-    CheckpointPinSession(cache_slot: take cache_slot, reads: None)
-}
-
-pkg fn flush_checkpoint_pin_session(
-    mut session: CheckpointPinSession,
-) -> Result[(), store.Error] waits {
-    let Some(take reads) = replace(mut session.reads, None) else {
-        return Ok(())
+fn validate_pin_target(
+    tree: pages.DirectoryTree,
+    target: format.TieredTarget,
+) -> Result[format.TieredFrameId, store.Error] {
+    let identity = format.tiered_frame_id(target)
+    if identity.stamp == 0 || identity.stamp >= tree.next_stamp {
+        return Error(format.disk_fault(paged_pack_path(identity.pack)?, identity.offset, Malformed))
     }
-    close_checkpoint_reads(take reads, session.cache_slot)
+    if let TieredBlob(body) = target {
+        if body.len > BLOB_LIMIT - 8 || !page_layout.valid_ref(body) {
+            return Error(format.disk_fault(
+                paged_pack_path(identity.pack)?,
+                identity.offset,
+                Malformed,
+            ))
+        }
+    }
+    Ok(identity)
 }
 
-pkg fn finish_checkpoint_pin_session(
-    take session: CheckpointPinSession,
-) -> Result[(), store.Error] waits {
-    let CheckpointPinSession(cache_slot: take slot, reads: take opened) = take session
-    let Some(take reads) = take opened else {
-        return Ok(())
+fn pin_target_cacheable(domain: page_layout.Domain, target: format.TieredTarget) -> bool noalloc {
+    match target {
+        TieredPage(_) => domain == Collection,
+        TieredBlob(_) => true,
     }
-    close_checkpoint_reads(take reads, slot)
 }
 
 fn checkpoint_pin_from_reader(
@@ -936,79 +965,240 @@ fn checkpoint_pin_from_reader(
     }
 }
 
-pkg fn checkpoint_pin_in_session(
+fn checkpoint_pin_batch_inner(
     d: Dir,
     tree: pages.DirectoryTree,
     domain: page_layout.Domain,
     target: format.TieredTarget,
-    mut session: CheckpointPinSession,
-) -> Result[Arc[format.TieredFrame], store.Error] waits {
-    let identity = format.tiered_frame_id(target)
-    if identity.stamp == 0 || identity.stamp >= tree.next_stamp {
-        return Error(format.disk_fault(paged_pack_path(identity.pack)?, identity.offset, Malformed))
-    }
-    if let TieredBlob(body) = target {
-        if body.len > BLOB_LIMIT - 8 || !page_layout.valid_ref(body) {
-            return Error(format.disk_fault(
-                paged_pack_path(identity.pack)?,
-                identity.offset,
-                Malformed,
-            ))
-        }
-    }
-    let cacheable = match target {
-        TieredPage(_) => domain == Collection,
-        TieredBlob(_) => true,
-    }
-    if let Some(reads) = view session.reads {
-        if !reader_matches_tree(reads.reader, tree) {
-            flush_checkpoint_pin_session(mut session)?
-        } else if cacheable {
-            if let Some(hit) = map.get(reads.local, (identity.pack, identity.offset)) {
-                if hit.identity == identity {
-                    return Ok(arc.share(hit))
+    batch: List[format.TieredTarget],
+    cache_slot: Option[Latest[pages.CheckpointReadCache]],
+    mut direct_pool: Option[CheckpointPackPool],
+    take client_pool: Option[CheckpointPackPoolClient],
+) -> Result[(Arc[format.TieredFrame], List[Arc[format.TieredFrame]]), store.Error] waits {
+    let primary_id = validate_pin_target(tree, target)?
+    let primary_cacheable = pin_target_cacheable(domain, target)
+    let shared = checkpoint_shared(cache_slot)
+    let mut reader: Option[CheckpointReader] = None
+    let mut local: Map[(u64, u64), Arc[format.TieredFrame]] = map.new()
+    let mut pending_client = take client_pool
+
+    let primary_res: Result[Arc[format.TieredFrame], store.Error] = if primary_cacheable {
+        match checkpoint_cached_frame(shared, tree, primary_id) {
+            Some(hit) => Ok(arc.share(hit)),
+            None => {
+                let opened = open_checkpoint_reader_with_client(
+                    d,
+                    tree,
+                    clone(shared),
+                    false,
+                    CHECKPOINT_PIN_PACK_BULK_AFTER,
+                    replace(mut pending_client, None),
+                )
+                match take opened {
+                    Ok(mut r) => {
+                        if let Some(take direct) = replace(mut direct_pool, None) {
+                            direct_pool = attach_direct_pack_pool(mut r, take direct)
+                        }
+                        let res = match paged_pack_path(primary_id.pack) {
+                            Ok(
+                                path,
+                            ) => match checkpoint_pin_from_reader(
+                                mut r,
+                                tree,
+                                domain,
+                                target,
+                                primary_id,
+                                path,
+                            ) {
+                                Ok(take frame) => {
+                                    if option.is_some(cache_slot) {
+                                        let _ = pages.record_decoded(mut local, frame)
+                                    }
+                                    Ok(take frame)
+                                },
+                                Error(take e) => Error(take e),
+                            },
+                            Error(take e) => Error(take e),
+                        }
+                        reader = Some(take r)
+                        take res
+                    },
+                    Error(take e) => Error(take e),
                 }
-            }
-            if let IndexedCheckpoint(indexed) = view reads.reader.mode {
-                if let Some(hit) = checkpoint_cached_frame(indexed.shared, tree, identity) {
-                    return Ok(arc.share(hit))
-                }
-            }
+            },
         }
-    }
-    if option.is_none(session.reads) {
-        let shared = checkpoint_shared(session.cache_slot)
-        if cacheable {
-            if let Some(hit) = checkpoint_cached_frame(shared, tree, identity) {
-                return Ok(arc.share(hit))
-            }
-        }
-        let reader = open_checkpoint_reader_with_cache_mode(
+    } else {
+        let opened = open_checkpoint_reader_with_client(
             d,
             tree,
-            take shared,
+            clone(shared),
             false,
             CHECKPOINT_PIN_PACK_BULK_AFTER,
-        )?
-        session.reads = Some(CheckpointReads(reader: take reader, local: map.new()))
-    }
-    let name = paged_pack_path(identity.pack)?
-    if let Some(mut reads) = session.reads {
-        let frame = checkpoint_pin_from_reader(
-            mut reads.reader,
-            tree,
-            domain,
-            target,
-            identity,
-            name,
-        )?
-        if cacheable && option.is_some(session.cache_slot) {
-            let _ = pages.record_decoded(mut reads.local, frame)
+            replace(mut pending_client, None),
+        )
+        match take opened {
+            Ok(mut r) => {
+                if let Some(take direct) = replace(mut direct_pool, None) {
+                    direct_pool = attach_direct_pack_pool(mut r, take direct)
+                }
+                let res = match paged_pack_path(primary_id.pack) {
+                    Ok(
+                        path,
+                    ) => checkpoint_pin_from_reader(mut r, tree, domain, target, primary_id, path),
+                    Error(take e) => Error(take e),
+                }
+                reader = Some(take r)
+                take res
+            },
+            Error(take e) => Error(take e),
         }
-        Ok(take frame)
-    } else {
-        Error(format.disk_fault(name, identity.offset, Absent))
     }
+
+    let mut extras: List[Arc[format.TieredFrame]] = list.new()
+    if result.is_ok(primary_res) && list.len(batch) != 0 {
+        for extra_target in batch {
+            let Ok(extra_id) = validate_pin_target(tree, extra_target) else {
+                break
+            }
+            let extra_cacheable = pin_target_cacheable(domain, extra_target)
+            let mut found: Option[Arc[format.TieredFrame]] = None
+            if extra_cacheable {
+                if let Some(hit) = map.get(local, (extra_id.pack, extra_id.offset)) {
+                    if hit.identity == extra_id {
+                        found = Some(arc.share(hit))
+                    }
+                }
+                if option.is_none(found) {
+                    if let Some(hit) = checkpoint_cached_frame(shared, tree, extra_id) {
+                        found = Some(arc.share(hit))
+                    }
+                }
+            }
+            if let Some(take hit) = take found {
+                if let Error(_) = list.try_reserve(mut extras, 1) {
+                    break
+                }
+                list.push(mut extras, take hit)
+                continue
+            }
+            if option.is_none(reader) {
+                let Ok(
+                    mut r,
+                ) = open_checkpoint_reader_with_client(
+                    d,
+                    tree,
+                    clone(shared),
+                    false,
+                    CHECKPOINT_PIN_PACK_BULK_AFTER,
+                    replace(mut pending_client, None),
+                ) else {
+                    break
+                }
+                if let Some(take direct) = replace(mut direct_pool, None) {
+                    direct_pool = attach_direct_pack_pool(mut r, take direct)
+                }
+                reader = Some(take r)
+            }
+            let Ok(path) = paged_pack_path(extra_id.pack) else {
+                break
+            }
+            let loaded = match reader {
+                Some(
+                    mut opened_reader,
+                ) => checkpoint_pin_from_reader(
+                    mut opened_reader,
+                    tree,
+                    domain,
+                    extra_target,
+                    extra_id,
+                    path,
+                ),
+                None => break,
+            }
+            let Ok(take frame) = take loaded else {
+                break
+            }
+            if extra_cacheable && option.is_some(cache_slot) {
+                let _ = pages.record_decoded(mut local, frame)
+            }
+            if let Error(_) = list.try_reserve(mut extras, 1) {
+                break
+            }
+            list.push(mut extras, take frame)
+        }
+    }
+
+    let closed = match take reader {
+        Some(mut opened_reader) => {
+            if result.is_ok(primary_res) {
+                if let Some(slot) = view cache_slot {
+                    reader_publish_cache(mut opened_reader, slot, false, take local)
+                }
+            }
+            let (
+                take res,
+                take returned,
+            ) = close_checkpoint_reader_returning_pool(take opened_reader)
+            if let Some(take direct) = take returned {
+                direct_pool = Some(take direct)
+            }
+            take res
+        },
+        None => Ok(()),
+    }
+    let primary = (take primary_res)?
+    closed?
+    Ok((take primary, take extras))
+}
+
+pkg fn checkpoint_pin(
+    d: Dir,
+    tree: pages.DirectoryTree,
+    domain: page_layout.Domain,
+    target: format.TieredTarget,
+    cache_slot: Option[Latest[pages.CheckpointReadCache]],
+    take pool: Option[CheckpointPackPoolClient],
+) -> Result[Arc[format.TieredFrame], store.Error] waits {
+    let mut no_direct: Option[CheckpointPackPool] = None
+    let (
+        take frame,
+        _,
+    ) = checkpoint_pin_batch_inner(
+        d,
+        tree,
+        domain,
+        target,
+        list.new(),
+        cache_slot,
+        mut no_direct,
+        take pool,
+    )?
+    Ok(take frame)
+}
+
+pkg fn checkpoint_pin_batch(
+    d: Dir,
+    tree: pages.DirectoryTree,
+    domain: page_layout.Domain,
+    target: format.TieredTarget,
+    batch: List[format.TieredTarget],
+    cache_slot: Option[Latest[pages.CheckpointReadCache]],
+    take pool: Option[CheckpointPackPoolClient],
+) -> Result[(Arc[format.TieredFrame], List[Arc[format.TieredFrame]]), store.Error] waits {
+    let mut no_direct: Option[CheckpointPackPool] = None
+    checkpoint_pin_batch_inner(d, tree, domain, target, batch, cache_slot, mut no_direct, take pool)
+}
+
+pkg fn checkpoint_pin_batch_direct(
+    d: Dir,
+    tree: pages.DirectoryTree,
+    domain: page_layout.Domain,
+    target: format.TieredTarget,
+    batch: List[format.TieredTarget],
+    cache_slot: Option[Latest[pages.CheckpointReadCache]],
+    mut direct_pool: Option[CheckpointPackPool],
+) -> Result[(Arc[format.TieredFrame], List[Arc[format.TieredFrame]]), store.Error] waits {
+    checkpoint_pin_batch_inner(d, tree, domain, target, batch, cache_slot, mut direct_pool, None)
 }
 
 fn open_unindexed_pack(

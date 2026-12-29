@@ -98,6 +98,7 @@ fn ckr_cursor(
         s.high,
         reverse,
         take slot,
+        None,
     )
 }
 
@@ -577,6 +578,7 @@ fn checkpoint_cursor_bounds_pack_files_across_forward_and_reverse_scans(
             s.high,
             reverse,
             None,
+            None,
             false,
         )?
         let mut peak = 0u64
@@ -603,10 +605,7 @@ fn ckr_pin_cached(
     slot: Latest[pages.CheckpointReadCache],
     ptr: page_layout.PagePtr,
 ) -> Result[Arc[format.TieredFrame], Error] waits {
-    let mut pins = manifest.new_checkpoint_pin_session(Some(latest.handle(slot)))
-    let pinned = manifest.checkpoint_pin_in_session(d, tree, Collection, TieredPage(ptr), mut pins)
-    manifest.finish_checkpoint_pin_session(take pins)?
-    take pinned
+    manifest.checkpoint_pin(d, tree, Collection, TieredPage(ptr), Some(latest.handle(slot)), None)
 }
 
 // Give promotion an empty directory and no cached index nodes or pack bytes.
@@ -623,16 +622,7 @@ fn checkpoint_cache_promotion_reuses_only_exact_frames(
     let Some((ColdPage(ptr), _)) = page_layout.collection_slot(s.collections, s.leading) else {
         fail("missing cold collection")
     }
-    let mut session = manifest.new_checkpoint_pin_session(None)
-    let verified = manifest.checkpoint_pin_in_session(
-        s.dir,
-        s.tree,
-        Collection,
-        TieredPage(ptr),
-        mut session,
-    )
-    manifest.finish_checkpoint_pin_session(take session)?
-    let frame = (take verified)?
+    let frame = manifest.checkpoint_pin(s.dir, s.tree, Collection, TieredPage(ptr), None, None)?
     let TieredImage(page) = view frame.payload else {
         fail("expected a collection page")
     }
@@ -682,35 +672,34 @@ fn checkpoint_cache_promotion_reuses_only_exact_frames(
     assert(result.is_err(manifest.law_promotion_page(d, other, slot, ptr)))
     for mismatched in [clone(foreign), clone(other)] {
         let local = ckr_slot()
-        let mut pins = manifest.new_checkpoint_pin_session(Some(latest.handle(local)))
-        let _ = manifest.checkpoint_pin_in_session(
+        let _ = manifest.checkpoint_pin(
             s.dir,
             s.tree,
             Collection,
             TieredPage(ptr),
-            mut pins,
+            Some(latest.handle(local)),
+            None,
         )?
         assert(result
-            .is_err(manifest.checkpoint_pin_in_session(
+            .is_err(manifest.checkpoint_pin(
             d,
             mismatched,
             Collection,
             TieredPage(ptr),
-            mut pins,
+            Some(latest.handle(local)),
+            None,
         )))
-        manifest.finish_checkpoint_pin_session(take pins)?
         assert(pages.checkpoint_read_cache_matches(latest.read(local), tree.store, tree.index))
     }
-    let mut pins = manifest.new_checkpoint_pin_session(Some(latest.handle(slot)))
     assert(result
-        .is_err(manifest.checkpoint_pin_in_session(
+        .is_err(manifest.checkpoint_pin(
         d,
         tree,
         CollectionMap,
         TieredPage(ptr),
-        mut pins,
+        Some(latest.handle(slot)),
+        None,
     )))
-    manifest.finish_checkpoint_pin_session(take pins)?
     let mut stale = clone(tree)
     stale.next_stamp = ptr.stamp
     assert(result.is_err(manifest.law_promotion_page(d, stale, slot, ptr)))
@@ -1166,19 +1155,18 @@ fn checkpoint_zstd_blob_lookup_cursor_pin_and_read_faults(
             fail("checkpoint lookup lost the compressed row")
         }
         assert(found == value)
-        let mut pins = manifest.new_checkpoint_pin_session(None)
-        let pinned = manifest.checkpoint_pin_in_session(
+        let pinned = manifest.checkpoint_pin(
             home,
             current,
             Collection,
             TieredBlob(body),
-            mut pins,
+            None,
+            None,
         )?
         let TieredValue(bytes_in) = view pinned.payload else {
             fail("pin returned a page for a blob")
         }
         assert(list.compare_bytes(bytes_in, value) == Equal)
-        manifest.finish_checkpoint_pin_session(take pins)?
         for reverse in [false, true] {
             let mut cursor = manifest.checkpoint_cursor(
                 home,
@@ -1249,5 +1237,182 @@ fn checkpoint_zstd_blob_lookup_cursor_pin_and_read_faults(
         assert(!manifest.law_cursor_has_reader(cursor))
         manifest.close_checkpoint_cursor(take cursor)?
     }
+    Ok(())
+}
+
+fn ckr_open_count_next(
+    mut s: core.Served[DirOp],
+    mut files: Map[u64, HostFile],
+    next_id: u64,
+    mut opens: Latest[(u64, u64)],
+) -> Option[Call[DirOp]] waits {
+    latest.publish(opens, arc.new((next_id, 0u64)))
+    provide.next(mut s)
+}
+
+fn ckr_open_count_proxy(take job: (FdCountProxy, Latest[(u64, u64)])) waits {
+    let (take proxy, mut opens) = take job
+    serve_fd_proxy_with(take proxy, false, mut opens, ckr_open_count_next)
+}
+
+// Generation-scoped pack handles are opened lazily once per pack, reused across
+// reader and writer cold misses without per-call open/close churn, bounded by
+// CHECKPOINT_PACK_FDS per pool, and closed deterministically on generation
+// retirement (hydration) and on store.close(take db) even when a Reader stays
+// alive past retirement or close.
+@test
+fn checkpoint_pack_pool_reuses_and_closes_deterministically(
+    d: Dir,
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+) -> Result[(), Error] waits {
+    let shape = adm_inline()
+    let mut parent = string.with_capacity(64)
+    let backing = std.dir.create_temp(d, mut parent) ?=> Io
+    let counts = latest.new(arc.new((0u64, 0u64)))
+    let opens = latest.new(arc.new((0u64, 0u64)))
+    let (root, port) = provide.dir(bytes 2097152u64)
+    let served = task.spawn(
+        tasks,
+        bytes 16777216u64,
+        (
+            FdCountProxy(backing, port: take port, counts: latest.handle(counts)),
+            latest.handle(opens),
+        ),
+        ckr_open_count_proxy,
+    )
+    std.dir.create_dir(root, "store") ?=> Io
+    adm_build(tasks, host.open_dir(root, "store") ?=> Io, c, r, shape)?
+
+    // Phase 1: lazy open, reuse across Reader gets (no writes so journal files
+    // stay closed), then retire the lazy generation by hydration while Reader
+    // + Snapshot remain alive; pooled pack handles must return to exact idle.
+    let mut options = adm_options(shape)
+    options.create = false
+    let mut db = open_funded(tasks, host.open_dir(root, "store") ?=> Io, c, r, options)?
+    if !has_lazy_checkpoint(db) {
+        fail("pack pool law: reopen did not stay lazy")
+    }
+    let tables = adm_reopened(mut db)?
+    let idle_open = latest.read(counts).0
+    let opens_after_open = latest.read(opens).0
+
+    let rd1 = reader(db)?
+    let snap1 = snapshot(db)
+    for i in 0u64 .. 64 {
+        let key = i * 256
+        if get(rd1, snap1, tables.bulk, key)? != Some(adm_value(key, shape.bulk_value, 71u8)) {
+            fail("pack pool law: bulk get mismatch at \(key)")
+        }
+    }
+    let rd2 = reader(db)?
+    for i in 0u64 .. 16 {
+        let key = i * 256 + 128
+        if get(rd2, snap1, tables.bulk, key)? != Some(adm_value(key, shape.bulk_value, 71u8)) {
+            fail("pack pool law: second reader mismatch at \(key)")
+        }
+    }
+
+    let live_after_reads = latest.read(counts).0
+    let opens_after_reads = latest.read(opens).0
+    if live_after_reads <= idle_open {
+        fail("pack pool law: expected pooled pack handles to stay open across calls")
+    }
+    if live_after_reads > idle_open + manifest.CHECKPOINT_PACK_FDS {
+        fail("pack pool law: reader pool open handles \(live_after_reads - idle_open) exceeded cap")
+    }
+    if opens_after_reads - opens_after_open > 16 {
+        fail(
+            "pack pool law: expected reader pack reuse, saw \(opens_after_reads - opens_after_open) opens across 80 cold misses",
+        )
+    }
+
+    // Hydrate while rd1, rd2 and snap1 remain alive; all pooled pack handles
+    // must close deterministically before hydration returns.
+    let _ = logical_waist_state(mut db)?
+    if has_lazy_checkpoint(db) {
+        fail("pack pool law: waist walk did not hydrate")
+    }
+    let live_after_hydrate = latest.read(counts).0
+    if live_after_hydrate != idle_open {
+        fail(
+            "pack pool law: hydration left \(live_after_hydrate - idle_open) pooled pack handles open",
+        )
+    }
+    // The pre-hydration Reader still serves its old snapshot via local fallback.
+    if get(rd1, snap1, tables.bulk, 1024u64)? != Some(adm_value(1024u64, shape.bulk_value, 71u8)) {
+        fail("pack pool law: pre-hydration reader failed after pool retirement")
+    }
+    drop(take rd2)
+    drop(take rd1)
+    drop(take snap1)
+    close(take db)?
+    if latest.read(counts).0 != 0 {
+        fail("pack pool law: close after hydration left \(latest.read(counts).0) files open")
+    }
+
+    // Phase 2: reopen lazily, reuse writer_pool across 16 cold commits AND
+    // reader_pool across cold gets, then close(take db) directly while a
+    // Reader + Snapshot remain alive; all pooled and journal handles must close.
+    let mut db2 = open_funded(tasks, host.open_dir(root, "store") ?=> Io, c, r, options)?
+    if !has_lazy_checkpoint(db2) {
+        fail("pack pool law: second reopen did not stay lazy")
+    }
+    let tables2 = adm_reopened(mut db2)?
+    let idle2 = latest.read(counts).0
+    let opens2_before = latest.read(opens).0
+    let live_rd = reader(db2)?
+    let live_snap = snapshot(db2)
+    for i in 0u64 .. 16 {
+        let key = i * 512
+        if get(live_rd, live_snap, tables2.bulk, key)?
+            != Some(adm_value(key, shape.bulk_value, 71u8)) {
+            fail("pack pool law: second open reader get mismatch")
+        }
+    }
+    for i in 0u64 .. 16 {
+        let key = i * 128
+        let Committed(
+            _,
+        ) = run(
+            mut db2,
+            None,
+            (copy_env(tables2.hot), copy_env(key)),
+            fn(mut tx, env) -> Result[(), Error] {
+                if fetch(tx, env.0, env.1)? != Some(adm_value(env.1, ADM_HOT_VALUE, 72u8)) {
+                    fail("pack pool law: writer cold fetch mismatch")
+                }
+                put(mut tx, env.0, env.1, adm_value(env.1, ADM_HOT_VALUE, 75u8))?
+                Ok(())
+            },
+        )? else {
+            fail("pack pool law: second open cold write failed")
+        }
+    }
+    let live2 = latest.read(counts).0
+    let opens2_after = latest.read(opens).0
+    if live2 <= idle2 + 2 {
+        fail("pack pool law: second open did not pool pack handles")
+    }
+    if live2 > idle2 + 2 + 2 * manifest.CHECKPOINT_PACK_FDS {
+        fail("pack pool law: writer+reader pooled handles exceeded cap")
+    }
+    if opens2_after - opens2_before > 24 {
+        fail(
+            "pack pool law: expected writer+reader pack reuse, saw \(opens2_after - opens2_before) opens across 32 cold misses",
+        )
+    }
+    close(take db2)?
+    if latest.read(counts).0 != 0 {
+        fail(
+            "pack pool law: close(take db) left \(latest.read(counts).0) files open with live Reader",
+        )
+    }
+    drop(take live_rd)
+    drop(take live_snap)
+    drop(take root)
+    let _ = task.join(take served)
+    std.dir.remove_all(d, parent) ?=> Io
     Ok(())
 }
