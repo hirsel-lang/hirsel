@@ -336,8 +336,203 @@ pkg fn forward_choices_groups(
             ir.validate(b, ir.After)?
         }
     }
+    if forward_lanes(mut b) {
+        ir.validate(b, ir.After)?
+    }
     notes = replace(mut log.notes, [])
     Ok(())
+}
+
+// A store keeps only its low bytes. The read, not the store, chooses how to
+// extend them. All current targets lay out the least significant byte first.
+type ForwardLane: plain {
+    inst: u64,
+    value: ir.ValueId,
+    offset: u64,
+    width: u64,
+    signed: bool
+}
+
+fn forward_lane(mut out: SplitOut, lane: ForwardLane, result: ir.ValueId) {
+    let past = 8 * lane.offset
+    let bits = 8 * lane.width
+    if lane.signed {
+        let up = 64 - bits - past
+        let high = if up == 0 {
+            lane.value
+        } else {
+            sp_op(mut out, ir.Shl, ir.U64, lane.value, up, None)
+        }
+        let _ = sp_op(mut out, ir.Shr, ir.I64, high, 64 - bits, Some(result))
+    } else if bits + past == 64 {
+        let _ = sp_op(mut out, ir.Shr, ir.U64, lane.value, past, Some(result))
+    } else {
+        let low = if past == 0 {
+            lane.value
+        } else {
+            sp_op(mut out, ir.Shr, ir.U64, lane.value, past, None)
+        }
+        let _ = sp_op(mut out, ir.BitAnd, ir.U64, low, sp_mask(lane.width), Some(result))
+    }
+}
+
+fn lane_barrier(b: ir.Body, inst: ir.Inst) -> bool {
+    if let ir.Call(..) | ir.Drop(..) | ir.Tick(..) = inst {
+        return true
+    }
+    ir.fail_of(b, inst) != None
+}
+
+fn lane_after_store(b: ir.Body) -> bool {
+    let mut stored = false
+    for inst in view b.insts {
+        if let ir.Store(..) = inst {
+            stored = true
+        } else if stored {
+            if lane_barrier(b, inst) {
+                stored = false
+            } else if let ir.Read(address: a, ..) = inst && narrow_read_addr(b, a) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+// Only the normal arm of a bounds guard inherits stores. The check and the
+// stores themselves stay where they were, including on the way to cleanup.
+fn lane_success(b: ir.Body, flow: PrFlow, block: ir.Block) -> u64 {
+    if let ir.Branch(yes: yes, no: no, ..) = block.term && stops_range(b, no) {
+        let t: u64 = int.widen(b.edges[int.widen(yes.id)].target.id)
+        if t != 0 && flow.tested[t] && (list.is_empty(flow.headers) || !flow.headers[t]) {
+            return t
+        }
+    }
+    PR_NONE
+}
+
+fn lane_header(mut s: Sums, mut headers: List[HeldWord], at: HeldWord, v: u64) {
+    if !whole_word(at) || !(s.list[v] || s.element[v]) {
+        return
+    }
+    for old in view headers {
+        if same_word(old, at) {
+            s.root[v] = old.value
+            return
+        }
+    }
+    hold(mut headers, at, v)
+}
+
+fn forward_lanes(mut b: ir.Body) -> bool {
+    if !lane_after_store(b) || !single_words(b) {
+        return false
+    }
+    let Some(flow) = pr_flow(pr_exits(b)) else {
+        return false
+    }
+    let mut sums = plain_sums(b)
+    let mut lanes: List[ForwardLane] = []
+    let mut held = empty_cache()
+    let mut success = PR_NONE
+    for t in 0u64 .. list.len(b.blocks) {
+        let block = b.blocks[t]
+        if !flow.reach[t] {
+            continue
+        }
+        if let ir.Raise(..) = block.term && block.insts.len == 0 {
+            continue
+        }
+        if t != success {
+            clear_cache(mut held)
+        }
+        success = lane_success(b, flow, block)
+        for k in int.widen(block.insts.start) .. ir.end(block.insts) {
+            let inst = b.insts[k]
+            if lane_barrier(b, inst) {
+                clear_cache(mut held)
+            } else if let ir.Const(result: v, bits: bits) = inst {
+                sums.root[ir.value_name(v)] = PR_NONE
+                sums.offset[ir.value_name(v)] = bits
+            } else if let ir.Binary(result: v, op: op, ty: ty, left: x, right: y, ..) = inst {
+                if let Some((root, offset)) = sum_of(words_of(sums), op, ty, x, y) {
+                    sums.root[ir.value_name(v)] = root
+                    sums.offset[ir.value_name(v)] = offset
+                }
+            } else if let ir.Store(address: a, value: v) = inst {
+                let Some(at) = touched(b, sums, a, v) else {
+                    clear_cache(mut held)
+                    continue
+                }
+                forget(mut held.headers, sums, at)
+                forget(mut held.words, sums, at)
+                if at.width <= 8 {
+                    hold(mut held.words, at, ir.value_name(v))
+                }
+            } else if let ir.Read(address: a, result: v) = inst {
+                let Some(at) = touched(b, sums, a, v) else {
+                    continue
+                }
+                if at.width == 8 {
+                    lane_header(mut sums, mut held.headers, at, ir.value_name(v))
+                    continue
+                }
+                if at.width != 1 && at.width != 2 && at.width != 4 {
+                    continue
+                }
+                for store in view held.words {
+                    if covers(store, at) {
+                        list.push(
+                            mut lanes,
+                            ForwardLane(
+                                inst: k,
+                                value: ir.ValueId(id: ir.narrow(store.value)),
+                                offset: int.wrapping_sub(at.offset, store.offset),
+                                width: at.width,
+                                signed: at.signed,
+                            ),
+                        )
+                        break
+                    }
+                }
+            }
+        }
+    }
+    if list.is_empty(lanes) {
+        return false
+    }
+    let mut out = SplitOut(
+        insts: list.with_capacity(list.len(b.insts) + list.len(lanes)),
+        origins: list.with_capacity(list.len(b.insts) + list.len(lanes)),
+        origin: ir.origin(0, false, 0),
+        next: b.values,
+    )
+    let mut next = 0u64
+    for t in 0u64 .. list.len(b.blocks) {
+        let start = list.len(out.insts)
+        let r = b.blocks[t].insts
+        for k in int.widen(r.start) .. ir.end(r) {
+            if !list.is_empty(b.origins) {
+                out.origin = b.origins[k]
+            }
+            if next < list.len(lanes) && lanes[next].inst == k {
+                if let ir.Read(result: v, ..) = b.insts[k] {
+                    forward_lane(mut out, lanes[next], v)
+                    next += 1
+                }
+            } else {
+                sp_put(mut out, b.insts[k])
+            }
+        }
+        b.blocks[t].insts = pk_range(start, list.len(out.insts))
+    }
+    let SplitOut(insts: take insts, origins: take origins, next: count, ..) = take out
+    b.insts = take insts
+    if !list.is_empty(b.origins) {
+        b.origins = take origins
+    }
+    b.values = count
+    true
 }
 
 // Remove the slot groups that only whole-word stores name and that hold a word also stored in

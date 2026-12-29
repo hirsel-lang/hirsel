@@ -306,6 +306,194 @@ fn narrow_stores_forward_only_words_unchanged_by_the_read() {
     narrow_after_store(mut known, "byte v1", "byte v1", 255, "", true)
 }
 
+fn forward_store_graph(store: String, read: String, other: String, middle: String) -> ir.Body {
+    let tail = if string.contains(middle, "fail b1") {
+        "b1:\n  address a3\n  v6 = read a3\n  address a4\n  store a4, v6\n  propagate\n"
+    } else {
+        ""
+    }
+    rv_finish(load(
+        "graph v1\nvalues 7\naddr a0 = v0 \(store)\naddr a1 = v0 \(read)\naddr a2 = \(other)\naddr a3 = v0 lane 1 1 0\naddr a4 = v0 lane 12 1 0\nb0(v0, v1, v2, v3):\n  address a0\n  store a0, v1\n\(middle)  address a1\n  v4 = read a1\n  return v4\n\(tail)",
+    ))
+}
+
+fn forwarded_store(b: ir.Body, forwarded: bool) -> ir.Body {
+    let mut done = clone(b)
+    assert(lower.forward_destinations(mut done, check.NONE, []) == Ok(()))
+    assert(ir.validate(done, ir.After) == Ok(()))
+    assert(wf_stats(done).2 == wf_stats(b).2)
+    if forwarded {
+        assert(wf_stats(done).1 == 0, graph.print(done))
+    } else {
+        assert(graph.print(done) == graph.print(b), graph.print(done))
+    }
+    take done
+}
+
+@test
+fn stored_lanes_are_extended_as_read_at_every_contained_byte_offset() {
+    for size in [1u64, 2u64, 4u64, 8u64] {
+        for width in [1u64, 2u64, 4u64] {
+            if width > size {
+                continue
+            }
+            for at in 0u64 .. size - width + 1 {
+                for (signed, sign) in [(false, 0u64), (true, 1u64)] {
+                    for store_sign in 0u64 .. 2 {
+                        let b = forward_store_graph(
+                            "lane 1 \(size) \(store_sign)", "lane \(1 + at) \(width) \(sign)",
+                            "v0 lane 10 1 0",
+                            "  address a2\n  store a2, v2\n",
+                        )
+                        let done = forwarded_store(b, true)
+                        let writes = Access(
+                            store: true,
+                            root: 0,
+                            offset: 1,
+                            width: size,
+                            signed: store_sign == 1,
+                            value: 1,
+                        )
+                        let reads = Access(
+                            store: false,
+                            root: 0,
+                            offset: at + 1,
+                            width: width,
+                            signed: signed,
+                            value: 0,
+                        )
+                        for x in [0u64, int.U64_MAX, 0x7f80fe01ff8255aau64, 0x807f00ff00feaa55u64] {
+                            let mut memory: Bytes = []
+                            list.fill(mut memory, 16, 0)
+                            let expected = model_accesses(mut memory, [writes, reads], 0, x, 0)
+                            let mut vm = rn_vm()
+                            let p = rn_alloc(mut vm, 16)
+                            assert(rn_exec(mut vm, [], done, [p, x, 37, 0]) == Some([expected]))
+                            assert(rn_byte(vm, p + 10) == 37)
+                            for i in 0u64 .. size {
+                                assert(rn_byte(vm, p + 1 + i) == int.widen(memory[1 + i]))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@test
+fn forwarding_bytes_respects_the_index_and_intervening_aliases() {
+    let write = "  address a2\n  store a2, v2\n"
+    let read = "lane 1 4 0"
+    for other in ["v0 lane 1 1 0", "v0 lane 4 2 0", "v0 byte v2", "v3 lane 0 1 0"] {
+        let b = forward_store_graph(read, read, other, write)
+        let _ = forwarded_store(b, false)
+    }
+    for part in ["lane 0 2 0", "lane 4 2 1", "lane 5 1 0", "lane 1 8 0"] {
+        let _ = forwarded_store(forward_store_graph(read, part, "v0", ""), false)
+    }
+    let mut vector = forward_store_graph("lane 9 2 0", "lane 9 1 1", "v0", write)
+    vector.packed = ir.Range(start: 2, len: 1)
+    let _ = forwarded_store(vector, false)
+    let _ = forwarded_store(forward_store_graph(read, read, "v0", "  v1 = const 17\n"), false)
+    let _ = forwarded_store(
+        forward_store_graph(read, read, "v0", "  branch v2, b1, b2\nb1:\n  jump b2\nb2:\n"),
+        false,
+    )
+    let byte = "byte v2"
+    let _ = forwarded_store(forward_store_graph(byte, "byte v3", "v0", ""), false)
+    let _ = forwarded_store(forward_store_graph(byte, byte, "v3 byte v2", write), false)
+    let b = forward_store_graph(byte, byte, "v0", "")
+    let done = forwarded_store(b, true)
+    let mut vm = rn_vm()
+    let p = rn_alloc(mut vm, 16)
+    assert(rn_exec(mut vm, [], done, [p, 511, 7, 0]) == Some([255]))
+    assert(rn_byte(vm, p + 7) == 255)
+}
+
+@test
+fn forwarding_keeps_zeroization_and_cleanup_observations_in_order() {
+    let byte = "lane 1 1 0"
+    for middle in [
+        "  step fail b1\n",
+        "  address a2\n  drop a2\n",
+        "  call f0 (v0)\n",
+        "  v5 = const 0\n  address a2\n  store a2, v5\n  v6 = call rt.ct_barrier (v5)\n",
+        "  jump b1\nb1:\n",
+    ] {
+        let _ = forwarded_store(forward_store_graph(byte, byte, "v0 lane 1 1 0", middle), false)
+    }
+    let b = forward_store_graph(byte, byte, "v0", "  v5 = div u64 v1, v2 fail b1\n")
+    let done = forwarded_store(b, false)
+    for divisor in [0u64, 1u64] {
+        let mut vm = rn_vm()
+        let p = rn_alloc(mut vm, 16)
+        let result = rn_exec(mut vm, [], done, [p, 456, divisor, 0])
+        if divisor == 0 {
+            assert(result == None && vm.status == ZERO_DIV && rn_byte(vm, p + 12) == 200)
+        } else {
+            assert(result == Some([200]) && vm.status == 0)
+        }
+        assert(rn_byte(vm, p + 1) == 200)
+    }
+}
+
+@test
+fn stored_lanes_are_kept_across_a_second_byte_buffer_write() {
+    let (m, _, raw) = wf_lower(
+        #|fn step(mut a: Bytes, mut b: Bytes, v: u8, x: u8) -> u8 {
+        #|    a[0] = v
+        #|    b[0] = x
+        #|    a[0]
+        #|}
+        #|
+        ,
+    )
+    let body = raw[wf_fn_index(m, "step")]
+    for inst in view body.insts {
+        if let ir.Read(address: a, ..) = inst {
+            assert(direct.access(body, a).0 != 1, graph.print(body))
+        }
+    }
+    for first in [false, true] {
+        for second in [false, true] {
+            let mut vm = rn_vm()
+            let a = rn_make_bytes(mut vm, [41])
+            let b = rn_make_bytes(mut vm, [42])
+            let left = rn_alloc_words(mut vm, [a])
+            let right = rn_alloc_words(mut vm, [b])
+            if !first {
+                rn_store(mut vm, a + 8, 0)
+            }
+            if !second {
+                rn_store(mut vm, b + 8, 0)
+            }
+            let got = rn_exec(mut vm, [], body, [left, right, 201, 202])
+            if first && second {
+                assert(got == Some([201]) && vm.status == 0)
+            } else {
+                assert(got == None && vm.status == int.widen(direct.cause_code(ir.Bounds)))
+            }
+            assert(
+                rn_byte(vm, rn_load(vm, a))
+                    == if first {
+                        201
+                    } else {
+                        41
+                    },
+            )
+            assert(
+                rn_byte(vm, rn_load(vm, b))
+                    == if first && second {
+                        202
+                    } else {
+                        42
+                    },
+            )
+        }
+    }
+}
+
 @test
 fn copied_bytes_feed_the_checksum_without_a_reload() {
     let (_, _, raw) = wf_lower(
