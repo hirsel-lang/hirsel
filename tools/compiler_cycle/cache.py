@@ -265,14 +265,28 @@ def find_hirsel_seed(root: Path = ROOT) -> Path:
         if not _has_self_host_seed(cand):
             raise Refused(f"HIRSEL_BIN names {cand}, which is not an executable hirsel with its toolchain/ beside it")
         return cand
+    env_kit = os.environ.get("HIRSEL_COMPILER_KIT")
+    if env_kit:
+        cand = Path(env_kit).absolute() / "hirsel"
+        if not _has_self_host_seed(cand):
+            raise Refused(
+                f"HIRSEL_COMPILER_KIT names {env_kit}, which does not contain an executable hirsel with its toolchain/ beside it"
+            )
+        return cand
     # The checkout's own native CLI runs this source's `self-host` verbs; an older seed may stage fewer tools.
-    for cand in (native_cli_dir(root) / "hirsel", staged_hirsel(root=root), cache_root() / "self-host/hirsel"):
+    # Day-to-day seeding always uses compiler-kit, never self-host.
+    for cand in (native_cli_dir(root) / "hirsel", staged_hirsel(root=root), cache_root() / "compiler-kit/hirsel"):
         if _has_self_host_seed(cand):
             return cand
     on_path = shutil.which("hirsel")
-    if on_path and _has_self_host_seed(Path(on_path).resolve()):
-        return Path(on_path).resolve()
-    raise Refused("no standalone self-hosting hirsel seed found (set HIRSEL_BIN or install ~/.cache/hirsel/self-host/hirsel)")
+    if on_path:
+        resolved = Path(on_path).resolve()
+        self_host_root = (cache_root() / "self-host").resolve()
+        if resolved.parent != self_host_root and _has_self_host_seed(resolved):
+            return resolved
+    raise Refused(
+        "no standalone self-hosting hirsel seed found (set HIRSEL_BIN, HIRSEL_COMPILER_KIT, or install ~/.cache/hirsel/compiler-kit/hirsel)"
+    )
 
 
 def _runtime_driver(root: Path, cli: Path, work: Path) -> list[str]:
