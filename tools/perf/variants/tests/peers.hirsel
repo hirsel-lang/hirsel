@@ -1,0 +1,253 @@
+fn example_plan() -> PeerCase {
+    PeerCase(
+        case_id: "llvm-mine/loop_vector/short-loop-early-exit",
+        role: "target",
+        mechanism: "short-loop-early-exit",
+        vein: "short-loop-early-exit",
+        geometry_sha256: std.sha256.hex(b"fixture"),
+        iterations: 20003,
+        expected: "Ok(10549930488980950230)",
+        line: 11,
+        symbol: "main",
+    )
+}
+
+const UNROLLED: String =
+    "<main>:\n\tshl    r8d,0x7\n\tshl    r8d,0xe\n\tshl    r9d,0x15\n\tshl    rdi,0x1c\n\tret\n"
+
+const LOOP: String = "<main>:\n\tshl    r11,cl\n\tjs     <main+0x270>\n\tret\n"
+
+const PASS: String =
+    "--- !Passed\nPass:            loop-unroll\nName:            FullyUnrolled\nDebugLoc:        { File: twin.c, Line: 11, Column: 13 }\nFunction:        main\nArgs:\n  - UnrollCount: '6'\n...\n"
+
+const ANALYSIS: String =
+    "--- !Analysis\nPass: asm-printer\nName: InstructionCount\nFunction: main\n...\n"
+
+fn measured() -> List[Arm] {
+    let mut arms = peer_plan()
+    for i in 0u64 .. list.len(arms) {
+        arms[i].compiler = compiler("/kit/hirsel", arms[i])
+        arms[i].binary_bytes = Some(8000 - i * 10)
+        arms[i].binary_sha256 = Some(std.sha256.hex(string.as_bytes(arms[i].name)))
+        arms[i].outcome = Some("Ok(10549930488980950230)")
+        arms[i].exit_code = Some(0)
+        arms[i].runtime_ns = list.filled(
+            9,
+            if i == 3 {
+                15000000u64
+            } else {
+                10000000u64
+            },
+        )
+        arms[i].compile_ns = list.filled(
+            if i == 0 {
+                1u64
+            } else {
+                5u64
+            },
+            60000000u64 - i * 10000000,
+        )
+    }
+    arms[2].remarks = Some(result.unwrap(opt_records(PASS, "main", 11)))
+    arms[3].remarks = Some(result.unwrap(opt_records(ANALYSIS, "main", 11)))
+    arms[2].hot = Some(result.unwrap(hot_code(UNROLLED, "main")))
+    arms[3].hot = Some(result.unwrap(hot_code(LOOP, "main")))
+    arms
+}
+
+fn receipt_for(take arms: List[Arm]) -> PeerReceipt {
+    peer_receipt(example_plan(), take arms, "run", "6ceb70bdeb91ae8cd796d9d9a77a6328f0fe34a1")
+}
+
+@test
+fn gcc_twin_and_hirsel_remain_independent_of_clang() {
+    let mut a = measured()
+    assert(compiler("/kit/hirsel", a[0]) == "/kit/hirsel")
+    assert(
+        a[0].flags == ["build", ".", "--release", "--json", "--grant", "Args", "--grant", "Stdout"],
+    )
+    assert(compiler("/kit/hirsel", a[1]) == "/usr/bin/gcc")
+    assert(a[1].flags == ["-O3", "-march=x86-64", "-ffp-contract=off"])
+    assert(a[1].flags == a[2].flags)
+    assert(a[3].flags == ["-O3", "-march=x86-64", "-ffp-contract=off", "-fno-unroll-loops"])
+    assert(compiler("/kit/hirsel", a[2]) == compiler("/kit/hirsel", a[3]))
+    for i in 2u64 .. 4 {
+        a[i].error = Some("cannot spawn /usr/bin/clang")
+        a[i].runtime_ns = []
+        a[i].exit_code = None
+        a[i].binary_bytes = None
+        a[i].outcome = None
+        a[i].hot = None
+        a[i].remarks = None
+    }
+    let r = receipt_for(take a)
+    assert(r.status == "Unknown" && !r.parity && r.hot_asm_changed == None)
+    assert(list.len(r.comparisons) == 1)
+    assert(r.comparisons[0].baseline == "hirsel" && r.comparisons[0].variant == "gcc")
+}
+
+@test
+fn passed_remarks_bind_function_site_and_record_boundaries() -> Result[(), String] {
+    let missed = "--- !Missed\nPass: loop-unroll\nName: FullyUnrolled\nFunction: main\n...\n"
+    let other = "--- !Passed\nPass: loop-unroll\nName: FullyUnrolled\nFunction: helper\n...\n"
+    let x = opt_records("\(other)\(missed)\(ANALYSIS)", "main", 11)?
+    assert(x.hot_records == 2 && !x.fully_unrolled)
+    let y = opt_records("\(missed)\(PASS)\(ANALYSIS)", "main", 11)?
+    assert(y.hot_records == 3 && y.fully_unrolled)
+    assert(result.is_err(opt_records(PASS, "main", 1)))
+    assert(result.is_err(opt_records(PASS, "missing", 11)))
+    for raw in [
+        "", "\(PASS)\(PASS)", "\(PASS)--- !Analysis\n",
+        "--- !Passed\nFunction: main\n...\n",
+        "--- !Passed\nFunction: main\nFunction: other\nPass: inline\nName: Inlined\n...\n",
+    ] {
+        assert(result.is_err(opt_records(raw, "main", 11)))
+    }
+    Ok(())
+}
+
+@test
+fn hot_symbol_excludes_headers_neighbours_and_file_names() -> Result[(), String] {
+    let a = hot_code(
+        "a: file format elf64-x86-64\n<init>:\n\tret\n\(LOOP)\n<after>:\n\tshl r8d,0x7\n",
+        "main",
+    )?
+    assert(a == hot_code("b: file format elf64-x86-64\n\(LOOP)", "main")?)
+    assert(a.variable_shift && !a.constant_shifts && a.instructions == 3)
+    assert(a.sha256 != hot_code(UNROLLED, "main")?.sha256)
+    for raw in ["<main>:\n", "<main.cold>:\n\tret\n", "\(LOOP)\(LOOP)", "<main>:\n\t(bad)\n"] {
+        assert(result.is_err(hot_code(raw, "main")))
+    }
+    Ok(())
+}
+
+@test
+fn checksum_and_trap_cause_and_exit_are_all_required() {
+    assert(observed(Exited(0), "18446744073709551615\n") == Ok(("Ok(18446744073709551615)", 0)))
+    for text in ["", "4", "4\n5\n", "4 extra\n", "18446744073709551616\n"] {
+        assert(result.is_err(observed(Exited(0), text)))
+    }
+    assert(result.is_err(observed(Exited(1), "4\n")))
+    assert(result.is_err(observed(Signalled(11), "")))
+    let causes: List[
+        (u8, String),
+    ] = [
+        (1, "Overflow"),
+        (3, "Bounds"),
+        (4, "Unwrap"),
+        (5, "Fail"),
+        (6, "Assert"),
+        (7, "Capacity"),
+        (8, "Division"),
+        (9, "Other"),
+    ]
+    for (code, cause) in causes {
+        assert(observed(Exited(code), "") == Ok(("Trap(\(cause))", code)))
+    }
+    for i in 0u64 .. 4 {
+        let mut a = measured()
+        a[i].outcome = Some("Ok(3)")
+        assert(!receipt_for(take a).parity)
+        let mut b = measured()
+        b[i].exit_code = Some(5)
+        assert(!receipt_for(take b).parity)
+    }
+    let mut p = example_plan()
+    p.expected = "Trap(Other)"
+    let mut traps = measured()
+    for i in 0u64 .. 4 {
+        traps[i].outcome = Some("Trap(Other)")
+        traps[i].exit_code = Some(9)
+    }
+    let row = peer_receipt(p, clone(traps), "run", "kit")
+    assert(row.parity && row.status == "Unknown" && list.is_empty(row.comparisons))
+    traps[3].exit_code = Some(10)
+    assert(!peer_receipt(p, take traps, "run", "kit").parity)
+}
+
+@test
+fn one_unroll_change_has_signed_costs_and_a_joinable_receipt() -> Result[(), String] {
+    let r = receipt_for(measured())
+    assert(r.parity && r.hot_asm_changed == Some(true) && r.status == "Attributed")
+    let d = view r.comparisons[3]
+    assert(d.baseline == "clang" && d.variant == "no-unroll")
+    assert(d.runtime.delta_ns == 5000000 && d.runtime.paired_ratio_ppm == 1500000)
+    assert(option.unwrap(clone(d.compile)).delta_ns == -10000000 && d.binary_bytes_delta == -10)
+    let fmt: std.json.Format[PeerReceipt] = result.unwrap(std.json.interop(RejectUnknown))
+    let mut raw = string.new()
+    std.json.push_typed(mut raw, fmt, r) ?=> |_| "cannot encode"
+    let decoded = std.json.from_string(fmt, raw, 65536) ?=> |_| "cannot decode"
+    assert(decoded.case_id == "llvm-mine/loop_vector/short-loop-early-exit")
+    assert(decoded.mechanism == "short-loop-early-exit" && decoded.role == "target")
+    assert(decoded.expected == "Ok(10549930488980950230)")
+    Ok(())
+}
+
+@test
+fn unchanged_nonmatching_and_unrelated_assembly_are_never_attributed() {
+    let mut p = example_plan()
+    p.case_id = "llvm-mine/loop_vector/loop-bounded-counter-overflow"
+    p.role = "control"
+    let mut a = measured()
+    a[2].hot = clone(a[3].hot)
+    a[2].remarks = clone(a[3].remarks)
+    let r = peer_receipt(p, clone(a), "run", "kit")
+    assert(r.status == "Unknown" && r.hot_asm_changed == Some(false))
+    a[2].remarks = Some(result.unwrap(opt_records(PASS, "main", 11)))
+    assert(receipt_for(clone(a)).status == "Unknown")
+    a[2].hot = Some(result.unwrap(hot_code("<main>:\n\tadd r9,1\n\tret\n", "main")))
+    let unrelated = receipt_for(take a)
+    assert(unrelated.hot_asm_changed == Some(true) && unrelated.status == "Unknown")
+}
+
+@test
+fn missing_noisy_or_confounded_evidence_is_unknown() {
+    for mode in 0u64 .. 10 {
+        let mut a = measured()
+        match mode {
+            0 => list.push(mut a[3].flags, "-fno-vectorize"),
+            1 => {
+                a[3].compiler = "different clang"
+            },
+            2 => {
+                a[2].remarks = None
+            },
+            3 => {
+                a[3].hot = None
+            },
+            4 => {
+                a[3].remarks = clone(a[2].remarks)
+            },
+            5 => {
+                a[3].runtime_ns = [1, 2, 3]
+            },
+            6 => {
+                a[2].runtime_ns[1] = 0
+            },
+            7 => {
+                a[3]
+                    .runtime_ns = [
+                    20000000,
+                    10000000,
+                    30000000,
+                    13000000,
+                    19000000,
+                    25000000,
+                    17000000,
+                    23000000,
+                    14000000,
+                ]
+            },
+            8 => {
+                a[3].runtime_ns = list.filled(9, 10000000u64)
+            },
+            _ => {
+                let extra =
+                    "--- !Passed\nPass: loop-vectorize\nName: Vectorized\nFunction: main\n...\n"
+                a[3].remarks = Some(result.unwrap(opt_records(extra, "main", 11)))
+            },
+        }
+        let r = receipt_for(take a)
+        assert(r.status == "Unknown" && r.reason != "")
+    }
+}

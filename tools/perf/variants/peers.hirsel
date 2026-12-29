@@ -1,0 +1,308 @@
+type PeerHost {
+    root: Dir,
+    clock: Clock,
+    exec: HostExec,
+    hirsel: String
+}
+
+type ChildRun {
+    status: Termination,
+    text: String,
+    ns: u64
+}
+
+fn launch_peer(
+    h: PeerHost,
+    cwd: String,
+    program: String,
+    argv: List[String],
+) -> Result[ChildRun, String] waits {
+    let mut args: List[Bytes] = []
+    for arg in argv {
+        list.push(mut args, string.into_bytes(clone(arg)))
+    }
+    let spec = HostCommand(
+        args: take args,
+        inherit_env: true,
+        set: [("LC_ALL", b"C")],
+        remove: [],
+        cwd: clone(cwd),
+        stdin: Null,
+        stdout: Pipe,
+        stderr: Inherited,
+        foreground: false,
+    )
+    let start = host.mono_ns(h.clock)
+    let until: Until = At(h.clock, start + 300000000000)
+    let Spawned(
+        take child,
+        _,
+        Some(take stream),
+        _,
+    ) = exec.host_path(h.exec, program, spec) ?=> |_| "cannot spawn \(program)" else {
+        return Error("missing stdout pipe")
+    }
+    let mut child = take child
+    let mut stream = take stream
+    let mut buf: Bytes = []
+    loop {
+        list.reserve(mut buf, 65536)
+        let n = host.recv_bounded(mut stream, mut buf, 65536, until)
+            ?=> |_| "read failed or timed out"
+        if n == 0 {
+            break
+        }
+        if list.len(buf) > 1048576 {
+            return Error("oversized stdout")
+        }
+    }
+    let status = exec.wait(mut child, until) ?=> |_| "wait failed or timed out"
+    let ns = host.mono_ns(h.clock) - start
+    let text = string.from_utf8(take buf) ?=> |_| "invalid stdout"
+    Ok(ChildRun(status: status, text: take text, ns: ns))
+}
+
+fn command(
+    h: PeerHost,
+    cwd: String,
+    program: String,
+    argv: List[String],
+) -> Result[ChildRun, String] waits {
+    let run = launch_peer(h, cwd, program, argv)?
+    if let Exited(0) = run.status {
+        return Ok(take run)
+    }
+    Error("\(program) failed")
+}
+
+fn read_text(d: Dir, path: String) -> Result[String, String] waits {
+    let mut text = string.new()
+    std.file.read_string_bounded(d, mut text, path, 1048576) ?=> |_| "cannot read \(path)"
+    Ok(take text)
+}
+
+fn stage(h: PeerHost, p: PeerCase, d: Dir) -> Result[(), String] waits {
+    let source = read_text(h.root, "\(p.vein)/main.hirsel")?
+    let twin = read_text(h.root, "\(p.vein)/twin.c")?
+    let package = read_text(h.root, "vein.hdata")?
+    if std.sha256.hex(string.as_bytes("\(source)\x00\(twin)")) != p.geometry_sha256 {
+        return Error("changed Hirsel/C geometry")
+    }
+    for (name, body) in [("hirsel.hdata", package), ("main.hirsel", source), ("twin.c", twin)] {
+        std.file.write(d, name, string.as_bytes(body)) ?=> |_| "cannot stage \(name)"
+    }
+    Ok(())
+}
+
+fn compiler(hirsel: String, arm: Arm) -> String {
+    match arm.name {
+        "hirsel" => clone(hirsel),
+        "gcc" => "/usr/bin/gcc",
+        _ => "/usr/bin/clang",
+    }
+}
+
+fn build_peer(h: PeerHost, dir: String, d: Dir, mut arm: Arm) -> Result[(), String] waits {
+    let cc = compiler(h.hirsel, arm)
+    if list.is_empty(arm.compile_ns) {
+        let version = command(h, dir, cc, ["--version"])?
+        arm.compiler = string.from(string.trim(version.text))
+    }
+    let mut args = clone(arm.flags)
+    if arm.name != "hirsel" {
+        list.push(mut args, "twin.c")
+    }
+    list.push(mut args, "-o")
+    list.push(mut args, clone(arm.name))
+    let run = command(h, dir, cc, args)?
+    if arm.name == "hirsel" {
+        region r {
+            let report = std.json.parse(r, run.text) ?=> |_| "invalid build report"
+            let Some(native) = std.json.pointer(report, "/result/native") else {
+                return Error("missing native build report")
+            }
+            arm
+                .artifact_hit = std.json.opt_bool_field(native, "artifact_hit")
+                ?=> |_| "invalid build cache status"
+        }
+    }
+    let mut image: Bytes = []
+    std.file.read_bounded(d, mut image, arm.name, 67108864) ?=> |_| "missing binary"
+    let hash = std.sha256.hex(image)
+    if let Some(first) = arm.binary_sha256 && hash != first {
+        return Error("unstable build output")
+    }
+    arm.binary_bytes = Some(list.len(image))
+    arm.binary_sha256 = Some(take hash)
+    list.push(mut arm.compile_ns, run.ns)
+    Ok(())
+}
+
+fn disassemble(
+    h: PeerHost,
+    dir: String,
+    d: Dir,
+    name: String,
+    symbol: String,
+) -> Result[Hot, String] waits {
+    let run = command(
+        h,
+        dir,
+        "/usr/bin/objdump",
+        [
+            "-d", "--disassemble=\(symbol)",
+            "-Mintel",
+            "--no-addresses",
+            "--no-show-raw-insn",
+            clone(name),
+        ],
+    )?
+    std.file.write(d, "\(name).asm", string.as_bytes(run.text)) ?=> |_| "cannot save disassembly"
+    hot_code(run.text, symbol)
+}
+
+fn diagnose(
+    h: PeerHost,
+    dir: String,
+    d: Dir,
+    p: PeerCase,
+    mut arm: Arm,
+) -> Result[(), String] waits {
+    let hot = disassemble(h, dir, d, arm.name, p.symbol)?
+    arm.hot = Some(clone(hot))
+    if arm.name == "gcc" {
+        return Ok(())
+    }
+    let yaml = "\(arm.name).opt.yaml"
+    let image = "\(arm.name)-diagnostic"
+    let mut args = clone(arm.flags)
+    for word in [
+        "-fsave-optimization-record", "-foptimization-record-file=\(yaml)",
+        "twin.c",
+        "-o",
+        clone(image),
+    ] {
+        list.push(mut args, clone(word))
+    }
+    let _ = command(h, dir, compiler(h.hirsel, arm), args)?
+    if disassemble(h, dir, d, image, p.symbol)? != hot {
+        return Error("opt-record build changed hot assembly")
+    }
+    arm.remarks = Some(opt_records(read_text(d, yaml)?, p.symbol, p.line)?)
+    Ok(())
+}
+
+fn run_peer(
+    h: PeerHost,
+    dir: String,
+    p: PeerCase,
+    mut arm: Arm,
+    warm: bool,
+) -> Result[(), String] waits {
+    let run = launch_peer(h, dir, "./\(arm.name)", ["\(p.iterations)"])?
+    let (outcome, code) = observed(run.status, run.text)?
+    if outcome != p.expected || (!warm && Some(code) != arm.exit_code) {
+        return Error("expected \(p.expected), observed \(outcome), exit \(code)")
+    }
+    arm.outcome = Some(take outcome)
+    arm.exit_code = Some(code)
+    if !warm {
+        list.push(mut arm.runtime_ns, run.ns)
+    }
+    Ok(())
+}
+
+fn sequence(reverse: bool) -> List[u64] {
+    if reverse {
+        [3, 2, 1, 0]
+    } else {
+        [0, 1, 2, 3]
+    }
+}
+
+fn measure_peers(h: PeerHost, dir: String, d: Dir, p: PeerCase, mut arms: List[Arm]) waits {
+    for round in 0u64 .. BUILDS {
+        for i in sequence(round % 2 == 1) {
+            if arms[i].error == None && (i != 0 || round == 0) {
+                if let Error(why) = build_peer(h, dir, d, mut arms[i]) {
+                    arms[i].error = Some(clone(why))
+                }
+            }
+        }
+    }
+    for round in 0u64 .. PAIRS + 1 {
+        for i in sequence(round % 2 == 0) {
+            if arms[i].error == None {
+                if let Error(why) = run_peer(h, dir, p, mut arms[i], round == 0) {
+                    arms[i].error = Some(clone(why))
+                }
+            }
+        }
+    }
+    for i in 1u64 .. list.len(arms) {
+        if arms[i].error == None {
+            if let Error(why) = diagnose(h, dir, d, p, mut arms[i]) {
+                arms[i].error = Some(clone(why))
+            }
+        }
+    }
+}
+
+fn kit_revision(h: PeerHost) -> Result[String, String] waits {
+    let Some(dir) = string.strip_suffix(h.hirsel, "/hirsel") else {
+        return Error("expected the shared kit")
+    }
+    let result = command(h, "", "/usr/bin/head", ["-1", "\(dir)/revision"])?
+    let rev = string.trim(result.text)
+    if !model.wire.is_commit(rev) {
+        return Error("invalid kit revision")
+    }
+    Ok(string.from(rev))
+}
+
+fn peers(h: PeerHost) -> Result[(), String] waits {
+    let revision = kit_revision(h)?
+    let data = read_text(h.root, "peers.json")?
+    let input: std.json.Format[List[PeerCase]] = result.unwrap(std.json.interop(RejectUnknown))
+    let plans = std.json.from_string(input, data, 1048576) ?=> |_| "invalid peers.json"
+    if list.is_empty(plans) {
+        return Error("empty peer plan")
+    }
+    let mut rows: List[PeerReceipt] = []
+    for p in plans {
+        if !string.starts_with(p.case_id, "llvm-mine/loop_vector/")
+            || p.mechanism != "short-loop-early-exit"
+            || !list.contains(["target", "control"], p.role)
+            || string.contains(p.vein, "/")
+            || p.vein == ""
+            || p.vein == ".."
+            || p.iterations == 0
+            || p.line == 0
+            || p.symbol == "" {
+            return Error("invalid peer case \(p.case_id)")
+        }
+        let mut dir = string.with_capacity(host.TEMP_NAME_SPARE_BYTES + string.byte_len(p.vein) + 1)
+        string.push(mut dir, "\(p.vein)-")
+        let d = std.dir.create_temp(h.root, mut dir) ?=> |_| "cannot create peer directory"
+        let mut arms = peer_plan()
+        match stage(h, p, d) {
+            Ok(()) => measure_peers(h, dir, d, p, mut arms),
+            Error(why) => for i in 0u64 .. list.len(arms) {
+                arms[i].error = Some(clone(why))
+            },
+        }
+        list.push(mut rows, peer_receipt(p, take arms, dir, revision))
+    }
+    if kit_revision(h)? != revision {
+        for i in 0u64 .. list.len(rows) {
+            rows[i].status = "Unknown"
+            rows[i].reason = "shared kit changed"
+        }
+    }
+    let mut out = string.new()
+    std.json.push_typed(mut out, result.unwrap(std.json.interop(RejectUnknown)), rows)
+        ?=> |_| "cannot encode peer receipts"
+    std.file.replace(h.root, "ablations.json", string.as_bytes(out))
+        ?=> |_| "cannot write ablations.json"
+    Ok(())
+}

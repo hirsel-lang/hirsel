@@ -1,0 +1,285 @@
+type PeerCase: codec {
+    case_id: String,
+    mechanism: String,
+    role: String,
+    vein: String,
+    geometry_sha256: String,
+    symbol: String,
+    line: u64,
+    iterations: u64,
+    expected: String
+}
+
+type Hot: codec + key {
+    sha256: String,
+    instructions: u64,
+    constant_shifts: bool,
+    variable_shift: bool
+}
+
+type Remarks: codec + key {
+    sha256: String,
+    hot_records: u64,
+    fully_unrolled: bool,
+    other_passes: List[String]
+}
+
+type Arm: codec {
+    name: String,
+    compiler: String,
+    flags: List[String],
+    binary_bytes: Option[u64],
+    binary_sha256: Option[String],
+    artifact_hit: Option[bool],
+    compile_ns: List[u64],
+    runtime_ns: List[u64],
+    outcome: Option[String],
+    exit_code: Option[u8],
+    hot: Option[Hot],
+    remarks: Option[Remarks],
+    error: Option[String]
+}
+
+type Delta: codec {
+    baseline_ns: u64,
+    variant_ns: u64,
+    delta_ns: i64,
+    paired_ratio_ppm: u64,
+    paired_mad_ppm: u64,
+    noise_ppm: u64,
+    agreeing_pairs: u64,
+    status: String
+}
+
+type Comparison: codec {
+    baseline: String,
+    variant: String,
+    runtime: Delta,
+    compile: Option[Delta],
+    binary_bytes_delta: i64
+}
+
+type PeerReceipt: codec {
+    schema_version: u32,
+    artifacts: String,
+    hirsel_revision: String,
+    case_id: String,
+    mechanism: String,
+    role: String,
+    geometry_sha256: String,
+    iterations: u64,
+    expected: String,
+    symbol: String,
+    line: u64,
+    pass: String,
+    disabled_flag: String,
+    arms: List[Arm],
+    comparisons: List[Comparison],
+    parity: bool,
+    hot_asm_changed: Option[bool],
+    status: String,
+    reason: String
+}
+
+const UNROLL: String = "-fno-unroll-loops"
+
+const BUILDS: u64 = 5
+
+fn peer_flags(name: String) -> List[String] {
+    if name == "hirsel" {
+        return ["build", ".", "--release", "--json", "--grant", "Args", "--grant", "Stdout"]
+    }
+    let mut flags: List[String] = ["-O3", "-march=x86-64", "-ffp-contract=off"]
+    if name == "no-unroll" {
+        list.push(mut flags, UNROLL)
+    }
+    flags
+}
+
+fn peer_plan() -> List[Arm] {
+    let mut arms: List[Arm] = []
+    for name in ["hirsel", "gcc", "clang", "no-unroll"] {
+        list.push(
+            mut arms,
+            Arm(
+                name: clone(name),
+                compiler: "",
+                flags: peer_flags(name),
+                binary_bytes: None,
+                binary_sha256: None,
+                artifact_hit: None,
+                compile_ns: [],
+                runtime_ns: [],
+                outcome: None,
+                exit_code: None,
+                hot: None,
+                remarks: None,
+                error: None,
+            ),
+        )
+    }
+    arms
+}
+
+fn observed(status: Termination, text: String) -> Result[(String, u8), String] {
+    let Exited(code) = status else {
+        return Error("unexpected signal")
+    }
+    if code == 0 {
+        let n: u64 = int.parse_uint(string.trim(text), 10) ?=> |_| "missing checksum"
+        if text != "\(n)\n" {
+            return Error("expected a single decimal checksum line")
+        }
+        return Ok(("Ok(\(n))", code))
+    }
+    if text != "" {
+        return Error("partial stdout on trap")
+    }
+    let cause = match code {
+        1 => "Overflow",
+        3 => "Bounds",
+        4 => "Unwrap",
+        5 => "Fail",
+        6 => "Assert",
+        7 => "Capacity",
+        8 => "Division",
+        _ => "Other",
+    }
+    Ok(("Trap(\(cause))", code))
+}
+
+fn valid_times(times: List[u64], count: u64) -> bool {
+    for t in times {
+        if t < 1000 || t > 300000000000 {
+            return false
+        }
+    }
+    list.len(times) == count
+}
+
+fn complete(a: Arm, expected: String, reference_exit: Option[u8]) -> bool {
+    let (Some(outcome), Some(code), Some(size)) = (a.outcome, a.exit_code, a.binary_bytes) else {
+        return false
+    }
+    let builds = if a.name == "hirsel" {
+        1u64
+    } else {
+        BUILDS
+    }
+    outcome == expected
+        && Some(code) == reference_exit
+        && (code == 0) == string.starts_with(expected, "Ok(")
+        && size > 0
+        && a.binary_sha256 != None
+        && a.compiler != ""
+        && valid_times(a.compile_ns, builds)
+        && valid_times(a.runtime_ns, PAIRS)
+}
+
+fn comparison(a: Arm, b: Arm) -> Comparison {
+    Comparison(
+        baseline: clone(a.name),
+        variant: clone(b.name),
+        runtime: paired_delta(a.runtime_ns, b.runtime_ns),
+        compile: if list.len(a.compile_ns) == BUILDS && list.len(b.compile_ns) == BUILDS {
+            Some(paired_delta(a.compile_ns, b.compile_ns))
+        } else {
+            None
+        },
+        binary_bytes_delta: int.narrow::[u64, i64](option.unwrap(b.binary_bytes)) -
+            int.narrow(option.unwrap(a.binary_bytes)),
+    )
+}
+
+fn classify(r: PeerReceipt) -> Result[(), String] {
+    for arm in r.arms {
+        if let Some(why) = arm.error {
+            return Error("\(arm.name): \(why)")
+        }
+        if arm.flags != peer_flags(arm.name) {
+            return Error("confounded flags")
+        }
+    }
+    if !r.parity || !string.starts_with(r.expected, "Ok(") {
+        return Error("missing observations or checksum/exit mismatch")
+    }
+    let base = view r.arms[2]
+    let off = view r.arms[3]
+    if base.compiler != off.compiler {
+        return Error("compiler changed")
+    }
+    let (Some(a), Some(b)) = (base.hot, off.hot) else {
+        return Error("missing hot symbol")
+    }
+    let (Some(x), Some(y)) = (base.remarks, off.remarks) else {
+        return Error("missing opt-records")
+    }
+    if r.hot_asm_changed != Some(true) {
+        return Error("unchanged hot assembly")
+    }
+    if !x.fully_unrolled || y.fully_unrolled || x.other_passes != y.other_passes {
+        return Error("missing or confounded unroll attribution")
+    }
+    if !a.constant_shifts || a.variable_shift || b.constant_shifts || !b.variable_shift {
+        return Error("missing constant-to-variable shift change")
+    }
+    if r.comparisons[3].runtime.status != "Resolved" {
+        return Error("noisy or unresolved runtime")
+    }
+    Ok(())
+}
+
+fn peer_receipt(p: PeerCase, take arms: List[Arm], dir: String, revision: String) -> PeerReceipt {
+    let mut comparisons: List[Comparison] = []
+    let reference = arms[0].exit_code
+    let mut parity = true
+    for arm in arms {
+        if !complete(arm, p.expected, reference) {
+            parity = false
+        }
+    }
+    if complete(arms[0], p.expected, reference) && reference == Some(0) {
+        let pairs: List[(u64, u64)] = [(0, 1), (0, 2), (1, 2), (2, 3)]
+        for (i, j) in pairs {
+            let a = view arms[i]
+            let b = view arms[j]
+            if complete(a, p.expected, reference) && complete(b, p.expected, reference) {
+                list.push(mut comparisons, comparison(a, b))
+            }
+        }
+    }
+    let changed = match (arms[2].hot, arms[3].hot) {
+        (Some(a), Some(b)) => Some(a.sha256 != b.sha256),
+        (None, _) | (_, None) => None,
+    }
+    let mut r = PeerReceipt(
+        schema_version: 1,
+        artifacts: clone(dir),
+        hirsel_revision: clone(revision),
+        case_id: clone(p.case_id),
+        mechanism: clone(p.mechanism),
+        role: clone(p.role),
+        geometry_sha256: clone(p.geometry_sha256),
+        iterations: p.iterations,
+        expected: clone(p.expected),
+        symbol: clone(p.symbol),
+        line: p.line,
+        pass: "loop-unroll",
+        disabled_flag: UNROLL,
+        arms: take arms,
+        parity: parity,
+        comparisons: take comparisons,
+        hot_asm_changed: changed,
+        status: "Unknown",
+        reason: "",
+    )
+    match classify(r) {
+        Ok(()) => {
+            r.status = "Attributed"
+        },
+        Error(why) => {
+            r.reason = clone(why)
+        },
+    }
+    r
+}
