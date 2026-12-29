@@ -13,6 +13,30 @@ pkg type TieredPromotion {
 
 type TieredPromotionNeed: key = PromotionPageStamp(u64) | PromotionBlobStamp(u64)
 
+type PromotionIndex {
+    direct: Map[TieredPromotionNeed, u64],
+    branches: List[u64]
+}
+
+fn promotion_index(roots: List[TieredPromotionRoot]) -> Result[PromotionIndex, store.Error] {
+    let mut index = PromotionIndex(direct: map.new(), branches: list.new())
+    types.capacity(map.try_reserve(mut index.direct, list.len(roots)))?
+    for at in 0 .. list.len(roots) {
+        let need = match roots[at] {
+            PromotionPage(edge) => PromotionPageStamp(promotion_page_stamp(edge)),
+            PromotionBlob(reference) => PromotionBlobStamp(reference.stamp),
+        }
+        if !map.contains(index.direct, need) {
+            map.insert(mut index.direct, need, at)
+            if let PromotionPageStamp(_) = need {
+                types.capacity(list.try_reserve(mut index.branches, 1))?
+                list.push(mut index.branches, at)
+            }
+        }
+    }
+    Ok(take index)
+}
+
 type TieredPromotionHit: shareable + send =
     PromotedPage(page_layout.Slot)
     | PromotedBlob(page_layout.BlobSlot)
@@ -83,24 +107,30 @@ fn promotion_find_path(
 
 fn promotion_find(
     cut: TieredPromotion,
+    index: PromotionIndex,
     need: TieredPromotionNeed,
     key: Bytes,
 ) -> Result[Option[TieredPromotionHit], store.Error] waits {
-    for root in cut.lookup {
-        match root {
-            PromotionPage(edge) => {
-                if let Some(take found) = promotion_find_path(cut.installed, edge, need, key)? {
-                    return Ok(Some(take found))
-                }
-            },
-            PromotionBlob(reference) => {
-                if need == PromotionBlobStamp(reference.stamp) {
-                    return Ok(Some(PromotedBlob(ColdBlob(reference))))
-                }
-            },
+    // An earlier subtree takes precedence even over a direct queue hit.
+    let stop = map.get_or(index.direct, need, list.len(cut.lookup))
+    for at in index.branches {
+        if at >= stop {
+            break
+        }
+        let PromotionPage(edge) = view cut.lookup[at] else {
+            fail("store: expected a page lookup root")
+        }
+        if let Some(take found) = promotion_find_path(cut.installed, edge, need, key)? {
+            return Ok(Some(take found))
         }
     }
-    Ok(None)
+    if stop == list.len(cut.lookup) {
+        return Ok(None)
+    }
+    match cut.lookup[stop] {
+        PromotionPage(edge) => Ok(Some(PromotedPage(clone(edge)))),
+        PromotionBlob(reference) => Ok(Some(PromotedBlob(ColdBlob(reference)))),
+    }
 }
 
 // PACK_INDEX rows are in increasing data-offset order. The last offset
@@ -114,13 +144,14 @@ fn promotion_can_keep(cut: TieredPromotion, pack: u64, offset: u64) -> bool {
 
 fn promotion_resolve_blob(
     cut: TieredPromotion,
+    index: PromotionIndex,
     reference: page_layout.BlobRef,
     current: page_layout.BlobSlot,
     key: Bytes,
 ) -> Result[page_layout.BlobSlot, store.Error] waits {
     if let Some(
         PromotedBlob(take found),
-    ) = promotion_find(cut, PromotionBlobStamp(reference.stamp), key)? {
+    ) = promotion_find(cut, index, PromotionBlobStamp(reference.stamp), key)? {
         return Ok(take found)
     }
     if let ColdBlob(ptr) = view current {
@@ -129,11 +160,7 @@ fn promotion_resolve_blob(
             let TieredValue(body) = view frame.payload else {
                 fail("store: a BLOB reference resolved to a PAGE")
             }
-            return manifest.disk_allocation(
-                scoped fn() -> Result[page_layout.BlobSlot, store.Error] {
-                    Ok(HotBlob(arc.new(clone(body))))
-                },
-            )
+            return Ok(HotBlob(arc.share(body)))
         }
     }
     Ok(clone(current))
@@ -168,6 +195,16 @@ pkg fn promotion_resolve_page(
     collection: u32,
     root: page_layout.Slot,
 ) -> Result[page_layout.Slot, store.Error] waits {
+    let index = promotion_index(cut.lookup)?
+    promotion_resolve_indexed(cut, index, collection, root)
+}
+
+fn promotion_resolve_indexed(
+    cut: TieredPromotion,
+    index: PromotionIndex,
+    collection: u32,
+    root: page_layout.Slot,
+) -> Result[page_layout.Slot, store.Error] waits {
     let stamp = promotion_page_stamp(root)
     if stamp == 0 {
         return Ok(clone(root))
@@ -178,7 +215,7 @@ pkg fn promotion_resolve_page(
         let key = tiered_page_index_key(collection, page_layout.image_of(source))?
         if let Some(
             PromotedPage(take found),
-        ) = promotion_find(cut, need, list.slice(key, 4, list.len(key)))? {
+        ) = promotion_find(cut, index, need, list.slice(key, 4, list.len(key)))? {
             return Ok(take found)
         }
         // The walk itself owns the ancestor image. Do not hold a cut pin
@@ -212,7 +249,7 @@ pkg fn promotion_resolve_page(
         match row.cell {
             Child(mut child) => {
                 let original = option.unwrap(page_layout.child_slot(page, slot))
-                let resolved = promotion_resolve_page(cut, collection, original)?
+                let resolved = promotion_resolve_indexed(cut, index, collection, original)?
                 let place = match resolved {
                     ColdPage(ptr) => ptr,
                     HotPage(_) => page_layout.unlocated(child.child.stamp),
@@ -224,7 +261,7 @@ pkg fn promotion_resolve_page(
             },
             BlobValue(mut reference) => {
                 let original = option.unwrap(page_layout.blob_slot(page, reference.body))
-                let mut resolved = promotion_resolve_blob(cut, reference, original, row.key)?
+                let mut resolved = promotion_resolve_blob(cut, index, reference, original, row.key)?
                 let place = promotion_ref(reference, mut resolved, int.truncate(list.len(bodies)))
                 reemit = reemit || place != reference
                 reference = place
@@ -239,14 +276,7 @@ pkg fn promotion_resolve_page(
     if !reemit {
         return Ok(clone(root))
     }
-    manifest.disk_allocation(
-        scoped fn() -> Result[page_layout.Slot, store.Error] {
-            let ready = pages.page_result(page_layout.encode(rows, height, stamp, Collection))?
-            let winner = pages
-                .page_result(page_layout.attach(take ready, clone(children), clone(bodies)))?
-            Ok(HotPage(take winner))
-        },
-    )
+    Ok(HotPage(attach_tiered_page(rows, height, stamp, take children, take bodies)?))
 }
 
 pkg fn share_page_source(source: TieredPageSource) -> TieredPageSource {

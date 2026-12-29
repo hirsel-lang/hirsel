@@ -671,24 +671,58 @@ pub fn repair_open(
 ) -> Result[RepairStatus, Error] waits {
     require_writable_directory(d, "Store directory")?
     let (_, page_record, _) = manifest.select_page_manifest_file(d)?
+    let tiered = page_record.account_tiered != 0 || page_record.deferred_frees.stamp != 0
+    let opened = repair_writer(tasks, d, image, grant, c, r, page_record.limits, tiered)
+    let db = match take opened {
+        Ok(take writer) => take writer,
+        Error(take problem) => {
+            // An empty Tiered descriptor carries no row charge in the MANIFEST.
+            if let Missing(what) = view problem && !tiered && what == "cache_bytes" {
+                repair_writer(tasks, d, image, grant, c, r, page_record.limits, true)?
+            } else {
+                return Error(take problem)
+            }
+        },
+    }
+    finish_repair_open(take db, scrub_repair_open)
+}
+
+fn repair_writer(
+    tasks: Tasks,
+    d: Dir,
+    image: Dir,
+    grant: BackupOpen,
+    c: Clock,
+    r: Random,
+    limits: StoreLimits,
+    tiered: bool,
+) -> Result[Db, Error] waits {
     let mut settings = default_settings()
-    settings.limits = Some(page_record.limits)
+    settings.limits = Some(limits)
+    if tiered {
+        settings.pager_task_bytes = Some(pager.directory_pager_floor())
+    }
     let share = directory_writer_need(settings)
     let mut input = writer_opening(Directory, share, settings)
     input.settings.create = Some(false)
     let mut sources: List[RepairSource] = list.new()
-    list.push(mut sources, Image(image, take grant))
-    let mut db = open_directory_settings(
-        tasks,
-        d,
-        c,
-        r,
-        input,
-        take sources,
-        Some(repair_hooks()),
-        None,
-        false,
-    )?
+    list.push(mut sources, Image(image, share_backup_open(grant)))
+    open_directory_settings(tasks, d, c, r, input, take sources, Some(repair_hooks()), None, false)
+}
+
+fn finish_repair_open(
+    take db: Db,
+    inspect: fn(mut Db) -> Result[RepairStatus, Error] waits,
+) -> Result[RepairStatus, Error] waits {
+    let mut writer = take db
+    let inspected = inspect(mut writer)
+    let closed = close(take writer)
+    let status = inspected?
+    closed?
+    Ok(status)
+}
+
+fn scrub_repair_open(mut db: Db) -> Result[RepairStatus, Error] waits {
     // A repairing open must inspect Tiered bodies as well as the checkpoint
     // graph. Run the paced device scrub to completion, then issue the repair
     // cuts it found before reporting the final status.
@@ -702,9 +736,7 @@ pub fn repair_open(
         }
         now_ms = int.saturating_add(now_ms, 1u64)
     }
-    let status = repair_status(mut db)
-    close(take db)?
-    Ok(status)
+    Ok(repair_status(mut db))
 }
 
 fn open_directory_settings(

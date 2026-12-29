@@ -21,6 +21,7 @@ pkg type TieredCache: send {
     // Warm hints (§13.2): the heat of at most `warm_packs` packs. Empty and
     // never touched unless `warm_on`.
     warm: Map[u64, WarmPack],
+    warm_ranks: List[(u64, u64)],
     warm_on: bool,
     warm_packs: u64,
     warm_decay: u64,
@@ -95,6 +96,9 @@ pkg fn tiered_warm_enable_with(mut pager_cache: TieredCache, packs: u64, decay: 
     }
     let cap = order.min(packs, WARM_PACKS)
     if let Ok(()) = map.try_reserve(mut pager_cache.warm, cap) {
+        if let Error(_) = list.try_reserve(mut pager_cache.warm_ranks, cap) {
+            return
+        }
         pager_cache.warm_packs = cap
         pager_cache.warm_decay = decay
         pager_cache.warm_on = true
@@ -115,6 +119,7 @@ fn tiered_warm_count(mut pager_cache: TieredCache) {
     if pager_cache.warm_bumps >= pager_cache.warm_decay {
         pager_cache.warm_bumps = 0
         pager_cache.warm_era += 1
+        list.clear(mut pager_cache.warm_ranks)
     }
 }
 
@@ -142,23 +147,68 @@ pkg fn tiered_warm_hit(mut pager_cache: TieredCache, seq: u64) {
     }
 }
 
+fn warm_sink(mut ranks: List[(u64, u64)], start: u64) {
+    let n = list.len(ranks)
+    let mut at = start
+    while at < n / 2 limit n {
+        let left = at * 2 + 1
+        let right = left + 1
+        let child = if right < n && ranks[right] < ranks[left] {
+            right
+        } else {
+            left
+        }
+        if ranks[at] <= ranks[child] {
+            break
+        }
+        list.swap(mut ranks, at, child)
+        at = child
+    }
+}
+
+// Within one era hits only raise ranks. Keep lower bounds in the heap
+// and refresh stale minima only when a new pack actually needs a slot.
+fn warm_replace_min(
+    mut ranks: List[(u64, u64)],
+    warm: Map[u64, WarmPack],
+    era: u64,
+    incoming: (u64, u64),
+) -> u64 {
+    if list.is_empty(ranks) {
+        for (seq, pack) in warm {
+            list.push(mut ranks, (warm_heat(pack, era), clone(seq)))
+        }
+        let mut start = list.len(ranks) / 2
+        while start > 0 limit start {
+            start -= 1
+            warm_sink(mut ranks, start)
+        }
+    }
+    loop limit list.len(ranks) + 1 {
+        let (heat, seq) = ranks[0u64]
+        let actual = warm_heat(option.unwrap(map.get(warm, seq)), era)
+        if heat == actual {
+            ranks[0u64] = incoming
+            warm_sink(mut ranks, 0)
+            return seq
+        }
+        ranks[0u64] = (actual, seq)
+        warm_sink(mut ranks, 0)
+    }
+}
+
 fn tiered_warm_place(mut pager_cache: TieredCache, item: pages.PackRef, class: u8, heat: u64) {
     if pager_cache.warm_packs == 0 {
         return
     }
     if map.len(pager_cache.warm) >= pager_cache.warm_packs {
-        let era = pager_cache.warm_era
-        let mut coldest: Option[(u64, u64)] = None
-        for (seq, pack) in pager_cache.warm {
-            let rank: (u64, u64) = (warm_heat(pack, era), clone(seq))
-            coldest = match coldest {
-                Some(least) => Some(order.min(least, rank)),
-                None => Some(rank),
-            }
-        }
-        if let Some((_, seq)) = coldest {
-            let _ = map.remove(mut pager_cache.warm, seq)
-        }
+        let victim = warm_replace_min(
+            mut pager_cache.warm_ranks,
+            pager_cache.warm,
+            pager_cache.warm_era,
+            (heat, item.seq),
+        )
+        let _ = map.remove(mut pager_cache.warm, victim)
     }
     map.insert(
         mut pager_cache.warm,
@@ -327,6 +377,7 @@ pkg fn new_tiered_cache(shared: u64) -> TieredCache {
         reader_reserved: 0,
         shared_bytes: shared,
         warm: map.new(),
+        warm_ranks: list.new(),
         warm_on: false,
         warm_packs: WARM_PACKS,
         warm_decay: WARM_DECAY,

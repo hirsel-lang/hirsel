@@ -32,32 +32,29 @@ scoped type ColdInput =
 type ColdWalk {
     next_stamp: u64,
     settled_below: u64,
+    opened: Option[(u64, HostFile)],
     headers_checked: Map[u64, ()],
     page_levels: Map[u64, u8],
     reached_by_pack: Map[u64, List[format.TieredFrameId]],
     zstd: manifest.ZstdSlot
 }
 
+fn close_cold_pack(mut walk: ColdWalk) -> Result[(), store.Error] waits {
+    if let Some((_, take file)) = replace(mut walk.opened, None) {
+        manifest.disk_io(host.close(take file))?
+    }
+    Ok(())
+}
+
 fn cold_check_pack_header(
-    d: Dir,
+    mut opened: HostFile,
     id: store.StoreId,
     seq: u64,
     pack: pages.PagePack,
     path: String,
 ) -> Result[(), store.Error] waits {
-    let mut opened = match host.open(d, path, Read) {
-        Ok(take fd) => take fd,
-        Error(problem) => {
-            if let NotFound = problem {
-                return Error(format.disk_fault(path, 0, Absent))
-            } else {
-                return Error(Io(problem))
-            }
-        },
-    }
     let size = manifest.disk_io(host.stat_file(mut opened))?.size
     if size != pack.payload_bytes {
-        manifest.disk_io(host.close(take opened))?
         let why: store.Why = if size < pack.payload_bytes {
             Truncated
         } else {
@@ -66,7 +63,6 @@ fn cold_check_pack_header(
         return Error(format.disk_fault(path, size, why))
     }
     let header_raw = manifest.read_disk_bytes(mut opened, path, 0, 72)?
-    manifest.disk_io(host.close(take opened))?
     let header = manifest.disk_allocation(
         scoped fn() -> Result[format.DiskHeader, store.Error] {
             manifest.disk_read_header(path, header_raw, 3, Some(seq), Some(id))
@@ -88,19 +84,38 @@ fn cold_frame(
     let edge = format.tiered_frame_id(target)
     match source {
         ColdDirectory(d, id) => {
-            if !map.contains(walk.headers_checked, edge.pack) {
-                cold_check_pack_header(d, id, edge.pack, pack, path)?
-                types.capacity(map.try_reserve(mut walk.headers_checked, 1))?
-                map.insert(mut walk.headers_checked, edge.pack, ())
+            let current = match view walk.opened {
+                Some((seq, _)) => seq == edge.pack,
+                None => false,
             }
-            let mut fd = manifest.disk_io(host.open(d, path, Read))?
-            let bytes_in = manifest.read_disk_bytes(mut fd, path, edge.offset, 16 + edge.wire)
-            manifest.disk_io(host.close(take fd))?
+            if !current {
+                close_cold_pack(mut walk)?
+                let mut fd = match host.open(d, path, Read) {
+                    Ok(take file) => take file,
+                    Error(problem) => {
+                        if let NotFound = problem {
+                            return Error(format.disk_fault(path, 0, Absent))
+                        }
+                        return Error(Io(problem))
+                    },
+                }
+                if !map.contains(walk.headers_checked, edge.pack) {
+                    cold_check_pack_header(mut fd, id, edge.pack, pack, path)?
+                    types.capacity(map.try_reserve(mut walk.headers_checked, 1))?
+                    map.insert(mut walk.headers_checked, edge.pack, ())
+                }
+                walk.opened = Some((edge.pack, take fd))
+            }
+            let bytes_in = if let Some((_, mut fd)) = walk.opened {
+                manifest.read_disk_bytes(mut fd, path, edge.offset, 16 + edge.wire)?
+            } else {
+                fail("store: missing open cold pack")
+            }
             manifest.read_tiered_frame(
                 path,
                 id,
                 target,
-                bytes_in?,
+                bytes_in,
                 edge.offset,
                 walk.next_stamp,
                 mut walk.zstd,
@@ -515,6 +530,7 @@ fn walk_cold_input(
     let mut walk = ColdWalk(
         next_stamp: next_stamp,
         settled_below: settled_below,
+        opened: None,
         headers_checked: map.new(),
         page_levels: map.new(),
         reached_by_pack: map.new(),
@@ -531,6 +547,7 @@ fn walk_cold_input(
             TieredBlob(body) => walk_cold_blob(source, mut walk, packs, body, mut stamps, admit)?,
         }
     }
+    close_cold_pack(mut walk)?
     let ColdWalk(reached_by_pack: take touched, ..) = take walk
     for take (seq, reached) in touched {
         let Some(pack) = map.get(packs, seq) else {

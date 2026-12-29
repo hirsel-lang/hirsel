@@ -184,3 +184,156 @@ fn planner_setting_overflow_and_exact_floors() {
         }
     }
 }
+
+@test
+fn tiered_range_ends_never_wrap_or_truncate_a_valid_prefix() -> Result[(), Error] {
+    for width in 0u64 .. 33 {
+        let trailing: Bytes = list.filled(width, 255u8)
+        let Error(Limit(Key)) = catalog.prefix_after(trailing) else {
+            fail("an unbounded byte prefix has no finite successor")
+        }
+        for last in [0u8, 1u8, 127u8, 254u8] {
+            let mut raw: Bytes = [255u8, last]
+            list.append(mut raw, trailing)
+            assert(catalog.prefix_after(raw)? == [255u8, last + 1])
+        }
+    }
+    for id in [0u32, 255u32, 65535u32, 16777215u32, 4294967294u32] {
+        let high = catalog.collection_end(id)?
+        assert(high == catalog.prefix(id + 1)?)
+        let exclusive = catalog.prefix_after(catalog.prefix(id)?)?
+        assert(exclusive <= high && catalog.logical_key(id, b"\xff\xff")? < exclusive)
+    }
+    let Error(Limit(Ids)) = catalog.collection_end(4294967295u32) else {
+        fail("maximum collection id must not wrap")
+    }
+    let edge = pager.TieredDiffEdge(
+        slot: ColdPage(page_layout.unlocated(4)),
+        stamp: 4,
+        level: 0,
+        lo: list.new(),
+        hi: None,
+    )
+    let mut spans: List[(Bytes, Bytes)] = list.new()
+    let Error(
+        Limit(Ids),
+    ) = pager.tiered_diff_add_span(mut spans, 4294967295u32, edge, b"", b"z") else {
+        fail("diff did not refuse collection exhaustion")
+    }
+    assert(list.is_empty(spans))
+    Ok(())
+}
+
+@test
+fn tiered_diff_expansion_reserves_the_whole_fanout() -> Result[(), Error] {
+    for count in [2u64, 4u64, 17u64] {
+        let mut rows: List[page_layout.Entry] = list.new()
+        let mut children: List[page_layout.Slot] = list.new()
+        for at in 0 .. count {
+            let ptr = page_layout.PagePtr(
+                pack: 8,
+                offset: 72 + 61 * at,
+                len: 45,
+                wire: 45,
+                checksum: 11,
+                stamp: at + 1,
+            )
+            let key = if at == 0 {
+                list.new()
+            } else {
+                types.key_word(at)
+            }
+            list.push(
+                mut rows,
+                page_layout.Entry(
+                    key: take key,
+                    cell: Child(page_layout.Branch(child: ptr, rows: 1, charge: 86)),
+                ),
+            )
+            list.push(mut children, ColdPage(ptr))
+        }
+        let image = pages.page_result(page_layout.encode(rows, 1, 41, Collection))?
+        let page = pages.page_result(page_layout.attach(take image, take children, list.new()))?
+        let edge = pager.TieredDiffEdge(
+            slot: HotPage(arc.share(page)),
+            stamp: 41,
+            level: 1,
+            lo: list.new(),
+            hi: Some(types.key_word(count)),
+        )
+        let mut out: List[pager.TieredDiffEdge] = list.new()
+        let short = bound bytes 1 {
+            pager.tiered_diff_children(edge, page, mut out)
+        }
+        let Ok(Error(Full(Allocation(cap)))) = short else {
+            fail("diff expansion must report allocation refusal")
+        }
+        assert(cap.requested > cap.available && list.is_empty(out))
+        pager.tiered_diff_children(edge, page, mut out)?
+        assert(list.len(out) == count)
+        for at in 0 .. count {
+            assert(out[at].stamp == at + 1 && out[at].lo == rows[at].key)
+            assert(out[at].hi == Some(types.key_word(at + 1)))
+        }
+    }
+    Ok(())
+}
+
+@test
+fn tiered_import_reread_refuses_changed_range_counts(
+    d: Dir,
+    c: Clock,
+    r: Random,
+) -> Result[(), Error] waits {
+    let mut db = memory_funded(
+        c,
+        r,
+        result.unwrap(bind_settings(Memory, 1074790400u64, default_settings())),
+    )
+    let context = format.DiskContext(store: db.store, role: 6, seq: 3)
+    let codec: std.codec.Codec[transfer.PreparedMeta] = std.codec.of()
+    let ranges: List[transfer.BuiltRange] = list.new()
+    let mut tree = pages.new_page_tree(CollectionMap, 1024)
+    for count in [1u64, 4294967296u64, 18446744073709551615u64] {
+        let scratch = disk_test_directory(d)
+        let mut file = transfer.open_frames(scratch, "PREPARED", context, 512)?
+        let meta = transfer.PreparedMeta(
+            base: transfer.PreparedBase(
+                attempt: install_fixture_bytes(16, 7),
+                store_hi: db.store.hi,
+                store_lo: db.store.lo,
+                opened: 3,
+                branch: 0,
+                head: 0,
+                next_table: 1,
+                activation: 0,
+                binding: list.filled(32u64, 0u8),
+                recipe: list.filled(32u64, 0u8),
+                terminal: 3,
+                end: 72,
+            ),
+            target: PreparedTarget(
+                describe: install_fixture_bytes(32, 21),
+                release: install_fixture_bytes(32, 22),
+                digest: install_fixture_bytes(32, 23),
+                resident_limit: 1048576,
+                pack_bytes: 1048576,
+                checkpoint_bytes: 67108864,
+                journal_limit: 268435456,
+                limits: None,
+            ),
+            next_table: 1,
+            changes: 0,
+            ranges: count,
+            plan_digest: install_fixture_bytes(32, 24),
+        )
+        transfer.write_prepared_frame(mut file, 0x0081, codec, meta)?
+        transfer.finish_frames(take file)?
+        let Error(
+            ImportMalformed,
+        ) = build_tiered_import_pass2(mut db, scratch, ranges, mut tree, 0, 1, 1024) else {
+            fail("pass two trusted a changed PREPARED range count")
+        }
+    }
+    close(take db)
+}

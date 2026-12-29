@@ -9,8 +9,8 @@ pkg const CUT_PIN_BYTES: u64 = 4 * CUT_HEIGHT_MAX * (manifest.PAGE_LIMIT + 16)
     + (1048576 + 16)
     + (manifest.BLOB_LIMIT + 16)
 
-// Pins end with each step (§13.8). Keep at most one path's worth of
-// writer-owned copies, checked against the entire edge within one inventory.
+// Keep at most one path of immutable frames, checked against the entire
+// edge within one inventory.
 pkg type CutPages {
     saved: Map[u64, Arc[format.TieredFrame]],
     direct: Option[TieredCache],
@@ -50,10 +50,17 @@ pkg fn cut_read(
         if !map.contains(cache.saved, slot) {
             types.capacity(map.try_reserve(mut cache.saved, 1))?
         }
+        let page = manifest.fold_page(frame)
+        // The frame itself is the pager pin. Keep the image without extending
+        // that pin across cut steps.
         let saved = manifest.disk_allocation(
             scoped fn() -> Result[Arc[format.TieredFrame], store.Error] {
-                let page = page_layout.copy_with_stamp(manifest.fold_page(frame), identity.stamp)
-                Ok(arc.new(format.TieredFrame(identity, payload: TieredImage(take page))))
+                let stamped = if page_layout.stamp(page_layout.image_of(page)) == identity.stamp {
+                    arc.share(page)
+                } else {
+                    page_layout.copy_with_stamp(page, identity.stamp)
+                }
+                Ok(arc.new(format.TieredFrame(identity, payload: TieredImage(take stamped))))
             },
         )?
         map.insert(mut cache.saved, slot, take saved)
@@ -170,6 +177,17 @@ fn cut_frame_reply[T](
     }
 }
 
+pkg fn fold_page_charge(charged: u64, wanted: format.TieredFrameId) -> Result[u64, store.Error] {
+    if wanted.logical <= manifest.PAGE_LIMIT {
+        if let Some(total) = int.checked_add(charged, 16 + wanted.logical) {
+            if total <= CUT_PIN_BYTES {
+                return Ok(total)
+            }
+        }
+    }
+    Error(format.disk_fault(manifest.paged_pack_path(wanted.pack)?, wanted.offset, Malformed))
+}
+
 fn fold_cold_leaf(
     mut cache: CutPages,
     cut: TieredPageSource,
@@ -185,14 +203,7 @@ fn fold_cold_leaf(
     let mut charged = 0u64
     loop limit CUT_PIN_BYTES / 16 + 1 {
         let wanted = format.tiered_frame_id(target)
-        charged += 16 + wanted.logical
-        if wanted.logical > manifest.PAGE_LIMIT || charged > CUT_PIN_BYTES {
-            return Error(format.disk_fault(
-                manifest.paged_pack_path(wanted.pack)?,
-                wanted.offset,
-                Malformed,
-            ))
-        }
+        charged = fold_page_charge(charged, wanted)?
         let frame = fold_frame(mut cache, cut, target)?
         let child = tiered_point_continuation(frame, key, TieredPoint, expected_level)?
         if let Some(mut collected) = path {

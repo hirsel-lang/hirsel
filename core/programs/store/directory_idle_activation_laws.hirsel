@@ -656,6 +656,16 @@ fn directory_idle_releases_worker_fds_and_buffers(
     }
     result.unwrap(take phase2)?
     std.dir.remove_all(d, parent_name) ?=> Io
+    let sim = s3.bucket.start(tasks, c, s3.bucket.spec(40191))
+    let mut bucket = bucket_order_open(tasks, r, sim.time, sim.endpoint, 1, true)?
+    let _ = bucket_order_commit(mut bucket)?
+    let Error(Unsupported(1)) = directory_session(take bucket, DirectDir(d)) else {
+        fail("a Bucket writer cannot back a Directory session")
+    }
+    let successor = bucket_order_open(tasks, r, sim.time, sim.endpoint, 2, false)?
+    assert(version(snapshot(successor)) == 1)
+    close(take successor)?
+    let _ = bucket_law_finish(take sim)
     Ok(())
 }
 
@@ -676,10 +686,12 @@ fn directory_idle_foreground_read_write_cycles(
     let rows = bind_declaration(mut db, Migrate, idle_law_schema)?
     let _ = checkpoint(mut db)?
     let mut session = directory_session(take db, Subdir(parent, string.from("cycles")))?
+    check_session_subdir(session, "cycles")
     drop(take child)
     // Repeated idle <-> active cycles with foreground reads, writes, updates, deletes, and cuts.
     for round in 0u64 .. 5u64 {
         deactivate_directory_session(mut session)?
+        check_session_subdir(session, "cycles")
         assert(!directory_session_active(session))
         // Foreground write activates on demand and commits durably.
         with_directory_session(
@@ -719,6 +731,7 @@ fn directory_idle_foreground_read_write_cycles(
         )?
         assert(directory_session_active(session))
         // Deactivate, then verify foreground read activates on demand and sees exact durable state.
+        check_session_subdir(session, "cycles")
         deactivate_directory_session(mut session)?
         assert(!directory_session_active(session))
         read_directory_session(
@@ -1198,6 +1211,7 @@ fn directory_cold_open_checkpoint_reader_cache_and_fd_bounds(
 
     let cold_idle = idle_from_opening(Subdir(proxy_root, string.from("sess")), store_id, opening)?
     let mut session = directory_session_idle(take cold_idle)
+    assert(latest.read(counts).1 == 0)
     // Exercise a multi-miss cold write via CheckpointPinSession before scanning,
     // verifying 0 leaked pack/index FDs after both write misses and cold scans.
     with_directory_session(
@@ -1266,6 +1280,14 @@ fn directory_cold_open_checkpoint_reader_cache_and_fd_bounds(
         fail(
             "S1 FD law: expected 0 files and 1 dir while idle, got \(after_idle.0) files and \(after_idle.1) dirs",
         )
+    }
+    for _ in 0u64 .. 3 {
+        activate_directory_session(mut session, tasks, c, r)?
+        deactivate_directory_session(mut session)?
+        check_session_subdir(session, "sess")
+        host.sync_dir(proxy_root) ?=> Io
+        let held = latest.read(counts)
+        assert(held.0 == 0 && held.1 == 1)
     }
     close_directory_session(take session)?
     drop(take proxy_root)
@@ -2026,4 +2048,62 @@ fn checkpoint_read_cache_copies_held_maps_only_for_admitted_entries() -> Result[
         list.new(),
     )
     Ok(())
+}
+
+fn check_session_subdir(session: DirectorySession, path: String) {
+    let Subdir(_, name) = idle_locator(session.idle) else {
+        fail("session retained a child handle in its locator")
+    }
+    assert(name == path)
+}
+
+@test
+fn rejected_session_releases_memory_writer(d: Dir, c: Clock, r: Random) -> Result[(), Error] {
+    let plan = result.unwrap(bind_settings(Memory, 1074790400u64, default_settings()))
+    let db = memory_funded(c, r, plan)
+    let Error(Unsupported(1)) = directory_session(take db, DirectDir(d)) else {
+        fail("a memory writer cannot back a Directory session")
+    }
+    Ok(())
+}
+
+@test
+fn failed_repair_scrub_drains_writer_and_preserves_error(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let opening = writer_opening(Directory, 67108864u64, default_settings())
+    let mut db = open(tasks, d, c, r, opening)?
+    let rows = bind_declaration(mut db, Migrate, idle_law_schema)?
+    let _ = checkpoint(mut db)?
+    let Committed(done) = run(
+        mut db,
+        None,
+        copy_env(rows),
+        fn(mut tx, table) -> Result[(), Error] {
+            put(mut tx, table, 12u64, idle_law_bytes(12))
+        },
+    )? else {
+        fail("repair close fixture write failed")
+    }
+    durable(mut db, done.ticket)?
+    let old = file_seq(db)
+    let failed = finish_repair_open(
+        take db,
+        fn(mut writer: Db) -> Result[RepairStatus, Error] waits {
+            let _ = begin_upkeep_scrub(writer, 0, 1, 1048576)?
+            Error(Io(Denied))
+        },
+    )
+    let Error(Io(Denied)) = failed else {
+        fail("repair lost the first scrub failure")
+    }
+    assert(idle_law_lock_free(d, "LOCK")?)
+    let (_, record) = read_page_manifest_file(d)?
+    assert(record.first_live > old)
+    let reopened = open(tasks, d, c, r, opening)?
+    assert(get(reader(reopened)?, snapshot(reopened), rows, 12u64)? == Some(idle_law_bytes(12)))
+    close(take reopened)
 }

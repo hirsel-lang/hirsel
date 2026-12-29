@@ -95,7 +95,8 @@ fn test_l70_tiered_open_at_floor(
     if done.value != Some(30) {
         fail("L70: the reopened Cold row 3 reads 30")
     }
-    close(take reopened)
+    close(take reopened)?
+    repair_open_tiered_packs(d, tasks, c, r)
 }
 
 // Rows 1→10, 3→30 and 5→50 in a Tiered table whose root is Cold on disk.
@@ -408,7 +409,12 @@ fn test_l68_fold_cut_publishes_emptied_table(
     if l68_read_rows(mut reading)? != (None, None, None) {
         fail("L68: the emptied table reopens with no row")
     }
-    close(take reading)
+    let staging = disk_test_directory(d)
+    let (Image(image, take grant), _) = l89s_seal_repair_source(mut reading, staging, r, None)?
+    close(take reading)?
+    let status = repair_open(tasks, d, image, take grant, c, r)?
+    assert(status.damaged == 0 && status.repaired == 0)
+    Ok(())
 }
 
 // F3 through production: a journaled trim of entry 0 leaves an overlay that
@@ -872,4 +878,55 @@ fn test_l70_dirty_images_stay_in_dirty_bytes(
         fail("L70: rewriting one blob ran \(db.accounting.checkpointed - before) cuts")
     }
     close(take db)
+}
+
+fn repair_open_tiered_packs(d: Dir, tasks: Tasks, c: Clock, r: Random) -> Result[(), Error] waits {
+    for class in [3u8, 4u8] {
+        let path = disk_test_directory(d)
+        let mut db = tiered_repair_fill(tasks, path, c, r)?
+        let mut victim = 0u64
+        for (seq, kind) in l96_listed_tiered_packs(db) {
+            if kind == class {
+                victim = seq
+            }
+        }
+        assert(victim != 0)
+        let (Image(image, take grant), ledger) = l89s_seal_repair_source(mut db, d, r, None)?
+        close(take db)?
+        let _ = repair_damage_first_frame(path, victim)?
+        let status = repair_open(tasks, path, image, take grant, c, r)?
+        assert(status.repaired == 1 && status.damaged == 0 && status.unrepaired == 0)
+        assert(l89s_count_entries(ledger) == 0 && idle_law_lock_free(path, "LOCK")?)
+        let mut reopened = open_funded(tasks, path, c, r, tiered_repair_plan()?)?
+        let rows = table(mut reopened, "rows", std.codec.key_u64(), std.codec.of_bytes())?
+        assert(get(reader(reopened)?, snapshot(reopened), rows, 0)? == Some(l96_blob_value(1, 32)))
+        assert(
+            get(reader(reopened)?, snapshot(reopened), rows, 1)? == Some(l96_blob_value(2, 2000)),
+        )
+        close(take reopened)?
+    }
+    let path = disk_test_directory(d)
+    let floor = 200135528u64
+    let events = l87_cold_log(path, c, r, tasks, floor, 400, 48)?
+    let mut db = open_funded(tasks, path, c, r, l87_options(floor, 0)?)?
+    let Committed(
+        _,
+    ) = run(
+        mut db,
+        Some(100000),
+        copy_env(events),
+        fn(mut tx, log) -> Result[(), Error] {
+            trim_before(mut tx, log, 400)
+        },
+    )? else {
+        fail("could not queue the Cold subtrees")
+    }
+    let _ = checkpoint(mut db)?
+    let (Image(image, take grant), _) = l89s_seal_repair_source(mut db, d, r, None)?
+    close(take db)?
+    let (_, record) = read_page_manifest_file(path)?
+    assert(record.account_tiered == 0 && record.deferred_frees.stamp != 0)
+    let status = repair_open(tasks, path, image, take grant, c, r)?
+    assert(status.damaged == 0 && status.unrepaired == 0)
+    Ok(())
 }
