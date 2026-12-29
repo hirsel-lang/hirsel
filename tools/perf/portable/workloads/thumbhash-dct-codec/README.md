@@ -7,11 +7,12 @@ entire corpus before any timed row runs.
 
 [The Hirsel driver](hirsel/main.hirsel) imports the pinned `hirsel.ai/image_core`
 archive (`package/image_core.hpkg`, from `hirsel-lang/codecs` rev
-`2510f44cddfd4c77d0206d79f2c26faa01cf1235`, root
-`sha256:1c506b46e3f4c95b88eddcd4bf9fb44bf317ca52a9f74fd4f31e8c180fd84fba`) and
-exercises `thumbhash` (`image_core/thumbhash.hirsel`: `thumb_band`,
-`thumb_pack`) and `decode_thumbhash` (`image_core/thumbhash_decode.hirsel`:
-`thumb_unpack`, `thumb_cosine`, `thumb_transform`).
+`20c1b4af2c50d3ef3e04def52df8f36cbf0c2bbb`, root
+`sha256:7cd1ddf5569f20b1267278bff95d01419d574eefad48f2fcbd750dd8fe358bb9`) and
+exercises `thumbhash` (`image_core/thumbhash.hirsel`: `thumb_row`, `thumb_add`,
+`thumb_band`, `thumb_pack`) and `decode_thumbhash`
+(`image_core/thumbhash_decode.hirsel`: `thumb_unpack`, `thumb_waves`,
+`thumb_down`, `thumb_levels`).
 
 [The Rust driver](peer.rs) links
 [evanw/thumbhash](https://github.com/evanw/thumbhash/tree/a652ce6ed691242f459f468f0a8756cda3b90a82)
@@ -37,8 +38,8 @@ negative ThumbHashes (`negative.bin`):
 * 2,048 low-resolution avatars (`encode-lowres`: 16×16..32×32, half opaque and
   half alpha-bearing; 4,931,584 pixels per 4-pass batch).
 * 2,048 opaque encoded ThumbHashes (`decode-opaque`: 7,143,040 decoded pixels
-  per 2-pass batch) and 2,048 alpha-bearing encoded ThumbHashes
-  (`decode-alpha`: 7,503,872 decoded pixels per 2-pass batch).
+  per 4-pass batch) and 2,048 alpha-bearing encoded ThumbHashes
+  (`decode-alpha`: 7,503,872 decoded pixels per 4-pass batch).
 * 128 malformed negative ThumbHashes spanning short headers (< 5 bytes),
   zero-dimension flags (`lx == 0` or `ly == 0`), and truncated AC nibble tails.
 
@@ -71,29 +72,35 @@ make -C "$out" -f "$PWD/Makefile" CPU="$CPU" measure
 ```
 
 FIFO acknowledgements (`perf.ctl` / `perf.ack`) bracket each timed kernel (1
-pass for `encode-opaque` and `encode-alpha`, 4 passes for `encode-lowres`, 2
-passes for `decode-opaque` and `decode-alpha`) so startup, file reads, corpus
+pass for `encode-opaque` and `encode-alpha`, 4 passes for the
+other rows) so startup, file reads, corpus
 unpacking, output concatenation and SHA-256 hashing stay outside the counter
 window.
 
 Medians across measured pairs 1–5 in [measurements.tsv](measurements.tsv)
-(excluding warmup pair 0, pinned to P-core 2 on Intel Core i9-13900):
+(excluding warmup pair 0, pinned to P-core 3 (CPU 6) on Intel Core i9-13900):
 
 | Row | Units | Hirsel insn/px | Peer insn/px | Hirsel cyc/px | Peer cyc/px | Hirsel ns/px | Peer ns/px |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `encode-opaque` | 8,532,500 px | 873.41 | 567.93 | 173.68 | 124.53 | 32.90 | 23.65 |
-| `encode-alpha` | 6,663,680 px | 971.60 | 629.75 | 212.21 | 141.80 | 40.21 | 27.02 |
-| `encode-lowres` | 4,931,584 px | 1269.46 | 729.14 | 274.00 | 169.99 | 51.92 | 32.29 |
-| `decode-opaque` | 7,143,040 px | 2779.49 | 662.51 | 561.35 | 165.83 | 106.56 | 31.64 |
-| `decode-alpha` | 7,503,872 px | 2993.18 | 554.49 | 607.08 | 147.51 | 115.20 | 28.14 |
+| `encode-opaque` | 8,532,500 px | 149.11 | 490.07 | 34.54 | 120.56 | 8.59 | 29.61 |
+| `encode-alpha` | 6,663,680 px | 218.11 | 542.29 | 49.69 | 134.29 | 11.88 | 31.30 |
+| `encode-lowres` | 4,931,584 px | 295.15 | 631.80 | 67.28 | 149.80 | 16.02 | 35.25 |
+| `decode-opaque` | 7,143,040 px | 122.02 | 698.52 | 30.98 | 207.92 | 7.59 | 50.02 |
+| `decode-alpha` | 7,503,872 px | 150.31 | 573.15 | 35.16 | 150.19 | 8.88 | 38.20 |
+
+The driver takes 0.15 to 0.45 times the peer's cycles. The encoder adds sixteen
+cosine terms per pass over a row, and each sum still takes its pixels in the
+published order, so the hashes are the same bytes. The decoder transforms columns
+and then rows, four pixels at a time. The peer evaluates every term at every pixel.
 
 ## Admitted vein
 
-Profiling `thumbhash-dct-codec/decode-alpha` (`5.398x` instructions, `4.115x`
+With `hirsel-lang/codecs` at `2510f44cddfd`, profiling
+`thumbhash-dct-codec/decode-alpha` (`5.398x` instructions, `4.115x`
 cycles vs `evanw/thumbhash`) and `thumbhash-dct-codec/decode-opaque` (`4.195x`
 instructions, `3.385x` cycles) isolated `x64-while-mul-bound-invariant`
-(`tools/perf/mine/veins/x64-while-mul-bound-invariant/`), from
-`thumb_transform` in `image_core/thumbhash_decode.hirsel`. Inside the
+(`tools/perf/mine/veins/x64-while-mul-bound-invariant/`), from the
+`thumb_transform` of that revision, which the decoder no longer has. Inside the
 triangular inverse-DCT loop `while x * ny < nx * (ny - y)`, native code hoists
 the loop-invariant bound `nx * (ny - y)` out of the inner loop and
 strength-reduces `x * ny` to an induction addition (`add %rdi, %rdx`). Hirsel
