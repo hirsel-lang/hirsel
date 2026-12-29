@@ -341,6 +341,120 @@ fn app_http_default_fallback_bind_serves_anonymous_and_token(
     Ok(())
 }
 
+fn app_http_overlap_insert(
+    mut tx: store.Tx,
+    h: SseLawTables,
+    _caller: Caller,
+    take arg: SseLawValue,
+) -> Result[(), ()] {
+    let _ = arg
+    // The Place runs one write at a time. Spend long enough here for the others to arrive.
+    let mut spent = 1u64
+    for i in 0u64 .. 20000u64 {
+        spent = ((spent & 65535u64) * 33u64 + i + 1u64) ^ (spent >> 5u64)
+    }
+    store.put(mut tx, h.option_rows, int.truncate(spent), None) ?=> |_| ()
+    Ok(())
+}
+
+fn app_http_overlap_place(mut r: Registry[(), SseLawTables]) -> Result[(), RegisterError] {
+    sse_law_place(mut r)?
+    transact_recovered(mut r, app_http_overlap_insert, 65536u64, 1000000u64)?
+    let entry = http_law_key(r.t.exported[1u64])
+    bind(
+        mut r,
+        HttpBinding(
+            op: "insert",
+            method: Post,
+            path: "/insert",
+            entry: take entry,
+            fields: list.new(),
+            mode: Stream,
+            ok_status: 201u16,
+            error_status: 422u16,
+            body_max: 0u64,
+            arg_max: 4096u64,
+            deadline_ms: 5000u64,
+            steps: DEFAULT_STEPS,
+        ),
+    )
+}
+
+// Every credential names its own caller, so the limit per caller stays out of the way.
+fn app_http_overlap_bind(
+    _seed: (),
+    offered: Bytes,
+) -> Result[BindAnswer[BoundCaller], BindRefusal] {
+    let subject = fixture.presented(offered)
+    if list.len(subject) == 0u64 {
+        return Error(Rejected)
+    }
+    Ok(Named(BoundCaller(
+        origin: None,
+        caller: store.Caller(issuer: 7u8, subject: std.http.copy_bytes(subject)),
+        expires_at_ms: None,
+    )))
+}
+
+type OverlapWrite: send {
+    n: Net,
+    clock: Clock,
+    addr: Addr,
+    writer: u32,
+}
+
+fn app_http_overlap_write(take job: OverlapWrite) -> (u16, bool) waits {
+    let name = "writer\(job.writer)"
+    let reply = http_law_post(
+        job.n,
+        job.clock,
+        job.addr,
+        "/insert",
+        string.as_bytes(name),
+        http_law_stream(host.wall_ms(job.clock), job.writer),
+        0u64,
+        b"",
+        4000u32,
+    )
+    (reply.status, reply.committed)
+}
+
+@test
+fn app_http_fallback_takes_a_write_from_every_connection_at_once(
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+    n: Net,
+    d: Dir,
+    trace_sink: Telemetry,
+) -> Result[(), ()] waits {
+    let mut config = app_http_default_fallback_config(c, r, tasks, n, d, trace_sink)
+    config.place = code.describe(app_http_overlap_place)
+    config.wire = Some(wire(app_http_overlap_bind, runner.DEFAULT_BIND_BYTES, DEFAULT_STEPS))
+    let connections = runner.fallback_http_fact(list.new(), list.new()).limits.http_max
+    let served = result.unwrap(fixture.start(take config, 5000u64))
+    let addr = app_http_law_addr(served)
+    let mut writers: List[Task[(u16, bool)]] = list.with_capacity(connections)
+    for i in 0u64 .. connections {
+        let job = OverlapWrite(n, clock: c, addr, writer: int.truncate(i))
+        list.push(mut writers, task.spawn(tasks, bytes 262144u64, take job, app_http_overlap_write))
+    }
+    let mut refused = 0u64
+    let mut first = 0u16
+    while list.len(writers) > 0u64 {
+        let (status, committed) = result.unwrap(task.join(option.unwrap(list.pop(mut writers))))
+        if status != 201u16 || !committed {
+            refused += 1u64
+            first = status
+        }
+    }
+    app_http_law_end(take served)
+    if refused != 0u64 {
+        fail("\(refused) of \(connections) writes sent at once were not committed (\(first))")
+    }
+    Ok(())
+}
+
 fn app_http_law_http() -> std.http.Config {
     let mut cfg = http_law_config()
     cfg.sockets_max = 4u64

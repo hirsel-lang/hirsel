@@ -132,7 +132,8 @@ routes on the Place's own listener beside its Wire. `PlaceHttp.raw` is a
 explicit app routes (`respond: Some(f)` fixed or `respond: None` following the active generation's
 `runner.http_fallback(mut r, f)` registration; `runner.fallback_http(dir, path, respond, err)`
 builds a fallback-only `PlaceHttp`). Declare its limits in startup with
-`runner.fallback_http_fact(identities, slots)`, supplying the fixed responder identity if present. `PlaceHttp.services` (`runner.no_services()` when
+`runner.fallback_http_fact(identities, slots)`, supplying the fixed responder identity if present.
+Its relay takes one call from every admitted connection at once. `PlaceHttp.services` (`runner.no_services()` when
 unused) registers service transactions: `runner.managed_service_route` gives one managed callback,
 and `runner.installed_worker` gives one generation-owned worker, a `LocalTx` that calls the Transact
 entries its `service_policy` names as the service principal its credential provider binds
