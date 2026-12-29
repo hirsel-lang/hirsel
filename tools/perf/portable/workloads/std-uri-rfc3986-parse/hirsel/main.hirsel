@@ -1,0 +1,383 @@
+const COUNT: u64 = 16384
+
+const GOLDEN: u64 = 0x9e3779b97f4a7c15u64
+
+const MIX: u64 = 1000003u64
+
+type Parsed {
+    text: String,
+    uri: std.uri.Uri,
+}
+
+type Pair {
+    base_text: String,
+    base: std.uri.Uri,
+    ref_text: String,
+    reference: std.uri.Uri,
+}
+
+type QueryInput {
+    text: String,
+    span: std.http1.Span,
+}
+
+fn perf_ctl(d: Dir, dir: Option[String], command: String) -> Result[(), String] waits {
+    let Some(at) = dir else {
+        return Ok(())
+    }
+    let mut ctl = std.file.open(d, "\(at)/perf.ctl", Write) ?=> |_| "cannot open perf.ctl"
+    std.file.write_all(mut ctl, string.as_bytes(command)) ?=> |_| "cannot write perf.ctl"
+    std.file.close(take ctl) ?=> |_| "cannot close perf.ctl"
+    let mut ack = std.file.open(d, "\(at)/perf.ack", Read) ?=> |_| "cannot open perf.ack"
+    let mut got: Bytes = list.with_capacity(5)
+    while list.len(got) < 5 limit 5 {
+        let n = std.file.read_into(mut ack, mut got) ?=> |_| "cannot read perf.ack"
+        if n == 0 {
+            return Error("perf.ack closed")
+        }
+    }
+    std.file.close(take ack) ?=> |_| "cannot close perf.ack"
+    if got != b"ack\n\x00" {
+        return Error("perf did not acknowledge")
+    }
+    Ok(())
+}
+
+fn counted(d: Dir, argv: Args, at: u64) -> Option[String] waits {
+    let Some(dir) = args.get(argv, at) else {
+        return None
+    }
+    if result.is_ok(std.dir.stat(d, "\(dir)/perf.ctl")) {
+        Some(clone(dir))
+    } else {
+        None
+    }
+}
+
+fn word_at(argv: Args, at: u64) -> String {
+    match args.get(argv, at) {
+        Some(text) => clone(text),
+        None => "",
+    }
+}
+
+fn read_lines(d: Dir, name: String, expected: u64) -> Result[List[String], String] waits {
+    let mut raw = string.new()
+    std.file.read_string(d, mut raw, name) ?=> |_| "cannot read corpus"
+    let lines = string.split_lines(raw)
+    if string.piece_count(lines) != expected {
+        return Error("wrong corpus line count")
+    }
+    let mut out: List[String] = list.with_capacity(expected)
+    for i in 0u64 .. expected {
+        list.push(mut out, string.from(option.unwrap(string.piece(lines, i))))
+    }
+    Ok(take out)
+}
+
+fn mix(mut acc: u64, x: u64) -> u64 noalloc {
+    int.wrapping_mul(acc ^ x, MIX)
+}
+
+fn span_value(s: std.http1.Span) -> String {
+    "\(s.start):\(s.end)"
+}
+
+fn optional_value(s: Option[std.http1.Span]) -> String {
+    match s {
+        Some(p) => span_value(p),
+        None => "-",
+    }
+}
+
+fn component_line(text: String, u: std.uri.Uri) -> String {
+    let mut out = string.new()
+    string.push(mut out, "OK|")
+    string.push(mut out, optional_value(u.scheme))
+    string.push_char(mut out, '|')
+    string.push(mut out, optional_value(u.userinfo))
+    string.push_char(mut out, '|')
+    match u.host {
+        Some(Name(s)) => {
+            string.push(mut out, "N:")
+            string.push(mut out, span_value(s))
+        },
+        Some(Ip6(s)) => {
+            string.push(mut out, "V6:")
+            string.push(mut out, span_value(s))
+        },
+        None => string.push(mut out, "-"),
+    }
+    string.push_char(mut out, '|')
+    string.push(mut out, optional_value(u.port))
+    string.push_char(mut out, '|')
+    string.push(mut out, span_value(u.path))
+    string.push_char(mut out, '|')
+    string.push(mut out, optional_value(u.query))
+    string.push_char(mut out, '|')
+    string.push(mut out, optional_value(u.fragment))
+    string.push_char(mut out, '\n')
+    take out
+}
+
+fn parse_line(text: String) -> String {
+    match std.uri.parse(text) {
+        Ok(u) => component_line(text, u),
+        Error(_) => "ERR\n",
+    }
+}
+
+fn parse_all(raw: List[String]) -> Result[List[Parsed], String] {
+    let mut out: List[Parsed] = list.with_capacity(list.len(raw))
+    for text in raw {
+        match std.uri.parse(text) {
+            Ok(u) => list.push(mut out, Parsed(text: clone(text), uri: u)),
+            Error(_) => (),
+        }
+    }
+    Ok(take out)
+}
+
+fn make_pairs(bases: List[String], refs: List[String]) -> Result[List[Pair], String] {
+    let mut out: List[Pair] = list.with_capacity(list.len(bases))
+    for i in 0u64 .. list.len(bases) {
+        let base_text = clone(bases[i])
+        let ref_text = clone(refs[i])
+        let base = std.uri.parse(base_text)
+        let reference = std.uri.parse(ref_text)
+        let (base, reference) = match (base, reference) {
+            (Ok(b), Ok(r)) => (b, r),
+            (Ok(_), Error(_)) => return Error("invalid resolution corpus"),
+            (Error(_), Ok(_)) => return Error("invalid resolution corpus"),
+            (Error(_), Error(_)) => return Error("invalid resolution corpus"),
+        }
+        list.push(mut out, Pair(base_text, base, ref_text, reference))
+    }
+    Ok(take out)
+}
+
+fn query_inputs(parsed: List[Parsed]) -> List[QueryInput] {
+    let mut out: List[QueryInput] = list.with_capacity(list.len(parsed))
+    for p in parsed {
+        if let Some(q) = p.uri.query {
+            list.push(mut out, QueryInput(text: clone(p.text), span: q))
+        }
+    }
+    take out
+}
+
+fn hex_bytes(raw: Bytes) -> String {
+    let mut out = string.with_capacity(list.len(raw) * 2)
+    for b in raw {
+        string.push_radix(mut out, int.widen(b), 16, 2, '0')
+    }
+    take out
+}
+
+fn parse_guard(raw: List[String]) -> u64 {
+    let mut guard = 0u64
+    for text in raw {
+        let line = parse_line(text)
+        for b in string.as_bytes(line) {
+            guard = mix(mut guard, int.widen(b))
+        }
+    }
+    guard
+}
+
+fn resolve_guard(pairs: List[Pair], mut out: String) -> u64 {
+    let mut guard = 0u64
+    for p in pairs {
+        string.truncate(mut out, 0)
+        match std.uri.resolve(p.base_text, p.base, p.ref_text, p.reference, mut out) {
+            Ok(_) => {
+                let raw_bytes = string.as_bytes(out)
+                for b in raw_bytes {
+                    guard = mix(mut guard, int.widen(b))
+                }
+                guard = mix(mut guard, string.byte_len(out))
+            },
+            Error(_) => {
+                guard = mix(mut guard, 0xffffffffffffffffu64)
+            },
+        }
+    }
+    guard
+}
+
+fn decode_guard(parsed: List[Parsed], mut out: Bytes) -> u64 {
+    let mut guard = 0u64
+    for p in parsed {
+        list.clear(mut out)
+        match std.uri.decode(p.text, p.uri.path, mut out) {
+            Ok(()) => {
+                for b in out {
+                    guard = mix(mut guard, int.widen(b))
+                }
+                guard = mix(mut guard, list.len(out))
+            },
+            Error(_) => {
+                guard = mix(mut guard, 0xffffffffu64)
+            },
+        }
+    }
+    guard
+}
+
+fn encode_guard(parsed: List[Parsed], mut out: String) -> u64 {
+    let mut guard = 0u64
+    for p in parsed {
+        string.truncate(mut out, 0)
+        std.uri.encode(
+            mut out,
+            list.slice(string.as_bytes(p.text), p.uri.path.start, p.uri.path.end),
+            Path,
+        )
+        for b in string.as_bytes(out) {
+            guard = mix(mut guard, int.widen(b))
+        }
+        guard = mix(mut guard, string.byte_len(out))
+    }
+    guard
+}
+
+fn query_guard(inputs: List[QueryInput]) -> u64 {
+    let mut guard = 0u64
+    for q in inputs {
+        let raw = list.slice(string.as_bytes(q.text), q.span.start, q.span.end)
+        let mut at = 0u64
+        while let Some((key, value, next)) = std.uri.next_pair(raw, at) {
+            guard = mix(
+                mut guard,
+                key.start ^ (key.end << 8) ^ (value.start << 16) ^ (value.end << 24) ^ next,
+            )
+            at = next
+        }
+        guard = mix(mut guard, at)
+    }
+    guard
+}
+
+fn digest_line(op: String, passes: u64, units: u64, guard: u64, ns: u64) -> String {
+    "{\"op\":\"\(op)\",\"passes\":\(passes),\"units\":\(units),\"digest\":\"std-uri-rfc3986-parse-\(op)-v1\",\"kernel_ns\":\(ns)}\n"
+}
+
+fn oracle(
+    d: Dir,
+    raw: List[String],
+    bases: List[String],
+    refs: List[String],
+) -> Result[(), String] waits {
+    let mut parse_out = string.with_capacity(list.len(raw) * 96)
+    for text in raw {
+        string.push(mut parse_out, parse_line(text))
+    }
+    std.file.write(d, "parse.hirsel", string.as_bytes(parse_out)) ?=> |_| "write parse oracle"
+
+    let pairs = make_pairs(bases, refs) ?=> |_| "bad pair corpus"
+    let mut target_out = string.new()
+    let mut resolve_out = string.with_capacity(list.len(pairs) * 96)
+    for p in pairs {
+        string.truncate(mut target_out, 0)
+        let _ = std.uri.resolve(p.base_text, p.base, p.ref_text, p.reference, mut target_out)
+            ?=> |_| "resolve oracle"
+        string.push(mut resolve_out, target_out)
+        string.push_char(mut resolve_out, '\n')
+    }
+    std.file.write(d, "resolve.hirsel", string.as_bytes(resolve_out)) ?=> |_| "write resolve oracle"
+
+    let parsed = parse_all(raw) ?=> |_| "parse valid corpus"
+    let mut decoded = string.new()
+    let mut encoded = string.new()
+    let mut encoded_all = string.new()
+    for p in parsed {
+        let mut decoded_bytes: Bytes = list.new()
+        let _ = std.uri.decode(p.text, p.uri.path, mut decoded_bytes) ?=> |_| "decode oracle"
+        string.push(mut decoded, hex_bytes(decoded_bytes))
+        string.push_char(mut decoded, '\n')
+        string.truncate(mut encoded, 0)
+        std.uri.encode(
+            mut encoded,
+            list.slice(string.as_bytes(p.text), p.uri.path.start, p.uri.path.end),
+            Path,
+        )
+        string.push(mut encoded_all, encoded)
+        string.push(mut encoded_all, "\n")
+    }
+    std.file.write(d, "decode.hirsel", string.as_bytes(decoded)) ?=> |_| "write decode oracle"
+    std.file.write(d, "encode.hirsel", string.as_bytes(encoded_all)) ?=> |_| "write encode oracle"
+
+    let inputs = query_inputs(parsed)
+    let mut query_out = string.new()
+    for q in inputs {
+        let query_bytes = list.slice(string.as_bytes(q.text), q.span.start, q.span.end)
+        let mut at = 0u64
+        while let Some((key, value, next)) = std.uri.next_pair(query_bytes, at) {
+            string.push(
+                mut query_out, "\(key.start):\(key.end):\(value.start):\(value.end):\(next)\n",
+            )
+            at = next
+        }
+        string.push_char(mut query_out, '\n')
+    }
+    std.file.write(d, "query.hirsel", string.as_bytes(query_out)) ?=> |_| "write query oracle"
+    Ok(())
+}
+
+fn run(
+    d: Dir,
+    clock: Clock,
+    out: Stdout,
+    op: String,
+    passes: u64,
+    raw: List[String],
+    pairs: List[Pair],
+    parsed: List[Parsed],
+    queries: List[QueryInput],
+    dir: Option[String],
+) -> Result[(), String] waits {
+    let units = COUNT * passes
+    let mut guard = 0u64
+    let mut scratch_text = string.with_capacity(4096)
+    let mut scratch_bytes: Bytes = list.with_capacity(4096)
+    perf_ctl(d, dir, "enable\n")?
+    let start = host.mono_ns(clock)
+    for _ in 0u64 .. passes {
+        if op == "parse" {
+            guard = mix(mut guard, parse_guard(raw))
+        } else if op == "resolve" {
+            guard = mix(mut guard, resolve_guard(pairs, mut scratch_text))
+        } else if op == "decode" {
+            guard = mix(mut guard, decode_guard(parsed, mut scratch_bytes))
+        } else if op == "encode" {
+            guard = mix(mut guard, encode_guard(parsed, mut scratch_text))
+        } else {
+            guard = mix(mut guard, query_guard(queries))
+        }
+    }
+    let ns = host.mono_ns(clock) - start
+    perf_ctl(d, dir, "disable\n")?
+    stdout.write(out, digest_line(op, passes, units, guard, ns)) ?=> |_| "stdout"
+    Ok(())
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let op = word_at(argv, 0)
+    if op == "generate" {
+        return corpus.generate(d)
+    }
+    let raw = read_lines(d, "uris.txt", COUNT)?
+    let bases = read_lines(d, "bases.txt", COUNT)?
+    let refs = read_lines(d, "refs.txt", COUNT)?
+    if op == "oracle" {
+        return oracle(d, raw, bases, refs)
+    }
+    let passes: u64 = int.parse(word_at(argv, 1)) ?=> |_| "pass count"
+    if passes == 0 || passes > 64 {
+        return Error("expected 1 to 64 passes")
+    }
+    let pairs = make_pairs(bases, refs) ?=> |_| "bad pair corpus"
+    let parsed = parse_all(raw) ?=> |_| "bad uri corpus"
+    let queries = query_inputs(parsed)
+    run(d, clock, out, op, passes, raw, pairs, parsed, queries, counted(d, argv, 2))
+}
