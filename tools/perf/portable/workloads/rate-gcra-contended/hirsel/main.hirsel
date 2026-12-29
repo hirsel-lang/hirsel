@@ -1,0 +1,264 @@
+const COUNT: u64 = 131072
+
+const WAVE: u64 = 256
+
+const INTERVAL: u64 = 1000000
+
+const BURST: u64 = 8
+
+type Request: plain + cross {
+    key: u64,
+    at: u64,
+    cost: u64,
+}
+
+type Trace: shareable + cross {
+    keys: u64,
+    rows: List[Request],
+}
+
+type Mode: key = Direct | Keyed | TakeTokens | ReserveTokens
+
+fn load(d: Dir, name: String) -> Result[Shared[Trace], String] waits {
+    let Some((size, shape)) = string.split_once(name, "-") else {
+        return Error("missing shape")
+    }
+    let keys: u64 = int.parse(size) ?=> |_| "key count"
+    if (keys != 1 && keys != 1000 && keys != 100000) || (shape != "uniform" && shape != "zipf") {
+        return Error("unknown corpus")
+    }
+    let mut raw: Bytes = []
+    std.file.read_bounded(d, mut raw, name, 24 * COUNT) ?=> |_| "read trace"
+    if list.len(raw) != COUNT * 24 {
+        return Error("trace length")
+    }
+    let mut rows: List[Request] = list.with_capacity(COUNT)
+    let mut last_time = list.filled(keys, 0u64)
+    let mut last_cost = list.filled(keys, 0u64)
+    let mut wave_at = 0u64
+    for i in 0u64 .. COUNT {
+        let k: u64 = list.word_le(raw, i * 24)
+        let at: u64 = list.word_le(raw, i * 24 + 8)
+        let cost: u64 = list.word_le(raw, i * 24 + 16)
+        if i % WAVE == 0 {
+            if at <= wave_at {
+                return Error("nonmonotonic trace")
+            }
+            wave_at = at
+        }
+        if k >= keys
+            || at != wave_at
+            || cost == 0
+            || cost > BURST + 1
+            || (last_time[k] == at && last_cost[k] != cost) {
+            return Error("invalid or nonexchangeable arrival")
+        }
+        last_time[k] = at
+        last_cost[k] = cost
+        list.push(mut rows, Request(key: k, at: at, cost: cost))
+    }
+    Ok(shared.new(Trace(keys: keys, rows: take rows)))
+}
+
+fn admit(mut g: rate.gcra.Limiter, r: Request) -> u64 {
+    let decision = if r.cost == 1 {
+        rate.gcra.check(mut g, r.at)
+    } else {
+        rate.gcra.check_n(mut g, r.at, r.cost)
+    }
+    match decision {
+        Allowed(remaining: _, reset_after_ns: _) => 0u64,
+        Limited(retry_after_ns: wait, reset_after_ns: _) => wait,
+    }
+}
+
+fn warm() -> rate.gcra.Limiter {
+    let mut g = option.unwrap(rate.gcra.new(INTERVAL, BURST))
+    let _ = rate.gcra.check(mut g, 0)
+    take g
+}
+
+fn table(keys: u64, id: u64, n: u64) -> Map[u64, rate.gcra.Limiter] {
+    let mut cells: Map[u64, rate.gcra.Limiter] = map.new()
+    for k in 0u64 .. keys {
+        if k % n == id {
+            map.insert(mut cells, k, warm())
+        }
+    }
+    take cells
+}
+
+fn keyed(mut cells: Map[u64, rate.gcra.Limiter], r: Request) -> u64 {
+    option.unwrap(map.update(
+        mut cells,
+        r.key,
+        fn(mut g: rate.gcra.Limiter) -> u64 {
+            admit(mut g, r)
+        },
+    ))
+}
+
+fn serial(
+    d: Dir,
+    clock: Clock,
+    fifo: Option[(String, String)],
+    input: Trace,
+    mode: Mode,
+) -> Result[(List[u64], u64), String] waits {
+    let mut waits_ns = list.filled(COUNT, 0u64)
+    let mut g = warm()
+    let mut cells = table(
+        if mode == Keyed {
+            input.keys
+        } else {
+            0u64
+        },
+        0,
+        1,
+    )
+    let mut b = option.unwrap(rate.bucket.new(BURST, 1000))
+    let _ = rate.bucket.try_take(mut b, 0, 1)
+    toggle(d, fifo, "enable\n")?
+    let start = host.mono_ns(clock)
+    for i in 0u64 .. COUNT {
+        let r = input.rows[i]
+        waits_ns[i] = match mode {
+            Direct => admit(mut g, r),
+            Keyed => keyed(mut cells, r),
+            TakeTokens => if rate.bucket.try_take(mut b, r.at, r.cost) {
+                0u64
+            } else {
+                int.U64_MAX
+            },
+            ReserveTokens => option.unwrap_or(
+                rate.bucket.reserve(mut b, r.at, r.cost),
+                int.U64_MAX,
+            ),
+        }
+    }
+    let ns = host.mono_ns(clock) - start
+    toggle(d, fifo, "disable\n")?
+    Ok((take waits_ns, ns))
+}
+
+fn answer(input: Trace, mode: Mode, delays: List[u64]) -> Result[(Bytes, u64), String] {
+    if list.len(delays) != list.len(input.rows) {
+        return Error("lost results")
+    }
+    let mut cells = list.filled(input.keys, 0u64)
+    let mut tat = list.filled(input.keys, 0u64)
+    let mut total = 0u64
+    let mut result_bytes = list.filled((list.len(delays) + 7) / 8, 0u8)
+    for i in 0u64 .. list.len(delays) {
+        let r = input.rows[i]
+        let k = if mode == Keyed {
+            r.key
+        } else {
+            0u64
+        }
+        let delay = delays[i]
+        let earliest = order.max(tat[k], r.at) + r.cost * INTERVAL
+        let debt = int.saturating_sub(earliest, r.at + BURST * INTERVAL)
+        let expected = if r.cost > BURST || (mode == TakeTokens && debt != 0) {
+            int.U64_MAX
+        } else {
+            debt
+        }
+        if delay != expected {
+            return Error("incorrect admission or wait at request \(i)")
+        }
+        if delay == 0 || (mode == ReserveTokens && delay != int.U64_MAX) {
+            tat[k] = earliest
+            cells[k] += r.cost
+            total += r.cost
+            if cells[k] > BURST + (r.at + delay - input.rows[0].at) / INTERVAL {
+                return Error("exceeded per-key budget")
+            }
+            result_bytes[i / 8] = result_bytes[i / 8] | (1u8 << int.truncate(i % 8))
+        }
+        list.put_word_le(mut result_bytes, delay)
+    }
+    Ok((take result_bytes, total))
+}
+
+fn edges() -> Result[(), String] {
+    if let Some(_) = rate.gcra.new(0, 1) {
+        return Error("zero interval")
+    }
+    if let Some(_) = rate.gcra.new(1, 0) {
+        return Error("zero burst")
+    }
+    let mut g = option.unwrap(rate.gcra.new(INTERVAL, BURST))
+    for (
+        at,
+        cost,
+        expected,
+    ) in [
+        (0u64, 9u64, int.U64_MAX),
+        (0u64, 8u64, 0u64),
+        (999999u64, 1u64, 1u64),
+        (0u64, 1u64, 1u64),
+        (1000000u64, 1u64, 0u64),
+    ] {
+        if admit(mut g, Request(key: 0, at: at, cost: cost)) != expected {
+            return Error("edge control")
+        }
+    }
+    Ok(())
+}
+
+pub fn main(
+    argv: Args,
+    t: Tasks,
+    c: Cores,
+    d: Dir,
+    clock: Clock,
+    out: Stdout,
+) -> Result[(), String] waits {
+    edges()?
+    let mode = match args.get(argv, 0) {
+        Some("direct") => Direct,
+        Some("keyed") => Keyed,
+        Some("take") => TakeTokens,
+        Some("reserve") => ReserveTokens,
+        None | Some(_) => return Error("unknown mode"),
+    }
+    let Some(name) = args.get(argv, 1) else {
+        return Error("missing trace")
+    }
+    let input = load(d, name)?
+    let n = match args.get(argv, 2) {
+        Some("1") => 1u64,
+        Some("4") => 4u64,
+        Some("8") => 8u64,
+        None | Some(_) => return Error("worker count"),
+    }
+    let mut fifo: Option[(String, String)] = None
+    if args.get(argv, 4) == Some("--perf-fifo") {
+        let Some(ctl) = args.get(argv, 5) else {
+            return Error("missing control")
+        }
+        let Some(ack) = args.get(argv, 6) else {
+            return Error("missing ack")
+        }
+        fifo = Some((clone(ctl), clone(ack)))
+    }
+    let (delays, ns) = if n == 1 {
+        serial(d, clock, fifo, input, mode)?
+    } else if mode == Keyed {
+        parallel(t, c, d, clock, fifo, input, n)?
+    } else {
+        return Error("only keyed admission is concurrent")
+    }
+    let (wire, total) = answer(input, mode, delays)?
+    if args.get(argv, 3) == Some("check") {
+        stdout.write_bytes(out, wire) ?=> |_| "answer output"
+    } else {
+        let digest = std.sha256.hex(wire)
+        stdout.write_line(
+            out, "{\"ops\":\(COUNT),\"kernel_ns\":\(ns),\"cells\":\(total),\"sha256\":\"\(digest)\"}",
+        )
+            ?=> |_| "sample output"
+    }
+    Ok(())
+}

@@ -1,0 +1,176 @@
+type Port: cross {
+    gate: Client[u64],
+    row: Client[u64],
+    routes: Client[Client[u64]],
+}
+
+type Ticket: plain + cross {
+    index: u64,
+    delay: u64,
+}
+
+fn state_matches(
+    mut cells: Map[u64, rate.gcra.Limiter],
+    input: Trace,
+    tickets: List[Ticket],
+    id: u64,
+    n: u64,
+) -> bool {
+    let mut due = list.filled(input.keys, 0u64)
+    for ticket in tickets {
+        if ticket.delay == 0 {
+            let r = input.rows[ticket.index]
+            due[r.key] = order.max(due[r.key], r.at) + r.cost * INTERVAL
+        }
+    }
+    let at = input.rows[list.len(input.rows) - 1].at
+    for k in 0u64 .. input.keys {
+        if k % n == id
+            && keyed(mut cells, Request(key: k, at: at, cost: BURST))
+                != int.saturating_sub(due[k], at) {
+            return false
+        }
+    }
+    true
+}
+
+fn worker(
+    take input: Shared[Trace],
+    n: u64,
+    take ready: Client[Port],
+    take done: Client[u64],
+) -> List[Ticket] waits {
+    let (gate, start) = result.unwrap(conn.new::[u64](1, bytes 0))
+    let (row, arrivals) = result.unwrap(conn.new::[u64](WAVE, bytes 0))
+    let (routes, peers) = result.unwrap(conn.new::[Client[u64]](n, bytes 0))
+    result.unwrap(conn.send(ready, Port(gate: take gate, row: take row, routes: take routes)))
+    let id = result.unwrap(conn.receive(start))
+    let mut clients: List[Client[u64]] = []
+    for _ in 0u64 .. n {
+        list.push(mut clients, result.unwrap(conn.receive(peers)))
+    }
+    let mut cells = table(input.keys, id, n)
+    let mut counts = list.filled(COUNT / WAVE, 0u64)
+    let mut length = 0u64
+    for i in 0u64 .. COUNT {
+        if input.rows[i].key % n == id {
+            counts[i / WAVE] += 1
+            length += 1
+        }
+    }
+    let mut results: List[Ticket] = list.with_capacity(length)
+    result.unwrap(conn.send(done, id))
+    for wave in 0u64 .. COUNT / WAVE {
+        let _ = result.unwrap(conn.receive(start))
+        for j in 0u64 .. WAVE / n {
+            let i = wave * WAVE + j * n + id
+            result.unwrap(conn.try_send(clients[input.rows[i].key % n], i))
+        }
+        for _ in 0u64 .. counts[wave] {
+            let i = result.unwrap(conn.receive(arrivals))
+            let delay = keyed(mut cells, input.rows[i])
+            list.push(mut results, Ticket(index: i, delay: delay))
+        }
+        result.unwrap(conn.send(done, id))
+    }
+    let _ = result.unwrap(conn.receive(start))
+    if !state_matches(mut cells, input, results, id, n) {
+        fail("final shard debt does not match admitted cells")
+    }
+    take results
+}
+
+fn canonical(input: Trace, tickets: List[Ticket]) -> Result[List[u64], String] {
+    let count = list.len(input.rows)
+    if list.len(tickets) != count {
+        return Error("missing results")
+    }
+    let mut seen = list.filled(count, false)
+    let mut head = list.filled(input.keys, count)
+    let mut next = list.filled(count, count)
+    for j in 0u64 .. count {
+        let i = count - j - 1
+        let key = input.rows[i].key
+        next[i] = head[key]
+        head[key] = i
+    }
+    let mut delays = list.filled(count, 0u64)
+    for item in tickets {
+        let i = item.index
+        if i >= count || seen[i] {
+            return Error("duplicate or unknown ticket")
+        }
+        seen[i] = true
+        let r = input.rows[i]
+        let slot = head[r.key]
+        if slot >= count || input.rows[slot].at != r.at || input.rows[slot].cost != r.cost {
+            return Error("reordered distinct requests")
+        }
+        delays[slot] = item.delay
+        head[r.key] = next[slot]
+    }
+    Ok(take delays)
+}
+
+fn parallel(
+    t: Tasks,
+    c: Cores,
+    d: Dir,
+    clock: Clock,
+    fifo: Option[(String, String)],
+    input: Shared[Trace],
+    n: u64,
+) -> Result[(List[u64], u64), String] waits {
+    let (ready, ports) = result.unwrap(conn.new::[Port](n, bytes 0))
+    let (done, finished) = result.unwrap(conn.new::[u64](n, bytes 0))
+    let mut jobs: List[Task[List[Ticket]]] = []
+    for _ in 0u64 .. n {
+        list.push(
+            mut jobs,
+            task.spawn_unit_on(
+                t,
+                c,
+                bytes 67108864,
+                shared.share(input),
+                n,
+                conn.client(ready),
+                conn.client(done),
+                worker,
+            ),
+        )
+    }
+    let mut routes: List[Port] = []
+    for _ in 0u64 .. n {
+        list.push(mut routes, result.unwrap(conn.receive(ports)))
+    }
+    for id in 0u64 .. n {
+        result.unwrap(conn.send(routes[id].gate, id))
+        for p in routes {
+            result.unwrap(conn.send(routes[id].routes, conn.client(p.row)))
+        }
+    }
+    for _ in 0u64 .. n {
+        let _ = result.unwrap(conn.receive(finished))
+    }
+    toggle(d, fifo, "enable\n")?
+    let begin = host.mono_ns(clock)
+    for wave in 0u64 .. COUNT / WAVE {
+        for p in routes {
+            result.unwrap(conn.send(p.gate, wave))
+        }
+        for _ in 0u64 .. n {
+            let _ = result.unwrap(conn.receive(finished))
+        }
+    }
+    let ns = host.mono_ns(clock) - begin
+    toggle(d, fifo, "disable\n")?
+    for p in routes {
+        result.unwrap(conn.send(p.gate, 0u64))
+    }
+    let mut tickets: List[Ticket] = list.with_capacity(COUNT)
+    while let Some(take job) = list.pop(mut jobs) {
+        let batch = result.unwrap(task.join(take job))
+        list.append(mut tickets, batch)
+    }
+    Ok((canonical(input, tickets)?, ns))
+}
