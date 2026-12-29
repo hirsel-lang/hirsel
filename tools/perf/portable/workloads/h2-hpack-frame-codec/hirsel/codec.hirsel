@@ -1,0 +1,213 @@
+type Decoder {
+    state: h2.hpack.Decoder,
+    scratch: Bytes,
+    fields: h2.hpack.Fields
+}
+
+fn decoder() -> Decoder {
+    Decoder(
+        state: h2.hpack.decoder(8192),
+        scratch: result.unwrap(h2.hpack.scratch(8192, 65536)),
+        fields: result.unwrap(h2.hpack.fields(65536, 128)),
+    )
+}
+
+fn decode(mut c: Decoder, limit: u64, b: Bytes) -> u64 {
+    if limit != UNCHANGED {
+        h2.hpack.allow(mut c.state, limit)
+    }
+    let Ok(
+        Whole,
+    ) = h2.hpack.decode_with(
+        mut c.state,
+        b,
+        0,
+        list.len(b),
+        131072,
+        mut c.scratch,
+        mut c.fields,
+    ) else {
+        fail("valid block refused")
+    }
+    h2.hpack.count(c.fields)
+}
+
+fn encode(mut enc: h2.hpack.Encoder, row: Block, mut out: Bytes) -> u64 {
+    if row.limit != UNCHANGED {
+        h2.hpack.limit(mut enc, row.limit)
+    }
+    list.clear(mut out)
+    h2.hpack.encode(mut enc, row.fields, mut out)
+    list.len(out)
+}
+
+fn snapshot(mut out: Bytes, sizes: (u64, u64), table: h2.hpack.Fields) {
+    number(mut out, sizes.0)
+    number(mut out, sizes.1)
+    put_fields(mut out, table)
+}
+
+fn generate(d: Dir) -> Result[(), String] waits {
+    let fixtures = read_input(d, "fixtures.bin")?
+    let mut at = 0u64
+    let mut seed = 0x48324850u64
+    let mut headers: Bytes = list.new()
+    let mut wire: Bytes = list.new()
+    let mut states: Bytes = list.new()
+    let mut table = h2.hpack.empty_fields()
+    let mut enc = h2.hpack.encoder(8192)
+    let mut out: Bytes = list.with_capacity(65536)
+    for i in 0u64 .. TOTAL + FIXTURES {
+        let row = if i < TOTAL {
+            synthetic(i, mut seed)
+        } else {
+            let fresh = read_number(fixtures, mut at) == 1
+            let limit = read_number(fixtures, mut at)
+            let n = read_number(fixtures, mut at)
+            at += n
+            Block(fresh, limit, fields: read_fields(fixtures, mut at, true))
+        }
+        if row.fresh {
+            enc = h2.hpack.encoder(8192)
+        }
+        number(
+            mut headers,
+            if row.fresh {
+                1u64
+            } else {
+                0u64
+            },
+        )
+        number(mut headers, row.limit)
+        put_fields(mut headers, row.fields)
+        assert(encode(mut enc, row, mut out) > 0)
+        blob(mut wire, out)
+        let sizes = h2.hpack.encoder_table(enc, mut table)
+        snapshot(mut states, sizes, table)
+    }
+    assert(at == list.len(fixtures))
+    let mut bad: Bytes = list.new()
+    for i in 0u64 .. BAD {
+        blob(mut bad, invalid(i))
+    }
+    std.file.write(d, "headers.bin", headers) ?=> |_| "cannot write headers"
+    std.file.write(d, "invalid.bin", bad) ?=> |_| "cannot write invalid"
+    std.file.write(d, "hirsel.wire", wire) ?=> |_| "cannot write wire"
+    std.file.write(d, "hirsel.table", states) ?=> |_| "cannot write table"
+    Ok(())
+}
+
+fn same_fields(a: h2.hpack.Fields, b: h2.hpack.Fields) -> bool {
+    if h2.hpack.count(a) != h2.hpack.count(b) {
+        return false
+    }
+    for i in 0u64 .. h2.hpack.count(a) {
+        if h2.hpack.name(a, i) != h2.hpack.name(b, i)
+            || h2.hpack.value(a, i) != h2.hpack.value(b, i)
+            || h2.hpack.sensitive(a, i) != h2.hpack.sensitive(b, i) {
+            return false
+        }
+    }
+    true
+}
+
+fn verify_stream(d: Dir, source: String, rows: List[Block]) -> Result[(), String] waits {
+    let fixture = source == "fixtures"
+    let n = if fixture {
+        FIXTURES
+    } else {
+        list.len(rows)
+    }
+    let wire = read_input(
+        d,
+        if fixture {
+            "fixtures.bin"
+        } else {
+            "\(source).wire"
+        },
+    )?
+    let states = read_input(d, "\(source).table")?
+    let mut at = 0u64
+    let mut pos = 0u64
+    let mut c = decoder()
+    let mut table = h2.hpack.empty_fields()
+    let mut entry: Bytes = list.new()
+    for i in 0u64 .. n {
+        let fresh = if fixture {
+            read_number(wire, mut at) == 1
+        } else {
+            rows[i].fresh
+        }
+        let limit = if fixture {
+            read_number(wire, mut at)
+        } else {
+            rows[i].limit
+        }
+        if fresh {
+            c.state = h2.hpack.decoder(8192)
+        }
+        let b = read_blob(wire, mut at)
+        let count = decode(mut c, limit, b)
+        let equal = if fixture {
+            same_fields(c.fields, read_fields(wire, mut at, false))
+        } else {
+            same_fields(c.fields, rows[i].fields)
+        }
+        if !equal || count == 0 {
+            return Error("\(source) block \(i) fields")
+        }
+        let sizes = h2.hpack.decoder_table(c.state, mut table)
+        list.clear(mut entry)
+        snapshot(mut entry, sizes, table)
+        let end = pos + list.len(entry)
+        if end > list.len(states) || list.slice(states, pos, end) != entry {
+            return Error("\(source) block \(i) table")
+        }
+        pos = end
+    }
+    assert(at == list.len(wire) && pos == list.len(states))
+    Ok(())
+}
+
+fn integers() {
+    for (
+        n,
+        bits,
+        wire,
+    ) in [(10u64, 5u64, b"\x0a"), (1337u64, 5u64, b"\x1f\x9a\x0a"), (42u64, 8u64, b"\x2a")] {
+        let mut b: Bytes = list.new()
+        http_wire.field_coding.write_prefixed(n, bits, 0, mut b)
+        assert(b == wire)
+        let mut at = 0u64
+        assert(
+            http_wire.field_coding.read_prefixed(wire, mut at, list.len(wire), bits) == Ok(Some(n)),
+        )
+        assert(at == list.len(wire))
+    }
+}
+
+fn refusals(bad: List[Bytes]) {
+    let mut f = h2.hpack.empty_fields()
+    for i in 0u64 .. BAD {
+        let mut dec = h2.hpack.decoder(4096)
+        let want: h2.hpack.HpackError = match i / 64 {
+            0 => Huffman,
+            1 => Index,
+            2 => SizeUpdateTooLarge,
+            _ => Truncated,
+        }
+        let b = view bad[i]
+        assert(h2.hpack.decode(mut dec, b, 0, list.len(b), 131072, mut f) == Error(want))
+    }
+}
+
+fn verify(d: Dir) -> Result[(), String] waits {
+    integers()
+    schedule()
+    refusals(load_wire(d, "invalid.bin", BAD)?)
+    let rows = load_headers(d, TOTAL + FIXTURES)?
+    for source in ["fixtures", "hirsel", "peer"] {
+        verify_stream(d, source, rows)?
+    }
+    frames(d, load_wire(d, "peer.wire", TOTAL)?)
+}

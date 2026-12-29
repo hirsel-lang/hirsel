@@ -1,0 +1,177 @@
+const TOTAL: u64 = 16384
+
+const FIXTURES: u64 = 3283
+
+const UNCHANGED: u64 = 0xffffffff
+
+const BAD: u64 = 256
+
+const REFUSALS: u64 = 4096
+
+type Block {
+    fresh: bool,
+    limit: u64,
+    fields: h2.hpack.Fields
+}
+
+fn next_word(mut seed: u64) -> u64 {
+    let n = std.rand.derive(seed, 0)
+    seed = int.wrapping_add(seed, 0x9e3779b97f4a7c15)
+    n
+}
+
+fn token(mut seed: u64, n: u64) -> Bytes {
+    let alphabet = b"abcdefghijklmnopqrstuvwxyz012345"
+    let mut value: Bytes = list.with_capacity(n)
+    for _ in 0u64 .. n {
+        list.push(mut value, alphabet[next_word(mut seed) & 31])
+    }
+    take value
+}
+
+fn synthetic(i: u64, mut seed: u64) -> Block {
+    let mut f = result.unwrap(h2.hpack.fields(1024, 12))
+    if i < TOTAL / 2 {
+        h2.hpack.push(mut f, b":method", b"GET", false)
+        h2.hpack.push(mut f, b":scheme", b"https", false)
+        h2.hpack.push(mut f, b":authority", string.as_bytes("api\(i / 16).example.org"), false)
+        h2.hpack.push(mut f, b":path", b"/", false)
+        h2.hpack.push(mut f, b"cookie", token(mut seed, 96), true)
+        h2.hpack.push(mut f, b"authorization", token(mut seed, 96), true)
+    } else {
+        h2.hpack.push(mut f, b":status", b"200", false)
+        h2.hpack.push(mut f, b"content-type", b"application/json", false)
+        h2.hpack.push(mut f, b"cache-control", b"no-cache", false)
+        h2.hpack.push(mut f, b"set-cookie", token(mut seed, 192), true)
+    }
+    h2.hpack.push(mut f, b"x-service", string.as_bytes("search-\(i / 16)"), false)
+    h2.hpack.push(mut f, b"x-id", token(mut seed, 48), false)
+    h2.hpack.push(mut f, b"x-zone", token(mut seed, 24), false)
+    let n = 320 + next_word(mut seed) % 80
+    h2.hpack.push(mut f, b"x-trace", token(mut seed, n), false)
+    if i % 1024 == 1023 {
+        for _ in 0u64 .. 48 {
+            h2.hpack.push(mut f, b"x-extension", token(mut seed, 1024), false)
+        }
+    }
+    let limit = match i % 8192 {
+        1024 => 1024u64,
+        2048 => 0u64,
+        3072 | 5120 | 7168 => 4096u64,
+        4096 => 512u64,
+        6144 => 8192u64,
+        _ => UNCHANGED,
+    }
+    Block(fresh: i % 8192 == 0, limit, fields: take f)
+}
+
+fn invalid(i: u64) -> Bytes {
+    let k = i % 64
+    let mut b: Bytes = list.new()
+    match i / 64 {
+        0 => {
+            let name = "x-\(k)"
+            list.push(mut b, 0)
+            list.push(mut b, int.narrow(string.byte_len(name)))
+            list.append(mut b, string.as_bytes(name))
+            if k % 2 == 0 {
+                list.append(mut b, b"\x81\x00")
+            } else {
+                list.append(mut b, b"\x84\xff\xff\xff\xff")
+            }
+        },
+        1 => http_wire.field_coding.write_prefixed(62 + k, 7, 0x80, mut b),
+        2 => http_wire.field_coding.write_prefixed(4097 + k, 5, 0x20, mut b),
+        _ => {
+            list.push(mut b, 0xff)
+            list.push(mut b, int.narrow(128 + k))
+        },
+    }
+    take b
+}
+
+fn number(mut buf: Bytes, value: u64) {
+    let n: u32 = int.narrow(value)
+    list.put_word_le(mut buf, n)
+}
+
+fn blob(mut buf: Bytes, value: Bytes) {
+    number(mut buf, list.len(value))
+    list.append(mut buf, value)
+}
+
+fn put_fields(mut buf: Bytes, f: h2.hpack.Fields) {
+    number(mut buf, h2.hpack.count(f))
+    for i in 0u64 .. h2.hpack.count(f) {
+        blob(mut buf, h2.hpack.name(f, i))
+        blob(mut buf, h2.hpack.value(f, i))
+        list.push(
+            mut buf,
+            if h2.hpack.sensitive(f, i) {
+                1u8
+            } else {
+                0u8
+            },
+        )
+    }
+}
+
+fn read_number(buf: Bytes, mut at: u64) -> u64 {
+    let n: u64 = int.widen(list.word_le::[u32](buf, at))
+    at += 4
+    n
+}
+
+fn read_blob(buf: Bytes, mut at: u64) -> Bytes {
+    let n = read_number(buf, mut at)
+    let start = at
+    at += n
+    clone(list.slice(buf, start, at))
+}
+
+fn read_fields(buf: Bytes, mut at: u64, policy: bool) -> h2.hpack.Fields {
+    let n = read_number(buf, mut at)
+    let mut f = result.unwrap(h2.hpack.fields(1024, n))
+    for _ in 0u64 .. n {
+        let name = read_blob(buf, mut at)
+        let value = read_blob(buf, mut at)
+        let secret = buf[at] == 1 || (policy && name == b"cookie" && list.len(value) < 20)
+        h2.hpack.push(mut f, name, value, secret)
+        at += 1
+    }
+    take f
+}
+
+fn read_input(d: Dir, path: String) -> Result[Bytes, String] waits {
+    let mut buf: Bytes = list.new()
+    std.file.read_bounded(d, mut buf, path, 134217728) ?=> |_| "cannot read \(path)"
+    Ok(take buf)
+}
+
+fn load_headers(d: Dir, count: u64) -> Result[List[Block], String] waits {
+    let buf = read_input(d, "headers.bin")?
+    let mut at = 0u64
+    let mut blocks: List[Block] = list.with_capacity(count)
+    for _ in 0u64 .. count {
+        let fresh = read_number(buf, mut at) == 1
+        let limit = read_number(buf, mut at)
+        list.push(mut blocks, Block(fresh, limit, fields: read_fields(buf, mut at, false)))
+    }
+    if count == TOTAL + FIXTURES {
+        assert(at == list.len(buf))
+    }
+    Ok(take blocks)
+}
+
+fn load_wire(d: Dir, path: String, n: u64) -> Result[List[Bytes], String] waits {
+    let buf = read_input(d, path)?
+    let mut wire: List[Bytes] = list.with_capacity(n)
+    let mut at = 0u64
+    for _ in 0u64 .. n {
+        list.push(mut wire, read_blob(buf, mut at))
+    }
+    if n != TOTAL {
+        assert(at == list.len(buf))
+    }
+    Ok(take wire)
+}
