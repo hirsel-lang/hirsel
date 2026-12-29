@@ -167,6 +167,8 @@ fn helper_check(ctx: u64, timed: bool, at: u64, shield: bool, watch: u64) -> u64
 
 // Control writes and their correlated replies are shielded after commitment. An empty
 // cleanup state hides cancellation, which would otherwise end every reactor wait at once.
+// With `blocked` the caller's own call has just refused to go on. A reactor wait then ends
+// with zero and no poll, because the caller repeats that call and it alone decides.
 @private_kernel
 fn helper_ready(
     ctx: u64,
@@ -176,17 +178,19 @@ fn helper_ready(
     at: u64,
     shield: bool,
     watch: u64,
+    blocked: bool,
 ) -> u64 noalloc {
     let row = rt.stack_alloc(8, 8)
     rt.store64(row, fd | (events << 32))
     let cx = rt.borrow_mut(Context, ctx)
     let cleanup = cx.finalizer_state
     let hidden = rt.stack_alloc(48, 8)
-    rt.zero(hidden, 48)
     if shield {
+        rt.zero(hidden, 48)
         cx.finalizer_state = hidden
     }
     let mut failed = false
+    let mut known = blocked
     let mut code = 1
     // A committed launch cannot be cancelled. Give its private supervisor one
     // short turn before registering and waking the shared reactor.
@@ -200,7 +204,11 @@ fn helper_ready(
         if check != 0 {
             code = check
         } else {
-            let rc = c.hirsel_core_host_poll(row, 1, pause)
+            let rc = if known && pause == 0 {
+                0
+            } else {
+                c.hirsel_core_host_poll(row, 1, pause)
+            }
             pause = 0
             if rc == 1 {
                 code = 0
@@ -225,6 +233,10 @@ fn helper_ready(
                     true,
                 )
                 failed = rt.sys_errno(woken) != 0 && rt.sys_errno(woken) != 4
+                if known && !failed {
+                    code = helper_check(ctx, timed, at, shield, watch)
+                }
+                known = false
             }
         }
     }
@@ -247,7 +259,7 @@ fn helper_write(ctx: u64, fd: u64, data: u64, size: u64, cwd: u64) -> bool noall
         if n > 0 && n <= size - sent {
             sent = sent + n
         } else {
-            ok = link_again(n) && helper_ready(ctx, fd, 4, false, 0, true, 0) == 0
+            ok = link_again(n) && helper_ready(ctx, fd, 4, false, 0, true, 0, true) == 0
         }
     }
     ok
@@ -263,54 +275,65 @@ fn helper_dispose(rights: u64) noalloc {
     rt.store64(rights, 0)
 }
 
-// Read exactly one frame. Only its first byte may carry SCM_RIGHTS.
+// Read exactly one frame. Only its first read may carry SCM_RIGHTS. `least` is the size of
+// the shortest frame that can come next, so that read never takes a byte of a later frame.
 // Preserve the prefix and any partial status across a cancelled/timed wait.
 @private_kernel
-fn helper_read(ctx: u64, p: u64, rights: u64, timed: bool, at: u64, shield: bool) -> u64 noalloc {
+fn helper_read(
+    ctx: u64,
+    p: u64,
+    rights: u64,
+    least: u64,
+    timed: bool,
+    at: u64,
+    shield: bool,
+) -> u64 noalloc {
     let r = rt.borrow_mut(ExecResource, p)
     let fd = r.target - 1
     let frame = p + rt.offset_of(ExecResource, frame)
     let msg = rt.stack_alloc(224, 8)
-    let mut code = 0
+    // A shielded read follows an order, whose reply is not there yet.
+    let mut code = if shield && r.have == 0 && !apple() {
+        helper_ready(ctx, fd, 1, timed, at, shield, p, true)
+    } else {
+        helper_check(ctx, timed, at, shield, p)
+    }
     let mut more = true
     while code == 0 && more {
-        let end = if r.have == 0 && rights != 0 {
-            1
+        let end = if r.have == 0 {
+            least
         } else if r.have < 4 {
             4
         } else {
             4 + rt.load32(frame)
         }
-        code = helper_check(ctx, timed, at, shield, p)
-        if code == 0 {
-            let n = c.hirsel_core_host_receive(fd, frame + r.have, end - r.have, msg)
-            if n <= end - r.have {
-                let count = rt.load64(msg + 152)
-                if n == 0
-                    || (rt.load32(msg + 48) & 40) != 0
-                    || (count != 0 && (r.have != 0 || rights == 0 || count > 3)) {
-                    helper_dispose(msg + 152)
-                    code = 4
-                } else {
-                    if count != 0 {
-                        rt.copy(rights, msg + 152, 8 + 4 * count)
-                    }
-                    r.have = r.have + n
-                    if r.have >= 4 {
-                        let size = rt.load32(frame)
-                        if size == 0 || size > 28 {
-                            code = 4
-                        } else if r.have == size + 4 {
-                            more = false
-                            r.have = 0
-                        }
+        let n = c.hirsel_core_host_receive(fd, frame + r.have, end - r.have, msg)
+        if n <= end - r.have {
+            let count = rt.load64(msg + 152)
+            if n == 0
+                || (rt.load32(msg + 48) & 40) != 0
+                || (count != 0 && (r.have != 0 || rights == 0 || count > 3)) {
+                helper_dispose(msg + 152)
+                code = 4
+            } else {
+                if count != 0 {
+                    rt.copy(rights, msg + 152, 8 + 4 * count)
+                }
+                r.have = r.have + n
+                if r.have >= 4 {
+                    let size = rt.load32(frame)
+                    if size == 0 || size > 28 || r.have > size + 4 {
+                        code = 4
+                    } else if r.have == size + 4 {
+                        more = false
+                        r.have = 0
                     }
                 }
-            } else if link_again(n) {
-                code = helper_ready(ctx, fd, 1, timed, at, shield, p)
-            } else {
-                code = 4
             }
+        } else if link_again(n) {
+            code = helper_ready(ctx, fd, 1, timed, at, shield, p, true)
+        } else {
+            code = 4
         }
     }
     code
@@ -345,24 +368,26 @@ fn helper_start(ctx: u64, p: u64, plan: u64, mask: u64, reused: bool, delivery: 
                 || (
                     resolver_fcntl(fd, 2, 1) == 0
                         && c.hirsel_core_host_peer(fd, peer) == 0
-                        && helper_read(ctx, p, 0, false, 0, true) == 0
+                        && helper_read(ctx, p, 0, 31, false, 0, true) == 0
                         && rt.load32(frame) == 27
                         && rt.load8(frame + 4) == 129
                         && rt.load32(frame + 5) == 22
                         && same(frame + 9, rt.global(helper_identity), 22)
                 )
         ) {
-        rt.store32(frame, spec.length + 26)
-        rt.store8(frame + 4, 1)
-        rt.store64(frame + 5, r.id)
+        // The loader leaves room for this header in front of the body.
+        let order = spec.body - 30
+        rt.store32(order, spec.length + 26)
+        rt.store8(order + 4, 1)
+        rt.store64(order + 5, r.id)
         if terminal {
-            rt.store8(frame + 13, 2)
-            rt.store64(frame + 14, (mask >> 8) & 65535)
-            rt.store64(frame + 22, mask >> 24)
+            rt.store8(order + 13, 2)
+            rt.store64(order + 14, (mask >> 8) & 65535)
+            rt.store64(order + 22, mask >> 24)
         } else {
-            rt.store8(frame + 13, mask & 1)
-            rt.store64(frame + 14, (mask >> 1) & 1)
-            rt.store64(frame + 22, mask >> 2)
+            rt.store8(order + 13, mask & 1)
+            rt.store64(order + 14, (mask >> 1) & 1)
+            rt.store64(order + 22, mask >> 2)
         }
         // A terminal arrives as one descriptor in the input slot.
         let piped = if terminal {
@@ -373,9 +398,8 @@ fn helper_start(ctx: u64, p: u64, plan: u64, mask: u64, reused: bool, delivery: 
         let offer = rt.stack_alloc(8, 8)
         rt.store32(offer, spec.cwd)
         rt.store32(offer + 4, rt.borrow(HelperDelivery, delivery).reader)
-        if helper_write(ctx, fd, frame, 30, offer)
-            && helper_write(ctx, fd, spec.body, spec.length, 0)
-            && helper_read(ctx, p, rights, false, 0, true) == 0
+        if helper_write(ctx, fd, order, 30 + spec.length, offer)
+            && helper_read(ctx, p, rights, 14, false, 0, true) == 0
             && rt.load64(frame + 5) == r.id {
             if rt.load32(frame) == 17 && rt.load8(frame + 4) == 132 && rt.load64(rights) == 0 {
                 answer = no_process(helper_error(rt.load64(frame + 13)))
@@ -743,7 +767,7 @@ fn helper_control(
         reading = true
     }
     while reading {
-        let rc = helper_read(ctx, p, 0, kind == 1u8, at, tag == 2)
+        let rc = helper_read(ctx, p, 0, 15, kind == 1u8, at, tag == 2)
         reading = false
         if rc == 5 {
             if tag == 1 && r.wait_error != 0 {
@@ -813,7 +837,7 @@ fn helper_release(ctx: u64, p: u64) -> u64 noalloc {
         rt.store8(order + 4, 4)
         let frame = p + rt.offset_of(ExecResource, frame)
         if helper_write(ctx, r.target - 1, order, 13, 0)
-            && helper_read(ctx, p, 0, false, 0, true) == 0
+            && helper_read(ctx, p, 0, 21, false, 0, true) == 0
             && rt.load32(frame) == 17
             && rt.load8(frame + 4) == 136
             && rt.load64(frame + 5) == r.id {
@@ -866,6 +890,7 @@ fn helper_pipe(
                 at,
                 false,
                 0,
+                true,
             )
         } else {
             helper_check(ctx, kind == 1u8, at, false, 0)
