@@ -1449,13 +1449,71 @@ type LanePick {
     dst: u8,
     first: u8,
     second: u8,
+    second_slot: Option[u64],
     wide: bool,
     greater: bool,
     dead: u64,
 }
 
+// The frame slot known to hold the exact current value of vector register `reg` immediately
+// before `before`, scanning back across silent and non-clobbering register ops.
+fn pack_source_slot(ops: List[machine.Op], before: u64, reg: u8) -> Option[u64] {
+    let mut k = before
+    let mut left = 16u64
+    while k > 0 && left > 0 {
+        k -= 1
+        left -= 1
+        if silent(ops[k]) {
+            continue
+        }
+        if let machine.MovePack(dst: machine.Reg(d), src: machine.Slot(s)) = ops[k] {
+            if d == reg {
+                return Some(s)
+            }
+            continue
+        }
+        if let machine.MovePack(dst: machine.Slot(s), src: machine.Reg(d)) = ops[k] {
+            if d == reg {
+                return Some(s)
+            }
+            return None
+        }
+        if let machine.MovePack(dst: machine.Reg(d), ..)
+            | machine.Move(dst: machine.Reg(d), ..)
+            | machine.Imm(dst: d, ..)
+            | machine.Load(dst: d)
+            | machine.LoadAt(dst: d, ..)
+            | machine.LoadPack(dst: d)
+            | machine.Address(dst: d, ..)
+            | machine.Arith(dst: d, ..)
+            | machine.ArithImm(dst: d, ..)
+            | machine.Pack(dst: d, ..) = ops[k] {
+            if d == reg {
+                return None
+            }
+            continue
+        }
+        return None
+    }
+    None
+}
+
 fn lane_pick(ops: List[machine.Op], j: u64) -> Option[LanePick] {
-    let machine.Pack(op: op, dst: mask, left: less, right: more, ..) = ops[j] else {
+    let mut leading: Option[(u8, u64)] = None
+    let cmp_at = if let machine.MovePack(dst: machine.Reg(r0), src: machine.Slot(s0)) = ops[j] {
+        if r0 < 16 || pack_slot(s0) == None {
+            return None
+        }
+        leading = Some((r0, s0))
+        let next = past_meta(ops, j + 1)
+        if next >= list.len(ops) {
+            return None
+        }
+        next
+    } else {
+        j
+    }
+    let machine.Pack(op: op, dst: mask, left: less, right: more, ..) = ops[cmp_at] else {
         return None
     }
     if op != machine.PackLtF32 && op != machine.PackLtF64
@@ -1464,6 +1522,35 @@ fn lane_pick(ops: List[machine.Op], j: u64) -> Option[LanePick] {
         || more < 16
         || less == more {
         return None
+    }
+    let mut wrote = reg_bit(mask)
+    let mut slot_less: Option[u64] = None
+    let mut slot_more: Option[u64] = None
+    if let Some((r0, s0)) = leading {
+        if r0 != less && r0 != more {
+            return None
+        }
+        wrote = wrote | reg_bit(r0)
+        slot_less = if r0 == less {
+            Some(s0)
+        } else {
+            pack_source_slot(ops, j, less)
+        }
+        slot_more = if r0 == more {
+            Some(s0)
+        } else {
+            pack_source_slot(ops, j, more)
+        }
+    } else {
+        slot_less = pack_source_slot(ops, j, less)
+        slot_more = pack_source_slot(ops, j, more)
+    }
+    if slot_less != None && slot_less == slot_more {
+        if leading != None {
+            return None
+        }
+        slot_less = None
+        slot_more = None
     }
     // What still lies in a register: the vectors compared, the mask, and the lanes of each
     // vector that it chose.
@@ -1480,10 +1567,41 @@ fn lane_pick(ops: List[machine.Op], j: u64) -> Option[LanePick] {
     let mut held = Some(mask)
     let mut yes: Option[(u8, bool)] = None
     let mut no: Option[(u8, bool)] = None
-    let mut wrote = reg_bit(mask)
-    let mut at = j
+    let mut at = cmp_at
     for _ in 0u64 .. 2 {
         at = past_meta(ops, at + 1)
+        while at < list.len(ops) {
+            let machine.MovePack(dst: machine.Reg(r), src: machine.Slot(s)) = ops[at] else {
+                break
+            }
+            if r < 16 {
+                return None
+            }
+            if let Some((chosen, _)) = yes && r == chosen {
+                return None
+            }
+            if let Some((other, _)) = no && r == other {
+                return None
+            }
+            if low == Some(r) {
+                low = None
+            }
+            if high == Some(r) {
+                high = None
+            }
+            if held == Some(r) {
+                held = None
+            }
+            if Some(s) == slot_less {
+                low = Some(r)
+            } else if Some(s) == slot_more {
+                high = Some(r)
+            } else {
+                return None
+            }
+            wrote = wrote | reg_bit(r)
+            at = past_meta(ops, at + 1)
+        }
         if at >= list.len(ops) {
             return None
         }
@@ -1549,11 +1667,32 @@ fn lane_pick(ops: List[machine.Op], j: u64) -> Option[LanePick] {
     } else {
         (less, more)
     }
+    let second_slot = if let Some((r0, s0)) = leading {
+        // Float min/max is not commutative for NaN and signed zeros; only the second
+        // operand may fold into the x86 memory operand.
+        if r0 != second {
+            return None
+        }
+        if d == second {
+            let tmp: u8 = if d != 16 && first != 16 {
+                16
+            } else if d != 17 && first != 17 {
+                17
+            } else {
+                31
+            }
+            wrote = wrote | reg_bit(tmp)
+        }
+        Some(s0)
+    } else {
+        None
+    }
     Some(LanePick(
         end: at + 1,
         dst: d - 16,
         first: first - 16,
         second: second - 16,
+        second_slot: second_slot,
         wide: op == machine.PackLtF64,
         greater: greater,
         dead: wrote & ~reg_bit(d),
@@ -1565,6 +1704,31 @@ fn emit_lane_pick(mut a: Asm, t: LanePick) -> Result[(), EncodeFault] {
         0x5F
     } else {
         0x5D
+    }
+    if let Some(slot) = t.second_slot {
+        let Some(x) = pack_slot(slot) else {
+            return Error(Shape(block: 0, op: 0))
+        }
+        if a.v3 {
+            let prefix: u8 = if t.wide {
+                1
+            } else {
+                0
+            }
+            return ymm_memory(mut a, 1, opcode, t.dst, ((~t.first & 15) << 3) | prefix, x)
+        }
+        let tmp: u8 = if t.dst != t.second {
+            t.second
+        } else if t.dst != 0 && t.first != 0 {
+            0
+        } else if t.dst != 1 && t.first != 1 {
+            1
+        } else {
+            15
+        }
+        xmm_copy(mut a, t.dst, t.first)?
+        xmm_frame_op(mut a, At(block: 0, op: 0), 0x10, tmp, slot)?
+        return vector_pair(mut a, t.wide, opcode, t.dst, tmp, None)
     }
     if a.v3 {
         let prefix: u8 = if t.wide {

@@ -1,0 +1,93 @@
+@test
+fn x86_wave14_spilled_min_and_max_fold_across_reloads_and_keep_ieee_order() {
+    for (
+        ty,
+        bits_ty,
+        lanes,
+        zero,
+        expr,
+        op,
+        fold_mem,
+    ) in [
+        ("f32", "u32", 4u64, "0u32", "simd.select(simd.lt(v, a), v, a)", 0x5Du8, true),
+        ("f32", "u32", 4u64, "0u32", "simd.select(simd.lt(a, v), v, a)", 0x5Fu8, true),
+        ("f32", "u32", 4u64, "0u32", "simd.select(simd.lt(a, v), a, v)", 0x5Du8, false),
+        ("f64", "u64", 2u64, "0u64", "simd.select(simd.lt(v, a), v, a)", 0x5Du8, true),
+        ("f64", "u64", 2u64, "0u64", "simd.select(simd.lt(a, v), v, a)", 0x5Fu8, true),
+        ("f64", "u64", 2u64, "0u64", "simd.select(simd.lt(a, v), a, v)", 0x5Du8, false),
+    ] {
+        let src = "fn f(mut xs: List[\(ty)], n: u64) -> Simd[\(bits_ty), \(lanes)] {\n    let a: Simd[\(ty), \(lanes)] = list.lanes(xs, 12)\n    let mut acc: Simd[\(bits_ty), \(lanes)] = simd.splat(\(zero))\n    for i in 0u64 .. n {\n        let v: Simd[\(ty), \(lanes)] = list.lanes(xs, (i & 63) * \(lanes))\n        acc = simd.wrapping_add(acc, simd.to_bits(\(expr)))\n        if i & 1023 == 1023 {\n            perturb(mut xs, i)\n        }\n    }\n    acc\n}\nfn perturb(mut xs: List[\(ty)], i: u64) {\n    if i > 255 {\n        perturb(mut xs, i / 256)\n    } else {\n        xs[0] = float.from_int(i)\n    }\n}\n"
+        let b = compiled_packed_body(src)
+        let (take p, _, take live) = result.unwrap(direct.native_selection(b))
+        assert(direct_check.native_plan(b, p) == Ok(()))
+        let closed = result.unwrap(x86_64.encode_closed(b, live, clone(p), 0))
+        assert(list.is_empty(ymm_opcodes(closed)))
+        let sse_op: u64 = 0x0F00 + int.widen(op)
+        assert(has_opcode(closed, sse_op), "\(ty) \(expr) closed")
+        assert(!has_opcode(closed, 0x0FC2), "\(ty) \(expr) closed cmpps")
+        let v3 = result.unwrap(x86_64.encode_target(b, live, clone(p), 0, true))
+        assert(wave13_vex(v3, 1, 0xC2, false, false) == 0, "\(ty) \(expr) v3 vcmp")
+        assert(wave13_vex(v3, 1, op, false, fold_mem) != 0, "\(ty) \(expr) v3 mem=\(fold_mem)")
+        if !fold_mem {
+            assert(wave13_vex(v3, 1, op, false, true) == 0, "\(ty) \(expr) must not commute mem")
+        }
+    }
+    // Live-after-select negative check: when the spilled bound is also read after the
+    // select, the fold must keep it valid and never leave a stale register or blend.
+    let src_live =
+        #|fn f(mut xs: List[f32], n: u64) -> Simd[u32, 4] {
+        #|    let a: Simd[f32, 4] = list.lanes(xs, 12)
+        #|    let mut acc: Simd[u32, 4] = simd.splat(0u32)
+        #|    for i in 0u64 .. n {
+        #|        let v: Simd[f32, 4] = list.lanes(xs, (i & 63) * 4)
+        #|        let m = simd.select(simd.lt(v, a), v, a)
+        #|        acc = simd.wrapping_add(acc, simd.to_bits(m) ^ simd.to_bits(a))
+        #|        if i & 1023 == 1023 {
+        #|            perturb(mut xs, i)
+        #|        }
+        #|    }
+        #|    acc
+        #|}
+        #|fn perturb(mut xs: List[f32], i: u64) {
+        #|    if i > 255 {
+        #|        perturb(mut xs, i / 256)
+        #|    } else {
+        #|        xs[0] = float.from_int(i)
+        #|    }
+        #|}
+        #|
+    let b_live = compiled_packed_body(src_live)
+    let (take p_live, _, take live_live) = result.unwrap(direct.native_selection(b_live))
+    assert(direct_check.native_plan(b_live, p_live) == Ok(()))
+    let v3_live = result.unwrap(x86_64.encode_target(b_live, live_live, clone(p_live), 0, true))
+    assert(wave13_vex(v3_live, 1, 0xC2, false, false) == 0)
+    assert(wave13_vex(v3_live, 1, 0xDF, false, false) == 0)
+    assert(
+        wave13_vex(v3_live, 1, 0x5D, false, true) + wave13_vex(v3_live, 1, 0x5D, false, false) != 0,
+    )
+    // Exact IEEE-754 bit-for-bit oracle for -0.0/+0.0 and NaN in both operand orders.
+    let qnan32 = float.from_bits32(0x7FC01234)
+    let a32: Simd[f32, 4] = simd.from([-0.0f32, 0.0f32, qnan32, 1.0f32])
+    let b32: Simd[f32, 4] = simd.from([0.0f32, -0.0f32, 2.0f32, qnan32])
+    let mut out32: Inline[f32, 4] = [0.0f32; 4]
+    inline.set_lanes(mut out32, 0, simd.select(simd.lt(a32, b32), a32, b32))
+    let want_min32: Inline[u32, 4] = [0x00000000, 0x80000000, 0x40000000, 0x7FC00000]
+    for i in 0u64 .. 4 {
+        assert(float.to_bits32(out32[i]) == want_min32[i], "min32 \(i)")
+    }
+    inline.set_lanes(mut out32, 0, simd.select(simd.lt(b32, a32), a32, b32))
+    let want_max32: Inline[u32, 4] = [0x00000000, 0x80000000, 0x40000000, 0x7FC00000]
+    for i in 0u64 .. 4 {
+        assert(float.to_bits32(out32[i]) == want_max32[i], "max32 \(i)")
+    }
+    let qnan64 = float.from_bits64(0x7FF8000000001234)
+    let a64: Simd[f64, 2] = simd.from([-0.0, qnan64])
+    let b64: Simd[f64, 2] = simd.from([0.0, 2.0])
+    let mut out64: Inline[f64, 2] = [0.0; 2]
+    inline.set_lanes(mut out64, 0, simd.select(simd.lt(a64, b64), a64, b64))
+    assert(float.to_bits64(out64[0]) == 0x0000000000000000)
+    assert(float.to_bits64(out64[1]) == 0x4000000000000000)
+    inline.set_lanes(mut out64, 0, simd.select(simd.lt(b64, a64), a64, b64))
+    assert(float.to_bits64(out64[0]) == 0x0000000000000000)
+    assert(float.to_bits64(out64[1]) == 0x4000000000000000)
+}
