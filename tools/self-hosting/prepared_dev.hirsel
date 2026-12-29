@@ -833,6 +833,7 @@ fn compile_step(
         foreground: app.entry != None,
         packages: dev_launch_core.dev_package_source(parsed),
         again: [],
+        backoff: dev_backoff_default(),
     )
     let Some(entry) = view app.entry else {
         return false
@@ -907,6 +908,7 @@ type Session {
     packages: compiler_flags_core.PackageSource,
     // The words that name this session's App and options, for `apart`.
     again: List[String],
+    backoff: DevBackoffPolicy,
 }
 
 /// What `hirsel dev stop` writes to `DEV_STOP` for the session of this process. A request that an
@@ -920,9 +922,6 @@ fn stop_asked(session: Session) -> bool waits {
     result.is_ok(std.file.read_string_bounded(session.root, mut text, DEV_STOP, 64))
         && text == stop_request(option.unwrap_or(process("self"), (0, 0)))
 }
-
-// A session ends with its program's status, without one when its host stops, or on a failure.
-type Step = Continue() | Ended(Result[Option[Termination], String])
 
 fn dev_event(
     session: Session,
@@ -1256,38 +1255,77 @@ fn held_decision(answer: Bytes) -> Option[String] {
 }
 
 /// Publishes `members` over whatever the host runs, which an earlier session or `hirsel deploy`
-/// put there.
+/// put there. Never replays an uncertain write: once the mutating publish RPC is sent, an
+/// ambiguous transport/host failure leaves `write_state = WriteUncertain` and returns without retry.
 fn publish(
     d: Dir,
     session: Session,
     app: String,
     members: List[release_input.Member],
-) -> Result[List[release_input.Outcome], String] waits {
+    host_child: List[Proc],
+    mut write_state: DevWriteState,
+) -> Result[List[release_input.Outcome], (DevFailureKind, String)] waits {
     let mut last = ""
     for _ in 0u64 .. PUBLISH_TRIES {
-        let release = release_input.encode(app, [], members, [], None)?
-        release_input.check_size(list.len(release))?
-        let (status, out, err) = publish_release(session, "-", "approve", release)?
+        let release = release_input.encode(app, [], members, [], None)
+            ?=> |why| (DevInvalidConfig, take why)
+        release_input.check_size(list.len(release)) ?=> |why| (DevInvalidConfig, take why)
+        let (status, out, err) = match publish_release(session, "-", "approve", release) {
+            Ok(take reply) => take reply,
+            Error(why) => {
+                let kind = if stop_asked(session) {
+                    DevCleanStop
+                } else {
+                    DevTransientOutage
+                }
+                return Error((kind, take why))
+            },
+        }
         if status != 0 {
             last = helper_reason(status, err)
-            if status != 75 {
-                return Error(take last)
+            let alive = !list.is_empty(host_child) && !prepared_run.ended_within(host_child, 0)
+            let kind = classify_publish_status(status, alive)
+            if kind != DevTransientOutage {
+                return Error((kind, take last))
+            }
+            if !alive || stop_asked(session) {
+                let final_kind = if stop_asked(session) {
+                    DevCleanStop
+                } else {
+                    DevTransientOutage
+                }
+                return Error((final_kind, take last))
             }
             prepared_run.pause_ms(100)
             continue
         }
         let Some(text) = string.view_utf8(out) else {
-            return Error("unreadable release digest")
+            return Error((DevInvalidConfig, "unreadable release digest"))
         }
         let digest: String = clone(string.trim(text))
-        record_addresses(d, session)?
+        record_addresses(d, session) ?=> |why| (DevTransientOutage, take why)
         let mut mode = "dev"
         let mut named: List[String] = []
         let mut code = 0u8
         let mut answer: Bytes = []
         let mut why: Bytes = []
         loop {
-            let (status, take said, take problem) = publish_release(session, digest, mode, release)?
+            write_state = WriteUncertain
+            let (
+                status,
+                take said,
+                take problem,
+            ) = match publish_release(session, digest, mode, release) {
+                Ok(take reply) => take reply,
+                Error(reason) => {
+                    let kind = if stop_asked(session) {
+                        DevCleanStop
+                    } else {
+                        DevTransientOutage
+                    }
+                    return Error((kind, take reason))
+                },
+            }
             code = status
             answer = take said
             why = take problem
@@ -1301,23 +1339,25 @@ fn publish(
             list.push(mut named, clone(decision))
             mode = take decision
         }
-        if code == 75 && list.is_empty(answer) {
-            last = helper_reason(code, why)
-            prepared_run.pause_ms(100)
-            continue
+        let alive = !list.is_empty(host_child) && !prepared_run.ended_within(host_child, 0)
+        if list.is_empty(answer) && classify_publish_status(code, alive) == DevTransientOutage {
+            // The mutating publish RPC returned no outcome: keep `write_state = WriteUncertain`
+            // and never replay the write.
+            return Error((DevTransientOutage, helper_reason(code, why)))
         }
         let Some(text) = string.view_utf8(answer) else {
-            return Error("unreadable release outcome")
+            return Error((DevTransientOutage, "unreadable release outcome"))
         }
         let Some(take rows) = release_input.outcomes(text) else {
-            return Error("unreadable release outcome")
+            return Error((DevTransientOutage, "unreadable release outcome"))
         }
+        write_state = WriteIdle
         if code != 0 && list.is_empty(rows) {
-            return Error(helper_reason(code, why))
+            return Error((classify_publish_status(code, alive), helper_reason(code, why)))
         }
         return Ok(take rows)
     }
-    Error(take last)
+    Error((DevTransientOutage, take last))
 }
 
 /// Publishes `app`, and once more when it serves an interface that its web SDK does not describe
@@ -1326,15 +1366,24 @@ fn publish_app(
     d: Dir,
     session: Session,
     mut app: app_cli.DevApp,
+    host_child: List[Proc],
     mut seen: Map[String, Bytes],
     mut stale: bool,
-) -> Result[List[release_input.Outcome], String] waits {
-    let members = session_members(d, session, app, mut seen, mut stale)?
-    let rows = publish(d, session, app.secrets.key, members)?
-    if !all_installed(app.places, rows) || !follow_sdks(d, session, mut app)? {
+    mut write_state: DevWriteState,
+) -> Result[List[release_input.Outcome], (DevFailureKind, String)] waits {
+    let members = session_members(d, session, app, mut seen, mut stale)
+        ?=> |why| (DevInvalidConfig, take why)
+    let rows = publish(d, session, app.secrets.key, members, host_child, mut write_state)?
+    if !all_installed(app.places, rows) {
         return Ok(take rows)
     }
-    publish(d, session, app.secrets.key, session_members(d, session, app, mut seen, mut stale)?)
+    let sdk_changed = follow_sdks(d, session, mut app) ?=> |why| (DevTransientOutage, take why)
+    if !sdk_changed {
+        return Ok(take rows)
+    }
+    let next_members = session_members(d, session, app, mut seen, mut stale)
+        ?=> |why| (DevInvalidConfig, take why)
+    publish(d, session, app.secrets.key, next_members, host_child, mut write_state)
 }
 
 fn dev_unreached_reason(rows: List[release_input.Outcome]) -> String {
@@ -1396,23 +1445,26 @@ fn wait_member(
 }
 
 /// Reports each Place, and announces the address of one that serves for the first time. The answer
-/// is why the first Place that does not run the release was left out. The host's rows end at the
-/// first Place that did not take the release, so a Place without a row was never reached.
+/// is why the first Place that does not run the release was left out, paired with its failure kind.
+/// The host's rows end at the first Place that did not take the release, so a Place without a row
+/// was never reached.
 fn report(
     session: Session,
     app: app_cli.DevApp,
     rows: List[release_input.Outcome],
+    host_alive: bool,
     mut announced: List[String],
-) -> Result[Option[String], Exit] waits {
-    let mut refused: Option[String] = None
+) -> Result[Option[(DevFailureKind, String)], Exit] waits {
+    let mut refused: Option[(DevFailureKind, String)] = None
     let unreached = dev_unreached_reason(rows)
     let started = host.mono_ns(session.clock)
     for place in app.places {
         match wait_member(session, place.key, rows, unreached, started) {
-            DevPending => return Ok(Some("hirsel dev was asked to stop")),
+            DevPending => return Ok(Some((DevCleanStop, "hirsel dev was asked to stop"))),
             DevFailed(outcome, message: why) => {
+                let kind = classify_place_failure(outcome, host_alive)
                 if option.is_none(refused) {
-                    refused = Some("\(place.key): \(why)")
+                    refused = Some((kind, "\(place.key): \(why)"))
                 }
                 let shown = std.json.quote(why)
                 dev_event(
@@ -1453,21 +1505,185 @@ fn announce(session: Session, key: String) -> Result[(), Exit] waits {
     Ok(())
 }
 
-fn child_step(mut child: List[Proc]) -> Step waits {
-    match exec.wait(mut child[0], Never) {
-        Ok(Exited(0)) => Ended(Ok(None)),
-        Ok(Exited(code)) => Ended(Error("the development host exited with status \(code)")),
-        Ok(Signalled(signal)) => Ended(Error("the development host stopped on signal \(signal)")),
-        Error(_) => Ended(Error("cannot wait for the development host")),
+type ReadyOutcome = ReadyOk | ReadyStopped | ReadyInvalidConfig(String) | ReadyTransient(String)
+
+type ProbeOutcome =
+    ProbeAllServing
+    | ProbeStopped
+    | ProbeTransient(String)
+    | ProbeNotServing(String)
+
+type TickStep =
+    TickContinue
+    | TickEnded(Result[Option[Termination], String])
+    | TickHostExited(DevFailureKind, String)
+
+fn child_exit_info(mut child: List[Proc]) -> (DevFailureKind, String) waits {
+    let end = exec.wait(mut child[0], Never)
+    list.clear(mut child)
+    match end {
+        Ok(Exited(code)) => (
+            classify_host_exit(Some(code), false),
+            if code == 0u8 {
+                ""
+            } else {
+                "the development host exited with status \(code)"
+            },
+        ),
+        Ok(
+            Signalled(signal),
+        ) => (classify_host_exit(None, true), "the development host stopped on signal \(signal)"),
+        Error(_) => (DevTransientOutage, "cannot wait for the development host"),
     }
 }
 
-fn step(mut child: List[Proc], ms: i64) -> Step waits {
-    if prepared_run.ended_within(child, ms) {
-        child_step(mut child)
-    } else {
-        Continue()
+fn verify_host_identity(
+    session: Session,
+    mut store_id: DevStoreIdentity,
+) -> Result[(), String] waits {
+    let Ok((dev, ino)) = prepared_run.dir_identity(session.root, ".") else {
+        return Error("cannot verify dev Store directory")
     }
+    let catalog = live_catalog(session.launcher, session.state)
+    dev_verify_store_identity(mut store_id, dev, ino, catalog)
+}
+
+fn wait_ready_outcome(session: Session, mut child: List[Proc]) -> ReadyOutcome waits {
+    for _ in 0u64 .. READY_POLLS {
+        if prepared_run.ended_within(child, POLL_MS) {
+            let (kind, take why) = child_exit_info(mut child)
+            return match kind {
+                DevCleanStop => ReadyStopped,
+                DevInvalidConfig => ReadyInvalidConfig(take why),
+                DevTransientOutage => ReadyTransient(take why),
+            }
+        }
+        if host_answers(session, child, HOST_END_MS) {
+            return ReadyOk
+        }
+        if stop_asked(session) {
+            stop(mut child)
+            return ReadyStopped
+        }
+    }
+    stop(mut child)
+    ReadyTransient("the development host did not become ready")
+}
+
+/// Reopens `host-run` on the original state directory, recovers Stores, re-verifies the Store
+/// directory `(dev, ino)` and 16-byte Catalog Store identity, and never keeps an unverified host.
+fn reopen_dev_host(
+    d: Dir,
+    session: Session,
+    app: app_cli.DevApp,
+    settings: String,
+    mut child: List[Proc],
+    mut store_id: DevStoreIdentity,
+) -> ReadyOutcome waits {
+    if stop_asked(session) {
+        return ReadyStopped
+    }
+    let Ok((dev, ino)) = prepared_run.dir_identity(session.root, ".") else {
+        return ReadyTransient("cannot verify dev Store directory")
+    }
+    if dev != store_id.state_dev || ino != store_id.state_ino {
+        return ReadyTransient("dev Store directory identity changed; refusing to serve")
+    }
+    let Some(own) = process("self") else {
+        return ReadyTransient("cannot identify the dev session")
+    }
+    let taken = match secret_runner.app_session(
+        d,
+        app.secrets,
+        session.store,
+        false,
+        scoped fn(base: Dir, path: String) -> bool waits {
+            let Some(edit) = live_edit(base, path) else {
+                return true
+            }
+            edit.session != own
+        },
+    ) {
+        Ok(Some(take found)) => take found,
+        Ok(None) => return ReadyTransient("the session no longer holds the selected state"),
+        Error(why) => return ReadyTransient(take why),
+    }
+    let (_, take rights, take lock) = take taken
+    let mut sealed = take rights
+    if let Error(why) = dev_launch_core.recover_dev_stores(session.root) {
+        secret_crypto.zero_bytes(mut sealed)
+        let _ = host.close(take lock)
+        return ReadyTransient(take why)
+    }
+    let _ = host.close(take lock)
+    let started = start_dev_host(
+        session.launcher,
+        session.state,
+        settings,
+        session.ports[list.len(session.ports) - 1],
+        app.places,
+        session.addresses,
+        sealed,
+    )
+    secret_crypto.zero_bytes(mut sealed)
+    match take started {
+        Ok(take host_proc) => list.push(mut child, take host_proc),
+        Error(why) => return ReadyTransient(take why),
+    }
+    match wait_ready_outcome(session, mut child) {
+        ReadyOk => match verify_host_identity(session, mut store_id) {
+            Ok(()) => ReadyOk,
+            Error(why) => {
+                stop(mut child)
+                ReadyTransient(take why)
+            },
+        },
+        ReadyStopped => ReadyStopped,
+        ReadyInvalidConfig(take why) => ReadyInvalidConfig(take why),
+        ReadyTransient(take why) => ReadyTransient(take why),
+    }
+}
+
+/// Probes every Place's live health once without sending any write or install RPC.
+fn probe_serving_places(
+    session: Session,
+    app: app_cli.DevApp,
+    mut announced: List[String],
+) -> Result[ProbeOutcome, Exit] waits {
+    if stop_asked(session) {
+        return Ok(ProbeStopped)
+    }
+    let catalog = live_catalog(session.launcher, session.state)
+    if option.is_none(catalog) {
+        return Ok(ProbeTransient("the development host did not answer catalog status"))
+    }
+    for place in app.places {
+        if stop_asked(session) {
+            return Ok(ProbeStopped)
+        }
+        let answer = member_health(session.launcher, session.state, place.key, catalog)
+        if release_input.dev_health_ready(answer.health) {
+            continue
+        }
+        if answer.health == "Unknown"
+            || answer.health == "Starting"
+            || answer.health == "Pending"
+            || answer.health == "Recovering" {
+            return Ok(ProbeTransient(
+                "\(place.key): the selected run is not serving: \(answer.health)",
+            ))
+        }
+        return Ok(ProbeNotServing(
+            "\(place.key): the selected run is not serving: \(answer.health)",
+        ))
+    }
+    for place in app.places {
+        if !list.contains(announced, place.key) {
+            announce(session, place.key)?
+            list.push(mut announced, clone(place.key))
+        }
+    }
+    Ok(ProbeAllServing)
 }
 
 /// Waits until the host answers, for at most `ms`. The answer is false once the host has ended:
@@ -1507,61 +1723,46 @@ fn host_answers(session: Session, host_child: List[Proc], ms: i64) -> bool waits
     false
 }
 
-fn wait_ready(session: Session, mut child: List[Proc]) -> Step waits {
-    for _ in 0u64 .. READY_POLLS {
-        if let Ended(take code) = step(mut child, POLL_MS) {
-            return Ended(take code)
-        }
-        if host_answers(session, child, HOST_END_MS) {
-            return Continue()
-        }
-        if stop_asked(session) {
-            stop(mut child)
-            return Ended(Ok(None))
-        }
-    }
-    stop(mut child)
-    Ended(Error("the development host did not become ready"))
-}
-
-// One turn of the session loop. The host may stop while the program runs on.
+// One turn of the session loop. Unexpected host exits return `TickHostExited` so the
+// supervisor can apply capped exponential backoff rather than dropping the session.
 fn tick(
     session: Session,
     mut child: List[Proc],
     mut program: List[Proc],
     ms: i64,
-) -> Result[Step, Exit] waits {
+) -> Result[TickStep, Exit] waits {
     if stop_asked(session) {
         stop(mut program)
         stop(mut child)
-        return Ok(Ended(Ok(None)))
+        return Ok(TickEnded(Ok(None)))
     }
     if list.is_empty(program) {
         if list.is_empty(child) {
             prepared_run.pause_ms(ms)
-            return Ok(Continue())
+            return Ok(TickContinue)
         }
-        return Ok(step(mut child, ms))
+        if prepared_run.ended_within(child, ms) {
+            let (kind, take why) = child_exit_info(mut child)
+            if kind == DevCleanStop {
+                return Ok(TickEnded(Ok(None)))
+            }
+            return Ok(TickHostExited(kind, take why))
+        }
+        return Ok(TickContinue)
     }
     if prepared_run.ended_within(program, ms) {
-        return Ok(
+        return Ok(TickEnded(
             match exec.wait(mut program[0], Never) {
-                Ok(end) => Ended(Ok(Some(end))),
-                Error(_) => Ended(Error("cannot wait for the program")),
+                Ok(end) => Ok(Some(end)),
+                Error(_) => Error("cannot wait for the program"),
             },
-        )
+        ))
     }
-    if !list.is_empty(child) {
-        if let Ended(take over) = step(mut child, 0) {
-            let why = match over {
-                Error(why) => clone(why),
-                Ok(_) => "the development host stopped",
-            }
-            list.clear(mut child)
-            dev_problem(session, "\(why); the program keeps running")?
-        }
+    if !list.is_empty(child) && prepared_run.ended_within(child, 0) {
+        let (kind, take why) = child_exit_info(mut child)
+        return Ok(TickHostExited(kind, take why))
     }
-    Ok(Continue())
+    Ok(TickContinue)
 }
 
 fn stop(mut child: List[Proc]) waits {
@@ -2213,6 +2414,10 @@ fn serve_app(
     if let Some(why) = refusal(parsed, first) {
         return Ok(dev_launch_core.dev_blocked(parsed.json, why))
     }
+    let backoff_policy = match dev_backoff_policy_from_settings(parsed.host_settings) {
+        Ok(policy) => policy,
+        Error(why) => return Ok(dev_launch_core.dev_invalid(parsed.json, why)),
+    }
     let json = parsed.json
     let blocked = fn(why: String) -> render.Output {
         dev_launch_core.dev_blocked(json, why)
@@ -2383,6 +2588,7 @@ fn serve_app(
         foreground: app.entry != None,
         packages: dev_launch_core.dev_package_source(parsed),
         again: step_words(ask),
+        backoff: backoff_policy,
     )
     if option.is_some(session.store) {
         if let Error(why) = remember_source(d, session, app) {
@@ -2390,11 +2596,24 @@ fn serve_app(
             return Ok(blocked(why))
         }
     }
+    let (state_dev, state_ino) = if serves {
+        match prepared_run.dir_identity(dir, ".") {
+            Ok(id) => id,
+            Error(_) => {
+                secret_crypto.zero_bytes(mut sealed)
+                return Ok(blocked("cannot verify the dev session directory identity"))
+            },
+        }
+    } else {
+        (0u64, 0u64)
+    }
+    let mut store_id = dev_store_identity_new(state_dev, state_ino)
+    let mut host_backoff = dev_backoff_new()
     // From here on `hirsel dev stop` and a second `hirsel dev` find this session.
     record_edit(d, session, app, watched(app), None, DevBuilding, "")?
     let _ = host.close(take lock)
     let mut child: List[Proc] = list.with_capacity(1)
-    let mut ready = Continue()
+    let mut startup_end: Option[Result[Option[Termination], String]] = None
     if serves {
         let settings = clone(parsed.host_settings)
         let started = start_dev_host(
@@ -2408,31 +2627,76 @@ fn serve_app(
         )
         secret_crypto.zero_bytes(mut sealed)
         match take started {
-            Ok(take host) => {
-                list.push(mut child, take host)
-                ready = wait_ready(session, mut child)
+            Ok(take host_proc) => {
+                list.push(mut child, take host_proc)
+                match wait_ready_outcome(session, mut child) {
+                    ReadyOk => match verify_host_identity(session, mut store_id) {
+                        Ok(()) => {
+                            dev_backoff_mark_serving(mut host_backoff, host.mono_ns(session.clock))
+                        },
+                        Error(why) => {
+                            stop(mut child)
+                            let delay = dev_backoff_record_failure(
+                                session.backoff,
+                                mut host_backoff,
+                                host.mono_ns(session.clock),
+                            )
+                            dev_problem(
+                                session, "\(why); retrying \(dev_backoff_delay_text(delay))",
+                            )?
+                        },
+                    },
+                    ReadyStopped => {
+                        startup_end = Some(Ok(None))
+                    },
+                    ReadyInvalidConfig(take why) => {
+                        startup_end = Some(Error(take why))
+                    },
+                    ReadyTransient(take why) => {
+                        let delay = dev_backoff_record_failure(
+                            session.backoff,
+                            mut host_backoff,
+                            host.mono_ns(session.clock),
+                        )
+                        dev_problem(session, "\(why); retrying \(dev_backoff_delay_text(delay))")?
+                    },
+                }
             },
             Error(why) => {
-                remove_addresses(d, session, keys)
-                return Ok(blocked(why))
+                let delay = dev_backoff_record_failure(
+                    session.backoff,
+                    mut host_backoff,
+                    host.mono_ns(session.clock),
+                )
+                dev_problem(session, "\(why); retrying \(dev_backoff_delay_text(delay))")?
             },
         }
     } else {
         secret_crypto.zero_bytes(mut sealed)
     }
-    let ended = match take ready {
-        Ended(take code) => {
+    let ended = match take startup_end {
+        Some(take code) => {
             remove_addresses(d, session, keys)
             take code
         },
-        Continue => match write_addresses(session, keys, list.len(app.places)) {
+        None => match write_addresses(session, keys, list.len(app.places)) {
             Error(why) => {
                 stop(mut child)
                 remove_addresses(d, session, keys)
                 Error(why)
             },
             Ok(_) => {
-                let answer = follow(d, t, session, ask, parsed, take app, mut child)
+                let answer = follow(
+                    d,
+                    t,
+                    session,
+                    ask,
+                    parsed,
+                    take app,
+                    mut child,
+                    mut store_id,
+                    mut host_backoff,
+                )
                 if let Error(_) | Ok(Ok(Some(_))) = view answer {
                     stop(mut child)
                 }
@@ -2536,8 +2800,8 @@ fn paused_checkpoint(
     )
     secret_crypto.zero_bytes(mut sealed)
     list.push(mut child, (take started)?)
-    if let Ended(_) = wait_ready(session, mut child) {
-        list.clear(mut child)
+    let ReadyOk = wait_ready_outcome(session, mut child) else {
+        stop(mut child)
         return Error("the dev host did not reopen")
     }
     let start = host.mono_ns(session.clock)
@@ -2602,13 +2866,48 @@ fn service_checkpoint(
     Ok(())
 }
 
-// The supervisor retains the program image across crashes and the socket across
-// both crashes and edits. The host still owns every Place and the session lock.
+// The supervisor retains the program image across crashes and rebinds its socket when
+// reopening after backoff. While waiting in backoff or on invalid configuration, the listener
+// is closed so incoming connections are rejected promptly instead of hanging in the backlog.
 resource type Hosted {
     listener: u64,
+    needs_listener: bool,
     child: List[Proc],
     current: Option[prepared_run.Prepared],
     source: Option[app_cli.DevEntry],
+    backoff: DevBackoffState,
+    invalid_config: bool,
+}
+
+type HostedCheck =
+    HostedRunning
+    | HostedRecovered
+    | HostedOutage(String)
+    | HostedInvalidConfig(String)
+
+fn close_hosted_listener(d: Dir, mut program: Hosted) waits {
+    if program.listener != 0u64 {
+        prepared_run.close_dev_listener(d, program.listener)
+        program.listener = 0u64
+    }
+}
+
+fn ensure_hosted_listener(
+    d: Dir,
+    session: Session,
+    key: String,
+    mut program: Hosted,
+) -> Result[(), String] waits {
+    if !program.needs_listener || program.listener != 0u64 {
+        return Ok(())
+    }
+    let socket = dev_socket(place_address(session, key))?
+    let listener = prepared_run.dev_listener(d, socket)
+    if listener == 0u64 {
+        return Error("cannot bind the listener of \(key)")
+    }
+    program.listener = listener
+    Ok(())
 }
 
 fn bind_programs(
@@ -2626,7 +2925,15 @@ fn bind_programs(
                 return Error("cannot bind the listener of \(entry.key)")
             }
         }
-        let made = Hosted(listener, child: list.with_capacity(1), current: None, source: None)
+        let made = Hosted(
+            listener,
+            needs_listener: entry.listener,
+            child: list.with_capacity(1),
+            current: None,
+            source: None,
+            backoff: dev_backoff_new(),
+            invalid_config: false,
+        )
         let Ok(take held) = take made else {
             prepared_run.close_dev_listener(d, listener)
             return Error("cannot supervise \(entry.key)")
@@ -2640,7 +2947,7 @@ fn stop_programs(d: Dir, mut programs: List[Hosted]) waits {
     for i in 0u64 .. list.len(programs) {
         stop(mut programs[i].child)
         let _ = replace(mut programs[i].current, None)
-        prepared_run.close_dev_listener(d, programs[i].listener)
+        close_hosted_listener(d, mut programs[i])
     }
 }
 
@@ -2653,77 +2960,178 @@ fn update_program(
     mut program: Hosted,
     mut seen: Map[String, Bytes],
     mut stale: bool,
-) -> Result[bool, String] waits {
-    if let Some(prior) = view program.source && prior == entry && !list.is_empty(program.child) {
-        return Ok(false)
+) -> Result[bool, (DevFailureKind, String)] waits {
+    if let Some(prior) = view program.source && prior == entry {
+        if !list.is_empty(program.child) || !program.invalid_config {
+            return Ok(false)
+        }
     }
+    program.invalid_config = false
+    dev_backoff_clear_for_edit(mut program.backoff)
     for file in entry.files {
         let path = app_cli.app_join_rel(app.secrets.workspace, file.path)
-        let body = app_cli.dev_file(d, path)?
+        let body = app_cli.dev_file(d, path) ?=> |why| (DevInvalidConfig, take why)
         if app_cli.dev_stale(file, body) {
             stale = true
             map.insert(mut seen, clone(path), [])
-            return Error("\(path) changed while dev read it")
+            return Error((DevInvalidConfig, "\(path) changed while dev read it"))
         }
         map.insert(mut seen, take path, take body)
     }
-    let p = build_entry(d, t, session, app, entry)?
+    let p = match build_entry(d, t, session, app, entry) {
+        Ok(take built) => take built,
+        Error(why) => {
+            program.invalid_config = true
+            stop(mut program.child)
+            close_hosted_listener(d, mut program)
+            let _ = write_address(session, entry.key, Some("NotStarted"))
+            return Error((DevInvalidConfig, take why))
+        },
+    }
     stop(mut program.child)
+    if let Error(why) = ensure_hosted_listener(d, session, entry.key, mut program) {
+        let _ = write_address(session, entry.key, Some("NotStarted"))
+        let _ = replace(mut program.current, Some(take p))
+        program.source = Some(clone(entry))
+        let _ = dev_backoff_record_failure(
+            session.backoff,
+            mut program.backoff,
+            host.mono_ns(session.clock),
+        )
+        return Error((DevTransientOutage, take why))
+    }
     let proc = match start_entry(entry.key, p, None, Some(program.listener)) {
         Ok(take proc) => take proc,
         Error(why) => {
-            write_address(session, entry.key, Some("NotStarted"))?
-            return Error(clone(why))
+            let _ = write_address(session, entry.key, Some("NotStarted"))
+            let _ = replace(mut program.current, Some(take p))
+            program.source = Some(clone(entry))
+            let delay = dev_backoff_record_failure(
+                session.backoff,
+                mut program.backoff,
+                host.mono_ns(session.clock),
+            )
+            if delay > 0u64 {
+                close_hosted_listener(d, mut program)
+            }
+            return Error((DevTransientOutage, clone(why)))
         },
     }
     list.push(mut program.child, take proc)
     let _ = replace(mut program.current, Some(take p))
     program.source = Some(clone(entry))
-    write_address(session, entry.key, Some("Serving"))?
+    dev_backoff_mark_serving(mut program.backoff, host.mono_ns(session.clock))
+    write_address(session, entry.key, Some("Serving")) ?=> |why| (DevTransientOutage, take why)
     Ok(true)
 }
 
-// A startup refusal waits for another edit. Other exits restart the retained image.
+// A startup refusal (exit 103) waits for correction without retrying. Other exits and reopen
+// failures retry indefinitely using capped exponential backoff (including under `--no-reload`),
+// closing the listener during delayed waits so connections are rejected promptly.
 fn check_program(
+    d: Dir,
     session: Session,
     key: String,
     mut program: Hosted,
-) -> Result[Option[String], Exit] waits {
-    if list.is_empty(program.child) || !prepared_run.ended_within(program.child, 0) {
-        return Ok(None)
+) -> Result[HostedCheck, Exit] waits {
+    let now_ns = host.mono_ns(session.clock)
+    if !list.is_empty(program.child) {
+        if !prepared_run.ended_within(program.child, 0) {
+            let _ = dev_backoff_observe_healthy(session.backoff, mut program.backoff, now_ns)
+            return Ok(HostedRunning)
+        }
+        let end = exec.wait(mut program.child[0], Never)
+        list.clear(mut program.child)
+        let (why, kind) = match end {
+            Ok(
+                Exited(code),
+            ) => ("exited with status \(code)", classify_hosted_exit(Some(code), false)),
+            Ok(
+                Signalled(signal),
+            ) => ("stopped on signal \(signal)", classify_hosted_exit(None, true)),
+            Error(_) => ("cannot wait for the hosted program", DevTransientOutage),
+        }
+        if kind == DevInvalidConfig {
+            program.invalid_config = true
+            program.backoff.next_retry_ns = None
+            program.backoff.healthy_since_ns = None
+            close_hosted_listener(d, mut program)
+            if let Error(err) = write_address(session, key, Some("NotStarted")) {
+                dev_problem(session, err)?
+            }
+            dev_event(
+                session,
+                key, "{\"state\":\"NotStarted\",\"message\":\(std.json.quote(why))}",
+                why,
+            )?
+            return Ok(HostedInvalidConfig("\(key): \(why)"))
+        }
+        if let Error(err) = write_address(session, key, Some("PlaceCrashed")) {
+            dev_problem(session, err)?
+        }
+        dev_event(
+            session,
+            key, "{\"state\":\"PlaceCrashed\",\"message\":\(std.json.quote(why))}",
+            why,
+        )?
+        let delay = dev_backoff_record_failure(session.backoff, mut program.backoff, now_ns)
+        if delay > 0u64 {
+            close_hosted_listener(d, mut program)
+            dev_problem(session, "\(key): \(why); retrying \(dev_backoff_delay_text(delay))")?
+            return Ok(HostedOutage("\(key): \(why)"))
+        }
     }
-    let end = exec.wait(mut program.child[0], Never)
-    list.clear(mut program.child)
-    let (why, restart) = match end {
-        Ok(Exited(code)) => ("exited with status \(code)", code != 103),
-        Ok(Signalled(signal)) => ("stopped on signal \(signal)", true),
-        Error(_) => ("cannot wait for the hosted program", false),
-    }
-    if let Error(why) = write_address(session, key, Some("NotStarted")) {
-        dev_problem(session, why)?
-    }
-    let state = if restart {
-        "PlaceCrashed"
-    } else {
-        "NotStarted"
-    }
-    dev_event(session, key, "{\"state\":\"\(state)\",\"message\":\(std.json.quote(why))}", why)?
-    if restart {
+    if list.is_empty(program.child)
+        && !program.invalid_config
+        && dev_backoff_retry_due(program.backoff, now_ns) {
+        if let Error(reason) = ensure_hosted_listener(d, session, key, mut program) {
+            let delay = dev_backoff_record_failure(session.backoff, mut program.backoff, now_ns)
+            if let Error(err) = write_address(session, key, Some("RestartFailed")) {
+                dev_problem(session, err)?
+            }
+            dev_event(
+                session,
+                key, "{\"state\":\"RestartFailed\",\"message\":\(std.json.quote(reason))}",
+                reason,
+            )?
+            dev_problem(session, "\(key): \(reason); retrying \(dev_backoff_delay_text(delay))")?
+            return Ok(HostedOutage("\(key): \(reason)"))
+        }
         if let Some(p) = view program.current {
             match start_entry(key, p, None, Some(program.listener)) {
                 Ok(take proc) => {
                     list.push(mut program.child, take proc)
+                    dev_backoff_mark_serving(mut program.backoff, host.mono_ns(session.clock))
                     if let Error(reason) = write_address(session, key, Some("Serving")) {
-                        return Ok(Some(take reason))
+                        dev_problem(session, reason)?
                     }
                     dev_event(session, key, "{\"state\":\"Restarted\"}", "restarted")?
-                    return Ok(None)
+                    return Ok(HostedRecovered)
                 },
-                Error(reason) => return Ok(Some("\(key): \(reason)")),
+                Error(reason) => {
+                    let delay = dev_backoff_record_failure(
+                        session.backoff,
+                        mut program.backoff,
+                        host.mono_ns(session.clock),
+                    )
+                    close_hosted_listener(d, mut program)
+                    if let Error(err) = write_address(session, key, Some("RestartFailed")) {
+                        dev_problem(session, err)?
+                    }
+                    dev_event(
+                        session,
+                        key, "{\"state\":\"RestartFailed\",\"message\":\(std.json.quote(reason))}",
+                        reason,
+                    )?
+                    dev_problem(
+                        session, "\(key): \(reason); retrying \(dev_backoff_delay_text(delay))",
+                    )?
+                    return Ok(HostedOutage("\(key): \(reason)"))
+                },
             }
         }
     }
-    Ok(Some("\(key): \(why)"))
+    Ok(HostedRunning)
 }
 
 /// Publishes each version of the App, and starts its program once every Place serves, until
@@ -2736,6 +3144,8 @@ fn follow(
     parsed: dev_launch_core.DevParsed,
     take first: app_cli.DevApp,
     mut child: List[Proc],
+    mut store_id: DevStoreIdentity,
+    mut host_backoff: DevBackoffState,
 ) -> Result[Result[Option[Termination], String], Exit] waits {
     let mut ready: Option[prepared_run.Prepared] = None
     let mut started: Option[prepared_run.Prepared] = None
@@ -2750,6 +3160,8 @@ fn follow(
         parsed,
         take first,
         mut child,
+        mut store_id,
+        mut host_backoff,
         mut hosted,
         mut ready,
         mut started,
@@ -2769,6 +3181,8 @@ fn follow_app(
     parsed: dev_launch_core.DevParsed,
     take first: app_cli.DevApp,
     mut child: List[Proc],
+    mut store_id: DevStoreIdentity,
+    mut host_backoff: DevBackoffState,
     mut hosted: List[Hosted],
     mut ready: Option[prepared_run.Prepared],
     mut started: Option[prepared_run.Prepared],
@@ -2783,6 +3197,7 @@ fn follow_app(
     let mut announced: List[String] = []
     let mut program: List[Proc] = list.with_capacity(1)
     let mut running: (Bytes, List[Bytes], List[(String, Option[String])]) = ([], [], [])
+    let serves = !list.is_empty(app.places) || !list.is_empty(app.hosted)
     let mut publishes = !list.is_empty(app.places)
     let mut builds = app.entry != None
     let mut served = !publishes
@@ -2792,6 +3207,8 @@ fn follow_app(
     // Whether a newer program than the running one was built.
     let mut restart = false
     let mut failed_digest: Option[Inline[u8, 32]] = None
+    let mut write_state: DevWriteState = WriteIdle
+    let mut host_invalid_config = false
     loop {
         let mut seen: Map[String, Bytes] = map.new()
         for (path, body) in app.inputs {
@@ -2802,12 +3219,22 @@ fn follow_app(
             stderr.write(session.err, "hirsel dev: building\n") ?=> main.stderr_exit
         }
         let mut publish_stale = false
-        let published: Option[Result[List[release_input.Outcome], String]] = if !publishes {
+        let published: Option[
+            Result[List[release_input.Outcome], (DevFailureKind, String)],
+        ] = if !publishes {
             None
         } else if list.is_empty(child) {
-            Some(Error("the development host has stopped; restart hirsel dev"))
+            Some(Error((DevTransientOutage, "the development host is unavailable; retrying")))
         } else {
-            Some(publish_app(d, session, mut app, mut seen, mut publish_stale))
+            Some(publish_app(
+                d,
+                session,
+                mut app,
+                child,
+                mut seen,
+                mut publish_stale,
+                mut write_state,
+            ))
         }
         let mut prepared: Option[Result[(), String]] = None
         let mut entry_stale = false
@@ -2844,7 +3271,7 @@ fn follow_app(
                 )
             }
         }
-        let mut hosted_failure: Option[String] = None
+        let mut hosted_failure: Option[(DevFailureKind, String)] = None
         for i in 0u64 .. list.len(hosted) {
             let entry = view app.hosted[i]
             match update_program(
@@ -2866,10 +3293,10 @@ fn follow_app(
                         dev_event(session, entry.key, "{\"state\":\"Serving\"}", "serving")?
                     }
                 },
-                Error(why) => {
+                Error((kind, why)) => {
                     let message = "\(entry.key): \(why)"
                     dev_problem(session, message)?
-                    hosted_failure = Some(take message)
+                    hosted_failure = Some((kind, take message))
                 },
             }
         }
@@ -2884,35 +3311,66 @@ fn follow_app(
         if unserved && !list.is_empty(child) {
             let _ = host_answers(session, child, HOST_END_MS)
         }
-        let mut lost: Option[Result[Option[Termination], String]] = None
-        if let Ended(take over) = tick(session, mut child, mut program, 0)? {
-            // The host exits with 0 only when it was asked to stop.
-            if !unserved || result.is_ok(over) {
+        let mut host_exited: Option[(DevFailureKind, String)] = None
+        match tick(session, mut child, mut program, 0)? {
+            TickContinue => {},
+            TickEnded(take over) => {
+                // The host exits with 0 only when it was asked to stop.
+                if !unserved || result.is_ok(over) {
+                    return Ok(take over)
+                }
                 return Ok(take over)
-            }
-            lost = Some(take over)
+            },
+            TickHostExited(kind, take why) => {
+                host_exited = Some((kind, take why))
+            },
         }
-        let mut failure: Option[String] = None
+        let host_alive = !list.is_empty(child)
+        let mut failure: Option[(DevFailureKind, String)] = None
         match take published {
             Some(Ok(rows)) => {
-                failure = report(session, app, rows, mut announced)?
+                failure = report(session, app, rows, host_alive, mut announced)?
                 placed = option.is_none(failure)
                 // A refused replacement leaves the previously ready generation in place.
                 served = served || placed
+                if placed && host_alive {
+                    dev_backoff_mark_serving(mut host_backoff, host.mono_ns(session.clock))
+                }
             },
-            Some(Error(why)) => {
+            Some(Error((kind, why))) => {
+                if kind == DevCleanStop {
+                    stop(mut program)
+                    stop(mut child)
+                    return Ok(Ok(None))
+                }
                 dev_problem(session, why)?
-                failure = Some(clone(why))
+                failure = Some((kind, clone(why)))
                 placed = false
             },
             None => {},
         }
-        let hosted_ready = option.is_none(hosted_failure)
-        if let Some(take why) = take hosted_failure {
-            failure = Some(take why)
+        if let Some((kind, why)) = take host_exited {
+            if kind == DevInvalidConfig {
+                host_invalid_config = true
+                dev_problem(session, why)?
+                failure = Some((DevInvalidConfig, take why))
+            } else {
+                let delay = dev_backoff_record_failure(
+                    session.backoff,
+                    mut host_backoff,
+                    host.mono_ns(session.clock),
+                )
+                dev_problem(session, "\(why); retrying \(dev_backoff_delay_text(delay))")?
+                if option.is_none(failure) {
+                    failure = Some((DevTransientOutage, take why))
+                }
+            }
         }
-        if let Some(take over) = take lost {
-            return Ok(take over)
+        let hosted_ready = option.is_none(hosted_failure)
+        if let Some((kind, take why)) = take hosted_failure {
+            if option.is_none(failure) || kind == DevInvalidConfig {
+                failure = Some((kind, take why))
+            }
         }
         if let Some(entry) = view app.entry {
             match take prepared {
@@ -2947,7 +3405,7 @@ fn follow_app(
                         stderr.write(session.err, why) ?=> main.stderr_exit
                     }
                     if option.is_none(failure) {
-                        failure = Some(clone(string.trim(why)))
+                        failure = Some((DevInvalidConfig, clone(string.trim(why))))
                     }
                 },
                 None => {},
@@ -2966,7 +3424,34 @@ fn follow_app(
                 }
             }
         }
-        if option.is_some(failure) && !served && !parsed.no_reload && !session.json {
+        let failure_kind = match view failure {
+            Some((kind, _)) => kind,
+            None => DevCleanStop,
+        }
+        if failure_kind == DevCleanStop && option.is_some(failure) {
+            stop(mut program)
+            stop(mut child)
+            return Ok(Ok(None))
+        }
+        if failure_kind == DevTransientOutage
+            && serves
+            && !host_invalid_config
+            && !placed
+            && option.is_none(host_backoff.next_retry_ns) {
+            let delay = dev_backoff_record_failure(
+                session.backoff,
+                mut host_backoff,
+                host.mono_ns(session.clock),
+            )
+            if delay > 0u64 {
+                dev_problem(session, "retrying dev host recovery \(dev_backoff_delay_text(delay))")?
+            }
+        }
+        if option.is_some(failure)
+            && failure_kind == DevInvalidConfig
+            && !served
+            && !parsed.no_reload
+            && !session.json {
             stderr.write(
                 session.err,
                 "hirsel dev: this version is not serving; save a fix to try again\n",
@@ -2976,14 +3461,14 @@ fn follow_app(
         // Contents that moved while they were read are not the ones that failed. The next poll
         // sees them.
         let settled = !publish_stale && !entry_stale
-        failed_digest = if settled && option.is_some(failure) {
+        failed_digest = if settled && option.is_some(failure) && failure_kind == DevInvalidConfig {
             Some(clone(snap_digest))
         } else {
             None
         }
         if settled {
             let (state, said): (watch_cli.DevState, String) = match take failure {
-                Some(take why) => (DevFailed, take why),
+                Some((_, take why)) => (DevFailed, take why),
                 None => if restart {
                     (DevRestart, RESTART_NEEDED)
                 } else {
@@ -2992,7 +3477,10 @@ fn follow_app(
             }
             record_edit(d, session, app, files, Some(clone(snap_digest)), state, said)?
         }
-        if parsed.no_reload && list.is_empty(program) && !(served && hosted_ready && built) {
+        if parsed.no_reload
+            && list.is_empty(program)
+            && !(served && hosted_ready && built)
+            && dev_should_exit_no_reload(parsed.no_reload, failure_kind) {
             stop(mut child)
             return Ok(Error(
                 if served {
@@ -3007,24 +3495,297 @@ fn follow_app(
             if !list.is_empty(tails) {
                 drain_dev(session, mut tails[0], false)?
             }
-            if let Ended(take over) = tick(session, mut child, mut program, POLL_MS)? {
-                return Ok(take over)
+            match tick(session, mut child, mut program, POLL_MS)? {
+                TickContinue => {},
+                TickEnded(take over) => return Ok(take over),
+                TickHostExited(kind, why) => {
+                    if kind == DevInvalidConfig {
+                        host_invalid_config = true
+                        host_backoff.next_retry_ns = None
+                        dev_problem(session, why)?
+                        record_edit(
+                            d,
+                            session,
+                            app,
+                            files,
+                            Some(clone(snap_digest)),
+                            DevFailed,
+                            why,
+                        )?
+                        if dev_should_exit_no_reload(parsed.no_reload, DevInvalidConfig)
+                            && list.is_empty(program) {
+                            stop(mut program)
+                            return Ok(Error(take why))
+                        }
+                    } else {
+                        let delay = dev_backoff_record_failure(
+                            session.backoff,
+                            mut host_backoff,
+                            host.mono_ns(session.clock),
+                        )
+                        let shown = if list.is_empty(program) {
+                            "\(why); retrying \(dev_backoff_delay_text(delay))"
+                        } else {
+                            "\(why); the program keeps running; retrying \(dev_backoff_delay_text(delay))"
+                        }
+                        dev_problem(session, shown)?
+                        record_edit(
+                            d,
+                            session,
+                            app,
+                            files,
+                            Some(clone(snap_digest)),
+                            DevFailed,
+                            why,
+                        )?
+                    }
+                },
             }
-            if let Error(
-                why,
-            ) = service_checkpoint(d, session, app, parsed.host_settings, mut child) {
-                stop(mut program)
-                stop(mut child)
-                return Ok(Error(why))
+            if !list.is_empty(child) {
+                if let Error(
+                    why,
+                ) = service_checkpoint(d, session, app, parsed.host_settings, mut child) {
+                    stop(mut program)
+                    stop(mut child)
+                    return Ok(Error(why))
+                }
+                if served && option.is_none(host_backoff.next_retry_ns) {
+                    let _ = dev_backoff_observe_healthy(
+                        session.backoff,
+                        mut host_backoff,
+                        host.mono_ns(session.clock),
+                    )
+                }
+            }
+            if serves
+                && !host_invalid_config
+                && dev_backoff_retry_due(host_backoff, host.mono_ns(session.clock)) {
+                let mut host_ready = !list.is_empty(child)
+                if list.is_empty(child) {
+                    match reopen_dev_host(
+                        d,
+                        session,
+                        app,
+                        parsed.host_settings,
+                        mut child,
+                        mut store_id,
+                    ) {
+                        ReadyOk => {
+                            host_ready = true
+                        },
+                        ReadyStopped => {
+                            stop(mut program)
+                            stop(mut child)
+                            return Ok(Ok(None))
+                        },
+                        ReadyInvalidConfig(why) => {
+                            host_invalid_config = true
+                            host_backoff.next_retry_ns = None
+                            dev_problem(session, why)?
+                            record_edit(
+                                d,
+                                session,
+                                app,
+                                files,
+                                Some(clone(snap_digest)),
+                                DevFailed,
+                                why,
+                            )?
+                            if dev_should_exit_no_reload(parsed.no_reload, DevInvalidConfig)
+                                && list.is_empty(program) {
+                                stop(mut program)
+                                return Ok(Error(take why))
+                            }
+                        },
+                        ReadyTransient(why) => {
+                            let delay = dev_backoff_record_failure(
+                                session.backoff,
+                                mut host_backoff,
+                                host.mono_ns(session.clock),
+                            )
+                            dev_problem(
+                                session, "\(why); retrying \(dev_backoff_delay_text(delay))",
+                            )?
+                            record_edit(
+                                d,
+                                session,
+                                app,
+                                files,
+                                Some(clone(snap_digest)),
+                                DevFailed,
+                                why,
+                            )?
+                        },
+                    }
+                } else if let Error(why) = verify_host_identity(session, mut store_id) {
+                    host_ready = false
+                    stop(mut child)
+                    let delay = dev_backoff_record_failure(
+                        session.backoff,
+                        mut host_backoff,
+                        host.mono_ns(session.clock),
+                    )
+                    dev_problem(session, "\(why); retrying \(dev_backoff_delay_text(delay))")?
+                    record_edit(d, session, app, files, Some(clone(snap_digest)), DevFailed, why)?
+                }
+                if host_ready {
+                    if dev_should_replay_publish(write_state, served) {
+                        host_backoff.next_retry_ns = None
+                        publishes = !list.is_empty(app.places)
+                        builds = app.entry != None && !built
+                        break
+                    }
+                    match probe_serving_places(session, app, mut announced)? {
+                        ProbeStopped => {
+                            stop(mut program)
+                            stop(mut child)
+                            return Ok(Ok(None))
+                        },
+                        ProbeAllServing => {
+                            write_state = WriteIdle
+                            served = true
+                            placed = true
+                            dev_backoff_mark_serving(mut host_backoff, host.mono_ns(session.clock))
+                            for place in app.places {
+                                dev_event(
+                                    session,
+                                    place.key,
+                                    "{\"state\":\"Restarted\"}",
+                                    "restarted",
+                                )?
+                            }
+                            record_edit(
+                                d,
+                                session,
+                                app,
+                                files,
+                                Some(clone(snap_digest)),
+                                DevActive,
+                                "",
+                            )?
+                            if let Some(entry) = view app.entry {
+                                if hosted_ready && list.is_empty(program) {
+                                    if let Some(take p) = replace(mut ready, None) {
+                                        match start_foreground(mut tails, session, entry.key, p) {
+                                            Ok(take started_proc) => {
+                                                list.push(mut program, take started_proc)
+                                            },
+                                            Error(why) => {
+                                                stop(mut child)
+                                                return Ok(Error(why))
+                                            },
+                                        }
+                                        running = prepared_run.member_launch(p)
+                                        started = Some(take p)
+                                    }
+                                }
+                            }
+                        },
+                        ProbeTransient(why) => {
+                            let delay = dev_backoff_record_failure(
+                                session.backoff,
+                                mut host_backoff,
+                                host.mono_ns(session.clock),
+                            )
+                            dev_problem(
+                                session, "\(why); retrying \(dev_backoff_delay_text(delay))",
+                            )?
+                            record_edit(
+                                d,
+                                session,
+                                app,
+                                files,
+                                Some(clone(snap_digest)),
+                                DevFailed,
+                                why,
+                            )?
+                        },
+                        ProbeNotServing(why) => {
+                            if write_state == WriteUncertain {
+                                host_backoff.next_retry_ns = None
+                                let msg = "recovery pending after uncertain write (\(why)); save a fix to publish again"
+                                dev_problem(session, msg)?
+                                record_edit(
+                                    d,
+                                    session,
+                                    app,
+                                    files,
+                                    Some(clone(snap_digest)),
+                                    DevFailed,
+                                    msg,
+                                )?
+                            } else {
+                                let delay = dev_backoff_record_failure(
+                                    session.backoff,
+                                    mut host_backoff,
+                                    host.mono_ns(session.clock),
+                                )
+                                dev_problem(
+                                    session, "\(why); retrying \(dev_backoff_delay_text(delay))",
+                                )?
+                                record_edit(
+                                    d,
+                                    session,
+                                    app,
+                                    files,
+                                    Some(clone(snap_digest)),
+                                    DevFailed,
+                                    why,
+                                )?
+                            }
+                        },
+                    }
+                }
             }
             for i in 0u64 .. list.len(hosted) {
-                if let Some(why) = check_program(session, app.hosted[i].key, mut hosted[i])? {
-                    record_edit(d, session, app, files, Some(clone(snap_digest)), DevFailed, why)?
-                    if parsed.no_reload {
-                        stop(mut program)
-                        stop(mut child)
-                        return Ok(Error(clone(why)))
-                    }
+                match check_program(d, session, app.hosted[i].key, mut hosted[i])? {
+                    HostedRunning => {},
+                    HostedRecovered => {
+                        let mut all_up = served && !list.is_empty(child)
+                        for j in 0u64 .. list.len(hosted) {
+                            if list.is_empty(hosted[j].child) {
+                                all_up = false
+                            }
+                        }
+                        if all_up {
+                            record_edit(
+                                d,
+                                session,
+                                app,
+                                files,
+                                Some(clone(snap_digest)),
+                                DevActive,
+                                "",
+                            )?
+                        }
+                    },
+                    HostedOutage(why) => {
+                        record_edit(
+                            d,
+                            session,
+                            app,
+                            files,
+                            Some(clone(snap_digest)),
+                            DevFailed,
+                            why,
+                        )?
+                    },
+                    HostedInvalidConfig(why) => {
+                        record_edit(
+                            d,
+                            session,
+                            app,
+                            files,
+                            Some(clone(snap_digest)),
+                            DevFailed,
+                            why,
+                        )?
+                        if dev_should_exit_no_reload(parsed.no_reload, DevInvalidConfig) {
+                            stop(mut program)
+                            stop(mut child)
+                            return Ok(Error(clone(why)))
+                        }
+                    },
                 }
             }
             polls += 1
@@ -3122,6 +3883,10 @@ fn follow_app(
             // Without a program, each edit gets a fresh report from every Place.
             publishes = publish_places(app.places, next.places, next.entry != None, placed)
             builds = next.entry != None && (!built || !same_program(app, next))
+            write_state = WriteIdle
+            if !list.is_empty(child) {
+                dev_backoff_clear_for_edit(mut host_backoff)
+            }
             app = take next
             failed_digest = None
             files = watched(app)

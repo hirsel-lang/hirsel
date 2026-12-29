@@ -1,0 +1,323 @@
+// Unit laws for `hirsel dev` capped exponential backoff, outage recovery, Store/serving
+// identity verification, uncertain-write safety, and invalid-configuration handling.
+
+fn test_catalog_a() -> Bytes {
+    [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+}
+
+fn test_catalog_b() -> Bytes {
+    [16u8, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1]
+}
+
+@test
+fn dev_backoff_schedule_caps_and_resets_after_healthy_run() -> Result[(), ()] {
+    let default_policy = dev_backoff_default()
+    assert(default_policy.backoff_first_ns == 1u64 * DEV_NS_PER_S)
+    assert(default_policy.backoff_max_ns == 300u64 * DEV_NS_PER_S)
+    assert(default_policy.healthy_reset_ns == 300u64 * DEV_NS_PER_S)
+
+    // Failure 1 retries immediately; subsequent failures double from backoff_first up to cap.
+    let expected_s: List[u64] = [0u64, 1, 2, 4, 8, 16, 32, 64, 128, 256, 300, 300, 300]
+    let mut state = dev_backoff_new()
+    let mut now = 1000u64 * DEV_NS_PER_S
+    for i in 0u64 .. list.len(expected_s) {
+        let want = expected_s[i] * DEV_NS_PER_S
+        let delay = dev_backoff_record_failure(default_policy, mut state, now)
+        assert(delay == want)
+        assert(state.failures == i + 1u64)
+        if delay > 0u64 {
+            assert(!dev_backoff_retry_due(state, now))
+            assert(!dev_backoff_retry_due(state, now + delay - 1u64))
+        }
+        assert(dev_backoff_retry_due(state, now + delay))
+        now = now + delay + 1u64
+    }
+    // Extreme failure counts remain capped without overflow.
+    assert(dev_backoff_delay_ns(default_policy, 1000u64) == 300u64 * DEV_NS_PER_S)
+
+    // A short serving run (< healthy_reset) does NOT reset the backoff exponent.
+    dev_backoff_mark_serving(mut state, now)
+    assert(!dev_backoff_retry_due(state, now))
+    assert(!dev_backoff_observe_healthy(default_policy, mut state, now + 299u64 * DEV_NS_PER_S))
+    let still_capped = dev_backoff_record_failure(
+        default_policy,
+        mut state,
+        now + 299u64 * DEV_NS_PER_S,
+    )
+    assert(still_capped == 300u64 * DEV_NS_PER_S)
+
+    // A serving run lasting >= healthy_reset resets failure count so the next failure retries immediately.
+    let served_at = now + 600u64 * DEV_NS_PER_S
+    dev_backoff_mark_serving(mut state, served_at)
+    assert(dev_backoff_observe_healthy(
+        default_policy,
+        mut state,
+        served_at + 300u64 * DEV_NS_PER_S,
+    ))
+    assert(state.failures == 0u64)
+    let after_reset = dev_backoff_record_failure(
+        default_policy,
+        mut state,
+        served_at + 301u64 * DEV_NS_PER_S,
+    )
+    assert(after_reset == 0u64)
+    assert(state.failures == 1u64)
+    let second_after_reset = dev_backoff_record_failure(
+        default_policy,
+        mut state,
+        served_at + 302u64 * DEV_NS_PER_S,
+    )
+    assert(second_after_reset == 1u64 * DEV_NS_PER_S)
+
+    // Custom host.restart.* settings override defaults while ignoring unrelated settings.
+    let Ok(
+        custom,
+    ) = dev_backoff_policy_from_settings(
+        "host.operator_listen=127.0.0.1:17443;host.restart.backoff_first=2;host.restart.max=10;host.restart.healthy_reset=15",
+    ) else {
+        return Error(())
+    }
+    assert(custom.backoff_first_ns == 2u64 * DEV_NS_PER_S)
+    assert(custom.backoff_max_ns == 10u64 * DEV_NS_PER_S)
+    assert(custom.healthy_reset_ns == 15u64 * DEV_NS_PER_S)
+    assert(dev_backoff_delay_ns(custom, 1u64) == 0u64)
+    assert(dev_backoff_delay_ns(custom, 2u64) == 2u64 * DEV_NS_PER_S)
+    assert(dev_backoff_delay_ns(custom, 3u64) == 4u64 * DEV_NS_PER_S)
+    assert(dev_backoff_delay_ns(custom, 4u64) == 8u64 * DEV_NS_PER_S)
+    assert(dev_backoff_delay_ns(custom, 5u64) == 10u64 * DEV_NS_PER_S)
+
+    // Invalid restart settings are refused.
+    assert(result.is_err(dev_backoff_policy_from_settings("host.restart.backoff_first=0")))
+    assert(result
+        .is_err(dev_backoff_policy_from_settings(
+        "host.restart.backoff_first=20;host.restart.max=10",
+    )))
+    assert(result.is_err(dev_backoff_policy_from_settings("host.restart.max=abc")))
+    Ok(())
+}
+
+@test
+fn dev_transient_outages_retry_indefinitely_under_reload_and_no_reload_with_responsive_stop() -> Result[
+    (),
+    (),
+] {
+    let policy = result
+        .unwrap(dev_backoff_policy_from_settings(
+        "host.restart.backoff_first=1;host.restart.max=8;host.restart.healthy_reset=30",
+    ))
+
+    for mode in [ModeReload, ModeNoReload] {
+        let mut s = dev_supervisor_new(mode, policy, 77u64, 9001u64)
+        let mut now = 100u64 * DEV_NS_PER_S
+
+        // Initial host comes up, pins Store identity (dev=77, ino=9001, catalog_a), publishes fresh, serves.
+        assert(
+            dev_supervisor_on_host_reopened(mut s, 77u64, 9001u64, Some(test_catalog_a()), now)
+                == ActionPublishFresh,
+        )
+        assert(!s.accepting_connections)
+        dev_supervisor_on_serving_verified(mut s, now)
+        assert(s.phase == PhaseServing && s.accepting_connections && s.served)
+
+        // Controller storage outage (exit 74): immediate retry once, NOT exit (even under --no-reload).
+        now += 5u64 * DEV_NS_PER_S
+        let act1 = dev_supervisor_on_host_exit(
+            mut s,
+            Some(74u8),
+            false,
+            "the development host exited with status 74",
+            now,
+        )
+        assert(act1 == ActionAttemptReopen)
+        assert(s.phase == PhaseOutageBackoff)
+        assert(!s.accepting_connections)
+        assert(s.last_error == "the development host exited with status 74")
+
+        // Second consecutive outage (exit 75): schedules 1s backoff, does not exit, rejects connections.
+        let act2 = dev_supervisor_on_host_exit(
+            mut s,
+            Some(75u8),
+            false,
+            "the development host exited with status 75",
+            now,
+        )
+        assert(act2 == ActionNone)
+        assert(!s.accepting_connections)
+        assert(dev_supervisor_on_tick(mut s, false, now + 500u64 * DEV_NS_PER_MS) == ActionNone)
+        assert(
+            dev_supervisor_on_tick(mut s, false, now + 1u64 * DEV_NS_PER_S) == ActionAttemptReopen,
+        )
+
+        // Wrong Store directory identity is refused; connections stay rejected and backoff advances to 2s.
+        now += 1u64 * DEV_NS_PER_S
+        assert(
+            dev_supervisor_on_host_reopened(mut s, 77u64, 9999u64, Some(test_catalog_a()), now)
+                == ActionNone,
+        )
+        assert(!s.host_up && !s.accepting_connections)
+        assert(s.backoff.failures == 3u64)
+
+        // Wrong Catalog Store ID is refused; connections stay rejected and backoff advances to 4s.
+        now += 2u64 * DEV_NS_PER_S
+        assert(dev_supervisor_on_tick(mut s, false, now) == ActionAttemptReopen)
+        assert(
+            dev_supervisor_on_host_reopened(mut s, 77u64, 9001u64, Some(test_catalog_b()), now)
+                == ActionNone,
+        )
+        assert(!s.host_up && !s.accepting_connections)
+        assert(s.backoff.failures == 4u64)
+
+        // Matching Store & Catalog identity reopens and probes ONLY (never replays publish when already served).
+        now += 4u64 * DEV_NS_PER_S
+        assert(dev_supervisor_on_tick(mut s, false, now) == ActionAttemptReopen)
+        assert(
+            dev_supervisor_on_host_reopened(mut s, 77u64, 9001u64, Some(test_catalog_a()), now)
+                == ActionProbeOnly,
+        )
+        assert(s.host_up && !s.accepting_connections)
+        dev_supervisor_on_serving_verified(mut s, now)
+        assert(s.phase == PhaseServing && s.accepting_connections)
+
+        // Crash on signal during a long backoff wait: stop request is handled IMMEDIATELY on the next tick.
+        now += 2u64 * DEV_NS_PER_S
+        let _ = dev_supervisor_on_host_exit(mut s, None, true, "signal 9", now)
+        let _ = dev_supervisor_on_host_exit(mut s, None, true, "signal 9", now)
+        assert(s.phase == PhaseOutageBackoff && !s.accepting_connections)
+        assert(dev_supervisor_on_tick(mut s, true, now + 40u64 * DEV_NS_PER_MS) == ActionStopClean)
+        assert(s.phase == PhaseStoppedClean)
+    }
+
+    // Hosted standalone program crashes (!= 103) also retry indefinitely with backoff under --no-reload.
+    let mut hosted = dev_supervisor_new(ModeNoReload, policy, 1u64, 2u64)
+    dev_supervisor_on_serving_verified(mut hosted, 10u64 * DEV_NS_PER_S)
+    assert(
+        dev_supervisor_on_hosted_exit(mut hosted, Some(1u8), false, "crashed", 11u64 * DEV_NS_PER_S)
+            == ActionAttemptReopen,
+    )
+    assert(
+        dev_supervisor_on_hosted_exit(mut hosted, Some(1u8), false, "crashed", 11u64 * DEV_NS_PER_S)
+            == ActionNone,
+    )
+    assert(hosted.phase == PhaseOutageBackoff && !hosted.accepting_connections)
+    assert(dev_supervisor_on_tick(mut hosted, false, 12u64 * DEV_NS_PER_S) == ActionAttemptReopen)
+    assert(dev_supervisor_on_tick(mut hosted, true, 12u64 * DEV_NS_PER_S) == ActionStopClean)
+    Ok(())
+}
+
+@test
+fn dev_never_replays_uncertain_write_after_outage() -> Result[(), ()] {
+    let policy = dev_backoff_default()
+    assert(dev_should_replay_publish(WriteIdle, false))
+    assert(!dev_should_replay_publish(WriteIdle, true))
+    assert(!dev_should_replay_publish(WriteUncertain, false))
+    assert(!dev_should_replay_publish(WriteUncertain, true))
+
+    for mode in [ModeReload, ModeNoReload] {
+        let mut s = dev_supervisor_new(mode, policy, 10u64, 20u64)
+        let mut now = 50u64 * DEV_NS_PER_S
+        assert(
+            dev_supervisor_on_host_reopened(mut s, 10u64, 20u64, Some(test_catalog_a()), now)
+                == ActionPublishFresh,
+        )
+        // A mutating publish RPC starts, then the controller crashes before replying.
+        dev_supervisor_begin_write(mut s)
+        assert(s.write_state == WriteUncertain)
+        assert(
+            dev_supervisor_on_host_exit(mut s, Some(74u8), false, "storage outage", now)
+                == ActionAttemptReopen,
+        )
+        // Reopening verifies Store identity and MUST probe only — NEVER replay the uncertain write!
+        assert(
+            dev_supervisor_on_host_reopened(mut s, 10u64, 20u64, Some(test_catalog_a()), now)
+                == ActionProbeOnly,
+        )
+        // If probing reveals the Store did not settle serving, hold RecoveryPending without replay.
+        assert(dev_supervisor_on_probe_unready(mut s, false, "not installed", now) == ActionNone)
+        assert(s.phase == PhaseRecoveryPending)
+        assert(!s.accepting_connections)
+        assert(dev_supervisor_on_tick(mut s, false, now + 1000u64 * DEV_NS_PER_S) == ActionNone)
+        // Stop remains responsive in RecoveryPending.
+        assert(dev_supervisor_on_tick(mut s, true, now + 1001u64 * DEV_NS_PER_S) == ActionStopClean)
+    }
+    Ok(())
+}
+
+@test
+fn dev_invalid_configuration_waits_for_correction_without_looping() -> Result[(), ()] {
+    let policy = dev_backoff_default()
+
+    // Classification laws: exit 64 (host), exit 103 (hosted), and permanent refusals are DevInvalidConfig.
+    assert(classify_host_exit(Some(0u8), false) == DevCleanStop)
+    assert(classify_host_exit(Some(64u8), false) == DevInvalidConfig)
+    assert(classify_host_exit(Some(74u8), false) == DevTransientOutage)
+    assert(classify_host_exit(Some(75u8), false) == DevTransientOutage)
+    assert(classify_host_exit(None, true) == DevTransientOutage)
+    assert(classify_hosted_exit(Some(103u8), false) == DevInvalidConfig)
+    assert(classify_hosted_exit(Some(1u8), false) == DevTransientOutage)
+    assert(classify_hosted_exit(None, true) == DevTransientOutage)
+    assert(classify_publish_status(75u8, true) == DevTransientOutage)
+    assert(classify_publish_status(74u8, true) == DevTransientOutage)
+    assert(classify_publish_status(1u8, false) == DevTransientOutage)
+    assert(classify_publish_status(1u8, true) == DevInvalidConfig)
+    assert(classify_place_failure("not_ready", true) == DevTransientOutage)
+    assert(classify_place_failure("refused", false) == DevTransientOutage)
+    assert(classify_place_failure("refused", true) == DevInvalidConfig)
+    assert(classify_place_failure("failed", true) == DevInvalidConfig)
+    assert(classify_place_failure("not_started", true) == DevInvalidConfig)
+
+    // Reload mode: invalid configuration waits for correction (no retry loop), status/stop responsive.
+    let mut reload = dev_supervisor_new(ModeReload, policy, 3u64, 4u64)
+    let now = 20u64 * DEV_NS_PER_S
+    assert(
+        dev_supervisor_on_hosted_exit(mut reload, Some(103u8), false, "bad config", now)
+            == ActionNone,
+    )
+    assert(reload.phase == PhaseWaitingCorrection)
+    assert(!reload.accepting_connections)
+    assert(option.is_none(reload.backoff.next_retry_ns))
+    assert(reload.last_error == "bad config")
+    // Even after advancing time far past backoff_max, no blind retry happens.
+    assert(dev_supervisor_on_tick(mut reload, false, now + 10000u64 * DEV_NS_PER_S) == ActionNone)
+    // A watched edit clears the failure and retries once.
+    assert(dev_supervisor_on_watched_edit(mut reload) == ActionAttemptReopen)
+
+    // Host exit 64 in reload mode also waits for correction and stops cleanly when asked.
+    let mut host_cfg = dev_supervisor_new(ModeReload, policy, 3u64, 4u64)
+    assert(
+        dev_supervisor_on_host_exit(mut host_cfg, Some(64u8), false, "bad host setting", now)
+            == ActionNone,
+    )
+    assert(host_cfg.phase == PhaseWaitingCorrection)
+    assert(dev_supervisor_on_tick(mut host_cfg, false, now + 5000u64 * DEV_NS_PER_S) == ActionNone)
+    assert(
+        dev_supervisor_on_tick(mut host_cfg, true, now + 5001u64 * DEV_NS_PER_S) == ActionStopClean,
+    )
+
+    // `--no-reload` mode: invalid configuration stops and reports cleanly without retrying.
+    let mut no_reload_host = dev_supervisor_new(ModeNoReload, policy, 3u64, 4u64)
+    assert(
+        dev_supervisor_on_host_exit(
+            mut no_reload_host,
+            Some(64u8),
+            false,
+            "invalid host config",
+            now,
+        )
+            == ActionExitFailure("invalid host config"),
+    )
+    assert(no_reload_host.phase == PhaseExitedFailure)
+
+    let mut no_reload_hosted = dev_supervisor_new(ModeNoReload, policy, 3u64, 4u64)
+    assert(
+        dev_supervisor_on_hosted_exit(
+            mut no_reload_hosted,
+            Some(103u8),
+            false,
+            "startup refused",
+            now,
+        )
+            == ActionExitFailure("startup refused"),
+    )
+    assert(no_reload_hosted.phase == PhaseExitedFailure)
+    Ok(())
+}

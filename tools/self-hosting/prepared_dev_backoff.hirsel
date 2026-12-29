@@ -1,0 +1,506 @@
+// Capped exponential backoff, failure classification, Store identity verification,
+// and uncertain-write safety for `hirsel dev` supervision (both reload and `--no-reload`).
+
+pub const DEV_BACKOFF_FIRST_DEFAULT_S: u64 = 1u64
+
+pub const DEV_BACKOFF_MAX_DEFAULT_S: u64 = 300u64
+
+pub const DEV_HEALTHY_RESET_DEFAULT_S: u64 = 300u64
+
+pub const DEV_BACKOFF_SETTING_MAX_S: u64 = 18446744073u64
+
+pub const DEV_NS_PER_S: u64 = 1000000000u64
+
+pub const DEV_NS_PER_MS: u64 = 1000000u64
+
+pub type DevBackoffPolicy: key {
+    backoff_first_ns: u64,
+    backoff_max_ns: u64,
+    healthy_reset_ns: u64,
+}
+
+pub type DevBackoffState: key {
+    /// Consecutive failures since the last healthy reset or watched edit.
+    failures: u64,
+    /// Monotonic timestamp (ns) when the current healthy run began, or None if not serving.
+    healthy_since_ns: Option[u64],
+    /// Monotonic timestamp (ns) when the next retry becomes due, or None if no retry is scheduled.
+    next_retry_ns: Option[u64],
+}
+
+pub type DevFailureKind: key = DevCleanStop | DevInvalidConfig | DevTransientOutage
+
+/// Tracks whether a mutating publish/install RPC is in flight without a definite reply.
+/// Recovery must never replay an uncertain write.
+pub type DevWriteState: key = WriteIdle | WriteUncertain
+
+/// The original dev Store directory and Catalog Store identity pinned by a live session.
+pub type DevStoreIdentity: key {
+    state_dev: u64,
+    state_ino: u64,
+    catalog_id: Option[Bytes],
+}
+
+pub fn dev_backoff_default() -> DevBackoffPolicy noalloc {
+    DevBackoffPolicy(
+        backoff_first_ns: DEV_BACKOFF_FIRST_DEFAULT_S * DEV_NS_PER_S,
+        backoff_max_ns: DEV_BACKOFF_MAX_DEFAULT_S * DEV_NS_PER_S,
+        healthy_reset_ns: DEV_HEALTHY_RESET_DEFAULT_S * DEV_NS_PER_S,
+    )
+}
+
+fn parse_restart_seconds(name: String, raw: String) -> Result[u64, String] {
+    let n: u64 = int.parse(raw) ?=> |_| "\(name) expects a whole number of seconds"
+    if n == 0 || n > DEV_BACKOFF_SETTING_MAX_S {
+        return Error("\(name) must be between 1 and \(DEV_BACKOFF_SETTING_MAX_S) seconds")
+    }
+    Ok(n)
+}
+
+/// Extracts `host.restart.backoff_first`, `host.restart.max`, and `host.restart.healthy_reset`
+/// from the semicolon-separated `host_settings` string. Unrelated host settings are ignored.
+pub fn dev_backoff_policy_from_settings(settings: String) -> Result[DevBackoffPolicy, String] {
+    let mut first_s = DEV_BACKOFF_FIRST_DEFAULT_S
+    let mut max_s = DEV_BACKOFF_MAX_DEFAULT_S
+    let mut reset_s = DEV_HEALTHY_RESET_DEFAULT_S
+    if !string.is_empty(settings) {
+        let mut at = 0u64
+        while let Some((entry, next)) = string.next_split(settings, at, ";") {
+            at = next
+            if string.is_empty(entry) {
+                continue
+            }
+            let Some((name, raw)) = string.split_once(entry, "=") else {
+                continue
+            }
+            if name == "host.restart.backoff_first" {
+                first_s = parse_restart_seconds(clone(name), clone(raw))?
+            } else if name == "host.restart.max" {
+                max_s = parse_restart_seconds(clone(name), clone(raw))?
+            } else if name == "host.restart.healthy_reset" {
+                reset_s = parse_restart_seconds(clone(name), clone(raw))?
+            }
+        }
+    }
+    if first_s > max_s {
+        return Error("host.restart.backoff_first exceeds host.restart.max")
+    }
+    Ok(DevBackoffPolicy(
+        backoff_first_ns: first_s * DEV_NS_PER_S,
+        backoff_max_ns: max_s * DEV_NS_PER_S,
+        healthy_reset_ns: reset_s * DEV_NS_PER_S,
+    ))
+}
+
+pub fn dev_backoff_new() -> DevBackoffState noalloc {
+    DevBackoffState(failures: 0u64, healthy_since_ns: None, next_retry_ns: None)
+}
+
+/// Matches `host-policy.hirsel`: first failure retries immediately (`0`), then doubles from
+/// `backoff_first_ns` up to `backoff_max_ns` using `std.retry.doubling`.
+pub fn dev_backoff_delay_ns(policy: DevBackoffPolicy, failures: u64) -> u64 noalloc {
+    if failures <= 1u64 {
+        return 0u64
+    }
+    std.retry.doubling(policy.backoff_first_ns, policy.backoff_max_ns, failures - 2u64)
+}
+
+/// Marks the supervised process or host as verified serving at `now_ns`.
+pub fn dev_backoff_mark_serving(mut state: DevBackoffState, now_ns: u64) noalloc {
+    state.next_retry_ns = None
+    if option.is_none(state.healthy_since_ns) {
+        state.healthy_since_ns = Some(now_ns)
+    }
+}
+
+/// Resets the failure count once the supervised target has been continuously serving for at least
+/// `policy.healthy_reset_ns`. Returns true when a nonzero count was reset.
+pub fn dev_backoff_observe_healthy(
+    policy: DevBackoffPolicy,
+    mut state: DevBackoffState,
+    now_ns: u64,
+) -> bool noalloc {
+    let Some(since) = state.healthy_since_ns else {
+        return false
+    }
+    if now_ns < since || now_ns - since < policy.healthy_reset_ns {
+        return false
+    }
+    if state.failures == 0u64 {
+        return false
+    }
+    state.failures = 0u64
+    true
+}
+
+/// Records a transient failure at `now_ns`, arms `next_retry_ns`, and returns the scheduled delay.
+/// If the target was healthy for at least `healthy_reset_ns` before failing, the count resets first
+/// so this failure gets an immediate retry.
+pub fn dev_backoff_record_failure(
+    policy: DevBackoffPolicy,
+    mut state: DevBackoffState,
+    now_ns: u64,
+) -> u64 noalloc {
+    let _ = dev_backoff_observe_healthy(policy, mut state, now_ns)
+    state.healthy_since_ns = None
+    state.failures = int.saturating_add(state.failures, 1u64)
+    let delay = dev_backoff_delay_ns(policy, state.failures)
+    state.next_retry_ns = Some(int.saturating_add(now_ns, delay))
+    delay
+}
+
+/// True when a retry is scheduled and `now_ns` has reached or passed `next_retry_ns`.
+pub fn dev_backoff_retry_due(state: DevBackoffState, now_ns: u64) -> bool noalloc {
+    match state.next_retry_ns {
+        Some(at) => now_ns >= at,
+        None => false,
+    }
+}
+
+/// Clears backoff and failure state when a watched input edit introduces a fresh candidate.
+pub fn dev_backoff_clear_for_edit(mut state: DevBackoffState) noalloc {
+    state.failures = 0u64
+    state.healthy_since_ns = None
+    state.next_retry_ns = None
+}
+
+pub fn dev_backoff_delay_text(delay_ns: u64) -> String {
+    if delay_ns == 0u64 {
+        return "immediately"
+    }
+    if delay_ns >= DEV_NS_PER_S && delay_ns % DEV_NS_PER_S == 0u64 {
+        return "in \(delay_ns / DEV_NS_PER_S)s"
+    }
+    let ms = (delay_ns + DEV_NS_PER_MS - 1u64) / DEV_NS_PER_MS
+    "in \(ms)ms"
+}
+
+/// Classifies a `host-run` process exit:
+/// - status 0: clean stop requested
+/// - status 64 (`EX_USAGE`): invalid host configuration (never retry)
+/// - status 74 (storage/IO outage), 75 (temporary), signals, or other crashes: transient outage
+pub fn classify_host_exit(code: Option[u8], signalled: bool) -> DevFailureKind noalloc {
+    if !signalled {
+        if code == Some(0u8) {
+            return DevCleanStop
+        }
+        if code == Some(64u8) {
+            return DevInvalidConfig
+        }
+    }
+    DevTransientOutage
+}
+
+/// Classifies a hosted standalone program exit:
+/// - status 103 (`NOT_STARTED`): startup refusal / invalid configuration (waits for correction)
+/// - any other exit or signal: transient outage (retry with capped exponential backoff)
+pub fn classify_hosted_exit(code: Option[u8], signalled: bool) -> DevFailureKind noalloc {
+    if !signalled && code == Some(103u8) {
+        return DevInvalidConfig
+    }
+    DevTransientOutage
+}
+
+/// Classifies a `fleet_ask publish` helper status when no definite outcome rows were produced.
+pub fn classify_publish_status(code: u8, host_alive: bool) -> DevFailureKind noalloc {
+    if !host_alive || code == 75u8 || code == 74u8 {
+        return DevTransientOutage
+    }
+    DevInvalidConfig
+}
+
+/// Classifies a per-Place failure outcome reported after `publish`.
+/// `not_ready` occurs only after the release was `Installed` or `Unchanged` (so build and config
+/// succeeded) when the Place failed to open or reach serving health.
+pub fn classify_place_failure(outcome: String, host_alive: bool) -> DevFailureKind noalloc {
+    if !host_alive || outcome == "not_ready" {
+        return DevTransientOutage
+    }
+    DevInvalidConfig
+}
+
+/// True only when it is safe to send a fresh `publish` after recovery.
+/// Never replays an uncertain write (`WriteUncertain`), and never re-publishes when the release
+/// was already serving (reopening the host reopens its persisted Store directly).
+pub fn dev_should_replay_publish(write_state: DevWriteState, already_served: bool) -> bool noalloc {
+    write_state == WriteIdle && !already_served
+}
+
+/// Whether `--no-reload` should exit immediately for a failure of `kind`.
+/// Transient outages retry indefinitely even under `--no-reload`; invalid configuration does not.
+pub fn dev_should_exit_no_reload(no_reload: bool, kind: DevFailureKind) -> bool noalloc {
+    no_reload && kind == DevInvalidConfig
+}
+
+pub fn dev_store_identity_new(state_dev: u64, state_ino: u64) -> DevStoreIdentity noalloc {
+    DevStoreIdentity(state_dev, state_ino, catalog_id: None)
+}
+
+/// Verifies that a reopened dev host still holds the exact same Store directory `(dev, ino)`
+/// and the exact same 16-byte Catalog Store ID. Pins the Catalog ID on first successful verification.
+pub fn dev_verify_store_identity(
+    mut expected: DevStoreIdentity,
+    observed_dev: u64,
+    observed_ino: u64,
+    observed_catalog: Option[Bytes],
+) -> Result[(), String] {
+    if observed_dev != expected.state_dev || observed_ino != expected.state_ino {
+        return Error("dev Store directory identity changed; refusing to serve")
+    }
+    let Some(cat) = view observed_catalog else {
+        return Error("cannot verify dev Store catalog identity")
+    }
+    if list.len(cat) != 16u64 {
+        return Error("invalid dev Store catalog identity")
+    }
+    match view expected.catalog_id {
+        Some(orig) => if orig != cat {
+            return Error("dev Store catalog identity changed; refusing to serve")
+        },
+        None => {
+            expected.catalog_id = Some(clone(cat))
+        },
+    }
+    Ok(())
+}
+
+/// Pure supervision decision model used to verify the end-to-end dev recovery contract
+/// (reload and `--no-reload`, status/stop responsiveness, connection rejection while unverified,
+/// Store identity pinning, uncertain-write non-replay, and invalid-config wait-for-correction).
+pub type DevSupervisorMode: key = ModeReload | ModeNoReload
+
+pub type DevSupervisorPhase: key =
+    PhaseServing
+    | PhaseOutageBackoff
+    | PhaseRecoveryPending
+    | PhaseWaitingCorrection
+    | PhaseStoppedClean
+    | PhaseExitedFailure
+
+pub type DevSupervisorAction: key =
+    ActionNone
+    | ActionAttemptReopen
+    | ActionProbeOnly
+    | ActionPublishFresh
+    | ActionStopClean
+    | ActionExitFailure(String)
+
+pub type DevSupervisorState: key {
+    mode: DevSupervisorMode,
+    policy: DevBackoffPolicy,
+    backoff: DevBackoffState,
+    store_id: DevStoreIdentity,
+    write_state: DevWriteState,
+    served: bool,
+    host_up: bool,
+    accepting_connections: bool,
+    phase: DevSupervisorPhase,
+    last_error: String,
+}
+
+pub fn dev_supervisor_new(
+    mode: DevSupervisorMode,
+    policy: DevBackoffPolicy,
+    state_dev: u64,
+    state_ino: u64,
+) -> DevSupervisorState {
+    DevSupervisorState(
+        mode,
+        policy,
+        backoff: dev_backoff_new(),
+        store_id: dev_store_identity_new(state_dev, state_ino),
+        write_state: WriteIdle,
+        served: false,
+        host_up: false,
+        accepting_connections: false,
+        phase: PhaseOutageBackoff,
+        last_error: "",
+    )
+}
+
+pub fn dev_supervisor_on_stop(mut s: DevSupervisorState) -> DevSupervisorAction {
+    s.accepting_connections = false
+    s.host_up = false
+    s.backoff.next_retry_ns = None
+    s.phase = PhaseStoppedClean
+    ActionStopClean
+}
+
+pub fn dev_supervisor_begin_write(mut s: DevSupervisorState) noalloc {
+    s.write_state = WriteUncertain
+}
+
+pub fn dev_supervisor_on_host_exit(
+    mut s: DevSupervisorState,
+    code: Option[u8],
+    signalled: bool,
+    reason: String,
+    now_ns: u64,
+) -> DevSupervisorAction {
+    s.host_up = false
+    s.accepting_connections = false
+    match classify_host_exit(code, signalled) {
+        DevCleanStop => dev_supervisor_on_stop(mut s),
+        DevInvalidConfig => {
+            s.backoff.next_retry_ns = None
+            s.backoff.healthy_since_ns = None
+            s.last_error = clone(reason)
+            if dev_should_exit_no_reload(s.mode == ModeNoReload, DevInvalidConfig) {
+                s.phase = PhaseExitedFailure
+                ActionExitFailure(clone(reason))
+            } else {
+                s.phase = PhaseWaitingCorrection
+                ActionNone
+            }
+        },
+        DevTransientOutage => {
+            s.last_error = clone(reason)
+            let delay = dev_backoff_record_failure(s.policy, mut s.backoff, now_ns)
+            s.phase = PhaseOutageBackoff
+            if delay == 0u64 {
+                ActionAttemptReopen
+            } else {
+                ActionNone
+            }
+        },
+    }
+}
+
+pub fn dev_supervisor_on_hosted_exit(
+    mut s: DevSupervisorState,
+    code: Option[u8],
+    signalled: bool,
+    reason: String,
+    now_ns: u64,
+) -> DevSupervisorAction {
+    s.host_up = false
+    s.accepting_connections = false
+    match classify_hosted_exit(code, signalled) {
+        DevCleanStop => dev_supervisor_on_stop(mut s),
+        DevInvalidConfig => {
+            s.backoff.next_retry_ns = None
+            s.backoff.healthy_since_ns = None
+            s.last_error = clone(reason)
+            if dev_should_exit_no_reload(s.mode == ModeNoReload, DevInvalidConfig) {
+                s.phase = PhaseExitedFailure
+                ActionExitFailure(clone(reason))
+            } else {
+                s.phase = PhaseWaitingCorrection
+                ActionNone
+            }
+        },
+        DevTransientOutage => {
+            s.last_error = clone(reason)
+            let delay = dev_backoff_record_failure(s.policy, mut s.backoff, now_ns)
+            s.phase = PhaseOutageBackoff
+            if delay == 0u64 {
+                ActionAttemptReopen
+            } else {
+                ActionNone
+            }
+        },
+    }
+}
+
+pub fn dev_supervisor_on_tick(
+    mut s: DevSupervisorState,
+    stop_requested: bool,
+    now_ns: u64,
+) -> DevSupervisorAction {
+    if stop_requested {
+        return dev_supervisor_on_stop(mut s)
+    }
+    if s.phase == PhaseWaitingCorrection
+        || s.phase == PhaseStoppedClean
+        || s.phase == PhaseExitedFailure {
+        return ActionNone
+    }
+    if s.phase == PhaseServing && s.host_up {
+        let _ = dev_backoff_observe_healthy(s.policy, mut s.backoff, now_ns)
+        return ActionNone
+    }
+    if dev_backoff_retry_due(s.backoff, now_ns) {
+        if !s.host_up {
+            return ActionAttemptReopen
+        }
+        if dev_should_replay_publish(s.write_state, s.served) {
+            return ActionPublishFresh
+        }
+        return ActionProbeOnly
+    }
+    ActionNone
+}
+
+pub fn dev_supervisor_on_host_reopened(
+    mut s: DevSupervisorState,
+    observed_dev: u64,
+    observed_ino: u64,
+    observed_catalog: Option[Bytes],
+    now_ns: u64,
+) -> DevSupervisorAction {
+    match dev_verify_store_identity(mut s.store_id, observed_dev, observed_ino, observed_catalog) {
+        Error(why) => {
+            s.host_up = false
+            s.accepting_connections = false
+            s.last_error = take why
+            let _ = dev_backoff_record_failure(s.policy, mut s.backoff, now_ns)
+            s.phase = PhaseOutageBackoff
+            ActionNone
+        },
+        Ok(()) => {
+            s.host_up = true
+            // Still refuse serving claims until the Places/serving proof is verified.
+            s.accepting_connections = false
+            if dev_should_replay_publish(s.write_state, s.served) {
+                s.backoff.next_retry_ns = None
+                ActionPublishFresh
+            } else {
+                ActionProbeOnly
+            }
+        },
+    }
+}
+
+pub fn dev_supervisor_on_serving_verified(mut s: DevSupervisorState, now_ns: u64) {
+    s.write_state = WriteIdle
+    s.served = true
+    s.host_up = true
+    s.accepting_connections = true
+    s.last_error = ""
+    s.phase = PhaseServing
+    dev_backoff_mark_serving(mut s.backoff, now_ns)
+}
+
+pub fn dev_supervisor_on_probe_unready(
+    mut s: DevSupervisorState,
+    transient: bool,
+    reason: String,
+    now_ns: u64,
+) -> DevSupervisorAction {
+    s.accepting_connections = false
+    s.last_error = clone(reason)
+    if transient {
+        let _ = dev_backoff_record_failure(s.policy, mut s.backoff, now_ns)
+        s.phase = PhaseOutageBackoff
+        return ActionNone
+    }
+    // Uncertain write did not leave the Store serving: hold in RecoveryPending without replaying.
+    s.backoff.next_retry_ns = None
+    s.phase = PhaseRecoveryPending
+    ActionNone
+}
+
+pub fn dev_supervisor_on_watched_edit(mut s: DevSupervisorState) -> DevSupervisorAction {
+    if s.mode == ModeNoReload {
+        return ActionNone
+    }
+    s.write_state = WriteIdle
+    s.last_error = ""
+    dev_backoff_clear_for_edit(mut s.backoff)
+    if s.host_up {
+        ActionPublishFresh
+    } else {
+        s.phase = PhaseOutageBackoff
+        ActionAttemptReopen
+    }
+}
