@@ -72,7 +72,7 @@ fn disposition_stream(
     }
     assert(txn.streams_deferred(draft.draft.pages) == (deferred && !resolve))
     let ran: Ran[Bytes, ServeReply] = RanCommit(take response, take draft)
-    let Ok(TurnCommitted(receipt, _)) = finish_ordered_in_turn(mut db, take ran, None) else {
+    let Ok(TurnCommitted(receipt, _)) = finish_ordered_in_turn(mut db, take ran) else {
         fail("ordered draft did not commit")
     }
     assert(receipt.reply == types.key_word(value))
@@ -590,6 +590,44 @@ fn assert_watched_span(
     assert(got == want && ver == want_version)
 }
 
+// Exercise the live open_attempt path with a real Telemetry capability. The
+// watcher is only an independent assertion hook. It shares the same AttemptSpan
+// resource that WriterScratch uses, so dropping this active live guard must close
+// it as failed Abandoned.
+fn open_live_watched_attempt(
+    t: Telemetry,
+) -> (Option[AttemptSpan], Latest[Option[(TxnResult, u64)]]) {
+    let at = result.unwrap(std.telemetry.context(0x11u64, 0x13u64, 0x17u64, 1u8))
+    let plan = Plan(
+        n_e: 65536u64,
+        s_e: 65536u64,
+        reply_max: 64u64,
+        trace: Some(std.telemetry.scope(t, Some(at))),
+    )
+    let closed: Latest[Option[(TxnResult, u64)]] = latest.new(arc.new(None))
+    let abandoned: Arc[Option[(TxnResult, u64)]] = arc.new(Some((Abandoned, 0u64)))
+    let mut span = match AttemptSpan(
+        t: Some(t),
+        id: 0u64,
+        attempt: 0u32,
+        active: false,
+        watch: Some(SpanWatch(closed: latest.handle(closed), abandoned: take abandoned)),
+    ) {
+        Ok(take s) => Some(take s),
+        Error(_) => fail("store: could not allocate live watched attempt span"),
+    }
+    let child = attempt_scope(plan.trace, 1u64)
+    open_attempt(mut span, plan, child, 1u64)
+    (take span, take closed)
+}
+
+@test
+fn test_live_open_attempt_drop_closes_abandoned(trace_sink: Telemetry) {
+    let (take span, watch) = open_live_watched_attempt(trace_sink)
+    drop(take span)
+    assert_watched_span(watch, Abandoned, 0u64)
+}
+
 // SUB-21-R2: finish_ordered_in_turn must close its AttemptSpan via end_attempt
 // (never dropping it to Abandoned) on every exit path: RanSkipped, Committed,
 // Kept, Memory OverLimit, Journal OverLimit, reserve_tiered_freed refusal,
@@ -630,9 +668,10 @@ fn test_finish_ordered_in_turn_closes_attempt_span_on_all_exits(
 
     // 1a. RanSkipped exit closes Committed(version).
     let (take s0, w0) = open_watched_attempt(10u64)
+    mem.writer_scratch.attempt_span = take s0
     let Ok(
         TurnCommitted(_, v0),
-    ) = finish_ordered_in_turn(mut mem, RanSkipped(b"skip", list.new()), take s0) else {
+    ) = finish_ordered_in_turn(mut mem, RanSkipped(b"skip", list.new())) else {
         fail("RanSkipped did not commit")
     }
     assert_watched_span(w0, Committed, v0)
@@ -651,7 +690,8 @@ fn test_finish_ordered_in_turn_closes_attempt_span_on_all_exits(
         false,
     )?
     let (take s1, w1) = open_watched_attempt(11u64)
-    let Ok(TurnCommitted(_, v1)) = finish_ordered_in_turn(mut mem, take r1, take s1) else {
+    mem.writer_scratch.attempt_span = take s1
+    let Ok(TurnCommitted(_, v1)) = finish_ordered_in_turn(mut mem, take r1) else {
         fail("Ok draft did not commit")
     }
     assert_watched_span(w1, Committed, v1)
@@ -663,7 +703,8 @@ fn test_finish_ordered_in_turn_closes_attempt_span_on_all_exits(
         take r2,
     ) = draft_ordered_for_span_law(mut mem, mem_owner, mem_rows, 1u64, list.new(), true)?
     let (take s2, w2) = open_watched_attempt(12u64)
-    let Ok(TurnKept(kept_receipt, _)) = finish_ordered_in_turn(mut mem, take r2, take s2) else {
+    mem.writer_scratch.attempt_span = take s2
+    let Ok(TurnKept(kept_receipt, _)) = finish_ordered_in_turn(mut mem, take r2) else {
         fail("KeptReply draft did not return TurnKept")
     }
     assert(kept_receipt.reply == b"kept")
@@ -685,7 +726,8 @@ fn test_finish_ordered_in_turn_closes_attempt_span_on_all_exits(
     )?
     mem.accounting.ceiling = mem.accounting.resident
     let (take s3, w3) = open_watched_attempt(13u64)
-    let Ok(TurnNoRoom(Resident(_))) = finish_ordered_in_turn(mut mem, take r3, take s3) else {
+    mem.writer_scratch.attempt_span = take s3
+    let Ok(TurnNoRoom(Resident(_))) = finish_ordered_in_turn(mut mem, take r3) else {
         fail("over-resident draft did not refuse with Resident")
     }
     assert(!turn_batch_active(mem))
@@ -764,9 +806,10 @@ fn test_finish_ordered_in_turn_closes_attempt_span_on_all_exits(
         },
     )
     let (take ds0, dw0) = open_watched_attempt(20u64)
+    disk.writer_scratch.attempt_span = take ds0
     let Ok(
         TurnNoRoom(Resident(_)),
-    ) = finish_ordered_in_turn(mut disk, RanCommit(take dv0, take freed_draft), take ds0) else {
+    ) = finish_ordered_in_turn(mut disk, RanCommit(take dv0, take freed_draft)) else {
         fail("reserve_tiered_freed refusal did not return TurnNoRoom")
     }
     assert(!turn_batch_active(disk))
@@ -800,9 +843,8 @@ fn test_finish_ordered_in_turn_closes_attempt_span_on_all_exits(
         },
     )
     let (take ds1, dw1) = open_watched_attempt(21u64)
-    let Error(
-        Before(Full(Journal(_)), None),
-    ) = finish_ordered_in_turn(mut disk, take dr1, take ds1) else {
+    disk.writer_scratch.attempt_span = take ds1
+    let Error(Before(Full(Journal(_)), None)) = finish_ordered_in_turn(mut disk, take dr1) else {
         fail("over-journal draft did not return Before(Full(Journal(_)))")
     }
     assert(!turn_batch_active(disk))
@@ -890,7 +932,7 @@ fn broken_handoff_case(
             disposition_payload(1u64, 0u64),
             false,
         )?
-        let Ok(TurnCommitted(_, _)) = finish_ordered_in_turn(mut disk, take seed_r, None) else {
+        let Ok(TurnCommitted(_, _)) = finish_ordered_in_turn(mut disk, take seed_r) else {
             fail("seed ordered commit failed")
         }
         free_stream_reservation(mut disk, seed_c.stream, position, Some(seed_c.reservation))
@@ -911,7 +953,8 @@ fn broken_handoff_case(
     let head = version(snapshot(disk))
     fixture_broken_handoff(mut disk)
     let (take span, watched) = open_watched_attempt(22u64)
-    let after = match finish_ordered_in_turn(mut disk, take ran, take span) {
+    disk.writer_scratch.attempt_span = take span
+    let after = match finish_ordered_in_turn(mut disk, take ran) {
         Error(After(_)) => true,
         Error(Before(_, None)) => false,
         Ok(_) | Error(Before(_, Some(_))) => fail("a broken handoff returned no error"),
