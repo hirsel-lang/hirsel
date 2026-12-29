@@ -463,6 +463,7 @@ lookup outcomes. A partially populated depot has its own `remote-mixed` outcome.
 | [`std_http_date_codec`](workloads/std_http_date_codec/README.md) | Pure-Hirsel RFC 9110 IMF-fixdate, RFC 850 and asctime parsing plus formatting against pyfisch/httpdate v1.0.4 |
 | [`std_pem_rfc7468_codec`](workloads/std_pem_rfc7468_codec/README.md) | RFC 7468 PEM bundle decoding, single-block parsing, and 64-column encoding against RustCrypto pem-rfc7468 1.0.0 |
 | [`std_list_closure_pipeline`](workloads/std_list_closure_pipeline/README.md) | Pure-Hirsel `std.list` higher-order `scoped fn` closure pipelines (`filter_map`, `map`, `sort`, `dedup_by`, `binary_search_by`, `partition_point`, `position`, `find`, `is_sorted_by`, `any`, `all`) against `rust-itertools/itertools` 0.16.1 |
+| [`webrtc-sdp-session-codec`](workloads/webrtc-sdp-session-codec/README.md) | WebRTC SDP session parsing and canonical writing against Mozilla `webrtc-sdp` 0.3.18 |
 | [`ws-frame-codec`](workloads/ws-frame-codec/README.md) | Pure-Hirsel RFC 6455 WebSocket frame decoding, AVX2 masking, UTF-8 validation and encoding against tungstenite-rs 0.30.0 |
 | [`ui-text-bidi-resolve`](workloads/ui-text-bidi-resolve/README.md) | Unicode UAX #9 bidi screening, embedding-level resolution and visual reorder against servo/unicode-bidi 0.3.18 |
 | [`htoml-query-startup`](workloads/htoml-query-startup/README.md) | Pure-Hirsel TOML 1.0 CLI cold startup, validation, dotted-path lookup and formatting against tamasfe/taplo 0.9.3 |

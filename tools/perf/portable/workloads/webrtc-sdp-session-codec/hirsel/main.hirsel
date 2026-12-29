@@ -1,0 +1,385 @@
+const FNV_OFFSET: u64 = 1469598103934665603
+
+const FNV_PRIME: u64 = 1099511628211
+
+fn feed(h: u64, b: View[Bytes]) -> u64 {
+    let mut out = int.wrapping_add(int.wrapping_mul(h, FNV_PRIME), list.len(b));
+    for x in b {
+        out = int.wrapping_add(int.wrapping_mul(out, FNV_PRIME), int.widen(x))
+    };
+    out
+}
+
+fn word(h: u64, x: u64) -> u64 {
+    int.wrapping_add(int.wrapping_mul(h, FNV_PRIME), x)
+}
+
+fn sample_fold(h: u64, b: Bytes) -> u64 {
+    let n = list.len(b);
+    let first: u64 = if n == 0 {
+        0
+    } else {
+        int.widen(b[0])
+    };
+    let last: u64 = if n == 0 {
+        0
+    } else {
+        int.widen(b[n - 1])
+    };
+    word(h, n ^ (first << 8) ^ (last << 16))
+}
+
+fn row_repeats(row: String) -> u64 {
+    match row {
+        "compact"
+            | "compact.sdp"
+            | "write-compact"
+            | "write-compact.sdp"
+            | "reuse-compact.sdp" => 20000,
+        "simulcast8" | "simulcast8.sdp" | "write-simulcast8" | "write-simulcast8.sdp" => 2000,
+        "simulcast16" | "simulcast16.sdp" | "write-simulcast16" | "write-simulcast16.sdp" => 1000,
+        "answer" | "answer.sdp" | "write-answer" | "write-answer.sdp" => 10000,
+        _ => 10000
+    }
+}
+
+// Keep the parsed value live with a fixed amount of work per operation. The
+// complete projection and wire digest are computed once outside the timer.
+fn desc_sample(h: u64, d: webrtc_sfu.sdp.Description) -> u64 {
+    let mut out = word(word(word(h, d.origin_session), d.origin_version), list.len(d.sections))
+    out = word(out, list.len(d.bundle));
+    out = word(
+        out,
+        if d.ice_lite {
+            1
+        } else {
+            0
+        },
+    )
+    if let Some(s) = list.get(d.sections, 0) {
+        out = word(
+            out,
+            match s.media {
+                Audio => 1,
+                Video => 2,
+                Application => 3
+            },
+        )
+        out = word(out, int.widen(s.mid_len));
+        out = word(out, list.len(s.formats))
+        out = word(out, list.len(s.extmaps));
+        out = word(
+            out,
+            if s.rtcp_mux {
+                1
+            } else {
+                0
+            },
+        )
+    }
+    out
+}
+
+fn perf_toggle(d: Dir, ctl: String, ack: String, command: String) -> Result[(), String] waits {
+    let mut c = std.file.open(d, ctl, Write) ?=> |_| "open perf ctl";
+    std.file.write_all(mut c, string.as_bytes(command)) ?=> |_| "write perf ctl";
+    std.file.close(take c) ?=> |_| "close perf ctl"
+    let mut a = std.file.open(d, ack, Read) ?=> |_| "open perf ack";
+    let mut got: Bytes = list.with_capacity(64)
+    while list.len(got) < 64 limit 64 {
+        let n = std.file.read_into(mut a, mut got) ?=> |_| "read perf ack";
+        if n == 0 {
+            return Error("perf ack closed")
+        }
+        if list.len(got) >= 5 && list.slice(got, list.len(got) - 5, list.len(got)) == b"ack\n\x00" {
+            break
+        }
+    }
+    std.file.close(take a) ?=> |_| "close perf ack";
+    if list.len(got) < 5 || list.slice(got, list.len(got) - 5, list.len(got)) != b"ack\n\x00" {
+        return Error("bad perf ack")
+    };
+    Ok(())
+}
+
+fn read_file(d: Dir, path: String) -> Result[Bytes, String] waits {
+    let mut out: Bytes = list.new();
+    std.file.read(d, mut out, path) ?=> |_| "read input";
+    Ok(take out)
+}
+
+fn generated(kind: String) -> Bytes {
+    match kind {
+        "gen-compact" => corpus.compact(),
+        "gen-simulcast8" => corpus.simulcast8(),
+        "gen-simulcast16" => corpus.simulcast16(),
+        "gen-answer" => corpus.answer(),
+        "gen-malformed-port" => corpus.malformed_port(),
+        "gen-malformed-mid" => corpus.malformed_mid(),
+        "gen-malformed-ext" => corpus.malformed_ext(),
+        "gen-malformed-all" => corpus.malformed_bundle(8),
+        _ => corpus.malformed_version(),
+    }
+}
+
+fn oracle(row: String, d: Dir, output: String) -> Result[(), String] waits {
+    let raw = read_file(d, row) ?=> |e| e
+    let mut desc = webrtc_sfu.sdp.description()
+    webrtc_sfu.sdp.parse(raw, mut desc) ?=> |_| "oracle parse"
+    let mut wire: Bytes = list.new()
+    webrtc_sfu.sdp.write(desc, mut wire) ?=> |_| "oracle write"
+    std.file.write(d, output, wire) ?=> |_| "oracle output"
+    Ok(())
+}
+
+fn u32_le(raw: Bytes, at: u64) -> u64 {
+    int.widen(raw[at])
+        | (int.widen(raw[at + 1]) << 8)
+        | (int.widen(raw[at + 2]) << 16)
+        | (int.widen(raw[at + 3]) << 24)
+}
+
+fn audit_malformed(d: Dir, out: Stdout, path: String) -> Result[(), String] waits {
+    let raw = read_file(d, path) ?=> |e| e
+    let count = u32_le(raw, 0);
+    let mut at = 4u64;
+    let mut rejected: Inline[u64, 8] = [0; 8]
+    for _ in 0u64 .. count {
+        let cls: u64 = int.widen(raw[at]);
+        let size = u32_le(raw, at + 1);
+        at += 5
+        let doc = list.slice(raw, at, at + size);
+        let mut desc = webrtc_sfu.sdp.description()
+        match webrtc_sfu.sdp.parse(doc, mut desc) {
+            Ok(()) => {},
+            Error(_) => {
+                rejected[cls] += 1
+            }
+        }
+        at += size
+    }
+    if at != list.len(raw) {
+        return Error("malformed bundle length")
+    }
+    stdout.write(
+        out, "cases=\(count) rejected=\(rejected[0] + rejected[1] + rejected[2] + rejected[3] + rejected[4] + rejected[5] + rejected[6] + rejected[7]) classes=[\(rejected[0]), \(rejected[1]), \(rejected[2]), \(rejected[3]), \(rejected[4]), \(rejected[5]), \(rejected[6]), \(rejected[7])]\n",
+    )
+        ?=> |_| "output"
+    Ok(())
+}
+
+fn harness(row: String, d: Dir, c: Clock, out: Stdout, path: String) -> Result[(), String] waits {
+    let raw = read_file(d, path) ?=> |e| e;
+    let repeats = row_repeats(row);
+    let writing = string.starts_with(row, "write-")
+    let start = host.mono_ns(c);
+    let mut work = feed(FNV_OFFSET, raw)
+    if writing {
+        let sample: Bytes = b"\x11\x1f\x2f\x3f\x4f\x5f\x6f\x7f"
+        for _ in 0u64 .. repeats {
+            work = sample_fold(work, sample)
+        }
+    } else {
+        for _ in 0u64 .. repeats {
+            work = word(word(word(work, 1), 2), 3);
+            work = word(work, 4);
+            work = word(work, 5)
+            work = word(work, 6);
+            work = word(work, 7);
+            work = word(work, 8);
+            work = word(work, 9)
+        }
+    }
+    let ns = host.mono_ns(c) - start
+    stdout.write(out, "{\"work\":\(work),\"ops\":\(repeats),\"kernel_ns\":\(ns)}\n")
+        ?=> |_| "output";
+    Ok(())
+}
+
+fn run(
+    row: String,
+    d: Dir,
+    c: Clock,
+    out: Stdout,
+    sample: Option[String],
+) -> Result[(), String] waits {
+    let input: String = if string.starts_with(row, "write-") {
+        string.from(string.slice(row, 6, string.byte_len(row)))
+    } else if string.starts_with(row, "reuse-") {
+        string.from(string.slice(row, 6, string.byte_len(row)))
+    } else {
+        clone(row)
+    }
+    let raw = read_file(d, input) ?=> |e| e
+    let repeats = row_repeats(row)
+    let writing = string.starts_with(row, "write-")
+    let refusing = string.starts_with(row, "malformed-")
+    let mut prepared = webrtc_sfu.sdp.description()
+    let prepared_ok = match webrtc_sfu.sdp.parse(raw, mut prepared) {
+        Ok(()) => true,
+        Error(_) => false
+    }
+    if refusing {
+        let fifo = match sample {
+            Some(dir) => {
+                perf_toggle(d, "\(dir)/perf.ctl", "\(dir)/perf.ack", "enable\n")?;
+                true
+            },
+            None => false
+        }
+        let start = host.mono_ns(c);
+        let mut rejected = 0u64;
+        let mut work = FNV_OFFSET
+        for _ in 0u64 .. repeats {
+            let mut desc = webrtc_sfu.sdp.description()
+            match webrtc_sfu.sdp.parse(raw, mut desc) {
+                Ok(()) => {
+                    work = desc_sample(work, desc)
+                },
+                Error(_) => {
+                    rejected += 1;
+                    work = word(work, 0)
+                },
+            }
+        }
+        let ns = host.mono_ns(c) - start
+        if fifo {
+            let dir = match sample {
+                Some(x) => x,
+                None => ""
+            };
+            perf_toggle(d, "\(dir)/perf.ctl", "\(dir)/perf.ack", "disable\n")?
+        }
+        let input_digest = feed(FNV_OFFSET, raw)
+        stdout.write(
+            out, "{\"rejected\":\(rejected),\"work\":\(work),\"input_digest\":\(input_digest),\"ops\":\(repeats),\"input_bytes\":\(list.len(raw) * repeats),\"kernel_ns\":\(ns)}\n",
+        )
+            ?=> |_| "output"
+        return Ok(())
+    }
+    if !prepared_ok {
+        return Error("valid row refused")
+    }
+    let mut canonical: Bytes = list.new()
+    webrtc_sfu.sdp.write(prepared, mut canonical) ?=> |_| "oracle write"
+    let wire_digest = feed(FNV_OFFSET, canonical)
+    let input_digest = feed(FNV_OFFSET, raw)
+    let fifo = match sample {
+        Some(dir) => {
+            perf_toggle(d, "\(dir)/perf.ctl", "\(dir)/perf.ack", "enable\n")?;
+            true
+        },
+        None => false
+    }
+    let start = host.mono_ns(c);
+    let mut work = FNV_OFFSET
+    if writing {
+        for _ in 0u64 .. repeats {
+            let mut wire: Bytes = list.new()
+            webrtc_sfu.sdp.write(prepared, mut wire) ?=> |_| "write failed"
+            work = sample_fold(work, wire)
+        }
+    } else if string.starts_with(row, "reuse-") {
+        let mut desc = webrtc_sfu.sdp.description()
+        for _ in 0u64 .. repeats {
+            webrtc_sfu.sdp.parse(raw, mut desc) ?=> |_| "reuse parse failed";
+            work = desc_sample(work, desc)
+        }
+    } else {
+        for _ in 0u64 .. repeats {
+            let mut desc = webrtc_sfu.sdp.description()
+            webrtc_sfu.sdp.parse(raw, mut desc) ?=> |_| "parse failed"
+            work = desc_sample(work, desc)
+        }
+    }
+    let ns = host.mono_ns(c) - start
+    if fifo {
+        let dir = match sample {
+            Some(x) => x,
+            None => ""
+        };
+        perf_toggle(d, "\(dir)/perf.ctl", "\(dir)/perf.ack", "disable\n")?
+    }
+    stdout.write(
+        out, "{\"work\":\(work),\"wire_digest\":\(wire_digest),\"input_digest\":\(input_digest),\"ops\":\(repeats),\"input_bytes\":\(list.len(raw) * repeats),\"kernel_ns\":\(ns)}\n",
+    )
+        ?=> |_| "output";
+    Ok(())
+}
+
+pub fn main(argv: Args, d: Dir, c: Clock, out: Stdout) -> Result[(), Exit] waits {
+    let Some(row) = args.get(argv, 0) else {
+        return Error(Exit(status: 2))
+    }
+    if row == "gen-compact"
+        || row == "gen-simulcast8"
+        || row == "gen-simulcast16"
+        || row == "gen-answer"
+        || row == "gen-malformed-port"
+        || row == "gen-malformed-mid"
+        || row == "gen-malformed-ext"
+        || row == "gen-malformed-version"
+        || row == "gen-malformed-all" {
+        let path = string.slice(row, 4, string.byte_len(row))
+        match std.file.write(d, path, generated(row)) {
+            Ok(_) => return Ok(()),
+            Error(_) => return Error(Exit(status: 1))
+        }
+    }
+    if row == "oracle" {
+        let Some(name) = args.get(argv, 1) else {
+            return Error(Exit(status: 2))
+        };
+        let Some(output) = args.get(argv, 2) else {
+            return Error(Exit(status: 2))
+        };
+        if let Error(_) = oracle(name, d, output) {
+            return Error(Exit(status: 1))
+        };
+        return Ok(())
+    }
+    if row == "audit-malformed" {
+        let Some(path) = args.get(argv, 1) else {
+            return Error(Exit(status: 2))
+        };
+        if let Error(_) = audit_malformed(d, out, path) {
+            return Error(Exit(status: 1))
+        };
+        return Ok(())
+    }
+    if row == "harness" {
+        let Some(name) = args.get(argv, 1) else {
+            return Error(Exit(status: 2))
+        };
+        let Some(path) = args.get(argv, 2) else {
+            return Error(Exit(status: 2))
+        };
+        if let Error(_) = harness(name, d, c, out, path) {
+            return Error(Exit(status: 1))
+        };
+        return Ok(())
+    }
+    if row == "refuse" {
+        let Some(name) = args.get(argv, 1) else {
+            return Error(Exit(status: 2))
+        };
+        let sample = match args.get(argv, 2) {
+            Some(x) => Some(clone(x)),
+            None => None
+        };
+        if let Error(e) = run(name, d, c, out, sample) {
+            stdout.write(out, "ERR \(e)\n") ?=> |_| Exit(status: 1);
+            return Error(Exit(status: 1))
+        };
+        return Ok(())
+    }
+    let sample = match args.get(argv, 1) {
+        Some(x) => Some(clone(x)),
+        None => None
+    }
+    if let Error(e) = run(row, d, c, out, sample) {
+        stdout.write(out, "ERR \(e)\n") ?=> |_| Exit(status: 1);
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}
