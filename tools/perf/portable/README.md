@@ -199,6 +199,7 @@ Workloads outside the catalog, such as your own, stay in `results/`.
 | [`cron-schedule-next-iter`](workloads/cron-schedule-next-iter/README.md) | Five-field cron parsing, refusal, next occurrence and 64-step iteration in UTC against croner 5.1.3. |
 | [`shared-table`](workloads/shared-table/README.md) | Reading and updating one live table from one, two, four and eight cores, against Rust |
 | [`simdjson`](workloads/simdjson/README.md) | Parsing, walking and writing three JSON documents with `std.json`, against simdjson |
+| [`uuid-rfc9562-codec`](workloads/uuid-rfc9562-codec/README.md) | RFC 9562 UUID parsing and formatting against uuid-rs 1.30.0 |
 | [`std-argon2id-kdf`](workloads/std-argon2id-kdf/README.md) | Argon2id v19 derivation at 19 and 64 MiB with one or four lanes against phc-winner-argon2, with raw tag, PHC and verification checks |
 | [`std-base64`](workloads/std-base64/README.md) | RFC 4648 standard padded and URL-safe unpadded Base64 encode and strict decode with `std.base64` on 1 KiB, 64 KiB and 16 MiB payloads against `simdutf 7.3.0` (`haswell` / `x86-64-v3`) |
 | [`decimal-fixed128-arith`](workloads/decimal-fixed128-arith/README.md) | Parsing, printing, exact arithmetic, rounding and comparison against rust-decimal 1.43.0, with a separate signed 128-bit oracle |

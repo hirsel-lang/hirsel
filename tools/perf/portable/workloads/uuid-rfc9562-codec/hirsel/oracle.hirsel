@@ -1,0 +1,206 @@
+const COUNT: u64 = 1048576
+const BLOCK: u64 = 262144
+const NEGATIVE_COUNT: u64 = 8192
+const RAW_LIMIT: u64 = 180 * 1024 * 1024
+
+type Corpus {
+    ids: List[ids.uuid.Uuid],
+    lower: List[String],
+    upper: List[String],
+    simple: List[String],
+    urn: List[String],
+}
+
+fn read_u32(raw: Bytes, mut at: u64) -> u64 {
+    let n: u64 = int.widen(list.word_le::[u32](raw, at))
+    at += 4
+    n
+}
+
+fn fixed_strings(raw: Bytes, mut at: u64, width: u64) -> Result[List[String], String] {
+    let n = read_u32(raw, mut at)
+    if n != BLOCK || at + n * width > list.len(raw) {
+        return Error("bad fixed text block")
+    }
+    let mut out: List[String] = list.with_capacity(n)
+    for _ in 0u64 .. n {
+        let text = string.from_utf8(clone(list.slice(raw, at, at + width))) ?=> |_| "invalid text corpus"
+        list.push(mut out, take text)
+        at += width
+    }
+    Ok(take out)
+}
+
+fn parse_corpus(raw: Bytes) -> Result[Corpus, String] {
+    if list.len(raw) < 12 || list.slice(raw, 0, 4) != b"URC1" || list.word_le::[u32](raw, 4) != 1 {
+        return Error("bad UUID corpus header")
+    }
+    let mut at = 8u64
+    if read_u32(raw, mut at) != COUNT || at + COUNT * 16 > list.len(raw) {
+        return Error("wrong UUID count")
+    }
+    let mut values: List[ids.uuid.Uuid] = list.with_capacity(COUNT)
+    for _ in 0u64 .. COUNT {
+        let mut octets: Inline[u8, 16] = [0; 16]
+        for i in 0u64 .. 16 {
+            octets[i] = raw[at + i]
+        }
+        at += 16
+        list.push(mut values, ids.uuid.from_bytes(octets))
+    }
+    let lower = fixed_strings(raw, mut at, 36)?
+    let upper = fixed_strings(raw, mut at, 36)?
+    let simple = fixed_strings(raw, mut at, 32)?
+    let urn = fixed_strings(raw, mut at, 45)?
+    if at != list.len(raw) {
+        return Error("trailing UUID corpus bytes")
+    }
+    Ok(Corpus(ids: take values, lower: take lower, upper: take upper, simple: take simple, urn: take urn))
+}
+
+fn parse_negative(raw: Bytes) -> Result[List[Bytes], String] {
+    if list.len(raw) < 8 || list.slice(raw, 0, 4) != b"URN1" {
+        return Error("bad negative header")
+    }
+    let mut at = 8u64
+    if int.widen(list.word_le::[u32](raw, 4)) != NEGATIVE_COUNT {
+        return Error("wrong negative count")
+    }
+    let mut out: List[Bytes] = list.with_capacity(NEGATIVE_COUNT)
+    for _ in 0u64 .. NEGATIVE_COUNT {
+        if at + 4 > list.len(raw) {
+            return Error("truncated negative length")
+        }
+        let n = read_u32(raw, mut at)
+        if at + n > list.len(raw) {
+            return Error("truncated negative bytes")
+        }
+        list.push(mut out, clone(list.slice(raw, at, at + n)))
+        at += n
+    }
+    if at != list.len(raw) {
+        return Error("trailing negative bytes")
+    }
+    Ok(take out)
+}
+
+fn append_id(mut out: Bytes, id: ids.uuid.Uuid) {
+    list.append(mut out, inline.as_list(ids.uuid.to_bytes(id)))
+}
+
+fn append_string(mut out: Bytes, text: String) {
+    list.append(mut out, string.as_bytes(text))
+}
+
+fn verify_negative(raw: Bytes) -> u8 {
+    let Ok(text) = string.from_utf8(clone(raw)) else {
+        return 1
+    }
+    match ids.uuid.parse(text) {
+        Ok(_) => 0,
+        Error(_) => 1,
+    }
+}
+
+pub fn verify(d: Dir, out: Stdout, corpus: Corpus, negatives: List[Bytes]) -> Result[(), String] waits {
+    let mut answer: Bytes = list.with_capacity(RAW_LIMIT)
+    for rows in [clone(corpus.lower), clone(corpus.upper), clone(corpus.simple), clone(corpus.urn)] {
+        for text in rows {
+            let id = ids.uuid.parse(text) ?=> |_| "valid UUID rejected"
+            append_id(mut answer, id)
+        }
+    }
+    for id in clone(corpus.ids) {
+        append_string(mut answer, ids.uuid.format_hyphenated(id))
+        append_string(mut answer, ids.uuid.format_simple(id))
+        append_string(mut answer, ids.uuid.format_urn(id))
+    }
+    for raw in negatives {
+        list.push(mut answer, verify_negative(raw))
+    }
+    std.file.write(d, "hirsel.bin", answer) ?=> |_| "cannot write oracle output"
+    stdout.write(out, "{\"op\":\"verify\",\"records\":\(list.len(answer)),\"digest\":\"\(std.sha256.hex(answer))\"}\n")
+        ?=> |_| "cannot write verification report"
+    Ok(())
+}
+
+fn fnv_bytes(mut h: u64, raw: Bytes) -> u64 {
+    for b in raw {
+        h = int.wrapping_mul(h ^ int.widen(b), 1099511628211u64)
+    }
+    h
+}
+
+fn fnv_string(mut h: u64, text: String) -> u64 {
+    fnv_bytes(mut h, string.as_bytes(text))
+}
+
+fn parse_list(mut got: List[ids.uuid.Uuid], rows: List[String]) -> Result[(), String] {
+    for text in rows {
+        let id = ids.uuid.parse(text) ?=> |_| "timed UUID parse failed"
+        list.push(mut got, id)
+    }
+    Ok(())
+}
+
+fn report(out: Stdout, label: String, units: u64, digest: u64, elapsed: u64) -> Result[(), String] waits {
+    stdout.write(out, "{\"op\":\"\(label)\",\"units\":\(units),\"digest\":\"\(digest:016x)\",\"kernel_ns\":\(elapsed)}\n")
+        ?=> |_| "cannot write timed report"
+    Ok(())
+}
+
+fn timed_parse(
+    label: String,
+    first: List[String],
+    second: List[String],
+    ctl: Option[String],
+    ack: Option[String],
+    d: Dir,
+    clock: Clock,
+    out: Stdout,
+) -> Result[(), String] waits {
+    let mut got: List[ids.uuid.Uuid] = list.with_capacity(COUNT)
+    perf_ctl(d, ctl, ack, "enable\n")?
+    let begin = host.mono_ns(clock)
+    parse_list(mut got, first)?
+    parse_list(mut got, second)?
+    let elapsed = host.mono_ns(clock) - begin
+    perf_ctl(d, ctl, ack, "disable\n")?
+    let mut digest = 14695981039346656037u64
+    for id in got {
+        digest = fnv_bytes(mut digest, inline.as_list(ids.uuid.to_bytes(id)))
+    }
+    report(out, label, COUNT, digest, elapsed)
+}
+
+fn timed_format(
+    label: String,
+    values: List[ids.uuid.Uuid],
+    urn: bool,
+    ctl: Option[String],
+    ack: Option[String],
+    d: Dir,
+    clock: Clock,
+    out: Stdout,
+) -> Result[(), String] waits {
+    let mut rendered: List[String] = list.with_capacity(if urn { COUNT * 2 } else { COUNT })
+    perf_ctl(d, ctl, ack, "enable\n")?
+    let begin = host.mono_ns(clock)
+    if urn {
+        for id in values {
+            list.push(mut rendered, ids.uuid.format_simple(id))
+            list.push(mut rendered, ids.uuid.format_urn(id))
+        }
+    } else {
+        for id in values {
+            list.push(mut rendered, ids.uuid.format_hyphenated(id))
+        }
+    }
+    let elapsed = host.mono_ns(clock) - begin
+    perf_ctl(d, ctl, ack, "disable\n")?
+    let mut digest = 14695981039346656037u64
+    for text in rendered {
+        digest = fnv_string(mut digest, text)
+    }
+    report(out, label, if urn { COUNT * 2 } else { COUNT }, digest, elapsed)
+}
