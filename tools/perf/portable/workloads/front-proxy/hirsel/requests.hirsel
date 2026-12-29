@@ -1,0 +1,203 @@
+type Probe: send {
+    path: String,
+    tls_on: bool,
+    req: std.http_client.Request,
+    size: u64,
+    status: u16,
+    encoding: String,
+}
+
+fn probe(path: String, kind: String, size: u64, tag: String, tls_on: bool) -> Probe {
+    let mut headers: List[
+        std.http_client.Header,
+    ] = [
+        std.http_client.Header(name: "CF-Connecting-IP", value: Public(b"192.0.2.1")),
+        std.http_client.Header(name: "X-Discard", value: Public(b"strip-me")),
+    ]
+    let mut status: u16 = 200
+    let mut coding = string.new()
+    if kind == "range" {
+        list.push(
+            mut headers,
+            std.http_client.Header(name: "Range", value: Public(b"bytes=113-4208")),
+        )
+        status = 206
+    }
+    if kind == "etag" {
+        list.push(
+            mut headers,
+            std.http_client.Header(
+                name: "If-None-Match",
+                value: Public(string.into_bytes(clone(tag))),
+            ),
+        )
+        status = 304
+    }
+    if kind == "gzip" || kind == "zstd" {
+        list.push(
+            mut headers,
+            std.http_client.Header(
+                name: "Accept-Encoding",
+                value: Public(string.into_bytes(clone(kind))),
+            ),
+        )
+        if kind == "gzip" {
+            coding = "gzip"
+        }
+    }
+    let req = std.http_client.Request(
+        method: "GET",
+        target: clone(path),
+        headers: take headers,
+        body: Fixed(0),
+    )
+    Probe(path: clone(path), tls_on, req: take req, size, status, encoding: take coding)
+}
+
+fn field(head: std.http_client.ResponseHead, name: Bytes) -> String {
+    for i in 0u64 .. std.http_client.field_count(head) {
+        if let Some((key, value)) = std.http_client.field_at(head, i) {
+            if std.http1.equal_ascii(key, name) {
+                if let Some(text1) = string.view_utf8(value) {
+                    return string.from(text1)
+                }
+            }
+        }
+    }
+    string.new()
+}
+
+type Client = std.http_client.Connection
+
+fn connect_tls(n: Net, c: Clock, roots: Bytes) -> Result[Client, String] waits {
+    let conn = std.http_client.open_tls(
+        n,
+        std.net.localhost(19443),
+        "localhost",
+        "localhost",
+        Roots(clone(roots)),
+        PublicWeb1,
+        c,
+        due(c),
+    )
+        ?=> |_| "TLS handshake failed"
+    Ok(take conn)
+}
+
+fn request(
+    n: Net,
+    c: Clock,
+    roots: Bytes,
+    p: Probe,
+    mut pool: Option[Client],
+    mut data: Bytes,
+) -> Result[u16, String] waits {
+    let stale = match view pool {
+        Some(conn) => !std.http_client.reusable(conn),
+        None => false,
+    }
+    if stale {
+        pool = None
+    }
+    if p.tls_on && option.is_none(pool) {
+        pool = Some(connect_tls(n, c, roots)?)
+    }
+    let mut conn = if let Some(take held) = replace(mut pool, None) {
+        let mut held = take held
+        std.http_client.start(mut held, p.req, due(c)) ?=> |_| "write request"
+        take held
+    } else {
+        let sock = host.connect_unix(n, "bench", "origin.sock", At(c, due(c)))
+            ?=> |_| "connect origin.sock"
+        let opened = std.http_client.attach(take sock, "localhost", c, p.req, due(c))
+            ?=> |_| "attach"
+        take opened
+    }
+    std.http_client.finish_request(mut conn, 2097152) ?=> |_| "read response headers"
+    list.clear(mut data)
+    loop {
+        list.reserve(mut data, 16384)
+        let count = std.http_client.read(mut conn, mut data) ?=> |_| "truncated response"
+        if count == 0 {
+            break
+        }
+    }
+    let status = std.http_client.status(std.http_client.head(conn))
+    pool = Some(take conn)
+    Ok(status)
+}
+
+fn validate(
+    p: Probe,
+    pool: Option[Client],
+    status: u16,
+    body: Bytes,
+    expected: Bytes,
+) -> Result[String, String] {
+    if status != p.status
+        || list.len(body) != p.size
+        || std.sha256.hex(body) != std.sha256.hex(expected) {
+        return Error(
+            "\(p.path) expected \(p.status)/\(p.size), got \(status)/\(list.len(body)) bytes or wrong SHA-256",
+        )
+    }
+    let Some(conn) = view pool else {
+        return Error("missing response")
+    }
+    let head = std.http_client.head(conn)
+    if field(head, b"content-encoding") != p.encoding {
+        return Error("\(p.path) wrong encoding")
+    }
+    if status == 206 && field(head, b"content-range") != "bytes 113-4208/65536" {
+        return Error("wrong Content-Range")
+    }
+    if status != 304
+        && p.path != "/generation"
+        && !string.starts_with(field(head, b"content-type"), "text/plain") {
+        return Error("\(p.path) wrong media type")
+    }
+    let tag = field(head, b"etag")
+    if status == 304 {
+        let mut matched = false
+        for f in p.req.headers {
+            if f.name == "If-None-Match" {
+                if let Public(value) = view f.value {
+                    matched = value == string.as_bytes(tag)
+                }
+            }
+        }
+        if !matched {
+            return Error("304 missing the requested validator")
+        }
+    }
+    if string.starts_with(p.path, "/static/") {
+        if status == 200 && tag == "" {
+            return Error("\(p.path) missing ETag")
+        }
+    } else if p.path != "/generation" && field(head, b"x-origin") != "checked" {
+        return Error("\(p.path) upstream rewrite missing")
+    }
+    Ok(take tag)
+}
+
+fn verify(h: Host, roots: Bytes, p: Probe, expected: Bytes) -> Result[String, String] waits {
+    let mut pool: Option[Client] = None
+    let mut data: Bytes = list.new()
+    let status = request(h.n, h.c, roots, p, mut pool, mut data)?
+    validate(p, pool, status, data, expected)
+}
+
+fn check_limit(h: Host) -> Result[(), String] waits {
+    let mut pool: Option[Client] = None
+    let mut data: Bytes = list.new()
+    let p = probe("/limit", "", 4096, "", false)
+    let status = request(h.n, h.c, b"", p, mut pool, mut data)?
+    let _ = validate(p, pool, status, data, payload(4096))?
+    let second = request(h.n, h.c, b"", p, mut pool, mut data)?
+    let _ = validate(p, pool, second, data, payload(4096))?
+    let denied = request(h.n, h.c, b"", p, mut pool, mut data)?
+    if denied != 429 {
+        return Error("rate limit expected 429 got \(denied)")
+    }
+    Ok(())
+}

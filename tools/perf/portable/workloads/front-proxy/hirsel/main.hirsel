@@ -1,0 +1,432 @@
+fn expected_answer(
+    name: String,
+    small: Bytes,
+    medium: Bytes,
+    large: Bytes,
+    gzip: Bytes,
+    stream: Bytes,
+) -> Bytes {
+    match name {
+        "64k" | "zstd-identity" => clone(medium),
+        "1m" => clone(large),
+        "range" => std.http.copy_bytes(list.slice(medium, 113, 4209)),
+        "gzip" => clone(gzip),
+        "304" => b"",
+        "stream" | "tls-stream" => clone(stream),
+        _ => clone(small),
+    }
+}
+
+fn case_digest(name: String, answer: Bytes) -> String {
+    if name == "reload" {
+        std.sha256.hex(string.as_bytes("reload:a->b->a->b:\(std.sha256.hex(answer))"))
+    } else {
+        std.sha256.hex(answer)
+    }
+}
+
+fn suite(
+    h: Host,
+    peer: String,
+    mode: String,
+    total: u64,
+    mut values: Results,
+) -> Result[(), String] waits {
+    let roots = read(h.d, "ca.pem")?
+    let small = payload(4096)
+    let relay = probe("/relay", "", 4096, "", false)
+    let _ = verify(h, roots, relay, small)?
+    if mode == "profile" {
+        profile(h, peer, "stat", mut values)?
+        return profile(h, peer, "record", mut values)
+    }
+    if mode == "trace" {
+        return profile(h, peer, "trace", mut values)
+    }
+    if mode == "idle" {
+        return idle(h, peer, roots, total, mut values)
+    }
+    let medium = payload(65536)
+    let tag = verify(h, roots, probe("/static/65536.txt", "", 65536, "", false), medium)?
+    let large = payload(1048576)
+    let gzip = read(h.d, "static/65536.txt.gz")?
+    let mut stream: Bytes = list.with_capacity(262144)
+    for _ in 0u64 .. 64u64 {
+        let _ = list.append(mut stream, small)
+    }
+    for c in case_specs(list.len(gzip)) {
+        if !peer_supports_case(peer, c.name) {
+            continue
+        }
+        if c.name == "rate" {
+            check_limit(h)?
+        }
+        let p = probe(c.path, c.kind, c.size, tag, string.starts_with(c.name, "tls-"))
+        let answer = expected_answer(c.name, small, medium, large, gzip, stream)
+        if mode == "parity" {
+            let _ = verify(h, roots, p, answer)?
+            if c.name == "reload" {
+                let _ = verify(h, b"", probe("/generation", "", 1, "", false), b"a")?
+                reload(h, peer, 1)?
+                let _ = verify(h, roots, p, answer)?
+            }
+            record(mut values, peer, c.name, "verified", 1)
+        } else {
+            bench_case(h, peer, c.name, p, tag, c.kind, roots, answer, c.count, mode, mut values)?
+        }
+    }
+    Ok(())
+}
+
+fn server_argv(h: Host, peer: String, mode: String) -> Result[List[String], String] {
+    let cmd: List[String] = match peer {
+        "front" => ["./front", "--serve"],
+        "nginx" => [peer_bin(h, "nginx"), "-p", "./", "-c", "active"],
+        "caddy" => [peer_bin(h, "caddy"), "run", "--config", "active", "--adapter", "caddyfile"],
+        "pingora" => [peer_bin(h, "pingora-front")],
+        _ => return Error("unknown peer \(peer)"),
+    }
+    let mut argv: List[String] = []
+    if mode == "trace" {
+        argv = ["strace", "-f", "-c", "-o", "\(peer)-trace"]
+    }
+    for arg in cmd {
+        list.push(mut argv, clone(arg))
+    }
+    Ok(take argv)
+}
+
+fn one(
+    h: Host,
+    peer: String,
+    mode: String,
+    total: u64,
+    mut values: Results,
+) -> Result[(), String] waits {
+    clean(h.d, "origin.sock")?
+    clean(h.d, "reload.sock")?
+    clean(h.d, "pingora.sock")?
+    config(h, peer, "a")?
+    let argv = server_argv(h, peer, mode)?
+    let server = launch(h, argv)?
+    let bridge_proc = if peer == "front" && mode != "profile" && mode != "trace" {
+        Some(launch(h, ["./front-bench", "bridge"])?)
+    } else {
+        None
+    }
+    pause(h.c, 600)
+    let outcome = suite(h, peer, mode, total, mut values)
+    if let Some(take tls_proxy) = take bridge_proc {
+        stop(h.c, take tls_proxy)
+    }
+    stop(h.c, take server)
+    outcome
+}
+
+fn run_portable(h: Host, engine: String, case_name: String) -> Result[(), String] waits {
+    let peer = normalize_peer(engine)?
+    if !peer_supports_case(peer, case_name) {
+        return Error("\(engine) does not support \(case_name)")
+    }
+    prepare(h.d)?
+    let gzip = read(h.d, "static/65536.txt.gz")?
+    let Some(spec) = find_case(case_name, list.len(gzip)) else {
+        return Error("unknown case \(case_name)")
+    }
+    let Spawned(take upstream_proc, _, _, _) = start(h, "./front-bench", ["upstream"], false)?
+    clean(h.d, "origin.sock")?
+    clean(h.d, "reload.sock")?
+    clean(h.d, "pingora.sock")?
+    config(h, peer, "a")?
+    let argv = server_argv(h, peer, "portable")?
+    let server = launch(h, argv)?
+    let bridge_proc = if peer == "front" {
+        Some(launch(h, ["./front-bench", "bridge"])?)
+    } else {
+        None
+    }
+    pause(h.c, 600)
+    let outcome = portable_body(h, engine, peer, spec, gzip)
+    if let Some(take tls_proxy) = take bridge_proc {
+        stop(h.c, take tls_proxy)
+    }
+    stop(h.c, take server)
+    stop(h.c, take upstream_proc)
+    let reading = outcome?
+    let mut line = string.new()
+    let fmt = std.json.interop::[CaseReading](RejectUnknown) ?=> |_| "reading schema"
+    std.json.push_typed(mut line, fmt, reading) ?=> |_| "reading encoding"
+    string.push(mut line, "\n")
+    stdout.write(h.out, line) ?=> |_| "cannot write stdout"
+    Ok(())
+}
+
+fn portable_body(
+    h: Host,
+    engine: String,
+    peer: String,
+    spec: CaseSpec,
+    gzip: Bytes,
+) -> Result[CaseReading, String] waits {
+    let roots = read(h.d, "ca.pem")?
+    let small = payload(4096)
+    let medium = payload(65536)
+    let large = payload(1048576)
+    let mut stream: Bytes = list.with_capacity(262144)
+    for _ in 0u64 .. 64u64 {
+        let _ = list.append(mut stream, small)
+    }
+    let _ = verify(h, roots, probe("/relay", "", 4096, "", false), small)?
+    let tag = verify(h, roots, probe("/static/65536.txt", "", 65536, "", false), medium)?
+    if spec.name == "rate" {
+        check_limit(h)?
+    }
+    let p = probe(spec.path, spec.kind, spec.size, tag, string.starts_with(spec.name, "tls-"))
+    let answer = expected_answer(spec.name, small, medium, large, gzip, stream)
+    let (
+        n,
+        elapsed,
+        p99,
+        _,
+        bad,
+        _,
+    ) = run_case(h, peer, spec.name, p, tag, spec.kind, roots, answer, spec.count, "baseline")?
+    let rps = if elapsed == 0 {
+        0u64
+    } else {
+        n * 1000000000 / elapsed
+    }
+    Ok(CaseReading(
+        engine: clone(engine),
+        case_name: clone(spec.name),
+        ops: n,
+        kernel_ns: elapsed,
+        p99_ns: p99,
+        req_per_s: rps,
+        dropped: bad,
+        digest: case_digest(spec.name, answer),
+        ok: bad == 0,
+    ))
+}
+
+pub type Row: codec {
+    workload: String,
+    metric: String,
+    hirsel_num: u64,
+    hirsel_display: String,
+    peer_name: String,
+    peer_num: u64,
+    peer_display: String,
+    ratio_display: String,
+}
+
+pub type Receipt: codec {
+    schema: String,
+    tier: String,
+    max_age_min: u64,
+    suite: String,
+    host: String,
+    status: String,
+    qualified: bool,
+    load1: f64,
+    hirsel_sha: String,
+    measured_at_utc: String,
+    measured_epoch: u64,
+    headline: String,
+    notes: String,
+    rows: List[Row],
+    samples: Results,
+}
+
+fn emit(h: Host, mode: String, take values: Results, load1: f64) -> Result[(), String] waits {
+    let mut rows: List[Row] = list.new()
+    let mut drops = 0u64
+    for v in values {
+        if v.metric == "dropped" {
+            drops += v.value
+        }
+        if v.peer == "front" {
+            continue
+        }
+        for f in values {
+            if f.peer == "front" && f.workload == v.workload && f.metric == v.metric {
+                let ratio = if v.value == 0 {
+                    "n/a"
+                } else {
+                    let scaled = f.value * 100 / v.value
+                    "\(scaled / 100).\(scaled / 10 % 10)\(scaled % 10)x"
+                }
+                list.push(
+                    mut rows,
+                    Row(
+                        workload: clone(v.workload),
+                        metric: clone(v.metric),
+                        hirsel_num: f.value,
+                        hirsel_display: "\(f.value) \(v.metric)",
+                        peer_name: clone(v.peer),
+                        peer_num: v.value,
+                        peer_display: "\(v.value) \(v.metric)",
+                        ratio_display: take ratio,
+                    ),
+                )
+            }
+        }
+    }
+    let now = host.wall_ms(h.c)
+    let mut timestamp = string.new()
+    std.time.push_rfc3339(mut timestamp, option.unwrap(std.time.from_unix_ms(now)), 0, 0)
+        ?=> |_| "timestamp"
+    let host_name = text(h.procfs, "sys/kernel/hostname")?
+    let revision = text(h.d, "revision")?
+    let headline = if mode == "baseline" || mode == "smoke" {
+        "Front vs nginx, Caddy and Pingora (\(mode)), \(drops) reload drops"
+    } else {
+        "Front vs nginx, Caddy and Pingora (\(mode))"
+    }
+    let traffic = match mode {
+        "profile" | "trace" => "Single-client relay profile",
+        "parity" => "Isolated HTTP/1.1 answer checks",
+        "idle" => "Idle TLS with HTTP/1.1 wake probes",
+        _ => "Four closed-loop HTTP/1.1 clients",
+    }
+    let receipt = Receipt(
+        schema: "hirsel-perf-live/v1",
+        tier: "coarse",
+        max_age_min: 180,
+        suite: "front-proxy",
+        host: string.from(string.trim(host_name)),
+        status: if drops == 0 {
+            "ok"
+        } else {
+            "failed"
+        },
+        qualified: false,
+        load1,
+        hirsel_sha: string.from(string.trim(revision)),
+        measured_at_utc: take timestamp,
+        measured_epoch: now / 1000,
+        headline: take headline,
+        notes: "Server CPU \(h.cpu). \(traffic). Ratios are Front/peer. Front TLS includes a Hirsel connector. Upstream connection reuse depends on the server build. zstd is identity fallback. Stock Caddy has no rate limiter.",
+        rows: take rows,
+        samples: take values,
+    )
+    let mut encoded = string.new()
+    let fmt = std.json.interop::[Receipt](RejectUnknown) ?=> |_| "receipt schema"
+    std.json.push_typed(mut encoded, fmt, receipt) ?=> |_| "receipt encoding"
+    let path = if mode == "baseline" {
+        "front-proxy.json"
+    } else {
+        "\(mode).json"
+    }
+    save(h.d, path, string.as_bytes(encoded))?
+    if drops > 0 {
+        return Error("\(drops) dropped requests during reload")
+    }
+    Ok(())
+}
+
+fn run_all(h: Host, mode: String, total: u64) -> Result[(), String] waits {
+    prepare(h.d)?
+    let raw = text(h.procfs, "loadavg")?
+    let Some((first, _)) = std.string.split_once(raw, " ") else {
+        return Error("loadavg")
+    }
+    let load1 = std.float.parse64(first) ?=> |_| "load1"
+    let mut values: Results = list.new()
+    let Spawned(take upstream_proc, _, _, _) = start(h, "./front-bench", ["upstream"], false)?
+    for peer in ["front", "nginx", "caddy", "pingora"] {
+        let _ = stderr.write(h.err, "starting \(peer) \(mode)\n")
+        one(h, peer, mode, total, mut values)?
+        if mode == "baseline" || mode == "smoke" {
+            one(h, peer, "idle", total, mut values)?
+        }
+    }
+    stop(h.c, take upstream_proc)
+    emit(h, mode, take values, load1)
+}
+
+fn execute(h: Host, argv: Args) -> Result[(), String] waits {
+    let Some(mode) = args.get(argv, 0) else {
+        return Error("pass portable, parity, smoke, baseline, idle, profile or trace")
+    }
+    if mode == "upstream" || mode == "bridge" {
+        return serve(h, mode == "bridge")
+    }
+    if mode == "portable" {
+        let Some(engine) = args.get(argv, 1) else {
+            return Error("portable needs <engine> <case> [cpu] [peers-dir]")
+        }
+        let Some(case_name) = args.get(argv, 2) else {
+            return Error("portable needs <engine> <case> [cpu] [peers-dir]")
+        }
+        return run_portable(h, string.from(engine), string.from(case_name))
+    }
+    if mode != "smoke"
+        && mode != "parity"
+        && mode != "baseline"
+        && mode != "profile"
+        && mode != "trace"
+        && mode != "idle" {
+        return Error("invalid mode")
+    }
+    let total: u64 = if let Some(n) = args.get(argv, 2) {
+        int.parse(n) ?=> |_| "invalid idle count"
+    } else if mode == "smoke" {
+        64u64
+    } else {
+        10000u64
+    }
+    if total < 1 || total > 50000 {
+        return Error("idle range 1..50000")
+    }
+    run_all(h, mode, total)
+}
+
+pub fn main(
+    argv: Args,
+    d: Dir,
+    procfs: Dir,
+    n: Net,
+    c: Clock,
+    t: Tasks,
+    _random: Random,
+    out: Stdout,
+    err: Stderr,
+    x: HostExec,
+) -> Result[(), Exit] waits {
+    let mode = match args.get(argv, 0) {
+        Some(m) => string.from(m),
+        None => string.new(),
+    }
+    let (cpu, peers) = if mode == "portable" {
+        (
+            match args.get(argv, 3) {
+                Some(name) => string.from(name),
+                None => "0",
+            },
+            match args.get(argv, 4) {
+                Some(dir) => string.from(dir),
+                None => "./peers",
+            },
+        )
+    } else {
+        (
+            match args.get(argv, 1) {
+                Some(name) => string.from(name),
+                None => "0",
+            },
+            match args.get(argv, 3) {
+                Some(dir) => string.from(dir),
+                None => "./peers",
+            },
+        )
+    }
+    let h = Host(d, procfs, x, n, c, t, out, err, cpu: take cpu, peers: take peers)
+    match execute(h, argv) {
+        Ok(()) => Ok(()),
+        Error(why) => {
+            let _ = stderr.write(err, "front-bench: \(why)\n")
+            Error(Exit(status: 1))
+        },
+    }
+}

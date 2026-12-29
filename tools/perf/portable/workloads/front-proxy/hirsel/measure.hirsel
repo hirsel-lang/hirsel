@@ -1,0 +1,525 @@
+type Samples: send {
+    ns: List[u64],
+    failed: u64,
+    accepts: u64,
+}
+
+pub type Datum: codec {
+    peer: String,
+    workload: String,
+    metric: String,
+    value: u64,
+}
+
+type Results = List[Datum]
+
+type CaseSpec: key {
+    name: String,
+    path: String,
+    kind: String,
+    size: u64,
+    count: u64,
+}
+
+fn case_specs(gzip_len: u64) -> List[CaseSpec] {
+    [
+        CaseSpec(name: "4k", path: "/static/4096.txt", kind: "", size: 4096u64, count: 5000u64),
+        CaseSpec(name: "64k", path: "/static/65536.txt", kind: "", size: 65536u64, count: 1000u64),
+        CaseSpec(
+            name: "1m",
+            path: "/static/1048576.txt",
+            kind: "",
+            size: 1048576u64,
+            count: 100u64,
+        ),
+        CaseSpec(
+            name: "range",
+            path: "/static/65536.txt",
+            kind: "range",
+            size: 4096u64,
+            count: 2000u64,
+        ),
+        CaseSpec(name: "304", path: "/static/65536.txt", kind: "etag", size: 0u64, count: 2000u64),
+        CaseSpec(
+            name: "gzip",
+            path: "/static/65536.txt",
+            kind: "gzip",
+            size: gzip_len,
+            count: 2000u64,
+        ),
+        CaseSpec(
+            name: "zstd-identity",
+            path: "/static/65536.txt",
+            kind: "zstd",
+            size: 65536u64,
+            count: 500u64,
+        ),
+        CaseSpec(name: "proxy", path: "/relay", kind: "", size: 4096u64, count: 5000u64),
+        CaseSpec(name: "stream", path: "/stream", kind: "", size: 262144u64, count: 250u64),
+        CaseSpec(name: "tls-proxy", path: "/relay", kind: "", size: 4096u64, count: 2000u64),
+        CaseSpec(name: "tls-stream", path: "/stream", kind: "", size: 262144u64, count: 100u64),
+        CaseSpec(name: "rate", path: "/rate", kind: "", size: 4096u64, count: 2000u64),
+        CaseSpec(name: "reload", path: "/relay", kind: "", size: 4096u64, count: 0u64),
+    ]
+}
+
+fn find_case(name: String, gzip_len: u64) -> Option[CaseSpec] {
+    for c in case_specs(gzip_len) {
+        if c.name == name {
+            return Some(clone(c))
+        }
+    }
+    None
+}
+
+fn normalize_peer(engine: String) -> Result[String, String] {
+    match engine {
+        "hirsel" | "front" => Ok("front"),
+        "nginx" => Ok("nginx"),
+        "caddy" => Ok("caddy"),
+        "pingora" => Ok("pingora"),
+        _ => Error("unknown engine \(engine)"),
+    }
+}
+
+fn peer_supports_case(peer: String, case_name: String) -> bool {
+    !(case_name == "rate" && peer == "caddy")
+}
+
+fn record(mut results: Results, peer: String, workload: String, metric: String, value: u64) {
+    list.push(
+        mut results,
+        Datum(peer: clone(peer), workload: clone(workload), metric: clone(metric), value),
+    )
+}
+
+fn sort(mut ns: List[u64]) {
+    std.list.sort(
+        mut ns,
+        fn(a: u64, b: u64) -> Order {
+            order.compare(a, b)
+        },
+    )
+}
+
+fn tail(ns: List[u64], divisor: u64) -> u64 {
+    let n = list.len(ns)
+    ns[n - 1 - n / divisor]
+}
+
+fn load(
+    n: Net,
+    c: Clock,
+    take roots: Bytes,
+    take p: Probe,
+    count: u64,
+    until: u64,
+) -> Samples waits {
+    let mut pool: Option[Client] = None
+    let mut data: Bytes = list.with_capacity(p.size + 16384)
+    let mut result1 = Samples(ns: list.new(), failed: 0, accepts: 0)
+    let mut prev = string.new()
+    let mut i = 0u64
+    let reference = if until != 0 {
+        payload(4096)
+    } else {
+        b""
+    }
+    while (until == 0 && i < count) || host.mono_ns(c) < until {
+        i += 1
+        let now = host.mono_ns(c)
+        let answer = request(n, c, roots, p, mut pool, mut data)
+        let elapsed = host.mono_ns(c) - now
+        if answer != Ok(p.status) || list.len(data) != p.size || (until != 0 && data != reference) {
+            result1.failed += 1
+            pool = None
+            continue
+        }
+        if p.path == "/relay" {
+            if let Some(conn) = view pool {
+                let id = field(std.http_client.head(conn), b"x-connection")
+                if id != prev {
+                    result1.accepts += 1
+                }
+                prev = take id
+            }
+        }
+        list.push(mut result1.ns, elapsed)
+    }
+    take result1
+}
+
+fn wake(h: Host, path: String) -> Result[String, String] waits {
+    let s = host.connect_unix(h.n, "bench", path, At(h.c, due(h.c))) ?=> |_| "cannot wake \(path)"
+    let (take from, take _to) = net.split(take s)
+    let mut r = take from
+    let mut line: Bytes = list.with_capacity(4096)
+    loop {
+        let room = 4096 - list.len(line)
+        if room == 0 {
+            return Error("overlong control response")
+        }
+        let got = host.recv_bounded(mut r, mut line, room, At(h.c, due(h.c)))
+            ?=> |_| "reload failed"
+        if got == 0 || std.list.ends_with(line, b"\n") {
+            break
+        }
+    }
+    let reply = string.from_utf8(take line) ?=> |_| "bad reload reply"
+    Ok(take reply)
+}
+
+fn config(h: Host, peer: String, gen: String) -> Result[(), String] waits {
+    if peer == "nginx" || peer == "caddy" {
+        let src = if peer == "nginx" {
+            "nginx.conf"
+        } else {
+            "Caddyfile"
+        }
+        let body = swap(text(h.d, src)?, "\"a\"", "\"\(gen)\"")?
+        save(h.d, "active", string.as_bytes(body))?
+    }
+    if peer == "pingora" {
+        save(h.d, "generation", string.as_bytes(gen))?
+    }
+    Ok(())
+}
+
+fn reload(h: Host, peer: String, epoch: u64) -> Result[(), String] waits {
+    let gen = if epoch % 2 == 1 {
+        "b"
+    } else {
+        "a"
+    }
+    config(h, peer, gen)?
+    match peer {
+        "front" => {
+            let body = swap(text(h.d, "baseline.hdata")?, "a.txt", "\(gen).txt")?
+            let digest = std.sha256.hex(string.as_bytes(body))
+            let manifest = "{\"expected\":\"\(epoch)\",\"digest\":\"\(digest)\",\"rollback\":false}"
+            save(h.d, "state/reload.json", string.as_bytes(manifest))?
+            let reply = wake(h, "reload.sock")?
+            if reply != "ok \(epoch + 1)\n" {
+                return Error("Front reload: \(reply)")
+            }
+        },
+        "nginx" => {
+            let _ = run(h, peer_bin(h, "nginx"), ["-p", "./", "-c", "active", "-s", "reload"])?
+        },
+        "caddy" => {
+            let _ = run(
+                h,
+                peer_bin(h, "caddy"),
+                [
+                    "reload",
+                    "--config",
+                    "active",
+                    "--adapter",
+                    "caddyfile",
+                    "--address",
+                    "127.0.0.1:19444",
+                ],
+            )?
+        },
+        _ => {
+            if wake(h, "pingora.sock")? != "ok\n" {
+                return Error("Pingora reload")
+            }
+        },
+    }
+    pause(h.c, 150)
+    let _ = verify(h, b"", probe("/generation", "", 1, "", false), string.as_bytes(gen))?
+    Ok(())
+}
+
+pub type CaseReading: codec {
+    engine: String,
+    case_name: String,
+    ops: u64,
+    kernel_ns: u64,
+    p99_ns: u64,
+    req_per_s: u64,
+    dropped: u64,
+    digest: String,
+    ok: bool,
+}
+
+fn run_case(
+    h: Host,
+    peer: String,
+    name: String,
+    p: Probe,
+    tag: String,
+    kind: String,
+    roots: Bytes,
+    expected: Bytes,
+    count: u64,
+    scenario: String,
+) -> Result[(u64, u64, u64, u64, u64, u64), String] waits {
+    let _ = verify(h, roots, p, expected)?
+    let reloads = name == "reload"
+    let width = 4u64
+    let mut jobs: List[Task[Samples]] = list.new()
+    let begin = host.mono_ns(h.c)
+    let until = if reloads {
+        begin + 3000000000
+    } else {
+        0u64
+    }
+    for _ in 0u64 .. width {
+        let another = probe(p.path, kind, p.size, tag, p.tls_on)
+        let total = if scenario == "smoke" {
+            3u64
+        } else {
+            count
+        }
+        list.push(
+            mut jobs,
+            task.spawn(
+                h.t,
+                bytes 33554432,
+                h.n,
+                h.c,
+                clone(roots),
+                take another,
+                total,
+                until,
+                load,
+            ),
+        )
+    }
+    if reloads {
+        let _ = verify(h, b"", probe("/generation", "", 1, "", false), b"a")?
+        for epoch in 1u64 .. 4u64 {
+            pause(h.c, 400)
+            reload(h, peer, epoch)?
+        }
+        if host.mono_ns(h.c) >= until {
+            return Error("reload outlasted traffic")
+        }
+    }
+    let mut ns: List[u64] = list.new()
+    let mut bad = 0u64
+    let mut accepts = 0u64
+    while let Some(take job) = list.pop(mut jobs) {
+        let row = task.join(take job) ?=> |_| "load task failed"
+        bad += row.failed
+        accepts += row.accepts
+        let _ = list.append(mut ns, row.ns)
+    }
+    let elapsed = host.mono_ns(h.c) - begin
+    let n = list.len(ns)
+    if n == 0 || (bad > 0 && !reloads) {
+        return Error("\(peer) \(name): \(n) good, \(bad) failed")
+    }
+    sort(mut ns)
+    let p99 = tail(ns, 100)
+    let p999 = tail(ns, 1000)
+    let _ = verify(h, roots, p, expected)?
+    Ok((n, elapsed, p99, p999, bad, accepts))
+}
+
+fn bench_case(
+    h: Host,
+    peer: String,
+    name: String,
+    p: Probe,
+    tag: String,
+    kind: String,
+    roots: Bytes,
+    expected: Bytes,
+    count: u64,
+    scenario: String,
+    mut values: Results,
+) -> Result[(), String] waits {
+    let (
+        n,
+        elapsed,
+        p99,
+        p999,
+        bad,
+        accepts,
+    ) = run_case(h, peer, name, p, tag, kind, roots, expected, count, scenario)?
+    let reloads = name == "reload"
+    let rps = n * 1000000000 / elapsed
+    record(mut values, peer, name, "req/s", rps)
+    record(mut values, peer, name, "p99_ns", p99)
+    if reloads {
+        record(mut values, peer, name, "p999_ns", p999)
+        record(mut values, peer, name, "dropped", bad)
+        record(mut values, peer, name, "completed", n)
+    }
+    if p.path == "/relay" && !reloads {
+        record(mut values, peer, name, "upstream_changes", accepts)
+    }
+    let _ = stderr.write(h.err, "\(peer) \(name) \(n) replies, \(bad) drops, \(rps) req/s\n")
+    Ok(())
+}
+
+fn footprint(
+    h: Host,
+    peer: String,
+    phase: String,
+    origin: String,
+    connector: String,
+) -> Result[u64, String] waits {
+    let kb = memory(h, origin, "\(peer)-\(phase)")?
+    if connector == "" {
+        return Ok(kb)
+    }
+    Ok(kb + memory(h, connector, "\(peer)-tls-\(phase)")?)
+}
+
+fn idle(
+    h: Host,
+    peer: String,
+    roots: Bytes,
+    total: u64,
+    mut values: Results,
+) -> Result[(), String] waits {
+    let origin = pid(h, peer, false)?
+    let connector = if peer == "front" {
+        pid(h, peer, true)?
+    } else {
+        string.new()
+    }
+    let before = footprint(h, peer, "base", origin, connector)?
+    let mut connections: List[Client] = list.with_capacity(total)
+    for i in 0u64 .. total {
+        let conn = connect_tls(h.n, h.c, roots) ?=> |_| "\(peer) idle failed at \(i)/\(total)"
+        list.push(mut connections, take conn)
+    }
+    pause(
+        h.c,
+        if total >= 10000 {
+            3000
+        } else {
+            200
+        },
+    )
+    let after = footprint(h, peer, "idle", origin, connector)?
+    let sockets = run(h, "ss", ["-Htn", "state", "established", "sport = :19443"])?
+    let mut at = 0u64
+    let mut established = 0u64
+    while let Some((line, next)) = string.next_line(sockets, at) {
+        at = next
+        if line != "" {
+            established += 1
+        }
+    }
+    if established != total || after < before {
+        return Error("\(peer) idle \(established)/\(total), RSS \(before) -> \(after)")
+    }
+    let mut ns: List[u64] = list.new()
+    let mut data: Bytes = list.with_capacity(32768)
+    let p = probe("/static/4096.txt", "", 4096, "", true)
+    let expected = payload(4096)
+    let wanted = order.min(1000u64, total)
+    for i in 0u64 .. wanted {
+        list.swap(mut connections, i * total / wanted - i, list.len(connections) - 1)
+        let mut pool = list.pop(mut connections)
+        let begin = host.mono_ns(h.c)
+        let status = request(h.n, h.c, roots, p, mut pool, mut data)?
+        let latency = host.mono_ns(h.c) - begin
+        let _ = validate(p, pool, status, data, expected)?
+        list.push(mut ns, latency)
+    }
+    sort(mut ns)
+    let delta = (after - before) * 1024 / total
+    record(mut values, peer, "idle", "bytes/conn", delta)
+    record(mut values, peer, "idle", "base_KiB", before)
+    record(mut values, peer, "idle", "settled_KiB", after)
+    record(mut values, peer, "idle", "connections", established)
+    record(mut values, peer, "idle", "wake_p99_ns", tail(ns, 100))
+    let _ = stderr.write(
+        h.err, "\(peer) \(total) open TLS, \(delta) B/conn, wake p99 \(tail(ns, 100)) ns\n",
+    )
+    Ok(())
+}
+
+fn counted(stats: String, event: String) -> bool {
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(stats, at) {
+        at = next
+        if string.contains(line, event) && !string.contains(line, "<not") {
+            return true
+        }
+    }
+    false
+}
+
+fn profile(h: Host, peer: String, mode: String, mut values: Results) -> Result[(), String] waits {
+    let origin = pid(h, peer, false)?
+    let path = "\(peer)-\(mode)"
+    let args: List[String] = if mode == "stat" {
+        [
+            "stat",
+            "--timeout",
+            "4650",
+            "-e",
+            "task-clock,cycles:u,instructions:u,context-switches,page-faults",
+            "-o",
+            clone(path),
+            "-p",
+            origin,
+        ]
+    } else {
+        ["record", "-q", "-F", "499", "-e", "cycles:u", "-g", "-o", clone(path), "-p", origin]
+    }
+    let mut tool: Option[Proc] = None
+    if mode != "trace" {
+        let Spawned(take child, _, _, _) = start(h, "perf", args, false)?
+        tool = Some(take child)
+        pause(h.c, 300)
+    }
+    let start_ns = host.mono_ns(h.c)
+    let row = load(h.n, h.c, b"", probe("/relay", "", 4096, "", false), 0, start_ns + 4000000000)
+    if let Some(take child) = take tool {
+        let mut proc = take child
+        if mode == "record" {
+            exec.signal(mut proc, SigInt) ?=> |_| "cannot stop perf recording"
+        }
+        match exec.wait(mut proc, At(h.c, due(h.c))) {
+            Ok(Exited(0)) => {},
+            Ok(Signalled(2)) | Ok(Exited(130)) => {
+                if mode != "record" {
+                    return Error("interrupted perf stat")
+                }
+            },
+            Ok(..) | Error(..) => return Error("\(mode) failed"),
+        }
+        if mode == "record" {
+            let report = run(
+                h,
+                "perf",
+                [
+                    "report",
+                    "--stdio",
+                    "--no-children",
+                    "--percent-limit",
+                    "0.1",
+                    "--call-graph",
+                    "none",
+                    "-i",
+                    path,
+                ],
+            )?
+            if !string.contains(report, "Samples:") {
+                return Error("empty perf recording")
+            }
+            save(h.d, "\(peer)-report", string.as_bytes(report))?
+        } else {
+            let stats = text(h.d, path)?
+            if !counted(stats, "instructions") || !counted(stats, "cycles") {
+                return Error("missing perf counters")
+            }
+        }
+    }
+    let n = list.len(row.ns)
+    if row.failed > 0 || n == 0 {
+        return Error("failed profile traffic")
+    }
+    record(mut values, peer, mode, "completed", n)
+    let _ = stderr.write(h.err, "\(peer) \(mode) \(n) requests\n")
+    Ok(())
+}

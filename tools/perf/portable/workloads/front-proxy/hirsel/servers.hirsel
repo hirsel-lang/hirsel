@@ -1,0 +1,167 @@
+fn forward(take reader: ReadHalf, take writer: WriteHalf, c: Clock) waits {
+    let mut r = take reader
+    let mut w = take writer
+    let mut b: Bytes = list.with_capacity(32768)
+    loop {
+        list.clear(mut b)
+        let Ok(n) = host.recv_bounded(mut r, mut b, 32768, At(c, due(c))) else {
+            return
+        }
+        if n == 0 {
+            return
+        }
+        if let Error(_) = std.http.write_wire(mut w, b, b"", c, due(c)) {
+            return
+        }
+    }
+}
+
+fn negotiate(
+    take socket: Socket,
+    take tls_server: std.https.Server,
+    until: Until,
+) -> Result[(ReadHalf, WriteHalf), NetError] waits {
+    std.https.handshake(take socket, tls_server, until)
+}
+
+fn bridge(
+    take socket: Socket,
+    take tls_server: std.https.Server,
+    n: Net,
+    c: Clock,
+    t: Tasks,
+) waits {
+    let handshake = task.spawn(
+        t,
+        bytes 262144,
+        take socket,
+        take tls_server,
+        At(c, due(c)),
+        negotiate,
+    )
+    let Ok(Ok((take input, take output))) = task.join(take handshake) else {
+        return
+    }
+    let mut r = take input
+    let until = At(c, clock.deadline_after_ms(host.mono_ns(c), 300000))
+    if let Error(_) = host.recv_ready(mut r, until) {
+        return
+    }
+    let mut first: Bytes = list.with_capacity(8192)
+    let Ok(got) = host.recv_bounded(mut r, mut first, 8192, until) else {
+        return
+    }
+    if got == 0 {
+        return
+    }
+    let Ok(take origin) = host.connect_unix(n, "bench", "origin.sock", At(c, due(c))) else {
+        return
+    }
+    let (take from, take to) = net.split(take origin)
+    let mut w = take to
+    if let Error(_) = std.http.write_wire(mut w, first, b"", c, due(c)) {
+        return
+    }
+    let mut upload = task.spawn(t, bytes 131072, take r, take w, c, forward)
+    forward(take from, take output, c)
+    task.cancel(mut upload)
+    let _ = task.join(take upload)
+}
+
+fn upstream(take socket: Socket, c: Clock, id: u64) waits {
+    let (take reader, take writer) = net.split(take socket)
+    let mut r = take reader
+    let mut w = take writer
+    let mut raw: Bytes = list.with_capacity(16384)
+    let block = payload(4096)
+    loop {
+        list.clear(mut raw)
+        while !std.list.ends_with(raw, b"\r\n\r\n") {
+            if list.len(raw) >= 16384 {
+                return
+            }
+            let room = 16384 - list.len(raw)
+            let Ok(size) = host.recv_bounded(mut r, mut raw, room, At(c, due(c))) else {
+                return
+            }
+            if size == 0 {
+                return
+            }
+        }
+        let Some(req) = string.view_utf8(raw) else {
+            return
+        }
+        let mut lower = string.from(req)
+        string.make_ascii_lower(mut lower)
+        if !string.contains(lower, "\r\nhost: upstream.test\r\n")
+            || string.contains(lower, "\r\nx-discard:") {
+            let _ = std.http.write_wire(
+                mut w,
+                b"HTTP/1.1 400 Bad Rewrite\r\nContent-Length: 0\r\n\r\n",
+                b"",
+                c,
+                due(c),
+            )
+            return
+        }
+        let stream = string.starts_with(lower, "get /stream ")
+        let size = if stream {
+            262144u64
+        } else {
+            4096u64
+        }
+        let head = "HTTP/1.1 200 OK\r\nContent-Length: \(size)\r\nContent-Type: text/plain\r\nX-Origin: checked\r\nX-Connection: \(id)\r\n\r\n"
+        if let Error(_) = std.http.write_wire(mut w, string.as_bytes(head), block, c, due(c)) {
+            return
+        }
+        for _ in 1u64 .. size / 4096 {
+            if let Error(_) = std.http.write_wire(mut w, block, b"", c, due(c)) {
+                return
+            }
+        }
+        if string.contains(lower, "\r\nconnection: close\r\n") {
+            return
+        }
+    }
+}
+
+fn serve(h: Host, secure: bool) -> Result[(), String] waits {
+    let server = if secure {
+        let key = secret.seal(read(h.d, "leaf.key.der")?, "tls_serve") ?=> |_| "cannot seal TLS key"
+        let id = std.https.Identity(
+            names: ["localhost"],
+            chain: [read(h.d, "leaf.der")?],
+            key: take key,
+        )
+        let Some(take s) = std.https.server([take id]) else {
+            return Error("invalid certificate")
+        }
+        Some(take s)
+    } else {
+        None
+    }
+    let port: u16 = if secure {
+        19443
+    } else {
+        19442
+    }
+    let (take listener, _) = host.listen(h.n, std.net.localhost(port), 512) ?=> |_| "listen \(port)"
+    let mut l = take listener
+    let mut jobs: TaskSet[()] = result.unwrap(task.set(51000))
+    let mut count = 0u64
+    while let Ok((take socket, _)) = host.accept(mut l, Never) {
+        while task.len(jobs) > 0 {
+            let Done(_, _) = task.next(mut jobs, At(h.c, 0)) else {
+                break
+            }
+        }
+        count += 1
+        let child = if let Some(s) = view server {
+            task.spawn(h.t, bytes 524288, take socket, std.https.share(s), h.n, h.c, h.t, bridge)
+        } else {
+            task.spawn(h.t, bytes 131072, take socket, h.c, count, upstream)
+        }
+        let _ = task.add(mut jobs, take child)
+    }
+    Error("accept failed")
+}

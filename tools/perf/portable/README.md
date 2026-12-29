@@ -178,6 +178,7 @@ Workloads outside the catalog, such as your own, stay in `results/`.
 | [`stun-ice-codec`](workloads/stun-ice-codec/README.md) | RFC 5389/8489 STUN decode, FINGERPRINT CRC-32 and HMAC-SHA1/SHA-256 authentication, Binding request/success serialization, refusals and ICE-Lite checks with `hirsel.ai/stun_ice` against str0m `is` 0.10.0 |
 | [`s3-client`](workloads/s3-client/README.md) | Signing, listing, puts, gets, ranges, a multipart upload and TLS with `hirsel.ai/s3`, against `object_store` and `aws-sdk-s3` |
 | [`proxy-stream`](workloads/proxy-stream/README.md) | A reverse proxy that streams 64 KiB and 1 MiB bodies, against C |
+| [`front-proxy`](workloads/front-proxy/README.md) | Reverse-proxy static assets, range/ETag/gzip, streaming relay, TLS 1.3, rate limiting, and zero-drop live reload with `hirsel.ai/front` against nginx 1.28.3, Caddy 2.10.2, and Pingora 0.9.1 |
 | [`wal-commit`](workloads/wal-commit/README.md) | A write-ahead log that syncs one record, or one from each of 16 writers, before it wakes them, against C |
 | [`blake3-streaming`](workloads/blake3-streaming/README.md) | BLAKE3 of whole, chunked and short inputs, and long outputs, against its C implementation |
 | [`sqlite-engine-read`](workloads/sqlite-engine-read/README.md) | Read-only SQLite queries against SQLite 3.54.1 with separate timings for fresh and reused statements over 100,000 rows |

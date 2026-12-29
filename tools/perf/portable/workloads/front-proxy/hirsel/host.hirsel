@@ -1,0 +1,219 @@
+type Host {
+    d: Dir,
+    procfs: Dir,
+    x: HostExec,
+    n: Net,
+    c: Clock,
+    t: Tasks,
+    out: Stdout,
+    err: Stderr,
+    cpu: String,
+    peers: String,
+}
+
+fn due(c: Clock) -> u64 {
+    clock.deadline_after_ms(host.mono_ns(c), 10000)
+}
+
+fn pause(c: Clock, ms: u64) waits {
+    host.sleep_until(c, clock.deadline_after_ms(host.mono_ns(c), ms))
+}
+
+fn read(d: Dir, path: String) -> Result[Bytes, String] waits {
+    let mut buf: Bytes = list.new()
+    std.file.read(d, mut buf, path) ?=> |_| "cannot read \(path)"
+    Ok(take buf)
+}
+
+fn save(d: Dir, path: String, data: Bytes) -> Result[(), String] waits {
+    std.file.write(d, path, data) ?=> |_| "cannot write \(path)"
+    Ok(())
+}
+
+fn text(d: Dir, path: String) -> Result[String, String] waits {
+    let s = string.from_utf8(read(d, path)?) ?=> |_| "bad UTF-8 in \(path)"
+    Ok(take s)
+}
+
+fn swap(template: String, old: String, new: String) -> Result[String, String] {
+    let Some((a, b)) = std.string.split_once(template, old) else {
+        return Error("missing template token \(old)")
+    }
+    Ok("\(a)\(new)\(b)")
+}
+
+fn start(h: Host, exe: String, args: List[String], pipe: bool) -> Result[Spawned, String] waits {
+    let mut words: List[Bytes] = list.new()
+    for arg in args {
+        list.push(mut words, string.into_bytes(clone(arg)))
+    }
+    let command = HostCommand(
+        args: take words,
+        inherit_env: true,
+        set: [],
+        remove: [],
+        cwd: "",
+        stdin: Null,
+        stdout: if pipe {
+            Pipe
+        } else {
+            Null
+        },
+        stderr: Inherited,
+        foreground: false,
+    )
+    let proc = if string.contains(exe, "/") {
+        exec.host_path(h.x, exe, command)
+    } else {
+        exec.host_search(h.x, exe, command)
+    }
+        ?=> |_| "cannot launch \(exe)"
+    Ok(take proc)
+}
+
+fn run(h: Host, exe: String, args: List[String]) -> Result[String, String] waits {
+    let Spawned(take child, _, Some(take output), _) = start(h, exe, args, true)? else {
+        return Error("no stdout for \(exe)")
+    }
+    let mut p = take child
+    let mut r = take output
+    let until: Until = At(h.c, due(h.c))
+    let mut data: Bytes = list.new()
+    loop {
+        list.reserve(mut data, 65536)
+        let got = host.recv_bounded(mut r, mut data, 65536, until) ?=> |_| "read \(exe)"
+        if got == 0 {
+            break
+        }
+        if list.len(data) > 8388608 {
+            return Error("long output from \(exe)")
+        }
+    }
+    let Ok(Exited(0)) = exec.wait(mut p, until) else {
+        return Error("\(exe) failed")
+    }
+    let s = string.from_utf8(take data) ?=> |_| "invalid output from \(exe)"
+    Ok(take s)
+}
+
+fn launch(h: Host, args: List[String]) -> Result[Proc, String] waits {
+    let mut cmd: List[String] = ["-c", clone(h.cpu)]
+    for arg in args {
+        list.push(mut cmd, clone(arg))
+    }
+    let Spawned(take child, _, _, _) = start(h, "taskset", cmd, false)?
+    Ok(take child)
+}
+
+fn stop(c: Clock, take proc: Proc) waits {
+    let mut p = take proc
+    let _ = exec.signal(mut p, SigTerm)
+    let _ = std.exec.run_until(mut p, c, clock.deadline_after_ms(host.mono_ns(c), 2000), 500000000)
+}
+
+fn payload(n: u64) -> Bytes {
+    let mut b: Bytes = list.with_capacity(n)
+    for i in 0u64 .. n {
+        list.push(mut b, int.truncate(65u64 + (i * 13 + i / 79) % 26))
+    }
+    take b
+}
+
+fn prepare(d: Dir) -> Result[(), String] waits {
+    for size in [4096u64, 65536u64, 1048576u64] {
+        let bytes1 = payload(size)
+        save(d, "static/\(size).txt", bytes1)?
+        if size == 65536 {
+            let mut gzip: Bytes = list.with_capacity(66000)
+            std.flate.encode(mut gzip, Gzip(), bytes1, option.unwrap(std.flate.checked_level(6)))
+            save(d, "static/65536.txt.gz", gzip)?
+            let line = "hirsel-codings 1\ngzip \(std.sha256.hex(bytes1)) \(std.sha256.hex(gzip)) 65536.txt\n"
+            save(d, "static/.hirsel-codings", string.as_bytes(line))?
+        }
+    }
+    save(d, "a.txt", b"a")?
+    save(d, "b.txt", b"b")?
+    clean(d, "state/committed.front")?
+    clean(d, "state/reload.json")?
+    let baseline = text(d, "baseline.hdata")?
+    for body in [clone(baseline), swap(baseline, "a.txt", "b.txt")?] {
+        let sha = std.sha256.hex(string.as_bytes(body))
+        save(d, "state/bundle-\(sha).hdata", string.as_bytes(body))?
+    }
+    Ok(())
+}
+
+fn clean(d: Dir, path: String) -> Result[(), String] waits {
+    match std.file.remove(d, path) {
+        Ok(()) | Error(NotFound) => Ok(()),
+        Error(Denied | Exists | Closed | Other(..) | NoSpace) => Error("cannot remove \(path)"),
+    }
+}
+
+fn peer_bin(h: Host, name: String) -> String {
+    if string.is_empty(h.peers) {
+        clone(name)
+    } else {
+        "\(h.peers)/\(name)"
+    }
+}
+
+fn pid(h: Host, peer: String, bridge_only: bool) -> Result[String, String] waits {
+    if peer == "nginx" {
+        let master = text(h.d, "nginx.pid")?
+        let worker = run(h, "pgrep", ["-P", string.from(string.trim(master)), "nginx"])?
+        return Ok(string.from(string.trim(worker)))
+    }
+    let port = if peer == "front" && !bridge_only {
+        "19441"
+    } else {
+        "19443"
+    }
+    let raw = run(h, "ss", ["-H", "-ltnp", "sport = :\(port)"])?
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(raw, at) {
+        at = next
+        if let Some((_, rest)) = std.string.split_once(line, "pid=") {
+            if let Some((number, _)) = std.string.split_once(rest, ",") {
+                let value: u64 = int.parse(number) ?=> |_| "invalid PID"
+                return Ok("\(value)")
+            }
+        }
+    }
+    let name = if bridge_only {
+        "[.]/front-bench bridge"
+    } else {
+        match peer {
+            "front" => "[.]/front --serve",
+            "caddy" => "\(peer_bin(h, "caddy")) run --config active --adapter caddyfile",
+            _ => peer_bin(h, "pingora-front"),
+        }
+    }
+    let pids = run(h, "pgrep", ["-fx", name])?
+    let value: u64 = int.parse(string.trim(pids)) ?=> |_| "no unique listener PID for \(peer)"
+    Ok("\(value)")
+}
+
+fn memory(h: Host, server: String, label: String) -> Result[u64, String] waits {
+    let (take report, take key) = match text(h.procfs, "\(server)/smaps_rollup") {
+        Ok(take raw) => (take raw, "Rss:"),
+        Error(_) => (text(h.procfs, "\(server)/status")?, "VmRSS:"),
+    }
+    save(h.d, "\(label).smaps", string.as_bytes(report))?
+    let mut at = 0u64
+    while let Some((line, next)) = string.next_line(report, at) {
+        at = next
+        if string.starts_with(line, key) {
+            if let Some(
+                (value, _),
+            ) = std.string.split_once(
+                string.trim(string.slice(line, string.byte_len(key), string.byte_len(line))),
+                " ",
+            ) {
+                let rss: u64 = int.parse(value) ?=> |_| "invalid RSS"
+                return Ok(rss)
+            }
+        }
+    }
+    Error("missing Rss")
+}
