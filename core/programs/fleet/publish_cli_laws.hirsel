@@ -2685,6 +2685,8 @@ type DeployHost: send {
     saved: Sender[Bytes],
     // A registered member whose Store opens after the command read the deployment once.
     opening: Option[platform.operator.DeploymentReceipt],
+    // Whether a new member waits for a decision before it installs.
+    holds: bool,
 }
 
 /// A host of a Fleet with one deployment. It holds each new member once and installs it when it is
@@ -2826,7 +2828,7 @@ fn deploy_host_answer(
             if rows[i].request != id {
                 continue
             }
-            let phase: platform.operator.Phase = if option.is_some(rows[i].phase) {
+            let phase: platform.operator.Phase = if !host.holds || option.is_some(rows[i].phase) {
                 rows[i].held_digest = None
                 InstalledPhase(1, [5u8; 32], platform.operator.no_report())
             } else {
@@ -3106,12 +3108,14 @@ fn one_decision_takes_every_member_of_a_deployment_to_its_end(tasks: Tasks, c: C
 }
 
 /// The answer of `hirsel deploy` for a new App on such a host, and how often it saved a release.
+/// The process of the member in `down` ends at every start, and that host holds nothing.
 fn deploy_to_host(
     tasks: Tasks,
     place: Option[u64],
     node: u64,
     refused: Option[(Option[u64], u64, platform.operator.Class)],
     free: u64,
+    down: Option[(String, Clock)],
 ) -> (Result[(String, u8), PublishRefusal], u64) waits {
     let catalog = platform.operator.CatalogStore(hi: 11, lo: 37)
     let mut release = installing_release(
@@ -3165,15 +3169,20 @@ fn deploy_to_host(
             root: take root,
             saved: take saved,
             opening: None,
+            holds: option.is_none(down),
         ),
         serve_deploy_host,
     )
+    let (consent, patience): (Consent, platform.operator.Patience) = match down {
+        Some((_, c)) => (Deploy, Once(within(c, ASK_MS))),
+        None => (Blanket, Once(Never)),
+    }
     let answer = deploy_members(
         platform.operator.unix_client(network, "state", catalog, 1048576),
         catalog,
         release,
         plan,
-        Blanket,
+        consent,
         scoped fn(ask: platform.operator.Ask) -> Option[platform.operator.Answer] waits {
             if let PlanAsk(request) = ask {
                 let mut waiting = held_plan([], [])
@@ -3183,13 +3192,17 @@ fn deploy_to_host(
             } else if let DeploymentDecideAsk(revision, _) = ask {
                 Some(DeploymentStatusAnswer(clone(revision), true, []))
             } else if let WorkloadAsk(name, None) = ask {
-                Some(model_workload(name, None, []))
+                let why: Option[String] = match view down {
+                    Some((member, _)) if string.ends_with(name, member) => Some("exit status 7"),
+                    None | Some(..) => None,
+                }
+                Some(model_workload(name, why, []))
             } else {
                 None
             }
         },
         scoped fn(_: String) waits {},
-        Once(Never),
+        patience,
     )
     let _ = task.cancel_join(take server)
     let mut count = 0u64
@@ -3214,7 +3227,7 @@ fn a_deploy_that_can_never_be_placed_saves_nothing(tasks: Tasks) waits {
             Some((place, node, _)) => (place, node),
             None => (None, 1u64),
         }
-        let (answer, saves) = deploy_to_host(tasks, place, node, clone(refused), free)
+        let (answer, saves) = deploy_to_host(tasks, place, node, clone(refused), free, None)
         let Error((1, _)) = answer else {
             fail("the deploy did not end with the refusal")
         }
@@ -3226,7 +3239,7 @@ fn a_deploy_that_can_never_be_placed_saves_nothing(tasks: Tasks) waits {
 /// that was there before, however many answers of the host the command needed.
 @test
 fn a_deploy_reports_what_it_installed_itself(tasks: Tasks) waits {
-    let (answer, _) = deploy_to_host(tasks, Some(41), 1, None, 2)
+    let (answer, _) = deploy_to_host(tasks, Some(41), 1, None, 2, None)
     let (lines, 0) = result.unwrap(answer) else {
         fail("the deploy did not finish")
     }
@@ -3241,6 +3254,42 @@ fn a_deploy_reports_what_it_installed_itself(tasks: Tasks) waits {
         rest = clone(more)
     }
     assert(rows == 2)
+}
+
+/// oracle: docs/spec/cli.md, `deploy`: a member whose process ends at every start ends the wait with
+/// its name and the host's reason.
+@test
+fn a_deploy_names_the_member_that_does_not_start(tasks: Tasks, c: Clock) waits {
+    for name in ["web", "api"] {
+        let (answer, _) = deploy_to_host(tasks, Some(41), 1, None, 2, Some((clone(name), c)))
+        let Ok((lines, 1)) = answer else {
+            fail("the deploy did not fail for \(name)")
+        }
+        let mut found = 0u64
+        let mut rest = take lines
+        while let Some((line, more)) = string.split_once(rest, "\n") {
+            region r {
+                let row = result.unwrap(std.json.parse(r, line))
+                let down = string.ends_with(result.unwrap(std.json.text_field(row, "member")), name)
+                let state = result.unwrap(std.json.text_field(row, "state"))
+                assert(
+                    state
+                        == if down {
+                            "not_started"
+                        } else {
+                            "installed"
+                        },
+                )
+                if down {
+                    let why = result.unwrap(std.json.text_field(row, "message"))
+                    assert(string.contains(why, "exit status 7"))
+                    found += 1
+                }
+            }
+            rest = clone(more)
+        }
+        assert(found == 1)
+    }
 }
 
 /// oracle: docs/spec/app.md, "Updating and removing": a rollback brings a removed member back with
@@ -3267,6 +3316,7 @@ fn a_member_that_got_its_place_back_needs_no_placement(tasks: Tasks) waits {
                 root: [],
                 saved: take saved,
                 opening: Some(take member),
+                holds: true,
             ),
             serve_deploy_host,
         )

@@ -1203,6 +1203,8 @@ Each member row of an installed App carries `member`, the group name the host us
 
 `places` counts the Places that `moved`, `failed` to take the release, took it and are down (`not_started`), are still `moving` or are `stopped`. `behind` names the first eight that do not serve the release, in the order failed, not started, moving and stopped, each with its `class`, `key`, `group`, `state`, `reason` and the `assembly` it has. `unread` says why the host could not report them. `hirsel status --group NAME` shows their current state. A Place that never started is not listed, since it starts on the new release.
 
+A deploy then waits until every member serves. If the process of a member ends before that, the command stops waiting: the member's state is `not_started`, its row gives the host's reason, and the exit is 1. The host keeps the release and starts the member again in its own time.
+
 When every member has its release, the created Places decide how the command ends:
 
 | Created Places | Exit | `error.code` |
