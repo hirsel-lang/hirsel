@@ -1,0 +1,423 @@
+fn witness_outcome(link: layout.Link, heap: List[u64], args: List[u64]) -> DoOutcome {
+    let x = returned(execute_with(link.image, heap, link.starts[0], args, 3000))
+    if x[1] == 0 {
+        DoOk(x[0])
+    } else {
+        DoTrap(do_cause_from_status(x[1] & 255))
+    }
+}
+
+@test
+fn llvm_mine_instcombine_cvp_words_and_correlated_branches() {
+    let source =
+        #|fn combine(x: u32, y: u32) -> u64 {
+        #|    let low = (x & 255u32) & 255u32
+        #|    let shifted = (low << 2u32) >> 2u32
+        #|    let sum = int.wrapping_add(x, y)
+        #|    let selected = if sum < shifted { sum } else { shifted }
+        #|    int.widen(selected)
+        #|}
+        #|fn widen(x: i32) -> i64 {
+        #|    let wide: i64 = int.widen(x)
+        #|    int.widen(int.truncate::[i64, i32](wide))
+        #|}
+        #|fn clamp(x: u64, limit: u64) -> u64 {
+        #|    let high = if x > limit { x } else { limit }
+        #|    if high < limit { high } else { limit }
+        #|}
+        #|fn narrow(x: u64) -> u64 {
+        #|    if x < 16 { if x < 32 { x } else { 42 } } else { 16 }
+        #|}
+    let raw = cost_bodies(source)
+    let combine = auto_body(raw[0])
+    let widen = auto_body(raw[1])
+    let clamp = auto_body(raw[2])
+    let narrow = auto_body(raw[3])
+    assert(count_op(combine, ir.BitAnd) == 2 && has_select_word(combine))
+    assert(count_op(combine, ir.Shl) == 1 && count_op(combine, ir.Shr) == 1)
+    assert(count_op(widen, ir.Shl) == 1 && checks(widen) == 0)
+    assert(count_branches(clamp) == 0 && count_compares(clamp) <= 1)
+    assert(count_compares(narrow) == 1 && count_branches(narrow) == 1)
+    let a = lane_image(combine)
+    let b = lane_image(widen)
+    let c = lane_image(clamp)
+    let d = lane_image(narrow)
+    for x in [
+        0u64,
+        1u64,
+        15u64,
+        16u64,
+        31u64,
+        32u64,
+        255u64,
+        256u64,
+        0x7fffffffu64,
+        0x80000000u64,
+        0xffffffffu64,
+    ] {
+        assert(lane_result(b, [], [int.truncate(sext(x, 32))]) == int.truncate(sext(x, 32)))
+        assert(lane_result(d, [], [x]) == order.min(x, 16))
+        for y in [0u64, 1u64, 0xffffffffu64, 0x7fffffffu64] {
+            assert(lane_result(a, [], [x, y]) == order.min((x + y) & LOW32, x % 256))
+            assert(lane_result(c, [], [x, y]) == y)
+        }
+    }
+}
+
+@test
+fn llvm_mine_gvn_sroa_disjoint_fields_dominance_and_dead_temporary() {
+    let source =
+        #|type Pair { left: u64, right: u64 }
+        #|fn fields(mut pair: Pair, v: u64) -> u64 {
+        #|    let first = pair.left
+        #|    pair.right = v
+        #|    int.wrapping_add(first, pair.left)
+        #|}
+        #|fn dominate(x: u64, y: u64) -> u64 {
+        #|    if x < y {
+        #|        if x < y { x } else { 99 }
+        #|    } else { y }
+        #|}
+        #|fn temp(x: u64, y: u64) -> u64 {
+        #|    let t = Pair(left: int.wrapping_add(x, y), right: x ^ y)
+        #|    t.left
+        #|}
+    let raw = cost_bodies(source)
+    let fields = auto_body(raw[0])
+    let dominate = auto_body(raw[1])
+    let temp = auto_body(raw[2])
+    assert(reuse_read_count(fields) == 1 && count_writes(fields) == 1)
+    assert(count_compares(dominate) == 1 && count_branches(dominate) == 1)
+    assert(slot_total(temp) == 0 && count_op(temp, ir.BitXor) == 0 && count_op(temp, ir.Add) == 1)
+    let a = lane_image(fields)
+    let b = lane_image(dominate)
+    let c = lane_image(temp)
+    let addr = STACK_TOP - 8192
+    for x in [0u64, 1u64, ALL, 0x8000000000000000u64] {
+        for y in [0u64, 3u64, ALL] {
+            let mut state = cpu(a.image, [], [], a.starts[0], [addr, y], 1000, 2048)
+            store_at(mut state, addr, 8, x)
+            let out = returned(execute_cpu(mut state))
+            assert(out[1] == 0 && out[0] == int.wrapping_add(x, x))
+            assert(load_at(state, addr, 8) == x && load_at(state, addr + 8, 8) == y)
+            assert(lane_result(b, [], [x, y]) == order.min(x, y))
+            assert(lane_result(c, [], [x, y]) == int.wrapping_add(x, y))
+        }
+    }
+}
+
+@test
+fn llvm_mine_invalidation_across_mutating_calls_and_allocations() {
+    let source =
+        #|fn refresh(mut a: List[u64], mut b: List[u64]) {
+        #|    a[0] = 9
+        #|    list.push(mut b, 13)
+        #|    list.push(mut a, 11)
+        #|    b[0] = 7
+        #|}
+        #|fn compute() -> u64 {
+        #|    let mut a: List[u64] = [3]
+        #|    let mut b: List[u64] = [5]
+        #|    let old = a[0] * 10 + b[0]
+        #|    refresh(mut a, mut b)
+        #|    old * 1000000 + a[0] * 100000 + b[0] * 10000 + a[1] * 100 + b[1]
+        #|}
+    let want = DoOk(35971113)
+    assert(do_eval_probe("reallocated lists", source) == want)
+    assert(
+        do_verify_native("reallocated lists", source, want, false, false, false, false, false)
+            == want,
+    )
+}
+
+@test
+fn llvm_mine_traps_preserve_the_first_failure_and_prior_writes() {
+    let source =
+        #|fn stop(mut mark: u64, xs: List[u64], index: u64, divisor: u64) -> u64 {
+        #|    mark = 1
+        #|    let prior = 42u64 / divisor
+        #|    mark = 2
+        #|    let x = xs[index]
+        #|    mark = 3
+        #|    prior ^ x
+        #|}
+    let raw = cost_bodies(source)
+    let mark = STACK_TOP - 8192
+    for body in [clone(raw[0]), auto_body(raw[0])] {
+        let link = lane_image(body)
+        let cases: List[(u64, u64, u64, u64)] = [(1, 0, ZERO_DIV, 1), (1, 2, 3, 2), (0, 2, 0, 3)]
+        for (index, divisor, status, seen) in cases {
+            let mut state = cpu(
+                link.image,
+                [HEAP + 16, 1, 5],
+                [],
+                link.starts[0],
+                [mark, HEAP, index, divisor],
+                1000,
+                2048,
+            )
+            let out = returned(execute_cpu(mut state))
+            assert((out[1] & 255) == status && load_at(state, mark, 8) == seen)
+            if status == 0 {
+                assert(out[0] == 16)
+            }
+        }
+    }
+}
+
+fn witness_words(n: u64, values: List[u64]) -> List[u64] {
+    let mut heap: List[u64] = [HEAP + 16, n]
+    for i in 0u64 .. n {
+        if i % 2 == 0 {
+            list.push(mut heap, 0)
+        }
+        heap[2 + i / 2] |= (values[i % list.len(values)] & LOW32) << (32 * (i % 2))
+    }
+    heap
+}
+
+@test
+fn llvm_mine_loop_vector_wrapping_folds_count_only_the_packed_prefix() {
+    let source =
+        #|fn sum(xs: List[u32]) -> u32 {
+        #|    let mut acc = 7u32
+        #|    for x in xs { acc = int.wrapping_add(acc, x) }
+        #|    acc
+        #|}
+        #|fn affine(xs: List[u32], delta: u32) -> u32 {
+        #|    let mut acc = 7u32
+        #|    for x in xs { acc = int.wrapping_add(acc, int.wrapping_add(x, delta)) }
+        #|    acc
+        #|}
+        #|fn indexed(xs: List[u32], delta: u32) -> u32 {
+        #|    let mut acc = 7u32
+        #|    for i in 1u64 .. list.len(xs) {
+        #|        let v = xs[i] & 0xffffffffu32
+        #|        acc = int.wrapping_add(int.wrapping_add(delta, v), acc)
+        #|    }
+        #|    acc
+        #|}
+        #|fn signed_affine(xs: List[i32], delta: i32) -> i32 {
+        #|    let mut acc = -11i32
+        #|    for x in xs { acc = int.wrapping_add(int.wrapping_add(delta, x), acc) }
+        #|    acc
+        #|}
+    let raw = cost_bodies(source)
+    let values = lane_edges(32)
+    for i in 0u64 .. list.len(raw) {
+        let body = auto_body(raw[i])
+        assert(packs(body, machine.PackAddI32) == 7, graph.print(body))
+        assert(packs(body, machine.PackSplatI32) == 0)
+        let fast = lane_image(body)
+        let slow = lane_image(raw[i])
+        for n in 0u64 .. 67 {
+            let mut data: Bytes = []
+            for j in 0u64 .. n {
+                list.put_word_le(mut data, int.truncate::[u64, u32](values[j % list.len(values)]))
+            }
+            let heap: List[u64] = [native.STATE - list.len(data), n]
+            for delta in [0u64, 1u64, 7u64, 0x80000000u64, LOW32] {
+                let mut args: List[u64] = [HEAP]
+                if i != 0 {
+                    list.push(
+                        mut args,
+                        if i == 3 {
+                            int.truncate(sext(delta, 32))
+                        } else {
+                            delta
+                        },
+                    )
+                }
+                let mut sum: u64 = if i == 3 {
+                    LOW32 - 10
+                } else {
+                    7u64
+                }
+                for j in 0u64 .. n {
+                    if i != 2 || j > 0 {
+                        sum += values[j % list.len(values)] & LOW32
+                        if i != 0 {
+                            sum += delta
+                        }
+                    }
+                }
+                let want = if i == 3 {
+                    int.truncate::[i64, u64](sext(sum & LOW32, 32))
+                } else {
+                    sum & LOW32
+                }
+                assert(pair_load(slow, heap, data, args) == (want, 0, []))
+                assert(
+                    pair_load(fast, heap, data, args)
+                        == (want, 0, []), "fold \(i) length \(n) delta \(delta)",
+                )
+                if i == 0 {
+                    break
+                }
+            }
+        }
+    }
+}
+
+@test
+fn llvm_mine_checked_addition_and_loop_carried_aliases_stay_scalar() {
+    let source =
+        #|fn shifted(mut xs: List[u32]) -> u32 {
+        #|    for i in 1u64 .. list.len(xs) { xs[i] = int.wrapping_add(xs[i - 1], 1u32) }
+        #|    xs[31]
+        #|}
+        #|fn ordered(mut xs: List[u32], value: u32) -> u32 {
+        #|    let old = xs[0]
+        #|    xs[0] = value
+        #|    let fresh = xs[0]
+        #|    xs[1] = old
+        #|    fresh
+        #|}
+        #|fn checked(xs: List[u32], delta: u32) -> u32 {
+        #|    let mut acc = 7u32
+        #|    for x in xs { acc = int.wrapping_add(acc, x + delta) }
+        #|    acc
+        #|}
+        #|fn feedback(xs: List[u32], delta: u32) -> u32 {
+        #|    let mut acc = delta
+        #|    for x in xs { acc = int.wrapping_add(acc, int.wrapping_add(x, acc)) }
+        #|    acc
+        #|}
+        #|fn advance(n: u32, delta: u64) -> u64 {
+        #|    let mut acc = 7u64
+        #|    for _ in 0u32 .. n { acc += delta }
+        #|    acc
+        #|}
+    let raw = cost_bodies(source)
+    let buffer = STACK_TOP - 8192
+    for i in 0u64 .. 2 {
+        let body = auto_body(raw[i])
+        assert(body.packed.len == 0)
+        for link in [lane_image(raw[i]), lane_image(body)] {
+            let mut state = cpu(
+                link.image,
+                [HEAP + 8, buffer, 32],
+                [],
+                link.starts[0],
+                [HEAP, 47],
+                1000,
+                2048,
+            )
+            store_at(mut state, buffer, 4, LOW32)
+            let out = returned(execute_cpu(mut state))
+            assert(out[1] == 0)
+            if i == 0 {
+                assert(out[0] == 30)
+                for j in 1u64 .. 32 {
+                    assert(load_at(state, buffer + j * 4, 4) == j - 1)
+                }
+            } else {
+                assert(out[0] == 47 && load_at(state, buffer, 4) == 47)
+                assert(load_at(state, buffer + 4, 4) == LOW32)
+            }
+        }
+    }
+    let checked = scalar_threshold(raw[2])
+    let feedback = scalar_threshold(raw[3])
+    let advance = scalar_threshold(raw[4])
+    for n in [0u64, 1u64, 15u64, 16u64, 17u64, 33u64] {
+        let heap = witness_words(n, [2])
+        let want = if n == 0 {
+            DoOk(7)
+        } else {
+            DoTrap(DoOverflow)
+        }
+        assert(witness_outcome(checked, heap, [HEAP, LOW32]) == want)
+        assert(witness_outcome(advance, [], [n, ALL]) == want)
+        assert(lane_result(advance, [], [n, 3]) == 7 + n * 3)
+        assert(lane_result(feedback, heap, [HEAP, 1]) == (((3u64 << n) - 2) & LOW32))
+    }
+}
+
+@test
+fn llvm_mine_induction_mask_and_redundant_loop_test() {
+    let source =
+        #|fn indexed(xs: List[u32], delta: u32) -> u32 {
+        #|    let mut acc = 7u32
+        #|    for i in 0u64 .. list.len(xs) {
+        #|        let v = xs[i] & 0xffffffffu32
+        #|        if i < list.len(xs) { acc = int.wrapping_add(int.wrapping_add(delta, v), acc) }
+        #|    }
+        #|    acc
+        #|}
+    let raw = cost_bodies(source)
+    let body = auto_body(raw[0])
+    assert(count_branches(body) == 1 && count_compares(body) == 1)
+    assert(count_op(body, ir.BitAnd) == 2 && checks(body) == 0)
+    let link = lane_image(body)
+    for n in 0u64 .. 34 {
+        assert(lane_result(link, witness_words(n, [2]), [HEAP, LOW32]) == 7 + n)
+    }
+}
+
+@test
+fn llvm_mine_strict_float_exceptions_zero_and_ordered_accumulation() {
+    let source =
+        #|fn zero(bits: u32) -> u32 {
+        #|    let x = float.from_bits32(bits)
+        #|    float.to_bits32(x + 0.0f32)
+        #|}
+        #|fn self_sub(bits: u32) -> u32 {
+        #|    let x = float.from_bits32(bits)
+        #|    float.to_bits32(x - x)
+        #|}
+        #|fn sum(xs: List[f32]) -> u32 {
+        #|    let mut acc = 0.0f32
+        #|    for x in xs { acc += x }
+        #|    float.to_bits32(acc)
+        #|}
+    let raw = cost_bodies(source)
+    let zero = lane_image(auto_body(raw[0]))
+    let sub = lane_image(auto_body(raw[1]))
+    assert(lane_result(zero, [], [0x80000000]) == 0)
+    for bits in [0x7fc00001u64, 0xffc00001u64] {
+        assert(lane_result(zero, [], [bits]) == 0x7fc00000)
+        assert(lane_result(sub, [], [bits]) == 0x7fc00000)
+    }
+    let sum = scalar_threshold(raw[2])
+    // At 2^24 adding one rounds back to 2^24. Pairwise addition would recover the lost one.
+    let a = witness_words(32, [0x4b800000, 0x3f800000, 0xcb800000, 0])
+    let b = witness_words(32, [0x4b800000, 0xcb800000, 0x3f800000, 0])
+    assert(lane_result(sum, a, [HEAP]) == 0)
+    assert(lane_result(sum, b, [HEAP]) == 0x3f800000)
+}
+
+@test
+fn llvm_mine_replay_affine_fold_and_checked_control(d: Dir) -> Result[(), String] waits {
+    for control in [false, true] {
+        let slug = if control {
+            "wrapping-affine-fold-control"
+        } else {
+            "wrapping-affine-fold"
+        }
+        let role = if control {
+            "control"
+        } else {
+            "target"
+        }
+        let want = if control {
+            DoTrap(DoOverflow)
+        } else {
+            DoOk(24)
+        }
+        let mut text = string.new()
+        std.file.read_string(d, mut text, "\(slug).hdata") ?=> |_| "cannot read \(slug)"
+        let saved = mine_decode(text)
+        assert(saved.case_id == "llvm-mine/loop_vector/\(slug)" && saved.family == "loop_vector")
+        assert(saved.role == role && saved.mechanism == "wrapping-affine-fold")
+        assert(mine_read(saved.expected) == want && do_eval_probe(slug, saved.source) == want)
+        let raw = cost_bodies(saved.source)
+        let body = auto_body(raw[0])
+        assert((body.packed.len != 0) == !control)
+        let heap = witness_words(17, [2])
+        for link in [lane_image(raw[0]), lane_image(body)] {
+            assert(witness_outcome(link, heap, [HEAP, LOW32]) == want)
+        }
+    }
+    Ok(())
+}

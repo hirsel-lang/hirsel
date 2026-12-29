@@ -16,8 +16,13 @@ type LaneMap: plain =
     | LimitMap(maximum: bool)
     | ChooseFloat(inclusive: bool, reverse: bool, take_left: bool)
 
+type FoldInput: plain =
+    FoldRead
+    | FoldOffset(u64)
+    | FoldSelected(test: ir.CompareOp, signed: bool, limit: u64)
+
 type LaneWork: plain =
-    FoldLanes(op: ir.BinaryOp, ty: ir.Int, test: Option[ir.CompareOp], signed: bool, limit: u64)
+    FoldLanes(op: ir.BinaryOp, ty: ir.Int, input: FoldInput)
     | CountLanes(test: ir.CompareOp, signed: bool, limit: u64)
     | CountBytePair(first: u64, second: u64)
     | FillLanes(value: u64, second: u64)
@@ -434,9 +439,7 @@ fn lane_fold(
             return Ok(FoldLanes(
                 op: ir.Add,
                 ty: ir.U32,
-                test: Some(hit),
-                signed: signed,
-                limit: limit,
+                input: FoldSelected(test: hit, signed: signed, limit: limit),
             ))
         }
         if !word_is(words_of(s), amount, 1) {
@@ -447,15 +450,38 @@ fn lane_fold(
     let Some((op, ty, l, r)) = lane_math(b, s, u, out) else {
         return Error(MissOperation)
     }
-    if !(l == acc && r == read || r == acc && l == read)
+    if l != acc && r != acc
         || op != ir.Add && op != ir.BitAnd && op != ir.BitOr && op != ir.BitXor {
         return Error(MissReduction)
+    }
+    let term = if l == acc {
+        r
+    } else {
+        l
+    }
+    let mut input = FoldRead
+    if term != read {
+        let Some((ir.Add, inner, a, d)) = lane_math(b, s, u, term) else {
+            return Error(MissReduction)
+        }
+        if op != ir.Add || inner != ty || a != read && d != read {
+            return Error(MissReduction)
+        }
+        let delta = if a == read {
+            d
+        } else {
+            a
+        }
+        if !steady(b, s, u, g, delta, LOOP_DEPTH) {
+            return Error(MissReduction)
+        }
+        input = FoldOffset(delta)
     }
     if stream.width * 8 != rw_width(ty)
         && !(stream.width == 1 && op == ir.Add && (ty == ir.U32 || ty == ir.U64)) {
         return Error(MissReductionWidth)
     }
-    Ok(FoldLanes(op: op, ty: ty, test: None, signed: false, limit: PR_NONE))
+    Ok(FoldLanes(op: op, ty: ty, input: input))
 }
 
 fn lane_input(
@@ -1431,15 +1457,21 @@ fn lane_finish(
     ty: ir.Int,
     width: u64,
     seed: u64,
-    a: LanePair,
-    d: LanePair,
+    running: List[LanePair],
 ) -> u64 {
     let vector_ty = if width == 1 && ty != ir.U8 {
         ir.U64
     } else {
         ty
     }
-    let mut both = lane_binary(mut w, mut g, lane_name(op, vector_ty), a, d)
+    let name = lane_name(op, vector_ty)
+    let mut a = running[0]
+    let mut d = running[1]
+    if list.len(running) == 4 {
+        a = lane_binary(mut w, mut g, name, a, running[2])
+        d = lane_binary(mut w, mut g, name, d, running[3])
+    }
+    let mut both = lane_binary(mut w, mut g, name, a, d)
     if ty == ir.U8 && op == ir.Add {
         let zero = lane_op2(mut w, mut g, "zero", [])
         both = lane_binary(mut w, mut g, "sad_i8", both, zero)
@@ -1502,6 +1534,8 @@ fn vector_prefix(
     let count = ir.value_name(g.params[c.at])
     let pairs = if let CountBytePair(..) = work {
         8u64
+    } else if let FoldLanes(input: FoldRead | FoldOffset(..), ..) = work && stream.width >= 4 {
+        4u64
     } else {
         2u64
     }
@@ -1526,7 +1560,7 @@ fn vector_prefix(
     let mut running: List[LanePair] = ir.empty_list()
     let mut factor = LanePair(lo: value_of(count), hi: value_of(count))
     let mut extra = factor
-    let mut shift = PR_NONE
+    let mut scalar = PR_NONE
     let mut other = PR_NONE
     let mut first = PR_NONE
     let mut fold = ir.Add
@@ -1575,14 +1609,14 @@ fn vector_prefix(
         front_test(mut w, mut g, apart)
     }
     match work {
-        FoldLanes(op: op, ty: ty, test: test, signed: signed, limit: v) => {
+        FoldLanes(op: op, ty: ty, input: input) => {
             fold = op
             kind = ty
             if stream.width == 1 && kind != ir.U8 {
                 factor = lane_op2(mut w, mut g, "zero", [])
             }
-            match test {
-                Some(test) => {
+            match input {
+                FoldSelected(signed: signed, limit: v, ..) => {
                     let mut limit = carry(b, s, u, mut g, mut w, v)
                     if !signed {
                         let sign = front_constant(mut w, mut g, 2147483648)
@@ -1591,7 +1625,10 @@ fn vector_prefix(
                     }
                     factor = lane_broadcast(mut w, mut g, limit, 4)
                 }
-                None => {}
+                FoldOffset(v) => {
+                    scalar = carry(b, s, u, mut g, mut w, v)
+                }
+                FoldRead => {}
             }
         }
         CountLanes(limit: v, signed: signed, ..) => {
@@ -1642,7 +1679,7 @@ fn vector_prefix(
             factor = lane_broadcast(mut w, mut g, word, stream.width)
         }
         MapLanes(math: IntegerMap(op: op, ..), input: ShiftBy(n)) => {
-            shift = front_constant(mut w, mut g, n)
+            scalar = front_constant(mut w, mut g, n)
             if stream.width == 1 {
                 let mask = if op == ir.Shl {
                     (255u64 << n) & 255
@@ -1710,17 +1747,17 @@ fn vector_prefix(
             lane_memory(mut w, mut g, first, off, x, false)
         }
         match work {
-            FoldLanes(test: test, signed: signed, ..) => {
+            FoldLanes(input: input, ..) => {
                 if stream.width == 1 && kind != ir.U8 {
                     let sum = lane_binary(mut w, mut g, "sad_i8", x, factor)
                     running[i] = lane_binary(mut w, mut g, "add_i64", running[i], sum)
                 } else {
-                    let value = match test {
-                        Some(test) => {
+                    let value = match input {
+                        FoldSelected(test: test, signed: signed, ..) => {
                             let mask = lane_mask(mut w, mut g, test, x, factor, extra, signed)
                             lane_binary(mut w, mut g, "and", x, mask)
                         }
-                        None => x,
+                        FoldRead | FoldOffset(..) => x,
                     }
                     running[i] = lane_binary(mut w, mut g, lane_name(fold, kind), running[i], value)
                 }
@@ -1740,7 +1777,7 @@ fn vector_prefix(
                     mut w,
                     mut g,
                     lane_name(op, ty),
-                    [x.lo, x.hi, value_of(shift)],
+                    [x.lo, x.hi, value_of(scalar)],
                 )
                 if ty == ir.U8 {
                     out = lane_binary(mut w, mut g, "and", out, factor)
@@ -1811,17 +1848,14 @@ fn vector_prefix(
     }
     if !list.is_empty(running) {
         let pos = 1 - c.at
-        let seed = ir.value_name(left[pos])
-        let result = lane_finish(
-            mut w,
-            mut g,
-            fold,
-            kind,
-            stream.width,
-            seed,
-            running[0],
-            running[1],
-        )
+        let mut initial = ir.value_name(left[pos])
+        if let FoldLanes(input: FoldOffset(..), ..) = work {
+            // Only the packed prefix contributes here. The tail still adds its own offset.
+            let turns = front_word(mut w, mut g, ir.Sub, next, count)
+            let bias = front_word(mut w, mut g, ir.Mul, turns, scalar)
+            initial = front_word(mut w, mut g, ir.Add, initial, bias)
+        }
+        let result = lane_finish(mut w, mut g, fold, kind, stream.width, initial, running)
         left[pos] = value_of(result)
     }
     if metered {
