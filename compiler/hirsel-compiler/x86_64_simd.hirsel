@@ -752,7 +752,7 @@ fn pack_insns_v3(
     if half_products(op, count) {
         return vex_rr(mut a, 1 | size, 1, false, 0xF4, dst - 16, left - 16, right - 16, None)
     }
-    if let Some(opcode) = interleaved_bytes(op, count) {
+    if let Some(opcode) = unpack_opcode(op, count) {
         return vex_rr(mut a, 1 | size, 1, false, opcode, dst - 16, left - 16, right - 16, None)
     }
     if op == machine.PackMaskI8 {
@@ -1870,30 +1870,30 @@ fn ymm_access(ops: List[machine.Op], j: u64, words: bool) -> Option[(machine.Op,
 
 // Whether `count` stands in for the right operand of `op`.
 fn pack_counted(op: machine.PackOp, count: Option[u64]) -> bool {
-    count != None && op != machine.PackMulI32 && interleaved_bytes(op, count) == None
+    count != None && op != machine.PackMulI32 && unpack_opcode(op, count) == None
 }
 
 fn half_products(op: machine.PackOp, count: Option[u64]) -> bool {
     op == machine.PackMulI32 && count == Some(32)
 }
 
-// The opcode of `punpcklbw` or `punpckhbw` where `op` takes turns between the bytes of the low or
-// high halves it joins.
-fn interleaved_bytes(op: machine.PackOp, count: Option[u64]) -> Option[u8] {
-    if count != Some(8) {
-        None
-    } else if op == machine.PackLowLow {
+// A count on a join names the element width after interleaving.
+fn unpack_opcode(op: machine.PackOp, count: Option[u64]) -> Option[u8] {
+    if op == machine.PackLowLow && count == Some(16) {
+        Some(0x61)
+    } else if op == machine.PackLowLow && count == Some(8) {
         Some(0x60)
-    } else if op == machine.PackHighHigh {
+    } else if op == machine.PackHighHigh && count == Some(8) {
         Some(0x68)
     } else {
         None
     }
 }
 
-// Join two halves and take turns between their bytes in one instruction, where a shuffle did the
-// second part and nothing else reads the joined halves.
+// Join two halves and take turns between their bytes or words in one instruction, where
+// nothing else reads the joined halves.
 fn interleave_halves(mut p: machine.Plan, mut scratch: BackendScratch) {
+    let mut into: List[Option[HalfFacts]] = []
     let mut ins: List[u64] = []
     for i in 0u64 .. list.len(p.blocks) {
         for j in 0u64 .. list.len(p.blocks[i].ops) {
@@ -1906,7 +1906,7 @@ fn interleave_halves(mut p: machine.Plan, mut scratch: BackendScratch) {
             } else {
                 op
             }
-            if interleaved_bytes(half, Some(8)) == None || x < 16 || l < 16 || r < 16 {
+            if unpack_opcode(half, Some(8)) == None || x < 16 || l < 16 || r < 16 {
                 continue
             }
             let k = past_silent(ops, j + 1)
@@ -1915,14 +1915,30 @@ fn interleave_halves(mut p: machine.Plan, mut scratch: BackendScratch) {
             }
             let machine.Pack(
                 op: machine.PackPickI8,
-                count: Some(n),
+                count: n,
                 dst: d,
                 left: v,
-                ..,
+                right: table,
             ) = ops[k] else {
                 continue
             }
-            if v != x || n != 32 && n != 33 {
+            if v != x {
+                continue
+            }
+            let width = if n == Some(32) || n == Some(33) {
+                8u64
+            } else if n == None && half == machine.PackLowLow {
+                if list.is_empty(into) {
+                    into = half_facts(p)
+                }
+                let Some(start) = into[i] else {
+                    continue
+                }
+                if half_facts_before(p, ops, start, k).zip & reg_bit(table) == 0 {
+                    continue
+                }
+                16u64
+            } else {
                 continue
             }
             if d != x {
@@ -1934,13 +1950,15 @@ fn interleave_halves(mut p: machine.Plan, mut scratch: BackendScratch) {
                     continue
                 }
             }
-            let (a, b) = if n == 32 {
-                (l, r)
-            } else {
+            let (a, b) = if n == Some(33) {
                 (r, l)
+            } else {
+                (l, r)
             }
             p.blocks[i].ops[j] = machine.Term
-            p.blocks[i].ops[k] = machine.Pack(op: half, count: Some(8), dst: d, left: a, right: b)
+            p.blocks[i].ops[
+                k
+            ] = machine.Pack(op: half, count: Some(width), dst: d, left: a, right: b)
             scratch.tail.block = int.U64_MAX
         }
     }
@@ -1967,7 +1985,7 @@ fn pack_step(
         }
         return vex_rr(mut a, 1, 3, false, opcode, dst - 16, left - 16, left - 16, Some(mode))
     }
-    if let Some(opcode) = interleaved_bytes(op, count) && !a.v3 {
+    if let Some(opcode) = unpack_opcode(op, count) && !a.v3 {
         let to = if dst != right || left == right {
             dst - 16
         } else if dst == machine.XMM0 {
@@ -2054,15 +2072,19 @@ const LOW_HALF: u64 = 4294967295
 // What is known of the words in each register, one in a general register and two in a vector,
 // a bit for each register: all below 2^32, all zero, or all with every bit of the low half set,
 // and the last of only the first word.
-type HalfFacts: plain {
+type HalfFacts: plain + key {
     short: u64,
     zero: u64,
     full: u64,
     first: u64,
+    // The low word, high word, and complete byte indices for a 16-bit interleave.
+    zip_low: u64,
+    zip_high: u64,
+    zip: u64,
 }
 
 fn no_half_facts() -> HalfFacts {
-    HalfFacts(short: 0, zero: 0, full: 0, first: 0)
+    HalfFacts(short: 0, zero: 0, full: 0, first: 0, zip_low: 0, zip_high: 0, zip: 0)
 }
 
 // Whether `o` may change registers its own operands do not name.
@@ -2209,7 +2231,36 @@ fn half_facts_after(p: machine.Plan, f: HalfFacts, ops: List[machine.Op], j: u64
         zero: f.zero & ~gone,
         full: f.full & ~gone,
         first: f.first & ~gone,
+        zip_low: f.zip_low & ~gone,
+        zip_high: f.zip_high & ~gone,
+        zip: f.zip & ~gone,
     )
+    if let machine.Imm(dst: d, bits: n) = ops[j] {
+        if n == 0x0B0A030209080100 {
+            out.zip_low |= reg_bit(d)
+        } else if n == 0x0F0E07060D0C0504 {
+            out.zip_high |= reg_bit(d)
+        }
+    } else if let machine.Move(dst: machine.Reg(d), src: machine.Reg(s))
+        | machine.MovePack(dst: machine.Reg(d), src: machine.Reg(s)) = ops[j] {
+        if f.zip_low & reg_bit(s) != 0 {
+            out.zip_low |= reg_bit(d)
+        }
+        if f.zip_high & reg_bit(s) != 0 {
+            out.zip_high |= reg_bit(d)
+        }
+        if let machine.MovePack(..) = ops[j] && f.zip & reg_bit(s) != 0 {
+            out.zip |= reg_bit(d)
+        }
+    } else if let machine.Pack(
+        op: machine.PackJoin | machine.PackLowLow,
+        count: None,
+        dst: d,
+        left: l,
+        right: r,
+    ) = ops[j] && f.zip_low & reg_bit(l) != 0 && f.zip_high & reg_bit(r) != 0 {
+        out.zip |= reg_bit(d)
+    }
     if let machine.Move(dst: machine.Reg(d), src: machine.Reg(s)) = ops[j] {
         if f.first & reg_bit(s) != 0 {
             out.first = out.first | reg_bit(d)
@@ -2248,14 +2299,19 @@ fn half_facts_reach(
         into[to] = Some(next)
         return true
     }
-    let short = old.short & next.short
-    let zero = old.zero & next.zero
-    let full = old.full & next.full
-    let first = old.first & next.first
-    if short == old.short && zero == old.zero && full == old.full && first == old.first {
+    let common = HalfFacts(
+        short: old.short & next.short,
+        zero: old.zero & next.zero,
+        full: old.full & next.full,
+        first: old.first & next.first,
+        zip_low: old.zip_low & next.zip_low,
+        zip_high: old.zip_high & next.zip_high,
+        zip: old.zip & next.zip,
+    )
+    if common == old {
         return false
     }
-    into[to] = Some(HalfFacts(short: short, zero: zero, full: full, first: first))
+    into[to] = Some(common)
     true
 }
 
