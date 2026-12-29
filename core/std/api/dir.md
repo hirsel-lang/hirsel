@@ -13,7 +13,9 @@ when cancellation arrives at delivery.
 path of 1–4,095 bytes with a single slash between names. Both return
 `Result[RawPath, NameError]` and reject empty names, `.`, `..` and NUL.
 `dir.path_bytes(p)` borrows the exact bytes. `dir.path_text(p)` borrows them as text
-only when they are valid UTF-8. A `RawPath` grants no authority. A name the host cannot
+only when they are valid UTF-8. `dir.path_into_bytes(take p)` unwraps the owned `Bytes`
+without copying. `dir.path_into_text(take p)` moves valid UTF-8 bytes into an owned
+`String` without copying, or returns `Error(p)` unchanged. A `RawPath` grants no authority. A name the host cannot
 represent gives `Other(host.PATH_ENCODING)` (92) instead of a replacement name.
 
 `dir.list_raw(d, mut out, at)` lists `d` for `None` or the directory at `Some(path)`.

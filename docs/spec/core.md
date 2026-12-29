@@ -920,7 +920,9 @@ Outcome: success.
   with names separated by a single slash. Both return `Result[RawPath, NameError]` and
   reject empty names, `.`, `..` and NUL. A leading or trailing slash is invalid.
   `host.path_bytes(p)` borrows the exact bytes. `host.path_text(p)` returns a borrowed
-  text view only for valid UTF-8. A host that cannot encode a name without changing its
+  text view only for valid UTF-8. `host.path_into_bytes(take p)` unwraps the owned
+  `Bytes` without copying. `host.path_into_text(take p)` moves valid UTF-8 bytes into an
+  owned `String` without copying, or returns `Error(p)` unchanged. A host that cannot encode a name without changing its
   bytes reports `Other(host.PATH_ENCODING)` (92, Darwin EILSEQ). A path conveys no directory rights and pins no inode.
   Raw forms of open, stat, narrow, entries, remove, remove_empty_dir, remove_tree, mkdir, rename, rename_new, hard_link,
   set_times and sync_dir_at use the same host operations, tape arguments, rights and
