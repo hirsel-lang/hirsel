@@ -1,0 +1,406 @@
+fn perf_ctl(d: Dir, dir: Option[String], command: String) -> Result[(), String] waits {
+    let Some(at) = dir else {
+        return Ok(())
+    }
+    let mut ctl = std.file.open(d, "\(at)/perf.ctl", Write) ?=> |_| "cannot open perf.ctl"
+    std.file.write_all(mut ctl, string.as_bytes(command)) ?=> |_| "cannot write perf.ctl"
+    std.file.close(take ctl) ?=> |_| "cannot close perf.ctl"
+    let mut ack = std.file.open(d, "\(at)/perf.ack", Read) ?=> |_| "cannot open perf.ack"
+    let mut got: Bytes = list.with_capacity(5)
+    while list.len(got) < 5 limit 5 {
+        let n = std.file.read_into(mut ack, mut got) ?=> |_| "cannot read perf.ack"
+        if n == 0 {
+            return Error("perf.ack closed")
+        }
+    }
+    std.file.close(take ack) ?=> |_| "cannot close perf.ack"
+    if got != b"ack\n\x00" {
+        return Error("perf did not acknowledge")
+    }
+    Ok(())
+}
+
+fn counted(d: Dir, argv: Args, at: u64) -> Option[String] waits {
+    let Some(dir) = args.get(argv, at) else {
+        return None
+    }
+    if result.is_ok(std.dir.stat(d, "\(dir)/perf.ctl")) {
+        Some(clone(dir))
+    } else {
+        None
+    }
+}
+
+fn word_at(argv: Args, at: u64) -> String {
+    match args.get(argv, at) {
+        Some(text) => clone(text),
+        None => "",
+    }
+}
+
+fn number(argv: Args, at: u64) -> Result[u64, String] {
+    let value = std.int.parse_uint(word_at(argv, at), 10) ?=> |_| "argument \(at) is not a number"
+    Ok(value)
+}
+
+fn sealing_key(raw: Bytes) -> Secret[Bytes] {
+    result.unwrap(secret.seal(clone(raw), "aead(chacha20-poly1305)"))
+}
+
+fn sealed_nonce(raw: Bytes) -> Secret[Bytes] {
+    result.unwrap(secret.seal(clone(raw), "nonce(chacha20-poly1305)"))
+}
+
+// Packet i of a batch is sealed under the nonce with i XORed into its last eight bytes.
+fn packet_nonce(iv: Bytes, mut nonce: Bytes, i: u64) noalloc {
+    let base: u64 = list.word_be(iv, 4)
+    list.set_word_be(mut nonce, 4, base ^ i)
+}
+
+fn mix(guard: u64, out: Bytes, at: u64) -> u64 noalloc {
+    let word: u64 = list.word_le(out, at)
+    int.wrapping_add(int.wrapping_mul(guard, 31), word)
+}
+
+type Batch {
+    size: u64,
+    packets: u64,
+    rounds: u64,
+}
+
+fn batch(size: u64, rounds: u64) -> Batch {
+    let packets = if size == 0 {
+        64
+    } else {
+        std.order.min(TEXT_LEN / size, 64)
+    }
+    Batch(size, packets, rounds)
+}
+
+fn runtime_seal(
+    b: Batch,
+    key: Secret[Bytes],
+    iv: Secret[Bytes],
+    aad: Bytes,
+    text: Bytes,
+    mut out: Bytes,
+) -> u64 {
+    let mut guard = 0u64
+    for _ in 0u64 .. b.rounds {
+        list.clear(mut out)
+        for i in 0u64 .. b.packets {
+            let nonce: secret.Nonce = Sealed(secret.share(iv), i)
+            let plain = list.slice(text, i * b.size, (i + 1) * b.size)
+            let n = result
+                .unwrap(secret.aead_seal(key, ChaCha20Poly1305, nonce, aad, plain, mut out))
+            guard = mix(guard, out, i * n + n - 8)
+        }
+    }
+    guard
+}
+
+fn runtime_open(
+    b: Batch,
+    key: Secret[Bytes],
+    iv: Secret[Bytes],
+    aad: Bytes,
+    wire: Bytes,
+    mut out: Bytes,
+) -> u64 {
+    let step = b.size + 16
+    let mut guard = 0u64
+    for _ in 0u64 .. b.rounds {
+        list.clear(mut out)
+        for i in 0u64 .. b.packets {
+            let nonce: secret.Nonce = Sealed(secret.share(iv), i)
+            let packet = list.slice(wire, i * step, (i + 1) * step)
+            let n = result
+                .unwrap(secret.aead_open(key, ChaCha20Poly1305, nonce, aad, packet, mut out))
+            guard = if n < 8 {
+                guard + 1
+            } else {
+                mix(guard, out, i * n + n - 8)
+            }
+        }
+    }
+    guard
+}
+
+fn std_seal(
+    b: Batch,
+    key: Bytes,
+    iv: Bytes,
+    aad: Bytes,
+    text: Bytes,
+    mut outs: List[Bytes],
+) -> u64 {
+    let mut nonce: Bytes = clone(iv)
+    let mut guard = 0u64
+    for _ in 0u64 .. b.rounds {
+        for i in 0u64 .. b.packets {
+            packet_nonce(iv, mut nonce, i)
+            let plain = list.slice(text, i * b.size, (i + 1) * b.size)
+            outs[i] = result.unwrap(std.tls_aead.chacha20_poly1305_seal(key, nonce, aad, plain))
+            guard = mix(guard, outs[i], b.size + 8)
+        }
+    }
+    guard
+}
+
+fn std_open(
+    b: Batch,
+    key: Bytes,
+    iv: Bytes,
+    aad: Bytes,
+    wire: Bytes,
+    mut outs: List[Bytes],
+) -> u64 {
+    let step = b.size + 16
+    let mut nonce: Bytes = clone(iv)
+    let mut guard = 0u64
+    for _ in 0u64 .. b.rounds {
+        for i in 0u64 .. b.packets {
+            packet_nonce(iv, mut nonce, i)
+            let packet = list.slice(wire, i * step, (i + 1) * step)
+            outs[i] = result.unwrap(std.tls_aead.chacha20_poly1305_open(key, nonce, aad, packet))
+            guard = mix(guard, outs[i], b.size - 8)
+        }
+    }
+    guard
+}
+
+fn std_mac(b: Batch, key: Bytes, text: Bytes, mut out: Bytes) -> u64 {
+    let mut guard = 0u64
+    for _ in 0u64 .. b.rounds {
+        list.clear(mut out)
+        for i in 0u64 .. b.packets {
+            let message = list.slice(text, i * b.size, (i + 1) * b.size)
+            let tag = result.unwrap(std.tls_aead.poly1305_mac(key, message))
+            list.append(mut out, inline.as_list(tag))
+            guard = mix(guard, out, i * 16 + 8)
+        }
+    }
+    guard
+}
+
+// QUIC short headers with their packet number, TLS record headers and one bulk length.
+fn aad_len(size: u64) -> u64 {
+    match size {
+        16384 => 5,
+        1048576 => 12,
+        _ => 13,
+    }
+}
+
+fn joined(parts: List[Bytes]) -> Bytes {
+    let mut all: Bytes = []
+    for part in parts {
+        list.append(mut all, part)
+    }
+    all
+}
+
+// The packets of the batch as the runtime seals them. Seal rows hash the same bytes.
+fn wires(b: Batch, c: Corpus, aad: Bytes) -> Bytes {
+    let mut out: Bytes = list.with_capacity(b.packets * (b.size + 16))
+    let once = Batch(size: b.size, packets: b.packets, rounds: 1)
+    let _ = runtime_seal(once, sealing_key(c.key), sealed_nonce(c.iv), aad, c.text, mut out)
+    out
+}
+
+fn blank(n: u64) -> Bytes {
+    let mut out: Bytes = list.with_capacity(n)
+    list.fill(mut out, n, 0xa5u8)
+    out
+}
+
+fn blanks(b: Batch) -> List[Bytes] {
+    let mut outs: List[Bytes] = list.with_capacity(b.packets)
+    for _ in 0u64 .. b.packets {
+        list.push(mut outs, blank(b.size + 16))
+    }
+    outs
+}
+
+fn run(d: Dir, clock: Clock, out: Stdout, argv: Args, c: Corpus) -> Result[(), String] waits {
+    let group = word_at(argv, 1)
+    let op = word_at(argv, 2)
+    let size = number(argv, 3)?
+    let rounds = number(argv, 4)?
+    if size > TEXT_LEN || rounds == 0 {
+        return Error("expected at most \(TEXT_LEN) bytes and at least one round")
+    }
+    let b = batch(size, rounds)
+    let dir = counted(d, argv, 5)
+    let aad = list.slice(c.aad, 0, aad_len(size))
+    let wire = wires(b, c, aad)
+    let key = sealing_key(c.key)
+    let iv = sealed_nonce(c.iv)
+    let mut flat = blank(b.packets * (size + 16))
+    let mut outs = blanks(b)
+    perf_ctl(d, dir, "enable\n")?
+    let start = host.mono_ns(clock)
+    let guard = match "\(group)-\(op)" {
+        "runtime-seal" => runtime_seal(b, key, iv, aad, c.text, mut flat),
+        "runtime-open" => runtime_open(b, key, iv, aad, wire, mut flat),
+        "std-seal" => std_seal(b, c.key, c.iv, aad, c.text, mut outs),
+        "std-open" => std_open(b, c.key, c.iv, aad, wire, mut outs),
+        "std-mac" => std_mac(b, c.key, c.text, mut flat),
+        _ => return Error("unknown row \(group)-\(op)"),
+    }
+    let ns = host.mono_ns(clock) - start
+    perf_ctl(d, dir, "disable\n")?
+    if group == "std" && op != "mac" {
+        flat = joined(outs)
+    }
+    let ops = b.packets * rounds
+    let digest = std.sha256.hex(flat)
+    stdout.write(
+        out, "{\"packets\":\(ops),\"bytes\":\(ops * size),\"digest\":\"\(digest)\",\"guard\":\"\(guard)\",\"kernel_ns\":\(ns)}\n",
+    )
+        ?=> |_| "stdout"
+    Ok(())
+}
+
+// Both implementations refuse the packet and hand nothing over.
+fn refused(
+    sealer: Secret[Bytes],
+    key: Bytes,
+    nonce: Bytes,
+    aad: Bytes,
+    packet: Bytes,
+    mut back: Bytes,
+) -> bool {
+    list.clear(mut back)
+    let runtime = match secret.aead_open(
+        sealer,
+        ChaCha20Poly1305,
+        Public(clone(nonce)),
+        aad,
+        packet,
+        mut back,
+    ) {
+        Error(Tampered) => list.len(back) == 0,
+        Ok(..) | Error(Denied | Invalid | Capacity(..)) => false,
+    }
+    runtime
+        && std.tls_aead.chacha20_poly1305_open(key, nonce, aad, packet)
+            == Error(std.tls_aead.BadTag)
+}
+
+// Lengths 0 to 1,100 in turn, then random ones, mostly below 4 KiB and up to 20 KiB.
+fn text_len(i: u64, word: u64) -> u64 noalloc {
+    if i <= 1100 {
+        i
+    } else if word % 64 == 0 {
+        (word >> 32) % 20481
+    } else {
+        (word >> 32) % 4097
+    }
+}
+
+// Seals and opens `count` packets in both implementations under fresh keys. The digest
+// covers every nonce, tag and ciphertext, and peer.c prints the same line.
+fn differential(c: Corpus, seed: u64, count: u64) -> Result[String, String] {
+    let mut state = seed
+    let mut hash = std.sha256.start()
+    let mut wire: Bytes = list.with_capacity(20496)
+    let mut back: Bytes = list.with_capacity(20496)
+    let mut refusals = 0u64
+    let mut total = 0u64
+    for i in 0u64 .. count {
+        let mut key: Bytes = list.with_capacity(32)
+        for _ in 0u64 .. 4 {
+            list.put_word_le(mut key, draw(mut state))
+        }
+        let mut nonce: Bytes = list.with_capacity(16)
+        list.put_word_le(mut nonce, draw(mut state))
+        list.put_word_le(mut nonce, draw(mut state))
+        list.truncate(mut nonce, 12)
+        let shape = draw(mut state)
+        let n = text_len(i, shape)
+        let aad_at = (shape >> 8) % 4096
+        let aad = list.slice(c.text, aad_at, aad_at + (shape >> 20) % 81)
+        let at = draw(mut state) % (TEXT_LEN - 20480)
+        let plain = list.slice(c.text, at, at + n)
+        let harm = draw(mut state)
+
+        let sealer = sealing_key(key)
+        list.clear(mut wire)
+        list.clear(mut back)
+        let sealed = secret.aead_seal(
+            sealer,
+            ChaCha20Poly1305,
+            Public(clone(nonce)),
+            aad,
+            plain,
+            mut wire,
+        )
+        let opened = secret.aead_open(
+            sealer,
+            ChaCha20Poly1305,
+            Public(clone(nonce)),
+            aad,
+            wire,
+            mut back,
+        )
+        if result.unwrap(sealed) != n + 16 || result.unwrap(opened) != n || back != plain {
+            return Error("the runtime lost packet \(i) of \(n) bytes")
+        }
+        if result.unwrap(std.tls_aead.chacha20_poly1305_seal(key, nonce, aad, plain)) != wire {
+            return Error("std.tls_aead sealed packet \(i) of \(n) bytes differently")
+        }
+        if result.unwrap(std.tls_aead.chacha20_poly1305_open(key, nonce, aad, wire)) != plain {
+            return Error("std.tls_aead lost packet \(i) of \(n) bytes")
+        }
+        std.sha256.add(mut hash, nonce, 0, 12)
+        std.sha256.add(mut hash, wire, 0, n + 16)
+        total += n
+
+        let bit = 1u8 << int.truncate(harm % 8)
+        let spot = harm >> 8
+        let mut bad: Bytes = clone(wire)
+        bad[n + spot % 16] ^= bit
+        let mut held = refused(sealer, key, nonce, aad, bad, mut back)
+        if n != 0 {
+            let mut torn: Bytes = clone(wire)
+            torn[spot % n] ^= bit
+            held = held && refused(sealer, key, nonce, aad, torn, mut back)
+        }
+        if list.len(aad) != 0 {
+            let mut other: Bytes = clone(aad)
+            other[spot % list.len(aad)] ^= bit
+            held = held && refused(sealer, key, nonce, other, wire, mut back)
+        }
+        held = held && refused(sealer, key, nonce, aad, list.slice(wire, 0, spot % 16), mut back)
+        if !held {
+            return Error("damaged packet \(i) of \(n) bytes was accepted")
+        }
+        refusals += 1
+    }
+    let digest = std.sha256.hex_of(std.sha256.finish(hash))
+    Ok("packets=\(count) bytes=\(total) refused=\(refusals) sha256=\(digest)")
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let command = word_at(argv, 0)
+    if command == "generate" {
+        std.file.write(d, "stream.bin", stream()) ?=> |_| "cannot write stream.bin"
+        return Ok(())
+    }
+    let mut raw: Bytes = []
+    std.file.read(d, mut raw, "stream.bin") ?=> |_| "cannot read stream.bin"
+    if list.len(raw) != HEAD + TEXT_LEN {
+        return Error("stream.bin has the wrong length")
+    }
+    let c = split(raw)
+    match command {
+        "check" => {
+            let line = differential(c, number(argv, 1)?, number(argv, 2)?)?
+            stdout.write(out, "\(line)\n") ?=> |_| "stdout"
+            Ok(())
+        },
+        "run" => run(d, clock, out, argv, c),
+        _ => Error("expected generate, check SEED COUNT or run GROUP OP SIZE ROUNDS"),
+    }
+}
