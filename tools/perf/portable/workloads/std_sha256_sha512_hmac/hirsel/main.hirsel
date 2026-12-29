@@ -1,0 +1,181 @@
+fn perf_ctl(d: Dir, dir: Option[String], command: String) -> Result[(), String] waits {
+    let Some(at) = dir else {
+        return Ok(())
+    }
+    let mut ctl = std.file.open(d, "\(at)/perf.ctl", Write) ?=> |_| "cannot open perf.ctl"
+    std.file.write_all(mut ctl, string.as_bytes(command)) ?=> |_| "cannot write perf.ctl"
+    std.file.close(take ctl) ?=> |_| "cannot close perf.ctl"
+    let mut ack = std.file.open(d, "\(at)/perf.ack", Read) ?=> |_| "cannot open perf.ack"
+    let mut got: Bytes = list.with_capacity(5)
+    while list.len(got) < 5 limit 5 {
+        let n = std.file.read_into(mut ack, mut got) ?=> |_| "cannot read perf.ack"
+        if n == 0 {
+            return Error("perf.ack closed")
+        }
+    }
+    std.file.close(take ack) ?=> |_| "cannot close perf.ack"
+    if got != b"ack\n\x00" {
+        return Error("perf did not acknowledge")
+    }
+    Ok(())
+}
+
+fn counted(d: Dir, argv: Args, at: u64) -> Option[String] waits {
+    let Some(dir) = args.get(argv, at) else {
+        return None
+    }
+    if result.is_ok(std.dir.stat(d, "\(dir)/perf.ctl")) {
+        Some(clone(dir))
+    } else {
+        None
+    }
+}
+
+type Message {
+    key: u64,
+    start: u64,
+    end: u64,
+    chunks: List[u64],
+}
+
+type Operation = Single | Stream256 | Stream512 | Authenticate
+
+fn word(raw: Bytes, at: u64) -> u64 {
+    int.widen(list.word_le::[u32](raw, at))
+}
+
+fn parse(raw: Bytes) -> Result[List[Message], String] {
+    let mut messages: List[Message] = []
+    let mut at = 0u64
+    while at < list.len(raw) {
+        if list.len(raw) - at < 12 {
+            return Error("short frame")
+        }
+        let size = word(raw, at)
+        let key_size = word(raw, at + 4)
+        let count = word(raw, at + 8)
+        at += 12
+        if count == 0 || count * 4 + key_size + size > list.len(raw) - at {
+            return Error("bad frame length")
+        }
+        let mut chunks: List[u64] = list.with_capacity(count)
+        let mut total = 0u64
+        for i in 0 .. count {
+            let width = word(raw, at + 4 * i)
+            list.push(mut chunks, width)
+            total += width
+        }
+        if total != size {
+            return Error("chunk lengths do not cover message")
+        }
+        let key = at + count * 4
+        let start = key + key_size
+        at = start + size
+        list.push(mut messages, Message(key, start, end: at, chunks: take chunks))
+    }
+    Ok(take messages)
+}
+
+fn stream256(input: Bytes, chunks: List[u64]) -> Inline[u8, 32] noalloc {
+    let mut s = std.sha256.start()
+    let mut at = 0u64
+    for width in chunks {
+        std.sha256.add(mut s, input, at, at + width)
+        at += width
+    }
+    std.sha256.finish(s)
+}
+
+fn stream512(input: Bytes, chunks: List[u64]) -> Inline[u8, 64] noalloc {
+    let mut s = std.sha512.start()
+    let mut at = 0u64
+    for width in chunks {
+        std.sha512.add(mut s, input, at, at + width)
+        at += width
+    }
+    std.sha512.finish(s)
+}
+
+fn run(op: Operation, raw: Bytes, messages: List[Message], mut out: Bytes) {
+    for m in messages {
+        let input = list.slice(raw, m.start, m.end)
+        match op {
+            Single => {
+                let digest = std.sha256.hash(input)
+                list.append(mut out, bytebuf.view_inline(digest, 0, 32))
+            },
+            Stream256 => {
+                let digest = stream256(input, m.chunks)
+                list.append(mut out, bytebuf.view_inline(digest, 0, 32))
+            },
+            Stream512 => {
+                let digest = stream512(input, m.chunks)
+                list.append(mut out, bytebuf.view_inline(digest, 0, 64))
+            },
+            Authenticate => {
+                let tag = std.hmac.sha256(list.slice(raw, m.key, m.start), input)
+                list.append(mut out, bytebuf.view_inline(tag, 0, 32))
+            },
+        }
+    }
+}
+
+fn read(d: Dir, set: String) -> Result[Bytes, String] waits {
+    let mut raw: Bytes = []
+    std.file.read_bounded(d, mut raw, "\(set).bin", 67109011) ?=> |_| "cannot load \(set)"
+    Ok(take raw)
+}
+
+fn check(d: Dir) -> Result[(), String] waits {
+    for set in ["short", "medium", "long"] {
+        let raw = read(d, set)?
+        let messages = parse(raw)?
+        let mut answers: Bytes = list.with_capacity(160 * list.len(messages))
+        for op in [Single, Stream256, Stream512, Authenticate] {
+            run(op, raw, messages, mut answers)
+        }
+        std.file.write(d, "hirsel.\(set)", answers) ?=> |_| "cannot write \(set)"
+    }
+    Ok(())
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let Some(row) = args.get(argv, 0) else {
+        return Error("missing operation")
+    }
+    let (set, op) = match row {
+        "check" => return check(d),
+        "single" => ("short", Single),
+        "hmac" => ("short", Authenticate),
+        "chunk256" => ("medium", Stream256),
+        "chunk512" => ("medium", Stream512),
+        "stream256" => ("long", Stream256),
+        "stream512" => ("long", Stream512),
+        _ => return Error("unknown operation"),
+    }
+    let dir = counted(d, argv, 1)
+    let raw = read(d, set)?
+    let messages = parse(raw)?
+    let mut units = 0u64
+    for m in messages {
+        units += if set == "short" {
+            1
+        } else {
+            m.end - m.start
+        }
+    }
+    let mut data: Bytes = list.with_capacity(64 * list.len(messages))
+    list.fill(mut data, 64 * list.len(messages), 1)
+    list.clear(mut data)
+    perf_ctl(d, dir, "enable\n")?
+    let begin = host.mono_ns(clock)
+    run(op, raw, messages, mut data)
+    let ns = host.mono_ns(clock) - begin
+    perf_ctl(d, dir, "disable\n")?
+    let digest = std.sha256.hex(data)
+    stdout.write(
+        out, "{\"op\":\"\(row)\",\"units\":\(units),\"digest\":\"\(digest)\",\"kernel_ns\":\(ns)}\n",
+    )
+        ?=> |_| "cannot write output"
+    Ok(())
+}
