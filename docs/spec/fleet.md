@@ -102,7 +102,7 @@ Fleet's own trusted client, checks that the head is the expected Store at the ex
 namespace, and writes nothing:
 
 ```text
-pub type HeadSettlement: codec + key + shareable + cross = HeadOpen | HeadWon(u64) | HeadDead(Claim)
+pub type HeadSettlement: codec + key + shareable + cross = HeadOpen | HeadWon(ClaimEpoch) | HeadDead(Claim)
 pub fn settle_permit(mut client: s3.Client, store: StoreId, predecessor: Claim, attempt: AttemptId, op_ms: u64) -> Result[HeadSettlement, Error] waits
 ```
 

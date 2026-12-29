@@ -3353,7 +3353,7 @@ pub opaque type LevelSync: send             // one open's endpoint to its LevelW
 pub type LevelUntil: send = Never | At(u64) | AfterSynced(String, u64)   // sim-clock ns; another level's synced position
 pub type LevelHold: send { level: String, until: LevelUntil }
 pub type LevelKind: send = Requested(u64) | Synced(u64) | Mark(u64)            // a position, or the law's label
-pub type LevelEvent: send { level: String, epoch: u64, kind: LevelKind, at_ns: u64 }
+pub type LevelEvent: send { level: String, epoch: ClaimEpoch, kind: LevelKind, at_ns: u64 }
 pub fn level_world(tasks: Tasks, clock: Clock, take holds: List[LevelHold], world_bytes: u64) -> Result[LevelWorld, Error] waits   // clock: the sim's
 pub fn level_sync(mut w: LevelWorld) -> Result[LevelSync, Error]                // one per open, and one per law that marks
 pub fn level_mark(mut s: LevelSync, label: u64) -> Result[(), Error] waits      // logs Mark(label) at the sim clock's now
@@ -3610,6 +3610,7 @@ Progress is conditional, and stated as such. An attempt succeeds when its replac
 pub type HolderId: codec + key + shareable + cross { hi: u64, lo: u64 }                       // one opened writer
 pub type AttemptId: codec + key + shareable + cross { lo: u64, hi: u64 }                      // one attempt to claim
 pub type Claim: codec + key + shareable + cross { epoch: u64, holder: HolderId }              // the head pair
+pub type ClaimEpoch: plain + codec + key + ordered + shareable + send + cross { n: u64 }      // the epoch of a head pair
 pub type ClaimClass: codec + key + shareable + cross = Permit | Continue | Adopt
 pub type ClaimMode: codec + key + shareable + cross = Permit(Claim, Option[u64]) | Continue(Claim, Option[u64]) | Adopt(Option[Claim]) | AdoptAtProgress(Claim, u64) | GenesisPermit
 pub type ClaimAuth: codec + key + shareable + cross { attempt: AttemptId, mode: ClaimMode }   // opening.claim_auth
@@ -3759,7 +3760,7 @@ pub type PriorPermit: codec + key + shareable + cross { epoch: u64, attempt: Att
 pub type OriginProof: codec + key + shareable + cross = Permit | Continue(Option[PriorPermit]) | Adopt(Option[PriorPermit])
 pub type Origin: codec + key + shareable + cross { epoch: u64, attempt: AttemptId, proof: OriginProof }
 pub type HeadView { store: StoreId, activation: u64, binding: Bytes, claim: Claim, progress: u64, origin: Option[Origin] }
-pub type HeadSettlement: codec + key + shareable + cross = HeadOpen | HeadWon(u64) | HeadDead(Claim)
+pub type HeadSettlement: codec + key + shareable + cross = HeadOpen | HeadWon(ClaimEpoch) | HeadDead(Claim)
 pub fn head_view(mut client: s3.Client, expect: Option[StoreId], op_ms: u64) -> Result[HeadView, Error] waits
 pub fn settle_permit(mut client: s3.Client, store: StoreId, predecessor: Claim, attempt: AttemptId, op_ms: u64) -> Result[HeadSettlement, Error] waits
 pub fn follower_head(f: Follower) -> Result[HeadView, Error]
@@ -6560,7 +6561,7 @@ pub type BackupManifest: codec + key + shareable + send {
     terminal: u64,
     end: u64,
     suite: u8,
-    epoch: u64,
+    epoch: KeyEpoch,
     sequence: u64,
     previous: Inline[u8, 48],
     objects: u32,
@@ -6589,7 +6590,7 @@ pub type BackupAnchor: codec + key + shareable + send {
     store_hi: u64,
     store_lo: u64,
     sequence: u64,
-    epoch: u64,
+    epoch: KeyEpoch,
     manifest: Inline[u8, 48]
 }
 pub fn backup_anchor_step(current: Option[BackupAnchor], signed: SignedBackupManifest, signer: Bytes, deployment: Bytes, tenant: Bytes) -> Result[BackupAnchor, BackupRefusal]
@@ -6611,7 +6612,8 @@ pub type BackupRecipientFn = fn(Secret[Bytes], mut Bytes) -> Result[u64, KeyErro
 pub type BackupOpenObjectFn = fn(Secret[Bytes], hse1.Object, u64, hse1.Commitment, Bytes) -> Result[hse1.Opening, KeyError]
 pub type BackupOpenChunkFn = fn(mut hse1.Opening, u64, Bytes, mut Bytes) -> Result[(), KeyError] noalloc
 pub type BackupShareSecretFn = fn(Secret[Bytes]) -> Secret[Bytes] noalloc
-pub type BackupSeal: send { deployment: Bytes, tenant: Bytes, signer: Bytes, recipients: List[Bytes], epoch: u64, key: Secret[Bytes], sign: BackupSignFn }
+pub type KeyEpoch: plain + codec + key + ordered + shareable + send { n: u64 }
+pub type BackupSeal: send { deployment: Bytes, tenant: Bytes, signer: Bytes, recipients: List[Bytes], epoch: KeyEpoch, key: Secret[Bytes], sign: BackupSignFn }
 pub type BackupOpen: send { deployment: Bytes, tenant: Bytes, signer: Bytes, opener: Secret[Bytes], recipient: BackupRecipientFn, open_object: BackupOpenObjectFn, open_chunk: BackupOpenChunkFn, share_secret: BackupShareSecretFn, expect: format.BackupPointer, ledger: Dir, random: Random }
 ```
 
