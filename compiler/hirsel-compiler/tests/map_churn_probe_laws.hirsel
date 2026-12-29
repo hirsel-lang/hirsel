@@ -1,0 +1,195 @@
+@test
+fn map_byte_probes_agree_with_the_hash_helper_at_every_lane_boundary() {
+    for kind in ["String", "Bytes"] {
+        let code = "fn put(mut m: Map[\(kind),u64], k: \(kind)) { map.insert(mut m,clone(k),42) }\nfn get(m: Map[\(kind),u64], k: \(kind)) -> Option[u64] { option.copied(map.get(m,k)) }\nfn release(take m: Map[\(kind),u64]) { drop(take m) }\n"
+        let (c, bodies) = result.unwrap(encode_map_program(code))
+        let mut helpers: List[u64] = []
+        for i in list.len(c.signatures) .. list.len(bodies) {
+            if has_const(bodies[i], native.MAP_SEED + 8) {
+                list.push(mut helpers, i)
+            }
+        }
+        assert(list.len(helpers) == 1)
+        for len in 0u64 .. 82 {
+            let mut vm = strong_vm()
+            let data = rn_alloc(mut vm, len + 16)
+            for i in 0u64 .. len + 16 {
+                rn_put_byte(mut vm, data + i, 33 + i % 90)
+            }
+            let key = rn_alloc_words(mut vm, [data + 7, len, len])
+            let cell = rn_alloc_words(mut vm, [native.EMPTY_MAP])
+            assert(rn_body(mut vm, bodies, 0, [cell, key]) == Some([]))
+            let table = rn_load(vm, cell)
+            let saved = rn_load(vm, rn_load(vm, table) + 16)
+            assert(rn_body(mut vm, bodies, helpers[0], [key]) == Some([saved]), "\(kind) \(len)")
+            rn_put_byte(mut vm, data + 6, 0)
+            rn_put_byte(mut vm, data + 7 + len, 0)
+            assert(rn_body(mut vm, bodies, 1, [table, key]) == Some([1, 42]))
+            let other = rn_alloc_words(mut vm, [data, 1, 1])
+            assert(rn_body(mut vm, bodies, 1, [table, other]) == Some([0, 0]))
+            assert(rn_body(mut vm, bodies, 0, [cell, other]) == Some([]))
+            assert(rn_body(mut vm, bodies, 1, [table, key]) == Some([1, 42]))
+            rn_free(mut vm, other)
+            if len > 0 {
+                for j in [0u64, len / 2, len - 1] {
+                    let at = data + 7 + j
+                    let old = rn_byte(vm, at)
+                    rn_put_byte(mut vm, at, old ^ 1)
+                    assert(rn_body(mut vm, bodies, 1, [table, key]) == Some([0, 0]))
+                    rn_put_byte(mut vm, at, old)
+                }
+            }
+            assert(rn_body(mut vm, bodies, 2, [table]) == Some([]))
+            rn_free(mut vm, cell)
+            rn_free(mut vm, key)
+            rn_free(mut vm, data)
+            assert(map.is_empty(vm.live))
+        }
+    }
+}
+
+@test
+fn map_one_live_key_can_follow_a_vacant_row() {
+    let ran = rn_run_object(
+        #|fn main() -> i64 {
+        #|    let mut m: Map[String,String] = map.new()
+        #|    map.insert(mut m, string.from("first"), string.from("old"))
+        #|    map.insert(mut m, string.from("second"), string.from("held"))
+        #|    if map.remove(mut m, "first") != Some("old") { return 1 }
+        #|    if map.contains(m, "first") || map.contains(m, "seconD") { return 2 }
+        #|    let Some(value) = map.get(m, "second") else { return 3 }
+        #|    if value != "held" { return 4 }
+        #|    map.insert(mut m, string.from("second"), string.from("new"))
+        #|    if map.len(m) != 1 || map.remove(mut m, "second") != Some("new") { return 5 }
+        #|    if map.contains(m, "second") { return 6 }
+        #|    42
+        #|}
+        #|
+        ,
+    )
+    assert(ran.result == Some([42]) && ran.leaked == 0)
+}
+
+// With zero seeds the last word cancels the second multiplier. The first
+// word and the length must still distinguish every one of these keys.
+const CHURN_COLLISIONS: String =
+    #|fn key(i: u64) -> Bytes {
+    #|    let mut k = clone(b"abcdefgh\xdb\x29\xb5\xa0\xd1\x7e\x03\xe7")
+    #|    k[0] = int.truncate(i)
+    #|    k
+    #|}
+    #|fn put(mut m: Map[Bytes,u64], i: u64, v: u64) { map.insert(mut m,key(i),v) }
+    #|fn read(m: Map[Bytes,u64], i: u64) -> Option[u64] { option.copied(map.get(m,key(i))) }
+    #|fn remove(mut m: Map[Bytes,u64], i: u64) -> Option[u64] { map.remove(mut m,key(i)) }
+    #|fn shorter(m: Map[Bytes,u64]) -> bool { map.contains(m,b"\xdb\x29\xb5\xa0\xd1\x7e\x03\xe7") }
+    #|fn release(take m: Map[Bytes,u64]) { drop(take m) }
+    #|
+
+@test
+fn map_byte_clusters_reuse_the_first_hole_and_rebuild_both_index_widths() {
+    let (c, bodies) = result.unwrap(encode_map_program(CHURN_COLLISIONS))
+    for (cap, width) in [(1u64 << 23, 4u64), (1u64 << 24, 8u64)] {
+        let mut vm = rn_vm()
+        rn_statics(mut vm, c)
+        // The VM stores only the words touched in this large reserved table.
+        let cell = 0x100000000u64
+        let table = cell + 8
+        let rows = table + 48
+        let buckets = rows + cap * 24
+        let mask = cap * 2 - 1
+        rn_store(mut vm, cell, table)
+        rn_store(mut vm, table, rows)
+        rn_store(mut vm, table + 16, cap)
+        rn_store(mut vm, table + 24, UPSERT_MODE | cap)
+        for i in 0u64 .. 5 {
+            assert(rn_body(mut vm, bodies, 1, [cell, i, 30 + i]) == Some([]))
+        }
+        assert(rn_body(mut vm, bodies, 4, [table]) == Some([0]))
+        for i in [0u64, 2u64] {
+            assert(rn_body(mut vm, bodies, 3, [cell, i]) == Some([1, 30 + i]))
+            assert(rn_read_bytes(vm, buckets + i * width, width) == mask)
+        }
+        assert(rn_body(mut vm, bodies, 1, [cell, 4, 99]) == Some([]))
+        assert(rn_load(vm, table + 8) == 3 && rn_read_bytes(vm, buckets, width) == mask)
+        assert(rn_body(mut vm, bodies, 1, [cell, 5, 35]) == Some([]))
+        assert(rn_read_bytes(vm, buckets, width) & mask == 6)
+        assert(rn_read_bytes(vm, buckets + 2 * width, width) == mask)
+        assert(rn_body(mut vm, bodies, 3, [cell, 1]) == Some([1, 31]))
+        assert(rn_load(vm, table + 40) == 6)
+        assert(rn_body(mut vm, bodies, 3, [cell, 3]) == Some([1, 33]))
+        assert(rn_load(vm, table + 40) == 2 && rn_load(vm, table + 32) == 4)
+        assert(rn_body(mut vm, bodies, 2, [table, 4]) == Some([1, 99]))
+        assert(rn_body(mut vm, bodies, 2, [table, 5]) == Some([1, 35]))
+        for i in 0u64 .. 4 {
+            assert(rn_body(mut vm, bodies, 2, [table, i]) == Some([0, 0]))
+        }
+        assert(rn_body(mut vm, bodies, 3, [cell, 4]) == Some([1, 99]))
+        assert(rn_body(mut vm, bodies, 3, [cell, 5]) == Some([1, 35]))
+        assert(map.is_empty(vm.live))
+    }
+}
+
+@test
+fn map_byte_probe_promotion_counts_tombstones_and_rehashes_only_survivors() {
+    let (c, bodies) = result.unwrap(encode_map_program(CHURN_COLLISIONS))
+    let mut vm = upsert_vm(20000000)
+    rn_statics(mut vm, c)
+    let cell = rn_alloc_words(mut vm, [native.EMPTY_MAP])
+    for i in 0u64 .. 128 {
+        assert(rn_body(mut vm, bodies, 1, [cell, i, i + 1]) == Some([]))
+    }
+    let table = rn_load(vm, cell)
+    assert(rn_load(vm, table + 24) == (UPSERT_MODE | 128))
+    assert(rn_body(mut vm, bodies, 3, [cell, 0]) == Some([1, 1]))
+    assert(rn_body(mut vm, bodies, 1, [cell, 127, 900]) == Some([]))
+    assert(rn_load(vm, table + 24) == (UPSERT_MODE | 128))
+    assert(rn_body(mut vm, bodies, 1, [cell, 128, 129]) == Some([]))
+    let grown = rn_load(vm, cell)
+    assert(rn_load(vm, grown + 24) == 256 && rn_load(vm, grown + 8) == 128)
+    assert(rn_body(mut vm, bodies, 2, [grown, 0]) == Some([0, 0]))
+    for i in 1u64 .. 129 {
+        let want = if i == 127 {
+            900u64
+        } else {
+            i + 1
+        }
+        assert(rn_body(mut vm, bodies, 2, [grown, i]) == Some([1, want]))
+    }
+    assert(rn_body(mut vm, bodies, 5, [grown]) == Some([]))
+    rn_free(mut vm, cell)
+    assert(map.is_empty(vm.live))
+}
+
+@test
+fn map_partial_compaction_keeps_order_and_exact_growth_debt_after_refusal() {
+    let ran = rn_run_object(
+        #|fn main() -> i64 {
+        #|    let mut items: List[String] = []
+        #|    for i in 0u64 .. 8 { list.push(mut items, "\(7 - i)") }
+        #|    let r = bound bytes 384 {
+        #|        let mut m: Map[u64,String] = map.new()
+        #|        map.reserve(mut m, 8)
+        #|        for i in 0u64 .. 8 { map.insert(mut m, i, option.unwrap(list.pop(mut items))) }
+        #|        if map.remove(mut m, 1) != Some("1") || map.remove(mut m, 3) != Some("3") { return 1 }
+        #|        let Error(c) = map.try_reserve(mut m, 1) else { return 2 }
+        #|        if c.requested != 768 || c.available != 0 { return 3 }
+        #|        let mut next = 0u64
+        #|        for (k,v) in m {
+        #|            if k != next || string.as_bytes(v)[0] != 48 + int.narrow(k) { return 4 }
+        #|            next += 1
+        #|            if next == 1 || next == 3 { next += 1 }
+        #|        }
+        #|        if next != 8 || map.contains(m, 1) || map.contains(m, 3) { return 5 }
+        #|        if map.remove(mut m, 0) != Some("0") || map.remove(mut m, 2) != Some("2") { return 6 }
+        #|        let Ok(_) = map.try_reserve(mut m, 4) else { return 7 }
+        #|        for i in 8u64 .. 12 { map.insert(mut m, i, "extra") }
+        #|        if map.len(m) != 8 || map.remove(mut m, 6) != Some("6") { return 8 }
+        #|        42
+        #|    }
+        #|    result.unwrap(r)
+        #|}
+        #|
+        ,
+    )
+    assert(ran.result == Some([42]) && ran.leaked == 0)
+}
