@@ -3206,6 +3206,12 @@ fn native_use(
     borrow: bool,
     outer: Option[u64],
 ) -> Result[NativeValue, Issue] {
+    if native_links(m, c, x) {
+        let site = w.site
+        let out = native_chain(m, c, ids, mut w, x)
+        w.site = site
+        return out
+    }
     let lend = if outer == None && ir.map_contains(ids.read_operands, x.index) {
         Some(list.len(w.owned_text))
     } else {
@@ -3292,6 +3298,62 @@ fn native_use(
     }
     w.site = site
     out
+}
+
+// Whether `x` is a link of an operator chain, which is as long as its source.
+fn native_links(m: source.syntax.Module, c: check.Checked, x: source.syntax.ExprId) -> bool {
+    if !source.syntax.is_binary(m, x) || c.constant[int.widen(x.index)] {
+        return false
+    }
+    let Binary(op: op, ..) = source.syntax.expr(m, x) else {
+        return false
+    }
+    chain_operator(op)
+}
+
+// `native_use` for a link: its left operands are evaluated in a loop, innermost first. Leaves
+// `w.site` at the link.
+fn native_chain(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+) -> Result[NativeValue, Issue] {
+    let mark = list.len(w.owned_text)
+    let mut links: List[source.syntax.ExprId] = ir.empty_list()
+    let mut first = x
+    while native_links(m, c, first) {
+        let Binary(left: a, ..) = source.syntax.expr(m, first) else {
+            break
+        }
+        w.site = source.syntax.expr_span(m, first).start
+        if let Some(q) = view w.native_trace && !w.terminated && q.point == Some(first) {
+            native_scope(mut w, first, "pending", 0)
+        }
+        ir.push(mut links, first)
+        first = a
+    }
+    let mut stops = ids.stops && native_never(m, c, first, true)
+    let mut value = native_eval(m, c, ids, mut w, first)?
+    while let Some(e) = ir.pop(mut links) {
+        let Binary(op: op, left: a, right: b, ..) = source.syntax.expr(m, e) else {
+            break
+        }
+        w.site = source.syntax.expr_span(m, e).start
+        let both = op != source.syntax.AND && op != source.syntax.OR
+        stops = stops || ids.stops && both && native_never(m, c, b, true)
+        if stops {
+            if both && !w.terminated {
+                let _ = native_eval(m, c, ids, mut w, b)?
+            }
+            value = native_read(check.NONE)
+        } else {
+            value = native_operate(m, c, ids, mut w, e, op, a, value, b, mark)?
+        }
+        native_settle(m, c, mut w, c.types[int.widen(e.index)], value, mark)
+    }
+    Ok(value)
 }
 
 fn native_truth(
@@ -3569,6 +3631,105 @@ fn native_yield(
     leg(mut w, mut j, value.id)?
     w.yields[k].join = j
     Ok(())
+}
+
+// The value of the operator `x`, where `left` is the value of its operand `a` and the owners
+// that made lie above `mark`.
+fn native_operate(
+    m: source.syntax.Module,
+    c: check.Checked,
+    ids: Indices,
+    mut w: Writer,
+    x: source.syntax.ExprId,
+    op: u8,
+    a: source.syntax.ExprId,
+    left: NativeValue,
+    b: source.syntax.ExprId,
+    mark: u64,
+) -> Result[NativeValue, Issue] {
+    if op == source.syntax.AND || op == source.syntax.OR {
+        native_finish(mut w, mark)
+        if w.terminated {
+            return Ok(native_read(check.NONE))
+        }
+        native_reaches(c, mut w, x, 0, left.id)
+        let done = block(mut w)
+        let more = block(mut w)
+        let mut j = scalar_join(Some(done), register(mut w, types.BOOL)?)
+        let known = edge_with(done, [left.id])
+        if op == source.syntax.AND {
+            emit_term(mut w, source.closed_ops.Branch(left.id, edge_to(more), take known))
+        } else {
+            emit_term(mut w, source.closed_ops.Branch(left.id, take known, edge_to(more)))
+        }
+        start(mut w, more, 0)
+        let right = native_eval(m, c, ids, mut w, b)?
+        native_finish(mut w, mark)
+        native_reaches(c, mut w, x, 2, right.id)
+        leg(mut w, mut j, right.id)?
+        return Ok(native_read(resume(mut w, j)))
+    }
+    if w.terminated {
+        return Ok(native_read(check.NONE))
+    }
+    let t = c.types[int.widen(x.index)]
+    let ty = c.types[int.widen(a.index)]
+    if empty_type(ty) {
+        let _ = native_eval(m, c, ids, mut w, b)?
+        if w.terminated {
+            return Ok(native_read(check.NONE))
+        }
+        return Ok(native_read(
+            literal(
+                mut w,
+                types.BOOL,
+                if op == source.syntax.EQ || op == source.syntax.LE || op == source.syntax.GE {
+                    1
+                } else {
+                    0
+                },
+            )?,
+        ))
+    }
+    if let Some(layout) = declared(c, ids, ty) {
+        let lhs = if passing_place(m, c, ids, a) && !index_reads(m, c, b) {
+            snapshot(mut w, layout, left.id)
+        } else {
+            left.id
+        }
+        let right = if types.static_buffer(c.tys, ty) && native_literal_text(m, b) {
+            if let Literal(..) = source.syntax.expr(m, b) {
+                native_op(c, ids, mut w, NATIVE_LITERAL, b.index, ty, [], false)?
+            } else {
+                native_eval(m, c, ids, mut w, b)?
+            }
+        } else {
+            native_eval(m, c, ids, mut w, b)?
+        }
+        if w.terminated {
+            return Ok(native_read(check.NONE))
+        }
+        let first = native_arg(c, ids, mut w, ty, lhs)
+        let second = native_arg(c, ids, mut w, c.types[int.widen(b.index)], right.id)
+        return native_op(c, ids, mut w, NATIVE_COMPARE, x.index, t, [first, second], false)
+    }
+    let right = native_eval(m, c, ids, mut w, b)?
+    if w.terminated {
+        return Ok(native_read(check.NONE))
+    }
+    if let types.StaticFnOf(_) = c.tys[int.widen(ty)] {
+        return native_op(
+            c,
+            ids,
+            mut w,
+            NATIVE_COMPARE,
+            x.index,
+            t,
+            [value_arg(left.id), value_arg(right.id)],
+            false,
+        )
+    }
+    Ok(native_read(binary(mut w, op, ty, left.id, right.id)?))
 }
 
 fn native_eval_at(
@@ -3997,92 +4158,9 @@ fn native_eval_at(
                     )
                 }
             }
-            if op == source.syntax.AND || op == source.syntax.OR {
-                let mark = list.len(w.owned_text)
-                let left = native_eval(m, c, ids, mut w, a)?
-                native_finish(mut w, mark)
-                if w.terminated {
-                    return Ok(native_read(check.NONE))
-                }
-                native_reaches(c, mut w, x, 0, left.id)
-                let done = block(mut w)
-                let more = block(mut w)
-                let mut j = scalar_join(Some(done), register(mut w, types.BOOL)?)
-                let known = edge_with(done, [left.id])
-                if op == source.syntax.AND {
-                    emit_term(mut w, source.closed_ops.Branch(left.id, edge_to(more), take known))
-                } else {
-                    emit_term(mut w, source.closed_ops.Branch(left.id, take known, edge_to(more)))
-                }
-                start(mut w, more, 0)
-                let right = native_eval(m, c, ids, mut w, b)?
-                native_finish(mut w, mark)
-                native_reaches(c, mut w, x, 2, right.id)
-                leg(mut w, mut j, right.id)?
-                return Ok(native_read(resume(mut w, j)))
-            }
+            let mark = list.len(w.owned_text)
             let left = native_eval(m, c, ids, mut w, a)?
-            if w.terminated {
-                return Ok(native_read(check.NONE))
-            }
-            if empty_type(ty) {
-                let _ = native_eval(m, c, ids, mut w, b)?
-                if w.terminated {
-                    return Ok(native_read(check.NONE))
-                }
-                return Ok(native_read(
-                    literal(
-                        mut w,
-                        types.BOOL,
-                        if op == source.syntax.EQ
-                            || op == source.syntax.LE
-                            || op == source.syntax.GE {
-                            1
-                        } else {
-                            0
-                        },
-                    )?,
-                ))
-            }
-            if let Some(layout) = declared(c, ids, ty) {
-                let lhs = if passing_place(m, c, ids, a) && !index_reads(m, c, b) {
-                    snapshot(mut w, layout, left.id)
-                } else {
-                    left.id
-                }
-                let right = if types.static_buffer(c.tys, ty) && native_literal_text(m, b) {
-                    if let Literal(..) = source.syntax.expr(m, b) {
-                        native_op(c, ids, mut w, NATIVE_LITERAL, b.index, ty, [], false)?
-                    } else {
-                        native_eval(m, c, ids, mut w, b)?
-                    }
-                } else {
-                    native_eval(m, c, ids, mut w, b)?
-                }
-                if w.terminated {
-                    return Ok(native_read(check.NONE))
-                }
-                let first = native_arg(c, ids, mut w, ty, lhs)
-                let second = native_arg(c, ids, mut w, c.types[int.widen(b.index)], right.id)
-                return native_op(c, ids, mut w, NATIVE_COMPARE, x.index, t, [first, second], false)
-            }
-            let right = native_eval(m, c, ids, mut w, b)?
-            if w.terminated {
-                return Ok(native_read(check.NONE))
-            }
-            if let types.StaticFnOf(_) = c.tys[int.widen(ty)] {
-                return native_op(
-                    c,
-                    ids,
-                    mut w,
-                    NATIVE_COMPARE,
-                    x.index,
-                    t,
-                    [value_arg(left.id), value_arg(right.id)],
-                    false,
-                )
-            }
-            Ok(native_read(binary(mut w, op, ty, left.id, right.id)?))
+            native_operate(m, c, ids, mut w, x, op, a, left, b, mark)
         },
         Field(..) | Index(..) => {
             if let Field(base: b, ..) = source.syntax.expr(m, x) && empty_type(t) {
