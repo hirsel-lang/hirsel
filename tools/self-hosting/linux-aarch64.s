@@ -1273,6 +1273,49 @@
 5:  mov x0, #0
     finish
 
+.section .text.equal_bytes,"ax"
+    // Pre-checked byte equality: equal_bytes(a, b, n) -> 1 when the n bytes match, else 0.
+    mov x3, x0
+    mov x5, x1
+    cmp x0, x1
+    b.eq 2f
+    subs x2, x2, #16
+    b.lo 3f
+1:  ldp x6, x7, [x3], #16
+    ldp x8, x9, [x5], #16
+    cmp x6, x8
+    ccmp x7, x9, #0, eq
+    b.ne 5f
+    subs x2, x2, #16
+    b.hi 1b
+    add x3, x3, x2
+    add x5, x5, x2
+    ldp x6, x7, [x3]
+    ldp x8, x9, [x5]
+    cmp x6, x8
+    ccmp x7, x9, #0, eq
+    b.ne 5f
+2:  mov x0, #1
+    finish
+3:  adds x2, x2, #16
+    b.eq 2b
+    tbz w2, #3, 4f
+    ldr x6, [x3], #8
+    ldr x7, [x5], #8
+    cmp x6, x7
+    b.ne 5f
+    ands x2, x2, #7
+    b.eq 2b
+4:  ldrb w6, [x3], #1
+    ldrb w7, [x5], #1
+    cmp w6, w7
+    b.ne 5f
+    subs x2, x2, #1
+    b.ne 4b
+    b 2b
+5:  mov x0, #0
+    finish
+
 .section .text.move_bytes,"ax"
     // Up to 64 bytes are all loaded before the first store. A longer copy loads its first and
     // last 32 bytes first, then moves 32 at a time, backwards when dst is inside src.
