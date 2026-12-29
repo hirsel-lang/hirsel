@@ -1,0 +1,196 @@
+@test
+fn ownership_elision_temporary_share_returns_to_the_fresh_holder() {
+    let source =
+        #|fn main() -> u64 {
+        #|    let a = arc.new(41u64)
+        #|    drop(arc.share(a))
+        #|    let Ok(value) = arc.try_unwrap(take a) else { return 1 }
+        #|    value + 1
+        #|}
+        #|
+    let mut local = clone(source)
+    while string.contains(local, "arc.") {
+        local = swap(local, "arc.", "rc.")
+    }
+    for text in [take source, take local] {
+        let (m, c, raw) = wf_lower(text)
+        let b = view raw[wf_fn_index(m, "main")]
+        assert(wf_runtime_count(b, "arc_share") == 0, graph.print(b))
+        let ran = rn_start(c, raw)
+        assert(ran.result == Some([42u64]) && ran.leaked == 0)
+    }
+}
+
+@test
+fn ownership_elision_keeps_shares_of_unknown_and_shared_holders() {
+    let source =
+        #|fn temp(a: Rc[u64]) { drop(rc.share(a)) }
+        #|fn main() -> u64 {
+        #|    let a = rc.new(41u64)
+        #|    let other = rc.share(a)
+        #|    drop(rc.share(a))
+        #|    temp(a)
+        #|    let Error(take held) = rc.try_unwrap(take other) else { return 1 }
+        #|    drop(take held)
+        #|    let Ok(value) = rc.try_unwrap(take a) else { return 2 }
+        #|    value + 1
+        #|}
+        #|
+    let (m, c, raw) = wf_lower(source)
+    assert(wf_runtime_count(raw[wf_fn_index(m, "temp")], "arc_share") == 1)
+    assert(wf_runtime_count(raw[wf_fn_index(m, "main")], "arc_share") >= 2)
+    let ran = rn_start(c, raw)
+    assert(ran.result == Some([42u64]) && ran.leaked == 0)
+}
+
+@test
+fn ownership_elision_lends_fresh_payload_in_place_but_tests_shared_owners() {
+    let source =
+        #|type Row: shareable + send { key: u64 }
+        #|fn edit(mut r: Row) -> u64 { r.key += 1; r.key }
+        #|fn main() -> u64 {
+        #|    let mut a = arc.new(Row(key: 41))
+        #|    HOLDER
+        #|    let Some(n) = arc.with_unique(mut a, edit) else { return 7 }
+        #|    n
+        #|}
+        #|
+    for (held, expected) in [("", 42u64), ("let other = arc.share(a)", 7u64)] {
+        let (m, c, take mut raw) = wf_lower(swap(source, "HOLDER", held))
+        let i = wf_fn_index(m, "main")
+        let done = match lower.settled(clone(raw[i])) {
+            Ok(take x) => take x,
+            Error(take e) => fail(ir.diagnostic(take e)),
+        }
+        wf_verify_direct(done)
+        if expected == 42 {
+            assert(branch_count(done) < branch_count(raw[i]), graph.print(done))
+        } else {
+            assert(calls_runtime(done, "arc_share"))
+        }
+        raw[i] = take done
+        let ran = rn_start(c, raw)
+        assert(ran.result == Some([expected]) && ran.leaked == 0)
+    }
+}
+
+@test
+fn ownership_elision_keeps_aliases_until_the_last_row_is_gone() {
+    let program =
+        #|type Row: shareable + send { key: u64, data: List[u64] }
+        #|fn edit(mut r: Row) -> u64 { r.data[0] += 1; r.data[0] }
+        #|fn main() -> u64 {
+        #|    let mut a = arc.new(Row(key: 10, data: [31u64]))
+        #|    let xs: List[Arc[Row]] = [arc.share(a), arc.new(Row(key: 1, data: [9u64])), arc.share(a)]
+        #|    let snapshot = clone(xs)
+        #|    drop(take xs)
+        #|    if arc.with_unique(mut a, edit) != None { return 1 }
+        #|    if snapshot[0].data[0] != 31 || snapshot[1].data[0] != 9 || snapshot[2].key != 10 { return 2 }
+        #|    drop(take snapshot)
+        #|    let Some(n) = arc.with_unique(mut a, edit) else { return 3 }
+        #|    let Ok(take last) = arc.try_unwrap(take a) else { return 4 }
+        #|    n + last.key
+        #|}
+        #|
+    let mut local = swap(program, "Arc", "Rc")
+    while string.contains(local, "arc.") {
+        local = swap(local, "arc.", "rc.")
+    }
+    for text in [take program, take local] {
+        let (m, c, bodies) = wf_lower(text)
+        assert(calls_runtime(bodies[wf_fn_index(m, "main")], "arc_share"))
+        let mut saw = false
+        for b in bodies {
+            if calls_runtime(b, "arc_decrement") && calls_runtime(b, "free_list") {
+                wf_verify_direct(b)
+                saw = true
+            }
+        }
+        assert(saw)
+        let ran = rn_start(c, bodies)
+        assert(ran.result == Some([42u64]) && ran.leaked == 0)
+    }
+}
+
+@test
+fn ownership_elision_unwinds_live_fields_in_order_on_return_and_trap() {
+    let program =
+        #|type Row { first: Note, rows: List[Rc[String]], last: Note }
+        #|fn main(out: Stdout) -> u64 waits {
+        #|    let outer = note(out, "o")
+        #|    let a = rc.new(string.from("kept"))
+        #|    let pair = Row(first: note(out, "a"), rows: [rc.share(a), rc.share(a)], last: note(out, "b"))
+        #|    let inner = note(out, "i")
+        #|    if list.len(pair.rows) == 2 { EXIT }
+        #|    0
+        #|}
+        #|
+    let text = "\(rn_note())\(program)"
+    assert(rn_gave(swap(text, "EXIT", "return 42"), 42, "ibao"))
+    let ran = rn_run(swap(text, "EXIT", "core.fail(\"stop\")"))
+    assert(
+        ran.result == None && ran.label == "Fail(\"stop\")" && ran.leaked == 0 && ran.out == "ibao",
+    )
+}
+
+@test
+fn ownership_elision_preserves_wide_recursive_leaves_and_populated_children() {
+    let text =
+        #|type Tree = Leaf(Inline[u64, 70]) | Branch(List[Tree])
+        #|type Node { data: Inline[u64, 70], kids: List[Node] }
+        #|fn duplicate_tree(t: Tree) -> Tree { clone(t) }
+        #|fn duplicate(t: Node) -> Node { clone(t) }
+        #|fn main() -> u64 {
+        #|    let leaf = duplicate_tree(Leaf([8u64; 70]))
+        #|    let root = Branch([take leaf])
+        #|    let other = duplicate_tree(root)
+        #|    drop(take root)
+        #|    let mut empty: List[Node] = list.with_capacity(2)
+        #|    list.clear(mut empty)
+        #|    let n = Node(data: [17u64; 70], kids: take empty)
+        #|    let a = duplicate(n)
+        #|    let b = duplicate(Node(data: [9u64; 70], kids: [take n]))
+        #|    let Branch(rows) = view other else { return 1 }
+        #|    let Leaf(nums) = view rows[0] else { return 2 }
+        #|    nums[69] + b.kids[0].data[69] + a.data[0] + list.len(a.kids)
+        #|}
+        #|
+    assert(rn_gave(text, 42, ""))
+}
+
+@test
+fn ownership_elision_reuses_initial_length_and_room_until_growth() {
+    let src =
+        #|graph v1
+        #|values 10
+        #|addr a0 = v2 field 1
+        #|addr a1 = v2 field 2
+        #|addr a2 = v2 field 1
+        #|b0(v0):
+        #|  v1 = const 8
+        #|  v2 = call rt.list_one_block (v1, v0, v1, v1) fail b1
+        #|  address a0
+        #|  v3 = read a0
+        #|  address a1
+        #|  v4 = read a1
+        #|  v5 = const 1
+        #|  v6 = call rt.list_reserve (v2, v1, v5, v1, v5, v1) fail b1
+        #|  address a2
+        #|  v7 = read a2
+        #|  v8 = add v3, v4
+        #|  v9 = add v8, v7
+        #|  call rt.free_list (v2)
+        #|  return v9
+        #|b1:
+        #|  propagate
+        #|
+    let raw = rv_finish(load(src))
+    let done = reuse_once(raw)
+    assert(reuse_read_count(done) == 1, graph.print(done))
+    wf_verify_direct(done)
+    for count in [0u64, 1u64, 59u64, 60u64, 61u64, 100u64] {
+        let mut vm = rn_vm()
+        assert(rn_body(mut vm, [clone(done)], 0, [count]) == Some([count * 3 + 1]))
+        assert(vm.reserve_calls == 1 && map.len(vm.live) == 0)
+    }
+}

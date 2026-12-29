@@ -3451,11 +3451,28 @@ fn reuse_pre_inst(
     s: Sums,
     to: List[u64],
     mut facts: Facts,
+    mut fresh: u64,
     i: u64,
     t: u64,
     mut notes: Option[Asker],
 ) -> Option[ir.Inst] {
     learn(cur, s, to, mut facts, i, mut notes)
+    // A holder initialized here has count one. with_unique can lend its payload
+    // in place until the first possible escape, share or destructive access.
+    if let ir.Call(call: id) = cur.insts[i] {
+        let row = cur.calls[int.widen(id.id)]
+        fresh = if row.args.len == 1
+            && row.results.len == 0
+            && machine.count_index(cur, row) == Some(1) {
+            call_word(cur, to, row, 0)
+        } else {
+            PR_NONE
+        }
+    } else if let ir.Read(address: a, result: r) = cur.insts[i] && fresh != PR_NONE {
+        if let Some(base) = first_word_of(cur, a) && pr_resolve(to, base) == fresh {
+            return Some(ir.Const(result: r, bits: 1))
+        }
+    }
     if let ir.Call(call: c) = cur.insts[i] && makes_f32(cur, i, c) {
         let made = cur.pool[int.widen(cur.calls[int.widen(c.id)].results.start)]
         refine(mut facts, ir.value_name(made), 0, 0xffffffff, ~0xffffffff, 0)
@@ -3631,6 +3648,42 @@ fn reads_within(b: ir.Body, a: ir.AddressId, mask: u64) -> bool {
         ir.Lane(width: width, signed: false, ..) => width < 8 && sp_mask(int.widen(width)) <= mask,
         ir.Byte(_) => mask >= 255,
         ir.Lane(..) | ir.Field(..) | ir.Index(..) | ir.Element(..) | ir.Deref => false,
+    }
+}
+
+// A successful one-block allocation sets both length and capacity to the
+// requested count. A subsequent clear changes only the length.
+fn hold_new_list(
+    b: ir.Body,
+    s: Sums,
+    to: List[u64],
+    row: ir.CallRow,
+    mut held: HeldCache,
+    i: u64,
+    mut notes: Option[Asker],
+) {
+    let ir.Runtime(name) = row.callee else {
+        return
+    }
+    if row.args.len != 4 || row.results.len != 1 || !ir.spelled(b, name, "list_one_block") {
+        return
+    }
+    let count = call_word(b, to, row, 1)
+    if count == PR_NONE {
+        return
+    }
+    let root = ir.value_name(b.pool[int.widen(row.results.start)])
+    for k in 1u64 .. 3 {
+        let word = HeldWord(
+            root: root,
+            index: PR_NONE,
+            offset: k * 8,
+            width: 8,
+            signed: false,
+            packed: false,
+            value: count,
+        )
+        hold_cache_noted(mut held, s, word, count, place_of(b, i), mut notes)
     }
 }
 
@@ -3891,6 +3944,9 @@ fn reuse_main_inst(
         ir.Call(call: c) => {
             narrow = None
             disturb_cache(cur, s, cur.insts[i], mut held)
+            if s.readonly[int.widen(c.id)] && s.access.reads {
+                hold_new_list(cur, s, to, cur.calls[int.widen(c.id)], mut held, i, mut notes)
+            }
             if !s.quiet[int.widen(c.id)] {
                 if option.is_some(view notes) {
                     note_decision(
@@ -4254,9 +4310,11 @@ fn reuse_results(
         }
         let mut clean = true
         let mut after_fail = false
+        let mut fresh = PR_NONE
         for i in blk_start .. blk_end {
             if after_fail {
                 narrow = None
+                fresh = PR_NONE
                 clean = false
                 after_fail = false
             }
@@ -4292,6 +4350,19 @@ fn reuse_results(
                     | ir.Tick(..)
                     | ir.Call(..) => {}
             }
+            if fresh != PR_NONE {
+                if let ir.Drop(..) | ir.Tick(..) = orig {
+                    fresh = PR_NONE
+                } else if let ir.Store(address: a, ..) = orig {
+                    let slot = match view owned {
+                        Some(w) => addr_slot(w, a),
+                        None => addr_slot(b, a),
+                    }
+                    if slot == None {
+                        fresh = PR_NONE
+                    }
+                }
+            }
             let pre_edit = match orig {
                 ir.Locate(..) | ir.Store(..) => None,
                 ir.Drop(..) | ir.Tick(..) | ir.Place(..) if option.is_none(view notes) => None,
@@ -4304,8 +4375,10 @@ fn reuse_results(
                     | ir.Drop(..)
                     | ir.Tick(..)
                     | ir.Call(..) => match view owned {
-                    Some(w) => reuse_pre_inst(w, f, k, s, to, mut facts, i, t, mut notes),
-                    None => reuse_pre_inst(b, f, k, s, to, mut facts, i, t, mut notes),
+                    Some(
+                        w,
+                    ) => reuse_pre_inst(w, f, k, s, to, mut facts, mut fresh, i, t, mut notes),
+                    None => reuse_pre_inst(b, f, k, s, to, mut facts, mut fresh, i, t, mut notes),
                 },
             }
             // Only a successful pre-edit removes a failure edge. Retain the
