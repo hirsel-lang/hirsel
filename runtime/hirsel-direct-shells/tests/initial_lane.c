@@ -23,6 +23,7 @@ typedef struct { Word task, available; uint8_t status; } Spawn;
 typedef struct { uint8_t kind; Word causes; uint8_t status; } Join;
 typedef struct { Word task, requested, available; uint8_t status; } UnitSpawn;
 typedef struct { Word value, error, written; uint8_t status, kind; } Outcome;
+typedef struct { Word pointer, requested, available; } Allocation;
 typedef struct { Body bridge; Word adapter; Layout layout; Word input[5], output[5]; } Unit;
 extern uint8_t hirsel_core_os_run(Word *, Word, Entry);
 extern uint8_t hirsel_core_foreign_call(Word, Word *, Word *, Word *, Word);
@@ -33,12 +34,14 @@ extern bool hirsel_core_direct_yield(Word);
 extern void hirsel_core_cancel(Word, Word);
 extern void hirsel_core_causes_drop(Word);
 extern Outcome hirsel_core_host_io(Word, uint8_t, Word, Word, uint8_t, Word);
+extern Allocation hirsel_core_alloc(Word, Word, Word, Word, Word, bool, uint8_t);
+extern void hirsel_core_free(Word, Word);
 
 enum { CALLERS = 6, DOZERS = 6, CALLS = 20000, CANCELS = 2000 };
 static const Layout words = {{8,8,8,0}, {8,8,8,0}};
 static pthread_t initial;
 static atomic_bool finished;
-static bool serves, pooled, ended;
+static bool serves, pooled, ended, lane_ready;
 
 static uint64_t nanos(void) {
     struct timespec t;
@@ -57,7 +60,7 @@ static Word elsewhere(Word *args) {
 }
 
 static uint8_t issue(Word ctx, Word lane, Word i, Word *result) {
-    if (!serves) lane = 0;
+    if (!lane_ready) lane = 0;
     Word descriptor[6] = {lane ? (Word)on_initial : (Word)elsewhere, [4]=1UL << 8, [5]=lane};
     Word args[2] = {i, 0};
     uint8_t status = hirsel_core_foreign_call(ctx, descriptor, args, result, 1);
@@ -104,6 +107,9 @@ static uint8_t root(Word ctx, Word config, Word out) {
     (void)config, (void)out;
     assert(!pthread_equal(pthread_self(), initial) == serves);
     Word result, callers[CALLERS], dozers[DOZERS];
+    if (serves && !pooled) {
+        assert(!issue(ctx, 1, 0, &result) && result == 1);
+    }
     if (pooled) {
         Unit unit = {.bridge=idle, .layout=words, .input={8}, .output={8}};
         Word input = 7;
@@ -114,6 +120,16 @@ static uint8_t root(Word ctx, Word config, Word out) {
     }
     for (Word i = 0; i < DOZERS; ++i) dozers[i] = start(ctx, dozer, i + 1);
     for (Word i = 0; i < CALLERS; ++i) callers[i] = start(ctx, caller, i);
+    if (serves && !pooled) {
+        for (Word i = 0; i < 64; ++i) hirsel_core_direct_yield(ctx);
+        lane_ready = false;
+        Allocation blocks[8];
+        for (Word i = 0; i < 8; ++i) {
+            blocks[i] = hirsel_core_alloc(ctx, 0, 65536, 16, 1, false, 0);
+            assert(blocks[i].pointer);
+        }
+        for (Word i = 0; i < 8; ++i) hirsel_core_free(blocks[i].pointer, 1);
+    }
     // Withdraws calls that are queued, running or already answered.
     for (Word i = 0; i < CANCELS; ++i) {
         Word task = start(ctx, caller, 0);
@@ -163,13 +179,15 @@ int main(int argc, char **argv) {
         pthread_t sender;
         serves = i < 2;
         pooled = i > 0;
+        lane_ready = serves;
+        bool sender_started = !serves;
         input[37] = serves;
         atomic_store(&finished, false);
         ended = false;
         // A damaged queue can look empty, which ends the run before its root.
-        if (!serves) assert(!pthread_create(&sender, NULL, interrupt, NULL));
+        if (sender_started) assert(!pthread_create(&sender, NULL, interrupt, NULL));
         assert(!hirsel_core_os_run(input, 0, root) && ended);
-        if (!serves) assert(!pthread_join(sender, NULL));
+        if (sender_started) assert(!pthread_join(sender, NULL));
     }
     puts("The initial thread wakes the root's tasks only through their dispatcher");
 }
