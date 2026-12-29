@@ -205,7 +205,10 @@ const TLS_WIRE_SUITE: i64 = 1072
 
 const TLS_EXPLICIT: i64 = 1080
 
-const TLS_BYTES: u64 = 1088
+// Records without application data since the last one with some.
+const TLS_CONTROLS: i64 = 1088
+
+const TLS_BYTES: u64 = 1096
 
 const TLS_REC_BUF: u64 = 17000
 
@@ -431,6 +434,7 @@ fn tls_wipe_handshake_bufs(mut a: NetCode, s_reg: u8) {
     net_store_imm(mut a, s_reg, TLS_TRANSCRIPT, 0)
     net_store_imm(mut a, s_reg, TLS_T_USED, 0)
     net_store_imm(mut a, s_reg, TLS_T_CAP, 0)
+    net_store_imm(mut a, s_reg, TLS_CONTROLS, 0)
     net_place(mut a, no_t)
     net_load(mut a, machine.RCX, s_reg, TLS_OFFER_VIEWS)
     net_branch_zero(mut a, machine.RCX, CC_E, no_ov)
@@ -987,10 +991,20 @@ fn win_tls_send_alert() -> Result[Win64DirectFunction, String] {
     net_finish(take a, "tls_send_alert")
 }
 
+// Count a record without application data. Jump to `bad` at the 33rd in a row.
+fn tls_control(mut a: NetCode, stream: u8, bad: u64) {
+    net_load(mut a, machine.RAX, stream, TLS_CONTROLS)
+    net_branch_imm(mut a, machine.RAX, 32, CC_AE, bad)
+    port_add(mut a, machine.RAX, machine.RAX, 1)
+    net_store(mut a, stream, TLS_CONTROLS, machine.RAX)
+}
+
 // (io, encrypted) -> 1 (record ready in in_buf[in_pos..in_end]), 2 (clean close_notify EOF), 0 (error).
+// Application data after the handshake may be empty.
 // A malformed record leaves io.error 0, which its reader answers as a TLS failure of 4.
 fn win_tls_read_record() -> Result[Win64DirectFunction, String] {
     let mut a = net_begin(win_saved(), 0, 7)?
+    let timed_out = net_label(mut a)
     let hdr_done = net_label(mut a)
     let hdr_eof = net_label(mut a)
     let body_done = net_label(mut a)
@@ -1113,6 +1127,8 @@ fn win_tls_read_record() -> Result[Win64DirectFunction, String] {
     net_branch_zero(mut a, machine.RAX, CC_E, fail)
     net_load(mut a, machine.RAX, machine.RBX, TLS_T_USED)
     net_branch_zero(mut a, machine.RAX, CC_E, fail)
+    tls_control(mut a, machine.RBX, fail)
+    net_deadline_check(mut a, machine.R12, IO_UNTIL, timed_out)
     net_jump(mut a, next_rec)
 
     net_place(mut a, check_plain)
@@ -1176,15 +1192,22 @@ fn win_tls_read_record() -> Result[Win64DirectFunction, String] {
     // RSI = inner payload length, RDI = inner content type.
     net_branch_imm(mut a, machine.RSI, 16384, CC_A, fail)
     net_branch_imm(mut a, machine.RDI, 21, CC_E, enc_alert)
-    let is_hs = net_label(mut a)
-    net_branch_imm(mut a, machine.RDI, 22, CC_E, is_hs)
-    net_branch_imm(mut a, machine.RDI, 23, CC_NE, fail)
-    // Once the handshake is done, application data may be empty.
-    net_branch_zero(mut a, machine.RSI, CC_NE, is_hs)
+    let filled = net_label(mut a)
+    let control = net_label(mut a)
+    let publish = net_label(mut a)
     net_load(mut a, machine.RAX, machine.RBX, TLS_TRANSCRIPT)
-    net_branch_zero(mut a, machine.RAX, CC_E, next_rec)
-    net_place(mut a, is_hs)
+    net_branch_imm(mut a, machine.RDI, 22, CC_E, filled)
+    net_branch_imm(mut a, machine.RDI, 23, CC_NE, fail)
+    net_branch_zero(mut a, machine.RAX, CC_NE, filled)
+    net_branch_zero(mut a, machine.RSI, CC_E, control)
+    net_store_imm(mut a, machine.RBX, TLS_CONTROLS, 0)
+    net_jump(mut a, publish)
+    net_place(mut a, filled)
     net_branch_zero(mut a, machine.RSI, CC_E, fail)
+    net_branch_zero(mut a, machine.RAX, CC_NE, publish)
+    net_place(mut a, control)
+    tls_control(mut a, machine.RBX, fail)
+    net_place(mut a, publish)
     net_store_imm(mut a, machine.RBX, TLS_IN_POS, 5)
     port_add(mut a, machine.RAX, machine.RSI, 5)
     net_store(mut a, machine.RBX, TLS_IN_END, machine.RAX)
@@ -1219,6 +1242,10 @@ fn win_tls_read_record() -> Result[Win64DirectFunction, String] {
     net_imm(mut a, machine.RAX, tls_failure(5))
     net_place(mut a, eof_set)
     net_store(mut a, machine.R12, IO_ERROR, machine.RAX)
+    net_jump(mut a, fail)
+
+    net_place(mut a, timed_out)
+    net_store_imm(mut a, machine.R12, IO_ERROR, NET_TIMED_OUT)
 
     net_place(mut a, fail)
     net_imm(mut a, machine.RAX, 0)
@@ -1393,10 +1420,13 @@ fn win_tls_read_msg() -> Result[Win64DirectFunction, String] {
 
 // (io) -> 1 with application data pending, 2 at the peer's close, or 0 with
 // io.error. It answers what else the peer sends after the handshake. A failure
-// that waiting cannot mend is what every later call answers.
+// that waiting cannot mend is what every later call answers. A deadline that has
+// passed still allows one record.
 fn win_tls_fill() -> Result[Win64DirectFunction, String] {
-    let mut a = net_begin([machine.RBX, machine.R12], 0, 4)?
+    let mut a = net_begin([machine.RBX, machine.RSI, machine.R12], 0, 4)?
     let need = net_label(mut a)
+    let first = net_label(mut a)
+    let timed_out = net_label(mut a)
     let broken = net_label(mut a)
     let named = net_label(mut a)
     let ended = net_label(mut a)
@@ -1407,6 +1437,7 @@ fn win_tls_fill() -> Result[Win64DirectFunction, String] {
     net_load(mut a, machine.RBX, machine.R12, IO_STREAM)
     net_load(mut a, machine.RAX, machine.RBX, TLS_CLOSE_STATE)
     net_branch_imm(mut a, machine.RAX, 2, CC_E, ended)
+    net_imm(mut a, machine.RSI, 0) // a record was read
     let more = net_here(mut a)
     net_load(mut a, machine.RAX, machine.RBX, TLS_IN_POS)
     net_load(mut a, machine.RCX, machine.RBX, TLS_IN_END)
@@ -1420,9 +1451,16 @@ fn win_tls_fill() -> Result[Win64DirectFunction, String] {
     net_load(mut a, machine.RCX, machine.RBX, TLS_CLOSE_STATE)
     net_imm(mut a, machine.RAX, 2)
     net_branch_zero(mut a, machine.RCX, CC_NE, done)
+    net_branch_zero(mut a, machine.RSI, CC_E, first)
+    net_deadline_check(mut a, machine.R12, IO_UNTIL, timed_out)
+    net_place(mut a, first)
+    net_imm(mut a, machine.RSI, 1)
     win_call(mut a, FN_TLS_READ_RECORD, [ArgReg(machine.R12), ArgNum(1)])
     net_branch_imm(mut a, machine.RAX, 1, CC_E, more)
     net_branch_zero(mut a, machine.RAX, CC_NE, done)
+    net_jump(mut a, broken)
+    net_place(mut a, timed_out)
+    net_store_imm(mut a, machine.R12, IO_ERROR, NET_TIMED_OUT)
     net_place(mut a, broken)
     net_load(mut a, machine.RAX, machine.R12, IO_ERROR)
     net_branch_zero(mut a, machine.RAX, CC_NE, named)

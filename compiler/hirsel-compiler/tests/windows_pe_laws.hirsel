@@ -11046,14 +11046,7 @@ fn windows_pe_tls_live(d: Dir) -> Result[(), String] waits {
         #|    out
         #|}
         #|
-        #|fn send_enc_record(
-        #|    mut w: WriteHalf,
-        #|    mut sealer: packet.Sealer,
-        #|    seq: u64,
-        #|    ctype: u8,
-        #|    body: Bytes,
-        #|    tamper_ct: bool,
-        #|) waits {
+        #|fn enc_record(mut sealer: packet.Sealer, seq: u64, ctype: u8, body: Bytes) -> Bytes {
         #|    let mut inner: Bytes = list.with_capacity(list.len(body) + 1)
         #|    list.append(mut inner, body)
         #|    list.push(mut inner, ctype)
@@ -11066,6 +11059,18 @@ fn windows_pe_tls_live(d: Dir) -> Result[(), String] waits {
         #|    let mut rec: Bytes = list.with_capacity(5 + ct_len)
         #|    list.append(mut rec, hdr)
         #|    let _ = result.unwrap(packet.seal_into(mut sealer, seq, inner, 0, mut rec, 0, b""))
+        #|    rec
+        #|}
+        #|
+        #|fn send_enc_record(
+        #|    mut w: WriteHalf,
+        #|    mut sealer: packet.Sealer,
+        #|    seq: u64,
+        #|    ctype: u8,
+        #|    body: Bytes,
+        #|    tamper_ct: bool,
+        #|) waits {
+        #|    let mut rec = enc_record(mut sealer, seq, ctype, body)
         #|    if tamper_ct {
         #|        rec[6] ^= 1
         #|    }
@@ -11475,6 +11480,14 @@ fn windows_pe_tls_live(d: Dir) -> Result[(), String] waits {
         #|// mode 2: tampered CertificateVerify signature (1 bit flipped before encryption)
         #|// mode 3: tampered server Finished MAC (1 bit flipped before encryption)
         #|// mode 4: tampered encrypted application-data record (1 bit flipped in ciphertext)
+        #|// modes 5 to 7: a post-handshake message split over two records
+        #|// modes EMPTIES to CHANGES33: records without application data
+        #|const EMPTIES: u64 = 8
+        #|const UPDATES: u64 = 9
+        #|const EXPIRED: u64 = 10
+        #|const CHANGES32: u64 = 11
+        #|const CHANGES33: u64 = 12
+        #|
         #|fn srv_raw_tls13(take listener_in: Listener, take mode: u64) waits {
         #|    let mut listener = take listener_in
         #|    let Ok((take sock, _)) = host.accept(mut listener, Never) else { fail("raw accept") }
@@ -11554,6 +11567,21 @@ fn windows_pe_tls_live(d: Dir) -> Result[(), String] waits {
         #|    push_u16(mut sh_rec, list.len(sh_msg))
         #|    list.append(mut sh_rec, sh_msg)
         #|    send_all(mut w, sh_rec)
+        #|    if mode == CHANGES32 || mode == CHANGES33 {
+        #|        let mut changes: Bytes = list.with_capacity(198)
+        #|        for _ in 0u64 .. if mode == CHANGES32 { 32 } else { 33 } {
+        #|            list.append(mut changes, plain_record(20, b"\x01"))
+        #|        }
+        #|        send_all(mut w, changes)
+        #|    }
+        #|    if mode == CHANGES33 {
+        #|        let mut drain: Bytes = list.with_capacity(64)
+        #|        let _ = host.recv_bounded(mut r, mut drain, 64, Never)
+        #|        drop(take w)
+        #|        drop(take r)
+        #|        drop(take listener)
+        #|        return ()
+        #|    }
         #|    let mut transcript: Bytes = list.with_capacity(4096)
         #|    list.append(mut transcript, ch_msg)
         #|    list.append(mut transcript, sh_msg)
@@ -11620,6 +11648,33 @@ fn windows_pe_tls_live(d: Dir) -> Result[(), String] waits {
         #|            cli_fin_seen = true
         #|        }
         #|    }
+        #|    if mode >= EMPTIES {
+        #|        let runs: List[u64] = if mode == EXPIRED { [0, 3] } else if mode == CHANGES32 { [32] } else { [32, 32, 33] }
+        #|        let mut wire: Bytes = list.with_capacity(4096)
+        #|        let mut seq = 0u64
+        #|        for run in runs {
+        #|            for _ in 0u64 .. run {
+        #|                if mode == UPDATES {
+        #|                    list.append(mut wire, enc_record(mut ap_sealer, seq, 22, wrap_hs(24, b"\x00")))
+        #|                    result.unwrap(schedule.key_update(mut sched, true))
+        #|                    ap_sealer = result.unwrap(schedule.sealer(mut sched, Application, 0, 0))
+        #|                    seq = 0
+        #|                } else {
+        #|                    list.append(mut wire, enc_record(mut ap_sealer, seq, 23, b""))
+        #|                    seq += 1
+        #|                }
+        #|            }
+        #|            list.append(mut wire, enc_record(mut ap_sealer, seq, 23, b"x"))
+        #|            seq += 1
+        #|        }
+        #|        send_all(mut w, wire)
+        #|        let mut drain: Bytes = list.with_capacity(64)
+        #|        let _ = host.recv_bounded(mut r, mut drain, 64, Never)
+        #|        drop(take w)
+        #|        drop(take r)
+        #|        drop(take listener)
+        #|        return ()
+        #|    }
         #|    if mode >= 5 {
         #|        let msg = if mode == 5 {
         #|            wrap_hs(24, b"\x00")
@@ -11683,7 +11738,7 @@ fn windows_pe_tls_live(d: Dir) -> Result[(), String] waits {
         #|    let _ = stdout.write(out, "\(line)\n")
         #|}
         #|
-        #|pub fn main(tasks: Tasks, n: Net, out: Stdout) -> Result[(), Exit] waits {
+        #|pub fn main(tasks: Tasks, clk: Clock, n: Net, out: Stdout) -> Result[(), Exit] waits {
         #|    // Case 1: Standard TLS 1.3 loopback (Ed25519, SNI, ALPN, >16 KiB multi-record exchange, close_notify).
         #|    let Ok((take l1, a1)) = host.listen(n, home(0), 4) else { fail("l1") }
         #|    let t1 = task.spawn(tasks, bytes 262144, take l1, srv_case1)
@@ -11904,6 +11959,40 @@ fn windows_pe_tls_live(d: Dir) -> Result[(), String] waits {
         #|        result.unwrap(task.join(take peer))
         #|    }
         #|    write_line(out, "tls13:split-key-update:split-ticket-header:split-ticket-body=refused")
+        #|    for mode in [EMPTIES, UPDATES, EXPIRED, CHANGES32, CHANGES33] {
+        #|        let (take listener, addr) = result.unwrap(host.listen(n, home(0), 4))
+        #|        let peer = task.spawn(tasks, bytes 262144, take listener, mode, srv_raw_tls13)
+        #|        let sock = result.unwrap(host.connect(n, addr, Never))
+        #|        let dialed = tls.connect(n, take sock, "loop.test", Roots(ca_pem()), [], Never)
+        #|        if mode == CHANGES33 {
+        #|            let Error(Tls(Protocol(0))) = take dialed else { fail("33 cipher changes accepted") }
+        #|        } else {
+        #|            let Ok((take reader, take writer, _)) = take dialed else { fail("handshake without data") }
+        #|            let mut r = take reader
+        #|            let mut buf: Bytes = list.with_capacity(64)
+        #|            if mode == EXPIRED {
+        #|                // The first record came in the same send as the rest, so all have arrived.
+        #|                assert(result.unwrap(host.recv_bounded(mut r, mut buf, 64, Never)) == 1)
+        #|                // Each receive tries one record although its time has passed.
+        #|                for _ in 0u64 .. 3 {
+        #|                    let Error(TimedOut) = host.recv_bounded(mut r, mut buf, 64, At(clk, 0)) else { fail("late receive") }
+        #|                }
+        #|                assert(result.unwrap(host.recv_bounded(mut r, mut buf, 64, At(clk, 0))) == 1 && buf == b"xx")
+        #|            } else {
+        #|                assert(result.unwrap(host.recv_bounded(mut r, mut buf, 64, Never)) == 1 && buf == b"x")
+        #|            }
+        #|            if mode == EMPTIES || mode == UPDATES {
+        #|                assert(result.unwrap(host.recv_bounded(mut r, mut buf, 64, Never)) == 1 && buf == b"xx")
+        #|                for _ in 0u64 .. 2 {
+        #|                    let Error(Tls(Protocol(0))) = host.recv_bounded(mut r, mut buf, 64, Never) else { fail("33 records without data") }
+        #|                }
+        #|            }
+        #|            drop(take writer)
+        #|            drop(take r)
+        #|        }
+        #|        result.unwrap(task.join(take peer))
+        #|    }
+        #|    write_line(out, "tls13:without-data:empty=32:key-update=32:cipher-change=32:expired=1")
         #|    for close in 0u64 .. 3 {
         #|        let half = close == 1
         #|        let (take listener, addr) = result.unwrap(host.listen(n, home(0), 4))
@@ -11935,6 +12024,7 @@ fn windows_pe_tls_live(d: Dir) -> Result[(), String] waits {
         native.Grant,
     ] = [
         option.unwrap(native.grant("Tasks")),
+        option.unwrap(native.grant("Clock")),
         option
             .unwrap(native.grant(
             "Net=Listen 127.0.0.1/32 1-65535;Connect 127.0.0.1/32 1-65535;Tls loop.test,*.wild.test,ecdsa.test,wrong.test,127.0.0.1 1-65535 Roots=sha256:36f1602dd1b25dedb547f421babb387a61a53a32405b81bc1fc58ecff7c29d9f;Tls loop.test,ecdsa.test,127.0.0.1 1-65535 Roots=sha256:be69a4e5cbad13aa31f01655836fac7425179a8d79b36bcb3fcd9194f0a7ac7b",
