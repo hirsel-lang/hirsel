@@ -1187,6 +1187,53 @@ fn snapshot_kit(rows: List[MineReceipt]) -> String {
     coverage_kit(kits)
 }
 
+/// Copy the verified rows from a withheld staging tree into the retry cache.
+/// The prior cache is deliberately left in place so an empty or partial sweep
+/// cannot erase receipts that remain valid for the pinned kit.
+pub fn merge_reusable_cache(
+    prior: Dir,
+    staged: Dir,
+    snapshot: mine.shard.Snapshot,
+) -> Result[(), Fail] waits {
+    let mut has_measured = false
+    for meta in snapshot.rows {
+        if (meta.status == "Measured" || meta.status == "Cached") && option.is_some(meta.cpu) {
+            has_measured = true
+            break
+        }
+    }
+    if !has_measured {
+        return Ok(())
+    }
+    let cache_dir = subdir(prior, "reusable-cache")?
+    for meta in snapshot.rows {
+        if (meta.status != "Measured" && meta.status != "Cached") || option.is_none(meta.cpu) {
+            continue
+        }
+        if let Ok(raw) = need_text(staged, "\(meta.id).json", 67108864) {
+            put(cache_dir, "\(meta.id).json", raw)?
+        }
+        if model.places.product(model.places.suite_of(meta.id)) {
+            if let Ok(res_raw) = need_text(staged, "\(meta.id).result.json", PORTABLE_OUTPUT_MAX) {
+                put(cache_dir, "\(meta.id).result.json", clone(res_raw))?
+                if meta.id != "actor-churn" {
+                    if let Ok(arm) = model.places.current(res_raw, meta.id, "hirsel") {
+                        let prev_file = "\(product_prefix(meta.id, arm)).previous.json"
+                        if let Ok(prev_raw) = need_text(staged, prev_file, PORTABLE_OUTPUT_MAX) {
+                            put(cache_dir, prev_file, prev_raw)?
+                        }
+                    }
+                }
+            }
+            if let Ok(live_raw) = need_text(staged, "live/\(meta.id).json", PORTABLE_OUTPUT_MAX) {
+                let cache_live = subdir(cache_dir, "live")?
+                put(cache_live, "\(meta.id).json", live_raw)?
+            }
+        }
+    }
+    Ok(())
+}
+
 fn publish_mine(
     env: RuntimeEnv,
     path: String,
@@ -1354,53 +1401,7 @@ fn publish_mine(
         put(prior, "last_shard_costs.json", need_text(d, "shard-attempts.json", 16777216)?)?
         // Preserve verified clean receipts from a withheld sweep in a private cache
         // subdir so the next retry sweep reuses them without altering published files.
-        match core.host.remove_tree(prior, "reusable-cache") {
-            Ok(()) | Error(NotFound) => (),
-            Error(Denied | Exists | Closed | Other(_) | NoSpace) => {
-                return Error(Unavailable("cannot clear prior reusable-cache"))
-            },
-        }
-        let mut has_measured = false
-        for meta in pub_data.snapshot.rows {
-            if (meta.status == "Measured" || meta.status == "Cached") && option.is_some(meta.cpu) {
-                has_measured = true
-                break
-            }
-        }
-        if has_measured {
-            let cache_dir = subdir(prior, "reusable-cache")?
-            for meta in pub_data.snapshot.rows {
-                if (meta.status == "Measured" || meta.status == "Cached")
-                    && option.is_some(meta.cpu) {
-                    if let Ok(raw) = need_text(d, "\(meta.id).json", 67108864) {
-                        put(cache_dir, "\(meta.id).json", raw)?
-                    }
-                    if model.places.product(model.places.suite_of(meta.id)) {
-                        if let Ok(
-                            res_raw,
-                        ) = need_text(d, "\(meta.id).result.json", PORTABLE_OUTPUT_MAX) {
-                            put(cache_dir, "\(meta.id).result.json", clone(res_raw))?
-                            if meta.id != "actor-churn" {
-                                if let Ok(arm) = model.places.current(res_raw, meta.id, "hirsel") {
-                                    let prev_file = "\(product_prefix(meta.id, arm)).previous.json"
-                                    if let Ok(
-                                        prev_raw,
-                                    ) = need_text(d, prev_file, PORTABLE_OUTPUT_MAX) {
-                                        put(cache_dir, prev_file, prev_raw)?
-                                    }
-                                }
-                            }
-                        }
-                        if let Ok(
-                            live_raw,
-                        ) = need_text(d, "live/\(meta.id).json", PORTABLE_OUTPUT_MAX) {
-                            let cache_live = subdir(cache_dir, "live")?
-                            put(cache_live, "\(meta.id).json", live_raw)?
-                        }
-                    }
-                }
-            }
-        }
+        merge_reusable_cache(prior, d, pub_data.snapshot)?
     }
     let mut s = "mine · \(list.len(rows)) receipts, \(n) profile groups under \(path)\n"
     if yield_note != "" {
@@ -1848,6 +1849,96 @@ fn source_mirror(environment: Env) -> Result[String, Fail] waits {
         return Error(Unavailable("HOME is not an absolute path"))
     }
     Ok("\(home)/.cache/hirsel/self-host-src")
+}
+
+/// A promoted kit names a source commit. Keep the local archive mirror able to
+/// resolve that commit before a sweep starts spending box time.
+pub fn source_revision_check_args(revision: String) -> List[String] {
+    ["-C", "<source-mirror>", "cat-file", "-e", "\(revision)^{commit}"]
+}
+
+pub fn source_revision_fetch_args() -> List[String] {
+    [
+        "-C",
+        "<source-mirror>",
+        "fetch",
+        "-q",
+        "--no-write-fetch-head",
+        "--no-tags",
+        "--no-auto-maintenance",
+        "origin",
+        "+refs/heads/main:refs/remotes/origin/main",
+    ]
+}
+
+pub fn source_revision_missing_text(mirror: String, revision: String) -> String {
+    "source mirror \(mirror) is missing kit commit \(revision) after fetch"
+}
+
+fn ensure_source_revision(env: RuntimeEnv, revision: String) -> Result[(), Fail] waits {
+    if !is_hex_revision(revision) {
+        return Error(Unavailable("the sweep kit names no source revision"))
+    }
+    let mirror = source_mirror(env.environment)?
+    let mut check_args = source_revision_check_args(revision)
+    check_args[1] = clone(mirror)
+    let check = exec(
+        env,
+        GIT,
+        check_args,
+        "",
+        30u64,
+    )
+    if result.is_ok(check) {
+        return Ok(())
+    }
+    let mut fetch = source_revision_fetch_args()
+    fetch[1] = clone(mirror)
+    let _ = exec(env, GIT, fetch, "", 120u64)
+    let mut checked_args = source_revision_check_args(revision)
+    checked_args[1] = clone(mirror)
+    let checked = exec(
+        env,
+        GIT,
+        checked_args,
+        "",
+        30u64,
+    )
+    if result.is_err(checked) {
+        let _ = exec(
+            env,
+            GIT,
+            [
+                "-C",
+                clone(mirror),
+                "fetch",
+                "-q",
+                "--no-write-fetch-head",
+                "--no-tags",
+                "--no-auto-maintenance",
+                "origin",
+                clone(revision),
+            ],
+            "",
+            120u64,
+        )
+        let mut final_check_args = source_revision_check_args(revision)
+        final_check_args[1] = clone(mirror)
+        let checked = exec(
+            env,
+            GIT,
+            final_check_args,
+            "",
+            30u64,
+        )
+        if result.is_ok(checked) {
+            return Ok(())
+        }
+        return Error(Unavailable(
+            source_revision_missing_text(mirror, revision),
+        ))
+    }
+    Ok(())
 }
 
 // Suites with their own Python and peer sources. Their committed `main` is measured.
