@@ -90,7 +90,7 @@ From the checkout root, with `RT_BUILD` from `hirsel build hirsel-runtime-build`
 shared=(runtime/hirsel-serving-linux/{*,platform/linux}.hirsel runtime/hirsel-linux-custody/*.hirsel runtime/hirsel-rt-host/native/linux_amd64.hirsel
     runtime/hirsel-rt-tls/bare/sha256.hirsel
     runtime/hirsel-launcher-shell/linux/resolver{,_abi,_image}.hirsel
-    runtime/hirsel-launcher-shell/native/resolve_names.hirsel runtime/hirsel-job-launcher/*.hirsel)
+    runtime/hirsel-launcher-shell/native/{resolve_names,seat_rights}.hirsel runtime/hirsel-job-launcher/*.hirsel)
 "$RT_BUILD" --runtime-build --emit=obj --target=linux-x86_64 "${shared[@]}" >"$out/launcher.o"
 "$RT_BUILD" --runtime-build --emit=obj --target=linux-x86_64 "${shared[@]}" \
     runtime/hirsel-job-broker/*.hirsel >"$out/broker.o"
