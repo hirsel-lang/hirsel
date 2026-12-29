@@ -57,13 +57,64 @@ fn tensor(mut store: Storage, b: Bytes, mut pos: u64, rows: u64, cols: u64, grou
         }
         pos += 4 * n
     } else {
+        let blocks = cols / group
+        let rows32 = (rows / 32) * 32
+        let rows8 = rows32 + ((rows - rows32) / 8) * 8
+        let q_pos = pos
+        let s_pos = pos + n
         list.reserve(mut store.q, n)
-        for i in 0 .. n {
-            let v: i8 = list.word_le(b, pos + i)
-            list.push(mut store.q, int.widen(v))
+        list.reserve(mut store.scales, n / group)
+        for rb in 0 .. rows / 32 {
+            for p in 0 .. cols / 2 {
+                for lane in 0u64 .. 32 {
+                    let idx = (32 * rb + lane) * cols + 2 * p
+                    let v0: i8 = list.word_le(b, q_pos + idx)
+                    let v1: i8 = list.word_le(b, q_pos + idx + 1)
+                    list.push(mut store.q, int.widen(v0))
+                    list.push(mut store.q, int.widen(v1))
+                }
+            }
+            for bk in 0 .. blocks {
+                for lane in 0u64 .. 32 {
+                    let s_idx = (32 * rb + lane) * blocks + bk
+                    list.push(
+                        mut store.scales,
+                        float.from_bits32(list.word_le(b, s_pos + 4 * s_idx)),
+                    )
+                }
+            }
         }
-        pos += n
-        list.append(mut store.scales, floats(b, mut pos, n / group))
+        for rb8 in rows32 / 8 .. rows8 / 8 {
+            for p in 0 .. cols / 2 {
+                for lane in 0u64 .. 8 {
+                    let idx = (8 * rb8 + lane) * cols + 2 * p
+                    let v0: i8 = list.word_le(b, q_pos + idx)
+                    let v1: i8 = list.word_le(b, q_pos + idx + 1)
+                    list.push(mut store.q, int.widen(v0))
+                    list.push(mut store.q, int.widen(v1))
+                }
+            }
+            for bk in 0 .. blocks {
+                for lane in 0u64 .. 8 {
+                    let s_idx = (8 * rb8 + lane) * blocks + bk
+                    list.push(
+                        mut store.scales,
+                        float.from_bits32(list.word_le(b, s_pos + 4 * s_idx)),
+                    )
+                }
+            }
+        }
+        for r in rows8 .. rows {
+            for j in 0 .. cols {
+                let v: i8 = list.word_le(b, q_pos + r * cols + j)
+                list.push(mut store.q, int.widen(v))
+            }
+            for bk in 0 .. blocks {
+                let s_idx = r * blocks + bk
+                list.push(mut store.scales, float.from_bits32(list.word_le(b, s_pos + 4 * s_idx)))
+            }
+        }
+        pos = s_pos + 4 * (n / group)
     }
     Tensor(base: base, rows: rows, cols: cols)
 }
@@ -135,12 +186,16 @@ fn model(b: Bytes) -> Result[Model, String] {
         ffn = floats(b, mut pos, layers * d)
         last = floats(b, mut pos, d)
         embedding = pos
-        let _ = tensor(mut store, b, mut pos, vocab, d, group)
-        list.reserve(mut tokens, vocab * d)
-        for i in 0 .. vocab * d {
-            let f: f32 = float.from_int(store.q[i])
-            list.push(mut tokens, f * store.scales[i / group])
+        let emb_n = vocab * d
+        let emb_scales = pos + emb_n
+        list.reserve(mut tokens, emb_n)
+        for i in 0 .. emb_n {
+            let qv: i8 = list.word_le(b, pos + i)
+            let f: f32 = float.from_int(qv)
+            let s: f32 = float.from_bits32(list.word_le(b, emb_scales + 4 * (i / group)))
+            list.push(mut tokens, f * s)
         }
+        let _ = tensor(mut store, b, mut pos, vocab, d, group)
     }
     let rows: List[u64] = [d, kv, kv, d, hidden, d, hidden]
     let mut weights: List[Tensor] = list.with_capacity(7 * layers)
@@ -190,6 +245,7 @@ fn model(b: Bytes) -> Result[Model, String] {
 
 type Activations {
     q: List[i16],
+    pairs: List[i32],
     scales: List[f32]
 }
 
@@ -197,24 +253,47 @@ fn quantize(mut a: Activations, x: List[f32], group: u64) {
     if group == 0 {
         return
     }
+    let sign_mask: Simd[u32, 8] = simd.splat(0x80000000u32)
+    let half_minus: Simd[u32, 8] = simd.splat(0x3effffffu32)
+    let zero_q: Simd[i16, 8] = simd.splat(0i16)
+    let zero_p: Simd[i32, 4] = simd.splat(0i32)
     for b in 0 .. list.len(x) / group {
         let start = b * group
-        let mut max = 0.0f32
-        for j in start .. start + group {
-            let v = float.abs(x[j])
-            if float.gt(v, max) {
-                max = v
-            }
+        let end = start + group
+        let mut vmax: Simd[f32, 8] = simd.splat(0.0f32)
+        let mut j = start
+        while j < end {
+            let v: Simd[f32, 8] = list.lanes(x, j)
+            vmax = simd.max(vmax, simd.abs(v))
+            j += 8
         }
+        let max = simd.reduce_max(vmax)
         let scale = max / 127.0f32
         a.scales[b] = scale
-        for j in start .. start + group {
-            let v = if float.eq(scale, 0.0f32) {
-                0.0f32
-            } else {
-                float.round(x[j] / scale)
+        if float.eq(scale, 0.0f32) {
+            let mut k = start
+            while k < end {
+                list.set_lanes(mut a.q, k, zero_q)
+                list.set_lanes(mut a.pairs, k / 2, zero_p)
+                k += 8
             }
-            a.q[j] = result.unwrap(float.to_int(v))
+        } else {
+            let sc_vec: Simd[f32, 8] = simd.splat(scale)
+            let mut k = start
+            while k < end {
+                let v: Simd[f32, 8] = list.lanes(x, k)
+                let qf = simd.div(v, sc_vec)
+                let bias: Simd[f32, 8] = simd.from_bits((simd.to_bits(qf) & sign_mask) | half_minus)
+                let rounded = simd.add(qf, bias)
+                let r: Result[Inline[i32, 8], FloatError] = simd.to_int(rounded)
+                let ints = result.unwrap(r)
+                let lo: Simd[i32, 4] = inline.lanes(ints, 0)
+                let hi: Simd[i32, 4] = inline.lanes(ints, 4)
+                let qv: Simd[i16, 8] = simd.pack_saturating(lo, hi)
+                list.set_lanes(mut a.q, k, qv)
+                list.set_lanes(mut a.pairs, k / 2, (simd.cast(qv) : Simd[i32, 4]))
+                k += 8
+            }
         }
     }
 }
@@ -245,9 +324,86 @@ fn matvec(store: Storage, mut out: List[f32], w: Tensor, x: List[f32], a: Activa
     } else {
         let blocks = w.cols / group
         let offset = w.base / group
-        for i in 0 .. w.rows {
+        let half_g = group / 2
+        let row_blocks32 = w.rows / 32
+        let row_blocks = w.rows / 8
+        for rb in 0 .. row_blocks32 {
+            let mut sum0: Simd[f32, 8] = simd.splat(0.0f32)
+            let mut sum1: Simd[f32, 8] = simd.splat(0.0f32)
+            let mut sum2: Simd[f32, 8] = simd.splat(0.0f32)
+            let mut sum3: Simd[f32, 8] = simd.splat(0.0f32)
+            let q_base = w.base + rb * 32 * w.cols
+            let s_base = offset + rb * 32 * blocks
+            for b in 0 .. blocks {
+                let mut acc0: Simd[i32, 8] = simd.splat(0i32)
+                let mut acc1: Simd[i32, 8] = simd.splat(0i32)
+                let mut acc2: Simd[i32, 8] = simd.splat(0i32)
+                let mut acc3: Simd[i32, 8] = simd.splat(0i32)
+                let mut p = b * half_g
+                let p_end = p + half_g
+                while p < p_end {
+                    let x: Simd[i16, 16] = simd.cast((simd.splat(a.pairs[p]) : Simd[i32, 8]))
+                    let w0: Simd[i16, 16] = list.lanes(store.q, q_base + p * 64)
+                    let w1: Simd[i16, 16] = list.lanes(store.q, q_base + p * 64 + 16)
+                    let w2: Simd[i16, 16] = list.lanes(store.q, q_base + p * 64 + 32)
+                    let w3: Simd[i16, 16] = list.lanes(store.q, q_base + p * 64 + 48)
+                    acc0 = simd.wrapping_add(acc0, simd.madd_i16(x, w0))
+                    acc1 = simd.wrapping_add(acc1, simd.madd_i16(x, w1))
+                    acc2 = simd.wrapping_add(acc2, simd.madd_i16(x, w2))
+                    acc3 = simd.wrapping_add(acc3, simd.madd_i16(x, w3))
+                    p += 1
+                }
+                let xs: Simd[f32, 8] = simd.splat(a.scales[b])
+                let sb = s_base + b * 32
+                let f0: Simd[f32, 8] = simd.from_int(acc0)
+                let ws0: Simd[f32, 8] = list.lanes(store.scales, sb + 0)
+                sum0 = simd.add(sum0, simd.mul(simd.mul(f0, ws0), xs))
+                let f1: Simd[f32, 8] = simd.from_int(acc1)
+                let ws1: Simd[f32, 8] = list.lanes(store.scales, sb + 8)
+                sum1 = simd.add(sum1, simd.mul(simd.mul(f1, ws1), xs))
+                let f2: Simd[f32, 8] = simd.from_int(acc2)
+                let ws2: Simd[f32, 8] = list.lanes(store.scales, sb + 16)
+                sum2 = simd.add(sum2, simd.mul(simd.mul(f2, ws2), xs))
+                let f3: Simd[f32, 8] = simd.from_int(acc3)
+                let ws3: Simd[f32, 8] = list.lanes(store.scales, sb + 24)
+                sum3 = simd.add(sum3, simd.mul(simd.mul(f3, ws3), xs))
+            }
+            list.set_lanes(mut out, 32 * rb + 0, sum0)
+            list.set_lanes(mut out, 32 * rb + 8, sum1)
+            list.set_lanes(mut out, 32 * rb + 16, sum2)
+            list.set_lanes(mut out, 32 * rb + 24, sum3)
+        }
+        for rb in row_blocks32 * 4 .. row_blocks {
+            let mut sum: Simd[f32, 8] = simd.splat(0.0f32)
+            let q_base = w.base + rb * 8 * w.cols
+            let s_base = offset + rb * 8 * blocks
+            for b in 0 .. blocks {
+                let mut acc0: Simd[i32, 8] = simd.splat(0i32)
+                let mut acc1: Simd[i32, 8] = simd.splat(0i32)
+                let mut p = b * half_g
+                let p_end = p + half_g
+                while p < p_end {
+                    let q = q_base + p * 16
+                    let x0: Simd[i16, 16] = simd.cast((simd.splat(a.pairs[p + 0]) : Simd[i32, 8]))
+                    let w0: Simd[i16, 16] = list.lanes(store.q, q + 0)
+                    acc0 = simd.wrapping_add(acc0, simd.madd_i16(x0, w0))
+                    let x1: Simd[i16, 16] = simd.cast((simd.splat(a.pairs[p + 1]) : Simd[i32, 8]))
+                    let w1: Simd[i16, 16] = list.lanes(store.q, q + 16)
+                    acc1 = simd.wrapping_add(acc1, simd.madd_i16(x1, w1))
+                    p += 2
+                }
+                let acc = simd.wrapping_add(acc0, acc1)
+                let fdot: Simd[f32, 8] = simd.from_int(acc)
+                let ws: Simd[f32, 8] = list.lanes(store.scales, s_base + b * 8)
+                let xs: Simd[f32, 8] = simd.splat(a.scales[b])
+                sum = simd.add(sum, simd.mul(simd.mul(fdot, ws), xs))
+            }
+            list.set_lanes(mut out, 8 * rb, sum)
+        }
+        for i in row_blocks * 8 .. w.rows {
             let mut sum = 0.0f32
             let row = w.base + i * w.cols
+            let row_scales = offset + i * blocks
             for b in 0 .. blocks {
                 let mut acc: Simd[i32, 4] = simd.splat(0i32)
                 let mut j = b * group
@@ -273,10 +429,10 @@ fn matvec(store: Storage, mut out: List[f32], w: Tensor, x: List[f32], a: Activa
                     acc = simd.wrapping_add(acc, simd.madd_i16(xq, wq))
                     j += 8
                 }
-                let mut lanes: Inline[i32, 4] = [0; 4]
-                inline.set_lanes(mut lanes, 0, acc)
-                let dot: f32 = float.from_int(lanes[0] + lanes[1] + lanes[2] + lanes[3])
-                sum += dot * store.scales[offset + i * blocks + b] * a.scales[b]
+                let sum01 = int.wrapping_add(simd.extract(acc, 0), simd.extract(acc, 1))
+                let sum23 = int.wrapping_add(simd.extract(acc, 2), simd.extract(acc, 3))
+                let dot: f32 = float.from_int(int.wrapping_add(sum01, sum23))
+                sum += dot * store.scales[row_scales + b] * a.scales[b]
             }
             out[i] = sum
         }
