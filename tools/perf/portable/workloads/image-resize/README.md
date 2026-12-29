@@ -34,9 +34,9 @@ The workload separates **encoded-space 8-bit resampling** from **linear-light
 - **Destination buffers** (and for the peer's `Linear` rows, its `U16x4` staging
   images) are preallocated before the timed window on both sides.
 - **Opaque rows**: `fast_image_resize` runs with `ResizeOptions::use_alpha(false)`
-  (skipping premultiply/divide). `hirsel.ai/image_core` inspects alpha with its
-  SIMD opacity scan inside the timed window and skips premultiply/divide when
-  every source pixel is opaque.
+  (skipping premultiply/divide). `hirsel.ai/image_core` inspects alpha inside the
+  timed window, for `Encoded` while it sums the rows, and skips premultiply/divide
+  when every source pixel is opaque.
 - **Alpha row (`encoded-uhd-720p-lanczos3-alpha-reused`)**: `fast_image_resize`
   runs with `ResizeOptions::use_alpha(true)` (`MulDiv` premultiply, convolve,
   and unpremultiply inside `Resizer::resize`), and `hirsel.ai/image_core`
