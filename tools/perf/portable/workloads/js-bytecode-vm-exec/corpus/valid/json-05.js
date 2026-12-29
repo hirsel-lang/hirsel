@@ -1,0 +1,1 @@
+(()=>{const src=JSON.stringify({id:5,items:[475,673,648,579,380,21,226,585,54,963,907,747,788,420,192,803],meta:{tag:"s5",ok:true},nested:[{x:6},null]});const o=JSON.parse(src);o.items=o.items.map((x,j)=>x+j).filter(x=>x%2);o.meta.count=o.items.length;return {kind:"json",text:JSON.stringify(o),count:o.items.length,total:o.items.reduce((a,b)=>a+b,0)}})()

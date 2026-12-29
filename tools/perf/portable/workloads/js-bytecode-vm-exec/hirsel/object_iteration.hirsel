@@ -1,0 +1,949 @@
+pkg type ObjectWork: send {
+    bid: u32,
+    target: u64,
+    shape: u64,
+    elements: u64,
+    size: u64,
+    cursor: u64,
+    // How many of the keys `implicit_key` numbers have been visited.
+    implicit: u32,
+    key: u64,
+    out: List[u64],
+    object: u64,
+    reserved: u64
+}
+
+fn uses_object_work(bid: u32) -> bool {
+    bid == B_OBJ_KEYS
+        || bid == B_OBJ_VALUES
+        || bid == B_OBJ_ENTRIES
+        || (bid >= B_OWN_NAMES && bid <= B_OWN_DESCRIPTORS)
+}
+
+pkg fn start_object_work(mut vm: Vm, bid: u32, args: List[u64]) -> Result[ObjectWork, u64] {
+    let target = arg_or(args, 0)
+    let oid: u64 = int.widen(val.unbox_handle(target))
+    let text = unbox_primitive(vm, target)
+    let elements = if bid == B_OWN_SYMBOLS {
+        0u64
+    } else if val.is_kind(target, val.KIND_ARR) {
+        list.len(vm.h.arrs[oid].elems)
+    } else if val.is_kind(target, val.KIND_BYTES) {
+        list.len(vm.h.bytes_list[oid].data)
+    } else if val.is_str(text) {
+        int.widen(str_js.utf16_len(vm.h.strs, val.unbox_str(text)))
+    } else {
+        0u64
+    }
+    let owner = own_props(vm, target)
+    let shape: u64 = if owner != heap.NO_HANDLE {
+        int.widen(heap.snapshot_shape(mut vm.h, owner))
+    } else {
+        0
+    }
+    let size = elements + list.len(vm.h.shapes[shape].props)
+    let object = if bid == B_OWN_DESCRIPTORS {
+        match heap.alloc_obj(mut vm.h, vm.h.proto_object) {
+            Ok(id) => val.box_obj(val.KIND_OBJ, id),
+            Error(take e) => return Err_range(mut vm, take e),
+        }
+    } else {
+        val.UNDEFINED
+    }
+    Ok(ObjectWork(
+        bid: bid,
+        target: target,
+        shape: shape,
+        elements: elements,
+        size: size,
+        cursor: 0,
+        implicit: 0,
+        key: val.UNDEFINED,
+        out: list.new(),
+        object: object,
+        reserved: 0,
+    ))
+}
+
+fn push_object_item(mut vm: Vm, mut work: ObjectWork, value: u64) -> Result[CallbackNext, u64] {
+    if let Error(_) = heap.charge(mut vm.h, bytes[u64]) {
+        return Error(val.UNDEFINED)
+    }
+    work.reserved += bytes[u64]
+    let item = if work.bid == B_OBJ_VALUES {
+        value
+    } else if work.bid == B_OBJ_ENTRIES {
+        from_pair(mut vm, work.key, value)?
+    } else {
+        work.key
+    }
+    list.push(mut work.out, item)
+    Ok(Continue)
+}
+
+// The own keys that a value has without storing them as properties, in the order they were
+// created. Each comes after the array indices and before every other name.
+const IMPLICIT_KEYS: u32 = 4
+
+fn implicit_key(vm: Vm, at: u32) -> u32 {
+    if at == 0 {
+        vm.key_length
+    } else if at == 1 {
+        vm.key_name
+    } else if at == 2 {
+        vm.key_prototype
+    } else {
+        vm.key_last_index
+    }
+}
+
+/// Whether own property `key` of `target` is enumerable, None when `target` has no such property.
+fn own_enumerable(vm: Vm, target: u64, key: u32) -> Option[bool] {
+    if let Some(prop) = own_prop(vm, target, key) {
+        return Some(prop.enumerable)
+    }
+    if has_unstored_key(vm, target, key) {
+        Some(option.is_some(key_index(vm, key)))
+    } else {
+        None
+    }
+}
+
+/// Whether a for-in loop over `target` still visits `key`: an object on the chain has it. A key
+/// that stopped being enumerable during the loop is visited, which ECMA-262 14.7.5.10 leaves open.
+fn for_in_visits(mut vm: Vm, target: u64, key: u32) -> Result[bool, u64] {
+    if has_own_key(vm, target, key) {
+        return Ok(true)
+    }
+    Ok(
+        match find_property(mut vm, target, key)? {
+            Stored(_, _) | Virtual(_) => true,
+            vm.Absent | vm.Barred => false,
+        },
+    )
+}
+
+// Visits one own key of the target.
+fn object_key(mut vm: Vm, mut work: ObjectWork, key: u32) -> Result[CallbackNext, u64] {
+    let wanted = work.bid == B_OWN_DESCRIPTORS
+        || heap.key_is_sym(key) == (work.bid == B_OWN_SYMBOLS)
+    if !wanted || heap.private_key(key) {
+        return Ok(Continue)
+    }
+    let target = work.target
+    let Some(enumerable) = own_enumerable(vm, target, key) else {
+        return Ok(Continue)
+    }
+    work.key = heap.key_value(key)
+    if work.bid == B_OWN_DESCRIPTORS {
+        let descriptor = get_descriptor(mut vm, target, key)?
+        return match heap.obj_set_data(
+            mut vm.h,
+            val.unbox_handle(work.object),
+            key,
+            descriptor,
+            true,
+        ) {
+            Ok(_) => Ok(Continue),
+            Error(take e) => Err_range(mut vm, take e),
+        }
+    }
+    if work.bid == B_OWN_NAMES || work.bid == B_OWN_SYMBOLS {
+        return push_object_item(mut vm, mut work, val.UNDEFINED)
+    }
+    if !enumerable {
+        return Ok(Continue)
+    }
+    if work.bid == B_OBJ_KEYS {
+        return push_object_item(mut vm, mut work, val.UNDEFINED)
+    }
+    match read_prop(mut vm, target, key)? {
+        Value(v) => push_object_item(mut vm, mut work, v),
+        Getter(g) => Ok(Invoke(g, target, list.new())),
+    }
+}
+
+pkg fn object_step(
+    mut vm: Vm,
+    mut work: ObjectWork,
+    reply: Option[u64],
+) -> Result[CallbackNext, u64] {
+    if let Some(value) = reply {
+        return push_object_item(mut vm, mut work, value)
+    }
+    let at = work.cursor
+    let target = work.target
+    let array = val.is_kind(target, val.KIND_ARR)
+    if at < work.elements {
+        work.cursor += 1
+        if array {
+            let id: u64 = int.widen(val.unbox_handle(target))
+            let value = if at < list.len(vm.h.arrs[id].elems) {
+                vm.h.arrs[id].elems[at]
+            } else {
+                val.HOLE
+            }
+            if value == val.HOLE {
+                // An index with its own descriptor leaves a hole among the elements.
+                if vm.h.arrs[id].indexed_descriptors {
+                    if let Some(key) = str_js.existing(vm.h.strs, string.as_bytes("\(at)")) {
+                        return object_key(mut vm, mut work, heap.key_from_str(key))
+                    }
+                }
+                return Ok(Continue)
+            }
+            if work.bid != B_OWN_DESCRIPTORS {
+                if work.bid != B_OBJ_VALUES {
+                    work.key = index_key(mut vm, at)?
+                }
+                return push_object_item(mut vm, mut work, value)
+            }
+        }
+        let key = val.unbox_str(index_key(mut vm, at)?)
+        return object_key(mut vm, mut work, heap.key_from_str(key))
+    }
+    let next = if at < work.size {
+        Some(vm.h.shapes[work.shape].props[at - work.elements].key)
+    } else {
+        None
+    }
+    if work.implicit < IMPLICIT_KEYS && (work.bid == B_OWN_NAMES || work.bid == B_OWN_DESCRIPTORS) {
+        // A function's length and name keep their places once a descriptor change has stored them.
+        let stored_first = match next {
+            Some(
+                key,
+            ) => key == vm.key_length
+                || (key == vm.key_name && work.implicit == 2)
+                || option.is_some(key_index(vm, key)),
+            None => false,
+        }
+        if !stored_first {
+            let key = implicit_key(vm, work.implicit)
+            work.implicit += 1
+            if option.is_some(own_prop(vm, target, key)) {
+                return Ok(Continue)
+            }
+            return object_key(mut vm, mut work, key)
+        }
+    }
+    let Some(key) = next else {
+        if work.bid == B_OWN_DESCRIPTORS {
+            return Ok(Complete(work.object))
+        }
+        let out = replace(mut work.out, list.new())
+        vm.h.heap_bytes -= work.reserved
+        work.reserved = 0
+        return match heap.alloc_arr(mut vm.h, take out) {
+            Ok(aid) => Ok(Complete(val.box_obj(val.KIND_ARR, aid))),
+            Error(take e) => Err_range(mut vm, take e),
+        }
+    }
+    work.cursor += 1
+    if array && option.is_some(key_index(vm, key)) {
+        return Ok(Continue)
+    }
+    object_key(mut vm, mut work, key)
+}
+
+// Object.defineProperties converts every enumerable entry before touching
+// the target. Each queued group holds the key and six descriptor fields.
+fn uses_descriptors(bid: u32) -> bool {
+    return bid == B_OBJ_CREATE
+        || bid == B_DEFINE_PROPERTY
+        || bid == B_DEFINE_PROPERTIES
+        || bid == B_GET_DESCRIPTOR
+}
+
+type CreatePhase: send =
+    DescriptorKey
+    | NextDescriptor
+    | BeginDescriptor
+    | ReadAttribute
+    | ApplyAttribute
+    | InstallDescriptors
+    | LengthUint32
+    | LengthNumber
+    | DescriptorResize
+
+type CreateWork: send {
+    phase: CreatePhase,
+    bid: u32,
+    convert: CoerceWork,
+    pending: List[u64],
+    resize: Option[ResizeWork],
+    object: u64,
+    source: u64,
+    shape: u32,
+    elements: u64,
+    cursor: u64,
+    count: u64,
+    key: u32,
+    descriptor: u64,
+    attribute: u64,
+    fields: Inline[u64, 6],
+    result: u64
+}
+
+fn start_create(mut vm: Vm, bid: u32, args: List[u64]) -> Result[CreateWork, u64] {
+    let target = arg_or(args, 0)
+    let object = if bid == B_OBJ_CREATE {
+        if target != val.NULL && !iter_object(target) {
+            return Err_type(mut vm, "Object prototype must be an object or null")
+        }
+        let proto = if target == val.NULL {
+            heap.NO_HANDLE
+        } else {
+            member_object(mut vm, target)?
+        }
+        match heap.alloc_obj(mut vm.h, proto) {
+            Ok(id) => val.box_obj(val.KIND_OBJ, id),
+            Error(take e) => return Err_range(mut vm, take e),
+        }
+    } else {
+        if nullish(target) || (bid != B_GET_DESCRIPTOR && !iter_object(target)) {
+            return Err_type(mut vm, "Invalid property descriptor target")
+        }
+        target
+    }
+    let single = bid == B_DEFINE_PROPERTY || bid == B_GET_DESCRIPTOR
+    let arg = arg_or(args, 1)
+    let source = if single {
+        val.UNDEFINED
+    } else {
+        arg
+    }
+    if source == val.NULL || (source == val.UNDEFINED && bid == B_DEFINE_PROPERTIES) {
+        return Err_type(mut vm, "Cannot convert null or undefined to descriptor map")
+    }
+    if val.is_str(source) && str_js.utf16_len(vm.h.strs, val.unbox_str(source)) > 0 {
+        return Err_type(mut vm, "Property descriptor must be an object")
+    }
+    let index: u64 = int.widen(val.unbox_handle(source))
+    let owner = own_props(vm, source)
+    let shape = if owner != heap.NO_HANDLE {
+        heap.snapshot_shape(mut vm.h, owner)
+    } else {
+        0u32
+    }
+    let elements = if val.is_kind(source, val.KIND_ARR) {
+        list.len(vm.h.arrs[index].elems)
+    } else {
+        0u64
+    }
+    Ok(CreateWork(
+        phase: if single {
+            DescriptorKey
+        } else {
+            NextDescriptor
+        },
+        bid: bid,
+        convert: coerce_start(arg, true),
+        pending: list.new(),
+        resize: None,
+        object: object,
+        source: source,
+        shape: shape,
+        cursor: 0,
+        elements: elements,
+        count: elements + list.len(vm.h.shapes[int.widen(shape)].props),
+        key: 0u32,
+        descriptor: arg_or(args, 2),
+        attribute: 0,
+        fields: [val.HOLE; 6],
+        result: val.UNDEFINED,
+    ))
+}
+
+fn create_roots(w: CreateWork, mut roots: heap.RootWindow) {
+    heap.root(mut roots, w.convert.value)
+    heap.root(mut roots, w.convert.method)
+    heap.root_list(mut roots, w.pending)
+    heap.root(mut roots, w.object)
+    heap.root(mut roots, w.source)
+    heap.root(mut roots, heap.shape_value(int.widen(w.shape)))
+    heap.root(mut roots, heap.key_value(w.key))
+    heap.root(mut roots, w.descriptor)
+    heap.root(mut roots, w.result)
+    for i in 0u64 .. 6u64 {
+        heap.root(mut roots, w.fields[i])
+    }
+}
+
+fn descriptor_read(
+    mut vm: Vm,
+    mut w: CreateWork,
+    receiver: u64,
+    key: u32,
+    next: CreatePhase,
+) -> Result[CallbackNext, u64] {
+    let read = read_prop(mut vm, receiver, key)?
+    w.phase = next
+    match read {
+        Getter(g) => Ok(Invoke(g, receiver, list.new())),
+        Value(v) => {
+            w.result = v;
+            Ok(Continue)
+        },
+    }
+}
+
+// Reading a descriptor copies the slots, without invoking the getter.
+
+fn get_descriptor(mut vm: Vm, target: u64, key: u32) -> Result[u64, u64] {
+    if !has_own_key(vm, target, key) {
+        return Ok(val.UNDEFINED)
+    }
+    let oid = own_props(vm, target)
+    let prop = if oid == heap.NO_HANDLE {
+        None
+    } else {
+        heap.shape_lookup(vm.h, vm.h.objs[int.widen(oid)].shape, key)
+    }
+    let sealed = iter_object(target) && is_sealed_flag(vm, target)
+    let frozen = iter_object(target) && is_frozen(vm, target)
+    let id = match heap.alloc_obj(mut vm.h, vm.h.proto_object) {
+        Ok(id) => id,
+        Error(take e) => return Err_range(mut vm, take e),
+    }
+    let (enumerable, configurable) = if let Some(p) = prop {
+        let start: u64 = int.widen(p.slot)
+        let first = vm.h.objs[int.widen(oid)].slots[start]
+        if p.kind == heap.PROP_ACCESSOR {
+            let second = vm.h.objs[int.widen(oid)].slots[start + 1]
+            def_data_prop(mut vm, id, "get", first)?
+            def_data_prop(mut vm, id, "set", second)?
+        } else {
+            def_data_prop(mut vm, id, "value", first)?
+            def_data_prop(mut vm, id, "writable", val.box_bool(p.writable && !frozen))?
+        }
+        (p.enumerable, p.configurable)
+    } else {
+        let value = get_data_prop_by_key(mut vm, target, key)?
+        let index = option.is_some(key_index(vm, key))
+        let string = val.is_str(unbox_primitive(vm, target))
+        let fixed = key == vm.key_prototype
+            || (val.is_kind(target, val.KIND_REGEX) && key == vm.key_last_index)
+        let array = val.is_kind(target, val.KIND_ARR)
+        let writable = !(
+            array
+                && key == vm.key_length
+                && vm.h.arrs[int.widen(val.unbox_handle(target))].fixed_length
+        )
+            && !string
+            && !(
+                val.is_kind(target, val.KIND_REGEX)
+                    && key == vm.key_last_index
+                    && vm.h.regexes[int.widen(val.unbox_handle(target))].fixed_index
+            )
+            && (!is_callable(target) || (key != vm.key_name && key != vm.key_length))
+        def_data_prop(mut vm, id, "value", value)?
+        def_data_prop(mut vm, id, "writable", val.box_bool(writable && !frozen))?
+        (index, !string && !fixed && !(array && key == vm.key_length))
+    }
+    def_data_prop(mut vm, id, "enumerable", val.box_bool(enumerable))?
+    def_data_prop(mut vm, id, "configurable", val.box_bool(configurable && !sealed))?
+    Ok(val.box_obj(val.KIND_OBJ, id))
+}
+
+fn descriptor_flag(vm: Vm, field: u64, fallback: bool) -> bool {
+    if field == val.HOLE {
+        fallback
+    } else {
+        to_bool(vm, field)
+    }
+}
+
+fn descriptor_field(field: u64, fallback: u64) -> u64 {
+    if field == val.HOLE {
+        fallback
+    } else {
+        field
+    }
+}
+
+fn define_descriptor(mut vm: Vm, w: CreateWork) -> Result[(), u64] {
+    let oid = member_object(mut vm, w.object)?
+    let owner: u64 = int.widen(oid)
+    let extensible = is_extensible(vm, w.object)
+    let sealed = is_sealed_flag(vm, w.object)
+    let frozen = is_frozen(vm, w.object)
+    let data = w.fields[2] != val.HOLE || w.fields[3] != val.HOLE
+    let accessor = w.fields[4] != val.HOLE || w.fields[5] != val.HOLE
+    if is_callable(w.object)
+        && function_owns(vm, w.object, w.key)
+        && !option.is_some(heap.shape_lookup(vm.h, vm.h.objs[owner].shape, w.key)) {
+        let value = get_data_prop_by_key(mut vm, w.object, w.key)?
+        let preceding = if w.key == vm.key_name && function_owns(vm, w.object, vm.key_length) {
+            Some(vm.key_length)
+        } else {
+            None
+        }
+        if let Error(
+            take e,
+        ) = heap.materialize_function_key(mut vm.h, oid, w.key, value, preceding) {
+            return Err_range(mut vm, take e)
+        }
+    }
+    let Some(old) = heap.shape_lookup(vm.h, vm.h.objs[owner].shape, w.key) else {
+        if !extensible {
+            return Err_type(mut vm, "Cannot define a property on a non-extensible object")
+        }
+        let enumerable = descriptor_flag(vm, w.fields[0], false)
+        let configurable = descriptor_flag(vm, w.fields[1], false)
+        if accessor {
+            for i in 4u64 .. 6u64 {
+                let handler = element_value(w.fields[i])
+                if let Error(
+                    take e,
+                ) = heap.obj_def_accessor(
+                    mut vm.h,
+                    oid,
+                    w.key,
+                    i == 5,
+                    handler,
+                    enumerable,
+                    configurable,
+                ) {
+                    return Err_range(mut vm, take e)
+                }
+            }
+        } else {
+            let writable = descriptor_flag(vm, w.fields[3], false)
+            let value = element_value(w.fields[2])
+            if let Error(
+                take e,
+            ) = heap.obj_def_data(mut vm.h, oid, w.key, value, enumerable, writable, configurable) {
+                return Err_range(mut vm, take e)
+            }
+        }
+        return Ok(())
+    }
+    let slot: u64 = int.widen(old.slot)
+    let was_pair = old.kind == heap.PROP_ACCESSOR
+    let pair = accessor || (!data && was_pair)
+    let previous = vm.h.objs[owner].slots[slot]
+    let setter = if was_pair {
+        vm.h.objs[owner].slots[slot + 1]
+    } else {
+        val.UNDEFINED
+    }
+    let first = descriptor_field(
+        if pair {
+            w.fields[4]
+        } else {
+            w.fields[2]
+        },
+        if pair == was_pair {
+            previous
+        } else {
+            val.UNDEFINED
+        },
+    )
+    let second = descriptor_field(w.fields[5], setter)
+    let enumerable = descriptor_flag(vm, w.fields[0], old.enumerable)
+    let old_configurable = old.configurable && !sealed
+    let old_writable = old.writable && !frozen
+    let configurable = descriptor_flag(vm, w.fields[1], old_configurable)
+    let writable = !pair && descriptor_flag(vm, w.fields[3], old_writable)
+    if !old_configurable {
+        if configurable
+            || enumerable != old.enumerable
+            || pair != was_pair
+            || (
+                pair
+                    && (
+                        !same_value(mut vm, previous, first)?
+                            || !same_value(mut vm, setter, second)?
+                    )
+            )
+            || (!pair && !old_writable && (writable || !same_value(mut vm, previous, first)?)) {
+            return Err_type(mut vm, "Cannot redefine non-configurable property")
+        }
+        if frozen {
+            return Ok(())
+        }
+    }
+    let prop = heap.ShapeProp(
+        key: w.key,
+        slot: old.slot,
+        kind: if pair {
+            heap.PROP_ACCESSOR
+        } else {
+            heap.PROP_DATA
+        },
+        enumerable: enumerable,
+        writable: writable,
+        configurable: configurable,
+    )
+    if let Error(take e) = heap.redefine(mut vm.h, oid, prop, first, second) {
+        return Err_range(mut vm, take e)
+    }
+    Ok(())
+}
+
+fn finish_definition(w: CreateWork) -> CallbackNext {
+    if w.bid == B_DEFINE_PROPERTY {
+        Complete(w.object)
+    } else {
+        Continue
+    }
+}
+
+// Use the ordinary resumable resize path, including descending deletion
+// when a non-configurable index blocks a length reduction.
+fn install_descriptor(mut vm: Vm, mut w: CreateWork) -> Result[CallbackNext, u64] {
+    if val.is_kind(w.object, val.KIND_REGEX) && w.key == vm.key_last_index {
+        let id: u64 = int.widen(val.unbox_handle(w.object))
+        let before = vm.h.regexes[id].last_index
+        let value = descriptor_field(w.fields[2], before)
+        let fixed = vm.h.regexes[id].fixed_index || is_frozen(vm, w.object)
+        if descriptor_flag(vm, w.fields[1], false)
+            || descriptor_flag(vm, w.fields[0], false)
+            || w.fields[4] != val.HOLE
+            || w.fields[5] != val.HOLE
+            || (
+                fixed
+                    && (
+                        !same_value(mut vm, value, before)?
+                            || descriptor_flag(vm, w.fields[3], false)
+                    )
+            ) {
+            return Err_type(mut vm, "Cannot redefine RegExp lastIndex")
+        }
+        if !fixed {
+            set_regex_index(mut vm, w.object, value)?
+            vm.h.regexes[id].fixed_index = !descriptor_flag(vm, w.fields[3], true)
+        }
+        return Ok(finish_definition(w))
+    }
+    if val.is_kind(w.object, val.KIND_ARR) {
+        let id: u64 = int.widen(val.unbox_handle(w.object))
+        let before = list.len(vm.h.arrs[id].elems)
+        if w.key == vm.key_length {
+            if iter_object(w.fields[2]) {
+                w.convert = coerce_start(w.fields[2], false)
+                w.phase = LengthUint32
+                return Ok(Continue)
+            }
+            let size = if w.fields[2] == val.HOLE {
+                before
+            } else {
+                let number = to_number(mut vm, w.fields[2])?
+                let size: u64 = int.widen(val.to_uint32(number))
+                if !float.eq(float.from_int(size), number) {
+                    return Err_range(mut vm, "Invalid array length")
+                }
+                size
+            }
+            let fixed = vm.h.arrs[id].fixed_length || is_frozen(vm, w.object)
+            if descriptor_flag(vm, w.fields[1], false)
+                || descriptor_flag(vm, w.fields[0], false)
+                || w.fields[4] != val.HOLE
+                || w.fields[5] != val.HOLE
+                || (fixed && (size != before || descriptor_flag(vm, w.fields[3], false))) {
+                return Err_type(mut vm, "Cannot redefine array length")
+            }
+            if size != before {
+                w.resize = Some(prepare_resize(mut vm, w.object, size, None, val.UNDEFINED)?)
+                w.phase = DescriptorResize
+                return Ok(Continue)
+            }
+            if !descriptor_flag(vm, w.fields[3], true) {
+                vm.h.arrs[id].fixed_length = true
+            }
+            return Ok(finish_definition(w))
+        }
+        if let Some(i) = key_index(vm, w.key) {
+            if !is_extensible(vm, w.object)
+                && (
+                    i >= before
+                        || (
+                            vm.h.arrs[id].elems[i] == val.HOLE
+                                && option.is_none(own_prop(vm, w.object, w.key))
+                        )
+                ) {
+                return Err_type(mut vm, "Cannot define property on non-extensible array")
+            }
+            if i >= before {
+                w.resize = Some(prepare_resize(mut vm, w.object, i + 1, None, val.UNDEFINED)?)
+                w.phase = DescriptorResize
+                return Ok(Continue)
+            }
+            let props = member_object(mut vm, w.object)?
+            let value = vm.h.arrs[id].elems[i]
+            if value != val.HOLE {
+                if let Error(
+                    take e,
+                ) = heap.materialize_data(
+                    mut vm.h,
+                    props,
+                    w.key,
+                    value,
+                    true,
+                    !is_frozen(vm, w.object),
+                    !is_sealed_flag(vm, w.object),
+                ) {
+                    return Err_range(mut vm, take e)
+                }
+                vm.h.arrs[id].elems[i] = val.HOLE
+            }
+            vm.h.arrs[id].indexed_descriptors = true
+        }
+    }
+    define_descriptor(mut vm, w)?
+    if w.object == val.box_obj(val.KIND_OBJ, vm.h.proto_object)
+        && option.is_some(key_index(vm, w.key)) {
+        vm.h.arrs[int.widen(vm.h.proto_array)].indexed_descriptors = true
+    }
+    Ok(finish_definition(w))
+}
+
+fn create_step(mut vm: Vm, mut w: CreateWork, reply: Option[u64]) -> Result[CallbackNext, u64] {
+    let v = match reply {
+        Some(r) => r,
+        None => w.result
+    }
+    match w.phase {
+        DescriptorKey => {
+            match coerce_step(mut vm, mut w.convert, reply)? {
+                Complete(primitive) => {
+                    w.key = to_prop_key(mut vm, primitive)?
+                },
+                Continue => return Ok(Continue),
+                Invoke(a, b, take args) => return Ok(Invoke(a, b, take args)),
+                Construct(a, take args) => return Ok(Construct(a, take args)),
+                Resume(a, b, c) => return Ok(Resume(a, b, c)),
+                Answered => return Ok(Answered),
+                PublishString(take work) => return Ok(PublishString(take work)),
+                SearchArray(take work) => return Ok(SearchArray(take work)),
+                SortCopy(take work) => return Ok(SortCopy(take work)),
+                JoinLike(take work) => return Ok(JoinLike(take work)),
+                FlatLike(take work) => return Ok(FlatLike(take work)),
+            }
+            if w.bid == B_GET_DESCRIPTOR {
+                return Ok(Complete(get_descriptor(mut vm, w.object, w.key)?))
+            }
+            w.result = w.descriptor
+            w.phase = BeginDescriptor
+            Ok(Continue)
+        },
+        LengthUint32 | LengthNumber => {
+            // ArraySetLength performs ToUint32 and ToNumber independently.
+            // Both may call user code, including code which resizes the array.
+            let number = match coerce_step(mut vm, mut w.convert, reply)? {
+                Complete(value) => to_number(mut vm, value)?,
+                Continue => return Ok(Continue),
+                Invoke(a, b, take args) => return Ok(Invoke(a, b, take args)),
+                Construct(a, take args) => return Ok(Construct(a, take args)),
+                Resume(a, b, c) => return Ok(Resume(a, b, c)),
+                Answered => return Ok(Answered),
+                PublishString(take work) => return Ok(PublishString(take work)),
+                SearchArray(take work) => return Ok(SearchArray(take work)),
+                SortCopy(take work) => return Ok(SortCopy(take work)),
+                JoinLike(take work) => return Ok(JoinLike(take work)),
+                FlatLike(take work) => return Ok(FlatLike(take work)),
+            }
+            if let LengthUint32 = w.phase {
+                w.result = array_index(int.widen(val.to_uint32(number)))
+                w.convert = coerce_start(w.fields[2], false)
+                w.phase = LengthNumber
+                return Ok(Continue)
+            }
+            if !float.eq(val.unbox_f64(w.result), number) {
+                return Err_range(mut vm, "Invalid array length")
+            }
+            w.fields[2] = w.result
+            w.phase = InstallDescriptors
+            install_descriptor(mut vm, mut w)
+        },
+        DescriptorResize => {
+            let result = if let Some(mut resize) = w.resize {
+                resize_step(mut vm, mut resize)
+            } else {
+                fail("missing array resize")
+            }
+            if let Ok(Continue) = result {
+                return Ok(Continue)
+            }
+            w.resize = None
+            w.phase = InstallDescriptors
+            if w.key == vm.key_length {
+                if !descriptor_flag(vm, w.fields[3], true) {
+                    vm.h.arrs[int.widen(val.unbox_handle(w.object))].fixed_length = true
+                }
+                let _ = result?
+                return Ok(finish_definition(w))
+            }
+            let _ = result?
+            install_descriptor(mut vm, mut w)
+        },
+        InstallDescriptors => {
+            if w.cursor == list.len(w.pending) {
+                return Ok(Complete(w.object))
+            }
+            w.key = to_prop_key(mut vm, w.pending[w.cursor])?
+            for i in 0u64 .. 6u64 {
+                w.fields[i] = w.pending[w.cursor + 1 + i]
+            }
+            w.cursor += 7
+            let next = install_descriptor(mut vm, mut w)
+            if vm.deferred_unit {
+                w.cursor -= 7
+            }
+            take next
+        },
+        NextDescriptor => {
+            if w.cursor == w.count {
+                if list.len(w.pending) == 0 {
+                    return Ok(Complete(w.object))
+                }
+                w.phase = InstallDescriptors
+                w.cursor = 0
+                return Ok(Continue)
+            }
+            let pos = w.cursor
+            w.cursor += 1
+            let src = w.source
+            if pos < w.elements {
+                let idx: u64 = int.widen(val.unbox_handle(src))
+                w.key = val.unbox_str(index_key(mut vm, pos)?)
+                if pos >= list.len(vm.h.arrs[idx].elems) || vm.h.arrs[idx].elems[pos] == val.HOLE {
+                    let owner = own_props(vm, src)
+                    if owner == heap.NO_HANDLE {
+                        return Ok(Continue)
+                    }
+                    let Some(
+                        prop,
+                    ) = heap.shape_lookup(vm.h, vm.h.objs[int.widen(owner)].shape, w.key) else {
+                        return Ok(Continue)
+                    }
+                    if !prop.enumerable {
+                        return Ok(Continue)
+                    }
+                }
+            } else {
+                let key = vm.h.shapes[int.widen(w.shape)].props[pos - w.elements].key
+                if val.is_kind(src, val.KIND_ARR) && option.is_some(key_index(vm, key)) {
+                    return Ok(Continue)
+                }
+                let current = vm.h.objs[int.widen(own_props(vm, src))].shape
+                let Some(prop) = heap.shape_lookup(vm.h, current, key) else {
+                    return Ok(Continue)
+                }
+                if !prop.enumerable {
+                    return Ok(Continue)
+                }
+                w.key = key
+            }
+            let key = w.key
+            descriptor_read(mut vm, mut w, src, key, BeginDescriptor)
+        },
+        BeginDescriptor => {
+            if !iter_object(v) {
+                return Err_type(mut vm, string.from("Property descriptor must be an object"))
+            }
+            w.descriptor = v
+            w.fields = [val.HOLE; 6]
+            w.attribute = 0
+            w.phase = ReadAttribute
+            Ok(Continue)
+        },
+        ReadAttribute => {
+            if w.attribute == 6 {
+                if (w.fields[4] != val.HOLE || w.fields[5] != val.HOLE)
+                    && (w.fields[2] != val.HOLE || w.fields[3] != val.HOLE) {
+                    return Err_type(mut vm, "Cannot combine data and accessor properties")
+                }
+                if w.bid == B_DEFINE_PROPERTY {
+                    return install_descriptor(mut vm, mut w)
+                }
+                if let Error(_) = heap.charge(mut vm.h, 7 * bytes[u64]) {
+                    return Error(val.UNDEFINED)
+                }
+                list.push(mut w.pending, heap.key_value(w.key))
+                for i in 0u64 .. 6u64 {
+                    list.push(mut w.pending, w.fields[i])
+                }
+                w.phase = NextDescriptor
+                return Ok(Continue)
+            }
+            let names = ["enumerable", "configurable", "value", "writable", "get", "set"]
+            let key = intern_or_throw(mut vm, string.from(names[w.attribute]))?
+            let desc = w.descriptor
+            if !has_property(mut vm, desc, key)? {
+                w.attribute += 1;
+                return Ok(Continue)
+            }
+            descriptor_read(mut vm, mut w, desc, key, ApplyAttribute)
+        },
+        ApplyAttribute => {
+            if w.attribute >= 4 && v != val.UNDEFINED && !is_callable(v) {
+                return Err_type(
+                    mut vm,
+                    string.from("Property accessor must be callable or undefined"),
+                )
+            }
+            w.fields[w.attribute] = v
+            w.attribute += 1
+            w.phase = ReadAttribute
+            Ok(Continue)
+        },
+    }
+}
+
+// Object.prototype.toString observes @@toStringTag exactly once. A getter
+// can suspend and runs with the original receiver.
+fn object_tag(mut vm: Vm, target: u64, reply: Option[u64]) -> Result[CallbackNext, u64] {
+    let custom = if let Some(tag) = reply {
+        tag
+    } else if nullish(target) {
+        val.UNDEFINED
+    } else {
+        match read_prop(mut vm, target, heap.key_from_sym(heap.SYM_TO_STRING_TAG))? {
+            Value(tag) => tag,
+            Getter(g) => return Ok(Invoke(g, target, list.new())),
+        }
+    }
+    let label = if val.is_str(custom) {
+        admit_string(mut vm, val.unbox_str(custom))?
+        str_js.to_utf8_string(vm.h.strs, val.unbox_str(custom))
+    } else if target == val.UNDEFINED {
+        string.from("Undefined")
+    } else if target == val.NULL {
+        string.from("Null")
+    } else if val.is_str(target) {
+        string.from("String")
+    } else if val.is_number(target) {
+        string.from("Number")
+    } else if target == val.TRUE || target == val.FALSE {
+        string.from("Boolean")
+    } else if val.is_kind(target, val.KIND_ARR) {
+        string.from("Array")
+    } else if is_callable(target) {
+        string.from("Function")
+    } else if val.is_kind(target, val.KIND_OBJ) {
+        let kind = vm.h.objs[int.widen(val.unbox_handle(target))].sub_kind
+        if kind == heap.SUB_DATE {
+            string.from("Date")
+        } else if kind == heap.SUB_ERROR && val.unbox_handle(target) != vm.h.proto_error {
+            string.from("Error")
+        } else if kind == heap.SUB_ARGUMENTS {
+            string.from("Arguments")
+        } else if kind == heap.SUB_STRING_PROTO {
+            string.from("String")
+        } else if kind == heap.SUB_NUMBER {
+            string.from("Number")
+        } else if kind == heap.SUB_BOOLEAN {
+            string.from("Boolean")
+        } else {
+            string.from("Object")
+        }
+    } else if val.is_kind(target, val.KIND_REGEX) {
+        string.from("RegExp")
+    } else if val.is_kind(target, val.KIND_BYTES) {
+        string.from("Uint8Array")
+    } else {
+        string.from("Object")
+    }
+    Ok(Complete(alloc_str_val(mut vm, "[object \(label)]")?))
+}

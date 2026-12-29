@@ -1,0 +1,485 @@
+fn root_settled(vm: Vm) -> bool {
+    vm.h.promises[int.widen(vm.root_prom)].state != heap.PROM_PENDING
+}
+
+fn frame_span(vm: Vm, idx: u64) -> Option[val.Span] {
+    let frame = view vm.frames[idx]
+    let proto = view vm.prog.protos[int.widen(frame.proto_idx)]
+    if frame.pc == 0 || frame.pc > list.len(proto.spans) {
+        return None
+    }
+    Some(proto.spans[frame.pc - 1])
+}
+
+fn current_span(vm: Vm) -> Option[val.Span] {
+    let n = list.len(vm.frames)
+    if n == 0 {
+        None
+    } else {
+        frame_span(vm, n - 1)
+    }
+}
+
+fn has_trace(vm: Vm, value: u64) -> bool {
+    match vm.throw_trace {
+        Some((old, _)) => old == value,
+        None => false,
+    }
+}
+
+fn capture_trace(vm: Vm, skip: u64) -> List[heap.FrameSite] {
+    let mut trace: List[heap.FrameSite] = list.new()
+    let mut n = int.saturating_sub(list.len(vm.frames), skip)
+    let cap: u64 = int.widen(vm.cell_limits.diagnostic_frames)
+    while n != 0 && list.len(trace) < cap {
+        n -= 1
+        let frame = view vm.frames[n]
+        if frame.pc > 0 {
+            list.push(mut trace, heap.FrameSite(proto_idx: frame.proto_idx, pc: frame.pc))
+        }
+    }
+    if list.len(vm.frames) > 0 {
+        for parent in vm.frames[0].async_parents {
+            if list.len(trace) == cap {
+                break
+            }
+            list.push(mut trace, parent)
+        }
+    }
+    take trace
+}
+
+fn render_frame(vm: Vm, mark: heap.FrameSite) -> Option[js.CellFrame] {
+    let proto = view vm.prog.protos[int.widen(mark.proto_idx)]
+    if mark.pc == 0 || mark.pc > list.len(proto.spans) {
+        return None
+    }
+    Some(js.CellFrame(
+        function: if string.byte_len(proto.name) == 0 {
+            string.from("<anonymous>")
+        } else {
+            clone(proto.name)
+        },
+        site: js.cell_site(vm.prog.source, proto.spans[mark.pc - 1]),
+        is_async: proto.is_async,
+    ))
+}
+
+fn use_rejection(mut vm: Vm, pid: u32, value: u64) {
+    vm.throw_trace = Some((value, clone(vm.h.promises[int.widen(pid)].rejection)))
+}
+
+fn queue_tool(mut vm: Vm, take name: String, args: List[u64]) -> Result[u64, u64] {
+    let argc = list.len(args)
+    if argc > 1 || (argc == 1 && !val.is_kind(args[0], val.KIND_OBJ)) {
+        return Err_type(mut vm, string.from("tool expects one JSON object argument"))
+    }
+    if vm.next_call_id > int.widen(vm.cell_limits.calls) {
+        vm.stop = Some(js.limit_error(Calls))
+        return Error(val.UNDEFINED)
+    }
+    let raw: Bytes = if argc == 0 {
+        if vm.cell_limits.wire_bytes < 2 {
+            vm.stop = Some(js.limit_error(Wire))
+            return Error(val.UNDEFINED)
+        }
+        if let Error(_) = heap.charge(mut vm.h, 2) {
+            return Error(val.UNDEFINED)
+        }
+        clone(b"{}")
+    } else {
+        match encode_wire(mut vm, args[0], vm.cell_limits.wire_bytes) {
+            Ok(take encoded) => take encoded,
+            Error(
+                UnsupportedValue,
+            ) => return Err_type(mut vm, string.from("tool argument is not plain JSON")),
+            Error(SizeLimit) => {
+                vm.stop = Some(js.limit_error(Wire))
+                return Error(val.UNDEFINED)
+            },
+            Error(MeterLimit) => return Error(val.UNDEFINED),
+        }
+    }
+    let Some(span) = current_span(vm) else {
+        vm.stop = Some(js.cell_error(Internal, "InternalError", "Code Mode evaluation failed"))
+        return Error(val.UNDEFINED)
+    }
+    if let Error(_) = heap.charge(mut vm.h, 80 + 2 * string.byte_len(name)) {
+        return Error(val.UNDEFINED)
+    }
+    let prom = match heap.alloc_promise(mut vm.h) {
+        Ok(id) => id,
+        Error(_) => return Error(val.UNDEFINED),
+    }
+    let id = vm.next_call_id
+    vm.next_call_id += 1
+    heap.gc_shade(mut vm.h, heap.promise_value(prom))
+    map.insert(mut vm.pending_calls, id, PendingHostCall(prom: prom, name: clone(name), span: span))
+    list.push(
+        mut vm.outbound_calls,
+        js.Intent(
+            id: id,
+            name: take name,
+            args_json: take raw,
+            site: js.cell_site(vm.prog.source, span),
+        ),
+    )
+    Ok(val.box_obj(val.KIND_PROMISE, prom))
+}
+
+fn log_part(mut line: String, part: String, mut left: u64) -> bool {
+    let (count, encoded) = json_text_prefix(part, left)
+    string.push(mut line, string.slice(part, 0, count))
+    left -= encoded
+    count == string.byte_len(part)
+}
+
+/// A non-string console argument: a primitive as its string, a bigint with its `n` suffix, plain
+/// arrays and objects as bounded JSON, and anything else (functions, cycles, symbols, accessors,
+/// class instances, collections, binary handles) as a short deterministic tag.
+fn console_text(mut vm: Vm, value: u64, left: u64) -> Result[(String, bool), u64] {
+    if val.is_number(value) || val.is_bool(value) || value == val.UNDEFINED || value == val.NULL {
+        return Ok((to_string_native(mut vm, value)?, true))
+    }
+    if val.is_kind(value, val.KIND_BIGINT) {
+        let mut digits = to_string_native(mut vm, value)?
+        string.push(mut digits, "n")
+        return Ok((take digits, true))
+    }
+    if is_callable(value) {
+        return Ok((string.from("[function]"), true))
+    }
+    if val.is_kind(value, val.KIND_SYMBOL) {
+        return Ok((string.from("[symbol]"), true))
+    }
+    if val.is_kind(value, val.KIND_ARR) || val.is_kind(value, val.KIND_OBJ) {
+        if let Some(take formatted) = console_json(mut vm, value, left)? {
+            return Ok(take formatted)
+        }
+        if val.is_kind(value, val.KIND_ARR) {
+            return Ok((string.from("[array]"), true))
+        }
+    }
+    Ok((string.from("[object]"), true))
+}
+
+fn append_console(mut vm: Vm, take level: String, args: List[u64]) -> Result[u64, u64] {
+    let n = list.len(vm.logs)
+    let fixed = 22
+        + string.byte_len(level)
+        + (
+            if n > 0 {
+                1u64
+            } else {
+                0u64
+            }
+        )
+    if vm.truncation.logs
+        || n >= int.widen(vm.cell_limits.log_count)
+        || vm.logs_encoded_bytes + fixed > vm.cell_limits.log_bytes {
+        vm.truncation.logs = true
+        return Ok(val.UNDEFINED)
+    }
+    let available = vm.cell_limits.log_bytes - vm.logs_encoded_bytes - fixed
+    let reservation = bytes[js.Log] + string.byte_len(level) + available
+    if let Error(_) = heap.charge(mut vm.h, reservation) {
+        return Error(val.UNDEFINED)
+    }
+    let start = vm.fuel
+    let mut left = available
+    let mut text = string.new()
+    let count = list.len(args)
+    let mut complete = true
+    for i in 0 .. count {
+        take_work(mut vm, 1)?
+        if i > 0 && !log_part(mut text, " ", mut left) {
+            complete = false
+            break
+        }
+        let value = args[i]
+        let fits = if val.is_str(value) {
+            let raw = str_js.raw_bytes(vm.h.strs, val.unbox_str(value))
+            match string.view_utf8(raw) {
+                Some(part) => log_part(mut text, part, mut left),
+                None => log_part(mut text, "[invalid UTF-16]", mut left),
+            }
+        } else {
+            let (formatted, whole) = match console_text(mut vm, value, left) {
+                Ok(take part) => take part,
+                Error(exc) => {
+                    vm.h.heap_bytes -= reservation
+                    return Error(exc)
+                },
+            }
+            log_part(mut text, formatted, mut left) && whole
+        }
+        if !fits {
+            complete = false
+            break
+        }
+    }
+    let text_bytes = string.byte_len(text)
+    vm.h.heap_bytes -= available - text_bytes
+    // The log's size limit bounds this work, so its steps are owed and later polls share them.
+    vm.h.owed += start - vm.fuel + text_bytes
+    vm.fuel = start
+    vm.logs_encoded_bytes += fixed + available - left
+    vm.logs_text_bytes += text_bytes
+    vm.truncation.logs = !complete
+    list.push(mut vm.logs, js.Log(level: take level, text: take text))
+    Ok(val.UNDEFINED)
+}
+
+pkg fn usage(vm: Vm) -> js.CellUsage {
+    let result_size = match vm.done {
+        Some(outcome) => outcome.usage.result_bytes,
+        None => 0,
+    }
+    js.CellUsage(
+        steps: vm.cell_limits.steps - order.min(vm.fuel, vm.fuel_low),
+        peak_bytes: vm.h.heap_peak,
+        result_bytes: result_size,
+        log_bytes: vm.logs_text_bytes,
+        calls: int.narrow(vm.issued_before - 1),
+    )
+}
+
+pkg fn cap_diagnostic(mut error: js.CellError, limit: u64) -> bool {
+    let mut clipped = false
+    // The encoded fixed fields and numeric sites fit this reservation.
+    let mut available = int.saturating_sub(limit, 192)
+    let (name_n, name_bytes) = json_text_prefix(error.name, available / 4)
+    if name_n != string.byte_len(error.name) {
+        error.name = string.from(string.slice(error.name, 0, name_n))
+        clipped = true
+    }
+    available -= name_bytes
+    let (message_n, message_bytes) = json_text_prefix(error.message, available / 2)
+    if message_n != string.byte_len(error.message) {
+        error.message = string.from(string.slice(error.message, 0, message_n))
+        clipped = true
+    }
+    available -= message_bytes
+    let n = list.len(error.stack)
+    let mut kept: u64 = 0
+    for idx in 0 .. n {
+        let cost = 140 + encoded_text_bytes(error.stack[idx].function)
+        if cost > available {
+            break
+        }
+        available -= cost
+        kept += 1
+    }
+    if kept < n {
+        list.truncate(mut error.stack, kept)
+        clipped = true
+    }
+    clipped
+}
+
+fn finish(
+    mut vm: Vm,
+    take value: Option[Bytes],
+    take failure: Option[js.CellError],
+) -> js.CellStep {
+    let mut truncation = vm.truncation
+    let error = match take failure {
+        Some(take cause) => {
+            let mut bounded = take cause
+            let clipped = cap_diagnostic(mut bounded, vm.cell_limits.diagnostic_bytes)
+            truncation.diagnostic = truncation.diagnostic || clipped
+            Some(take bounded)
+        },
+        None => None,
+    }
+    let mut used = usage(vm)
+    if let Some(data) = view value {
+        used.result_bytes = list.len(data)
+    }
+    let outcome = js.CellOutcome(
+        value_json: take value,
+        logs: clone(vm.logs),
+        error: take error,
+        usage: used,
+        truncation: truncation,
+    )
+    vm.done = Some(clone(outcome))
+    Finished(take outcome)
+}
+
+fn finish_error(mut vm: Vm, take error: js.CellError) -> js.CellStep {
+    finish(mut vm, None, Some(take error))
+}
+
+fn meter_error(vm: Vm) -> Option[js.CellError] {
+    if let Some(error) = view vm.stop {
+        return Some(clone(error))
+    }
+    if vm.work_exhausted {
+        return Some(js.limit_error(Steps))
+    }
+    if vm.h.limit_exhausted {
+        return Some(js.limit_error(ChargedBytes))
+    }
+    None
+}
+
+pkg fn poll(mut vm: Vm, quantum: u32) -> js.CellStep {
+    if let Some(outcome) = view vm.done {
+        return Finished(clone(outcome))
+    }
+    vm.fuel_low = order.min(vm.fuel, vm.fuel_low)
+    vm.slice_base = vm.fuel
+    vm.slice_quantum = int.widen(quantum)
+    vm.slice_deferred = false
+    if !root_settled(vm) && driver_busy(vm) {
+        if let Error(exc) = run_driver(mut vm) {
+            reject_promise(mut vm, vm.root_prom, exc)
+        }
+    }
+    if !root_settled(vm) && !driver_busy(vm) && !engine_stopped(vm) {
+        if let Error(exc) = drain_microtasks(mut vm) {
+            reject_promise(mut vm, vm.root_prom, exc)
+        }
+    }
+    if let Some(take limit) = meter_error(vm) {
+        return finish_error(mut vm, take limit)
+    }
+    let root_index: u64 = int.widen(vm.root_prom)
+    let value = vm.h.promises[root_index].result
+    let state = vm.h.promises[root_index].state
+    if state == heap.PROM_FULFILLED {
+        match poll_wire_result(mut vm, value, vm.cell_limits.result_bytes) {
+            Ok(Some(take data)) => return finish(mut vm, Some(take data), None),
+            Ok(None) => return Yield,
+            Error(SizeLimit) => return finish_error(mut vm, js.limit_error(ResultBytes)),
+            Error(MeterLimit) => {
+                let failure = option.unwrap(meter_error(vm))
+                return finish_error(mut vm, take failure)
+            },
+            Error(
+                UnsupportedValue,
+            ) => return finish_error(
+                mut vm,
+                js.cell_error(Serialization, "TypeError", "Code Mode result is not plain JSON"),
+            ),
+        }
+    }
+    if state == heap.PROM_REJECTED {
+        use_rejection(mut vm, vm.root_prom, value)
+        let error = runtime_error(mut vm, value)
+        return finish_error(mut vm, take error)
+    }
+    if driver_busy(vm) || deque.len(vm.microtasks) != 0 {
+        return Yield
+    }
+    if list.len(vm.outbound_calls) != 0 {
+        let intents = replace(mut vm.outbound_calls, list.new())
+        vm.issued_before = vm.next_call_id
+        for intent in intents {
+            vm.h.heap_bytes -= 40 + string.byte_len(intent.name) + list.len(intent.args_json)
+        }
+        return Issue(take intents)
+    }
+    if map.len(vm.pending_calls) != 0 {
+        return Waiting
+    }
+    finish_error(mut vm, js.cell_error(Unresolved, "Error", "Code Mode promise has no producer"))
+}
+
+pkg fn deliver(
+    mut vm: Vm,
+    id: u64,
+    take reply: js.CellReply,
+    now_ms: u64,
+) -> Result[(), js.ProtocolFault] {
+    if let Some(_) = view vm.done {
+        return Error(Finished)
+    }
+    if id >= vm.issued_before {
+        return Error(UnknownIntent)
+    }
+    let (pid, span, take name) = {
+        let Some(pending) = map.get(vm.pending_calls, id) else {
+            return Error(UnknownIntent)
+        }
+        let copied: String = clone(pending.name)
+        (pending.prom, pending.span, take copied)
+    }
+    match take reply {
+        Json(take data) => {
+            if list.len(data) > vm.cell_limits.wire_bytes {
+                vm.stop = Some(js.limit_error(Wire))
+            } else {
+                let input_size = list.len(data)
+                if debit(mut vm, input_size) {
+                    let allocation = {
+                        let Some(text) = string.view_utf8(data) else {
+                            return Error(InvalidReply)
+                        }
+                        let Ok(cost) = std.json.size(text) else {
+                            return Error(InvalidReply)
+                        }
+                        cost + input_size
+                    }
+                    if let Ok(()) = heap.charge(mut vm.h, allocation) {
+                        let valid = {
+                            let Some(text) = string.view_utf8(data) else {
+                                return Error(InvalidReply)
+                            }
+                            valid_wire_document(text, vm.cell_limits.depth)
+                        }
+                        vm.h.heap_bytes -= allocation
+                        if !valid {
+                            return Error(InvalidReply)
+                        }
+                        match json_parse_bytes(mut vm, data) {
+                            Ok(v) => resolve_promise(mut vm, pid, v),
+                            Error(_) => {
+                                if !engine_stopped(vm) {
+                                    return Error(InvalidReply)
+                                }
+                            },
+                        }
+                    }
+                }
+            }
+        },
+        Text(take text) => {
+            if string.byte_len(text) > vm.cell_limits.wire_bytes {
+                vm.stop = Some(js.limit_error(Wire))
+            } else {
+                match alloc_str_val(mut vm, take text) {
+                    Ok(v) => resolve_promise(mut vm, pid, v),
+                    Error(_) => (),
+                }
+            }
+        },
+        Rejected(take child) => {
+            if child.id != id || child.name != name {
+                return Error(InvalidReply)
+            }
+            if string.byte_len(child.message) > vm.cell_limits.wire_bytes {
+                vm.stop = Some(js.limit_error(Wire))
+            } else {
+                let status = match child.status {
+                    Failed => "failed",
+                    Denied => "denied",
+                    Gone => "gone",
+                    InDoubt => "in_doubt",
+                }
+                if let Ok(rejected) = make_tool_error(mut vm, child, status) {
+                    let oid = val.unbox_handle(rejected)
+                    heap.gc_shade_obj(mut vm.h, oid)
+                    list.push(mut vm.child_error_ids, oid)
+                    map.insert(mut vm.child_errors, oid, (take child, span))
+                    reject_promise(mut vm, pid, rejected)
+                }
+            }
+        },
+    }
+    let _ = map.remove(mut vm.pending_calls, id)
+    vm.h.heap_bytes -= 40 + string.byte_len(name)
+    vm.now_ms = Some(now_ms)
+    Ok(())
+}

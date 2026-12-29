@@ -1,0 +1,733 @@
+// Reading and writing long URL parameters runs on the driver, PARAMS_PIECE bytes to a step.
+type ParamsPhase: key + send = ParamsFind | ParamsKey | ParamsValue
+
+pkg type ParamsWork: send {
+    target: u64,
+    writing: bool,
+    phase: ParamsPhase,
+    // Reading: the text, the place after the pair in hand, and the end of its value.
+    raw: String,
+    next: u64,
+    value_at: u64,
+    value_end: u64,
+    // Writing: the pair in hand.
+    index: u64,
+    // The part in hand, `at` to `end`.
+    at: u64,
+    end: u64,
+    key: String,
+    out: String,
+    reserved: u64
+}
+
+const PARAMS_PIECE: u64 = 256
+
+/// Shorter parameters are read and written in one go.
+const PARAMS_AT_ONCE: u64 = 1024
+
+fn uses_params_work(vm: Vm, bid: u32, recv: u64, args: List[u64]) -> bool {
+    if bid == B_URLP_CTOR {
+        let init = arg_or(args, 0)
+        return iter_object(init)
+            || (
+                val.is_str(init)
+                    && list.len(str_js.raw_bytes(vm.h.strs, val.unbox_str(init))) > PARAMS_AT_ONCE
+            )
+    }
+    if bid != B_URLP_TO_STR || !val.is_kind(recv, val.KIND_OBJ) {
+        return false
+    }
+    let id: u64 = int.widen(val.unbox_handle(recv))
+    vm.h.objs[id].sub_kind == heap.SUB_URL_PARAMS && vm.h.objs[id].aux_charge > PARAMS_AT_ONCE
+}
+
+fn start_params_work(mut vm: Vm, bid: u32, recv: u64, args: List[u64]) -> Result[ParamsWork, u64] {
+    let writing = bid == B_URLP_TO_STR
+    let mut raw = string.new()
+    let mut target = recv
+    if !writing {
+        let sid = val.unbox_str(args[0])
+        admit_string(mut vm, sid)?
+        target = new_params(mut vm)?
+        raw = str_js.to_utf8_string(vm.h.strs, sid)
+    }
+    let reserved = string.byte_len(raw)
+    if let Error(_) = heap.charge(mut vm.h, reserved) {
+        return Error(val.UNDEFINED)
+    }
+    let start: u64 = if string.starts_with(raw, "?") {
+        1
+    } else {
+        0
+    }
+    Ok(ParamsWork(
+        target: target,
+        writing: writing,
+        phase: ParamsFind,
+        raw: take raw,
+        next: start,
+        value_at: 0,
+        value_end: 0,
+        index: 0,
+        at: 0,
+        end: 0,
+        key: string.new(),
+        out: string.new(),
+        reserved: reserved,
+    ))
+}
+
+fn params_step(mut vm: Vm, mut work: ParamsWork) -> Result[CallbackNext, u64] {
+    admit_bulk(mut vm, PARAMS_PIECE / 4)?
+    if work.writing {
+        return params_write(mut vm, mut work)
+    }
+    let raw = string.as_bytes(work.raw)
+    match work.phase {
+        ParamsFind => {
+            let Some((name, value, next)) = std.uri.next_pair(raw, work.next) else {
+                vm.h.heap_bytes -= replace(mut work.reserved, 0)
+                return Ok(Complete(work.target))
+            }
+            work.next = next
+            work.at = name.start
+            work.end = name.end
+            work.value_at = value.start
+            work.value_end = value.end
+            work.phase = ParamsKey
+        },
+        ParamsKey | ParamsValue => {
+            if work.at < work.end {
+                decode_form(raw, mut work.at, work.end, mut work.out)
+                return Ok(Continue)
+            }
+            let part = replace(mut work.out, string.new())
+            if work.phase == ParamsKey {
+                work.key = take part
+                work.at = work.value_at
+                work.end = work.value_end
+                work.phase = ParamsValue
+                return Ok(Continue)
+            }
+            work.phase = ParamsFind
+            let id: u64 = int.widen(val.unbox_handle(work.target))
+            if let Error(
+                take e,
+            ) = heap.push_pair(mut vm.h, id, replace(mut work.key, string.new()), take part) {
+                return Err_range(mut vm, take e)
+            }
+        },
+    }
+    Ok(Continue)
+}
+
+fn params_write(mut vm: Vm, mut work: ParamsWork) -> Result[CallbackNext, u64] {
+    let id: u64 = int.widen(val.unbox_handle(work.target))
+    if work.index == list.len(vm.h.objs[id].aux_pairs) {
+        vm.h.heap_bytes -= replace(mut work.reserved, 0)
+        return Ok(Complete(text_value(mut vm, replace(mut work.out, string.new()))?))
+    }
+    let before = string.byte_len(work.out)
+    let mut left = PARAMS_PIECE
+    while left != 0 && work.index < list.len(vm.h.objs[id].aux_pairs) {
+        let (key, value) = view vm.h.objs[id].aux_pairs[work.index]
+        let part = string.as_bytes(
+            if work.phase == ParamsValue {
+                value
+            } else {
+                key
+            },
+        )
+        if work.at == 0 && work.phase != ParamsValue && work.index != 0 {
+            string.push(mut work.out, "&")
+        }
+        let end = order.min(work.at + left, list.len(part))
+        encode_form(mut work.out, list.slice(part, work.at, end))
+        left -= order.min(left, order.max(end - work.at, 8))
+        work.at = end
+        if end == list.len(part) {
+            work.at = 0
+            if work.phase == ParamsValue {
+                work.phase = ParamsFind
+                work.index += 1
+            } else {
+                string.push(mut work.out, "=")
+                work.phase = ParamsValue
+            }
+        }
+    }
+    let grown = string.byte_len(work.out) - before
+    if let Error(_) = heap.charge(mut vm.h, grown) {
+        return Error(val.UNDEFINED)
+    }
+    work.reserved += grown
+    Ok(Continue)
+}
+
+/// Decodes a piece of form text from `at`, which it moves on: `+` is a space, `%XX` a byte, and
+/// bytes that make no character U+FFFD. A piece ends before a byte that cannot belong to the
+/// character the bytes before it end with.
+fn decode_form(raw: Bytes, mut at: u64, end: u64, mut out: String) {
+    let mut plain: Bytes = list.with_capacity(PARAMS_PIECE + 4)
+    // Bytes in a row that continue a character. One has at most three, so a fourth is an error of
+    // its own.
+    let mut continuing = 0u64
+    while at < end {
+        let mut byte = raw[at]
+        let mut size = 1u64
+        if byte == b'+' {
+            byte = b' '
+        } else if byte == b'%' && at + 2 < end {
+            if let Some(high) = int.ascii_digit(raw[at + 1], 16u32) {
+                if let Some(low) = int.ascii_digit(raw[at + 2], 16u32) {
+                    byte = int.truncate(high * 16 + low)
+                    size = 3
+                }
+            }
+        }
+        continuing = if byte & 0xc0 == 0x80 {
+            continuing + 1
+        } else {
+            0
+        }
+        if list.len(plain) >= PARAMS_PIECE && (continuing == 0 || continuing > 3) {
+            break
+        }
+        list.push(mut plain, byte)
+        at += size
+    }
+    let mut text: Bytes = list.with_capacity(list.len(plain))
+    let mut read = 0u64
+    decode_utf8(mut text, plain, mut read, list.len(plain))
+    string.push(mut out, result.unwrap(string.from_utf8(take text)))
+}
+
+/// Encodes form text: letters, digits and `*-._` stay, a space is `+`, any other byte `%XX`.
+pkg fn encode_form(mut out: String, raw: Bytes) {
+    let digits = b"0123456789ABCDEF"
+    let mut text: Bytes = list.with_capacity(list.len(raw))
+    for b in raw {
+        if b == b' ' {
+            list.push(mut text, b'+')
+        } else if int.is_ascii_alnum(b) || b == b'*' || b == b'-' || b == b'.' || b == b'_' {
+            list.push(mut text, b)
+        } else {
+            list.push(mut text, b'%')
+            list.push(mut text, digits[int.widen(b >> 4)])
+            list.push(mut text, digits[int.widen(b & 15)])
+        }
+    }
+    string.push(mut out, result.unwrap(string.from_utf8(take text)))
+}
+
+/// What gives the items of a list: an array read in place, the items of another builtin
+/// collection, or an iterator.
+pkg type PairSource: send {
+    iter: IterWork,
+    guest: bool,
+    items: List[u64],
+    index: u64,
+    reserved: u64
+}
+
+pkg type PairsPhase: key + send =
+    PairsOpen
+    | PairsMethod
+    | PairsItem
+    | PairsInner
+    | PairsValue
+    | PairsConvert
+    | RecordValue
+    | RecordGot
+    | RecordConvert
+    | PairsCloseInner
+    | PairsCloseOuter
+
+// `new URLSearchParams(object)`: a list of lists of two values, or a record. Every value becomes a
+// string when it is read.
+pkg type PairsWork: send {
+    source: u64,
+    target: u64,
+    destination: u64,
+    phase: PairsPhase,
+    outer: PairSource,
+    inner: PairSource,
+    item: u64,
+    // The keys of a record as they stood at the start.
+    keys: List[u32],
+    // The key of a record in hand, or how many values the item in hand gave.
+    index: u64,
+    key: String,
+    value: String,
+    convert: CoerceWork,
+    threw: bool,
+    reason: u64,
+    reserved: u64
+}
+
+fn no_source(value: u64, destination: u64) -> PairSource {
+    PairSource(
+        iter: iterator_work(GetFactory, value, destination, false),
+        guest: false,
+        items: list.new(),
+        index: 0,
+        reserved: 0,
+    )
+}
+
+fn start_pairs_work(mut vm: Vm, source: u64, destination: u64) -> Result[PairsWork, u64] {
+    Ok(PairsWork(
+        source: source,
+        target: new_params(mut vm)?,
+        destination: destination,
+        phase: PairsOpen,
+        outer: no_source(val.UNDEFINED, destination),
+        inner: no_source(val.UNDEFINED, destination),
+        item: val.UNDEFINED,
+        keys: list.new(),
+        index: 0,
+        key: string.new(),
+        value: string.new(),
+        convert: coerce_start(val.UNDEFINED, true),
+        threw: false,
+        reason: val.UNDEFINED,
+        reserved: 0,
+    ))
+}
+
+fn is_builtin_list(vm: Vm, value: u64) -> bool {
+    val.is_kind(value, val.KIND_ARR)
+        || val.is_kind(value, val.KIND_MAP)
+        || val.is_kind(value, val.KIND_SET)
+        || val.is_kind(value, val.KIND_BYTES)
+        || (
+            val.is_kind(value, val.KIND_OBJ)
+                && vm.h.objs[int.widen(val.unbox_handle(value))].sub_kind == heap.SUB_URL_PARAMS
+        )
+}
+
+fn open_source(mut vm: Vm, value: u64, destination: u64) -> Result[PairSource, u64] {
+    let mut source = no_source(value, destination)
+    source
+        .guest = !is_builtin_list(vm, value)
+        || read_by_iterator(vm, B_URLP_CTOR, value)
+        || array_guest_iterator(mut vm, value, false)?
+    if !source.guest && !val.is_kind(value, val.KIND_ARR) {
+        let items = collect_iterable(mut vm, value)?
+        source.reserved = list.len(items) * bytes[u64]
+        if let Error(_) = heap.charge(mut vm.h, source.reserved) {
+            return Error(val.UNDEFINED)
+        }
+        source.items = take items
+    }
+    Ok(take source)
+}
+
+/// Completes with the next item, or with HOLE after the last.
+fn source_next(
+    mut vm: Vm,
+    mut source: PairSource,
+    reply: Option[u64],
+) -> Result[CallbackNext, u64] {
+    if !source.guest {
+        let at = source.index
+        source.index += 1
+        let from = source.iter.record
+        if val.is_kind(from, val.KIND_ARR) {
+            let size = list.len(vm.h.arrs[int.widen(val.unbox_handle(from))].elems)
+            return Ok(Complete(
+                if at < size {
+                    array_slot(vm, from, at)
+                } else {
+                    val.HOLE
+                },
+            ))
+        }
+        return Ok(Complete(
+            if at < list.len(source.items) {
+                source.items[at]
+            } else {
+                val.HOLE
+            },
+        ))
+    }
+    let opening = match source.iter.phase {
+        SaveNext => true,
+        vm.GetFactory
+            | vm.GetAsyncFactory
+            | vm.ChooseFactory
+            | vm.CallFactory
+            | vm.GetNext
+            | vm.StepNext
+            | vm.StepAsync
+            | vm.Forward
+            | vm.ForwardMethod
+            | vm.ForwardResult
+            | vm.CloseThrow
+            | vm.MissingThrow
+            | vm.ReadDone
+            | vm.CheckDone
+            | vm.ReadValue
+            | vm.ReadReturn
+            | vm.CallReturn
+            | vm.CheckReturn => false
+    }
+    let value = match guest_iter_step(mut vm, mut source.iter, reply)? {
+        Complete(value) => value,
+        Continue => return Ok(Continue),
+        Invoke(a, b, take args) => return Ok(Invoke(a, b, take args)),
+        Construct(a, take args) => return Ok(Construct(a, take args)),
+        Resume(a, b, c) => return Ok(Resume(a, b, c)),
+        Answered => return Ok(Answered),
+        PublishString(take work) => return Ok(PublishString(take work)),
+        SearchArray(take work) => return Ok(SearchArray(take work)),
+        SortCopy(take work) => return Ok(SortCopy(take work)),
+        JoinLike(take work) => return Ok(JoinLike(take work)),
+        FlatLike(take work) => return Ok(FlatLike(take work)),
+    }
+    source.iter.phase = StepNext
+    if opening {
+        source.iter.record = value
+        return Ok(Continue)
+    }
+    if vm.h.objs[int.widen(val.unbox_handle(source.iter.record))].aux_i64 == 1 {
+        return Ok(Complete(val.HOLE))
+    }
+    Ok(Complete(value))
+}
+
+/// Whether an error thrown by a call this work waits for closes an iterator first.
+fn pairs_catches(work: PairsWork) -> bool {
+    match work.phase {
+        PairsCloseInner | PairsCloseOuter => true,
+        PairsInner | PairsValue => work.outer.guest,
+        PairsConvert => work.outer.guest || work.inner.guest,
+        vm.PairsOpen
+            | vm.PairsMethod
+            | vm.PairsItem
+            | vm.RecordValue
+            | vm.RecordGot
+            | vm.RecordConvert => false,
+    }
+}
+
+fn pairs_step(mut vm: Vm, mut work: PairsWork, reply: Option[u64]) -> Result[CallbackNext, u64] {
+    let threw = replace(mut work.threw, false)
+    if work.phase == PairsCloseInner || work.phase == PairsCloseOuter {
+        return pairs_close(mut vm, mut work, reply, threw)
+    }
+    let outcome = if threw {
+        Error(option.unwrap(reply))
+    } else {
+        pairs_run(mut vm, mut work, reply)
+    }
+    if let Error(reason) = outcome {
+        if pairs_catches(work) && !engine_stopped(vm) && !vm.deferred_unit {
+            work.reason = reason
+            work.phase = if work.phase == PairsConvert && work.inner.guest {
+                PairsCloseInner
+            } else {
+                PairsCloseOuter
+            }
+            work.inner.iter.phase = ReadReturn
+            work.outer.iter.phase = ReadReturn
+            return Ok(Continue)
+        }
+    }
+    take outcome
+}
+
+/// Closes the inner iterator and then the outer one. The first error is the one that is thrown.
+fn pairs_close(
+    mut vm: Vm,
+    mut work: PairsWork,
+    reply: Option[u64],
+    threw: bool,
+) -> Result[CallbackNext, u64] {
+    let inner = work.phase == PairsCloseInner
+    if !threw {
+        let step = if inner {
+            guest_iter_step(mut vm, mut work.inner.iter, reply)
+        } else {
+            guest_iter_step(mut vm, mut work.outer.iter, reply)
+        }
+        match take step {
+            Error(e) => if engine_stopped(vm) || vm.deferred_unit {
+                return Error(e)
+            },
+            Ok(Complete(_)) => (),
+            Ok(Continue) => return Ok(Continue),
+            Ok(Invoke(a, b, take args)) => return Ok(Invoke(a, b, take args)),
+            Ok(Construct(a, take args)) => return Ok(Construct(a, take args)),
+            Ok(Resume(a, b, c)) => return Ok(Resume(a, b, c)),
+            Ok(Answered) => return Ok(Answered),
+            Ok(PublishString(take work)) => return Ok(PublishString(take work)),
+            Ok(SearchArray(take work)) => return Ok(SearchArray(take work)),
+            Ok(SortCopy(take work)) => return Ok(SortCopy(take work)),
+            Ok(JoinLike(take work)) => return Ok(JoinLike(take work)),
+            Ok(FlatLike(take work)) => return Ok(FlatLike(take work)),
+        }
+    }
+    if inner && work.outer.guest {
+        work.phase = PairsCloseOuter
+        return Ok(Continue)
+    }
+    Error(work.reason)
+}
+
+fn pairs_run(mut vm: Vm, mut work: PairsWork, reply: Option[u64]) -> Result[CallbackNext, u64] {
+    match work.phase {
+        PairsOpen => {
+            if is_builtin_list(vm, work.source) {
+                work.outer = open_source(mut vm, work.source, work.destination)?
+                work.phase = PairsItem
+                return Ok(Continue)
+            }
+            match read_prop(mut vm, work.source, heap.key_from_sym(heap.SYM_ITERATOR))? {
+                Value(method) => pairs_method(mut vm, mut work, method),
+                Getter(getter) => {
+                    work.phase = PairsMethod
+                    Ok(Invoke(getter, work.source, list.new()))
+                },
+            }
+        },
+        PairsMethod => pairs_method(mut vm, mut work, option.unwrap(reply)),
+        PairsItem => match source_next(mut vm, mut work.outer, reply)? {
+            Complete(value) => {
+                if value == val.HOLE {
+                    return Ok(Complete(work.target))
+                }
+                work.item = value
+                work.phase = PairsInner
+                Ok(Continue)
+            },
+            Continue => Ok(Continue),
+            Invoke(a, b, take args) => Ok(Invoke(a, b, take args)),
+            Construct(a, take args) => Ok(Construct(a, take args)),
+            Resume(a, b, c) => Ok(Resume(a, b, c)),
+            Answered => Ok(Answered),
+            PublishString(take work) => Ok(PublishString(take work)),
+            SearchArray(take work) => Ok(SearchArray(take work)),
+            SortCopy(take work) => Ok(SortCopy(take work)),
+            JoinLike(take work) => Ok(JoinLike(take work)),
+            FlatLike(take work) => Ok(FlatLike(take work)),
+        },
+        PairsInner => {
+            if !iter_object(work.item) {
+                return Err_type(mut vm, "each query pair must be a list of a name and a value")
+            }
+            let inner = open_source(mut vm, work.item, work.destination)?
+            if val.is_kind(work.item, val.KIND_ARR)
+                && !inner.guest
+                && list.len(vm.h.arrs[int.widen(val.unbox_handle(work.item))].elems) != 2 {
+                return Err_type(mut vm, "each query pair must be a list of a name and a value")
+            }
+            work.inner = take inner
+            work.index = 0
+            work.phase = PairsValue
+            Ok(Continue)
+        },
+        PairsValue => match source_next(mut vm, mut work.inner, reply)? {
+            Complete(value) => {
+                if value != val.HOLE {
+                    work.convert = coerce_start(value, true)
+                    work.phase = PairsConvert
+                    return pairs_convert(mut vm, mut work, None)
+                }
+                if work.index != 2 {
+                    return Err_type(mut vm, "each query pair must be a list of a name and a value")
+                }
+                vm.h.heap_bytes -= work.inner.reserved
+                work.inner = no_source(val.UNDEFINED, work.destination)
+                work.phase = PairsItem
+                pairs_push(mut vm, mut work)
+            },
+            Continue => Ok(Continue),
+            Invoke(a, b, take args) => Ok(Invoke(a, b, take args)),
+            Construct(a, take args) => Ok(Construct(a, take args)),
+            Resume(a, b, c) => Ok(Resume(a, b, c)),
+            Answered => Ok(Answered),
+            PublishString(take work) => Ok(PublishString(take work)),
+            SearchArray(take work) => Ok(SearchArray(take work)),
+            SortCopy(take work) => Ok(SortCopy(take work)),
+            JoinLike(take work) => Ok(JoinLike(take work)),
+            FlatLike(take work) => Ok(FlatLike(take work)),
+        },
+        PairsConvert => pairs_convert(mut vm, mut work, reply),
+        RecordValue => {
+            if work.index == list.len(work.keys) {
+                return Ok(Complete(work.target))
+            }
+            let owner = own_props(vm, work.source)
+            let shape = vm.h.objs[int.widen(owner)].shape
+            match heap.shape_lookup(vm.h, shape, work.keys[work.index]) {
+                Some(
+                    prop,
+                ) if prop.enumerable => match found_read(mut vm, work.source, owner, prop)? {
+                    Value(value) => record_value(mut vm, mut work, value),
+                    Getter(getter) => {
+                        work.phase = RecordGot
+                        Ok(Invoke(getter, work.source, list.new()))
+                    },
+                },
+                None | Some(..) => {
+                    work.index += 1
+                    Ok(Continue)
+                },
+            }
+        },
+        RecordGot => record_value(mut vm, mut work, option.unwrap(reply)),
+        RecordConvert => record_convert(mut vm, mut work, reply),
+        PairsCloseInner | PairsCloseOuter => fail("closing is a step of its own"),
+    }
+}
+
+fn pairs_method(mut vm: Vm, mut work: PairsWork, method: u64) -> Result[CallbackNext, u64] {
+    if !nullish(method) {
+        if !is_callable(method) {
+            return Err_type(mut vm, "Symbol.iterator is not a function")
+        }
+        work.outer = no_source(work.source, work.destination)
+        work.outer.guest = true
+        work.outer.iter.phase = CallFactory
+        work.outer.iter.result = method
+        work.phase = PairsItem
+        return Ok(Continue)
+    }
+    let owner = own_props(vm, work.source)
+    if owner == heap.NO_HANDLE {
+        work.phase = RecordValue
+        return Ok(Continue)
+    }
+    let shape: u64 = int.widen(heap.ordered_shape(mut vm.h, owner))
+    let width = list.len(vm.h.shapes[shape].props)
+    admit_bulk(mut vm, width)?
+    if let Error(_) = heap.charge(mut vm.h, width * bytes[u32]) {
+        return Error(val.UNDEFINED)
+    }
+    work.reserved += width * bytes[u32]
+    let mut keys: List[u32] = list.new()
+    let mut symbol = false
+    for prop in vm.h.shapes[shape].props {
+        if prop.enumerable && !heap.private_key(prop.key) {
+            symbol = symbol || heap.key_is_sym(prop.key)
+            list.push(mut keys, prop.key)
+        }
+    }
+    if symbol {
+        return Err_type(mut vm, "Cannot convert a Symbol to a string")
+    }
+    work.keys = take keys
+    work.phase = RecordValue
+    Ok(Continue)
+}
+
+/// The text of a value once it is a primitive.
+fn pair_text(
+    mut vm: Vm,
+    mut work: PairsWork,
+    reply: Option[u64],
+    mut text: String,
+) -> Result[Option[CallbackNext], u64] {
+    match coerce_step(mut vm, mut work.convert, reply)? {
+        Complete(value) => {
+            if val.is_kind(value, val.KIND_SYMBOL) {
+                return Err_type(mut vm, "Cannot convert a Symbol to a string")
+            }
+            text = to_string_native(mut vm, value)?
+            Ok(None)
+        },
+        Continue => Ok(Some(Continue)),
+        Invoke(a, b, take args) => Ok(Some(Invoke(a, b, take args))),
+        Construct(a, take args) => Ok(Some(Construct(a, take args))),
+        Resume(a, b, c) => Ok(Some(Resume(a, b, c))),
+        Answered => Ok(Some(Answered)),
+        PublishString(take work) => Ok(Some(PublishString(take work))),
+        SearchArray(take work) => Ok(Some(SearchArray(take work))),
+        SortCopy(take work) => Ok(Some(SortCopy(take work))),
+        JoinLike(take work) => Ok(Some(JoinLike(take work))),
+        FlatLike(take work) => Ok(Some(FlatLike(take work))),
+    }
+}
+
+fn pairs_convert(mut vm: Vm, mut work: PairsWork, reply: Option[u64]) -> Result[CallbackNext, u64] {
+    let mut text = string.new()
+    if let Some(take pending) = pair_text(mut vm, mut work, reply, mut text)? {
+        return Ok(take pending)
+    }
+    if work.index < 2 {
+        let size = string.byte_len(text)
+        if let Error(_) = heap.charge(mut vm.h, size) {
+            return Error(val.UNDEFINED)
+        }
+        work.reserved += size
+        if work.index == 0 {
+            work.key = take text
+        } else {
+            work.value = take text
+        }
+    }
+    work.index += 1
+    work.phase = PairsValue
+    Ok(Continue)
+}
+
+fn record_value(mut vm: Vm, mut work: PairsWork, value: u64) -> Result[CallbackNext, u64] {
+    work.convert = coerce_start(value, true)
+    work.phase = RecordConvert
+    record_convert(mut vm, mut work, None)
+}
+
+fn record_convert(
+    mut vm: Vm,
+    mut work: PairsWork,
+    reply: Option[u64],
+) -> Result[CallbackNext, u64] {
+    let mut text = string.new()
+    if let Some(take pending) = pair_text(mut vm, mut work, reply, mut text)? {
+        return Ok(take pending)
+    }
+    let key = to_string_native(mut vm, heap.key_value(work.keys[work.index]))?
+    let size = string.byte_len(key) + string.byte_len(text)
+    if let Error(_) = heap.charge(mut vm.h, size) {
+        return Error(val.UNDEFINED)
+    }
+    work.reserved += size
+    work.key = take key
+    work.value = take text
+    work.index += 1
+    work.phase = RecordValue
+    pairs_push(mut vm, mut work)
+}
+
+fn pairs_push(mut vm: Vm, mut work: PairsWork) -> Result[CallbackNext, u64] {
+    let key = replace(mut work.key, string.new())
+    let value = replace(mut work.value, string.new())
+    let size = string.byte_len(key) + string.byte_len(value)
+    work.reserved -= size
+    vm.h.heap_bytes -= size
+    let id: u64 = int.widen(val.unbox_handle(work.target))
+    match heap.push_pair(mut vm.h, id, take key, take value) {
+        Ok(_) => Ok(Continue),
+        Error(take e) => Err_range(mut vm, take e),
+    }
+}
+
+fn source_roots(source: PairSource, mut roots: heap.RootWindow) {
+    heap.root(mut roots, source.iter.receiver)
+    heap.root(mut roots, source.iter.result)
+    heap.root(mut roots, source.iter.record)
+    heap.root_list(mut roots, source.items)
+}
+
+fn pairs_roots(work: PairsWork, mut roots: heap.RootWindow) {
+    heap.root(mut roots, work.source)
+    heap.root(mut roots, work.target)
+    heap.root(mut roots, work.item)
+    heap.root(mut roots, work.reason)
+    heap.root(mut roots, work.convert.value)
+    heap.root(mut roots, work.convert.method)
+    source_roots(work.outer, mut roots)
+    source_roots(work.inner, mut roots)
+    heap.root_keys(mut roots, work.keys)
+}

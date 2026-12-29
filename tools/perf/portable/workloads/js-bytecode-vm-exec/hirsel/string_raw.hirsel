@@ -1,0 +1,242 @@
+// String.raw (ECMA-262 §22.1.2.4) runs on the continuation driver because reading
+// `template.raw`, `raw.length`, `raw[i]`, and converting segments/substitutions can
+// all invoke guest getters and ToPrimitive/toString hooks.
+pkg type StringRawPhase: send =
+    RawGetRaw
+    | RawGotRaw
+    | RawGetLen
+    | RawConvertLen
+    | RawGetSeg
+    | RawConvertSeg
+    | RawConvertSub
+    | RawCopy(bool)
+
+pkg type StringRawWork: send {
+    template: u64,
+    raw: u64,
+    subs: List[u64],
+    literal_segments: u64,
+    next_index: u64,
+    phase: StringRawPhase,
+    convert: CoerceWork,
+    piece: u64,
+    copied: u64,
+    out: Bytes,
+    reserved: u64
+}
+
+fn start_string_raw(mut vm: Vm, args: List[u64]) -> Result[StringRawWork, u64] {
+    let template = arg_or(args, 0)
+    if nullish(template) {
+        return Err_type(mut vm, string.from("Cannot convert undefined or null to object"))
+    }
+    let cooked = if iter_object(template) {
+        template
+    } else {
+        box_primitive(mut vm, template)?
+    }
+    let subs: List[u64] = if list.len(args) > 1 {
+        clone(list.slice(args, 1, list.len(args)))
+    } else {
+        list.new()
+    }
+    Ok(StringRawWork(
+        template: cooked,
+        raw: val.UNDEFINED,
+        subs: take subs,
+        literal_segments: 0,
+        next_index: 0,
+        phase: RawGetRaw,
+        convert: coerce_start(val.UNDEFINED, false),
+        piece: val.UNDEFINED,
+        copied: 0,
+        out: list.new(),
+        reserved: 0,
+    ))
+}
+
+/// Appends the rest of `work.piece`; false when the slice ends first.
+fn raw_copy(mut vm: Vm, mut work: StringRawWork) -> Result[bool, u64] {
+    let sid = val.unbox_str(work.piece)
+    let size = list.len(str_js.raw_bytes(vm.h.strs, sid))
+    let mut left = steps_left(vm)
+    loop {
+        let end = order.min(work.copied + TEXT_STEP, size)
+        if let Error(_) = heap.charge(mut vm.h, end - work.copied) {
+            return Error(val.UNDEFINED)
+        }
+        work.reserved += end - work.copied
+        list.append(mut work.out, list.slice(str_js.raw_bytes(vm.h.strs, sid), work.copied, end))
+        work.copied = end
+        if end == size {
+            return Ok(true)
+        }
+        if left == 0 {
+            return Ok(false)
+        }
+        left -= 1
+        take_work(mut vm, 1)?
+    }
+}
+
+fn string_raw_step(
+    mut vm: Vm,
+    mut work: StringRawWork,
+    reply: Option[u64],
+) -> Result[CallbackNext, u64] {
+    match work.phase {
+        RawGetRaw => {
+            let key = heap.key_from_str(intern_or_throw(mut vm, string.from("raw"))?)
+            match read_prop(mut vm, work.template, key)? {
+                Getter(g) => {
+                    work.phase = RawGotRaw
+                    return Ok(Invoke(g, work.template, list.new()))
+                },
+                Value(v) => {
+                    if nullish(v) {
+                        return Err_type(
+                            mut vm,
+                            string.from("Cannot convert undefined or null to object"),
+                        )
+                    }
+                    work.raw = if iter_object(v) {
+                        v
+                    } else {
+                        box_primitive(mut vm, v)?
+                    }
+                    work.phase = RawGetLen
+                },
+            }
+        },
+        RawGotRaw => {
+            let v = option.unwrap(reply)
+            if nullish(v) {
+                return Err_type(mut vm, string.from("Cannot convert undefined or null to object"))
+            }
+            work.raw = if iter_object(v) {
+                v
+            } else {
+                box_primitive(mut vm, v)?
+            }
+            work.phase = RawGetLen
+        },
+        RawGetLen => {
+            match read_prop(mut vm, work.raw, vm.key_length)? {
+                Getter(g) => {
+                    work.convert = coerce_start(val.HOLE, false)
+                    work.phase = RawConvertLen
+                    return Ok(Invoke(g, work.raw, list.new()))
+                },
+                Value(v) => {
+                    work.convert = coerce_start(v, false)
+                    work.phase = RawConvertLen
+                },
+            }
+        },
+        RawConvertLen => {
+            let mut answer = reply
+            if work.convert.value == val.HOLE {
+                work.convert = coerce_start(option.unwrap(reply), false)
+                answer = None
+            }
+            let primitive = match coerce_step(mut vm, mut work.convert, answer)? {
+                Complete(v) => v,
+                Continue => return Ok(Continue),
+                Invoke(a, b, take args) => return Ok(Invoke(a, b, take args)),
+                Construct(a, take args) => return Ok(Construct(a, take args)),
+                Resume(a, b, c) => return Ok(Resume(a, b, c)),
+                Answered => return Ok(Answered),
+                PublishString(take work) => return Ok(PublishString(take work)),
+                SearchArray(take work) => return Ok(SearchArray(take work)),
+                SortCopy(take work) => return Ok(SortCopy(take work)),
+                JoinLike(take work) => return Ok(JoinLike(take work)),
+                FlatLike(take work) => return Ok(FlatLike(take work)),
+            }
+            let len = to_length(mut vm, primitive)?
+            if len == 0 {
+                return Ok(Complete(val.box_str(0u32)))
+            }
+            work.literal_segments = len
+            work.next_index = 0
+            work.phase = RawGetSeg
+        },
+        RawGetSeg => {
+            let key_str = intern_or_throw(mut vm, "\(work.next_index)")?
+            match read_prop(mut vm, work.raw, heap.key_from_str(key_str))? {
+                Getter(g) => {
+                    work.convert = coerce_start(val.HOLE, true)
+                    work.phase = RawConvertSeg
+                    return Ok(Invoke(g, work.raw, list.new()))
+                },
+                Value(v) => {
+                    work.convert = coerce_start(v, true)
+                    work.phase = RawConvertSeg
+                },
+            }
+        },
+        RawConvertSeg => {
+            let mut answer = reply
+            if work.convert.value == val.HOLE {
+                work.convert = coerce_start(option.unwrap(reply), true)
+                answer = None
+            }
+            let primitive = match coerce_step(mut vm, mut work.convert, answer)? {
+                Complete(v) => v,
+                Continue => return Ok(Continue),
+                Invoke(a, b, take args) => return Ok(Invoke(a, b, take args)),
+                Construct(a, take args) => return Ok(Construct(a, take args)),
+                Resume(a, b, c) => return Ok(Resume(a, b, c)),
+                Answered => return Ok(Answered),
+                PublishString(take work) => return Ok(PublishString(take work)),
+                SearchArray(take work) => return Ok(SearchArray(take work)),
+                SortCopy(take work) => return Ok(SortCopy(take work)),
+                JoinLike(take work) => return Ok(JoinLike(take work)),
+                FlatLike(take work) => return Ok(FlatLike(take work)),
+            }
+            if val.is_kind(primitive, val.KIND_SYMBOL) {
+                return Err_type(mut vm, string.from("Cannot convert a Symbol to a string"))
+            }
+            work.piece = to_str_val(mut vm, primitive)?
+            work.copied = 0
+            work.phase = RawCopy(false)
+        },
+        RawConvertSub => {
+            let primitive = match coerce_step(mut vm, mut work.convert, reply)? {
+                Complete(v) => v,
+                Continue => return Ok(Continue),
+                Invoke(a, b, take args) => return Ok(Invoke(a, b, take args)),
+                Construct(a, take args) => return Ok(Construct(a, take args)),
+                Resume(a, b, c) => return Ok(Resume(a, b, c)),
+                Answered => return Ok(Answered),
+                PublishString(take work) => return Ok(PublishString(take work)),
+                SearchArray(take work) => return Ok(SearchArray(take work)),
+                SortCopy(take work) => return Ok(SortCopy(take work)),
+                JoinLike(take work) => return Ok(JoinLike(take work)),
+                FlatLike(take work) => return Ok(FlatLike(take work)),
+            }
+            if val.is_kind(primitive, val.KIND_SYMBOL) {
+                return Err_type(mut vm, string.from("Cannot convert a Symbol to a string"))
+            }
+            work.piece = to_str_val(mut vm, primitive)?
+            work.copied = 0
+            work.phase = RawCopy(true)
+        },
+        RawCopy(is_sub) => {
+            if !raw_copy(mut vm, mut work)? {
+                return Ok(Continue)
+            }
+            if !is_sub && work.next_index + 1 >= work.literal_segments {
+                let out = replace(mut work.out, list.new())
+                return Ok(finish_native_string(take out, mut work.reserved))
+            }
+            if !is_sub && work.next_index < list.len(work.subs) {
+                work.convert = coerce_start(work.subs[work.next_index], true)
+                work.phase = RawConvertSub
+            } else {
+                work.next_index += 1
+                work.phase = RawGetSeg
+            }
+        },
+    }
+    Ok(Continue)
+}

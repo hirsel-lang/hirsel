@@ -1,0 +1,4327 @@
+//! Register bytecode compiler translating parsed JS/TS ASTs to bytecode programs.
+
+// Register bytecode compiler (ast.Ast -> bc.CompiledProgram).
+//
+// Features:
+// - Top-level implicit async script supporting both explicit `return` and final expression result
+// - Function & `var` hoisting; `let`/`const` block scoping + TDZ checks
+// - Upvalue capture with per-iteration `OP_CLOSE_UPVALS` for `for (let ...)` loops
+// - Full destructuring (array, object, rest, defaults), spread, optional chaining `?.`
+// - Classes (`extends`, `super`, `#private` fields/methods, `static`, `get`/`set`, TS param props)
+// - `try`/`catch`/`finally`, `switch`, labeled `break`/`continue`, `for..of`, `for await..of`, `for..in`
+type Local: send {
+    name: String,
+    reg: u32,
+    depth: u32,
+    is_const: bool,
+    is_captured: bool,
+    // A hoisted `let`, `const` or class binding whose declaration has not been compiled yet.
+    tdz: bool
+}
+
+// An unlabelled `break` skips a labelled block, and only a loop takes `continue`.
+type JumpTarget: key + send = LoopTarget | SwitchTarget | BlockTarget
+
+type LoopCtx: send {
+    labels: List[String],
+    iterator: Option[(u32, u32)],
+    scope_depth: u32,
+    continue_pc: Option[u32], // None for switch
+    break_patches: List[u32],
+    continue_patches: List[u32],
+    target: JumpTarget
+}
+
+type Transfer: send = ReturnValue | BreakTo(u64) | ContinueTo(u64)
+
+type FinallyCtx: send {
+    loop_depth: u64,
+    action: u32,
+    value: u32,
+    exits: List[(u32, Transfer)]
+}
+
+type FnCompiler: send {
+    name: String,
+    param_count: u32,
+    arity: u32,
+    is_async: bool,
+    is_generator: bool,
+    is_arrow: bool,
+    text: val.Span,
+    arguments_pc: Option[u32],
+    code: List[u32],
+    spans: List[val.Span],
+    consts: List[bc.Const],
+    upvals: List[bc.UpvalDesc],
+    upval_names: List[String],
+    upval_tdz: List[bool],
+    handlers: List[bc.TryHandler],
+    ics: List[bc.IcDesc],
+    locals: List[Local],
+    scope_depth: u32,
+    next_reg: u32,
+    max_regs: u32,
+    loops: List[LoopCtx],
+    binding_iters: List[(u32, u32)],
+    finalizers: List[FinallyCtx],
+    field_initializer: bool,
+    derived_constructor: bool,
+    private_template: Option[u32],
+    derived_fields: List[(ast.PropKey, Option[u32])]
+}
+
+scoped type Compiler {
+    meter: val.CompileMeter,
+    tree: ast.Ast,
+    protos: List[bc.FnProto],
+    stack: List[FnCompiler],
+    next_class_id: u32,
+    private_scopes: List[(u32, u32)],
+    chain_exits: List[u32], // unpatched `?.` jumps of the open optional chains
+    has_arguments_reference: bool
+}
+
+fn new_fn_comp(
+    take name: String,
+    is_async: bool,
+    is_gen: bool,
+    is_arrow: bool,
+    field_initializer: bool,
+    derived_constructor: bool,
+    text: val.Span,
+) -> FnCompiler {
+    FnCompiler(
+        name: take name,
+        param_count: 0u32,
+        arity: 0u32,
+        is_async: is_async,
+        is_generator: is_gen,
+        is_arrow: is_arrow,
+        text,
+        arguments_pc: None,
+        code: list.new(),
+        spans: list.new(),
+        consts: list.new(),
+        upvals: list.new(),
+        upval_names: list.new(),
+        upval_tdz: list.new(),
+        handlers: list.new(),
+        ics: list.new(),
+        locals: list.new(),
+        scope_depth: 0u32,
+        next_reg: 0u32,
+        max_regs: 0u32,
+        loops: list.new(),
+        binding_iters: list.new(),
+        finalizers: list.new(),
+        field_initializer,
+        derived_constructor,
+        private_template: None,
+        derived_fields: list.new(),
+    )
+}
+
+fn cur_idx(c: Compiler) -> u64 {
+    list.len(c.stack) - 1u64
+}
+
+fn comp_err(c: Compiler, sp: val.Span, take msg: String) -> val.Diagnostic {
+    let (line, col) = lex.line_col(c.tree.source, sp.start)
+    val.Diagnostic(
+        kind: string.from("SyntaxError"),
+        message: take msg,
+        span: sp,
+        line: line,
+        col: col,
+    )
+}
+
+fn alloc_reg(mut c: Compiler, sp: val.Span) -> Result[u32, val.Diagnostic] {
+    let idx = cur_idx(c)
+    let r = c.stack[idx].next_reg
+    if r >= 250u32 {
+        return Error(comp_err(
+            c,
+            sp,
+            string.from("function register limit exceeded (too many locals/expressions)"),
+        ))
+    }
+    c.stack[idx].next_reg = r + 1u32
+    if c.stack[idx].next_reg > c.stack[idx].max_regs {
+        c.stack[idx].max_regs = c.stack[idx].next_reg
+    }
+    Ok(r)
+}
+
+fn alloc_regs(mut c: Compiler, count: u32, sp: val.Span) -> Result[u32, val.Diagnostic] {
+    let idx = cur_idx(c)
+    let base = c.stack[idx].next_reg
+    if base + count >= 250u32 {
+        return Error(comp_err(c, sp, string.from("function register limit exceeded")))
+    }
+    c.stack[idx].next_reg = base + count
+    if c.stack[idx].next_reg > c.stack[idx].max_regs {
+        c.stack[idx].max_regs = c.stack[idx].next_reg
+    }
+    Ok(base)
+}
+
+fn free_to(mut c: Compiler, reg: u32) {
+    let idx = cur_idx(c)
+    if reg < c.stack[idx].next_reg {
+        c.stack[idx].next_reg = reg
+    }
+}
+
+fn cur_pc(c: Compiler) -> u32 {
+    int.narrow(list.len(c.stack[cur_idx(c)].code))
+}
+
+fn emit(mut c: Compiler, ins: u32, sp: val.Span) -> u32 {
+    val.compile_charge(mut c.meter, 1, bytes[u32] + bytes[val.Span])
+    let idx = cur_idx(c)
+    let pc: u32 = int.narrow(list.len(c.stack[idx].code))
+    list.push(mut c.stack[idx].code, ins)
+    list.push(mut c.stack[idx].spans, sp)
+    pc
+}
+
+fn emit_jmp(mut c: Compiler, op: u32, reg: u32, sp: val.Span) -> u32 {
+    emit(mut c, bc.enc_asbx(op, reg, 0i32), sp)
+}
+
+fn patch_jmp_to(mut c: Compiler, jmp_pc: u32, target_pc: u32) {
+    let idx = cur_idx(c)
+    let ins = c.stack[idx].code[int.widen(jmp_pc)]
+    let op = bc.dec_op(ins)
+    let a: u32 = int.narrow(bc.dec_a(ins))
+    let t_i: i32 = int.truncate(target_pc)
+    let j_i: i32 = int.truncate(jmp_pc)
+    let diff: i32 = t_i - j_i - 1i32
+    c.stack[idx].code[int.widen(jmp_pc)] = bc.enc_asbx(op, a, diff)
+}
+
+fn patch_jmp(mut c: Compiler, jmp_pc: u32) {
+    let target = cur_pc(c)
+    patch_jmp_to(mut c, jmp_pc, target)
+}
+
+fn add_const(mut c: Compiler, take k: bc.Const) -> u32 {
+    let extra = match k {
+        CStr(data) => list.len(data),
+        CBigInt(spelling) => string.byte_len(spelling),
+        CRegex(pattern, flags) => string.byte_len(pattern) + string.byte_len(flags),
+        bc.CF64(..) | bc.CI32(..) | bc.CPattern(..) => 0u64,
+    }
+    val.compile_charge(mut c.meter, 1, bytes[bc.Const] + extra)
+    let idx = cur_idx(c)
+    let cid: u32 = int.narrow(list.len(c.stack[idx].consts))
+    list.push(mut c.stack[idx].consts, take k)
+    cid
+}
+
+fn add_str_const(mut c: Compiler, take bs: Bytes) -> u32 {
+    let idx = cur_idx(c)
+    let n = list.len(c.stack[idx].consts)
+    let mut i: u64 = 0u64
+    while i < n {
+        val.compile_charge(mut c.meter, 1, 0)
+        match c.stack[idx].consts[i] {
+            CStr(old) if old == bs => return int.narrow(i),
+            bc.CF64(..)
+                | bc.CI32(..)
+                | bc.CStr(..)
+                | bc.CBigInt(..)
+                | bc.CRegex(..)
+                | bc.CPattern(..) => (),
+        }
+        i += 1u64
+    }
+    add_const(mut c, CStr(take bs))
+}
+
+fn add_str_const_s(mut c: Compiler, s: String) -> u32 {
+    add_str_const(mut c, string.into_bytes(clone(s)))
+}
+
+fn add_ic(mut c: Compiler, take prop_bytes: Bytes) -> Option[u32] {
+    let idx = cur_idx(c)
+    let n = list.len(c.stack[idx].ics)
+    if n >= 255u64 {
+        return None
+    }
+    list.push(mut c.stack[idx].ics, bc.IcDesc(prop_name: take prop_bytes))
+    Some(int.narrow(n))
+}
+
+fn private_environment(
+    mut c: Compiler,
+    name: String,
+    sp: val.Span,
+) -> Result[String, val.Diagnostic] {
+    // Private names are lexical, allow forward references and shadow
+    // outer names for the entire class body, including nested functions.
+    let mut i = list.len(c.private_scopes)
+    while i > 0 {
+        i -= 1
+        let (index, id) = c.private_scopes[i]
+        for member in c.tree.classes[int.widen(index)].members {
+            val.compile_charge(mut c.meter, 1, 0)
+            let found = match member {
+                CField(_, KPriv(n), _) => n == name,
+                CMethod(_, _, KPriv(n), _) => n == name,
+                ast.CMethod(
+                    _,
+                    _,
+                    ast.KIdent(..)
+                        | ast.KPriv(..)
+                        | ast.KStr(..)
+                        | ast.KNum(..)
+                        | ast.KComputed(..),
+                    _,
+                )
+                    | ast.CField(
+                        _,
+                        ast.KIdent(..)
+                            | ast.KPriv(..)
+                            | ast.KStr(..)
+                            | ast.KNum(..)
+                            | ast.KComputed(..),
+                        _,
+                    ) => false,
+            }
+            if found {
+                return Ok("\u{0}brands\(id)")
+            }
+        }
+    }
+    Error(comp_err(c, sp, string.from("undeclared private name")))
+}
+
+fn local_in_scope(fc: FnCompiler, name: String) -> Option[u32] {
+    let mut i = list.len(fc.locals)
+    while i > 0u64 {
+        i -= 1u64
+        if fc.locals[i].depth < fc.scope_depth {
+            break
+        }
+        if fc.locals[i].name == name {
+            return Some(fc.locals[i].reg)
+        }
+    }
+    None
+}
+
+fn declare_local(
+    mut c: Compiler,
+    take name: String,
+    is_const: bool,
+    sp: val.Span,
+) -> Result[u32, val.Diagnostic] {
+    let idx = cur_idx(c)
+    if let Some(reg) = local_in_scope(c.stack[idx], name) {
+        return Ok(reg)
+    }
+    let reg = alloc_reg(mut c, sp)?
+    let depth = c.stack[idx].scope_depth
+    list.push(
+        mut c.stack[idx].locals,
+        Local(
+            name: take name,
+            reg: reg,
+            depth: depth,
+            is_const: is_const,
+            is_captured: false,
+            tdz: false,
+        ),
+    )
+    Ok(reg)
+}
+
+fn predeclare_lexical(
+    mut c: Compiler,
+    name: String,
+    is_const: bool,
+    sp: val.Span,
+) -> Result[(), val.Diagnostic] {
+    let idx = cur_idx(c)
+    if local_in_scope(c.stack[idx], name) != None {
+        let mut message = string.from("Duplicate lexical binding: ")
+        string.push(mut message, name)
+        return Error(comp_err(c, sp, take message))
+    }
+    let reg = declare_local(mut c, clone(name), is_const, sp)?
+    let last = list.len(c.stack[idx].locals) - 1u64
+    c.stack[idx].locals[last].tdz = true
+    let _ = emit(mut c, bc.enc_abx(bc.OP_LOAD_SPEC, reg, bc.SPEC_HOLE), sp)
+    Ok(())
+}
+
+// Clears the temporal dead zone once a hoisted lexical declaration has been initialised.
+fn settle_local(mut c: Compiler, reg: u32) {
+    let idx = cur_idx(c)
+    let mut i = list.len(c.stack[idx].locals)
+    while i > 0u64 {
+        i -= 1u64
+        if c.stack[idx].locals[i].reg == reg {
+            c.stack[idx].locals[i].tdz = false
+            return
+        }
+    }
+}
+
+fn begin_scope(mut c: Compiler) {
+    let idx = cur_idx(c)
+    c.stack[idx].scope_depth += 1u32
+}
+
+fn end_scope(mut c: Compiler, sp: val.Span) {
+    let idx = cur_idx(c)
+    let depth = c.stack[idx].scope_depth
+    if depth == 0u32 {
+        return
+    }
+    let mut lowest_captured: Option[u32] = None
+    let mut pop_to = c.stack[idx].next_reg
+    while list.len(c.stack[idx].locals) > 0u64 {
+        let last = list.len(c.stack[idx].locals) - 1u64
+        if c.stack[idx].locals[last].depth < depth {
+            break
+        }
+        let loc = option.unwrap(list.pop(mut c.stack[idx].locals))
+        if loc.is_captured {
+            lowest_captured = match lowest_captured {
+                Some(prev) => Some(order.min(prev, loc.reg)),
+                None => Some(loc.reg),
+            }
+        }
+        if loc.reg < pop_to {
+            pop_to = loc.reg
+        }
+    }
+    if let Some(low) = lowest_captured {
+        let _ = emit(mut c, bc.enc_abc(bc.OP_CLOSE_UPVALS, low, 0u32, 0u32), sp)
+    }
+    c.stack[idx].scope_depth = depth - 1u32
+    free_to(mut c, pop_to)
+}
+
+type Binding = BLocal(u32, bool, bool) | BUpval(u32, bool, bool) | BGlobal(String)
+
+fn resolve_local_in(fc: FnCompiler, name: String) -> Option[(u64, u32, bool, bool)] {
+    let mut i = list.len(fc.locals)
+    while i > 0u64 {
+        i -= 1u64
+        if fc.locals[i].name == name {
+            return Some((i, fc.locals[i].reg, fc.locals[i].is_const, fc.locals[i].tdz))
+        }
+    }
+    None
+}
+
+fn add_upval_in(
+    mut c: Compiler,
+    fn_idx: u64,
+    is_local: bool,
+    index: u32,
+    name: String,
+    tdz: bool,
+) -> (u32, bool) {
+    let n = list.len(c.stack[fn_idx].upvals)
+    let mut i: u64 = 0u64
+    while i < n {
+        let uv = c.stack[fn_idx].upvals[i]
+        if uv.is_local == is_local && uv.index == index {
+            if tdz {
+                c.stack[fn_idx].upval_tdz[i] = true
+            }
+            return (int.narrow(i), c.stack[fn_idx].upval_tdz[i])
+        }
+        i += 1u64
+    }
+    list.push(mut c.stack[fn_idx].upvals, bc.UpvalDesc(is_local: is_local, index: index))
+    list.push(mut c.stack[fn_idx].upval_names, clone(name))
+    list.push(mut c.stack[fn_idx].upval_tdz, tdz)
+    (int.narrow(n), tdz)
+}
+
+// A non-arrow function owns its arguments binding. Emit its initialization
+// only if a read, write, or capture resolves to that binding.
+fn prepare_arguments(mut c: Compiler, sp: val.Span) -> Result[(), val.Diagnostic] {
+    let idx = cur_idx(c)
+    if c.has_arguments_reference && !c.stack[idx].is_arrow {
+        let reg = declare_local(mut c, string.from("arguments"), false, sp)?
+        let pc = emit(mut c, bc.enc_abc(bc.OP_NOP, reg, 0u32, 0u32), sp)
+        c.stack[idx].arguments_pc = Some(pc)
+    }
+    Ok(())
+}
+
+fn use_arguments(mut c: Compiler, idx: u64, name: String, reg: u32) {
+    if name == "arguments" {
+        if let Some(pc) = c.stack[idx].arguments_pc {
+            let at: u64 = int.widen(pc)
+            if bc.dec_a(c.stack[idx].code[at]) == (int.widen(reg) : u64) {
+                c.stack[idx].code[at] = bc.enc_abc(bc.OP_LOAD_ARGUMENTS, reg, 0u32, 0u32)
+            }
+        }
+    }
+}
+
+fn resolve_upval_in(mut c: Compiler, fn_idx: u64, name: String) -> Option[(u32, bool, bool)] {
+    if fn_idx == 0u64 {
+        return None
+    }
+    let parent = fn_idx - 1u64
+    if let Some((lidx, reg, is_const, tdz)) = resolve_local_in(c.stack[parent], name) {
+        c.stack[parent].locals[lidx].is_captured = true
+        use_arguments(mut c, parent, name, reg)
+        let (uv, check) = add_upval_in(mut c, fn_idx, true, reg, name, tdz)
+        return Some((uv, is_const, check))
+    }
+    if let Some((p_uv, is_const, tdz)) = resolve_upval_in(mut c, parent, name) {
+        let (uv, check) = add_upval_in(mut c, fn_idx, false, p_uv, name, tdz)
+        return Some((uv, is_const, check))
+    }
+    None
+}
+
+fn resolve_binding(mut c: Compiler, name: String) -> Binding {
+    let idx = cur_idx(c)
+    if let Some((_, reg, is_const, tdz)) = resolve_local_in(c.stack[idx], name) {
+        use_arguments(mut c, idx, name, reg)
+        return BLocal(reg, is_const, tdz)
+    }
+    if let Some((uv, is_const, tdz)) = resolve_upval_in(mut c, idx, name) {
+        return BUpval(uv, is_const, tdz)
+    }
+    BGlobal(clone(name))
+}
+
+fn collect_pat_names(tree: ast.Ast, pid: u32, mut out: List[String]) {
+    match tree.pats[int.widen(pid)].kind {
+        PIdent(s) => list.push(mut out, clone(s)),
+        PArray(elems) => for el in elems {
+            match el {
+                PatItem(p, _) => collect_pat_names(tree, p, mut out),
+                PatElemRest(p) => collect_pat_names(tree, p, mut out),
+                PatHole => (),
+            }
+        },
+        PObject(props) => for pr in props {
+            match pr {
+                PatKey(_, p, _) => collect_pat_names(tree, p, mut out),
+                PatRest(p) => collect_pat_names(tree, p, mut out),
+            }
+        },
+        PExpr(_) => (),
+    }
+}
+
+fn collect_hoisted_vars(tree: ast.Ast, stmts: List[u32], mut vars: List[String]) {
+    for sid in stmts {
+        match tree.stmts[int.widen(sid)].kind {
+            SVar(VVar, items) => for it in items {
+                collect_pat_names(tree, it.pat, mut vars)
+            },
+            SBlock(inner) => collect_hoisted_vars(tree, inner, mut vars),
+            SIf(_, cons, alt) => {
+                let mut a: List[u32] = list.new();
+                list.push(mut a, cons)
+                collect_hoisted_vars(tree, a, mut vars)
+                if let Some(al) = alt {
+                    let mut b: List[u32] = list.new();
+                    list.push(mut b, al)
+                    collect_hoisted_vars(tree, b, mut vars)
+                }
+            },
+            SWhile(_, body) => {
+                let mut a: List[u32] = list.new();
+                list.push(mut a, body)
+                collect_hoisted_vars(tree, a, mut vars)
+            },
+            SDoWhile(body, _) => {
+                let mut a: List[u32] = list.new();
+                list.push(mut a, body)
+                collect_hoisted_vars(tree, a, mut vars)
+            },
+            SLabeled(_, body) => {
+                let mut a: List[u32] = list.new();
+                list.push(mut a, body)
+                collect_hoisted_vars(tree, a, mut vars)
+            },
+            SFor(init, _, _, body) => {
+                if let FVar(VVar, items) = init {
+                    for it in items {
+                        collect_pat_names(tree, it.pat, mut vars)
+                    }
+                }
+                let mut a: List[u32] = list.new();
+                list.push(mut a, body)
+                collect_hoisted_vars(tree, a, mut vars)
+            },
+            SForOf(_, opt_vk, pat, _, body) => {
+                if let Some(VVar) = opt_vk {
+                    collect_pat_names(tree, pat, mut vars)
+                }
+                let mut a: List[u32] = list.new();
+                list.push(mut a, body)
+                collect_hoisted_vars(tree, a, mut vars)
+            },
+            SForIn(opt_vk, pat, _, body) => {
+                if let Some(VVar) = opt_vk {
+                    collect_pat_names(tree, pat, mut vars)
+                }
+                let mut a: List[u32] = list.new();
+                list.push(mut a, body)
+                collect_hoisted_vars(tree, a, mut vars)
+            },
+            SSwitch(_, cases) => for cs in cases {
+                collect_hoisted_vars(tree, cs.body, mut vars)
+            },
+            STry(tb, cc, fc) => {
+                collect_hoisted_vars(tree, tb, mut vars)
+                if let Some((_, cb)) = cc {
+                    collect_hoisted_vars(tree, cb, mut vars)
+                }
+                if let Some(fb) = fc {
+                    collect_hoisted_vars(tree, fb, mut vars)
+                }
+            },
+            ast.SEmpty
+                | ast.SExpr(..)
+                | ast.SBlock(..)
+                | ast.SVar(ast.VLet | ast.VConst | ast.VVar, _)
+                | ast.SFn(..)
+                | ast.SClass(..)
+                | ast.SIf(..)
+                | ast.SWhile(..)
+                | ast.SDoWhile(..)
+                | ast.SFor(..)
+                | ast.SForOf(..)
+                | ast.SForIn(..)
+                | ast.SSwitch(..)
+                | ast.SBreak(..)
+                | ast.SContinue(..)
+                | ast.SReturn(..)
+                | ast.SThrow(..)
+                | ast.STry(..)
+                | ast.SLabeled(..) => (),
+        }
+    }
+}
+
+// A var crosses intervening blocks, but may not cross a lexical binding
+// of the same name. Check all branches, including unreachable ones.
+fn check_var_names(mut c: Compiler, stmts: List[u32], sp: val.Span) -> Result[(), val.Diagnostic] {
+    let mut vars: List[String] = list.new()
+    collect_hoisted_vars(c.tree, stmts, mut vars)
+    for name in vars {
+        val.compile_charge(mut c.meter, 1, 0)
+        if local_in_scope(c.stack[cur_idx(c)], name) != None {
+            return Error(comp_err(c, sp, string.from("var conflicts with lexical declaration")))
+        }
+    }
+    Ok(())
+}
+
+fn prepare_block_lexicals(
+    mut c: Compiler,
+    stmts: List[u32],
+    block: bool,
+) -> Result[(), val.Diagnostic] {
+    for sid in stmts {
+        let node: ast.StmtNode = clone(c.tree.stmts[int.widen(sid)])
+        let ast.StmtNode(kind: take kind, span: sp) = take node
+        match take kind {
+            SFn(fidx) if block => {
+                if let Some(take name) = clone(c.tree.fns[int.widen(fidx)].name) {
+                    predeclare_lexical(mut c, name, false, sp)?
+                }
+            },
+            SVar(vk, items) => {
+                if vk == VVar {
+                    continue
+                }
+                let mut names: List[String] = list.new()
+                for it in items {
+                    collect_pat_names(c.tree, it.pat, mut names)
+                }
+                for name in names {
+                    predeclare_lexical(mut c, name, vk == VConst, sp)?
+                }
+            },
+            SClass(cidx) => {
+                let class_name: Option[String] = clone(c.tree.classes[int.widen(cidx)].name)
+                if let Some(take name) = take class_name {
+                    predeclare_lexical(mut c, name, false, sp)?
+                }
+            },
+            ast.SEmpty
+                | ast.SExpr(..)
+                | ast.SBlock(..)
+                | ast.SFn(..)
+                | ast.SIf(..)
+                | ast.SWhile(..)
+                | ast.SDoWhile(..)
+                | ast.SFor(..)
+                | ast.SForOf(..)
+                | ast.SForIn(..)
+                | ast.SSwitch(..)
+                | ast.SBreak(..)
+                | ast.SContinue(..)
+                | ast.SReturn(..)
+                | ast.SThrow(..)
+                | ast.STry(..)
+                | ast.SLabeled(..) => (),
+        }
+    }
+    Ok(())
+}
+
+/// Gives a body `var` or function a binding of its own where it repeats a parameter that a closure
+/// in the parameter list captured (ECMA-262 10.2.11, step 28). Otherwise the two can share one.
+fn separate_vars(mut c: Compiler, stmts: List[u32], sp: val.Span) -> Result[(), val.Diagnostic] {
+    let idx = cur_idx(c)
+    let mut captured = false
+    for local in c.stack[idx].locals {
+        captured = captured || local.is_captured
+    }
+    if !captured {
+        return Ok(())
+    }
+    let mut names: List[String] = list.new()
+    collect_hoisted_vars(c.tree, stmts, mut names)
+    for sid in stmts {
+        if let SFn(fidx) = c.tree.stmts[int.widen(sid)].kind {
+            if let Some(name) = c.tree.fns[int.widen(fidx)].name {
+                list.push(mut names, clone(name))
+            }
+        }
+    }
+    for name in names {
+        val.compile_charge(mut c.meter, 1, 0)
+        if local_in_scope(c.stack[idx], name) == None {
+            continue
+        }
+        let Some((at, from, _, _)) = resolve_local_in(c.stack[idx], name) else {
+            continue
+        }
+        if !c.stack[idx].locals[at].is_captured {
+            continue
+        }
+        let reg = alloc_reg(mut c, sp)?
+        let depth = c.stack[idx].scope_depth
+        list.push(
+            mut c.stack[idx].locals,
+            Local(name: clone(name), reg, depth, is_const: false, is_captured: false, tdz: false),
+        )
+        let _ = emit(mut c, bc.enc_abc(bc.OP_MOV, reg, from, 0u32), sp)
+    }
+    Ok(())
+}
+
+fn hoist_block(mut c: Compiler, stmts: List[u32], sp: val.Span) -> Result[(), val.Diagnostic] {
+    let mut vars: List[String] = list.new()
+    collect_hoisted_vars(c.tree, stmts, mut vars)
+    for v in vars {
+        // A `var` that repeats a parameter keeps the parameter's value.
+        if local_in_scope(c.stack[cur_idx(c)], v) != None {
+            continue
+        }
+        let reg = declare_local(mut c, clone(v), false, sp)?
+        let _ = emit(mut c, bc.enc_abx(bc.OP_LOAD_SPEC, reg, 0u32), sp)
+    }
+    // Lexical bindings of this body are visible to its hoisted functions from the start and stay
+    // uninitialised (ECMA-262 §9.1.1.1) until their declaration runs.
+    prepare_block_lexicals(mut c, stmts, false)?
+    initialize_functions(mut c, stmts, false)
+}
+
+fn prepare_nested_block(
+    mut c: Compiler,
+    stmts: List[u32],
+    sp: val.Span,
+) -> Result[(), val.Diagnostic] {
+    prepare_block_lexicals(mut c, stmts, true)?
+    check_var_names(mut c, stmts, sp)?
+    initialize_functions(mut c, stmts, true)
+}
+
+fn initialize_functions(
+    mut c: Compiler,
+    stmts: List[u32],
+    block: bool,
+) -> Result[(), val.Diagnostic] {
+    // Every hoisted function name is bound before any of their bodies compile, so each body sees
+    // the functions declared after it (ECMA-262 §16.1.7 GlobalDeclarationInstantiation).
+    let mut hoisted: List[(u32, u32, val.Span)] = list.new()
+    for sid in stmts {
+        let SFn(fidx) = c.tree.stmts[int.widen(sid)].kind else {
+            continue
+        }
+        let f_span = c.tree.fns[int.widen(fidx)].span
+        let name: Option[String] = clone(c.tree.fns[int.widen(fidx)].name)
+        if let Some(take fname) = take name {
+            if !block {
+                if let Some((_, _, _, true)) = resolve_local_in(c.stack[cur_idx(c)], fname) {
+                    return Error(comp_err(
+                        c,
+                        f_span,
+                        string.from("function conflicts with lexical declaration"),
+                    ))
+                }
+            }
+            let reg = declare_local(mut c, take fname, false, f_span)?
+            settle_local(mut c, reg)
+            list.push(mut hoisted, (fidx, reg, f_span))
+        }
+    }
+    for (fidx, reg, f_span) in hoisted {
+        let pid = compile_fn_def(mut c, fidx, false)?
+        let _ = emit(mut c, bc.enc_abx(bc.OP_CLOSURE, reg, pid), f_span)
+    }
+    Ok(())
+}
+
+// A statement whose completion is empty in every case, so it keeps the previous value.
+fn empty_completion(tree: ast.Ast, sid: u32) -> bool {
+    match tree.stmts[int.widen(sid)].kind {
+        SEmpty => true,
+        SVar(_, _) => true,
+        SFn(_) => true,
+        SClass(_) => true,
+        SBlock(items) => {
+            for item in items {
+                if !empty_completion(tree, item) {
+                    return false
+                }
+            }
+            true
+        },
+        ast.SExpr(..)
+            | ast.SIf(..)
+            | ast.SWhile(..)
+            | ast.SDoWhile(..)
+            | ast.SFor(..)
+            | ast.SForOf(..)
+            | ast.SForIn(..)
+            | ast.SSwitch(..)
+            | ast.SBreak(..)
+            | ast.SContinue(..)
+            | ast.SReturn(..)
+            | ast.SThrow(..)
+            | ast.STry(..)
+            | ast.SLabeled(..) => false,
+    }
+}
+
+// A prelude holds compiled declarations and their lexical environment,
+// never a live VM. Each case resumes compilation in a private copy.
+pkg opaque type Prelude: send {
+    stack: List[FnCompiler],
+    protos: List[bc.FnProto],
+    next_class_id: u32
+}
+
+fn begin_main(mut c: Compiler) {
+    // Reserve proto 0 for top-level implicit async script
+    val.compile_charge(mut c.meter, 0, bytes[bc.FnProto])
+    list.push(
+        mut c.protos,
+        bc.FnProto(
+            name: string.from("<main>"),
+            param_count: 0u32,
+            arity: 0u32,
+            max_regs: 0u32,
+            is_async: true,
+            is_generator: false,
+            is_arrow: false,
+            text: val.Span(start: 0u32, end: 0u32),
+            code: list.new(),
+            spans: list.new(),
+            consts: list.new(),
+            upvals: list.new(),
+            handlers: list.new(),
+            ics: list.new(),
+        ),
+    )
+    val.compile_charge(mut c.meter, 0, bytes[FnCompiler])
+    list.push(
+        mut c.stack,
+        new_fn_comp(
+            string.from("<main>"),
+            true,
+            false,
+            false,
+            false,
+            false,
+            val.Span(start: 0u32, end: 0u32),
+        ),
+    )
+}
+
+fn compile_body(mut c: Compiler) -> Result[u32, val.Diagnostic] {
+    let top: List[u32] = clone(c.tree.body)
+    let zero_sp = val.Span(start: 0u32, end: 0u32)
+    hoist_block(mut c, top, zero_sp)?
+    let res_reg = alloc_reg(mut c, zero_sp)?
+    let _ = emit(mut c, bc.enc_abx(bc.OP_LOAD_SPEC, res_reg, 0u32), zero_sp)
+    // The script's completion value (ECMA-262 §16.1.6 ScriptEvaluation): each expression
+    // statement replaces it, a declaration or empty statement leaves it, and any other statement
+    // completes with undefined, as its body's own values are not tracked.
+    for sid in top {
+        let expr: Option[u32] = match c.tree.stmts[int.widen(sid)].kind {
+            SExpr(eid) => Some(eid),
+            ast.SEmpty
+                | ast.SBlock(..)
+                | ast.SVar(..)
+                | ast.SFn(..)
+                | ast.SClass(..)
+                | ast.SIf(..)
+                | ast.SWhile(..)
+                | ast.SDoWhile(..)
+                | ast.SFor(..)
+                | ast.SForOf(..)
+                | ast.SForIn(..)
+                | ast.SSwitch(..)
+                | ast.SBreak(..)
+                | ast.SContinue(..)
+                | ast.SReturn(..)
+                | ast.SThrow(..)
+                | ast.STry(..)
+                | ast.SLabeled(..) => None,
+        }
+        match expr {
+            Some(eid) => compile_expr_into(mut c, eid, res_reg)?,
+            None => {
+                if !empty_completion(c.tree, sid) {
+                    let sp = c.tree.stmts[int.widen(sid)].span
+                    let _ = emit(mut c, bc.enc_abx(bc.OP_LOAD_SPEC, res_reg, 0u32), sp)
+                }
+                compile_stmt(mut c, sid)?
+            },
+        }
+    }
+    Ok(res_reg)
+}
+
+fn compile_main(mut c: Compiler, prelude: Option[Prelude]) -> Result[(), val.Diagnostic] {
+    if let Some(p) = prelude {
+        c.stack = clone(p.stack)
+        c.protos = clone(p.protos)
+        c.next_class_id = p.next_class_id
+        val.compile_charge(mut c.meter, 0, bytes[FnCompiler])
+    } else {
+        begin_main(mut c)
+    }
+    let res_reg = compile_body(mut c)?
+    let zero_sp = val.Span(start: 0u32, end: 0u32)
+    let _ = emit(mut c, bc.enc_abc(bc.OP_RET, res_reg, 0u32, 0u32), zero_sp)
+    val.compile_refund(mut c.meter, bytes[FnCompiler])
+    let fc = option.unwrap(list.pop(mut c.stack))
+    c.protos[0u64] = finish_proto(take fc)
+    Ok(())
+}
+
+/// Stops compilation at the next node once the meter is exhausted.
+fn refused_check(c: Compiler) -> Result[(), val.Diagnostic] {
+    if val.compile_refused(c.meter) {
+        return Error(val.Diagnostic(
+            kind: string.from("LimitError"),
+            message: string.from("compile budget exhausted"),
+            span: val.Span(start: 0u32, end: 0u32),
+            line: 1u32,
+            col: 1u32,
+        ))
+    }
+    Ok(())
+}
+
+pkg fn compile_prelude(
+    source: String,
+    mut meter: val.CompileMeter,
+    max_depth: u32,
+) -> Result[Prelude, val.Diagnostic] {
+    let tree = parse.parse(source, mut meter, max_depth)?
+    let mut c = Compiler(
+        meter: meter,
+        tree: take tree,
+        protos: list.new(),
+        stack: list.new(),
+        next_class_id: 1u32,
+        private_scopes: list.new(),
+        chain_exits: list.new(),
+        has_arguments_reference: true,
+    )
+    begin_main(mut c)
+    let built = compile_body(mut c)
+    meter = c.meter
+    let _ = built?
+    // The guest source map begins at the case, never at harness offsets.
+    let empty = val.Span(start: 0u32, end: 0u32)
+    for i in 0u64 .. list.len(c.stack[0].spans) {
+        c.stack[0].spans[i] = empty
+    }
+    for p in 0u64 .. list.len(c.protos) {
+        c.protos[p].text = empty
+        for i in 0u64 .. list.len(c.protos[p].spans) {
+            c.protos[p].spans[i] = empty
+        }
+    }
+    let Compiler(stack: take stack, protos: take protos, next_class_id: next, ..) = take c
+    Ok(Prelude(stack: take stack, protos: take protos, next_class_id: next))
+}
+
+pkg fn compile(
+    source: String,
+    tool_names: List[String],
+    mut meter: val.CompileMeter,
+    max_depth: u32,
+    prelude: Option[Prelude],
+) -> Result[bc.CompiledProgram, val.Diagnostic] {
+    let tree = parse.parse(source, mut meter, max_depth)?
+    let mut has_arguments_reference = false
+    for expr in tree.exprs {
+        if let EIdent(name) = expr.kind {
+            if name == "arguments" {
+                has_arguments_reference = true
+                break
+            }
+        }
+    }
+    let mut c = Compiler(
+        meter: meter,
+        tree: take tree,
+        protos: list.new(),
+        stack: list.new(),
+        next_class_id: 1u32,
+        private_scopes: list.new(),
+        chain_exits: list.new(),
+        has_arguments_reference,
+    )
+    let built = compile_main(mut c, prelude)
+    meter = c.meter
+    built?
+    let Compiler(tree: take c_tree, protos: take c_protos, ..) = take c
+    let ast.Ast(source: take src_bytes, ..) = take c_tree
+    Ok(bc.CompiledProgram(
+        source: take src_bytes,
+        protos: take c_protos,
+        tool_names: clone(tool_names),
+    ))
+}
+
+fn finish_proto(take fc: FnCompiler) -> bc.FnProto {
+    let FnCompiler(
+        name: take fn_name,
+        param_count: pc,
+        arity: arity,
+        max_regs: mr,
+        is_async: ia,
+        is_generator: ig,
+        is_arrow: iar,
+        text,
+        code: take cd,
+        spans: take sps,
+        consts: take ks,
+        upvals: take uvs,
+        handlers: take hs,
+        ics: take ics_l,
+        ..,
+    ) = take fc
+    bc.FnProto(
+        name: take fn_name,
+        param_count: pc,
+        arity: arity,
+        max_regs: mr,
+        is_async: ia,
+        is_generator: ig,
+        is_arrow: iar,
+        text,
+        code: take cd,
+        spans: take sps,
+        consts: take ks,
+        upvals: take uvs,
+        handlers: take hs,
+        ics: take ics_l,
+    )
+}
+
+// Cells and every nested function are strict. Duplicate bound names are
+// early errors even when only one branch of a pattern supplies the name.
+fn validate_parameters(mut c: Compiler, f: ast.FnDef) -> Result[(), val.Diagnostic] {
+    let mut names: List[String] = list.new()
+    let mut simple = true
+    for param in f.params {
+        let ident = match c.tree.pats[int.widen(param.pat)].kind {
+            PIdent(_) => true,
+            ast.PArray(..) | ast.PObject(..) | ast.PExpr(..) => false,
+        }
+        if !ident || param.is_rest || param.default_val != None {
+            simple = false
+        }
+        collect_pat_names(c.tree, param.pat, mut names)
+    }
+    let mut seen: Map[String, bool] = map.new()
+    let mut retained = 0u64
+    for name in names {
+        if name == "eval" || name == "arguments" || map.get(seen, name) != None {
+            return Error(comp_err(c, f.span, string.from("invalid strict parameter name")))
+        }
+        let size = 2 * (bytes[String] + string.byte_len(name)) + bytes[bool]
+        val.compile_charge(mut c.meter, 1, size)
+        retained += size
+        map.insert(mut seen, clone(name), true)
+    }
+    val.compile_refund(mut c.meter, retained)
+    if !simple {
+        if let BBlock(stmts) = f.body {
+            for sid in stmts {
+                let stmt = view c.tree.stmts[int.widen(sid)]
+                let SExpr(e) = stmt.kind else {
+                    break
+                }
+                let EStr(s) = c.tree.exprs[int.widen(e)].kind else {
+                    break
+                }
+                let start: u64 = int.widen(stmt.span.start)
+                let raw = view c.tree.source
+                if raw[start] != b'"' && raw[start] != b'\'' {
+                    break
+                }
+                if s == b"use strict"
+                    && start + 12 <= list.len(raw)
+                    && list.slice(raw, start + 1, start + 11) == b"use strict" {
+                    return Error(comp_err(
+                        c,
+                        stmt.span,
+                        string.from("strict directive with non-simple parameters"),
+                    ))
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// ExpectedArgumentCount stops at the first initializer or rest parameter.
+fn function_arity(params: List[ast.Param]) -> u32 {
+    let mut count = 0u32
+    for p in params {
+        if p.is_rest || option.is_some(p.default_val) {
+            break
+        }
+        count += 1u32
+    }
+    count
+}
+
+// Defaults see every parameter binding. A later binding is still in its
+// temporal dead zone, including when a nested closure captures it.
+fn prepare_parameters(
+    mut c: Compiler,
+    params: List[ast.Param],
+    sp: val.Span,
+) -> Result[(), val.Diagnostic] {
+    let mut needed = false
+    for p in params {
+        if p.default_val != None {
+            needed = true
+            break
+        }
+        if let PIdent(_) = c.tree.pats[int.widen(p.pat)].kind {
+            continue
+        }
+        needed = true
+        break
+    }
+    if needed {
+        let mut names: List[String] = list.new()
+        for p in params {
+            collect_pat_names(c.tree, p.pat, mut names)
+        }
+        for name in names {
+            predeclare_lexical(mut c, name, false, sp)?
+        }
+    }
+    Ok(())
+}
+
+fn compile_fn_def(mut c: Compiler, fidx: u32, expression: bool) -> Result[u32, val.Diagnostic] {
+    let fdef: ast.FnDef = clone(c.tree.fns[int.widen(fidx)])
+    validate_parameters(mut c, fdef)?
+    let pid: u32 = int.narrow(list.len(c.protos))
+    let fname: String = match fdef.name {
+        Some(s) => clone(s),
+        None => string.new()
+    }
+    val.compile_charge(mut c.meter, 0, bytes[bc.FnProto])
+    list.push(
+        mut c.protos,
+        bc.FnProto(
+            name: clone(fname),
+            param_count: 0u32,
+            arity: 0u32,
+            max_regs: 0u32,
+            is_async: fdef.is_async,
+            is_generator: fdef.is_generator,
+            is_arrow: fdef.is_arrow,
+            text: fdef.text,
+            code: list.new(),
+            spans: list.new(),
+            consts: list.new(),
+            upvals: list.new(),
+            handlers: list.new(),
+            ics: list.new(),
+        ),
+    )
+    let field = fdef.is_arrow && c.stack[cur_idx(c)].field_initializer
+    let derived = fdef.is_arrow && c.stack[cur_idx(c)].derived_constructor
+    val.compile_charge(mut c.meter, 0, bytes[FnCompiler])
+    list.push(
+        mut c.stack,
+        new_fn_comp(
+            take fname,
+            fdef.is_async,
+            fdef.is_generator,
+            fdef.is_arrow,
+            field,
+            derived,
+            fdef.text,
+        ),
+    )
+    // Allocate registers 0..param_count for incoming arguments
+    // Neither yield nor await is an expression in a parameter initializer.
+    c.stack[cur_idx(c)].is_generator = false
+    c.stack[cur_idx(c)].is_async = false
+    let mut fixed_params: u32 = 0u32
+    let mut param_regs: List[u32] = list.new()
+    for pm in fdef.params {
+        if pm.is_rest {
+            let r = alloc_reg(mut c, fdef.span)?
+            list.push(mut param_regs, r)
+            let _ = emit(mut c, bc.enc_abc(bc.OP_GET_ARGS_REST, r, fixed_params, 0u32), fdef.span)
+        } else {
+            let r = alloc_reg(mut c, fdef.span)?
+            list.push(mut param_regs, r)
+            fixed_params += 1u32
+        }
+    }
+    c.stack[cur_idx(c)].param_count = fixed_params
+    c.stack[cur_idx(c)].arity = function_arity(fdef.params)
+    // A named expression has its own immutable binding, outside the
+    // parameter and body scope. Each invocation loads the current closure.
+    if expression {
+        if let Some(name) = fdef.name {
+            let reg = declare_local(mut c, clone(name), true, fdef.span)?
+            let _ = emit(mut c, bc.enc_abc(bc.OP_LOAD_CLOSURE, reg, 0u32, 0u32), fdef.span)
+            begin_scope(mut c)
+        }
+    }
+    prepare_arguments(mut c, fdef.span)?
+    prepare_parameters(mut c, fdef.params, fdef.span)?
+    let mut pi: u64 = 0u64
+    while pi < list.len(fdef.params) {
+        let pm: ast.Param = clone(fdef.params[pi])
+        let pr = param_regs[pi]
+        let ast.Param(pat: pm_pat, default_val: pm_def, prop_assign: take pm_prop, ..) = take pm
+        if let Some(def_e) = pm_def {
+            // if pr === undefined { pr = def_e }
+            let tmp = alloc_reg(mut c, fdef.span)?
+            let _ = emit(mut c, bc.enc_abx(bc.OP_LOAD_SPEC, tmp, 0u32), fdef.span)
+            let _ = emit(mut c, bc.enc_abc(bc.OP_STRICT_EQ, tmp, pr, tmp), fdef.span)
+            let jskip = emit_jmp(mut c, bc.OP_JMP_FALSE, tmp, fdef.span)
+            free_to(mut c, tmp)
+            compile_initializer(mut c, pm_pat, def_e, pr)?
+            patch_jmp(mut c, jskip)
+        }
+        bind_pattern(mut c, pm_pat, pr, false, true)?
+        if let Some(take pname) = take pm_prop {
+            let this_r = alloc_reg(mut c, fdef.span)?
+            let _ = emit(mut c, bc.enc_abc(bc.OP_LOAD_THIS, this_r, 0u32, 0u32), fdef.span)
+            emit_set_prop_name(mut c, this_r, pname, pr, fdef.span)?
+            free_to(mut c, this_r)
+        }
+        pi += 1u64
+    }
+    // GeneratorDeclarationInstantiation is synchronous. Suspend only after
+    // defaults, destructuring and the arguments binding have completed.
+    c.stack[cur_idx(c)].is_generator = fdef.is_generator
+    c.stack[cur_idx(c)].is_async = fdef.is_async
+    if fdef.is_generator {
+        let _ = emit(mut c, bc.enc_abc(bc.OP_YIELD, 0u32, 0u32, 1u32), fdef.span)
+    }
+    match fdef.body {
+        BExpr(eid) => {
+            let r = alloc_reg(mut c, fdef.span)?
+            compile_expr_into(mut c, eid, r)?
+            let _ = emit(mut c, bc.enc_abc(bc.OP_RET, r, 0u32, 0u32), fdef.span)
+        },
+        BBlock(stmts) => {
+            separate_vars(mut c, stmts, fdef.span)?
+            hoist_block(mut c, stmts, fdef.span)?
+            for sid in stmts {
+                compile_stmt(mut c, sid)?
+            }
+            let r = alloc_reg(mut c, fdef.span)?
+            let _ = emit(mut c, bc.enc_abx(bc.OP_LOAD_SPEC, r, 0u32), fdef.span)
+            let _ = emit(mut c, bc.enc_abc(bc.OP_RET, r, 0u32, 0u32), fdef.span)
+        },
+    }
+    if fdef.is_generator && fdef.is_async {
+        // RETURN_STUB: runs in place of the body for a return() before the start or after the end.
+        let _ = alloc_regs(mut c, 2u32, fdef.span)?
+        emit_await_returned(mut c, 0u32, fdef.span)
+        let _ = emit(mut c, bc.enc_abc(bc.OP_RET, 0u32, 0u32, 0u32), fdef.span)
+    }
+    val.compile_refund(mut c.meter, bytes[FnCompiler])
+    let fc = option.unwrap(list.pop(mut c.stack))
+    c.protos[int.widen(pid)] = finish_proto(take fc)
+    Ok(pid)
+}
+
+fn compile_stmt(mut c: Compiler, sid: u32) -> Result[(), val.Diagnostic] {
+    refused_check(c)?
+    let snode: ast.StmtNode = clone(c.tree.stmts[int.widen(sid)])
+    let ast.StmtNode(kind: take skind, span: sp) = take snode
+    match take skind {
+        SEmpty => Ok(()),
+        SFn(_) => Ok(()), // Already hoisted & initialized!
+        SExpr(eid) => {
+            let base = c.stack[cur_idx(c)].next_reg
+            let r = alloc_reg(mut c, sp)?
+            compile_expr_into(mut c, eid, r)?
+            free_to(mut c, base)
+            Ok(())
+        },
+        SBlock(stmts) => {
+            begin_scope(mut c)
+            prepare_nested_block(mut c, stmts, sp)?
+            for s in stmts {
+                compile_stmt(mut c, s)?
+            }
+            end_scope(mut c, sp)
+            Ok(())
+        },
+        SVar(vk, items) => {
+            let is_const = match vk {
+                VConst => true,
+                ast.VLet | ast.VVar => false
+            }
+            let is_decl = match vk {
+                VVar => false,
+                ast.VLet | ast.VConst => true
+            }
+            for it in items {
+                // A `var` without an initializer keeps the value its name already has.
+                if !is_decl && it.init == None {
+                    continue
+                }
+                let base = c.stack[cur_idx(c)].next_reg
+                let val_r = alloc_reg(mut c, sp)?
+                if let Some(init_e) = it.init {
+                    compile_initializer(mut c, it.pat, init_e, val_r)?
+                } else {
+                    let _ = emit(mut c, bc.enc_abx(bc.OP_LOAD_SPEC, val_r, 0u32), sp)
+                }
+                bind_pattern(mut c, it.pat, val_r, is_const, is_decl)?
+                if c.stack[cur_idx(c)].next_reg > base && !is_decl {
+                    free_to(mut c, base)
+                }
+            }
+            Ok(())
+        },
+        SClass(cidx) => {
+            let cdef: ast.ClassDef = clone(c.tree.classes[int.widen(cidx)])
+            let cname: String = match cdef.name {
+                Some(s) => clone(s),
+                None => string.from("<class>")
+            }
+            let reg = declare_local(mut c, clone(cname), false, sp)?
+            compile_class_into(mut c, cidx, reg)?
+            settle_local(mut c, reg)
+            Ok(())
+        },
+        SIf(test, cons, alt) => {
+            let base = c.stack[cur_idx(c)].next_reg
+            let tr = alloc_reg(mut c, sp)?
+            compile_expr_into(mut c, test, tr)?
+            let j_else = emit_jmp(mut c, bc.OP_JMP_FALSE, tr, sp)
+            free_to(mut c, base)
+            compile_stmt(mut c, cons)?
+            if let Some(alt_s) = alt {
+                let j_end = emit_jmp(mut c, bc.OP_JMP, 0u32, sp)
+                patch_jmp(mut c, j_else)
+                compile_stmt(mut c, alt_s)?
+                patch_jmp(mut c, j_end)
+            } else {
+                patch_jmp(mut c, j_else)
+            }
+            Ok(())
+        },
+        SWhile(test, body) => compile_while_labeled(mut c, list.new(), test, body, sp),
+        SDoWhile(body, test) => compile_do_while_labeled(mut c, list.new(), body, test, sp),
+        SFor(
+            init,
+            test,
+            upd,
+            body,
+        ) => compile_for_labeled(mut c, list.new(), take init, test, upd, body, sp),
+        SForOf(
+            is_await,
+            vk,
+            pat,
+            rhs,
+            body,
+        ) => compile_for_of_labeled(mut c, list.new(), is_await, vk, pat, rhs, body, sp),
+        SForIn(
+            vk,
+            pat,
+            rhs,
+            body,
+        ) => compile_for_in_labeled(mut c, list.new(), vk, pat, rhs, body, sp),
+        SSwitch(disc, cases) => compile_switch_labeled(mut c, list.new(), disc, take cases, sp),
+        SLabeled(lbl, inner) => {
+            let mut labels: List[String] = [take lbl]
+            let mut target = inner
+            while let SLabeled(next, body) = view c.tree.stmts[int.widen(target)].kind {
+                list.push(mut labels, clone(next))
+                target = body
+            }
+            for at in 0 .. list.len(labels) {
+                let mut taken = list.contains(list.slice(labels, 0, at), labels[at])
+                for active in c.stack[cur_idx(c)].loops {
+                    taken = taken || list.contains(active.labels, labels[at])
+                }
+                if taken {
+                    return Error(comp_err(c, sp, string.from("duplicate label")))
+                }
+            }
+            let inner_node: ast.StmtNode = clone(c.tree.stmts[int.widen(target)])
+            let ast.StmtNode(kind: take ikind, span: isp) = take inner_node
+            match take ikind {
+                SWhile(t, b) => compile_while_labeled(mut c, take labels, t, b, isp),
+                SDoWhile(b, t) => compile_do_while_labeled(mut c, take labels, b, t, isp),
+                SFor(i, t, u, b) => compile_for_labeled(mut c, take labels, take i, t, u, b, isp),
+                SForOf(
+                    ia,
+                    vk,
+                    pt,
+                    r,
+                    b,
+                ) => compile_for_of_labeled(mut c, take labels, ia, vk, pt, r, b, isp),
+                SForIn(
+                    vk,
+                    pt,
+                    r,
+                    b,
+                ) => compile_for_in_labeled(mut c, take labels, vk, pt, r, b, isp),
+                SSwitch(d, cs) => compile_switch_labeled(mut c, take labels, d, take cs, isp),
+                ast.SEmpty
+                    | ast.SExpr(..)
+                    | ast.SBlock(..)
+                    | ast.SVar(..)
+                    | ast.SFn(..)
+                    | ast.SClass(..)
+                    | ast.SIf(..)
+                    | ast.SBreak(..)
+                    | ast.SContinue(..)
+                    | ast.SReturn(..)
+                    | ast.SThrow(..)
+                    | ast.STry(..)
+                    | ast.SLabeled(..) => {
+                    push_loop(mut c, take labels, None, BlockTarget)
+                    compile_stmt(mut c, target)?
+                    pop_loop_patch_breaks(mut c)
+                    Ok(())
+                },
+            }
+        },
+        SBreak(lbl) => {
+            let lidx = find_loop(c, lbl, false, sp)?
+            emit_transfer(mut c, BreakTo(lidx), 0u32, sp)?
+            Ok(())
+        },
+        SContinue(lbl) => {
+            let lidx = find_loop(c, lbl, true, sp)?
+            emit_transfer(mut c, ContinueTo(lidx), 0u32, sp)?
+            Ok(())
+        },
+        SReturn(maybe_e) => {
+            let r = alloc_reg(mut c, sp)?
+            if let Some(eid) = maybe_e {
+                compile_expr_into(mut c, eid, r)?
+            } else {
+                let _ = emit(mut c, bc.enc_abx(bc.OP_LOAD_SPEC, r, 0u32), sp)
+            }
+            emit_transfer(mut c, ReturnValue, r, sp)?
+            Ok(())
+        },
+        SThrow(eid) => {
+            let r = alloc_reg(mut c, sp)?
+            compile_expr_into(mut c, eid, r)?
+            let _ = emit(mut c, bc.enc_abc(bc.OP_THROW, r, 0u32, 0u32), sp)
+            Ok(())
+        },
+        STry(tbody, catch_opt, fin_opt) => {
+            let exc_reg = alloc_reg(mut c, sp)?
+            let idx = cur_idx(c)
+            if fin_opt != None {
+                let action = alloc_reg(mut c, sp)?
+                let _ = emit(mut c, bc.enc_asbx(bc.OP_LOAD_I16, action, 0i32), sp)
+                let depth = list.len(c.stack[idx].loops)
+                val.compile_charge(mut c.meter, 1, bytes[FinallyCtx])
+                list.push(
+                    mut c.stack[idx].finalizers,
+                    FinallyCtx(
+                        loop_depth: depth,
+                        action: action,
+                        value: exc_reg,
+                        exits: list.new(),
+                    ),
+                )
+            }
+            let try_start = cur_pc(c)
+            begin_scope(mut c)
+            prepare_nested_block(mut c, tbody, sp)?
+            for s in tbody {
+                compile_stmt(mut c, s)?
+            }
+            end_scope(mut c, sp)
+            let try_end = cur_pc(c)
+            let j_after_try = emit_jmp(mut c, bc.OP_JMP, 0u32, sp)
+            let catch_pc = match catch_opt {
+                Some((pat_opt, cbody)) => {
+                    let cpc = cur_pc(c)
+                    let _ = emit(mut c, bc.enc_abc(bc.OP_ENTER_CATCH, exc_reg, 0u32, 0u32), sp)
+                    begin_scope(mut c)
+                    if let Some(pat) = pat_opt {
+                        let simple = match c.tree.pats[int.widen(pat)].kind {
+                            PIdent(_) => true,
+                            ast.PArray(..) | ast.PObject(..) | ast.PExpr(..) => false,
+                        }
+                        if !simple {
+                            let mut names: List[String] = list.new()
+                            collect_pat_names(c.tree, pat, mut names)
+                            for name in names {
+                                predeclare_lexical(mut c, name, false, sp)?
+                            }
+                            check_var_names(mut c, cbody, sp)?
+                        }
+                        bind_pattern(mut c, pat, exc_reg, false, true)?
+                    }
+                    prepare_block_lexicals(mut c, cbody, true)?
+                    initialize_functions(mut c, cbody, true)?
+                    for s in cbody {
+                        compile_stmt(mut c, s)?
+                    }
+                    end_scope(mut c, sp)
+                    cpc
+                },
+                None => 0xffffffffu32,
+            }
+            let after_catch = cur_pc(c)
+            patch_jmp(mut c, j_after_try)
+            let fin_pc = match fin_opt {
+                Some(fbody) => {
+                    let ctx = option.unwrap(list.pop(mut c.stack[idx].finalizers))
+                    let normal = emit_jmp(mut c, bc.OP_JMP, 0u32, sp)
+                    let fpc = cur_pc(c)
+                    let _ = emit(mut c, bc.enc_abc(bc.OP_ENTER_CATCH, exc_reg, 0u32, 0u32), sp)
+                    let _ = emit(mut c, bc.enc_asbx(bc.OP_LOAD_I16, ctx.action, -1i32), sp)
+                    patch_jmp(mut c, normal)
+                    for (jump, _) in ctx.exits {
+                        patch_jmp(mut c, jump)
+                    }
+                    begin_scope(mut c)
+                    prepare_nested_block(mut c, fbody, sp)?
+                    for s in fbody {
+                        compile_stmt(mut c, s)?
+                    }
+                    end_scope(mut c, sp)
+                    let done = emit_jmp(mut c, bc.OP_JMP_FALSE, ctx.action, sp)
+                    let check = alloc_reg(mut c, sp)?
+                    let mut tag = 0i32
+                    for (_, transfer) in ctx.exits {
+                        tag += 1
+                        let _ = emit(mut c, bc.enc_asbx(bc.OP_LOAD_I16, check, tag), sp)
+                        let _ = emit(
+                            mut c,
+                            bc.enc_abc(bc.OP_STRICT_EQ, check, check, ctx.action),
+                            sp,
+                        )
+                        let next = emit_jmp(mut c, bc.OP_JMP_FALSE, check, sp)
+                        emit_transfer(mut c, transfer, exc_reg, sp)?
+                        patch_jmp(mut c, next)
+                    }
+                    free_to(mut c, check)
+                    val.compile_refund(
+                        mut c.meter,
+                        bytes[FinallyCtx] + list.len(ctx.exits) * bytes[(u32, Transfer)],
+                    )
+                    let _ = emit(mut c, bc.enc_abc(bc.OP_THROW, exc_reg, 0u32, 0u32), sp)
+                    patch_jmp(mut c, done)
+                    if catch_pc != 0xffffffffu32 {
+                        list.push(
+                            mut c.stack[idx].handlers,
+                            bc.TryHandler(
+                                try_start: catch_pc,
+                                try_end: after_catch,
+                                catch_pc: 0xffffffffu32,
+                                finally_pc: fpc,
+                                exc_reg: exc_reg,
+                            ),
+                        )
+                    }
+                    fpc
+                },
+                None => 0xffffffffu32,
+            }
+            list.push(
+                mut c.stack[cur_idx(c)].handlers,
+                bc.TryHandler(
+                    try_start: try_start,
+                    try_end: try_end,
+                    catch_pc: catch_pc,
+                    finally_pc: fin_pc,
+                    exc_reg: exc_reg,
+                ),
+            )
+            Ok(())
+        },
+    }
+}
+
+fn emit_transfer(
+    mut c: Compiler,
+    transfer: Transfer,
+    value: u32,
+    sp: val.Span,
+) -> Result[(), val.Diagnostic] {
+    let idx = cur_idx(c)
+    if let ReturnValue = transfer {
+        // A generator return can interrupt a suspended binding initializer.
+        let mut pending = list.len(c.stack[idx].binding_iters)
+        while pending > 0 {
+            pending -= 1
+            let (iter, scratch) = c.stack[idx].binding_iters[pending]
+            let _ = emit(mut c, bc.enc_abc(bc.OP_ITER_CLOSE, scratch, iter, 0u32), sp)
+        }
+    }
+    let target = match transfer {
+        BreakTo(i) => i + 1,
+        ContinueTo(i) => i + 1,
+        ReturnValue => 0,
+    }
+    let count = list.len(c.stack[idx].finalizers)
+    let mut depth = list.len(c.stack[idx].loops)
+    let mut stop = target
+    let mut through = false
+    if count > 0 {
+        let boundary = c.stack[idx].finalizers[count - 1].loop_depth
+        if target <= boundary {
+            through = true
+            stop = boundary
+        }
+    }
+    while depth > stop {
+        depth -= 1
+        if let Some((iter, scratch)) = c.stack[idx].loops[depth].iterator {
+            let _ = emit(mut c, bc.enc_abc(bc.OP_ITER_CLOSE, scratch, iter, 0u32), sp)
+        }
+    }
+    if through {
+        let action = c.stack[idx].finalizers[count - 1].action
+        let dst = c.stack[idx].finalizers[count - 1].value
+        let tag = list.len(c.stack[idx].finalizers[count - 1].exits) + 1
+        if tag > 32767 {
+            return Error(comp_err(c, sp, "too many exits from try statement"))
+        }
+        if let ReturnValue = transfer {
+            let _ = emit(mut c, bc.enc_abc(bc.OP_MOV, dst, value, 0u32), sp)
+        }
+        let _ = emit(mut c, bc.enc_asbx(bc.OP_LOAD_I16, action, int.narrow(tag)), sp)
+        let jump = emit_jmp(mut c, bc.OP_JMP, 0u32, sp)
+        val.compile_charge(mut c.meter, 1, bytes[(u32, Transfer)])
+        list.push(mut c.stack[idx].finalizers[count - 1].exits, (jump, transfer))
+    } else {
+        match transfer {
+            ReturnValue => {
+                let derived = c.stack[idx].derived_constructor && !c.stack[idx].is_arrow
+                let _ = emit(
+                    mut c,
+                    bc.enc_abc(
+                        bc.OP_RET,
+                        value,
+                        if derived {
+                            1u32
+                        } else {
+                            0u32
+                        },
+                        0u32,
+                    ),
+                    sp,
+                )
+            },
+            BreakTo(i) => {
+                let jump = emit_jmp(mut c, bc.OP_JMP, 0u32, sp)
+                list.push(mut c.stack[idx].loops[i].break_patches, jump)
+            },
+            ContinueTo(i) => {
+                let jump = emit_jmp(mut c, bc.OP_JMP, 0u32, sp)
+                list.push(mut c.stack[idx].loops[i].continue_patches, jump)
+            },
+        }
+    }
+    Ok(())
+}
+
+fn push_loop(mut c: Compiler, take labels: List[String], cont_pc: Option[u32], target: JumpTarget) {
+    let idx = cur_idx(c)
+    let depth = c.stack[idx].scope_depth
+    list.push(
+        mut c.stack[idx].loops,
+        LoopCtx(
+            labels: take labels,
+            iterator: None,
+            scope_depth: depth,
+            continue_pc: cont_pc,
+            break_patches: list.new(),
+            continue_patches: list.new(),
+            target: target,
+        ),
+    )
+}
+
+fn find_loop(
+    c: Compiler,
+    lbl: Option[String],
+    need_continue: bool,
+    sp: val.Span,
+) -> Result[u64, val.Diagnostic] {
+    let idx = cur_idx(c)
+    let mut i = list.len(c.stack[idx].loops)
+    while i > 0u64 {
+        i -= 1u64
+        let lp = view c.stack[idx].loops[i]
+        if need_continue && lp.target != LoopTarget {
+            continue
+        }
+        match lbl {
+            None => if lp.target != BlockTarget {
+                return Ok(i)
+            },
+            Some(want) => if list.contains(lp.labels, want) {
+                return Ok(i)
+            },
+        }
+    }
+    Error(comp_err(
+        c,
+        sp,
+        if need_continue {
+            string.from("illegal continue statement")
+        } else {
+            string.from("illegal break statement")
+        },
+    ))
+}
+
+fn pop_loop_patch_breaks(mut c: Compiler) {
+    let end_pc = cur_pc(c)
+    let lp = option.unwrap(list.pop(mut c.stack[cur_idx(c)].loops))
+    for bp in lp.break_patches {
+        patch_jmp_to(mut c, bp, end_pc)
+    }
+    if let Some(cpc) = lp.continue_pc {
+        for cp in lp.continue_patches {
+            patch_jmp_to(mut c, cp, cpc)
+        }
+    }
+}
+
+fn compile_while_labeled(
+    mut c: Compiler,
+    take labels: List[String],
+    test: u32,
+    body: u32,
+    sp: val.Span,
+) -> Result[(), val.Diagnostic] {
+    let start_pc = cur_pc(c)
+    push_loop(mut c, take labels, Some(start_pc), LoopTarget)
+    let base = c.stack[cur_idx(c)].next_reg
+    let tr = alloc_reg(mut c, sp)?
+    compile_expr_into(mut c, test, tr)?
+    let j_exit = emit_jmp(mut c, bc.OP_JMP_FALSE, tr, sp)
+    free_to(mut c, base)
+    compile_stmt(mut c, body)?
+    let j_back = emit_jmp(mut c, bc.OP_JMP, 0u32, sp)
+    patch_jmp_to(mut c, j_back, start_pc)
+    patch_jmp(mut c, j_exit)
+    pop_loop_patch_breaks(mut c)
+    Ok(())
+}
+
+fn compile_do_while_labeled(
+    mut c: Compiler,
+    take labels: List[String],
+    body: u32,
+    test: u32,
+    sp: val.Span,
+) -> Result[(), val.Diagnostic] {
+    let start_pc = cur_pc(c)
+    push_loop(mut c, take labels, None, LoopTarget)
+    compile_stmt(mut c, body)?
+    let test_pc = cur_pc(c)
+    let lidx = list.len(c.stack[cur_idx(c)].loops) - 1u64
+    c.stack[cur_idx(c)].loops[lidx].continue_pc = Some(test_pc)
+    let base = c.stack[cur_idx(c)].next_reg
+    let tr = alloc_reg(mut c, sp)?
+    compile_expr_into(mut c, test, tr)?
+    let j_back = emit_jmp(mut c, bc.OP_JMP_TRUE, tr, sp)
+    patch_jmp_to(mut c, j_back, start_pc)
+    free_to(mut c, base)
+    pop_loop_patch_breaks(mut c)
+    Ok(())
+}
+
+fn compile_for_labeled(
+    mut c: Compiler,
+    take labels: List[String],
+    take init: ast.ForInit,
+    test: Option[u32],
+    upd: Option[u32],
+    body: u32,
+    sp: val.Span,
+) -> Result[(), val.Diagnostic] {
+    begin_scope(mut c)
+    let init_base = c.stack[cur_idx(c)].next_reg
+    match take init {
+        FNone => (),
+        FExpr(e) => {
+            let r = alloc_reg(mut c, sp)?
+            compile_expr_into(mut c, e, r)?
+            free_to(mut c, init_base)
+        },
+        FVar(vk, items) => {
+            let is_const = vk == VConst
+            let is_decl = vk != VVar
+            for it in items {
+                if !is_decl && it.init == None {
+                    continue
+                }
+                let r = alloc_reg(mut c, sp)?
+                if let Some(ie) = it.init {
+                    compile_initializer(mut c, it.pat, ie, r)?
+                } else {
+                    let _ = emit(mut c, bc.enc_abx(bc.OP_LOAD_SPEC, r, 0u32), sp)
+                }
+                bind_pattern(mut c, it.pat, r, is_const, is_decl)?
+            }
+            if is_decl {
+                check_var_names(mut c, [body], sp)?
+            }
+        },
+    }
+    let idx = cur_idx(c)
+    let mut head_captured = false
+    for local in c.stack[idx].locals {
+        if local.depth == c.stack[idx].scope_depth && local.is_captured {
+            head_captured = true
+        }
+    }
+    if head_captured {
+        // A closure in the initializer keeps the bindings from before the first iteration.
+        let _ = emit(mut c, bc.enc_abc(bc.OP_CLOSE_UPVALS, init_base, 0u32, 0u32), sp)
+    }
+    let test_pc = cur_pc(c)
+    push_loop(mut c, take labels, None, LoopTarget)
+    let j_exit: Option[u32] = if let Some(te) = test {
+        let tb = c.stack[cur_idx(c)].next_reg
+        let tr = alloc_reg(mut c, sp)?
+        compile_expr_into(mut c, te, tr)?
+        let j = emit_jmp(mut c, bc.OP_JMP_FALSE, tr, sp)
+        free_to(mut c, tb)
+        Some(j)
+    } else {
+        None
+    }
+    compile_stmt(mut c, body)?
+    let upd_pc = cur_pc(c)
+    let lidx = list.len(c.stack[cur_idx(c)].loops) - 1u64
+    c.stack[cur_idx(c)].loops[lidx].continue_pc = Some(upd_pc)
+    // Close any captured loop-init `let` bindings per iteration before update!
+    let _ = emit(mut c, bc.enc_abc(bc.OP_CLOSE_UPVALS, init_base, 0u32, 0u32), sp)
+    if let Some(ue) = upd {
+        let ub = c.stack[cur_idx(c)].next_reg
+        let ur = alloc_reg(mut c, sp)?
+        compile_expr_into(mut c, ue, ur)?
+        free_to(mut c, ub)
+    }
+    let j_back = emit_jmp(mut c, bc.OP_JMP, 0u32, sp)
+    patch_jmp_to(mut c, j_back, test_pc)
+    if let Some(je) = j_exit {
+        patch_jmp(mut c, je)
+    }
+    pop_loop_patch_breaks(mut c)
+    end_scope(mut c, sp)
+    Ok(())
+}
+
+// The lexical loop head shadows outer bindings during evaluation of the
+// right hand side. Each iteration then gets its own initialized bindings.
+fn loop_head(
+    mut c: Compiler,
+    vk: Option[ast.VarKind],
+    pat: u32,
+    sp: val.Span,
+) -> Result[(), val.Diagnostic] {
+    if vk == Some(VLet) || vk == Some(VConst) {
+        let mut names: List[String] = list.new()
+        collect_pat_names(c.tree, pat, mut names)
+        for name in names {
+            predeclare_lexical(mut c, name, vk == Some(VConst), sp)?
+        }
+    }
+    Ok(())
+}
+
+fn compile_for_of_labeled(
+    mut c: Compiler,
+    take labels: List[String],
+    is_await: bool,
+    vk: Option[ast.VarKind],
+    pat: u32,
+    rhs: u32,
+    body: u32,
+    sp: val.Span,
+) -> Result[(), val.Diagnostic] {
+    begin_scope(mut c)
+    if is_await && !c.stack[cur_idx(c)].is_async {
+        return Error(comp_err(c, sp, string.from("for await outside async body")))
+    }
+    loop_head(mut c, vk, pat, sp)?
+    let iter_r = alloc_reg(mut c, sp)?
+    let val_r = alloc_regs(mut c, 2u32, sp)? // val_r = value, val_r+1 = done
+    compile_expr_into(mut c, rhs, iter_r)?
+    let _ = emit(
+        mut c,
+        bc.enc_abc(
+            bc.OP_ITER_INIT,
+            iter_r,
+            iter_r,
+            if is_await {
+                1u32
+            } else {
+                0u32
+            },
+        ),
+        sp,
+    )
+    let start_pc = cur_pc(c)
+    push_loop(mut c, take labels, Some(start_pc), LoopTarget)
+    let loop_index = list.len(c.stack[cur_idx(c)].loops) - 1
+    c.stack[cur_idx(c)].loops[loop_index].iterator = Some((iter_r, val_r))
+    let mode = if is_await {
+        3u32
+    } else {
+        0u32
+    }
+    let _ = emit(mut c, bc.enc_abc(bc.OP_ITER_NEXT, val_r, iter_r, mode), sp)
+    if is_await {
+        let _ = emit(mut c, bc.enc_abc(bc.OP_AWAIT, val_r, val_r, 1u32), sp)
+        let _ = emit(mut c, bc.enc_abc(bc.OP_ITER_RESULT, val_r, iter_r, 0u32), sp)
+    }
+    let j_done = emit_jmp(mut c, bc.OP_JMP_TRUE, val_r + 1u32, sp)
+    if is_await {
+        // The sync fallback unwraps promise-valued elements. True async
+        // iterators have already awaited the result object.
+        let _ = emit(mut c, bc.enc_abc(bc.OP_AWAIT, val_r, iter_r, 2u32), sp)
+    }
+    let body_start = cur_pc(c)
+    begin_scope(mut c)
+    match vk {
+        Some(VConst) => bind_pattern(mut c, pat, val_r, true, true)?,
+        Some(VLet) => bind_pattern(mut c, pat, val_r, false, true)?,
+        None
+            | Some(
+                ast.VLet | ast.VConst | ast.VVar,
+            ) => bind_pattern(mut c, pat, val_r, false, false)?,
+    }
+    if vk == Some(VLet) || vk == Some(VConst) {
+        check_var_names(mut c, [body], sp)?
+    }
+    compile_stmt(mut c, body)?
+    end_scope(mut c, sp)
+    let body_end = cur_pc(c)
+    let j_back = emit_jmp(mut c, bc.OP_JMP, 0u32, sp)
+    patch_jmp_to(mut c, j_back, start_pc)
+
+    emit_close_handler(mut c, iter_r, val_r, [(body_start, body_end)], sp)
+    pop_loop_patch_breaks(mut c)
+    let _ = emit(mut c, bc.enc_abc(bc.OP_ITER_CLOSE, val_r, iter_r, 0u32), sp)
+    patch_jmp(mut c, j_done)
+    end_scope(mut c, sp)
+    Ok(())
+}
+
+fn emit_close_handler(
+    mut c: Compiler,
+    iter_r: u32,
+    val_r: u32,
+    ranges: List[(u32, u32)],
+    sp: val.Span,
+) {
+    // Close only after an abrupt binding or body completion. IteratorStep
+    // itself is outside this handler. A close error cannot replace a throw.
+    let original = val_r + 1u32
+    let on_throw = cur_pc(c)
+    let _ = emit(mut c, bc.enc_abc(bc.OP_ENTER_CATCH, original, 0u32, 0u32), sp)
+    let close = cur_pc(c)
+    let _ = emit(mut c, bc.enc_abc(bc.OP_ITER_CLOSE, val_r, iter_r, 0u32), sp)
+    let after_close = cur_pc(c)
+    let _ = emit(mut c, bc.enc_abc(bc.OP_ENTER_CATCH, val_r, 0u32, 0u32), sp)
+    let _ = emit(mut c, bc.enc_abc(bc.OP_THROW, original, 0u32, 0u32), sp)
+    let idx = cur_idx(c)
+    for (start, end) in ranges {
+        if start == end {
+            continue
+        }
+        list.push(
+            mut c.stack[idx].handlers,
+            bc.TryHandler(
+                try_start: start,
+                try_end: end,
+                catch_pc: on_throw,
+                finally_pc: 0xffffffffu32,
+                exc_reg: original,
+            ),
+        )
+    }
+    list.push(
+        mut c.stack[idx].handlers,
+        bc.TryHandler(
+            try_start: close,
+            try_end: after_close,
+            catch_pc: after_close,
+            finally_pc: 0xffffffffu32,
+            exc_reg: val_r,
+        ),
+    )
+}
+
+fn compile_for_in_labeled(
+    mut c: Compiler,
+    take labels: List[String],
+    vk: Option[ast.VarKind],
+    pat: u32,
+    rhs: u32,
+    body: u32,
+    sp: val.Span,
+) -> Result[(), val.Diagnostic] {
+    begin_scope(mut c)
+    loop_head(mut c, vk, pat, sp)?
+    let keys_r = alloc_regs(mut c, 3u32, sp)?
+    let val_r = alloc_regs(mut c, 2u32, sp)?
+    compile_expr_into(mut c, rhs, keys_r + 1u32)?
+    let _ = emit(mut c, bc.enc_abc(bc.OP_FOR_IN_KEYS, keys_r, keys_r + 1u32, 0u32), sp)
+    let _ = emit(mut c, bc.enc_asbx(bc.OP_LOAD_I16, keys_r + 2u32, 0i32), sp)
+    let start_pc = cur_pc(c)
+    push_loop(mut c, take labels, Some(start_pc), LoopTarget)
+    let _ = emit(mut c, bc.enc_abc(bc.OP_FOR_IN_NEXT, val_r, keys_r, 0u32), sp)
+    let j_done = emit_jmp(mut c, bc.OP_JMP_TRUE, val_r + 1u32, sp)
+    begin_scope(mut c)
+    match vk {
+        Some(VConst) => bind_pattern(mut c, pat, val_r, true, true)?,
+        Some(VLet) => bind_pattern(mut c, pat, val_r, false, true)?,
+        None
+            | Some(
+                ast.VLet | ast.VConst | ast.VVar,
+            ) => bind_pattern(mut c, pat, val_r, false, false)?,
+    }
+    if vk == Some(VLet) || vk == Some(VConst) {
+        check_var_names(mut c, [body], sp)?
+    }
+    compile_stmt(mut c, body)?
+    end_scope(mut c, sp)
+    let j_back = emit_jmp(mut c, bc.OP_JMP, 0u32, sp)
+    patch_jmp_to(mut c, j_back, start_pc)
+    patch_jmp(mut c, j_done)
+    pop_loop_patch_breaks(mut c)
+    end_scope(mut c, sp)
+    Ok(())
+}
+
+fn compile_switch_labeled(
+    mut c: Compiler,
+    take labels: List[String],
+    disc: u32,
+    take cases: List[ast.SwitchCase],
+    sp: val.Span,
+) -> Result[(), val.Diagnostic] {
+    begin_scope(mut c)
+    let disc_r = alloc_reg(mut c, sp)?
+    compile_expr_into(mut c, disc, disc_r)?
+    for cs in cases {
+        prepare_block_lexicals(mut c, cs.body, true)?
+    }
+    for cs in cases {
+        check_var_names(mut c, cs.body, sp)?
+        initialize_functions(mut c, cs.body, true)?
+    }
+    push_loop(mut c, take labels, None, SwitchTarget)
+    let n = list.len(cases)
+    let mut case_jmps: List[u32] = list.with_capacity(n)
+    let mut default_idx: Option[u64] = None
+    let tmp_base = c.stack[cur_idx(c)].next_reg
+    let tmp = alloc_reg(mut c, sp)?
+    let mut i: u64 = 0u64
+    while i < n {
+        if let Some(te) = cases[i].test {
+            compile_expr_into(mut c, te, tmp)?
+            let _ = emit(mut c, bc.enc_abc(bc.OP_STRICT_EQ, tmp, disc_r, tmp), sp)
+            list.push(mut case_jmps, emit_jmp(mut c, bc.OP_JMP_TRUE, tmp, sp))
+        } else {
+            default_idx = Some(i)
+            list.push(mut case_jmps, 0u32)
+        }
+        i += 1u64
+    }
+    free_to(mut c, tmp_base)
+    let j_default = emit_jmp(mut c, bc.OP_JMP, 0u32, sp)
+    let mut j: u64 = 0u64
+    while j < n {
+        if cases[j].test != None {
+            patch_jmp(mut c, case_jmps[j])
+        } else {
+            patch_jmp(mut c, j_default)
+        }
+        for s in cases[j].body {
+            compile_stmt(mut c, s)?
+        }
+        j += 1u64
+    }
+    if default_idx == None {
+        patch_jmp(mut c, j_default)
+    }
+    pop_loop_patch_breaks(mut c)
+    end_scope(mut c, sp)
+    Ok(())
+}
+
+// NamedEvaluation sets the display name but introduces no local binding.
+// Both expression forms reserve their own prototype before nested bodies.
+fn compile_initializer(
+    mut c: Compiler,
+    pattern: u32,
+    eid: u32,
+    dst: u32,
+) -> Result[(), val.Diagnostic] {
+    compile_named_value(mut c, pattern, true, eid, dst)
+}
+
+fn compile_named_value(
+    mut c: Compiler,
+    target: u32,
+    pattern: bool,
+    eid: u32,
+    dst: u32,
+) -> Result[(), val.Diagnostic] {
+    let anonymous = match c.tree.exprs[int.widen(eid)].kind {
+        EFn(id) => option.is_none(c.tree.fns[int.widen(id)].name),
+        EClass(id) => option.is_none(c.tree.classes[int.widen(id)].name),
+        ast.ENull
+            | ast.EBool(..)
+            | ast.ENum(..)
+            | ast.EBigInt(..)
+            | ast.EStr(..)
+            | ast.ERegex(..)
+            | ast.EThis
+            | ast.ESuper
+            | ast.EIdent(..)
+            | ast.EArray(..)
+            | ast.EObject(..)
+            | ast.ETemplate(..)
+            | ast.ETemplateObject(..)
+            | ast.EUnary(..)
+            | ast.EUpdate(..)
+            | ast.EBinary(..)
+            | ast.ECond(..)
+            | ast.EAssign(..)
+            | ast.EAssignPat(..)
+            | ast.EMember(..)
+            | ast.EPrivMember(..)
+            | ast.EPrivateIn(..)
+            | ast.EIndex(..)
+            | ast.ECall(..)
+            | ast.EChain(..)
+            | ast.ENew(..)
+            | ast.EAwait(..)
+            | ast.EYield(..)
+            | ast.ESeq(..) => false,
+    }
+    let slot = list.len(c.protos)
+    compile_expr_into(mut c, eid, dst)?
+    if anonymous {
+        if pattern {
+            if let PIdent(name) = c.tree.pats[int.widen(target)].kind {
+                val.compile_charge(mut c.meter, 0, string.byte_len(name))
+                c.protos[slot].name = string.from(name)
+            }
+        } else if let EIdent(name) = c.tree.exprs[int.widen(target)].kind {
+            val.compile_charge(mut c.meter, 0, string.byte_len(name))
+            c.protos[slot].name = string.from(name)
+        }
+    }
+    Ok(())
+}
+
+// Assignment targets are references before the iterator advances or a
+// property getter runs. PutValue is delayed until after the default.
+fn pattern_ref(
+    mut c: Compiler,
+    pid: u32,
+    sp: val.Span,
+) -> Result[Option[AssignmentRef], val.Diagnostic] {
+    if let PExpr(expr) = c.tree.pats[int.widen(pid)].kind {
+        return Ok(Some(assignment_ref(mut c, expr, None, sp)?))
+    }
+    Ok(None)
+}
+
+fn put_pattern(
+    mut c: Compiler,
+    take reference: Option[AssignmentRef],
+    pid: u32,
+    value: u32,
+    is_const: bool,
+    is_decl: bool,
+    sp: val.Span,
+) -> Result[(), val.Diagnostic] {
+    if let Some(take target) = take reference {
+        return store_ref(mut c, target, value, sp)
+    }
+    bind_pattern(mut c, pid, value, is_const, is_decl)
+}
+
+fn bind_pattern(
+    mut c: Compiler,
+    pid: u32,
+    src_reg: u32,
+    is_const: bool,
+    is_decl: bool,
+) -> Result[(), val.Diagnostic] {
+    let pnode: ast.PatNode = clone(c.tree.pats[int.widen(pid)])
+    let ast.PatNode(kind: take pkind, span: sp) = take pnode
+    match take pkind {
+        PIdent(take name) => {
+            if is_decl {
+                let reg = declare_local(mut c, take name, is_const, sp)?
+                if reg != src_reg {
+                    let _ = emit(mut c, bc.enc_abc(bc.OP_MOV, reg, src_reg, 0u32), sp)
+                }
+                settle_local(mut c, reg)
+            } else {
+                emit_store_name(mut c, name, src_reg, sp)?
+            }
+            Ok(())
+        },
+        PExpr(eid) => emit_store_lhs_expr(mut c, eid, src_reg, sp),
+        PArray(elems) => {
+            // Destructuring consumes one iterator. Elisions still perform a
+            // step, and a generator return value is never a bound element.
+            let iter = alloc_reg(mut c, sp)?
+            let pair = alloc_regs(mut c, 2u32, sp)?
+            let _ = emit(mut c, bc.enc_abc(bc.OP_ITER_INIT, iter, src_reg, 2u32), sp)
+            let idx = cur_idx(c)
+            let mut start = cur_pc(c)
+            let mut ranges: List[(u32, u32)] = list.new()
+            let bytes_needed = (list.len(elems) + 2) * bytes[(u32, u32)]
+            val.compile_charge(mut c.meter, 1, bytes_needed)
+            list.push(mut c.stack[idx].binding_iters, (iter, pair))
+            for el in elems {
+                match el {
+                    PatHole => {
+                        list.push(mut ranges, (start, cur_pc(c)))
+                        let _ = emit(mut c, bc.enc_abc(bc.OP_ITER_NEXT, pair, iter, 1u32), sp)
+                        start = cur_pc(c)
+                    },
+                    PatElemRest(sub) => {
+                        let target = pattern_ref(mut c, sub, sp)?
+                        let r = alloc_reg(mut c, sp)?
+                        let _ = emit(mut c, bc.enc_abc(bc.OP_NEW_ARR, r, 0u32, 0u32), sp)
+                        let top = cur_pc(c)
+                        list.push(mut ranges, (start, top))
+                        let _ = emit(mut c, bc.enc_abc(bc.OP_ITER_NEXT, pair, iter, 0u32), sp)
+                        start = cur_pc(c)
+                        let done = emit_jmp(mut c, bc.OP_JMP_TRUE, pair + 1u32, sp)
+                        let _ = emit(mut c, bc.enc_abc(bc.OP_ARR_PUSH, r, pair, 0u32), sp)
+                        let again = emit_jmp(mut c, bc.OP_JMP, 0u32, sp)
+                        patch_jmp_to(mut c, again, top)
+                        patch_jmp(mut c, done)
+                        put_pattern(mut c, take target, sub, r, is_const, is_decl, sp)?
+                    },
+                    PatItem(sub, def_opt) => {
+                        let target = pattern_ref(mut c, sub, sp)?
+                        let r = alloc_reg(mut c, sp)?
+                        list.push(mut ranges, (start, cur_pc(c)))
+                        let _ = emit(mut c, bc.enc_abc(bc.OP_ITER_NEXT, pair, iter, 0u32), sp)
+                        start = cur_pc(c)
+                        let _ = emit(mut c, bc.enc_abx(bc.OP_LOAD_SPEC, r, 0u32), sp)
+                        let done = emit_jmp(mut c, bc.OP_JMP_TRUE, pair + 1u32, sp)
+                        let _ = emit(mut c, bc.enc_abc(bc.OP_MOV, r, pair, 0u32), sp)
+                        patch_jmp(mut c, done)
+                        if let Some(def_e) = def_opt {
+                            let u_r = alloc_reg(mut c, sp)?
+                            let _ = emit(mut c, bc.enc_abx(bc.OP_LOAD_SPEC, u_r, 0u32), sp)
+                            let _ = emit(mut c, bc.enc_abc(bc.OP_STRICT_EQ, u_r, r, u_r), sp)
+                            let j = emit_jmp(mut c, bc.OP_JMP_FALSE, u_r, sp)
+                            free_to(mut c, u_r)
+                            compile_initializer(mut c, sub, def_e, r)?
+                            patch_jmp(mut c, j)
+                        }
+                        put_pattern(mut c, take target, sub, r, is_const, is_decl, sp)?
+                    },
+                }
+            }
+            let _ = list.pop(mut c.stack[idx].binding_iters)
+            list.push(mut ranges, (start, cur_pc(c)))
+            let normal = emit_jmp(mut c, bc.OP_JMP, 0u32, sp)
+            emit_close_handler(mut c, iter, pair, ranges, sp)
+            val.compile_refund(mut c.meter, bytes_needed)
+            patch_jmp(mut c, normal)
+            let _ = emit(mut c, bc.enc_abc(bc.OP_ITER_CLOSE, pair, iter, 0u32), sp)
+            Ok(())
+        },
+        PObject(props) => {
+            let _ = emit(mut c, bc.enc_abc(bc.OP_REQUIRE_OBJECT, src_reg, 0u32, 0u32), sp)
+            let mut seen_keys: List[u32] = list.new()
+            for pr in props {
+                match pr {
+                    PatKey(key, sub, def_opt) => {
+                        let r = alloc_reg(mut c, sp)?
+                        let computed = match key {
+                            KComputed(_) => true,
+                            ast.KIdent(..) | ast.KPriv(..) | ast.KStr(..) | ast.KNum(..) => false,
+                        }
+                        let kr = compile_prop_key_reg(mut c, clone(key), sp)?
+                        if computed {
+                            // ToPropertyKey runs once (ECMA-262 §14.3.3.1); the read and the rest
+                            // exclusion both use its primitive.
+                            let _ = emit(mut c, bc.enc_abc(bc.OP_TO_KEY, kr, kr, 0u32), sp)
+                        }
+                        list.push(mut seen_keys, kr)
+                        let target = pattern_ref(mut c, sub, sp)?
+                        let _ = emit(mut c, bc.enc_abc(bc.OP_GET_ELEM, r, src_reg, kr), sp)
+                        if let Some(def_e) = def_opt {
+                            let u_r = alloc_reg(mut c, sp)?
+                            let _ = emit(mut c, bc.enc_abx(bc.OP_LOAD_SPEC, u_r, 0u32), sp)
+                            let _ = emit(mut c, bc.enc_abc(bc.OP_STRICT_EQ, u_r, r, u_r), sp)
+                            let j = emit_jmp(mut c, bc.OP_JMP_FALSE, u_r, sp)
+                            free_to(mut c, u_r)
+                            compile_initializer(mut c, sub, def_e, r)?
+                            patch_jmp(mut c, j)
+                        }
+                        put_pattern(mut c, take target, sub, r, is_const, is_decl, sp)?
+                    },
+                    PatRest(sub) => {
+                        let target = pattern_ref(mut c, sub, sp)?
+                        let arr_r = alloc_reg(mut c, sp)?
+                        let _ = emit(mut c, bc.enc_abc(bc.OP_NEW_ARR, arr_r, 0u32, 0u32), sp)
+                        for kr in seen_keys {
+                            let _ = emit(mut c, bc.enc_abc(bc.OP_ARR_PUSH, arr_r, kr, 0u32), sp)
+                        }
+                        let rest_r = alloc_reg(mut c, sp)?
+                        let _ = emit(mut c, bc.enc_abc(bc.OP_OBJ_REST, rest_r, src_reg, arr_r), sp)
+                        put_pattern(mut c, take target, sub, rest_r, is_const, is_decl, sp)?
+                    },
+                }
+            }
+            Ok(())
+        },
+    }
+}
+
+fn compile_prop_key_reg(
+    mut c: Compiler,
+    take key: ast.PropKey,
+    sp: val.Span,
+) -> Result[u32, val.Diagnostic] {
+    let r = alloc_reg(mut c, sp)?
+    match take key {
+        KIdent(take s) => {
+            let cid = add_str_const_s(mut c, s)
+            let _ = emit(mut c, bc.enc_abx(bc.OP_LOAD_CONST, r, cid), sp)
+        },
+        KPriv(take s) => {
+            let environment = private_environment(mut c, s, sp)?
+            emit_load_name(mut c, environment, r, sp)
+            emit_get_prop_name(mut c, r, r, "#\(s)", sp)?
+        },
+        KStr(take bs) => {
+            let cid = add_str_const(mut c, take bs)
+            let _ = emit(mut c, bc.enc_abx(bc.OP_LOAD_CONST, r, cid), sp)
+        },
+        KNum(take s) => {
+            // ToPropertyKey uses the value, not the number's source spelling.
+            let f = parse_js_num_lit(s) ?=> |take e| comp_err(c, sp, take e)
+            let cid = add_const(mut c, CF64(f))
+            let _ = emit(mut c, bc.enc_abx(bc.OP_LOAD_CONST, r, cid), sp)
+        },
+        KComputed(eid) => compile_expr_into(mut c, eid, r)?,
+    }
+    Ok(r)
+}
+
+fn emit_get_prop_name(
+    mut c: Compiler,
+    dst: u32,
+    obj: u32,
+    name: String,
+    sp: val.Span,
+) -> Result[(), val.Diagnostic] {
+    if let Some(ic) = add_ic(mut c, string.into_bytes(clone(name))) {
+        let op = if name == "length" {
+            bc.OP_GET_LENGTH
+        } else {
+            bc.OP_GET_PROP
+        }
+        let _ = emit(mut c, bc.enc_abc(op, dst, obj, ic), sp)
+    } else {
+        let kr = alloc_reg(mut c, sp)?
+        let cid = add_str_const_s(mut c, name)
+        let _ = emit(mut c, bc.enc_abx(bc.OP_LOAD_CONST, kr, cid), sp)
+        let _ = emit(mut c, bc.enc_abc(bc.OP_GET_ELEM, dst, obj, kr), sp)
+        free_to(mut c, kr)
+    }
+    Ok(())
+}
+
+fn emit_set_prop_name(
+    mut c: Compiler,
+    obj: u32,
+    name: String,
+    val_r: u32,
+    sp: val.Span,
+) -> Result[(), val.Diagnostic] {
+    if let Some(ic) = add_ic(mut c, string.into_bytes(clone(name))) {
+        let _ = emit(mut c, bc.enc_abc(bc.OP_SET_PROP, obj, val_r, ic), sp)
+    } else {
+        let kr = alloc_reg(mut c, sp)?
+        let cid = add_str_const_s(mut c, name)
+        let _ = emit(mut c, bc.enc_abx(bc.OP_LOAD_CONST, kr, cid), sp)
+        let _ = emit(mut c, bc.enc_abc(bc.OP_SET_ELEM, obj, kr, val_r), sp)
+        free_to(mut c, kr)
+    }
+    Ok(())
+}
+
+fn emit_tdz_check(mut c: Compiler, reg: u32, name: String, sp: val.Span) {
+    let cid = add_str_const_s(mut c, name)
+    let _ = emit(mut c, bc.enc_abx(bc.OP_CHECK_TDZ, reg, cid), sp)
+}
+
+fn emit_load_name(mut c: Compiler, name: String, dst: u32, sp: val.Span) {
+    match resolve_binding(mut c, name) {
+        BLocal(reg, _, tdz) => {
+            if tdz {
+                emit_tdz_check(mut c, reg, clone(name), sp)
+            }
+            if reg != dst {
+                let _ = emit(mut c, bc.enc_abc(bc.OP_MOV, dst, reg, 0u32), sp)
+            }
+        },
+        BUpval(uv, _, tdz) => {
+            let _ = emit(mut c, bc.enc_abx(bc.OP_GET_UPVAL, dst, uv), sp)
+            if tdz {
+                emit_tdz_check(mut c, dst, clone(name), sp)
+            }
+        },
+        BGlobal(gname) => {
+            let cid = add_str_const_s(mut c, gname)
+            let _ = emit(mut c, bc.enc_abx(bc.OP_GET_GLOBAL, dst, cid), sp)
+        },
+    }
+}
+
+fn emit_store_name(
+    mut c: Compiler,
+    name: String,
+    src: u32,
+    sp: val.Span,
+) -> Result[(), val.Diagnostic] {
+    if name == "eval" || name == "arguments" {
+        return Error(comp_err(c, sp, string.from("invalid strict assignment target")))
+    }
+    match resolve_binding(mut c, name) {
+        BLocal(reg, is_const, tdz) => {
+            if tdz {
+                emit_tdz_check(mut c, reg, clone(name), sp)
+            }
+            if is_const {
+                let _ = emit(mut c, bc.enc_abc(bc.OP_CONST_WRITE, 0u32, 0u32, 0u32), sp)
+                return Ok(())
+            }
+            if reg != src {
+                let _ = emit(mut c, bc.enc_abc(bc.OP_MOV, reg, src, 0u32), sp)
+            }
+        },
+        BUpval(uv, is_const, tdz) => {
+            if tdz {
+                let probe = alloc_reg(mut c, sp)?
+                let _ = emit(mut c, bc.enc_abx(bc.OP_GET_UPVAL, probe, uv), sp)
+                emit_tdz_check(mut c, probe, clone(name), sp)
+                free_to(mut c, probe)
+            }
+            if is_const {
+                let _ = emit(mut c, bc.enc_abc(bc.OP_CONST_WRITE, 0u32, 0u32, 0u32), sp)
+                return Ok(())
+            }
+            let _ = emit(mut c, bc.enc_abx(bc.OP_SET_UPVAL, src, uv), sp)
+        },
+        BGlobal(gname) => {
+            let cid = add_str_const_s(mut c, gname)
+            let _ = emit(mut c, bc.enc_abx(bc.OP_SET_GLOBAL, src, cid), sp)
+        },
+    }
+    Ok(())
+}
+
+// Keep the base and computed key alive across the RHS. GetValue converts
+// a computed name once. For a plain assignment PutValue performs that
+// conversion after the RHS, even when the base is nullish.
+type AssignmentRef =
+    BindingRef(String)
+    | NamedRef(u32, String)
+    | PrivateRef(u32, u32)
+    | IndexedRef(u32, u32)
+    | SuperRef(u32, u32) // the parent is in the register after the receiver
+
+fn assignment_ref(
+    mut c: Compiler,
+    lhs: u32,
+    read: Option[u32],
+    sp: val.Span,
+) -> Result[AssignmentRef, val.Diagnostic] {
+    let lkind: ast.ExprKind = clone(c.tree.exprs[int.widen(lhs)].kind)
+    match take lkind {
+        EIdent(name) => {
+            if let Some(dst) = read {
+                compile_expr_into(mut c, lhs, dst)?
+            }
+            Ok(BindingRef(take name))
+        },
+        EMember(obj_e, prop, false) => {
+            let or = alloc_reg(mut c, sp)?
+            if let ESuper = c.tree.exprs[int.widen(obj_e)].kind {
+                let _ = emit(mut c, bc.enc_abc(bc.OP_LOAD_THIS, or, 0, 0), sp)
+                let parent = alloc_reg(mut c, sp)?
+                let _ = emit(mut c, bc.enc_abc(bc.OP_LOAD_SUPER_PROTO, parent, 1u32, 0u32), sp)
+                if let Some(dst) = read {
+                    let cid = add_str_const_s(mut c, prop)
+                    let _ = emit(mut c, bc.enc_abx(bc.OP_SUPER_GET, dst, cid), sp)
+                }
+                let key = compile_prop_key_reg(mut c, KIdent(take prop), sp)?
+                return Ok(SuperRef(or, key))
+            } else {
+                compile_expr_into(mut c, obj_e, or)?
+                if let Some(dst) = read {
+                    emit_get_prop_name(mut c, dst, or, prop, sp)?
+                }
+            }
+            Ok(NamedRef(or, take prop))
+        },
+        EPrivMember(obj_e, prop, false) => {
+            let or = alloc_reg(mut c, sp)?
+            compile_expr_into(mut c, obj_e, or)?
+            let key = compile_prop_key_reg(mut c, KPriv(take prop), sp)?
+            if let Some(dst) = read {
+                read_private(mut c, dst, or, key, sp)
+            }
+            Ok(PrivateRef(or, key))
+        },
+        EIndex(obj_e, idx_e, false) => {
+            let or = alloc_reg(mut c, sp)?
+            if let ESuper = c.tree.exprs[int.widen(obj_e)].kind {
+                let parent = alloc_reg(mut c, sp)?
+                let key = alloc_reg(mut c, sp)?
+                let _ = emit(mut c, bc.enc_abc(bc.OP_LOAD_THIS, or, 0u32, 0u32), sp)
+                compile_expr_into(mut c, idx_e, key)?
+                let _ = emit(mut c, bc.enc_abc(bc.OP_LOAD_SUPER_PROTO, parent, 1u32, 0u32), sp)
+                if let Some(dst) = read {
+                    let _ = emit(mut c, bc.enc_abc(bc.OP_TO_KEY, key, key, 0u32), sp)
+                    let _ = emit(mut c, bc.enc_abc(bc.OP_SUPER_INDEX, dst, key, parent), sp)
+                }
+                return Ok(SuperRef(or, key))
+            }
+            let ir = alloc_reg(mut c, sp)?
+            compile_expr_into(mut c, obj_e, or)?
+            compile_expr_into(mut c, idx_e, ir)?
+            if let Some(dst) = read {
+                let _ = emit(mut c, bc.enc_abc(bc.OP_REQUIRE_OBJECT, or, 0, 0), sp)
+                let _ = emit(mut c, bc.enc_abc(bc.OP_TO_KEY, ir, ir, 0), sp)
+                let _ = emit(mut c, bc.enc_abc(bc.OP_GET_ELEM, dst, or, ir), sp)
+            }
+            Ok(IndexedRef(or, ir))
+        },
+        ast.ENull
+            | ast.EBool(..)
+            | ast.ENum(..)
+            | ast.EBigInt(..)
+            | ast.EStr(..)
+            | ast.ERegex(..)
+            | ast.EThis
+            | ast.ESuper
+            | ast.EArray(..)
+            | ast.EObject(..)
+            | ast.ETemplate(..)
+            | ast.ETemplateObject(..)
+            | ast.EFn(..)
+            | ast.EClass(..)
+            | ast.EUnary(..)
+            | ast.EUpdate(..)
+            | ast.EBinary(..)
+            | ast.ECond(..)
+            | ast.EAssign(..)
+            | ast.EAssignPat(..)
+            | ast.EMember(..)
+            | ast.EPrivMember(..)
+            | ast.EPrivateIn(..)
+            | ast.EIndex(..)
+            | ast.ECall(..)
+            | ast.EChain(..)
+            | ast.ENew(..)
+            | ast.EAwait(..)
+            | ast.EYield(..)
+            | ast.ESeq(..) => Error(comp_err(c, sp, string.from("invalid assignment target"))),
+    }
+}
+
+fn emit_super_index(
+    mut c: Compiler,
+    receiver: u32,
+    key: u32,
+    expr: u32,
+    dst: u32,
+    sp: val.Span,
+) -> Result[(), val.Diagnostic] {
+    // GetThisBinding precedes evaluation of the key.
+    let _ = emit(mut c, bc.enc_abc(bc.OP_LOAD_THIS, receiver, 0u32, 0u32), sp)
+    compile_expr_into(mut c, expr, key)?
+    let _ = emit(mut c, bc.enc_abc(bc.OP_SUPER_INDEX, dst, key, 0u32), sp)
+    Ok(())
+}
+
+fn compile_delete(
+    mut c: Compiler,
+    obj: u32,
+    take key: ast.PropKey,
+    optional: bool,
+    dst: u32,
+    sp: val.Span,
+) -> Result[(), val.Diagnostic] {
+    let receiver = alloc_reg(mut c, sp)?
+    if let ESuper = c.tree.exprs[int.widen(obj)].kind {
+        let _ = emit(mut c, bc.enc_abc(bc.OP_LOAD_THIS, receiver, 0, 0), sp)
+        if let KComputed(eid) = key {
+            compile_expr_into(mut c, eid, receiver)?
+        }
+        let _ = emit(mut c, bc.enc_abc(bc.OP_DELETE_SUPER, 0, 0, 0), sp)
+        return Ok(())
+    }
+    compile_expr_into(mut c, obj, receiver)?
+    if optional {
+        leave_chain(mut c, receiver, sp)
+    }
+    let kr = compile_prop_key_reg(mut c, take key, sp)?
+    let _ = emit(mut c, bc.enc_abc(bc.OP_DEL_PROP, dst, receiver, kr), sp)
+    Ok(())
+}
+
+// The expression inside an optional chain, and whether there was one.
+fn chain_target(c: Compiler, eid: u32) -> (u32, bool) {
+    match c.tree.exprs[int.widen(eid)].kind {
+        EChain(inner) => (inner, true),
+        ast.ENull
+            | ast.EBool(..)
+            | ast.ENum(..)
+            | ast.EBigInt(..)
+            | ast.EStr(..)
+            | ast.ERegex(..)
+            | ast.EThis
+            | ast.ESuper
+            | ast.EIdent(..)
+            | ast.EArray(..)
+            | ast.EObject(..)
+            | ast.ETemplate(..)
+            | ast.ETemplateObject(..)
+            | ast.EFn(..)
+            | ast.EClass(..)
+            | ast.EUnary(..)
+            | ast.EUpdate(..)
+            | ast.EBinary(..)
+            | ast.ECond(..)
+            | ast.EAssign(..)
+            | ast.EAssignPat(..)
+            | ast.EMember(..)
+            | ast.EPrivMember(..)
+            | ast.EPrivateIn(..)
+            | ast.EIndex(..)
+            | ast.ECall(..)
+            | ast.ENew(..)
+            | ast.EAwait(..)
+            | ast.EYield(..)
+            | ast.ESeq(..) => (eid, false)
+    }
+}
+
+// A `?.` link: a nullish receiver skips the rest of the innermost chain.
+fn leave_chain(mut c: Compiler, receiver: u32, sp: val.Span) {
+    let exit = emit_jmp(mut c, bc.OP_JMP_NULLISH, receiver, sp)
+    val.compile_charge(mut c.meter, 1, bytes[u32])
+    list.push(mut c.chain_exits, exit)
+}
+
+// Ends the chain opened when `chain_exits` had `mark` entries. Its exits give dst `spec`.
+fn end_chain(mut c: Compiler, mark: u64, dst: u32, spec: u32, sp: val.Span) {
+    let done = emit_jmp(mut c, bc.OP_JMP, 0u32, sp)
+    while list.len(c.chain_exits) > mark {
+        let exit = option.unwrap(list.pop(mut c.chain_exits))
+        patch_jmp(mut c, exit)
+    }
+    let _ = emit(mut c, bc.enc_abx(bc.OP_LOAD_SPEC, dst, spec), sp)
+    patch_jmp(mut c, done)
+}
+
+fn store_ref(
+    mut c: Compiler,
+    reference: AssignmentRef,
+    src: u32,
+    sp: val.Span,
+) -> Result[(), val.Diagnostic] {
+    match reference {
+        BindingRef(name) => emit_store_name(mut c, name, src, sp)?,
+        NamedRef(obj, key) => emit_set_prop_name(mut c, obj, key, src, sp)?,
+        PrivateRef(obj, key) => {
+            let _ = emit(mut c, bc.enc_abc(bc.OP_CHECK_PRIVATE, obj, key, 1u32), sp)
+            let _ = emit(mut c, bc.enc_abc(bc.OP_SET_ELEM, obj, key, src), sp)
+        },
+        IndexedRef(obj, key) => {
+            let _ = emit(mut c, bc.enc_abc(bc.OP_SET_ELEM, obj, key, src), sp)
+        },
+        SuperRef(receiver, key) => {
+            let _ = emit(mut c, bc.enc_abc(bc.OP_TO_KEY, key, key, 0u32), sp)
+            let _ = emit(mut c, bc.enc_abc(bc.OP_SUPER_SET, receiver, key, src), sp)
+        },
+    }
+    Ok(())
+}
+
+fn emit_store_lhs_expr(
+    mut c: Compiler,
+    lhs: u32,
+    src: u32,
+    sp: val.Span,
+) -> Result[(), val.Diagnostic] {
+    let base = c.stack[cur_idx(c)].next_reg
+    let reference = assignment_ref(mut c, lhs, None, sp)?
+    store_ref(mut c, reference, src, sp)?
+    free_to(mut c, base)
+    Ok(())
+}
+
+fn read_private(mut c: Compiler, dst: u32, receiver: u32, key: u32, sp: val.Span) {
+    let _ = emit(mut c, bc.enc_abc(bc.OP_CHECK_PRIVATE, receiver, key, 0u32), sp)
+    let _ = emit(mut c, bc.enc_abc(bc.OP_GET_ELEM, dst, receiver, key), sp)
+}
+
+fn compile_class_into(mut c: Compiler, cidx: u32, dst: u32) -> Result[(), val.Diagnostic] {
+    let cdef: ast.ClassDef = clone(c.tree.classes[int.widen(cidx)])
+    let sp = cdef.span
+    let my_cid = c.next_class_id
+    c.next_class_id += 1u32
+    val.compile_charge(mut c.meter, 1, bytes[(u32, u32)])
+    list.push(mut c.private_scopes, (cidx, my_cid))
+    // Find constructor (or synthesize default constructor)
+    let mut ctor_fn: Option[u32] = None
+    let mut template: Option[u32] = None
+    let mut inst_fields: List[(ast.PropKey, Option[u32])] = list.new()
+    let mut static_fields: List[(ast.PropKey, Option[u32])] = list.new()
+    let base = c.stack[cur_idx(c)].next_reg
+    begin_scope(mut c)
+    if let Some(name) = cdef.name {
+        predeclare_lexical(mut c, name, true, sp)?
+    }
+    for m in cdef.members {
+        let private_name = match m {
+            CMethod(_, _, KPriv(n), _) => Some(clone(n)),
+            CField(_, KPriv(n), _) => Some(clone(n)),
+            ast.CMethod(
+                _,
+                _,
+                ast.KIdent(..) | ast.KPriv(..) | ast.KStr(..) | ast.KNum(..) | ast.KComputed(..),
+                _,
+            )
+                | ast.CField(
+                    _,
+                    ast.KIdent(..)
+                        | ast.KPriv(..)
+                        | ast.KStr(..)
+                        | ast.KNum(..)
+                        | ast.KComputed(..),
+                    _,
+                ) => None,
+        }
+        if let Some(name) = private_name {
+            // Capture one environment per class, independent of the number
+            // of fields. A getter/setter pair shares the same private key.
+            let slot = "\u{0}brands\(my_cid)"
+            let environment = if let Some(reg) = local_in_scope(c.stack[cur_idx(c)], slot) {
+                reg
+            } else {
+                let reg = declare_local(mut c, take slot, true, sp)?
+                let _ = emit(mut c, bc.enc_abc(bc.OP_NEW_OBJ, reg, 0u32, 0u32), sp)
+                reg
+            }
+            let desc = add_str_const_s(mut c, "#\(name)")
+            let _ = emit(mut c, bc.enc_abx(bc.OP_NEW_PRIVATE, environment, desc), sp)
+        }
+        match m {
+            CMethod(false, PMethod, KIdent(n), fidx) if n == "constructor" => {
+                ctor_fn = Some(fidx)
+            },
+            CMethod(false, _, KPriv(_), _) if template == None => {
+                let reg = declare_local(mut c, private_slot(my_cid), true, sp)?
+                let _ = emit(mut c, bc.enc_abc(bc.OP_NEW_OBJ, reg, 0u32, 0u32), sp)
+                template = Some(reg)
+            },
+            CField(false, k, init) => list.push(mut inst_fields, (clone(k), init)),
+            CField(true, k, init) => list.push(mut static_fields, (clone(k), init)),
+            ast.CMethod(
+                _,
+                ast.PInit | ast.PProto | ast.PGet | ast.PSet | ast.PMethod,
+                ast.KIdent(..) | ast.KPriv(..) | ast.KStr(..) | ast.KNum(..) | ast.KComputed(..),
+                _,
+            )
+                | ast.CField(..) => (),
+        }
+        if let CField(_, KComputed(eid), _) = m {
+            let _ = declare_local(mut c, field_key_slot(eid), true, sp)?
+        }
+    }
+    let ctor_pid = compile_class_ctor(
+        mut c,
+        cdef.name,
+        ctor_fn,
+        inst_fields,
+        if template != None {
+            Some(my_cid)
+        } else {
+            None
+        },
+        cdef.super_expr != None,
+        cdef.text,
+        sp,
+    )?
+    let _ = emit(mut c, bc.enc_abx(bc.OP_CLOSURE, dst, ctor_pid), sp)
+    // Create `.prototype` object on class constructor
+    let proto_r = alloc_reg(mut c, sp)?
+    let _ = emit(mut c, bc.enc_abc(bc.OP_NEW_OBJ, proto_r, 0u32, 0u32), sp)
+    if let Some(sup_e) = cdef.super_expr {
+        let sup_r = alloc_reg(mut c, sp)?
+        let sup_proto_r = alloc_reg(mut c, sp)?
+        let _ = list.pop(mut c.private_scopes)
+        compile_expr_into(mut c, sup_e, sup_r)?
+        list.push(mut c.private_scopes, (cidx, my_cid))
+        let _ = emit(mut c, bc.enc_abc(bc.OP_CLASS_PARENT, sup_proto_r, sup_r, 0u32), sp)
+        let _ = emit(mut c, bc.enc_abc(bc.OP_SET_PROTO, proto_r, sup_proto_r, 0u32), sp)
+        if let Some(reg) = template {
+            let _ = emit(mut c, bc.enc_abc(bc.OP_SET_PROTO, reg, sup_proto_r, 0u32), sp)
+        }
+        let _ = emit(mut c, bc.enc_abc(bc.OP_SET_PROTO, dst, sup_r, 0u32), sp)
+        free_to(mut c, sup_r)
+    }
+    let _ = emit(mut c, bc.enc_abc(bc.OP_CLASS_LINK, dst, proto_r, 0), sp)
+    // Install methods and evaluate computed names once, in source order.
+    // Constructors capture the resulting keys, not their expressions.
+    let tmp_r = alloc_reg(mut c, sp)?
+    for m in cdef.members {
+        match m {
+            CMethod(false, PMethod, KIdent(n), _) if n == "constructor" => (),
+            CMethod(is_static, pkind, k, fidx) => {
+                let target = if is_static {
+                    dst
+                } else if let KPriv(_) = k {
+                    option.unwrap(template)
+                } else {
+                    proto_r
+                }
+                let mpid = compile_fn_def(mut c, fidx, false)?
+                let _ = emit(mut c, bc.enc_abx(bc.OP_CLOSURE, tmp_r, mpid), sp)
+                let kr = compile_prop_key_reg(mut c, clone(k), sp)?
+                if let KComputed(_) = k {
+                    let _ = emit(mut c, bc.enc_abc(bc.OP_TO_KEY, kr, kr, 0), sp)
+                }
+                match pkind {
+                    PGet => {
+                        let _ = emit(mut c, bc.enc_abc(bc.OP_CLASS_GETTER, target, kr, tmp_r), sp)
+                    },
+                    PSet => {
+                        let _ = emit(mut c, bc.enc_abc(bc.OP_CLASS_SETTER, target, kr, tmp_r), sp)
+                    },
+                    ast.PInit | ast.PProto | ast.PMethod => {
+                        let op = if let KPriv(_) = k {
+                            bc.OP_PRIVATE_METHOD
+                        } else {
+                            bc.OP_CLASS_METHOD
+                        }
+                        let _ = emit(mut c, bc.enc_abc(op, target, kr, tmp_r), sp)
+                    },
+                }
+                free_to(mut c, kr)
+            },
+            CField(_, KComputed(eid), _) => {
+                let slot = declare_local(mut c, field_key_slot(eid), true, sp)?
+                compile_expr_into(mut c, eid, tmp_r)?
+                let _ = emit(mut c, bc.enc_abc(bc.OP_TO_KEY, slot, tmp_r, 0u32), sp)
+            },
+            ast.CMethod(
+                _,
+                ast.PInit | ast.PProto | ast.PGet | ast.PSet | ast.PMethod,
+                ast.KIdent(..) | ast.KPriv(..) | ast.KStr(..) | ast.KNum(..) | ast.KComputed(..),
+                _,
+            )
+                | ast.CField(
+                    _,
+                    ast.KIdent(..)
+                        | ast.KPriv(..)
+                        | ast.KStr(..)
+                        | ast.KNum(..)
+                        | ast.KComputed(..),
+                    _,
+                ) => (),
+        }
+    }
+    if let Some(name) = cdef.name {
+        let reg = declare_local(mut c, clone(name), true, sp)?
+        let _ = emit(mut c, bc.enc_abc(bc.OP_MOV, reg, dst, 0u32), sp)
+        settle_local(mut c, reg)
+    }
+    if list.len(static_fields) != 0 {
+        let init = compile_static_fields(mut c, static_fields, sp)?
+        let receiver = alloc_reg(mut c, sp)?
+        let _ = emit(mut c, bc.enc_abx(bc.OP_CLOSURE, tmp_r, init), sp)
+        let _ = emit(mut c, bc.enc_abc(bc.OP_MOV, receiver, dst, 0u32), sp)
+        let _ = emit(mut c, bc.enc_abc(bc.OP_CALL_METHOD, tmp_r, 0u32, 0u32), sp)
+    }
+    end_scope(mut c, sp)
+    free_to(mut c, base)
+    let _ = list.pop(mut c.private_scopes)
+    val.compile_refund(mut c.meter, bytes[(u32, u32)])
+    Ok(())
+}
+
+fn field_key_slot(eid: u32) -> String {
+    "\u{0}field\(eid)"
+}
+
+fn private_slot(id: u32) -> String {
+    "\u{0}private\(id)"
+}
+
+fn emit_instance_init(
+    mut c: Compiler,
+    template: Option[u32],
+    fields: List[(ast.PropKey, Option[u32])],
+    receiver: u32,
+    sp: val.Span,
+) -> Result[(), val.Diagnostic] {
+    if let Some(id) = template {
+        let reg = alloc_reg(mut c, sp)?
+        emit_load_name(mut c, private_slot(id), reg, sp)
+        let _ = emit(mut c, bc.enc_abc(bc.OP_INIT_PRIVATE, receiver, reg, 0u32), sp)
+        free_to(mut c, reg)
+    }
+    emit_fields(mut c, fields, receiver, sp)
+}
+
+fn emit_fields(
+    mut c: Compiler,
+    fields: List[(ast.PropKey, Option[u32])],
+    receiver: u32,
+    sp: val.Span,
+) -> Result[(), val.Diagnostic] {
+    let tmp = alloc_reg(mut c, sp)?
+    for (field, init) in fields {
+        let mut infer = false
+        if let Some(eid) = init {
+            infer = match c.tree.exprs[int.widen(eid)].kind {
+                EFn(id) => option.is_none(c.tree.fns[int.widen(id)].name),
+                EClass(id) => option.is_none(c.tree.classes[int.widen(id)].name),
+                ast.ENull
+                    | ast.EBool(..)
+                    | ast.ENum(..)
+                    | ast.EBigInt(..)
+                    | ast.EStr(..)
+                    | ast.ERegex(..)
+                    | ast.EThis
+                    | ast.ESuper
+                    | ast.EIdent(..)
+                    | ast.EArray(..)
+                    | ast.EObject(..)
+                    | ast.ETemplate(..)
+                    | ast.ETemplateObject(..)
+                    | ast.EUnary(..)
+                    | ast.EUpdate(..)
+                    | ast.EBinary(..)
+                    | ast.ECond(..)
+                    | ast.EAssign(..)
+                    | ast.EAssignPat(..)
+                    | ast.EMember(..)
+                    | ast.EPrivMember(..)
+                    | ast.EPrivateIn(..)
+                    | ast.EIndex(..)
+                    | ast.ECall(..)
+                    | ast.EChain(..)
+                    | ast.ENew(..)
+                    | ast.EAwait(..)
+                    | ast.EYield(..)
+                    | ast.ESeq(..) => false,
+            }
+            let index = cur_idx(c)
+            let saved = c.stack[index].field_initializer
+            c.stack[index].field_initializer = true
+            compile_expr_into(mut c, eid, tmp)?
+            c.stack[index].field_initializer = saved
+        } else {
+            let _ = emit(mut c, bc.enc_abx(bc.OP_LOAD_SPEC, tmp, 0u32), sp)
+        }
+        let key = if let KComputed(eid) = field {
+            let r = alloc_reg(mut c, sp)?
+            emit_load_name(mut c, field_key_slot(eid), r, sp)
+            r
+        } else {
+            compile_prop_key_reg(mut c, clone(field), sp)?
+        }
+        let op = if infer {
+            bc.OP_NAMED_VALUE
+        } else {
+            bc.OP_DEFINE_FIELD
+        }
+        let _ = emit(mut c, bc.enc_abc(op, receiver, key, tmp), sp)
+        free_to(mut c, key)
+    }
+    free_to(mut c, tmp)
+    Ok(())
+}
+
+// A static initializer runs after method installation with the constructor
+// as its receiver. Arrows retain that receiver after this frame exits.
+fn compile_static_fields(
+    mut c: Compiler,
+    fields: List[(ast.PropKey, Option[u32])],
+    sp: val.Span,
+) -> Result[u32, val.Diagnostic] {
+    let pid: u32 = int.narrow(list.len(c.protos))
+    val.compile_charge(mut c.meter, 0, bytes[bc.FnProto] + bytes[FnCompiler])
+    list.push(
+        mut c.protos,
+        finish_proto(new_fn_comp(
+            string.new(),
+            false,
+            false,
+            false,
+            true,
+            false,
+            val.Span(start: 0u32, end: 0u32),
+        )),
+    )
+    list.push(
+        mut c.stack,
+        new_fn_comp(
+            string.from("<static fields>"),
+            false,
+            false,
+            false,
+            true,
+            false,
+            val.Span(start: 0u32, end: 0u32),
+        ),
+    )
+    let receiver = alloc_reg(mut c, sp)?
+    let _ = emit(mut c, bc.enc_abc(bc.OP_LOAD_THIS, receiver, 0u32, 0u32), sp)
+    emit_fields(mut c, fields, receiver, sp)?
+    let _ = emit(mut c, bc.enc_abc(bc.OP_RET, receiver, 0u32, 0u32), sp)
+    let fc = option.unwrap(list.pop(mut c.stack))
+    val.compile_refund(mut c.meter, bytes[FnCompiler])
+    c.protos[int.widen(pid)] = finish_proto(take fc)
+    Ok(pid)
+}
+
+fn compile_class_ctor(
+    mut c: Compiler,
+    name: Option[String],
+    ctor_fn: Option[u32],
+    inst_fields: List[(ast.PropKey, Option[u32])],
+    template: Option[u32],
+    has_super: bool,
+    text: val.Span,
+    sp: val.Span,
+) -> Result[u32, val.Diagnostic] {
+    let pid: u32 = int.narrow(list.len(c.protos))
+    let cname: String = match name {
+        Some(s) => clone(s),
+        None => string.new()
+    }
+    val.compile_charge(mut c.meter, 0, bytes[bc.FnProto])
+    list.push(
+        mut c.protos,
+        bc.FnProto(
+            name: clone(cname),
+            param_count: 0u32,
+            arity: 0u32,
+            max_regs: 0u32,
+            is_async: false,
+            is_generator: false,
+            is_arrow: false,
+            text: val.Span(start: 0u32, end: 0u32),
+            code: list.new(),
+            spans: list.new(),
+            consts: list.new(),
+            upvals: list.new(),
+            handlers: list.new(),
+            ics: list.new(),
+        ),
+    )
+    val.compile_charge(mut c.meter, 0, bytes[FnCompiler])
+    list.push(mut c.stack, new_fn_comp(take cname, false, false, false, false, has_super, text))
+    if has_super {
+        let _ = emit(mut c, bc.enc_abc(bc.OP_BEGIN_DERIVED, 0u32, 0u32, 0u32), sp)
+        if ctor_fn != None {
+            c.stack[cur_idx(c)].private_template = template
+            c.stack[cur_idx(c)].derived_fields = clone(inst_fields)
+        }
+    }
+    let this_r = alloc_reg(mut c, sp)?
+    let mut param_regs: List[u32] = list.new()
+    if let Some(fidx) = ctor_fn {
+        // Reclaim reg 0 for params first!
+        free_to(mut c, 0u32)
+        let fdef: ast.FnDef = clone(c.tree.fns[int.widen(fidx)])
+        validate_parameters(mut c, fdef)?
+        let mut fixed: u32 = 0u32
+        for pm in fdef.params {
+            if pm.is_rest {
+                let r = alloc_reg(mut c, sp)?
+                list.push(mut param_regs, r)
+                let _ = emit(mut c, bc.enc_abc(bc.OP_GET_ARGS_REST, r, fixed, 0u32), sp)
+            } else {
+                let r = alloc_reg(mut c, sp)?
+                list.push(mut param_regs, r)
+                fixed += 1u32
+            }
+        }
+        c.stack[cur_idx(c)].param_count = fixed
+        c.stack[cur_idx(c)].arity = function_arity(fdef.params)
+        prepare_arguments(mut c, sp)?
+        prepare_parameters(mut c, fdef.params, sp)?
+        let tr = alloc_reg(mut c, sp)?
+        let _ = emit(mut c, bc.enc_abc(bc.OP_LOAD_THIS, tr, 1u32, 0u32), sp)
+        // Bind params + TS param properties
+        let mut pi: u64 = 0u64
+        while pi < list.len(fdef.params) {
+            let pm: ast.Param = clone(fdef.params[pi])
+            let pr = param_regs[pi]
+            let ast.Param(pat: pm_pat, default_val: pm_def, prop_assign: take pm_prop, ..) = take pm
+            if let Some(def_e) = pm_def {
+                let tmp = alloc_reg(mut c, sp)?
+                let _ = emit(mut c, bc.enc_abx(bc.OP_LOAD_SPEC, tmp, 0u32), sp)
+                let _ = emit(mut c, bc.enc_abc(bc.OP_STRICT_EQ, tmp, pr, tmp), sp)
+                let j = emit_jmp(mut c, bc.OP_JMP_FALSE, tmp, sp)
+                free_to(mut c, tmp)
+                compile_initializer(mut c, pm_pat, def_e, pr)?
+                patch_jmp(mut c, j)
+            }
+            bind_pattern(mut c, pm_pat, pr, false, true)?
+            if let Some(take pname) = take pm_prop {
+                emit_set_prop_name(mut c, tr, pname, pr, sp)?
+            }
+            pi += 1u64
+        }
+        if !has_super {
+            emit_instance_init(mut c, template, inst_fields, tr, sp)?
+        }
+        match fdef.body {
+            BBlock(stmts) => {
+                separate_vars(mut c, stmts, sp)?
+                hoist_block(mut c, stmts, sp)?
+                for s in stmts {
+                    compile_stmt(mut c, s)?
+                }
+            },
+            BExpr(e) => {
+                let r = alloc_reg(mut c, sp)?
+                compile_expr_into(mut c, e, r)?
+            },
+        }
+        if has_super {
+            let _ = emit(mut c, bc.enc_abx(bc.OP_LOAD_SPEC, tr, 0u32), sp)
+        }
+        let _ = emit(
+            mut c,
+            bc.enc_abc(
+                bc.OP_RET,
+                tr,
+                if has_super {
+                    1u32
+                } else {
+                    0u32
+                },
+                0u32,
+            ),
+            sp,
+        )
+    } else {
+        let _ = emit(mut c, bc.enc_abc(bc.OP_LOAD_THIS, this_r, 1u32, 0u32), sp)
+        if has_super {
+            // Default derived constructor forwards arguments to super
+            let rest_r = alloc_reg(mut c, sp)?
+            let _ = emit(mut c, bc.enc_abc(bc.OP_GET_ARGS_REST, rest_r, 0u32, 0u32), sp)
+            let sup_r = alloc_reg(mut c, sp)?
+            let _ = emit(mut c, bc.enc_abc(bc.OP_LOAD_SUPER_PROTO, sup_r, 0u32, 0u32), sp)
+            let result = alloc_reg(mut c, sp)?
+            let _ = emit(mut c, bc.enc_abc(bc.OP_MOV, result, sup_r, 0u32), sp)
+            let _ = emit(mut c, bc.enc_abc(bc.OP_CALL_SPREAD, result, this_r, rest_r), sp)
+            let _ = emit(mut c, bc.enc_abc(bc.OP_SUPER_RESULT, this_r, result, sup_r), sp)
+            free_to(mut c, rest_r)
+        }
+        emit_instance_init(mut c, template, inst_fields, this_r, sp)?
+        let _ = emit(mut c, bc.enc_abc(bc.OP_RET, this_r, 0u32, 0u32), sp)
+    }
+    val.compile_refund(mut c.meter, bytes[FnCompiler])
+    let fc = option.unwrap(list.pop(mut c.stack))
+    c.protos[int.widen(pid)] = finish_proto(take fc)
+    Ok(pid)
+}
+
+fn parse_js_num_lit(s: String) -> Result[f64, String] {
+    let raw = string.as_bytes(s)
+    let n = list.len(raw)
+    if n >= 2u64 && raw[0u64] == b'0' {
+        let c1 = raw[1u64]
+        let radix: u32 = match c1 {
+            b'x' | b'X' => 16u32,
+            b'b' | b'B' => 2u32,
+            b'o' | b'O' => 8u32,
+            _ => 0u32,
+        }
+        if radix != 0u32 {
+            let sub = result.unwrap(string.from_utf8(clone(list.slice(raw, 2u64, n))))
+            return match std.int.parse_uint(sub, radix) {
+                Ok(v) => Ok(float.from_int(v)),
+                Error(_) => match bigint_js.parse_short(s) {
+                    Ok(bi) => Ok(bigint_js.to_f64(bi)),
+                    Error(TooBig(large)) => Ok(std.float.INFINITY),
+                    Error(NotInteger) => Error(string.from(bigint_js.bad_number_text(NotInteger))),
+                },
+            }
+        }
+    }
+    match std.float.parse64(s) {
+        Ok(f) => Ok(f),
+        Error(OutOfRange) => Ok(std.float.INFINITY),
+        Error(Empty | Invalid(..)) => Error(string.from("invalid numeric literal")),
+    }
+}
+
+fn compile_expr_into(mut c: Compiler, eid: u32, dst: u32) -> Result[(), val.Diagnostic] {
+    refused_check(c)?
+    let enode: ast.ExprNode = clone(c.tree.exprs[int.widen(eid)])
+    let ast.ExprNode(kind: take ekind, span: sp) = take enode
+    let base = c.stack[cur_idx(c)].next_reg
+    match take ekind {
+        ENull => {
+            let _ = emit(mut c, bc.enc_abx(bc.OP_LOAD_SPEC, dst, 1u32), sp)
+        },
+        EBool(b) => {
+            let _ = emit(
+                mut c,
+                bc.enc_abx(
+                    bc.OP_LOAD_SPEC,
+                    dst,
+                    if b {
+                        3u32
+                    } else {
+                        2u32
+                    },
+                ),
+                sp,
+            )
+        },
+        ENum(s) => {
+            let f = parse_js_num_lit(s) ?=> |take e| comp_err(c, sp, take e)
+            if std.float.is_finite(f)
+                && float.eq(float.trunc(f), f)
+                && float.to_bits64(f) != val.NEG_ZERO_BITS
+                && float.ge(f, -32768.0)
+                && float.le(f, 32767.0) {
+                if let Ok(n) = (float.to_int(f) : Result[i32, FloatError]) {
+                    let _ = emit(mut c, bc.enc_asbx(bc.OP_LOAD_I16, dst, n), sp)
+                    return Ok(())
+                }
+            }
+            let cid = add_const(mut c, CF64(f))
+            let _ = emit(mut c, bc.enc_abx(bc.OP_LOAD_CONST, dst, cid), sp)
+        },
+        EBigInt(take s) => {
+            let cid = add_const(mut c, CBigInt(take s))
+            let _ = emit(mut c, bc.enc_abx(bc.OP_LOAD_CONST, dst, cid), sp)
+        },
+        EStr(take bs) => {
+            let cid = add_str_const(mut c, take bs)
+            let _ = emit(mut c, bc.enc_abx(bc.OP_LOAD_CONST, dst, cid), sp)
+        },
+        ERegex(take pat, take fl) => {
+            let size = string.byte_len(pat) + string.byte_len(fl)
+            val.compile_charge(mut c.meter, size, size)
+            refused_check(c)?
+            if let Error(take message) = re_js.validate(pat, fl) {
+                return Error(comp_err(c, sp, take message))
+            }
+            val.compile_refund(mut c.meter, size)
+            let cid = add_const(mut c, CRegex(take pat, take fl))
+            let _ = emit(mut c, bc.enc_abx(bc.OP_NEW_REGEX, dst, cid), sp)
+        },
+        EThis => {
+            let _ = emit(mut c, bc.enc_abc(bc.OP_LOAD_THIS, dst, 0u32, 0u32), sp)
+        },
+        ESuper => {
+            let _ = emit(mut c, bc.enc_abc(bc.OP_LOAD_SUPER_PROTO, dst, 0u32, 0u32), sp)
+        },
+        EIdent(name) => {
+            if name == "arguments" && c.stack[cur_idx(c)].field_initializer {
+                return Error(comp_err(c, sp, string.from("arguments in class field initializer")))
+            }
+            if name == "undefined" && resolve_local_in(c.stack[cur_idx(c)], name) == None {
+                let _ = emit(mut c, bc.enc_abx(bc.OP_LOAD_SPEC, dst, 0u32), sp)
+            } else {
+                emit_load_name(mut c, name, dst, sp)
+            }
+        },
+        EFn(fidx) => {
+            let pid = compile_fn_def(mut c, fidx, true)?
+            let _ = emit(mut c, bc.enc_abx(bc.OP_CLOSURE, dst, pid), sp)
+        },
+        EClass(cidx) => compile_class_into(mut c, cidx, dst)?,
+        EArray(elems) => {
+            let _ = emit(mut c, bc.enc_abc(bc.OP_NEW_ARR, dst, 0u32, 0u32), sp)
+            let tr = alloc_reg(mut c, sp)?
+            for el in elems {
+                match el {
+                    ElemHole => {
+                        let _ = emit(mut c, bc.enc_abx(bc.OP_LOAD_SPEC, tr, bc.SPEC_HOLE), sp)
+                        let _ = emit(mut c, bc.enc_abc(bc.OP_ARR_PUSH, dst, tr, 0u32), sp)
+                    },
+                    ElemExpr(e) => {
+                        compile_expr_into(mut c, e, tr)?
+                        let _ = emit(mut c, bc.enc_abc(bc.OP_ARR_PUSH, dst, tr, 0u32), sp)
+                    },
+                    ElemSpread(e, _) => {
+                        compile_expr_into(mut c, e, tr)?
+                        emit_spread(mut c, dst, tr, sp)?
+                    },
+                }
+            }
+            free_to(mut c, base)
+        },
+        EObject(props) => {
+            let _ = emit(mut c, bc.enc_abc(bc.OP_NEW_OBJ, dst, 0u32, 0u32), sp)
+            let vr = alloc_reg(mut c, sp)?
+            for pr in props {
+                match pr {
+                    PSpread(e, _) => {
+                        compile_expr_into(mut c, e, vr)?
+                        let _ = emit(mut c, bc.enc_abc(bc.OP_OBJ_SPREAD, dst, vr, 0u32), sp)
+                    },
+                    PField(PProto, _, val_e) => {
+                        compile_expr_into(mut c, val_e, vr)?
+                        let _ = emit(mut c, bc.enc_abc(bc.OP_SET_PROTO, dst, vr, 1u32), sp)
+                    },
+                    PField(PGet, key, val_e) => {
+                        let infer = match c.tree.exprs[int.widen(val_e)].kind {
+                            EFn(id) => option.is_none(c.tree.fns[int.widen(id)].name),
+                            EClass(id) => option.is_none(c.tree.classes[int.widen(id)].name),
+                            ast.ENull
+                                | ast.EBool(..)
+                                | ast.ENum(..)
+                                | ast.EBigInt(..)
+                                | ast.EStr(..)
+                                | ast.ERegex(..)
+                                | ast.EThis
+                                | ast.ESuper
+                                | ast.EIdent(..)
+                                | ast.EArray(..)
+                                | ast.EObject(..)
+                                | ast.ETemplate(..)
+                                | ast.ETemplateObject(..)
+                                | ast.EUnary(..)
+                                | ast.EUpdate(..)
+                                | ast.EBinary(..)
+                                | ast.ECond(..)
+                                | ast.EAssign(..)
+                                | ast.EAssignPat(..)
+                                | ast.EMember(..)
+                                | ast.EPrivMember(..)
+                                | ast.EPrivateIn(..)
+                                | ast.EIndex(..)
+                                | ast.ECall(..)
+                                | ast.EChain(..)
+                                | ast.ENew(..)
+                                | ast.EAwait(..)
+                                | ast.EYield(..)
+                                | ast.ESeq(..) => false,
+                        }
+                        // Compute and coerce the property key before the value.
+                        let kr = compile_prop_key_reg(mut c, clone(key), sp)?
+                        if let KComputed(_) = key {
+                            let _ = emit(mut c, bc.enc_abc(bc.OP_TO_KEY, kr, kr, 0), sp)
+                        }
+                        compile_expr_into(mut c, val_e, vr)?
+                        let _ = emit(mut c, bc.enc_abc(bc.OP_DEF_GETTER, dst, kr, vr), sp)
+                        free_to(mut c, kr)
+                    },
+                    PField(PSet, key, val_e) => {
+                        let infer = match c.tree.exprs[int.widen(val_e)].kind {
+                            EFn(id) => option.is_none(c.tree.fns[int.widen(id)].name),
+                            EClass(id) => option.is_none(c.tree.classes[int.widen(id)].name),
+                            ast.ENull
+                                | ast.EBool(..)
+                                | ast.ENum(..)
+                                | ast.EBigInt(..)
+                                | ast.EStr(..)
+                                | ast.ERegex(..)
+                                | ast.EThis
+                                | ast.ESuper
+                                | ast.EIdent(..)
+                                | ast.EArray(..)
+                                | ast.EObject(..)
+                                | ast.ETemplate(..)
+                                | ast.ETemplateObject(..)
+                                | ast.EUnary(..)
+                                | ast.EUpdate(..)
+                                | ast.EBinary(..)
+                                | ast.ECond(..)
+                                | ast.EAssign(..)
+                                | ast.EAssignPat(..)
+                                | ast.EMember(..)
+                                | ast.EPrivMember(..)
+                                | ast.EPrivateIn(..)
+                                | ast.EIndex(..)
+                                | ast.ECall(..)
+                                | ast.EChain(..)
+                                | ast.ENew(..)
+                                | ast.EAwait(..)
+                                | ast.EYield(..)
+                                | ast.ESeq(..) => false,
+                        }
+                        // Compute and coerce the property key before the value.
+                        let kr = compile_prop_key_reg(mut c, clone(key), sp)?
+                        if let KComputed(_) = key {
+                            let _ = emit(mut c, bc.enc_abc(bc.OP_TO_KEY, kr, kr, 0), sp)
+                        }
+                        compile_expr_into(mut c, val_e, vr)?
+                        let _ = emit(mut c, bc.enc_abc(bc.OP_DEF_SETTER, dst, kr, vr), sp)
+                        free_to(mut c, kr)
+                    },
+                    PField(PMethod, key, val_e) => {
+                        let infer = match c.tree.exprs[int.widen(val_e)].kind {
+                            EFn(id) => option.is_none(c.tree.fns[int.widen(id)].name),
+                            EClass(id) => option.is_none(c.tree.classes[int.widen(id)].name),
+                            ast.ENull
+                                | ast.EBool(..)
+                                | ast.ENum(..)
+                                | ast.EBigInt(..)
+                                | ast.EStr(..)
+                                | ast.ERegex(..)
+                                | ast.EThis
+                                | ast.ESuper
+                                | ast.EIdent(..)
+                                | ast.EArray(..)
+                                | ast.EObject(..)
+                                | ast.ETemplate(..)
+                                | ast.ETemplateObject(..)
+                                | ast.EUnary(..)
+                                | ast.EUpdate(..)
+                                | ast.EBinary(..)
+                                | ast.ECond(..)
+                                | ast.EAssign(..)
+                                | ast.EAssignPat(..)
+                                | ast.EMember(..)
+                                | ast.EPrivMember(..)
+                                | ast.EPrivateIn(..)
+                                | ast.EIndex(..)
+                                | ast.ECall(..)
+                                | ast.EChain(..)
+                                | ast.ENew(..)
+                                | ast.EAwait(..)
+                                | ast.EYield(..)
+                                | ast.ESeq(..) => false,
+                        }
+                        // Compute and coerce the property key before the value.
+                        let kr = compile_prop_key_reg(mut c, clone(key), sp)?
+                        if let KComputed(_) = key {
+                            let _ = emit(mut c, bc.enc_abc(bc.OP_TO_KEY, kr, kr, 0), sp)
+                        }
+                        compile_expr_into(mut c, val_e, vr)?
+                        let _ = emit(mut c, bc.enc_abc(bc.OP_OBJECT_METHOD, dst, kr, vr), sp)
+                        free_to(mut c, kr)
+                    },
+                    PField(PInit, key, val_e) => {
+                        let infer = match c.tree.exprs[int.widen(val_e)].kind {
+                            EFn(id) => option.is_none(c.tree.fns[int.widen(id)].name),
+                            EClass(id) => option.is_none(c.tree.classes[int.widen(id)].name),
+                            ast.ENull
+                                | ast.EBool(..)
+                                | ast.ENum(..)
+                                | ast.EBigInt(..)
+                                | ast.EStr(..)
+                                | ast.ERegex(..)
+                                | ast.EThis
+                                | ast.ESuper
+                                | ast.EIdent(..)
+                                | ast.EArray(..)
+                                | ast.EObject(..)
+                                | ast.ETemplate(..)
+                                | ast.ETemplateObject(..)
+                                | ast.EUnary(..)
+                                | ast.EUpdate(..)
+                                | ast.EBinary(..)
+                                | ast.ECond(..)
+                                | ast.EAssign(..)
+                                | ast.EAssignPat(..)
+                                | ast.EMember(..)
+                                | ast.EPrivMember(..)
+                                | ast.EPrivateIn(..)
+                                | ast.EIndex(..)
+                                | ast.ECall(..)
+                                | ast.EChain(..)
+                                | ast.ENew(..)
+                                | ast.EAwait(..)
+                                | ast.EYield(..)
+                                | ast.ESeq(..) => false,
+                        }
+                        // Compute and coerce the property key before the value.
+                        let kr = compile_prop_key_reg(mut c, clone(key), sp)?
+                        if let KComputed(_) = key {
+                            let _ = emit(mut c, bc.enc_abc(bc.OP_TO_KEY, kr, kr, 0), sp)
+                        }
+                        compile_expr_into(mut c, val_e, vr)?
+                        let op = if infer {
+                            bc.OP_NAMED_VALUE
+                        } else {
+                            bc.OP_DEFINE_FIELD
+                        }
+                        let _ = emit(mut c, bc.enc_abc(op, dst, kr, vr), sp)
+                        free_to(mut c, kr)
+                    },
+                }
+            }
+            free_to(mut c, base)
+        },
+        ETemplateObject(cooked, raw) => {
+            // The same source site can be reached through different closures.
+            let site = alloc_reg(mut c, sp)?
+            let key = add_str_const_s(mut c, "\(sp.start)")
+            let _ = emit(mut c, bc.enc_abx(bc.OP_LOAD_CONST, site, key), sp)
+            let _ = emit(mut c, bc.enc_abc(bc.OP_GET_TEMPLATE, dst, site, 0), sp)
+            let hit = emit_jmp(mut c, bc.OP_JMP_TRUE, dst, sp)
+            let rv = alloc_reg(mut c, sp)?
+            let temp = alloc_reg(mut c, sp)?
+            let _ = emit(mut c, bc.enc_abc(bc.OP_NEW_ARR, dst, 0, 0), sp)
+            let _ = emit(mut c, bc.enc_abc(bc.OP_NEW_ARR, rv, 0, 0), sp)
+            let mut i = 0u64
+            while i < list.len(raw) {
+                if let Some(bs) = cooked[i] {
+                    let cid = add_str_const(mut c, clone(bs))
+                    let _ = emit(mut c, bc.enc_abx(bc.OP_LOAD_CONST, temp, cid), sp)
+                } else {
+                    let _ = emit(mut c, bc.enc_abx(bc.OP_LOAD_SPEC, temp, 0), sp)
+                }
+                let _ = emit(mut c, bc.enc_abc(bc.OP_ARR_PUSH, dst, temp, 0), sp)
+                let rid = add_str_const(mut c, clone(raw[i]))
+                let _ = emit(mut c, bc.enc_abx(bc.OP_LOAD_CONST, temp, rid), sp)
+                let _ = emit(mut c, bc.enc_abc(bc.OP_ARR_PUSH, rv, temp, 0), sp)
+                i += 1
+            }
+            let _ = emit(mut c, bc.enc_abc(bc.OP_STORE_TEMPLATE, dst, site, rv), sp)
+            patch_jmp(mut c, hit)
+            free_to(mut c, base)
+        },
+        ETemplate(quasis, exprs) => {
+            let cid0 = add_str_const(mut c, clone(quasis[0u64]))
+            let _ = emit(mut c, bc.enc_abx(bc.OP_LOAD_CONST, dst, cid0), sp)
+            let tr = alloc_reg(mut c, sp)?
+            let mut i: u64 = 0u64
+            while i < list.len(exprs) {
+                compile_expr_into(mut c, exprs[i], tr)?
+                let _ = emit(mut c, bc.enc_abc(bc.OP_TO_KEY, tr, tr, 0), sp)
+                let _ = emit(mut c, bc.enc_abc(bc.OP_ADD, dst, dst, tr), sp)
+                let q: Bytes = clone(quasis[i + 1u64])
+                if list.len(q) > 0u64 {
+                    let cid = add_str_const(mut c, take q)
+                    let _ = emit(mut c, bc.enc_abx(bc.OP_LOAD_CONST, tr, cid), sp)
+                    let _ = emit(mut c, bc.enc_abc(bc.OP_ADD, dst, dst, tr), sp)
+                }
+                i += 1u64
+            }
+            free_to(mut c, base)
+        },
+        EUnary(op, sub) => {
+            match op {
+                UTypeof => {
+                    let sub_k: ast.ExprKind = clone(c.tree.exprs[int.widen(sub)].kind)
+                    if let EIdent(name) = take sub_k {
+                        if name == "arguments" && c.stack[cur_idx(c)].field_initializer {
+                            return Error(comp_err(
+                                c,
+                                sp,
+                                string.from("arguments in field initializer"),
+                            ))
+                        }
+                        if let BGlobal(gname) = resolve_binding(mut c, name) {
+                            let cid = add_str_const_s(mut c, gname)
+                            let _ = emit(mut c, bc.enc_abx(bc.OP_TYPEOF_GLOBAL, dst, cid), sp)
+                            return Ok(())
+                        }
+                    }
+                    compile_expr_into(mut c, sub, dst)?
+                    let _ = emit(mut c, bc.enc_abc(bc.OP_TYPEOF, dst, dst, 0u32), sp)
+                },
+                UDelete => {
+                    let mark = list.len(c.chain_exits)
+                    let (target, chained) = chain_target(c, sub)
+                    let del_k: ast.ExprKind = clone(c.tree.exprs[int.widen(target)].kind)
+                    match take del_k {
+                        EPrivMember(_, _, _)
+                            | EIdent(
+                                _,
+                            ) => return Error(comp_err(
+                            c,
+                            sp,
+                            string.from("invalid strict delete target"),
+                        )),
+                        EMember(oe, prop, optional) => {
+                            compile_delete(mut c, oe, KIdent(take prop), optional, dst, sp)?
+                            free_to(mut c, base)
+                        },
+                        EIndex(oe, ie, optional) => {
+                            compile_delete(mut c, oe, KComputed(ie), optional, dst, sp)?
+                            free_to(mut c, base)
+                        },
+                        ast.ENull
+                            | ast.EBool(..)
+                            | ast.ENum(..)
+                            | ast.EBigInt(..)
+                            | ast.EStr(..)
+                            | ast.ERegex(..)
+                            | ast.EThis
+                            | ast.ESuper
+                            | ast.EArray(..)
+                            | ast.EObject(..)
+                            | ast.ETemplate(..)
+                            | ast.ETemplateObject(..)
+                            | ast.EFn(..)
+                            | ast.EClass(..)
+                            | ast.EUnary(..)
+                            | ast.EUpdate(..)
+                            | ast.EBinary(..)
+                            | ast.ECond(..)
+                            | ast.EAssign(..)
+                            | ast.EAssignPat(..)
+                            | ast.EPrivateIn(..)
+                            | ast.ECall(..)
+                            | ast.EChain(..)
+                            | ast.ENew(..)
+                            | ast.EAwait(..)
+                            | ast.EYield(..)
+                            | ast.ESeq(..) => {
+                            compile_expr_into(mut c, target, dst)?
+                            let _ = emit(mut c, bc.enc_abx(bc.OP_LOAD_SPEC, dst, 3u32), sp) // true
+                        },
+                    }
+                    if chained {
+                        end_chain(mut c, mark, dst, 3u32, sp)
+                    }
+                },
+                UPlus | UMinus | UNot | UBitNot | UVoid => {
+                    compile_expr_into(mut c, sub, dst)?
+                    let bc_op = match op {
+                        UMinus => bc.OP_NEG,
+                        UPlus => bc.OP_POS,
+                        UNot => bc.OP_NOT,
+                        UBitNot => bc.OP_BIT_NOT,
+                        UVoid => bc.OP_VOID,
+                        UTypeof | UDelete => bc.OP_NOP,
+                    }
+                    let _ = emit(mut c, bc.enc_abc(bc_op, dst, dst, 0u32), sp)
+                },
+            }
+        },
+        EUpdate(is_inc, is_prefix, target) => {
+            let cur_r = alloc_reg(mut c, sp)?
+            let one_r = alloc_reg(mut c, sp)?
+            let reference = assignment_ref(mut c, target, Some(cur_r), sp)?
+            let _ = emit(mut c, bc.enc_abc(bc.OP_TO_NUMERIC, cur_r, cur_r, 0u32), sp)
+            if !is_prefix {
+                let _ = emit(mut c, bc.enc_abc(bc.OP_MOV, dst, cur_r, 0u32), sp)
+            }
+            let _ = emit(mut c, bc.enc_abc(bc.OP_UNIT, one_r, cur_r, 0u32), sp)
+            let _ = emit(
+                mut c,
+                bc.enc_abc(
+                    if is_inc {
+                        bc.OP_ADD
+                    } else {
+                        bc.OP_SUB
+                    },
+                    cur_r,
+                    cur_r,
+                    one_r,
+                ),
+                sp,
+            )
+            store_ref(mut c, reference, cur_r, sp)?
+            if is_prefix {
+                let _ = emit(mut c, bc.enc_abc(bc.OP_MOV, dst, cur_r, 0u32), sp)
+            }
+            free_to(mut c, base)
+        },
+        EBinary(op, lhs, rhs) => {
+            match op {
+                BAnd => {
+                    compile_expr_into(mut c, lhs, dst)?
+                    let j = emit_jmp(mut c, bc.OP_JMP_FALSE, dst, sp)
+                    compile_expr_into(mut c, rhs, dst)?
+                    patch_jmp(mut c, j)
+                },
+                BOr => {
+                    compile_expr_into(mut c, lhs, dst)?
+                    let j = emit_jmp(mut c, bc.OP_JMP_TRUE, dst, sp)
+                    compile_expr_into(mut c, rhs, dst)?
+                    patch_jmp(mut c, j)
+                },
+                BNullish => {
+                    compile_expr_into(mut c, lhs, dst)?
+                    let j = emit_jmp(mut c, bc.OP_JMP_NOT_NULLISH, dst, sp)
+                    compile_expr_into(mut c, rhs, dst)?
+                    patch_jmp(mut c, j)
+                },
+                BAdd
+                    | BSub
+                    | BMul
+                    | BDiv
+                    | BMod
+                    | BPow
+                    | BEq
+                    | BNeq
+                    | BStrictEq
+                    | BStrictNeq
+                    | BLt
+                    | BLe
+                    | BGt
+                    | BGe
+                    | BBitAnd
+                    | BBitOr
+                    | BBitXor
+                    | BShl
+                    | BShr
+                    | BUshr
+                    | BIn
+                    | BInstanceof => {
+                    let lr = alloc_reg(mut c, sp)?
+                    let rr = alloc_reg(mut c, sp)?
+                    compile_expr_into(mut c, lhs, lr)?
+                    compile_expr_into(mut c, rhs, rr)?
+                    let bc_op = match op {
+                        BAdd => bc.OP_ADD,
+                        BSub => bc.OP_SUB,
+                        BMul => bc.OP_MUL,
+                        BDiv => bc.OP_DIV,
+                        BMod => bc.OP_MOD,
+                        BPow => bc.OP_POW,
+                        BEq => bc.OP_EQ,
+                        BNeq => bc.OP_NEQ,
+                        BStrictEq => bc.OP_STRICT_EQ,
+                        BStrictNeq => bc.OP_STRICT_NEQ,
+                        BLt => bc.OP_LT,
+                        BLe => bc.OP_LE,
+                        BGt => bc.OP_GT,
+                        BGe => bc.OP_GE,
+                        BBitAnd => bc.OP_BIT_AND,
+                        BBitOr => bc.OP_BIT_OR,
+                        BBitXor => bc.OP_BIT_XOR,
+                        BShl => bc.OP_SHL,
+                        BShr => bc.OP_SHR,
+                        BUshr => bc.OP_USHR,
+                        BIn => bc.OP_IN,
+                        BInstanceof => bc.OP_INSTANCEOF,
+                        BAnd | BOr | BNullish => bc.OP_NOP,
+                    }
+                    let _ = emit(mut c, bc.enc_abc(bc_op, dst, lr, rr), sp)
+                    free_to(mut c, base)
+                },
+            }
+        },
+        ECond(test, cons, alt) => {
+            let tr = alloc_reg(mut c, sp)?
+            compile_expr_into(mut c, test, tr)?
+            let j_alt = emit_jmp(mut c, bc.OP_JMP_FALSE, tr, sp)
+            free_to(mut c, base)
+            compile_expr_into(mut c, cons, dst)?
+            let j_end = emit_jmp(mut c, bc.OP_JMP, 0u32, sp)
+            patch_jmp(mut c, j_alt)
+            compile_expr_into(mut c, alt, dst)?
+            patch_jmp(mut c, j_end)
+        },
+        EAssignPat(pat, rhs) => {
+            compile_expr_into(mut c, rhs, dst)?
+            bind_pattern(mut c, pat, dst, false, false)?
+        },
+        EAssign(op, lhs, rhs) => {
+            let is_eq = match op {
+                AEq => true,
+                AAdd
+                    | ASub
+                    | AMul
+                    | ADiv
+                    | AMod
+                    | APow
+                    | AShl
+                    | AShr
+                    | AUshr
+                    | AAnd
+                    | AOr
+                    | AXor
+                    | ALogAnd
+                    | ALogOr
+                    | ANullish => false
+            }
+            let is_short = match op {
+                ALogAnd => true,
+                ALogOr => true,
+                ANullish => true,
+                AEq
+                    | AAdd
+                    | ASub
+                    | AMul
+                    | ADiv
+                    | AMod
+                    | APow
+                    | AShl
+                    | AShr
+                    | AUshr
+                    | AAnd
+                    | AOr
+                    | AXor => false
+            }
+            if is_eq {
+                let reference = assignment_ref(mut c, lhs, None, sp)?
+                compile_named_value(mut c, lhs, false, rhs, dst)?
+                store_ref(mut c, reference, dst, sp)?
+            } else if is_short {
+                let reference = assignment_ref(mut c, lhs, Some(dst), sp)?
+                let jop = match op {
+                    ALogAnd => bc.OP_JMP_FALSE,
+                    ALogOr => bc.OP_JMP_TRUE,
+                    ANullish => bc.OP_JMP_NOT_NULLISH,
+                    AEq
+                        | AAdd
+                        | ASub
+                        | AMul
+                        | ADiv
+                        | AMod
+                        | APow
+                        | AShl
+                        | AShr
+                        | AUshr
+                        | AAnd
+                        | AOr
+                        | AXor => bc.OP_JMP_NOT_NULLISH
+                }
+                let j = emit_jmp(mut c, jop, dst, sp)
+                compile_named_value(mut c, lhs, false, rhs, dst)?
+                store_ref(mut c, reference, dst, sp)?
+                patch_jmp(mut c, j)
+            } else {
+                let lr = alloc_reg(mut c, sp)?
+                let rr = alloc_reg(mut c, sp)?
+                let reference = assignment_ref(mut c, lhs, Some(lr), sp)?
+                compile_expr_into(mut c, rhs, rr)?
+                let bc_op = match op {
+                    AAdd => bc.OP_ADD,
+                    ASub => bc.OP_SUB,
+                    AMul => bc.OP_MUL,
+                    ADiv => bc.OP_DIV,
+                    AMod => bc.OP_MOD,
+                    APow => bc.OP_POW,
+                    AShl => bc.OP_SHL,
+                    AShr => bc.OP_SHR,
+                    AUshr => bc.OP_USHR,
+                    AAnd => bc.OP_BIT_AND,
+                    AOr => bc.OP_BIT_OR,
+                    AXor => bc.OP_BIT_XOR,
+                    AEq | ALogAnd | ALogOr | ANullish => bc.OP_NOP,
+                }
+                let _ = emit(mut c, bc.enc_abc(bc_op, dst, lr, rr), sp)
+                store_ref(mut c, reference, dst, sp)?
+            }
+            free_to(mut c, base)
+        },
+        EMember(obj_e, prop, optional) => {
+            if let ESuper = c.tree.exprs[int.widen(obj_e)].kind {
+                let cid = add_str_const_s(mut c, prop)
+                let _ = emit(mut c, bc.enc_abx(bc.OP_SUPER_GET, dst, cid), sp)
+                return Ok(())
+            }
+            let or = alloc_reg(mut c, sp)?
+            compile_expr_into(mut c, obj_e, or)?
+            if optional {
+                leave_chain(mut c, or, sp)
+            }
+            emit_get_prop_name(mut c, dst, or, prop, sp)?
+            free_to(mut c, base)
+        },
+        EPrivateIn(prop, obj_e) => {
+            compile_expr_into(mut c, obj_e, dst)?
+            let key = compile_prop_key_reg(mut c, KPriv(take prop), sp)?
+            let _ = emit(mut c, bc.enc_abc(bc.OP_CHECK_PRIVATE, dst, key, 2u32), sp)
+            free_to(mut c, base)
+        },
+        EPrivMember(obj_e, prop, optional) => {
+            let or = alloc_reg(mut c, sp)?
+            compile_expr_into(mut c, obj_e, or)?
+            let key = compile_prop_key_reg(mut c, KPriv(clone(prop)), sp)?
+            if optional {
+                leave_chain(mut c, or, sp)
+            }
+            read_private(mut c, dst, or, key, sp)
+            free_to(mut c, base)
+        },
+        EIndex(obj_e, idx_e, optional) => {
+            let or = alloc_reg(mut c, sp)?
+            if let ESuper = c.tree.exprs[int.widen(obj_e)].kind {
+                let key = alloc_reg(mut c, sp)?
+                emit_super_index(mut c, or, key, idx_e, dst, sp)?
+                free_to(mut c, base)
+                return Ok(())
+            }
+            compile_expr_into(mut c, obj_e, or)?
+            if optional {
+                leave_chain(mut c, or, sp)
+            }
+            let ir = alloc_reg(mut c, sp)?
+            compile_expr_into(mut c, idx_e, ir)?
+            let _ = emit(mut c, bc.enc_abc(bc.OP_GET_ELEM, dst, or, ir), sp)
+            free_to(mut c, base)
+        },
+        EChain(inner) => {
+            let mark = list.len(c.chain_exits)
+            compile_expr_into(mut c, inner, dst)?
+            end_chain(mut c, mark, dst, 0u32, sp)
+        },
+        ECall(
+            callee,
+            args,
+            optional,
+        ) => compile_call(mut c, callee, take args, optional, false, dst, sp)?,
+        ENew(callee, args) => compile_call(mut c, callee, take args, false, true, dst, sp)?,
+        EAwait(sub) => {
+            if !c.stack[cur_idx(c)].is_async
+                || (c.stack[cur_idx(c)].field_initializer && !c.stack[cur_idx(c)].is_arrow) {
+                return Error(comp_err(c, sp, string.from("await outside async body")))
+            }
+            compile_expr_into(mut c, sub, dst)?
+            let _ = emit(mut c, bc.enc_abc(bc.OP_AWAIT, dst, dst, 0u32), sp)
+        },
+        EYield(sub_opt, is_delegate) => {
+            if !c.stack[cur_idx(c)].is_generator || c.stack[cur_idx(c)].field_initializer {
+                return Error(comp_err(c, sp, string.from("yield outside generator body")))
+            }
+            if let Some(sub) = sub_opt {
+                compile_expr_into(mut c, sub, dst)?
+            } else {
+                let _ = emit(mut c, bc.enc_abx(bc.OP_LOAD_SPEC, dst, 0u32), sp)
+            }
+            if is_delegate {
+                // Keep the sent value, done flag and resume completion in adjacent
+                // registers. A return only leaves the generator when the delegate is done.
+                let asynchronous = c.stack[cur_idx(c)].is_async
+                let iter_r = alloc_reg(mut c, sp)?
+                let vr = alloc_regs(mut c, 3u32, sp)?
+                let mode = if asynchronous {
+                    4u32
+                } else {
+                    3u32
+                }
+                let _ = emit(mut c, bc.enc_abc(bc.OP_ITER_INIT, iter_r, dst, mode), sp)
+                let _ = emit(mut c, bc.enc_abx(bc.OP_LOAD_SPEC, vr, 0u32), sp)
+                let _ = emit(mut c, bc.enc_abx(bc.OP_LOAD_SPEC, vr + 2u32, 2u32), sp)
+                let loop_pc = cur_pc(c)
+                let _ = emit(mut c, bc.enc_abc(bc.OP_ITER_NEXT, vr, iter_r, 2u32), sp)
+                if asynchronous {
+                    let _ = emit(mut c, bc.enc_abc(bc.OP_AWAIT, vr, vr, 1u32), sp)
+                }
+                let _ = emit(mut c, bc.enc_abc(bc.OP_ITER_RESULT, vr, iter_r, 2u32), sp)
+                if asynchronous {
+                    let _ = emit(mut c, bc.enc_abc(bc.OP_AWAIT, vr, vr, 0u32), sp)
+                }
+                let j_done = emit_jmp(mut c, bc.OP_JMP_TRUE, vr + 1u32, sp)
+                let _ = emit(mut c, bc.enc_abc(bc.OP_YIELD, vr, vr, 2u32), sp)
+                if asynchronous {
+                    // The value of a return is awaited before the delegate sees it. A rejection
+                    // reaches the delegate as a throw.
+                    let other = emit_jmp(mut c, bc.OP_JMP_FALSE, vr + 2u32, sp)
+                    let start = cur_pc(c)
+                    emit_await_returned(mut c, vr, sp)
+                    let end = cur_pc(c)
+                    let awaited = emit_jmp(mut c, bc.OP_JMP, 0u32, sp)
+                    patch_jmp_to(mut c, awaited, loop_pc)
+                    let rejected = cur_pc(c)
+                    let _ = emit(mut c, bc.enc_abc(bc.OP_ENTER_CATCH, vr, 0u32, 0u32), sp)
+                    let _ = emit(mut c, bc.enc_abx(bc.OP_LOAD_SPEC, vr + 2u32, 1u32), sp)
+                    let idx = cur_idx(c)
+                    list.push(
+                        mut c.stack[idx].handlers,
+                        bc.TryHandler(
+                            try_start: start,
+                            try_end: end,
+                            catch_pc: rejected,
+                            finally_pc: 0xffffffffu32,
+                            exc_reg: vr,
+                        ),
+                    )
+                    patch_jmp(mut c, other)
+                }
+                let jb = emit_jmp(mut c, bc.OP_JMP, 0u32, sp)
+                patch_jmp_to(mut c, jb, loop_pc)
+                patch_jmp(mut c, j_done)
+                let normal = emit_jmp(mut c, bc.OP_JMP_FALSE, vr + 2u32, sp)
+                emit_transfer(mut c, ReturnValue, vr, sp)?
+                patch_jmp(mut c, normal)
+                let _ = emit(mut c, bc.enc_abc(bc.OP_MOV, dst, vr, 0u32), sp)
+                free_to(mut c, base)
+            } else {
+                if c.stack[cur_idx(c)].is_async {
+                    let _ = emit(mut c, bc.enc_abc(bc.OP_AWAIT, dst, dst, 0u32), sp)
+                }
+                // Resume with a value and a completion flag. A return must
+                // run enclosing finally blocks, which may themselves yield.
+                let pair = alloc_regs(mut c, 2u32, sp)?
+                let _ = emit(mut c, bc.enc_abc(bc.OP_YIELD, pair, dst, 0u32), sp)
+                let normal = emit_jmp(mut c, bc.OP_JMP_FALSE, pair + 1u32, sp)
+                if c.stack[cur_idx(c)].is_async {
+                    emit_await_returned(mut c, pair, sp)
+                }
+                emit_transfer(mut c, ReturnValue, pair, sp)?
+                patch_jmp(mut c, normal)
+                let _ = emit(mut c, bc.enc_abc(bc.OP_MOV, dst, pair, 0u32), sp)
+                free_to(mut c, pair)
+            }
+        },
+        ESeq(items) => {
+            for e in items {
+                compile_expr_into(mut c, e, dst)?
+            }
+        },
+    }
+    Ok(())
+}
+
+// Awaits the value in `value` that a caller passed to return(). The next register is scratch.
+fn emit_await_returned(mut c: Compiler, value: u32, sp: val.Span) {
+    let _ = emit(mut c, bc.enc_abc(bc.OP_AWAIT, value + 1u32, value, 3u32), sp)
+    let _ = emit(mut c, bc.enc_abc(bc.OP_AWAIT, value, value, 4u32), sp)
+}
+
+// Spread uses the same IteratorRecord as for-of. An abrupt step stops
+// evaluation before the next argument or array element can run.
+fn emit_spread(mut c: Compiler, dst: u32, src: u32, sp: val.Span) -> Result[(), val.Diagnostic] {
+    let pair = alloc_regs(mut c, 2u32, sp)?
+    let _ = emit(mut c, bc.enc_abc(bc.OP_ITER_INIT, src, src, 0u32), sp)
+    let next = cur_pc(c)
+    let _ = emit(mut c, bc.enc_abc(bc.OP_ITER_NEXT, pair, src, 0u32), sp)
+    let done = emit_jmp(mut c, bc.OP_JMP_TRUE, pair + 1u32, sp)
+    let _ = emit(mut c, bc.enc_abc(bc.OP_ARR_PUSH, dst, pair, 0u32), sp)
+    let back = emit_jmp(mut c, bc.OP_JMP, 0u32, sp)
+    patch_jmp_to(mut c, back, next)
+    patch_jmp(mut c, done)
+    free_to(mut c, pair)
+    Ok(())
+}
+
+fn has_spread(args: List[ast.CallArg]) -> bool {
+    for a in args {
+        if let ArgSpread(_) = a {
+            return true
+        }
+    }
+    false
+}
+
+fn compile_call(
+    mut c: Compiler,
+    callee: u32,
+    take args: List[ast.CallArg],
+    optional: bool,
+    is_new: bool,
+    dst: u32,
+    sp: val.Span,
+) -> Result[(), val.Diagnostic] {
+    let base = c.stack[cur_idx(c)].next_reg
+    let spread = has_spread(args)
+    // A parenthesized chain ends before the call and still supplies its receiver.
+    let mark = list.len(c.chain_exits)
+    let (target, chained) = if is_new {
+        (callee, false)
+    } else {
+        chain_target(c, callee)
+    }
+    let callee_kind: ast.ExprKind = clone(c.tree.exprs[int.widen(target)].kind)
+    // Detect method call (`obj.m(...)`, `obj[k](...)`, `obj.#p(...)`, `super.m(...)`, `super(...)`)
+    let mut is_method = false
+    let parent = match callee_kind {
+        ESuper if !is_new => Some(alloc_reg(mut c, sp)?),
+        ast.ENull
+            | ast.EBool(..)
+            | ast.ENum(..)
+            | ast.EBigInt(..)
+            | ast.EStr(..)
+            | ast.ERegex(..)
+            | ast.EThis
+            | ast.ESuper
+            | ast.EIdent(..)
+            | ast.EArray(..)
+            | ast.EObject(..)
+            | ast.ETemplate(..)
+            | ast.ETemplateObject(..)
+            | ast.EFn(..)
+            | ast.EClass(..)
+            | ast.EUnary(..)
+            | ast.EUpdate(..)
+            | ast.EBinary(..)
+            | ast.ECond(..)
+            | ast.EAssign(..)
+            | ast.EAssignPat(..)
+            | ast.EMember(..)
+            | ast.EPrivMember(..)
+            | ast.EPrivateIn(..)
+            | ast.EIndex(..)
+            | ast.ECall(..)
+            | ast.EChain(..)
+            | ast.ENew(..)
+            | ast.EAwait(..)
+            | ast.EYield(..)
+            | ast.ESeq(..) => None,
+    }
+    let fn_r = alloc_reg(mut c, sp)?
+    let this_r = alloc_reg(mut c, sp)?
+    if !is_new {
+        match callee_kind {
+            ESuper => {
+                if !c.stack[cur_idx(c)].derived_constructor
+                    || c.stack[cur_idx(c)].field_initializer {
+                    return Error(comp_err(
+                        c,
+                        sp,
+                        string.from("super call outside derived constructor"),
+                    ))
+                }
+                is_method = true
+                let _ = emit(mut c, bc.enc_abc(bc.OP_LOAD_SUPER_PROTO, fn_r, 0u32, 0u32), sp)
+                let _ = emit(mut c, bc.enc_abc(bc.OP_MOV, option.unwrap(parent), fn_r, 0u32), sp)
+                let _ = emit(mut c, bc.enc_abc(bc.OP_LOAD_THIS, this_r, 1u32, 0u32), sp)
+            },
+            EMember(obj_e, prop, opt_m) => {
+                is_method = true
+                let is_super_obj = match c.tree.exprs[int.widen(obj_e)].kind {
+                    ESuper => true,
+                    ast.ENull
+                        | ast.EBool(..)
+                        | ast.ENum(..)
+                        | ast.EBigInt(..)
+                        | ast.EStr(..)
+                        | ast.ERegex(..)
+                        | ast.EThis
+                        | ast.EIdent(..)
+                        | ast.EArray(..)
+                        | ast.EObject(..)
+                        | ast.ETemplate(..)
+                        | ast.ETemplateObject(..)
+                        | ast.EFn(..)
+                        | ast.EClass(..)
+                        | ast.EUnary(..)
+                        | ast.EUpdate(..)
+                        | ast.EBinary(..)
+                        | ast.ECond(..)
+                        | ast.EAssign(..)
+                        | ast.EAssignPat(..)
+                        | ast.EMember(..)
+                        | ast.EPrivMember(..)
+                        | ast.EPrivateIn(..)
+                        | ast.EIndex(..)
+                        | ast.ECall(..)
+                        | ast.EChain(..)
+                        | ast.ENew(..)
+                        | ast.EAwait(..)
+                        | ast.EYield(..)
+                        | ast.ESeq(..) => false
+                }
+                if is_super_obj {
+                    let cid = add_str_const_s(mut c, prop)
+                    let _ = emit(mut c, bc.enc_abx(bc.OP_SUPER_GET, fn_r, cid), sp)
+                    let _ = emit(mut c, bc.enc_abc(bc.OP_LOAD_THIS, this_r, 0u32, 0u32), sp)
+                } else {
+                    compile_expr_into(mut c, obj_e, this_r)?
+                    if opt_m {
+                        leave_chain(mut c, this_r, sp)
+                    }
+                    emit_get_prop_name(mut c, fn_r, this_r, prop, sp)?
+                }
+            },
+            EPrivMember(obj_e, prop, opt_m) => {
+                is_method = true
+                compile_expr_into(mut c, obj_e, this_r)?
+                if opt_m {
+                    leave_chain(mut c, this_r, sp)
+                }
+                let key = compile_prop_key_reg(mut c, KPriv(clone(prop)), sp)?
+                read_private(mut c, fn_r, this_r, key, sp)
+                free_to(mut c, key)
+            },
+            EIndex(obj_e, idx_e, opt_m) => {
+                is_method = true
+                let ir = alloc_reg(mut c, sp)?
+                if let ESuper = c.tree.exprs[int.widen(obj_e)].kind {
+                    emit_super_index(mut c, this_r, ir, idx_e, fn_r, sp)?
+                } else {
+                    compile_expr_into(mut c, obj_e, this_r)?
+                    if opt_m {
+                        leave_chain(mut c, this_r, sp)
+                    }
+                    compile_expr_into(mut c, idx_e, ir)?
+                    let _ = emit(mut c, bc.enc_abc(bc.OP_GET_ELEM, fn_r, this_r, ir), sp)
+                }
+                free_to(mut c, ir)
+            },
+            ast.ENull
+                | ast.EBool(..)
+                | ast.ENum(..)
+                | ast.EBigInt(..)
+                | ast.EStr(..)
+                | ast.ERegex(..)
+                | ast.EThis
+                | ast.EIdent(..)
+                | ast.EArray(..)
+                | ast.EObject(..)
+                | ast.ETemplate(..)
+                | ast.ETemplateObject(..)
+                | ast.EFn(..)
+                | ast.EClass(..)
+                | ast.EUnary(..)
+                | ast.EUpdate(..)
+                | ast.EBinary(..)
+                | ast.ECond(..)
+                | ast.EAssign(..)
+                | ast.EAssignPat(..)
+                | ast.EPrivateIn(..)
+                | ast.ECall(..)
+                | ast.EChain(..)
+                | ast.ENew(..)
+                | ast.EAwait(..)
+                | ast.EYield(..)
+                | ast.ESeq(..) => {
+                compile_expr_into(mut c, target, fn_r)?
+                let _ = emit(mut c, bc.enc_abx(bc.OP_LOAD_SPEC, this_r, 0u32), sp)
+            },
+        }
+        if chained {
+            end_chain(mut c, mark, fn_r, 0u32, sp)
+        }
+    } else {
+        compile_expr_into(mut c, callee, fn_r)?
+        let _ = emit(mut c, bc.enc_abx(bc.OP_LOAD_SPEC, this_r, 0u32), sp)
+    }
+    if optional {
+        leave_chain(mut c, fn_r, sp)
+    }
+    if spread {
+        let arr_r = alloc_reg(mut c, sp)?
+        let tr = alloc_reg(mut c, sp)?
+        let _ = emit(mut c, bc.enc_abc(bc.OP_NEW_ARR, arr_r, 0u32, 0u32), sp)
+        for a in args {
+            match a {
+                ArgExpr(e) => {
+                    compile_expr_into(mut c, e, tr)?
+                    let _ = emit(mut c, bc.enc_abc(bc.OP_ARR_PUSH, arr_r, tr, 0u32), sp)
+                },
+                ArgSpread(e) => {
+                    compile_expr_into(mut c, e, tr)?
+                    emit_spread(mut c, arr_r, tr, sp)?
+                },
+            }
+        }
+        if is_new {
+            let _ = emit(mut c, bc.enc_abc(bc.OP_NEW_SPREAD, fn_r, 0u32, arr_r), sp)
+        } else {
+            let _ = emit(mut c, bc.enc_abc(bc.OP_CALL_SPREAD, fn_r, this_r, arr_r), sp)
+        }
+        let _ = emit(mut c, bc.enc_abc(bc.OP_MOV, dst, fn_r, 0u32), sp)
+    } else {
+        let argc: u32 = int.narrow(list.len(args))
+        if is_method {
+            // Layout: fn_r, this_r, arg0..arg_{argc-1}
+            let arg_base = alloc_regs(mut c, argc, sp)?
+            let mut i: u32 = 0u32
+            for a in args {
+                if let ArgExpr(e) = a {
+                    compile_expr_into(mut c, e, arg_base + i)?
+                }
+                i += 1u32
+            }
+            let _ = emit(mut c, bc.enc_abc(bc.OP_CALL_METHOD, fn_r, argc, 0u32), sp)
+            let _ = emit(mut c, bc.enc_abc(bc.OP_MOV, dst, fn_r, 0u32), sp)
+        } else {
+            // Reclaim this_r so args sit directly at fn_r + 1 .. fn_r + argc!
+            free_to(mut c, this_r)
+            let arg_base = alloc_regs(mut c, argc, sp)?
+            let mut i: u32 = 0u32
+            for a in args {
+                if let ArgExpr(e) = a {
+                    compile_expr_into(mut c, e, arg_base + i)?
+                }
+                i += 1u32
+            }
+            let call_op = if is_new {
+                bc.OP_NEW
+            } else {
+                bc.OP_CALL
+            }
+            let _ = emit(mut c, bc.enc_abc(call_op, fn_r, argc, 0u32), sp)
+            let _ = emit(mut c, bc.enc_abc(bc.OP_MOV, dst, fn_r, 0u32), sp)
+        }
+    }
+    if let Some(sup) = parent {
+        let _ = emit(mut c, bc.enc_abc(bc.OP_SUPER_RESULT, dst, fn_r, sup), sp)
+        let mut owner = cur_idx(c)
+        while c.stack[owner].is_arrow {
+            owner -= 1
+        }
+        let fields = clone(c.stack[owner].derived_fields)
+        let template = c.stack[owner].private_template
+        emit_instance_init(mut c, template, fields, dst, sp)?
+    }
+    free_to(mut c, base)
+    Ok(())
+}

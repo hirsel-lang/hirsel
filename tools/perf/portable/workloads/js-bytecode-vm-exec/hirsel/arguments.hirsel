@@ -1,0 +1,519 @@
+//! Bytecode virtual machine, ECMA-262 builtins, prototypes, and runtime evaluation.
+
+// A builtin converts its arguments in order before its own work (ECMA-262 §7.1). A conversion
+// that can run guest code runs here, one step at a time: the continuation keeps the argument
+// index and the primitives so far, and calls the builtin once every argument it converts is a
+// primitive.
+pkg type ArgsWork: send {
+    callee: u64,
+    this_arg: u64,
+    receiver: u64,
+    bid: u32,
+    constructs: bool,
+    args: List[u64],
+    search_size: Option[u64],
+    // The time value of a setter's date before any argument converted.
+    date_before: Option[i64],
+    index: u64,
+    // A source list (`NumberElements`) as it stood when its conversion began, the primitives
+    // converted so far, and the next element to convert.
+    source: List[u64],
+    elements: Option[List[u64]],
+    element: u64,
+    converting: bool,
+    converting_receiver: bool,
+    // The getter of an error's `cause` option runs; its value replaces the options.
+    reading_cause: bool,
+    convert: CoerceWork,
+    called: bool,
+    reserved: u64
+}
+
+/// The conversion `bid` applies to argument `index`, given the arguments before it as already
+/// converted. Each row is the builtin's own ToNumber, ToString or ToPrimitive step.
+fn arg_hint(
+    mut vm: Vm,
+    bid: u32,
+    receiver: u64,
+    args: List[u64],
+    index: u64,
+) -> Result[ArgHint, u64] {
+    if (bid == B_DATE_CTOR && list.len(args) > 1 && index < 7)
+        || (bid == B_DATE_UTC && index < 7)
+        || (is_date_setter(bid) && index < date_setter_width(bid)) {
+        return Ok(NumberArg)
+    }
+    if (bid >= B_MATH_ABS && bid <= B_MATH_FROUND)
+        || bid == B_STR_FROM_CHAR_CODE
+        || bid == B_STR_FROM_CODE_POINT {
+        return Ok(NumberArg)
+    }
+    if bid == B_STR_CONCAT {
+        return Ok(StringArg)
+    }
+    if bid == B_JSON_STRINGIFY && index == 2 && val.is_kind(args[index], val.KIND_OBJ) {
+        let boxed = unbox_primitive(vm, args[index])
+        if val.is_number(boxed) {
+            return Ok(NumberArg)
+        }
+        if val.is_str(boxed) {
+            return Ok(StringArg)
+        }
+    }
+    if bid == B_STR_PAD_START || bid == B_STR_PAD_END {
+        if index == 0 {
+            return Ok(NumberArg)
+        }
+        // StringPad returns before ToString(fillString) when the string is already long enough.
+        let wanted = val.to_uint32(to_number(mut vm, args[0])?)
+        return Ok(
+            if index == 1
+                && val.is_str(receiver)
+                && wanted > str_js.utf16_len(vm.h.strs, val.unbox_str(receiver)) {
+                StringArg
+            } else {
+                NoConversion
+            },
+        )
+    }
+    if index == 0 {
+        if bid == B_ARR_AT
+            || bid == B_STR_CHAR_AT
+            || bid == B_STR_AT
+            || bid == B_STR_CHAR_CODE_AT
+            || bid == B_STR_CODE_POINT_AT
+            || bid == B_NUM_TO_FIXED
+            || bid == B_NUM_TO_EXPONENTIAL
+            || bid == B_NUM_TO_PRECISION
+            || bid == B_NUM_TO_STR
+            || bid == B_BIGINT_TO_STR
+            || bid == B_GLOBAL_IS_NAN
+            || bid == B_GLOBAL_IS_FINITE
+            || bid == B_ARR_WITH
+            || bid == B_STR_SLICE
+            || bid == B_STR_SUBSTRING
+            || bid == B_STR_SUBSTR
+            || bid == B_U8_SLICE
+            || bid == B_ARR_SLICE
+            || bid == B_ARR_SPLICE
+            || bid == B_ARR_TO_SPLICED
+            || bid == B_NUM_CTOR
+            || bid == B_BIGINT_CTOR {
+            return Ok(NumberArg)
+        }
+        if bid == B_STR_INDEX_OF
+            || bid == B_STR_INCLUDES
+            || bid == B_STR_LAST_INDEX_OF
+            || bid == B_NUM_PARSE_INT
+            || bid == B_STR_STARTS_WITH
+            || bid == B_STR_ENDS_WITH
+            || (bid == B_STR_SPLIT && !val.is_kind(args[index], val.KIND_REGEX))
+            || bid == B_STR_LOCALE_CMP
+            || bid == B_SYM_FOR
+            || bid == B_NUM_PARSE_FLOAT
+            || bid == B_SYM_CTOR
+            || bid == B_DATE_PARSE
+            || bid == B_URLP_GET
+            || bid == B_URLP_GET_ALL
+            || bid == B_URLP_HAS
+            || bid == B_URLP_DELETE
+            || bid == B_URLP_APPEND
+            || bid == B_URLP_SET
+            || bid == B_TEXT_ENC_ENCODE
+            || bid == B_BTOA
+            || bid == B_ATOB
+            || bid == B_ENCODE_URI_COMP
+            || bid == B_DECODE_URI_COMP
+            || bid == B_ENCODE_URI
+            || bid == B_DECODE_URI
+            || bid == B_ERR_CTOR
+            || bid == B_TYPE_ERR_CTOR
+            || bid == B_RANGE_ERR_CTOR
+            || bid == B_SYNTAX_ERR_CTOR
+            || bid == B_REF_ERR_CTOR
+            || bid == B_URI_ERR_CTOR
+            || bid == B_URL_CTOR
+            || (bid == B_RE_CTOR && !val.is_kind(args[index], val.KIND_REGEX))
+            || bid == B_STR_CTOR
+            || bid == B_OBJ_PROTO_HAS_OWN
+            || bid == B_IS_ENUMERABLE {
+            return Ok(StringArg)
+        }
+        if bid == B_DATE_CTOR {
+            if val.is_kind(args[0], val.KIND_OBJ)
+                && vm.h.objs[int.widen(val.unbox_handle(args[0]))].sub_kind == heap.SUB_DATE {
+                return Ok(NoConversion)
+            }
+            return Ok(DefaultArg)
+        }
+        if bid == B_U8_CTOR || bid == B_U8_FROM {
+            return Ok(NumberElements)
+        }
+    }
+    if holds_cause(bid, index) {
+        return Ok(CauseGetter)
+    }
+    if index == 1 {
+        if is_array_search(bid)
+            && val.is_kind(receiver, val.KIND_ARR)
+            && list.len(vm.h.arrs[int.widen(val.unbox_handle(receiver))].elems) == 0 {
+            return Ok(NoConversion)
+        }
+        if bid == B_STR_SLICE
+            || bid == B_STR_SUBSTRING
+            || bid == B_STR_SUBSTR
+            || bid == B_U8_SLICE
+            || bid == B_ARR_SLICE
+            || bid == B_ARR_SPLICE
+            || bid == B_ARR_TO_SPLICED
+            || bid == B_ARR_FILL
+            || bid == B_ARR_INDEX_OF
+            || bid == B_ARR_INCLUDES
+            || bid == B_ARR_LAST_INDEX_OF
+            || bid == B_STR_INDEX_OF
+            || bid == B_STR_INCLUDES
+            || bid == B_STR_LAST_INDEX_OF
+            || bid == B_NUM_PARSE_INT
+            || bid == B_STR_SPLIT
+            || bid == B_STR_STARTS_WITH
+            || bid == B_STR_ENDS_WITH {
+            return Ok(NumberArg)
+        }
+        if bid == B_URLP_APPEND
+            || bid == B_URLP_SET
+            || bid == B_URL_CTOR
+            || bid == B_RE_CTOR
+            || bid == B_OBJ_HAS_OWN
+            || bid == B_AGGREGATE_ERR_CTOR {
+            return Ok(StringArg)
+        }
+    }
+    if index == 2 && bid == B_ARR_FILL {
+        return Ok(NumberArg)
+    }
+    Ok(NoConversion)
+}
+
+/// Whether argument `index` holds an error constructor's options.
+fn holds_cause(bid: u32, index: u64) -> bool {
+    (index == 1 && bid >= B_ERR_CTOR && bid <= B_URI_ERR_CTOR)
+        || (index == 2 && bid == B_AGGREGATE_ERR_CTOR)
+}
+
+/// InstallErrorCause (ECMA-262 §20.5.8.1): the `cause` of an error constructor's options.
+fn error_cause(mut vm: Vm, options: u64) -> Result[Option[PropertyRead], u64] {
+    if !iter_object(options) {
+        return Ok(None)
+    }
+    let key = heap.key_from_str(intern_or_throw(mut vm, "cause")?)
+    if !has_property(mut vm, options, key)? {
+        return Ok(None)
+    }
+    Ok(Some(read_prop(mut vm, options, key)?))
+}
+
+fn install_cause(mut vm: Vm, error: u64, options: u64) -> Result[(), u64] {
+    if let Some(Value(cause)) = error_cause(mut vm, options)? {
+        define_hidden(mut vm, error, "cause", cause)?
+    }
+    Ok(())
+}
+
+fn define_hidden(mut vm: Vm, object: u64, name: String, value: u64) -> Result[(), u64] {
+    let key = heap.key_from_str(intern_or_throw(mut vm, clone(name))?)
+    match heap.obj_set_data(mut vm.h, val.unbox_handle(object), key, value, false) {
+        Ok(_) => Ok(()),
+        Error(take e) => Err_range(mut vm, take e),
+    }
+}
+
+/// The first argument at or after `from` whose conversion runs on the driver.
+fn next_conversion(
+    mut vm: Vm,
+    bid: u32,
+    receiver: u64,
+    args: List[u64],
+    from: u64,
+) -> Result[Option[(u64, ArgHint)], u64] {
+    // split applies ToUint32(limit) before ToString(separator). Re-enter
+    // with the primitive limit to process the separator only afterwards.
+    if bid == B_STR_SPLIT && from == 0 && list.len(args) >= 2 {
+        if converts_on_driver(vm, args[1]) {
+            return Ok(Some((1, NumberArg)))
+        }
+        if val.is_kind(args[1], val.KIND_SYMBOL) || val.is_kind(args[1], val.KIND_BIGINT) {
+            return Err_type(mut vm, "invalid split limit")
+        }
+    }
+    let mut at = from
+    while at < list.len(args) {
+        let value = args[at]
+        if at == 0
+            && (bid == B_STR_INCLUDES || bid == B_STR_STARTS_WITH || bid == B_STR_ENDS_WITH)
+            && val.is_kind(value, val.KIND_REGEX) {
+            return Err_type(mut vm, "search string cannot be a regular expression")
+        }
+        if val.is_kind(value, val.KIND_SYMBOL) && bid >= B_STR_CHAR_AT && bid <= B_STR_CONCAT {
+            if let StringArg = arg_hint(mut vm, bid, receiver, args, at)? {
+                return Err_type(mut vm, "Cannot convert a Symbol to a string")
+            }
+        }
+        if val.is_kind(value, val.KIND_SYMBOL) && bid == B_STR_SUBSTR {
+            return Err_type(mut vm, "Cannot convert a Symbol to a number")
+        }
+        if converts_on_driver(vm, value) {
+            match arg_hint(mut vm, bid, receiver, args, at)? {
+                NoConversion => (),
+                NumberElements => {
+                    if val.is_kind(value, val.KIND_ARR) {
+                        let aid: u64 = int.widen(val.unbox_handle(value))
+                        admit_bulk(mut vm, list.len(vm.h.arrs[aid].elems))?
+                        for element in vm.h.arrs[aid].elems {
+                            if converts_on_driver(vm, element) {
+                                return Ok(Some((at, NumberElements)))
+                            }
+                        }
+                    }
+                },
+                CauseGetter => if let Some(Getter(_)) = error_cause(mut vm, value)? {
+                    return Ok(Some((at, CauseGetter)))
+                },
+                NumberArg => return Ok(Some((at, NumberArg))),
+                StringArg => return Ok(Some((at, StringArg))),
+                DefaultArg => return Ok(Some((at, DefaultArg))),
+            }
+        }
+        at += 1
+    }
+    Ok(None)
+}
+
+fn start_args_work(
+    vm: Vm,
+    callee: u64,
+    this_arg: u64,
+    receiver: u64,
+    bid: u32,
+    constructs: bool,
+    take args: List[u64],
+) -> ArgsWork {
+    let search_size = if is_array_search(bid) && val.is_kind(receiver, val.KIND_ARR) {
+        Some(list.len(vm.h.arrs[int.widen(val.unbox_handle(receiver))].elems))
+    } else {
+        None
+    }
+    let date_before = if is_date_setter(bid) {
+        date_ms(vm, receiver)
+    } else {
+        None
+    }
+    ArgsWork(
+        callee: callee,
+        this_arg: this_arg,
+        receiver: receiver,
+        bid: bid,
+        constructs: constructs,
+        args: take args,
+        search_size,
+        date_before,
+        index: 0,
+        source: list.new(),
+        elements: None,
+        element: 0,
+        converting: false,
+        converting_receiver: false,
+        reading_cause: false,
+        convert: coerce_start(val.UNDEFINED, false),
+        called: false,
+        reserved: 0,
+    )
+}
+
+fn args_keep_element(mut vm: Vm, mut work: ArgsWork, value: u64) -> Result[(), u64] {
+    if let Error(_) = heap.charge(mut vm.h, bytes[u64]) {
+        return Error(val.UNDEFINED)
+    }
+    work.reserved += bytes[u64]
+    let mut kept = option.unwrap(replace(mut work.elements, None))
+    list.push(mut kept, value)
+    work.elements = Some(take kept)
+    work.element += 1
+    Ok(())
+}
+
+fn args_step(mut vm: Vm, mut work: ArgsWork, reply: Option[u64]) -> Result[CallbackNext, u64] {
+    if work.called {
+        return Ok(Complete(option.unwrap(reply)))
+    }
+    // Generic string methods apply RequireObjectCoercible and ToString
+    // to this before any argument conversions, including guest callbacks.
+    if work.converting_receiver {
+        let primitive = match coerce_step(mut vm, mut work.convert, reply)? {
+            Complete(value) => value,
+            Continue => return Ok(Continue),
+            Invoke(a, b, take args) => return Ok(Invoke(a, b, take args)),
+            Construct(a, take args) => return Ok(Construct(a, take args)),
+            Resume(a, b, c) => return Ok(Resume(a, b, c)),
+            Answered => return Ok(Answered),
+            PublishString(take work) => return Ok(PublishString(take work)),
+            SearchArray(take work) => return Ok(SearchArray(take work)),
+            SortCopy(take work) => return Ok(SortCopy(take work)),
+            JoinLike(take work) => return Ok(JoinLike(take work)),
+            FlatLike(take work) => return Ok(FlatLike(take work)),
+        }
+        if val.is_kind(primitive, val.KIND_SYMBOL) {
+            return Err_type(mut vm, string.from("Cannot convert a Symbol to a string"))
+        }
+        let text = if primitive == val.box_obj(val.KIND_OBJ, vm.h.proto_string) {
+            alloc_str_val(mut vm, string.new())?
+        } else {
+            to_str_val(mut vm, primitive)?
+        }
+        work.receiver = text
+        work.this_arg = text
+        work.converting_receiver = false
+        return Ok(Continue)
+    }
+    if work.reading_cause {
+        let options = match heap.alloc_obj(mut vm.h, vm.h.proto_object) {
+            Ok(id) => id,
+            Error(take e) => return Err_range(mut vm, take e),
+        }
+        def_data_prop(mut vm, options, "cause", option.unwrap(reply))?
+        work.args[work.index] = val.box_obj(val.KIND_OBJ, options)
+        work.index += 1
+        work.reading_cause = false
+        return Ok(Continue)
+    }
+    if work.converting {
+        let value = match coerce_step(mut vm, mut work.convert, reply)? {
+            Complete(value) => value,
+            Continue => return Ok(Continue),
+            Invoke(a, b, take args) => return Ok(Invoke(a, b, take args)),
+            Construct(a, take args) => return Ok(Construct(a, take args)),
+            Resume(a, b, c) => return Ok(Resume(a, b, c)),
+            Answered => return Ok(Answered),
+            PublishString(take work) => return Ok(PublishString(take work)),
+            SearchArray(take work) => return Ok(SearchArray(take work)),
+            SortCopy(take work) => return Ok(SortCopy(take work)),
+            JoinLike(take work) => return Ok(JoinLike(take work)),
+            FlatLike(take work) => return Ok(FlatLike(take work)),
+        }
+        work.converting = false
+        if work.elements != None {
+            args_keep_element(mut vm, mut work, value)?
+        } else {
+            let stored = if (
+                work.bid == B_STR_SPLIT
+                    || work.bid == B_STR_SUBSTR
+                    || work.bid == B_STR_SLICE
+                    || work.bid == B_STR_SUBSTRING
+            )
+                && work.index == 1
+                && value == val.UNDEFINED {
+                // An object whose ToPrimitive returns undefined was not omitted;
+                // ToNumber(undefined) is NaN -> ToUint32 / ToIntegerOrInfinity is 0.
+                val.box_i32(0i32)
+            } else if work.convert.string_hint && value == val.UNDEFINED {
+                val.box_str(intern_or_throw(mut vm, "undefined")?)
+            } else {
+                value
+            }
+            work.args[work.index] = stored
+            work.index += 1
+        }
+        return Ok(Continue)
+    }
+    if work.elements != None {
+        if work.element >= list.len(work.source) {
+            work.source = list.new()
+            let kept = option.unwrap(replace(mut work.elements, None))
+            vm.h.heap_bytes -= work.reserved
+            work.reserved = 0
+            let primitives = match heap.alloc_arr(mut vm.h, take kept) {
+                Ok(id) => id,
+                Error(take e) => return Err_range(mut vm, take e),
+            }
+            work.args[work.index] = val.box_obj(val.KIND_ARR, primitives)
+            work.index += 1
+            return Ok(Continue)
+        }
+        let value = work.source[work.element]
+        if converts_on_driver(vm, value) {
+            work.convert = coerce_hinted(value, NumberArg)
+            work.converting = true
+        } else {
+            args_keep_element(mut vm, mut work, value)?
+        }
+        return Ok(Continue)
+    }
+    let bid = work.bid
+    let receiver = work.receiver
+    let from = work.index
+    match next_conversion(mut vm, bid, receiver, work.args, from)? {
+        Some((at, hint)) => {
+            work.index = at
+            match hint {
+                NumberElements => {
+                    // The list's values are read before any of them converts (ECMA-262
+                    // §23.2.5.1), so a hook that changes the list does not change the result.
+                    let aid: u64 = int.widen(val.unbox_handle(work.args[at]))
+                    let width = list.len(vm.h.arrs[aid].elems)
+                    admit_bulk(mut vm, width)?
+                    if let Error(_) = heap.charge(mut vm.h, width * bytes[u64]) {
+                        return Error(val.UNDEFINED)
+                    }
+                    work.reserved += width * bytes[u64]
+                    work.source = clone(vm.h.arrs[aid].elems)
+                    work.elements = Some(list.new())
+                    work.element = 0
+                },
+                CauseGetter => {
+                    let options = work.args[at]
+                    if let Some(Getter(getter)) = error_cause(mut vm, options)? {
+                        work.reading_cause = true
+                        return Ok(Invoke(getter, options, list.new()))
+                    }
+                },
+                vm.NoConversion | vm.NumberArg | vm.StringArg | vm.DefaultArg => {
+                    work.convert = coerce_hinted(work.args[at], hint)
+                    work.converting = true
+                },
+            }
+            Ok(Continue)
+        },
+        None => {
+            if let Some(size) = work.search_size {
+                return Ok(SearchArray(box.new(
+                    start_bulk_array(mut vm, bid, receiver, work.args, size)?,
+                )))
+            }
+            if let Some(before) = work.date_before {
+                return Ok(Complete(set_date(mut vm, bid, receiver, before, work.args)?))
+            }
+            work.called = true
+            let args = replace(mut work.args, list.new())
+            Ok(
+                if work.constructs {
+                    Construct(work.callee, take args)
+                } else {
+                    Invoke(work.callee, work.this_arg, take args)
+                },
+            )
+        },
+    }
+}
+
+fn args_roots(work: ArgsWork, mut roots: heap.RootWindow) {
+    heap.root(mut roots, work.callee)
+    heap.root(mut roots, work.this_arg)
+    heap.root(mut roots, work.receiver)
+    heap.root(mut roots, work.convert.value)
+    heap.root(mut roots, work.convert.method)
+    heap.root(mut roots, work.element)
+    heap.root_list(mut roots, work.args)
+    heap.root_list(mut roots, work.source)
+    if let Some(kept) = view work.elements {
+        heap.root_list(mut roots, kept)
+    }
+}

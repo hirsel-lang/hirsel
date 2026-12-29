@@ -1,0 +1,869 @@
+// A validated pattern as a tree over code points. Without the u flag a character beyond the
+// basic plane is two atoms, its surrogate halves, as ECMA-262 counts code units.
+type Item: send =
+    Char(u32)
+    | Chars(u32)
+    | Edge(u8) // ^ $ at a line, or \A \z \Z at the whole text
+    | Bound(bool)
+    | Back(u32)
+    | Seq(List[u32])
+    | Alt(List[u32])
+    | Group(u32, u32)
+    | Repeat(Loop)
+    | Look(u32, bool, bool) // child, ahead, positive
+
+type Loop: send {
+    child: u32,
+    min: u32,
+    max: u32,
+    greedy: bool,
+    first: u32,
+    last: u32
+}
+
+/// `sure`: every group inside is set on each path. `exact`: the linear engine gives the same match.
+type Shape: send {
+    nullable: bool,
+    sure: bool,
+    exact: bool
+}
+
+type Member: send = Span(u32, u32) | Shorthand(u8) | Property(u64, u64, bool)
+
+// What a subject string can hold that the linear engine reads differently from JavaScript.
+const LONE_HALF: u8 = 1
+
+const ASTRAL: u8 = 2
+
+const BREAKS: u8 = 4
+
+const WIDE: u8 = 8
+
+const NO_LIMIT: u32 = 0xffffffffu32
+
+const NESTING: u32 = 200
+
+const SET_WORK: u64 = 262144
+
+/// The steps to make a range of a set, in both engines.
+const ASCII_RANGE_STEPS: u64 = 16
+
+const RANGE_STEPS: u64 = 80
+
+type Tree: send {
+    unicode: bool,
+    items: List[Item],
+    shapes: List[Shape],
+    sets: List[Set],
+    root: u32,
+    groups: u32,
+    avoid: u8,
+    // The steps that making the sets took.
+    work: u64
+}
+
+type Reader {
+    pat: String,
+    at: u64,
+    flags: Flags,
+    total: u32,
+    links: Map[u64, (u32, u64)],
+    tree: Tree,
+    shared: Map[String, u32],
+    work: u64
+}
+
+fn high_half(cp: u32) -> u32 {
+    0xd800u32 + ((cp - 0x10000u32) >> 10u32)
+}
+
+fn low_half(cp: u32) -> u32 {
+    0xdc00u32 + (cp & 0x3ffu32)
+}
+
+fn join_pair(high: u32, low: u32) -> u32 {
+    0x10000u32 + ((high - 0xd800u32) << 10u32) + (low - 0xdc00u32)
+}
+
+fn is_high(cp: u32) -> bool {
+    cp >= 0xd800 && cp <= 0xdbff
+}
+
+fn is_low(cp: u32) -> bool {
+    cp >= 0xdc00 && cp <= 0xdfff
+}
+
+fn point(cp: u32) -> Member {
+    Span(cp, cp)
+}
+
+/// Reads the escape whose letter is at `at`, past the backslash.
+fn read_escape(pat: String, mut at: u64, inside: bool, unicode: bool) -> Result[Member, String] {
+    let raw = string.as_bytes(pat)
+    let n = list.len(raw)
+    let c = raw[at]
+    let Some((letter, next)) = string.next_scalar(pat, at) else {
+        return Error(string.from("invalid escape"))
+    }
+    at = next
+    if class_escape(c) {
+        return Ok(Shorthand(c))
+    }
+    if unicode && (c == b'p' || c == b'P') {
+        let start = at + 1
+        if !property_escape(raw, mut at) {
+            return Error(string.from("invalid Unicode property escape"))
+        }
+        return Ok(Property(start, at - 1, c == b'P'))
+    }
+    if c == b'u' || c == b'x' {
+        let fixed = at < n && raw[at] != b'{'
+        let width = if c == b'u' {
+            4u64
+        } else {
+            2u64
+        }
+        let mut end = at
+        if let Some(cp) = regex_hex(raw, mut end, width, unicode) {
+            at = end
+            if unicode
+                && fixed
+                && c == b'u'
+                && is_high(cp)
+                && at + 6 <= n
+                && raw[at] == b'\\'
+                && raw[at + 1] == b'u' {
+                end += 2
+                if let Some(low) = regex_hex(raw, mut end, 4, false) {
+                    if is_low(low) {
+                        at = end
+                        return Ok(point(join_pair(cp, low)))
+                    }
+                }
+            }
+            return Ok(point(cp))
+        }
+    }
+    if c == b'c' {
+        if at < n
+            && (
+                int.is_ascii_alpha(raw[at])
+                    || (inside && !unicode && (int.is_ascii_digit(raw[at]) || raw[at] == b'_'))
+            ) {
+            let cp: u32 = int.widen(raw[at] % 32u8)
+            at += 1
+            return Ok(point(cp))
+        }
+        if !unicode {
+            at -= 1
+            return Ok(point(92u32))
+        }
+    }
+    if !unicode && c >= b'0' && c <= b'7' {
+        let mut cp: u32 = int.widen(c - b'0')
+        let last = at + 2
+        while at < order.min(n, last) && raw[at] >= b'0' && raw[at] <= b'7' && cp < 32 {
+            cp = cp * 8 + int.widen(raw[at] - b'0')
+            at += 1
+        }
+        return Ok(point(cp))
+    }
+    let cp: u32 = match c {
+        b't' => 9,
+        b'b' if inside => 8,
+        b'n' => 10,
+        b'v' => 11,
+        b'f' => 12,
+        b'r' => 13,
+        b'0' if at == n || !int.is_ascii_digit(raw[at]) => 0,
+        _ => {
+            if unicode && !identity_escape(c, inside) {
+                return Error(string.from("invalid Unicode regex escape"))
+            }
+            char.to_u32(letter)
+        },
+    }
+    Ok(point(cp))
+}
+
+/// Reads one class member. `half` carries the low half of a character split in two.
+fn read_member(pat: String, mut at: u64, mut half: u32, unicode: bool) -> Result[Member, String] {
+    if half != 0 {
+        let low = half
+        half = 0
+        return Ok(point(low))
+    }
+    let member = if string.as_bytes(pat)[at] == b'\\' {
+        at += 1
+        if at == string.byte_len(pat) {
+            return Error(string.from("incomplete class escape"))
+        }
+        read_escape(pat, mut at, true, unicode)?
+    } else {
+        let Some((c, next)) = string.next_scalar(pat, at) else {
+            return Error(string.from("invalid class character"))
+        }
+        at = next
+        point(char.to_u32(c))
+    }
+    if let Span(cp, _) = member {
+        if cp > 0xffff && !unicode {
+            half = low_half(cp)
+            return Ok(point(high_half(cp)))
+        }
+    }
+    Ok(take member)
+}
+
+/// Reads a class past its opening bracket into `members` and returns whether it is negated.
+fn read_class(
+    pat: String,
+    mut at: u64,
+    unicode: bool,
+    mut members: List[Member],
+) -> Result[bool, String] {
+    let raw = string.as_bytes(pat)
+    let n = list.len(raw)
+    let negated = at < n && raw[at] == b'^'
+    if negated {
+        at += 1
+    }
+    let mut half = 0u32
+    while half != 0 || (at < n && raw[at] != b']') {
+        let first = read_member(pat, mut at, mut half, unicode)?
+        if half != 0 || at + 1 >= n || raw[at] != b'-' || raw[at + 1] == b']' {
+            list.push(mut members, take first)
+            continue
+        }
+        at += 1
+        let last = read_member(pat, mut at, mut half, unicode)?
+        if let Span(lo, _) = first {
+            if let Span(hi, _) = last {
+                if lo > hi {
+                    return Error(string.from("reversed class range"))
+                }
+                list.push(mut members, Span(lo, hi))
+                continue
+            }
+        }
+        if unicode {
+            return Error(string.from("class escape in Unicode range"))
+        }
+        list.push(mut members, take first)
+        list.push(mut members, point(45u32))
+        list.push(mut members, take last)
+    }
+    if at == n {
+        return Error(string.from("unterminated character class"))
+    }
+    at += 1
+    Ok(negated)
+}
+
+fn add_item(mut p: Reader, take item: Item, shape: Shape) -> u32 {
+    let id: u32 = int.narrow(list.len(p.tree.items))
+    list.push(mut p.tree.items, take item)
+    list.push(mut p.tree.shapes, shape)
+    id
+}
+
+fn atom_shape(exact: bool) -> Shape {
+    Shape(nullable: false, sure: true, exact: exact)
+}
+
+fn add_set(mut p: Reader, take pairs: List[u32]) -> u32 {
+    let mut solid = false
+    let mut i = 0u64
+    while i < list.len(pairs) {
+        solid = solid || pairs[i] < 0xd800 || pairs[i + 1] > 0xdfff
+        if !p.flags.unicode
+            && pairs[i + 1] >= 0xd800
+            && (pairs[i] <= 0xdfff || pairs[i + 1] > 0xffff) {
+            p.tree.avoid |= ASTRAL
+        }
+        p.tree.work += if pairs[i + 1] < 128 {
+            ASCII_RANGE_STEPS
+        } else {
+            RANGE_STEPS
+        }
+        i += 2
+    }
+    let id: u32 = int.narrow(list.len(p.tree.sets))
+    list.push(mut p.tree.sets, make_set(take pairs))
+    add_item(mut p, Chars(id), atom_shape(solid))
+}
+
+fn spend_sets(mut p: Reader, amount: u64) -> Result[(), String] {
+    p.work += amount
+    if p.work > SET_WORK {
+        return Error(string.from("regular expression too large"))
+    }
+    Ok(())
+}
+
+fn add_char(mut p: Reader, cp: u32) -> Result[u32, String] {
+    if p.flags.ignore_case && (cp >= 128 || int.is_ascii_alpha((int.truncate(cp) : u8))) {
+        let mut pairs: List[u32] = list.new()
+        if cp < 128 {
+            let lower = cp | 32
+            add_pair(mut pairs, lower - 32, lower - 32)
+            add_pair(mut pairs, lower, lower)
+            if p.flags.unicode && lower == 115 {
+                add_pair(mut pairs, 0x17fu32, 0x17fu32)
+            }
+            if p.flags.unicode && lower == 107 {
+                add_pair(mut pairs, 0x212au32, 0x212au32)
+            }
+        } else {
+            add_pair(mut pairs, cp, cp)
+            p.tree.work += fold_steps(pairs)
+            pairs = fold_set(pairs, p.flags.unicode)
+        }
+        if list.len(pairs) != 2 || pairs[0] != pairs[1] {
+            spend_sets(mut p, 4)?
+            return Ok(add_set(mut p, take pairs))
+        }
+    }
+    let lone = cp >= 0xd800 && cp <= 0xdfff
+    Ok(add_item(mut p, Char(cp), atom_shape(!lone)))
+}
+
+fn member_pairs(mut p: Reader, member: Member, mut pairs: List[u32]) -> Result[(), String] {
+    match member {
+        Span(lo, hi) => add_pair(mut pairs, lo, hi),
+        Shorthand(kind) => {
+            let found = shorthand(kind, p.flags.ignore_case && p.flags.unicode, false)
+            list.append(mut pairs, found)
+        },
+        Property(start, end, negated) => {
+            let name = result
+                .unwrap(string.from_utf8(clone(list.slice(string.as_bytes(p.pat), start, end))))
+            let Some(take listed) = property_set(name) else {
+                return Error(string.from("unsupported Unicode property escape"))
+            }
+            let found = if negated {
+                complement(listed)
+            } else {
+                take listed
+            }
+            list.append(mut pairs, found)
+        },
+    }
+    Ok(())
+}
+
+/// Adds the set that the source text from `start` to the reader's position stands for. The same
+/// text always stands for the same set, so it is built once.
+fn add_members(
+    mut p: Reader,
+    start: u64,
+    members: List[Member],
+    negated: bool,
+) -> Result[u32, String] {
+    let text = result
+        .unwrap(string.from_utf8(clone(list.slice(string.as_bytes(p.pat), start, p.at))))
+    if let Some(id) = map.get(p.shared, text) {
+        return Ok(id)
+    }
+    let mut pairs: List[u32] = list.new()
+    for member in members {
+        let before = list.len(pairs)
+        member_pairs(mut p, member, mut pairs)?
+        spend_sets(mut p, list.len(pairs) - before + 8)?
+    }
+    settle(mut pairs)
+    if p.flags.ignore_case {
+        p.tree.work += fold_steps(pairs)
+        pairs = fold_set(pairs, p.flags.unicode)
+        spend_sets(mut p, list.len(pairs))?
+    }
+    if negated {
+        pairs = complement(pairs)
+    }
+    let id = add_set(mut p, take pairs)
+    map.insert(mut p.shared, take text, id)
+    Ok(id)
+}
+
+fn peek_byte(p: Reader) -> u8 {
+    if p.at < string.byte_len(p.pat) {
+        string.as_bytes(p.pat)[p.at]
+    } else {
+        0
+    }
+}
+
+fn read_alternatives(mut p: Reader, depth: u32) -> Result[u32, String] {
+    if depth > NESTING {
+        return Error(string.from("regular expression nested too deeply"))
+    }
+    let groups = p.tree.groups
+    let mut parts: List[u32] = list.new()
+    list.push(mut parts, read_sequence(mut p, depth)?)
+    while peek_byte(p) == b'|' {
+        p.at += 1
+        list.push(mut parts, read_sequence(mut p, depth)?)
+    }
+    if list.len(parts) == 1 {
+        return Ok(parts[0])
+    }
+    let mut shape = Shape(nullable: false, sure: p.tree.groups == groups, exact: true)
+    for id in parts {
+        let part = p.tree.shapes[int.widen(id)]
+        shape.nullable = shape.nullable || part.nullable
+        shape.exact = shape.exact && part.exact
+    }
+    Ok(add_item(mut p, Alt(take parts), shape))
+}
+
+fn read_sequence(mut p: Reader, depth: u32) -> Result[u32, String] {
+    let n = string.byte_len(p.pat)
+    let mut parts: List[u32] = list.new()
+    let mut half = 0u32
+    while half != 0 || (p.at < n && peek_byte(p) != b'|' && peek_byte(p) != b')') {
+        let groups = p.tree.groups
+        let id = if half != 0 {
+            let low = half
+            half = 0
+            add_char(mut p, low)?
+        } else {
+            read_atom(mut p, depth, mut half)?
+        }
+        if half != 0 {
+            list.push(mut parts, id)
+            continue
+        }
+        let whole = read_quantifier(mut p, id, groups)?
+        if whole == id && !p.flags.unicode {
+            if let Char(low) = p.tree.items[int.widen(id)] {
+                if let Some(high) = high_before(p.tree, parts, low) {
+                    let _ = list.pop(mut parts)
+                    let joined = Char(join_pair(high, low))
+                    list.push(mut parts, add_item(mut p, take joined, atom_shape(true)))
+                    continue
+                }
+            }
+        }
+        list.push(mut parts, whole)
+    }
+    if list.len(parts) == 1 {
+        return Ok(parts[0])
+    }
+    let mut shape = Shape(nullable: true, sure: true, exact: true)
+    for id in parts {
+        let part = p.tree.shapes[int.widen(id)]
+        shape.nullable = shape.nullable && part.nullable
+        shape.sure = shape.sure && part.sure
+        shape.exact = shape.exact && part.exact
+    }
+    Ok(add_item(mut p, Seq(take parts), shape))
+}
+
+/// The high half that ends `parts`, when `low` completes it.
+fn high_before(t: Tree, parts: List[u32], low: u32) -> Option[u32] {
+    let size = list.len(parts)
+    if size == 0 || !is_low(low) {
+        return None
+    }
+    match t.items[int.widen(parts[size - 1])] {
+        Char(high) if is_high(high) => Some(high),
+        re_js.Char(..)
+            | re_js.Chars(..)
+            | re_js.Edge(..)
+            | re_js.Bound(..)
+            | re_js.Back(..)
+            | re_js.Seq(..)
+            | re_js.Alt(..)
+            | re_js.Group(..)
+            | re_js.Repeat(..)
+            | re_js.Look(..) => None,
+    }
+}
+
+fn add_edge(mut p: Reader, kind: u8) -> u32 {
+    if kind == b'^' || kind == b'$' {
+        p.tree.avoid |= BREAKS
+    }
+    add_item(mut p, Edge(kind), Shape(nullable: true, sure: true, exact: kind != b'Z'))
+}
+
+fn read_atom(mut p: Reader, depth: u32, mut half: u32) -> Result[u32, String] {
+    let c = peek_byte(p)
+    let start = p.at
+    if c == b'(' {
+        return read_group(mut p, depth)
+    }
+    if c == b'[' {
+        let mut members: List[Member] = list.new()
+        p.at += 1
+        let negated = read_class(p.pat, mut p.at, p.flags.unicode, mut members)?
+        return add_members(mut p, start, members, negated)
+    }
+    if c == b'\\' {
+        return read_escaped_atom(mut p, mut half)
+    }
+    let Some((letter, next)) = string.next_scalar(p.pat, p.at) else {
+        return Error(string.from("invalid character"))
+    }
+    p.at = next
+    if c == b'.' {
+        if let Some(id) = map.get(p.shared, ".") {
+            return Ok(id)
+        }
+        let pairs = shorthand(b'.', false, p.flags.dot_all)
+        let id = add_set(mut p, take pairs)
+        map.insert(mut p.shared, string.from("."), id)
+        return Ok(id)
+    }
+    if c == b'^' || c == b'$' {
+        return Ok(add_edge(
+            mut p,
+            if p.flags.multiline {
+                c
+            } else if c == b'^' {
+                b'A'
+            } else {
+                b'z'
+            },
+        ))
+    }
+    add_units(mut p, char.to_u32(letter), mut half)
+}
+
+/// Adds a character, or its high half without the u flag, leaving the low one in `half`.
+fn add_units(mut p: Reader, cp: u32, mut half: u32) -> Result[u32, String] {
+    if cp > 0xffff && !p.flags.unicode {
+        half = low_half(cp)
+        return add_char(mut p, high_half(cp))
+    }
+    add_char(mut p, cp)
+}
+
+fn read_escaped_atom(mut p: Reader, mut half: u32) -> Result[u32, String] {
+    let start = p.at
+    let unicode = p.flags.unicode
+    p.at += 1
+    let c = peek_byte(p)
+    if c == b'b' || c == b'B' {
+        p.at += 1
+        if unicode && p.flags.ignore_case {
+            p.tree.avoid |= WIDE
+        }
+        return Ok(add_item(mut p, Bound(c == b'B'), Shape(nullable: true, sure: true, exact: true)))
+    }
+    if unicode && (c == b'A' || c == b'z' || c == b'Z') {
+        p.at += 1
+        return Ok(add_edge(mut p, c))
+    }
+    let mut group = 0u32
+    if c == b'k' {
+        if let Some((slot, next)) = map.get(p.links, p.at + 1) {
+            p.at = next
+            group = slot
+        }
+    } else if c >= b'1' && c <= b'9' {
+        let mut end = p.at
+        let mut number = 0u32
+        while end < string.byte_len(p.pat) && int.is_ascii_digit(string.as_bytes(p.pat)[end]) {
+            if number <= p.total {
+                number = number * 10 + int.widen(string.as_bytes(p.pat)[end] - b'0')
+            }
+            end += 1
+        }
+        if number <= p.total {
+            p.at = end
+            group = number
+        }
+    }
+    if group != 0 {
+        return Ok(add_item(mut p, Back(group), Shape(nullable: true, sure: true, exact: false)))
+    }
+    let member = read_escape(p.pat, mut p.at, false, unicode)?
+    if let Span(cp, _) = member {
+        return add_units(mut p, cp, mut half)
+    }
+    let mut members: List[Member] = list.new()
+    list.push(mut members, take member)
+    add_members(mut p, start, members, false)
+}
+
+fn read_group(mut p: Reader, depth: u32) -> Result[u32, String] {
+    p.at += 1
+    let mut slot = 0u32
+    let mut ahead = true
+    let mut look = 0u8
+    if peek_byte(p) == b'?' {
+        p.at += 1
+        let mut c = peek_byte(p)
+        if c == b'<' {
+            p.at += 1
+            c = peek_byte(p)
+            if c == b'=' || c == b'!' {
+                ahead = false
+            } else {
+                while peek_byte(p) != b'>' {
+                    p.at += 1
+                }
+                c = b'<'
+            }
+        }
+        p.at += 1
+        if c == b'=' || c == b'!' {
+            look = c
+        } else if c == b'<' {
+            p.tree.groups += 1
+            slot = p.tree.groups
+        }
+    } else {
+        p.tree.groups += 1
+        slot = p.tree.groups
+    }
+    let groups = p.tree.groups
+    let child = read_alternatives(mut p, depth + 1)?
+    p.at += 1
+    let mut shape = p.tree.shapes[int.widen(child)]
+    if look != 0 {
+        let positive = look == b'='
+        shape = Shape(
+            nullable: true,
+            sure: if positive {
+                shape.sure
+            } else {
+                p.tree.groups == groups
+            },
+            exact: false,
+        )
+        return Ok(add_item(mut p, Look(child, ahead, positive), shape))
+    }
+    if slot == 0 {
+        return Ok(child)
+    }
+    Ok(add_item(mut p, Group(slot, child), shape))
+}
+
+fn read_count(p: Reader, start: u64, end: u64) -> u32 {
+    let mut value = 0u64
+    for b in list.slice(string.as_bytes(p.pat), start, end) {
+        value = order.min(value * 10 + int.widen(b - b'0'), 0xfffffffeu64)
+    }
+    int.narrow(value)
+}
+
+fn read_quantifier(mut p: Reader, child: u32, groups: u32) -> Result[u32, String] {
+    let c = peek_byte(p)
+    let (min, max) = match c {
+        b'*' => (0u32, NO_LIMIT),
+        b'+' => (1u32, NO_LIMIT),
+        b'?' => (0u32, 1u32),
+        b'{' => {
+            let raw = string.as_bytes(p.pat)
+            let Some(end) = repeat_end(raw, p.at + 1)? else {
+                return Ok(child)
+            }
+            let comma = decimal_end(raw, p.at + 1)
+            let min = read_count(p, p.at + 1, comma)
+            let max = if raw[comma] == b'}' {
+                min
+            } else if comma + 2 == end {
+                NO_LIMIT
+            } else {
+                read_count(p, comma + 1, end - 1)
+            }
+            p.at = end - 1
+            (min, max)
+        },
+        _ => return Ok(child),
+    }
+    p.at += 1
+    let greedy = peek_byte(p) != b'?'
+    if !greedy {
+        p.at += 1
+    }
+    let inner = p.tree.shapes[int.widen(child)]
+    let captures = p.tree.groups > groups
+    if min == 1 && max == 1 {
+        return Ok(child)
+    }
+    let shape = Shape(
+        nullable: inner.nullable || min == 0,
+        sure: !captures || (inner.sure && min != 0),
+        exact: inner.exact
+            && max != 0
+            && !(inner.nullable && (min == 0 || max > 1))
+            && (max == 1 || inner.sure),
+    )
+    let data = Loop(
+        child: child,
+        min: min,
+        max: max,
+        greedy: greedy,
+        first: groups + 1,
+        last: p.tree.groups,
+    )
+    Ok(add_item(mut p, Repeat(data), shape))
+}
+
+/// Whether the item is one character of the subject, as the flags count characters.
+fn single(t: Tree, id: u32) -> bool {
+    match t.items[int.widen(id)] {
+        Char(cp) => t.unicode || cp <= 0xffff,
+        Chars(_) => true,
+        re_js.Edge(..)
+            | re_js.Bound(..)
+            | re_js.Back(..)
+            | re_js.Seq(..)
+            | re_js.Alt(..)
+            | re_js.Group(..)
+            | re_js.Repeat(..)
+            | re_js.Look(..) => false,
+    }
+}
+
+fn new_tree(unicode: bool) -> Tree {
+    Tree(
+        unicode: unicode,
+        items: list.new(),
+        shapes: list.new(),
+        sets: list.new(),
+        root: 0,
+        groups: 0,
+        avoid: LONE_HALF,
+        work: 0,
+    )
+}
+
+fn read_tree(
+    pat: String,
+    flags: Flags,
+    total: u32,
+    take links: Map[u64, (u32, u64)],
+) -> Result[Tree, String] {
+    let mut p = Reader(
+        pat: clone(pat),
+        at: 0,
+        flags: flags,
+        total: total,
+        links: take links,
+        tree: new_tree(flags.unicode),
+        shared: map.new(),
+        work: 0,
+    )
+    let root = read_alternatives(mut p, 0)?
+    p.tree.root = root
+    if !flags.unicode && p.tree.shapes[int.widen(root)].nullable {
+        p.tree.avoid |= ASTRAL
+    }
+    Ok(replace(mut p.tree, new_tree(flags.unicode)))
+}
+
+fn push_hex(mut out: String, cp: u32) {
+    string.push(mut out, "\\x{")
+    string.push_uint(mut out, int.widen(cp), 16u32, 0, '0')
+    string.push(mut out, "}")
+}
+
+fn push_range(mut out: String, lo: u32, hi: u32) {
+    push_hex(mut out, lo)
+    if hi != lo {
+        string.push(mut out, "-")
+        push_hex(mut out, hi)
+    }
+}
+
+const LINEAR_TEXT: u64 = 65536
+
+/// Writes an exact item in the syntax of the linear engine, giving up past `LINEAR_TEXT`.
+fn print_item(t: Tree, id: u32, mut out: String) -> bool {
+    if string.byte_len(out) > LINEAR_TEXT {
+        return false
+    }
+    match t.items[int.widen(id)] {
+        Char(cp) => push_hex(mut out, cp),
+        Chars(set) => {
+            string.push(mut out, "[")
+            let mut i = 0u64
+            let pairs = view t.sets[int.widen(set)].pairs
+            while i < list.len(pairs) {
+                let lo = pairs[i]
+                let hi = pairs[i + 1]
+                i += 2
+                if lo < 0xd800 {
+                    push_range(mut out, lo, order.min(hi, 0xd7ffu32))
+                }
+                if hi > 0xdfff {
+                    push_range(mut out, order.max(lo, 0xe000u32), hi)
+                }
+            }
+            string.push(mut out, "]")
+        },
+        Edge(kind) => string.push(
+            mut out,
+            match kind {
+                b'^' => "(?m:^)",
+                b'$' => "(?m:$)",
+                b'A' => "\\A",
+                _ => "\\z",
+            },
+        ),
+        Bound(negated) => string.push(
+            mut out,
+            if negated {
+                "(?-u:\\B)"
+            } else {
+                "(?-u:\\b)"
+            },
+        ),
+        Seq(parts) => {
+            string.push(mut out, "(?:")
+            for part in parts {
+                if !print_item(t, part, mut out) {
+                    return false
+                }
+            }
+            string.push(mut out, ")")
+        },
+        Alt(parts) => {
+            string.push(mut out, "(?:")
+            let mut first = true
+            for part in parts {
+                if !first {
+                    string.push(mut out, "|")
+                }
+                first = false
+                if !print_item(t, part, mut out) {
+                    return false
+                }
+            }
+            string.push(mut out, ")")
+        },
+        Group(_, child) => {
+            string.push(mut out, "(")
+            if !print_item(t, child, mut out) {
+                return false
+            }
+            string.push(mut out, ")")
+        },
+        Repeat(data) => {
+            string.push(mut out, "(?:")
+            if !print_item(t, data.child, mut out) {
+                return false
+            }
+            string.push(mut out, "){")
+            string.push_uint(mut out, int.widen(data.min), 10u32, 0, '0')
+            string.push(mut out, ",")
+            if data.max != NO_LIMIT {
+                string.push_uint(mut out, int.widen(data.max), 10u32, 0, '0')
+            }
+            string.push(
+                mut out,
+                if data.greedy {
+                    "}"
+                } else {
+                    "}?"
+                },
+            )
+        },
+        Back(_) | Look(_, _, _) => return false,
+    }
+    true
+}

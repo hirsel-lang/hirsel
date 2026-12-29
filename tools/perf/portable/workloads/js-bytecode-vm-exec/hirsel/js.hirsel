@@ -1,0 +1,276 @@
+pub opaque type CellProgram: send {
+    program: bc.CompiledProgram,
+    limits: CellLimits,
+    usage: CellUsage,
+    retained_bytes: u64
+}
+
+pub opaque type CellVm: send {
+    engine: vm.Vm
+}
+
+fn valid_limits(limits: CellLimits) -> bool {
+    limits.steps > 0
+        && limits.charged_bytes > 0
+        && limits.source_bytes > 0
+        && limits.source_bytes <= 8192
+        && limits.depth > 0
+        && limits.depth <= 64
+        && limits.wire_bytes <= 16384
+        && limits.result_bytes <= 16384
+        && limits.log_bytes <= 8192
+        && limits.log_count <= 64
+        && limits.diagnostic_bytes >= 256
+        && limits.diagnostic_bytes <= 4096
+        && limits.diagnostic_frames <= 12
+        && limits.diagnostic_frames <= limits.depth
+}
+
+fn compile_failure(take error: CellError, usage: CellUsage) -> CellFailure {
+    CellFailure(error: take error, usage: usage, truncation: empty_truncation())
+}
+
+fn invalid_limits() -> CellFailure {
+    compile_failure(cell_error(Input, "TypeError", "Invalid Code Mode limits"), zero_usage())
+}
+
+fn retained_program_bytes(program: bc.CompiledProgram) -> u64 {
+    let mut total = list.len(program.source)
+    for name in program.tool_names {
+        total += 24 + string.byte_len(name)
+    }
+    for proto in program.protos {
+        total += 200
+            + string.byte_len(proto.name)
+            + list.len(proto.code) * 4
+            + list.len(proto.spans) * 8
+            + list.len(proto.upvals) * 8
+            + list.len(proto.handlers) * 20
+        for constant in proto.consts {
+            total += 48
+            match constant {
+                CStr(raw) => {
+                    total += list.len(raw)
+                },
+                CBigInt(spelling) => {
+                    total += string.byte_len(spelling)
+                },
+                CRegex(pattern, flags) => {
+                    total += string.byte_len(pattern) + string.byte_len(flags)
+                },
+                bc.CF64(..) | bc.CI32(..) | bc.CPattern(..) => (),
+            }
+        }
+        for cache in proto.ics {
+            total += 24 + list.len(cache.prop_name)
+        }
+    }
+    total
+}
+
+pkg fn compile_cell(
+    source: String,
+    bindings: List[String],
+    limits: CellLimits,
+    prelude: Option[comp.Prelude],
+) -> Result[CellProgram, CellFailure] {
+    if !valid_limits(limits) {
+        return Error(invalid_limits())
+    }
+    let mut used = zero_usage()
+    let size = string.byte_len(source)
+    if size > limits.source_bytes {
+        return Error(compile_failure(limit_error(Source), used))
+    }
+    let mut bytes_held = size
+    let mut steps = size
+    let names = list.len(bindings)
+    for i in 0 .. names {
+        let binding = view bindings[i]
+        let n = string.byte_len(binding)
+        if n == 0 || n > limits.wire_bytes {
+            return Error(compile_failure(
+                cell_error(Input, "TypeError", "Invalid tool binding"),
+                used,
+            ))
+        }
+        for j in 0 .. i {
+            if bindings[j] == binding {
+                return Error(compile_failure(
+                    cell_error(Input, "TypeError", "Duplicate tool binding"),
+                    used,
+                ))
+            }
+        }
+        bytes_held = int.saturating_add(bytes_held, 24 + n)
+        steps = int.saturating_add(steps, n + 1)
+    }
+    if steps > limits.steps {
+        used.steps = limits.steps
+        return Error(compile_failure(limit_error(Steps), used))
+    }
+    used.steps = steps
+    if bytes_held > limits.charged_bytes {
+        return Error(compile_failure(limit_error(ChargedBytes), used))
+    }
+    used.peak_bytes = bytes_held
+    let mut meter = val.CompileMeter(
+        step_limit: limits.steps,
+        byte_limit: limits.charged_bytes,
+        steps: used.steps,
+        live: bytes_held,
+        peak: used.peak_bytes,
+        failure: None,
+    )
+    let compiled = comp.compile(source, bindings, mut meter, limits.depth, prelude)
+    let final_meter = meter
+    used.steps = final_meter.steps
+    used.peak_bytes = final_meter.peak
+    if let Some(limit) = final_meter.failure {
+        return Error(compile_failure(limit_error(limit), used))
+    }
+    let program = match take compiled {
+        Error(take diagnostic) => {
+            let mut error = cell_error(Syntax, "SyntaxError", diagnostic.message)
+            error.site = Some(cell_site(string.as_bytes(source), diagnostic.span))
+            return Error(compile_failure(take error, used))
+        },
+        Ok(take built) => take built,
+    }
+    let retained = retained_program_bytes(program)
+    if retained > limits.charged_bytes {
+        return Error(compile_failure(limit_error(ChargedBytes), used))
+    }
+    used.peak_bytes = order.max(used.peak_bytes, retained)
+    Ok(CellProgram(program: take program, limits: limits, usage: used, retained_bytes: retained))
+}
+
+pub fn codemode_compile(
+    source: String,
+    bindings: List[String],
+    limits: CellLimits,
+) -> Result[CellProgram, CellFailure] {
+    match compile_cell(source, bindings, limits, None) {
+        Ok(take program) => Ok(take program),
+        Error(take refused) => {
+            let mut failure = take refused
+            if valid_limits(limits) {
+                failure
+                    .truncation
+                    .diagnostic = vm.cap_diagnostic(mut failure.error, limits.diagnostic_bytes)
+            }
+            Error(take failure)
+        },
+    }
+}
+
+pub fn codemode_start(
+    take program: CellProgram,
+    seed: u64,
+    now_ms: u64,
+) -> Result[CellVm, CellFailure] {
+    start_with_clock(take program, seed, Some(now_ms))
+}
+
+/// Without a clock, asking for the current time is a TypeError that names the request.
+fn start_with_clock(
+    take program: CellProgram,
+    seed: u64,
+    now_ms: Option[u64],
+) -> Result[CellVm, CellFailure] {
+    let CellProgram(
+        program: take compiled,
+        limits: limits,
+        usage: used,
+        retained_bytes: retained,
+    ) = take program
+    let engine = vm.start(
+        take compiled,
+        limits,
+        used.steps,
+        retained,
+        used.peak_bytes,
+        seed,
+        now_ms,
+    )?
+    Ok(CellVm(engine: take engine))
+}
+
+pub fn codemode_poll(mut cell: CellVm, quantum: u32) -> CellStep {
+    vm.poll(mut cell.engine, quantum)
+}
+
+pub fn codemode_deliver(
+    mut cell: CellVm,
+    id: u64,
+    take reply: CellReply,
+    now_ms: u64,
+) -> Result[(), ProtocolFault] {
+    vm.deliver(mut cell.engine, id, take reply, now_ms)
+}
+
+pub fn codemode_usage(cell: CellVm) -> CellUsage {
+    vm.usage(cell.engine)
+}
+
+/// Revisions cover all transitively retained compiler, VM and wire operations.
+pub fn codemode_fingerprint() -> Bytes {
+    let compile = code.describe(codemode_compile)
+    let start = code.describe(codemode_start)
+    let poll = code.describe(codemode_poll)
+    let deliver = code.describe(codemode_deliver)
+    let usage = code.describe(codemode_usage)
+    let mut descriptor: Bytes = clone(b"hirsel.ai/js@1:codemode:1:meter:2:json:1")
+    append_revision(mut descriptor, compile)
+    append_revision(mut descriptor, start)
+    append_revision(mut descriptor, poll)
+    append_revision(mut descriptor, deliver)
+    append_revision(mut descriptor, usage)
+    take descriptor
+}
+
+fn append_revision[F](mut descriptor: Bytes, root: StaticFn[F]) {
+    let Some(revision) = code.revision(root) else {
+        fail("Code Mode entry has no revision")
+    }
+    list.append(mut descriptor, revision)
+}
+
+fn failed_outcome(take failure: CellFailure) -> CellOutcome {
+    let CellFailure(error: take error, usage: used, truncation: clipping) = take failure
+    CellOutcome(
+        value_json: None,
+        logs: list.new(),
+        error: Some(take error),
+        usage: used,
+        truncation: clipping,
+    )
+}
+
+/// Closed compute export. Evaluates a pure snippet with seed zero and no clock.
+pub fn evaluate(source: String, limits: CellLimits) -> CellOutcome {
+    evaluate_compiled(codemode_compile(source, list.new(), limits), None)
+}
+
+pkg fn evaluate_compiled(
+    take compiled: Result[CellProgram, CellFailure],
+    now_ms: Option[u64],
+) -> CellOutcome {
+    let program = match take compiled {
+        Ok(take p) => take p,
+        Error(take error) => return failed_outcome(take error),
+    }
+    let started = start_with_clock(take program, 0, now_ms)
+    let mut cell = match take started {
+        Ok(take v) => take v,
+        Error(take error) => return failed_outcome(take error),
+    }
+    loop {
+        match codemode_poll(mut cell, 2048) {
+            Yield => (),
+            Finished(take result) => return take result,
+            js.Issue(..)
+                | js.Waiting => fail("pure Code Mode issued host work with no tool bindings"),
+        }
+    }
+}

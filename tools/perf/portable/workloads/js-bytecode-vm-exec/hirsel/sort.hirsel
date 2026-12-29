@@ -1,0 +1,275 @@
+// Stable bottom-up merge sort. Each charged transition copies one word, starts
+// one comparison, or consumes a comparator result. Both buffers are charged
+// for their full width before any entries are copied.
+pkg type SortWork: send {
+    recv: u64,
+    callback: u64,
+    to_sorted: bool,
+    size: u64,
+    write_index: u64,
+    input: List[u64],
+    output: List[u64],
+    width: u64,
+    left: u64,
+    mid: u64,
+    right: u64,
+    end: u64,
+    convert: Option[CoerceWork],
+    left_text: Option[u32],
+    right_text: Option[u32],
+    compared: u64,
+    reserved: u64
+}
+
+pkg fn start_sort_work(mut vm: Vm, bid: u32, recv: u64, args: List[u64]) -> Result[SortWork, u64] {
+    let callback = arg_or(args, 0)
+    if callback != val.UNDEFINED && !is_callable(callback) {
+        return Err_type(mut vm, string.from("sort comparator is not a function"))
+    }
+    let size = list.len(vm.h.arrs[int.widen(val.unbox_handle(recv))].elems)
+    sort_width(mut vm, bid, recv, callback, size)
+}
+
+fn sort_width(mut vm: Vm, bid: u32, recv: u64, callback: u64, size: u64) -> Result[SortWork, u64] {
+    let reserved = size
+        * (
+            if size > 1 {
+                2
+            } else {
+                1
+            }
+        )
+        * bytes[u64]
+    if let Error(_) = heap.charge(mut vm.h, reserved) {
+        return Error(val.UNDEFINED)
+    }
+    Ok(SortWork(
+        recv: recv,
+        callback: callback,
+        to_sorted: bid == B_ARR_TO_SORTED,
+        size: size,
+        write_index: 0,
+        input: list.new(),
+        output: list.new(),
+        width: 1,
+        left: 0,
+        mid: order.min(1, size),
+        right: order.min(1, size),
+        end: order.min(2, size),
+        convert: None,
+        left_text: None,
+        right_text: None,
+        compared: 0,
+        reserved: reserved,
+    ))
+}
+
+fn sort_emit(mut work: SortWork, left: bool) {
+    if left {
+        list.push(mut work.output, work.input[work.left])
+        work.left += 1
+    } else {
+        list.push(mut work.output, work.input[work.right])
+        work.right += 1
+    }
+}
+
+pkg fn sort_step(mut vm: Vm, mut work: SortWork, reply: Option[u64]) -> Result[CallbackNext, u64] {
+    let aid: u64 = int.widen(val.unbox_handle(work.recv))
+    if list.len(work.input) < work.size {
+        let i = list.len(work.input)
+        let item = if let Some(v) = reply {
+            v
+        } else {
+            match sparse_read(mut vm, work.recv, i)? {
+                Value(v) => v,
+                Getter(g) => return Ok(Invoke(g, work.recv, list.new())),
+            }
+        }
+        list.push(
+            mut work.input,
+            if work.to_sorted {
+                element_value(item)
+            } else {
+                item
+            },
+        )
+        return Ok(Continue)
+    }
+    if work.width >= work.size {
+        if !work.to_sorted
+            && (
+                !val.is_kind(work.recv, val.KIND_ARR)
+                    || array_special(vm, aid)
+                    || list.len(vm.h.arrs[aid].elems) != work.size
+                    || work.write_index > 0
+            ) {
+            if work.write_index == work.size {
+                return Ok(Complete(work.recv))
+            }
+            let i = work.write_index
+            let key = intern_or_throw(mut vm, "\(i)")?
+            work.write_index += 1
+            if work.input[i] != val.HOLE {
+                return generic_set(mut vm, work.recv, key, work.input[i])
+            }
+            if !delete_property(mut vm, work.recv, key) {
+                return Err_type(mut vm, "cannot delete sorted tail")
+            }
+            return Ok(Continue)
+        }
+        let sorted = replace(mut work.input, list.new())
+        if work.to_sorted {
+            let moved = work.size * bytes[u64]
+            vm.h.heap_bytes -= moved
+            work.reserved -= moved
+            return match heap.alloc_arr(mut vm.h, take sorted) {
+                Ok(out) => Ok(Complete(val.box_obj(val.KIND_ARR, out))),
+                Error(take e) => Err_range(mut vm, take e),
+            }
+        }
+        // A comparator may have resized the receiver. Transfer the sorted
+        // buffer's reservation to the array and release its previous elements.
+        if work.size > 0 && is_frozen(vm, work.recv) {
+            return Err_type(mut vm, "cannot sort a frozen array")
+        }
+        let previous = list.len(vm.h.arrs[aid].elems) * bytes[u64]
+        vm.h.heap_bytes -= previous
+        work.reserved -= work.size * bytes[u64]
+        vm.h.arrs[aid].elems = take sorted
+        heap.gc_rescan(mut vm.h, work.recv)
+        return Ok(Complete(work.recv))
+    }
+    if let Some(right) = work.right_text {
+        let left = option.unwrap(work.left_text)
+        let mut room = steps_left(vm)
+        let first = loop {
+            if let Some(
+                order,
+            ) = str_js.cmp_run(vm.h.strs, left, right, mut work.compared, TEXT_STEP) {
+                break order <= 0
+            }
+            if room == 0 {
+                return Ok(Continue)
+            }
+            room -= 1
+            take_work(mut vm, 1)?
+        }
+        work.compared = 0
+        work.left_text = None
+        work.right_text = None
+        sort_emit(mut work, first)
+        return Ok(Continue)
+    }
+    if let Some(take pending) = replace(mut work.convert, None) {
+        let mut cursor = take pending
+        match coerce_step(mut vm, mut cursor, reply)? {
+            Complete(value) => {
+                if work.callback != val.UNDEFINED {
+                    let order = match to_number(mut vm, value) {
+                        Ok(number) => number,
+                        Error(reason) => {
+                            work.convert = Some(take cursor)
+                            return Error(reason)
+                        },
+                    }
+                    sort_emit(mut work, !float.gt(order, 0.0))
+                } else {
+                    let sid = match to_str_val(mut vm, value) {
+                        Ok(text) => val.unbox_str(text),
+                        Error(reason) => {
+                            work.convert = Some(take cursor)
+                            return Error(reason)
+                        },
+                    }
+                    if work.left_text != None {
+                        work.right_text = Some(sid)
+                    } else {
+                        work.left_text = Some(sid)
+                        work.convert = Some(coerce_start(work.input[work.right], true))
+                    }
+                }
+                return Ok(Continue)
+            },
+            Continue => {
+                work.convert = Some(take cursor)
+                return Ok(Continue)
+            },
+            Invoke(a, b, take args) => {
+                work.convert = Some(take cursor)
+                return Ok(Invoke(a, b, take args))
+            },
+            Construct(a, take args) => {
+                work.convert = Some(take cursor)
+                return Ok(Construct(a, take args))
+            },
+            Resume(a, b, c) => {
+                work.convert = Some(take cursor)
+                return Ok(Resume(a, b, c))
+            },
+            Answered => {
+                work.convert = Some(take cursor)
+                return Ok(Answered)
+            },
+            PublishString(take next_work) => {
+                work.convert = Some(take cursor)
+                return Ok(PublishString(take next_work))
+            },
+            SearchArray(take next_work) => {
+                work.convert = Some(take cursor)
+                return Ok(SearchArray(take next_work))
+            },
+            SortCopy(take next_work) => {
+                work.convert = Some(take cursor)
+                return Ok(SortCopy(take next_work))
+            },
+            JoinLike(take next_work) => {
+                work.convert = Some(take cursor)
+                return Ok(JoinLike(take next_work))
+            },
+            FlatLike(take next_work) => {
+                work.convert = Some(take cursor)
+                return Ok(FlatLike(take next_work))
+            },
+        }
+    }
+    if let Some(rv) = reply {
+        work.convert = Some(coerce_start(rv, false))
+        return Ok(Continue)
+    }
+    if work.left == work.mid && work.right == work.end {
+        let next_run = work.end
+        if next_run == work.size {
+            let output = replace(mut work.output, list.new())
+            work.input = take output
+            work.width *= 2
+            work.left = 0
+        } else {
+            work.left = next_run
+        }
+        work.mid = order.min(work.left + work.width, work.size)
+        work.right = work.mid
+        work.end = order.min(work.mid + work.width, work.size)
+        return Ok(Continue)
+    }
+    if work.left == work.mid || work.right == work.end {
+        let left = work.right == work.end
+        sort_emit(mut work, left)
+        return Ok(Continue)
+    }
+    let left = work.input[work.left]
+    let right = work.input[work.right]
+    if left == val.HOLE || right == val.HOLE {
+        sort_emit(mut work, left != val.HOLE || right == val.HOLE)
+    } else if left == val.UNDEFINED || right == val.UNDEFINED {
+        sort_emit(mut work, left != val.UNDEFINED || right == val.UNDEFINED)
+    } else if work.callback != val.UNDEFINED {
+        let mut args: List[u64] = list.with_capacity(2)
+        list.push(mut args, left)
+        list.push(mut args, right)
+        return Ok(Invoke(work.callback, val.UNDEFINED, take args))
+    } else {
+        work.convert = Some(coerce_start(left, true))
+    }
+    Ok(Continue)
+}

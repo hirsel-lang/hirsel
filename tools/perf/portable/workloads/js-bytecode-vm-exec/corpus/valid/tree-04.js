@@ -1,0 +1,1 @@
+(()=>{const t={v:4,c:[{v:5,c:[]},{v:6,c:[{v:7,c:[]}]}]};function walk(n,d=0){let s=n.v+d;for(const c of n.c)s+=walk(c,d+1);return s}const r=walk(t);return {kind:"tree",nodes:4,depth:r,seed:4,values:[65430,17310,67308,66021,15954,50716,6737,62214,58825,14202,19943,16976]}})()

@@ -1,0 +1,1332 @@
+//! WTF-8 JavaScript string arena with ASCII fast paths, UTF-16 lengths, and interning.
+
+// WTF-8 string arena with ASCII fast path, stored UTF-16 length, and interning.
+//
+// Invariant: `bytes` stores WTF-8 (UTF-8 plus 3-byte CESU-8 surrogates 0xED 0xA0..0xBF 0x80..0xBF).
+// When `ascii == true`, every byte is < 0x80, so byte_len == utf16_len and all indexing/slicing
+// is O(1) directly on `bytes` without transcoding!
+pkg type StrEntry: send {
+    raw: Bytes,
+    size: u64,
+    // Where the text is instead of in `raw`: `size` bytes of this buffer, from the place `start`.
+    buffer: u32,
+    start: u64,
+    ascii: bool,
+    utf16_len: u32,
+    hash: u64,
+    hashed: bool, // whether `hash` is known; only text in a buffer can lack it
+    alive: bool,
+    mark: bool, // set by the collector; see heap.hirsel
+    interned: bool
+}
+
+/// Text that grows at both ends. Every string that is a part of it shares it, so a loop that
+/// adds to a string at either end copies only what it adds. A place in the text keeps its number
+/// when the text moves in `raw`.
+pkg type StrBuffer: send {
+    raw: Bytes,
+    base: u64, // the place of `raw[0]`
+    head: u64, // where the text starts in `raw`; the bytes before it are free
+    hash: std.check.Xxh3,
+    hashed_from: u64, // `hash` covers the text from this place on; 0 when it covers none
+    users: u64
+}
+
+// `intern` refers to its strings weakly: the collector frees an interned string nothing else
+// refers to and removes its entry (`release`). `bytes_used` counts `ENTRY_BYTES` plus the text for
+// every live entry, and the same again for an interned one (its key in `intern`). An interned
+// string longer than `SHORT_TEXT` is found by its hash in `long` and has no key to copy. A string in
+// a buffer counts only `ENTRY_BYTES`; the buffer counts its capacity and `BUFFER_BYTES`.
+pkg type StrArena: send {
+    entries: List[StrEntry],
+    buffers: List[StrBuffer],
+    free_buffers: List[u32],
+    intern: Map[Bytes, u32],
+    more: List[Map[Bytes, u32]],
+    long: Map[u64, List[u32]],
+    // The place last reached in a string that is not ASCII, as a UTF-16 index and a byte offset.
+    cursor: u32,
+    cursor_unit: u64,
+    cursor_at: u64,
+    free: List[u32],
+    bytes_used: u64,
+    // Kept by the collector: the mark a new entry starts with, and the mark that means marked.
+    new_mark: bool,
+    live_mark: bool
+}
+
+pkg const ENTRY_BYTES: u64 = 32
+
+/// The strings `intern` holds before new ones go to a part of `more`, chosen by their last bytes.
+/// Growing one table of all strings would copy it whole, a long pause when it is large.
+const INTERN_FIRST: u64 = 8192
+
+const INTERN_PARTS: u64 = 256
+
+fn intern_part(raw: Bytes) -> u64 {
+    let size = list.len(raw)
+    let mut mix = size
+    for i in int.saturating_sub(size, 4) .. size {
+        mix = mix * 31 + int.widen(raw[i])
+    }
+    mix & (INTERN_PARTS - 1)
+}
+
+fn intern_find_more(a: StrArena, raw: Bytes) -> Option[u32] {
+    option.copied(map.get(a.more[intern_part(raw)], raw))
+}
+
+fn intern_add_more(mut a: StrArena, take key: Bytes, id: u32) {
+    while list.len(a.more) < INTERN_PARTS {
+        list.push(mut a.more, map.new())
+    }
+    let part = intern_part(key)
+    map.insert(mut a.more[part], take key, id)
+}
+
+fn intern_remove(mut a: StrArena, at: u64) {
+    if option.is_none(map.remove(mut a.intern, a.entries[at].raw)) {
+        let part = intern_part(a.entries[at].raw)
+        let _ = map.remove(mut a.more[part], a.entries[at].raw)
+    }
+}
+
+/// Text up to this many bytes is handled in one go; a poll has room for it beside a native call.
+pkg const SHORT_TEXT: u64 = 1024
+
+const BUFFER_BYTES: u64 = bytes[StrBuffer]
+
+/// Shorter text is copied for each append: a buffer costs too much memory beside it.
+const BUFFER_TEXT: u64 = 2048
+
+const NO_BUFFER: u32 = 0xffffffff
+
+/// The place of the first byte of a new buffer, far enough from 0 to grow down from.
+const ORIGIN: u64 = 1 << 40
+
+const NO_CURSOR: u32 = 0xffffffff
+
+pkg fn new_arena() -> StrArena {
+    let mut a = StrArena(
+        entries: list.with_capacity(512u64),
+        buffers: list.new(),
+        free_buffers: list.new(),
+        intern: map.new(),
+        more: list.new(),
+        long: map.new(),
+        cursor: NO_CURSOR,
+        cursor_unit: 0,
+        cursor_at: 0,
+        free: list.new(),
+        bytes_used: 0u64,
+        new_mark: false,
+        live_mark: false,
+    )
+    map.reserve(mut a.intern, 512)
+    let _ = intern_bytes(mut a, list.new())
+    take a
+}
+
+/// The bytes `bytes_used` counts for a string of `size` bytes.
+pkg fn entry_bytes(size: u64, interned: bool) -> u64 {
+    if !interned {
+        size + ENTRY_BYTES
+    } else if size > SHORT_TEXT {
+        size + ENTRY_BYTES * 2
+    } else {
+        (size + ENTRY_BYTES) * 2
+    }
+}
+
+fn place(mut a: StrArena, take entry: StrEntry) -> u32 {
+    a.bytes_used += entry_bytes(list.len(entry.raw), entry.interned)
+    if let Some(id) = list.pop(mut a.free) {
+        a.entries[int.widen(id)] = take entry
+        return id
+    }
+    let id: u32 = int.narrow(list.len(a.entries))
+    list.push(mut a.entries, take entry)
+    id
+}
+
+/// Frees entry `id` and returns the bytes it counted in `bytes_used`.
+pkg fn release(mut a: StrArena, id: u32) -> u64 {
+    let at: u64 = int.widen(id)
+    let interned = a.entries[at].interned
+    let size = a.entries[at].size
+    let buffer = a.entries[at].buffer
+    let mut freed = entry_bytes(size, interned)
+    if buffer != NO_BUFFER {
+        freed = freed - size + leave_buffer(mut a, buffer)
+    }
+    if a.cursor == id {
+        a.cursor = NO_CURSOR
+    }
+    if interned && size > SHORT_TEXT {
+        let hash = a.entries[at].hash
+        let mut same = option.unwrap(map.remove(mut a.long, hash))
+        list.retain(
+            mut same,
+            scoped fn(other: u32) -> bool {
+                other != id
+            },
+        )
+        if list.len(same) > 0 {
+            map.insert(mut a.long, hash, take same)
+        }
+    } else if interned {
+        intern_remove(mut a, at)
+    }
+    a.entries[
+        at
+    ] = StrEntry(
+        raw: list.new(),
+        buffer: NO_BUFFER,
+        start: 0,
+        size: 0,
+        ascii: true,
+        utf16_len: 0u32,
+        hash: 0u64,
+        hashed: true,
+        alive: false,
+        mark: a.new_mark,
+        interned: false,
+    )
+    list.push(mut a.free, id)
+    a.bytes_used -= freed
+    freed
+}
+
+/// Counts one string less in buffer `id` and returns the bytes that frees.
+fn leave_buffer(mut a: StrArena, id: u32) -> u64 {
+    let at: u64 = int.widen(id)
+    a.buffers[at].users -= 1
+    if a.buffers[at].users != 0 {
+        return 0
+    }
+    let freed = list.capacity(a.buffers[at].raw) + BUFFER_BYTES
+    a.buffers[at].raw = list.new()
+    list.push(mut a.free_buffers, id)
+    freed
+}
+
+/// Where string `id`, which is in buffer `buffer`, starts in the buffer's bytes.
+fn offset_in(a: StrArena, buffer: u32, id: u32) -> u64 {
+    a.entries[int.widen(id)].start - a.buffers[int.widen(buffer)].base
+}
+
+fn starts_with_half(raw: Bytes) -> bool {
+    list.len(raw) >= 3 && raw[0] == 0xed && raw[1] >= 0xb0
+}
+
+/// What `append` needs for `x` and `y`: the bytes to reserve and the bytes of the buffer it reads.
+/// None when it can't join them: `x` is short or other text follows it in its buffer, or the two
+/// meet inside a character. `spare` is the memory left.
+pkg fn append_cost(a: StrArena, x: u32, y: u32, spare: u64) -> Option[(u64, u64)] {
+    let size = byte_len(a, x)
+    let more = byte_len(a, y)
+    if size < BUFFER_TEXT || starts_with_half(raw_bytes(a, y)) {
+        return None
+    }
+    let id = a.entries[int.widen(x)].buffer
+    if id == NO_BUFFER {
+        return Some((size + more + BUFFER_BYTES, size * 2))
+    }
+    let used = list.len(a.buffers[int.widen(id)].raw)
+    if offset_in(a, id, x) + size != used {
+        return None
+    }
+    if used + more <= list.capacity(a.buffers[int.widen(id)].raw) {
+        return Some((0, 0))
+    }
+    if used / 4 > size {
+        return None
+    }
+    Some((grown(used, more, spare), used))
+}
+
+/// What `prepend` needs for `x` and `y`, as `append_cost` gives it for `append`.
+pkg fn prepend_cost(a: StrArena, x: u32, y: u32, spare: u64) -> Option[(u64, u64)] {
+    let size = byte_len(a, y)
+    let more = byte_len(a, x)
+    if size < BUFFER_TEXT || starts_with_half(raw_bytes(a, y)) {
+        return None
+    }
+    let id = a.entries[int.widen(y)].buffer
+    if id == NO_BUFFER {
+        return Some((size + more + BUFFER_BYTES, size * 2))
+    }
+    let head = a.buffers[int.widen(id)].head
+    if offset_in(a, id, y) != head {
+        return None
+    }
+    if more <= head {
+        return Some((0, 0))
+    }
+    let used = list.len(a.buffers[int.widen(id)].raw) - head
+    if used / 4 > size {
+        return None
+    }
+    let room = grown(used, more, spare)
+    Some((room, room))
+}
+
+/// The capacity of a buffer of `size` bytes that must take `more`. It grows by half, and by less
+/// when memory is short.
+fn grown(size: u64, more: u64, spare: u64) -> u64 {
+    order.max(size + more, size + order.min(size / 2, spare / 4))
+}
+
+/// The text of `x` and `y` in one string, where `append_cost` was Some with the same `spare`.
+pkg fn append(mut a: StrArena, x: u32, y: u32, spare: u64) -> u32 {
+    let at: u64 = int.widen(x)
+    let more = byte_len(a, y)
+    let fresh = a.entries[at].buffer == NO_BUFFER
+    if fresh {
+        start_buffer(mut a, x)
+    }
+    let id = a.entries[at].buffer
+    let slot: u64 = int.widen(id)
+    let mut raw = replace(mut a.buffers[slot].raw, list.new())
+    let used = list.len(raw)
+    let capacity = list.capacity(raw)
+    if used + more > capacity {
+        let room = if fresh {
+            used + more
+        } else {
+            grown(used, more, spare)
+        }
+        list.reserve(mut raw, room - used)
+        a.bytes_used += list.capacity(raw) - capacity
+    }
+    if a.entries[int.widen(y)].buffer == id {
+        let from = offset_in(a, id, y)
+        for i in from .. from + more {
+            let b = raw[i]
+            list.push(mut raw, b)
+        }
+    } else {
+        list.append(mut raw, raw_bytes(a, y))
+    }
+    let start = a.entries[at].start
+    let hashed = a.buffers[slot].hashed_from == start
+    let hash = if hashed {
+        std.check.add(mut a.buffers[slot].hash, raw, used, used + more)
+        std.check.finish(a.buffers[slot].hash)
+    } else {
+        a.buffers[slot].hashed_from = 0
+        0
+    }
+    a.buffers[slot].raw = take raw
+    share(mut a, id, start, x, y, hash, hashed)
+}
+
+/// The text of `x` and `y` in one string, where `prepend_cost` was Some with the same `spare`.
+pkg fn prepend(mut a: StrArena, x: u32, y: u32, spare: u64) -> u32 {
+    let at: u64 = int.widen(y)
+    let more = byte_len(a, x)
+    let fresh = a.entries[at].buffer == NO_BUFFER
+    if fresh {
+        start_buffer(mut a, y)
+    }
+    let id = a.entries[at].buffer
+    let slot: u64 = int.widen(id)
+    let mut raw = replace(mut a.buffers[slot].raw, list.new())
+    let mut head = a.buffers[slot].head
+    if more > head {
+        let used = list.len(raw) - head
+        let gap = if fresh {
+            more
+        } else {
+            grown(used, more, spare) - used
+        }
+        let mut moved: Bytes = list.with_capacity(gap + used)
+        list.fill(mut moved, gap, 0)
+        list.append(mut moved, list.slice(raw, head, head + used))
+        a.bytes_used = a.bytes_used + list.capacity(moved) - list.capacity(raw)
+        a.buffers[slot].base = a.buffers[slot].base + head - gap
+        head = gap
+        raw = take moved
+    }
+    if a.entries[int.widen(x)].buffer == id {
+        let from = offset_in(a, id, x)
+        list.copy_within(mut raw, from, head - more, more)
+    } else {
+        list.copy_from_slice(mut raw, head - more, raw_bytes(a, x))
+    }
+    a.buffers[slot].head = head - more
+    a.buffers[slot].raw = take raw
+    let start = a.entries[at].start - more
+    share(mut a, id, start, x, y, 0, false)
+}
+
+/// The string of the texts of `x` and `y`, which follow each other in buffer `id` from `start`.
+fn share(mut a: StrArena, id: u32, start: u64, x: u32, y: u32, hash: u64, hashed: bool) -> u32 {
+    a.buffers[int.widen(id)].users += 1
+    let left: u64 = int.widen(x)
+    let right: u64 = int.widen(y)
+    let entry = StrEntry(
+        raw: list.new(),
+        buffer: id,
+        start: start,
+        size: a.entries[left].size + a.entries[right].size,
+        ascii: a.entries[left].ascii && a.entries[right].ascii,
+        utf16_len: a.entries[left].utf16_len + a.entries[right].utf16_len,
+        hash: hash,
+        hashed: hashed,
+        alive: true,
+        mark: a.new_mark,
+        interned: false,
+    )
+    place(mut a, take entry)
+}
+
+/// Moves the text of string `x` to a buffer of its own.
+fn start_buffer(mut a: StrArena, x: u32) {
+    let at: u64 = int.widen(x)
+    let raw = replace(mut a.entries[at].raw, list.new())
+    let size = list.len(raw)
+    let mut hash = std.check.start()
+    std.check.add(mut hash, raw, 0, size)
+    a.bytes_used += list.capacity(raw) - size + BUFFER_BYTES
+    let made = StrBuffer(
+        raw: take raw,
+        base: ORIGIN,
+        head: 0,
+        hash: take hash,
+        hashed_from: ORIGIN,
+        users: 1,
+    )
+    let id: u32 = if let Some(free) = list.pop(mut a.free_buffers) {
+        a.buffers[int.widen(free)] = take made
+        free
+    } else {
+        list.push(mut a.buffers, take made)
+        int.narrow(list.len(a.buffers) - 1)
+    }
+    a.entries[at].buffer = id
+    a.entries[at].start = ORIGIN
+}
+
+// Compute ASCII flag and UTF-16 code unit count over WTF-8 bytes.
+pkg fn measure_wtf8(raw: Bytes) -> (bool, u32) {
+    let n = list.len(raw)
+    let mut i: u64 = 0u64
+    let mut ascii = true
+    let mut u16_len: u32 = 0u32
+    while i < n {
+        let b = raw[i]
+        if b < 128u8 {
+            u16_len += 1u32
+            i += 1u64
+        } else {
+            ascii = false
+            if (b & 0xe0u8) == 0xc0u8 {
+                u16_len += 1u32
+                i += 2u64
+            } else if (b & 0xf0u8) == 0xe0u8 {
+                u16_len += 1u32
+                i += 3u64
+            } else {
+                // 4-byte astral code point -> UTF-16 surrogate pair (2 units)
+                u16_len += 2u32
+                i += 4u64
+            }
+        }
+    }
+    (ascii, u16_len)
+}
+
+pkg fn existing(a: StrArena, raw: Bytes) -> Option[u32] {
+    if list.len(raw) <= SHORT_TEXT {
+        let found = option.copied(map.get(a.intern, raw))
+        if list.len(a.more) == 0 || option.is_some(found) {
+            return found
+        }
+        return intern_find_more(a, raw)
+    }
+    let same = map.get(a.long, std.check.xxh3(raw, 0u64, list.len(raw)))?
+    for id in same {
+        if raw_bytes(a, id) == raw {
+            return Some(id)
+        }
+    }
+    None
+}
+
+pkg fn byte_len(a: StrArena, id: u32) -> u64 {
+    a.entries[int.widen(id)].size
+}
+
+/// Whether the bytes `at .. end` of both strings, which reach that far, are the same.
+pkg fn same_slice(a: StrArena, x: u32, y: u32, at: u64, end: u64) -> bool {
+    let left = raw_bytes(a, x)
+    let right = raw_bytes(a, y)
+    list.slice(left, at, end) == list.slice(right, at, end)
+}
+
+pkg fn hash_of(a: StrArena, id: u32) -> u64 {
+    a.entries[int.widen(id)].hash
+}
+
+pkg fn is_hashed(a: StrArena, id: u32) -> bool {
+    a.entries[int.widen(id)].hashed
+}
+
+pkg fn set_hash(mut a: StrArena, id: u32, hash: u64) {
+    a.entries[int.widen(id)].hash = hash
+    a.entries[int.widen(id)].hashed = true
+}
+
+/// The `n`th interned string longer than `SHORT_TEXT` with this hash.
+pkg fn long_with_hash(a: StrArena, hash: u64, n: u64) -> Option[u32] {
+    let same = map.get(a.long, hash)?
+    if n < list.len(same) {
+        Some(same[n])
+    } else {
+        None
+    }
+}
+
+fn index_long(mut a: StrArena, id: u32) {
+    let hash = a.entries[int.widen(id)].hash
+    let mut same = option.unwrap_or(map.remove(mut a.long, hash), list.new())
+    list.push(mut same, id)
+    map.insert(mut a.long, hash, take same)
+}
+
+/// Makes the string `id`, longer than `SHORT_TEXT` and equal to no interned one, interned.
+pkg fn promote(mut a: StrArena, id: u32) {
+    a.entries[int.widen(id)].interned = true
+    a.bytes_used += ENTRY_BYTES
+    index_long(mut a, id)
+}
+
+/// Keeps an interned string the caller will hold; see `reuse`.
+pkg fn keep(mut a: StrArena, id: u32) {
+    if a.new_mark == a.live_mark {
+        a.entries[int.widen(id)].mark = a.live_mark
+    }
+}
+
+/// The interned string with these bytes, for a caller that will keep it. While new strings start
+/// marked (a held program, a sweep), an unmarked entry is one the collector is about to free, so
+/// it is marked here.
+pkg fn reuse(mut a: StrArena, raw: Bytes) -> Option[u32] {
+    let id = existing(a, raw)?
+    keep(mut a, id)
+    Some(id)
+}
+
+pkg fn intern_bytes(mut a: StrArena, take raw: Bytes) -> u32 {
+    if let Some(id) = reuse(mut a, raw) {
+        return id
+    }
+    intern_new(mut a, take raw)
+}
+
+/// Interns bytes that `reuse` did not find.
+pkg fn intern_new(mut a: StrArena, take raw: Bytes) -> u32 {
+    let (ascii, u16_len) = measure_wtf8(raw)
+    let h = std.check.xxh3(raw, 0u64, list.len(raw))
+    let long = list.len(raw) > SHORT_TEXT
+    let key: Bytes = if long {
+        list.new()
+    } else {
+        clone(raw)
+    }
+    let mark = a.new_mark
+    let id = place(
+        mut a,
+        StrEntry(
+            size: list.len(raw),
+            raw: take raw,
+            buffer: NO_BUFFER,
+            start: 0,
+            ascii: ascii,
+            utf16_len: u16_len,
+            hash: h,
+            hashed: true,
+            alive: true,
+            mark: mark,
+            interned: true,
+        ),
+    )
+    if long {
+        index_long(mut a, id)
+    } else if map.len(a.intern) < INTERN_FIRST {
+        map.insert(mut a.intern, take key, id)
+    } else {
+        intern_add_more(mut a, take key, id)
+    }
+    id
+}
+
+// Non-interned allocation for ephemeral/large strings (avoids polluting intern table).
+pkg fn alloc_bytes(mut a: StrArena, take raw: Bytes) -> u32 {
+    if list.len(raw) <= 48u64 {
+        return intern_bytes(mut a, take raw)
+    }
+    let (ascii, u16_len) = measure_wtf8(raw)
+    let hash = std.check.xxh3(raw, 0u64, list.len(raw))
+    alloc_measured(mut a, take raw, ascii, u16_len, hash)
+}
+
+pkg fn alloc_measured(
+    mut a: StrArena,
+    take raw: Bytes,
+    ascii: bool,
+    u16_len: u32,
+    hash: u64,
+) -> u32 {
+    let mark = a.new_mark
+    place(
+        mut a,
+        StrEntry(
+            size: list.len(raw),
+            raw: take raw,
+            buffer: NO_BUFFER,
+            start: 0,
+            ascii: ascii,
+            utf16_len: u16_len,
+            hash: hash,
+            hashed: true,
+            alive: true,
+            mark: mark,
+            interned: false,
+        ),
+    )
+}
+
+pkg fn alloc_str(mut a: StrArena, take s: String) -> u32 {
+    alloc_bytes(mut a, string.into_bytes(take s))
+}
+
+pkg fn utf16_len(a: StrArena, id: u32) -> u32 {
+    a.entries[int.widen(id)].utf16_len
+}
+
+pkg fn is_ascii(a: StrArena, id: u32) -> bool {
+    a.entries[int.widen(id)].ascii
+}
+
+pkg fn raw_bytes(a: StrArena, id: u32) -> View[Bytes] in a {
+    let e = view a.entries[int.widen(id)]
+    if e.buffer == NO_BUFFER {
+        e.raw
+    } else {
+        in_buffer(a, e.buffer, e.start, e.size)
+    }
+}
+
+fn in_buffer(a: StrArena, buffer: u32, start: u64, size: u64) -> View[Bytes] in a {
+    let from = start - a.buffers[int.widen(buffer)].base
+    list.slice(a.buffers[int.widen(buffer)].raw, from, from + size)
+}
+
+/// Whether two different strings need their bytes compared to tell whether they are equal.
+pkg fn may_equal(a: StrArena, x: u32, y: u32) -> bool {
+    let ex = view a.entries[int.widen(x)]
+    let ey = view a.entries[int.widen(y)]
+    (ex.hash == ey.hash || !ex.hashed || !ey.hashed)
+        && ex.utf16_len == ey.utf16_len
+        && !(ex.interned && ey.interned)
+}
+
+pkg fn equal(a: StrArena, x: u32, y: u32) -> bool {
+    if x == y {
+        return true
+    }
+    may_equal(a, x, y) && raw_bytes(a, x) == raw_bytes(a, y)
+}
+
+// Convert WTF-8 entry to valid UTF-8 String (replacing lone surrogates with U+FFFD).
+pkg fn to_utf8_string(a: StrArena, id: u32) -> String {
+    let e = view a.entries[int.widen(id)]
+    let raw = raw_bytes(a, id)
+    if e.ascii {
+        return result.unwrap(string.from_utf8(clone(raw)))
+    }
+    match string.from_utf8(clone(raw)) {
+        Ok(take s) => take s,
+        Error(_) => {
+            let mut out: Bytes = list.with_capacity(list.len(raw))
+            let n = list.len(raw)
+            let mut i: u64 = 0u64
+            while i < n {
+                let b = raw[i]
+                if b < 128u8 {
+                    list.push(mut out, b)
+                    i += 1u64
+                } else if (b & 0xe0u8) == 0xc0u8 && i + 1u64 < n {
+                    list.push(mut out, b)
+                    list.push(mut out, raw[i + 1u64])
+                    i += 2u64
+                } else if (b & 0xf0u8) == 0xe0u8 && i + 2u64 < n {
+                    let b1 = raw[i + 1u64]
+                    if b == 0xedu8 && b1 >= 0xa0u8 {
+                        // Lone surrogate -> U+FFFD (EF BF BD)
+                        list.push(mut out, 0xefu8)
+                        list.push(mut out, 0xbfu8)
+                        list.push(mut out, 0xbdu8)
+                    } else {
+                        list.push(mut out, b)
+                        list.push(mut out, b1)
+                        list.push(mut out, raw[i + 2u64])
+                    }
+                    i += 3u64
+                } else if i + 3u64 < n {
+                    list.push(mut out, b)
+                    list.push(mut out, raw[i + 1u64])
+                    list.push(mut out, raw[i + 2u64])
+                    list.push(mut out, raw[i + 3u64])
+                    i += 4u64
+                } else {
+                    list.push(mut out, 0xefu8)
+                    list.push(mut out, 0xbfu8)
+                    list.push(mut out, 0xbdu8)
+                    i += 1u64
+                }
+            }
+            result.unwrap(string.from_utf8(take out))
+        },
+    }
+}
+
+fn is_cased(cp: u32) -> bool {
+    match char.from_u32(cp) {
+        Some(c) => char.is_lowercase(c) || char.is_uppercase(c) || char.category(c) == Lt,
+        None => false,
+    }
+}
+
+/// Case_Ignorable: the mark, format, modifier letter and modifier symbol categories, and the
+/// characters whose Word_Break is MidLetter, MidNumLet or Single_Quote.
+fn is_case_ignorable(cp: u32) -> bool {
+    match cp {
+        0x27
+            | 0x2e
+            | 0x3a
+            | 0xb7
+            | 0x387
+            | 0x55f
+            | 0x5f4
+            | 0x2018
+            | 0x2019
+            | 0x2024
+            | 0x2027
+            | 0xfe13
+            | 0xfe52
+            | 0xfe55
+            | 0xff07
+            | 0xff0e
+            | 0xff1a => return true,
+        _ => (),
+    }
+    match char.from_u32(cp) {
+        Some(c) => match char.category(c) {
+            Mn | Me | Cf | Lm | Sk => true,
+            std.char.Lu
+                | std.char.Ll
+                | std.char.Lt
+                | std.char.Lo
+                | std.char.Mc
+                | std.char.Nd
+                | std.char.Nl
+                | std.char.No
+                | std.char.Pc
+                | std.char.Pd
+                | std.char.Ps
+                | std.char.Pe
+                | std.char.Pi
+                | std.char.Pf
+                | std.char.Po
+                | std.char.Sm
+                | std.char.Sc
+                | std.char.So
+                | std.char.Zs
+                | std.char.Zl
+                | std.char.Zp
+                | std.char.Cc
+                | std.char.Co
+                | std.char.Cn => false,
+        },
+        None => false,
+    }
+}
+
+/// Where a string's case mapping stands. A capital sigma that follows a cased character maps to
+/// the final form unless another cased character follows, with case-ignorable ones skipped on
+/// both sides (Final_Sigma, table 3-17 of the Unicode Standard); `sigma` is the place in the
+/// output of one that is not settled yet.
+pkg type CaseState: send {
+    lower: bool,
+    ascii: bool,
+    after_cased: bool,
+    sigma: Option[u64]
+}
+
+pkg fn start_case(a: StrArena, id: u32, lower: bool) -> CaseState {
+    CaseState(lower: lower, ascii: a.entries[int.widen(id)].ascii, after_cased: false, sigma: None)
+}
+
+fn settle_sigma(mut out: Bytes, mut state: CaseState, cased: bool) {
+    if let Some(at) = state.sigma {
+        if !cased {
+            out[at + 1] = 0x82
+        }
+        state.sigma = None
+    }
+}
+
+fn take_mapped(mut out: Bytes, mut mapped: String) {
+    list.append(mut out, string.as_bytes(mapped))
+    string.clear(mut mapped)
+}
+
+/// Appends the full case mapping of `raw[first .. end]`, a run of whole characters. A lone
+/// surrogate maps to itself.
+pkg fn push_case(mut out: Bytes, raw: Bytes, first: u64, end: u64, mut state: CaseState) {
+    let mut mapped = string.new()
+    if state.ascii {
+        let text = result.unwrap(string.from_utf8(clone(list.slice(raw, first, end))))
+        if state.lower {
+            string.push_lower(mut mapped, text)
+        } else {
+            string.push_upper(mut mapped, text)
+        }
+        take_mapped(mut out, mut mapped)
+        return
+    }
+    let mut at = first
+    while at < end {
+        let cp = code_point(raw, at)
+        at += if cp < 0x80 {
+            1u64
+        } else if cp < 0x800 {
+            2
+        } else if cp < 0x10000 {
+            3
+        } else {
+            4
+        }
+        let mut sigma = false
+        if state.lower && !is_case_ignorable(cp) {
+            let cased = is_cased(cp)
+            if state.sigma != None {
+                take_mapped(mut out, mut mapped)
+                settle_sigma(mut out, mut state, cased)
+            }
+            sigma = cp == 0x3a3 && state.after_cased
+            state.after_cased = cased
+        }
+        match char.from_u32(cp) {
+            Some(c) => {
+                if state.lower {
+                    string.push_char_lower(mut mapped, c)
+                } else {
+                    string.push_char_upper(mut mapped, c)
+                }
+                if sigma {
+                    state.sigma = Some(list.len(out) + string.byte_len(mapped) - 2)
+                }
+            },
+            None => {
+                take_mapped(mut out, mut mapped)
+                push_codepoint_wtf8(mut out, cp)
+            },
+        }
+    }
+    take_mapped(mut out, mut mapped)
+}
+
+pkg fn finish_case(mut out: Bytes, mut state: CaseState) {
+    settle_sigma(mut out, mut state, false)
+}
+
+// Push a single Unicode code point (including lone surrogates 0xD800..0xDFFF) as WTF-8.
+pkg fn push_codepoint_wtf8(mut out: Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        list.push(mut out, int.truncate(cp))
+    } else if cp < 0x800u32 {
+        list.push(mut out, int.truncate(0xc0u32 | (cp >> 6u32)))
+        list.push(mut out, int.truncate(0x80u32 | (cp & 0x3fu32)))
+    } else if cp < 0x10000u32 {
+        list.push(mut out, int.truncate(0xe0u32 | (cp >> 12u32)))
+        list.push(mut out, int.truncate(0x80u32 | ((cp >> 6u32) & 0x3fu32)))
+        list.push(mut out, int.truncate(0x80u32 | (cp & 0x3fu32)))
+    } else {
+        list.push(mut out, int.truncate(0xf0u32 | (cp >> 18u32)))
+        list.push(mut out, int.truncate(0x80u32 | ((cp >> 12u32) & 0x3fu32)))
+        list.push(mut out, int.truncate(0x80u32 | ((cp >> 6u32) & 0x3fu32)))
+        list.push(mut out, int.truncate(0x80u32 | (cp & 0x3fu32)))
+    }
+}
+
+// Decode WTF-8 entry into UTF-16 code units (only used on non-ASCII slow paths).
+pkg fn to_utf16(a: StrArena, id: u32) -> List[u16] {
+    let e = view a.entries[int.widen(id)]
+    let raw = raw_bytes(a, id)
+    let mut out: List[u16] = list.with_capacity(int.widen(e.utf16_len))
+    let n = list.len(raw)
+    let mut i: u64 = 0u64
+    while i < n {
+        let b = raw[i]
+        if b < 128u8 {
+            list.push(mut out, int.widen(b))
+            i += 1u64
+        } else if (b & 0xe0u8) == 0xc0u8 && i + 1u64 < n {
+            let b0: u32 = int.widen(b & 0x1fu8)
+            let b1: u32 = int.widen(raw[i + 1u64] & 0x3fu8)
+            let cp: u32 = (b0 << 6u32) | b1
+            list.push(mut out, int.truncate(cp))
+            i += 2u64
+        } else if (b & 0xf0u8) == 0xe0u8 && i + 2u64 < n {
+            let b0: u32 = int.widen(b & 0x0fu8)
+            let b1: u32 = int.widen(raw[i + 1u64] & 0x3fu8)
+            let b2: u32 = int.widen(raw[i + 2u64] & 0x3fu8)
+            let cp: u32 = (b0 << 12u32) | (b1 << 6u32) | b2
+            list.push(mut out, int.truncate(cp))
+            i += 3u64
+        } else if i + 3u64 < n {
+            let b0: u32 = int.widen(b & 0x07u8)
+            let b1: u32 = int.widen(raw[i + 1u64] & 0x3fu8)
+            let b2: u32 = int.widen(raw[i + 2u64] & 0x3fu8)
+            let b3: u32 = int.widen(raw[i + 3u64] & 0x3fu8)
+            let cp: u32 = (b0 << 18u32) | (b1 << 12u32) | (b2 << 6u32) | b3
+            let adj = cp - 0x10000u32
+            list.push(mut out, int.truncate(0xd800u32 | (adj >> 10u32)))
+            list.push(mut out, int.truncate(0xdc00u32 | (adj & 0x3ffu32)))
+            i += 4u64
+        } else {
+            i += 1u64
+        }
+    }
+    take out
+}
+
+pkg fn from_utf16(mut a: StrArena, units: List[u16]) -> u32 {
+    let n = list.len(units)
+    let mut out: Bytes = list.with_capacity(n)
+    let mut i: u64 = 0u64
+    while i < n {
+        let u: u32 = int.widen(units[i])
+        if u >= 0xd800u32 && u <= 0xdbffu32 && i + 1u64 < n {
+            let u2: u32 = int.widen(units[i + 1u64])
+            if u2 >= 0xdc00u32 && u2 <= 0xdfffu32 {
+                let cp = 0x10000u32 + ((u - 0xd800u32) << 10u32) + (u2 - 0xdc00u32)
+                push_codepoint_wtf8(mut out, cp)
+                i += 2u64
+                continue
+            }
+        }
+        push_codepoint_wtf8(mut out, u)
+        i += 1u64
+    }
+    alloc_bytes(mut a, take out)
+}
+
+/// The texts of `x`, `between` and `y` in one string.
+pkg fn concat(mut a: StrArena, x: u32, between: u32, y: u32) -> u32 {
+    let mut out: Bytes = list.with_capacity(
+        list.len(raw_bytes(a, x)) + list.len(raw_bytes(a, between)) + list.len(raw_bytes(a, y)),
+    )
+    let mut halves = false
+    for id in [x, between, y] {
+        let size = list.len(out)
+        list.append(mut out, raw_bytes(a, id))
+        halves = halves || (size >= 3 && pair_at(out, size - 3))
+    }
+    if halves {
+        out = join_halves(out)
+    }
+    alloc_bytes(mut a, take out)
+}
+
+/// The code point that starts at `at`.
+pkg fn code_point(raw: Bytes, at: u64) -> u32 {
+    let b: u32 = int.widen(raw[at])
+    if b < 0x80 {
+        return b
+    }
+    let b1: u32 = int.widen(raw[at + 1] & 63)
+    if b < 0xe0 {
+        return ((b & 31) << 6) | b1
+    }
+    let b2: u32 = int.widen(raw[at + 2] & 63)
+    if b < 0xf0 {
+        return ((b & 15) << 12) | (b1 << 6) | b2
+    }
+    ((b & 7) << 18) | (b1 << 12) | (b2 << 6) | int.widen(raw[at + 3] & 63)
+}
+
+// A regular expression without the u flag can stop between the halves of a four-byte character.
+// That place is written as the offset two bytes into the character.
+pkg fn inside_pair(raw: Bytes, at: u64) -> bool {
+    at < list.len(raw) && (raw[at] & 0xc0) == 0x80
+}
+
+/// UTF-16 units from `first` to `end`, either of which can be inside a pair.
+pkg fn units_between(raw: Bytes, first: u64, end: u64) -> u32 {
+    if first == end {
+        return 0
+    }
+    let mut from = first
+    let mut to = end
+    let mut count = 0u32
+    if inside_pair(raw, first) {
+        from += 2
+        count += 1
+    }
+    if inside_pair(raw, end) {
+        to -= 2
+        count += 1
+    }
+    count + measure_wtf8(list.slice(raw, from, to)).1
+}
+
+/// Appends the text from `first` to `end`, either of which can be inside a pair.
+pkg fn append_units(mut out: Bytes, raw: Bytes, first: u64, end: u64) {
+    if first == end {
+        return
+    }
+    let mut from = first
+    let mut to = end
+    if inside_pair(raw, first) {
+        from += 2
+        push_codepoint_wtf8(mut out, 0xdc00u32 + (code_point(raw, first - 2) & 0x3ff))
+    }
+    if inside_pair(raw, end) {
+        to -= 2
+    }
+    list.append(mut out, list.slice(raw, from, to))
+    if to != end {
+        push_codepoint_wtf8(mut out, 0xd800u32 + ((code_point(raw, to) - 0x10000) >> 10))
+    }
+}
+
+/// The end of a chunk of about `size` bytes from `first`, never inside a character unless `end` is.
+pkg fn chunk_end(raw: Bytes, first: u64, end: u64, size: u64) -> u64 {
+    let mut stop = order.min(end, first + size)
+    while stop < end && (raw[stop] & 0xc0) == 0x80 {
+        stop += 1
+    }
+    stop
+}
+
+/// Whether two three-byte surrogate halves at `at` make one code point.
+fn pair_at(raw: Bytes, at: u64) -> bool {
+    at + 6 <= list.len(raw)
+        && raw[at] == 0xedu8
+        && (raw[at + 1] & 0xf0u8) == 0xa0u8
+        && raw[at + 3] == 0xedu8
+        && raw[at + 4] >= 0xb0u8
+}
+
+/// Whether `first .. end`, which starts at a code point, holds the first half of a split pair.
+pkg fn split_pair(raw: Bytes, first: u64, end: u64) -> bool {
+    for at in first .. end {
+        if pair_at(raw, at) {
+            return true
+        }
+    }
+    false
+}
+
+fn joined(raw: Bytes, at: u64) -> u32 {
+    let high: u32 = int.widen(raw[at + 1] & 15u8) * 64 + int.widen(raw[at + 2] & 63u8)
+    let low: u32 = int.widen(raw[at + 4] & 15u8) * 64 + int.widen(raw[at + 5] & 63u8)
+    0x10000u32 + high * 1024 + low
+}
+
+/// Rewrites each pair of surrogate halves as its four-byte code point.
+pkg fn join_halves(raw: Bytes) -> Bytes {
+    let count = list.len(raw)
+    let mut out: Bytes = list.with_capacity(count)
+    let mut i = 0u64
+    while i < count {
+        if pair_at(raw, i) {
+            push_codepoint_wtf8(mut out, joined(raw, i))
+            i += 6
+        } else {
+            list.push(mut out, raw[i])
+            i += 1
+        }
+    }
+    take out
+}
+
+/// Moves `first .. end` down to `kept`, joining each pair that starts there, and gives the place
+/// after the last byte read.
+pkg fn join_within(mut raw: Bytes, first: u64, end: u64, mut kept: u64) -> u64 {
+    let mut at = first
+    while at < end {
+        if pair_at(raw, at) {
+            let point = joined(raw, at)
+            raw[kept] = int.truncate(0xf0u32 | (point >> 18))
+            raw[kept + 1] = int.truncate(0x80u32 | ((point >> 12) & 0x3f))
+            raw[kept + 2] = int.truncate(0x80u32 | ((point >> 6) & 0x3f))
+            raw[kept + 3] = int.truncate(0x80u32 | (point & 0x3f))
+            at += 6
+            kept += 4
+        } else {
+            raw[kept] = raw[at]
+            at += 1
+            kept += 1
+        }
+    }
+    at
+}
+
+// The order of two strings that first differ at byte `at`. UTF-16 puts a code point above U+FFFF,
+// as its surrogates, before U+E000 .. U+FFFF.
+fn order_at(x: Bytes, y: Bytes, at: u64) -> i32 {
+    let mut i = at
+    while (x[i] & 0xc0) == 0x80 {
+        i -= 1
+    }
+    let (px, py) = (code_point(x, i), code_point(y, i))
+    let (ux, uy) = (first_unit(px), first_unit(py))
+    let less = if ux != uy {
+        ux < uy
+    } else if px >= 0x10000 && py >= 0x10000 {
+        px < py
+    } else if px >= 0x10000 {
+        // `y` has the same high surrogate alone, so its next unit is not a low one.
+        i + 3 < list.len(y) && second_unit(px) < first_unit(code_point(y, i + 3))
+    } else {
+        i + 3 == list.len(x) || first_unit(code_point(x, i + 3)) < second_unit(py)
+    }
+    if less {
+        -1
+    } else {
+        1
+    }
+}
+
+fn first_unit(point: u32) -> u32 {
+    if point < 0x10000 {
+        point
+    } else {
+        0xd800 + ((point - 0x10000) >> 10)
+    }
+}
+
+fn second_unit(point: u32) -> u32 {
+    0xdc00 + (point & 0x3ff)
+}
+
+/// Compares by UTF-16 units from byte `at`, reading at most `room` bytes of each string. None when
+/// they are equal so far.
+pkg fn cmp_run(a: StrArena, x: u32, y: u32, mut at: u64, room: u64) -> Option[i32] {
+    if x == y {
+        return Some(0)
+    }
+    let ex = raw_bytes(a, x)
+    let ey = raw_bytes(a, y)
+    let (lx, ly) = (list.len(ex), list.len(ey))
+    let shared = order.min(lx, ly)
+    let end = at + order.min(room, shared - at)
+    while at < end {
+        let (bx, by) = (ex[at], ey[at])
+        if bx != by {
+            if bx < 0x80 && by < 0x80 {
+                return Some(
+                    if bx < by {
+                        -1
+                    } else {
+                        1
+                    },
+                )
+            }
+            return Some(order_at(ex, ey, at))
+        }
+        at += 1
+    }
+    if at < shared {
+        return None
+    }
+    Some(
+        if lx < ly {
+            -1
+        } else if lx > ly {
+            1
+        } else {
+            0
+        },
+    )
+}
+
+/// The UTF-16 unit at `at`, which moves to the next one.
+pkg fn next_unit(raw: Bytes, mut at: u64) -> u32 {
+    let b = raw[at]
+    if b < 0x80 {
+        at += 1
+        return int.widen(b)
+    }
+    if (b & 0xc0) == 0x80 {
+        at += 2
+        return second_unit(code_point(raw, at - 4))
+    }
+    let point = code_point(raw, at)
+    at += if point < 0x800 || point >= 0x10000 {
+        2
+    } else {
+        3
+    }
+    first_unit(point)
+}
+
+fn prev_unit(raw: Bytes, at: u64) -> u64 {
+    if inside_pair(raw, at) {
+        return at - 2
+    }
+    let mut lead = at - 1
+    while (raw[lead] & 0xc0) == 0x80 {
+        lead -= 1
+    }
+    if raw[lead] >= 0xf0 {
+        lead + 2
+    } else {
+        lead
+    }
+}
+
+/// Moves a place by up to `room` UTF-16 units towards the index `target`.
+pkg fn walk(raw: Bytes, mut at: u64, mut unit: u64, target: u64, room: u64) {
+    for _ in 0 .. room {
+        if unit < target {
+            let _ = next_unit(raw, mut at)
+            unit += 1
+        } else if unit > target {
+            at = prev_unit(raw, at)
+            unit -= 1
+        } else {
+            return
+        }
+    }
+}
+
+/// The known place nearest to the index `target`: an end of the string or the cursor.
+pkg fn nearest(a: StrArena, id: u32, target: u64) -> (u64, u64) {
+    let e = view a.entries[int.widen(id)]
+    let size: u64 = int.widen(e.utf16_len)
+    let (mut at, mut unit) = if target > size / 2 {
+        (byte_len(a, id), size)
+    } else {
+        (0, 0)
+    }
+    if a.cursor == id && distance(a.cursor_unit, target) < distance(unit, target) {
+        at = a.cursor_at
+        unit = a.cursor_unit
+    }
+    (at, unit)
+}
+
+pkg fn distance(a: u64, b: u64) -> u64 {
+    order.max(a, b) - order.min(a, b)
+}
+
+pkg fn set_cursor(mut a: StrArena, id: u32, at: u64, unit: u64) {
+    a.cursor = id
+    a.cursor_at = at
+    a.cursor_unit = unit
+}
+
+/// A string of the text between two places, either of which can be inside a pair.
+pkg fn slice_bytes(mut a: StrArena, id: u32, first: u64, end: u64) -> u32 {
+    let mut out: Bytes = list.with_capacity(end - first + 2)
+    append_units(mut out, raw_bytes(a, id), first, end)
+    alloc_bytes(mut a, take out)
+}
+
+pkg type Search: key + send = SearchOn | SearchBack | SearchHere
+
+/// A search for one string in another by UTF-16 units: the place it tries, that place's index,
+/// and how much of the needle has matched there.
+pkg type Finder: send {
+    way: Search,
+    at: u64,
+    unit: u64,
+    here: u64,
+    matched: u64
+}
+
+pkg fn start_find(way: Search, at: u64, unit: u64) -> Finder {
+    Finder(way: way, at: at, unit: unit, here: at, matched: 0)
+}
+
+/// Searches for about `room` bytes of work, which it counts down. The answer is the index of the
+/// match, or none; without an answer the search goes on from `f`.
+pkg fn find_run(
+    a: StrArena,
+    hay: u32,
+    needle: u32,
+    mut f: Finder,
+    mut room: u64,
+) -> Option[Option[u64]] {
+    let eh = view a.entries[int.widen(hay)]
+    let en = view a.entries[int.widen(needle)]
+    let text = raw_bytes(a, hay)
+    let pattern = raw_bytes(a, needle)
+    let (size, width) = (list.len(text), list.len(pattern))
+    if en.utf16_len > eh.utf16_len {
+        return Some(None)
+    }
+    let last: u64 = int.widen(eh.utf16_len - en.utf16_len)
+    // Half a pair at the start of the needle can match in a pair of the text, whose bytes differ.
+    let skips = f.way == SearchOn && width > 0 && !(pattern[0] == 0xedu8 && pattern[1] >= 0xa0u8)
+    while room > 0 {
+        if f.matched == width {
+            return Some(Some(f.unit))
+        }
+        if f.matched == 0 {
+            if f.unit > last {
+                return Some(None)
+            }
+            if skips && !inside_pair(text, f.at) {
+                let end = chunk_end(text, f.at, size, room)
+                let found = option.unwrap_or(list.find_byte(text, f.at, end, pattern[0]), end)
+                let passed = found - f.at
+                f.unit += if eh.ascii {
+                    passed
+                } else {
+                    int.widen(measure_wtf8(list.slice(text, f.at, found)).1)
+                }
+                f.at = found
+                room = int.saturating_sub(room, passed)
+                if f.unit > last {
+                    return Some(None)
+                }
+                if room == 0 {
+                    f.here = f.at
+                    return None
+                }
+            }
+            f.here = f.at
+        }
+        let from = f.here
+        let same = next_unit(text, mut f.here) == next_unit(pattern, mut f.matched)
+        room = int.saturating_sub(room, f.here - from)
+        if same {
+            continue
+        }
+        f.matched = 0
+        match f.way {
+            SearchHere => return Some(None),
+            SearchOn => {
+                let _ = next_unit(text, mut f.at)
+                f.unit += 1
+            },
+            SearchBack => {
+                if f.unit == 0 {
+                    return Some(None)
+                }
+                f.at = prev_unit(text, f.at)
+                f.unit -= 1
+            },
+        }
+        f.here = f.at
+    }
+    None
+}

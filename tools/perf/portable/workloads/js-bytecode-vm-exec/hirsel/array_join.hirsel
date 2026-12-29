@@ -1,0 +1,225 @@
+pkg type JoinPhase: send =
+    JoinSeparator
+    | JoinRead
+    | JoinMethod
+    | JoinText
+    | JoinValue
+    | JoinCopy(u64, u64)
+
+pkg type JoinFrame: send {
+    array: u64,
+    separator: u64,
+    width: u64,
+    index: u64,
+    needs_separator: bool
+}
+
+pkg type JoinWork: send {
+    phase: JoinPhase,
+    stack: List[JoinFrame],
+    convert: CoerceWork,
+    out: Bytes,
+    default_separator: u64,
+    locale: bool,
+    reserved: u64
+}
+
+fn join_push(
+    mut vm: Vm,
+    mut work: JoinWork,
+    array: u64,
+    separator: u64,
+    width: u64,
+) -> Result[(), u64] {
+    if list.len(work.stack) >= int.widen(vm.cell_limits.depth) {
+        vm.stop = Some(js.limit_error(Depth))
+        return Error(val.UNDEFINED)
+    }
+    if let Error(_) = heap.charge(mut vm.h, bytes[JoinFrame]) {
+        return Error(val.UNDEFINED)
+    }
+    work.reserved += bytes[JoinFrame]
+    list.push(
+        mut work.stack,
+        JoinFrame(
+            array: array,
+            separator: separator,
+            width: width,
+            index: 0,
+            needs_separator: false,
+        ),
+    )
+    Ok(())
+}
+
+/// Whether an array inside another one still has the built-in `toString` and `join`, so its
+/// elements can go straight into the same text.
+fn joins_natively(mut vm: Vm, array: u64) -> Result[bool, u64] {
+    for (name, builtin) in [("toString", B_ARR_TEXT), ("join", B_ARR_JOIN)] {
+        let key = intern_or_throw(mut vm, string.from(name))?
+        match read_prop(mut vm, array, key)? {
+            Value(method) if native_is(vm, method, builtin) => (),
+            vm.Value(..) | vm.Getter(..) => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
+fn start_join_work(mut vm: Vm, recv: u64, args: List[u64], locale: bool) -> Result[JoinWork, u64] {
+    let width = list.len(vm.h.arrs[int.widen(val.unbox_handle(recv))].elems)
+    start_join_width(mut vm, recv, arg_or(args, 0), width, locale)
+}
+
+/// Array.prototype.toLocaleString joins with commas and asks each element for its own text.
+fn start_join_width(
+    mut vm: Vm,
+    recv: u64,
+    separator: u64,
+    width: u64,
+    locale: bool,
+) -> Result[JoinWork, u64] {
+    let comma = val.box_str(intern_or_throw(mut vm, string.from(","))?)
+    let mut work = JoinWork(
+        phase: if locale || separator == val.UNDEFINED {
+            JoinRead
+        } else {
+            JoinSeparator
+        },
+        stack: list.new(),
+        convert: coerce_start(separator, true),
+        out: list.new(),
+        default_separator: comma,
+        locale: locale,
+        reserved: 0,
+    )
+    join_push(mut vm, mut work, recv, comma, width)?
+    Ok(take work)
+}
+
+fn join_step(mut vm: Vm, mut work: JoinWork, reply: Option[u64]) -> Result[CallbackNext, u64] {
+    let depth = list.len(work.stack)
+    match work.phase {
+        JoinSeparator => {
+            match coerce_step(mut vm, mut work.convert, reply)? {
+                Complete(value) => {
+                    work.stack[0].separator = to_str_val(mut vm, value)?
+                    work.phase = JoinRead
+                },
+                Continue => return Ok(Continue),
+                Invoke(a, b, take args) => return Ok(Invoke(a, b, take args)),
+                Construct(a, take args) => return Ok(Construct(a, take args)),
+                Resume(a, b, c) => return Ok(Resume(a, b, c)),
+                Answered => return Ok(Answered),
+                PublishString(take work) => return Ok(PublishString(take work)),
+                SearchArray(take work) => return Ok(SearchArray(take work)),
+                SortCopy(take work) => return Ok(SortCopy(take work)),
+                JoinLike(take work) => return Ok(JoinLike(take work)),
+                FlatLike(take work) => return Ok(FlatLike(take work)),
+            }
+        },
+        JoinMethod => {
+            work.phase = JoinText
+            return Ok(Invoke(option.unwrap(reply), work.convert.value, list.new()))
+        },
+        JoinText => {
+            work.convert = coerce_start(option.unwrap(reply), true)
+            work.phase = JoinValue
+        },
+        JoinValue => {
+            match coerce_step(mut vm, mut work.convert, reply)? {
+                Complete(value) => {
+                    work.phase = JoinCopy(to_str_val(mut vm, value)?, 0)
+                },
+                Continue => return Ok(Continue),
+                Invoke(a, b, take args) => return Ok(Invoke(a, b, take args)),
+                Construct(a, take args) => return Ok(Construct(a, take args)),
+                Resume(a, b, c) => return Ok(Resume(a, b, c)),
+                Answered => return Ok(Answered),
+                PublishString(take work) => return Ok(PublishString(take work)),
+                SearchArray(take work) => return Ok(SearchArray(take work)),
+                SortCopy(take work) => return Ok(SortCopy(take work)),
+                JoinLike(take work) => return Ok(JoinLike(take work)),
+                FlatLike(take work) => return Ok(FlatLike(take work)),
+            }
+        },
+        JoinCopy(value, at) => {
+            let sid = val.unbox_str(value)
+            let end = order.min(at + 64, list.len(str_js.raw_bytes(vm.h.strs, sid)))
+            if at == end {
+                work.phase = JoinRead
+            } else {
+                if let Error(_) = heap.charge(mut vm.h, end - at) {
+                    return Error(val.UNDEFINED)
+                }
+                work.reserved += end - at
+                list.append(mut work.out, list.slice(str_js.raw_bytes(vm.h.strs, sid), at, end))
+                work.phase = JoinCopy(value, end)
+            }
+        },
+        JoinRead => {
+            if depth == 0 {
+                let output = replace(mut work.out, list.new())
+                return Ok(finish_native_string(take output, mut work.reserved))
+            }
+            let frame = work.stack[depth - 1]
+            if frame.index == frame.width {
+                let _ = list.pop(mut work.stack)
+                work.reserved -= bytes[JoinFrame]
+                vm.h.heap_bytes -= bytes[JoinFrame]
+                return Ok(Continue)
+            }
+            if frame.needs_separator {
+                work.stack[depth - 1].needs_separator = false
+                work.phase = JoinCopy(frame.separator, 0)
+                return Ok(Continue)
+            }
+            let value = if let Some(v) = reply {
+                v
+            } else if val.is_kind(frame.array, val.KIND_ARR) {
+                match array_get(mut vm, frame.array, frame.index)? {
+                    Getter(g) => return Ok(Invoke(g, frame.array, list.new())),
+                    Value(v) => element_value(v),
+                }
+            } else {
+                let key = intern_or_throw(mut vm, "\(frame.index)")?
+                match read_prop(mut vm, frame.array, key)? {
+                    Getter(g) => return Ok(Invoke(g, frame.array, list.new())),
+                    Value(v) => v,
+                }
+            }
+            work.stack[depth - 1].index += 1
+            work.stack[depth - 1].needs_separator = true
+            if work.locale {
+                if nullish(value) {
+                    return Ok(Continue)
+                }
+                work.convert = coerce_start(value, true)
+                let key = intern_or_throw(mut vm, "toLocaleString")?
+                return match read_prop(mut vm, value, key)? {
+                    Getter(g) => {
+                        work.phase = JoinMethod
+                        Ok(Invoke(g, value, list.new()))
+                    },
+                    Value(method) => {
+                        work.phase = JoinText
+                        Ok(Invoke(method, value, list.new()))
+                    },
+                }
+            }
+            if val.is_kind(value, val.KIND_ARR) && joins_natively(mut vm, value)? {
+                for ancestor in work.stack {
+                    if ancestor.array == value {
+                        return Ok(Continue)
+                    }
+                }
+                let comma = work.default_separator
+                let width = list.len(vm.h.arrs[int.widen(val.unbox_handle(value))].elems)
+                join_push(mut vm, mut work, value, comma, width)?
+            } else if !nullish(value) {
+                work.convert = coerce_start(value, true)
+                work.phase = JoinValue
+            }
+        },
+    }
+    Ok(Continue)
+}

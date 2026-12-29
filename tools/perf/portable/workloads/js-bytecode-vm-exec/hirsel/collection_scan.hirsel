@@ -1,0 +1,173 @@
+// Public iterator objects keep their source and absolute cursor, never a
+// snapshot. Map and Set require a branded receiver. Array iteration is generic.
+fn iterator_factory(bid: u32) -> bool {
+    (bid >= B_ARR_ENTRIES && bid <= B_ARR_VALUES)
+        || (bid >= B_MAP_KEYS && bid <= B_MAP_ENTRIES)
+        || bid == B_SET_VALUES
+        || bid == B_SET_ENTRIES
+}
+
+fn public_iterator(vm: Vm, v: u64) -> bool {
+    if !val.is_kind(v, val.KIND_OBJ) {
+        return false
+    }
+    let kind = vm.h.objs[int.widen(val.unbox_handle(v))].sub_kind
+    kind == heap.SUB_ITER_VALUES
+        || kind == heap.SUB_ITER_KEYS
+        || kind == heap.SUB_ITER_ENTRIES
+        || generic_cursor(kind)
+        || kind == heap.SUB_REGEX_MATCHES
+}
+
+fn generic_cursor(kind: u8) -> bool {
+    kind == heap.SUB_GENERIC_KEYS
+        || kind == heap.SUB_GENERIC_VALUES
+        || kind == heap.SUB_GENERIC_ENTRIES
+}
+
+fn iteration_method(mut vm: Vm, bid: u32, recv: u64) -> Result[u64, u64] {
+    if bid == B_ITER_SELF {
+        return Ok(recv)
+    }
+    let map_method = bid >= B_MAP_KEYS && bid <= B_MAP_ENTRIES
+    let set_method = bid == B_SET_VALUES || bid == B_SET_ENTRIES
+    if nullish(recv)
+        || (map_method && !val.is_kind(recv, val.KIND_MAP))
+        || (set_method && !val.is_kind(recv, val.KIND_SET)) {
+        return Err_type(mut vm, "incompatible iterator receiver")
+    }
+    let source = if iter_object(recv) {
+        recv
+    } else {
+        box_primitive(mut vm, recv)?
+    }
+    let kind = if !map_method
+        && !set_method
+        && (
+            !val.is_kind(source, val.KIND_ARR)
+                || array_special(vm, int.widen(val.unbox_handle(source)))
+        ) {
+        if bid == B_ARR_KEYS {
+            heap.SUB_GENERIC_KEYS
+        } else if bid == B_ARR_ENTRIES {
+            heap.SUB_GENERIC_ENTRIES
+        } else {
+            heap.SUB_GENERIC_VALUES
+        }
+    } else if bid == B_ARR_KEYS || bid == B_MAP_KEYS {
+        heap.SUB_ITER_KEYS
+    } else if bid == B_ARR_ENTRIES || bid == B_MAP_ENTRIES || bid == B_SET_ENTRIES {
+        heap.SUB_ITER_ENTRIES
+    } else {
+        heap.SUB_ITER_VALUES
+    }
+    new_cursor(mut vm, source, kind)
+}
+
+fn new_cursor(mut vm: Vm, source: u64, kind: u8) -> Result[u64, u64] {
+    let oid = match heap.alloc_obj(mut vm.h, vm.h.proto_iterator) {
+        Ok(x) => x,
+        Error(take e) => return Err_range(mut vm, take e),
+    }
+    heap.gc_shade(mut vm.h, source)
+    vm.h.objs[int.widen(oid)].sub_kind = kind
+    vm.h.objs[int.widen(oid)].boxed = source
+    Ok(val.box_obj(val.KIND_OBJ, oid))
+}
+
+/// The iterator of matchAll over `source`.
+fn new_matches(mut vm: Vm, source: u64, kind: u8) -> Result[u64, u64] {
+    if vm.h.proto_matches == heap.NO_HANDLE {
+        if let Error(take e) = install_matches(mut vm) {
+            return Err_range(mut vm, take e)
+        }
+    }
+    let cursor = new_cursor(mut vm, source, kind)?
+    vm.h.objs[int.widen(val.unbox_handle(cursor))].proto = vm.h.proto_matches
+    Ok(cursor)
+}
+
+type CursorPhase: send = CursorStart | CursorLength | CursorConvert | CursorValue
+
+type CursorWork: send {
+    cursor: u64,
+    index: u64,
+    phase: CursorPhase,
+    convert: CoerceWork
+}
+
+fn cursor_value(mut vm: Vm, mode: u8, index: u64, value: u64) -> Result[CallbackNext, u64] {
+    let item = if mode == heap.SUB_GENERIC_ENTRIES {
+        from_pair(mut vm, array_index(index), value)?
+    } else {
+        value
+    }
+    Ok(Complete(iter_result(mut vm, item, false, false)?))
+}
+
+// Length and index reads of a generic array iterator may run guest code.
+fn cursor_step(mut vm: Vm, mut w: CursorWork, reply: Option[u64]) -> Result[CallbackNext, u64] {
+    let id: u64 = int.widen(val.unbox_handle(w.cursor))
+    let mode = vm.h.objs[id].sub_kind
+    let src = vm.h.objs[id].boxed
+    if !generic_cursor(mode) {
+        let (value, done) = step_iterator(mut vm, w.cursor)?
+        return Ok(Complete(iter_result(mut vm, value, done, false)?))
+    }
+    match w.phase {
+        CursorStart => {
+            if src == val.UNDEFINED {
+                return Ok(Complete(iter_result(mut vm, val.UNDEFINED, true, false)?))
+            }
+            w.index = int.narrow(vm.h.objs[id].aux_i64)
+            let key = vm.key_length
+            let length = match read_prop(mut vm, src, key)? {
+                Getter(g) => {
+                    w.phase = CursorLength
+                    return Ok(Invoke(g, src, list.new()))
+                },
+                Value(v) => v,
+            }
+            w.convert = coerce_start(length, false)
+            w.phase = CursorConvert
+            Ok(Continue)
+        },
+        CursorLength => {
+            w.convert = coerce_start(option.unwrap(reply), false)
+            w.phase = CursorConvert
+            Ok(Continue)
+        },
+        CursorConvert => {
+            let length = match coerce_step(mut vm, mut w.convert, reply)? {
+                Complete(v) => to_number(mut vm, v)?,
+                Continue => return Ok(Continue),
+                Invoke(a, b, take args) => return Ok(Invoke(a, b, take args)),
+                Construct(a, take args) => return Ok(Construct(a, take args)),
+                Resume(a, b, c) => return Ok(Resume(a, b, c)),
+                Answered => return Ok(Answered),
+                PublishString(take work) => return Ok(PublishString(take work)),
+                SearchArray(take work) => return Ok(SearchArray(take work)),
+                SortCopy(take work) => return Ok(SortCopy(take work)),
+                JoinLike(take work) => return Ok(JoinLike(take work)),
+                FlatLike(take work) => return Ok(FlatLike(take work)),
+            }
+            if !float.gt(float.trunc(length), float.from_int(w.index))
+                || w.index >= 9007199254740991 {
+                vm.h.objs[id].boxed = val.UNDEFINED
+                return Ok(Complete(iter_result(mut vm, val.UNDEFINED, true, false)?))
+            }
+            vm.h.objs[id].aux_i64 = int.narrow(w.index + 1)
+            if mode == heap.SUB_GENERIC_KEYS {
+                return cursor_value(mut vm, mode, w.index, array_index(w.index))
+            }
+            match read_elem(mut vm, src, array_index(w.index))? {
+                Value(v) => cursor_value(mut vm, mode, w.index, v),
+                Getter(g) => {
+                    w.phase = CursorValue
+                    Ok(Invoke(g, src, list.new()))
+                },
+            }
+        },
+        CursorValue => cursor_value(mut vm, mode, w.index, option.unwrap(reply)),
+    }
+}

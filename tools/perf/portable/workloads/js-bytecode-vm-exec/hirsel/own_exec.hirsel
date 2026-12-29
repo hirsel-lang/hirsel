@@ -1,0 +1,954 @@
+// The RegExp operations of ECMA-262 §22.2.6 and §22.2.9 for a RegExp whose `exec` is not the
+// built-in one. Every read of the RegExp and of a match can run guest code.
+
+/// What a value read from guest code becomes before the next phase sees it.
+type ExecWant: send = AsIs | AsText | AsTextIfDefined | AsLength
+
+type ExecPhase: send =
+    CheckGlobal
+    | ExecInput
+    | MadeRegex
+    | InputReady
+    | ExecCall
+    | ExecReply
+    | Return
+    | Tested
+    | SearchFrom
+    | SearchReply
+    | SearchIndex
+    | MatchFlags
+    | MatchItem
+    | MatchText
+    | MatchAgain
+    | EmptyMatch
+    | ReplaceText
+    | ReplaceFlags
+    | ReplaceItem
+    | ReplaceItemRead
+    | BuildNext
+    | BuildCount
+    | BuildMatched
+    | BuildPlace
+    | BuildIndex
+    | BuildCaptures
+    | BuildCapture
+    | BuildGroups
+    | BuildReply
+    | BuildTemplate
+    | BuildName
+    | BuildParts
+    | BuildJoin
+    | CopyFlags
+    | CopyMade
+    | CopyIndex
+    | SplitEmpty
+    | SplitNext
+    | SplitReply
+    | SplitEnd
+    | SplitLength
+    | SplitCount
+    | SplitItems
+    | SplitItem
+    | NextReply
+    | NextText
+
+pkg type ExecWork: send {
+    bid: u32,
+    regex: u64,
+    input: u64,
+    // The replacement, or the iterator whose next match is wanted.
+    arg: u64,
+    phase: ExecPhase,
+    after: ExecPhase,
+    want: ExecWant,
+    converting: bool,
+    convert: CoerceWork,
+    value: u64,
+    number: u64,
+    global: bool,
+    unicode: bool,
+    current: u64,
+    // The lastIndex a search restores, or the groups of the match being replaced.
+    saved: u64,
+    results: List[u64],
+    nth: u64,
+    captures: List[u64],
+    count: u64,
+    pieces: List[u64],
+    // Both are UTF-16 indexes of the input: the end of what is copied, and the current match.
+    from: u64,
+    place: u64,
+    width: u64,
+    // Byte offsets in the replacement.
+    at: u64,
+    scan: u64,
+    // Whether the end of a `$<name>` is being looked for, and whether there is none.
+    naming: bool,
+    unnamed: bool,
+    piece: Option[Box[PieceWork]],
+    limit: u64,
+    reserved: u64
+}
+
+/// Whether `bid` on `regex` has to call an `exec` that is not the built-in one. `matchAll`, `split`
+/// and a pattern that is no RegExp match with a new RegExp, which only has the inherited `exec`.
+fn own_exec(mut vm: Vm, bid: u32, regex: u64) -> Result[bool, u64] {
+    let is_regex = val.is_kind(regex, val.KIND_REGEX)
+    if !is_regex && bid == B_RE_TEST {
+        return Ok(true)
+    }
+    if !is_regex
+        || vm.h.regexes[int.widen(val.unbox_handle(regex))].props == heap.NO_HANDLE
+        || bid == B_STR_MATCH_ALL
+        || bid == B_STR_SPLIT {
+        let proto = view vm.h.objs[int.widen(vm.h.proto_regex)]
+        if let Some(prop) = heap.shape_lookup(vm.h, proto.shape, vm.key_exec) {
+            if prop.kind == heap.PROP_DATA
+                && native_is(vm, proto.slots[int.widen(prop.slot)], B_RE_EXEC) {
+                return Ok(false)
+            }
+        }
+    }
+    let holder = if !is_regex || bid == B_STR_MATCH_ALL || bid == B_STR_SPLIT {
+        val.box_obj(val.KIND_OBJ, vm.h.proto_regex)
+    } else {
+        regex
+    }
+    Ok(
+        match read_prop(mut vm, holder, vm.key_exec)? {
+            Value(method) => is_callable(method) && !native_is(vm, method, B_RE_EXEC),
+            Getter(_) => true,
+        },
+    )
+}
+
+fn exec_work(bid: u32, regex: u64, input: u64, arg: u64) -> ExecWork {
+    ExecWork(
+        bid: bid,
+        regex: regex,
+        input: input,
+        arg: arg,
+        phase: ExecInput,
+        after: Return,
+        want: AsText,
+        converting: true,
+        convert: coerce_start(input, true),
+        value: val.UNDEFINED,
+        number: 0,
+        global: false,
+        unicode: false,
+        current: val.UNDEFINED,
+        saved: val.UNDEFINED,
+        results: list.new(),
+        nth: 0,
+        captures: list.new(),
+        count: 0,
+        pieces: list.new(),
+        from: 0,
+        place: 0,
+        width: 0,
+        at: 0,
+        scan: 0,
+        naming: false,
+        unnamed: false,
+        piece: None,
+        limit: 0,
+        reserved: 0,
+    )
+}
+
+fn start_own_exec(mut vm: Vm, bid: u32, recv: u64, args: List[u64]) -> Result[ExecWork, u64] {
+    let first = arg_or(args, 0)
+    if bid == B_RE_TEST {
+        return Ok(exec_work(bid, recv, first, val.UNDEFINED))
+    }
+    let mut w = exec_work(bid, first, recv, arg_or(args, 1))
+    if bid == B_STR_SPLIT {
+        w.limit = split_limit(mut vm, args)?
+    }
+    if val.is_kind(first, val.KIND_REGEX) && (bid == B_STR_MATCH_ALL || bid == B_STR_REPLACE_ALL) {
+        w.converting = false
+        w.phase = CheckGlobal
+    }
+    Ok(take w)
+}
+
+/// The step of a matchAll iterator, which keeps its RegExp and its string in an array.
+fn start_next_match(vm: Vm, cursor: u64) -> ExecWork {
+    let id: u64 = int.widen(val.unbox_handle(cursor))
+    let source = vm.h.objs[id].boxed
+    let mut w = exec_work(B_ITER_NEXT, val.UNDEFINED, val.UNDEFINED, cursor)
+    w.converting = false
+    w.phase = NextReply
+    w.value = val.NULL
+    if source != val.UNDEFINED {
+        let held: u64 = int.widen(val.unbox_handle(source))
+        w.regex = vm.h.arrs[held].elems[0]
+        w.input = vm.h.arrs[held].elems[1]
+        w.global = vm.h.objs[id].aux_i64 % 2 == 1
+        w.unicode = vm.h.objs[id].aux_i64 >= 2
+        w.phase = ExecInput
+    }
+    take w
+}
+
+fn exec_take(mut w: ExecWork, value: u64) {
+    let plain = match w.want {
+        AsIs => true,
+        AsTextIfDefined => value == val.UNDEFINED,
+        vm.AsText | vm.AsLength => false,
+    }
+    if plain {
+        w.value = value
+    } else {
+        w.converting = true
+        w.convert = coerce_start(
+            value,
+            match w.want {
+                AsLength => false,
+                vm.AsIs | vm.AsText | vm.AsTextIfDefined => true,
+            },
+        )
+    }
+}
+
+fn exec_then(
+    mut w: ExecWork,
+    target: u64,
+    read: PropertyRead,
+    want: ExecWant,
+    next: ExecPhase,
+) -> CallbackNext {
+    w.want = want
+    w.phase = next
+    match read {
+        Getter(g) => Invoke(g, target, list.new()),
+        Value(v) => {
+            exec_take(mut w, v)
+            Continue
+        },
+    }
+}
+
+fn exec_read(
+    mut vm: Vm,
+    mut w: ExecWork,
+    target: u64,
+    name: String,
+    want: ExecWant,
+    next: ExecPhase,
+) -> Result[CallbackNext, u64] {
+    let key = intern_or_throw(mut vm, clone(name))?
+    let read = read_prop(mut vm, target, key)?
+    Ok(exec_then(mut w, target, read, want, next))
+}
+
+fn exec_item(
+    mut vm: Vm,
+    mut w: ExecWork,
+    at: u64,
+    want: ExecWant,
+    next: ExecPhase,
+) -> Result[CallbackNext, u64] {
+    let target = w.current
+    let read = read_elem(mut vm, target, array_index(at))?
+    Ok(exec_then(mut w, target, read, want, next))
+}
+
+/// RegExpExec, whose result `after` reads.
+fn exec_begin(mut vm: Vm, mut w: ExecWork, after: ExecPhase) -> Result[CallbackNext, u64] {
+    let regex = w.regex
+    let read = read_prop(mut vm, regex, vm.key_exec)?
+    w.after = after
+    Ok(exec_then(mut w, regex, read, AsIs, ExecCall))
+}
+
+fn exec_keep(mut vm: Vm, mut reserved: u64, mut values: List[u64], value: u64) -> Result[(), u64] {
+    if let Error(_) = heap.charge(mut vm.h, bytes[u64]) {
+        return Error(val.UNDEFINED)
+    }
+    reserved += bytes[u64]
+    list.push(mut values, value)
+    Ok(())
+}
+
+fn exec_release(mut vm: Vm, mut w: ExecWork, count: u64) {
+    w.reserved -= count * bytes[u64]
+    vm.h.heap_bytes -= count * bytes[u64]
+}
+
+fn exec_array(mut vm: Vm, mut w: ExecWork, take values: List[u64]) -> Result[u64, u64] {
+    exec_release(mut vm, mut w, list.len(values))
+    match heap.alloc_arr(mut vm.h, take values) {
+        Ok(aid) => Ok(val.box_obj(val.KIND_ARR, aid)),
+        Error(take e) => Err_range(mut vm, take e),
+    }
+}
+
+fn text_units(vm: Vm, value: u64) -> u64 {
+    int.widen(str_js.utf16_len(vm.h.strs, val.unbox_str(value)))
+}
+
+/// AdvanceStringIndex.
+fn exec_advance(mut vm: Vm, w: ExecWork, index: u64) -> Result[u64, u64] {
+    if w.unicode
+        && index + 1 < text_units(vm, w.input)
+        && str_point(mut vm, val.unbox_str(w.input), int.narrow(index))? > 0xffffu32 {
+        return Ok(index + 2)
+    }
+    Ok(index + 1)
+}
+
+fn exec_flags(vm: Vm, mut w: ExecWork) {
+    w.global = false
+    w.unicode = false
+    for letter in str_js.raw_bytes(vm.h.strs, val.unbox_str(w.value)) {
+        if letter == b'g' {
+            w.global = true
+        } else if letter == b'u' || letter == b'v' {
+            w.unicode = true
+        }
+    }
+}
+
+/// Matches from the start when the RegExp is global, else once.
+fn exec_first(mut vm: Vm, mut w: ExecWork, after: ExecPhase) -> Result[CallbackNext, u64] {
+    exec_flags(vm, mut w)
+    if w.global {
+        set_regex_index(mut vm, w.regex, val.box_i32(0))?
+    }
+    exec_begin(mut vm, mut w, after)
+}
+
+fn regexp_ctor(mut vm: Vm) -> Result[u64, u64] {
+    match mk_native(mut vm, B_RE_CTOR, "RegExp") {
+        Ok(native) => Ok(native),
+        Error(take e) => Err_range(mut vm, take e),
+    }
+}
+
+fn exec_input_text(mut w: ExecWork) {
+    w.want = AsText
+    w.phase = ExecInput
+    let input = w.input
+    exec_take(mut w, input)
+}
+
+fn own_exec_step(mut vm: Vm, mut w: ExecWork, reply: Option[u64]) -> Result[CallbackNext, u64] {
+    if w.converting {
+        return match coerce_step(mut vm, mut w.convert, reply)? {
+            Complete(value) => {
+                if let AsLength = w.want {
+                    w.number = to_length(mut vm, value)?
+                } else {
+                    if val.is_kind(value, val.KIND_SYMBOL) {
+                        return Err_type(mut vm, "Cannot convert a Symbol to a string")
+                    }
+                    w.value = to_str_val(mut vm, value)?
+                }
+                w.converting = false
+                Ok(Continue)
+            },
+            Continue => Ok(Continue),
+            Invoke(a, b, take args) => Ok(Invoke(a, b, take args)),
+            Construct(a, take args) => Ok(Construct(a, take args)),
+            Resume(a, b, c) => Ok(Resume(a, b, c)),
+            Answered => Ok(Answered),
+            PublishString(take work) => Ok(PublishString(take work)),
+            SearchArray(take work) => Ok(SearchArray(take work)),
+            SortCopy(take work) => Ok(SortCopy(take work)),
+            JoinLike(take work) => Ok(JoinLike(take work)),
+            FlatLike(take work) => Ok(FlatLike(take work)),
+        }
+    }
+    if let Some(value) = reply {
+        exec_take(mut w, value)
+        return Ok(Continue)
+    }
+    match w.phase {
+        CheckGlobal => {
+            if w.value == val.UNDEFINED {
+                let regex = w.regex
+                return exec_read(mut vm, mut w, regex, "flags", AsText, CheckGlobal)
+            }
+            exec_flags(vm, mut w)
+            if !w.global {
+                return Err_type(mut vm, "a global regular expression is required")
+            }
+            exec_input_text(mut w)
+        },
+        ExecInput => {
+            let regex = w.regex
+            if w.bid == B_ITER_NEXT {
+                return exec_begin(mut vm, mut w, NextReply)
+            }
+            w.input = w.value
+            if w.bid == B_RE_TEST {
+                return exec_begin(mut vm, mut w, Tested)
+            }
+            if !val.is_kind(regex, val.KIND_REGEX) {
+                let mut parts: List[u64] = [regex]
+                if w.bid == B_STR_MATCH_ALL {
+                    list.push(mut parts, alloc_str_val(mut vm, "g")?)
+                }
+                let ctor = regexp_ctor(mut vm)?
+                w.want = AsIs
+                w.phase = MadeRegex
+                return Ok(Construct(ctor, take parts))
+            }
+            w.phase = InputReady
+        },
+        MadeRegex => {
+            w.regex = w.value
+            w.phase = InputReady
+        },
+        InputReady => {
+            let regex = w.regex
+            if w.bid == B_STR_SEARCH {
+                w.value = vm.h.regexes[int.widen(val.unbox_handle(regex))].last_index
+                w.phase = SearchFrom
+            } else if w.bid == B_STR_MATCH {
+                return exec_read(mut vm, mut w, regex, "flags", AsText, MatchFlags)
+            } else if w.bid == B_STR_MATCH_ALL || w.bid == B_STR_SPLIT {
+                return exec_read(mut vm, mut w, regex, "flags", AsText, CopyFlags)
+            } else if is_callable(w.arg) {
+                return exec_read(mut vm, mut w, regex, "flags", AsText, ReplaceFlags)
+            } else {
+                w.want = AsText
+                w.phase = ReplaceText
+                let text = w.arg
+                exec_take(mut w, text)
+            }
+        },
+        ExecCall => {
+            let mut method = w.value
+            if !is_callable(method) {
+                if !val.is_kind(w.regex, val.KIND_REGEX) {
+                    return Err_type(mut vm, "incompatible builtin receiver")
+                }
+                method = match mk_native(mut vm, B_RE_EXEC, "exec") {
+                    Ok(native) => native,
+                    Error(take e) => return Err_range(mut vm, take e),
+                }
+            }
+            w.want = AsIs
+            w.phase = ExecReply
+            return Ok(Invoke(method, w.regex, [w.input]))
+        },
+        ExecReply => {
+            if w.value != val.NULL && !iter_object(w.value) {
+                return Err_type(mut vm, "exec must return an object or null")
+            }
+            w.phase = w.after
+        },
+        Return => return Ok(Complete(w.value)),
+        Tested => return Ok(Complete(val.box_bool(w.value != val.NULL))),
+        SearchFrom => {
+            let index = w.value
+            if !same_value(mut vm, index, val.box_i32(0))? {
+                set_regex_index(mut vm, w.regex, val.box_i32(0))?
+            }
+            w.saved = index
+            return exec_begin(mut vm, mut w, SearchReply)
+        },
+        SearchReply => {
+            let index = vm.h.regexes[int.widen(val.unbox_handle(w.regex))].last_index
+            if !same_value(mut vm, index, w.saved)? {
+                set_regex_index(mut vm, w.regex, w.saved)?
+            }
+            w.phase = SearchIndex
+        },
+        SearchIndex => {
+            let found = w.value
+            if found == val.NULL {
+                return Ok(Complete(val.box_i32(-1)))
+            }
+            return exec_read(mut vm, mut w, found, "index", AsIs, Return)
+        },
+        MatchFlags => return exec_first(mut vm, mut w, MatchItem),
+        MatchItem => {
+            if !w.global {
+                return Ok(Complete(w.value))
+            }
+            if w.value == val.NULL {
+                if list.len(w.results) == 0 {
+                    return Ok(Complete(val.NULL))
+                }
+                let found = replace(mut w.results, list.new())
+                return Ok(Complete(exec_array(mut vm, mut w, take found)?))
+            }
+            w.current = w.value
+            return exec_item(mut vm, mut w, 0, AsText, MatchText)
+        },
+        MatchText => {
+            let text = w.value
+            exec_keep(mut vm, mut w.reserved, mut w.results, text)?
+            w.phase = MatchAgain
+        },
+        MatchAgain => return exec_again(mut vm, mut w),
+        EmptyMatch => {
+            let next = exec_advance(mut vm, w, w.number)?
+            set_regex_index(mut vm, w.regex, array_index(next))?
+            if w.bid == B_ITER_NEXT {
+                w.phase = NextText
+                return Ok(Continue)
+            }
+            let after = w.after
+            return exec_begin(mut vm, mut w, after)
+        },
+        ReplaceText => {
+            w.arg = w.value
+            let regex = w.regex
+            return exec_read(mut vm, mut w, regex, "flags", AsText, ReplaceFlags)
+        },
+        ReplaceFlags => return exec_first(mut vm, mut w, ReplaceItem),
+        ReplaceItem => {
+            w.phase = BuildNext
+            if w.value != val.NULL {
+                let found = w.value
+                exec_keep(mut vm, mut w.reserved, mut w.results, found)?
+                if w.global {
+                    w.current = found
+                    w.phase = ReplaceItemRead
+                }
+            }
+        },
+        ReplaceItemRead => return exec_item(mut vm, mut w, 0, AsText, MatchAgain),
+        CopyFlags => {
+            exec_flags(vm, mut w)
+            let mut flags = w.value
+            if w.bid == B_STR_SPLIT {
+                let mut text = str_js.to_utf8_string(vm.h.strs, val.unbox_str(flags))
+                if !string.contains(text, "y") {
+                    string.push(mut text, "y")
+                    flags = alloc_str_val(mut vm, take text)?
+                }
+            }
+            let ctor = regexp_ctor(mut vm)?
+            w.want = AsIs
+            w.phase = CopyMade
+            return Ok(Construct(ctor, [w.regex, flags]))
+        },
+        CopyMade => {
+            let from = w.regex
+            w.regex = w.value
+            if w.bid == B_STR_MATCH_ALL {
+                let index = vm.h.regexes[int.widen(val.unbox_handle(from))].last_index
+                w.want = AsLength
+                w.phase = CopyIndex
+                exec_take(mut w, index)
+            } else if w.limit == 0 {
+                return Ok(Complete(exec_array(mut vm, mut w, list.new())?))
+            } else if text_units(vm, w.input) == 0 {
+                return exec_begin(mut vm, mut w, SplitEmpty)
+            } else {
+                w.phase = SplitNext
+            }
+        },
+        CopyIndex => {
+            set_regex_index(mut vm, w.regex, array_index(w.number))?
+            let source = match heap.alloc_arr(mut vm.h, [w.regex, w.input]) {
+                Ok(aid) => val.box_obj(val.KIND_ARR, aid),
+                Error(take e) => return Err_range(mut vm, take e),
+            }
+            let cursor = new_matches(mut vm, source, heap.SUB_REGEX_MATCHES)?
+            vm.h.objs[int.widen(val.unbox_handle(cursor))].aux_i64 = if w.unicode {
+                3
+            } else {
+                1
+            }
+            return Ok(Complete(cursor))
+        },
+        SplitEmpty => {
+            if w.value == val.NULL {
+                let input = w.input
+                exec_keep(mut vm, mut w.reserved, mut w.results, input)?
+            }
+            return split_done(mut vm, mut w)
+        },
+        SplitNext => {
+            let size = text_units(vm, w.input)
+            if w.place >= size {
+                let tail = exec_slice(mut vm, w, w.from, size)?
+                exec_keep(mut vm, mut w.reserved, mut w.results, tail)?
+                return split_done(mut vm, mut w)
+            }
+            set_regex_index(mut vm, w.regex, array_index(w.place))?
+            return exec_begin(mut vm, mut w, SplitReply)
+        },
+        SplitReply => {
+            if w.value == val.NULL {
+                w.place = exec_advance(mut vm, w, w.place)?
+                w.phase = SplitNext
+            } else {
+                w.current = w.value
+                w.want = AsLength
+                w.phase = SplitEnd
+                let index = vm.h.regexes[int.widen(val.unbox_handle(w.regex))].last_index
+                exec_take(mut w, index)
+            }
+        },
+        SplitEnd => {
+            let end = order.min(w.number, text_units(vm, w.input))
+            if end == w.from {
+                w.place = exec_advance(mut vm, w, w.place)?
+                w.phase = SplitNext
+            } else {
+                let part = exec_slice(mut vm, w, w.from, w.place)?
+                exec_keep(mut vm, mut w.reserved, mut w.results, part)?
+                if list.len(w.results) == w.limit {
+                    return split_done(mut vm, mut w)
+                }
+                w.from = end
+                w.phase = SplitLength
+            }
+        },
+        SplitLength => {
+            let found = w.current
+            return exec_read(mut vm, mut w, found, "length", AsLength, SplitCount)
+        },
+        SplitCount => {
+            w.count = w.number
+            w.nth = 1
+            w.phase = SplitItems
+        },
+        SplitItems => {
+            if w.nth < w.count {
+                let at = w.nth
+                return exec_item(mut vm, mut w, at, AsIs, SplitItem)
+            }
+            w.place = w.from
+            w.phase = SplitNext
+        },
+        SplitItem => {
+            let part = w.value
+            exec_keep(mut vm, mut w.reserved, mut w.results, part)?
+            if list.len(w.results) == w.limit {
+                return split_done(mut vm, mut w)
+            }
+            w.nth += 1
+            w.phase = SplitItems
+        },
+        NextReply => {
+            let id: u64 = int.widen(val.unbox_handle(w.arg))
+            if w.value == val.NULL || !w.global {
+                vm.h.objs[id].boxed = val.UNDEFINED
+            }
+            if w.value == val.NULL {
+                return Ok(Complete(iter_result(mut vm, val.UNDEFINED, true, false)?))
+            }
+            w.current = w.value
+            w.phase = NextText
+            if w.global {
+                return exec_item(mut vm, mut w, 0, AsText, MatchText)
+            }
+        },
+        NextText => return Ok(Complete(iter_result(mut vm, w.current, false, false)?)),
+        vm.BuildNext
+            | vm.BuildCount
+            | vm.BuildMatched
+            | vm.BuildPlace
+            | vm.BuildIndex
+            | vm.BuildCaptures
+            | vm.BuildCapture
+            | vm.BuildGroups
+            | vm.BuildReply
+            | vm.BuildTemplate
+            | vm.BuildName
+            | vm.BuildParts
+            | vm.BuildJoin => return build_step(mut vm, mut w),
+    }
+    Ok(Continue)
+}
+
+/// Goes on after a match whose text is known: past it, when it is empty.
+fn exec_again(mut vm: Vm, mut w: ExecWork) -> Result[CallbackNext, u64] {
+    if text_units(vm, w.value) == 0 {
+        w.want = AsLength
+        w.phase = EmptyMatch
+        let index = vm.h.regexes[int.widen(val.unbox_handle(w.regex))].last_index
+        exec_take(mut w, index)
+        return Ok(Continue)
+    }
+    if w.bid == B_ITER_NEXT {
+        w.phase = NextText
+        return Ok(Continue)
+    }
+    let after = w.after
+    exec_begin(mut vm, mut w, after)
+}
+
+fn exec_slice(mut vm: Vm, w: ExecWork, from: u64, end: u64) -> Result[u64, u64] {
+    let size = text_units(vm, w.input)
+    str_slice(
+        mut vm,
+        val.unbox_str(w.input),
+        int.narrow(order.min(from, size)),
+        int.narrow(order.min(end, size)),
+    )
+}
+
+fn split_done(mut vm: Vm, mut w: ExecWork) -> Result[CallbackNext, u64] {
+    let parts = replace(mut w.results, list.new())
+    Ok(Complete(exec_array(mut vm, mut w, take parts)?))
+}
+
+/// Adds text to the result of a replacement. A match before the end of the last one adds none.
+fn build_piece(mut vm: Vm, mut w: ExecWork, text: u64) -> Result[(), u64] {
+    if w.place < w.from || text == val.UNDEFINED {
+        return Ok(())
+    }
+    exec_keep(mut vm, mut w.reserved, mut w.pieces, text)
+}
+
+fn build_done(mut vm: Vm, mut w: ExecWork) {
+    let kept = list.len(w.captures)
+    exec_release(mut vm, mut w, kept)
+    w.captures = list.new()
+    if w.place >= w.from {
+        w.from = w.place + w.width
+    }
+    w.nth += 1
+    w.phase = BuildNext
+}
+
+fn build_step(mut vm: Vm, mut w: ExecWork) -> Result[CallbackNext, u64] {
+    match w.phase {
+        BuildNext => {
+            if w.nth < list.len(w.results) {
+                w.current = w.results[w.nth]
+                let found = w.current
+                return exec_read(mut vm, mut w, found, "length", AsLength, BuildCount)
+            }
+            let tail = exec_slice(mut vm, w, w.from, text_units(vm, w.input))?
+            exec_keep(mut vm, mut w.reserved, mut w.pieces, tail)?
+            w.phase = BuildParts
+        },
+        BuildParts => {
+            let pieces = replace(mut w.pieces, list.new())
+            let parts = exec_array(mut vm, mut w, take pieces)?
+            w.saved = parts
+            w.phase = BuildJoin
+        },
+        BuildJoin => {
+            let join = start_join_work(mut vm, w.saved, [val.box_str(0)], false)?
+            return Ok(JoinLike(box.new(take join)))
+        },
+        BuildCount => {
+            w.count = w.number
+            return exec_item(mut vm, mut w, 0, AsText, BuildMatched)
+        },
+        BuildMatched => {
+            let text = w.value
+            w.width = text_units(vm, text)
+            exec_keep(mut vm, mut w.reserved, mut w.captures, text)?
+            w.phase = BuildPlace
+        },
+        BuildPlace => {
+            let found = w.current
+            return exec_read(mut vm, mut w, found, "index", AsLength, BuildIndex)
+        },
+        BuildIndex => {
+            w.place = order.min(w.number, text_units(vm, w.input))
+            w.phase = BuildCaptures
+        },
+        BuildCaptures => {
+            let at = list.len(w.captures)
+            if at < w.count {
+                return exec_item(mut vm, mut w, at, AsTextIfDefined, BuildCapture)
+            }
+            let found = w.current
+            return exec_read(mut vm, mut w, found, "groups", AsIs, BuildGroups)
+        },
+        BuildCapture => {
+            let text = w.value
+            exec_keep(mut vm, mut w.reserved, mut w.captures, text)?
+            w.phase = BuildCaptures
+        },
+        BuildGroups => {
+            w.saved = w.value
+            let before = exec_slice(mut vm, w, w.from, w.place)?
+            if w.saved == val.NULL && !is_callable(w.arg) {
+                return Err_type(mut vm, "the groups of a match cannot be null")
+            }
+            build_piece(mut vm, mut w, before)?
+            if is_callable(w.arg) {
+                let place = array_index(w.place)
+                let input = w.input
+                exec_keep(mut vm, mut w.reserved, mut w.captures, place)?
+                exec_keep(mut vm, mut w.reserved, mut w.captures, input)?
+                if w.saved != val.UNDEFINED {
+                    let groups = w.saved
+                    exec_keep(mut vm, mut w.reserved, mut w.captures, groups)?
+                }
+                let args = replace(mut w.captures, list.new())
+                exec_release(mut vm, mut w, list.len(args))
+                w.want = AsText
+                w.phase = BuildReply
+                return Ok(Invoke(w.arg, val.UNDEFINED, take args))
+            }
+            w.at = 0
+            w.scan = 0
+            w.unnamed = false
+            w.phase = BuildTemplate
+        },
+        BuildReply => {
+            let text = w.value
+            build_piece(mut vm, mut w, text)?
+            build_done(mut vm, mut w)
+        },
+        BuildName => {
+            let text = w.value
+            build_piece(mut vm, mut w, text)?
+            w.phase = BuildTemplate
+        },
+        vm.CheckGlobal
+            | vm.ExecInput
+            | vm.MadeRegex
+            | vm.InputReady
+            | vm.ExecCall
+            | vm.ExecReply
+            | vm.Return
+            | vm.Tested
+            | vm.SearchFrom
+            | vm.SearchReply
+            | vm.SearchIndex
+            | vm.MatchFlags
+            | vm.MatchItem
+            | vm.MatchText
+            | vm.MatchAgain
+            | vm.EmptyMatch
+            | vm.ReplaceText
+            | vm.ReplaceFlags
+            | vm.ReplaceItem
+            | vm.ReplaceItemRead
+            | vm.BuildTemplate
+            | vm.CopyFlags
+            | vm.CopyMade
+            | vm.CopyIndex
+            | vm.SplitEmpty
+            | vm.SplitNext
+            | vm.SplitReply
+            | vm.SplitEnd
+            | vm.SplitLength
+            | vm.SplitCount
+            | vm.SplitItems
+            | vm.SplitItem
+            | vm.NextReply
+            | vm.NextText => return build_template(mut vm, mut w),
+    }
+    Ok(Continue)
+}
+
+/// GetSubstitution: one run of plain text, or one `$` form, at a time.
+fn build_template(mut vm: Vm, mut w: ExecWork) -> Result[CallbackNext, u64] {
+    let sid = val.unbox_str(w.arg)
+    let size = list.len(str_js.raw_bytes(vm.h.strs, sid))
+    let end = order.min(size, w.scan + text_left(vm))
+    let wanted = if w.naming {
+        b'>'
+    } else {
+        b'$'
+    }
+    let hit = list.find_byte(str_js.raw_bytes(vm.h.strs, sid), w.scan, end, wanted)
+    take_text(mut vm, option.unwrap_or(hit, end) - w.scan)?
+    w.scan = option.unwrap_or(hit, end)
+    if option.is_none(hit) && end < size {
+        return Ok(Continue)
+    }
+    if w.naming {
+        if option.is_none(hit) {
+            w.naming = false
+            w.unnamed = true
+            w.scan = w.at + 1
+            return Ok(Continue)
+        }
+        let Some(name) = piece_step(mut vm, sid, w.at + 2, w.scan, mut w.piece)? else {
+            return Ok(Continue)
+        }
+        let groups = w.saved
+        let key = to_prop_key(mut vm, name)?
+        let read = read_prop(mut vm, groups, key)?
+        w.naming = false
+        w.at = w.scan + 1
+        w.scan = w.at
+        return Ok(exec_then(mut w, groups, read, AsTextIfDefined, BuildName))
+    }
+    if w.at < w.scan {
+        if let Some(text) = piece_step(mut vm, sid, w.at, w.scan, mut w.piece)? {
+            build_piece(mut vm, mut w, text)?
+            w.at = w.scan
+        }
+        return Ok(Continue)
+    }
+    if w.at == size {
+        build_done(mut vm, mut w)
+        return Ok(Continue)
+    }
+    let next = template_byte(vm, sid, w.at + 1)
+    let mut used = 2u64
+    let text = if next == b'$' {
+        regex_piece(mut vm, sid, w.at, w.at + 1)?
+    } else if next == b'&' {
+        w.captures[0]
+    } else if next == 0x60u8 {
+        exec_slice(mut vm, w, 0, w.place)?
+    } else if next == 0x27u8 {
+        exec_slice(mut vm, w, w.place + w.width, text_units(vm, w.input))?
+    } else if next == b'<' && w.saved != val.UNDEFINED && !w.unnamed {
+        w.naming = true
+        w.scan = w.at + 2
+        return Ok(Continue)
+    } else {
+        // The longest number that names a capture. Any other stays as it is written.
+        let mut slot = 0u64
+        if int.is_ascii_digit(next) {
+            slot = int.widen(next - b'0')
+            let second = template_byte(vm, sid, w.at + 2)
+            if int.is_ascii_digit(second) {
+                let pair = slot * 10 + int.widen(second - b'0')
+                if pair > 0 && pair < list.len(w.captures) {
+                    slot = pair
+                    used = 3
+                }
+            }
+        }
+        if slot == 0 || slot >= list.len(w.captures) {
+            w.scan = w.at + 1
+            return Ok(Continue)
+        }
+        w.captures[slot]
+    }
+    build_piece(mut vm, mut w, text)?
+    w.at += used
+    w.scan = w.at
+    Ok(Continue)
+}
+
+/// The byte of the string `sid` at `at`, or 0 past its end.
+fn template_byte(vm: Vm, sid: u32, at: u64) -> u8 {
+    let raw = str_js.raw_bytes(vm.h.strs, sid)
+    if at < list.len(raw) {
+        raw[at]
+    } else {
+        0
+    }
+}
+
+fn exec_roots(w: ExecWork, mut roots: heap.RootWindow) {
+    for value in [
+        w.regex,
+        w.input,
+        w.arg,
+        w.convert.value,
+        w.convert.method,
+        w.value,
+        w.current,
+        w.saved,
+    ] {
+        heap.root(mut roots, value)
+    }
+    heap.root_list(mut roots, w.results)
+    heap.root_list(mut roots, w.captures)
+    heap.root_list(mut roots, w.pieces)
+}

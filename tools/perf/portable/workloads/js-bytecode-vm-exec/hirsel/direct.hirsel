@@ -1,0 +1,291 @@
+//! Instructions that run between two runs of plain ones without a round through the driver.
+//!
+//! Each does what `exec_op` does for the ordinary case of its instruction, at the same cost in
+//! steps and bytes. The collector is idle and the driver has just found nothing else to do. An
+//! instruction is taken only if that still holds after it: it fits in the steps left of the
+//! slice, throws nothing, fills no heap and wakes no native continuation. Every other case is
+//! left untouched for the driver.
+
+/// Runs the instruction at `pc` of the top frame if it is an ordinary case that costs at most
+/// `left` steps, and returns its cost. Zero leaves it to the driver.
+fn run_direct(mut vm: Vm, fidx: u64, p_idx: u64, pc: u64, left: u64) -> u64 {
+    if pc >= list.len(vm.prog.protos[p_idx].code) {
+        return 0
+    }
+    let ins = vm.prog.protos[p_idx].code[pc]
+    let base = vm.frames[fidx].base
+    let a = bc.dec_a(ins)
+    match bc.dec_op(ins) {
+        12u32 => {
+            close_upvals_from(mut vm, base + a)
+            vm.frames[fidx].pc = pc + 1
+            1
+        },
+        57u32 => {
+            let target = vm.regs[base + a]
+            let index = vm.regs[base + bc.dec_b(ins)]
+            let value = vm.regs[base + bc.dec_c(ins)]
+            let scratch = base + int.widen(vm.prog.protos[p_idx].max_regs)
+            let cost = direct_store(mut vm, target, index, value, scratch, left)
+            if cost != 0 {
+                vm.frames[fidx].pc = pc + 1
+            }
+            cost
+        },
+        61u32 => {
+            let child = bc.dec_bx(ins)
+            let cost = 1 + list.len(vm.prog.protos[child].upvals)
+            let size = heap.closure_bytes(
+                list.len(vm.prog.protos[child].upvals),
+                string.byte_len(vm.prog.protos[child].name),
+            )
+            if cost > left || !heap.has_quiet_room(vm.h, size) {
+                return 0
+            }
+            let Ok(made) = make_closure(mut vm, fidx, base, child) else {
+                fail("a closure that fits was refused")
+            }
+            vm.regs[base + a] = made
+            vm.frames[fidx].pc = pc + 1
+            cost
+        },
+        62u32 => direct_call(
+            mut vm,
+            fidx,
+            p_idx,
+            pc,
+            base,
+            a,
+            val.UNDEFINED,
+            base + a + 1,
+            bc.dec_b(ins),
+            left,
+        ),
+        63u32 => {
+            let this_v = vm.regs[base + a + 1]
+            direct_call(mut vm, fidx, p_idx, pc, base, a, this_v, base + a + 2, bc.dec_b(ins), left)
+        },
+        67u32 => {
+            if bc.dec_b(ins) == 1 {
+                return 0
+            }
+            direct_return(mut vm, fidx, base, vm.regs[base + a])
+        },
+        _ => 0,
+    }
+}
+
+/// Stores into a slot that an ordinary array has, or into the one just past its end.
+fn direct_store(mut vm: Vm, target: u64, index: u64, value: u64, scratch: u64, left: u64) -> u64 {
+    if !val.is_kind(target, val.KIND_ARR) || !val.is_i32(index) || val.unbox_i32(index) < 0i32 {
+        return 0
+    }
+    let id: u64 = int.widen(val.unbox_handle(target))
+    let i: u64 = int.widen(val.unbox_handle(index))
+    let size = list.len(vm.h.arrs[id].elems)
+    if i > size || array_special(vm, id) {
+        return 0
+    }
+    if i < size {
+        if left < 2 {
+            return 0
+        }
+        vm.h.arrs[id].elems[i] = value
+        return 2
+    }
+    // The driver appends with a continuation of two steps, whose charge counts in the peak.
+    if left < 3
+        || vm.h.arrs[id].fixed_length
+        || !heap.has_quiet_room(vm.h, bytes[u64] + CONTINUATION_BYTES) {
+        return 0
+    }
+    let _ = heap.charge(mut vm.h, bytes[u64] + CONTINUATION_BYTES)
+    vm.h.heap_bytes -= CONTINUATION_BYTES
+    list.push(mut vm.h.arrs[id].elems, value)
+    vm.regs[scratch] = val.UNDEFINED
+    3
+}
+
+/// Calls an ordinary guest function with the `argc` values from register `from` on.
+fn direct_call(
+    mut vm: Vm,
+    fidx: u64,
+    p_idx: u64,
+    pc: u64,
+    base: u64,
+    a: u64,
+    this_v: u64,
+    from: u64,
+    argc: u64,
+    left: u64,
+) -> u64 {
+    let fn_v = vm.regs[base + a]
+    if !val.is_kind(fn_v, val.KIND_CLOSURE) || result_returned(vm, p_idx, pc + 1, a) {
+        return 0
+    }
+    let cid = val.unbox_handle(fn_v)
+    let at: u64 = int.widen(cid)
+    let proto = vm.h.closures[at].proto_idx
+    let p: u64 = int.widen(proto)
+    if vm.prog.protos[p].is_async
+        || vm.prog.protos[p].is_generator
+        || (
+            vm.h.closures[at].home != val.UNDEFINED
+                && vm.h.closures[at].class_proto != heap.NO_HANDLE
+        ) {
+        return 0
+    }
+    let params: u64 = int.widen(vm.prog.protos[p].param_count)
+    let cost = 1 + params + list.len(vm.h.closures[at].upvals)
+    let new_base = base + int.widen(vm.prog.protos[p_idx].max_regs) + 2
+    if cost > left
+        || fidx + 1 >= int.widen(vm.cell_limits.depth)
+        || new_base + int.widen(vm.prog.protos[p].max_regs) + 16 > list.len(vm.regs) {
+        return 0
+    }
+    let args_at = args_end(vm)
+    list.truncate(mut vm.args, args_at)
+    let mut i = 0u64
+    while i < argc {
+        list.push(mut vm.args, vm.regs[from + i])
+        i += 1
+    }
+    i = 0
+    while i < params {
+        vm.regs[new_base + i] = if i < argc {
+            vm.regs[from + i]
+        } else {
+            val.UNDEFINED
+        }
+        i += 1
+    }
+    let this_val = if vm.prog.protos[p].is_arrow {
+        vm.h.closures[at].bound_this
+    } else {
+        this_v
+    }
+    vm.frames[fidx].pc = pc + 1
+    list.push(
+        mut vm.frames,
+        CallFrame(
+            closure: cid,
+            proto_idx: proto,
+            pc: 0,
+            base: new_base,
+            ret_reg: base + a,
+            this_val: this_val,
+            is_ctor: false,
+            ctor_obj: val.UNDEFINED,
+            async_prom: heap.NO_HANDLE,
+            gen_handle: heap.NO_HANDLE,
+            args_at: args_at,
+            argc: argc,
+            async_parents: list.new(),
+        ),
+    )
+    cost
+}
+
+/// Whether the instruction at `next` moves a call's result from register `a`, as before a return.
+/// `tail_position` decides whether the call then reuses its caller's frame.
+fn result_returned(vm: Vm, p_idx: u64, next: u64, a: u64) -> bool {
+    if next >= list.len(vm.prog.protos[p_idx].code) {
+        return false
+    }
+    let ins = vm.prog.protos[p_idx].code[next]
+    if bc.dec_op(ins) != bc.OP_MOV || bc.dec_b(ins) != a {
+        return false
+    }
+    if next + 1 >= list.len(vm.prog.protos[p_idx].code) {
+        return false
+    }
+    let after = bc.dec_op(vm.prog.protos[p_idx].code[next + 1])
+    after == bc.OP_RET || after == bc.OP_JMP
+}
+
+/// Returns `value` from an ordinary call to the guest frame below.
+fn direct_return(mut vm: Vm, fidx: u64, base: u64, value: u64) -> u64 {
+    if fidx == 0
+        || vm.frames[fidx].is_ctor
+        || vm.frames[fidx].async_prom != heap.NO_HANDLE
+        || vm.frames[fidx].gen_handle != heap.NO_HANDLE {
+        return 0
+    }
+    let pending = list.len(vm.callback_work)
+    if pending != 0 && vm.callback_work[pending - 1].depth == fidx {
+        return 0
+    }
+    close_upvals_from(mut vm, base)
+    let to = vm.frames[fidx].ret_reg
+    let _ = list.pop(mut vm.frames)
+    vm.regs[to] = value
+    1
+}
+
+/// Where the arguments of the next frame go in `vm.args`: past those of the top frame.
+fn args_end(vm: Vm) -> u64 {
+    match list.last(vm.frames) {
+        Some(top) => top.args_at + top.argc,
+        None => 0,
+    }
+}
+
+/// Keeps `args` for the frame about to be pushed, and returns where.
+fn keep_args(mut vm: Vm, args: List[u64]) -> u64 {
+    let at = args_end(vm)
+    list.truncate(mut vm.args, at)
+    list.append(mut vm.args, args)
+    at
+}
+
+/// A closure over definition `child` made by frame `fidx`, whose steps are paid.
+fn make_closure(mut vm: Vm, fidx: u64, base: u64, child: u64) -> Result[u64, u64] {
+    let parent: u64 = int.widen(vm.frames[fidx].closure)
+    let count = list.len(vm.prog.protos[child].upvals)
+    let mut upvals: List[u32] = list.with_capacity(count)
+    let mut i = 0u64
+    while i < count {
+        let desc = vm.prog.protos[child].upvals[i]
+        if desc.is_local {
+            list.push(mut upvals, capture_upval(mut vm, base + int.widen(desc.index)))
+        } else {
+            list.push(mut upvals, vm.h.closures[parent].upvals[int.widen(desc.index)])
+        }
+        i += 1
+    }
+    let is_arrow = vm.prog.protos[child].is_arrow
+    let bound_this = if is_arrow {
+        vm.frames[fidx].this_val
+    } else {
+        val.UNDEFINED
+    }
+    let home = if is_arrow {
+        vm.h.closures[parent].home
+    } else {
+        val.UNDEFINED
+    }
+    let closure = heap.JsClosure(
+        deleted: 0,
+        alive: true,
+        mark: false,
+        proto_idx: int.narrow(child),
+        upvals: take upvals,
+        bound_this: bound_this,
+        home: home,
+        class_proto: heap.NO_HANDLE,
+        static_obj: heap.NO_HANDLE,
+        name: None,
+        name_bytes: string.byte_len(vm.prog.protos[child].name),
+    )
+    match heap.alloc_closure(mut vm.h, take closure) {
+        Ok(cid) => Ok(val.box_obj(val.KIND_CLOSURE, cid)),
+        Error(take e) => Err_range(mut vm, take e),
+    }
+}
+
+fn closure_name(vm: Vm, id: u64) -> View[String] in vm {
+    match view vm.h.closures[id].name {
+        Some(name) => name,
+        None => vm.prog.protos[int.widen(vm.h.closures[id].proto_idx)].name,
+    }
+}

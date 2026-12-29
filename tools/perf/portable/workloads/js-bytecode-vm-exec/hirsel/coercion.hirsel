@@ -1,0 +1,555 @@
+// A ToPrimitive request advances one property read or method call at a time.
+// Native representations (arrays, dates, errors, and URLs) retain their own
+// primitive formatting in conv.hirsel.
+pkg type CoercePhase: send = CoerceLookup | CoerceGetter | CoerceMethod
+
+pkg type CoerceWork: send {
+    value: u64,
+    string_hint: bool,
+    default_hint: bool,
+    method: u64,
+    phase: CoercePhase
+}
+
+fn coerce_start(value: u64, string_hint: bool) -> CoerceWork {
+    CoerceWork(
+        value: value,
+        string_hint: string_hint,
+        default_hint: false,
+        method: 0,
+        phase: CoerceLookup,
+    )
+}
+
+/// The preferred type a conversion site passes to ToPrimitive (ECMA-262 §7.1.1), or the
+/// per-element number conversion of a typed array's source list, or the per-value string
+/// conversion of a record.
+pkg type ArgHint: send =
+    NoConversion
+    | NumberArg
+    | StringArg
+    | DefaultArg
+    | NumberElements
+    | CauseGetter
+
+fn coerce_hinted(value: u64, hint: ArgHint) -> CoerceWork {
+    let mut work = coerce_start(value, false)
+    match hint {
+        StringArg => {
+            work.string_hint = true
+        },
+        DefaultArg => {
+            work.default_hint = true
+        },
+        vm.NoConversion | vm.NumberArg | vm.NumberElements | vm.CauseGetter => (),
+    }
+    take work
+}
+
+pkg type OpCoercionWork: send {
+    op: u32,
+    destination: u64,
+    left: u64,
+    right: u64,
+    have_left: bool,
+    convert: CoerceWork
+}
+
+fn start_primitive_op(op: u32, destination: u64, left: u64, right: u64) -> OpCoercionWork {
+    let mut convert = coerce_start(left, op == bc.OP_IN)
+    convert.default_hint = op == bc.OP_ADD || op == bc.OP_EQ || op == bc.OP_NEQ
+    OpCoercionWork(
+        op: op,
+        destination: destination,
+        left: left,
+        right: right,
+        have_left: false,
+        convert: convert,
+    )
+}
+
+/// Whether the operator applies ToNumeric to its left operand before it converts the right one.
+/// Addition, comparison and equality convert both operands to primitives first.
+fn numeric_operator(op: u32) -> bool {
+    op >= bc.OP_SUB && op <= bc.OP_USHR && op != bc.OP_ADD_I8
+}
+
+fn primitive_op_step(
+    mut vm: Vm,
+    mut work: OpCoercionWork,
+    reply: Option[u64],
+) -> Result[CallbackNext, u64] {
+    let op = work.op
+    match coerce_step(mut vm, mut work.convert, reply)? {
+        Complete(value) => {
+            let mut left = work.left
+            let mut right = value
+            if !work.have_left {
+                left = value
+                right = work.right
+                if val.is_kind(value, val.KIND_SYMBOL) && numeric_operator(op) {
+                    let _ = to_number(mut vm, value)?
+                }
+                if op != bc.OP_IN && converts_on_driver(vm, right) {
+                    work.left = value
+                    work.have_left = true
+                    work.convert = coerce_start(right, false)
+                    work.convert.default_hint = op == bc.OP_ADD || op == bc.OP_EQ || op == bc.OP_NEQ
+                    return Ok(Continue)
+                }
+            }
+            let destination = work.destination
+            let _ = prim_op(mut vm, op, destination, left, right)?
+            Ok(Complete(vm.regs[destination]))
+        },
+        Continue => Ok(Continue),
+        Invoke(a, b, take args) => Ok(Invoke(a, b, take args)),
+        Construct(a, take args) => Ok(Construct(a, take args)),
+        Resume(a, b, c) => Ok(Resume(a, b, c)),
+        Answered => Ok(Answered),
+        PublishString(take work) => Ok(PublishString(take work)),
+        SearchArray(take work) => Ok(SearchArray(take work)),
+        SortCopy(take work) => Ok(SortCopy(take work)),
+        JoinLike(take work) => Ok(JoinLike(take work)),
+        FlatLike(take work) => Ok(FlatLike(take work)),
+    }
+}
+
+/// Whether converting `value` to a primitive can run guest code. Every object can: its
+/// `Symbol.toPrimitive`, `valueOf` and `toString` are its own or its prototype's to replace.
+/// A URL has no prototype with these methods, so its text is the native one.
+fn converts_on_driver(vm: Vm, value: u64) -> bool {
+    if !val.is_obj(value) {
+        return false
+    }
+    let kind = val.obj_kind(value)
+    if kind == val.KIND_OBJ {
+        return vm.h.objs[int.widen(val.unbox_handle(value))].sub_kind != heap.SUB_URL
+    }
+    kind != val.KIND_BIGINT && kind != val.KIND_SYMBOL
+}
+
+// Error.prototype.toString reads and converts name before getting message.
+// Either property can be an accessor on an arbitrary object.
+type ErrorTextPhase: send = ReadErrorPart | GotErrorPart | ConvertErrorPart
+
+pkg type ErrorTextWork: send {
+    receiver: u64,
+    name: u64,
+    phase: ErrorTextPhase,
+    convert: CoerceWork
+}
+
+fn start_error_text(mut vm: Vm, error: u64) -> Result[ErrorTextWork, u64] {
+    if !iter_object(error) {
+        return Err_type(mut vm, "Error.prototype.toString requires an object")
+    }
+    Ok(ErrorTextWork(
+        receiver: error,
+        name: val.UNDEFINED,
+        phase: ReadErrorPart,
+        convert: coerce_start(val.UNDEFINED, true),
+    ))
+}
+
+fn error_text_step(
+    mut vm: Vm,
+    mut work: ErrorTextWork,
+    reply: Option[u64],
+) -> Result[CallbackNext, u64] {
+    let first = work.name == val.UNDEFINED
+    if let ReadErrorPart | GotErrorPart = work.phase {
+        let value = if let Some(v) = reply {
+            v
+        } else {
+            let key = if first {
+                vm.key_name
+            } else {
+                intern_or_throw(mut vm, "message")?
+            }
+            match read_prop(mut vm, work.receiver, key)? {
+                Value(v) => v,
+                Getter(get) => {
+                    work.phase = GotErrorPart
+                    return Ok(Invoke(get, work.receiver, list.new()))
+                },
+            }
+        }
+        let part = if value == val.UNDEFINED {
+            val.box_str(
+                intern_or_throw(
+                    mut vm,
+                    if first {
+                        "Error"
+                    } else {
+                        ""
+                    },
+                )?,
+            )
+        } else {
+            value
+        }
+        work.convert = coerce_start(part, true)
+        work.phase = ConvertErrorPart
+        return Ok(Continue)
+    }
+    let primitive = match coerce_step(mut vm, mut work.convert, reply)? {
+        Complete(value) => value,
+        Continue => return Ok(Continue),
+        Invoke(a, b, take args) => return Ok(Invoke(a, b, take args)),
+        Construct(a, take args) => return Ok(Construct(a, take args)),
+        Resume(a, b, c) => return Ok(Resume(a, b, c)),
+        Answered => return Ok(Answered),
+        PublishString(take work) => return Ok(PublishString(take work)),
+        SearchArray(take work) => return Ok(SearchArray(take work)),
+        SortCopy(take work) => return Ok(SortCopy(take work)),
+        JoinLike(take work) => return Ok(JoinLike(take work)),
+        FlatLike(take work) => return Ok(FlatLike(take work)),
+    }
+    if val.is_kind(primitive, val.KIND_SYMBOL) {
+        return Err_type(mut vm, "cannot convert a Symbol to a string")
+    }
+    let text = to_str_val(mut vm, primitive)?
+    if first {
+        work.name = text
+        work.phase = ReadErrorPart
+        return Ok(Continue)
+    }
+    let name = val.unbox_str(work.name)
+    let message = val.unbox_str(text)
+    if str_js.utf16_len(vm.h.strs, name) == 0 {
+        return Ok(Complete(text))
+    }
+    if str_js.utf16_len(vm.h.strs, message) == 0 {
+        return Ok(Complete(work.name))
+    }
+    let sep = intern_or_throw(mut vm, ": ")?
+    Ok(Complete(val.box_str(str_join(mut vm, name, sep, message)?)))
+}
+
+fn coerce_primitive(value: u64) -> bool {
+    !val.is_obj(value) || val.is_kind(value, val.KIND_BIGINT) || val.is_kind(value, val.KIND_SYMBOL)
+}
+
+fn coerce_invoke(mut vm: Vm, mut work: CoerceWork, method: u64) -> Result[CallbackNext, u64] {
+    // Object.prototype.valueOf returns the object itself, which is never the primitive wanted here.
+    if !is_callable(method) || (work.method != 0 && native_is(vm, method, B_OBJ_VALUE_OF)) {
+        if work.method == 0 && method != val.UNDEFINED && method != val.NULL {
+            return Err_type(mut vm, string.from("Symbol.toPrimitive is not callable"))
+        }
+        work.method += 1
+        work.phase = CoerceLookup
+        return Ok(Continue)
+    }
+    // Array.prototype.toString only calls `join` (ECMA-262 23.1.3.36). Going there at once keeps
+    // the conversion of a nested array to one continuation a level.
+    let mut called = method
+    if val.is_kind(work.value, val.KIND_ARR) && native_is(vm, method, B_ARR_TEXT) {
+        let key = intern_or_throw(mut vm, "join")?
+        if let Value(join) = read_prop(mut vm, work.value, key)? {
+            if is_callable(join) {
+                called = join
+            }
+        }
+    }
+    let mut args: List[u64] = list.new()
+    if work.method == 0 {
+        let hint = if work.default_hint {
+            "default"
+        } else if work.string_hint {
+            "string"
+        } else {
+            "number"
+        }
+        list.push(mut args, val.box_str(intern_or_throw(mut vm, string.from(hint))?))
+    }
+    work.phase = CoerceMethod
+    Ok(Invoke(called, work.value, take args))
+}
+
+fn coerce_step(mut vm: Vm, mut work: CoerceWork, reply: Option[u64]) -> Result[CallbackNext, u64] {
+    if work.method == 0 && !converts_on_driver(vm, work.value) {
+        return Ok(Complete(work.value))
+    }
+    match work.phase {
+        CoerceGetter => return coerce_invoke(mut vm, mut work, option.unwrap(reply)),
+        CoerceMethod => {
+            let value = option.unwrap(reply)
+            if coerce_primitive(value) {
+                return Ok(Complete(value))
+            }
+            if work.method == 0 {
+                return Err_type(mut vm, string.from("Symbol.toPrimitive must return a primitive"))
+            }
+            work.method += 1
+            work.phase = CoerceLookup
+            return Ok(Continue)
+        },
+        CoerceLookup => (),
+    }
+    if work.method > 2 {
+        return Err_type(mut vm, string.from("Cannot convert object to primitive value"))
+    }
+    let value = work.value
+    let key = if work.method == 0 {
+        heap.key_from_sym(heap.SYM_TO_PRIMITIVE)
+    } else {
+        let name = if (work.method == 1) == work.string_hint {
+            "toString"
+        } else {
+            "valueOf"
+        }
+        heap.key_from_str(intern_or_throw(mut vm, string.from(name))?)
+    }
+    match read_prop(mut vm, value, key)? {
+        Value(method) => coerce_invoke(mut vm, mut work, method),
+        Getter(getter) => {
+            work.phase = CoerceGetter
+            Ok(Invoke(getter, value, list.new()))
+        },
+    }
+}
+
+// An element read, store or delete, an accessor definition, or a store that converts its value
+// (a typed array element, an array `length`, a RegExp `lastIndex`) whose key or value conversion
+// can run guest code. The instruction queues it before it does anything, and the continuation
+// performs the operation once with the primitives.
+pkg type KeyedOp: send =
+    ElemGet
+    | SuperGet
+    | ElemSet
+    | ElemDelete
+    | DefineGetter
+    | DefineSetter
+    | DefineMethod(u32)
+
+pkg type KeyedPhase: send = KeyedKey | KeyedValue | KeyedApply | KeyedGetter
+
+pkg type KeyedWork: send {
+    op: KeyedOp,
+    target: u64,
+    key: u64,
+    value: u64,
+    scratch: u64,
+    phase: KeyedPhase,
+    convert: CoerceWork
+}
+
+fn start_keyed(op: KeyedOp, target: u64, key: u64, value: u64, scratch: u64) -> KeyedWork {
+    KeyedWork(
+        op: op,
+        target: target,
+        key: key,
+        value: value,
+        scratch: scratch,
+        phase: KeyedKey,
+        convert: coerce_start(key, true),
+    )
+}
+
+/// Whether a store to `target` converts its value with ToNumber for some key: a typed array
+/// element or an array `length`. RegExp coerces lastIndex during execution.
+fn store_converts_value(vm: Vm, target: u64, value: u64) -> bool {
+    converts_on_driver(vm, value)
+        && (val.is_kind(target, val.KIND_BYTES) || val.is_kind(target, val.KIND_ARR))
+}
+
+fn keyed_converts_value(vm: Vm, work: KeyedWork, key: u32) -> bool {
+    if !store_converts_value(vm, work.target, work.value) || heap.key_is_sym(key) {
+        return false
+    }
+    if val.is_kind(work.target, val.KIND_ARR) {
+        return key == vm.key_length
+    }
+    match key_index(vm, key) {
+        Some(_) => true,
+        None => false,
+    }
+}
+
+fn keyed_step(mut vm: Vm, mut work: KeyedWork, reply: Option[u64]) -> Result[CallbackNext, u64] {
+    match work.phase {
+        KeyedGetter => return Ok(Complete(option.unwrap(reply))),
+        KeyedKey => {
+            let primitive = match coerce_step(mut vm, mut work.convert, reply)? {
+                Complete(value) => value,
+                Continue => return Ok(Continue),
+                Invoke(a, b, take args) => return Ok(Invoke(a, b, take args)),
+                Construct(a, take args) => return Ok(Construct(a, take args)),
+                Resume(a, b, c) => return Ok(Resume(a, b, c)),
+                Answered => return Ok(Answered),
+                PublishString(take work) => return Ok(PublishString(take work)),
+                SearchArray(take work) => return Ok(SearchArray(take work)),
+                SortCopy(take work) => return Ok(SortCopy(take work)),
+                JoinLike(take work) => return Ok(JoinLike(take work)),
+                FlatLike(take work) => return Ok(FlatLike(take work)),
+            }
+            let name = if let ElemSet = work.op {
+                Some(to_prop_key(mut vm, primitive)?)
+            } else {
+                None
+            }
+            work.key = primitive
+            work.phase = KeyedApply
+            if let Some(key) = name {
+                if keyed_converts_value(vm, work, key) {
+                    work.convert = coerce_start(work.value, false)
+                    work.phase = KeyedValue
+                }
+            }
+            return Ok(Continue)
+        },
+        KeyedValue => {
+            match coerce_step(mut vm, mut work.convert, reply)? {
+                Complete(primitive) => {
+                    work.value = primitive
+                },
+                Continue => return Ok(Continue),
+                Invoke(a, b, take args) => return Ok(Invoke(a, b, take args)),
+                Construct(a, take args) => return Ok(Construct(a, take args)),
+                Resume(a, b, c) => return Ok(Resume(a, b, c)),
+                Answered => return Ok(Answered),
+                PublishString(take work) => return Ok(PublishString(take work)),
+                SearchArray(take work) => return Ok(SearchArray(take work)),
+                SortCopy(take work) => return Ok(SortCopy(take work)),
+                JoinLike(take work) => return Ok(JoinLike(take work)),
+                FlatLike(take work) => return Ok(FlatLike(take work)),
+            }
+            work.phase = KeyedApply
+            return Ok(Continue)
+        },
+        KeyedApply => (),
+    }
+    // The operation admits its work before it changes any state, so a deferral repeats this step.
+    let key = to_prop_key(mut vm, work.key)?
+    let target = work.target
+    match work.op {
+        ElemGet => match read_prop(mut vm, target, key)? {
+            Value(value) => Ok(Complete(value)),
+            Getter(getter) => {
+                work.phase = KeyedGetter
+                Ok(Invoke(getter, target, list.new()))
+            },
+        },
+        SuperGet => match read_prop(mut vm, target, key)? {
+            Value(value) => Ok(Complete(value)),
+            Getter(getter) => {
+                work.phase = KeyedGetter
+                Ok(Invoke(getter, work.value, list.new()))
+            },
+        },
+        ElemSet => {
+            write_prop(mut vm, target, key, work.value, Some(work.scratch))?
+            Ok(Complete(work.value))
+        },
+        ElemDelete => {
+            let deleted = delete_property(mut vm, target, key)
+            if !deleted {
+                return Err_type(mut vm, string.from("Cannot delete non-configurable property"))
+            }
+            Ok(Complete(val.TRUE))
+        },
+        DefineGetter => {
+            define_accessor(mut vm, target, key, false, work.value, true)?
+            Ok(Complete(val.UNDEFINED))
+        },
+        DefineSetter => {
+            define_accessor(mut vm, target, key, true, work.value, true)?
+            Ok(Complete(val.UNDEFINED))
+        },
+        DefineMethod(op) => {
+            define_method(mut vm, target, key, work.value, op)?
+            Ok(Complete(val.UNDEFINED))
+        },
+    }
+}
+
+fn keyed_roots(work: KeyedWork, mut roots: heap.RootWindow) {
+    heap.root(mut roots, work.target)
+    heap.root(mut roots, work.key)
+    heap.root(mut roots, work.value)
+    heap.root(mut roots, work.scratch)
+    heap.root(mut roots, work.convert.value)
+    heap.root(mut roots, work.convert.method)
+}
+
+type MethodPhase: send =
+    JsonValue
+    | LocaleText
+    | ArrayText
+    | JoinRead
+    | ArrayTag
+    | MethodRead
+    | MethodResult
+
+type MethodWork: send {
+    convert: CoerceWork,
+    phase: MethodPhase
+}
+
+fn method_step(mut vm: Vm, mut w: MethodWork, reply: Option[u64]) -> Result[CallbackNext, u64] {
+    let recv = w.convert.value
+    let method = match w.phase {
+        JsonValue => {
+            let primitive = match coerce_step(mut vm, mut w.convert, reply)? {
+                Complete(value) => value,
+                Continue => return Ok(Continue),
+                Invoke(a, b, take args) => return Ok(Invoke(a, b, take args)),
+                Construct(a, take args) => return Ok(Construct(a, take args)),
+                Resume(a, b, c) => return Ok(Resume(a, b, c)),
+                Answered => return Ok(Answered),
+                PublishString(take work) => return Ok(PublishString(take work)),
+                SearchArray(take work) => return Ok(SearchArray(take work)),
+                SortCopy(take work) => return Ok(SortCopy(take work)),
+                JoinLike(take work) => return Ok(JoinLike(take work)),
+                FlatLike(take work) => return Ok(FlatLike(take work)),
+            }
+            if val.is_number(primitive) && !std.float.is_finite(val.unbox_f64(primitive)) {
+                return Ok(Complete(val.NULL))
+            }
+            let key = intern_or_throw(mut vm, "toISOString")?
+            match read_prop(mut vm, recv, key)? {
+                Getter(g) => {
+                    w.phase = MethodRead
+                    return Ok(Invoke(g, recv, list.new()))
+                },
+                Value(v) => v,
+            }
+        },
+        LocaleText => {
+            let key = intern_or_throw(mut vm, "toString")?
+            match read_prop(mut vm, recv, key)? {
+                Getter(g) => {
+                    w.phase = MethodRead
+                    return Ok(Invoke(g, recv, list.new()))
+                },
+                Value(v) => v,
+            }
+        },
+        // Without a `join` to call, Array.prototype.toString is Object.prototype.toString.
+        ArrayText | JoinRead => {
+            let key = heap.key_from_str(intern_or_throw(mut vm, "join")?)
+            let join = if let Some(value) = reply {
+                value
+            } else {
+                match read_prop(mut vm, recv, key)? {
+                    Getter(g) => {
+                        w.phase = JoinRead
+                        return Ok(Invoke(g, recv, list.new()))
+                    },
+                    Value(v) => v,
+                }
+            }
+            if !is_callable(join) {
+                w.phase = ArrayTag
+                return object_tag(mut vm, recv, None)
+            }
+            join
+        },
+        ArrayTag => return object_tag(mut vm, recv, reply),
+        MethodRead => option.unwrap(reply),
+        MethodResult => return Ok(Complete(option.unwrap(reply))),
+    }
+    w.phase = MethodResult
+    Ok(Invoke(method, recv, list.new()))
+}

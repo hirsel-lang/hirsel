@@ -1,0 +1,880 @@
+const SEEK_STEPS: u64 = 4096
+
+// Text a step reads or copies.
+const TEXT_STEP: u64 = 64
+
+/// A string of its own made from part of another.
+pkg type PieceWork: send {
+    at: u64,
+    text: StringFinishWork
+}
+
+/// The `groups` object of a match while its names are added.
+pkg type NamedGroups: send {
+    object: u64,
+    next: u64
+}
+
+pkg type RegexPhase: send =
+    RegexConvert
+    | RegexFlags
+    | RegexIndex
+    | RegexCompile
+    | RegexText
+    | RegexSearch
+    | RegexMeasure
+    | RegexCaptures
+    | RegexEnd
+
+pkg type RegexWork: send {
+    bid: u32,
+    input: u64,
+    regex: u64,
+    convert: CoerceWork,
+    phase: RegexPhase,
+    text: String,
+    subject: re_js.Subject,
+    seek: Option[re_js.Search],
+    search: u64,
+    indexed_bytes: u64,
+    indexed_units: u64,
+    index: u64,
+    piece: Option[Box[PieceWork]],
+    named: NamedGroups,
+    split: u64,
+    limit: u64,
+    current: Option[re_js.ExecResult],
+    group: u64,
+    captures: List[u64],
+    out: List[u64],
+    repeated: bool,
+    update_index: bool,
+    reserved: u64,
+    match_reservation: u64
+}
+
+/// Steps this transition can still take in its slice.
+fn steps_left(vm: Vm) -> u64 {
+    if vm.slice_quantum == 0 {
+        SEEK_STEPS
+    } else {
+        order.min(SEEK_STEPS, int.saturating_sub(vm.slice_quantum, vm.slice_base - vm.fuel))
+    }
+}
+
+/// Bytes of text this transition can still read. The first `TEXT_STEP` of them are part of the
+/// transition's own step; `take_text` charges the rest.
+fn text_left(vm: Vm) -> u64 {
+    (1 + steps_left(vm)) * TEXT_STEP
+}
+
+/// The steps to compile one byte of a pattern, and the memory a long pattern needs for each byte
+/// while it is compiled.
+const PATTERN_STEPS: u64 = 16
+
+const PATTERN_MEMORY: u64 = 256
+
+const SHORT_PATTERN: u64 = 1024
+
+pkg fn compile_pattern(mut vm: Vm, pattern: String, flags: String) -> Result[re_js.Compiled, u64] {
+    admit_bulk(mut vm, string.byte_len(pattern) * PATTERN_STEPS)?
+    let reserved = int.saturating_sub(string.byte_len(pattern), SHORT_PATTERN) * PATTERN_MEMORY
+    if let Error(_) = heap.charge(mut vm.h, reserved) {
+        return Error(val.UNDEFINED)
+    }
+    let compiled = re_js.compile(pattern, flags)
+    vm.h.heap_bytes -= reserved
+    match take compiled {
+        Ok(take done) => {
+            vm.h.owed += re_js.compile_steps(done)
+            Ok(take done)
+        },
+        Error(take e) => Err_syntax(mut vm, take e),
+    }
+}
+
+fn take_text(mut vm: Vm, count: u64) -> Result[(), u64] {
+    take_work(mut vm, int.saturating_sub(count, 1) / TEXT_STEP)
+}
+
+/// Moves a cursor from a byte offset and its UTF-16 index towards the index `target`, and says
+/// whether it is there: past the end of the string when the index is. The index between two halves
+/// means the whole character under `unicode`, and the place between them otherwise.
+fn seek_index(
+    mut vm: Vm,
+    sid: u32,
+    mut at: u64,
+    mut units: u64,
+    target: u64,
+    unicode: bool,
+) -> Result[bool, u64] {
+    let size = list.len(str_js.raw_bytes(vm.h.strs, sid))
+    if str_js.is_ascii(vm.h.strs, sid) {
+        at = order.min(target, size + 1)
+        units = target
+        return Ok(true)
+    }
+    let first = at
+    let stop = first + text_left(vm)
+    let there = seek_unit(
+        str_js.raw_bytes(vm.h.strs, sid),
+        mut at,
+        mut units,
+        target,
+        stop,
+        unicode,
+    )
+    take_text(mut vm, at - first)?
+    if !there && at == size {
+        at = size + 1
+        return Ok(true)
+    }
+    Ok(there)
+}
+
+fn seek_unit(
+    raw: Bytes,
+    mut at: u64,
+    mut units: u64,
+    target: u64,
+    stop: u64,
+    unicode: bool,
+) -> bool {
+    let end = order.min(list.len(raw), stop)
+    while units != target {
+        if at >= end {
+            return false
+        }
+        let b = raw[at]
+        if b >= 0xf0 {
+            if target - units == 1 {
+                if !unicode {
+                    at += 2
+                    units += 1
+                }
+                return true
+            }
+            units += 2
+            at += 4
+        } else {
+            units += 1
+            at += if b < 0x80 {
+                1
+            } else if b < 0xe0 {
+                2
+            } else {
+                3
+            }
+        }
+    }
+    true
+}
+
+/// Moves a cursor to the byte offset `target`, counting UTF-16 units, and says whether it is there.
+fn count_units(
+    mut vm: Vm,
+    sid: u32,
+    mut at: u64,
+    mut units: u64,
+    target: u64,
+) -> Result[bool, u64] {
+    if str_js.is_ascii(vm.h.strs, sid) {
+        units += target - at
+        at = target
+        return Ok(true)
+    }
+    let first = at
+    let (stop, count) = {
+        let raw = str_js.raw_bytes(vm.h.strs, sid)
+        let stop = str_js.chunk_end(raw, first, target, text_left(vm))
+        (stop, str_js.units_between(raw, first, stop))
+    }
+    take_text(mut vm, stop - first)?
+    units += int.widen(count)
+    at = stop
+    Ok(stop == target)
+}
+
+fn pattern_id(vm: Vm, value: u64) -> u64 {
+    int.widen(vm.h.regexes[int.widen(val.unbox_handle(value))].pattern)
+}
+
+/// Reads the string `sid` to decide which engine searches it, and says whether that is known.
+fn subject_step(mut vm: Vm, pid: u64, sid: u32, mut subject: re_js.Subject) -> Result[bool, u64] {
+    if option.is_none(subject.linear) {
+        let mut count = 0u64
+        re_js.read_subject(
+            vm.h.patterns[pid].compiled,
+            str_js.raw_bytes(vm.h.strs, sid),
+            str_js.is_ascii(vm.h.strs, sid),
+            mut subject,
+            text_left(vm),
+            mut count,
+        )
+        take_text(mut vm, count)?
+    }
+    Ok(option.is_some(subject.linear))
+}
+
+fn is_linear(subject: re_js.Subject) -> bool {
+    subject.linear == Some(true)
+}
+
+fn uses_regex_work(bid: u32, args: List[u64]) -> bool {
+    bid == B_RE_TEST
+        || bid == B_RE_FLAGS
+        || bid == B_RE_EXEC
+        || bid == B_STR_MATCH
+        || bid == B_STR_MATCH_ALL
+        || bid == B_STR_SEARCH
+        || (bid == B_STR_SPLIT && val.is_kind(arg_or(args, 0), val.KIND_REGEX))
+}
+
+fn start_regex_work(vm: Vm, bid: u32, recv: u64, args: List[u64]) -> RegexWork {
+    let direct = bid == B_RE_EXEC || bid == B_RE_TEST
+    let arg = arg_or(args, 0)
+    // A string to match and an index that is a number need no conversion.
+    let mut from = val.UNDEFINED
+    if direct && val.is_str(arg) && val.is_kind(recv, val.KIND_REGEX) {
+        from = vm.h.regexes[int.widen(val.unbox_handle(recv))].last_index
+    }
+    let ready = val.is_i32(from) && val.unbox_i32(from) >= 0
+    RegexWork(
+        bid: bid,
+        input: if ready {
+            arg
+        } else if direct {
+            val.UNDEFINED
+        } else {
+            recv
+        },
+        regex: if direct || bid == B_RE_FLAGS {
+            recv
+        } else {
+            arg
+        },
+        convert: coerce_start(arg, true),
+        phase: if bid == B_RE_FLAGS {
+            RegexFlags
+        } else if ready || (!direct && val.is_kind(arg, val.KIND_REGEX)) {
+            RegexText
+        } else {
+            RegexConvert
+        },
+        text: string.new(),
+        subject: re_js.Subject(at: 0, linear: None),
+        seek: None,
+        search: if ready {
+            int.narrow(val.unbox_i32(from))
+        } else {
+            0
+        },
+        indexed_bytes: 0,
+        indexed_units: 0,
+        index: 0,
+        piece: None,
+        named: no_groups(),
+        split: 0,
+        limit: 4294967295,
+        current: None,
+        group: 0,
+        captures: list.new(),
+        out: list.new(),
+        repeated: false,
+        update_index: false,
+        reserved: 0,
+        match_reservation: 0,
+    )
+}
+
+fn split_limit(mut vm: Vm, args: List[u64]) -> Result[u64, u64] {
+    let value = arg_or(args, 1)
+    if value == val.UNDEFINED {
+        return Ok(4294967295)
+    }
+    Ok(int.widen(val.to_uint32(to_number(mut vm, value)?)))
+}
+
+fn regex_groups_size(vm: Vm, pid: u64) -> u64 {
+    re_js.capture_slots(vm.h.patterns[pid].compiled)
+        * (bytes[Option[re_js.MatchSpan]] + 2 * bytes[u64])
+}
+
+/// Searches the string `sid` for the rest of this slice. The search keeps its place in `seek` until
+/// it ends, and `reserved` holds what it and then its match occupy. The inner option is the match;
+/// the outer one is empty while the search goes on.
+fn regex_seek(
+    mut vm: Vm,
+    pid: u64,
+    sid: u32,
+    at: u64,
+    sticky: bool,
+    linear: bool,
+    mut seek: Option[re_js.Search],
+    mut reserved: u64,
+) -> Result[Option[Option[re_js.ExecResult]], u64] {
+    if option.is_none(seek) {
+        admit_bulk(mut vm, re_js.capture_slots(vm.h.patterns[pid].compiled) / TEXT_STEP)?
+        let size = regex_groups_size(vm, pid)
+            + re_js.search_size(vm.h.patterns[pid].compiled, linear)
+        if let Error(_) = heap.charge(mut vm.h, size) {
+            return Error(val.UNDEFINED)
+        }
+        reserved = size
+        seek = Some(re_js.start_search(
+            vm.h.patterns[pid].compiled,
+            str_js.raw_bytes(vm.h.strs, sid),
+            at,
+            sticky,
+            linear,
+        ))
+    }
+    let Some(take search) = replace(mut seek, None) else {
+        fail("missing regex search")
+    }
+    let mut search = take search
+    let rest = steps_left(vm)
+    let mut spent = 0u64
+    let progress = heap.resume_search(mut vm.h, pid, sid, mut search, 1 + rest, mut spent)
+    take_work(mut vm, int.saturating_sub(spent, 1))?
+    match take progress {
+        Paused => {
+            seek = Some(take search)
+            Ok(None)
+        },
+        Cramped => {
+            let frames = re_js.wanted_room(vm.h.patterns[pid].compiled, search)
+            let size = frames * re_js.FRAME_BYTES
+            if let Error(_) = heap.charge(mut vm.h, size) {
+                return Error(val.UNDEFINED)
+            }
+            reserved += size
+            re_js.add_room(mut search, frames)
+            seek = Some(take search)
+            Ok(None)
+        },
+        Matched(take found) => {
+            let kept = regex_groups_size(vm, pid)
+            vm.h.heap_bytes -= reserved - kept
+            reserved = kept
+            Ok(Some(Some(take found)))
+        },
+        Missed => {
+            vm.h.heap_bytes -= reserved
+            reserved = 0
+            Ok(Some(None))
+        },
+    }
+}
+
+fn regex_piece(mut vm: Vm, sid: u32, first: u64, end: u64) -> Result[u64, u64] {
+    let size = end - first + 2
+    if let Error(_) = heap.charge(mut vm.h, size) {
+        return Error(val.UNDEFINED)
+    }
+    let mut raw: Bytes = list.with_capacity(size)
+    str_js.append_units(mut raw, str_js.raw_bytes(vm.h.strs, sid), first, end)
+    vm.h.heap_bytes -= size
+    match heap.alloc_str_bytes(mut vm.h, take raw) {
+        Ok(sid) => Ok(val.box_str(sid)),
+        Error(take e) => Err_range(mut vm, take e),
+    }
+}
+
+/// Makes a string of `first .. end` of the string `sid`: at once when it is short, otherwise in
+/// steps that keep their place in `piece` and give None until the last.
+fn piece_step(
+    mut vm: Vm,
+    sid: u32,
+    first: u64,
+    end: u64,
+    mut piece: Option[Box[PieceWork]],
+) -> Result[Option[u64], u64] {
+    if end - first <= TEXT_STEP {
+        return Ok(Some(regex_piece(mut vm, sid, first, end)?))
+    }
+    if option.is_none(piece) {
+        piece = Some(box.new(PieceWork(at: first, text: string_finish_start(list.new()))))
+    }
+    let value = match piece {
+        Some(mut work) => piece_run(mut vm, sid, end, mut work)?,
+        None => fail("missing piece"),
+    }
+    if option.is_some(value) {
+        piece = None
+    }
+    Ok(value)
+}
+
+fn piece_run(mut vm: Vm, sid: u32, end: u64, mut work: PieceWork) -> Result[Option[u64], u64] {
+    let mut left = steps_left(vm)
+    loop {
+        if work.at < end {
+            let at = work.at
+            let stop = str_js.chunk_end(str_js.raw_bytes(vm.h.strs, sid), at, end, TEXT_STEP)
+            let room = stop - at + 2
+            if let Error(_) = heap.charge(mut vm.h, room) {
+                return Error(val.UNDEFINED)
+            }
+            let before = list.len(work.text.raw)
+            str_js.append_units(mut work.text.raw, str_js.raw_bytes(vm.h.strs, sid), at, stop)
+            vm.h.heap_bytes -= room - (list.len(work.text.raw) - before)
+            work.at = stop
+        } else if let Complete(value) = string_finish_step(mut vm, mut work.text)? {
+            return Ok(Some(value))
+        }
+        if left == 0 {
+            return Ok(None)
+        }
+        left -= 1
+        take_work(mut vm, 1)?
+    }
+}
+
+fn piece_reservation(piece: Option[Box[PieceWork]]) -> u64 {
+    match piece {
+        Some(work) => list.len(work.text.raw),
+        None => 0,
+    }
+}
+
+/// Where the search after an empty match at `at` starts.
+fn regex_after(vm: Vm, pid: u64, sid: u32, at: u64) -> u64 {
+    let raw = str_js.raw_bytes(vm.h.strs, sid)
+    if at >= list.len(raw) {
+        return at + 1
+    }
+    let unicode = re_js.flags_of(vm.h.patterns[pid].compiled).unicode
+    re_js.read_next(raw, at, unicode).1
+}
+
+fn regex_out(mut vm: Vm, mut work: RegexWork, value: u64, capture: bool) -> Result[(), u64] {
+    if let Error(_) = heap.charge(mut vm.h, bytes[u64]) {
+        return Error(val.UNDEFINED)
+    }
+    work.reserved += bytes[u64]
+    if capture {
+        list.push(mut work.captures, value)
+    } else {
+        list.push(mut work.out, value)
+    }
+    Ok(())
+}
+
+fn regex_array(mut vm: Vm, mut work: RegexWork, take values: List[u64]) -> Result[u64, u64] {
+    let moved = list.len(values) * bytes[u64]
+    work.reserved -= moved
+    vm.h.heap_bytes -= moved
+    match heap.alloc_arr(mut vm.h, take values) {
+        Ok(aid) => Ok(val.box_obj(val.KIND_ARR, aid)),
+        Error(take e) => Err_range(mut vm, take e),
+    }
+}
+
+fn regex_advance(mut vm: Vm, mut work: RegexWork, at: u64) {
+    work.search = at
+    if let Some(match_data) = view work.current {
+        if match_data.full.start == at {
+            work.search = regex_after(vm, pattern_id(vm, work.regex), val.unbox_str(work.input), at)
+        }
+    }
+    work.current = None
+    vm.h.heap_bytes -= work.match_reservation
+    work.match_reservation = 0
+    work.phase = RegexSearch
+}
+
+fn no_groups() -> NamedGroups {
+    NamedGroups(object: val.UNDEFINED, next: 0)
+}
+
+// A named capture is an ordinary indexed capture as well. Reuse its
+// already materialized string and preserve unmatched names as undefined.
+// True once `named.object` holds every name.
+fn named_groups_step(
+    mut vm: Vm,
+    pid: u64,
+    values: List[u64],
+    mut named: NamedGroups,
+) -> Result[bool, u64] {
+    let count = list.len(re_js.named_slots(vm.h.patterns[pid].compiled))
+    if named.next == count {
+        return Ok(true)
+    }
+    if named.object == val.UNDEFINED {
+        named.object = match heap.alloc_obj(mut vm.h, heap.NO_HANDLE) {
+            Ok(id) => val.box_obj(val.KIND_OBJ, id),
+            Error(take e) => return Err_range(mut vm, take e),
+        }
+    }
+    let first = named.next
+    let mut left = steps_left(vm)
+    loop {
+        let (name, slot) = clone(re_js.named_slots(vm.h.patterns[pid].compiled)[named.next])
+        let extra = string.byte_len(name) / TEXT_STEP
+        if named.next == first {
+            admit_bulk(mut vm, extra)?
+        } else if extra >= left {
+            return Ok(false)
+        } else {
+            left -= extra
+            take_work(mut vm, 1 + extra)?
+        }
+        def_data_prop(
+            mut vm,
+            int.widen(val.unbox_handle(named.object)),
+            name,
+            arg_or(values, slot),
+        )?
+        named.next += 1
+        if named.next == count {
+            return Ok(true)
+        }
+        if left == 0 {
+            return Ok(false)
+        }
+        left -= 1
+    }
+}
+
+fn regex_captures(mut vm: Vm, mut work: RegexWork) -> Result[CallbackNext, u64] {
+    let (first, end, count, span) = {
+        let Some(m) = view work.current else {
+            fail("missing current regex match")
+        }
+        let count = list.len(m.groups) + 1
+        let span = if work.group == 0 {
+            Some(m.full)
+        } else if work.group < count {
+            m.groups[work.group - 1]
+        } else {
+            None
+        }
+        (m.full.start, m.full.end, count, span)
+    }
+    let bid = work.bid
+    let sid = val.unbox_str(work.input)
+    if bid == B_STR_SPLIT && work.group == 0 {
+        let begin = work.split
+        let size = list.len(str_js.raw_bytes(vm.h.strs, sid))
+        // An empty match at the previous boundary consumes no input. Advance
+        // the search cursor without emitting a spurious leading or final item.
+        if end == begin || first == size {
+            if size == 0 {
+                return Ok(Complete(regex_array(mut vm, mut work, list.new())?))
+            }
+            regex_advance(mut vm, mut work, end)
+            return Ok(Continue)
+        }
+        let Some(value) = piece_step(mut vm, sid, begin, first, mut work.piece)? else {
+            return Ok(Continue)
+        }
+        regex_out(mut vm, mut work, value, false)?
+        work.split = end
+        work.group = 1
+        return Ok(Continue)
+    }
+    if bid == B_STR_SPLIT && work.group == count {
+        regex_advance(mut vm, mut work, end)
+        return Ok(Continue)
+    }
+    if work.group < count {
+        let value = match span {
+            Some(part) => match piece_step(mut vm, sid, part.start, part.end, mut work.piece)? {
+                Some(value) => value,
+                None => return Ok(Continue),
+            },
+            None => val.UNDEFINED,
+        }
+        if bid == B_STR_SPLIT {
+            regex_out(mut vm, mut work, value, false)?
+            work.group += 1
+        } else if work.repeated && bid == B_STR_MATCH {
+            regex_out(mut vm, mut work, value, false)?
+            regex_advance(mut vm, mut work, end)
+        } else {
+            regex_out(mut vm, mut work, value, true)?
+            work.group += 1
+        }
+        return Ok(Continue)
+    }
+    let pid = pattern_id(vm, work.regex)
+    if !named_groups_step(mut vm, pid, work.captures, mut work.named)? {
+        return Ok(Continue)
+    }
+    let groups = replace(mut work.named, no_groups()).object
+    let values = replace(mut work.captures, list.new())
+    let entry = regex_array(mut vm, mut work, take values)?
+    let props = member_object(mut vm, entry)?
+    def_data_prop(mut vm, props, string.from("index"), array_index(work.index))?
+    def_data_prop(mut vm, props, string.from("input"), work.input)?
+    def_data_prop(mut vm, props, string.from("groups"), groups)?
+    if !work.repeated {
+        return Ok(Complete(entry))
+    }
+    regex_out(mut vm, mut work, entry, false)?
+    regex_advance(mut vm, mut work, end)
+    Ok(Continue)
+}
+
+/// Finds the UTF-16 indexes the caller of a match needs. One cursor goes through the string, so
+/// successive matchAll entries never count an earlier prefix again.
+fn regex_measure(mut vm: Vm, mut work: RegexWork) -> Result[CallbackNext, u64] {
+    let (first, end) = {
+        let Some(m) = view work.current else {
+            fail("missing current regex match")
+        }
+        (m.full.start, m.full.end)
+    }
+    let bid = work.bid
+    let sid = val.unbox_str(work.input)
+    let indexed = bid == B_STR_SEARCH
+        || bid == B_RE_EXEC
+        || bid == B_STR_MATCH_ALL
+        || (bid == B_STR_MATCH && !work.repeated)
+    if indexed && work.indexed_bytes <= first {
+        if !count_units(mut vm, sid, mut work.indexed_bytes, mut work.indexed_units, first)? {
+            return Ok(Continue)
+        }
+        work.index = work.indexed_units
+    }
+    if work.update_index {
+        if !count_units(mut vm, sid, mut work.indexed_bytes, mut work.indexed_units, end)? {
+            return Ok(Continue)
+        }
+        set_regex_index(mut vm, work.regex, array_index(work.indexed_units))?
+    }
+    if bid == B_RE_TEST {
+        return Ok(Complete(val.TRUE))
+    }
+    if bid == B_STR_SEARCH {
+        return Ok(Complete(array_index(work.index)))
+    }
+    work.group = 0
+    work.phase = RegexCaptures
+    regex_captures(mut vm, mut work)
+}
+
+fn set_regex_index(mut vm: Vm, target: u64, value: u64) -> Result[(), u64] {
+    let id: u64 = int.widen(val.unbox_handle(target))
+    if vm.h.regexes[id].fixed_index || is_frozen(vm, target) {
+        return Err_type(mut vm, "Cannot assign to read-only RegExp lastIndex")
+    }
+    heap.gc_shade(mut vm.h, value)
+    vm.h.regexes[id].last_index = value
+    Ok(())
+}
+
+fn regex_end(mut vm: Vm, mut work: RegexWork) -> Result[CallbackNext, u64] {
+    if work.update_index {
+        set_regex_index(mut vm, work.regex, val.box_i32(0))?
+    }
+    let bid = work.bid
+    if bid == B_RE_TEST {
+        return Ok(Complete(val.FALSE))
+    }
+    if bid == B_STR_SEARCH {
+        return Ok(Complete(val.box_i32(-1)))
+    }
+    if bid == B_RE_EXEC || (bid == B_STR_MATCH && list.len(work.out) == 0) {
+        return Ok(Complete(val.NULL))
+    }
+    if bid == B_STR_SPLIT {
+        let begin = work.split
+        let sid = val.unbox_str(work.input)
+        let end = list.len(str_js.raw_bytes(vm.h.strs, sid))
+        let Some(tail) = piece_step(mut vm, sid, begin, end, mut work.piece)? else {
+            return Ok(Continue)
+        }
+        regex_out(mut vm, mut work, tail, false)?
+    }
+    let values = replace(mut work.out, list.new())
+    let arr = regex_array(mut vm, mut work, take values)?
+    if bid == B_STR_MATCH_ALL {
+        return Ok(Complete(new_matches(mut vm, arr, heap.SUB_ITER_VALUES)?))
+    }
+    Ok(Complete(arr))
+}
+
+fn regex_step(mut vm: Vm, mut work: RegexWork, reply: Option[u64]) -> Result[CallbackNext, u64] {
+    if work.bid == B_STR_SPLIT && list.len(work.out) == work.limit {
+        let values = replace(mut work.out, list.new())
+        return Ok(Complete(regex_array(mut vm, mut work, take values)?))
+    }
+    let direct = work.bid == B_RE_TEST || work.bid == B_RE_EXEC
+    match work.phase {
+        RegexFlags => {
+            if !iter_object(work.regex) {
+                return Err_type(mut vm, "RegExp flags requires an object")
+            }
+            // The aggregate getter is generic. Reading an ordinary property
+            // may invoke a guest getter even for flags the parser rejects.
+            let flags = [
+                ("hasIndices", "d"),
+                ("global", "g"),
+                ("ignoreCase", "i"),
+                ("multiline", "m"),
+                ("dotAll", "s"),
+                ("unicode", "u"),
+                ("unicodeSets", "v"),
+                ("sticky", "y"),
+            ]
+            if work.group == 8 {
+                return Ok(Complete(alloc_str_val(mut vm, replace(mut work.text, string.new()))?))
+            }
+            let (name, letter) = flags[work.group]
+            let value = if let Some(value) = reply {
+                value
+            } else {
+                let key = intern_or_throw(mut vm, clone(name))?
+                match read_prop(mut vm, work.regex, key)? {
+                    Getter(g) => return Ok(Invoke(g, work.regex, list.new())),
+                    Value(v) => v,
+                }
+            }
+            if to_bool(vm, value) {
+                string.push(mut work.text, letter)
+            }
+            work.group += 1
+        },
+        RegexConvert => {
+            match coerce_step(mut vm, mut work.convert, reply)? {
+                Complete(value) => {
+                    if val.is_kind(value, val.KIND_SYMBOL) {
+                        return Err_type(mut vm, "Cannot convert a Symbol to a string")
+                    }
+                    let text = if !direct && value == val.UNDEFINED {
+                        alloc_str_val(mut vm, string.new())?
+                    } else {
+                        to_str_val(mut vm, value)?
+                    }
+                    if direct {
+                        work.input = text
+                        // RegExpBuiltinExec coerces lastIndex even for a non-global,
+                        // non-sticky pattern. In that case the result is ignored.
+                        let rid: u64 = int.widen(val.unbox_handle(work.regex))
+                        work.convert = coerce_start(vm.h.regexes[rid].last_index, false)
+                        work.phase = RegexIndex
+                    } else {
+                        work.regex = text
+                        work.phase = RegexCompile
+                    }
+                },
+                Continue => return Ok(Continue),
+                Invoke(a, b, take args) => return Ok(Invoke(a, b, take args)),
+                Construct(a, take args) => return Ok(Construct(a, take args)),
+                Resume(a, b, c) => return Ok(Resume(a, b, c)),
+                Answered => return Ok(Answered),
+                PublishString(take work) => return Ok(PublishString(take work)),
+                SearchArray(take work) => return Ok(SearchArray(take work)),
+                SortCopy(take work) => return Ok(SortCopy(take work)),
+                JoinLike(take work) => return Ok(JoinLike(take work)),
+                FlatLike(take work) => return Ok(FlatLike(take work)),
+            }
+        },
+        RegexIndex => {
+            match coerce_step(mut vm, mut work.convert, reply)? {
+                Complete(value) => {
+                    work.search = to_length(mut vm, value)?
+                    work.phase = RegexText
+                },
+                Continue => return Ok(Continue),
+                Invoke(a, b, take args) => return Ok(Invoke(a, b, take args)),
+                Construct(a, take args) => return Ok(Construct(a, take args)),
+                Resume(a, b, c) => return Ok(Resume(a, b, c)),
+                Answered => return Ok(Answered),
+                PublishString(take work) => return Ok(PublishString(take work)),
+                SearchArray(take work) => return Ok(SearchArray(take work)),
+                SortCopy(take work) => return Ok(SortCopy(take work)),
+                JoinLike(take work) => return Ok(JoinLike(take work)),
+                FlatLike(take work) => return Ok(FlatLike(take work)),
+            }
+        },
+        RegexCompile => {
+            let text = str_js.to_utf8_string(vm.h.strs, val.unbox_str(work.regex))
+            let flags = if work.bid == B_STR_MATCH_ALL {
+                string.from("g")
+            } else {
+                string.new()
+            }
+            let comp = compile_pattern(mut vm, text, flags)?
+            work.regex = match heap.alloc_regex(mut vm.h, take comp) {
+                Ok(rid) => val.box_obj(val.KIND_REGEX, rid),
+                Error(take e) => return Err_range(mut vm, take e),
+            }
+            work.phase = RegexText
+        },
+        RegexText => {
+            let sid = val.unbox_str(work.input)
+            let pid = pattern_id(vm, work.regex)
+            if !subject_step(mut vm, pid, sid, mut work.subject)? {
+                return Ok(Continue)
+            }
+            let flags = re_js.flags_of(vm.h.patterns[pid].compiled)
+            if work.bid == B_STR_MATCH_ALL && !flags.global {
+                return Err_type(mut vm, "matchAll requires a global regular expression")
+            }
+            work.update_index = direct && (flags.global || flags.sticky)
+            if work.update_index {
+                let target = work.search
+                if !seek_index(
+                    mut vm,
+                    sid,
+                    mut work.indexed_bytes,
+                    mut work.indexed_units,
+                    target,
+                    flags.unicode,
+                )? {
+                    return Ok(Continue)
+                }
+            }
+            work.search = work.indexed_bytes
+            work
+                .repeated = work.bid == B_STR_MATCH_ALL
+                || work.bid == B_STR_SPLIT
+                || (work.bid == B_STR_MATCH && flags.global)
+            work.phase = RegexSearch
+            return regex_search(mut vm, mut work)
+        },
+        RegexSearch => return regex_search(mut vm, mut work),
+        RegexMeasure => return regex_measure(mut vm, mut work),
+        RegexCaptures => return regex_captures(mut vm, mut work),
+        RegexEnd => return regex_end(mut vm, mut work),
+    }
+    Ok(Continue)
+}
+
+fn regex_search(mut vm: Vm, mut work: RegexWork) -> Result[CallbackNext, u64] {
+    let pid = pattern_id(vm, work.regex)
+    let sid = val.unbox_str(work.input)
+    let size = list.len(str_js.raw_bytes(vm.h.strs, sid))
+    // String.prototype.split tries every position, whatever the flags of its separator.
+    let sticky = work.bid != B_STR_SPLIT && re_js.flags_of(vm.h.patterns[pid].compiled).sticky
+    let found: Option[Option[re_js.ExecResult]] = if work.search > size {
+        Some(None)
+    } else {
+        regex_seek(
+            mut vm,
+            pid,
+            sid,
+            work.search,
+            sticky,
+            is_linear(work.subject),
+            mut work.seek,
+            mut work.match_reservation,
+        )?
+    }
+    match take found {
+        None => (),
+        Some(None) => {
+            work.phase = RegexEnd
+            return regex_end(mut vm, mut work)
+        },
+        Some(Some(take data)) => {
+            work.current = Some(take data)
+            work.phase = RegexMeasure
+            return regex_measure(mut vm, mut work)
+        },
+    }
+    Ok(Continue)
+}

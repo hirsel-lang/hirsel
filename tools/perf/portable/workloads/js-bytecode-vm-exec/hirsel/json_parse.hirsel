@@ -1,0 +1,816 @@
+// JSON text is read by a machine that keeps its place between steps. A step reads about TEXT_STEP
+// bytes or finishes one value, so text of any length parses across polls. `json_read` reads the
+// text and `json_apply` builds the value: the text can live in the heap that `json_apply` changes.
+const JSON_DEPTH: u64 = 96
+
+// A longer number is cut to its first JSON_DIGITS significant digits and one more digit when any
+// of the rest is not zero. No double or midpoint between two doubles has as many as 800.
+const JSON_NUMBER: u64 = 256
+
+const JSON_DIGITS: u64 = 800
+
+// Text this short is interned.
+const JSON_SHORT: u64 = 48
+
+pkg type JpPhase: key + send =
+    JpValue
+    | JpFirst
+    | JpKey
+    | JpColon
+    | JpText(bool)
+    | JpPublish(bool)
+    | JpNameKey
+    | JpNumber
+    | JpDigits
+    | JpAfter
+
+pkg type JpPart: key + send = JpWhole | JpFraction | JpSign | JpPower
+
+pkg type JpFrame: send {
+    target: u32,
+    is_object: bool,
+    key: u32,
+    members: heap.ObjectMembers,
+    member_bytes: u64,
+    // The last object shape completed in this container, used only by JSON.parse.
+    cached: u32
+}
+
+pkg type JpNumeral: send {
+    start: u64,
+    part: JpPart,
+    digits: u64,
+    integer: bool,
+    read: u64,
+    point: i64,
+    power: i64,
+    power_minus: bool,
+    minus: bool,
+    rest: bool
+}
+
+pkg type JsonParse: send {
+    at: u64,
+    phase: JpPhase,
+    frames: List[JpFrame],
+    text: StringFinishWork,
+    text_bytes: u64,
+    halves: bool,
+    // How many equal strings a long key was compared with, and how far with the next.
+    others: u64,
+    same: u64,
+    numeral: JpNumeral,
+    result: u64,
+    preserve_bigint: bool,
+    reserved: u64
+}
+
+type JpToken =
+    JpPending
+    | JpPublishing
+    | JpScalar(u64)
+    | JpBig(bigint_js.BigInt)
+    | JpOpen(bool)
+    | JpShut
+    | JpTextEnd(bool)
+    // A short string without escapes: the interned one equal to it, or its text.
+    | JpKnown(bool, u32)
+    | JpNew(bool, Bytes)
+    | JpDone
+
+fn jp_numeral(start: u64) -> JpNumeral {
+    JpNumeral(
+        start: start,
+        part: JpWhole,
+        digits: 0,
+        integer: true,
+        read: start,
+        point: 0,
+        power: 0,
+        power_minus: false,
+        minus: false,
+        rest: false,
+    )
+}
+
+fn json_parse_start(preserve_bigint: bool) -> JsonParse {
+    JsonParse(
+        at: 0,
+        phase: JpValue,
+        frames: list.new(),
+        text: string_finish_start(list.new()),
+        text_bytes: 0,
+        halves: false,
+        others: 0,
+        same: 0,
+        numeral: jp_numeral(0),
+        result: val.UNDEFINED,
+        preserve_bigint: preserve_bigint,
+        reserved: 0,
+    )
+}
+
+fn json_parse_reservation(p: JsonParse) -> u64 {
+    p.reserved + p.text_bytes
+}
+
+fn jp_digit(b: u8) -> bool {
+    b >= b'0' && b <= b'9'
+}
+
+fn jp_in_object(p: JsonParse) -> bool {
+    p.frames[list.len(p.frames) - 1].is_object
+}
+
+fn jp_hex(raw: Bytes, at: u64) -> Option[u32] {
+    let mut unit: u32 = 0
+    for k in 0u64 .. 4u64 {
+        unit = (unit << 4) | int.widen(int.ascii_digit(raw[at + k], 16)?)
+    }
+    Some(unit)
+}
+
+/// Reads the escape after the backslash at `p.at - 1`.
+fn jp_escape(mut p: JsonParse, raw: Bytes) -> Result[(), String] {
+    let size = list.len(raw)
+    if p.at >= size {
+        return Error(string.from("JSON: unexpected end of escape"))
+    }
+    let e = raw[p.at]
+    p.at += 1
+    if e != b'u' {
+        let b = match e {
+            b'"' | b'\\' | b'/' => e,
+            b'b' => 8u8,
+            b'f' => 12u8,
+            b'n' => b'\n',
+            b'r' => b'\r',
+            b't' => b'\t',
+            _ => return Error(string.from("JSON: invalid escape character")),
+        }
+        list.push(mut p.text.raw, b)
+        return Ok(())
+    }
+    if p.at + 4 > size {
+        return Error(string.from("JSON: invalid \\u escape"))
+    }
+    let Some(unit) = jp_hex(raw, p.at) else {
+        return Error(string.from("JSON: invalid hex digit"))
+    }
+    p.at += 4
+    if unit >= 0xd800 && unit <= 0xdfff {
+        if unit <= 0xdbff && p.at + 6 <= size && raw[p.at] == b'\\' && raw[p.at + 1] == b'u' {
+            if let Some(low) = jp_hex(raw, p.at + 2) {
+                if low >= 0xdc00 && low <= 0xdfff {
+                    p.at += 6
+                    let point = 0x10000 + ((unit - 0xd800) << 10) + (low - 0xdc00)
+                    str_js.push_codepoint_wtf8(mut p.text.raw, point)
+                    return Ok(())
+                }
+            }
+        }
+        p.halves = true
+    }
+    str_js.push_codepoint_wtf8(mut p.text.raw, unit)
+    Ok(())
+}
+
+/// Reads part of a string; true at its closing quote.
+fn jp_text(mut p: JsonParse, raw: Bytes) -> Result[bool, String] {
+    let size = list.len(raw)
+    let stop = order.min(p.at + TEXT_STEP, size)
+    while p.at < stop {
+        let first = p.at
+        let mut end = first
+        while end < stop && raw[end] >= 0x20u8 && raw[end] != b'"' && raw[end] != b'\\' {
+            end += 1
+        }
+        if end > first {
+            list.append(mut p.text.raw, list.slice(raw, first, end))
+        }
+        p.at = end
+        if end == stop {
+            break
+        }
+        p.at += 1
+        if raw[end] == b'"' {
+            return Ok(true)
+        }
+        if raw[end] != b'\\' {
+            return Error(string.from("JSON: unescaped control character"))
+        }
+        jp_escape(mut p, raw)?
+    }
+    if p.at >= size {
+        return Error(string.from("JSON: unterminated string"))
+    }
+    Ok(false)
+}
+
+/// The whole of a short string without escapes at `p.at`, which nothing has been read of.
+fn jp_short(mut p: JsonParse, strs: str_js.StrArena, raw: Bytes, is_key: bool) -> Option[JpToken] {
+    let first = p.at
+    let stop = order.min(first + JSON_SHORT + 1, list.len(raw))
+    let mut end = first
+    while end < stop && raw[end] >= 0x20u8 && raw[end] != b'"' && raw[end] != b'\\' {
+        end += 1
+    }
+    if end == stop || raw[end] != b'"' {
+        return None
+    }
+    p.at = end + 1
+    let text = list.slice(raw, first, end)
+    match str_js.existing(strs, text) {
+        Some(id) => Some(JpKnown(is_key, id)),
+        None => Some(JpNew(is_key, clone(text))),
+    }
+}
+
+fn jp_bad_number[T]() -> Result[T, String] {
+    Error(string.from("JSON: invalid number"))
+}
+
+/// Reads part of a number; true at its end.
+fn jp_number(mut p: JsonParse, raw: Bytes) -> Result[bool, String] {
+    let size = list.len(raw)
+    let stop = order.min(p.at + TEXT_STEP, size)
+    while p.at < stop {
+        let b = raw[p.at]
+        if jp_digit(b) {
+            if p.numeral.part == JpWhole && p.numeral.digits == 1 && raw[p.at - 1] == b'0' {
+                return jp_bad_number()
+            }
+            if p.numeral.part == JpSign {
+                p.numeral.part = JpPower
+            }
+            p.numeral.digits += 1
+        } else if (b == b'+' || b == b'-') && p.numeral.part == JpSign {
+            p.numeral.part = JpPower
+        } else {
+            let next = if b == b'.' && p.numeral.part == JpWhole {
+                JpFraction
+            } else if (b == b'e' || b == b'E')
+                && (p.numeral.part == JpWhole || p.numeral.part == JpFraction) {
+                JpSign
+            } else if p.numeral.digits == 0 {
+                return jp_bad_number()
+            } else {
+                return Ok(true)
+            }
+            if p.numeral.digits == 0 {
+                return jp_bad_number()
+            }
+            p.numeral.part = next
+            p.numeral.digits = 0
+            p.numeral.integer = false
+        }
+        p.at += 1
+    }
+    if p.at < size {
+        return Ok(false)
+    }
+    if p.numeral.digits == 0 {
+        return jp_bad_number()
+    }
+    Ok(true)
+}
+
+/// The value of a number whose grammar is already checked. One past the largest double is an
+/// infinity to a guest and an error in a host reply.
+fn jp_parse64(p: JsonParse, text: String) -> Result[JpToken, String] {
+    match std.float.parse64(text) {
+        Ok(value) => Ok(JpScalar(val.box_num(value))),
+        Error(
+            OutOfRange,
+        ) if !p.preserve_bigint => Ok(JpScalar(val.box_f64(
+            if string.as_bytes(text)[0] == b'-' {
+                std.float.NEG_INFINITY
+            } else {
+                std.float.INFINITY
+            },
+        ))),
+        Error(Empty | Invalid(..) | OutOfRange) => jp_bad_number(),
+    }
+}
+
+fn jp_number_end(mut p: JsonParse, raw: Bytes) -> Result[JpToken, String] {
+    let start = p.numeral.start
+    if p.numeral.integer && p.numeral.digits <= 9 {
+        let minus = raw[start] == b'-'
+        let mut whole: i32 = 0
+        for at in p.at - p.numeral.digits .. p.at {
+            whole = whole * 10 + int.widen(raw[at] - b'0')
+        }
+        return Ok(JpScalar(
+            if !minus {
+                val.box_i32(whole)
+            } else if whole != 0 {
+                val.box_i32(-whole)
+            } else {
+                val.box_num(-0.0)
+            },
+        ))
+    }
+    let big = p.preserve_bigint && p.numeral.integer
+    if p.at - start > JSON_NUMBER && !big {
+        p.numeral = jp_numeral(start)
+        p.phase = JpDigits
+        return Ok(JpPending)
+    }
+    let text = result.unwrap(string.from_utf8(clone(list.slice(raw, start, p.at))))
+    if big {
+        if let Ok(take whole) = bigint_js.parse_short(clone(text)) {
+            let exact = match bigint_js.to_i64(whole) {
+                Some(small) => small <= 9007199254740991i64 && small >= -9007199254740991i64,
+                None => false,
+            }
+            if !exact {
+                return Ok(JpBig(take whole))
+            }
+        }
+    }
+    jp_parse64(p, text)
+}
+
+/// Collects the digits of a long number that decide its value.
+fn jp_digits(mut p: JsonParse, raw: Bytes) -> Result[JpToken, String] {
+    let stop = order.min(p.numeral.read + TEXT_STEP, p.at)
+    while p.numeral.read < stop {
+        let b = raw[p.numeral.read]
+        p.numeral.read += 1
+        if b == b'.' {
+            p.numeral.part = JpFraction
+        } else if b == b'e' || b == b'E' {
+            p.numeral.part = JpPower
+        } else if b == b'-' {
+            if p.numeral.part == JpPower {
+                p.numeral.power_minus = true
+            } else {
+                p.numeral.minus = true
+            }
+        } else if b == b'+' {
+            continue
+        } else if p.numeral.part == JpPower {
+            let digit: i64 = int.widen(b - b'0')
+            p.numeral.power = order.min(p.numeral.power * 10 + digit, 1000000000000000i64)
+        } else {
+            let kept = list.len(p.text.raw)
+            if kept == 0 && b == b'0' {
+                if p.numeral.part == JpFraction {
+                    p.numeral.point -= 1
+                }
+                continue
+            }
+            if p.numeral.part == JpWhole {
+                p.numeral.point += 1
+            }
+            if kept < JSON_DIGITS {
+                list.push(mut p.text.raw, b)
+            } else if b != b'0' {
+                p.numeral.rest = true
+            }
+        }
+    }
+    if p.numeral.read < p.at {
+        return Ok(JpPending)
+    }
+    if p.numeral.rest {
+        list.push(mut p.text.raw, b'1')
+    }
+    let kept = list.len(p.text.raw)
+    if kept == 0 {
+        list.push(mut p.text.raw, b'0')
+    }
+    let shift = if p.numeral.power_minus {
+        -p.numeral.power
+    } else {
+        p.numeral.power
+    }
+    let scale = order.max(-5000i64, order.min(p.numeral.point + shift - int.narrow(kept), 5000i64))
+    let sign = if p.numeral.minus {
+        "-"
+    } else {
+        ""
+    }
+    let text = {
+        let digits = option.unwrap(string.view_utf8(p.text.raw))
+        "\(sign)\(digits)e\(scale)"
+    }
+    list.truncate(mut p.text.raw, 0)
+    jp_parse64(p, text)
+}
+
+/// Starts the value at `p.at`; None when the rest of it is still to be read.
+fn jp_value(mut p: JsonParse, raw: Bytes) -> Result[Option[JpToken], String] {
+    if list.len(p.frames) >= JSON_DEPTH {
+        return Error(string.from("JSON: maximum nesting depth exceeded"))
+    }
+    let at = p.at
+    let size = list.len(raw)
+    if at == size {
+        return Error(string.from("JSON: unexpected end of input"))
+    }
+    let b = raw[at]
+    if b == b'"' {
+        p.at += 1
+        p.phase = JpText(false)
+        return Ok(None)
+    }
+    if b == b'{' || b == b'[' {
+        p.at += 1
+        return Ok(Some(JpOpen(b == b'{')))
+    }
+    if b == b'-' || jp_digit(b) {
+        p.numeral = jp_numeral(at)
+        p.phase = JpNumber
+        if b == b'-' {
+            p.at += 1
+        }
+        return Ok(None)
+    }
+    let (word, value) = if b == b't' {
+        (b"true", val.TRUE)
+    } else if b == b'f' {
+        (b"false", val.FALSE)
+    } else {
+        (b"null", val.NULL)
+    }
+    if !list.starts_with_at(raw, at, word) {
+        return Error(string.from("JSON: unexpected character"))
+    }
+    p.at += list.len(word)
+    Ok(Some(JpScalar(value)))
+}
+
+fn json_read(mut p: JsonParse, strs: str_js.StrArena, raw: Bytes) -> Result[JpToken, String] {
+    let size = list.len(raw)
+    let stop = order.min(p.at + TEXT_STEP, size)
+    loop {
+        match p.phase {
+            JpText(is_key) => {
+                if list.len(p.text.raw) == 0 {
+                    if let Some(take token) = jp_short(mut p, strs, raw, is_key) {
+                        return Ok(take token)
+                    }
+                }
+                return Ok(
+                    if jp_text(mut p, raw)? {
+                        JpTextEnd(is_key)
+                    } else {
+                        JpPending
+                    },
+                )
+            },
+            JpNumber => {
+                if jp_number(mut p, raw)? {
+                    return jp_number_end(mut p, raw)
+                }
+                return Ok(JpPending)
+            },
+            JpDigits => return jp_digits(mut p, raw),
+            JpPublish(_) | JpNameKey => return Ok(JpPublishing),
+            vm.JpValue | vm.JpFirst | vm.JpKey | vm.JpColon | vm.JpAfter => (),
+        }
+        while p.at < stop
+            && (
+                raw[p.at] == b' ' || raw[p.at] == b'\n' || raw[p.at] == b'\r' || raw[p.at] == b'\t'
+            ) {
+            p.at += 1
+        }
+        if p.at >= stop && stop < size {
+            return Ok(JpPending)
+        }
+        // A zero byte is not JSON, so it can stand for the end.
+        let b = if p.at < size {
+            raw[p.at]
+        } else {
+            0
+        }
+        match p.phase {
+            JpKey => {
+                if b != b'"' {
+                    return Error(string.from("JSON: expected string"))
+                }
+                p.phase = JpText(true)
+            },
+            JpColon => {
+                if b != b':' {
+                    return Error(string.from("JSON: expected ':'"))
+                }
+                p.phase = JpValue
+            },
+            JpFirst | JpAfter => {
+                if list.len(p.frames) == 0 {
+                    if p.at < size {
+                        return Error(string.from("JSON: unexpected trailing data"))
+                    }
+                    return Ok(JpDone)
+                }
+                let is_object = jp_in_object(p)
+                let close = if is_object {
+                    b'}'
+                } else {
+                    b']'
+                }
+                if b == close {
+                    p.at += 1
+                    return Ok(JpShut)
+                }
+                let first = p.phase == JpFirst
+                if !first && b != b',' {
+                    return Error(string.from(
+                        if is_object {
+                            "JSON: expected ',' or '}'"
+                        } else {
+                            "JSON: expected ',' or ']'"
+                        },
+                    ))
+                }
+                p.phase = if is_object {
+                    JpKey
+                } else {
+                    JpValue
+                }
+                if first {
+                    continue
+                }
+            },
+            vm.JpValue
+                | vm.JpText(..)
+                | vm.JpPublish(..)
+                | vm.JpNameKey
+                | vm.JpNumber
+                | vm.JpDigits => {
+                if let Some(take token) = jp_value(mut p, raw)? {
+                    return Ok(take token)
+                }
+                continue
+            },
+        }
+        p.at += 1
+    }
+}
+
+/// Charges what the text buffer has grown by, or returns what it no longer holds.
+fn jp_charge_text(mut vm: Vm, mut p: JsonParse) -> Result[(), String] {
+    let now = list.len(p.text.raw)
+    if now > p.text_bytes {
+        heap.charge(mut vm.h, now - p.text_bytes)?
+    } else {
+        vm.h.heap_bytes -= p.text_bytes - now
+    }
+    p.text_bytes = now
+    Ok(())
+}
+
+/// The interned string of the text buffer, which is left empty.
+fn jp_intern(mut vm: Vm, mut p: JsonParse) -> Result[u32, String] {
+    if p.halves {
+        p.halves = false
+        p.text.raw = str_js.join_halves(p.text.raw)
+    }
+    let found = str_js.reuse(mut vm.h.strs, p.text.raw)
+    let id = match found {
+        Some(id) => {
+            list.truncate(mut p.text.raw, 0)
+            id
+        },
+        None => heap.intern_bytes(mut vm.h, replace(mut p.text.raw, list.new()))?,
+    }
+    jp_charge_text(mut vm, mut p)?
+    Ok(id)
+}
+
+/// One step of replacing a long key by the interned string equal to it, if there is one.
+fn jp_name_key(mut vm: Vm, mut p: JsonParse) -> Result[(), String] {
+    let top = list.len(p.frames) - 1
+    let key = p.frames[top].key
+    let Some(
+        other,
+    ) = str_js.long_with_hash(vm.h.strs, str_js.hash_of(vm.h.strs, key), p.others) else {
+        heap.charge(mut vm.h, str_js.ENTRY_BYTES)?
+        str_js.promote(mut vm.h.strs, key)
+        p.phase = JpColon
+        return Ok(())
+    }
+    let size = str_js.byte_len(vm.h.strs, key)
+    let end = order.min(p.same + TEXT_STEP, size)
+    if size != str_js.byte_len(vm.h.strs, other)
+        || !str_js.same_slice(vm.h.strs, key, other, p.same, end) {
+        p.others += 1
+        p.same = 0
+        return Ok(())
+    }
+    p.same = end
+    if end == size {
+        str_js.keep(mut vm.h.strs, other)
+        p.frames[top].key = other
+        p.phase = JpColon
+    }
+    Ok(())
+}
+
+fn jp_place(mut vm: Vm, mut p: JsonParse, value: u64) -> Result[(), String] {
+    p.phase = JpAfter
+    let depth = list.len(p.frames)
+    if depth == 0 {
+        p.result = value
+        return Ok(())
+    }
+    let top = depth - 1
+    if p.frames[top].is_object {
+        let key = heap.key_from_str(p.frames[top].key)
+        let cost = heap.object_member(mut vm.h, mut p.frames[top].members, key, value)?
+        p.frames[top].member_bytes += cost
+        p.reserved += cost
+        return Ok(())
+    }
+    heap.charge(mut vm.h, bytes[u64])?
+    heap.gc_shade(mut vm.h, value)
+    list.push(mut vm.h.arrs[int.widen(p.frames[top].target)].elems, value)
+    Ok(())
+}
+
+fn jp_open(mut vm: Vm, mut p: JsonParse, is_object: bool) -> Result[(), String] {
+    let depth = list.len(p.frames)
+    let cached = if depth != 0 && is_object && !p.frames[depth - 1].is_object {
+        p.frames[depth - 1].cached
+    } else {
+        heap.NO_HANDLE
+    }
+    heap.charge(mut vm.h, bytes[JpFrame])?
+    p.reserved += bytes[JpFrame]
+    let target = if is_object {
+        heap.alloc_obj(mut vm.h, vm.h.proto_object)?
+    } else {
+        heap.alloc_arr(mut vm.h, list.new())?
+    }
+    list.push(
+        mut p.frames,
+        JpFrame(
+            target: target,
+            is_object: is_object,
+            key: 0,
+            members: heap.object_members(),
+            member_bytes: 0,
+            cached: cached,
+        ),
+    )
+    p.phase = JpFirst
+    Ok(())
+}
+
+fn jp_shut(mut vm: Vm, mut p: JsonParse) -> Result[(), String] {
+    let JpFrame(
+        target: target,
+        is_object: is_object,
+        members: take members,
+        member_bytes: member_bytes,
+        cached: cached,
+        ..,
+    ) = option.unwrap(list.pop(mut p.frames))
+    p.reserved -= bytes[JpFrame] + member_bytes
+    vm.h.heap_bytes -= bytes[JpFrame]
+    let parent_depth = list.len(p.frames)
+    let kind = if is_object {
+        let shape = heap.object_members_finish_cached(mut vm.h, target, take members, cached)
+        if parent_depth != 0 && !p.frames[parent_depth - 1].is_object {
+            p.frames[parent_depth - 1].cached = shape
+        }
+        val.KIND_OBJ
+    } else {
+        val.KIND_ARR
+    }
+    jp_place(mut vm, mut p, val.box_obj(kind, target))
+}
+
+/// Puts the interned string `id` where the key or value just read goes.
+fn jp_place_text(mut vm: Vm, mut p: JsonParse, is_key: bool, id: u32) -> Result[(), String] {
+    if !is_key {
+        return jp_place(mut vm, mut p, val.box_str(id))
+    }
+    let top = list.len(p.frames) - 1
+    p.frames[top].key = id
+    p.phase = JpColon
+    Ok(())
+}
+
+/// Applies what `json_read` found; true when the whole text has been read. No collection starts
+/// while a native continuation is ready, so an unfinished value needs no roots.
+fn json_apply(mut vm: Vm, mut p: JsonParse, take token: JpToken) -> Result[bool, String] {
+    match take token {
+        JpPending => jp_charge_text(mut vm, mut p)?,
+        JpScalar(value) => {
+            jp_charge_text(mut vm, mut p)?
+            jp_place(mut vm, mut p, value)?
+        },
+        JpBig(take whole) => {
+            vm.h.owed += bigint_js.parse_steps(list.len(whole.limbs) * 19)
+            let id = heap.alloc_bigint(mut vm.h, take whole)?
+            jp_place(mut vm, mut p, val.box_obj(val.KIND_BIGINT, id))?
+        },
+        JpOpen(is_object) => jp_open(mut vm, mut p, is_object)?,
+        JpShut => jp_shut(mut vm, mut p)?,
+        JpTextEnd(is_key) => {
+            jp_charge_text(mut vm, mut p)?
+            if list.len(p.text.raw) > str_js.SHORT_TEXT {
+                p.phase = JpPublish(is_key)
+            } else if is_key || list.len(p.text.raw) <= JSON_SHORT {
+                let id = jp_intern(mut vm, mut p)?
+                jp_place_text(mut vm, mut p, is_key, id)?
+            } else {
+                p.phase = JpPublish(false)
+            }
+        },
+        JpKnown(is_key, id) => {
+            str_js.keep(mut vm.h.strs, id)
+            jp_place_text(mut vm, mut p, is_key, id)?
+        },
+        JpNew(is_key, take raw) => {
+            heap.charge(mut vm.h, str_js.entry_bytes(list.len(raw), true))?
+            let id = str_js.intern_new(mut vm.h.strs, take raw)
+            jp_place_text(mut vm, mut p, is_key, id)?
+        },
+        JpPublishing if p.phase == JpNameKey => jp_name_key(mut vm, mut p)?,
+        JpPublishing => match string_finish_step(mut vm, mut p.text) {
+            Ok(Complete(value)) => {
+                p.text = string_finish_start(list.new())
+                p.text_bytes = 0
+                p.halves = false
+                if p.phase == JpPublish(true) {
+                    let top = list.len(p.frames) - 1
+                    p.frames[top].key = val.unbox_str(value)
+                    p.others = 0
+                    p.same = 0
+                    p.phase = JpNameKey
+                } else {
+                    jp_place(mut vm, mut p, value)?
+                }
+            },
+            Ok(
+                vm.Continue
+                    | vm.Invoke(..)
+                    | vm.Construct(..)
+                    | vm.Resume(..)
+                    | vm.Answered
+                    | vm.PublishString(..)
+                    | vm.SearchArray(..)
+                    | vm.SortCopy(..)
+                    | vm.JoinLike(..)
+                    | vm.FlatLike(..),
+            ) => {
+                p.text_bytes = list.len(p.text.raw)
+            },
+            Error(_) => return Error(string.from("JSON: string exceeds the memory limit")),
+        },
+        JpDone => return Ok(true),
+    }
+    Ok(false)
+}
+
+/// Parses the string `sid` for the rest of this slice; true when `p.result` is its value.
+fn json_parse_run(mut vm: Vm, sid: u32, mut p: JsonParse) -> Result[bool, u64] {
+    let room = steps_left(vm)
+    let mut done: u64 = 0
+    loop {
+        let read = json_read(mut p, vm.h.strs, str_js.raw_bytes(vm.h.strs, sid))
+        let applied = match take read {
+            Ok(take token) => json_apply(mut vm, mut p, take token),
+            Error(take e) => Error(take e),
+        }
+        match take applied {
+            Ok(false) if done < room => {
+                done += 1
+            },
+            Ok(ended) => {
+                take_work(mut vm, done)?
+                return Ok(ended)
+            },
+            Error(take e) => {
+                take_work(mut vm, done)?
+                return Err_syntax(mut vm, take e)
+            },
+        }
+    }
+}
+
+/// Parses a host reply, whose size is already debited. Integers that a double cannot hold become
+/// BigInts.
+pkg fn json_parse_bytes(mut vm: Vm, raw: Bytes) -> Result[u64, String] {
+    let mut p = json_parse_start(true)
+    loop {
+        let read = json_read(mut p, vm.h.strs, raw)
+        let applied = match take read {
+            Ok(take token) => json_apply(mut vm, mut p, take token),
+            Error(take e) => Error(take e),
+        }
+        match take applied {
+            Ok(true) => return Ok(p.result),
+            Ok(false) => (),
+            Error(take e) => {
+                vm.h.heap_bytes -= json_parse_reservation(p)
+                return Error(take e)
+            },
+        }
+    }
+}

@@ -1,0 +1,355 @@
+// Clone a graph in depth-first order. A shell is registered before its first
+// child is read, so shared references and back edges use the same destination.
+pkg type CloneStage: send = Visit(u64) | Walk | ReadGetter
+
+pkg type CloneEdge: send = NoEdge | Element | Property(u32) | MapKey(u64) | MapValue(u64)
+
+pkg type CloneFrame: send {
+    source: u64,
+    target: u64,
+    shape: u32,
+    index: u64,
+    edge: CloneEdge,
+    members: heap.ObjectMembers,
+    member_bytes: u64
+}
+
+pkg type CloneWork: send {
+    stage: CloneStage,
+    seen: Map[u64, u64],
+    // Every source and its clone, in the order seen, for the collector to read by position.
+    pairs: List[u64],
+    stack: List[CloneFrame],
+    // The byte array being copied, already part of `reserved`.
+    block: Bytes,
+    copying: bool,
+    reserved: u64
+}
+
+fn start_clone_work(args: List[u64]) -> CloneWork {
+    CloneWork(
+        stage: Visit(arg_or(args, 0)),
+        seen: map.new(),
+        pairs: list.new(),
+        stack: list.new(),
+        block: list.new(),
+        copying: false,
+        reserved: 0,
+    )
+}
+
+// A clone under construction is reachable from its pair entry. Each frame also holds its
+// source's shape, the key or map value it is reading, and the keys and values of the object it
+// is building.
+fn clone_roots(work: CloneWork, mut roots: heap.RootWindow) {
+    if let Visit(value) = work.stage {
+        heap.root(mut roots, value)
+    } else {
+        heap.root(mut roots, val.UNDEFINED)
+    }
+    heap.root_list(mut roots, work.pairs)
+    let (from, end) = heap.root_span(mut roots, list.len(work.stack), 2)
+    let mut at = from
+    while at < end {
+        match work.stack[at].edge {
+            MapKey(value) => heap.root(mut roots, value),
+            MapValue(key) => heap.root(mut roots, key),
+            Property(key) => heap.root(mut roots, heap.key_value(key)),
+            vm.NoEdge | vm.Element => heap.root(mut roots, val.UNDEFINED),
+        }
+        heap.root(mut roots, heap.shape_value(int.widen(work.stack[at].shape)))
+        at += 1
+    }
+    heap.root_rest(mut roots, list.len(work.stack) - end, 2)
+    for frame in work.stack {
+        heap.root_members(mut roots, frame.members)
+    }
+}
+
+fn reserve_clone(mut vm: Vm, mut work: CloneWork, amount: u64) -> Result[(), u64] {
+    if let Error(_) = heap.charge(mut vm.h, amount) {
+        return Error(val.UNDEFINED)
+    }
+    work.reserved += amount
+    Ok(())
+}
+
+fn remember_clone(mut vm: Vm, mut work: CloneWork, source: u64, target: u64) -> Result[(), u64] {
+    let count = map.len(work.seen)
+    let previous = option.unwrap(charge.map(bytes[u64], bytes[u64], count))
+    let next = option.unwrap(charge.map(bytes[u64], bytes[u64], count + 1))
+    reserve_clone(mut vm, mut work, next - previous + 2 * bytes[u64])?
+    map.insert(mut work.seen, source, target)
+    list.push(mut work.pairs, source)
+    list.push(mut work.pairs, target)
+    Ok(())
+}
+
+fn clone_accept(mut vm: Vm, mut work: CloneWork, value: u64) -> Result[CallbackNext, u64] {
+    let depth = list.len(work.stack)
+    if depth == 0 {
+        return Ok(Complete(value))
+    }
+    let top = depth - 1
+    let target = work.stack[top].target
+    let id: u64 = int.widen(val.unbox_handle(target))
+    // A Set or Map store admits its work before the walk state changes, so a deferred store runs
+    // again from here.
+    let mut plan: Option[CollPut] = match work.stack[top].edge {
+        Element => if val.is_kind(target, val.KIND_SET) {
+            Some(coll_plan_put(mut vm, false, id, value)?)
+        } else {
+            None
+        },
+        MapValue(key) => Some(coll_plan_put(mut vm, true, id, key)?),
+        vm.NoEdge | vm.Property(..) | vm.MapKey(..) => None,
+    }
+    work.stage = Walk
+    match replace(mut work.stack[top].edge, NoEdge) {
+        Element => {
+            if val.is_kind(target, val.KIND_ARR) {
+                if let Error(_) = heap.charge(mut vm.h, bytes[u64]) {
+                    return Error(val.UNDEFINED)
+                }
+                heap.gc_shade(mut vm.h, value)
+                list.push(mut vm.h.arrs[id].elems, value)
+            } else {
+                coll_commit_put(
+                    mut vm,
+                    false,
+                    id,
+                    option.unwrap(replace(mut plan, None)),
+                    value,
+                    val.TRUE,
+                )?
+            }
+        },
+        Property(key) => {
+            match heap.object_member(mut vm.h, mut work.stack[top].members, key, value) {
+                Ok(cost) => {
+                    work.stack[top].member_bytes += cost
+                    work.reserved += cost
+                },
+                Error(_) => return Error(val.UNDEFINED),
+            }
+        },
+        MapKey(original_value) => {
+            work.stack[top].edge = MapValue(value)
+            work.stage = Visit(original_value)
+        },
+        MapValue(key) => {
+            coll_commit_put(mut vm, true, id, option.unwrap(replace(mut plan, None)), key, value)?
+        },
+        NoEdge => fail("structured clone has no destination edge"),
+    }
+    Ok(Continue)
+}
+
+fn cloned_handle(seen: Map[u64, u64], source: u64) -> Option[u64] {
+    match map.get(seen, source) {
+        Some(handle) => Some(handle),
+        None => None,
+    }
+}
+
+fn clone_open(mut vm: Vm, mut work: CloneWork, source: u64) -> Result[CallbackNext, u64] {
+    if !val.is_obj(source) || val.is_kind(source, val.KIND_BIGINT) {
+        return clone_accept(mut vm, mut work, source)
+    }
+    let found = cloned_handle(work.seen, source)
+    if let Some(target) = found {
+        return clone_accept(mut vm, mut work, target)
+    }
+    if list.len(work.stack) >= int.widen(vm.cell_limits.depth) {
+        vm.stop = Some(js.limit_error(Depth))
+        return Error(val.UNDEFINED)
+    }
+    let id: u64 = int.widen(val.unbox_handle(source))
+    let kind = val.obj_kind(source)
+    if kind == val.KIND_BYTES {
+        let size = list.len(vm.h.bytes_list[id].data)
+        if !work.copying {
+            reserve_clone(mut vm, mut work, size)?
+            work.copying = true
+        }
+        if !bytes_run(mut vm, Some(source), size, mut work.block)? {
+            return Ok(Continue)
+        }
+        work.copying = false
+        work.reserved -= size
+        vm.h.heap_bytes -= size
+        let fresh = match heap.alloc_bytes(mut vm.h, replace(mut work.block, list.new())) {
+            Ok(value) => value,
+            Error(_) => return Error(val.UNDEFINED),
+        }
+        let target = val.box_obj(kind, fresh)
+        remember_clone(mut vm, mut work, source, target)?
+        return clone_accept(mut vm, mut work, target)
+    }
+    let mut shape = 0u32
+    let fresh = if kind == val.KIND_ARR {
+        heap.alloc_arr(mut vm.h, list.new())
+    } else if kind == val.KIND_OBJ
+        && vm.h.objs[id].sub_kind != heap.SUB_URL
+        && vm.h.objs[id].sub_kind != heap.SUB_URL_PARAMS {
+        shape = heap.snapshot_shape(mut vm.h, int.narrow(id))
+        let proto = if vm.h.objs[id].sub_kind == heap.SUB_DATE {
+            vm.h.proto_date
+        } else {
+            vm.h.proto_object
+        }
+        heap.alloc_obj(mut vm.h, proto)
+    } else if kind == val.KIND_MAP {
+        heap.alloc_map(mut vm.h)
+    } else if kind == val.KIND_SET {
+        heap.alloc_set(mut vm.h)
+    } else {
+        return Err_type(mut vm, string.from("DataCloneError: value could not be cloned"))
+    }
+    let target_id = match fresh {
+        Ok(value) => value,
+        Error(_) => return Error(val.UNDEFINED),
+    }
+    let target = val.box_obj(kind, target_id)
+    if kind == val.KIND_OBJ {
+        let sub_kind = vm.h.objs[id].sub_kind
+        let aux_i64 = vm.h.objs[id].aux_i64
+        vm.h.objs[int.widen(target_id)].sub_kind = sub_kind
+        vm.h.objs[int.widen(target_id)].aux_i64 = aux_i64
+    }
+    remember_clone(mut vm, mut work, source, target)?
+    reserve_clone(mut vm, mut work, bytes[CloneFrame])?
+    list.push(
+        mut work.stack,
+        CloneFrame(
+            source: source,
+            target: target,
+            shape: shape,
+            index: 0,
+            edge: NoEdge,
+            members: heap.object_members(),
+            member_bytes: 0,
+        ),
+    )
+    work.stage = Walk
+    Ok(Continue)
+}
+
+fn clone_close(mut vm: Vm, mut work: CloneWork) -> Result[CallbackNext, u64] {
+    let frame = option.unwrap(list.pop(mut work.stack))
+    let CloneFrame(
+        target: target,
+        members: take members,
+        member_bytes: member_bytes,
+        ..,
+    ) = take frame
+    if val.is_kind(target, val.KIND_OBJ) {
+        heap.object_members_finish(mut vm.h, val.unbox_handle(target), take members)
+    }
+    work.reserved -= bytes[CloneFrame] + member_bytes
+    vm.h.heap_bytes -= bytes[CloneFrame]
+    clone_accept(mut vm, mut work, target)
+}
+
+fn clone_obj_step(mut vm: Vm, mut work: CloneWork, top: u64, id: u64) -> Result[CallbackNext, u64] {
+    let shape: u64 = int.widen(work.stack[top].shape)
+    let at = work.stack[top].index
+    if at == list.len(vm.h.shapes[shape].props) {
+        return clone_close(mut vm, mut work)
+    }
+    work.stack[top].index += 1
+    let initial = vm.h.shapes[shape].props[at]
+    if !initial.enumerable || heap.key_is_sym(initial.key) {
+        return Ok(Continue)
+    }
+    let Some(prop) = heap.shape_lookup(vm.h, vm.h.objs[id].shape, initial.key) else {
+        return Ok(Continue)
+    }
+    if !prop.enumerable {
+        return Ok(Continue)
+    }
+    work.stack[top].edge = Property(prop.key)
+    clone_property(mut work, top, vm, id, prop)
+}
+
+fn clone_property(
+    mut work: CloneWork,
+    top: u64,
+    vm: Vm,
+    owner: u64,
+    prop: heap.ShapeProp,
+) -> Result[CallbackNext, u64] {
+    let value = vm.h.objs[owner].slots[int.widen(prop.slot)]
+    if prop.kind == heap.PROP_DATA {
+        work.stage = Visit(value)
+    } else if is_callable(value) {
+        work.stage = ReadGetter
+        return Ok(Invoke(value, work.stack[top].source, list.new()))
+    } else {
+        work.stage = Visit(val.UNDEFINED)
+    }
+    Ok(Continue)
+}
+
+fn clone_step(mut vm: Vm, mut work: CloneWork, reply: Option[u64]) -> Result[CallbackNext, u64] {
+    match work.stage {
+        Visit(value) => return clone_open(mut vm, mut work, value),
+        ReadGetter => {
+            work.stage = Visit(option.unwrap(reply))
+            return Ok(Continue)
+        },
+        Walk => (),
+    }
+    let top = list.len(work.stack) - 1
+    let source = work.stack[top].source
+    let id: u64 = int.widen(val.unbox_handle(source))
+    let at = work.stack[top].index
+    if val.is_kind(source, val.KIND_OBJ) {
+        return clone_obj_step(mut vm, mut work, top, id)
+    }
+    if val.is_kind(source, val.KIND_ARR) {
+        if at >= list.len(vm.h.arrs[id].elems) {
+            return clone_close(mut vm, mut work)
+        }
+        work.stack[top].index += 1
+        work.stack[top].edge = Element
+        let value = vm.h.arrs[id].elems[at]
+        if value == val.HOLE && vm.h.arrs[id].indexed_descriptors {
+            let key = val.unbox_str(index_key(mut vm, at)?)
+            let owner: u64 = int.widen(vm.h.arrs[id].props)
+            if let Some(prop) = heap.shape_lookup(vm.h, vm.h.objs[owner].shape, key) {
+                if prop.enumerable {
+                    return clone_property(mut work, top, vm, owner, prop)
+                }
+            }
+        }
+        work.stage = Visit(value)
+        return Ok(Continue)
+    }
+    let is_map = val.is_kind(source, val.KIND_MAP)
+    let item = {
+        let entries = if is_map {
+            vm.h.maps[id].entries
+        } else {
+            vm.h.sets[id].entries
+        }
+        if at < list.len(entries) {
+            Some(entries[at])
+        } else {
+            None
+        }
+    }
+    let Some(entry) = item else {
+        return clone_close(mut vm, mut work)
+    }
+    work.stack[top].index += 1
+    if entry.present {
+        work.stack[top].edge = if is_map {
+            MapKey(entry.value)
+        } else {
+            Element
+        }
+        work.stage = Visit(entry.key)
+    }
+    Ok(Continue)
+}

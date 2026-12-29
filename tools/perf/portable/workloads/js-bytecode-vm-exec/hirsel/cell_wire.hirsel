@@ -1,0 +1,477 @@
+type WireError = UnsupportedValue | SizeLimit | MeterLimit
+
+type WireTask: send =
+    WriteValue(u64, u32)
+    | WriteString(u32, u64)
+    | WriteColon
+    | ArrayItem(u64, u64, u32)
+    | ObjectMember(u64, u64, bool, u32)
+
+type WireWriter: send {
+    out: Bytes,
+    limit: u64,
+    ancestors: List[u64],
+    tasks: List[WireTask],
+    // Exceeding the depth limit stops the cell (results, tool arguments) or only refuses the
+    // value (console formatting).
+    depth_stops: bool
+}
+
+fn json_byte_cost(b: u8) -> u64 {
+    if b == b'"' || b == b'\\' || b == 8u8 || b == 9u8 || b == 10u8 || b == 12u8 || b == 13u8 {
+        2
+    } else if b < 32u8 {
+        6
+    } else {
+        1
+    }
+}
+
+fn encoded_text_bytes(text: String) -> u64 {
+    let mut size: u64 = 0
+    for byte in string.as_bytes(text) {
+        size += json_byte_cost(byte)
+    }
+    size
+}
+
+fn json_text_prefix(text: String, capacity: u64) -> (u64, u64) {
+    let mut at: u64 = 0
+    let mut encoded: u64 = 0
+    while let Some((_, next)) = string.next_scalar(text, at) {
+        let cost = if next == at + 1 {
+            json_byte_cost(string.as_bytes(text)[at])
+        } else {
+            next - at
+        }
+        if cost > capacity - encoded {
+            break
+        }
+        encoded += cost
+        at = next
+    }
+    (at, encoded)
+}
+
+fn new_writer(
+    mut vm: Vm,
+    value: u64,
+    limit: u64,
+    depth_stops: bool,
+) -> Result[WireWriter, WireError] {
+    let mut writer = WireWriter(
+        out: list.new(),
+        limit: limit,
+        ancestors: list.new(),
+        tasks: list.new(),
+        depth_stops: depth_stops,
+    )
+    push_wire_task(mut vm, mut writer, WriteValue(value, 0))?
+    Ok(take writer)
+}
+
+fn push_wire_task(mut vm: Vm, mut writer: WireWriter, task: WireTask) -> Result[(), WireError] {
+    if let Error(_) = heap.charge(mut vm.h, bytes[WireTask]) {
+        return Error(MeterLimit)
+    }
+    list.push(mut writer.tasks, task)
+    Ok(())
+}
+
+fn emit_wire(mut vm: Vm, mut writer: WireWriter, data: Bytes) -> Result[(), WireError] {
+    let count = list.len(data)
+    if count > writer.limit - list.len(writer.out) {
+        return Error(SizeLimit)
+    }
+    if let Error(_) = heap.charge(mut vm.h, count) {
+        return Error(MeterLimit)
+    }
+    list.append(mut writer.out, data)
+    Ok(())
+}
+
+fn wire_string(mut vm: Vm, mut writer: WireWriter, id: u32) -> Result[(), WireError] {
+    let size = list.len(str_js.raw_bytes(vm.h.strs, id))
+    if size + 2 > writer.limit - list.len(writer.out) {
+        return Error(SizeLimit)
+    }
+    // Validate retained WTF-8 before appending any part of it to a JSON value.
+    if let Error(_) = std.utf8.validate(str_js.raw_bytes(vm.h.strs, id)) {
+        return Error(UnsupportedValue)
+    }
+    emit_wire(mut vm, mut writer, b"\"")?
+    wire_string_at(mut vm, mut writer, id, 0)
+}
+
+fn wire_string_at(mut vm: Vm, mut writer: WireWriter, id: u32, at: u64) -> Result[(), WireError] {
+    let raw = str_js.raw_bytes(vm.h.strs, id)
+    let count = list.len(raw)
+    let stop = character_floor(raw, order.min(at + TEXT_STEP, count))
+    let (fits, cost) = json_span(raw, at, stop, writer.limit - list.len(writer.out))
+    let end = character_floor(raw, fits)
+    if let Error(_) = heap.charge(mut vm.h, cost - (fits - end)) {
+        return Error(MeterLimit)
+    }
+    append_json_span(mut writer.out, str_js.raw_bytes(vm.h.strs, id), at, end)
+    if end < stop {
+        return Error(SizeLimit)
+    }
+    if end == count {
+        return emit_wire(mut vm, mut writer, b"\"")
+    }
+    push_wire_task(mut vm, mut writer, WriteString(id, end))
+}
+
+/// `at`, or the start of the character it is inside.
+fn character_floor(raw: Bytes, at: u64) -> u64 {
+    let mut k = at
+    while k < list.len(raw) && raw[k] & 0xc0 == 0x80 {
+        k -= 1
+    }
+    k
+}
+
+/// Whether an unpaired surrogate starts at `at`, where the byte is 0xed.
+fn surrogate_at(raw: Bytes, at: u64) -> bool {
+    at + 2 < list.len(raw) && raw[at + 1] >= 0xa0
+}
+
+/// The first byte of `raw[at .. stop]` that JSON text escapes or that may start an unpaired
+/// surrogate, else `stop`.
+fn json_plain_end(raw: Bytes, at: u64, stop: u64) -> u64 {
+    let quote: Simd[u8, 16] = simd.splat(b'"')
+    let slash: Simd[u8, 16] = simd.splat(b'\\')
+    let space: Simd[u8, 16] = simd.splat(b' ')
+    let lead: Simd[u8, 16] = simd.splat(0xedu8)
+    let mut k = at
+    while k < stop && stop - k >= 16 {
+        let v: Simd[u8, 16] = list.lanes(raw, k)
+        let mask = simd.bitmask(
+            (simd.eq(v, quote) | simd.eq(v, slash)) | (simd.lt(v, space) | simd.eq(v, lead)),
+        )
+        if mask != 0 {
+            return k + int.widen(int.trailing_zeros(mask))
+        }
+        k += 16
+    }
+    while k < stop {
+        let b = raw[k]
+        if b == b'"' || b == b'\\' || b < 32 || b == 0xed {
+            break
+        }
+        k += 1
+    }
+    k
+}
+
+/// The end and the written size of the longest part of `raw[at .. stop]` that fits `room` bytes
+/// and holds no unpaired surrogate.
+fn json_span(raw: Bytes, at: u64, stop: u64, room: u64) -> (u64, u64) {
+    let mut k = at
+    let mut cost: u64 = 0
+    loop {
+        let plain = order.min(json_plain_end(raw, k, stop) - k, room - cost)
+        k += plain
+        cost += plain
+        if k == stop || (raw[k] == 0xed && surrogate_at(raw, k)) {
+            return (k, cost)
+        }
+        let next = json_byte_cost(raw[k])
+        if next > room - cost {
+            return (k, cost)
+        }
+        k += 1
+        cost += next
+    }
+}
+
+fn append_json_span(mut output: Bytes, raw: Bytes, at: u64, end: u64) {
+    let mut k = at
+    while k < end {
+        let plain = json_plain_end(raw, k, end)
+        list.append(mut output, list.slice(raw, k, plain))
+        k = plain
+        if k < end {
+            append_json_byte(mut output, raw[k])
+            k += 1
+        }
+    }
+}
+
+fn append_json_byte(mut output: Bytes, byte: u8) {
+    match byte {
+        b'"' => list.append(mut output, b"\\\""),
+        b'\\' => list.append(mut output, b"\\\\"),
+        8u8 => list.append(mut output, b"\\b"),
+        9u8 => list.append(mut output, b"\\t"),
+        10u8 => list.append(mut output, b"\\n"),
+        12u8 => list.append(mut output, b"\\f"),
+        13u8 => list.append(mut output, b"\\r"),
+        _ => {
+            if byte < 32u8 {
+                let (hi, lo) = std.hex.encode_byte(byte, false)
+                list.append(mut output, b"\\u00")
+                list.push(mut output, hi)
+                list.push(mut output, lo)
+            } else {
+                list.push(mut output, byte)
+            }
+        },
+    }
+}
+
+fn wire_value(mut vm: Vm, mut writer: WireWriter, value: u64, depth: u32) -> Result[(), WireError] {
+    if value == val.NULL || (value == val.UNDEFINED && depth == 0) {
+        return emit_wire(mut vm, mut writer, b"null")
+    }
+    if value == val.TRUE {
+        return emit_wire(mut vm, mut writer, b"true")
+    }
+    if value == val.FALSE {
+        return emit_wire(mut vm, mut writer, b"false")
+    }
+    if val.is_str(value) {
+        return wire_string(mut vm, mut writer, val.unbox_str(value))
+    }
+    if val.is_number(value) {
+        let number = val.unbox_f64(value)
+        if !std.float.is_finite(number)
+            || value == val.NEG_ZERO_BITS
+            || (
+                float.eq(float.trunc(number), number)
+                    && float.gt(float.abs(number), 9007199254740991.0)
+            ) {
+            return Error(UnsupportedValue)
+        }
+        let rendered = num_to_string(number)
+        return emit_wire(mut vm, mut writer, string.as_bytes(rendered))
+    }
+    if !val.is_kind(value, val.KIND_ARR) && !val.is_kind(value, val.KIND_OBJ) {
+        return Error(UnsupportedValue)
+    }
+    if depth >= vm.cell_limits.depth {
+        if !writer.depth_stops {
+            return Error(UnsupportedValue)
+        }
+        vm.stop = Some(js.limit_error(Depth))
+        return Error(MeterLimit)
+    }
+    for ancestor in writer.ancestors {
+        if ancestor == value {
+            return Error(UnsupportedValue)
+        }
+    }
+    if let Error(_) = heap.charge(mut vm.h, bytes[u64]) {
+        return Error(MeterLimit)
+    }
+    list.push(mut writer.ancestors, value)
+    let oid: u64 = int.widen(val.unbox_handle(value))
+    if val.is_kind(value, val.KIND_ARR) {
+        emit_wire(mut vm, mut writer, b"[")?
+        return push_wire_task(mut vm, mut writer, ArrayItem(oid, 0, depth))
+    }
+    if vm.h.objs[oid].sub_kind != heap.SUB_PLAIN
+        || (vm.h.objs[oid].proto != vm.h.proto_object && vm.h.objs[oid].proto != heap.NO_HANDLE) {
+        return Error(UnsupportedValue)
+    }
+    emit_wire(mut vm, mut writer, b"{")?
+    push_wire_task(mut vm, mut writer, ObjectMember(oid, 0, true, depth))
+}
+
+fn wire_close(mut vm: Vm, mut writer: WireWriter, suffix: Bytes) -> Result[(), WireError] {
+    emit_wire(mut vm, mut writer, suffix)?
+    let _ = list.pop(mut writer.ancestors)
+    vm.h.heap_bytes -= bytes[u64]
+    Ok(())
+}
+
+fn wire_array_item(
+    mut vm: Vm,
+    mut writer: WireWriter,
+    oid: u64,
+    idx: u64,
+    depth: u32,
+) -> Result[(), WireError] {
+    if idx == list.len(vm.h.arrs[oid].elems) {
+        return wire_close(mut vm, mut writer, b"]")
+    }
+    if idx != 0 {
+        emit_wire(mut vm, mut writer, b",")?
+    }
+    let value = element_value(vm.h.arrs[oid].elems[idx])
+    push_wire_task(mut vm, mut writer, ArrayItem(oid, idx + 1, depth))?
+    push_wire_task(mut vm, mut writer, WriteValue(value, depth + 1))
+}
+
+fn wire_object_member(
+    mut vm: Vm,
+    mut writer: WireWriter,
+    oid: u64,
+    idx: u64,
+    first: bool,
+    depth: u32,
+) -> Result[(), WireError] {
+    let shape: u64 = int.widen(heap.ordered_shape(mut vm.h, int.narrow(oid)))
+    if idx == list.len(vm.h.shapes[shape].props) {
+        return wire_close(mut vm, mut writer, b"}")
+    }
+    let prop = vm.h.shapes[shape].props[idx]
+    if prop.kind != heap.PROP_DATA || heap.key_is_sym(prop.key) {
+        return Error(UnsupportedValue)
+    }
+    if !prop.enumerable {
+        return push_wire_task(mut vm, mut writer, ObjectMember(oid, idx + 1, first, depth))
+    }
+    if !first {
+        emit_wire(mut vm, mut writer, b",")?
+    }
+    let value = vm.h.objs[oid].slots[int.widen(prop.slot)]
+    push_wire_task(mut vm, mut writer, ObjectMember(oid, idx + 1, false, depth))?
+    push_wire_task(mut vm, mut writer, WriteValue(value, depth + 1))?
+    push_wire_task(mut vm, mut writer, WriteColon)?
+    wire_string(mut vm, mut writer, prop.key)
+}
+
+fn advance_wire(mut vm: Vm, mut writer: WireWriter, can_yield: bool) -> Result[bool, WireError] {
+    while list.len(writer.tasks) != 0 {
+        if can_yield && slice_ended(vm) {
+            return Ok(false)
+        }
+        if !debit(mut vm, 1) {
+            return Error(MeterLimit)
+        }
+        let task = option.unwrap(list.pop(mut writer.tasks))
+        vm.h.heap_bytes -= bytes[WireTask]
+        match task {
+            WriteValue(value, depth) => wire_value(mut vm, mut writer, value, depth)?,
+            WriteString(id, at) => wire_string_at(mut vm, mut writer, id, at)?,
+            ArrayItem(oid, idx, depth) => wire_array_item(mut vm, mut writer, oid, idx, depth)?,
+            ObjectMember(
+                oid,
+                idx,
+                first,
+                depth,
+            ) => wire_object_member(mut vm, mut writer, oid, idx, first, depth)?,
+            WriteColon => emit_wire(mut vm, mut writer, b":")?,
+        }
+    }
+    Ok(true)
+}
+
+fn discard_wire(mut vm: Vm, writer: WireWriter) {
+    vm
+        .h
+        .heap_bytes -= list.len(writer.out)
+        + list.len(writer.tasks) * bytes[WireTask]
+        + list.len(writer.ancestors) * bytes[u64]
+}
+
+fn encode_wire(mut vm: Vm, value: u64, limit: u64) -> Result[Bytes, WireError] {
+    let mut writer = new_writer(mut vm, value, limit, true)?
+    match advance_wire(mut vm, mut writer, false) {
+        Ok(_) => {
+            let WireWriter(out: take output, ..) = take writer
+            Ok(take output)
+        },
+        Error(e) => {
+            discard_wire(mut vm, writer)
+            Error(e)
+        },
+    }
+}
+
+/// Formats a console argument that is an array or object as the profile's bounded JSON, clipped
+/// to `limit` bytes. Returns the text and whether it is whole, or `None` when the value is not
+/// plain data. Every byte the writer charged is refunded: the log line reserves its own.
+fn console_json(mut vm: Vm, value: u64, limit: u64) -> Result[Option[(String, bool)], u64] {
+    let mut writer = match new_writer(mut vm, value, limit, false) {
+        Ok(take created) => take created,
+        Error(_) => return Error(val.UNDEFINED),
+    }
+    let outcome = advance_wire(mut vm, mut writer, false)
+    discard_wire(mut vm, writer)
+    let whole = match outcome {
+        Ok(_) => true,
+        Error(SizeLimit) => false,
+        Error(UnsupportedValue) => return Ok(None),
+        Error(MeterLimit) => return Error(val.UNDEFINED),
+    }
+    let WireWriter(out: take output, ..) = take writer
+    Ok(Some((result.unwrap(string.from_utf8(take output)), whole)))
+}
+
+fn poll_wire_result(mut vm: Vm, value: u64, limit: u64) -> Result[Option[Bytes], WireError] {
+    let mut writer = match replace(mut vm.result_writer, None) {
+        Some(take saved) => take saved,
+        None => new_writer(mut vm, value, limit, true)?,
+    }
+    match advance_wire(mut vm, mut writer, true) {
+        Ok(true) => {
+            let WireWriter(out: take output, ..) = take writer
+            Ok(Some(take output))
+        },
+        Ok(false) => {
+            vm.result_writer = Some(take writer)
+            Ok(None)
+        },
+        Error(e) => {
+            discard_wire(mut vm, writer)
+            Error(e)
+        },
+    }
+}
+
+fn valid_wire_document(text: String, depth_limit: u32) -> bool {
+    region r {
+        match std.json.parse(r, text) {
+            Ok(document) => valid_wire_node(document, 0, depth_limit),
+            Error(_) => false,
+        }
+    }
+}
+
+fn valid_wire_node(node: std.json.Json, depth: u32, depth_limit: u32) -> bool {
+    match node {
+        Num(spelling) => {
+            let literal = text.as_string(spelling)
+            let Ok(number) = std.float.parse64(literal) else {
+                return false
+            }
+            if float.to_bits64(number) == val.NEG_ZERO_BITS {
+                return false
+            }
+            if float.eq(float.trunc(number), number)
+                && float.gt(float.abs(number), 9007199254740991.0) {
+                for c in string.as_bytes(literal) {
+                    if c == b'.' || c == b'e' || c == b'E' {
+                        return false
+                    }
+                }
+            }
+            true
+        },
+        Arr(items) => {
+            if depth >= depth_limit {
+                return false
+            }
+            for item in items {
+                if !valid_wire_node(item, depth + 1, depth_limit) {
+                    return false
+                }
+            }
+            true
+        },
+        Obj(members) => {
+            if depth >= depth_limit || std.json.has_duplicates(std.json.index(members)) {
+                return false
+            }
+            for member in members {
+                if !valid_wire_node(member.value, depth + 1, depth_limit) {
+                    return false
+                }
+            }
+            true
+        },
+        std.json.Null | std.json.False | std.json.True | std.json.Str(..) => true,
+    }
+}

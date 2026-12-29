@@ -1,0 +1,509 @@
+// Trimming, padding, splitting and URI coding of long text, and filling long byte arrays, run on
+// the driver: TEXT_STEP bytes to a step, with their place kept between steps.
+pkg type TextPhase: key + send =
+    TrimLeft
+    | TrimRight
+    | TrimPiece
+    | PadMeasure
+    | PadFill
+    | PadText
+    | UriPart
+    | SplitFind
+    | SplitPiece(u64)
+    | TextDone
+
+pkg type TextWork: send {
+    bid: u32,
+    source: u64,
+    other: u64,
+    phase: TextPhase,
+    at: u64,
+    end: u64,
+    matched: u64,
+    // Padding: whole copies of the filler, then its first `units` UTF-16 units.
+    copies: u64,
+    units: u64,
+    limit: u64,
+    out: Bytes,
+    items: List[u64],
+    piece: Option[Box[PieceWork]],
+    reserved: u64
+}
+
+pkg type ByteWork: send {
+    source: Option[u64],
+    size: u64,
+    out: Bytes
+}
+
+fn is_pad(bid: u32) -> bool {
+    bid == B_STR_PAD_START || bid == B_STR_PAD_END
+}
+
+fn is_uri(bid: u32) -> bool {
+    bid == B_ENCODE_URI
+        || bid == B_ENCODE_URI_COMP
+        || bid == B_DECODE_URI
+        || bid == B_DECODE_URI_COMP
+}
+
+fn uses_text_work(vm: Vm, bid: u32, recv: u64, args: List[u64]) -> bool {
+    if is_uri(bid) {
+        return is_long_text(vm, arg_or(args, 0))
+    }
+    if !val.is_str(recv) {
+        return false
+    }
+    if bid == B_STR_TRIM || bid == B_STR_TRIM_START || bid == B_STR_TRIM_END {
+        return is_long_text(vm, recv)
+    }
+    let first = arg_or(args, 0)
+    if is_pad(bid) {
+        return is_long_text(vm, recv)
+            || is_long_text(vm, arg_or(args, 1))
+            || (val.is_number(first) && val.to_uint32(val.unbox_f64(first)) > 64)
+    }
+    bid == B_STR_SPLIT
+        && first != val.UNDEFINED
+        && !val.is_kind(first, val.KIND_REGEX)
+        && (
+            is_long_text(vm, recv)
+                || is_long_text(vm, first)
+                || !str_js.is_ascii(vm.h.strs, val.unbox_str(recv))
+        )
+}
+
+/// How many bytes `new Uint8Array(source)` fills, copies or converts, when the driver can do it in
+/// blocks.
+fn byte_block(vm: Vm, bid: u32, args: List[u64]) -> Option[u64] {
+    let source = arg_or(args, 0)
+    if bid == B_U8_CTOR && val.is_number(source) {
+        return Some(int.widen(val.to_uint32(val.unbox_f64(source))))
+    }
+    if (bid == B_U8_CTOR || bid == B_U8_FROM) && val.is_kind(source, val.KIND_BYTES) {
+        return Some(list.len(vm.h.bytes_list[int.widen(val.unbox_handle(source))].data))
+    }
+    if (bid == B_U8_CTOR || bid == B_U8_FROM) && val.is_kind(source, val.KIND_ARR) {
+        return Some(list.len(vm.h.arrs[int.widen(val.unbox_handle(source))].elems))
+    }
+    None
+}
+
+fn uses_byte_work(vm: Vm, bid: u32, args: List[u64]) -> bool {
+    match byte_block(vm, bid, args) {
+        Some(size) => size > TEXT_STEP,
+        None => false,
+    }
+}
+
+fn start_byte_work(mut vm: Vm, bid: u32, args: List[u64]) -> Result[ByteWork, u64] {
+    let size = option.unwrap(byte_block(vm, bid, args))
+    if let Error(_) = heap.charge(mut vm.h, size) {
+        return Error(val.UNDEFINED)
+    }
+    let source = args[0]
+    Ok(ByteWork(
+        source: if val.is_obj(source) {
+            Some(source)
+        } else {
+            None
+        },
+        size: size,
+        out: list.new(),
+    ))
+}
+
+/// Steps that converting `TEXT_STEP` elements takes beside the one for their bytes.
+const ELEMENT_STEPS: u64 = 15
+
+/// Adds the next bytes of a block; true when `out` holds all of it.
+fn bytes_run(mut vm: Vm, source: Option[u64], size: u64, mut out: Bytes) -> Result[bool, u64] {
+    let mut left = steps_left(vm)
+    loop {
+        let at = list.len(out)
+        let end = order.min(at + TEXT_STEP, size)
+        if let Some(from) = source {
+            if val.is_kind(from, val.KIND_ARR) {
+                for i in at .. end {
+                    let item = array_slot(vm, from, i)
+                    list.push(mut out, int.truncate(val.to_int32(to_number(mut vm, item)?)))
+                }
+                left = int.saturating_sub(left, ELEMENT_STEPS)
+            } else {
+                let id: u64 = int.widen(val.unbox_handle(from))
+                list.append(mut out, list.slice(vm.h.bytes_list[id].data, at, end))
+            }
+        } else {
+            list.fill(mut out, end - at, 0u8)
+        }
+        if end == size {
+            return Ok(true)
+        }
+        if left == 0 {
+            return Ok(false)
+        }
+        left -= 1
+        take_work(mut vm, 1)?
+    }
+}
+
+fn byte_step(mut vm: Vm, mut work: ByteWork) -> Result[CallbackNext, u64] {
+    if !bytes_run(mut vm, work.source, work.size, mut work.out)? {
+        return Ok(Continue)
+    }
+    vm.h.heap_bytes -= work.size
+    work.size = 0
+    match heap.alloc_bytes(mut vm.h, replace(mut work.out, list.new())) {
+        Ok(id) => Ok(Complete(val.box_obj(val.KIND_BYTES, id))),
+        Error(take e) => Err_range(mut vm, take e),
+    }
+}
+
+fn start_text_work(mut vm: Vm, bid: u32, recv: u64, args: List[u64]) -> Result[TextWork, u64] {
+    let source = if is_uri(bid) {
+        args[0]
+    } else {
+        recv
+    }
+    let sid = val.unbox_str(source)
+    let mut work = TextWork(
+        bid: bid,
+        source: source,
+        other: val.UNDEFINED,
+        phase: UriPart,
+        at: 0,
+        end: list.len(str_js.raw_bytes(vm.h.strs, sid)),
+        matched: 0,
+        copies: 0,
+        units: 0,
+        limit: 0,
+        out: list.new(),
+        items: list.new(),
+        piece: None,
+        reserved: 0,
+    )
+    if is_uri(bid) {
+        return Ok(take work)
+    }
+    if bid == B_STR_SPLIT {
+        work.limit = split_limit(mut vm, args)?
+        work.other = to_str_val(mut vm, arg_or(args, 0))?
+        work.end = 0
+        work.phase = SplitFind
+        return Ok(take work)
+    }
+    if !is_pad(bid) {
+        work.phase = if bid == B_STR_TRIM_END {
+            TrimRight
+        } else {
+            TrimLeft
+        }
+        return Ok(take work)
+    }
+    work.phase = TextDone
+    let current = str_js.utf16_len(vm.h.strs, sid)
+    let target = val.to_uint32(to_number(mut vm, arg_or(args, 0))?)
+    if target <= current {
+        return Ok(take work)
+    }
+    work.other = if arg_or(args, 1) == val.UNDEFINED {
+        alloc_str_val(mut vm, string.from(" "))?
+    } else {
+        to_str_val(mut vm, args[1])?
+    }
+    let width: u64 = int.widen(str_js.utf16_len(vm.h.strs, val.unbox_str(work.other)))
+    if width != 0 {
+        let need: u64 = int.widen(target - current)
+        work.copies = need / width
+        work.units = need % width
+        work.end = 0
+        work.phase = PadMeasure
+    }
+    Ok(take work)
+}
+
+fn text_reservation(work: TextWork) -> u64 {
+    work.reserved + piece_reservation(work.piece)
+}
+
+fn text_grew(mut vm: Vm, mut work: TextWork, before: u64) -> Result[(), u64] {
+    let grown = list.len(work.out) - before
+    if let Error(_) = heap.charge(mut vm.h, grown) {
+        return Error(val.UNDEFINED)
+    }
+    work.reserved += grown
+    Ok(())
+}
+
+fn text_finish(mut work: TextWork) -> CallbackNext {
+    finish_native_string(replace(mut work.out, list.new()), mut work.reserved)
+}
+
+fn text_step(mut vm: Vm, mut work: TextWork) -> Result[CallbackNext, u64] {
+    loop {
+        let next = if work.bid == B_STR_SPLIT {
+            split_run(mut vm, mut work)?
+        } else if is_pad(work.bid) {
+            pad_run(mut vm, mut work)?
+        } else if is_uri(work.bid) {
+            uri_run(mut vm, mut work)?
+        } else {
+            trim_run(mut vm, mut work)?
+        }
+        if let Some(take value) = take next {
+            return Ok(take value)
+        }
+        if steps_left(vm) == 0 {
+            return Ok(Continue)
+        }
+        take_work(mut vm, 1)?
+    }
+}
+
+fn trim_run(mut vm: Vm, mut work: TextWork) -> Result[Option[CallbackNext], u64] {
+    let sid = val.unbox_str(work.source)
+    if work.phase == TrimPiece {
+        if work.at == 0 && work.end == list.len(str_js.raw_bytes(vm.h.strs, sid)) {
+            return Ok(Some(Complete(work.source)))
+        }
+        let Some(value) = piece_step(mut vm, sid, work.at, work.end, mut work.piece)? else {
+            return Ok(None)
+        }
+        return Ok(Some(Complete(value)))
+    }
+    let raw = str_js.raw_bytes(vm.h.strs, sid)
+    if work.phase == TrimLeft {
+        let stop = order.min(work.at + TEXT_STEP, work.end)
+        while work.at < stop {
+            let width = lex.space_width(raw, work.at)
+            if width == 0 {
+                break
+            }
+            work.at += width
+        }
+        if work.at < stop || work.at == work.end {
+            work.phase = if work.bid == B_STR_TRIM_START {
+                TrimPiece
+            } else {
+                TrimRight
+            }
+        }
+        return Ok(None)
+    }
+    let stop = order.max(int.saturating_sub(work.end, TEXT_STEP), work.at)
+    while work.end > stop {
+        let last = lex.space_before(raw, work.at, work.end)
+        if last == work.end {
+            work.phase = TrimPiece
+            return Ok(None)
+        }
+        work.end = last
+    }
+    if work.end == work.at {
+        work.phase = TrimPiece
+    }
+    Ok(None)
+}
+
+fn pad_run(mut vm: Vm, mut work: TextWork) -> Result[Option[CallbackNext], u64] {
+    let at_start = work.bid == B_STR_PAD_START
+    let before = list.len(work.out)
+    match work.phase {
+        PadMeasure => {
+            // Truncation counts UTF-16 units, so the filler can end inside a pair.
+            let raw = str_js.raw_bytes(vm.h.strs, val.unbox_str(work.other))
+            let stop = work.end + TEXT_STEP
+            while work.units > 0 && work.end < stop {
+                let b = raw[work.end]
+                if b >= 0xf0 {
+                    let half = work.units == 1
+                    work.end += if half {
+                        2
+                    } else {
+                        4
+                    }
+                    work.units -= if half {
+                        1
+                    } else {
+                        2
+                    }
+                } else {
+                    work.end += if b < 0x80 {
+                        1
+                    } else if b < 0xe0 {
+                        2
+                    } else {
+                        3
+                    }
+                    work.units -= 1
+                }
+            }
+            if work.units == 0 {
+                work.phase = if at_start {
+                    PadFill
+                } else {
+                    PadText
+                }
+            }
+        },
+        PadFill => {
+            let raw = str_js.raw_bytes(vm.h.strs, val.unbox_str(work.other))
+            let size = list.len(raw)
+            while work.copies > 0 && list.len(work.out) < before + TEXT_STEP {
+                let end = order.min(work.at + TEXT_STEP, size)
+                list.append(mut work.out, list.slice(raw, work.at, end))
+                work.at = end
+                if end == size {
+                    work.at = 0
+                    work.copies -= 1
+                }
+            }
+            if work.copies == 0 {
+                if work.at < work.end {
+                    let end = str_js.chunk_end(raw, work.at, work.end, TEXT_STEP)
+                    str_js.append_units(mut work.out, raw, work.at, end)
+                    work.at = end
+                }
+                if work.at == work.end {
+                    if !at_start {
+                        work.phase = TextDone
+                    } else {
+                        work.phase = PadText
+                        work.at = 0
+                    }
+                }
+            }
+        },
+        PadText => {
+            let raw = str_js.raw_bytes(vm.h.strs, val.unbox_str(work.source))
+            let end = order.min(work.at + TEXT_STEP, list.len(raw))
+            list.append(mut work.out, list.slice(raw, work.at, end))
+            work.at = end
+            if end == list.len(raw) {
+                work.at = 0
+                work.phase = if at_start {
+                    TextDone
+                } else {
+                    PadFill
+                }
+            }
+        },
+        vm.TrimLeft
+            | vm.TrimRight
+            | vm.TrimPiece
+            | vm.UriPart
+            | vm.SplitFind
+            | vm.SplitPiece(..)
+            | vm.TextDone => return Ok(Some(
+            if before == 0 {
+                Complete(work.source)
+            } else {
+                text_finish(mut work)
+            },
+        )),
+    }
+    text_grew(mut vm, mut work, before)?
+    Ok(None)
+}
+
+fn uri_run(mut vm: Vm, mut work: TextWork) -> Result[Option[CallbackNext], u64] {
+    let before = list.len(work.out)
+    let end = order.min(work.at + TEXT_STEP, work.end)
+    let whole = work.bid == B_ENCODE_URI || work.bid == B_DECODE_URI
+    let valid = {
+        let raw = str_js.raw_bytes(vm.h.strs, val.unbox_str(work.source))
+        if work.bid == B_ENCODE_URI || work.bid == B_ENCODE_URI_COMP {
+            uri_encode(mut work.out, raw, mut work.at, end, whole)
+        } else {
+            uri_decode(mut work.out, raw, mut work.at, end, whole)
+        }
+    }
+    text_grew(mut vm, mut work, before)?
+    if !valid {
+        return Err_uri(mut vm, string.from("URI malformed"))
+    }
+    if work.at < work.end {
+        return Ok(None)
+    }
+    Ok(Some(text_finish(mut work)))
+}
+
+/// Looks for the end of the piece that starts at `work.at`: its phase then holds where the piece
+/// after it starts, which is past the text after the last one.
+fn split_find(vm: Vm, mut work: TextWork) {
+    let raw = str_js.raw_bytes(vm.h.strs, val.unbox_str(work.source))
+    let separator = str_js.raw_bytes(vm.h.strs, val.unbox_str(work.other))
+    let size = list.len(raw)
+    let width = list.len(separator)
+    if width == 0 {
+        // Every UTF-16 unit is a piece, so a pair gives two halves.
+        work.end = work.at
+            + (
+                if raw[work.at] >= 0xf0 || str_js.inside_pair(raw, work.at) {
+                    2
+                } else {
+                    str_js.chunk_end(raw, work.at, size, 1) - work.at
+                }
+            )
+        work.phase = SplitPiece(
+            if work.end == size {
+                size + 1
+            } else {
+                work.end
+            },
+        )
+        return
+    }
+    for _ in 0 .. TEXT_STEP {
+        if width > size - work.end {
+            work.end = size
+            work.phase = SplitPiece(size + 1)
+            return
+        }
+        if raw[work.end + work.matched] == separator[work.matched] {
+            work.matched += 1
+            if work.matched == width {
+                work.matched = 0
+                work.phase = SplitPiece(work.end + width)
+                return
+            }
+        } else {
+            work.matched = 0
+            work.end += 1
+        }
+    }
+}
+
+fn split_run(mut vm: Vm, mut work: TextWork) -> Result[Option[CallbackNext], u64] {
+    let size = list.len(str_js.raw_bytes(vm.h.strs, val.unbox_str(work.source)))
+    // An empty text has one empty piece, or none when the separator is empty too.
+    let empty = size == 0 && list.len(str_js.raw_bytes(vm.h.strs, val.unbox_str(work.other))) == 0
+    if work.limit == list.len(work.items) || work.at > size || empty {
+        let moved = work.reserved
+        work.reserved = 0
+        vm.h.heap_bytes -= moved
+        return match heap.alloc_arr(mut vm.h, replace(mut work.items, list.new())) {
+            Ok(id) => Ok(Some(Complete(val.box_obj(val.KIND_ARR, id)))),
+            Error(take e) => Err_range(mut vm, take e),
+        }
+    }
+    if work.phase == SplitFind {
+        split_find(vm, mut work)
+    }
+    let SplitPiece(next) = work.phase else {
+        return Ok(None)
+    }
+    let sid = val.unbox_str(work.source)
+    let Some(value) = piece_step(mut vm, sid, work.at, work.end, mut work.piece)? else {
+        return Ok(None)
+    }
+    if let Error(_) = heap.charge(mut vm.h, bytes[u64]) {
+        return Error(val.UNDEFINED)
+    }
+    work.reserved += bytes[u64]
+    list.push(mut work.items, value)
+    work.at = next
+    work.end = next
+    work.phase = SplitFind
+    Ok(None)
+}

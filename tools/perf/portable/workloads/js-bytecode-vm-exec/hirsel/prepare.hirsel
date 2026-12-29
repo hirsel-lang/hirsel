@@ -1,0 +1,1198 @@
+// Work on long text and BigInts that an operation needs before it can go on: comparing, joining,
+// cutting, searching and recoding text, and multiplying, dividing, writing and reading BigInts. The operation asks for the result and gives up its turn; the driver
+// works it out in steps of TEXT_STEP bytes and runs the operation again, which then finds the
+// answer. An operation must ask before it changes any state.
+pkg type AskKind: key + send =
+    AskSame
+    | AskOrder
+    | AskConcat
+    | AskSlice
+    | AskSeek
+    | AskFind
+    | AskFindBack
+    | AskMatch
+    | AskEncode
+    | AskDecode
+    | AskBtoa
+    | AskAtob
+    | AskCut
+    | AskConst
+    | AskPaid
+    | AskText
+    | AskHash
+    | AskArith
+    | AskDigits
+    | AskInteger
+
+pkg type Ask: send {
+    kind: AskKind,
+    x: u64,
+    y: u64,
+    a: u64,
+    b: u64
+}
+
+pkg type Answer: send {
+    ask: Ask,
+    value: u64,
+    // `asked` when it was last read, or 0.
+    read: u64
+}
+
+/// Above this number only the answers that the asking operation has read are kept.
+const ANSWERS: u64 = 8
+
+/// How far a place in text is looked up in one go, in UTF-16 units.
+const SEEK_NEAR: u64 = 256
+
+/// Input that is recoded in one go, in bytes.
+const RECODE_SHORT: u64 = 256
+
+pkg type PrepareWork: send {
+    ask: Ask,
+    at: u64,
+    unit: u64,
+    part: u64,
+    find: str_js.Finder,
+    // Base64 input: the digits read, their bits not yet written, and the padding.
+    digits: u64,
+    bits: u32,
+    pads: u64,
+    text: StringFinishWork,
+    asked: u64,
+    big: Option[Box[BigWork]],
+    // The memory charged for `big`.
+    big_bytes: u64
+}
+
+type BigWork: send =
+    BigProduct(bigint_js.Product)
+    | BigDivision(bigint_js.Division)
+    | BigPower(bigint_js.Power)
+    | BigDigits(bigint_js.Digits)
+    | BigReading(bigint_js.Reading)
+
+fn same_ask(p: Ask, q: Ask) -> bool {
+    p.kind == q.kind && p.x == q.x && p.y == q.y && p.a == q.a && p.b == q.b
+}
+
+fn string_of(vm: Vm, value: u64) -> View[Bytes] in vm {
+    str_js.raw_bytes(vm.h.strs, val.unbox_str(value))
+}
+
+fn text_bytes(vm: Vm, value: u64) -> u64 {
+    list.len(string_of(vm, value))
+}
+
+/// The answer to `ask`, or an error that makes the driver work it out and repeat the unit.
+fn await_answer(mut vm: Vm, ask: Ask) -> Result[u64, u64] {
+    if list.len(vm.answers) > ANSWERS {
+        admit_bulk(mut vm, list.len(vm.answers) / ANSWERS)?
+    }
+    for i in 0 .. list.len(vm.answers) {
+        if same_ask(vm.answers[i].ask, ask) {
+            let value = vm.answers[i].value
+            vm.answers[i].read = vm.asked
+            if ask.kind == AskEncode
+                || ask.kind == AskDecode
+                || ask.kind == AskCut
+                || ask.kind == AskArith
+                || ask.kind == AskInteger {
+                // Its input can change later, its result is an object of its own, or nothing asks
+                // for it again.
+                let _ = list.remove(mut vm.answers, i)
+            }
+            return Ok(value)
+        }
+    }
+    vm.wanted = Some(ask)
+    vm.deferred_unit = true
+    Error(val.UNDEFINED)
+}
+
+/// Keeps an answer for the unit whose attempt had the number `asked`.
+fn add_answer(mut vm: Vm, ask: Ask, value: u64, asked: u64) {
+    let mut i = 0u64
+    while list.len(vm.answers) >= ANSWERS && i < list.len(vm.answers) {
+        if vm.answers[i].read == asked {
+            i += 1
+        } else {
+            let _ = list.remove(mut vm.answers, i)
+        }
+    }
+    shade_ask(mut vm, ask)
+    heap.gc_shade(mut vm.h, value)
+    list.push(mut vm.answers, Answer(ask: ask, value: value, read: 0))
+}
+
+fn shade_ask(mut vm: Vm, ask: Ask) {
+    heap.gc_shade(mut vm.h, ask.x)
+    heap.gc_shade(mut vm.h, ask.y)
+    if ask.kind == AskConcat {
+        heap.gc_shade(mut vm.h, ask.a)
+    }
+}
+
+/// Reports the kept answers to the collector and gives their number.
+fn shade_answers(mut vm: Vm) -> u64 {
+    let count = list.len(vm.answers)
+    for i in 0 .. count {
+        let ask = vm.answers[i].ask
+        shade_ask(mut vm, ask)
+        heap.gc_shade(mut vm.h, vm.answers[i].value)
+    }
+    count * 4
+}
+
+/// A cycle frees the strings of answers whose operation has read them.
+fn drop_used_answers(mut vm: Vm) {
+    list.retain(
+        mut vm.answers,
+        scoped fn(answer: Answer) -> bool {
+            answer.read == 0
+        },
+    )
+}
+
+/// Starts the work a unit asked for, if it asked.
+fn launch_wanted(mut vm: Vm) -> Result[(), u64] {
+    let Some(ask) = replace(mut vm.wanted, None) else {
+        return Ok(())
+    }
+    shade_ask(mut vm, ask)
+    let mut work = prepare_start(vm, ask)
+    vm.asked += 1
+    if ask.kind == AskPaid {
+        // What the unit has paid already goes with the rest, out of reach of the units in between.
+        work.at = replace(mut vm.unit_paid, 0)
+    }
+    queue_callback_op(mut vm, Prepare(take work), 0)
+}
+
+fn prepare_start(vm: Vm, ask: Ask) -> PrepareWork {
+    let mut at = ask.a
+    let mut unit = 0u64
+    if ask.kind == AskSeek {
+        let (near, place) = str_js.nearest(vm.h.strs, val.unbox_str(ask.x), ask.a)
+        at = near
+        unit = place
+    } else if ask.kind == AskConcat || ask.kind == AskConst {
+        at = 0
+    }
+    let way: str_js.Search = if ask.kind == AskFindBack {
+        SearchBack
+    } else if ask.kind == AskMatch {
+        SearchHere
+    } else {
+        SearchOn
+    }
+    PrepareWork(
+        ask: ask,
+        at: at,
+        unit: unit,
+        part: 0,
+        find: str_js.start_find(way, ask.a, ask.b),
+        digits: 0,
+        bits: 0,
+        pads: 0,
+        text: string_finish_start(list.new()),
+        asked: vm.asked,
+        big: None,
+        big_bytes: 0,
+    )
+}
+
+fn prepare_step(mut vm: Vm, mut work: PrepareWork) -> Result[CallbackNext, u64] {
+    let mut left = steps_left(vm)
+    if work.ask.kind == AskPaid {
+        let part = order.min(order.max(left, 1), work.ask.b - work.at)
+        take_work(mut vm, part)?
+        work.at += part
+        if work.at < work.ask.b {
+            return Ok(Continue)
+        }
+        vm.unit_paid = work.ask.b
+        return Ok(Answered)
+    }
+    if work.part == 0 && is_big_work(work.ask.kind) {
+        return big_step(mut vm, mut work)
+    }
+    loop {
+        if let Some(value) = prepare_run(mut vm, mut work)? {
+            if work.ask.kind != AskHash {
+                add_answer(mut vm, work.ask, value, work.asked)
+            }
+            return Ok(Answered)
+        }
+        if left == 0 {
+            return Ok(Continue)
+        }
+        left -= 1
+        take_work(mut vm, 1)?
+    }
+}
+
+/// Does all of a short piece of work now.
+fn prepare_now(mut vm: Vm, ask: Ask) -> Result[u64, u64] {
+    let mut work = prepare_start(vm, ask)
+    loop {
+        match prepare_run(mut vm, mut work) {
+            Ok(Some(value)) => {
+                vm.h.heap_bytes -= prepare_reservation(work)
+                return Ok(value)
+            },
+            Ok(None) => (),
+            Error(exc) => {
+                vm.h.heap_bytes -= prepare_reservation(work)
+                return Error(exc)
+            },
+        }
+        if let Error(exc) = take_work(mut vm, 1) {
+            vm.h.heap_bytes -= prepare_reservation(work)
+            return Error(exc)
+        }
+    }
+}
+
+fn prepare_reservation(work: PrepareWork) -> u64 {
+    list.len(work.text.raw) + work.big_bytes
+}
+
+fn prepare_run(mut vm: Vm, mut work: PrepareWork) -> Result[Option[u64], u64] {
+    let ask = work.ask
+    match ask.kind {
+        AskSame => {
+            let x = string_of(vm, ask.x)
+            let y = string_of(vm, ask.y)
+            if list.len(x) != list.len(y) {
+                return Ok(Some(val.FALSE))
+            }
+            let end = order.min(work.at + TEXT_STEP, list.len(x))
+            if list.slice(x, work.at, end) != list.slice(y, work.at, end) {
+                return Ok(Some(val.FALSE))
+            }
+            work.at = end
+            Ok(
+                if end == list.len(x) {
+                    Some(val.TRUE)
+                } else {
+                    None
+                },
+            )
+        },
+        AskOrder => Ok(
+            match str_js.cmp_run(
+                vm.h.strs,
+                val.unbox_str(ask.x),
+                val.unbox_str(ask.y),
+                mut work.at,
+                TEXT_STEP,
+            ) {
+                Some(order) => Some(val.box_i32(order)),
+                None => None,
+            },
+        ),
+        AskSeek => {
+            let sid = val.unbox_str(ask.x)
+            str_js.walk(string_of(vm, ask.x), mut work.at, mut work.unit, ask.a, TEXT_STEP / 2)
+            if work.unit != ask.a {
+                return Ok(None)
+            }
+            str_js.set_cursor(mut vm.h.strs, sid, work.at, work.unit)
+            Ok(Some(work.at))
+        },
+        AskFind | AskFindBack | AskMatch => {
+            let mut room = TEXT_STEP
+            Ok(
+                match str_js.find_run(
+                    vm.h.strs,
+                    val.unbox_str(ask.x),
+                    val.unbox_str(ask.y),
+                    mut work.find,
+                    mut room,
+                ) {
+                    Some(found) => Some(found_index(found)),
+                    None => None,
+                },
+            )
+        },
+        AskConcat => join_run(mut vm, mut work),
+        AskSlice => {
+            let sid = val.unbox_str(ask.x)
+            if work.at == ask.b {
+                return finish_run(mut vm, mut work)
+            }
+            gather(mut vm, sid, mut work.at, ask.b, mut work.text.raw)?
+            Ok(None)
+        },
+        AskCut => {
+            let id: u64 = int.widen(val.unbox_handle(ask.x))
+            let end = order.min(work.at + TEXT_STEP, ask.b)
+            if let Error(_) = heap.charge(mut vm.h, end - work.at) {
+                return Error(val.UNDEFINED)
+            }
+            list.append(mut work.text.raw, list.slice(vm.h.bytes_list[id].data, work.at, end))
+            work.at = end
+            if end < ask.b {
+                return Ok(None)
+            }
+            Ok(Some(finish_bytes(mut vm, mut work)?))
+        },
+        AskEncode | AskDecode | AskBtoa | AskAtob => recode_run(mut vm, mut work),
+        AskConst => {
+            if work.at == list.len(named_bytes(vm, ask)) {
+                return finish_run(mut vm, mut work)
+            }
+            let end = order.min(work.at + TEXT_STEP, list.len(named_bytes(vm, ask)))
+            if let Error(_) = heap.charge(mut vm.h, end - work.at) {
+                return Error(val.UNDEFINED)
+            }
+            list.append(mut work.text.raw, list.slice(named_bytes(vm, ask), work.at, end))
+            work.at = end
+            Ok(None)
+        },
+        AskHash => {
+            let size = text_bytes(vm, ask.x)
+            let end = order.min(work.at + TEXT_STEP, size)
+            std.check.add(mut work.text.hash, string_of(vm, ask.x), work.at, end)
+            work.at = end
+            if end < size {
+                return Ok(None)
+            }
+            let hash = std.check.finish(work.text.hash)
+            str_js.set_hash(mut vm.h.strs, val.unbox_str(ask.x), hash)
+            Ok(Some(val.TRUE))
+        },
+        AskDigits => finish_run(mut vm, mut work),
+        AskArith | AskInteger => fail("a BigInt is worked out by `big_step`"),
+        AskPaid => fail("a payment is taken, not worked out"),
+        AskText => fail("a converted text is remembered, not worked out"),
+    }
+}
+
+/// The bytes of a string constant or a property name of the program.
+fn named_bytes(vm: Vm, ask: Ask) -> View[Bytes] in vm {
+    let proto = view vm.prog.protos[ask.a]
+    if ask.b % 2 == 1 {
+        return proto.ics[ask.b / 2].prop_name
+    }
+    match view proto.consts[ask.b / 2] {
+        CStr(raw) => raw,
+        CBigInt(text) => string.as_bytes(text),
+        bc.CF64(..)
+            | bc.CI32(..)
+            | bc.CRegex(..)
+            | bc.CPattern(..) => fail("the constant is not a string"),
+    }
+}
+
+/// A long string constant (`which` is twice its index) or property name (one more), which an
+/// operation that is repeated gets as the same string.
+fn program_text(mut vm: Vm, p_idx: u64, which: u64) -> Result[u64, u64] {
+    await_answer(
+        mut vm,
+        Ask(kind: AskConst, x: val.UNDEFINED, y: val.UNDEFINED, a: p_idx, b: which),
+    )
+}
+
+/// The interned property name of an inline cache.
+fn cache_name(mut vm: Vm, p_idx: u64, ic_idx: u64) -> Result[u32, u64] {
+    let size = list.len(vm.prog.protos[p_idx].ics[ic_idx].prop_name)
+    if size > str_js.SHORT_TEXT {
+        let made = program_text(mut vm, p_idx, ic_idx * 2 + 1)?
+        return intern_text(mut vm, val.unbox_str(made))
+    }
+    take_text(mut vm, size)?
+    let raw: Bytes = clone(vm.prog.protos[p_idx].ics[ic_idx].prop_name)
+    let id = (heap.intern_bytes(mut vm.h, take raw)) ?=> |_| val.UNDEFINED
+    Ok(id)
+}
+
+fn found_index(found: Option[u64]) -> u64 {
+    match found {
+        Some(unit) => val.box_i32(int.narrow(unit)),
+        None => val.box_i32(-1),
+    }
+}
+
+fn finish_run(mut vm: Vm, mut work: PrepareWork) -> Result[Option[u64], u64] {
+    match string_finish_step(mut vm, mut work.text)? {
+        Complete(value) => Ok(Some(value)),
+        vm.Continue
+            | vm.Invoke(..)
+            | vm.Construct(..)
+            | vm.Resume(..)
+            | vm.Answered
+            | vm.PublishString(..)
+            | vm.SearchArray(..)
+            | vm.SortCopy(..)
+            | vm.JoinLike(..)
+            | vm.FlatLike(..) => Ok(None),
+    }
+}
+
+fn finish_bytes(mut vm: Vm, mut work: PrepareWork) -> Result[u64, u64] {
+    let raw = replace(mut work.text.raw, list.new())
+    vm.h.heap_bytes -= list.len(raw)
+    match heap.alloc_bytes(mut vm.h, take raw) {
+        Ok(id) => Ok(val.box_obj(val.KIND_BYTES, id)),
+        Error(take e) => Err_range(mut vm, take e),
+    }
+}
+
+/// Appends the next bytes of `at .. end`, places that can be inside a pair, to a charged buffer.
+fn gather(mut vm: Vm, sid: u32, mut at: u64, end: u64, mut out: Bytes) -> Result[(), u64] {
+    let stop = str_js.chunk_end(str_js.raw_bytes(vm.h.strs, sid), at, end, TEXT_STEP)
+    let room = stop - at + 2
+    if let Error(_) = heap.charge(mut vm.h, room) {
+        return Error(val.UNDEFINED)
+    }
+    let before = list.len(out)
+    str_js.append_units(mut out, str_js.raw_bytes(vm.h.strs, sid), at, stop)
+    vm.h.heap_bytes -= room - (list.len(out) - before)
+    at = stop
+    Ok(())
+}
+
+fn join_run(mut vm: Vm, mut work: PrepareWork) -> Result[Option[u64], u64] {
+    while work.part < 3 {
+        let source = if work.part == 0 {
+            work.ask.x
+        } else if work.part == 1 {
+            work.ask.a
+        } else {
+            work.ask.y
+        }
+        let size = text_bytes(vm, source)
+        if work.at < size {
+            gather(mut vm, val.unbox_str(source), mut work.at, size, mut work.text.raw)?
+            return Ok(None)
+        }
+        work.at = 0
+        work.part += 1
+    }
+    finish_run(mut vm, mut work)
+}
+
+/// Whether two strings have the same units.
+fn str_same(mut vm: Vm, x: u32, y: u32) -> Result[bool, u64] {
+    if x == y {
+        return Ok(true)
+    }
+    if !str_js.may_equal(vm.h.strs, x, y) {
+        return Ok(false)
+    }
+    let size = list.len(str_js.raw_bytes(vm.h.strs, x))
+    if size <= str_js.SHORT_TEXT {
+        take_text(mut vm, size)?
+        return Ok(str_js.equal(vm.h.strs, x, y))
+    }
+    let ask = Ask(kind: AskSame, x: val.box_str(x), y: val.box_str(y), a: 0, b: 0)
+    Ok(await_answer(mut vm, ask)? == val.TRUE)
+}
+
+fn str_order(mut vm: Vm, x: u32, y: u32) -> Result[i32, u64] {
+    let mut at = 0u64
+    let order = str_js.cmp_run(vm.h.strs, x, y, mut at, str_js.SHORT_TEXT)
+    take_text(mut vm, at)?
+    if let Some(known) = order {
+        return Ok(known)
+    }
+    let ask = Ask(kind: AskOrder, x: val.box_str(x), y: val.box_str(y), a: at, b: 0)
+    Ok(val.unbox_i32(await_answer(mut vm, ask)?))
+}
+
+/// The string in Normalization Form C, in which canonically equivalent strings are equal.
+fn canonical_text(mut vm: Vm, text: u32) -> Result[u32, u64] {
+    let size = list.len(str_js.raw_bytes(vm.h.strs, text))
+    let units: u64 = int.widen(str_js.utf16_len(vm.h.strs, text))
+    if units == size {
+        return Ok(text)
+    }
+    admit_passes(mut vm, size, 4)?
+    let mut out = string.with_capacity(size)
+    string.push_normalized(mut out, str_js.to_utf8_string(vm.h.strs, text), string.NFC)
+    Ok(val.unbox_str(alloc_str_val(mut vm, take out)?))
+}
+
+pkg fn str_concat(mut vm: Vm, left: u32, right: u32) -> Result[u32, u64] {
+    str_join(mut vm, left, 0, right)
+}
+
+/// `left`, `between` and `right` in one string. String 0 is empty.
+fn str_join(mut vm: Vm, left: u32, between: u32, right: u32) -> Result[u32, u64] {
+    let size = list.len(str_js.raw_bytes(vm.h.strs, left))
+    let more = list.len(str_js.raw_bytes(vm.h.strs, right))
+    let middle = list.len(str_js.raw_bytes(vm.h.strs, between))
+    if size + middle == 0 {
+        return Ok(right)
+    }
+    if more + middle == 0 {
+        return Ok(left)
+    }
+    let total = size + middle + more
+    if total <= str_js.SHORT_TEXT {
+        take_text(mut vm, total)?
+        let before = vm.h.strs.bytes_used
+        let joined = str_js.concat(mut vm.h.strs, left, between, right)
+        charge_strs(mut vm, before)?
+        return Ok(joined)
+    }
+    let spare = vm.h.heap_limit - vm.h.heap_bytes
+    if middle == 0 {
+        // Text added in front gives a string without a hash, so appending is tried first unless it
+        // copies much more.
+        let front = more / 4 > size
+        for before in [front, !front] {
+            let cost = if before {
+                str_js.prepend_cost(vm.h.strs, left, right, spare)
+            } else {
+                str_js.append_cost(vm.h.strs, left, right, spare)
+            }
+            if let Some((room, read)) = cost {
+                let added = if before {
+                    size
+                } else {
+                    more
+                }
+                return grow_text(mut vm, left, right, before, spare, room, added + read)
+            }
+        }
+    }
+    let ask = Ask(
+        kind: AskConcat,
+        x: val.box_str(left),
+        y: val.box_str(right),
+        a: val.box_str(between),
+        b: 0,
+    )
+    Ok(val.unbox_str(await_answer(mut vm, ask)?))
+}
+
+/// Joins two strings in the buffer of the left one, or of the right one if `front`, after charging
+/// the `room` bytes it takes and the `read` bytes it copies.
+fn grow_text(
+    mut vm: Vm,
+    left: u32,
+    right: u32,
+    front: bool,
+    spare: u64,
+    room: u64,
+    read: u64,
+) -> Result[u32, u64] {
+    admit_bulk(mut vm, 1 + read / TEXT_STEP)?
+    if let Error(_) = heap.charge(mut vm.h, room + str_js.ENTRY_BYTES) {
+        return Error(val.UNDEFINED)
+    }
+    vm.h.heap_bytes -= room + str_js.ENTRY_BYTES
+    let before = vm.h.strs.bytes_used
+    let joined = if front {
+        str_js.prepend(mut vm.h.strs, left, right, spare)
+    } else {
+        str_js.append(mut vm.h.strs, left, right, spare)
+    }
+    charge_strs(mut vm, before)?
+    Ok(joined)
+}
+
+/// The byte offset of the UTF-16 index `unit`, at most the length; inside a pair it is the offset
+/// two bytes into the character.
+fn locate(mut vm: Vm, sid: u32, unit: u64) -> Result[u64, u64] {
+    if str_js.is_ascii(vm.h.strs, sid) {
+        return Ok(unit)
+    }
+    let (mut at, mut place) = str_js.nearest(vm.h.strs, sid, unit)
+    if str_js.distance(place, unit) > SEEK_NEAR {
+        let ask = Ask(kind: AskSeek, x: val.box_str(sid), y: val.UNDEFINED, a: unit, b: 0)
+        return await_answer(mut vm, ask)
+    }
+    let from = at
+    str_js.walk(str_js.raw_bytes(vm.h.strs, sid), mut at, mut place, unit, SEEK_NEAR)
+    str_js.set_cursor(mut vm.h.strs, sid, at, unit)
+    take_text(mut vm, str_js.distance(from, at))?
+    Ok(at)
+}
+
+pkg fn str_slice(mut vm: Vm, sid: u32, from: u32, end: u32) -> Result[u64, u64] {
+    let size = str_js.utf16_len(vm.h.strs, sid)
+    let last = order.min(end, size)
+    if from >= last {
+        return Ok(val.box_str(0))
+    }
+    if from == 0 && last == size {
+        return Ok(val.box_str(sid))
+    }
+    let a = locate(mut vm, sid, int.widen(from))?
+    let b = locate(mut vm, sid, int.widen(last))?
+    if b - a > str_js.SHORT_TEXT {
+        let ask = Ask(kind: AskSlice, x: val.box_str(sid), y: val.UNDEFINED, a: a, b: b)
+        return await_answer(mut vm, ask)
+    }
+    take_text(mut vm, b - a)?
+    let before = vm.h.strs.bytes_used
+    let sub = str_js.slice_bytes(mut vm.h.strs, sid, a, b)
+    charge_strs(mut vm, before)?
+    Ok(val.box_str(sub))
+}
+
+/// The UTF-16 unit at an index below the length.
+fn str_unit(mut vm: Vm, sid: u32, index: u32) -> Result[u32, u64] {
+    let mut at = locate(mut vm, sid, int.widen(index))?
+    Ok(str_js.next_unit(str_js.raw_bytes(vm.h.strs, sid), mut at))
+}
+
+/// The code point at an index below the length, or the half of a pair the index is inside.
+fn str_point(mut vm: Vm, sid: u32, index: u32) -> Result[u32, u64] {
+    let mut at = locate(mut vm, sid, int.widen(index))?
+    let raw = str_js.raw_bytes(vm.h.strs, sid)
+    Ok(
+        if str_js.inside_pair(raw, at) {
+            str_js.next_unit(raw, mut at)
+        } else {
+            str_js.code_point(raw, at)
+        },
+    )
+}
+
+/// The index of `needle` found from the index `from`, at most the length, in the given way.
+fn str_find(
+    mut vm: Vm,
+    hay: u32,
+    needle: u32,
+    from: u32,
+    way: str_js.Search,
+) -> Result[Option[u64], u64] {
+    let size = str_js.utf16_len(vm.h.strs, hay)
+    let width = str_js.utf16_len(vm.h.strs, needle)
+    if width > size || (way != SearchBack && width > size - from) {
+        return Ok(None)
+    }
+    let unit: u64 = int.widen(
+        if way == SearchBack {
+            order.min(from, size - width)
+        } else {
+            from
+        },
+    )
+    if width == 0 {
+        return Ok(Some(unit))
+    }
+    let at = locate(mut vm, hay, unit)?
+    let mut find = str_js.start_find(way, at, unit)
+    let mut room = str_js.SHORT_TEXT
+    let known = str_js.find_run(vm.h.strs, hay, needle, mut find, mut room)
+    take_text(mut vm, str_js.SHORT_TEXT - room)?
+    if let Some(found) = known {
+        return Ok(found)
+    }
+    let ask = Ask(
+        kind: match way {
+            SearchOn => AskFind,
+            SearchBack => AskFindBack,
+            SearchHere => AskMatch,
+        },
+        x: val.box_str(hay),
+        y: val.box_str(needle),
+        a: find.at,
+        b: find.unit,
+    )
+    let index = val.unbox_i32(await_answer(mut vm, ask)?)
+    Ok(
+        if index < 0 {
+            None
+        } else {
+            Some(int.narrow(index))
+        },
+    )
+}
+
+/// The interned string equal to `sid`, which becomes it when it is long and there is none.
+fn intern_text(mut vm: Vm, sid: u32) -> Result[u32, u64] {
+    let at: u64 = int.widen(sid)
+    if vm.h.strs.entries[at].interned {
+        return Ok(sid)
+    }
+    let size = str_js.byte_len(vm.h.strs, sid)
+    if size <= str_js.SHORT_TEXT {
+        take_text(mut vm, size)?
+        let raw: Bytes = clone(str_js.raw_bytes(vm.h.strs, sid))
+        let id = (heap.intern_bytes(mut vm.h, take raw)) ?=> |_| val.UNDEFINED
+        return Ok(id)
+    }
+    if !str_js.is_hashed(vm.h.strs, sid) {
+        let ask = Ask(kind: AskHash, x: val.box_str(sid), y: val.UNDEFINED, a: 0, b: 0)
+        let _ = await_answer(mut vm, ask)?
+    }
+    let hash = vm.h.strs.entries[at].hash
+    let mut n = 0u64
+    while let Some(other) = str_js.long_with_hash(vm.h.strs, hash, n) {
+        str_js.keep(mut vm.h.strs, other)
+        if str_same(mut vm, other, sid)? {
+            return Ok(other)
+        }
+        n += 1
+    }
+    if let Error(_) = heap.charge(mut vm.h, str_js.ENTRY_BYTES) {
+        return Error(val.UNDEFINED)
+    }
+    str_js.promote(mut vm.h.strs, sid)
+    Ok(sid)
+}
+
+/// A key as collections hold it, so that equal long strings are one string.
+fn canonical_key(mut vm: Vm, key: u64) -> Result[u64, u64] {
+    if val.is_str(key) && text_bytes(vm, key) > str_js.SHORT_TEXT {
+        return Ok(val.box_str(intern_text(mut vm, val.unbox_str(key))?))
+    }
+    Ok(key)
+}
+
+/// A string made from the converted value `text`. An operation that is repeated gets the same one,
+/// so that what it asks about it is known.
+fn text_value(mut vm: Vm, take text: String) -> Result[u64, u64] {
+    if string.byte_len(text) <= str_js.SHORT_TEXT {
+        return alloc_str_val(mut vm, take text)
+    }
+    for answer in vm.answers {
+        if answer.ask.kind == AskText && string_of(vm, answer.value) == string.as_bytes(text) {
+            return Ok(answer.value)
+        }
+    }
+    let made = alloc_str_val(mut vm, take text)?
+    add_answer(
+        mut vm,
+        Ask(kind: AskText, x: val.UNDEFINED, y: val.UNDEFINED, a: 0, b: 0),
+        made,
+        vm.asked,
+    )
+    Ok(made)
+}
+
+/// Encodes, decodes or cuts `value` (WHATWG Encoding and the base64 functions of WHATWG HTML).
+fn str_recode(mut vm: Vm, kind: AskKind, value: u64, from: u64, end: u64) -> Result[u64, u64] {
+    let ask = Ask(kind: kind, x: value, y: val.UNDEFINED, a: from, b: end)
+    if end - from <= RECODE_SHORT {
+        return prepare_now(mut vm, ask)
+    }
+    await_answer(mut vm, ask)
+}
+
+/// One step of recoding; the answer is undefined for input the function rejects.
+fn recode_run(mut vm: Vm, mut work: PrepareWork) -> Result[Option[u64], u64] {
+    let ask = work.ask
+    if work.part == 1 {
+        return finish_run(mut vm, mut work)
+    }
+    // Each byte read gives at most three.
+    let room = (TEXT_STEP + 3) * 3
+    if let Error(_) = heap.charge(mut vm.h, room) {
+        return Error(val.UNDEFINED)
+    }
+    let before = list.len(work.text.raw)
+    let end = order.min(work.at + TEXT_STEP, ask.b)
+    let valid = if ask.kind == AskDecode {
+        let data = view vm.h.bytes_list[int.widen(val.unbox_handle(ask.x))].data
+        if work.at == 0 && list.starts_with_at(data, 0, b"\xef\xbb\xbf") {
+            work.at = 3
+        }
+        decode_utf8(mut work.text.raw, data, mut work.at, end)
+        true
+    } else {
+        let raw = string_of(vm, ask.x)
+        if ask.kind == AskEncode {
+            encode_utf8(mut work.text.raw, raw, mut work.at, ask.b)
+            true
+        } else if ask.kind == AskBtoa {
+            encode_base64(mut work.text.raw, raw, mut work.at, ask.b)
+        } else {
+            decode_base64(raw, end, mut work)
+        }
+    }
+    vm.h.heap_bytes -= room - (list.len(work.text.raw) - before)
+    if !valid {
+        return Ok(Some(val.UNDEFINED))
+    }
+    if work.at < ask.b {
+        return Ok(None)
+    }
+    if ask.kind == AskEncode {
+        return Ok(Some(finish_bytes(mut vm, mut work)?))
+    }
+    work.part = 1
+    Ok(None)
+}
+
+/// Copies text as UTF-8, where half a pair becomes U+FFFD.
+fn encode_utf8(mut out: Bytes, raw: Bytes, mut at: u64, size: u64) {
+    let end = str_js.chunk_end(raw, at, size, TEXT_STEP)
+    let mut i = list.len(out)
+    list.append(mut out, list.slice(raw, at, end))
+    while i < list.len(out) {
+        if out[i] == 0xed && out[i + 1] >= 0xa0 {
+            out[i] = 0xef
+            out[i + 1] = 0xbf
+            out[i + 2] = 0xbd
+        }
+        i += 1
+    }
+    at = end
+}
+
+/// The UTF-8 decoder of the Encoding standard: each longest prefix of a character that is not
+/// followed by the rest of it becomes one U+FFFD, and so does each byte that starts none.
+fn decode_utf8(mut out: Bytes, data: Bytes, mut at: u64, end: u64) {
+    while at < end {
+        let b = data[at]
+        if b < 0x80 {
+            list.push(mut out, b)
+            at += 1
+            continue
+        }
+        let need: u64 = if b >= 0xc2 && b <= 0xdf {
+            1
+        } else if (b & 0xf0) == 0xe0 {
+            2
+        } else if b >= 0xf0 && b <= 0xf4 {
+            3
+        } else {
+            0
+        }
+        let mut lower = if b == 0xe0 {
+            0xa0u8
+        } else if b == 0xf0 {
+            0x90
+        } else {
+            0x80
+        }
+        let mut upper = if b == 0xed {
+            0x9fu8
+        } else if b == 0xf4 {
+            0x8f
+        } else {
+            0xbf
+        }
+        let mut seen: u64 = 0
+        while seen < need && at + seen + 1 < list.len(data) {
+            let next = data[at + seen + 1]
+            if next < lower || next > upper {
+                break
+            }
+            lower = 0x80
+            upper = 0xbf
+            seen += 1
+        }
+        if need > 0 && seen == need {
+            list.append(mut out, list.slice(data, at, at + need + 1))
+        } else {
+            list.append(mut out, b"\xef\xbf\xbd")
+        }
+        at += seen + 1
+    }
+}
+
+/// Encodes the next 48 units, each of which must fit a byte.
+fn encode_base64(mut out: Bytes, raw: Bytes, mut at: u64, size: u64) -> bool {
+    let mut plain: Bytes = list.with_capacity(48)
+    while at < size && list.len(plain) < 48 {
+        let unit = str_js.next_unit(raw, mut at)
+        if unit > 0xff {
+            return false
+        }
+        list.push(mut plain, int.truncate(unit))
+    }
+    let mut encoded = string.new()
+    std.base64.encode(mut encoded, plain)
+    list.append(mut out, string.as_bytes(encoded))
+    true
+}
+
+fn base64_digit(b: u8) -> Option[u32] {
+    let code: u32 = int.widen(b)
+    if b >= b'A' && b <= b'Z' {
+        Some(code - 65)
+    } else if b >= b'a' && b <= b'z' {
+        Some(code - 71)
+    } else if b >= b'0' && b <= b'9' {
+        Some(code + 4)
+    } else if b == b'+' {
+        Some(62)
+    } else if b == b'/' {
+        Some(63)
+    } else {
+        None
+    }
+}
+
+/// Forgiving-base64 decode of the Infra standard, up to `end`; false for input that fails.
+fn decode_base64(raw: Bytes, end: u64, mut work: PrepareWork) -> bool {
+    while work.at < end {
+        let b = raw[work.at]
+        work.at += 1
+        if b == b' ' || b == b'\t' || b == b'\n' || b == 12 || b == b'\r' {
+            continue
+        }
+        if b == b'=' {
+            work.pads += 1
+            continue
+        }
+        let Some(digit) = base64_digit(b) else {
+            return false
+        }
+        if work.pads > 0 {
+            return false
+        }
+        work.bits = (work.bits << 6) | digit
+        work.digits += 1
+        if work.digits % 4 == 0 {
+            for shift in [16u32, 8u32, 0u32] {
+                str_js.push_codepoint_wtf8(mut work.text.raw, (work.bits >> shift) & 0xff)
+            }
+            work.bits = 0
+        }
+    }
+    if work.at < work.ask.b {
+        return true
+    }
+    let rest = work.digits % 4
+    if work.pads > 2 || rest == 1 || (work.pads > 0 && (rest + work.pads) != 4) {
+        return false
+    }
+    if rest >= 2 {
+        let bits = work.bits << int.narrow((4 - rest) * 6)
+        str_js.push_codepoint_wtf8(mut work.text.raw, (bits >> 16) & 0xff)
+        if rest == 3 {
+            str_js.push_codepoint_wtf8(mut work.text.raw, (bits >> 8) & 0xff)
+        }
+    }
+    true
+}
+
+fn uses_concat_work(vm: Vm, bid: u32, recv: u64, args: List[u64]) -> bool {
+    if bid != B_STR_CONCAT || !val.is_str(recv) {
+        return false
+    }
+    let mut size = text_bytes(vm, recv)
+    for arg in args {
+        size += if val.is_str(arg) {
+            text_bytes(vm, arg)
+        } else {
+            TEXT_STEP
+        }
+    }
+    size > str_js.SHORT_TEXT
+}
+
+/// `recv.concat(...args)` as the join of an array of their texts.
+fn start_concat(mut vm: Vm, recv: u64, args: List[u64]) -> Result[JoinWork, u64] {
+    admit_bulk(mut vm, list.len(args))?
+    let mut parts: List[u64] = [recv]
+    for arg in args {
+        list.push(mut parts, to_str_val(mut vm, arg)?)
+    }
+    let made = match heap.alloc_arr(mut vm.h, take parts) {
+        Ok(id) => val.box_obj(val.KIND_ARR, id),
+        Error(take e) => return Err_range(mut vm, take e),
+    }
+    start_join_work(mut vm, made, [val.box_str(0)], false)
+}
+
+fn is_big_work(kind: AskKind) -> bool {
+    kind == AskArith || kind == AskDigits || kind == AskInteger
+}
+
+/// The most memory the work on BigInts takes, except for the text it writes.
+fn big_room(vm: Vm, ask: Ask) -> u64 {
+    match ask.kind {
+        AskInteger => bigint_js.read_bytes(text_bytes(vm, ask.x)),
+        AskDigits => bigint_js.digits_bytes(big_of(vm, ask.x), int.narrow(ask.a)),
+        vm.AskSame
+            | vm.AskOrder
+            | vm.AskConcat
+            | vm.AskSlice
+            | vm.AskSeek
+            | vm.AskFind
+            | vm.AskFindBack
+            | vm.AskMatch
+            | vm.AskEncode
+            | vm.AskDecode
+            | vm.AskBtoa
+            | vm.AskAtob
+            | vm.AskCut
+            | vm.AskConst
+            | vm.AskPaid
+            | vm.AskText
+            | vm.AskHash
+            | vm.AskArith => {
+            let x = big_of(vm, ask.x)
+            let y = big_of(vm, ask.y)
+            if ask.a == 18 {
+                bigint_js.power_bytes(x, y)
+            } else {
+                (list.len(x.limbs) + list.len(y.limbs) + 2) * 16
+            }
+        },
+    }
+}
+
+fn big_start(vm: Vm, ask: Ask) -> BigWork {
+    match ask.kind {
+        AskInteger => BigReading(bigint_js.begin_reading(text_bytes(vm, ask.x))),
+        AskDigits => BigDigits(bigint_js.begin_digits(big_of(vm, ask.x), int.narrow(ask.a))),
+        vm.AskSame
+            | vm.AskOrder
+            | vm.AskConcat
+            | vm.AskSlice
+            | vm.AskSeek
+            | vm.AskFind
+            | vm.AskFindBack
+            | vm.AskMatch
+            | vm.AskEncode
+            | vm.AskDecode
+            | vm.AskBtoa
+            | vm.AskAtob
+            | vm.AskCut
+            | vm.AskConst
+            | vm.AskPaid
+            | vm.AskText
+            | vm.AskHash
+            | vm.AskArith => {
+            let x = big_of(vm, ask.x)
+            let y = big_of(vm, ask.y)
+            match ask.a {
+                15 => BigProduct(bigint_js.begin_product(x, y)),
+                18 => BigPower(bigint_js.begin_power(x, y)),
+                _ => BigDivision(bigint_js.begin_division(x, y)),
+            }
+        },
+    }
+}
+
+/// The limbs or digits that a step pays for.
+fn big_run_size(vm: Vm, ask: Ask) -> u64 {
+    match ask.kind {
+        AskInteger => bigint_js.READ_RUN,
+        AskDigits => bigint_js.DIVISION_RUN,
+        vm.AskSame
+            | vm.AskOrder
+            | vm.AskConcat
+            | vm.AskSlice
+            | vm.AskSeek
+            | vm.AskFind
+            | vm.AskFindBack
+            | vm.AskMatch
+            | vm.AskEncode
+            | vm.AskDecode
+            | vm.AskBtoa
+            | vm.AskAtob
+            | vm.AskCut
+            | vm.AskConst
+            | vm.AskPaid
+            | vm.AskText
+            | vm.AskHash
+            | vm.AskArith => if ask.a == 15 || ask.a == 18 {
+            bigint_js.PRODUCT_RUN
+        } else if list.len(big_of(vm, ask.y).limbs) == 1 {
+            bigint_js.DIVISION_RUN
+        } else {
+            bigint_js.QUOTIENT_RUN
+        },
+    }
+}
+
+/// Goes on with work on BigInts as far as the slice has room.
+fn big_step(mut vm: Vm, mut work: PrepareWork) -> Result[CallbackNext, u64] {
+    let ask = work.ask
+    if option.is_none(work.big) {
+        let room = big_room(vm, ask)
+        if let Error(_) = heap.charge(mut vm.h, room) {
+            return Error(val.UNDEFINED)
+        }
+        work.big_bytes = room
+        work.big = Some(box.new(big_start(vm, ask)))
+    }
+    let run = big_run_size(vm, ask)
+    let budget = order.max(steps_left(vm), 1) * run
+    let mut left = budget
+    let done = match work.big {
+        Some(mut big) => big_run(mut vm, ask, mut big, mut work.text.raw, mut left)?,
+        None => fail("missing work on a BigInt"),
+    }
+    take_work(mut vm, int.div_ceil(budget - left, run))?
+    let Some(value) = done else {
+        return Ok(Continue)
+    }
+    work.big = None
+    vm.h.heap_bytes -= replace(mut work.big_bytes, 0)
+    if ask.kind == AskDigits {
+        work.part = 1
+        return Ok(Continue)
+    }
+    add_answer(mut vm, ask, value, work.asked)
+    Ok(Answered)
+}
+
+/// The answer when it is done. That is undefined for text that is not an integer and for a result
+/// that is too big, and for text that is too big whether it is negative.
+fn big_run(
+    mut vm: Vm,
+    ask: Ask,
+    mut big: BigWork,
+    mut text: Bytes,
+    mut left: u64,
+) -> Result[Option[u64], u64] {
+    let made: Result[bigint_js.BigInt, String] = match big {
+        BigProduct(mut w) => {
+            let x = big_of(vm, ask.x)
+            let y = big_of(vm, ask.y)
+            if !bigint_js.run_product(mut w, x, y, mut left) {
+                return Ok(None)
+            }
+            bigint_js.end_product(mut w, x, y)
+        },
+        BigDivision(mut w) => {
+            if !bigint_js.run_division(mut w, mut left) {
+                return Ok(None)
+            }
+            Ok(bigint_js.end_division(mut w, big_of(vm, ask.x), big_of(vm, ask.y), ask.a == 17))
+        },
+        BigPower(mut w) => match bigint_js.run_power(mut w, mut left) {
+            Ok(false) => return Ok(None),
+            Ok(true) => bigint_js.end_power(mut w, big_of(vm, ask.x), big_of(vm, ask.y)),
+            Error(take e) => Error(take e),
+        },
+        BigDigits(mut w) => {
+            let room = bigint_js.digits_written(w, left)
+            if let Error(_) = heap.charge(mut vm.h, room) {
+                return Error(val.UNDEFINED)
+            }
+            let before = list.len(text)
+            let done = bigint_js.run_digits(mut w, mut text, mut left)
+            vm.h.heap_bytes -= room - (list.len(text) - before)
+            return Ok(
+                if done {
+                    Some(val.UNDEFINED)
+                } else {
+                    None
+                },
+            )
+        },
+        BigReading(mut w) => match bigint_js.run_reading(mut w, string_of(vm, ask.x), mut left) {
+            Ok(false) => return Ok(None),
+            Ok(true) => Ok(bigint_js.end_reading(mut w)),
+            Error(TooBig(low)) => return Ok(Some(val.box_bool(low))),
+            Error(NotInteger) => return Ok(Some(val.UNDEFINED)),
+        },
+    }
+    match take made {
+        Ok(take value) => Ok(Some(alloc_big(mut vm, take value)?)),
+        Error(_) => Ok(Some(val.UNDEFINED)),
+    }
+}
+
+fn prepare_roots(work: PrepareWork, mut roots: heap.RootWindow) {
+    heap.root(mut roots, work.ask.x)
+    heap.root(mut roots, work.ask.y)
+    if work.ask.kind == AskConcat {
+        heap.root(mut roots, work.ask.a)
+    }
+}

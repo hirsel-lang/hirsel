@@ -1,0 +1,265 @@
+// Prototype links. A value that keeps its ordinary properties beside its own storage (an array, a
+// function, a Map) takes part in a chain through its bag, the object that holds those properties.
+// A bag names the value it belongs to, and only that value is ever handed to the program.
+const CHAIN_FREE: u64 = 64
+
+/// The deepest prototype chain a walk follows. Past it the program gets a RangeError, never a
+/// property reported missing.
+const CHAIN_LIMIT: u64 = 512
+
+// Charges a walk that has followed `hops` links. A walk may run after its unit has changed state,
+// so it cannot be deferred, and the limit keeps its charge within `SLICE_OVERRUN`.
+fn climb(mut vm: Vm, hops: u64) -> Result[(), u64] {
+    if hops < CHAIN_FREE {
+        return Ok(())
+    }
+    if hops >= CHAIN_LIMIT {
+        return Err_range(mut vm, "prototype chain is too deep")
+    }
+    if hops % 16 == 0 {
+        take_work(mut vm, 1)?
+    }
+    Ok(())
+}
+
+/// The value whose properties object `id` holds, null at the end of a chain.
+fn holder_value(vm: Vm, id: u32) -> u64 {
+    if id == heap.NO_HANDLE {
+        return val.NULL
+    }
+    let object = view vm.h.objs[int.widen(id)]
+    if object.sub_kind == heap.SUB_BAG {
+        object.boxed
+    } else {
+        val.box_obj(val.KIND_OBJ, id)
+    }
+}
+
+fn parent_link(vm: Vm, target: u64) -> u32 {
+    let own = own_props(vm, target)
+    if own == heap.NO_HANDLE {
+        builtin_parent(vm, target)
+    } else {
+        vm.h.objs[int.widen(own)].proto
+    }
+}
+
+/// [[GetPrototypeOf]] of any value but undefined and null.
+fn parent_value(vm: Vm, target: u64) -> u64 {
+    holder_value(vm, parent_link(vm, target))
+}
+
+/// Makes object `props` the bag of `target`.
+fn attach_bag(mut vm: Vm, target: u64, props: u32) {
+    heap.gc_shade(mut vm.h, target)
+    vm.h.objs[int.widen(props)].sub_kind = heap.SUB_BAG
+    vm.h.objs[int.widen(props)].boxed = target
+    set_own_props(mut vm, target, props)
+}
+
+/// The object that holds `target`'s own ordinary properties, made when it has none.
+fn member_object(mut vm: Vm, target: u64) -> Result[u32, u64] {
+    if !iter_object(target) {
+        return Err_type(mut vm, string.from("Invalid method target"))
+    }
+    let own = own_props(vm, target)
+    if own != heap.NO_HANDLE {
+        return Ok(own)
+    }
+    let props = match heap.alloc_obj(mut vm.h, builtin_parent(vm, target)) {
+        Ok(id) => id,
+        Error(take e) => return Err_range(mut vm, take e),
+    }
+    attach_bag(mut vm, target, props)
+    Ok(props)
+}
+
+fn array_parent(vm: Vm) -> u32 {
+    vm.h.arrs[int.widen(vm.h.proto_array)].props
+}
+
+// Keeps the dense paths, which know only Array.prototype's elements, off an array that inherits
+// from anything else.
+fn note_parent(mut vm: Vm, target: u64, parent: u32) {
+    if val.is_kind(target, val.KIND_ARR) && parent != array_parent(vm) {
+        vm.h.arrs[int.widen(val.unbox_handle(target))].indexed_descriptors = true
+    }
+}
+
+/// [[SetPrototypeOf]]. `proto` is an object or null.
+fn relink(mut vm: Vm, target: u64, proto: u64) -> Result[(), u64] {
+    let object = member_object(mut vm, target)?
+    let parent = if proto == val.NULL {
+        heap.NO_HANDLE
+    } else {
+        member_object(mut vm, proto)?
+    }
+    if vm.h.objs[int.widen(object)].proto == parent {
+        return Ok(())
+    }
+    if object == vm.h.proto_object
+        || vm.h.objs[int.widen(object)].integrity != heap.OBJ_EXTENSIBLE {
+        return Err_type(mut vm, "Cannot change the prototype of this object")
+    }
+    if on_chain(mut vm, parent, object)? {
+        return Err_type(mut vm, "Cyclic prototype chain")
+    }
+    heap.gc_shade_obj(mut vm.h, parent)
+    vm.h.objs[int.widen(object)].proto = parent
+    note_parent(mut vm, target, parent)
+    Ok(())
+}
+
+// Whether `wanted` is `start` or an object it inherits from.
+fn on_chain(mut vm: Vm, start: u32, wanted: u32) -> Result[bool, u64] {
+    let mut cur = start
+    let mut hops: u64 = 0
+    while cur != heap.NO_HANDLE {
+        climb(mut vm, hops)?
+        if cur == wanted {
+            return Ok(true)
+        }
+        cur = vm.h.objs[int.widen(cur)].proto
+        hops += 1
+    }
+    Ok(false)
+}
+
+fn has_prototype(mut vm: Vm, target: u64, wanted: u32) -> Result[bool, u64] {
+    let start = parent_link(vm, target)
+    on_chain(mut vm, start, wanted)
+}
+
+/// The nearest stored property `key` from object `start` up, with the object that stores it.
+fn chain_find(mut vm: Vm, start: u32, key: u32) -> Result[Option[(u32, heap.ShapeProp)], u64] {
+    match heap.obj_find(vm.h, start, key, CHAIN_FREE) {
+        Held(owner, prop) => Ok(Some((owner, prop))),
+        Missing => Ok(None),
+        Onward(next) => {
+            let mut cur = next
+            let mut hops = CHAIN_FREE
+            while cur != heap.NO_HANDLE {
+                climb(mut vm, hops)?
+                let shape = vm.h.objs[int.widen(cur)].shape
+                if let Some(prop) = heap.shape_lookup(vm.h, shape, key) {
+                    return Ok(Some((cur, prop)))
+                }
+                cur = vm.h.objs[int.widen(cur)].proto
+                hops += 1
+            }
+            Ok(None)
+        },
+    }
+}
+
+// Stored: a property slot of an object. Virtual: a property the value has without storing it, such
+// as an array's length. Barred: a byte array ends the search for an index it does not have.
+type Found = Stored(u32, heap.ShapeProp) | Virtual(u64) | Absent | Barred
+
+fn virtual_key(vm: Vm, key: u32) -> bool {
+    key == vm.key_length
+        || key == vm.key_name
+        || key == vm.key_prototype
+        || key == vm.key_last_index
+        || option.is_some(key_index(vm, key))
+}
+
+/// The property `key` of `target`, for a caller that has answered `target`'s own virtual keys.
+fn find_property(mut vm: Vm, target: u64, key: u32) -> Result[Found, u64] {
+    let start = chain_start(vm, target)
+    let hit = chain_find(mut vm, start, key)?
+    if let Some((owner, prop)) = hit {
+        if owner == start || !virtual_key(vm, key) {
+            return Ok(Stored(owner, prop))
+        }
+    } else if !virtual_key(vm, key) {
+        return Ok(Absent)
+    }
+    let last = match hit {
+        Some((owner, _)) => owner,
+        None => heap.NO_HANDLE,
+    }
+    let mut cur = start
+    let mut hops: u64 = 0
+    while cur != last {
+        climb(mut vm, hops)?
+        let object = view vm.h.objs[int.widen(cur)]
+        let next = object.proto
+        if object.sub_kind == heap.SUB_BAG || object.sub_kind == heap.SUB_STRING_PROTO {
+            let holder = holder_value(vm, cur)
+            if has_own_key(vm, holder, key) {
+                return Ok(Virtual(holder))
+            }
+            if val.is_kind(holder, val.KIND_BYTES) && option.is_some(key_index(vm, key)) {
+                return Ok(Barred)
+            }
+        }
+        cur = next
+        hops += 1
+    }
+    Ok(
+        match hit {
+            Some((owner, prop)) => Stored(owner, prop),
+            None => Absent,
+        },
+    )
+}
+
+/// Whether an assignment through an object that inherits virtual `key` from `holder` may make an
+/// own property.
+fn virtual_writable(vm: Vm, holder: u64, key: u32) -> bool {
+    if val.is_kind(holder, val.KIND_OBJ) || is_frozen(vm, holder) {
+        return false
+    }
+    if val.is_kind(holder, val.KIND_ARR) {
+        return key != vm.key_length || !vm.h.arrs[int.widen(val.unbox_handle(holder))].fixed_length
+    }
+    !is_callable(holder) || key == vm.key_prototype
+}
+
+/// Whether `value` has [[Construct]].
+fn constructs(vm: Vm, value: u64) -> bool {
+    let mut target = value
+    while val.is_kind(target, val.KIND_BOUND) {
+        target = vm.h.bounds[int.widen(val.unbox_handle(target))].target
+    }
+    if !val.is_kind(target, val.KIND_CLOSURE) {
+        return is_callable(target) && native_constructs(vm, target)
+    }
+    let closure = view vm.h.closures[int.widen(val.unbox_handle(target))]
+    let proto = view vm.prog.protos[int.widen(closure.proto_idx)]
+    !proto.is_arrow
+        && !proto.is_async
+        && !proto.is_generator
+        && (closure.home == val.UNDEFINED || closure.class_proto != heap.NO_HANDLE)
+}
+
+/// Object.getPrototypeOf, Object.setPrototypeOf and Object.prototype.isPrototypeOf.
+fn prototype_builtin(mut vm: Vm, bid: u32, recv: u64, args: List[u64]) -> Result[u64, u64] {
+    let target = arg_or(args, 0)
+    if bid == B_IS_PROTOTYPE_OF {
+        if !iter_object(target) {
+            return Ok(val.FALSE)
+        }
+        if nullish(recv) {
+            return Err_type(mut vm, "isPrototypeOf requires a receiver")
+        }
+        let wanted = own_props(vm, recv)
+        let found = wanted != heap.NO_HANDLE && has_prototype(mut vm, target, wanted)?
+        return Ok(val.box_bool(found))
+    }
+    if nullish(target) {
+        return Err_type(mut vm, "Cannot convert undefined or null to object")
+    }
+    if bid == B_GET_PROTOTYPE {
+        return Ok(parent_value(vm, target))
+    }
+    let proto = arg_or(args, 1)
+    if proto != val.NULL && !iter_object(proto) {
+        return Err_type(mut vm, "Object prototype must be an object or null")
+    }
+    if iter_object(target) {
+        relink(mut vm, target, proto)?
+    }
+    Ok(target)
+}

@@ -1,0 +1,1163 @@
+//! JavaScript RegExp: a linear engine where it agrees with ECMA-262, and a backtracker elsewhere.
+
+// One parser reads a pattern into a tree over code points. The backtracker runs any tree. The
+// linear engine runs the printed form of an exact tree, on subjects free of what it reads
+// differently. Neither recurses on the subject, and the backtracker stops and resumes anywhere, so
+// the cell's own step and memory limits bound a hostile pattern.
+pkg type Flags: send {
+    global: bool,
+    ignore_case: bool,
+    multiline: bool,
+    dot_all: bool,
+    sticky: bool,
+    unicode: bool
+}
+
+pkg fn parse_flags(s: String) -> Result[Flags, String] {
+    let mut f = Flags(
+        global: false,
+        ignore_case: false,
+        multiline: false,
+        dot_all: false,
+        sticky: false,
+        unicode: false,
+    )
+    for b in string.as_bytes(s) {
+        match b {
+            b'g' => if f.global {
+                return Error(string.from("duplicate regex flag g"))
+            } else {
+                f.global = true
+            },
+            b'i' => if f.ignore_case {
+                return Error(string.from("duplicate regex flag i"))
+            } else {
+                f.ignore_case = true
+            },
+            b'm' => if f.multiline {
+                return Error(string.from("duplicate regex flag m"))
+            } else {
+                f.multiline = true
+            },
+            b's' => if f.dot_all {
+                return Error(string.from("duplicate regex flag s"))
+            } else {
+                f.dot_all = true
+            },
+            b'y' => if f.sticky {
+                return Error(string.from("duplicate regex flag y"))
+            } else {
+                f.sticky = true
+            },
+            b'u' => if f.unicode {
+                return Error(string.from("duplicate regex flag u"))
+            } else {
+                f.unicode = true
+            },
+            b'd' => return Error(string.from("regex match indices are not supported")),
+            b'v' => return Error(string.from(
+                "regex flag 'v' (unicodeSets) is not supported; use 'u'",
+            )),
+            _ => return Error(string.from("invalid regex flag")),
+        }
+    }
+    Ok(take f)
+}
+
+pkg type MatchSpan: send {
+    start: u64,
+    end: u64
+}
+
+pkg type ExecResult: send {
+    full: MatchSpan,
+    groups: List[Option[MatchSpan]]
+}
+
+type PatternInfo: send {
+    source: String,
+    names: List[(String, u64)],
+    retained: u64
+}
+
+type Op: send =
+    One(u32, bool)
+    | In(u32, bool)
+    | At(u8)
+    | Word(bool)
+    | Again(u32, bool)
+    | Put(u32)
+    | Fork(u32) // tries the next op, then the target
+    | Skip(u32) // tries the target, then the next op
+    | Jump(u32)
+    | Run(u32, u32, bool) // a greedy loop over the single character of the next op
+    | Begin(u32)
+    | Turn(u32)
+    | Open(u32)
+    | Next(u32)
+    | Enter(u32)
+    | Leave(u32)
+    | Shun(u32, u32)
+    | Refuse(u32)
+    | Done
+
+// `reg` counts the iterations and `reg + 1` holds where the current one began.
+type Count: send {
+    reg: u32,
+    min: u32,
+    max: u32,
+    greedy: bool,
+    first: u32,
+    last: u32,
+    head: u32,
+    exit: u32
+}
+
+type Program: send {
+    ops: List[Op],
+    loops: List[Count],
+    sets: List[Set],
+    groups: u32,
+    regs: u32
+}
+
+pkg opaque type Compiled: send {
+    flags: Flags,
+    info: PatternInfo,
+    prog: Program,
+    avoid: u8,
+    linear: Option[regex.Regex],
+    steps: u64
+}
+
+type Frame: send =
+    Choice(u32, u64)
+    | Give(u32, u64, u64) // op after the loop, position, lowest position
+    | Undo(u32, u64)
+
+type Backtrack: send {
+    sticky: bool,
+    regs: List[u64],
+    trail: List[Frame],
+    room: u64,
+    start: u64,
+    live: bool,
+    pc: u64,
+    pos: u64,
+    failing: bool,
+    // Where a long op stands when the budget runs out inside it.
+    busy: bool,
+    count: u64,
+    low: u64,
+    at: u64
+}
+
+type LinearSearch: send {
+    sticky: bool,
+    start: u64,
+    walk: regex.CaptureSearch,
+    groups: regex.Groups
+}
+
+/// A suspended search.
+pkg type Search: send = Linear(LinearSearch) | Stepped(Backtrack)
+
+/// How much of a subject has been read to choose the engine that searches it.
+pkg type Subject: send {
+    at: u64,
+    linear: Option[bool]
+}
+
+pkg type Progress: send = Matched(ExecResult) | Missed | Paused | Cramped
+
+// The backtracker runs a pattern whose linear program is larger than this.
+const LINEAR_BYTES: u64 = 131072
+
+/// The bytes of a linear program, and of its working space, that a step makes.
+const COMPILED_BYTES: u64 = 16
+
+const SCRATCH_BYTES: u64 = 32
+
+// The most working space one pattern gets. An automaton whose states do not fit starts over until
+// the engine gives up on it, and the threads that take over read text 40 times slower.
+const CACHE_BUDGET: u64 = 65536
+
+fn cache_budget(re: regex.Regex) -> u64 {
+    order.min(regex.cache_bytes(re), CACHE_BUDGET)
+}
+
+const UNSET: u64 = 0xffffffffffffffff
+
+pkg const FRAME_BYTES: u64 = bytes[Frame]
+
+pkg fn named_slots(c: Compiled) -> View[List[(String, u64)]] in c {
+    view c.info.names
+}
+
+pkg fn names_size(c: Compiled) -> u64 {
+    c.info.retained
+}
+
+/// The working space the linear engine needs to run `c`.
+pkg fn scratch(c: Compiled) -> Option[regex.Cache] {
+    match c.linear {
+        Some(re) => Some(regex.cache_with_budget(re, cache_budget(re))),
+        None => None,
+    }
+}
+
+/// Heap bytes a compiled pattern and its scratch space hold beyond their fixed part.
+pkg fn retained_size(c: Compiled) -> u64 {
+    let mut size = c.info.retained
+        + list.len(c.prog.ops) * bytes[Op]
+        + list.len(c.prog.loops) * bytes[Count]
+    for set in c.prog.sets {
+        size += bytes[Set] + list.len(set.pairs) * bytes[u32]
+    }
+    if let Some(re) = c.linear {
+        size += regex.size(re) + regex.cache_bytes_with_budget(re, cache_budget(re))
+    }
+    size
+}
+
+/// The work of compiling `c` beyond reading the pattern.
+pkg fn compile_steps(c: Compiled) -> u64 {
+    c.steps
+}
+
+/// A pattern with no program: what the slot of a freed regular expression holds.
+pkg fn vacant() -> Compiled {
+    Compiled(
+        flags: Flags(
+            global: false,
+            ignore_case: false,
+            multiline: false,
+            dot_all: false,
+            sticky: false,
+            unicode: false,
+        ),
+        info: PatternInfo(source: string.new(), names: list.new(), retained: 0),
+        prog: Program(ops: list.new(), loops: list.new(), sets: list.new(), groups: 0, regs: 0),
+        avoid: 0,
+        linear: None,
+        steps: 0,
+    )
+}
+
+pkg fn flags_of(c: Compiled) -> Flags {
+    c.flags
+}
+
+pkg fn source_of(c: Compiled) -> String {
+    clone(c.info.source)
+}
+
+pkg fn capture_slots(c: Compiled) -> u64 {
+    1 + int.widen(c.prog.groups)
+}
+
+pkg fn compile(pat: String, flags: String) -> Result[Compiled, String] {
+    let mut parsed = parse_pattern(pat, flags)?
+    let links = replace(mut parsed.links, map.new())
+    let mut tree = read_tree(pat, parsed.flags, parsed.groups, take links)?
+    let mut linear: Option[regex.Regex] = None
+    let mut steps = tree.work
+    if tree.shapes[int.widen(tree.root)].exact {
+        let mut text = string.new()
+        if print_item(tree, tree.root, mut text) {
+            if let Ok(take re) = regex.new(text) {
+                steps += regex.size(re) / COMPILED_BYTES
+                if regex.size(re) <= LINEAR_BYTES {
+                    steps += regex.cache_bytes_with_budget(re, cache_budget(re)) / SCRATCH_BYTES
+                    linear = Some(take re)
+                }
+            }
+        }
+    }
+    let mut prog = Program(
+        ops: list.new(),
+        loops: list.new(),
+        sets: replace(mut tree.sets, list.new()),
+        groups: tree.groups,
+        regs: 2 * tree.groups,
+    )
+    emit_item(mut prog, tree, tree.root, false)
+    list.push(mut prog.ops, Done)
+    Ok(Compiled(
+        flags: parsed.flags,
+        info: replace(
+            mut parsed.info,
+            PatternInfo(source: string.new(), names: list.new(), retained: 0),
+        ),
+        prog: take prog,
+        avoid: tree.avoid,
+        linear: take linear,
+        steps: steps,
+    ))
+}
+
+fn next_op(p: Program) -> u32 {
+    int.narrow(list.len(p.ops))
+}
+
+fn add_regs(mut p: Program) -> u32 {
+    let reg = p.regs
+    p.regs += 2
+    reg
+}
+
+/// Appends the ops of an item. `back` matches it right to left, as lookbehind does.
+fn emit_item(mut p: Program, t: Tree, id: u32, back: bool) {
+    match t.items[int.widen(id)] {
+        Char(cp) => {
+            if single(t, id) {
+                list.push(mut p.ops, One(cp, back))
+            } else if back {
+                list.push(mut p.ops, One(low_half(cp), true))
+                list.push(mut p.ops, One(high_half(cp), true))
+            } else {
+                list.push(mut p.ops, One(high_half(cp), false))
+                list.push(mut p.ops, One(low_half(cp), false))
+            }
+        },
+        Chars(set) => list.push(mut p.ops, In(set, back)),
+        Edge(kind) => list.push(mut p.ops, At(kind)),
+        Bound(negated) => list.push(mut p.ops, Word(negated)),
+        Back(group) => list.push(mut p.ops, Again(group, back)),
+        Seq(parts) => {
+            let size = list.len(parts)
+            for i in 0 .. size {
+                emit_item(
+                    mut p,
+                    t,
+                    parts[
+                        if back {
+                            size - 1 - i
+                        } else {
+                            i
+                        }
+                    ],
+                    back,
+                )
+            }
+        },
+        Alt(parts) => {
+            let size = list.len(parts)
+            let mut ends: List[u64] = list.new()
+            for i in 0 .. size {
+                let fork = list.len(p.ops)
+                if i + 1 < size {
+                    list.push(mut p.ops, Fork(0))
+                }
+                emit_item(mut p, t, parts[i], back)
+                if i + 1 < size {
+                    list.push(mut ends, list.len(p.ops))
+                    list.push(mut p.ops, Jump(0))
+                    p.ops[fork] = Fork(next_op(p))
+                }
+            }
+            for end in ends {
+                p.ops[end] = Jump(next_op(p))
+            }
+        },
+        Group(group, child) => {
+            let open = 2 * (group - 1)
+            let (first, last) = if back {
+                (open + 1, open)
+            } else {
+                (open, open + 1)
+            }
+            list.push(mut p.ops, Put(first))
+            emit_item(mut p, t, child, back)
+            list.push(mut p.ops, Put(last))
+        },
+        Repeat(data) => emit_loop(mut p, t, data, back),
+        Look(child, ahead, positive) => {
+            let reg = add_regs(mut p)
+            let head = list.len(p.ops)
+            list.push(mut p.ops, Enter(reg))
+            emit_item(mut p, t, child, !ahead)
+            if positive {
+                list.push(mut p.ops, Leave(reg))
+            } else {
+                list.push(mut p.ops, Refuse(reg))
+                p.ops[head] = Shun(reg, next_op(p))
+            }
+        },
+    }
+}
+
+fn emit_loop(mut p: Program, t: Tree, data: Loop, back: bool) {
+    if data.max == 0 {
+        return
+    }
+    if data.greedy && single(t, data.child) {
+        list.push(mut p.ops, Run(data.min, data.max, back))
+        emit_item(mut p, t, data.child, back)
+        return
+    }
+    let nullable = t.shapes[int.widen(data.child)].nullable
+    let endless = data.max == NO_LIMIT && data.last < data.first
+    if data.min == 0 && !nullable && (data.max == 1 || endless) {
+        let head = list.len(p.ops)
+        list.push(mut p.ops, Done)
+        emit_item(mut p, t, data.child, back)
+        if endless {
+            list.push(mut p.ops, Jump(int.narrow(head)))
+        }
+        p.ops[head] = if data.greedy {
+            Fork(next_op(p))
+        } else {
+            Skip(next_op(p))
+        }
+        return
+    }
+    let reg = add_regs(mut p)
+    let index = list.len(p.loops)
+    let id: u32 = int.narrow(index)
+    let head = next_op(p) + 1
+    list.push(mut p.ops, Begin(id))
+    list.push(
+        mut p.loops,
+        Count(
+            reg: reg,
+            min: data.min,
+            max: data.max,
+            greedy: data.greedy,
+            first: data.first,
+            last: data.last,
+            head: head,
+            exit: 0,
+        ),
+    )
+    list.push(mut p.ops, Turn(id))
+    list.push(mut p.ops, Open(id))
+    emit_item(mut p, t, data.child, back)
+    list.push(mut p.ops, Next(id))
+    p.loops[index].exit = next_op(p)
+}
+
+/// Reads up to `room` bytes of `raw` for the traits `c` has to avoid and adds them to `count`.
+/// Once `subject.linear` is set, it says whether the linear engine gives JavaScript's answer for
+/// every search of `raw`.
+pkg fn read_subject(
+    c: Compiled,
+    raw: Bytes,
+    ascii: bool,
+    mut subject: Subject,
+    room: u64,
+    mut count: u64,
+) {
+    let avoid = if ascii {
+        c.avoid & BREAKS
+    } else {
+        c.avoid
+    }
+    if option.is_none(c.linear) || avoid == 0 {
+        subject.linear = Some(option.is_some(c.linear))
+        return
+    }
+    let first = subject.at
+    let end = order.min(list.len(raw), first + room)
+    let mut i = first
+    let mut traits = 0u8
+    while i < end && (traits & avoid) == 0 {
+        let b = raw[i]
+        if b >= 128 {
+            traits |= WIDE
+            if b >= 0xf0 {
+                traits |= ASTRAL
+            } else if b == 0xed && raw[i + 1] >= 0xa0 {
+                traits |= LONE_HALF
+            } else if b == 0xe2 && raw[i + 1] == 0x80 && (raw[i + 2] & 0xfe) == 0xa8 {
+                traits |= BREAKS
+            }
+        } else if b == b'\r' {
+            traits |= BREAKS
+        }
+        i += 1
+    }
+    count += i - first
+    subject.at = i
+    if (traits & avoid) != 0 {
+        subject.linear = Some(false)
+    } else if i == list.len(raw) {
+        subject.linear = Some(true)
+    }
+}
+
+/// Bytes `start_search` allocates.
+pkg fn search_size(c: Compiled, linear: bool) -> u64 {
+    if linear {
+        0
+    } else {
+        int.widen(c.prog.regs) * bytes[u64]
+    }
+}
+
+/// `linear` is what `read_subject` found for `raw`.
+pkg fn start_search(c: Compiled, raw: Bytes, at: u64, sticky: bool, linear: bool) -> Search {
+    if linear {
+        let Some(re) = view c.linear else {
+            fail("missing linear engine")
+        }
+        // Such a pattern matches no lone half, so nothing starts inside a pair.
+        let start = if str_js.inside_pair(raw, at) {
+            at + 2
+        } else {
+            at
+        }
+        return Linear(LinearSearch(
+            sticky: sticky,
+            start: at,
+            walk: regex.capture_search(start),
+            groups: regex.groups(re),
+        ))
+    }
+    let mut regs: List[u64] = list.with_capacity(int.widen(c.prog.regs))
+    list.fill(mut regs, int.widen(c.prog.regs), UNSET)
+    Stepped(Backtrack(
+        sticky: sticky,
+        regs: take regs,
+        trail: list.new(),
+        room: 0,
+        start: at,
+        live: false,
+        pc: 0,
+        pos: at,
+        failing: false,
+        busy: false,
+        count: 0,
+        low: 0,
+        at: 0,
+    ))
+}
+
+/// Frames to add when a search is `Cramped`. The caller pays for them first.
+pkg fn wanted_room(c: Compiled, s: Search) -> u64 {
+    match s {
+        Stepped(b) => order.max(b.room, widest_step(c.prog) + 60),
+        Linear(_) => 0,
+    }
+}
+
+pkg fn add_room(mut s: Search, frames: u64) {
+    if let Stepped(mut b) = s {
+        b.room += frames
+    }
+}
+
+/// The most frames one op pushes.
+fn widest_step(p: Program) -> u64 {
+    2 * int.widen(p.groups) + 4
+}
+
+/// The character at `at`, or without the u flag the code unit, and where it ends. The place
+/// between the halves of a four-byte character is two bytes past its start.
+pkg fn read_next(raw: Bytes, at: u64, unicode: bool) -> (u32, u64) {
+    let b = raw[at]
+    if b < 128 {
+        return (int.widen(b), at + 1)
+    }
+    if b < 0xc0 {
+        return (low_half(str_js.code_point(raw, at - 2)), at + 2)
+    }
+    let cp = str_js.code_point(raw, at)
+    if b < 0xe0 {
+        return (cp, at + 2)
+    }
+    if b < 0xf0 {
+        return (cp, at + 3)
+    }
+    if unicode {
+        return (cp, at + 4)
+    }
+    (high_half(cp), at + 2)
+}
+
+/// The character or code unit that ends at `at`, and where it starts.
+fn read_prev(raw: Bytes, at: u64, unicode: bool) -> (u32, u64) {
+    if raw[at - 1] < 128 {
+        return (int.widen(raw[at - 1]), at - 1)
+    }
+    if str_js.inside_pair(raw, at) {
+        return (high_half(str_js.code_point(raw, at - 2)), at - 2)
+    }
+    let mut lead = at - 2
+    while (raw[lead] & 0xc0) == 0x80 {
+        lead -= 1
+    }
+    let cp = str_js.code_point(raw, lead)
+    if cp > 0xffff && !unicode {
+        return (low_half(cp), at - 2)
+    }
+    (cp, lead)
+}
+
+fn same_letter(a: u32, b: u32, unicode: bool) -> bool {
+    if a == b {
+        return true
+    }
+    if a < 128 && b < 128 {
+        return (a | 32) == (b | 32) && (a | 32) >= 97 && (a | 32) <= 122
+    }
+    let mut pairs: List[u32] = list.new()
+    add_pair(mut pairs, a, a)
+    let folded = fold_set(pairs, unicode)
+    let mut i = 0u64
+    while i < list.len(folded) {
+        if b >= folded[i] && b <= folded[i + 1] {
+            return true
+        }
+        i += 2
+    }
+    false
+}
+
+/// Matches the single character op at `pc` at `at` and returns where the subject continues.
+fn take_one(c: Compiled, raw: Bytes, pc: u64, at: u64) -> Option[u64] {
+    let unicode = c.flags.unicode
+    match c.prog.ops[pc] {
+        One(want, back) => {
+            let (cp, next) = if back {
+                if at == 0 {
+                    return None
+                }
+                read_prev(raw, at, unicode)
+            } else {
+                if at == list.len(raw) {
+                    return None
+                }
+                read_next(raw, at, unicode)
+            }
+            if cp == want {
+                Some(next)
+            } else {
+                None
+            }
+        },
+        In(set, back) => {
+            let (cp, next) = if back {
+                if at == 0 {
+                    return None
+                }
+                read_prev(raw, at, unicode)
+            } else {
+                if at == list.len(raw) {
+                    return None
+                }
+                read_next(raw, at, unicode)
+            }
+            if in_set(c.prog.sets[int.widen(set)], cp) {
+                Some(next)
+            } else {
+                None
+            }
+        },
+        re_js.At(..)
+            | re_js.Word(..)
+            | re_js.Again(..)
+            | re_js.Put(..)
+            | re_js.Fork(..)
+            | re_js.Skip(..)
+            | re_js.Jump(..)
+            | re_js.Run(..)
+            | re_js.Begin(..)
+            | re_js.Turn(..)
+            | re_js.Open(..)
+            | re_js.Next(..)
+            | re_js.Enter(..)
+            | re_js.Leave(..)
+            | re_js.Shun(..)
+            | re_js.Refuse(..)
+            | re_js.Done => None,
+    }
+}
+
+fn at_edge(raw: Bytes, kind: u8, at: u64) -> bool {
+    let n = list.len(raw)
+    match kind {
+        b'A' => at == 0,
+        b'^' => at == 0 || terminator(read_prev(raw, at, true).0),
+        b'z' => at == n,
+        b'$' => at == n || terminator(read_next(raw, at, true).0),
+        _ => {
+            if at == n {
+                return true
+            }
+            let (cp, next) = read_next(raw, at, true)
+            terminator(cp) && (next == n || (cp == 13 && next + 1 == n && raw[next] == b'\n'))
+        },
+    }
+}
+
+fn at_word_edge(raw: Bytes, at: u64, wide: bool) -> bool {
+    let before = at != 0 && word_point(read_prev(raw, at, true).0, wide)
+    let after = at != list.len(raw) && word_point(read_next(raw, at, true).0, wide)
+    before != after
+}
+
+/// Compares the text of a group with the text at the position, moving past it. None means the
+/// budget ran out first.
+fn match_again(
+    c: Compiled,
+    raw: Bytes,
+    mut s: Backtrack,
+    group: u32,
+    back: bool,
+    budget: u64,
+    mut spent: u64,
+) -> Option[bool] {
+    let slot: u64 = 2 * (int.widen(group) - 1)
+    let first = s.regs[slot]
+    let last = s.regs[slot + 1]
+    if first == UNSET || last == UNSET {
+        return Some(true)
+    }
+    if !s.busy {
+        s.busy = true
+        s.at = s.pos
+        s.low = if back {
+            last
+        } else {
+            first
+        }
+    }
+    let unicode = c.flags.unicode
+    let (from, limit) = if back {
+        (first, 0u64)
+    } else {
+        (last, list.len(raw))
+    }
+    while s.low != from {
+        if spent >= budget {
+            return None
+        }
+        if s.at == limit {
+            s.busy = false
+            return Some(false)
+        }
+        let ((want, low), (cp, at)) = if back {
+            (read_prev(raw, s.low, unicode), read_prev(raw, s.at, unicode))
+        } else {
+            (read_next(raw, s.low, unicode), read_next(raw, s.at, unicode))
+        }
+        spent += 1
+        if want != cp {
+            if want >= 128 || cp >= 128 {
+                spent += 64
+            }
+            if !c.flags.ignore_case || !same_letter(want, cp, unicode) {
+                s.busy = false
+                return Some(false)
+            }
+        }
+        s.low = low
+        s.at = at
+    }
+    s.busy = false
+    s.pos = s.at
+    Some(true)
+}
+
+fn set_reg(mut s: Backtrack, reg: u32, value: u64) {
+    let i: u64 = int.widen(reg)
+    if s.regs[i] != value {
+        list.push(mut s.trail, Undo(reg, s.regs[i]))
+        s.regs[i] = value
+    }
+}
+
+fn go_on(mut s: Backtrack, pc: u32, pos: u64) {
+    s.pc = int.widen(pc)
+    s.pos = pos
+}
+
+/// Returns to the last untried choice, undoing the registers set since. False means none is left;
+/// `failing` stays set when the budget runs out first.
+fn back_off(c: Compiled, raw: Bytes, mut s: Backtrack, budget: u64, mut spent: u64) -> bool {
+    while spent < budget {
+        let Some(frame) = list.pop(mut s.trail) else {
+            s.failing = false
+            return false
+        }
+        spent += 1
+        match frame {
+            Undo(reg, old) => {
+                s.regs[int.widen(reg)] = old
+            },
+            Choice(pc, pos) => {
+                s.failing = false
+                go_on(mut s, pc, pos)
+                return true
+            },
+            Give(pc, pos, low) => {
+                let back = match c.prog.ops[int.widen(pc) - 1] {
+                    One(_, back) | In(_, back) => back,
+                    re_js.At(..)
+                        | re_js.Word(..)
+                        | re_js.Again(..)
+                        | re_js.Put(..)
+                        | re_js.Fork(..)
+                        | re_js.Skip(..)
+                        | re_js.Jump(..)
+                        | re_js.Run(..)
+                        | re_js.Begin(..)
+                        | re_js.Turn(..)
+                        | re_js.Open(..)
+                        | re_js.Next(..)
+                        | re_js.Enter(..)
+                        | re_js.Leave(..)
+                        | re_js.Shun(..)
+                        | re_js.Refuse(..)
+                        | re_js.Done => false,
+                }
+                let (_, less) = if back {
+                    read_next(raw, pos, c.flags.unicode)
+                } else {
+                    read_prev(raw, pos, c.flags.unicode)
+                }
+                if less != low {
+                    list.push(mut s.trail, Give(pc, less, low))
+                }
+                s.failing = false
+                go_on(mut s, pc, less)
+                return true
+            },
+        }
+    }
+    true
+}
+
+/// Moves to the next start the first op does not rule out. False means there is none.
+fn find_start(c: Compiled, raw: Bytes, mut s: Backtrack, mut spent: u64, budget: u64) -> bool {
+    let n = list.len(raw)
+    let filter = match c.prog.ops[0] {
+        One(_, _) | In(_, _) => true,
+        re_js.At(..)
+            | re_js.Word(..)
+            | re_js.Again(..)
+            | re_js.Put(..)
+            | re_js.Fork(..)
+            | re_js.Skip(..)
+            | re_js.Jump(..)
+            | re_js.Run(..)
+            | re_js.Begin(..)
+            | re_js.Turn(..)
+            | re_js.Open(..)
+            | re_js.Next(..)
+            | re_js.Enter(..)
+            | re_js.Leave(..)
+            | re_js.Shun(..)
+            | re_js.Refuse(..)
+            | re_js.Done => false,
+    }
+    while s.start <= n && spent < budget {
+        if !filter || take_one(c, raw, 0, s.start) != None {
+            s.live = true
+            go_on(mut s, 0, s.start)
+            return true
+        }
+        spent += 1
+        if !next_start(c, raw, mut s) {
+            return false
+        }
+    }
+    s.start <= n
+}
+
+fn next_start(c: Compiled, raw: Bytes, mut s: Backtrack) -> bool {
+    s.live = false
+    if s.sticky || s.start >= list.len(raw) {
+        s.start = list.len(raw) + 1
+        return false
+    }
+    s.start = read_next(raw, s.start, c.flags.unicode).1
+    true
+}
+
+/// Runs a search for about `budget` steps and adds the steps it took to `spent`. A step of the
+/// linear engine is a byte read or a thread moved.
+pkg fn resume(
+    c: Compiled,
+    mut scratch: Option[regex.Cache],
+    raw: Bytes,
+    mut s: Search,
+    budget: u64,
+    mut spent: u64,
+) -> Progress {
+    match s {
+        Linear(mut line) => resume_linear(c, mut scratch, raw, mut line, budget, mut spent),
+        Stepped(mut back) => resume_backtrack(c, raw, mut back, budget, mut spent),
+    }
+}
+
+fn resume_linear(
+    c: Compiled,
+    mut scratch: Option[regex.Cache],
+    raw: Bytes,
+    mut s: LinearSearch,
+    budget: u64,
+    mut spent: u64,
+) -> Progress {
+    if s.sticky && str_js.inside_pair(raw, s.start) {
+        return Missed
+    }
+    let Some(re) = view c.linear else {
+        fail("missing linear engine")
+    }
+    let progress = match scratch {
+        Some(
+            mut cache,
+        ) => regex.resume_captures(re, mut cache, raw, mut s.walk, mut s.groups, budget, mut spent),
+        None => fail("missing linear engine"),
+    }
+    match progress {
+        regex.Paused => return Paused,
+        regex.NotFound => return Missed,
+        regex.Found => (),
+    }
+    let Some(full) = regex.group(s.groups, 0) else {
+        fail("a match without a span")
+    }
+    if s.sticky && full.start != s.start {
+        return Missed
+    }
+    let size = regex.group_len(re)
+    let mut groups: List[Option[MatchSpan]] = list.with_capacity(size)
+    for i in 1 .. size {
+        list.push(
+            mut groups,
+            match regex.group(s.groups, i) {
+                Some(m) => Some(MatchSpan(start: m.start, end: m.end)),
+                None => None,
+            },
+        )
+    }
+    Matched(ExecResult(full: MatchSpan(start: full.start, end: full.end), groups: take groups))
+}
+
+fn resume_backtrack(
+    c: Compiled,
+    raw: Bytes,
+    mut s: Backtrack,
+    budget: u64,
+    mut spent: u64,
+) -> Progress {
+    let margin = widest_step(c.prog)
+    let wide = c.flags.unicode && c.flags.ignore_case
+    loop {
+        if spent >= budget {
+            return Paused
+        }
+        if !s.live {
+            if !find_start(c, raw, mut s, mut spent, budget) {
+                return Missed
+            }
+            continue
+        }
+        if s.failing {
+            if !back_off(c, raw, mut s, budget, mut spent) && !next_start(c, raw, mut s) {
+                return Missed
+            }
+            continue
+        }
+        if list.len(s.trail) + margin > s.room {
+            return Cramped
+        }
+        // An op that ran out of budget was paid for when it began.
+        if !s.busy {
+            spent += 1
+        }
+        let mut fits = true
+        match c.prog.ops[s.pc] {
+            One(_, _) | In(_, _) => match take_one(c, raw, s.pc, s.pos) {
+                Some(next) => {
+                    s.pos = next
+                    s.pc += 1
+                },
+                None => {
+                    fits = false
+                },
+            },
+            At(kind) => {
+                fits = at_edge(raw, kind, s.pos)
+                s.pc += 1
+            },
+            Word(negated) => {
+                fits = at_word_edge(raw, s.pos, wide) != negated
+                s.pc += 1
+            },
+            Again(group, back) => match match_again(c, raw, mut s, group, back, budget, mut spent) {
+                Some(same) => {
+                    fits = same
+                    s.pc += 1
+                },
+                None => return Paused,
+            },
+            Put(reg) => {
+                let pos = s.pos
+                set_reg(mut s, reg, pos)
+                s.pc += 1
+            },
+            Fork(other) => {
+                list.push(mut s.trail, Choice(other, s.pos))
+                s.pc += 1
+            },
+            Skip(target) => {
+                list.push(mut s.trail, Choice(int.narrow(s.pc + 1), s.pos))
+                s.pc = int.widen(target)
+            },
+            Jump(target) => {
+                s.pc = int.widen(target)
+            },
+            Run(min, max, _) => {
+                if !s.busy {
+                    s.busy = true
+                    s.count = 0
+                    s.low = s.pos
+                    s.at = s.pos
+                }
+                let limit = if max == NO_LIMIT {
+                    UNSET
+                } else {
+                    int.widen(max)
+                }
+                while s.count < limit {
+                    if spent >= budget {
+                        return Paused
+                    }
+                    let Some(next) = take_one(c, raw, s.pc + 1, s.at) else {
+                        break
+                    }
+                    spent += 1
+                    s.at = next
+                    s.count += 1
+                    if s.count <= int.widen(min) {
+                        s.low = next
+                    }
+                }
+                s.busy = false
+                fits = s.count >= int.widen(min)
+                s.pc += 2
+                s.pos = s.at
+                if fits && s.at != s.low {
+                    list.push(mut s.trail, Give(int.narrow(s.pc), s.at, s.low))
+                }
+            },
+            Begin(id) => {
+                set_reg(mut s, c.prog.loops[int.widen(id)].reg, 0)
+                s.pc += 1
+            },
+            Turn(id) => {
+                let data = view c.prog.loops[int.widen(id)]
+                let count = s.regs[int.widen(data.reg)]
+                let body: u32 = int.narrow(s.pc + 1)
+                let pos = s.pos
+                if count < int.widen(data.min) {
+                    s.pc += 1
+                } else if data.max != NO_LIMIT && count >= int.widen(data.max) {
+                    s.pc = int.widen(data.exit)
+                } else if data.greedy {
+                    list.push(mut s.trail, Choice(data.exit, pos))
+                    s.pc += 1
+                } else {
+                    list.push(mut s.trail, Choice(body, pos))
+                    s.pc = int.widen(data.exit)
+                }
+            },
+            Open(id) => {
+                let data = view c.prog.loops[int.widen(id)]
+                let pos = s.pos
+                set_reg(mut s, data.reg + 1, pos)
+                let mut slot = 2 * (data.first - 1)
+                while slot < 2 * data.last {
+                    set_reg(mut s, slot, UNSET)
+                    slot += 1
+                    spent += 1
+                }
+                s.pc += 1
+            },
+            Next(id) => {
+                let data = view c.prog.loops[int.widen(id)]
+                let count = s.regs[int.widen(data.reg)]
+                if s.regs[int.widen(data.reg) + 1] == s.pos && count >= int.widen(data.min) {
+                    fits = false
+                } else {
+                    set_reg(mut s, data.reg, count + 1)
+                    s.pc = int.widen(data.head)
+                }
+            },
+            Enter(reg) => {
+                s.regs[int.widen(reg)] = list.len(s.trail)
+                s.regs[int.widen(reg) + 1] = s.pos
+                s.pc += 1
+            },
+            Leave(reg) => {
+                // Drop the choices made inside. What they would undo stays, for the choices below.
+                if !s.busy {
+                    s.busy = true
+                    s.low = s.regs[int.widen(reg)]
+                    s.at = s.low
+                }
+                while s.low < list.len(s.trail) {
+                    if spent >= budget {
+                        return Paused
+                    }
+                    spent += 1
+                    let frame = s.trail[s.low]
+                    if let Undo(_, _) = frame {
+                        let kept = s.at
+                        s.trail[kept] = frame
+                        s.at += 1
+                    }
+                    s.low += 1
+                }
+                s.busy = false
+                list.truncate(mut s.trail, s.at)
+                s.pos = s.regs[int.widen(reg) + 1]
+                s.pc += 1
+            },
+            Shun(reg, exit) => {
+                s.regs[int.widen(reg)] = list.len(s.trail)
+                list.push(mut s.trail, Choice(exit, s.pos))
+                s.pc += 1
+            },
+            Refuse(reg) => {
+                // Undo the body, then the choice `Shun` left: the assertion fails as a whole.
+                let height = s.regs[int.widen(reg)]
+                s.busy = true
+                while list.len(s.trail) > height {
+                    if spent >= budget {
+                        return Paused
+                    }
+                    spent += 1
+                    if let Some(Undo(slot, old)) = list.pop(mut s.trail) {
+                        s.regs[int.widen(slot)] = old
+                    }
+                }
+                s.busy = false
+                fits = false
+            },
+            Done => return Matched(take_match(c, s)),
+        }
+        s.failing = !fits
+    }
+}
+
+fn take_match(c: Compiled, s: Backtrack) -> ExecResult {
+    let mut groups: List[Option[MatchSpan]] = list.with_capacity(int.widen(c.prog.groups))
+    for i in 0u64 .. int.widen(c.prog.groups) {
+        let start = s.regs[2 * i]
+        let end = s.regs[2 * i + 1]
+        list.push(
+            mut groups,
+            if start == UNSET || end == UNSET {
+                None
+            } else {
+                Some(MatchSpan(start: start, end: end))
+            },
+        )
+    }
+    ExecResult(full: MatchSpan(start: s.start, end: s.pos), groups: take groups)
+}

@@ -1,0 +1,1767 @@
+// Native continuations use the same callback frame, exception unwinding, and poll boundary.
+type ArrayPhase: send =
+    ArrayLength
+    | LengthReply
+    | ConvertLength
+    | ConstructorReply
+    | ConvertFromIndex
+    | SliceStart
+    | SliceEnd
+    | FillWrite
+    | ReverseRead
+    | ReverseUpper
+    | ReverseLowerWrite
+    | ReverseUpperWrite
+    | CopyStart
+    | CopyDelete
+    | CopyRead
+    | CopyReply
+    | SpliceRead
+    | SpliceSave
+    | SpliceMove
+    | SpliceWrite
+    | SpliceTrim
+    | SpliceInsert
+    | SpliceResult
+    | MoveIndex
+    | MoveReply
+    | WriteIndex
+    | InsertItems
+    | SetLength
+    | ReturnEdit
+    | ArrayRead
+    | ElementReply
+    | ApplyItem
+    | ApplyResult
+    | CallbackReply
+
+pkg type ArrayWork: send {
+    insert: List[u64],
+    skip: u64,
+    cursor: u64,
+    argc: u64,
+    bid: u32,
+    recv: u64,
+    callback: u64,
+    this_arg: u64,
+    phase: ArrayPhase,
+    convert: CoerceWork,
+    current: u64,
+    needs_initial: bool,
+    has_from_index: bool,
+    index: u64,
+    acc: u64,
+    out: List[u64],
+    reserved: u64,
+    size: u64,
+    flatten: Option[(u64, u64)]
+}
+
+pkg type CallbackOp: send =
+    Array(ArrayWork)
+    | Sort(SortWork)
+    | Collection(CollectionWork)
+    | Replace(ReplaceWork)
+    | JsonWrite(JsonWriteWork)
+    | Revive(ReviveWork)
+    | From(FromWork)
+    | BulkArray(BulkArrayWork)
+    | Object(ObjectWork)
+    | Create(CreateWork)
+    | Bind(BindWork)
+    | ObjectTag(u64)
+    | Resize(ResizeWork)
+    | ArrayEdit(ArrayEditWork)
+    | Regex(RegexWork)
+    | Args(ArgsWork)
+    | Keyed(KeyedWork)
+    | OpCoercion(OpCoercionWork)
+    | Join(JoinWork)
+    | Flat(FlatWork)
+    | Repeat(RepeatWork)
+    | Case(CaseWork)
+    | Text(TextWork)
+    | ByteBlock(ByteWork)
+    | Params(ParamsWork)
+    | StringRaw(StringRawWork)
+    | StringFinish(StringFinishWork)
+    | Clone(CloneWork)
+    | GenStep(GenStepWork)
+    | GuestIter(IterWork)
+    | Cursor(CursorWork)
+    | CallMethod(MethodWork)
+    | PromiseIter(PromiseIterWork)
+    | FromAsync(FromAsyncWork)
+    | ResolveElement(u32, u64, u64)
+    | Collect(CollectWork)
+    | Settle(SettleWork)
+    | InvokeThen(ThenWork)
+    | InstancePrototype(u64, u64)
+    | Finally(FinallyWork)
+    | Entries(EntriesWork)
+    | Pairs(PairsWork)
+    | SetOperation(SetOperationWork)
+    | Spread(SpreadWork)
+    | ErrorText(ErrorTextWork)
+    | ToKey(CoerceWork)
+    | Prepare(PrepareWork)
+    | OwnExec(Box[ExecWork])
+
+pkg type CallbackWork: send {
+    // Out of line: the driver moves a continuation at every step, and the operation is large.
+    op: Box[CallbackOp],
+    awaiting: bool,
+    // A call the continuation issued whose admission was deferred to the next poll.
+    retry: Option[CallbackNext],
+    // The callback result a deferred step reads when it runs again.
+    held: Option[u64],
+    destination: u64,
+    depth: u64
+}
+
+pkg type CallbackNext: send =
+    Continue
+    | Invoke(u64, u64, List[u64])
+    | Construct(u64, List[u64])
+    | Resume(u32, u64, bool)
+    | Complete(u64)
+    // The answer a repeated unit reads; it has no register.
+    | Answered
+    | PublishString(Box[StringFinishWork])
+    | SearchArray(Box[BulkArrayWork])
+    | SortCopy(Box[SortWork])
+    | JoinLike(Box[JoinWork])
+    | FlatLike(Box[FlatWork])
+
+// What the heap is charged for one pending continuation. A fixed figure above its real size, so a
+// change of layout cannot move a collection, and with it a cell's step count.
+const CONTINUATION_BYTES: u64 = 1091
+
+pkg fn is_array_callback(bid: u32) -> bool {
+    bid == B_ARR_MAP
+        || bid == B_ARR_FILTER
+        || bid == B_ARR_FLAT_MAP
+        || bid == B_ARR_FOR_EACH
+        || bid == B_ARR_FIND
+        || bid == B_ARR_FIND_INDEX
+        || bid == B_ARR_FIND_LAST
+        || bid == B_ARR_FIND_LAST_INDEX
+        || bid == B_ARR_SOME
+        || bid == B_ARR_EVERY
+        || bid == B_ARR_REDUCE
+        || bid == B_ARR_REDUCE_RIGHT
+}
+
+fn reverse_walk(bid: u32) -> bool {
+    bid == B_ARR_FIND_LAST
+        || bid == B_ARR_FIND_LAST_INDEX
+        || bid == B_ARR_REDUCE_RIGHT
+        || bid == B_ARR_LAST_INDEX_OF
+}
+
+fn start_array_work(mut vm: Vm, bid: u32, target: u64, args: List[u64]) -> Result[ArrayWork, u64] {
+    if (bid == B_ARR_TO_SORTED || bid == B_ARR_SORT)
+        && arg_or(args, 0) != val.UNDEFINED
+        && !is_callable(args[0]) {
+        return Err_type(mut vm, "sort comparator is not a function")
+    }
+    if nullish(target) {
+        return Err_type(mut vm, string.from("array method requires a receiver"))
+    }
+    let receiver = if val.is_str(target)
+        || val.is_bool(target)
+        || val.is_number(target)
+        || val.is_kind(target, val.KIND_SYMBOL)
+        || val.is_kind(target, val.KIND_BIGINT) {
+        box_primitive(mut vm, target)?
+    } else {
+        target
+    }
+    let reducing = bid == B_ARR_REDUCE || bid == B_ARR_REDUCE_RIGHT
+    Ok(ArrayWork(
+        insert: list.new(),
+        skip: 0,
+        cursor: 0,
+        argc: list.len(args),
+        bid: bid,
+        recv: receiver,
+        callback: arg_or(args, 0),
+        this_arg: if reducing {
+            val.UNDEFINED
+        } else {
+            arg_or(args, 1)
+        },
+        phase: ArrayLength,
+        convert: coerce_start(val.UNDEFINED, false),
+        current: val.UNDEFINED,
+        index: 0,
+        needs_initial: reducing && list.len(args) < 2,
+        has_from_index: list.len(args) >= 2,
+        acc: arg_or(args, 1),
+        out: list.new(),
+        reserved: 0,
+        size: 0,
+        flatten: None,
+    ))
+}
+
+fn to_length(mut vm: Vm, value: u64) -> Result[u64, u64] {
+    let n = to_number(mut vm, value)?
+    if !float.gt(n, 0.0) {
+        return Ok(0)
+    }
+    if float.ge(n, 9007199254740991.0) {
+        return Ok(9007199254740991)
+    }
+    Ok(result.unwrap(float.to_int(float.trunc(n))))
+}
+
+// LengthOfArrayLike is evaluated once, before IsCallable. Each subsequent
+// HasProperty/Get sees mutations made by previous getters and callbacks.
+fn array_length(mut vm: Vm, mut work: ArrayWork, value: u64) -> Result[CallbackNext, u64] {
+    work.size = to_length(mut vm, value)?
+    if copies_array(work.bid) || work.bid == B_ARR_SPLICE {
+        if work.bid == B_ARR_WITH || work.bid == B_ARR_TO_SPLICED || work.bid == B_ARR_SPLICE {
+            work.convert = coerce_start(work.callback, false)
+            work.phase = CopyStart
+            return Ok(Continue)
+        }
+        return start_copy(mut vm, mut work)
+    }
+    if generic_resize(work.bid) {
+        return start_generic_resize(mut vm, mut work)
+    }
+    if work.bid == B_ARR_JOIN || work.bid == B_ARR_TO_LOCALE {
+        let locale = work.bid == B_ARR_TO_LOCALE
+        return Ok(JoinLike(box.new(
+            start_join_width(mut vm, work.recv, work.callback, work.size, locale)?,
+        )))
+    }
+    if work.bid == B_ARR_SORT {
+        if work.size < 2 {
+            return Ok(Complete(work.recv))
+        }
+        return Ok(SortCopy(box.new(
+            sort_width(mut vm, work.bid, work.recv, work.callback, work.size)?,
+        )))
+    }
+    if work.bid == B_ARR_FLAT {
+        return Ok(FlatLike(box.new(start_flat_work(work.recv, work.callback, work.size))))
+    }
+    if work.bid == B_ARR_REVERSE {
+        work.phase = ReverseRead
+        return Ok(Continue)
+    }
+    if work.bid == B_ARR_SLICE || work.bid == B_ARR_FILL {
+        work.convert = coerce_start(work.callback, false)
+        work.phase = SliceStart
+        return Ok(Continue)
+    }
+    if is_array_search(work.bid) {
+        if work.size > 0 && work.has_from_index {
+            work.convert = coerce_start(work.this_arg, false)
+            work.phase = ConvertFromIndex
+            return Ok(Continue)
+        }
+    } else if !is_callable(work.callback) {
+        return Err_type(mut vm, string.from("callback is not a function"))
+    }
+    if work.bid == B_ARR_MAP || work.bid == B_ARR_FILTER || work.bid == B_ARR_FLAT_MAP {
+        if let Some(take next) = check_array_constructor(mut vm, work.recv, None)? {
+            work.phase = ConstructorReply
+            return Ok(take next)
+        }
+    }
+    if work.bid == B_ARR_MAP && work.size > 4294967295 {
+        return Err_range(mut vm, string.from("Invalid array length"))
+    }
+    if reverse_walk(work.bid) {
+        work.index = work.size
+    }
+    work.phase = ArrayRead
+    Ok(Continue)
+}
+
+fn array_visit(mut vm: Vm, mut work: ArrayWork, item: u64) -> Result[CallbackNext, u64] {
+    if work.bid == B_FN_APPLY || work.bid == B_ARR_SLICE {
+        work.current = item
+        work.phase = ApplyItem
+        return Ok(Continue)
+    }
+    if is_array_search(work.bid) {
+        if work.bid == B_ARR_INCLUDES {
+            if same_value_zero(mut vm, item, work.callback)? {
+                return Ok(Complete(val.TRUE))
+            }
+        } else if strict_eq(mut vm, item, work.callback)? {
+            return Ok(Complete(array_index(work.index)))
+        }
+        if !reverse_walk(work.bid) {
+            work.index += 1
+        }
+        work.phase = ArrayRead
+        return Ok(Continue)
+    }
+    if work.needs_initial {
+        work.acc = item
+        work.needs_initial = false
+        if !reverse_walk(work.bid) {
+            work.index += 1
+        }
+        work.phase = ArrayRead
+        return Ok(Continue)
+    }
+    work.current = item
+    work.phase = CallbackReply
+    let mut args: List[u64] = list.with_capacity(4u64)
+    if work.bid == B_ARR_REDUCE || work.bid == B_ARR_REDUCE_RIGHT {
+        list.push(mut args, work.acc)
+    }
+    list.push(mut args, item)
+    list.push(mut args, array_index(work.index))
+    list.push(mut args, work.recv)
+    Ok(Invoke(work.callback, work.this_arg, take args))
+}
+
+fn array_index(i: u64) -> u64 {
+    val.box_num(float.from_int(i))
+}
+
+fn array_step(mut vm: Vm, mut work: ArrayWork, reply: Option[u64]) -> Result[CallbackNext, u64] {
+    let bid = work.bid
+    match work.phase {
+        ArrayLength => {
+            let key = vm.key_length
+            return match read_prop(mut vm, work.recv, key)? {
+                Getter(g) => {
+                    work.phase = LengthReply
+                    Ok(Invoke(g, work.recv, list.new()))
+                },
+                Value(v) => {
+                    work.convert = coerce_start(v, false)
+                    work.phase = ConvertLength
+                    Ok(Continue)
+                },
+            }
+        },
+        LengthReply => {
+            work.convert = coerce_start(option.unwrap(reply), false)
+            work.phase = ConvertLength
+            return Ok(Continue)
+        },
+        ConvertLength => {
+            return match coerce_step(mut vm, mut work.convert, reply)? {
+                Complete(v) => array_length(mut vm, mut work, v),
+                Continue => Ok(Continue),
+                Invoke(a, b, take args) => Ok(Invoke(a, b, take args)),
+                Construct(a, take args) => Ok(Construct(a, take args)),
+                Resume(a, b, c) => Ok(Resume(a, b, c)),
+                Answered => Ok(Answered),
+                PublishString(take work) => Ok(PublishString(take work)),
+                SearchArray(take work) => Ok(SearchArray(take work)),
+                SortCopy(take work) => Ok(SortCopy(take work)),
+                JoinLike(take work) => Ok(JoinLike(take work)),
+                FlatLike(take work) => Ok(FlatLike(take work)),
+            }
+        },
+        ConvertFromIndex => {
+            let value = match coerce_step(mut vm, mut work.convert, reply)? {
+                Complete(v) => v,
+                Continue => return Ok(Continue),
+                Invoke(a, b, take args) => return Ok(Invoke(a, b, take args)),
+                Construct(a, take args) => return Ok(Construct(a, take args)),
+                Resume(a, b, c) => return Ok(Resume(a, b, c)),
+                Answered => return Ok(Answered),
+                PublishString(take work) => return Ok(PublishString(take work)),
+                SearchArray(take work) => return Ok(SearchArray(take work)),
+                SortCopy(take work) => return Ok(SortCopy(take work)),
+                JoinLike(take work) => return Ok(JoinLike(take work)),
+                FlatLike(take work) => return Ok(FlatLike(take work)),
+            }
+            let len: i64 = int.narrow(work.size)
+            let from = search_start(mut vm, value, len)?
+            let offset = if from < 0 {
+                len + from
+            } else {
+                from
+            }
+            // Reverse traversal decrements before Get.
+            let start = if reverse_walk(bid) {
+                order.min(offset + 1, len)
+            } else {
+                order.max(offset, 0)
+            }
+            work.index = int.narrow(start)
+            work.phase = ArrayRead
+            return Ok(Continue)
+        },
+        ConstructorReply => {
+            let _ = check_array_constructor(mut vm, work.recv, reply)?
+            work.phase = ArrayRead
+            return Ok(Continue)
+        },
+        ElementReply => return array_visit(mut vm, mut work, option.unwrap(reply)),
+        SliceStart | SliceEnd => {
+            let value = match coerce_step(mut vm, mut work.convert, reply)? {
+                Complete(v) => v,
+                Continue => return Ok(Continue),
+                Invoke(a, b, take args) => return Ok(Invoke(a, b, take args)),
+                Construct(a, take args) => return Ok(Construct(a, take args)),
+                Resume(a, b, c) => return Ok(Resume(a, b, c)),
+                Answered => return Ok(Answered),
+                PublishString(take work) => return Ok(PublishString(take work)),
+                SearchArray(take work) => return Ok(SearchArray(take work)),
+                SortCopy(take work) => return Ok(SortCopy(take work)),
+                JoinLike(take work) => return Ok(JoinLike(take work)),
+                FlatLike(take work) => return Ok(FlatLike(take work)),
+            }
+            let size: i64 = int.narrow(work.size)
+            let offset = search_start(mut vm, value, size)?
+            let at: u64 = int.narrow(array_clamp(offset, size))
+            if let SliceStart = work.phase {
+                work.index = at
+                if work.this_arg != val.UNDEFINED {
+                    work.convert = coerce_start(work.this_arg, false)
+                    work.phase = SliceEnd
+                    return Ok(Continue)
+                }
+            } else {
+                work.size = at
+            }
+            if bid == B_ARR_FILL {
+                work.phase = FillWrite
+                return Ok(Continue)
+            }
+            if work.size > work.index + 4294967295 {
+                return Err_range(mut vm, "Invalid array length")
+            }
+            work.phase = ArrayRead
+            return Ok(Continue)
+        },
+        FillWrite => {
+            if work.index >= work.size {
+                return Ok(Complete(work.recv))
+            }
+            let key = intern_or_throw(mut vm, "\(work.index)")?
+            work.index += 1
+            return generic_set(mut vm, work.recv, key, work.acc)
+        },
+        ReverseRead
+            | ReverseUpper
+            | ReverseLowerWrite
+            | ReverseUpperWrite => return reverse_step(mut vm, mut work, reply),
+        CopyStart | CopyDelete | CopyRead | CopyReply => return copy_step(mut vm, mut work, reply),
+        SpliceRead
+            | SpliceSave
+            | SpliceMove
+            | SpliceWrite
+            | SpliceTrim
+            | SpliceInsert
+            | SpliceResult => return splice_step(mut vm, mut work, reply),
+        MoveIndex
+            | MoveReply
+            | WriteIndex
+            | InsertItems
+            | SetLength
+            | ReturnEdit => return generic_resize_step(mut vm, mut work, reply),
+        ApplyItem => {
+            charge_out(mut vm, mut work, 1)?
+            list.push(mut work.out, work.current)
+            work.index += 1
+            work.phase = ArrayRead
+            return Ok(Continue)
+        },
+        ApplyResult => return Ok(Complete(option.unwrap(reply))),
+        CallbackReply => {
+            work.phase = ArrayRead
+        },
+        ArrayRead => (),
+    }
+    if let Some((aid, at)) = work.flatten {
+        if at < list.len(vm.h.arrs[aid].elems) {
+            let item = array_property(vm, aid, at)
+            if item != val.HOLE {
+                charge_out(mut vm, mut work, 1)?
+                list.push(mut work.out, item)
+            }
+            work.flatten = Some((aid, at + 1))
+            return Ok(Continue)
+        }
+        work.flatten = None
+    }
+    if let Some(rv) = reply {
+        let i = work.index
+        if bid == B_ARR_MAP {
+            charge_out(mut vm, mut work, 1)?
+            list.push(mut work.out, rv)
+        } else if bid == B_ARR_FILTER {
+            if to_bool(vm, rv) {
+                charge_out(mut vm, mut work, 1)?
+                list.push(mut work.out, work.current)
+            }
+        } else if bid == B_ARR_FLAT_MAP {
+            if val.is_kind(rv, val.KIND_ARR) {
+                work.flatten = Some((int.widen(val.unbox_handle(rv)), 0))
+                work.index += 1
+                return Ok(Continue)
+            } else {
+                charge_out(mut vm, mut work, 1)?
+                list.push(mut work.out, rv)
+            }
+        } else if bid == B_ARR_FIND || bid == B_ARR_FIND_LAST {
+            if to_bool(vm, rv) {
+                return Ok(Complete(work.current))
+            }
+        } else if bid == B_ARR_FIND_INDEX || bid == B_ARR_FIND_LAST_INDEX {
+            if to_bool(vm, rv) {
+                return Ok(Complete(array_index(i)))
+            }
+        } else if bid == B_ARR_SOME {
+            if to_bool(vm, rv) {
+                return Ok(Complete(val.TRUE))
+            }
+        } else if bid == B_ARR_EVERY {
+            if !to_bool(vm, rv) {
+                return Ok(Complete(val.FALSE))
+            }
+        } else if bid == B_ARR_REDUCE || bid == B_ARR_REDUCE_RIGHT {
+            work.acc = rv
+        }
+        if !reverse_walk(bid) {
+            work.index += 1
+        }
+    }
+    let more = if reverse_walk(bid) {
+        work.index > 0
+    } else {
+        work.index < work.size
+    }
+    if more {
+        if reverse_walk(bid) {
+            work.index -= 1
+        }
+        let i = work.index
+        let recv = work.recv
+        let visit_missing = bid == B_ARR_FIND
+            || bid == B_FN_APPLY
+            || bid == B_ARR_INCLUDES
+            || bid == B_ARR_FIND_INDEX
+            || bid == B_ARR_FIND_LAST
+            || bid == B_ARR_FIND_LAST_INDEX
+        let read = if val.is_kind(recv, val.KIND_ARR) {
+            array_read_index(mut vm, recv, i)?
+        } else if val.is_kind(recv, val.KIND_BYTES) {
+            Some(read_elem(mut vm, recv, array_index(i))?)
+        } else {
+            let key = intern_or_throw(mut vm, "\(i)")?
+            if has_property(mut vm, recv, key)? {
+                Some(read_prop(mut vm, recv, key)?)
+            } else {
+                None
+            }
+        }
+        match read {
+            Some(Getter(g)) => {
+                work.phase = ElementReply
+                return Ok(Invoke(g, recv, list.new()))
+            },
+            Some(Value(v)) => {
+                let next = array_visit(mut vm, mut work, v)
+                if vm.deferred_unit && reverse_walk(bid) {
+                    work.index += 1
+                }
+                return take next
+            },
+            None if visit_missing => return array_visit(mut vm, mut work, val.UNDEFINED),
+            None => {
+                if bid == B_ARR_MAP || bid == B_ARR_SLICE {
+                    charge_out(mut vm, mut work, 1)?
+                    list.push(mut work.out, val.HOLE)
+                }
+                if !reverse_walk(bid) {
+                    work.index += 1
+                }
+                return Ok(Continue)
+            },
+        }
+    }
+    if bid == B_FN_APPLY {
+        work.phase = ApplyResult
+        return Ok(Invoke(work.callback, work.this_arg, replace(mut work.out, list.new())))
+    }
+    if bid == B_ARR_MAP || bid == B_ARR_FILTER || bid == B_ARR_FLAT_MAP || bid == B_ARR_SLICE {
+        let out = replace(mut work.out, list.new())
+        let moved = list.len(out) * bytes[u64]
+        vm.h.heap_bytes -= moved
+        work.reserved -= moved
+        let aid = match heap.alloc_arr(mut vm.h, take out) {
+            Ok(x) => x,
+            Error(take e) => return Err_range(mut vm, take e),
+        }
+        return Ok(Complete(val.box_obj(val.KIND_ARR, aid)))
+    }
+    if bid == B_ARR_FIND_INDEX
+        || bid == B_ARR_FIND_LAST_INDEX
+        || bid == B_ARR_INDEX_OF
+        || bid == B_ARR_LAST_INDEX_OF {
+        return Ok(Complete(val.box_i32(-1i32)))
+    }
+    if bid == B_ARR_SOME || bid == B_ARR_INCLUDES {
+        return Ok(Complete(val.FALSE))
+    }
+    if bid == B_ARR_EVERY {
+        return Ok(Complete(val.TRUE))
+    }
+    if bid == B_ARR_REDUCE || bid == B_ARR_REDUCE_RIGHT {
+        if work.needs_initial {
+            return Err_type(mut vm, string.from("Reduce of empty array with no initial value"))
+        }
+        return Ok(Complete(work.acc))
+    }
+    Ok(Complete(val.UNDEFINED))
+}
+
+fn charge_out(mut vm: Vm, mut work: ArrayWork, count: u64) -> Result[(), u64] {
+    if let Error(_) = heap.charge(mut vm.h, count * 8) {
+        return Error(val.UNDEFINED)
+    }
+    work.reserved += count * 8
+    Ok(())
+}
+
+pkg fn uses_callback_work(vm: Vm, bid: u32, recv: u64, args: List[u64]) -> bool {
+    (
+        val.is_kind(recv, val.KIND_ARR)
+            && (
+                uses_bulk_array(bid)
+                    || uses_array_edit(bid)
+                    || bid == B_ARR_JOIN
+                    || bid == B_ARR_TO_LOCALE
+                    || bid == B_ARR_FLAT
+                    || bid == B_ARR_SORT
+                    || bid == B_ARR_TO_SORTED
+            )
+    )
+        || bid == B_ARR_CONCAT
+        || bid == B_OBJ_ASSIGN
+        || is_array_callback(bid)
+        || bid == B_ARR_FROM
+        || bid == B_ARR_FROM_ASYNC
+        || bid == B_FROM_ASYNC_OK
+        || bid == B_FROM_ASYNC_ERR
+        || bid == B_ITER_NEXT
+        || bid == B_DATE_JSON
+        || bid == B_OBJ_TO_LOCALE
+        || bid == B_ARR_TEXT
+        || bid == B_DATE_PRIMITIVE
+        || bid == B_MAP_FOR_EACH
+        || bid == B_SET_FOR_EACH
+        || (bid == B_ARR_CTOR && list.len(args) == 1 && val.is_number(args[0]))
+        || (bid == B_STR_REPEAT && val.is_str(recv))
+        || bid == B_STR_RAW
+        || uses_regex_work(bid, args)
+        || uses_object_work(bid)
+        || uses_descriptors(bid)
+        || bid == B_FN_BIND
+        || bid == B_OBJECT_TAG
+        || bid == B_JSON_STRINGIFY
+        || bid == B_JSON_PARSE
+        || uses_entries_work(bid)
+        || bid == B_PROM_CTOR
+        || bid == B_PROM_CATCH
+        || bid == B_PROM_THEN
+        || bid == B_PROM_FINALLY
+        || bid == B_FINALLY_OK
+        || bid == B_FINALLY_ERR
+        || (generator_method(bid) && generator_receiver(vm, bid, recv))
+        || (bid == B_STR_REPLACE || bid == B_STR_REPLACE_ALL)
+        || bid == B_STRUCTURED_CLONE
+}
+
+fn queue_resize(mut vm: Vm, work: ResizeWork, destination: u64) -> Result[(), u64] {
+    if let Error(_) = heap.charge(mut vm.h, CONTINUATION_BYTES) {
+        vm.h.heap_bytes -= work.unfilled
+        return Error(val.UNDEFINED)
+    }
+    push_callback_op(mut vm, Resize(work), destination)
+    Ok(())
+}
+
+fn queue_callback_op(mut vm: Vm, take op: CallbackOp, destination: u64) -> Result[(), u64] {
+    if let Error(_) = heap.charge(mut vm.h, CONTINUATION_BYTES) {
+        return Error(val.UNDEFINED)
+    }
+    push_callback_op(mut vm, take op, destination)
+    Ok(())
+}
+
+fn push_callback_op(mut vm: Vm, take op: CallbackOp, destination: u64) {
+    list.push(
+        mut vm.callback_work,
+        CallbackWork(
+            op: box.new(take op),
+            awaiting: false,
+            retry: None,
+            held: None,
+            destination: destination,
+            depth: list.len(vm.frames),
+        ),
+    )
+}
+
+pkg fn start_callback_work(
+    mut vm: Vm,
+    bid: u32,
+    recv: u64,
+    args: List[u64],
+    destination: u64,
+) -> Result[CallbackWork, u64] {
+    if let Error(_) = heap.charge(mut vm.h, CONTINUATION_BYTES) {
+        return Error(val.UNDEFINED)
+    }
+    match prepare_callback_op(mut vm, bid, recv, args, destination) {
+        Ok(
+            take op,
+        ) => Ok(CallbackWork(
+            op: box.new(take op),
+            awaiting: false,
+            retry: None,
+            held: None,
+            destination: destination,
+            depth: list.len(vm.frames),
+        )),
+        Error(exc) => {
+            vm.h.heap_bytes -= CONTINUATION_BYTES
+            Error(exc)
+        },
+    }
+}
+
+// ArraySpeciesCreate uses the default array for an absent constructor
+// or an object without a species hook. Other primitives are an error.
+fn check_array_constructor(
+    mut vm: Vm,
+    target: u64,
+    reply: Option[u64],
+) -> Result[Option[CallbackNext], u64] {
+    if !val.is_kind(target, val.KIND_ARR) {
+        return Ok(None)
+    }
+    let value = if let Some(v) = reply {
+        v
+    } else {
+        let key = intern_or_throw(mut vm, "constructor")?
+        match read_prop(mut vm, target, key)? {
+            Getter(g) => return Ok(Some(Invoke(g, target, list.new()))),
+            Value(v) => v,
+        }
+    }
+    if value != val.UNDEFINED && !iter_object(value) {
+        return Err_type(mut vm, "invalid array constructor")
+    }
+    Ok(None)
+}
+
+fn prepare_callback_op(
+    mut vm: Vm,
+    bid: u32,
+    recv: u64,
+    args: List[u64],
+    destination: u64,
+) -> Result[CallbackOp, u64] {
+    if bid == B_STRUCTURED_CLONE {
+        return Ok(Clone(start_clone_work(args)))
+    }
+    if bid == B_OBJ_ASSIGN {
+        let target = arg_or(args, 0)
+        if nullish(target) {
+            return Err_type(mut vm, "Object.assign requires a target")
+        }
+        let object = if iter_object(target) {
+            target
+        } else {
+            box_primitive(mut vm, target)?
+        }
+        let mut work = start_spread(mut vm, object, val.UNDEFINED, val.UNDEFINED)
+        let cost = list.len(args) * bytes[u64]
+        if let Error(_) = heap.charge(mut vm.h, cost) {
+            return Error(val.UNDEFINED)
+        }
+        work.reserved = cost
+        work.sources = clone(args)
+        work.next = 1
+        return Ok(Spread(take work))
+    }
+    if bid == B_DATE_PRIMITIVE {
+        let hint = arg_or(args, 0)
+        if !iter_object(recv) || !val.is_str(hint) {
+            return Err_type(mut vm, "invalid Date primitive conversion")
+        }
+        admit_string(mut vm, val.unbox_str(hint))?
+        let text = str_js.to_utf8_string(vm.h.strs, val.unbox_str(hint))
+        if text != "string" && text != "number" && text != "default" {
+            return Err_type(mut vm, "invalid Date hint")
+        }
+        let mut convert = coerce_start(recv, text != "number")
+        convert.method = 1
+        return Ok(ToKey(convert))
+    }
+    if bid == B_DATE_JSON {
+        if nullish(recv) {
+            return Err_type(mut vm, "toJSON requires a receiver")
+        }
+        let obj = if iter_object(recv) {
+            recv
+        } else {
+            box_primitive(mut vm, recv)?
+        }
+        return Ok(CallMethod(MethodWork(convert: coerce_start(obj, false), phase: JsonValue)))
+    }
+    if bid == B_OBJ_TO_LOCALE {
+        return Ok(CallMethod(MethodWork(convert: coerce_start(recv, true), phase: LocaleText)))
+    }
+    if bid == B_ARR_TEXT {
+        if nullish(recv) {
+            return Err_type(mut vm, "Cannot convert undefined or null to object")
+        }
+        return Ok(CallMethod(MethodWork(convert: coerce_start(recv, true), phase: ArrayText)))
+    }
+    if bid == B_ITER_NEXT {
+        if !public_iterator(vm, recv) {
+            return Err_type(mut vm, "invalid iterator receiver")
+        }
+        if vm.h.objs[int.widen(val.unbox_handle(recv))].sub_kind == heap.SUB_REGEX_MATCHES {
+            return Ok(OwnExec(box.new(start_next_match(vm, recv))))
+        }
+        return Ok(Cursor(CursorWork(
+            cursor: recv,
+            index: 0,
+            phase: CursorStart,
+            convert: coerce_start(val.UNDEFINED, false),
+        )))
+    }
+    if uses_entries_work(bid) {
+        return Ok(Entries(start_entries_work(mut vm, bid, args, destination)?))
+    }
+    if bid == B_PROM_CTOR {
+        return Ok(Settle(start_promise_executor(mut vm, args)?))
+    }
+    if bid == B_PROM_THEN {
+        if !val.is_kind(recv, val.KIND_PROMISE) {
+            return Err_type(mut vm, "incompatible promise receiver")
+        }
+        return Ok(InvokeThen(ThenWork(
+            receiver: recv,
+            fulfilled: arg_or(args, 0),
+            rejected: arg_or(args, 1),
+            ctor: val.UNDEFINED,
+            holder: val.UNDEFINED,
+            is_finally: false,
+            on_finally: val.UNDEFINED,
+            phase: ReadConstructor,
+        )))
+    }
+    if bid == B_PROM_CATCH || bid == B_PROM_FINALLY {
+        return start_then(mut vm, bid, recv, arg_or(args, 0))
+    }
+    if bid == B_FINALLY_OK || bid == B_FINALLY_ERR {
+        let pair_id: u64 = int.widen(val.unbox_handle(recv))
+        let ctor = vm.h.arrs[pair_id].elems[0]
+        let callback = vm.h.arrs[pair_id].elems[1]
+        return Ok(Finally(FinallyWork(
+            ctor: ctor,
+            callback: callback,
+            outcome: arg_or(args, 0),
+            holder: val.UNDEFINED,
+            cleanup_prom: val.UNDEFINED,
+            rejects: bid == B_FINALLY_ERR,
+            phase: CallFinally,
+        )))
+    }
+    if generator_method(bid) {
+        let is_async = bid >= B_ASYNC_GEN_NEXT
+        let method = if is_async {
+            bid - (B_ASYNC_GEN_NEXT - B_GEN_NEXT)
+        } else {
+            bid
+        }
+        let mut step = gen_step_start(
+            val.unbox_handle(recv),
+            arg_or(args, 0),
+            method == B_GEN_THROW,
+            GenObject(is_async),
+        )
+        step.returning = method == B_GEN_RETURN
+        return Ok(GenStep(step))
+    }
+    if bid == B_STR_REPEAT {
+        return Ok(Repeat(start_repeat_work(recv, args)))
+    }
+    if bid == B_STR_TO_LOWER || bid == B_STR_TO_UPPER {
+        return Ok(Case(start_case_work(vm, bid, recv)))
+    }
+    if uses_text_work(vm, bid, recv, args) {
+        return Ok(Text(start_text_work(mut vm, bid, recv, args)?))
+    }
+    if uses_byte_work(vm, bid, args) {
+        return Ok(ByteBlock(start_byte_work(mut vm, bid, args)?))
+    }
+    if uses_params_work(vm, bid, recv, args) {
+        let init = arg_or(args, 0)
+        if bid == B_URLP_CTOR && iter_object(init) {
+            return Ok(Pairs(start_pairs_work(mut vm, init, destination)?))
+        }
+        return Ok(Params(start_params_work(mut vm, bid, recv, args)?))
+    }
+    if bid == B_STR_CONCAT {
+        return Ok(Join(start_concat(mut vm, recv, args)?))
+    }
+    if bid == B_STR_RAW {
+        return Ok(StringRaw(start_string_raw(mut vm, args)?))
+    }
+    if bid == B_ARR_JOIN || bid == B_ARR_TO_LOCALE {
+        return Ok(Join(start_join_work(mut vm, recv, args, bid == B_ARR_TO_LOCALE)?))
+    }
+    if bid == B_ARR_FLAT {
+        let size = list.len(vm.h.arrs[int.widen(val.unbox_handle(recv))].elems)
+        return Ok(Flat(start_flat_work(recv, arg_or(args, 0), size)))
+    }
+    if bid == B_ARR_CTOR {
+        return Ok(Resize(start_array_length(mut vm, val.unbox_f64(args[0]))?))
+    }
+    if uses_regex_work(bid, args) {
+        let mut work = start_regex_work(vm, bid, recv, args)
+        if bid != B_RE_EXEC && bid != B_RE_FLAGS {
+            if own_exec(mut vm, bid, work.regex)? {
+                return Ok(OwnExec(box.new(start_own_exec(mut vm, bid, recv, args)?)))
+            }
+        }
+        if bid == B_STR_SPLIT {
+            work.limit = split_limit(mut vm, args)?
+        }
+        return Ok(Regex(take work))
+    }
+    if bid == B_ARR_SORT || bid == B_ARR_TO_SORTED {
+        return Ok(Sort(start_sort_work(mut vm, bid, recv, args)?))
+    }
+    if bid == B_MAP_FOR_EACH || bid == B_SET_FOR_EACH {
+        return Ok(Collection(start_collection_work(mut vm, bid, recv, args)?))
+    }
+    if bid == B_STR_REPLACE || bid == B_STR_REPLACE_ALL {
+        let pattern = arg_or(args, 0)
+        if val.is_kind(pattern, val.KIND_REGEX) && own_exec(mut vm, bid, pattern)? {
+            return Ok(OwnExec(box.new(start_own_exec(mut vm, bid, recv, args)?)))
+        }
+        return Ok(Replace(start_replace_work(mut vm, bid, recv, args)?))
+    }
+    if bid == B_JSON_STRINGIFY {
+        return Ok(JsonWrite(start_json_write(mut vm, args)?))
+    }
+    if bid == B_JSON_PARSE {
+        return Ok(Revive(start_revive_work(args)))
+    }
+    if bid == B_ARR_FROM || bid == B_ARR_OF {
+        return Ok(From(start_from_work(mut vm, recv, bid == B_ARR_OF, args, destination)?))
+    }
+    if bid == B_ARR_FROM_ASYNC {
+        return Ok(FromAsync(start_from_async(mut vm, recv, args)?))
+    }
+    if bid == B_FROM_ASYNC_OK || bid == B_FROM_ASYNC_ERR {
+        return Ok(FromAsync(resume_from_async(mut vm, recv, bid == B_FROM_ASYNC_ERR, args)?))
+    }
+    if uses_array_edit(bid) {
+        if bid == B_ARR_CONCAT && !iter_object(recv) {
+            if nullish(recv) {
+                return Err_type(mut vm, "concat requires a receiver")
+            }
+            let boxed = box_primitive(mut vm, recv)?
+            return Ok(ArrayEdit(start_array_edit(mut vm, bid, boxed, args)?))
+        }
+        return Ok(ArrayEdit(start_array_edit(mut vm, bid, recv, args)?))
+    }
+    if uses_bulk_array(bid) {
+        let size = list.len(vm.h.arrs[int.widen(val.unbox_handle(recv))].elems)
+        return Ok(BulkArray(start_bulk_array(mut vm, bid, recv, args, size)?))
+    }
+    if bid == B_OBJECT_TAG {
+        return Ok(ObjectTag(recv))
+    }
+    if uses_object_work(bid) {
+        if nullish(arg_or(args, 0)) {
+            return Err_type(mut vm, "object enumeration requires a value")
+        }
+        return Ok(Object(start_object_work(mut vm, bid, args)?))
+    }
+    if uses_descriptors(bid) {
+        return Ok(Create(start_create(mut vm, bid, args)?))
+    }
+    if bid == B_FN_BIND {
+        return Ok(Bind(start_bind(mut vm, recv, args)?))
+    }
+    Ok(Array(start_array_work(mut vm, bid, recv, args)?))
+}
+
+fn callback_step(mut vm: Vm, mut op: CallbackOp, reply: Option[u64]) -> Result[CallbackNext, u64] {
+    take_work(mut vm, 1)?
+    match op {
+        Array(mut work) => array_step(mut vm, mut work, reply),
+        Sort(mut work) => sort_step(mut vm, mut work, reply),
+        Collection(mut work) => collection_step(vm, mut work, reply),
+        Replace(mut work) => replace_step(mut vm, mut work, reply),
+        JsonWrite(mut work) => json_write_step(mut vm, mut work, reply),
+        Revive(mut work) => revive_step(mut vm, mut work, reply),
+        From(mut work) => from_step(mut vm, mut work, reply),
+        BulkArray(mut work) => {
+            if work.check_constructor {
+                if let Some(take next) = check_array_constructor(mut vm, work.recv, reply)? {
+                    return Ok(take next)
+                }
+                work.check_constructor = false
+            }
+            bulk_array_step(mut vm, mut work)
+        },
+        Object(mut work) => object_step(mut vm, mut work, reply),
+        Create(mut work) => create_step(mut vm, mut work, reply),
+        Bind(mut work) => bind_step(mut vm, mut work, reply),
+        ObjectTag(target) => object_tag(mut vm, target, reply),
+        Resize(mut work) => resize_step(mut vm, mut work),
+        ArrayEdit(mut work) => {
+            if work.check_constructor {
+                if let Some(take next) = check_array_constructor(mut vm, work.recv, reply)? {
+                    return Ok(take next)
+                }
+                work.check_constructor = false
+                return array_edit_step(mut vm, mut work, None)
+            }
+            array_edit_step(mut vm, mut work, reply)
+        },
+        Regex(mut work) => regex_step(mut vm, mut work, reply),
+        OwnExec(mut work) => own_exec_step(mut vm, mut work, reply),
+        Args(mut work) => args_step(mut vm, mut work, reply),
+        Keyed(mut work) => keyed_step(mut vm, mut work, reply),
+        OpCoercion(mut work) => primitive_op_step(mut vm, mut work, reply),
+        Join(mut work) => join_step(mut vm, mut work, reply),
+        Flat(mut work) => flat_step(mut vm, mut work, reply),
+        Repeat(mut work) => repeat_step(mut vm, mut work, reply),
+        Prepare(mut work) => prepare_step(mut vm, mut work),
+        Case(mut work) => case_step(mut vm, mut work),
+        Text(mut work) => text_step(mut vm, mut work),
+        ByteBlock(mut work) => byte_step(mut vm, mut work),
+        Params(mut work) => params_step(mut vm, mut work),
+        Pairs(mut work) => pairs_step(mut vm, mut work, reply),
+        StringRaw(mut work) => string_raw_step(mut vm, mut work, reply),
+        StringFinish(mut work) => string_finish_step(mut vm, mut work),
+        Clone(mut work) => clone_step(mut vm, mut work, reply),
+        GenStep(mut work) => gen_step(mut vm, mut work, reply),
+        GuestIter(mut work) => guest_iter_step(mut vm, mut work, reply),
+        Cursor(mut work) => cursor_step(mut vm, mut work, reply),
+        CallMethod(mut work) => method_step(mut vm, mut work, reply),
+        PromiseIter(mut work) => promise_iter_step(mut vm, mut work, reply),
+        FromAsync(mut work) => from_async_step(mut vm, mut work, reply),
+        ResolveElement(bid, cell, value) => resolve_element(mut vm, bid, cell, value, reply),
+        Collect(mut work) => collect_step(mut vm, mut work, reply),
+        Settle(mut work) => settle_step(mut vm, mut work, reply),
+        InvokeThen(mut work) => then_step(mut vm, mut work, reply),
+        InstancePrototype(lhs, rhs) => instance_prototype(mut vm, lhs, rhs, reply),
+        Finally(mut work) => finally_step(mut vm, mut work, reply),
+        Entries(mut work) => entries_next(mut vm, mut work, reply),
+        SetOperation(mut work) => set_operation_step(mut vm, mut work, reply),
+        Spread(mut work) => spread_step(mut vm, mut work, reply),
+        ErrorText(mut work) => error_text_step(mut vm, mut work, reply),
+        ToKey(mut work) => coerce_step(mut vm, mut work, reply),
+    }
+}
+
+fn callback_reservation(op: CallbackOp) -> u64 {
+    match op {
+        Array(w) => w.reserved,
+        Sort(w) => w.reserved,
+        Collection(_) => 0,
+        Replace(w) => w.reserved + w.match_reservation + piece_reservation(w.piece),
+        JsonWrite(w) => w.reserved,
+        Revive(w) => w.reserved
+            + (
+                match w.parse {
+                    Some(parse) => json_parse_reservation(parse),
+                    None => 0,
+                }
+            ),
+        From(w) => w.reserved,
+        BulkArray(w) => w.reserved,
+        Object(w) => w.reserved,
+        Create(w) => list.len(w.pending) * bytes[u64]
+            + (
+                if let Some(r) = w.resize {
+                    r.unfilled
+                } else {
+                    0
+                }
+            ),
+        ObjectTag(_) => 0,
+        Bind(w) => list.len(w.args) * bytes[u64],
+        Resize(w) => w.unfilled,
+        ArrayEdit(w) => w.reserved,
+        Regex(w) => w.reserved + w.match_reservation + piece_reservation(w.piece),
+        OwnExec(w) => w.reserved + piece_reservation(w.piece),
+        Args(w) => w.reserved,
+        Keyed(_) => 0,
+        OpCoercion(_) => 0,
+        Join(w) => w.reserved,
+        Flat(w) => w.reserved,
+        Repeat(w) => w.reserved,
+        Case(w) => w.reserved,
+        Text(w) => text_reservation(w),
+        ByteBlock(w) => w.size,
+        Params(w) => w.reserved,
+        Pairs(w) => w.reserved + w.outer.reserved + w.inner.reserved,
+        StringRaw(w) => w.reserved,
+        StringFinish(w) => list.len(w.raw),
+        Clone(w) => w.reserved,
+        GenStep(_) => 0,
+        GuestIter(_) => 0,
+        Cursor(_) => 0,
+        CallMethod(_) => 0,
+        PromiseIter(_) | FromAsync(_) | ResolveElement(_, _, _) => 0,
+        Collect(w) => w.reserved,
+        Settle(_) => 0,
+        InvokeThen(_) => 0,
+        InstancePrototype(_, _) => 0,
+        Finally(_) => 0,
+        Entries(w) => w.reserved,
+        SetOperation(_) => 0,
+        Spread(w) => w.reserved,
+        ErrorText(_) => 0,
+        ToKey(_) => 0,
+        Prepare(w) => prepare_reservation(w),
+    }
+}
+
+fn release_callback_work(mut vm: Vm, work: CallbackWork) {
+    vm.h.heap_bytes -= CONTINUATION_BYTES + callback_reservation(work.op)
+}
+
+/// Reports every value a continuation holds, in a fixed order, to a window; the collector reads
+/// a large continuation over several chunks by moving the window.
+pkg fn callback_roots(work: CallbackWork, mut roots: heap.RootWindow) {
+    if let Some(held) = work.held {
+        heap.root(mut roots, held)
+    }
+    match work.retry {
+        Some(Invoke(callee, this_arg, args)) => {
+            heap.root(mut roots, callee)
+            heap.root(mut roots, this_arg)
+            heap.root_list(mut roots, args)
+        },
+        Some(Construct(callee, args)) => {
+            heap.root(mut roots, callee)
+            heap.root_list(mut roots, args)
+        },
+        Some(Resume(gid, send, _)) => {
+            heap.root(mut roots, val.box_obj(val.KIND_GEN, gid))
+            heap.root(mut roots, send)
+        },
+        None
+            | Some(
+                vm.Continue
+                    | vm.Invoke(..)
+                    | vm.Construct(..)
+                    | vm.Resume(..)
+                    | vm.Complete(..)
+                    | vm.Answered
+                    | vm.PublishString(..)
+                    | vm.SearchArray(..)
+                    | vm.SortCopy(..)
+                    | vm.JoinLike(..)
+                    | vm.FlatLike(..),
+            ) => (),
+    }
+    match work.op {
+        Prepare(w) => prepare_roots(w, mut roots),
+        Array(w) => {
+            heap.root(mut roots, w.recv)
+            heap.root(mut roots, w.callback)
+            heap.root(mut roots, w.this_arg)
+            heap.root(mut roots, w.acc)
+            if let Some((aid, _)) = w.flatten {
+                heap.root(mut roots, val.box_obj(val.KIND_ARR, int.narrow(aid)))
+            }
+            heap.root(mut roots, w.convert.value)
+            heap.root(mut roots, w.convert.method)
+            heap.root(mut roots, w.current)
+            heap.root_list(mut roots, w.insert)
+            heap.root_list(mut roots, w.out)
+        },
+        Sort(w) => {
+            heap.root(mut roots, w.recv)
+            heap.root(mut roots, w.callback)
+            if let Some(convert) = view w.convert {
+                heap.root(mut roots, convert.value)
+                heap.root(mut roots, convert.method)
+            }
+            heap.root(mut roots, heap.str_value(w.left_text))
+            heap.root(mut roots, heap.str_value(w.right_text))
+            heap.root_list(mut roots, w.input)
+            heap.root_list(mut roots, w.output)
+        },
+        Collection(w) => {
+            heap.root(mut roots, w.recv)
+            heap.root(mut roots, w.callback)
+            heap.root(mut roots, w.this_arg)
+        },
+        Replace(w) => {
+            heap.root(mut roots, w.recv)
+            heap.root(mut roots, w.callback)
+            heap.root(mut roots, w.pattern)
+            heap.root(mut roots, w.replacement)
+            heap.root(mut roots, w.convert.value)
+            heap.root(mut roots, w.convert.method)
+            heap.root_list(mut roots, w.capture_args)
+            heap.root(mut roots, w.named.object)
+        },
+        JsonWrite(w) => {
+            heap.root(mut roots, w.value)
+            heap.root(mut roots, w.key)
+            heap.root(mut roots, w.replacer)
+            heap.root(mut roots, w.root_value)
+            heap.root(mut roots, w.convert.value)
+            heap.root(mut roots, w.convert.method)
+            heap.root_list(mut roots, w.names)
+            heap.root(mut roots, val.box_str(w.hook))
+            if let Quote(text, _, _) = w.phase {
+                heap.root(mut roots, val.box_str(text))
+            } else {
+                heap.root(mut roots, val.UNDEFINED)
+            }
+            let (from, end) = heap.root_span(mut roots, list.len(w.frames), 2)
+            let mut at = from
+            while at < end {
+                heap.root(mut roots, w.frames[at].value)
+                heap.root(mut roots, heap.shape_value(w.frames[at].shape))
+                at += 1
+            }
+            heap.root_rest(mut roots, list.len(w.frames) - end, 2)
+        },
+        Revive(w) => {
+            heap.root(mut roots, w.callback)
+            heap.root(mut roots, w.input)
+            if let Some(convert) = view w.convert {
+                heap.root(mut roots, convert.value)
+                heap.root(mut roots, convert.method)
+            }
+            if let Some((holder, key)) = w.reading {
+                heap.root(mut roots, holder)
+                heap.root(mut roots, key)
+            } else {
+                heap.root(mut roots, val.UNDEFINED)
+                heap.root(mut roots, val.UNDEFINED)
+            }
+            let (from, end) = heap.root_span(mut roots, list.len(w.stack), 4)
+            let mut at = from
+            while at < end {
+                heap.root(mut roots, w.stack[at].value)
+                heap.root(mut roots, w.stack[at].holder)
+                heap.root(mut roots, w.stack[at].key)
+                heap.root(mut roots, heap.shape_value(w.stack[at].shape))
+                at += 1
+            }
+            heap.root_rest(mut roots, list.len(w.stack) - end, 4)
+        },
+        From(w) => {
+            heap.root(mut roots, w.receiver)
+            heap.root(mut roots, w.ctor)
+            heap.root(mut roots, w.target)
+            heap.root(mut roots, w.iter.receiver)
+            heap.root(mut roots, w.iter.record)
+            heap.root(mut roots, w.iter.result)
+            heap.root(mut roots, w.reason)
+            heap.root(mut roots, w.callback)
+            heap.root(mut roots, w.this_arg)
+            heap.root(mut roots, w.convert.value)
+            heap.root(mut roots, w.convert.method)
+            heap.root_list(mut roots, w.out)
+        },
+        BulkArray(w) => {
+            heap.root(mut roots, w.recv)
+            heap.root(mut roots, w.value)
+            heap.root_list(mut roots, w.out)
+        },
+        Create(w) => create_roots(w, mut roots),
+        Bind(w) => {
+            heap.root(mut roots, w.target)
+            heap.root(mut roots, w.receiver)
+            heap.root_list(mut roots, w.args)
+        },
+        ObjectTag(target) => heap.root(mut roots, target),
+        Object(w) => {
+            heap.root(mut roots, w.target)
+            heap.root(mut roots, heap.shape_value(w.shape))
+            heap.root(mut roots, w.key)
+            heap.root(mut roots, w.object)
+            heap.root_list(mut roots, w.out)
+        },
+        Resize(w) => {
+            heap.root(mut roots, w.receiver)
+            heap.root(mut roots, w.value)
+        },
+        ArrayEdit(w) => {
+            heap.root(mut roots, w.recv)
+            heap.root_list(mut roots, w.args)
+            heap.root_list(mut roots, w.out)
+            heap.root_list(mut roots, w.removed)
+        },
+        Regex(w) => {
+            heap.root(mut roots, w.input)
+            heap.root(mut roots, w.regex)
+            heap.root(mut roots, w.convert.value)
+            heap.root(mut roots, w.convert.method)
+            heap.root_list(mut roots, w.captures)
+            heap.root_list(mut roots, w.out)
+            heap.root(mut roots, w.named.object)
+        },
+        OwnExec(w) => exec_roots(w, mut roots),
+        Args(w) => args_roots(w, mut roots),
+        Keyed(w) => keyed_roots(w, mut roots),
+        OpCoercion(w) => {
+            heap.root(mut roots, w.left)
+            heap.root(mut roots, w.right)
+            heap.root(mut roots, w.convert.value)
+            heap.root(mut roots, w.convert.method)
+        },
+        Join(w) => {
+            heap.root(mut roots, w.convert.value)
+            heap.root(mut roots, w.convert.method)
+            heap.root(mut roots, w.default_separator)
+            let (from, end) = heap.root_span(mut roots, list.len(w.stack), 2)
+            let mut at = from
+            while at < end {
+                heap.root(mut roots, w.stack[at].array)
+                heap.root(mut roots, w.stack[at].separator)
+                at += 1
+            }
+            heap.root_rest(mut roots, list.len(w.stack) - end, 2)
+        },
+        Flat(w) => {
+            heap.root(mut roots, w.recv)
+            if let Some(convert) = view w.convert {
+                heap.root(mut roots, convert.value)
+                heap.root(mut roots, convert.method)
+            }
+            let (from, end) = heap.root_span(mut roots, list.len(w.stack), 1)
+            let mut at = from
+            while at < end {
+                heap.root(mut roots, w.stack[at].array)
+                at += 1
+            }
+            heap.root_rest(mut roots, list.len(w.stack) - end, 1)
+            heap.root_list(mut roots, w.out)
+        },
+        Case(w) => heap.root(mut roots, w.source),
+        Repeat(w) => {
+            heap.root(mut roots, w.source)
+            heap.root(mut roots, w.convert.value)
+            heap.root(mut roots, w.convert.method)
+        },
+        StringFinish(_) => (),
+        Clone(w) => clone_roots(w, mut roots),
+        GenStep(w) => {
+            heap.root(mut roots, val.box_obj(val.KIND_GEN, w.gid))
+            heap.root(mut roots, w.send)
+        },
+        GuestIter(w) => {
+            heap.root(mut roots, w.record)
+            heap.root(mut roots, w.receiver)
+            heap.root(mut roots, w.result)
+            heap.root(mut roots, w.sent)
+        },
+        Cursor(w) => {
+            heap.root(mut roots, w.cursor)
+            heap.root(mut roots, w.convert.value)
+            heap.root(mut roots, w.convert.method)
+        },
+        CallMethod(w) => {
+            heap.root(mut roots, w.convert.value)
+            heap.root(mut roots, w.convert.method)
+        },
+        PromiseIter(w) => {
+            heap.root(mut roots, w.ctor)
+            heap.root(mut roots, w.resolver)
+            heap.root(mut roots, w.holder)
+            heap.root(mut roots, w.result)
+            heap.root(mut roots, w.pending)
+            heap.root(mut roots, w.reason)
+            heap.root(mut roots, w.iter.record)
+            heap.root(mut roots, w.iter.receiver)
+            heap.root(mut roots, w.iter.result)
+        },
+        FromAsync(w) => {
+            heap.root(mut roots, w.ctor)
+            heap.root(mut roots, w.items)
+            heap.root(mut roots, w.mapper)
+            heap.root(mut roots, w.this_arg)
+            heap.root(mut roots, w.target)
+            heap.root(mut roots, w.iterator)
+            heap.root(mut roots, w.next_method)
+            heap.root(mut roots, w.pending)
+            heap.root(mut roots, w.pending_val)
+            heap.root(mut roots, w.reason)
+            heap.root(mut roots, val.box_obj(val.KIND_PROMISE, w.out_prom))
+            heap.root(mut roots, w.convert.value)
+            heap.root(mut roots, w.convert.method)
+        },
+        Text(w) => {
+            heap.root(mut roots, w.source)
+            heap.root(mut roots, w.other)
+            heap.root_list(mut roots, w.items)
+        },
+        ByteBlock(w) => heap.root(mut roots, option.unwrap_or(w.source, val.UNDEFINED)),
+        Params(w) => heap.root(mut roots, w.target),
+        Pairs(w) => pairs_roots(w, mut roots),
+        StringRaw(w) => {
+            heap.root(mut roots, w.piece)
+            heap.root(mut roots, w.template)
+            heap.root(mut roots, w.raw)
+            for s in w.subs {
+                heap.root(mut roots, s)
+            }
+            heap.root(mut roots, w.convert.value)
+            heap.root(mut roots, w.convert.method)
+        },
+        ResolveElement(_, cell, value) => {
+            heap.root(mut roots, cell)
+            heap.root(mut roots, value)
+        },
+        Collect(w) => collect_roots(w, mut roots),
+        Settle(w) => settle_roots(w, mut roots),
+        InstancePrototype(lhs, rhs) => {
+            heap.root(mut roots, lhs)
+            heap.root(mut roots, rhs)
+        },
+        InvokeThen(w) => {
+            heap.root(mut roots, w.receiver)
+            heap.root(mut roots, w.fulfilled)
+            heap.root(mut roots, w.rejected)
+            heap.root(mut roots, w.ctor)
+            heap.root(mut roots, w.holder)
+            heap.root(mut roots, w.on_finally)
+        },
+        Entries(w) => entries_roots(w, mut roots),
+        SetOperation(w) => set_operation_roots(w, mut roots),
+        Spread(w) => {
+            heap.root(mut roots, w.target)
+            heap.root(mut roots, w.source)
+            heap.root(mut roots, w.exclude)
+            heap.root_list(mut roots, w.sources)
+            heap.root_list(mut roots, w.keys)
+            heap.root(mut roots, heap.shape_value(w.shape))
+            heap.root(mut roots, heap.key_value(w.key))
+        },
+        ErrorText(w) => {
+            heap.root(mut roots, w.name)
+            heap.root(mut roots, w.receiver)
+            heap.root(mut roots, w.convert.value)
+            heap.root(mut roots, w.convert.method)
+        },
+        ToKey(w) => {
+            heap.root(mut roots, w.value)
+            heap.root(mut roots, w.method)
+        },
+        Finally(w) => {
+            heap.root(mut roots, w.ctor)
+            heap.root(mut roots, w.callback)
+            heap.root(mut roots, w.outcome)
+            heap.root(mut roots, w.holder)
+            heap.root(mut roots, w.cleanup_prom)
+        },
+    }
+}
+
+/// Whether the innermost native continuation runs next: its callback, if any, has returned.
+pkg fn callback_work_ready(vm: Vm) -> bool {
+    let pending = list.len(vm.callback_work)
+    pending != 0 && vm.callback_work[pending - 1].depth == list.len(vm.frames)
+}
+
+/// Advances the innermost native continuation, which must be ready.
+pkg fn advance_callback_work(mut vm: Vm) -> Result[(), u64] {
+    let mut work = option.unwrap(list.pop(mut vm.callback_work))
+    if let Some(take call) = replace(mut work.retry, None) {
+        begin_unit(mut vm)
+        if let Error(exc) = take_work(mut vm, 1) {
+            release_callback_work(mut vm, work)
+            return Error(exc)
+        }
+        return launch_call(mut vm, take work, take call)
+    }
+    let reply = if work.awaiting {
+        Some(vm.regs[work.destination])
+    } else {
+        replace(mut work.held, None)
+    }
+    work.awaiting = false
+    begin_unit(mut vm)
+    let next = match callback_step(mut vm, mut work.op, reply) {
+        Ok(take n) => take n,
+        Error(exc) => {
+            // Steps admit their bulk work before changing their state, so the step runs again.
+            if take_deferral(mut vm) {
+                work.held = reply
+                list.push(mut vm.callback_work, take work)
+                return Ok(())
+            }
+            release_callback_work(mut vm, work)
+            return Error(exc)
+        },
+    }
+    // The call a step issues is its own unit, so a deferred call does not repeat the step. An answer
+    // issues none: a payment it made waits for the unit that asked.
+    if let Answered = next {} else {
+        begin_unit(mut vm)
+    }
+    launch_call(mut vm, take work, take next)
+}
+
+fn launch_call(mut vm: Vm, take issuing: CallbackWork, take next: CallbackNext) -> Result[(), u64] {
+    let mut work = take issuing
+    match take next {
+        SearchArray(take found) => {
+            let search = box.unbox(take found)
+            vm.h.heap_bytes -= callback_reservation(work.op)
+            let aid: u64 = int.widen(val.unbox_handle(search.recv))
+            if array_special(vm, aid) {
+                let start: u64 = if reverse_walk(search.bid) {
+                    int.narrow(order.max(search.cursor + 1, 0))
+                } else {
+                    int.narrow(order.max(search.cursor, 0))
+                }
+                work
+                    .op = box
+                    .new(Array(ArrayWork(
+                    insert: list.new(),
+                    skip: 0,
+                    cursor: 0,
+                    argc: 2,
+                    bid: search.bid,
+                    recv: search.recv,
+                    callback: search.value,
+                    this_arg: val.UNDEFINED,
+                    phase: ArrayRead,
+                    convert: coerce_start(val.UNDEFINED, false),
+                    current: val.UNDEFINED,
+                    index: start,
+                    needs_initial: false,
+                    has_from_index: false,
+                    acc: val.UNDEFINED,
+                    out: list.new(),
+                    reserved: 0,
+                    size: search.size,
+                    flatten: None,
+                )))
+            } else {
+                work.op = box.new(BulkArray(take search))
+            }
+            list.push(mut vm.callback_work, take work)
+        },
+        FlatLike(take flat) => {
+            vm.h.heap_bytes -= callback_reservation(work.op)
+            work.op = box.new(Flat(box.unbox(take flat)))
+            list.push(mut vm.callback_work, take work)
+        },
+        JoinLike(take join) => {
+            vm.h.heap_bytes -= callback_reservation(work.op)
+            work.op = box.new(Join(box.unbox(take join)))
+            list.push(mut vm.callback_work, take work)
+        },
+        SortCopy(take sort) => {
+            vm.h.heap_bytes -= callback_reservation(work.op)
+            work.op = box.new(Sort(box.unbox(take sort)))
+            list.push(mut vm.callback_work, take work)
+        },
+        PublishString(take text) => {
+            vm.h.heap_bytes -= callback_reservation(work.op)
+            work.op = box.new(StringFinish(box.unbox(take text)))
+            list.push(mut vm.callback_work, take work)
+        },
+        Continue => list.push(mut vm.callback_work, take work),
+        Invoke(callback, this_arg, take call_args) => {
+            let destination = work.destination
+            work.awaiting = true
+            list.push(mut vm.callback_work, take work)
+            let attempt = Invoke(callback, this_arg, clone(call_args))
+            let called = dispatch_call(
+                mut vm,
+                callback,
+                this_arg,
+                take call_args,
+                false,
+                destination,
+            )
+            await_call(mut vm, called, take attempt)?
+        },
+        Construct(callee, take call_args) => {
+            let destination = work.destination
+            work.awaiting = true
+            list.push(mut vm.callback_work, take work)
+            let attempt = Construct(callee, clone(call_args))
+            let called = dispatch_call(
+                mut vm,
+                callee,
+                val.UNDEFINED,
+                take call_args,
+                true,
+                destination,
+            )
+            await_call(mut vm, called, take attempt)?
+        },
+        Resume(gid, send, is_throw) => {
+            let destination = work.destination
+            let request = async_request(work.op)
+            let returning = return_request(work.op)
+            work.awaiting = true
+            list.push(mut vm.callback_work, take work)
+            let depth = list.len(vm.callback_work)
+            let resumed = resume_generator(
+                mut vm,
+                gid,
+                send,
+                is_throw,
+                destination,
+                request,
+                returning,
+                heap.NO_HANDLE,
+            )
+            // A throw that escaped the resumed frame already released this work.
+            if list.len(vm.callback_work) < depth {
+                resumed?
+                return Ok(())
+            }
+            await_call(mut vm, resumed, Resume(gid, send, is_throw))?
+        },
+        Answered => release_callback_work(mut vm, work),
+        Complete(value) => {
+            release_callback_work(mut vm, work)
+            vm.regs[work.destination] = value
+        },
+    }
+    Ok(())
+}
+
+// A call that failed before its frame ran releases the continuation awaiting it. A deferred call
+// stays on the continuation and is issued again on the next poll.
+fn await_call(mut vm: Vm, called: Result[(), u64], take attempt: CallbackNext) -> Result[(), u64] {
+    if let Error(exc) = called {
+        if take_deferral(mut vm) {
+            let at = list.len(vm.callback_work) - 1
+            vm.callback_work[at].awaiting = false
+            vm.callback_work[at].retry = Some(take attempt)
+            return Ok(())
+        }
+        if !engine_stopped(vm) && catch_in_work(mut vm, exc) {
+            return Ok(())
+        }
+        let failed = option.unwrap(list.pop(mut vm.callback_work))
+        release_callback_work(mut vm, failed)
+        return Error(exc)
+    }
+    Ok(())
+}
+
+fn top_unwound(vm: Vm) -> bool {
+    let pending = list.len(vm.callback_work)
+    if pending == 0 {
+        return false
+    }
+    let depth = list.len(vm.frames)
+    let top = view vm.callback_work[pending - 1]
+    top.depth >= depth && !(top.awaiting && top.depth == depth && catches(top.op))
+}
+
+/// Drops native continuations whose pending callback frame was unwound by an exception.
+pkg fn drop_unwound_callback_work(mut vm: Vm) {
+    loop {
+        if !top_unwound(vm) {
+            return
+        }
+        let work = option.unwrap(list.pop(mut vm.callback_work))
+        release_callback_work(mut vm, work)
+    }
+}
+
+// Function.prototype.bind observes the target's own length and then its
+// name. Both can run guest getters, including a getter that throws.
+type BindPhase: send = BindLength | BindLengthReply | BindName | BindNameReply
+
+type BindWork: send {
+    phase: BindPhase,
+    target: u64,
+    receiver: u64,
+    length: u64,
+    args: List[u64]
+}
+
+fn start_bind(mut vm: Vm, target: u64, args: List[u64]) -> Result[BindWork, u64] {
+    if !is_callable(target) {
+        return Err_type(mut vm, "bind requires a callable receiver")
+    }
+    let count = list.len(args)
+    admit_bulk(mut vm, count)?
+    let start = order.min(1u64, count)
+    if let Error(_) = heap.charge(mut vm.h, (count - start) * bytes[u64]) {
+        return Error(val.UNDEFINED)
+    }
+    Ok(BindWork(
+        phase: BindLength,
+        target: target,
+        receiver: arg_or(args, 0),
+        length: val.box_i32(0),
+        args: clone(list.slice(args, start, count)),
+    ))
+}
+
+fn bind_step(mut vm: Vm, mut w: BindWork, reply: Option[u64]) -> Result[CallbackNext, u64] {
+    if let BindLength | BindLengthReply = w.phase {
+        let v = if let Some(value) = reply {
+            value
+        } else if has_own_key(vm, w.target, vm.key_length) {
+            match read_prop(mut vm, w.target, vm.key_length)? {
+                Getter(g) => {
+                    w.phase = BindLengthReply
+                    return Ok(Invoke(g, w.target, list.new()))
+                },
+                Value(value) => value,
+            }
+        } else {
+            val.UNDEFINED
+        }
+        if val.is_number(v) {
+            let remaining = float.trunc(val.unbox_f64(v)) - float.from_int(list.len(w.args))
+            if float.gt(remaining, 0.0) {
+                w.length = val.box_num(remaining)
+            }
+        }
+        w.phase = BindName
+        return Ok(Continue)
+    }
+    let v = if let Some(value) = reply {
+        value
+    } else {
+        match read_prop(mut vm, w.target, vm.key_name)? {
+            Getter(g) => {
+                w.phase = BindNameReply
+                return Ok(Invoke(g, w.target, list.new()))
+            },
+            Value(value) => value,
+        }
+    }
+    let suffix = if val.is_str(v) {
+        to_string_native(mut vm, v)?
+    } else {
+        string.new()
+    }
+    let name = alloc_str_val(mut vm, "bound \(suffix)")?
+    let args = replace(mut w.args, list.new())
+    vm.h.heap_bytes -= list.len(args) * bytes[u64]
+    match heap.alloc_bound(mut vm.h, w.target, name, w.length, w.receiver, take args) {
+        Ok(id) => Ok(Complete(val.box_obj(val.KIND_BOUND, id))),
+        Error(take e) => Err_range(mut vm, take e),
+    }
+}

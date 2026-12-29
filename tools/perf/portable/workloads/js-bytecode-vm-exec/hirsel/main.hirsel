@@ -1,0 +1,287 @@
+fn cell_limits() -> js.CellLimits {
+    js.CellLimits(
+        steps: 20000000,
+        charged_bytes: 4194304,
+        source_bytes: 8192,
+        depth: 64,
+        calls: 8,
+        wire_bytes: 16384,
+        result_bytes: 16384,
+        log_bytes: 8192,
+        log_count: 64,
+        diagnostic_bytes: 4096,
+        diagnostic_frames: 12,
+    )
+}
+
+fn perf_toggle(
+    d: Dir,
+    ctl_path: String,
+    ack_path: String,
+    command: String,
+) -> Result[(), String] waits {
+    let mut ctl = std.file.open(d, ctl_path, Write) ?=> |_| string.from("cannot open perf.ctl")
+    if let Error(_) = std.file.write_all(mut ctl, string.as_bytes(command)) {
+        return Error(string.from("cannot write perf.ctl"))
+    }
+    if let Error(_) = std.file.close(take ctl) {
+        return Error(string.from("cannot close perf.ctl"))
+    }
+    let mut ack = std.file.open(d, ack_path, Read) ?=> |_| string.from("cannot open perf.ack")
+    let mut got: Bytes = list.new()
+    while list.len(got) < 5u64 {
+        let mut buf: Bytes = list.with_capacity(5u64 - list.len(got))
+        match std.file.read_into(mut ack, mut buf) {
+            Ok(0) => return Error(string.from("perf.ack closed")),
+            Ok(_) => list.extend(mut got, buf),
+            Error(_) => return Error(string.from("cannot read perf.ack")),
+        }
+    }
+    if let Error(_) = std.file.close(take ack) {
+        return Error(string.from("cannot close perf.ack"))
+    }
+    if got != b"ack\n\x00" {
+        return Error(string.from("perf did not acknowledge"))
+    }
+    Ok(())
+}
+
+fn perf_fifo_ready(d: Dir, fifo: Option[(String, String)]) -> Option[(String, String)] waits {
+    let Some((ctl, ack)) = fifo else {
+        return None
+    }
+    if result.is_ok(std.dir.stat(d, clone(ctl))) && result.is_ok(std.dir.stat(d, clone(ack))) {
+        Some((clone(ctl), clone(ack)))
+    } else {
+        None
+    }
+}
+
+fn toggle(d: Dir, fifo: Option[(String, String)], command: String) -> Result[(), String] waits {
+    if let Some((ctl, ack)) = fifo {
+        perf_toggle(d, clone(ctl), clone(ack), command)?
+    }
+    Ok(())
+}
+
+fn finish(mut cell: js.CellVm) -> Result[js.CellOutcome, String] {
+    loop {
+        match js.codemode_poll(mut cell, 2048u32) {
+            Yield => (),
+            Finished(take outcome) => return Ok(take outcome),
+            Issue(_) | Waiting => return Error("script requested host work"),
+        }
+    }
+}
+
+fn canonical(take outcome: js.CellOutcome) -> Result[String, String] {
+    let js.CellOutcome(value_json: take value, error: take failure, ..) = take outcome
+    match take value {
+        Some(take raw) => {
+            match string.from_utf8(take raw) {
+                Ok(text) => Ok(text),
+                Error(_) => Error("result is not UTF-8"),
+            }
+        },
+        None => {
+            let Some(error) = failure else {
+                return Error("missing completion or error")
+            }
+            Error(clone(error.name))
+        },
+    }
+}
+
+fn evaluate(source: String) -> Result[String, String] {
+    canonical(js.evaluate(source, cell_limits()))
+}
+
+fn digest(values: List[String]) -> String {
+    let mut h = 14695981039346656037u64
+    for value in values {
+        for b in string.as_bytes(value) {
+            h = int.wrapping_mul(h ^ int.widen::[u8, u64](b), 1099511628211u64)
+        }
+        for b in b"\n" {
+            h = int.wrapping_mul(h ^ int.widen::[u8, u64](b), 1099511628211u64)
+        }
+    }
+    "\(h:016x)"
+}
+
+fn expected(take case: corpus.Case) -> Result[String, String] {
+    let corpus.Case(expected: take value, error: take failure, ..) = take case
+    match (value, failure) {
+        (Some(take value), None) => Ok(take value),
+        (None, Some(take error)) => Error(take error),
+        _ => Error("malformed corpus expectation"),
+    }
+}
+
+pub fn verify() -> Result[(u64, u64, String), String] {
+    let mut valid = 0u64
+    let mut rejected = 0u64
+    let mut transcript: List[String] = list.new()
+    for case in corpus.cases() {
+        let got = evaluate(clone(case.source))
+        let want = expected(clone(case))
+        match (got, want) {
+            (Ok(actual), Ok(want_value)) => {
+                if actual != want_value {
+                    return Error("oracle mismatch in \(case.name): \(actual) != \(want_value)")
+                }
+                valid += 1
+                list.push(mut transcript, take actual)
+            },
+            (Error(actual), Error(want_error)) => {
+                if actual != want_error {
+                    return Error("error mismatch in \(case.name): \(actual) != \(want_error)")
+                }
+                rejected += 1
+                list.push(mut transcript, take actual)
+            },
+            (Ok(actual), Error(want_error)) => {
+                return Error("accepted negative \(case.name): \(actual), wanted \(want_error)")
+            },
+            (Error(actual), Ok(want_value)) => {
+                return Error("rejected valid \(case.name): \(actual), wanted \(want_value)")
+            },
+        }
+    }
+    Ok((valid, rejected, digest(transcript)))
+}
+
+fn valid_cases() -> List[corpus.Case] {
+    let mut out: List[corpus.Case] = list.new()
+    for take case in corpus.cases() {
+        if case.expected != None {
+            list.push(mut out, take case)
+        }
+    }
+    out
+}
+
+fn run_e2e(
+    d: Dir,
+    clock: Clock,
+    rounds: u64,
+    fifo: Option[(String, String)],
+) -> Result[(u64, u64, String), String] waits {
+    let cases = valid_cases()
+    let mut transcript: List[String] = list.new()
+    toggle(d, clone(fifo), "enable\n")?
+    let start = host.mono_ns(clock)
+    let mut units = 0u64
+    for _ in 0u64 .. rounds {
+        for case in cases {
+            let got = evaluate(clone(case.source)) ?=> |why| "e2e \(case.name): \(why)"
+            list.push(mut transcript, take got)
+            units += 1
+        }
+    }
+    let ns = host.mono_ns(clock) - start
+    toggle(d, fifo, "disable\n")?
+    Ok((ns, units, digest(transcript)))
+}
+
+fn compile_programs(rounds: u64) -> Result[List[js.CellProgram], String] {
+    let cases = valid_cases()
+    let mut programs: List[js.CellProgram] = list.new()
+    for _ in 0u64 .. rounds {
+        for case in cases {
+            let program = js.codemode_compile(clone(case.source), list.new(), cell_limits())
+                ?=> |failure| "compile \(case.name): \(failure.error.name)"
+            list.push(mut programs, take program)
+        }
+    }
+    list.reverse(mut programs)
+    Ok(take programs)
+}
+
+fn run_vm(
+    d: Dir,
+    clock: Clock,
+    rounds: u64,
+    fifo: Option[(String, String)],
+) -> Result[(u64, u64, String), String] waits {
+    let mut programs = compile_programs(rounds)?
+    toggle(d, clone(fifo), "enable\n")?
+    let start = host.mono_ns(clock)
+    let mut transcript: List[String] = list.new()
+    let mut units = 0u64
+    while !list.is_empty(programs) {
+        let Some(take program) = list.pop(mut programs) else {
+            break
+        }
+        let mut cell = js.codemode_start(take program, 42u64, 1700000000000u64)
+            ?=> |failure| "start: \(failure.error.name)"
+        let outcome = finish(mut cell)?
+        let got = canonical(take outcome) ?=> |why| "poll: \(why)"
+        list.push(mut transcript, take got)
+        units += 1
+    }
+    let ns = host.mono_ns(clock) - start
+    toggle(d, fifo, "disable\n")?
+    Ok((ns, units, digest(transcript)))
+}
+
+fn write_json(
+    out: Stdout,
+    mode: String,
+    ns: u64,
+    units: u64,
+    digest: String,
+) -> Result[(), String] waits {
+    stdout.write(
+        out, "{\"mode\":\"\(mode)\",\"units\":\(units),\"kernel_ns\":\(ns),\"digest\":\"\(digest)\"}\n",
+    )
+        ?=> |_| "stdout"
+    Ok(())
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), Exit] waits {
+    let mode = match args.get(argv, 0) {
+        Some(text) => string.from(text),
+        None => string.from("check"),
+    }
+    let rounds: u64 = match args.get(argv, 1) {
+        Some(text) => int.parse(text) ?=> |_| Exit(status: 2),
+        None => 1u64,
+    }
+    if rounds == 0u64 {
+        return Error(Exit(status: 2))
+    }
+    if mode == "check" {
+        let (valid, rejected, digest) = verify()
+            ?=> |why| {
+                let _ = stdout.write(out, "\(why)\n")
+                Exit(status: 1)
+            }
+        let _ = stdout.write(
+            out, "{\"mode\":\"check\",\"valid\":\(valid),\"rejected\":\(rejected),\"digest\":\"\(digest)\"}\n",
+        )
+        return Ok(())
+    }
+    let fifo = match args.get(argv, 2) {
+        Some(flag) if string.from(flag) == "--perf-fifo" => {
+            let Some(ctl) = args.get(argv, 3) else {
+                return Error(Exit(status: 2))
+            }
+            let Some(ack) = args.get(argv, 4) else {
+                return Error(Exit(status: 2))
+            }
+            perf_fifo_ready(d, Some((string.from(ctl), string.from(ack))))
+        },
+        Some(_) => return Error(Exit(status: 2)),
+        None => None,
+    }
+    let (ns, units, digest) = if mode == "e2e" {
+        run_e2e(d, clock, rounds, fifo) ?=> |_| Exit(status: 1)
+    } else if mode == "vm" {
+        run_vm(d, clock, rounds, fifo) ?=> |_| Exit(status: 1)
+    } else {
+        return Error(Exit(status: 2))
+    }
+    write_json(out, mode, ns, units, digest) ?=> |_| Exit(status: 1)
+    Ok(())
+}

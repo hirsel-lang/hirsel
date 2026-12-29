@@ -1,0 +1,527 @@
+// Hashed Map and Set operations. ECMA-262 (§24.1, §24.2) asks for access that is sublinear on
+// average; each lookup probes an open-addressing index instead of scanning the entries.
+//
+// Growth. The index doubles (minimum 8 slots) on the insert that would take the entry count past
+// half the slots: the insert of entry n grows it when 2 × (n + 1) > slots. The old index stays
+// readable, and every insert moves at most COLL_MIGRATE entries of the `split` entries that
+// predate the growth into the new index. Migration ends within split / 2 inserts, and the next
+// growth needs at least split more, so no growth meets an unfinished migration.
+//
+// Cost. An operation counts points before it changes anything, and its unit admits
+// `coll_steps(points)` through `admit_bulk`:
+// - COLL_OP_POINTS for the operation (hash, entry access, size bookkeeping);
+// - one point for each index slot it reads, whether looking for a key or for a free slot;
+// - COLL_MOVE_POINTS for each entry migration visits;
+// - one point per COLL_ZERO_SLOTS slots of a new index;
+// - one point per COLL_COMPARE_BYTES bytes of string key compared after the hashes match, and
+//   one per BigInt limb hashed or compared.
+// A probe stops counting once the points pass what the poll can still admit, so the unadmitted
+// work a deferred or stopped operation does is bounded by that allowance.
+pkg const COLL_OP_POINTS: u64 = 16
+
+pkg const COLL_MOVE_POINTS: u64 = 1
+
+pkg const COLL_ZERO_SLOTS: u64 = 16
+
+pkg const COLL_COMPARE_BYTES: u64 = 32
+
+pkg const COLL_MIGRATE: u64 = 2
+
+pkg const COLL_MIN_SLOTS: u64 = 8
+
+/// Steps charged per point: `COLL_STEPS_NUM / COLL_STEPS_DEN`, rounded up per operation.
+pkg const COLL_STEPS_NUM: u64 = 2
+
+pkg const COLL_STEPS_DEN: u64 = 1
+
+pkg fn coll_steps(points: u64) -> u64 {
+    (points * COLL_STEPS_NUM + COLL_STEPS_DEN - 1) / COLL_STEPS_DEN
+}
+
+fn coll_allowance(vm: Vm) -> u64 {
+    let steps = if vm.slice_quantum == 0 {
+        vm.fuel
+    } else {
+        int.saturating_sub(vm.slice_quantum + SLICE_OVERRUN, vm.slice_base - vm.fuel)
+    }
+    let capped = order.min(steps, 1u64 << 40)
+    capped * COLL_STEPS_DEN / COLL_STEPS_NUM
+}
+
+fn coll_mix(x: u64) -> u64 {
+    let a = int.wrapping_mul(x ^ (x >> 30), 0xbf58476d1ce4e5b9u64)
+    let b = int.wrapping_mul(a ^ (a >> 27), 0x94d049bb133111ebu64)
+    b ^ (b >> 31)
+}
+
+/// The SameValueZero hash of `k` and the points hashing it costs beyond COLL_OP_POINTS. Equal
+/// numbers hash alike whatever their boxing, NaNs hash alike, and -0 hashes as +0.
+pkg fn coll_hash(vm: Vm, k: u64) -> (u64, u64) {
+    if val.is_number(k) {
+        let f = val.unbox_f64(k)
+        let bits = if std.float.is_nan(f) {
+            0x7ff8000000000000u64
+        } else if float.eq(f, 0.0) {
+            0u64
+        } else {
+            float.to_bits64(f)
+        }
+        return (coll_mix(bits), 0)
+    }
+    if val.is_str(k) {
+        let id: u64 = int.widen(val.unbox_str(k))
+        return (coll_mix(vm.h.strs.entries[id].hash ^ 0x9e3779b97f4a7c15u64), 0)
+    }
+    if val.is_kind(k, val.KIND_BIGINT) {
+        let big = view vm.h.bigints[int.widen(val.unbox_handle(k))].value
+        let mut h: u64 = if big.neg {
+            1
+        } else {
+            2
+        }
+        for limb in big.limbs {
+            h = coll_mix(h ^ int.widen(limb))
+        }
+        return (coll_mix(h ^ 0x632be59bd9b4e019u64), list.len(big.limbs))
+    }
+    (coll_mix(k), 0)
+}
+
+fn coll_compare_points(vm: Vm, a: u64, b: u64) -> u64 {
+    if val.is_str(a) && val.is_str(b) && a != b {
+        let len: u64 = int.widen(str_js.utf16_len(vm.h.strs, val.unbox_str(a)))
+        return len / COLL_COMPARE_BYTES
+    }
+    if val.is_kind(a, val.KIND_BIGINT) && val.is_kind(b, val.KIND_BIGINT) {
+        return list.len(vm.h.bigints[int.widen(val.unbox_handle(a))].value.limbs)
+    }
+    0
+}
+
+pkg fn coll_of(vm: Vm, is_map: bool, id: u64) -> View[heap.JsCollection] in vm {
+    if is_map {
+        view vm.h.maps[id]
+    } else {
+        view vm.h.sets[id]
+    }
+}
+
+fn coll_probe(
+    vm: Vm,
+    c: heap.JsCollection,
+    slots: List[u32],
+    key: u64,
+    h: u64,
+    from: u64,
+    limit: u64,
+) -> (Option[u64], u64) {
+    let cap = list.len(slots)
+    let mut points = from
+    if cap == 0 {
+        return (None, points)
+    }
+    let mask = cap - 1
+    let mut i = h & mask
+    loop {
+        points += 1
+        if points > limit {
+            return (None, points)
+        }
+        let s = slots[i]
+        if s == 0u32 {
+            return (None, points)
+        }
+        let slot: u64 = int.widen(s)
+        let at = slot - 1
+        let e = c.entries[at]
+        if e.present && e.hash == h {
+            points += coll_compare_points(vm, e.key, key)
+            if both_nan(e.key, key) || equal_now(vm, e.key, key) {
+                return (Some(at), points)
+            }
+        }
+        i = (i + 1) & mask
+    }
+}
+
+fn coll_lookup(
+    vm: Vm,
+    c: heap.JsCollection,
+    key: u64,
+    h: u64,
+    from: u64,
+    limit: u64,
+) -> (Option[u64], u64) {
+    let (found, points) = coll_probe(vm, c, c.slots, key, h, from, limit)
+    if let Some(_) = found {
+        return (found, points)
+    }
+    if points > limit || c.migrated >= c.split {
+        return (None, points)
+    }
+    coll_probe(vm, c, c.old, key, h, points, limit)
+}
+
+/// Finds the entry index holding `key`, after admitting the lookup.
+pkg fn coll_find(mut vm: Vm, is_map: bool, id: u64, given: u64) -> Result[Option[u64], u64] {
+    let key = canonical_key(mut vm, given)?
+    let (h, hashing) = coll_hash(vm, key)
+    let limit = coll_allowance(vm)
+    let (
+        found,
+        points,
+    ) = coll_lookup(vm, coll_of(vm, is_map, id), key, h, COLL_OP_POINTS + hashing, limit)
+    admit_bulk(mut vm, coll_steps(points))?
+    Ok(found)
+}
+
+pkg fn coll_get(mut vm: Vm, is_map: bool, id: u64, key: u64) -> Result[Option[u64], u64] {
+    match coll_find(mut vm, is_map, id, key)? {
+        Some(at) => Ok(Some(coll_of(vm, is_map, id).entries[at].value)),
+        None => Ok(None),
+    }
+}
+
+pkg fn coll_delete(mut vm: Vm, is_map: bool, id: u64, key: u64) -> Result[bool, u64] {
+    let Some(at) = coll_find(mut vm, is_map, id, key)? else {
+        return Ok(false)
+    }
+    if is_map {
+        vm.h.maps[id].entries[at].present = false
+        vm.h.maps[id].size -= 1
+    } else {
+        vm.h.sets[id].entries[at].present = false
+        vm.h.sets[id].size -= 1
+    }
+    Ok(true)
+}
+
+pkg fn coll_clear(mut vm: Vm, is_map: bool, id: u64) {
+    heap.clear_collection(mut vm.h, is_map, id)
+}
+
+/// An admitted insertion: the entry already holding the key, or where the new entry and the
+/// entries migration moves go.
+pkg type CollPut: send {
+    found: Option[u64],
+    // The key as it is kept.
+    key: u64,
+    hash: u64,
+    // The new index size, or 0 when the index keeps its size.
+    grow: u64,
+    moved: List[u64],
+    moved_to: List[u64],
+    migrated: u64,
+    place: u64
+}
+
+fn coll_free_slot(
+    slots: List[u32],
+    fresh: bool,
+    cap: u64,
+    h: u64,
+    taken: List[u64],
+    from: u64,
+    limit: u64,
+) -> (u64, u64) {
+    let mask = cap - 1
+    let mut i = h & mask
+    let mut points = from
+    loop {
+        points += 1
+        if points > limit {
+            return (i, points)
+        }
+        if (fresh || slots[i] == 0u32) && !list.contains(taken, i) {
+            return (i, points)
+        }
+        i = (i + 1) & mask
+    }
+}
+
+fn coll_plan(
+    vm: Vm,
+    c: heap.JsCollection,
+    key: u64,
+    h: u64,
+    from: u64,
+    limit: u64,
+) -> (CollPut, u64) {
+    let (found, looked) = coll_lookup(vm, c, key, h, from, limit)
+    let mut plan = CollPut(
+        found: found,
+        key: key,
+        hash: h,
+        grow: 0,
+        moved: list.new(),
+        moved_to: list.new(),
+        migrated: c.migrated,
+        place: 0,
+    )
+    if let Some(_) = found {
+        return (take plan, looked)
+    }
+    if looked > limit {
+        return (take plan, looked)
+    }
+    let mut points = looked
+    let n = list.len(c.entries)
+    let cap = list.len(c.slots)
+    let fresh = 2 * (n + 1) > cap
+    let mut slots = cap
+    let mut cursor = c.migrated
+    let mut end = c.split
+    if fresh {
+        slots = order.max(COLL_MIN_SLOTS, 2 * cap)
+        plan.grow = slots
+        points += slots / COLL_ZERO_SLOTS
+        cursor = 0
+        end = n
+    }
+    let mut budget = COLL_MIGRATE
+    while budget > 0 && cursor < end && points <= limit {
+        let e = c.entries[cursor]
+        budget -= 1
+        points += COLL_MOVE_POINTS
+        if e.present {
+            let (
+                slot,
+                after,
+            ) = coll_free_slot(c.slots, fresh, slots, e.hash, plan.moved_to, points, limit)
+            points = after
+            list.push(mut plan.moved, cursor)
+            list.push(mut plan.moved_to, slot)
+        }
+        cursor += 1
+    }
+    plan.migrated = cursor
+    let (slot, after) = coll_free_slot(c.slots, fresh, slots, h, plan.moved_to, points, limit)
+    plan.place = slot
+    (take plan, after)
+}
+
+/// Plans putting `key`, admitting the plan's work before anything changes.
+pkg fn coll_plan_put(mut vm: Vm, is_map: bool, id: u64, given: u64) -> Result[CollPut, u64] {
+    let key = canonical_key(mut vm, given)?
+    let (h, hashing) = coll_hash(vm, key)
+    let limit = coll_allowance(vm)
+    let (
+        plan,
+        points,
+    ) = coll_plan(vm, coll_of(vm, is_map, id), key, h, COLL_OP_POINTS + hashing, limit)
+    admit_bulk(mut vm, coll_steps(points))?
+    Ok(take plan)
+}
+
+fn coll_apply(mut c: heap.JsCollection, plan: CollPut, key: u64, value: u64) -> u64 {
+    let mut freed: u64 = 0
+    if plan.grow > 0 {
+        let mut fresh: List[u32] = list.with_capacity(plan.grow)
+        for _ in 0u64 .. plan.grow {
+            list.push(mut fresh, 0u32)
+        }
+        freed += list.len(c.old) * bytes[u32]
+        c.old = replace(mut c.slots, take fresh)
+        c.split = list.len(c.entries)
+    }
+    let mut i: u64 = 0
+    while i < list.len(plan.moved) {
+        c.slots[plan.moved_to[i]] = int.narrow(plan.moved[i] + 1)
+        i += 1
+    }
+    c.migrated = plan.migrated
+    c.slots[plan.place] = int.narrow(list.len(c.entries) + 1)
+    list.push(mut c.entries, heap.MapEntry(present: true, key: key, value: value, hash: plan.hash))
+    c.size += 1
+    if c.migrated >= c.split && list.len(c.old) > 0 {
+        freed += list.len(c.old) * bytes[u32]
+        c.old = list.new()
+    }
+    freed
+}
+
+/// Carries out an admitted plan: a Map entry that holds the key takes `value`, and otherwise a new
+/// entry joins the end of the order. New entry and index bytes are charged before they exist.
+pkg fn coll_commit_put(
+    mut vm: Vm,
+    is_map: bool,
+    id: u64,
+    take plan: CollPut,
+    given: u64,
+    value: u64,
+) -> Result[(), u64] {
+    let key = if val.is_str(given) {
+        plan.key
+    } else {
+        given
+    }
+    if let Some(at) = plan.found {
+        if is_map {
+            heap.gc_shade(mut vm.h, value)
+            vm.h.maps[id].entries[at].value = value
+        }
+        return Ok(())
+    }
+    if let Error(take e) = heap.charge(mut vm.h, bytes[heap.MapEntry] + plan.grow * bytes[u32]) {
+        return Err_range(mut vm, take e)
+    }
+    heap.gc_shade(mut vm.h, key)
+    heap.gc_shade(mut vm.h, value)
+    let freed = if is_map {
+        coll_apply(mut vm.h.maps[id], plan, key, value)
+    } else {
+        coll_apply(mut vm.h.sets[id], plan, key, value)
+    }
+    vm.h.heap_bytes -= freed
+    Ok(())
+}
+
+/// Puts `key` (with `value` for a Map; a Set stores `true`) as one admitted operation.
+pkg fn coll_put(mut vm: Vm, is_map: bool, id: u64, key: u64, value: u64) -> Result[(), u64] {
+    let plan = coll_plan_put(mut vm, is_map, id, key)?
+    coll_commit_put(mut vm, is_map, id, take plan, key, value)
+}
+
+/// The key Map.prototype.set and Set.prototype.add store: -0 becomes +0 (ECMA-262 §24.1.3.9,
+/// §24.2.4.1).
+pkg fn coll_key(k: u64) -> u64 {
+    if val.is_f64(k) && float.eq(val.unbox_f64(k), 0.0) {
+        return val.box_i32(0)
+    }
+    k
+}
+
+/// Map get, set, has and delete, and Set add, has and delete.
+pkg fn collection_keyed(mut vm: Vm, bid: u32, recv: u64, args: List[u64]) -> Result[u64, u64] {
+    let is_map = bid == B_MAP_GET || bid == B_MAP_SET || bid == B_MAP_HAS || bid == B_MAP_DELETE
+    if !val.is_kind(
+        recv,
+        if is_map {
+            val.KIND_MAP
+        } else {
+            val.KIND_SET
+        },
+    ) {
+        return Err_type(mut vm, string.from("collection method called on incompatible receiver"))
+    }
+    let id: u64 = int.widen(val.unbox_handle(recv))
+    let key = arg_or(args, 0)
+    if bid == B_MAP_SET || bid == B_SET_ADD {
+        coll_put(
+            mut vm,
+            is_map,
+            id,
+            coll_key(key),
+            if is_map {
+                arg_or(args, 1)
+            } else {
+                val.TRUE
+            },
+        )?
+        return Ok(recv)
+    }
+    if bid == B_MAP_DELETE || bid == B_SET_DELETE {
+        return Ok(val.box_bool(coll_delete(mut vm, is_map, id, key)?))
+    }
+    match coll_get(mut vm, is_map, id, key)? {
+        Some(value) => Ok(
+            if bid == B_MAP_GET {
+                value
+            } else {
+                val.TRUE
+            },
+        ),
+        None => Ok(
+            if bid == B_MAP_GET {
+                val.UNDEFINED
+            } else {
+                val.FALSE
+            },
+        ),
+    }
+}
+
+/// ECMA-262 CanBeHeldWeakly: objects and non-registered symbols.
+pkg fn can_be_held_weakly(vm: Vm, v: u64) -> bool {
+    iter_object(v)
+        || (
+            val.is_kind(v, val.KIND_SYMBOL)
+                && !vm.h.symbols[int.widen(val.unbox_handle(v))].registered
+        )
+}
+
+pkg fn weakmap_find(mut vm: Vm, id: u64, key: u64) -> Result[Option[u64], u64] {
+    let h = coll_mix(key)
+    let limit = coll_allowance(vm)
+    let (found, points) = coll_lookup(vm, vm.h.weakmaps[id], key, h, COLL_OP_POINTS, limit)
+    admit_bulk(mut vm, coll_steps(points))?
+    Ok(found)
+}
+
+pkg fn weakmap_put(mut vm: Vm, id: u64, key: u64, value: u64) -> Result[(), u64] {
+    if !can_be_held_weakly(vm, key) {
+        return Err_type(mut vm, string.from("Invalid value used as weak map key"))
+    }
+    let h = coll_mix(key)
+    let limit = coll_allowance(vm)
+    let (plan, points) = coll_plan(vm, vm.h.weakmaps[id], key, h, COLL_OP_POINTS, limit)
+    admit_bulk(mut vm, coll_steps(points))?
+    if let Some(at) = plan.found {
+        vm.h.weakmaps[id].entries[at].value = value
+        return Ok(())
+    }
+    if let Error(take e) = heap.charge(mut vm.h, bytes[heap.MapEntry] + plan.grow * bytes[u32]) {
+        return Err_range(mut vm, take e)
+    }
+    let freed = coll_apply(mut vm.h.weakmaps[id], plan, key, value)
+    vm.h.heap_bytes -= freed
+    Ok(())
+}
+
+/// WeakMap.prototype get, set, has, and delete.
+pkg fn weakmap_keyed(mut vm: Vm, bid: u32, recv: u64, args: List[u64]) -> Result[u64, u64] {
+    if !val.is_kind(recv, val.KIND_WEAKMAP) {
+        return Err_type(mut vm, string.from("WeakMap method called on incompatible receiver"))
+    }
+    let id: u64 = int.widen(val.unbox_handle(recv))
+    let key = arg_or(args, 0)
+    if bid == B_WEAKMAP_SET {
+        weakmap_put(mut vm, id, key, arg_or(args, 1))?
+        return Ok(recv)
+    }
+    if !can_be_held_weakly(vm, key) {
+        return Ok(
+            if bid == B_WEAKMAP_GET {
+                val.UNDEFINED
+            } else {
+                val.FALSE
+            },
+        )
+    }
+    if bid == B_WEAKMAP_DELETE {
+        let Some(at) = weakmap_find(mut vm, id, key)? else {
+            return Ok(val.FALSE)
+        }
+        vm.h.weakmaps[id].entries[at].present = false
+        vm.h.weakmaps[id].entries[at].key = val.UNDEFINED
+        vm.h.weakmaps[id].entries[at].value = val.UNDEFINED
+        vm.h.weakmaps[id].size -= 1
+        return Ok(val.TRUE)
+    }
+    match weakmap_find(mut vm, id, key)? {
+        Some(at) => Ok(
+            if bid == B_WEAKMAP_GET {
+                vm.h.weakmaps[id].entries[at].value
+            } else {
+                val.TRUE
+            },
+        ),
+        None => Ok(
+            if bid == B_WEAKMAP_GET {
+                val.UNDEFINED
+            } else {
+                val.FALSE
+            },
+        ),
+    }
+}

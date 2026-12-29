@@ -1,0 +1,3379 @@
+//! Flat arena heap with hidden classes (Shapes), arrays, closures, and property slots.
+
+// Flat arena heap for the JS VM:
+// - Hidden classes (Shapes) with property slot offsets + getter/setter accessor descriptors
+// - Side-table inline caches (IcSlot)
+// - Unified ordered hash entries (backing dict objects, Map, Set)
+// - Arrays, Closures, Upvalues, Promises, Generators, RegExps, BigInts, Symbols, Bytes
+// - Logical heap byte accounting (checked before every allocation -> deterministic JS RangeError)
+// - Mark-and-sweep / free-list reclamation over flat arena slots triggered at explicit checkpoints
+pkg const NO_HANDLE: u32 = 0xffffffffu32
+
+// Top bit 0 -> str_id (in StrArena); top bit 1 -> sym_id (in JsHeap.symbols).
+pkg const SYM_KEY_BIT: u32 = 0x80000000u32
+
+/// Set with SYM_KEY_BIT in the key of a class's private name, and in the symbol handle that
+/// holds it in a register. A cell must never receive such a handle: it reads the private member.
+pkg const PRIVATE_KEY_BIT: u32 = 0x40000000u32
+
+pkg fn key_from_str(str_id: u32) -> u32 {
+    str_id
+}
+
+pkg fn key_from_sym(sym_id: u32) -> u32 {
+    SYM_KEY_BIT | sym_id
+}
+
+pkg fn key_is_sym(k: u32) -> bool {
+    (k & SYM_KEY_BIT) != 0u32
+}
+
+pkg fn key_sym_id(k: u32) -> u32 {
+    k & 0x3fffffffu32
+}
+
+pkg fn private_key(k: u32) -> bool {
+    k >= (SYM_KEY_BIT | PRIVATE_KEY_BIT)
+}
+
+pkg const PROP_DATA: u8 = 0u8
+
+pkg const PROP_ACCESSOR: u8 = 1u8
+
+/// A deleted property that still has its place in `Shape.props`: not in `index`, not enumerable,
+/// writable or configurable. Only a `ragged` shape has any.
+const PROP_GONE: u8 = 2u8
+
+pkg type ShapeProp: send {
+    key: u32,
+    slot: u32,
+    kind: u8, // PROP_DATA, PROP_GONE or PROP_ACCESSOR (accessor occupies 2 slots: getter, setter)
+    enumerable: bool,
+    writable: bool,
+    configurable: bool
+}
+
+pkg type Shape: send {
+    alive: bool,
+    mark: bool,
+    props: List[ShapeProp],
+    index: Map[u32, u32], // prop key -> index into props
+    // (key, descriptor flags) -> next shape id for data props. The entries are weak: the collector
+    // removes the entry of a shape it frees.
+    transitions: Map[u64, u32],
+    slot_count: u32,
+    // The shape whose `transitions[edge]` is this one, or NO_HANDLE. A shape keeps its parent.
+    parent: u32,
+    edge: u64,
+    // An own shape grows in place. Shared shapes stay immutable and branch on the next change.
+    own: bool,
+    // `props` holds deleted properties, or integer keys or strings behind keys that enumerate
+    // later; see `ordered_shape`.
+    ragged: bool,
+    // Slots of the object that no property uses.
+    dead: u32,
+    read: bool // equal to the heap's `gc_bit` once a cycle has read every key
+}
+
+pkg type IcSlot: send {
+    shape: u32,
+    slot: u32,
+    kind: u8
+}
+
+pkg const SUB_PLAIN: u8 = 0u8
+
+pkg const SUB_ERROR: u8 = 1u8
+
+pkg const SUB_DATE: u8 = 2u8
+
+pkg const SUB_URL: u8 = 3u8
+
+pkg const SUB_URL_PARAMS: u8 = 4u8
+
+pkg const SUB_ITER: u8 = 5u8
+
+pkg const SUB_GUEST_ITER: u8 = 6u8
+
+pkg const SUB_STRING_PROTO: u8 = 7u8
+
+pkg const SUB_ARGUMENTS: u8 = 8u8
+
+pkg const SUB_NUMBER: u8 = 9u8
+
+pkg const SUB_BOOLEAN: u8 = 10u8
+
+pkg const SUB_FUNCTION_NAMESPACE: u8 = 11u8
+
+pkg const SUB_BIGINT: u8 = 12u8
+
+pkg const SUB_SYMBOL: u8 = 13u8
+
+pkg const SUB_THIS_BINDING: u8 = 14u8
+
+/// The ordinary properties of the value in `boxed`, which is not itself an ordinary object.
+pkg const SUB_BAG: u8 = 15u8
+
+pkg const SUB_ITER_VALUES: u8 = 16u8
+
+pkg const SUB_ITER_KEYS: u8 = 17u8
+
+pkg const SUB_ITER_ENTRIES: u8 = 18u8
+
+pkg const SUB_GENERIC_KEYS: u8 = 19u8
+
+pkg const SUB_GENERIC_VALUES: u8 = 20u8
+
+pkg const SUB_GENERIC_ENTRIES: u8 = 21u8
+
+/// The matches a guest `exec` finds, read one at a time.
+pkg const SUB_REGEX_MATCHES: u8 = 22u8
+
+pkg const OBJ_EXTENSIBLE: u8 = 0u8
+
+pkg const OBJ_NON_EXTENSIBLE: u8 = 1u8
+
+pkg const OBJ_SEALED: u8 = 2u8
+
+pkg const OBJ_FROZEN: u8 = 3u8
+
+pkg type JsObj: send {
+    alive: bool,
+    mark: bool, // marked when equal to the heap's `gc_bit`
+    shape: u32,
+    proto: u32, // NO_HANDLE or object handle
+    slots: List[u64],
+    integrity: u8,
+    sub_kind: u8,
+    // Auxiliary payload for Date (ms bits as i64), Error stack, URL params, etc.
+    aux_i64: i64,
+    boxed: u64,
+    aux_pairs: List[(String, String)],
+    aux_charge: u64
+}
+
+pkg type JsArr: send {
+    alive: bool,
+    mark: bool,
+    indexed_descriptors: bool,
+    fixed_length: bool,
+    // Ordinary names and symbols use the same shapes as objects. Dense
+    // elements stay on their fast path and do not allocate a property bag.
+    props: u32,
+    elems: List[u64]
+}
+
+pkg type Upval: send {
+    alive: bool,
+    mark: bool,
+    is_open: bool,
+    stack_idx: u64,
+    closed_val: u64
+}
+
+pkg type JsClosure: send {
+    deleted: u8,
+    alive: bool,
+    mark: bool,
+    proto_idx: u32,
+    upvals: List[u32],
+    bound_this: u64, // UNDEFINED unless arrow captured `this`
+    home: u64, // [[HomeObject]] for super property references
+    class_proto: u32, // NO_HANDLE or own `.prototype` object handle
+    static_obj: u32, // NO_HANDLE or backing object for static fields/methods on classes
+    name: Option[String], // None while it is the definition's
+    name_bytes: u64
+}
+
+pkg type NativeId: send =
+    NHostTool(String)
+    | NBuiltin(u32)
+    | NPromiseResolve(u32, u32)
+    | NPromiseReject(u32, u32)
+
+pkg type JsNative: send {
+    deleted: u8,
+    props: u32,
+    alive: bool,
+    mark: bool,
+    id: NativeId,
+    name: String,
+    bound_receiver: u64
+}
+
+pkg type JsBound: send {
+    deleted: u8,
+    props: u32,
+    alive: bool,
+    mark: bool,
+    target: u64,
+    name: u64,
+    arity: u64,
+    bound_this: u64,
+    bound_args: List[u64]
+}
+
+pkg const PROM_PENDING: u8 = 0u8
+
+pkg const PROM_FULFILLED: u8 = 1u8
+
+pkg const PROM_REJECTED: u8 = 2u8
+
+pkg type PromReaction: send {
+    on_fulfill: u64, // UNDEFINED or callable
+    on_reject: u64, // UNDEFINED or callable
+    target_prom: u32, // NO_HANDLE or chained promise handle
+    cap_holder: u32, // NO_HANDLE or NewPromiseCapability holder object
+    resume_frame: u32 // NO_HANDLE or suspended async frame index!
+}
+
+pkg type FrameSite: send {
+    proto_idx: u32,
+    pc: u64
+}
+
+pkg type JsPromise: send {
+    generation: u32, // invalidates both resolving functions on first call
+    alive: bool,
+    mark: bool,
+    state: u8,
+    props: u32,
+    result: u64,
+    handled: bool,
+    reactions: List[PromReaction],
+    rejection: List[FrameSite]
+}
+
+// `entries` keeps insertion order and is the only record of membership; a deleted entry stays as
+// `present: false`. `slots` is an open-addressing index over `entries` (entry index + 1, 0 is
+// empty, linear probing, capacity a power of two). While `migrated < split`, entries below
+// `split` are also reachable through `old`, the index before the last growth; collection.hirsel
+// moves them into `slots` a few per insert.
+pkg type MapEntry: send {
+    present: bool,
+    key: u64,
+    value: u64,
+    hash: u64
+}
+
+pkg type JsCollection: send {
+    alive: bool,
+    mark: bool,
+    props: u32,
+    cleared: u64,
+    entries: List[MapEntry],
+    size: u32,
+    slots: List[u32],
+    old: List[u32],
+    migrated: u64,
+    split: u64
+}
+
+fn new_collection(alive: bool, mark: bool) -> JsCollection {
+    JsCollection(
+        alive: alive,
+        mark: mark,
+        props: NO_HANDLE,
+        cleared: 0,
+        entries: list.new(),
+        size: 0u32,
+        slots: list.new(),
+        old: list.new(),
+        migrated: 0,
+        split: 0,
+    )
+}
+
+/// A compiled pattern: one for each regular expression literal a cell has evaluated, or for one
+/// `RegExp` object made at run time.
+pkg type JsPattern: send {
+    // The objects that use it, and one more for a literal, which keeps it for the cell's life.
+    uses: u32,
+    compiled: re_js.Compiled,
+    scratch: Option[regex.Cache]
+}
+
+pkg type JsRegex: send {
+    alive: bool,
+    mark: bool,
+    props: u32,
+    pattern: u32,
+    last_index: u64,
+    fixed_index: bool
+}
+
+pkg type JsBigInt: send {
+    alive: bool,
+    mark: bool,
+    value: bigint_js.BigInt
+}
+
+pkg type JsSymbol: send {
+    alive: bool,
+    mark: bool,
+    registered: bool,
+    desc: Option[String]
+}
+
+pkg type JsBytes: send {
+    props: u32,
+    alive: bool,
+    mark: bool,
+    data: Bytes
+}
+
+pkg const GEN_SUSPENDED_START: u8 = 0u8
+
+pkg const GEN_EXECUTING: u8 = 1u8
+
+pkg const GEN_SUSPENDED_YIELD: u8 = 2u8
+
+pkg const GEN_COMPLETED: u8 = 3u8
+
+pkg type SavedFrame: send {
+    closure: u32,
+    proto_idx: u32,
+    pc: u64,
+    this_val: u64,
+    regs: List[u64],
+    saved_upvals: List[(u64, u32)],
+    await_reg: u64,
+    result_prom: u32, // For async functions: promise resolved on return/throw
+    gen_handle: u32, // An async generator retained by a pending await
+    is_ctor: bool,
+    ctor_obj: u64,
+    async_parents: List[FrameSite]
+}
+
+pkg type JsGen: send {
+    first_request: u32,
+    last_request: u32,
+    props: u32,
+    alive: bool,
+    mark: bool,
+    charged: u64,
+    state: u8,
+    is_async: bool,
+    proto: u32,
+    frame: SavedFrame
+}
+
+pkg const SYM_ITERATOR: u32 = 0u32
+
+pkg const SYM_ASYNC_ITERATOR: u32 = 1u32
+
+pkg const SYM_TO_STRING_TAG: u32 = 2u32
+
+pkg const SYM_TO_PRIMITIVE: u32 = 3u32
+
+pkg const SYM_HAS_INSTANCE: u32 = 4u32
+
+pkg const SYM_SPECIES: u32 = 5u32
+
+pkg type JsHeap: send {
+    strs: str_js.StrArena,
+    shapes: List[Shape],
+    objs: List[JsObj],
+    arrs: List[JsArr],
+    closures: List[JsClosure],
+    upvals: List[Upval],
+    natives: List[JsNative],
+    bounds: List[JsBound],
+    promises: List[JsPromise],
+    maps: List[JsCollection],
+    sets: List[JsCollection],
+    weakmaps: List[JsCollection],
+    regexes: List[JsRegex],
+    patterns: List[JsPattern],
+    bigints: List[JsBigInt],
+    symbols: List[JsSymbol],
+    bytes_list: List[JsBytes],
+    gens: List[JsGen],
+    // Free lists for slot reuse after GC
+    free_objs: List[u32],
+    free_arrs: List[u32],
+    free_natives: List[u32],
+    free_promises: List[u32],
+    free_closures: List[u32],
+    free_upvals: List[u32],
+    free_bounds: List[u32],
+    free_maps: List[u32],
+    free_sets: List[u32],
+    free_weakmaps: List[u32],
+    free_regexes: List[u32],
+    free_patterns: List[u32],
+    free_bigints: List[u32],
+    free_symbols: List[u32],
+    free_bytes: List[u32],
+    free_gens: List[u32],
+    free_shapes: List[u32],
+    // Strings and symbols below these indices were made while the VM started; they are never
+    // freed.
+    str_floor: u64,
+    symbol_floor: u64,
+    // Builtin prototype object handles
+    proto_object: u32,
+    proto_array: u32,
+    proto_string: u32,
+    proto_number: u32,
+    proto_boolean: u32,
+    proto_map: u32,
+    proto_set: u32,
+    proto_weakmap: u32,
+    proto_promise: u32,
+    proto_regex: u32,
+    proto_date: u32,
+    proto_function: u32,
+    function_value: u64,
+    proto_bigint: u32,
+    template_cache: u32,
+    proto_symbol: u32,
+    proto_error: u32,
+    proto_url_params: u32,
+    proto_bytes: u32,
+    proto_generator: u32,
+    proto_gen_fn: u32,
+    // Made only for a program with an async generator.
+    proto_async_gen: u32,
+    proto_async_gen_fn: u32,
+    proto_iterator: u32,
+    // Made with the first iterator of matchAll.
+    proto_matches: u32,
+    // %Array.prototype.values%, which an arguments object takes whatever the guest changes.
+    array_values: u64,
+    throw_type_error: u64,
+    error_prototypes: Map[String, u32],
+    sym_registry: Map[String, u32],
+    reg_syms: List[u32],
+    // Logical heap byte accounting
+    heap_bytes: u64,
+    heap_limit: u64,
+    heap_peak: u64,
+    limit_exhausted: bool,
+    // Steps for work already done that the machine has yet to charge.
+    owed: u64,
+    next_gc_at: u64,
+    gc_runs: u64,
+    // Collector state; see the invariant beside `gc_begin`.
+    gc_phase: u8,
+    gc_bit: bool,
+    gc_hold: bool, // the program is held for the last pass over its working set
+    gc_gray: List[u64],
+    gc_scan: u64, // the gray container being read, or UNDEFINED
+    gc_scan_at: u64,
+    gc_table: u8,
+    gc_outer: u64,
+    gc_inner: u64,
+    gc_weakmaps: List[u32],
+    gc_ephem_changed: bool,
+    gc_weak_compact: bool,
+    gc_compact_entries: List[MapEntry],
+    gc_compact_slots: List[u32],
+    // Deterministic PRNG
+    rng: std.rand.Pcg
+}
+
+pkg fn new_heap(heap_limit: u64, seed: u64) -> JsHeap {
+    let mut shapes: List[Shape] = list.with_capacity(64u64)
+    // Shape 0: empty object
+    list.push(
+        mut shapes,
+        Shape(
+            alive: true,
+            mark: false,
+            props: list.new(),
+            index: map.new(),
+            transitions: map.new(),
+            slot_count: 0u32,
+            parent: NO_HANDLE,
+            edge: 0,
+            own: false,
+            ragged: false,
+            dead: 0,
+            read: false,
+        ),
+    )
+    let mut symbols: List[JsSymbol] = list.with_capacity(8u64)
+    for name in [
+        "Symbol.iterator",
+        "Symbol.asyncIterator",
+        "Symbol.toStringTag",
+        "Symbol.toPrimitive",
+        "Symbol.hasInstance",
+        "Symbol.species",
+    ] {
+        list.push(
+            mut symbols,
+            JsSymbol(alive: true, mark: false, registered: false, desc: Some(string.from(name))),
+        )
+    }
+    let mut h = JsHeap(
+        strs: str_js.new_arena(),
+        shapes: take shapes,
+        objs: list.with_capacity(128u64),
+        arrs: list.with_capacity(64u64),
+        closures: list.with_capacity(64u64),
+        upvals: list.with_capacity(64u64),
+        natives: list.with_capacity(512u64),
+        bounds: list.new(),
+        promises: list.with_capacity(32u64),
+        maps: list.new(),
+        sets: list.new(),
+        weakmaps: list.new(),
+        regexes: list.new(),
+        patterns: list.new(),
+        bigints: list.new(),
+        symbols: take symbols,
+        bytes_list: list.new(),
+        gens: list.new(),
+        free_objs: list.new(),
+        free_arrs: list.new(),
+        free_natives: list.new(),
+        free_promises: list.new(),
+        free_closures: list.new(),
+        free_upvals: list.new(),
+        free_bounds: list.new(),
+        free_maps: list.new(),
+        free_sets: list.new(),
+        free_weakmaps: list.new(),
+        free_regexes: list.new(),
+        free_patterns: list.new(),
+        free_bigints: list.new(),
+        free_symbols: list.new(),
+        free_bytes: list.new(),
+        free_gens: list.new(),
+        free_shapes: list.new(),
+        str_floor: 0,
+        symbol_floor: 0,
+        proto_object: NO_HANDLE,
+        proto_array: NO_HANDLE,
+        proto_string: NO_HANDLE,
+        proto_number: NO_HANDLE,
+        proto_boolean: NO_HANDLE,
+        proto_map: NO_HANDLE,
+        proto_set: NO_HANDLE,
+        proto_weakmap: NO_HANDLE,
+        proto_promise: NO_HANDLE,
+        proto_regex: NO_HANDLE,
+        proto_date: NO_HANDLE,
+        proto_function: NO_HANDLE,
+        function_value: val.UNDEFINED,
+        proto_bigint: NO_HANDLE,
+        template_cache: NO_HANDLE,
+        proto_symbol: NO_HANDLE,
+        proto_url_params: NO_HANDLE,
+        proto_bytes: NO_HANDLE,
+        proto_generator: NO_HANDLE,
+        proto_gen_fn: NO_HANDLE,
+        proto_async_gen: NO_HANDLE,
+        proto_async_gen_fn: NO_HANDLE,
+        proto_iterator: NO_HANDLE,
+        proto_matches: NO_HANDLE,
+        array_values: val.UNDEFINED,
+        throw_type_error: val.UNDEFINED,
+        proto_error: NO_HANDLE,
+        error_prototypes: map.new(),
+        sym_registry: map.new(),
+        reg_syms: list.new(),
+        heap_bytes: 0u64,
+        heap_limit: heap_limit,
+        heap_peak: 0,
+        limit_exhausted: false,
+        owed: 0,
+        next_gc_at: order.min(heap_limit / 2u64, 524288u64),
+        gc_runs: 0u64,
+        gc_phase: GC_IDLE,
+        gc_bit: false,
+        gc_hold: false,
+        gc_gray: list.new(),
+        gc_scan: val.UNDEFINED,
+        gc_scan_at: 0,
+        gc_table: 0u8,
+        gc_outer: 0,
+        gc_inner: 0,
+        gc_weakmaps: list.new(),
+        gc_ephem_changed: false,
+        gc_weak_compact: false,
+        gc_compact_entries: list.new(),
+        gc_compact_slots: list.new(),
+        rng: std.rand.new(seed ^ 0x9e3779b97f4a7c15u64, (seed ^ 0x517cc1b727220a95u64) | 1u64),
+    )
+    let po = alloc_obj_raw(mut h, NO_HANDLE, SUB_PLAIN)
+    h.proto_object = po
+    let pe = alloc_obj_raw(mut h, po, SUB_ERROR)
+    h.proto_error = pe
+    take h
+}
+
+pkg fn charge(mut h: JsHeap, delta: u64) -> Result[(), String] {
+    if h.limit_exhausted || delta > h.heap_limit - h.heap_bytes {
+        h.limit_exhausted = true
+        return Error(string.from("RangeError: JavaScript heap memory limit exceeded"))
+    }
+    h.heap_bytes += delta
+    h.heap_peak = order.max(h.heap_peak, h.heap_bytes)
+    Ok(())
+}
+
+/// Whether `delta` more bytes fit under the limit and start no collection.
+pkg fn has_quiet_room(h: JsHeap, delta: u64) -> bool {
+    let size = h.heap_bytes + delta
+    size <= h.heap_limit && size < h.next_gc_at
+}
+
+pkg fn alloc_obj_raw(mut h: JsHeap, proto: u32, sub_kind: u8) -> u32 {
+    let mark = gc_new_mark(h)
+    let obj = JsObj(
+        alive: true,
+        mark: mark,
+        shape: 0u32,
+        proto: proto,
+        slots: list.new(),
+        integrity: OBJ_EXTENSIBLE,
+        sub_kind: sub_kind,
+        aux_i64: 0i64,
+        boxed: val.UNDEFINED,
+        aux_pairs: list.new(),
+        aux_charge: 0,
+    )
+    let id: u32 = if let Some(free) = list.pop(mut h.free_objs) {
+        h.objs[int.widen(free)] = take obj
+        free
+    } else {
+        let next: u32 = int.narrow(list.len(h.objs))
+        list.push(mut h.objs, take obj)
+        next
+    }
+    if h.gc_hold {
+        // Allocated marked with its prototype and slots unread, so it is queued.
+        list.push(mut h.gc_gray, val.box_obj(val.KIND_OBJ, id))
+    }
+    id
+}
+
+pkg fn alloc_obj(mut h: JsHeap, proto: u32) -> Result[u32, String] {
+    charge(mut h, bytes[JsObj])?
+    Ok(alloc_obj_raw(mut h, proto, SUB_PLAIN))
+}
+
+pkg fn alloc_arr(mut h: JsHeap, take elems: List[u64]) -> Result[u32, String] {
+    charge(mut h, bytes[JsArr] + list.len(elems) * bytes[u64])?
+    let mark = gc_new_mark(h)
+    let id: u32 = if let Some(free) = list.pop(mut h.free_arrs) {
+        h.arrs[
+            int.widen(free)
+        ] = JsArr(
+            alive: true,
+            mark: mark,
+            indexed_descriptors: false,
+            fixed_length: false,
+            props: NO_HANDLE,
+            elems: take elems,
+        )
+        free
+    } else {
+        let next: u32 = int.narrow(list.len(h.arrs))
+        list.push(
+            mut h.arrs,
+            JsArr(
+                alive: true,
+                mark: mark,
+                indexed_descriptors: false,
+                fixed_length: false,
+                props: NO_HANDLE,
+                elems: take elems,
+            ),
+        )
+        next
+    }
+    if h.gc_hold {
+        // Allocated marked with its elements unread, so it is queued.
+        list.push(mut h.gc_gray, val.box_obj(val.KIND_ARR, id))
+    }
+    Ok(id)
+}
+
+// Puts `entry` in a free slot of `table` or at its end.
+fn place[T](mut table: List[T], mut free: List[u32], take entry: T) -> u32 {
+    if let Some(id) = list.pop(mut free) {
+        table[int.widen(id)] = take entry
+        return id
+    }
+    let id: u32 = int.narrow(list.len(table))
+    list.push(mut table, take entry)
+    id
+}
+
+// A record allocated while the program is held starts marked with its fields unread, so it is
+// queued.
+fn gc_born(mut h: JsHeap, kind: u8, id: u32) -> u32 {
+    if h.gc_hold {
+        list.push(mut h.gc_gray, val.box_obj(kind, id))
+    }
+    id
+}
+
+pkg fn closure_bytes(upvals: u64, name_bytes: u64) -> u64 {
+    CLOSURE_BYTES + upvals * 4 + name_bytes
+}
+
+pkg fn alloc_closure(mut h: JsHeap, take c: JsClosure) -> Result[u32, String] {
+    charge(mut h, closure_bytes(list.len(c.upvals), c.name_bytes))?
+    c.alive = true
+    c.mark = gc_new_mark(h)
+    let id = place(mut h.closures, mut h.free_closures, take c)
+    Ok(gc_born(mut h, val.KIND_CLOSURE, id))
+}
+
+/// An open upvalue over register `stack_idx`. A closure's charge covers the upvalues it holds.
+pkg fn alloc_upval(mut h: JsHeap, stack_idx: u64) -> u32 {
+    let entry = Upval(
+        alive: true,
+        mark: gc_new_mark(h),
+        is_open: true,
+        stack_idx: stack_idx,
+        closed_val: val.UNDEFINED,
+    )
+    place(mut h.upvals, mut h.free_upvals, entry)
+}
+
+pkg fn alloc_native(
+    mut h: JsHeap,
+    take id_kind: NativeId,
+    take name: String,
+    receiver: u64,
+) -> Result[u32, String] {
+    charge(mut h, NATIVE_BYTES)?
+    gc_shade(mut h, receiver)
+    match id_kind {
+        NPromiseResolve(pid, _) => gc_shade(mut h, promise_value(pid)),
+        NPromiseReject(pid, _) => gc_shade(mut h, promise_value(pid)),
+        NHostTool(..) | NBuiltin(..) => (),
+    }
+    let native = JsNative(
+        deleted: 0,
+        props: NO_HANDLE,
+        alive: true,
+        mark: gc_new_mark(h),
+        id: take id_kind,
+        name: take name,
+        bound_receiver: receiver,
+    )
+    if let Some(free) = list.pop(mut h.free_natives) {
+        h.natives[int.widen(free)] = take native
+        return Ok(free)
+    }
+    let id: u32 = int.narrow(list.len(h.natives))
+    list.push(mut h.natives, take native)
+    Ok(id)
+}
+
+const NATIVE_BYTES: u64 = 48 + bytes[u32]
+
+const CLOSURE_BYTES: u64 = 64
+
+const BOUND_BYTES: u64 = 64
+
+const COLLECTION_BYTES: u64 = 72 + bytes[u32]
+
+const TYPED_BYTES: u64 = 32 + bytes[u32]
+
+const REGEX_BYTES: u64 = bytes[JsRegex]
+
+const PATTERN_BYTES: u64 = 256 + bytes[u32] + bytes[u64] - REGEX_BYTES
+
+const PROMISE_BYTES: u64 = 72
+
+/// A promise handle as a value the collector can trace; `NO_HANDLE` is undefined.
+pkg fn promise_value(pid: u32) -> u64 {
+    if pid == NO_HANDLE {
+        val.UNDEFINED
+    } else {
+        val.box_obj(val.KIND_PROMISE, pid)
+    }
+}
+
+/// Every string and symbol made so far is permanent: called once the VM has installed
+/// its builtins.
+pkg fn seal(mut h: JsHeap) {
+    h.str_floor = list.len(h.strs.entries)
+    h.symbol_floor = list.len(h.symbols)
+}
+
+pkg fn alloc_bound(
+    mut h: JsHeap,
+    target: u64,
+    name: u64,
+    arity: u64,
+    bound_this: u64,
+    take args: List[u64],
+) -> Result[u32, String] {
+    charge(mut h, BOUND_BYTES + list.len(args) * 8u64)?
+    let entry = JsBound(
+        deleted: 0,
+        props: NO_HANDLE,
+        alive: true,
+        mark: gc_new_mark(h),
+        target: target,
+        name: name,
+        arity: arity,
+        bound_this: bound_this,
+        bound_args: take args,
+    )
+    let id = place(mut h.bounds, mut h.free_bounds, take entry)
+    Ok(gc_born(mut h, val.KIND_BOUND, id))
+}
+
+pkg fn alloc_promise(mut h: JsHeap) -> Result[u32, String] {
+    charge(mut h, PROMISE_BYTES)?
+    let promise = JsPromise(
+        generation: 0,
+        alive: true,
+        mark: gc_new_mark(h),
+        state: PROM_PENDING,
+        props: NO_HANDLE,
+        result: val.UNDEFINED,
+        handled: false,
+        reactions: list.new(),
+        rejection: list.new(),
+    )
+    if let Some(free) = list.pop(mut h.free_promises) {
+        h.promises[int.widen(free)] = take promise
+        return Ok(free)
+    }
+    let id: u32 = int.narrow(list.len(h.promises))
+    list.push(mut h.promises, take promise)
+    Ok(id)
+}
+
+/// Adds a reaction to a pending promise, shading what it refers to (rule 1 below).
+pkg fn push_reaction(mut h: JsHeap, pid: u32, reaction: PromReaction) {
+    gc_shade(mut h, reaction.on_fulfill)
+    gc_shade(mut h, reaction.on_reject)
+    gc_shade(mut h, promise_value(reaction.target_prom))
+    gc_shade_obj(mut h, reaction.cap_holder)
+    list.push(mut h.promises[int.widen(pid)].reactions, reaction)
+}
+
+pkg fn alloc_map(mut h: JsHeap) -> Result[u32, String] {
+    charge(mut h, COLLECTION_BYTES)?
+    let entry = new_collection(true, gc_new_mark(h))
+    let id = place(mut h.maps, mut h.free_maps, take entry)
+    Ok(id)
+}
+
+pkg fn alloc_set(mut h: JsHeap) -> Result[u32, String] {
+    charge(mut h, COLLECTION_BYTES)?
+    let entry = new_collection(true, gc_new_mark(h))
+    let id = place(mut h.sets, mut h.free_sets, take entry)
+    Ok(id)
+}
+
+pkg fn alloc_weakmap(mut h: JsHeap) -> Result[u32, String] {
+    charge(mut h, COLLECTION_BYTES)?
+    let entry = new_collection(true, gc_new_mark(h))
+    let id = place(mut h.weakmaps, mut h.free_weakmaps, take entry)
+    Ok(id)
+}
+
+/// The bytes a Map or Set holds in the ledger: its entries and both indexes.
+fn collection_bytes(c: JsCollection) -> u64 {
+    COLLECTION_BYTES
+        + list.len(c.entries) * bytes[MapEntry]
+        + (list.len(c.slots) + list.len(c.old)) * bytes[u32]
+}
+
+/// Empties a Map or Set and returns its entry and index bytes to the ledger.
+pkg fn clear_collection(mut h: JsHeap, is_map: bool, id: u64) {
+    let mark = gc_new_mark(h)
+    let freed = if is_map {
+        let held = collection_bytes(h.maps[id])
+        let cleared = h.maps[id].cleared + list.len(h.maps[id].entries)
+        let props = h.maps[id].props
+        h.maps[id] = new_collection(true, mark)
+        h.maps[id].props = props
+        gc_shade_obj(mut h, props)
+        h.maps[id].cleared = cleared
+        held
+    } else {
+        let held = collection_bytes(h.sets[id])
+        let cleared = h.sets[id].cleared + list.len(h.sets[id].entries)
+        let props = h.sets[id].props
+        h.sets[id] = new_collection(true, mark)
+        h.sets[id].props = props
+        gc_shade_obj(mut h, props)
+        h.sets[id].cleared = cleared
+        held
+    }
+    h.heap_bytes -= freed - COLLECTION_BYTES
+}
+
+/// The pattern of the regular expression `id`, an index into `patterns`.
+pkg fn pattern_of(h: JsHeap, id: u64) -> u64 {
+    int.widen(h.regexes[id].pattern)
+}
+
+/// Goes on with a search of the string `sid` by a pattern.
+pkg fn resume_search(
+    mut h: JsHeap,
+    pattern: u64,
+    sid: u32,
+    mut search: re_js.Search,
+    budget: u64,
+    mut spent: u64,
+) -> re_js.Progress {
+    match h.patterns[pattern] {
+        JsPattern(
+            uses: _,
+            compiled: c,
+            scratch: mut s,
+        ) => re_js.resume(c, mut s, str_js.raw_bytes(h.strs, sid), mut search, budget, mut spent),
+    }
+}
+
+fn add_pattern(mut h: JsHeap, take compiled: re_js.Compiled) -> u32 {
+    let scratch = re_js.scratch(compiled)
+    let entry = JsPattern(uses: 0, compiled: take compiled, scratch: take scratch)
+    place(mut h.patterns, mut h.free_patterns, take entry)
+}
+
+/// Keeps the pattern of a literal for the life of the cell.
+pkg fn alloc_pattern(mut h: JsHeap, take compiled: re_js.Compiled) -> Result[u32, String] {
+    charge(mut h, PATTERN_BYTES + re_js.retained_size(compiled))?
+    let pattern = add_pattern(mut h, take compiled)
+    h.patterns[int.widen(pattern)].uses = 1
+    Ok(pattern)
+}
+
+/// Makes a `RegExp` object with a pattern of its own.
+pkg fn alloc_regex(mut h: JsHeap, take compiled: re_js.Compiled) -> Result[u32, String] {
+    charge(mut h, REGEX_BYTES + PATTERN_BYTES + re_js.retained_size(compiled))?
+    let pattern = add_pattern(mut h, take compiled)
+    Ok(add_regex(mut h, pattern))
+}
+
+/// Makes a `RegExp` object that uses the pattern of a literal.
+pkg fn alloc_literal(mut h: JsHeap, pattern: u32) -> Result[u32, String] {
+    charge(mut h, REGEX_BYTES)?
+    Ok(add_regex(mut h, pattern))
+}
+
+fn add_regex(mut h: JsHeap, pattern: u32) -> u32 {
+    h.patterns[int.widen(pattern)].uses += 1
+    let regex = JsRegex(
+        alive: true,
+        mark: gc_new_mark(h),
+        props: NO_HANDLE,
+        pattern: pattern,
+        last_index: val.box_i32(0),
+        fixed_index: false,
+    )
+    place(mut h.regexes, mut h.free_regexes, take regex)
+}
+
+pkg fn alloc_bigint(mut h: JsHeap, take bi: bigint_js.BigInt) -> Result[u32, String] {
+    charge(mut h, 32u64 + list.len(bi.limbs) * 8u64)?
+    let value = JsBigInt(alive: true, mark: gc_new_mark(h), value: take bi)
+    Ok(place(mut h.bigints, mut h.free_bigints, take value))
+}
+
+fn symbol_bytes(symbol: JsSymbol) -> u64 {
+    match symbol.desc {
+        Some(text) => 32 + string.byte_len(text),
+        None => 32,
+    }
+}
+
+pkg fn alloc_symbol(mut h: JsHeap, take desc: Option[String]) -> Result[u32, String] {
+    let symbol = JsSymbol(alive: true, mark: gc_new_mark(h), registered: false, desc: take desc)
+    charge(mut h, symbol_bytes(symbol))?
+    Ok(place(mut h.symbols, mut h.free_symbols, take symbol))
+}
+
+fn push_bytes(mut h: JsHeap, take data: Bytes) -> u32 {
+    let value = JsBytes(props: NO_HANDLE, alive: true, mark: gc_new_mark(h), data: take data)
+    let id = place(mut h.bytes_list, mut h.free_bytes, take value)
+    gc_born(mut h, val.KIND_BYTES, id)
+}
+
+pkg fn alloc_bytes(mut h: JsHeap, take data: Bytes) -> Result[u32, String] {
+    charge(mut h, TYPED_BYTES + list.len(data))?
+    Ok(push_bytes(mut h, take data))
+}
+
+pkg fn alloc_gen(
+    mut h: JsHeap,
+    is_async: bool,
+    proto: u32,
+    take frame: SavedFrame,
+) -> Result[u32, String] {
+    let charged = 136u64 + bytes[u32] + list.len(frame.regs) * 8u64
+    charge(mut h, charged)?
+    let gen = JsGen(
+        first_request: NO_HANDLE,
+        last_request: NO_HANDLE,
+        props: NO_HANDLE,
+        alive: true,
+        mark: gc_new_mark(h),
+        charged: charged,
+        state: GEN_SUSPENDED_START,
+        is_async: is_async,
+        proto: proto,
+        frame: take frame,
+    )
+    let id = place(mut h.gens, mut h.free_gens, take gen)
+    Ok(gc_born(mut h, val.KIND_GEN, id))
+}
+
+pkg fn intern_bytes(mut h: JsHeap, take raw: Bytes) -> Result[u32, String] {
+    if let Some(id) = str_js.reuse(mut h.strs, raw) {
+        return Ok(id)
+    }
+    charge(mut h, str_js.entry_bytes(list.len(raw), true))?
+    Ok(str_js.intern_new(mut h.strs, take raw))
+}
+
+pkg fn alloc_str_bytes(mut h: JsHeap, take raw: Bytes) -> Result[u32, String] {
+    let count = list.len(raw)
+    if count <= 48 {
+        return intern_bytes(mut h, take raw)
+    }
+    charge(mut h, str_js.entry_bytes(count, false))?
+    Ok(str_js.alloc_bytes(mut h.strs, take raw))
+}
+
+pkg fn alloc_str(mut h: JsHeap, take s: String) -> Result[u32, String] {
+    alloc_str_bytes(mut h, string.into_bytes(take s))
+}
+
+pkg fn intern_str(mut h: JsHeap, s: String) -> Result[u32, String] {
+    if let Some(id) = str_js.reuse(mut h.strs, string.as_bytes(s)) {
+        return Ok(id)
+    }
+    charge(mut h, str_js.entry_bytes(string.byte_len(s), true))?
+    Ok(str_js.intern_new(mut h.strs, string.into_bytes(clone(s))))
+}
+
+/// Charges what the arena has allocated since it counted `before` bytes: for the arena's own
+/// string operations (slices, concatenation), whose result size is known only afterwards.
+pkg fn charge_strs(mut h: JsHeap, before: u64) -> Result[(), String] {
+    let now = h.strs.bytes_used
+    if now > before {
+        charge(mut h, now - before)?
+    }
+    Ok(())
+}
+
+pkg fn shape_lookup(h: JsHeap, shape_id: u32, key: u32) -> Option[ShapeProp] {
+    let sh = view h.shapes[int.widen(shape_id)]
+    let Some(idx) = map.get(sh.index, key) else {
+        return None
+    }
+    Some(sh.props[int.widen(idx)])
+}
+
+/// The array index a string key names (ECMA-262 §6.1.7: a canonical numeric string below
+/// 2^32 - 1), read from the interned bytes without copying them.
+pkg fn key_array_index(h: JsHeap, key: u32) -> Option[u32] {
+    if key_is_sym(key) {
+        return None
+    }
+    let raw = str_js.raw_bytes(h.strs, key)
+    let size = list.len(raw)
+    if size == 0 || size > 10 || (size > 1 && raw[0] == b'0') {
+        return None
+    }
+    let mut value: u64 = 0
+    for digit in raw {
+        if digit < b'0' || digit > b'9' {
+            return None
+        }
+        value = value * 10 + int.widen(digit - b'0')
+    }
+    if value > 4294967294 {
+        None
+    } else {
+        Some(int.narrow(value))
+    }
+}
+
+/// Where a new `key` goes in `props` so that they stay in own-key order (ECMA-262 §10.1.11.1):
+/// array indices ascending, then strings in insertion order, then symbols in insertion order.
+fn own_key_position(h: JsHeap, props: List[ShapeProp], key: u32) -> u64 {
+    let mut at = list.len(props)
+    if key_is_sym(key) {
+        return at
+    }
+    let index = key_array_index(h, key)
+    while at > 0 {
+        let before = props[at - 1].key
+        if !key_is_sym(before) {
+            match index {
+                None => break,
+                Some(wanted) => match key_array_index(h, before) {
+                    Some(held) if held < wanted => break,
+                    None | Some(..) => (),
+                },
+            }
+        }
+        at -= 1
+    }
+    at
+}
+
+// Large shapes are copied whole for one more property. The steps are owed, not admitted: the copy is
+// part of a store that has already begun.
+fn owe_copy(mut h: JsHeap, count: u64) {
+    if count >= 64 {
+        h.owed += count * 2
+    }
+}
+
+fn owe_shift(mut h: JsHeap, count: u64) {
+    if count >= 64 {
+        h.owed += count / 2
+    }
+}
+
+fn insert_prop(mut props: List[ShapeProp], mut index: Map[u32, u32], at: u64, prop: ShapeProp) {
+    list.push(mut props, prop)
+    let mut from = list.len(props) - 1
+    while from > at {
+        let moved = props[from - 1]
+        props[from] = moved
+        map.insert(mut index, moved.key, int.narrow(from))
+        from -= 1
+    }
+    props[at] = prop
+    map.insert(mut index, prop.key, int.narrow(at))
+}
+
+/// A new shape starts own when it has no transition parent. The JSON parser may publish its
+/// finished shape as an immutable local cache candidate after construction.
+fn new_shape(
+    mut h: JsHeap,
+    take props: List[ShapeProp],
+    take index: Map[u32, u32],
+    slot_count: u32,
+    parent: u32,
+    edge: u64,
+) -> u32 {
+    let shape = Shape(
+        alive: true,
+        mark: gc_new_mark(h),
+        props: take props,
+        index: take index,
+        transitions: map.new(),
+        slot_count: slot_count,
+        parent: parent,
+        edge: edge,
+        own: parent == NO_HANDLE,
+        ragged: false,
+        dead: 0,
+        read: gc_new_mark(h),
+    )
+    let id = place(mut h.shapes, mut h.free_shapes, take shape)
+    gc_born(mut h, KIND_SHAPE, id)
+}
+
+// Gives object `obj_id` the shape `shape`: a store the collector must see (rule 1 below).
+fn set_shape(mut h: JsHeap, obj_id: u32, shape: u32) {
+    gc_shade(mut h, val.box_obj(KIND_SHAPE, shape))
+    h.objs[int.widen(obj_id)].shape = shape
+}
+
+// Every data property add is a cached transition, enumerable or not, so objects built alike share
+// shapes. The cache does not keep a shape alive. During a sweep a cached shape that is unmarked
+// is about to be freed, so it counts as absent and a new one takes its entry.
+fn shape_add_data(
+    mut h: JsHeap,
+    shape_id: u32,
+    key: u32,
+    enumerable: bool,
+    writable: bool,
+    configurable: bool,
+) -> Result[u32, String] {
+    let wide: u64 = int.widen(key)
+    let edge: u64 = wide
+        | (
+            if writable {
+                0x200000000u64
+            } else {
+                0u64
+            }
+        )
+        | (
+            if configurable {
+                0x400000000u64
+            } else {
+                0u64
+            }
+        )
+        | (
+            if enumerable {
+                0x100000000u64
+            } else {
+                0u64
+            }
+        )
+    if let Some(next_id) = map.get(h.shapes[int.widen(shape_id)].transitions, edge) {
+        if h.gc_phase != GC_SWEEP || h.shapes[int.widen(next_id)].mark == h.gc_bit {
+            return Ok(next_id)
+        }
+    }
+    let count = list.len(h.shapes[int.widen(shape_id)].props) + 1
+    if h.shapes[int.widen(shape_id)].own || count > SHARED_PROPS {
+        let prop = ShapeProp(
+            key: key,
+            slot: 0,
+            kind: PROP_DATA,
+            enumerable: enumerable,
+            writable: writable,
+            configurable: configurable,
+        )
+        return grow_own(mut h, shape_id, prop, 1)
+    }
+    charge(mut h, shape_storage(count) + TRANSITION_BYTES)?
+    let mut props: List[ShapeProp] = clone(h.shapes[int.widen(shape_id)].props)
+    let mut index: Map[u32, u32] = clone(h.shapes[int.widen(shape_id)].index)
+    let slot = h.shapes[int.widen(shape_id)].slot_count
+    let at = own_key_position(h, props, key)
+    owe_copy(mut h, count)
+    owe_shift(mut h, count - at)
+    insert_prop(
+        mut props,
+        mut index,
+        at,
+        ShapeProp(
+            key: key,
+            slot: slot,
+            kind: PROP_DATA,
+            enumerable: enumerable,
+            writable: writable,
+            configurable: configurable,
+        ),
+    )
+    let next_id = new_shape(mut h, take props, take index, slot + 1u32, shape_id, edge)
+    h.shapes[int.widen(next_id)].dead = h.shapes[int.widen(shape_id)].dead
+    map.insert(mut h.shapes[int.widen(shape_id)].transitions, edge, next_id)
+    Ok(next_id)
+}
+
+/// An object with more properties than this has a shape of its own.
+const SHARED_PROPS: u64 = 128
+
+const TRANSITION_BYTES: u64 = 24
+
+/// Adds `prop`, which fills `width` new slots, to a shape of the object's own: this one, or a copy
+/// when others can see it. Returns that shape.
+fn grow_own(mut h: JsHeap, shape_id: u32, prop: ShapeProp, width: u32) -> Result[u32, String] {
+    let mut id = shape_id
+    let held = list.len(h.shapes[int.widen(id)].props)
+    if h.shapes[int.widen(id)].own {
+        charge(mut h, shape_storage(held + 1) - shape_storage(held))?
+        if held >= 64 && (held & (held - 1)) == 0 {
+            owe_copy(mut h, held)
+        }
+    } else {
+        charge(mut h, shape_storage(held + 1))?
+        owe_copy(mut h, held)
+        let props = clone(h.shapes[int.widen(id)].props)
+        let index = clone(h.shapes[int.widen(id)].index)
+        let slots = h.shapes[int.widen(id)].slot_count
+        id = new_shape(mut h, take props, take index, slots, NO_HANDLE, 0)
+        h.shapes[int.widen(id)].dead = h.shapes[int.widen(shape_id)].dead
+    }
+    gc_shade_key(mut h, prop.key)
+    let at: u64 = int.widen(id)
+    let ragged = h.shapes[at].ragged
+        || (held != 0 && enumerates_before(h, prop.key, h.shapes[at].props[held - 1].key))
+    let mut added = prop
+    added.slot = h.shapes[at].slot_count
+    list.push(mut h.shapes[at].props, added)
+    map.insert(mut h.shapes[at].index, prop.key, int.narrow(held))
+    h.shapes[at].slot_count += width
+    h.shapes[at].ragged = ragged
+    Ok(id)
+}
+
+/// Whether a new `key` enumerates before `last`, the last key so far (ECMA-262 §10.1.11.1).
+fn enumerates_before(h: JsHeap, key: u32, last: u32) -> bool {
+    if key_is_sym(key) {
+        return false
+    }
+    if key_is_sym(last) {
+        return true
+    }
+    let Some(wanted) = key_array_index(h, key) else {
+        return false
+    }
+    match key_array_index(h, last) {
+        Some(held) => held > wanted,
+        None => true,
+    }
+}
+
+/// The shape of object `id` with its properties in own-key order.
+pkg fn ordered_shape(mut h: JsHeap, id: u32) -> u32 {
+    let shape = h.objs[int.widen(id)].shape
+    let at: u64 = int.widen(shape)
+    if h.shapes[at].ragged {
+        let mut props = replace(mut h.shapes[at].props, list.new())
+        let mut index = replace(mut h.shapes[at].index, map.new())
+        let held = list.len(props)
+        order_props(mut h, mut props, mut index)
+        // The collector may have read part of the list in the old order.
+        for prop in props {
+            gc_shade_key(mut h, prop.key)
+        }
+        h.heap_bytes -= shape_storage(held) - shape_storage(list.len(props))
+        h.shapes[at].props = take props
+        h.shapes[at].index = take index
+        h.shapes[at].ragged = false
+    }
+    shape
+}
+
+/// Moves the properties of object `id` to a shape that is its own and has a new id, so that a
+/// cached load or store through the old id finds nothing. Returns the new id.
+fn renew_shape(mut h: JsHeap, id: u32) -> Result[u32, String] {
+    let from: u64 = int.widen(h.objs[int.widen(id)].shape)
+    let held = list.len(h.shapes[from].props)
+    let own = h.shapes[from].own
+    charge(
+        mut h,
+        shape_storage(
+            if own {
+                0
+            } else {
+                held
+            },
+        ),
+    )?
+    let slots = h.shapes[from].slot_count
+    let ragged = h.shapes[from].ragged
+    let dead = h.shapes[from].dead
+    let (take props, take index) = if own {
+        h.shapes[from].slot_count = 0
+        h.shapes[from].ragged = false
+        h.shapes[from].dead = 0
+        (
+            replace(mut h.shapes[from].props, list.new()),
+            replace(mut h.shapes[from].index, map.new()),
+        )
+    } else {
+        owe_copy(mut h, held)
+        (clone(h.shapes[from].props), clone(h.shapes[from].index))
+    }
+    let next = new_shape(mut h, take props, take index, slots, NO_HANDLE, 0)
+    h.shapes[int.widen(next)].ragged = ragged
+    h.shapes[int.widen(next)].dead = dead
+    if own {
+        gc_hand_over(mut h, from, next)
+    }
+    set_shape(mut h, id, next)
+    Ok(next)
+}
+
+/// Lets the marking of the keys that moved from shape `from` to the new shape `to` go on where it
+/// was, so that many changes to a large object during one cycle do not each read them all again.
+fn gc_hand_over(mut h: JsHeap, from: u64, to: u32) {
+    if h.gc_phase != GC_MARK || h.gc_hold || h.shapes[from].mark != h.gc_bit {
+        return
+    }
+    h.shapes[int.widen(to)].mark = h.gc_bit
+    if h.shapes[from].read == h.gc_bit {
+        h.shapes[int.widen(to)].read = h.gc_bit
+    } else if h.gc_scan == val.box_obj(KIND_SHAPE, int.narrow(from)) {
+        h.gc_scan = val.box_obj(KIND_SHAPE, to)
+    } else {
+        list.push(mut h.gc_gray, val.box_obj(KIND_SHAPE, to))
+    }
+}
+
+/// Gives the properties of object `id` new slots without gaps once more than half of its slots are
+/// dead. Its shape must have a new id that nothing has cached. Without the memory for it the gaps
+/// stay.
+fn close_gaps(mut h: JsHeap, id: u32) {
+    let oid: u64 = int.widen(id)
+    let count = list.len(h.objs[oid].slots)
+    let dead: u64 = int.widen(h.shapes[int.widen(h.objs[oid].shape)].dead)
+    if dead * 2 <= count {
+        return
+    }
+    if let Error(_) = charge(mut h, (count - dead) * bytes[u64]) {
+        return
+    }
+    let shape: u64 = int.widen(ordered_shape(mut h, id))
+    let mut slots: List[u64] = list.with_capacity(count - dead)
+    for i in 0u64 .. list.len(h.shapes[shape].props) {
+        let prop = h.shapes[shape].props[i]
+        let first: u64 = int.widen(prop.slot)
+        h.shapes[shape].props[i].slot = int.narrow(list.len(slots))
+        list.push(mut slots, h.objs[oid].slots[first])
+        if prop.kind == PROP_ACCESSOR {
+            list.push(mut slots, h.objs[oid].slots[first + 1])
+        }
+    }
+    owe_copy(mut h, count)
+    h.shapes[shape].slot_count = int.narrow(list.len(slots))
+    h.shapes[shape].dead = 0
+    h.objs[oid].slots = take slots
+    gc_rescan(mut h, val.box_obj(val.KIND_OBJ, id))
+    h.heap_bytes -= count * bytes[u64]
+}
+
+/// The ordered shape of object `id`, which stays as it is while the object changes.
+pkg fn snapshot_shape(mut h: JsHeap, id: u32) -> u32 {
+    let shape = ordered_shape(mut h, id)
+    h.shapes[int.widen(shape)].own = false
+    shape
+}
+
+// The bytes shape `id` holds in the ledger.
+fn shape_bytes(h: JsHeap, id: u64) -> u64 {
+    let own = shape_storage(list.len(h.shapes[id].props))
+    if h.shapes[id].parent == NO_HANDLE {
+        own
+    } else {
+        own + TRANSITION_BYTES
+    }
+}
+
+fn shape_storage(entries: u64) -> u64 {
+    bytes[Shape]
+        + entries * bytes[ShapeProp]
+        + option.unwrap(charge.map(bytes[u32], bytes[u32], entries))
+}
+
+// Build an object's shape once instead of copying a growing shape for each property as ordinary
+// shape transitions do.
+pkg type ObjectMembers: send {
+    props: List[ShapeProp],
+    index: Map[u32, u32],
+    slots: List[u64],
+    // An integer key came after a key that enumerates later.
+    ragged: bool
+}
+
+pkg fn object_members() -> ObjectMembers {
+    ObjectMembers(props: list.new(), index: map.new(), slots: list.new(), ragged: false)
+}
+
+pkg fn object_member(
+    mut h: JsHeap,
+    mut obj: ObjectMembers,
+    key: u32,
+    value: u64,
+) -> Result[u64, String] {
+    if let Some(at) = map.get(obj.index, key) {
+        obj.slots[int.widen(obj.props[int.widen(at)].slot)] = value
+        return Ok(0)
+    }
+    let slot: u32 = int.narrow(list.len(obj.slots))
+    object_member_with(
+        mut h,
+        mut obj,
+        ShapeProp(
+            key: key,
+            slot: slot,
+            kind: PROP_DATA,
+            enumerable: true,
+            writable: true,
+            configurable: true,
+        ),
+        value,
+        None,
+    )
+}
+
+pkg fn pair_bytes(key: String, value: String) -> u64 {
+    bytes[(String, String)] + string.byte_len(key) + string.byte_len(value)
+}
+
+pkg fn push_pair(
+    mut h: JsHeap,
+    id: u64,
+    take key: String,
+    take value: String,
+) -> Result[(), String] {
+    let size = pair_bytes(key, value)
+    charge(mut h, size)?
+    h.objs[id].aux_charge += size
+    list.push(mut h.objs[id].aux_pairs, (take key, take value))
+    Ok(())
+}
+
+pkg fn set_pairs(mut h: JsHeap, id: u64, take pairs: List[(String, String)]) -> Result[(), String] {
+    let mut size = 0u64
+    for (key, value) in pairs {
+        size += pair_bytes(key, value)
+    }
+    charge(mut h, size)?
+    h.heap_bytes -= h.objs[id].aux_charge
+    h.objs[id].aux_charge = size
+    h.objs[id].aux_pairs = take pairs
+    Ok(())
+}
+
+/// Makes room for `more` further members at once.
+pkg fn reserve_members(mut obj: ObjectMembers, more: u64) {
+    list.reserve(mut obj.props, more)
+    map.reserve(mut obj.index, more)
+    list.reserve(mut obj.slots, more)
+}
+
+/// Adds a member that is not there yet: `prop` names the next slot, which `value` fills, and an
+/// accessor's `setter` the one after it.
+pkg fn object_member_with(
+    mut h: JsHeap,
+    mut obj: ObjectMembers,
+    prop: ShapeProp,
+    value: u64,
+    setter: Option[u64],
+) -> Result[u64, String] {
+    let count = list.len(obj.props)
+    let previous = if count == 0 {
+        0u64
+    } else {
+        shape_storage(count)
+    }
+    let filled: u64 = if option.is_some(setter) {
+        2
+    } else {
+        1
+    }
+    let cost = shape_storage(count + 1) - previous + filled * bytes[u64]
+    charge(mut h, cost)?
+    if count != 0 && !obj.ragged {
+        if let Some(wanted) = key_array_index(h, prop.key) {
+            obj.ragged = match key_array_index(h, obj.props[count - 1].key) {
+                Some(held) => held > wanted,
+                None => true,
+            }
+        }
+    }
+    list.push(mut obj.props, prop)
+    map.insert(mut obj.index, prop.key, int.narrow(count))
+    list.push(mut obj.slots, value)
+    if let Some(second) = setter {
+        list.push(mut obj.slots, second)
+    }
+    Ok(cost)
+}
+
+/// Puts integer keys first and in order, then strings, then symbols (ECMA-262 §10.1.11.1), and
+/// drops the deleted ones.
+fn order_props(mut h: JsHeap, mut props: List[ShapeProp], mut index: Map[u32, u32]) {
+    let count = list.len(props)
+    let mut indexed: List[u64] = list.new()
+    let mut named: List[ShapeProp] = list.new()
+    let mut symbols: List[ShapeProp] = list.new()
+    for at in 0u64 .. count {
+        if props[at].kind == PROP_GONE {
+            continue
+        }
+        match key_array_index(h, props[at].key) {
+            Some(index) => {
+                let wide: u64 = int.widen(index)
+                list.push(mut indexed, (wide << 32) | at)
+            },
+            None => if key_is_sym(props[at].key) {
+                list.push(mut symbols, props[at])
+            } else {
+                list.push(mut named, props[at])
+            },
+        }
+    }
+    list.sort_ordered(mut indexed)
+    let mut sorted: List[ShapeProp] = list.with_capacity(count)
+    for entry in indexed {
+        list.push(mut sorted, props[entry & 0xffffffff])
+    }
+    list.extend(mut sorted, named)
+    list.extend(mut sorted, symbols)
+    for at in 0u64 .. list.len(sorted) {
+        map.insert(mut index, sorted[at].key, int.narrow(at))
+    }
+    props = take sorted
+    h.owed += count * 4
+}
+
+pkg fn object_members_finish(mut h: JsHeap, oid: u32, take obj: ObjectMembers) {
+    let _ = object_members_finish_cached(mut h, oid, take obj, NO_HANDLE)
+}
+
+/// Finishes members collected by JSON.parse. A finished shape is kept as a local cache candidate
+/// by the parser's containing frame. Matching members can reuse its immutable property table,
+/// while a mismatch gets its own fresh candidate and never enters the global transition cache.
+pkg fn object_members_finish_cached(
+    mut h: JsHeap,
+    oid: u32,
+    take obj: ObjectMembers,
+    candidate: u32,
+) -> u32 {
+    if list.len(obj.slots) != 0 {
+        let mut whole = take obj
+        let count = list.len(whole.slots)
+        if candidate != NO_HANDLE && list.len(h.shapes[int.widen(candidate)].props) == count {
+            let mut matches = true
+            let mut at = 0u64
+            for prop in whole.props {
+                let Some(expected) = shape_lookup(h, candidate, prop.key) else {
+                    matches = false
+                    break
+                }
+                if expected.slot != int.narrow(at) {
+                    matches = false
+                    break
+                }
+                at += 1
+            }
+            if matches {
+                let ObjectMembers(slots: take slots, ..) = take whole
+                h.heap_bytes -= shape_storage(count)
+                set_shape(mut h, oid, candidate)
+                h.objs[int.widen(oid)].slots = take slots
+                gc_rescan(mut h, val.box_obj(val.KIND_OBJ, oid))
+                return candidate
+            }
+        }
+        if whole.ragged {
+            order_props(mut h, mut whole.props, mut whole.index)
+        }
+        let ObjectMembers(props: take props, index: take index, slots: take slots, ..) = take whole
+        let count: u32 = int.narrow(list.len(slots))
+        let shape = new_shape(mut h, take props, take index, count, NO_HANDLE, 0)
+        h.shapes[int.widen(shape)].own = false
+        set_shape(mut h, oid, shape)
+        h.objs[int.widen(oid)].slots = take slots
+        gc_rescan(mut h, val.box_obj(val.KIND_OBJ, oid))
+        return shape
+    }
+    0u32
+}
+
+pkg fn obj_set_data(
+    mut h: JsHeap,
+    obj_id: u32,
+    key: u32,
+    value: u64,
+    enumerable: bool,
+) -> Result[bool, String] {
+    obj_def_data(mut h, obj_id, key, value, enumerable, true, true)
+}
+
+pkg fn obj_def_data(
+    mut h: JsHeap,
+    obj_id: u32,
+    key: u32,
+    value: u64,
+    enumerable: bool,
+    writable: bool,
+    configurable: bool,
+) -> Result[bool, String] {
+    let oid: u64 = int.widen(obj_id)
+    let sh_id = h.objs[oid].shape
+    if let Some(sp) = shape_lookup(h, sh_id, key) {
+        if sp.kind == PROP_DATA && sp.writable && h.objs[oid].integrity < OBJ_FROZEN {
+            gc_shade(mut h, value)
+            h.objs[oid].slots[int.widen(sp.slot)] = value
+            return Ok(true)
+        }
+        return Ok(false) // caller handles setter invocation!
+    }
+    if h.objs[oid].integrity != OBJ_EXTENSIBLE {
+        return Ok(false)
+    }
+    charge(mut h, bytes[u64])?
+    let next_sh = shape_add_data(mut h, sh_id, key, enumerable, writable, configurable)?
+    set_shape(mut h, obj_id, next_sh)
+    gc_shade(mut h, value)
+    list.push(mut h.objs[oid].slots, value)
+    Ok(true)
+}
+
+/// Materializes an existing virtual data property (such as a dense array element) into `obj_id`'s
+/// shape regardless of `obj_id.integrity`.
+pkg fn materialize_data(
+    mut h: JsHeap,
+    obj_id: u32,
+    key: u32,
+    value: u64,
+    enumerable: bool,
+    writable: bool,
+    configurable: bool,
+) -> Result[(), String] {
+    let oid: u64 = int.widen(obj_id)
+    let sh_id = h.objs[oid].shape
+    if option.is_some(shape_lookup(h, sh_id, key)) {
+        return Ok(())
+    }
+    charge(mut h, bytes[u64])?
+    let next_sh = shape_add_data(mut h, sh_id, key, enumerable, writable, configurable)?
+    set_shape(mut h, obj_id, next_sh)
+    gc_shade(mut h, value)
+    list.push(mut h.objs[oid].slots, value)
+    Ok(())
+}
+
+// Callable length and name predate user-defined string keys. They remain
+// implicit until a descriptor changes, even when other slots already exist.
+pkg fn materialize_function_key(
+    mut h: JsHeap,
+    id: u32,
+    key: u32,
+    value: u64,
+    preceding: Option[u32],
+) -> Result[(), String] {
+    let oid: u64 = int.widen(id)
+    let sh: u64 = int.widen(ordered_shape(mut h, id))
+    charge(mut h, bytes[u64] + shape_storage(list.len(h.shapes[sh].props) + 1))?
+    let mut props = clone(h.shapes[sh].props)
+    let mut index = clone(h.shapes[sh].index)
+    let slot = h.shapes[sh].slot_count
+    owe_copy(mut h, list.len(props))
+    let mut at = 0u64
+    while at < list.len(props) && option.is_some(key_array_index(h, props[at].key)) {
+        at += 1
+    }
+    if let Some(first) = preceding {
+        if at < list.len(props) && props[at].key == first {
+            at += 1
+        }
+    }
+    insert_prop(
+        mut props,
+        mut index,
+        at,
+        ShapeProp(
+            key: key,
+            slot: slot,
+            kind: PROP_DATA,
+            enumerable: false,
+            writable: false,
+            configurable: true,
+        ),
+    )
+    let next = new_shape(mut h, take props, take index, slot + 1u32, NO_HANDLE, 0)
+    h.shapes[int.widen(next)].dead = h.shapes[sh].dead
+    set_shape(mut h, id, next)
+    gc_shade(mut h, value)
+    list.push(mut h.objs[oid].slots, value)
+    Ok(())
+}
+
+pkg fn obj_def_accessor(
+    mut h: JsHeap,
+    obj_id: u32,
+    key: u32,
+    is_setter: bool,
+    fn_val: u64,
+    enumerable: bool,
+    configurable: bool,
+) -> Result[bool, String] {
+    if h.objs[int.widen(obj_id)].integrity != OBJ_EXTENSIBLE {
+        return Ok(false)
+    }
+    gc_shade(mut h, fn_val)
+    let sh_id = h.objs[int.widen(obj_id)].shape
+    if let Some(sp) = shape_lookup(h, sh_id, key) {
+        if sp.kind == PROP_ACCESSOR {
+            let base_slot: u64 = int.widen(sp.slot)
+            let off: u64 = base_slot
+                + (
+                    if is_setter {
+                        1u64
+                    } else {
+                        0u64
+                    }
+                )
+            h.objs[int.widen(obj_id)].slots[off] = fn_val
+            return Ok(true)
+        }
+    }
+    charge(mut h, bytes[u64] * 2)?
+    let prop = ShapeProp(
+        key: key,
+        slot: 0,
+        kind: PROP_ACCESSOR,
+        enumerable: enumerable,
+        writable: false,
+        configurable: configurable,
+    )
+    let next_id = grow_own(mut h, sh_id, prop, 2)?
+    set_shape(mut h, obj_id, next_id)
+    list.push(
+        mut h.objs[int.widen(obj_id)].slots,
+        if is_setter {
+            val.UNDEFINED
+        } else {
+            fn_val
+        },
+    )
+    list.push(
+        mut h.objs[int.widen(obj_id)].slots,
+        if is_setter {
+            fn_val
+        } else {
+            val.UNDEFINED
+        },
+    )
+    Ok(true)
+}
+
+// A changed descriptor always gets a different shape. The shape guard on
+// cached loads and stores therefore needs no descriptor lookup on a hit.
+pkg fn redefine(
+    mut h: JsHeap,
+    id: u32,
+    prop: ShapeProp,
+    first: u64,
+    second: u64,
+) -> Result[(), String] {
+    let oid: u64 = int.widen(id)
+    if list.len(h.shapes[int.widen(h.objs[oid].shape)].props) >= IN_PLACE_PROPS {
+        return redefine_in_place(mut h, id, prop, first, second)
+    }
+    let sh: u64 = int.widen(ordered_shape(mut h, id))
+    let at: u64 = int.widen(option.unwrap(map.get(h.shapes[sh].index, prop.key)))
+    let old = h.shapes[sh].props[at]
+    let base: u64 = int.widen(old.slot)
+    let pair = prop.kind == PROP_ACCESSOR
+    if old.kind != prop.kind
+        || old.enumerable != prop.enumerable
+        || old.writable != prop.writable
+        || old.configurable != prop.configurable {
+        charge(mut h, shape_storage(list.len(h.shapes[sh].props)))?
+        let mut props = clone(h.shapes[sh].props)
+        let index = clone(h.shapes[sh].index)
+        owe_copy(mut h, list.len(props))
+        props[at] = prop
+        if old.kind != prop.kind {
+            // Preserve enumeration order and keep the slot vector compact.
+            if pair {
+                charge(mut h, bytes[u64])?
+                list.push(mut h.objs[oid].slots, val.UNDEFINED)
+                let mut end = list.len(h.objs[oid].slots) - 1
+                while end > base + 1 {
+                    h.objs[oid].slots[end] = h.objs[oid].slots[end - 1]
+                    end -= 1
+                }
+            } else {
+                let mut i = base + 1
+                while i + 1 < list.len(h.objs[oid].slots) {
+                    h.objs[oid].slots[i] = h.objs[oid].slots[i + 1]
+                    i += 1
+                }
+                let _ = list.pop(mut h.objs[oid].slots)
+                h.heap_bytes -= bytes[u64]
+            }
+            for i in 0u64 .. list.len(props) {
+                if props[i].slot > old.slot {
+                    if pair {
+                        props[i].slot += 1u32
+                    } else {
+                        props[i].slot -= 1u32
+                    }
+                }
+            }
+            gc_rescan(mut h, val.box_obj(val.KIND_OBJ, id))
+        }
+        let size: u32 = int.narrow(list.len(h.objs[oid].slots))
+        let next = new_shape(mut h, take props, take index, size, NO_HANDLE, 0)
+        h.shapes[int.widen(next)].dead = h.shapes[sh].dead
+        set_shape(mut h, id, next)
+    }
+    gc_shade(mut h, first)
+    h.objs[oid].slots[base] = first
+    if pair {
+        gc_shade(mut h, second)
+        h.objs[oid].slots[base + 1] = second
+    }
+    Ok(())
+}
+
+/// Deleting or redefining a property of an object with this many or more changes its table in
+/// place; a smaller one gets a new table.
+const IN_PLACE_PROPS: u64 = 64
+
+/// `redefine` for a large object. A property that becomes an accessor gets two new slots at the
+/// end, and the slot it no longer uses is dead.
+fn redefine_in_place(
+    mut h: JsHeap,
+    id: u32,
+    prop: ShapeProp,
+    first: u64,
+    second: u64,
+) -> Result[(), String] {
+    let oid: u64 = int.widen(id)
+    let old = option.unwrap(shape_lookup(h, h.objs[oid].shape, prop.key))
+    let mut base: u64 = int.widen(old.slot)
+    let pair = prop.kind == PROP_ACCESSOR
+    let recast = old.kind != prop.kind
+    let changed = recast
+        || old.enumerable != prop.enumerable
+        || old.writable != prop.writable
+        || old.configurable != prop.configurable
+    if changed {
+        if recast && pair {
+            charge(mut h, bytes[u64] * 2)?
+        }
+        let sh: u64 = match renew_shape(mut h, id) {
+            Ok(next) => int.widen(next),
+            Error(take e) => {
+                if recast && pair {
+                    h.heap_bytes -= bytes[u64] * 2
+                }
+                return Error(take e)
+            },
+        }
+        let at: u64 = int.widen(option.unwrap(map.get(h.shapes[sh].index, prop.key)))
+        if recast {
+            h.shapes[sh].dead += 1
+            if pair {
+                h.objs[oid].slots[base] = val.UNDEFINED
+                base = list.len(h.objs[oid].slots)
+                list.push(mut h.objs[oid].slots, val.UNDEFINED)
+                list.push(mut h.objs[oid].slots, val.UNDEFINED)
+                h.shapes[sh].slot_count += 2
+            } else {
+                h.objs[oid].slots[base + 1] = val.UNDEFINED
+            }
+        }
+        h.shapes[sh].props[at] = prop
+        h.shapes[sh].props[at].slot = int.narrow(base)
+    }
+    gc_shade(mut h, first)
+    h.objs[oid].slots[base] = first
+    if pair {
+        gc_shade(mut h, second)
+        h.objs[oid].slots[base + 1] = second
+    }
+    if recast {
+        close_gaps(mut h, id)
+    }
+    Ok(())
+}
+
+// CreateDataProperty, unlike assignment, replaces all attributes and
+// never dispatches a setter. Some callers deliberately ignore false.
+pkg fn create_data(mut h: JsHeap, id: u32, key: u32, value: u64) -> Result[bool, String] {
+    let shape = h.objs[int.widen(id)].shape
+    let Some(old) = shape_lookup(h, shape, key) else {
+        return obj_set_data(mut h, id, key, value, true)
+    }
+    if h.objs[int.widen(id)].integrity >= OBJ_SEALED || !old.configurable {
+        return Ok(false)
+    }
+    let prop = ShapeProp(
+        key: key,
+        slot: old.slot,
+        kind: PROP_DATA,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+    )
+    redefine(mut h, id, prop, value, val.UNDEFINED)?
+    Ok(true)
+}
+
+pkg fn obj_delete(mut h: JsHeap, obj_id: u32, key: u32) -> bool {
+    let Some(sp) = shape_lookup(h, h.objs[int.widen(obj_id)].shape, key) else {
+        return true
+    }
+    if h.objs[int.widen(obj_id)].integrity >= OBJ_SEALED || !sp.configurable {
+        return false
+    }
+    if list.len(h.shapes[int.widen(h.objs[int.widen(obj_id)].shape)].props) >= IN_PLACE_PROPS {
+        return delete_in_place(mut h, obj_id, sp)
+    }
+    let sh_id = ordered_shape(mut h, obj_id)
+    let slot_count = list.len(h.objs[int.widen(obj_id)].slots)
+    let prop_count = list.len(h.shapes[int.widen(sh_id)].props)
+    let removed: u64 = if sp.kind == PROP_ACCESSOR {
+        2
+    } else {
+        1
+    }
+    let local_copy = prop_count * bytes[ShapeProp] + slot_count * bytes[u64]
+    if let Error(
+        _,
+    ) = charge(
+        mut h,
+        local_copy + shape_storage(prop_count - 1) + (slot_count - removed) * bytes[u64],
+    ) {
+        return false
+    }
+    let old_props: List[ShapeProp] = clone(h.shapes[int.widen(sh_id)].props)
+    let old_slots: List[u64] = clone(h.objs[int.widen(obj_id)].slots)
+    let mut new_props: List[ShapeProp] = list.new()
+    let mut new_index: Map[u32, u32] = map.new()
+    let mut new_slots: List[u64] = list.new()
+    owe_copy(mut h, prop_count)
+    for p in old_props {
+        if p.key == sp.key {
+            continue
+        }
+        let slot: u32 = int.narrow(list.len(new_slots))
+        let pidx: u32 = int.narrow(list.len(new_props))
+        map.insert(mut new_index, p.key, pidx)
+        list.push(
+            mut new_props,
+            ShapeProp(
+                key: p.key,
+                slot: slot,
+                kind: p.kind,
+                enumerable: p.enumerable,
+                writable: p.writable,
+                configurable: p.configurable,
+            ),
+        )
+        list.push(mut new_slots, old_slots[int.widen(p.slot)])
+        if p.kind == PROP_ACCESSOR {
+            let pslot: u64 = int.widen(p.slot)
+            list.push(mut new_slots, old_slots[pslot + 1u64])
+        }
+    }
+    let kept = list.len(new_slots)
+    let sc: u32 = int.narrow(kept)
+    let next_id = new_shape(mut h, take new_props, take new_index, sc, NO_HANDLE, 0)
+    set_shape(mut h, obj_id, next_id)
+    h.objs[int.widen(obj_id)].slots = take new_slots
+    gc_rescan(mut h, val.box_obj(val.KIND_OBJ, obj_id))
+    h.heap_bytes -= local_copy + (slot_count * 2 - removed - kept) * bytes[u64]
+    true
+}
+
+/// `obj_delete` for a large object: the property `prop` keeps its place in the table and its slots
+/// until the table is ordered or its gaps are closed.
+fn delete_in_place(mut h: JsHeap, id: u32, prop: ShapeProp) -> bool {
+    let Ok(next) = renew_shape(mut h, id) else {
+        return false
+    }
+    let oid: u64 = int.widen(id)
+    let sh: u64 = int.widen(next)
+    let slot: u64 = int.widen(prop.slot)
+    let at = option.unwrap(map.remove(mut h.shapes[sh].index, prop.key))
+    h.shapes[sh].props[
+        int.widen(at)
+    ] = ShapeProp(
+        key: prop.key,
+        slot: prop.slot,
+        kind: PROP_GONE,
+        enumerable: false,
+        writable: false,
+        configurable: false,
+    )
+    h.shapes[sh].ragged = true
+    h.shapes[sh].dead += 1
+    h.objs[oid].slots[slot] = val.UNDEFINED
+    if prop.kind == PROP_ACCESSOR {
+        h.shapes[sh].dead += 1
+        h.objs[oid].slots[slot + 1] = val.UNDEFINED
+    }
+    close_gaps(mut h, id)
+    true
+}
+
+pkg type ChainStep = Held(u32, ShapeProp) | Missing | Onward(u32)
+
+/// Looks `key` up on object `start` and the prototypes above it, `hops` objects at most. `Onward`
+/// is the first object it did not read.
+pkg fn obj_find(h: JsHeap, start: u32, key: u32, hops: u64) -> ChainStep {
+    let mut cur = start
+    let mut left = hops
+    while cur != NO_HANDLE {
+        if left == 0 {
+            return Onward(cur)
+        }
+        if let Some(sp) = shape_lookup(h, h.objs[int.widen(cur)].shape, key) {
+            return Held(cur, sp)
+        }
+        cur = h.objs[int.widen(cur)].proto
+        left -= 1
+    }
+    Missing
+}
+
+// A collection runs as charged chunks between the VM's units, and the program keeps running
+// between chunks while the heap is marked and swept. One mark phase reads every kind of record
+// through one gray list, and one sweep frees what it left unmarked: objects, arrays, closures,
+// upvalues, natives, bound functions, promises, Maps, Sets, regular expressions, BigInts,
+// symbols, byte arrays, generators, shapes and strings. The strings and symbols made
+// while the VM started are permanent, and so is the empty shape. README "Garbage collection"
+// lists the roots. A handle held outside a value (a frame's closure, a shape's property key, a
+// reaction's target promise) is read as the value it stands for.
+//
+// A record is marked when its `mark` equals `gc_bit`. `gc_begin` flips the bit, so every survivor
+// of the previous cycle starts unmarked without a clearing pass. A marked record that holds
+// references is gray while it waits in `gc_gray` (or is the container in `gc_scan`), and black
+// once they have been read. Strings, BigInts and symbols hold none and are never gray.
+//
+// Invariant while `gc_phase` is `GC_MARK`: no black record, and no root behind the VM's cursor,
+// refers to an unmarked record. Three rules keep it:
+//   1. Every store of a value or handle into a record or a root that the program can reach
+//      calls `gc_shade` on what is stored, which marks it and queues it gray.
+//   2. A store that replaces or reorders a whole slot or element list calls `gc_rescan`, which
+//      queues the container again, because the scan cursor no longer describes it.
+//   3. Records allocated during the mark phase start unmarked. A new record is reachable only
+//      from the registers, frames and continuations, or through a store that rule 1 shades.
+// Registers, frames and continuations take no barrier. The VM reads them last, in chunks, while
+// the program is held (`gc_hold`), and marking ends only when that pass and the gray list are
+// both finished. Work that runs outside the program during the hold (a settled host call, a
+// promise reaction) reaches only marked records, and what it allocates starts marked. At the end
+// every reachable record is marked, so the sweep frees only unreachable ones.
+//
+// Two tables refer to records without keeping them: the string intern table and each shape's
+// transition cache. The sweep removes the entry of what it frees. A lookup that finds an
+// unmarked record while new records start marked (the hold and the sweep) would hand out a
+// record the sweep is about to free: `str_js.reuse` marks such a string, and `shape_add_data`
+// replaces such a shape during the sweep (during the hold `set_shape` shades it).
+//
+// During `GC_SWEEP` new records are allocated marked, so the sweep cursor never frees them, and
+// stores need no barrier: an unmarked record is unreachable and cannot be stored.
+pkg const GC_IDLE: u8 = 0u8
+
+pkg const GC_MARK: u8 = 1u8
+
+pkg const GC_EPHEMERON: u8 = 2u8
+
+pkg const GC_WEAK_CLEAR: u8 = 3u8
+
+pkg const GC_SWEEP: u8 = 4u8
+
+fn gc_marking(h: JsHeap) -> bool {
+    h.gc_phase == GC_MARK || h.gc_phase == GC_EPHEMERON
+}
+
+/// Collector work is counted in points; the VM debits 32 steps for each unit of at most 60 points
+/// (`vm.GC_CHUNK_STEPS`). A gray record costs one point to visit and one per value or handle
+/// read (a promise reaction is three, a Map or Set entry two), a root value costs one, and the
+/// sweep costs three per record plus the extra points of `gc_dying` for one it frees.
+const GC_SWEEP_POINTS: u64 = 3
+
+// Handle kinds that only the collector boxes.
+pkg const KIND_UPVAL: u8 = 14u8
+
+pkg const KIND_SHAPE: u8 = 15u8
+
+fn gc_new_mark(h: JsHeap) -> bool {
+    if h.gc_phase == GC_MARK && !h.gc_hold {
+        !h.gc_bit
+    } else {
+        h.gc_bit
+    }
+}
+
+/// A handle as the value the collector reads; `NO_HANDLE` is undefined.
+pkg fn handle_value(kind: u8, id: u32) -> u64 {
+    if id == NO_HANDLE {
+        val.UNDEFINED
+    } else {
+        val.box_obj(kind, id)
+    }
+}
+
+/// A property key as the value the collector reads: a string or a symbol.
+pkg fn key_value(key: u32) -> u64 {
+    if key_is_sym(key) {
+        val.box_obj(val.KIND_SYMBOL, key & 0x7fffffffu32)
+    } else {
+        val.box_str(key)
+    }
+}
+
+// Marks the record `v` refers to. Returns whether it was unmarked and holds references, so that
+// the caller queues it.
+fn gc_mark(mut h: JsHeap, v: u64) -> bool {
+    let bit = h.gc_bit
+    if val.is_str(v) {
+        let at: u64 = int.widen(val.unbox_str(v))
+        if at >= h.str_floor && at < list.len(h.strs.entries) {
+            h.strs.entries[at].mark = bit
+        }
+        return false
+    }
+    if !val.is_obj(v) {
+        return false
+    }
+    let kind = val.obj_kind(v)
+    let id: u64 = int.widen(val.unbox_handle(v))
+    if kind == val.KIND_OBJ {
+        if id < list.len(h.objs) && h.objs[id].mark != bit {
+            h.objs[id].mark = bit
+            return true
+        }
+    } else if kind == val.KIND_ARR {
+        if id < list.len(h.arrs) && h.arrs[id].mark != bit {
+            h.arrs[id].mark = bit
+            return true
+        }
+    } else if kind == val.KIND_CLOSURE {
+        if id < list.len(h.closures) && h.closures[id].mark != bit {
+            h.closures[id].mark = bit
+            return true
+        }
+    } else if kind == KIND_UPVAL {
+        if id < list.len(h.upvals) && h.upvals[id].mark != bit {
+            h.upvals[id].mark = bit
+            return true
+        }
+    } else if kind == KIND_SHAPE {
+        if id < list.len(h.shapes) && h.shapes[id].mark != bit {
+            h.shapes[id].mark = bit
+            return true
+        }
+    } else if kind == val.KIND_NATIVE {
+        if id < list.len(h.natives) && h.natives[id].mark != bit {
+            h.natives[id].mark = bit
+            return true
+        }
+    } else if kind == val.KIND_PROMISE {
+        if id < list.len(h.promises) && h.promises[id].mark != bit {
+            h.promises[id].mark = bit
+            return true
+        }
+    } else if kind == val.KIND_BOUND {
+        if id < list.len(h.bounds) && h.bounds[id].mark != bit {
+            h.bounds[id].mark = bit
+            return true
+        }
+    } else if kind == val.KIND_MAP {
+        if id < list.len(h.maps) && h.maps[id].mark != bit {
+            h.maps[id].mark = bit
+            return true
+        }
+    } else if kind == val.KIND_SET {
+        if id < list.len(h.sets) && h.sets[id].mark != bit {
+            h.sets[id].mark = bit
+            return true
+        }
+    } else if kind == val.KIND_WEAKMAP {
+        if id < list.len(h.weakmaps) && h.weakmaps[id].mark != bit {
+            h.weakmaps[id].mark = bit
+            return true
+        }
+    } else if kind == val.KIND_GEN {
+        if id < list.len(h.gens) && h.gens[id].mark != bit {
+            h.gens[id].mark = bit
+            return true
+        }
+    } else if kind == val.KIND_SYMBOL {
+        let at: u64 = int.widen(key_sym_id(val.unbox_handle(v)))
+        if at >= h.symbol_floor && at < list.len(h.symbols) {
+            h.symbols[at].mark = bit
+        }
+    } else if kind == val.KIND_REGEX {
+        if id < list.len(h.regexes) && h.regexes[id].mark != bit {
+            h.regexes[id].mark = bit
+            return true
+        }
+    } else if kind == val.KIND_BIGINT {
+        if id < list.len(h.bigints) {
+            h.bigints[id].mark = bit
+        }
+    } else if kind == val.KIND_BYTES {
+        if id < list.len(h.bytes_list) && h.bytes_list[id].mark != bit {
+            h.bytes_list[id].mark = bit
+            return true
+        }
+    }
+    false
+}
+
+/// Whether a WeakMap key `v` is marked live in the current GC cycle.
+fn gc_is_marked(h: JsHeap, v: u64) -> bool {
+    if !val.is_obj(v) {
+        return false
+    }
+    let bit = h.gc_bit
+    let kind = val.obj_kind(v)
+    let id: u64 = int.widen(val.unbox_handle(v))
+    if kind == val.KIND_OBJ {
+        id < list.len(h.objs) && h.objs[id].mark == bit
+    } else if kind == val.KIND_ARR {
+        id < list.len(h.arrs) && h.arrs[id].mark == bit
+    } else if kind == val.KIND_CLOSURE {
+        id < list.len(h.closures) && h.closures[id].mark == bit
+    } else if kind == val.KIND_NATIVE {
+        id < list.len(h.natives) && h.natives[id].mark == bit
+    } else if kind == val.KIND_PROMISE {
+        id < list.len(h.promises) && h.promises[id].mark == bit
+    } else if kind == val.KIND_BOUND {
+        id < list.len(h.bounds) && h.bounds[id].mark == bit
+    } else if kind == val.KIND_MAP {
+        id < list.len(h.maps) && h.maps[id].mark == bit
+    } else if kind == val.KIND_SET {
+        id < list.len(h.sets) && h.sets[id].mark == bit
+    } else if kind == val.KIND_WEAKMAP {
+        id < list.len(h.weakmaps) && h.weakmaps[id].mark == bit
+    } else if kind == val.KIND_REGEX {
+        id < list.len(h.regexes) && h.regexes[id].mark == bit
+    } else if kind == val.KIND_BYTES {
+        id < list.len(h.bytes_list) && h.bytes_list[id].mark == bit
+    } else if kind == val.KIND_GEN {
+        id < list.len(h.gens) && h.gens[id].mark == bit
+    } else if kind == val.KIND_SYMBOL {
+        let at: u64 = int.widen(key_sym_id(val.unbox_handle(v)))
+        at < h.symbol_floor || (at < list.len(h.symbols) && h.symbols[at].mark == bit)
+    } else {
+        false
+    }
+}
+
+// Marks an ephemeron value `v`. Returns whether `v` transitioned from unmarked to marked (which
+// includes newly marked Symbols, since a Symbol can be a key in another WeakMap).
+fn gc_ephem_shade(mut h: JsHeap, v: u64) -> bool {
+    if val.is_kind(v, val.KIND_SYMBOL) {
+        let at: u64 = int.widen(key_sym_id(val.unbox_handle(v)))
+        if at >= h.symbol_floor && at < list.len(h.symbols) && h.symbols[at].mark != h.gc_bit {
+            h.symbols[at].mark = h.gc_bit
+            return true
+        }
+        return false
+    }
+    if gc_mark(mut h, v) {
+        list.push(mut h.gc_gray, v)
+        return true
+    }
+    false
+}
+
+/// The write barrier: marks `v` and queues it gray when a mark phase is active.
+pkg fn gc_shade(mut h: JsHeap, v: u64) {
+    if !gc_marking(h) {
+        return
+    }
+    if gc_mark(mut h, v) {
+        list.push(mut h.gc_gray, v)
+    }
+}
+
+pkg fn gc_shade_obj(mut h: JsHeap, id: u32) {
+    if gc_marking(h) && id != NO_HANDLE {
+        gc_shade(mut h, val.box_obj(val.KIND_OBJ, id))
+    }
+}
+
+/// The barrier for a handle of `kind` held outside a value.
+pkg fn gc_shade_handle(mut h: JsHeap, kind: u8, id: u32) {
+    if gc_marking(h) && id != NO_HANDLE {
+        gc_shade(mut h, val.box_obj(kind, id))
+    }
+}
+
+/// The barrier for a property key held outside a shape.
+pkg fn gc_shade_key(mut h: JsHeap, key: u32) {
+    if gc_marking(h) {
+        gc_shade(mut h, key_value(key))
+    }
+}
+
+pkg fn gc_shade_all(mut h: JsHeap, values: List[u64]) {
+    if !gc_marking(h) {
+        return
+    }
+    for v in values {
+        gc_shade(mut h, v)
+    }
+}
+
+pkg fn gc_shade_frame(mut h: JsHeap, frame: SavedFrame) {
+    if !gc_marking(h) {
+        return
+    }
+    gc_shade(mut h, val.box_obj(val.KIND_CLOSURE, frame.closure))
+    gc_shade(mut h, frame.this_val)
+    gc_shade(mut h, frame.ctor_obj)
+    gc_shade(mut h, promise_value(frame.result_prom))
+    gc_shade_handle(mut h, val.KIND_GEN, frame.gen_handle)
+    for v in frame.regs {
+        gc_shade(mut h, v)
+    }
+    for (_, uid) in frame.saved_upvals {
+        gc_shade(mut h, val.box_obj(KIND_UPVAL, uid))
+    }
+}
+
+/// Whether shape `id` is one the sweep of the running cycle will free. Asked while the program
+/// is held, for the inline caches, which name shapes without keeping them.
+pkg fn gc_shape_unmarked(h: JsHeap, id: u32) -> bool {
+    let at: u64 = int.widen(id)
+    at != 0 && at < list.len(h.shapes) && h.shapes[at].mark != h.gc_bit
+}
+
+/// Queues a marked object or array again after its slot or element list was replaced or
+/// reordered.
+pkg fn gc_rescan(mut h: JsHeap, v: u64) {
+    if h.gc_phase != GC_MARK {
+        return
+    }
+    let id: u64 = int.widen(val.unbox_handle(v))
+    let marked = if val.obj_kind(v) == val.KIND_OBJ {
+        h.objs[id].mark == h.gc_bit
+    } else {
+        h.arrs[id].mark == h.gc_bit
+    }
+    if !marked {
+        return
+    }
+    if h.gc_scan == v {
+        h.gc_scan_at = 0
+        return
+    }
+    // A loop that reorders one container queues it once, not once per turn.
+    let queued = list.len(h.gc_gray)
+    if queued == 0 || h.gc_gray[queued - 1] != v {
+        list.push(mut h.gc_gray, v)
+    }
+}
+
+/// Starts a cycle: every record becomes unmarked and the builtin prototypes are queued.
+pkg fn gc_begin(mut h: JsHeap) {
+    h.gc_bit = !h.gc_bit
+    h.gc_phase = GC_MARK
+    h.gc_hold = false
+    h.strs.live_mark = h.gc_bit
+    h.strs.new_mark = !h.gc_bit
+    h.gc_gray = list.new()
+    h.gc_scan = val.UNDEFINED
+    h.gc_scan_at = 0
+    h.gc_table = 0u8
+    h.gc_outer = 0
+    h.gc_inner = 0
+    h.gc_weakmaps = list.new()
+    h.gc_ephem_changed = false
+    h.gc_weak_compact = false
+    h.gc_compact_entries = list.new()
+    h.gc_compact_slots = list.new()
+    gc_shade_obj(mut h, h.proto_object)
+    gc_shade_obj(mut h, h.proto_number)
+    gc_shade_obj(mut h, h.proto_boolean)
+    gc_shade_obj(mut h, h.proto_map)
+    gc_shade_obj(mut h, h.proto_set)
+    gc_shade_obj(mut h, h.proto_weakmap)
+    gc_shade_obj(mut h, h.proto_promise)
+    gc_shade_obj(mut h, h.proto_regex)
+    gc_shade_obj(mut h, h.proto_date)
+    gc_shade_obj(mut h, h.proto_function)
+    gc_shade_obj(mut h, h.proto_bigint)
+    gc_shade_obj(mut h, h.template_cache)
+    gc_shade_obj(mut h, h.proto_symbol)
+    if h.proto_string != NO_HANDLE {
+        gc_shade_obj(mut h, h.proto_string)
+    }
+    if h.proto_array != NO_HANDLE {
+        gc_shade(mut h, val.box_obj(val.KIND_ARR, h.proto_array))
+    }
+    gc_shade_obj(mut h, h.proto_error)
+    gc_shade_obj(mut h, h.proto_url_params)
+    gc_shade_obj(mut h, h.proto_bytes)
+    gc_shade_obj(mut h, h.proto_generator)
+    gc_shade_obj(mut h, h.proto_gen_fn)
+    gc_shade_obj(mut h, h.proto_async_gen)
+    gc_shade_obj(mut h, h.proto_async_gen_fn)
+    gc_shade_obj(mut h, h.proto_iterator)
+    gc_shade_obj(mut h, h.proto_matches)
+    let mut ri: u64 = 0u64
+    while ri < list.len(h.reg_syms) {
+        let sid: u32 = h.reg_syms[ri]
+        gc_shade_handle(mut h, val.KIND_SYMBOL, sid)
+        ri = ri + 1u64
+    }
+    gc_shade(mut h, h.function_value)
+    gc_shade(mut h, h.array_values)
+    gc_shade(mut h, h.throw_type_error)
+    for name in [
+        "TypeError",
+        "RangeError",
+        "SyntaxError",
+        "ReferenceError",
+        "URIError",
+        "AggregateError",
+    ] {
+        let proto: u32 = match map.get(h.error_prototypes, name) {
+            Some(id) => id,
+            None => NO_HANDLE
+        }
+        if proto != NO_HANDLE {
+            gc_shade_obj(mut h, proto)
+        }
+    }
+}
+
+/// Holds the program for the last pass over its working set: from here new records start marked.
+pkg fn gc_hold_begin(mut h: JsHeap) {
+    h.gc_hold = true
+    h.strs.new_mark = h.gc_bit
+}
+
+pkg fn gc_has_gray(h: JsHeap) -> bool {
+    h.gc_scan != val.UNDEFINED || list.len(h.gc_gray) != 0
+}
+
+// The references a gray closure, bound function, generator or shape holds, as one list.
+fn gc_child_count(h: JsHeap, kind: u8, id: u64) -> u64 {
+    if kind == val.KIND_CLOSURE {
+        4 + list.len(h.closures[id].upvals)
+    } else if kind == val.KIND_BOUND {
+        4 + list.len(h.bounds[id].bound_args)
+    } else if kind == val.KIND_GEN {
+        8 + list.len(h.gens[id].frame.regs) + list.len(h.gens[id].frame.saved_upvals)
+    } else {
+        1 + list.len(h.shapes[id].props)
+    }
+}
+
+fn gc_child(h: JsHeap, kind: u8, id: u64, at: u64) -> u64 {
+    if kind == val.KIND_CLOSURE {
+        let closure = view h.closures[id]
+        return match at {
+            0 => closure.bound_this,
+            1 => closure.home,
+            2 => handle_value(val.KIND_OBJ, closure.class_proto),
+            3 => handle_value(val.KIND_OBJ, closure.static_obj),
+            _ => val.box_obj(KIND_UPVAL, closure.upvals[at - 4]),
+        }
+    }
+    if kind == val.KIND_BOUND {
+        let entry = view h.bounds[id]
+        return match at {
+            0 => entry.target,
+            1 => entry.bound_this,
+            2 => entry.name,
+            3 => handle_value(val.KIND_OBJ, entry.props),
+            _ => entry.bound_args[at - 4],
+        }
+    }
+    if kind == val.KIND_GEN {
+        let frame = view h.gens[id].frame
+        let regs = list.len(frame.regs)
+        return match at {
+            0 => val.box_obj(val.KIND_CLOSURE, frame.closure),
+            1 => frame.this_val,
+            2 => frame.ctor_obj,
+            3 => promise_value(frame.result_prom),
+            4 => handle_value(val.KIND_OBJ, h.gens[id].first_request),
+            5 => handle_value(val.KIND_OBJ, h.gens[id].last_request),
+            6 => handle_value(val.KIND_OBJ, h.gens[id].props),
+            7 => handle_value(val.KIND_OBJ, h.gens[id].proto),
+            _ => if at - 8 < regs {
+                frame.regs[at - 8]
+            } else {
+                let (_, uid) = frame.saved_upvals[at - 8 - regs]
+                val.box_obj(KIND_UPVAL, uid)
+            },
+        }
+    }
+    let shape = view h.shapes[id]
+    if at == 0 {
+        handle_value(KIND_SHAPE, shape.parent)
+    } else {
+        key_value(shape.props[at - 1].key)
+    }
+}
+
+/// Reads gray records until the gray list is empty or `room` points are spent. Returns the
+/// points spent, at most `room` plus three.
+pkg fn gc_trace(mut h: JsHeap, room: u64) -> u64 {
+    let mut used: u64 = 0
+    while used < room {
+        if h.gc_scan == val.UNDEFINED {
+            let Some(next) = list.pop(mut h.gc_gray) else {
+                break
+            }
+            used += 1
+            let next_kind = val.obj_kind(next)
+            let at: u64 = int.widen(val.unbox_handle(next))
+            if next_kind == val.KIND_NATIVE {
+                // A native is read whole: its properties, receiver and the promise it settles.
+                let props = h.natives[at].props
+                gc_shade_obj(mut h, props)
+                let receiver = h.natives[at].bound_receiver
+                let settles = match view h.natives[at].id {
+                    NPromiseResolve(pid, _) => promise_value(pid),
+                    NPromiseReject(pid, _) => promise_value(pid),
+                    NHostTool(..) | NBuiltin(..) => val.UNDEFINED,
+                }
+                gc_shade(mut h, receiver)
+                gc_shade(mut h, settles)
+                used += 2
+                continue
+            }
+            if next_kind == val.KIND_BYTES {
+                let props = h.bytes_list[at].props
+                gc_shade_obj(mut h, props)
+                used += 1
+                continue
+            }
+            if next_kind == KIND_UPVAL {
+                // An open upvalue's value is a register, read with the registers.
+                let entry = h.upvals[at]
+                if !entry.is_open {
+                    gc_shade(mut h, entry.closed_val)
+                }
+                used += 1
+                continue
+            }
+            if next_kind == val.KIND_REGEX {
+                let props = h.regexes[at].props
+                let index = h.regexes[at].last_index
+                gc_shade_obj(mut h, props)
+                gc_shade(mut h, index)
+                used += 2
+                continue
+            }
+            if next_kind == val.KIND_WEAKMAP {
+                let props = h.weakmaps[at].props
+                gc_shade_obj(mut h, props)
+                list.push(mut h.gc_weakmaps, int.narrow(at))
+                used += 1
+                continue
+            }
+            if next_kind == val.KIND_MAP || next_kind == val.KIND_SET {
+                let props = if next_kind == val.KIND_MAP {
+                    h.maps[at].props
+                } else {
+                    h.sets[at].props
+                }
+                gc_shade_obj(mut h, props)
+                used += 1
+            }
+            h.gc_scan = next
+            h.gc_scan_at = 0
+            if next_kind == val.KIND_ARR {
+                let props = h.arrs[at].props
+                gc_shade_obj(mut h, props)
+                used += 1
+            }
+            if next_kind == val.KIND_OBJ {
+                let proto = h.objs[at].proto
+                let shape = h.objs[at].shape
+                let boxed = h.objs[at].boxed
+                gc_shade(mut h, boxed)
+                gc_shade_obj(mut h, proto)
+                gc_shade(mut h, val.box_obj(KIND_SHAPE, shape))
+                used += 1
+            }
+            continue
+        }
+        let container = h.gc_scan
+        let kind = val.obj_kind(container)
+        let id: u64 = int.widen(val.unbox_handle(container))
+        if kind == val.KIND_PROMISE {
+            used += gc_trace_promise(mut h, id, room - used)
+            continue
+        }
+        if kind == val.KIND_MAP || kind == val.KIND_SET {
+            used += gc_trace_entries(mut h, kind == val.KIND_MAP, id, room - used)
+            continue
+        }
+        let count = if kind == val.KIND_OBJ {
+            list.len(h.objs[id].slots)
+        } else if kind == val.KIND_ARR {
+            list.len(h.arrs[id].elems)
+        } else {
+            gc_child_count(h, kind, id)
+        }
+        let from = order.min(h.gc_scan_at, count)
+        let end = order.min(count, from + (room - used))
+        let mut at = from
+        while at < end {
+            let child = if kind == val.KIND_OBJ {
+                h.objs[id].slots[at]
+            } else if kind == val.KIND_ARR {
+                h.arrs[id].elems[at]
+            } else {
+                gc_child(h, kind, id, at)
+            }
+            gc_shade(mut h, child)
+            at += 1
+        }
+        used += end - from
+        if end >= count {
+            h.gc_scan = val.UNDEFINED
+            if kind == KIND_SHAPE {
+                h.shapes[id].read = h.gc_bit
+            }
+        } else {
+            h.gc_scan_at = end
+        }
+    }
+    used
+}
+
+// Reads a gray promise: its result, then each reaction's handlers and target. A settled promise
+// drops its reactions, so the cursor may be past the end.
+fn gc_trace_promise(mut h: JsHeap, id: u64, room: u64) -> u64 {
+    let mut used: u64 = 0
+    if h.gc_scan_at == 0 {
+        let result = h.promises[id].result
+        gc_shade(mut h, result)
+        gc_shade_obj(mut h, h.promises[id].props)
+        used = 2
+        h.gc_scan_at = 1
+    }
+    let count = list.len(h.promises[id].reactions)
+    while used < room && h.gc_scan_at - 1 < count {
+        let reaction = h.promises[id].reactions[h.gc_scan_at - 1]
+        gc_shade(mut h, reaction.on_fulfill)
+        gc_shade(mut h, reaction.on_reject)
+        gc_shade(mut h, promise_value(reaction.target_prom))
+        gc_shade_obj(mut h, reaction.cap_holder)
+        used += 4
+        h.gc_scan_at += 1
+    }
+    if h.gc_scan_at - 1 >= count {
+        h.gc_scan = val.UNDEFINED
+    }
+    used
+}
+
+// Reads a gray Map or Set: each entry's key and value. Entries only join the end, and a cleared
+// collection is shorter than the cursor.
+fn gc_trace_entries(mut h: JsHeap, is_map: bool, id: u64, room: u64) -> u64 {
+    let count = if is_map {
+        list.len(h.maps[id].entries)
+    } else {
+        list.len(h.sets[id].entries)
+    }
+    let from = order.min(h.gc_scan_at, count)
+    let end = order.min(count, from + room / 2 + 1)
+    let mut at = from
+    while at < end {
+        let entry = if is_map {
+            h.maps[id].entries[at]
+        } else {
+            h.sets[id].entries[at]
+        }
+        if entry.present {
+            gc_shade(mut h, entry.key)
+            gc_shade(mut h, entry.value)
+        }
+        at += 1
+    }
+    if end >= count {
+        h.gc_scan = val.UNDEFINED
+    } else {
+        h.gc_scan_at = end
+    }
+    (end - from) * 2
+}
+
+/// Enters the ephemeron fixpoint phase, or skips straight to sweep when no WeakMap is live.
+pkg fn gc_begin_ephemeron(mut h: JsHeap) {
+    if list.len(h.gc_weakmaps) == 0 {
+        gc_begin_sweep(mut h)
+        return
+    }
+    h.gc_phase = GC_EPHEMERON
+    h.gc_ephem_changed = false
+    h.gc_outer = 0
+    h.gc_inner = 0
+}
+
+/// Advances the ephemeron fixpoint over live WeakMaps by at most `room` points.
+pkg fn gc_ephemeron_step(mut h: JsHeap, room: u64) -> u64 {
+    let wms = list.len(h.gc_weakmaps)
+    if h.gc_outer >= wms {
+        if h.gc_ephem_changed {
+            h.gc_outer = 0
+            h.gc_inner = 0
+            h.gc_ephem_changed = false
+        } else {
+            h.gc_phase = GC_WEAK_CLEAR
+            h.gc_outer = 0
+            h.gc_inner = 0
+            h.gc_weak_compact = false
+        }
+        return 1
+    }
+    let id: u64 = int.widen(h.gc_weakmaps[h.gc_outer])
+    let count = list.len(h.weakmaps[id].entries)
+    let from = order.min(h.gc_inner, count)
+    let end = order.min(count, from + room / 2 + 1)
+    let mut at = from
+    while at < end {
+        let entry = h.weakmaps[id].entries[at]
+        if entry.present && gc_is_marked(h, entry.key) {
+            if gc_ephem_shade(mut h, entry.value) {
+                h.gc_ephem_changed = true
+            }
+        }
+        at += 1
+    }
+    if end >= count {
+        h.gc_outer += 1
+        h.gc_inner = 0
+    } else {
+        h.gc_inner = end
+    }
+    order.max((end - from) * 2, 1)
+}
+
+fn next_pow2(n: u64) -> u64 {
+    let mut p: u64 = 8
+    while p < n {
+        p *= 2
+    }
+    p
+}
+
+/// Clears dead keys from live WeakMaps, compacting sparse tables and crediting freed bytes back
+/// to `heap_bytes` before `GC_SWEEP` frees the dead keys.
+pkg fn gc_weak_clear_step(mut h: JsHeap, room: u64) -> u64 {
+    let wms = list.len(h.gc_weakmaps)
+    if h.gc_outer >= wms {
+        h.gc_weakmaps = list.new()
+        gc_begin_sweep(mut h)
+        return 1
+    }
+    let id: u64 = int.widen(h.gc_weakmaps[h.gc_outer])
+    let count = list.len(h.weakmaps[id].entries)
+    if !h.gc_weak_compact {
+        let from = order.min(h.gc_inner, count)
+        let end = order.min(count, from + room / 2 + 1)
+        let mut at = from
+        while at < end {
+            let entry = h.weakmaps[id].entries[at]
+            if entry.present && !gc_is_marked(h, entry.key) {
+                h.weakmaps[id].entries[at].present = false
+                h.weakmaps[id].entries[at].key = val.UNDEFINED
+                h.weakmaps[id].entries[at].value = val.UNDEFINED
+                h.weakmaps[id].size -= 1
+            }
+            at += 1
+        }
+        let spent = order.max((end - from) * 2, 1)
+        if end < count {
+            h.gc_inner = end
+            return spent
+        }
+        let live: u64 = int.widen(h.weakmaps[id].size)
+        if live == 0 && count > 0 {
+            let old_bytes = collection_bytes(h.weakmaps[id])
+            h.weakmaps[id].entries = list.new()
+            h.weakmaps[id].slots = list.new()
+            h.weakmaps[id].old = list.new()
+            h.weakmaps[id].migrated = 0
+            h.weakmaps[id].split = 0
+            h.heap_bytes = int.saturating_sub(h.heap_bytes, old_bytes - COLLECTION_BYTES)
+            h.gc_outer += 1
+            h.gc_inner = 0
+            return spent
+        }
+        if live > 0 && live * 4 + 16 < count {
+            let cap = next_pow2(live * 4)
+            let mut slots: List[u32] = list.with_capacity(cap)
+            for _ in 0u64 .. cap {
+                list.push(mut slots, 0u32)
+            }
+            h.gc_compact_entries = list.with_capacity(live)
+            h.gc_compact_slots = take slots
+            h.gc_weak_compact = true
+            h.gc_inner = 0
+            return spent + order.max(cap / 16, 1)
+        }
+        h.gc_outer += 1
+        h.gc_inner = 0
+        return spent
+    }
+    let from = order.min(h.gc_inner, count)
+    let end = order.min(count, from + room / 2 + 1)
+    let cap = list.len(h.gc_compact_slots)
+    let mask = cap - 1
+    let mut at = from
+    while at < end {
+        let entry = h.weakmaps[id].entries[at]
+        if entry.present {
+            let idx = list.len(h.gc_compact_entries)
+            list.push(mut h.gc_compact_entries, entry)
+            let mut pos = entry.hash & mask
+            while h.gc_compact_slots[pos] != 0u32 {
+                pos = (pos + 1) & mask
+            }
+            h.gc_compact_slots[pos] = int.narrow(idx + 1)
+        }
+        at += 1
+    }
+    let spent = order.max((end - from) * 2, 1)
+    if end < count {
+        h.gc_inner = end
+        return spent
+    }
+    let old_bytes = collection_bytes(h.weakmaps[id])
+    h.weakmaps[id].entries = replace(mut h.gc_compact_entries, list.new())
+    h.weakmaps[id].slots = replace(mut h.gc_compact_slots, list.new())
+    h.weakmaps[id].old = list.new()
+    h.weakmaps[id].migrated = 0
+    h.weakmaps[id].split = 0
+    let new_bytes = collection_bytes(h.weakmaps[id])
+    if new_bytes <= old_bytes {
+        h.heap_bytes = int.saturating_sub(h.heap_bytes, old_bytes - new_bytes)
+    } else {
+        h.heap_bytes += new_bytes - old_bytes
+    }
+    h.gc_weak_compact = false
+    h.gc_outer += 1
+    h.gc_inner = 0
+    spent
+}
+
+/// Ends the mark phase. The caller has read every root and the gray list is empty.
+pkg fn gc_begin_sweep(mut h: JsHeap) {
+    h.gc_phase = GC_SWEEP
+    h.gc_hold = false
+    h.gc_table = 0u8
+    h.gc_outer = 0
+    h.gc_inner = 0
+}
+
+// The arenas in sweep order. Shapes go before strings: a transition cache names its property key,
+// so the entry of a dead shape is removed before that string's handle can be used again.
+const GC_SWEEP_TABLES: u8 = 17u8
+
+fn gc_sweep_len(h: JsHeap, table: u8) -> u64 {
+    match table {
+        0u8 => list.len(h.objs),
+        1u8 => list.len(h.arrs),
+        2u8 => list.len(h.natives),
+        3u8 => list.len(h.promises),
+        4u8 => list.len(h.closures),
+        5u8 => list.len(h.upvals),
+        6u8 => list.len(h.bounds),
+        7u8 => list.len(h.maps),
+        8u8 => list.len(h.sets),
+        9u8 => list.len(h.regexes),
+        10u8 => list.len(h.bigints),
+        11u8 => list.len(h.symbols),
+        12u8 => list.len(h.bytes_list),
+        13u8 => list.len(h.gens),
+        14u8 => list.len(h.shapes),
+        15u8 => list.len(h.strs.entries),
+        _ => list.len(h.weakmaps),
+    }
+}
+
+// The first entry of `table` that may be freed.
+fn gc_sweep_floor(h: JsHeap, table: u8) -> u64 {
+    match table {
+        11u8 => h.symbol_floor,
+        14u8 => 1,
+        15u8 => h.str_floor,
+        _ => 0,
+    }
+}
+
+// Whether the sweep frees entry `i` of `table`, and the points that costs beyond
+// `GC_SWEEP_POINTS`: one for each of an object's auxiliary string pairs, one for every 32 bytes
+// of an interned string (its intern entry is found by hashing them), and five for the program of
+// the last regular expression that uses it.
+fn gc_dying(h: JsHeap, table: u8, i: u64) -> Option[u64] {
+    let bit = h.gc_bit
+    let (dead, extra) = match table {
+        0u8 => (h.objs[i].alive && h.objs[i].mark != bit, list.len(h.objs[i].aux_pairs)),
+        1u8 => (h.arrs[i].alive && h.arrs[i].mark != bit, 0u64),
+        2u8 => (h.natives[i].alive && h.natives[i].mark != bit, 0u64),
+        3u8 => (h.promises[i].alive && h.promises[i].mark != bit, 0u64),
+        4u8 => (h.closures[i].alive && h.closures[i].mark != bit, 0u64),
+        5u8 => (h.upvals[i].alive && h.upvals[i].mark != bit, 0u64),
+        6u8 => (h.bounds[i].alive && h.bounds[i].mark != bit, 0u64),
+        7u8 => (h.maps[i].alive && h.maps[i].mark != bit, 0u64),
+        8u8 => (h.sets[i].alive && h.sets[i].mark != bit, 0u64),
+        9u8 => (
+            h.regexes[i].alive && h.regexes[i].mark != bit,
+            if h.regexes[i].alive && h.patterns[int.widen(h.regexes[i].pattern)].uses == 1 {
+                5u64
+            } else {
+                0u64
+            },
+        ),
+        10u8 => (h.bigints[i].alive && h.bigints[i].mark != bit, 0u64),
+        11u8 => (h.symbols[i].alive && h.symbols[i].mark != bit, 0u64),
+        12u8 => (h.bytes_list[i].alive && h.bytes_list[i].mark != bit, 0u64),
+        13u8 => (h.gens[i].alive && h.gens[i].mark != bit, 0u64),
+        14u8 => (h.shapes[i].alive && h.shapes[i].mark != bit, 0u64),
+        15u8 => (
+            h.strs.entries[i].alive && h.strs.entries[i].mark != bit,
+            if h.strs.entries[i].interned {
+                str_js.byte_len(h.strs, int.narrow(i)) / 32
+            } else {
+                0u64
+            },
+        ),
+        _ => (h.weakmaps[i].alive && h.weakmaps[i].mark != bit, 0u64),
+    }
+    if dead {
+        Some(extra)
+    } else {
+        None
+    }
+}
+
+fn vacant_frame() -> SavedFrame {
+    SavedFrame(
+        closure: NO_HANDLE,
+        proto_idx: 0u32,
+        pc: 0u64,
+        this_val: val.UNDEFINED,
+        regs: list.new(),
+        saved_upvals: list.new(),
+        await_reg: 0u64,
+        result_prom: NO_HANDLE,
+        gen_handle: NO_HANDLE,
+        is_ctor: false,
+        ctor_obj: val.UNDEFINED,
+        async_parents: list.new(),
+    )
+}
+
+// Frees entry `i` of `table` and returns the bytes it held in the ledger.
+fn gc_free(mut h: JsHeap, table: u8, i: u64) -> u64 {
+    let id: u32 = int.narrow(i)
+    let bit = h.gc_bit
+    match table {
+        0u8 => {
+            let freed = bytes[JsObj] + list.len(h.objs[i].slots) * bytes[u64] + h.objs[i].aux_charge
+            h.objs[i].alive = false
+            h.objs[i].slots = list.new()
+            h.objs[i].aux_pairs = list.new()
+            h.objs[i].aux_charge = 0
+            list.push(mut h.free_objs, id)
+            freed
+        },
+        1u8 => {
+            let freed = bytes[JsArr] + list.len(h.arrs[i].elems) * bytes[u64]
+            h.arrs[i].alive = false
+            h.arrs[i].elems = list.new()
+            list.push(mut h.free_arrs, id)
+            freed
+        },
+        2u8 => {
+            h.natives[
+                i
+            ] = JsNative(
+                deleted: 0,
+                props: NO_HANDLE,
+                alive: false,
+                mark: bit,
+                id: NBuiltin(0),
+                name: string.new(),
+                bound_receiver: val.UNDEFINED,
+            )
+            list.push(mut h.free_natives, id)
+            NATIVE_BYTES
+        },
+        3u8 => {
+            // A promise's reactions and trace are dropped with it; its charge covers them.
+            h.promises[
+                i
+            ] = JsPromise(
+                generation: 0,
+                alive: false,
+                mark: bit,
+                state: PROM_PENDING,
+                props: NO_HANDLE,
+                result: val.UNDEFINED,
+                handled: false,
+                reactions: list.new(),
+                rejection: list.new(),
+            )
+            list.push(mut h.free_promises, id)
+            PROMISE_BYTES
+        },
+        4u8 => {
+            let freed = closure_bytes(list.len(h.closures[i].upvals), h.closures[i].name_bytes)
+            h.closures[
+                i
+            ] = JsClosure(
+                deleted: 0,
+                alive: false,
+                mark: bit,
+                proto_idx: 0u32,
+                upvals: list.new(),
+                bound_this: val.UNDEFINED,
+                home: val.UNDEFINED,
+                class_proto: NO_HANDLE,
+                static_obj: NO_HANDLE,
+                name: None,
+                name_bytes: 0,
+            )
+            list.push(mut h.free_closures, id)
+            freed
+        },
+        5u8 => {
+            h.upvals[i].alive = false
+            h.upvals[i].closed_val = val.UNDEFINED
+            list.push(mut h.free_upvals, id)
+            0u64
+        },
+        6u8 => {
+            let freed = BOUND_BYTES + list.len(h.bounds[i].bound_args) * 8u64
+            h.bounds[
+                i
+            ] = JsBound(
+                deleted: 0,
+                props: NO_HANDLE,
+                alive: false,
+                mark: bit,
+                target: val.UNDEFINED,
+                name: val.UNDEFINED,
+                arity: 0,
+                bound_this: val.UNDEFINED,
+                bound_args: list.new(),
+            )
+            list.push(mut h.free_bounds, id)
+            freed
+        },
+        7u8 => {
+            let freed = collection_bytes(h.maps[i])
+            h.maps[i] = new_collection(false, bit)
+            list.push(mut h.free_maps, id)
+            freed
+        },
+        8u8 => {
+            let freed = collection_bytes(h.sets[i])
+            h.sets[i] = new_collection(false, bit)
+            list.push(mut h.free_sets, id)
+            freed
+        },
+        9u8 => {
+            let mut freed = REGEX_BYTES
+            let pattern = h.regexes[i].pattern
+            let slot: u64 = int.widen(pattern)
+            h.patterns[slot].uses -= 1
+            if h.patterns[slot].uses == 0 {
+                freed += PATTERN_BYTES + re_js.retained_size(h.patterns[slot].compiled)
+                h.patterns[slot] = JsPattern(uses: 0, compiled: re_js.vacant(), scratch: None)
+                list.push(mut h.free_patterns, pattern)
+            }
+            h.regexes[
+                i
+            ] = JsRegex(
+                alive: false,
+                mark: bit,
+                props: NO_HANDLE,
+                pattern: NO_HANDLE,
+                last_index: val.UNDEFINED,
+                fixed_index: false,
+            )
+            list.push(mut h.free_regexes, id)
+            freed
+        },
+        10u8 => {
+            let freed = 32u64 + list.len(h.bigints[i].value.limbs) * 8u64
+            h.bigints[i] = JsBigInt(alive: false, mark: bit, value: bigint_js.zero())
+            list.push(mut h.free_bigints, id)
+            freed
+        },
+        11u8 => {
+            let freed = symbol_bytes(h.symbols[i])
+            h.symbols[i] = JsSymbol(alive: false, mark: bit, registered: false, desc: None)
+            list.push(mut h.free_symbols, id)
+            freed
+        },
+        12u8 => {
+            let freed = TYPED_BYTES + list.len(h.bytes_list[i].data)
+            h.bytes_list[i] = JsBytes(props: NO_HANDLE, alive: false, mark: bit, data: list.new())
+            list.push(mut h.free_bytes, id)
+            freed
+        },
+        13u8 => {
+            let freed = h.gens[i].charged
+            h.gens[
+                i
+            ] = JsGen(
+                first_request: NO_HANDLE,
+                last_request: NO_HANDLE,
+                props: NO_HANDLE,
+                alive: false,
+                mark: bit,
+                charged: 0,
+                state: GEN_COMPLETED,
+                is_async: false,
+                proto: NO_HANDLE,
+                frame: vacant_frame(),
+            )
+            list.push(mut h.free_gens, id)
+            freed
+        },
+        14u8 => {
+            let freed = shape_bytes(h, i)
+            let parent: u64 = int.widen(h.shapes[i].parent)
+            let edge = h.shapes[i].edge
+            // The parent's slot may hold another shape by now; only this shape's own entry goes.
+            if parent < list.len(h.shapes) && h.shapes[parent].alive {
+                let cached = option.copied(map.get(h.shapes[parent].transitions, edge))
+                if cached == Some(id) {
+                    let _ = map.remove(mut h.shapes[parent].transitions, edge)
+                }
+            }
+            h.shapes[
+                i
+            ] = Shape(
+                alive: false,
+                mark: bit,
+                props: list.new(),
+                index: map.new(),
+                transitions: map.new(),
+                slot_count: 0u32,
+                parent: NO_HANDLE,
+                edge: 0,
+                own: false,
+                ragged: false,
+                dead: 0,
+                read: bit,
+            )
+            list.push(mut h.free_shapes, id)
+            freed
+        },
+        15u8 => str_js.release(mut h.strs, id),
+        _ => {
+            let freed = collection_bytes(h.weakmaps[i])
+            h.weakmaps[i] = new_collection(false, bit)
+            list.push(mut h.free_weakmaps, id)
+            freed
+        },
+    }
+}
+
+/// Frees the next unmarked records and refunds their bytes. Returns the points spent, at most
+/// `room` plus three, and whether the sweep and with it the cycle is finished. A record that
+/// costs more to free than the room left is paid for over several calls (`gc_inner` holds what
+/// has been paid) and freed by the one that pays the rest.
+pkg fn gc_sweep_step(mut h: JsHeap, room: u64) -> (u64, bool) {
+    let mut used: u64 = 0
+    let mut freed: u64 = 0
+    let table = h.gc_table
+    let count = gc_sweep_len(h, table)
+    let mut i = order.max(h.gc_outer, gc_sweep_floor(h, table))
+    while i < count && used < room {
+        match gc_dying(h, table, i) {
+            None => {
+                // A string that was dying when part of its cost was paid may have been reused.
+                h.gc_inner = 0
+                used += GC_SWEEP_POINTS
+            },
+            Some(extra) => {
+                let owed = GC_SWEEP_POINTS + extra - h.gc_inner
+                let left = room - used
+                if extra != 0 && owed > left {
+                    h.gc_inner += left
+                    used = room
+                    break
+                }
+                h.gc_inner = 0
+                used += owed
+                freed += gc_free(mut h, table, i)
+            },
+        }
+        i += 1
+    }
+    if i >= count {
+        h.gc_table += 1u8
+        h.gc_outer = 0
+    } else {
+        h.gc_outer = i
+    }
+    h.heap_bytes = int.saturating_sub(h.heap_bytes, freed)
+    if h.gc_table < GC_SWEEP_TABLES {
+        return (used, false)
+    }
+    h.gc_phase = GC_IDLE
+    h.gc_runs += 1u64
+    let next = h.heap_bytes + order.max(h.heap_bytes / 2u64, 32768u64)
+    let cap = h.heap_limit - h.heap_limit / 4u64
+    // Past the cap the next collection still waits for 32 KiB of new allocation, so a nearly full
+    // heap is not collected on every instruction.
+    h.next_gc_at = order.max(order.min(next, cap), h.heap_bytes + 32768u64)
+    (used, true)
+}
+
+/// A window over the values a continuation holds. A root function reports every value in a
+/// fixed order; the window keeps those whose position falls in `[skip, skip + room)`, so a large
+/// continuation is read over several chunks, each bounded by `room`.
+pkg type RootWindow: send {
+    skip: u64,
+    room: u64,
+    seen: u64,
+    out: List[u64]
+}
+
+pkg fn root_window(skip: u64, room: u64) -> RootWindow {
+    RootWindow(skip: skip, room: room, seen: 0, out: list.new())
+}
+
+pkg fn root(mut w: RootWindow, v: u64) {
+    if w.seen >= w.skip && w.seen < w.skip + w.room {
+        list.push(mut w.out, v)
+    }
+    w.seen += 1
+}
+
+pkg fn root_list(mut w: RootWindow, values: List[u64]) {
+    let count = list.len(values)
+    let from = order.max(w.skip, w.seen)
+    let end = order.min(w.skip + w.room, w.seen + count)
+    let mut at = from
+    while at < end {
+        list.push(mut w.out, values[at - w.seen])
+        at += 1
+    }
+    w.seen += count
+}
+
+/// Reports property keys held outside a shape, as `root_list` reports values.
+pkg fn root_keys(mut w: RootWindow, keys: List[u32]) {
+    let count = list.len(keys)
+    let from = order.max(w.skip, w.seen)
+    let end = order.min(w.skip + w.room, w.seen + count)
+    let mut at = from
+    while at < end {
+        list.push(mut w.out, key_value(keys[at - w.seen]))
+        at += 1
+    }
+    w.seen += count
+}
+
+/// Reports the keys of an object under construction.
+pkg fn root_members(mut w: RootWindow, members: ObjectMembers) {
+    root_list(mut w, members.slots)
+    let count = list.len(members.props)
+    let from = order.max(w.skip, w.seen)
+    let end = order.min(w.skip + w.room, w.seen + count)
+    let mut at = from
+    while at < end {
+        list.push(mut w.out, key_value(members.props[at - w.seen].key))
+        at += 1
+    }
+    w.seen += count
+}
+
+/// A string handle an `Option` holds, as the value the collector reads.
+pkg fn str_value(id: Option[u32]) -> u64 {
+    match id {
+        Some(sid) => val.box_str(sid),
+        None => val.UNDEFINED,
+    }
+}
+
+/// A shape handle a continuation holds, as the value the collector reads.
+pkg fn shape_value(id: u64) -> u64 {
+    val.box_obj(KIND_SHAPE, int.narrow(id))
+}
+
+/// For a list of `count` records that each hold `width` values: skips the records wholly before
+/// the window and returns the range of records to report with `root`. The caller then passes
+/// the count of records after the range to `root_rest`.
+pkg fn root_span(mut w: RootWindow, count: u64, width: u64) -> (u64, u64) {
+    let from = order.min(count, int.saturating_sub(w.skip, w.seen) / width)
+    let reach = int.saturating_sub(w.skip + w.room, w.seen)
+    let end = order.max(from, order.min(count, (reach + width - 1) / width))
+    w.seen += from * width
+    (from, end)
+}
+
+pkg fn root_rest(mut w: RootWindow, records: u64, width: u64) {
+    w.seen += records * width
+}
