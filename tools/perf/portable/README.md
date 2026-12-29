@@ -446,3 +446,4 @@ zero fails. An executable cache hit need not run a phase. For compiler builds
 in the `cache` tier, `--no-remote-cache` identifies the local control. The runner
 requires evidence of remote lookups otherwise and compares only matching
 lookup outcomes. A partially populated depot has its own `remote-mixed` outcome.
+| [`std_int_decimal_codec`](workloads/std_int_decimal_codec/README.md) | Pure-Hirsel decimal u64/i64 parsing, delimiter scanning and formatting against rust-lexical v1.0.6 |

@@ -1,0 +1,437 @@
+const COUNT: u64 = 1048576
+
+const NEGATIVE_COUNT: u64 = 8192
+
+type Span {
+    lo: u64,
+    hi: u64
+}
+
+type Pack {
+    raw: Bytes,
+    spans: List[Span]
+}
+
+fn perf_ctl(d: Dir, dir: Option[String], command: String) -> Result[(), String] waits {
+    let Some(at) = dir else {
+        return Ok(())
+    }
+    let mut ctl = std.file.open(d, "\(at)/perf.ctl", Write) ?=> |_| "cannot open perf.ctl"
+    std.file.write_all(mut ctl, string.as_bytes(command)) ?=> |_| "cannot write perf.ctl"
+    std.file.close(take ctl) ?=> |_| "cannot close perf.ctl"
+    let mut ack = std.file.open(d, "\(at)/perf.ack", Read) ?=> |_| "cannot open perf.ack"
+    let mut got: Bytes = list.with_capacity(5)
+    while list.len(got) < 5 limit 5 {
+        let n = std.file.read_into(mut ack, mut got) ?=> |_| "cannot read perf.ack"
+        if n == 0 {
+            return Error("perf.ack closed")
+        }
+    }
+    std.file.close(take ack) ?=> |_| "cannot close perf.ack"
+    if got != b"ack\n\x00" {
+        return Error("perf did not acknowledge")
+    }
+    Ok(())
+}
+
+fn counted(d: Dir, argv: Args, at: u64) -> Option[String] waits {
+    let Some(dir) = args.get(argv, at) else {
+        return None
+    }
+    if result.is_ok(std.dir.stat(d, "\(dir)/perf.ctl")) {
+        Some(clone(dir))
+    } else {
+        None
+    }
+}
+
+fn read_file(d: Dir, name: String, max: u64) -> Result[Bytes, String] waits {
+    let mut raw: Bytes = []
+    std.file.read_bounded(d, mut raw, clone(name), max) ?=> |_| "cannot read \(name)"
+    Ok(take raw)
+}
+
+fn word32(raw: Bytes, at: u64) -> u64 {
+    int.widen(list.word_le::[u32](raw, at))
+}
+
+fn word64(raw: Bytes, at: u64) -> u64 {
+    list.word_le(raw, at)
+}
+
+fn parse_pack(take raw: Bytes) -> Result[Pack, String] {
+    if list.len(raw) < 4 {
+        return Error("short pack")
+    }
+    let count = word32(raw, 0)
+    let header = 4 + 4 * count
+    if header > list.len(raw) {
+        return Error("truncated pack")
+    }
+    let mut spans: List[Span] = list.with_capacity(count)
+    let mut off = header
+    for i in 0 .. count {
+        let n = word32(raw, 4 + 4 * i)
+        if n > list.len(raw) - off {
+            return Error("truncated item")
+        }
+        list.push(mut spans, Span(lo: off, hi: off + n))
+        off += n
+    }
+    if off != list.len(raw) {
+        return Error("trailing pack bytes")
+    }
+    Ok(Pack(raw: take raw, spans: take spans))
+}
+
+fn append_u64(mut out: Bytes, value: u64) {
+    let at = list.len(out);
+    list.fill(mut out, 8, 0);
+    list.set_word_le(mut out, at, value)
+}
+
+fn append_inline(mut out: Bytes, digits: Inline[u8, 64], start: u64) {
+    let _ = bytebuf.append_inline(mut out, digits, start, 64)
+}
+
+fn format_u64(value: u64, mut digits: Inline[u8, 64]) -> u64 {
+    int.radix_digits(value, 10, mut digits)
+}
+
+fn push_u64(mut out: Bytes, value: u64) -> bool {
+    let mut digits: Inline[u8, 64] = [0; 64]
+    let at = format_u64(value, mut digits)
+    bytebuf.append_inline(mut out, digits, at, 64)
+}
+
+fn push_i64(mut out: Bytes, value: i64) -> bool {
+    let mut digits: Inline[u8, 64] = [0; 64]
+    let at = format_i64(value, mut digits)
+    bytebuf.append_inline(mut out, digits, at, 64)
+}
+
+fn format_i64(value: i64, mut digits: Inline[u8, 64]) -> u64 {
+    let mag: u64 = if value < 0 {
+        int.truncate(int.wrapping_neg(value))
+    } else {
+        int.truncate(value)
+    }
+    let start = format_u64(mag, mut digits)
+    if value < 0 {
+        digits[start - 1] = b'-';
+        start - 1
+    } else {
+        start
+    }
+}
+
+fn classify_error(e: ParseError, signed: bool) -> u8 {
+    match e {
+        Empty => if signed {
+            1
+        } else {
+            0
+        },
+        Invalid(_) => 1,
+        OutOfRange => 2
+    }
+}
+
+fn decimal_text(raw: Bytes, s: Span) -> Option[View[String]] in raw {
+    string.view_utf8(list.slice(raw, s.lo, s.hi))
+}
+
+fn check(d: Dir) -> Result[(), String] waits {
+    let values = read_file(d, "values.u64", 16 * 1024 * 1024)?
+    let signed_raw = read_file(d, "values.i64", 16 * 1024 * 1024)?
+    let up = parse_pack(read_file(d, "u64.pack", 32 * 1024 * 1024)?)?
+    let ip = parse_pack(read_file(d, "i64.pack", 32 * 1024 * 1024)?)?
+    let np = parse_pack(read_file(d, "negative.pack", 2 * 1024 * 1024)?)?
+    if list.len(up.spans) != COUNT
+        || list.len(ip.spans) != COUNT
+        || list.len(np.spans) != NEGATIVE_COUNT {
+        return Error("corpus count mismatch")
+    }
+    let mut parse_u: Bytes = list.with_capacity(COUNT * 8)
+    let mut parse_i: Bytes = list.with_capacity(COUNT * 8)
+    let mut format_u: Bytes = list.with_capacity(COUNT * 20)
+    let mut format_i: Bytes = list.with_capacity(COUNT * 21)
+    for i in 0 .. COUNT {
+        let uv = word64(values, i * 8)
+        let Some(us) = decimal_text(up.raw, up.spans[i]) else {
+            return Error("u64 corpus utf8")
+        }
+        let Ok(got) = std.int.parse_uint(us, 10) else {
+            return Error("u64 parse mismatch")
+        }
+        if got != uv {
+            return Error("u64 parse mismatch")
+        }
+        let Ok(
+            span_got,
+        ) = std.int.parse_decimal_span(
+            list.slice(up.raw, up.spans[i].lo, up.spans[i].hi),
+            0,
+            up.spans[i].hi - up.spans[i].lo,
+            18446744073709551615,
+        ) else {
+            return Error("decimal span mismatch")
+        }
+        if span_got != uv {
+            return Error("decimal span mismatch")
+        }
+        append_u64(mut parse_u, got)
+        let mut digits: Inline[u8, 64] = [0; 64]
+        let start = format_u64(uv, mut digits)
+        append_inline(mut format_u, digits, start)
+        let iv: i64 = int.truncate(word64(signed_raw, i * 8))
+        let Some(is) = decimal_text(ip.raw, ip.spans[i]) else {
+            return Error("i64 corpus utf8")
+        }
+        let Ok(igot) = std.int.parse_int(is, 10) else {
+            return Error("i64 parse mismatch")
+        }
+        if igot != iv {
+            return Error("i64 parse mismatch")
+        }
+        append_u64(mut parse_i, int.truncate(igot))
+        let mut idigits: Inline[u8, 64] = [0; 64]
+        let istart = format_i64(iv, mut idigits)
+        append_inline(mut format_i, idigits, istart)
+    }
+    let mut pushed: Bytes = list.with_capacity(64)
+    let _ = push_u64(mut pushed, 18446744073709551615)
+    let _ = push_i64(mut pushed, -9223372036854775808)
+    if pushed != b"18446744073709551615-9223372036854775808" {
+        return Error("push formatting mismatch")
+    }
+    let us = read_file(d, "u64.stream", 32 * 1024 * 1024)?
+    let is = read_file(d, "i64.stream", 32 * 1024 * 1024)?
+    let mut scan_u: Bytes = list.with_capacity(COUNT * 16)
+    let mut scan_i: Bytes = list.with_capacity(COUNT * 16)
+    var_scan_u(us, values, mut scan_u)?
+    var_scan_i(is, signed_raw, mut scan_i)?
+    let mut invalid: Bytes = list.with_capacity(NEGATIVE_COUNT)
+    for s in np.spans {
+        let case = list.slice(np.raw, s.lo, s.hi)
+        let signed = list.len(case) > 0 && case[0] == b'-'
+        let Some(text) = string.view_utf8(case) else {
+            return Error("negative corpus utf8")
+        }
+        let code: u8 = if signed {
+            match std.int.parse_int(text, 10) {
+                Ok(_) => 9,
+                Error(e) => classify_error(e, true)
+            }
+        } else {
+            match std.int.parse_uint(text, 10) {
+                Ok(_) => 9,
+                Error(e) => classify_error(e, false)
+            }
+        }
+        list.push(mut invalid, code)
+    }
+    std.file.write(d, "hirsel.parse.u64", parse_u) ?=> |_| "cannot write parse.u64"
+    std.file.write(d, "hirsel.parse.i64", parse_i) ?=> |_| "cannot write parse.i64"
+    std.file.write(d, "hirsel.scan.u64", scan_u) ?=> |_| "cannot write scan.u64"
+    std.file.write(d, "hirsel.scan.i64", scan_i) ?=> |_| "cannot write scan.i64"
+    std.file.write(d, "hirsel.format.u64", format_u) ?=> |_| "cannot write format.u64"
+    std.file.write(d, "hirsel.format.i64", format_i) ?=> |_| "cannot write format.i64"
+    std.file.write(d, "hirsel.invalid.status", invalid) ?=> |_| "cannot write invalid.status"
+    Ok(())
+}
+
+fn var_scan_u(stream: Bytes, values: Bytes, mut out: Bytes) -> Result[(), String] {
+    let mut at = 0u64
+    for i in 0 .. COUNT {
+        let Ok((got, stop)) = std.int.scan_decimal_u64(stream, at, list.len(stream)) else {
+            return Error("u64 scan error")
+        }
+        if got != word64(values, i * 8) {
+            return Error("u64 scan value")
+        }
+        append_u64(mut out, got);
+        append_u64(mut out, stop)
+        at = stop + 1
+    }
+    Ok(())
+}
+
+fn var_scan_i(stream: Bytes, values: Bytes, mut out: Bytes) -> Result[(), String] {
+    let mut at = 0u64
+    for i in 0 .. COUNT {
+        let Ok((got, stop)) = std.int.scan_decimal_i64(stream, at, list.len(stream)) else {
+            return Error("i64 scan error")
+        }
+        if got != int.truncate(word64(values, i * 8)) {
+            return Error("i64 scan value")
+        }
+        append_u64(mut out, int.truncate(got));
+        append_u64(mut out, stop)
+        at = stop + 1
+    }
+    Ok(())
+}
+
+fn timed_parse_u(pack: Pack, first: u64, last: u64, mut out: Bytes) -> u64 {
+    for i in first .. last {
+        let s = pack.spans[i]
+        let Some(text) = decimal_text(pack.raw, s) else {
+            continue
+        }
+        let Ok(v) = std.int.parse_uint(text, 10) else {
+            continue
+        }
+        append_u64(mut out, v)
+    }
+    list.len(out)
+}
+
+fn timed_parse_i(pack: Pack, first: u64, last: u64, mut out: Bytes) -> u64 {
+    for i in first .. last {
+        let s = pack.spans[i]
+        let Some(text) = decimal_text(pack.raw, s) else {
+            continue
+        }
+        let Ok(v) = std.int.parse_int(text, 10) else {
+            continue
+        }
+        append_u64(mut out, int.truncate(v))
+    }
+    list.len(out)
+}
+
+fn timed_scan_u(stream: Bytes, mut out: Bytes) -> u64 {
+    let mut at = 0u64
+    while at < list.len(stream) {
+        let Ok((v, stop)) = std.int.scan_decimal_u64(stream, at, list.len(stream)) else {
+            break
+        }
+        append_u64(mut out, v)
+        at = stop + 1
+    }
+    list.len(out)
+}
+
+fn timed_scan_i(stream: Bytes, mut out: Bytes) -> u64 {
+    let mut at = 0u64
+    while at < list.len(stream) {
+        let Ok((v, stop)) = std.int.scan_decimal_i64(stream, at, list.len(stream)) else {
+            break
+        }
+        append_u64(mut out, int.truncate(v))
+        at = stop + 1
+    }
+    list.len(out)
+}
+
+fn timed_format_u(values: Bytes, mut out: Bytes) -> u64 {
+    for i in 0 .. COUNT {
+        let mut d: Inline[u8, 64] = [0; 64]
+        let at = format_u64(word64(values, i * 8), mut d)
+        append_inline(mut out, d, at)
+    }
+    list.len(out)
+}
+
+fn timed_format_i(values: Bytes, mut out: Bytes) -> u64 {
+    for i in 0 .. COUNT {
+        let mut d: Inline[u8, 64] = [0; 64]
+        let at = format_i64(int.truncate(word64(values, i * 8)), mut d)
+        append_inline(mut out, d, at)
+    }
+    list.len(out)
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let Some(row) = args.get(argv, 0) else {
+        return Error("missing operation")
+    }
+    if row == "check" {
+        return check(d)
+    }
+    let dir = counted(d, argv, 1)
+    let mut sink: Bytes = list.with_capacity(COUNT * 24)
+    let (units, ns) = match row {
+        "parse-u64-uniform" | "parse-u64-zipf" => {
+            let p = parse_pack(read_file(d, "u64.pack", 32 * 1024 * 1024)?)?
+            let first = if string.ends_with(row, "zipf") {
+                COUNT / 2
+            } else {
+                0
+            }
+            let last = if string.ends_with(row, "zipf") {
+                COUNT
+            } else {
+                COUNT / 2
+            }
+            perf_ctl(d, dir, "enable\n")?
+            let t = host.mono_ns(clock)
+            let _ = timed_parse_u(p, first, last, mut sink)
+            let n = host.mono_ns(clock) - t
+            perf_ctl(d, dir, "disable\n")?
+            (COUNT / 2, n)
+        },
+        "parse-i64-uniform" | "parse-i64-zipf" => {
+            let p = parse_pack(read_file(d, "i64.pack", 32 * 1024 * 1024)?)?
+            let first = if string.ends_with(row, "zipf") {
+                COUNT / 2
+            } else {
+                0
+            }
+            let last = if string.ends_with(row, "zipf") {
+                COUNT
+            } else {
+                COUNT / 2
+            }
+            perf_ctl(d, dir, "enable\n")?
+            let t = host.mono_ns(clock)
+            let _ = timed_parse_i(p, first, last, mut sink)
+            let n = host.mono_ns(clock) - t
+            perf_ctl(d, dir, "disable\n")?
+            (COUNT / 2, n)
+        },
+        "scan-u64-stream" => {
+            let s = read_file(d, "u64.stream", 32 * 1024 * 1024)?
+            perf_ctl(d, dir, "enable\n")?
+            let t = host.mono_ns(clock)
+            let _ = timed_scan_u(s, mut sink)
+            let n = host.mono_ns(clock) - t
+            perf_ctl(d, dir, "disable\n")?
+            (COUNT, n)
+        },
+        "scan-i64-stream" => {
+            let s = read_file(d, "i64.stream", 32 * 1024 * 1024)?
+            perf_ctl(d, dir, "enable\n")?
+            let t = host.mono_ns(clock)
+            let _ = timed_scan_i(s, mut sink)
+            let n = host.mono_ns(clock) - t
+            perf_ctl(d, dir, "disable\n")?
+            (COUNT, n)
+        },
+        "format-u64" => {
+            let v = read_file(d, "values.u64", 16 * 1024 * 1024)?
+            perf_ctl(d, dir, "enable\n")?
+            let t = host.mono_ns(clock)
+            let _ = timed_format_u(v, mut sink)
+            let n = host.mono_ns(clock) - t
+            perf_ctl(d, dir, "disable\n")?
+            (COUNT, n)
+        },
+        "format-i64" => {
+            let v = read_file(d, "values.i64", 16 * 1024 * 1024)?
+            perf_ctl(d, dir, "enable\n")?
+            let t = host.mono_ns(clock)
+            let _ = timed_format_i(v, mut sink)
+            let n = host.mono_ns(clock) - t
+            perf_ctl(d, dir, "disable\n")?
+            (COUNT, n)
+        },
+        _ => return Error("unknown operation"),
+    }
+    stdout.write(
+        out, "{\"op\":\"\(row)\",\"units\":\(units),\"digest\":\"\(std.sha256.hex(sink))\",\"kernel_ns\":\(ns)}\n",
+    )
+        ?=> |_| "cannot write output"
+    Ok(())
+}
