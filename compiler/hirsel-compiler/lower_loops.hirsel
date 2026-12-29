@@ -2063,9 +2063,573 @@ fn split_tests(b: ir.Body, mut known: Known) -> Option[ir.Body] {
         None => ready_turns(b, mut known),
     }
     if option.is_some(view ready) {
-        return take ready
+        done = take ready
+    }
+    let scaled = match view done {
+        Some(w) => scaled_turns(w, mut known),
+        None => scaled_turns(b, mut known),
+    }
+    if option.is_some(view scaled) {
+        return take scaled
     }
     done
+}
+
+// The most a loop that counts by a multiple counts to, so that every machine compares and adds it
+// in one instruction.
+const SCALED_REACH: u64 = 0x7fff_ffff
+
+// A loop to count by `scale`. `gone` holds its words that are the count times something, and
+// `named` those of them that others read, which the count now is. `test` compares it with the
+// limit, `next` steps it, and `last` is the count the loop ends with. With `bound` the limit is
+// that word instead, and with `base` too the count is an address from there on.
+type Scaled {
+    q: Turning,
+    at: u64,
+    count: ir.ValueId,
+    scale: u64,
+    test: u64,
+    limit: u64,
+    bound: Option[ir.ValueId],
+    base: Option[ir.ValueId],
+    next: u64,
+    step: u64,
+    start: u64,
+    last: u64,
+    gone: List[u64],
+    named: List[u64],
+    leave: u64
+}
+
+// Counts by the multiple of its count that a loop's turns read, when they read nothing else of it.
+// The loop starts, steps and ends at known words and no multiple wraps, so every test answers as
+// before and the last count is known too. A machine address scales by 2, 4 and 8 for nothing.
+// A loop to any other limit has to read what it counts through: see `walked`.
+// This follows every proof of a range, since those read the count as written.
+fn scaled_turns(b: ir.Body, mut known: Known) -> Option[ir.Body] {
+    if b.packed.len != 0 || !know_flow(b, mut known) || !looping(known) {
+        return None
+    }
+    let mut scales = false
+    for inst in view b.insts {
+        if let ir.Binary(op: ir.Mul | ir.Shl, fail: None, ..) = inst {
+            scales = true
+        }
+    }
+    if !scales || !single_words(b) {
+        return None
+    }
+    let Some(f) = view known.flow else {
+        return None
+    }
+    let defs = sum_defs(b)
+    let mut names: List[u64] = ir.empty_list()
+    let uses = word_uses(b, mut names)
+    let mut rows: List[Scaled] = []
+    let mut loops = loop_groups(b, f, true, None)
+    while let Some(take q) = list.pop(mut loops) {
+        if let Some(take row) = scaled_loop(b, f, take q, defs, uses) {
+            list.push(mut rows, take row)
+        }
+    }
+    if list.is_empty(rows) {
+        return None
+    }
+    let mut w = ir.dup(b)
+    let mut to = identity_names(ir.names(b))
+    for row in view rows {
+        count_by_scale(b, f, row, mut w)
+        for v in row.named {
+            to[v] = ir.value_name(row.count)
+        }
+    }
+    pr_rename_rows(mut w, to)
+    for i in 0u64 .. list.len(w.insts) {
+        w.insts[i] = pr_rename_inst(w.insts[i], to)
+    }
+    // Leaves out the instructions the rewritten blocks no longer hold.
+    Some(keep_reached(w, reached_blocks(w)))
+}
+
+fn identity_names(n: u64) -> List[u64] {
+    let mut to: List[u64] = ir.empty_list()
+    for v in 0u64 .. n {
+        ir.push(mut to, v)
+    }
+    to
+}
+
+fn scaled_loop(
+    b: ir.Body,
+    f: PrFlow,
+    take q: Turning,
+    defs: List[u64],
+    uses: List[u64],
+) -> Option[Scaled] {
+    if list.len(q.into) != 1 || list.len(q.back) != 1 {
+        return None
+    }
+    // What the loop needs first goes in a block that only leads to it, so in no other loop's.
+    let ir.Jump(_) = b.blocks[f.src[q.into[0]]].term else {
+        return None
+    }
+    let ir.Branch(condition: v, yes: y, no: n) = b.blocks[q.head].term else {
+        return None
+    }
+    let fails = !q.inside[int.widen(b.edges[int.widen(y.id)].target.id)]
+    let (stay, leave) = if fails {
+        (n, y)
+    } else {
+        (y, n)
+    }
+    if !q.inside[int.widen(b.edges[int.widen(stay.id)].target.id)]
+        || q.inside[int.widen(b.edges[int.widen(leave.id)].target.id)] {
+        return None
+    }
+    let u = turn_defs(b, q, None)
+    let test = u.def[ir.value_name(v)]
+    if test == PR_NONE {
+        return None
+    }
+    let ir.Compare(op: op, ty: ir.U64, left: l, right: r, ..) = b.insts[test] else {
+        return None
+    }
+    let (count, large, strict) = ordered(op, ir.value_name(l), ir.value_name(r), fails)?
+    let (limit, bound): (u64, Option[ir.ValueId]) = match word_const(b, defs, value_of(large)) {
+        Some(bits) => (bits, None),
+        None => (0, Some(value_of(large))),
+    }
+    if bound != None && (!strict || u.within[large]) {
+        return None
+    }
+    let params = b.blocks[q.head].params
+    let mut at = PR_NONE
+    for i in 0u64 .. int.widen(params.len) {
+        if ir.value_name(b.pool[int.widen(params.start) + i]) == count {
+            at = i
+        }
+    }
+    if at == PR_NONE || limit > SCALED_REACH {
+        return None
+    }
+    let raised = ir.value_name(b.pool[int.widen(b.edges[q.back[0]].args.start) + at])
+    let next = u.def[raised]
+    if next == PR_NONE || uses[raised] != 1 {
+        return None
+    }
+    let sum = wrapping_sum(b, next)?
+    let step = if ir.value_name(sum.left) == count {
+        word_const(b, defs, sum.right)?
+    } else if ir.value_name(sum.right) == count {
+        word_const(b, defs, sum.left)?
+    } else {
+        return None
+    }
+    let start = handed_const(b, f, defs, q.into[0], at)?
+    if step == 0 || step > SCALED_REACH {
+        return None
+    }
+    let past = if strict {
+        limit
+    } else {
+        limit + 1
+    }
+    let last = if start >= past {
+        start
+    } else {
+        start + (past - start + step - 1) / step * step
+    }
+    // The test and the step read the count, and so may the way out.
+    let mut free = 2u64
+    let out = b.edges[int.widen(leave.id)].args
+    for i in int.widen(out.start) .. ir.end(out) {
+        if ir.value_name(b.pool[i]) == count {
+            free += 1
+        }
+    }
+    let mut times: List[(u64, u64, u64)] = [(count, 1, free)]
+    let mut gone: List[u64] = []
+    for t in q.blocks {
+        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            if i == next {
+                continue
+            }
+            let ir.Binary(
+                op: op,
+                ty: ir.U64 | ir.I64,
+                result: r,
+                left: l,
+                right: r2,
+                fail: None,
+            ) = b.insts[i] else {
+                continue
+            }
+            let left = times_of(times, l)
+            let right = times_of(times, r2)
+            if left == PR_NONE {
+                continue
+            }
+            let scale = times[left].1
+            let more = if op == ir.Add && right != PR_NONE {
+                scale + times[right].1
+            } else if op == ir.Mul || op == ir.Shl {
+                let Some(by) = word_const(b, defs, r2) else {
+                    continue
+                }
+                if op == ir.Shl && by > 31 || by > SCALED_REACH || by == 0 {
+                    continue
+                }
+                if op == ir.Shl {
+                    scale << by
+                } else {
+                    scale * by
+                }
+            } else {
+                continue
+            }
+            if more > SCALED_REACH {
+                continue
+            }
+            times[left].2 += 1
+            if right != PR_NONE {
+                times[right].2 += 1
+            }
+            list.push(mut times, (ir.value_name(r), more, 0))
+            list.push(mut gone, i)
+        }
+    }
+    let mut named: List[u64] = []
+    let mut scale = 0u64
+    for (v, by, read) in times {
+        if uses[v] == read {
+            continue
+        }
+        if v == count || scale != 0 && by != scale {
+            return None
+        }
+        scale = by
+        list.push(mut named, v)
+    }
+    if scale == 0 || scale == 1 || scale == 2 || scale == 4 || scale == 8 {
+        return None
+    }
+    let most = if last > past {
+        last
+    } else {
+        past
+    }
+    if most > SCALED_REACH / scale || step > SCALED_REACH / scale {
+        return None
+    }
+    let mut base: Option[ir.ValueId] = None
+    if bound != None {
+        if start != 0 || step != 1 && free != 2 {
+            return None
+        }
+        let first: u64 = int.widen(b.edges[int.widen(stay.id)].target.id)
+        base = walked(b, q, u, uses, times, first, mut gone, mut named)?
+    }
+    Some(Scaled(
+        q: take q,
+        at: at,
+        count: value_of(count),
+        scale: scale,
+        test: test,
+        limit: limit,
+        bound: bound,
+        base: base,
+        next: next,
+        step: step,
+        start: start,
+        last: last,
+        gone: take gone,
+        named: take named,
+        leave: int.widen(leave.id),
+    ))
+}
+
+// Whether a loop from 0 to a word reads memory at a multiple of its count before anything can end
+// the turn, and uses its multiples only to add them to words it does not make. Such a read has no
+// check left, so every count below the limit is in range of what it reads, and the limit times
+// that multiple fits in memory. Where all are added to one word, that is the base, and `named`
+// and `gone` then hold the sums.
+fn walked(
+    b: ir.Body,
+    q: Turning,
+    u: Turned,
+    uses: List[u64],
+    times: List[(u64, u64, u64)],
+    first: u64,
+    mut gone: List[u64],
+    mut named: List[u64],
+) -> Option[Option[ir.ValueId]] {
+    let mut sums: List[u64] = []
+    let mut places: List[u64] = []
+    let mut reads: List[u64] = ir.empty_list()
+    ir.fill(mut reads, list.len(times), 0)
+    let mut base: Option[ir.ValueId] = None
+    let mut one = true
+    for t in q.blocks {
+        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            let Some(sum) = wrapping_sum(b, i) else {
+                continue
+            }
+            let (by, from) = if u.within[ir.value_name(sum.right)] {
+                (sum.right, sum.left)
+            } else {
+                (sum.left, sum.right)
+            }
+            let at = times_of(times, by)
+            if !listed_in(named, ir.value_name(by)) || u.within[ir.value_name(from)] {
+                continue
+            }
+            reads[at] += 1
+            one = one && (base == None || base == Some(from))
+            base = Some(from)
+            list.push(mut places, i)
+            if let ir.Binary(result: r, ..) = b.insts[i] {
+                list.push(mut sums, ir.value_name(r))
+            }
+        }
+    }
+    for v in named {
+        let at = times_of(times, value_of(v))
+        if uses[v] != times[at].2 + reads[at] {
+            return None
+        }
+    }
+    if !reads_first(b, q, sums, first) {
+        return None
+    }
+    if !one {
+        return Some(None)
+    }
+    list.append(mut gone, places)
+    named = take sums
+    Some(base)
+}
+
+// Whether every turn that starts at block `t` reads beside one of `sums` before it can branch,
+// fail or call.
+fn reads_first(b: ir.Body, q: Turning, sums: List[u64], t: u64) -> bool {
+    let mut t = t
+    for _ in 0u64 .. list.len(q.blocks) {
+        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+            match b.insts[i] {
+                ir.Read(address: a, ..) => if sum_place(b, sums, a) {
+                    return true
+                },
+                ir.Binary(fail: Some(_), ..)
+                    | ir.Place(fail: Some(_), ..)
+                    | ir.Call(..)
+                    | ir.Drop(..)
+                    | ir.Tick(..) => return false,
+                ir.Binary(fail: None, ..)
+                    | ir.Place(fail: None, ..)
+                    | ir.Const(..)
+                    | ir.Literal(..)
+                    | ir.Compare(..)
+                    | ir.Locate(..)
+                    | ir.Store(..) => {}
+            }
+        }
+        let ir.Jump(e) = b.blocks[t].term else {
+            return false
+        }
+        t = int.widen(b.edges[int.widen(e.id)].target.id)
+        if t == q.head || !q.inside[t] {
+            return false
+        }
+    }
+    false
+}
+
+// Whether `a` is a fixed distance from one of `sums`.
+fn sum_place(b: ir.Body, sums: List[u64], a: ir.AddressId) -> bool {
+    let row = b.addresses[int.widen(a.id)]
+    let ir.ValueBase(v) = row.base else {
+        return false
+    }
+    for i in int.widen(row.steps.start) .. ir.end(row.steps) {
+        match b.steps[i] {
+            ir.Field(..) | ir.Lane(..) => {}
+            ir.Index(..) | ir.Element(..) | ir.Byte(..) | ir.Deref => return false,
+        }
+    }
+    listed_in(sums, ir.value_name(v))
+}
+
+// The constant edge `e` hands on as word `at`, through the blocks that only one edge enters.
+fn handed_const(b: ir.Body, f: PrFlow, defs: List[u64], e: u64, at: u64) -> Option[u64] {
+    let mut e = e
+    let mut at = at
+    for _ in 0u64 .. list.len(b.blocks) {
+        let v = b.pool[int.widen(b.edges[e].args.start) + at]
+        if let Some(bits) = word_const(b, defs, v) {
+            return Some(bits)
+        }
+        let mut t = f.src[e]
+        let mut slot = PR_NONE
+        while slot == PR_NONE {
+            let ps = b.blocks[t].params
+            for i in 0u64 .. int.widen(ps.len) {
+                if b.pool[int.widen(ps.start) + i] == v {
+                    slot = i
+                }
+            }
+            if slot == PR_NONE {
+                if t == 0 {
+                    return None
+                }
+                t = f.idom[t]
+            }
+        }
+        let mut into = PR_NONE
+        for k in 0u64 .. list.len(b.edges) {
+            if f.src[k] != PR_NONE && int.widen(b.edges[k].target.id) == t {
+                if into != PR_NONE {
+                    return None
+                }
+                into = k
+            }
+        }
+        if into == PR_NONE {
+            return None
+        }
+        e = into
+        at = slot
+    }
+    None
+}
+
+// Where `times` names `v`.
+fn times_of(times: List[(u64, u64, u64)], v: ir.ValueId) -> u64 {
+    for i in 0u64 .. list.len(times) {
+        if times[i].0 == ir.value_name(v) {
+            return i
+        }
+    }
+    PR_NONE
+}
+
+fn count_by_scale(b: ir.Body, f: PrFlow, row: Scaled, mut w: ir.Body) {
+    let q = view row.q
+    let keep_origins = list.len(b.origins) == list.len(b.insts)
+    let before = f.src[q.into[0]]
+    let start = fresh_value(mut w)
+    let last = fresh_value(mut w)
+    let limit = fresh_value(mut w)
+    let step = fresh_value(mut w)
+    let reach = fresh_value(mut w)
+    let (begin, end) = match row.bound {
+        Some(bound) => (option.unwrap_or(row.base, start), bound),
+        None => (start, last),
+    }
+    for t in 0u64 .. list.len(b.blocks) {
+        if t != before && !q.inside[t] {
+            continue
+        }
+        let span = b.blocks[t].insts
+        let mut out: List[ir.Inst] = ir.empty_list()
+        let mut origins: List[ir.Origin] = ir.empty_list()
+        for i in int.widen(span.start) .. ir.end(span) {
+            let inst = b.insts[i]
+            if listed_in(row.gone, i) {
+                continue
+            }
+            let mut read = inst
+            if i == row.test || i == row.next {
+                let (name, bits) = if i == row.test {
+                    (limit, row.limit * row.scale)
+                } else {
+                    (step, row.step * row.scale)
+                }
+                if i == row.next || row.bound == None {
+                    ir.push(mut out, ir.Const(result: name, bits: bits))
+                    if keep_origins {
+                        ir.push(mut origins, b.origins[i])
+                    }
+                }
+                read = beside_count(inst, row.count, name)
+            }
+            ir.push(mut out, read)
+            if keep_origins {
+                ir.push(mut origins, b.origins[i])
+            }
+        }
+        if t == before {
+            let held = list.len(out)
+            if let Some(bound) = row.bound {
+                ir.push(mut out, ir.Const(result: last, bits: row.scale))
+                let whole = if row.base == None {
+                    ir.push(mut out, ir.Const(result: start, bits: 0))
+                    limit
+                } else {
+                    reach
+                }
+                ir.push(mut out, word_op(ir.Mul, whole, bound, last))
+                if let Some(base) = row.base {
+                    ir.push(mut out, word_op(ir.Add, limit, base, reach))
+                }
+            } else {
+                ir.push(mut out, ir.Const(result: start, bits: row.start * row.scale))
+                ir.push(mut out, ir.Const(result: last, bits: row.last))
+            }
+            if keep_origins {
+                for _ in held .. list.len(out) {
+                    ir.push(mut origins, ir.origin(0, false, 0))
+                }
+            }
+        }
+        set_block_insts(mut w, t, out, origins)
+    }
+    for (e, slot, name) in [(q.into[0], row.at, begin), (row.leave, PR_NONE, end)] {
+        let args = b.edges[e].args
+        let from = list.len(w.pool)
+        for i in 0u64 .. int.widen(args.len) {
+            let v = b.pool[int.widen(args.start) + i]
+            ir.push(
+                mut w.pool,
+                if i == slot || slot == PR_NONE && v == row.count {
+                    name
+                } else {
+                    v
+                },
+            )
+        }
+        w.edges[e].args = pk_range(from, list.len(w.pool))
+    }
+}
+
+// `inst`, which reads the loop's count and one other word, with `name` as the other.
+fn beside_count(inst: ir.Inst, count: ir.ValueId, name: ir.ValueId) -> ir.Inst {
+    match inst {
+        ir.Binary(op: op, ty: ty, result: r, left: l, right: _, fail: fail) => {
+            let (left, right) = if l == count {
+                (l, name)
+            } else {
+                (name, count)
+            }
+            ir.Binary(op: op, ty: ty, result: r, left: left, right: right, fail: fail)
+        }
+        ir.Compare(op: op, ty: ty, result: r, left: l, right: _) => {
+            let (left, right) = if l == count {
+                (l, name)
+            } else {
+                (name, count)
+            }
+            ir.Compare(op: op, ty: ty, result: r, left: left, right: right)
+        }
+        ir.Const(..)
+            | ir.Literal(..)
+            | ir.Place(..)
+            | ir.Read(..)
+            | ir.Locate(..)
+            | ir.Store(..)
+            | ir.Drop(..)
+            | ir.Tick(..)
+            | ir.Call(..) => inst,
+    }
 }
 
 // The constants a small loop keeps in registers for its selects.
