@@ -55,7 +55,10 @@ extern Word hirsel_core_io_wait(Word, Word, Word, Word, Word, Word, bool);
 typedef struct { Word sender, receiver, available; uint8_t status; } Channel;
 typedef struct { uint8_t kind, status; } Transfer;
 extern Channel hirsel_core_channel_new(Word, Word, Value, Word);
+extern Transfer hirsel_core_send(Word, Word, Word *, Word);
 extern Transfer hirsel_core_receive(Word, Word, Word *, Word);
+extern uint8_t hirsel_core_step_out(Word, Word);
+extern uint8_t hirsel_core_work_steps(Word, Word, Word, Word, Word);
 extern void hirsel_core_sender_drop(Word);
 extern uint8_t hirsel_core_receiver_drop(Word, Word);
 extern void hirsel_core_socket_drop(Word, Word);
@@ -973,6 +976,321 @@ static uint8_t burst_cohort_fairness(Word ctx, Word cfg, Word out) {
     return 0;
 }
 
+// Even service across many ready sockets in one single-threaded unit (poll_direct).
+// With N closed-loop connections in FIFO order and 16-turn poll_turn harvesting,
+// every connection is served evenly and none waits behind a 15+1 hot subset.
+enum { EVEN_CONNS = 64, EVEN_ROUNDS = 24, EVEN_TOTAL = EVEN_CONNS * EVEN_ROUNDS };
+static int even_peers[EVEN_CONNS];
+static Word even_keys[EVEN_CONNS];
+static unsigned even_served[EVEN_CONNS], even_prev[EVEN_CONNS];
+static unsigned even_seq, even_max_gap;
+static atomic_int even_go, even_sent_first;
+
+static void *even_peer_thread(void *unused) {
+    while (!atomic_load(&even_go)) sched_yield();
+    unsigned sent = 0, open_count = EVEN_CONNS;
+    for (unsigned i = 0; i < EVEN_CONNS; ++i) {
+        assert(send(even_peers[i], "a", 1, MSG_NOSIGNAL) == 1);
+        ++sent;
+    }
+    atomic_store(&even_sent_first, 1);
+    struct pollfd pfds[EVEN_CONNS];
+    unsigned map[EVEN_CONNS];
+    while (open_count > 0) {
+        unsigned n = 0;
+        for (unsigned i = 0; i < EVEN_CONNS; ++i) {
+            if (even_peers[i] >= 0) {
+                pfds[n] = (struct pollfd){even_peers[i], POLLIN, 0};
+                map[n++] = i;
+            }
+        }
+        int rc = poll(pfds, n, 10000);
+        assert(rc > 0);
+        for (unsigned j = 0; j < n; ++j) {
+            if (!(pfds[j].revents & POLLIN)) continue;
+            char b = 0;
+            assert(recv(pfds[j].fd, &b, 1, 0) == 1 && b == 'a');
+            unsigned idx = map[j];
+            if (sent < EVEN_TOTAL) {
+                assert(send(pfds[j].fd, "a", 1, MSG_NOSIGNAL) == 1);
+                ++sent;
+            } else {
+                close(pfds[j].fd);
+                even_peers[idx] = -1;
+                --open_count;
+            }
+        }
+    }
+    return unused;
+}
+
+static uint8_t even_worker(Word ctx, Word *result, Word *input) {
+    unsigned idx = (unsigned)*input;
+    Word key = even_keys[idx];
+    ok(hirsel_core_net_split(ctx, key, 0));
+    for (;;) {
+        char byte = 0;
+        Buffer buf = {&byte, 0, 1};
+        Word got = ok(hirsel_core_host_recv_bounded(ctx, key | 1, &buf, 1, 1, 3, nanos() + 10000000000, 0));
+        if (got == 0) break;
+        assert(got == 1 && byte == 'a');
+        unsigned seq = ++even_seq;
+        if (seq <= EVEN_TOTAL) {
+            unsigned gap = seq - even_prev[idx];
+            if (gap > even_max_gap) even_max_gap = gap;
+            even_prev[idx] = seq;
+            ++even_served[idx];
+        }
+        Buffer data = {"a", 1, 1}, none = {"", 0, 0};
+        assert(ok(hirsel_core_host_send_pair(ctx, key | 2, &data, &none, 0, 0, 0, 0)) == 1);
+    }
+    leave(ctx, key);
+    *result = 0;
+    return 0;
+}
+
+static uint8_t even_socket_service(Word ctx, Word cfg, Word out) {
+    (void)out;
+    uint16_t port;
+    int accepting = listener(&port);
+    int on = 1;
+    memset(even_served, 0, sizeof even_served);
+    memset(even_prev, 0, sizeof even_prev);
+    even_seq = 0;
+    even_max_gap = 0;
+    atomic_store(&even_go, 0);
+    atomic_store(&even_sent_first, 0);
+    for (unsigned i = 0; i < EVEN_CONNS; ++i) {
+        even_keys[i] = ok(hirsel_core_host_connect(ctx, 2, 0, 0, HOST, port, 0, 0, 0, 0));
+        even_peers[i] = accept4(accepting, NULL, NULL, SOCK_CLOEXEC);
+        assert(even_peers[i] >= 0 && !setsockopt(even_peers[i], IPPROTO_TCP, TCP_NODELAY, &on, sizeof on));
+    }
+    close(accepting);
+    pthread_t peer;
+    assert(!pthread_create(&peer, NULL, even_peer_thread, NULL));
+    atomic_store(&even_go, 1);
+    while (!atomic_load(&even_sent_first)) sched_yield();
+    Word tasks[EVEN_CONNS];
+    for (Word i = 0; i < EVEN_CONNS; ++i) {
+        Spawn s = hirsel_core_spawn(ctx, 10, 65536, &i, even_worker, words, 0);
+        assert(s.task && !s.status);
+        tasks[i] = s.task;
+    }
+    Word res = 0;
+    for (unsigned i = 0; i < EVEN_CONNS; ++i) {
+        Join j = hirsel_core_join(ctx, tasks[i], &res, 0);
+        assert(!j.kind && !j.status && !j.causes);
+    }
+    assert(!pthread_join(peer, NULL));
+    unsigned min_s = EVEN_TOTAL, max_s = 0;
+    for (unsigned i = 0; i < EVEN_CONNS; ++i) {
+        if (even_served[i] < min_s) min_s = even_served[i];
+        if (even_served[i] > max_s) max_s = even_served[i];
+        unsigned tail_gap = even_prev[i] < EVEN_TOTAL ? EVEN_TOTAL - even_prev[i] : 0;
+        if (tail_gap > even_max_gap) even_max_gap = tail_gap;
+    }
+    if (min_s < EVEN_ROUNDS / 2 || even_max_gap > 3 * EVEN_CONNS) {
+        fprintf(stderr, "even_socket_service: min=%u max=%u max_gap=%u (want min>=%u max_gap<=%u)\n",
+                min_s, max_s, even_max_gap, EVEN_ROUNDS / 2, 3 * EVEN_CONNS);
+        abort();
+    }
+    assert(!hirsel_core_live_sockets(cfg));
+    return 0;
+}
+
+// Full step windows must count their 65,536 steps in poll_turn (both child and root,
+// via step_out and work_steps) and in IdleTask.spent (take_turn's 16,384-step bound).
+static Word fw_sock_key;
+static int fw_peer_fd;
+static atomic_uint fw_parked, fw_woke;
+static unsigned fw_windows;
+static bool fw_use_work;
+
+static uint8_t fw_socket_waiter(Word ctx, Word *result, Word *input) {
+    (void)input;
+    ok(hirsel_core_net_split(ctx, fw_sock_key, 0));
+    atomic_store(&fw_parked, 1);
+    char b = 0;
+    Buffer buf = {&b, 0, 1};
+    assert(ok(hirsel_core_host_recv_bounded(ctx, fw_sock_key | 1, &buf, 1, 1, 3, nanos() + 10000000000, 0)) == 1);
+    assert(b == 'x');
+    atomic_store(&fw_woke, 1);
+    leave(ctx, fw_sock_key);
+    *result = 0;
+    return 0;
+}
+
+static uint8_t fw_compute_child(Word ctx, Word *result, Word *input) {
+    (void)input;
+    assert(send(fw_peer_fd, "x", 1, MSG_NOSIGNAL) == 1);
+    unsigned w = 0;
+    while (w < 32 && !atomic_load(&fw_woke)) {
+        ++w;
+        if (fw_use_work) {
+            assert(!hirsel_core_work_steps(ctx, 65536, 0, 0, 0));
+        } else {
+            ((Word *)ctx)[2] = (Word)-1;
+            assert(!hirsel_core_step_out(ctx, 0));
+        }
+    }
+    fw_windows = w;
+    *result = 0;
+    return 0;
+}
+
+static Channel spent_ch0, spent_ch1;
+static unsigned spent_p0_full, spent_p1_ran, spent_u_before_p1, spent_u_done;
+static atomic_uint spent_ready;
+
+static uint8_t spent_p0(Word ctx, Word *result, Word *input) {
+    (void)input;
+    atomic_fetch_add(&spent_ready, 1);
+    Word v = 0;
+    assert(hirsel_core_receive(ctx, spent_ch0.receiver, &v, 0).kind == 1);
+    if (spent_p0_full) {
+        ((Word *)ctx)[2] = (Word)-1;
+        assert(!hirsel_core_step_out(ctx, 0));
+    } else {
+        hirsel_core_direct_yield(ctx);
+    }
+    *result = 0;
+    return 0;
+}
+
+static uint8_t spent_p1(Word ctx, Word *result, Word *input) {
+    (void)input;
+    atomic_fetch_add(&spent_ready, 1);
+    Word v = 0;
+    assert(hirsel_core_receive(ctx, spent_ch1.receiver, &v, 0).kind == 1);
+    spent_p1_ran = 1;
+    *result = 0;
+    return 0;
+}
+
+static uint8_t spent_unpromoted(Word ctx, Word *result, Word *input) {
+    (void)input;
+    spent_u_before_p1 = !spent_p1_ran;
+    if (spent_p0_full) {
+        // An unpromoted sibling spending a full window must yield to P1 on the next turn.
+        unsigned w = 0;
+        while (w < 8 && !spent_p1_ran) {
+            ++w;
+            ((Word *)ctx)[2] = (Word)-1;
+            assert(!hirsel_core_step_out(ctx, 0));
+        }
+        assert(spent_p1_ran && w == 1);
+    }
+    spent_u_done = 1;
+    *result = 0;
+    return 0;
+}
+
+static void check_spent_bound(Word ctx, unsigned full_window) {
+    spent_ch0 = hirsel_core_channel_new(ctx, 1, words.input, 0);
+    spent_ch1 = hirsel_core_channel_new(ctx, 1, words.input, 0);
+    assert(spent_ch0.sender && spent_ch1.sender);
+    spent_p0_full = full_window;
+    spent_p1_ran = 0;
+    spent_u_before_p1 = 0;
+    spent_u_done = 0;
+    atomic_store(&spent_ready, 0);
+    Word zero = 0, res = 0;
+    Spawn s0 = hirsel_core_spawn(ctx, 10, 65536, &zero, spent_p0, words, 0);
+    Spawn s1 = hirsel_core_spawn(ctx, 10, 65536, &zero, spent_p1, words, 0);
+    assert(s0.task && s1.task);
+    while (atomic_load(&spent_ready) < 2) hirsel_core_direct_yield(ctx);
+    for (unsigned t = 0; t < 4; ++t) hirsel_core_direct_yield(ctx);
+    // Spawn unpromoted sibling U at tail, then promote P0 and P1 ahead of U.
+    Spawn su = hirsel_core_spawn(ctx, 10, 65536, &zero, spent_unpromoted, words, 0);
+    assert(su.task);
+    Word tok = 1;
+    assert(hirsel_core_send(ctx, spent_ch0.sender, &tok, 0).kind == 1);
+    assert(hirsel_core_send(ctx, spent_ch1.sender, &tok, 0).kind == 1);
+    Join j = hirsel_core_join(ctx, s0.task, &res, 0);
+    assert(!j.kind && !j.status && !j.causes);
+    j = hirsel_core_join(ctx, s1.task, &res, 0);
+    assert(!j.kind && !j.status && !j.causes);
+    j = hirsel_core_join(ctx, su.task, &res, 0);
+    assert(!j.kind && !j.status && !j.causes);
+    assert(spent_p1_ran && spent_u_done);
+    if (spent_u_before_p1 != full_window) {
+        fprintf(stderr, "check_spent_bound(full=%u): u_before_p1=%u (expected %u)\n",
+                full_window, spent_u_before_p1, full_window);
+        abort();
+    }
+    hirsel_core_sender_drop(spent_ch0.sender);
+    hirsel_core_sender_drop(spent_ch1.sender);
+    assert(!hirsel_core_receiver_drop(ctx, spent_ch0.receiver));
+    assert(!hirsel_core_receiver_drop(ctx, spent_ch1.receiver));
+}
+
+static uint8_t full_window_poll_count(Word ctx, Word cfg, Word out) {
+    (void)out;
+    uint16_t port;
+    int accepting = listener(&port);
+    int on = 1;
+    Word zero = 0, res = 0;
+
+    // A & B: computing child task (step_out and work_steps) beside a parked socket.
+    for (int mode = 0; mode < 2; ++mode) {
+        fw_use_work = mode == 1;
+        fw_sock_key = ok(hirsel_core_host_connect(ctx, 2, 0, 0, HOST, port, 0, 0, 0, 0));
+        fw_peer_fd = accept4(accepting, NULL, NULL, SOCK_CLOEXEC);
+        assert(fw_peer_fd >= 0 && !setsockopt(fw_peer_fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof on));
+        atomic_store(&fw_parked, 0);
+        atomic_store(&fw_woke, 0);
+        fw_windows = 0;
+        Spawn s = hirsel_core_spawn(ctx, 10, 65536, &zero, fw_socket_waiter, words, 0);
+        assert(s.task && !s.status);
+        while (!atomic_load(&fw_parked)) hirsel_core_direct_yield(ctx);
+        for (unsigned t = 0; t < 4; ++t) hirsel_core_direct_yield(ctx);
+        Spawn c = hirsel_core_spawn(ctx, 10, 65536, &zero, fw_compute_child, words, 0);
+        assert(c.task && !c.status);
+        Join j = hirsel_core_join(ctx, c.task, &res, 0);
+        assert(!j.kind && !j.status && !j.causes);
+        j = hirsel_core_join(ctx, s.task, &res, 0);
+        assert(!j.kind && !j.status && !j.causes);
+        close(fw_peer_fd);
+        if (fw_windows > 2) {
+            fprintf(stderr, "full_window_poll_count(child mode=%d): windows=%u (want <= 2)\n", mode, fw_windows);
+            abort();
+        }
+    }
+
+    // C: computing root task (cx.task == 0) beside a parked socket.
+    fw_sock_key = ok(hirsel_core_host_connect(ctx, 2, 0, 0, HOST, port, 0, 0, 0, 0));
+    fw_peer_fd = accept4(accepting, NULL, NULL, SOCK_CLOEXEC);
+    assert(fw_peer_fd >= 0 && !setsockopt(fw_peer_fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof on));
+    atomic_store(&fw_parked, 0);
+    atomic_store(&fw_woke, 0);
+    Spawn s = hirsel_core_spawn(ctx, 10, 65536, &zero, fw_socket_waiter, words, 0);
+    assert(s.task && !s.status);
+    while (!atomic_load(&fw_parked)) hirsel_core_direct_yield(ctx);
+    for (unsigned t = 0; t < 4; ++t) hirsel_core_direct_yield(ctx);
+    assert(send(fw_peer_fd, "x", 1, MSG_NOSIGNAL) == 1);
+    unsigned root_w = 0;
+    while (root_w < 32 && !atomic_load(&fw_woke)) {
+        ++root_w;
+        ((Word *)ctx)[2] = (Word)-1;
+        assert(!hirsel_core_step_out(ctx, 0));
+    }
+    Join j = hirsel_core_join(ctx, s.task, &res, 0);
+    assert(!j.kind && !j.status && !j.causes);
+    close(fw_peer_fd);
+    close(accepting);
+    if (root_w != 1) {
+        fprintf(stderr, "full_window_poll_count(root): windows=%u (want 1)\n", root_w);
+        abort();
+    }
+
+    // D: IdleTask.spent boundary for promoted channel wakes (< 16384 vs full 65536 window).
+    check_spent_bound(ctx, 0);
+    check_spent_bound(ctx, 1);
+
+    assert(!hirsel_core_live_sockets(cfg));
+    return 0;
+}
+
 int main(void) {
     Word grants[] = {9, 0, 1, 0, 2, 0};
     Word rules[][11] = {{0, 0, HOST, 32 | (1UL << 16) | (65535UL << 32)},
@@ -980,8 +1298,11 @@ int main(void) {
                         {6, 0, HOST, 32 | (1UL << 16) | (65535UL << 32)},
                         {7, 0, HOST, 32 | (1UL << 16) | (65535UL << 32)}};
     Word input[40] = {67108864, [5]=518, [7]=(Word)grants, [8]=3, [9]=(Word)rules, [10]=4, [35]=UNITS};
+    Word single[40] = {67108864, [5]=518, [7]=(Word)grants, [8]=3, [9]=(Word)rules, [10]=4};
     assert(!hirsel_core_os_run(input, 0, one_edge));
     assert(!hirsel_core_os_run(input, 0, burst_cohort_fairness));
+    assert(!hirsel_core_os_run(single, 0, even_socket_service));
+    assert(!hirsel_core_os_run(single, 0, full_window_poll_count));
     assert(!hirsel_core_os_run(input, 0, exercise));
     ended(left_open);
     closed(left_open);
