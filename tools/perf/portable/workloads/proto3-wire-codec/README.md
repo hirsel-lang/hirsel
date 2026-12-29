@@ -6,11 +6,11 @@ messages. Each row has an independent exact output check.
 
 ## Sources and reproduction
 
-[The upstream runtime](https://github.com/hirsel-lang/proto/tree/fd767d9093b00adc7f907ad765ebf82e0e13d8dd/proto)
+[The upstream runtime](https://github.com/hirsel-lang/proto/tree/53c29c13595f6ded1ce1ae2f176909ebcd3729b9/proto)
 supplies the wire, scalar and message helpers. From that checkout run
 `hirsel pack proto --frozen -o proto.hpkg` to reproduce the [archive](package/proto.hpkg).
 The [lock](hirsel.lock) pins proto 1.1.0 and bitpack 1.1.2. The archive SHA-256
-is `4d083e0ecee187fba0ec7dd186b3538e8f0ff434f786c780ef4e3b6bc997f48b`.
+is `e92051630d069b6eadce6b0c489367cdb3ae14ba21a05d3de3db396c36096b98`.
 Build `protoc_gen` from the same commit with
 `hirsel build protoc_gen --frozen -o protoc-gen-hirsel`. With that plugin on
 PATH, run `protoc -I . --hirsel_out=hirsel telemetry.proto` in this directory
@@ -70,21 +70,23 @@ canonical outputs and both ordered rejection vectors.
 
 ## Decoder changes
 
-The decoder keeps the first eight varint groups when a ninth byte follows.
-Generated code merges each repeated child into a local message before
-appending it. The constructor uses `list.new()` for empty byte fields.
+The decoder keeps the first eight varint groups when a ninth byte follows,
+inlines two-byte varints in `wire.read_varint` and one/two-byte lengths in
+`wire.length_end`, and reads fixed32/fixed64 directly without cursor wrappers.
+`scalar.packed_varint` pre-reserves space and decodes 3..10-byte varints inline
+while at least ten bytes remain (preserving exact overflow positions and cursor
+updates), while `packed_fixed32`/`packed_fixed64` use counted loops.
+Generated codecs split a depth-bounded `*_merge_depth(..., mut err) -> bool`
+fast path from public `*_decode` / `*_merge` (checking input range once at the
+top level), inline one-byte tags, dispatch field tags through a sorted binary
+tree, inline self-type default literals, skip recursive calls on empty
+submessages, and append each repeated child only after its merge succeeds.
 In the original `batch` constructor the [empty byte literal](../../../mine/veins/empty-byte-literal-allocates/)
 called `list_one_block` while the other empty lists used a shared header.
 
-## Original measurements
+## Matched counters
 
-The counters, assembly and BMI1 reductions below describe the
-[initial workload](https://github.com/hirsel-lang/hirsel/tree/ce819f5c5d0593ede83dd4ff3d5185dcbb43d9e2/tools/perf/portable/workloads/proto3-wire-codec)
-with proto `60f256f31c2d`.
-
-### Matched counters
-
-With an available P-core under the performance governor, use
+With an available P-core, use
 `make -C "$out" -f "$w/Makefile" CPU=4 measure`. The two drivers preload
 frames and reserve output containers before enabling perf through the
 control and acknowledgment FIFOs. Decode retains the resulting trees.
@@ -95,30 +97,40 @@ bytes of slack for the Hirsel writer's temporary word stores. Hirsel calls
 per attempt over 128 passes. File I/O, setup, hashing, and disposal of
 successful results are outside the measured windows.
 
-The [raw readings](measurements.tsv) come from test host 3 on 2026-12-29,
-Linux 7.0.0-22, perf 7.0.14, Intel Core i9-13900, CPU 4 in
-`hirsel_perf.slice`. CPU 4 and its sibling 5 were idle before measurement.
-The rest of the machine was busy (load1 35.24), and the sibling recorded
-some activity during collection. Treat elapsed time as provisional. The
-governor was `performance` and the exit trap restored `powersave`.
-All four user events ran at 100% on cpu_core with cpu_atom reporting
-`<not counted>`. Each row ran Hirsel then prost in six interleaved pairs.
-The table reports independent medians over pairs 1 through 5, excluding
-warm-up pair 0. Ratios divide Hirsel by prost.
+The [raw readings](measurements.tsv) come from test host 5 on 2026-12-29,
+Linux 7.0.0-22-generic, perf 7.0.14, Intel Core i9-13900, CPU 4 (sibling 5
+also quiet, host load1 8.68). All four user events ran at 100.00% on
+`cpu_core` with `cpu_atom` reporting `<not counted>`. Each row ran Hirsel
+then prost in six interleaved pairs. The table reports independent medians
+over pairs 1 through 5, excluding warm-up pair 0. Ratios divide Hirsel by
+prost.
 
 | Row | Messages | H cycles | Prost cycles | Ratio | H instructions | Prost instructions | Ratio |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| Decode | 256 | 87,596,332 | 62,856,427 | 1.394 | 398,936,566 | 208,313,164 | 1.915 |
-| Size and encode | 256 | 54,170,586 | 61,362,262 | 0.883 | 239,380,025 | 227,204,788 | 1.054 |
-| Reject | 32,768 | 61,766,810 | 26,143,105 | 2.363 | 236,277,539 | 101,818,160 | 2.321 |
+| Decode | 256 | 66,647,957 | 91,731,171 | 0.727 | 148,449,909 | 208,313,200 | 0.713 |
+| Size and encode | 256 | 85,215,094 | 91,017,038 | 0.936 | 228,225,464 | 227,204,802 | 1.004 |
+| Reject | 32,768 | 35,380,770 | 41,317,846 | 0.856 | 89,249,364 | 101,818,166 | 0.877 |
 
 Both releases targeted x86-64-v3. The shared Hirsel kit was
-`6ceb70bdeb91ae8cd796d9d9a77a6328f0fe34a1` and rustc was 1.99.0
-(`b940084d7`). The SHA-256 of both the Hirsel release and its
-`--prof-markers --emit-evidence --json` twin was
-`2c4cf3ebba22570843ce32c31330f790a96561110d88bfb7bd0b0706ba34c033`.
-The peer's was
-`82421dc452eb34f61720a20a68988163944b09f90b2b8ebd95f7bf5cd0524361`.
+`1af6fe6e6c1e7445b58a7b16ed99ea2d4a27f993` (`digest 505c439ecc2b`) and
+rustc was 1.99.0 (`b940084d7`). The SHA-256 of both the Hirsel release and
+its `--prof-markers --emit-evidence --json` twin was
+`1dc082a12a942b670ea14ca0f6e8b7f428673f5cd02e83c1121aa7aa00effcff`. The
+peer's was
+`70ed2d5ecb9da444f4d789d023353aed61ca27ef40771b54574921f1f1585369`.
+
+Branch counters (medians, pairs 1..5):
+- **Decode**: 21,471,649 vs 40,457,061 branches (0.531×), 244,213 vs 351,652 branch misses (0.694×).
+- **Size and encode**: 31,651,883 vs 32,632,887 branches (0.970×), 209,607 vs 307,738 branch misses (0.681×).
+- **Reject**: 15,825,913 vs 21,722,051 branches (0.729×), 13,563 vs 26,282 branch misses (0.516×).
+
+## Original measurements
+
+The historical assembly notes and BMI1 reductions below describe the
+[initial workload](https://github.com/hirsel-lang/hirsel/tree/ce819f5c5d0593ede83dd4ff3d5185dcbb43d9e2/tools/perf/portable/workloads/proto3-wire-codec)
+with proto `60f256f31c2d` and kit `6ceb70bdeb91ae8cd796d9d9a77a6328f0fe34a1`
+(initial ratios: decode 1.394× cyc / 1.915× ins, encode 0.883× cyc / 1.054× ins,
+reject 2.363× cyc / 2.321× ins).
 
 ### Assembly and counters
 
