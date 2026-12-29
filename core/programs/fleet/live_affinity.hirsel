@@ -132,11 +132,11 @@ fn app_siblings(
 /// The Places of a whole App: each member and the Places it created.
 fn app_family(c: Control, db: store.Db, row: PlaceRow) -> Result[List[u64], MoveError] waits {
     let place = row.kernel.place_id
-    let mut family = app_births(c, db, place)?
+    let mut family = app_births(c, db, row)?
     list.push(mut family, place)
     for sibling in app_siblings(c, db, row.app, place)? {
         let member = sibling.kernel.place_id
-        for birth in app_births(c, db, member)? {
+        for birth in saved_births(c, db, member)? {
             list.push(mut family, birth)
         }
         list.push(mut family, member)
@@ -145,34 +145,64 @@ fn app_family(c: Control, db: store.Db, row: PlaceRow) -> Result[List[u64], Move
     Ok(take family)
 }
 
-/// The App that a created Place belongs to, while that App is live. The two always share a host.
-fn birth_app(c: Control, db: store.Db, row: PlaceRow) -> Result[Option[PlaceRow], MoveError] waits {
+/// The live members of the App that a created Place belongs to. They always share its host.
+fn birth_app(c: Control, db: store.Db, row: PlaceRow) -> Result[List[PlaceRow], MoveError] waits {
+    let mut found: List[PlaceRow] = list.new()
     let Some(generation) = birth_namespace(row) else {
-        return Ok(None)
+        return Ok(take found)
     }
     let reader = store.reader(db) ?=> |_| Storage
-    let Some(
-        first,
-    ) = store.get(reader, store.snapshot(db), c.tables.identities.grants, (generation, 1u64))
-        ?=> |_| Storage else {
-        return Ok(None)
+    let mut approved = store.find(
+        reader,
+        store.snapshot(db),
+        c.tables.identities.approvals_by_namespace,
+        Included(generation),
+        Included(generation),
+    )
+        ?=> |_| Storage
+    let Some((_, (approval, _))) = store.next(reader, mut approved) ?=> |_| Storage else {
+        return Ok(take found)
     }
-    live_place_row(c, db, first.holder)
+    match view approval.owner {
+        AppOwner(app) => app_siblings(c, db, Some(clone(app)), 0u64),
+        SavedHolder(place) => {
+            if let Some(take holder) = live_place_row(c, db, place)? {
+                list.push(mut found, take holder)
+            }
+            Ok(take found)
+        },
+    }
 }
 
-/// The live created Places of the App at `place`.
-fn app_births(c: Control, db: store.Db, place: u64) -> Result[List[u64], MoveError] waits {
+/// The live created Places of the App that `row` is a member of.
+fn app_births(c: Control, db: store.Db, row: PlaceRow) -> Result[List[u64], MoveError] waits {
+    let mut found = saved_births(c, db, row.kernel.place_id)?
+    if let Some(app) = view row.app {
+        for birth in births_of(c, db, AppOwner(clone(app)))? {
+            list.push(mut found, birth)
+        }
+    }
+    Ok(take found)
+}
+
+/// Those of an approval that still waits for the App of this Place.
+fn saved_births(c: Control, db: store.Db, place: u64) -> Result[List[u64], MoveError] waits {
+    births_of(c, db, SavedHolder(place))
+}
+
+fn births_of(c: Control, db: store.Db, owner: PlacesOwner) -> Result[List[u64], MoveError] waits {
     let mut found: List[u64] = list.new()
     if map.len(c.births) == 0u64 {
         return Ok(take found)
     }
     let reader = store.reader(db) ?=> |_| Storage
+    let at = owner_key(owner)
     let mut held = store.find(
         reader,
         store.snapshot(db),
-        c.tables.identities.approvals_by_holder,
-        Included(place),
-        Included(place),
+        c.tables.identities.approvals_by_owner,
+        Included(clone(at)),
+        Included(take at),
     )
         ?=> |_| Storage
     while let Some((_, (_, generation))) = store.next(reader, mut held) ?=> |_| Storage {
@@ -192,14 +222,12 @@ fn app_rests_on(
     row: PlaceRow,
     node: u64,
 ) -> Result[bool, MoveError] waits {
-    Ok(
-        match birth_app(c, db, row)? {
-            Some(
-                app,
-            ) => app.kernel.incumbent_node == node && list.len(app.kernel.open_permits) == 0u64,
-            None => true,
-        },
-    )
+    for app in birth_app(c, db, row)? {
+        if app.kernel.incumbent_node != node || !list.is_empty(app.kernel.open_permits) {
+            return Ok(false)
+        }
+    }
+    Ok(true)
 }
 
 fn live_place_row(
@@ -319,12 +347,12 @@ fn check_move_affinity(
     target: u64,
     co_moving: Map[u64, ()],
 ) -> Result[(), MoveError] waits {
-    if let Some(app) = birth_app(c, db, row)? {
+    for app in birth_app(c, db, row)? {
         if !map.contains(co_moving, app.kernel.place_id) && !partner_at_target(app, target) {
             return Error(AffinitySplit)
         }
     }
-    for birth in app_births(c, db, place)? {
+    for birth in app_births(c, db, row)? {
         if map.contains(co_moving, birth) {
             continue
         }
@@ -391,7 +419,7 @@ fn resolve_move_affinity(
 ) -> Result[(Option[u64], Option[u64]), MoveError] waits {
     let mut required: Option[u64] = None
     let mut preferred: Option[u64] = None
-    if let Some(app) = birth_app(c, db, row)? {
+    for app in birth_app(c, db, row)? {
         if list.len(app.kernel.open_permits) == 0u64 {
             return Error(AffinitySplit)
         }
@@ -529,15 +557,15 @@ pub fn hard_unit_places(c: Control, db: store.Db, seed: u64) -> Result[List[u64]
             }
         }
         if let Some(row) = live_place_row(c, db, cur)? {
-            if let Some(app) = birth_app(c, db, row)? {
+            for app in birth_app(c, db, row)? {
                 join_unit(c, db, mut unit, mut seen, app.kernel.place_id)?
             }
             for sibling in app_siblings(c, db, row.app, cur)? {
                 join_unit(c, db, mut unit, mut seen, sibling.kernel.place_id)?
             }
-        }
-        for birth in app_births(c, db, cur)? {
-            join_unit(c, db, mut unit, mut seen, birth)?
+            for birth in app_births(c, db, row)? {
+                join_unit(c, db, mut unit, mut seen, birth)?
+            }
         }
     }
     std.list.sort_ordered(mut unit)
@@ -1334,14 +1362,17 @@ fn app_elsewhere(
     if !map.contains(c.births_moving, place) {
         return Ok(None)
     }
-    let Some(app) = birth_app(c, db, row)? else {
+    let members = birth_app(c, db, row)?
+    if list.is_empty(members) {
         let _ = map.remove(mut c.births_moving, place)
         return Ok(None)
     }
-    if !list.is_empty(app.kernel.open_permits) {
-        return Ok(None)
+    let node = members[0].kernel.incumbent_node
+    for app in members {
+        if !list.is_empty(app.kernel.open_permits) || app.kernel.incumbent_node != node {
+            return Ok(None)
+        }
     }
-    let node = app.kernel.incumbent_node
     if node == row.kernel.incumbent_node {
         let _ = map.remove(mut c.births_moving, place)
         return Ok(None)
@@ -1385,10 +1416,12 @@ fn drain_start_step(
             Some(node)
         }
         // The App stands for the Places it created, but not for one that an ended move left here.
-        if let Some(app) = birth_app(c, db, row)? {
-            if app.kernel.incumbent_node == m.node {
-                continue
-            }
+        let mut stands = false
+        for app in birth_app(c, db, row)? {
+            stands = stands || app.kernel.incumbent_node == m.node
+        }
+        if stands {
+            continue
         }
         let cause: MoveCause = if lost {
             HolderLost

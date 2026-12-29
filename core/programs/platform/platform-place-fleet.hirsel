@@ -1,6 +1,7 @@
 // The Fleet controller holds the one registry of every namespace, so a birth is
-// created and ended there and the rows here follow. The Catalog asks as the
-// namespace root, after its own check of what a narrower caller may do.
+// created and ended there and the rows here follow. The Catalog checks what a
+// caller may do and then asks as that caller's own Place, which the controller
+// checks against the App's approval.
 //
 // Requests to create, list or inspect live in memory: a caller that got no
 // answer asks again under the same operation. A retirement is owed durably, and
@@ -81,8 +82,15 @@ type NextAsk: send {
     generation: u64,
     operation: Inline[u8, 16],
     action: operator.PlacesAction,
-    ending: Option[Inline[u8, 41]]
+    asker: Asker
 }
+
+/// Whose Place a request is sent as. A retirement names the birth and its configuration.
+type Asker: send =
+    RegisteringGroup
+    | AskingCaller(launcher.Group)
+    | AnyMember
+    | EndingBirth(Inline[u8, 41], String)
 
 type FleetOutcome: send = FleetReply(Bytes) | FleetPage(Bytes, List[PlaceLine])
 
@@ -183,7 +191,27 @@ fn ask_fleet(
     Ok(None)
 }
 
-/// Asks what a birth starts from, for each root here that may hold its namespace. A root that
+/// Whether a configuration is registered under this namespace. Each member has a namespace, and
+/// the App's Places are in one of them.
+fn registers_places(h: Host, root: String, generation: u64) -> Result[bool, Refused] waits {
+    let reader = st(store.reader(h.db))?
+    let first = PlacesId(root: string.from(root), generation, param: "")
+    let mut rows = st(store.scan(
+        reader,
+        store.snapshot(h.db),
+        h.t.place_configs,
+        Included(take first),
+        Unbounded,
+    ))?
+    Ok(
+        match st(store.next(reader, mut rows))? {
+            Some((id, _)) => id.root == root && id.generation == generation,
+            None => false,
+        },
+    )
+}
+
+/// Asks what a birth starts from, for each root here that may hold its namespace. An App that
 /// moved here learns its Fleet namespace with the same request.
 fn ask_for_start(mut h: Host, at: operator.PlaceIdentity) -> Result[(), Refused] waits {
     for (_, held) in h.fleet_places.asks {
@@ -193,6 +221,7 @@ fn ask_for_start(mut h: Host, at: operator.PlaceIdentity) -> Result[(), Refused]
             }
         }
     }
+    let mut spaces: List[(PlaceNamespace, u64)] = list.new()
     let mut roots: List[(String, u64)] = list.new()
     {
         let reader = st(store.reader(h.db))?
@@ -206,12 +235,13 @@ fn ask_for_start(mut h: Host, at: operator.PlaceIdentity) -> Result[(), Refused]
             if other {
                 continue
             }
-            let seat = st(store.get(reader, snap, h.t.assignments, space.root.name))?
-            if let Some(held) = seat {
-                if held.group_incarnation == space.root.incarnation {
-                    list.push(mut roots, (string.from(space.root.name), generation))
-                }
-            }
+            list.push(mut spaces, (clone(space), generation))
+        }
+    }
+    for (space, generation) in spaces {
+        if registers_places(h, space.root.name, generation)?
+            && option.is_some(member_number(h, space.root)?) {
+            list.push(mut roots, (clone(space.root.name), generation))
         }
     }
     for (root, generation) in roots {
@@ -502,7 +532,7 @@ fn following_retirement(h: Host, after: u64) -> Result[Option[NextAsk], Refused]
             generation: at.namespace_generation,
             operation: retire_operation(at.birth),
             action: RetirePlace(take key, at.birth),
-            ending: Some(at.birth),
+            asker: EndingBirth(at.birth, clone(record.param)),
         )))
     }
     Ok(None)
@@ -527,7 +557,8 @@ fn following_ask(h: Host, after: Option[AskSeq]) -> Result[Option[NextAsk], Refu
     let mut found: Option[u64] = None
     for (sequence, held) in h.fleet_places.asks {
         if let EnsurePlace(..) = view held.action {
-            if settled_root(h, held.id.root) || !places_recorded(h, held.id.root) {
+            if settled_root(h, held.id.root)
+                || !places_recorded(h, held.id.root) && !registrar_gone(h, held.id)? {
                 continue
             }
         }
@@ -546,8 +577,30 @@ fn following_ask(h: Host, after: Option[AskSeq]) -> Result[Option[NextAsk], Refu
         generation: held.id.generation,
         operation: held.operation,
         action: clone(held.action),
-        ending: None,
+        asker: match view held.waiter {
+            Some(waiter) => AskingCaller(clone(waiter.child.group)),
+            None => match held.work {
+                KeepRecord(..) => RegisteringGroup,
+                TakeStart(_)
+                    | EndClass(_)
+                    | MakePlace(_)
+                    | MakeFork(_)
+                    | ReadPage(..)
+                    | FindPlace(_) => AnyMember,
+            },
+        },
     )))
+}
+
+/// Whether the group whose Place keeps the record of these Places has left for good. Then there is
+/// no record for a creation to wait for.
+fn registrar_gone(h: Host, id: PlacesId) -> Result[bool, Refused] waits {
+    Ok(
+        match group_row(h, id.root)? {
+            Some(g) => g.generation != id.generation || option.is_some(g.retiring),
+            None => true,
+        },
+    )
 }
 
 /// The number this host's seat of `name` has, when it is the group's own.
@@ -566,9 +619,121 @@ fn seated_number(
     Ok(Some(seat.place))
 }
 
-/// The request as the controller reads it, `None` while no seat here can send
-/// it. The root speaks for its namespace. After the root has gone, a birth
-/// still speaks for itself.
+/// The groups that may end a birth of `id` under the App's policy: members first, then created
+/// Places.
+fn removing_groups(tx: store.Tx, t: Tables, id: PlacesId) -> Result[List[String], PlaceStop] {
+    let mut out: List[String] = list.new()
+    let Some(row) = pst(store.fetch(tx, t.place_configs, id))? else {
+        return Ok(take out)
+    }
+    let hub = hub_of(id, row)
+    let Some(Delegation(holders: Some(holders), ..)) = view row.line.delegation else {
+        list.push(mut out, take hub)
+        return Ok(take out)
+    }
+    if holders_permit(holders, "", Remove) {
+        list.push(mut out, clone(hub))
+    }
+    if let Ok(members) = places_members(tx, t, hub) {
+        for (key, name) in members {
+            if name != hub && holders_permit(holders, "@\(key)", Remove) {
+                list.push(mut out, clone(name))
+            }
+        }
+    }
+    for (key, rights) in holders {
+        if key == "" || string.starts_with(key, "@") || !list.contains(rights, Remove) {
+            continue
+        }
+        let maker = PlacesId(root: clone(id.root), generation: id.generation, param: clone(key))
+        let mut births = store.lookup(
+            tx,
+            t.config_places,
+            Included(clone(maker)),
+            Included(take maker),
+        )
+            ?=> |e| PlaceStore(Store(take e))
+        while let Some((name, _)) = pst(store.next_indexed(mut births))? {
+            list.push(mut out, clone(name))
+        }
+    }
+    Ok(take out)
+}
+
+/// The number of any member of the App that is seated here, the registering group first.
+fn member_number(h: Host, root: launcher.Group) -> Result[Option[u64], Refused] waits {
+    if let Some(place) = seated_number(h, root.name, Some(root.incarnation))? {
+        return Ok(Some(place))
+    }
+    let reader = st(store.reader(h.db))?
+    let snap = store.snapshot(h.db)
+    let Some(app) = st(store.get(reader, snap, h.t.deployment_groups, root.name))? else {
+        return Ok(None)
+    }
+    let mut rows = st(store.scan(reader, snap, h.t.deployment_groups, Unbounded, Unbounded))?
+    while let Some((name, of)) = st(store.next(reader, mut rows))? {
+        if of != app {
+            continue
+        }
+        let Some(g) = st(store.get(reader, snap, h.t.groups, name))? else {
+            continue
+        }
+        if option.is_some(g.retiring) {
+            continue
+        }
+        if let Some(place) = seated_number(h, name, Some(g.incarnation))? {
+            return Ok(Some(place))
+        }
+    }
+    Ok(None)
+}
+
+/// The number of the Place that sends a request. The host that seats a birth ends it as that birth.
+fn asking_number(
+    h: Host,
+    next: NextAsk,
+    space: PlaceNamespace,
+) -> Result[Option[u64], Refused] waits {
+    match view next.asker {
+        RegisteringGroup => seated_number(h, space.root.name, Some(space.root.incarnation)),
+        // The namespace is the App's, whichever member asks for it.
+        AskingCaller(caller) => if option.is_none(space.fleet) {
+            member_number(h, space.root)
+        } else {
+            seated_number(h, caller.name, Some(caller.incarnation))
+        },
+        AnyMember => member_number(h, space.root),
+        EndingBirth(birth, param) => {
+            if option.is_none(space.fleet) {
+                return member_number(h, space.root)
+            }
+            if let Some(place) = seated_number(h, operator.birth_text(birth), None)? {
+                return Ok(Some(place))
+            }
+            let id = PlacesId(
+                root: clone(space.root.name),
+                generation: next.generation,
+                param: clone(param),
+            )
+            let named = place_look(
+                h,
+                scoped fn(tx: store.Tx, t: Tables) -> Result[List[String], PlaceStop] {
+                    removing_groups(tx, t, id)
+                },
+            )
+            if let Ok(names) = named {
+                for name in names {
+                    if let Some(place) = seated_number(h, name, None)? {
+                        return Ok(Some(place))
+                    }
+                }
+            }
+            member_number(h, space.root)
+        },
+    }
+}
+
+/// The request as the controller reads it, `None` while no seat here can send it.
 fn framed_ask(
     h: Host,
     next: NextAsk,
@@ -581,13 +746,7 @@ fn framed_ask(
     ) = st(store.get(reader, store.snapshot(h.db), h.t.places.namespaces, next.generation))? else {
         return Ok(None)
     }
-    let mut place = seated_number(h, space.root.name, Some(space.root.incarnation))?
-    if option.is_none(place) {
-        if let Some(birth) = next.ending {
-            place = seated_number(h, operator.birth_text(birth), None)?
-        }
-    }
-    let Some(from) = place else {
+    let Some(from) = asking_number(h, next, space)? else {
         return Ok(None)
     }
     let mut ask = operator.PlacesAsk(
@@ -783,7 +942,8 @@ fn places_answered(
                     | operator.PlacesNamespaceFull(..)
                     | operator.PlacesScopeFull(..)
                     | operator.PlacesTenantFull(..)
-                    | operator.PlacesUnknown,
+                    | operator.PlacesUnknown
+                    | operator.PlacesUnregistered,
             ) => match sequence {
             Durable(seq) => retirement_answered(mut h, seq, answer, mut out)?,
             Volatile(seq) => {
@@ -922,7 +1082,7 @@ fn ask_class_ends(mut h: Host) -> Result[(), Refused] waits {
             mut h,
             id,
             operation,
-            ListPlaces(take prefix, None, PLACES_PAGE),
+            AskPlacesLeft(take prefix),
             EndClass(revision),
             None,
             0xffffffffffffffffu64,
@@ -931,19 +1091,10 @@ fn ask_class_ends(mut h: Host) -> Result[(), Refused] waits {
     Ok(())
 }
 
-/// Whether the controller holds no Place of a class that could still come here. A birth without
-/// a number was never created, and its class creates no more.
+/// Whether the controller holds no Place of a class that could still come here.
 fn none_follow(answer: operator.PlacesResult) -> bool {
     match answer {
-        PlacesPage(_, entries, next) => {
-            option.is_none(next)
-                && !list.any(
-                    entries,
-                    fn(entry: operator.PlaceEntry) -> bool {
-                        option.is_some(entry.place)
-                    },
-                )
-        },
+        PlacesPage(_, entries, _) => list.is_empty(entries),
         PlacesRefused(why) => why == PlacesUnknown,
         operator.PlaceEnsured(..)
             | operator.PlaceGone(..)
@@ -1050,6 +1201,7 @@ fn fleet_stop(why: operator.PlacesRefusal) -> PlaceStop {
             | PlacesClosed
             | PlacesRoomRefused
             | PlacesStale(_) => PlaceDenied,
+        PlacesUnregistered => PlaceBusy,
     }
 }
 
@@ -1121,8 +1273,8 @@ fn fleet_decided(
         return Ok(FleetReply(list.new()))
     }
     if let PlacesRefused(why) = answer {
-        // No namespace is approved for this root.
-        if !approved {
+        // No namespace is approved for this App.
+        if !approved && why != PlacesUnregistered {
             return Error(PlaceDenied)
         }
         return Error(fleet_stop(why))

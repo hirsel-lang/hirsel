@@ -96,8 +96,8 @@ or an unrecognised reply carries no verdict and leaves the effect `possible`: `n
 the same command, and resending it is safe.
 
 `hirsel fleet places-approve --group NAME --tenant-limit N --operation-limit N [--approve DIGEST] [--context NAME|/FILE] [--json]`
-prints the [terms](fleet.md#place-identity-and-the-registry) on which the group may create
-Places, and `next` is the same command with `--approve` and their digest. That command
+prints the [terms](fleet.md#place-identity-and-the-registry) on which the group's App may create
+Places, with the members that may, and `next` is the same command with `--approve` and their digest. That command
 approves the terms and answers `PlacesApproved` with the namespace number under `result`. If
 the terms have changed since, it exits 1 and approves nothing. `places-limit`,
 `places-list`, `place-inspect`, `place-history` and `place-retire` take that number as `--namespace`.

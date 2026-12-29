@@ -2211,12 +2211,12 @@ and nothing in either names a process, a host or an application.
 | --- | --- |
 | `fleet.place_namespaces[generation]` | configuration (the approved deployment revision), tenant, admitted rooms, open, limit, held, operation limit and count, grant count, withdrawal count, revision |
 | `fleet.place_tenants[tenant]` | limit and held, over every namespace the tenant funds |
-| `fleet.place_grants[(generation, grant)]` | holder Place, rights, scope, ended |
+| `fleet.place_grants[(generation, grant)]` | rights, scope, ended, and the holder Place of a delegated grant |
 | `fleet.place_scopes[(generation, scope)]` | used, source scope, `ScopeOpen(limit)` or `ScopeClosed` |
 | `fleet.place_records[(generation, birth)]` | key, seed digest, room, scope, `Live` or `Retired`, last seated Place number |
 | `fleet.place_keys[(generation, key)]` | the key's live birth |
 | `fleet.place_receipts[(generation, operation)]` | request digest and the birth or grant it assigned |
-| `fleet.place_approvals[request]` | the approval and the generation it made |
+| `fleet.place_approvals[request]` | the approval, with the App it belongs to and its holders, and the generation it made |
 
 - **Ensure.** `EnsurePlace(key, room, seed_digest)` runs in one transaction: it checks the
   caller's grant and its scope, the namespace's room and open state, and the key. An absent
@@ -2262,12 +2262,18 @@ and nothing in either names a process, a host or an application.
   node, incarnation, Fleet key or signature does not match the link, and denies one whose
   caller is not seated on that host, at the incarnation that took the seat or a later one. `PlacesAnswerFrame(ask, result, signature)` is signed
   with the Fleet key over `"hirsel fleet Places answer v1\0"` and the encoded pair.
-- **How a Catalog asks.** A host's Catalog asks for a program as the root of its namespace,
-  with grant 1. It learns the generation, grant and fence from `HeldPlaces`, which any
-  seated Place may send and which answers `PlacesUnknown` when no namespace was approved
-  for it. A Place holds one namespace, so a second approval for the same holder is
-  refused. A key is `u8 parameter length ‖ parameter ‖ application key`, at most 1,280
-  bytes, so two `Places` parameters of one root never meet. An application key is at most
+- **Whose approval it is.** An approval belongs to the App's installation. It names its
+  **holders**, each with rights: members by group name, and created Places by the
+  configuration that made them. An App has one namespace, whichever member asks, and its
+  members may come and go. An App that is removed and installed again is another App. Grant 1
+  gives a seated Place the rights its App's approval names for it, and nothing to any other.
+  Such a Place gets `PlacesDenied` for every key, live or not.
+- **How a Catalog asks.** A host's Catalog checks what a program may do and then asks as that
+  program's own Place, with grant 1. It learns the generation, grant and fence from
+  `HeldPlaces`, which any seated Place may send. The answer is the namespace of the Place's App,
+  and `PlacesUnknown` when none was approved. A key is
+  `u8 parameter length ‖ parameter ‖ application key`, at most 1,280
+  bytes, so two `Places` parameters of one App never meet. An application key is at most
   1,024 bytes. The Catalog checks its own program's call grants, and the controller
   decides births and retirements. A retry and a new operation on a key that is live on the
   host are answered there. If the host cannot record a birth it was given, a retry with
@@ -2275,15 +2281,16 @@ and nothing in either names a process, a host or an application.
 - **Rights.** Ensure needs right 1, list and inspect 2, retire 4, delegate 128 and
   withdraw 256. A delegated grant holds a subset of the rights of the grant that made it.
 - **Retirement.** `RetirePlace(key, birth)` names the birth, so a retry never ends a later
-  one. The root may send it, and so may the host of the Place that ends, also after the end:
+  one. A holder with the right may send it, and so may the host of the Place that ends, also
+  after the end:
   the controller keeps which host seated it last. Any other caller needs the right to
   retire, for a birth that has already ended too. The host resends
   until it gets `PlaceEnded(birth, erasure)`, and refuses a new birth for that key until
-  then. If the root is gone and the birth never had a number of its own, only
+  then. If no holder with the right is seated and the birth never had a number of its own, only
   `place-retire` ends the record.
 - **A birth on its App's next host.** A move brings a birth to a host whose Catalog has no
-  rows for it. That Catalog refuses the order as busy and sends `AskPlaceStart(birth)` as the
-  root of the namespace, which must be seated there first. `PlaceStartHeld` carries what the
+  rows for it. That Catalog refuses the order as busy and sends `AskPlaceStart(birth)` as any
+  member of the App, one of which must be seated there first. `PlaceStartHeld` carries what the
   ensure recorded: key, room, seed and template.
   The App's Places configuration on that host decides everything else, and a room other than
   the recorded one refuses the order. The next copy of the order creates the rows and starts
@@ -2295,7 +2302,8 @@ and nothing in either names a process, a host or an application.
   the key to continue after. A key
   live throughout a listing appears exactly once. A changed revision says the namespace
   changed between pages. `InspectPlace` answers a live key or a named birth, retired ones
-  included. Neither wakes a Place.
+  included. Neither wakes a Place. `AskPlacesLeft(prefix)` needs no right. It answers any member
+  of the App whether a Place under `prefix` still has a number, and names none.
 - **Identity on the wire.** A seat, order, reservation and history revision names its
   Place by the 74-byte scope `"hirsel.place.identity.v1" ‖ 0 ‖ le64(namespace_generation)
   ‖ birth`. A seat's group is the birth and its group incarnation is the namespace
@@ -2317,19 +2325,29 @@ hirsel fleet place-retire --namespace N --birth BIRTH
 Approval is its own step after `hirsel fleet place`, which never grants it. When the
 release creates Places, `fleet place` names `places-approve` as a next step.
 
-`places-approve` reads what it can from the release the root group runs. The
+`places-approve` reads what it can from the release of the App that the named group is in. The
 **configuration** is that release's deployment revision, the one the administrator
 reviewed. The namespace keeps it as a record of what was approved, and a later release
 does not change it. The rooms come from the release's Place classes, and the namespace
-limit is the sum of their child limits. The holder is the group's Place. The tenant is the
-release's, or `default` when it names none, as for an installed App. The administrator
+limit is the sum of their child limits. A configuration that several members declare counts
+once, at the largest limit. The holders are those the release declares for its
+configurations. The tenant is the
+release's, or `default` when it names none, as for an installed App. Members of two tenants
+that both create Places are refused together. The administrator
 chooses the tenant limit and the operation limit.
 
 Without `--approve` the command prints these terms and their digest and changes nothing.
 With `--approve DIGEST` it reads them again and approves them only if the digest still
 matches. It refuses a group whose latest release is not installed or creates no Places. The
 request ID is the first 16 bytes of the digest, so repeating an approval answers the same
-namespace. The namespace starts with grant 1, held by the group's Place.
+namespace.
+
+An App update changes no holder and no limit until the administrator approves its terms. That
+approval replaces the holders and limits of the App's namespace and keeps its Places, charges
+and receipts. An approval saved before approvals named an App is refused as
+`PlacesUnregistered` until the host of the Place it was made for registers that Place again.
+Then it belongs to that Place's App, with that member as its one holder. Approve the App's terms
+again to give the other members their rights.
 
 ### A Place asks for its number
 

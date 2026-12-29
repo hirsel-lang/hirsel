@@ -1,22 +1,31 @@
 /// What one approval grants, all but the amounts read from the running release.
 type PlacesTerms {
     group: String,
+    app: String,
     approval: live.PlacesApproval,
 }
 
-fn release_spec(
-    plan: platform.operator.DeploymentPlan,
-    group: String,
-) -> Option[platform.operator.Registration] {
+fn plan_members(plan: platform.operator.DeploymentPlan) -> List[platform.operator.Registration] {
+    let mut out: List[platform.operator.Registration] = []
     for root in plan.roots {
         let ask = platform.operator.decode_ask(root.begin)
         if let Some(BeginAsk(_, _, _, _, _, spec, _))
             | Some(RegisterAsk(_, spec, ..))
             | Some(OriginBeginAsk(_, _, _, _, _, spec, ..))
             | Some(OriginRegisterAsk(_, spec, ..)) = view ask {
-            if spec.name == group {
-                return Some(clone(spec))
-            }
+            list.push(mut out, clone(spec))
+        }
+    }
+    out
+}
+
+fn release_spec(
+    plan: platform.operator.DeploymentPlan,
+    group: String,
+) -> Option[platform.operator.Registration] {
+    for spec in plan_members(plan) {
+        if spec.name == group {
+            return Some(clone(spec))
         }
     }
     None
@@ -32,32 +41,118 @@ fn terms_digest(approval: live.PlacesApproval) -> Bytes {
     clone(bytebuf.view_inline(digest, 0, 32))
 }
 
+fn controller_rights(rights: List[platform.operator.PlaceRight]) -> u64 {
+    let mut out = 0u64
+    for right in rights {
+        out = out
+            | match right {
+                Ensure | Fork => live.ENSURE_RIGHT,
+                List => live.INSPECT_RIGHT,
+                Remove => live.REMOVE_RIGHT,
+                // The App's own host decides these.
+                Stage | Publish | Upgrade | Grant | End | Status | Control | Link | Refer => 0,
+            }
+    }
+    out
+}
+
+/// Who may use the Places of `plan`, over all its configurations. A policy knows the member that
+/// carries the configuration as "", another member by "@" and its name, and a created Place by
+/// the name of its own configuration.
+fn plan_holders(plan: platform.operator.DeploymentPlan) -> List[live.PlacesHolder] {
+    let mut out: List[live.PlacesHolder] = []
+    let all = live.ENSURE_RIGHT | live.INSPECT_RIGHT | live.REMOVE_RIGHT
+    for spec in plan_members(plan) {
+        for line in spec.classes {
+            let mut named: List[(live.HolderName, u64)] = []
+            if let Some(Delegation(holders: Some(holders), ..)) = view line.delegation {
+                for (key, rights) in holders {
+                    let name: live.HolderName = if key == "" {
+                        MemberGroup(clone(spec.name))
+                    } else if let Some(member) = string.strip_prefix(key, "@") {
+                        MemberGroup(
+                            if option.is_some(plan.installation) {
+                                "\(plan.name)-\(member)"
+                            } else {
+                                string.from(member)
+                            },
+                        )
+                    } else {
+                        CreatedBy(clone(key))
+                    }
+                    list.push(mut named, (take name, controller_rights(rights)))
+                }
+            } else {
+                list.push(mut named, (MemberGroup(clone(spec.name)), all))
+            }
+            for (name, rights) in named {
+                if rights == 0 {
+                    continue
+                }
+                let mut known = false
+                for i in 0u64 .. list.len(out) {
+                    if out[i].name == name {
+                        out[i].rights = out[i].rights | rights
+                        known = true
+                    }
+                }
+                if !known {
+                    list.push(mut out, live.PlacesHolder(name: clone(name), rights))
+                }
+            }
+        }
+    }
+    out
+}
+
 // The request ID comes from the terms, so approving the same terms again after a lost
 // reply returns the namespace the first approval made.
 fn release_terms(
     group: String,
     revision: Bytes,
-    spec: platform.operator.Registration,
-    place: u64,
+    plan: platform.operator.DeploymentPlan,
     tenant_limit: u64,
     operation_limit: u64,
 ) -> Result[PlacesTerms, (u8, String)] {
-    if list.is_empty(spec.classes) {
-        return Error((1, "group \(group) creates no Places and needs no approval"))
-    }
     if list.len(revision) != 32 {
         return Error((65, "the host reported an invalid release revision"))
     }
     let mut process = false
     let mut packed = false
-    let mut limit = 0u64
-    for line in spec.classes {
-        if platform.operator.class_packed(line) {
-            packed = true
-        } else {
-            process = true
+    let mut limits: Map[String, u64] = map.new()
+    let mut payer: Option[String] = None
+    for spec in plan_members(plan) {
+        if list.is_empty(spec.classes) {
+            continue
         }
-        limit = int.saturating_add(limit, line.children)
+        let tenant = if spec.tenant == "" {
+            "default"
+        } else {
+            clone(spec.tenant)
+        }
+        if let Some(other) = view payer && other != tenant {
+            return Error((
+                1, "App \(plan.name) creates Places for tenants \(other) and \(tenant); one approval covers one tenant",
+            ))
+        }
+        payer = Some(take tenant)
+        for line in spec.classes {
+            if platform.operator.class_packed(line) {
+                packed = true
+            } else {
+                process = true
+            }
+            // Members that declare the same configuration share its Places.
+            let known = option.unwrap_or(option.copied(map.get(limits, line.param)), 0)
+            map.insert(mut limits, clone(line.param), order.max(known, line.children))
+        }
+    }
+    let Some(take tenant) = take payer else {
+        return Error((1, "App \(plan.name) creates no Places and needs no approval"))
+    }
+    let mut limit = 0u64
+    for (_, children) in limits {
+        limit = int.saturating_add(limit, children)
     }
     let rooms: live.AllowedRooms = if process && packed {
         ProcessAndPacked
@@ -66,10 +161,9 @@ fn release_terms(
     } else {
         PackedOnly
     }
-    let tenant = if spec.tenant == "" {
-        "default"
-    } else {
-        clone(spec.tenant)
+    let holders = plan_holders(plan)
+    if list.is_empty(holders) {
+        return Error((1, "App \(plan.name) lets no member create or read Places"))
     }
     let mut configuration: Inline[u8, 32] = [0u8; 32]
     for i in 0u64 .. 32 {
@@ -83,13 +177,34 @@ fn release_terms(
         rooms,
         limit,
         operation_limit,
-        holder: place,
+        owner: AppOwner(clone(plan.name)),
+        holders: take holders,
     )
     let digest = terms_digest(approval)
     for i in 0u64 .. 16 {
         approval.request[i] = digest[i]
     }
-    Ok(PlacesTerms(group: clone(group), approval: take approval))
+    Ok(PlacesTerms(group: clone(group), app: clone(plan.name), approval: take approval))
+}
+
+fn right_names(rights: u64) -> String {
+    let mut out = ""
+    for (
+        right,
+        name,
+    ) in [
+        (live.ENSURE_RIGHT, "create"),
+        (live.INSPECT_RIGHT, "list"),
+        (live.REMOVE_RIGHT, "remove"),
+    ] {
+        if (rights & right) != 0 {
+            if out != "" {
+                string.push(mut out, ",")
+            }
+            string.push(mut out, name)
+        }
+    }
+    out
 }
 
 fn terms_line(terms: PlacesTerms, approved: Option[(u64, u64)]) -> String {
@@ -110,7 +225,7 @@ fn terms_line(terms: PlacesTerms, approved: Option[(u64, u64)]) -> String {
                 0,
                 scoped fn(w, mut out, mut items) {
                     std.json.field_string(w, mut out, mut items, "group", terms.group)
-                    std.json.field_string(w, mut out, mut items, "place", "\(a.holder)")
+                    std.json.field_string(w, mut out, mut items, "app", terms.app)
                     std.json.field_string(w, mut out, mut items, "revision", "\(a.configuration:x)")
                     std.json.field_string(
                         w,
@@ -124,6 +239,36 @@ fn terms_line(terms: PlacesTerms, approved: Option[(u64, u64)]) -> String {
                         mut out,
                         mut items,
                         "tenant_limit", "\(a.tenant_limit)",
+                    )
+                    std.json.write_member(w, mut out, mut items, "holders")
+                    std.json.array(
+                        w,
+                        mut out,
+                        items.depth,
+                        scoped fn(w, mut out, mut items) {
+                            for holder in a.holders {
+                                std.json.element(w, mut out, mut items)
+                                std.json.object(
+                                    w,
+                                    mut out,
+                                    items.depth,
+                                    scoped fn(w, mut out, mut items) {
+                                        let (kind, name) = match view holder.name {
+                                            MemberGroup(name) => ("group", name),
+                                            CreatedBy(name) => ("places", name),
+                                        }
+                                        std.json.field_string(w, mut out, mut items, kind, name)
+                                        std.json.field_string(
+                                            w,
+                                            mut out,
+                                            mut items,
+                                            "rights",
+                                            right_names(holder.rights),
+                                        )
+                                    },
+                                )
+                            }
+                        },
                     )
                     std.json.field_string(w, mut out, mut items, "rooms", rooms)
                     std.json.field_string(w, mut out, mut items, "limit", "\(a.limit)")
@@ -170,7 +315,7 @@ fn running_release(
     client: platform.operator.OperatorClient,
     c: Clock,
     group: String,
-) -> Result[(Bytes, platform.operator.Registration), (u8, String)] waits {
+) -> Result[(Bytes, platform.operator.DeploymentPlan), (u8, String)] waits {
     let row = platform.operator.workload_status(client, group, None, within(c, ASK_MS))
         ?=> |why| operation_refusal(why)
     let Some(revision) = view row.revision else {
@@ -206,54 +351,10 @@ fn running_release(
     }
     let plan = platform.operator.revision_plan(client, revision, within(c, ASK_MS))
         ?=> |why| operation_refusal(why)
-    let spec = release_spec(plan, group)
-        ?=> |_| (65u8, "the host returned a release without group \(group)")
-    Ok((clone(revision), take spec))
-}
-
-fn holder_place(
-    group: String,
-    assignments: List[platform.operator.NodeAssignment],
-    remote: scoped fn() -> Option[live.OperatorAnswer] waits,
-) -> Result[u64, (u8, String)] waits {
-    let mut place: Option[u64] = None
-    for seat in assignments {
-        if seat.group == group {
-            place = Some(seat.place)
-        }
+    if option.is_none(release_spec(plan, group)) {
+        return Error((65u8, "the host returned a release without group \(group)"))
     }
-    if let Some(holder) = place {
-        return Ok(holder)
-    }
-    let Some(take answer) = remote() else {
-        return Error((74, "no controller answered; the same command is safe to repeat"))
-    }
-    let UpgradeTold(take state) = answer else {
-        return Error((1, refusal(answer)))
-    }
-    match take state {
-        UpgradeElsewhere(place: holder, node: _) => Ok(holder),
-        UpgradeUnplaced
-            | UpgradeHere
-            | UpgradeRetired(
-                node: _,
-            ) => Error((
-            1, "group \(group) has no Place yet; seat it with hirsel fleet place first",
-        )),
-        UpgradeRefused(take why) => Error((1, take why)),
-        UpgradeRunning(
-            node,
-            words,
-        ) => Error((1, "node \(node) is still changing group \(group) (\(words))")),
-        UpgradeHeld(
-            node,
-            preview: _,
-        ) => Error((1, "group \(group) on node \(node) is waiting for hirsel op decide")),
-        UpgradeServing(
-            node,
-            activation: _,
-        ) => Error((1, "group \(group) on node \(node) has no recorded Place yet")),
-    }
+    Ok((clone(revision), clone(plan)))
 }
 
 // places-approve json HI LO GROUP TENANT_LIMIT OPERATION_LIMIT [DIGEST]
@@ -273,26 +374,8 @@ fn approve_command(n: Net, c: Clock, argv: Args) -> Result[String, (u8, String)]
         platform.operator.CatalogStore(hi, lo),
         platform.operator.MAX_FRAME,
     )
-    let (revision, spec) = running_release(client, c, group)?
-    let host = platform.operator.node_status(client, within(c, ASK_MS))
-        ?=> |why| operation_refusal(why)
-    let holder = holder_place(
-        group,
-        host.assignments,
-        scoped fn() -> Option[live.OperatorAnswer] waits {
-            exchange(
-                n,
-                c,
-                UpgradePlace(platform.operator.PlaceUpgrade(
-                    group: clone(group),
-                    place: None,
-                    record: None,
-                    retire: None,
-                )),
-            )
-        },
-    )?
-    let terms = release_terms(group, revision, spec, holder, tenant_limit, operation_limit)?
+    let (revision, plan) = running_release(client, c, group)?
+    let terms = release_terms(group, revision, plan, tenant_limit, operation_limit)?
     let Some(agreed) = args.get(argv, 7) else {
         return Ok("\(terms_line(terms, None))\n")
     }
@@ -308,9 +391,7 @@ fn approve_command(n: Net, c: Clock, argv: Args) -> Result[String, (u8, String)]
         return Ok("\(terms_line(terms, Some((namespace, fence))))\n")
     }
     if let PlacesNotRecorded = answer {
-        return Error((
-            1, "Place \(holder) already holds a namespace approved on other terms; hirsel fleet places-limit changes its limits",
-        ))
+        return Error((1, "App \(terms.app) has its Places approved for another tenant"))
     }
     Error((1, refusal(answer)))
 }
