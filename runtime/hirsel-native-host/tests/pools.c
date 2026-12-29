@@ -111,18 +111,19 @@ int main(void) {
             i==row_hirsel_core_xxh3_short || i==row_roundf)
             assert(a.present && a.value);
     }
-    Frame frames[3];
+    Frame frames[4];
 #ifdef __aarch64__
     int sets = 2;
 #else
     int sets = 1;
 #endif
-    while (sets--) for (int i=0;i<3;++i) {
+    while (sets--) for (size_t i=0;i<sizeof frames / sizeof *frames;++i) {
         Frame *f = frames+i;
         assert(fread(f,1,72,stdin)==72 && f->size<=sizeof f->raw && f->size>369);
         assert(fread(f->raw,1,f->size,stdin)==f->size);
     }
     uint8_t key[32];
+    assert(hirsel_core_pool_admit(pool,frames[3].raw,frames[3].size,frames[3].digest,key) == -EINVAL);
     assert(hirsel_core_pool_admit(pool,frames[2].raw,frames[2].size,frames[2].digest,key) == -EINVAL);
     assert(hirsel_core_pool_admit(pool,key,67108865,key,key) == -EINVAL);
     Word slot = hirsel_core_code_slot_new(pool), wrong = hirsel_core_code_slot_new(other);
