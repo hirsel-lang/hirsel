@@ -2759,11 +2759,21 @@ fn wide_find(w: WideLoop, h: u64, e: u64) -> Option[(u64, u8)] {
     None
 }
 
-// The halves an exit writes to neighbouring places of the frame, each in one pair at most: a run
-// of places is paired from its lowest address up, so rows that lie side by side stay whole.
-fn wide_beside(w: WideLoop, exit: u64) -> List[(u64, u64)] {
+// Whether half `h` already belongs to some paired step.
+fn wide_has_half(w: WideLoop, h: u64) -> bool {
+    for step in view w.steps {
+        if step.lo == h || step.hi == h {
+            return true
+        }
+    }
+    false
+}
+
+// Halves written to neighbouring places of the frame, each in one pair at most: a run of places
+// is paired from its lowest address up, skipping halves that already have a partner so an early
+// exit that splits one row cannot misalign the rows that follow.
+fn wide_beside_slots(w: WideLoop, slots: List[(u64, u64)]) -> List[(u64, u64)] {
     let mut out: List[(u64, u64)] = []
-    let slots = view w.exits[exit].slots
     for (first, _) in view slots {
         if !list.contains(w.sunk, first) || wide_sunk(w, slots, first + 16) != None {
             continue
@@ -2774,7 +2784,34 @@ fn wide_beside(w: WideLoop, exit: u64) -> List[(u64, u64)] {
                 break
             }
             let mut seen: Map[(u64, u64), bool] = map.new()
-            if wide_match(w, l, h, mut seen) == None {
+            if wide_has_half(w, l) || wide_has_half(w, h) || wide_match(w, l, h, mut seen) == None {
+                t -= 16
+                continue
+            }
+            list.push(mut out, (l, h))
+            if t < 32 {
+                break
+            }
+            t -= 32
+        }
+    }
+    take out
+}
+
+// Already-paired halves an exit writes to neighbouring places of the frame, so each whole row
+// stores in one wide write without shifting across an unaligned half.
+fn wide_beside_paired(w: WideLoop, slots: List[(u64, u64)]) -> List[(u64, u64)] {
+    let mut out: List[(u64, u64)] = []
+    for (first, _) in view slots {
+        if !list.contains(w.sunk, first) || wide_sunk(w, slots, first + 16) != None {
+            continue
+        }
+        let mut t = first
+        while t >= 16 {
+            let (Some(l), Some(h)) = (wide_sunk(w, slots, t), wide_sunk(w, slots, t - 16)) else {
+                break
+            }
+            if !map.contains(w.pairs, (l, h)) {
                 t -= 16
                 continue
             }
@@ -2823,8 +2860,28 @@ fn wide_pairs(mut w: WideLoop, lives: List[u64], restore: bool) -> Option[()] {
         }
     }
     w.sinks = take sinks
+    // Pair the loop's back-edge sunk slots first so whole rows stay aligned before mid-iteration
+    // exits that leave one half of a row updated and its neighbour at head state.
+    let mut back: List[(u64, u64)] = []
+    for (head, h) in view w.outs {
+        if let HeadSlot(s) = head && list.contains(w.sunk, s) {
+            list.push(mut back, (s, h))
+        }
+    }
+    for (l, h) in wide_beside_slots(w, back) {
+        if map.contains(w.pairs, (l, h)) || wide_has_half(w, l) || wide_has_half(w, h) {
+            continue
+        }
+        let mut seen: Map[(u64, u64), bool] = map.new()
+        if wide_match(w, l, h, mut seen) != None {
+            let _ = wide_join(mut w, l, h)?
+        }
+    }
     for i in 0u64 .. list.len(w.exits) {
-        for (l, h) in wide_beside(w, i) {
+        for (l, h) in wide_beside_slots(w, w.exits[i].slots) {
+            if map.contains(w.pairs, (l, h)) || wide_has_half(w, l) || wide_has_half(w, h) {
+                continue
+            }
             let mut seen: Map[(u64, u64), bool] = map.new()
             if wide_match(w, l, h, mut seen) != None {
                 let _ = wide_join(mut w, l, h)?
@@ -2861,50 +2918,222 @@ fn wide_pairs(mut w: WideLoop, lives: List[u64], restore: bool) -> Option[()] {
             list.push(mut wanted, (exit.at, h, Some(t)))
         }
     }
-    let mut work = 0u64
+    let mut ready_at: Map[u64, u64] = map.new()
+    let mut tracked = 0u64
+    let mut unique: List[(u64, u64, Option[u64])] = []
+    let mut idx_of: Map[u64, u64] = map.new()
+    while tracked < list.len(w.steps) {
+        let step = w.steps[tracked]
+        tracked += 1
+        for h in [step.lo, step.hi] {
+            if let Some(prev) = ir.map_get(ready_at, h) {
+                if step.at < prev {
+                    ir.map_insert(mut ready_at, h, step.at)
+                }
+            } else {
+                ir.map_insert(mut ready_at, h, step.at)
+            }
+        }
+    }
     for i in 0u64 .. list.len(wanted) {
         let (e, h, t) = wanted[i]
-        if wide_find(w, h, e) != None {
+        if let Some(at) = ir.map_get(ready_at, h) && at <= e {
             continue
         }
-        let mut best: Option[(u64, u64, u64, u64)] = None
-        for j in 0u64 .. list.len(wanted) {
-            let (_, other, s) = wanted[j]
-            if other == h || w.born[other] > e || work > WIDE_SEARCH {
-                continue
+        if w.born[h] > e {
+            return None
+        }
+        if let Some(pos) = ir.map_get(idx_of, h) {
+            let (prev_e, _, prev_t) = unique[pos]
+            let next_e = if e < prev_e {
+                e
+            } else {
+                prev_e
             }
-            for (lo, hi, low, high) in [(h, other, t, s), (other, h, s, t)] {
-                let mut seen: Map[(u64, u64), bool] = map.new()
-                let found = wide_match(w, lo, hi, mut seen)
-                work += map.len(seen)
-                if let Some(pairs) = found {
-                    // A partner some pair already holds would be computed twice.
-                    let mut cost = if wide_find(w, other, e) == None {
-                        2 * pairs + 1
-                    } else {
-                        2 * pairs + 3
-                    }
-                    // Of two that cost the same, one whose slots lie side by side stores whole.
-                    if let (Some(x), Some(z)) = (low, high) && x == z + 16 {
-                        cost -= 1
-                    }
-                    // Then one that reads what other pairs already hold.
-                    let made = map.len(seen)
-                    if let Some(
-                        (least, few, _, _),
-                    ) = best && (least < cost || least == cost && few <= made) {
+            let next_t = if prev_t != None {
+                prev_t
+            } else {
+                t
+            }
+            unique[pos] = (next_e, h, next_t)
+        } else {
+            ir.map_insert(mut idx_of, h, list.len(unique))
+            list.push(mut unique, (e, h, t))
+        }
+    }
+    let mut work = 0u64
+    if list.len(unique) <= 64 {
+        let mut cached: Map[(u64, u64), Option[(u64, u64)]] = map.new()
+        for i in 0u64 .. list.len(unique) {
+            let (e, h, _) = unique[i]
+            for j in 0u64 .. list.len(unique) {
+                let (_, other, _) = unique[j]
+                if other == h || w.born[other] > e || work > WIDE_SEARCH {
+                    continue
+                }
+                for (lo, hi) in [(h, other), (other, h)] {
+                    if map.contains(cached, (lo, hi)) {
                         continue
                     }
-                    best = Some((cost, made, lo, hi))
+                    let mut seen: Map[(u64, u64), bool] = map.new()
+                    let found = wide_match(w, lo, hi, mut seen)
+                    work += map.len(seen)
+                    let entry = if let Some(pairs) = found {
+                        Some((pairs, map.len(seen)))
+                    } else {
+                        None
+                    }
+                    ir.map_insert(mut cached, (lo, hi), entry)
                 }
             }
         }
-        let (lo, hi) = if let Some((_, _, lo, hi)) = best {
-            (lo, hi)
-        } else {
-            (h, h)
+        // Pick the unsatisfied half with the lowest pairing cost, breaking ties by fewest
+        // equally good partners so chain endpoints pair before interior halves can strand them.
+        for _ in 0u64 .. list.len(unique) {
+            while tracked < list.len(w.steps) {
+                let step = w.steps[tracked]
+                tracked += 1
+                for h in [step.lo, step.hi] {
+                    if let Some(prev) = ir.map_get(ready_at, h) {
+                        if step.at < prev {
+                            ir.map_insert(mut ready_at, h, step.at)
+                        }
+                    } else {
+                        ir.map_insert(mut ready_at, h, step.at)
+                    }
+                }
+            }
+            let mut pick: Option[(u64, u64, u64, u64, u64, u64)] = None
+            let mut fallback: Option[u64] = None
+            for i in 0u64 .. list.len(unique) {
+                let (e, h, t) = unique[i]
+                if let Some(at) = ir.map_get(ready_at, h) && at <= e {
+                    continue
+                }
+                if fallback == None {
+                    fallback = Some(h)
+                }
+                let mut best: Option[(u64, u64, u64, u64, u64)] = None
+                let mut partners: List[u64] = []
+                for j in 0u64 .. list.len(unique) {
+                    let (other_e, other, s) = unique[j]
+                    if other == h || w.born[other] > e {
+                        continue
+                    }
+                    let other_done = if let Some(at) = ir.map_get(ready_at, other) {
+                        at <= other_e
+                    } else {
+                        false
+                    }
+                    let reuse = map.contains(ready_at, other)
+                        || (!other_done && w.born[h] > other_e)
+                    for (lo, hi, low, high) in [(h, other, t, s), (other, h, s, t)] {
+                        let Some(Some((pairs, made))) = ir.map_get(cached, (lo, hi)) else {
+                            continue
+                        }
+                        // A partner some pair already holds would be computed twice.
+                        let cost = if !reuse {
+                            2 * pairs + 1
+                        } else {
+                            2 * pairs + 3
+                        }
+                        // Of two that cost the same, one whose slots lie side by side stores whole.
+                        let apart = if let (Some(x), Some(z)) = (low, high) && x == z + 16 {
+                            0u64
+                        } else {
+                            1u64
+                        }
+                        if let Some((least, best_apart, few, _, _)) = best {
+                            if cost < least {
+                                best = Some((cost, apart, made, lo, hi))
+                                partners = [other]
+                            } else if cost == least {
+                                if !list.contains(partners, other) {
+                                    list.push(mut partners, other)
+                                }
+                                if apart < best_apart || apart == best_apart && made < few {
+                                    best = Some((cost, apart, made, lo, hi))
+                                }
+                            }
+                        } else {
+                            best = Some((cost, apart, made, lo, hi))
+                            partners = [other]
+                        }
+                    }
+                }
+                if let Some((cost, apart, made, lo, hi)) = best {
+                    let options = list.len(partners)
+                    if let Some(
+                        (p_cost, p_opts, p_apart, p_made, _, _),
+                    ) = pick && (
+                        p_cost < cost
+                            || p_cost == cost
+                                && (
+                                    p_opts < options
+                                        || p_opts == options
+                                            && (
+                                                p_apart < apart
+                                                    || p_apart == apart && p_made <= made
+                                            )
+                                )
+                    ) {
+                        continue
+                    }
+                    pick = Some((cost, options, apart, made, lo, hi))
+                }
+            }
+            let Some(h) = fallback else {
+                break
+            }
+            let (lo, hi) = if let Some((_, _, _, _, lo, hi)) = pick {
+                (lo, hi)
+            } else {
+                (h, h)
+            }
+            let _ = wide_join(mut w, lo, hi)?
         }
-        let _ = wide_join(mut w, lo, hi)?
+    } else {
+        for i in 0u64 .. list.len(wanted) {
+            let (e, h, t) = wanted[i]
+            if wide_find(w, h, e) != None {
+                continue
+            }
+            let mut best: Option[(u64, u64, u64, u64)] = None
+            for j in 0u64 .. list.len(wanted) {
+                let (_, other, s) = wanted[j]
+                if other == h || w.born[other] > e || work > WIDE_SEARCH {
+                    continue
+                }
+                for (lo, hi, low, high) in [(h, other, t, s), (other, h, s, t)] {
+                    let mut seen: Map[(u64, u64), bool] = map.new()
+                    let found = wide_match(w, lo, hi, mut seen)
+                    work += map.len(seen)
+                    if let Some(pairs) = found {
+                        let mut cost = if wide_find(w, other, e) == None {
+                            2 * pairs + 1
+                        } else {
+                            2 * pairs + 3
+                        }
+                        if let (Some(x), Some(z)) = (low, high) && x == z + 16 {
+                            cost -= 1
+                        }
+                        let made = map.len(seen)
+                        if let Some(
+                            (least, few, _, _),
+                        ) = best && (least < cost || least == cost && few <= made) {
+                            continue
+                        }
+                        best = Some((cost, made, lo, hi))
+                    }
+                }
+            }
+            let (lo, hi) = if let Some((_, _, lo, hi)) = best {
+                (lo, hi)
+            } else {
+                (h, h)
+            }
+            let _ = wide_join(mut w, lo, hi)?
+        }
     }
     for i in 0u64 .. list.len(w.sinks) {
         let (e, sink) = w.sinks[i]
@@ -2932,7 +3161,7 @@ fn wide_pairs(mut w: WideLoop, lives: List[u64], restore: bool) -> Option[()] {
         }
         w.exits[i].moves = take moves
         let mut keeps: List[(u64, u64, u8)] = []
-        let pairs = wide_beside(w, i)
+        let pairs = wide_beside_paired(w, w.exits[i].slots)
         for (t, h) in view w.exits[i].slots {
             let mut found = wide_find(w, h, w.exits[i].at)
             for (l, z) in view pairs {
