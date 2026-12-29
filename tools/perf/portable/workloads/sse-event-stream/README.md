@@ -1,87 +1,97 @@
 # SSE event stream
 
-This workload exercises the public `std.sse` decoder and encoder against two
-Rust decoders. `eventsource-stream` 0.2.3 is the historical peer and
-`sse-core` 0.3.0 is the main yardstick. `sse-core` is a zero-I/O state machine
-driven directly over borrowed `&[u8]` chunks through `bytes::Buf` with no
-per-chunk allocation or copy. `eventsource-stream` owns three `String`s per
-emitted event and drives a `futures_core::Stream` through an iterator-state
-slice stream and a no-op waker with no intermediate chunk `Vec`.
+## What is measured
 
-The corpus is generated in both drivers from SplitMix64 seed `0x53534531`.
-Decode rows cover token events in 64, 1,460 and 16 KiB chunks, field-rich
-events, multiline HTML, mixed UTF-8 scalar widths, CRLF comments and one 64 KiB
-data line in 1,460-byte chunks. Encode rows cover `std.sse.event` with one-line
-and 8-line payloads (`encode-1` and `encode-8`, Hirsel-only because neither
-peer exposes a public encoder). Wire and event-log SHA-256 values are
-calculated outside the timed window. During timing each program folds event
-count, byte length, first and last data bytes and a small length fold inside
-the `perf_window` FIFO gate; no output hash runs inside the window. Both
-drivers also expose a `harness` command (empty decoder with the same chunk walk
-and fold) to check harness share per row.
+This workload measures `std.sse` streaming decode and event encoding against two
+Rust decoders: `sse-core` 0.3.0 (primary yardstick; zero-I/O state machine over
+borrowed `&[u8]` chunks via `bytes::Buf` with no per-chunk copy) and
+`eventsource-stream` 0.2.3 (historical peer; owns three `String`s per emitted
+event over a slice `Stream` with a no-op waker).
 
-## Differing-input oracle (WHATWG HTML §9.2.5–9.2.6)
+Both drivers generate the same corpus from SplitMix64 seed `0x53534531`. All 12
+rows in `workload.json` are covered:
 
-`make check` and workload setup run `check-edge` over 13 edge-case classes
-across every two-chunk split offset: whole and split UTF-8 BOM, double BOM,
-CR/LF/CRLF splits including trailing `\r\r`, NUL in `id`, empty `id`, empty
-`data`, `data` with no colon, two spaces after a colon, unknown and
-wrong-case fields, invalid `retry` values (sign, letters, empty, overflow),
-all invalid UTF-8 classes split across chunks, and an unfinished last event
-carrying `id` and `retry`.
+- **Decode (10 rows):** token events in 64, 1,460, and 16,384-byte chunks
+  (`tokens-64`, `tokens-1460`, `tokens-16384`); field-rich events (`fields-64`,
+  `fields-1460`); multiline HTML (`html-1024`, `html-8192`); mixed UTF-8 scalar
+  widths (`unicode-512`); CRLF comments (`comments-crlf-64`); and a 64 KiB data
+  line in 1,460-byte chunks (`long-1460`).
+- **Encode (2 rows, Hirsel-only):** `std.sse.event` on single-line (`encode-1`)
+  and 8-line (`encode-8`) payloads. Neither Rust peer exposes a public encoder.
 
-Hirsel `std.sse` and `sse-core` 0.3.0 match byte-for-byte on all 13 classes
-and match the WHATWG HTML specification:
+Wire and event-log SHA-256 digests are computed outside the timed window. Inside
+the `perf_window` FIFO gate, each driver folds event count, byte count, first
+and last data bytes, and a small length fold. Both drivers also provide a
+`harness` mode (empty decoder with the same chunk walk and fold) to bound
+harness overhead.
 
-- **BOM (whole, split, double):** WHATWG §9.2.5 (UTF-8 decode) strips one
-  leading U+FEFF and preserves any second BOM as part of the field name
-  (ignored as unknown). Hirsel and `sse-core` follow the spec;
-  `eventsource-stream` 0.2.3 panics slicing inside U+FEFF.
-- **CR / LF / CRLF splits and trailing `\r\r`:** WHATWG §9.2.5 defines
-  `end-of-line = cr lf / cr / lf`. Hirsel and `sse-core` dispatch on trailing
-  `\r\r` across every split; `eventsource-stream` drops the final event when
-  the stream ends in `\r\r`.
-- **`retry` with sign / letters / overflow:** WHATWG §9.2.6 accepts ASCII
-  digits only and ignores non-digits and unrepresentable values. Hirsel and
-  `sse-core` ignore `+5`, `-5`, `10ms`, empty, and overflowing values;
-  `eventsource-stream` accepts `+5` via `str::parse::<u64>()`.
-- **Invalid UTF-8 (all classes, split across chunks):** WHATWG §9.2.5 replaces
-  each maximal ill-formed subpart with U+FFFD. Hirsel and `sse-core` produce
-  identical replacement output at every split; `eventsource-stream` aborts the
-  stream with a UTF-8 error.
-- **Unfinished last event at EOF:** WHATWG §9.2.6 commits `retry` when the
-  line is processed and discards uncommitted `id` and `data` at EOF. Hirsel and
-  `sse-core` preserve the committed `retry` and discard the partial event;
-  `eventsource-stream` drops the `retry` attached to an unfinished event.
-- **NUL in `id`, empty `id`, empty `data`, `data` without colon, two spaces
-  after colon, unknown fields:** all three engines agree with WHATWG §9.2.6.
+`check-edge` tests 13 WHATWG HTML §9.2.5–9.2.6 edge classes across every
+two-chunk split: whole/split/double UTF-8 BOM, CR/LF/CRLF splits and trailing
+`\r\r`, NUL and empty `id`, empty `data`, `data` without colon, two spaces after
+colon, unknown/wrong-case fields, invalid/overflowing `retry`, split ill-formed
+UTF-8, and unfinished last event with `id` and `retry`. `std.sse` and
+`sse-core` 0.3.0 match byte-for-byte on all 13 classes.
 
-Peer revisions and builds are pinned by `Cargo.lock`. Rust uses edition 2021,
-`-C opt-level=3 -C lto=fat -C codegen-units=1 -C target-cpu=x86-64-v3` through
-Cargo and `RUSTFLAGS`. Hirsel uses the release `x86-64-v3` build from the
-portable runner.
+## How to run
 
-## Round 2 decoder measurement
+Build the Hirsel driver and pinned Rust peers (`Cargo.lock`, Rust edition 2021,
+`-C opt-level=3 -C lto=fat -C codegen-units=1 -C target-cpu=x86-64-v3`) in a
+working directory, then run correctness checks or timed rows (or invoke the
+portable runner on `workload.json`):
 
-The new decoder reads each complete line once for field recognition and value
-handling, with one bounded append for `data` and its separator. Measurements
-below are medians from seven interleaved repetitions with the current compiler
-kit `1af6fe6e6c1e`, shown as instructions/B and cycles/B. `old` is the source at
-`68e1313e562`, `new` is this change, and `sse-core` is the pinned peer.
+```bash
+hirsel build tools/perf/portable/workloads/sse-event-stream/hirsel \
+  --release --frozen --package-store core/vendor --target-cpu x86-64-v3 \
+  --grant Args --grant Clock --grant Stdout --dir "$PWD" -o ./hirsel
+make -f tools/perf/portable/workloads/sse-event-stream/Makefile all check
+./hirsel time tokens-1460 16 <sample_dir>
+./peer time sse-core tokens-1460 <sample_dir>
+```
 
-| row | AMD old/new/peer | Intel old/new/peer |
-| --- | --- | --- |
-| tokens-64 | 26.19/12.23 · 21.38/9.62 · 17.51/10.53 | 26.19/4.51 · 23.75/4.20 · 17.51/3.74 |
-| tokens-1460 | 24.05/10.92 · 19.25/7.42 · 15.09/8.69 | 24.05/3.96 · 21.62/3.65 · 15.09/3.45 |
-| tokens-16384 | 23.99/12.04 · 19.18/9.04 · 14.99/8.62 | 23.99/3.90 · 21.55/3.50 · 14.99/3.37 |
-| fields-64 | 31.06/17.31 · 26.29/14.69 · 22.65/16.55 | 31.06/6.45 · 27.54/5.77 · 22.65/6.54 |
-| fields-1460 | 27.71/14.56 · 22.95/12.04 · 20.10/13.04 | 27.71/5.05 · 24.19/4.43 · 20.10/5.53 |
-| html-1024 | 7.81/3.99 · 6.42/3.05 · 3.93/2.39 | 7.81/1.53 · 6.99/1.44 · 3.94/1.04 |
-| html-8192 | 7.55/3.84 · 6.16/2.87 · 3.77/2.23 | 7.55/1.39 · 6.72/1.30 · 3.79/0.96 |
-| unicode-512 | 45.88/28.50 · 43.05/25.46 · 25.32/19.96 | 45.88/16.88 · 41.69/16.16 · 25.32/12.85 |
-| comments-crlf-64 | 10.83/5.05 · 10.87/4.80 · 5.96/2.90 | 10.83/3.07 · 10.87/2.04 · 5.96/1.45 |
-| long-1460 | 0.99/0.70 · 0.99/0.73 · 0.94/0.58 | 0.99/0.33 · 0.99/0.33 · 0.94/0.22 |
+## Current measurements
 
-The empty-decoder harness stayed below 15% of timed cycles on every row on
-both processors. The encoder rows are unchanged except for the shared source
-build and remain Hirsel-only.
+Seven interleaved rounds per row with `setarch x86_64 -R`, FIFO-gated `perf
+stat`, and one shared `x86-64-v3` binary per engine across both CPUs (AMD EPYC
+7401P and Intel Core i9-13900 P-core). Values are `instructions/B` and
+`cycles/B` as `median (min)`. `493cb34f372` is the prior landed decoder,
+`6e4aff640dde` is the current decoder, and `sse-core` is the pinned peer. All
+engines matched `wire_sha256`, `event_sha256`, and output folds on every decode
+row. Empty-decoder harness share was at most 10.0% of timed cycles on AMD and
+8.8% on Intel across all rows.
+
+| row | AMD `493cb34f372` | AMD `6e4aff640dde` | AMD `sse-core` | Intel `493cb34f372` | Intel `6e4aff640dde` | Intel `sse-core` |
+| --- | --- | --- | --- | --- | --- | --- |
+| tokens-64 | 23.36i / 8.69 (8.67)c | 16.48i / 6.58 (6.57)c | 17.51i / 7.30 (7.27)c | 23.36i / 4.26 (4.23)c | 16.48i / 2.78 (2.73)c | 17.51i / 3.71 (3.70)c |
+| tokens-1460 | 21.08i / 7.47 (7.46)c | 11.29i / 4.02 (3.90)c | 15.09i / 5.29 (5.29)c | 21.08i / 3.50 (3.48)c | 11.29i / 1.90 (1.89)c | 15.09i / 3.41 (3.39)c |
+| tokens-16384 | 21.01i / 8.44 (7.39)c | 11.08i / 4.15 (3.91)c | 14.99i / 7.83 (5.18)c | 21.01i / 3.47 (3.42)c | 11.08i / 1.83 (1.81)c | 14.99i / 3.32 (3.31)c |
+| fields-64 | 27.17i / 11.60 (11.59)c | 18.87i / 8.09 (8.08)c | 22.65i / 11.65 (11.62)c | 27.17i / 5.81 (5.71)c | 18.87i / 4.13 (4.11)c | 22.65i / 6.53 (6.46)c |
+| fields-1460 | 23.79i / 9.88 (9.88)c | 13.71i / 4.99 (4.98)c | 20.10i / 9.25 (9.24)c | 23.79i / 4.53 (4.51)c | 13.71i / 2.62 (2.61)c | 20.10i / 5.35 (5.30)c |
+| html-1024 | 6.81i / 2.82 (2.81)c | 3.37i / 1.20 (1.20)c | 3.93i / 1.63 (1.62)c | 6.81i / 1.39 (1.38)c | 3.37i / 0.76 (0.71)c | 3.94i / 1.01 (1.00)c |
+| html-8192 | 6.56i / 2.67 (2.67)c | 3.09i / 1.00 (1.00)c | 3.77i / 1.68 (1.49)c | 6.56i / 1.29 (1.28)c | 3.09i / 0.64 (0.62)c | 3.79i / 0.93 (0.91)c |
+| unicode-512 | 41.01i / 29.09 (21.14)c | 34.78i / 26.12 (18.59)c | 25.32i / 21.78 (15.19)c | 41.01i / 16.11 (16.01)c | 34.78i / 14.56 (14.51)c | 25.32i / 12.63 (12.57)c |
+| comments-crlf-64 | 10.54i / 4.54 (3.42)c | 5.97i / 1.69 (1.63)c | 5.96i / 2.05 (2.04)c | 10.54i / 1.82 (1.79)c | 5.97i / 1.00 (0.98)c | 5.96i / 1.14 (1.13)c |
+| long-1460 | 0.96i / 0.82 (0.48)c | 0.89i / 0.68 (0.44)c | 0.94i / 0.67 (0.47)c | 0.96i / 0.29 (0.28)c | 0.89i / 0.28 (0.26)c | 0.94i / 0.20 (0.19)c |
+| encode-1 | 10.04i / 2.89 (2.82)c | 7.27i / 2.38 (2.32)c | — | 10.04i / 1.69 (1.68)c | 7.27i / 1.32 (1.29)c | — |
+| encode-8 | 3.86i / 1.39 (1.38)c | 3.67i / 1.31 (1.31)c | — | 3.86i / 0.78 (0.77)c | 3.67i / 0.74 (0.73)c | — |
+
+## What is still slower and why
+
+`6e4aff640dde` is faster than `493cb34f372` on all 12 rows on both CPUs and
+faster than `sse-core` on 8 of 10 decode rows on both CPUs (tokens, fields,
+HTML, and comments). Two decode rows still trail `sse-core` in cycles:
+
+- **`unicode-512` (26.12 vs 21.78c AMD; 14.56 vs 12.63c Intel):** 52% of AMD
+  cycles and 61% of Intel cycles are in `core/string/utf8_repair_run` and
+  `core/string/utf8_repair` (not `std.sse`). Each value averages ~27 bytes of
+  mixed 1–4 byte scalars, bypassing the 64-byte SIMD ASCII scan and hitting the
+  scalar continuation loop (`for delta in 1..head.width`), which executes a
+  checked add, redundant bounds check, stack-spilled continuation bounds
+  (`low`/`high`), duplicate `cmp $1, %rdi; je`, and a second `utf8_head` lookup
+  per scalar.
+- **`long-1460` (0.68 vs 0.67c median / 0.44 vs 0.47c min AMD; 0.28 vs 0.20c
+  Intel):** Hirsel retires fewer instructions than `sse-core` (0.89 vs 0.94
+  insns/B) and lower AMD min cycles, while Intel cycles trail because
+  `Simd[u8, 32]` in `scan_line` lowers to pairs of 128-bit `xmm` operations
+  (`pcmpeqb`/`por`/`pmovmskb`) rather than 256-bit AVX2 `ymm` operations as in
+  `memchr`, and also ORs each vector into an ASCII flag accumulator so ASCII
+  lines skip a second UTF-8 validation pass.
