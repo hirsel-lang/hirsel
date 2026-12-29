@@ -6,19 +6,15 @@
 \* may be delivered any number of times and at any later moment, so delay,
 \* duplication, reordering, loss and the moment of issue need no separate network. An answer that is
 \* never delivered is a lost reply.
-EXTENDS Naturals, Sequences, FiniteSets
+EXTENDS PlacesApproval, FiniteSets
 
 CONSTANTS
-    Requests,   \* operation -> [grant, key, seed, room, fork]
-    Chain,      \* grant -> the accounts it charges: itself, its issuers, the tenant
-    Limit,      \* account -> hard budget
+    Requests,   \* operation -> [holder, key, seed, room, fork]
     Later,      \* operations issued only after a restore
     MaxGen, MaxEpoch, MaxCuts,
     Fault       \* "None", or the one rule this run breaks
 
 Ops == DOMAIN Requests
-Accounts == DOMAIN Limit
-Grants == DOMAIN Chain
 Slots == 1..Cardinality(Ops)
 
 VARIABLES
@@ -41,28 +37,22 @@ vars == <<store, register, epoch, staged, issued, known, link, cuts, host, disk,
 local == <<link, cuts, host, disk, confirmed>>
 
 None == <<"none", 0>>
-Fresh(g) == [gen |-> g, entries |-> <<>>, used |-> [a \in Accounts |-> 0],
-             receipts |-> [o \in Ops |-> None], off |-> {}]
+Fresh(g) == [gen |-> g, entries |-> <<>>, used |-> 0,
+             receipts |-> [o \in Ops |-> None], approval |-> Initial]
 
 Standing(s, k) == {i \in DOMAIN s.entries :
     s.entries[i].phase # "retired" /\ s.entries[i].key = k}
-Charged(s, a) == Cardinality({i \in DOMAIN s.entries :
-    s.entries[i].phase # "retired" /\ a \in Chain[s.entries[i].grant]})
-Room(s, g) == \A a \in Chain[g] : s.used[a] < Limit[a]
-Credit(s, g) == [a \in Accounts |-> IF a \in Chain[g] /\ s.used[a] > 0
-                                    THEN s.used[a] - 1 ELSE s.used[a]]
-Debit(s, g) == [a \in Accounts |-> IF a \in Chain[g] THEN s.used[a] + 1 ELSE s.used[a]]
+Charged(s) == Cardinality({i \in DOMAIN s.entries : s.entries[i].phase # "retired"})
+Room(s) == s.used < s.approval.limit /\ s.used < s.approval.tenantLimit
 Record(s, o, outcome) == [s EXCEPT !.receipts[o] = outcome]
-
-\* Withdrawing a grant withdraws every grant charged through it.
-Off(s, g) == Chain[g] \cap s.off # {}
+Allowed(s, o) == CanEnsure(s.approval, Requests[o].holder)
 
 Create(s, o) ==
     LET r == Requests[o]
         entry == [key |-> r.key, seed |-> r.seed, room |-> r.room, op |-> o,
-                  grant |-> r.grant, phase |-> IF r.fork THEN "pending" ELSE "live",
+                  phase |-> IF r.fork THEN "pending" ELSE "live",
                   erased |-> FALSE]
-        paid == IF Fault = "Fork" /\ r.fork THEN s.used ELSE Debit(s, r.grant)
+        paid == IF Fault = "Fork" /\ r.fork THEN s.used ELSE s.used + 1
     IN [s EXCEPT !.entries = Append(@, entry), !.used = paid,
                  !.receipts[o] = <<"birth", Len(s.entries) + 1>>]
 
@@ -71,23 +61,24 @@ Ensure(s, o, clear) ==
     LET r == Requests[o]
         here == Standing(s, r.key)
     IN IF issued[o] # s.gen /\ Fault # "Generation" THEN s
-       ELSE IF s.receipts[o] # None \/ Off(s, r.grant) THEN s
+       ELSE IF ~Allowed(s, o) THEN s
+       ELSE IF s.receipts[o] # None THEN s
        ELSE IF here # {} THEN
             LET i == CHOOSE i \in here : TRUE
             IN IF s.entries[i].seed = r.seed /\ s.entries[i].room = r.room
                THEN Record(s, o, <<"birth", i>>) ELSE Record(s, o, <<"conflict", 0>>)
-       ELSE IF IF Fault = "Check" THEN clear ELSE Room(s, r.grant)
+       ELSE IF IF Fault = "Check" THEN clear ELSE Room(s)
             THEN Create(s, o) ELSE Record(s, o, <<"exhausted", 0>>)
 
 Settle(s, i) ==
     IF s.entries[i].phase # "pending" THEN s
     ELSE [s EXCEPT !.entries[i].phase = "live",
-                   !.used = IF Fault = "Fork" THEN Debit(s, s.entries[i].grant) ELSE @]
+                   !.used = IF Fault = "Fork" THEN s.used + 1 ELSE @]
 
 Retire(s, i) ==
     IF s.entries[i].phase = "retired" /\ Fault # "Refund" THEN s
     ELSE [s EXCEPT !.entries[i].phase = "retired",
-                   !.used = Credit(s, s.entries[i].grant),
+                   !.used = IF @ > 0 THEN @ - 1 ELSE 0,
                    !.receipts = IF Fault = "Forget"
                                 THEN [o \in Ops |-> IF s.receipts[o] = <<"birth", i>>
                                                     THEN None ELSE s.receipts[o]]
@@ -95,28 +86,27 @@ Retire(s, i) ==
 
 Erase(s, i) == [s EXCEPT !.entries[i].erased = TRUE]
 
-Withdraw(s, g) ==
-    [s EXCEPT !.off = @ \cup {g},
-              !.used = IF Fault = "Issuer" THEN [@ EXCEPT ![g] = 0] ELSE @]
+Replace(s) ==
+    [s EXCEPT !.approval = Replacement,
+              !.used = IF Fault = "Charges" THEN 0 ELSE @]
 
 Apply(s, t) ==
     CASE t.do = "ensure" -> Ensure(s, t.on, t.clear)
       [] t.do = "settle" -> Settle(s, t.on)
       [] t.do = "retire" -> Retire(s, t.on)
       [] t.do = "erase" -> Erase(s, t.on)
-      [] t.do = "withdraw" -> Withdraw(s, t.on)
+      [] t.do = "replace" -> Replace(s)
 
 \* What the Store answers an operation now.
 Answer(s, o) ==
-    LET seen == s.receipts[o]
-    IN IF issued[o] # s.gen THEN <<"gone", 0>>
-       ELSE IF seen = None THEN
-            IF Off(s, Requests[o].grant) THEN <<"denied", 0>> ELSE None
-       ELSE IF seen[1] # "birth" THEN seen
-       ELSE LET e == s.entries[seen[2]] IN
-            CASE e.phase = "retired" -> <<"gone", 0>>
-              [] e.phase = "pending" -> <<"pending", seen[2]>>
-              [] OTHER -> <<"created", seen[2]>>
+    IF issued[o] # s.gen THEN <<"gone", 0>>
+    ELSE IF ~Allowed(s, o) /\ (Fault # "Receipt" \/ s.receipts[o] = None) THEN <<"denied", 0>>
+    ELSE LET seen == s.receipts[o] IN
+         IF seen[1] # "birth" THEN seen
+         ELSE LET e == s.entries[seen[2]] IN
+              CASE e.phase = "retired" -> <<"gone", 0>>
+                [] e.phase = "pending" -> <<"pending", seen[2]>>
+                [] OTHER -> <<"created", seen[2]>>
 
 Init ==
     /\ store = Fresh(1) /\ register = 1 /\ epoch = 1 /\ staged = {}
@@ -129,10 +119,10 @@ Init ==
 \* be in progress at once.
 Stage(o) ==
     /\ Cardinality(staged) < 2 /\ \A t \in staged : t.on # o
-    /\ issued[o] # 0 /\ store.receipts[o] = None
+    /\ issued[o] # 0 /\ Allowed(store, o) /\ store.receipts[o] = None
     /\ issued[o] = store.gen \/ Fault = "Generation"
     /\ staged' = staged \cup {[do |-> "ensure", on |-> o,
-                               clear |-> Fault # "Check" \/ Room(store, Requests[o].grant)]}
+                               clear |-> Fault # "Check" \/ Room(store)]}
     /\ UNCHANGED <<store, register, epoch, issued, known, local, made, gone, old>>
 
 Installed(next) ==
@@ -162,9 +152,9 @@ Due(t) ==
             /\ t.on \in DOMAIN store.entries /\ ~store.entries[t.on].erased
             /\ link /\ (disk[t.on] = "erased" \/ Fault = "Evidence")
             /\ store.entries[t.on].phase = "retired"
-      [] t.do = "withdraw" -> t.on \notin store.off
+      [] t.do = "replace" -> store.approval = Initial /\ Replacement.owner = Initial.owner
 
-Work == [do : {"settle", "retire", "erase"}, on : Slots] \cup [do : {"withdraw"}, on : {1}]
+Work == [do : {"settle", "retire", "erase"}, on : Slots] \cup [do : {"replace"}, on : {1}]
 
 Do(t) ==
     /\ Due(t)
@@ -273,9 +263,16 @@ Next ==
 
 Spec == Init /\ [][Next]_vars
 
-\* Each counter is the number of unretired births, forks in progress included.
-Conserved == \A a \in Accounts : store.used[a] = Charged(store, a)
-Bounded == \A a \in Accounts : Charged(store, a) <= Limit[a]
+\* The tenant has only this namespace in these worlds. Lower limits do
+\* not evict births. Only a new charge has to fit both current limits.
+Conserved == store.used = Charged(store)
+Larger(a, b) == IF a >= b THEN a ELSE b
+Bounded == /\ Charged(store) <= Larger(Initial.limit, Replacement.limit)
+           /\ Charged(store) <= Larger(Initial.tenantLimit, Replacement.tenantLimit)
+NewChargesFit == [][store'.gen = store.gen /\ store'.used > store.used =>
+    store'.used <= store.approval.limit /\ store'.used <= store.approval.tenantLimit]_vars
+CurrentRights == \A o \in Ops : issued[o] = store.gen /\ ~Allowed(store, o)
+    => Answer(store, o) = <<"denied", 0>>
 OneBirthPerKey == \A i, j \in DOMAIN store.entries :
     /\ store.entries[i].phase # "retired" /\ store.entries[j].phase # "retired"
     /\ store.entries[i].key = store.entries[j].key
@@ -308,8 +305,8 @@ NeverRaced == ~(\E o, p \in Ops : /\ store.receipts[o][1] = "birth"
                                   /\ Requests[o].fork
                                   /\ store.entries[store.receipts[o][2]].phase = "pending")
 NeverWaited == ~(\E i \in Slots : host[i] = "stopped" /\ ~link /\ i \notin confirmed)
-NeverOrphaned == ~(\E i \in DOMAIN store.entries :
-    store.entries[i].phase = "live" /\ Off(store, store.entries[i].grant))
+NeverChargedAfterDrop == ~(\E i \in DOMAIN store.entries :
+    store.entries[i].phase = "live" /\ ~Allowed(store, store.entries[i].op) /\ store.used > 0)
 
 \* Removal ends in a confirmed retirement and an ensure ends in an answer, given
 \* that the partition heals and the controller keeps working.
@@ -324,10 +321,8 @@ Removed == \A i \in Slots : host[i] = "stopped" ~> (i \in confirmed \/ host[i] #
 Answered == \A o \in Ops : issued[o] # 0 ~> known[o] # None
 
 \* Equivalent and conflicting ensures of one key, and a fork that takes the last slot.
-R(g, k, s, f) == [grant |-> g, key |-> k, seed |-> s, room |-> 1, fork |-> f]
-SmallChain == <<{1, 3}, {2, 3}>>
-SmallLimit == <<1, 1, 1>>
-RaceRequests == <<R(1, 1, 1, FALSE), R(2, 1, 1, FALSE), R(1, 1, 2, FALSE)>>
-ForkRequests == <<R(1, 1, 1, FALSE), R(2, 2, 1, TRUE), R(2, 1, 2, FALSE)>>
-LiveRequests == <<R(1, 1, 1, FALSE), R(2, 1, 2, FALSE)>>
+R(name, k, s, f) == [holder |-> name, key |-> k, seed |-> s, room |-> 1, fork |-> f]
+RaceRequests == <<R(Web, 1, 1, FALSE), R(Jobs, 1, 1, FALSE), R(Web, 1, 2, FALSE)>>
+ForkRequests == <<R(Web, 1, 1, FALSE), R(Jobs, 2, 1, TRUE), R(Jobs, 1, 2, FALSE)>>
+LiveRequests == <<R(Web, 1, 1, FALSE), R(Jobs, 1, 2, FALSE)>>
 =============================================================================

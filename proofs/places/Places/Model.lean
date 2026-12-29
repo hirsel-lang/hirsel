@@ -1,8 +1,8 @@
 /-!
 The authoritative control record of one Place namespace and its transactions.
 
-A birth is an index into `entries`, which only grows, and an account is an index into `grants`,
-which only grows. Account 0 is the tenant. `Store.apply` is one transaction.
+Births index an append-only list. A single installation owns the namespace.
+Each unretired birth uses one slot of both the namespace and tenant limits.
 -/
 
 namespace Places
@@ -18,29 +18,35 @@ structure Entry where
   seed : Nat
   room : Nat
   op : Nat
-  /-- The accounts this birth is charged to: its grant, that grant's issuers, the tenant. -/
-  chain : List Nat
   phase : Phase
   erased : Bool
 deriving DecidableEq, Repr
 
-structure Grant where
-  /-- The grant itself and every issuer above it. -/
-  chain : List Nat
+structure Approval where
+  owner : String
+  holders : List (String × Nat)
   limit : Nat
-  rights : List Nat
-  active : Bool
+  tenantLimit : Nat
 deriving DecidableEq, Repr
 
-structure Request where
+def Approval.allows (a : Approval) (name : String) (bit : Nat) : Bool :=
+  a.holders.any fun h => h.1 == name && h.2.testBit bit
+
+def ensureBit : Nat := 0
+def callBit : Nat := 2
+
+structure Intent where
   gen : Nat
   op : Nat
-  grant : Nat
   key : Nat
   seed : Nat
   room : Nat
   /-- A fork reserves its birth and quota before the copy is ready. -/
   fork : Bool
+deriving DecidableEq, Repr
+
+structure Request extends Intent where
+  holder : String
 deriving DecidableEq, Repr
 
 inductive Outcome
@@ -50,7 +56,7 @@ inductive Outcome
 deriving DecidableEq, Repr
 
 structure Receipt where
-  request : Request
+  request : Intent
   outcome : Outcome
 deriving DecidableEq, Repr
 
@@ -68,8 +74,8 @@ deriving DecidableEq, Repr
 structure Store where
   gen : Nat
   entries : List Entry
-  grants : List Grant
-  used : Nat → Nat
+  approval : Approval
+  used : Nat
   bound : Nat → Option Nat
   receipts : Nat → Option Receipt
 
@@ -78,12 +84,8 @@ inductive Event
   | settle (birth : Nat)
   | retire (birth : Nat)
   | erase (birth : Nat)
-  | delegate (parent limit : Nat) (rights : List Nat)
-  | revoke (grant : Nat)
+  | replace (approval : Approval)
 deriving DecidableEq, Repr
-
-/-- The right to create, which an attenuated grant may lack. -/
-def createRight : Nat := 0
 
 def put (f : Nat → α) (k : Nat) (v : α) : Nat → α := fun x => if x = k then v else f x
 
@@ -101,31 +103,29 @@ def current (s : Store) (b : Nat) : Reply :=
   | none => .gone
 
 def replay (s : Store) (r : Request) (seen : Receipt) : Reply :=
-  if seen.request = r then
+  if seen.request = r.toIntent then
     match seen.outcome with
     | .created b => s.current b
     | .conflict => .conflict
     | .exhausted => .exhausted
   else .misused
 
-def room (s : Store) (a : Nat) : Bool :=
-  match s.grants[a]? with
-  | some g => s.used a < g.limit
-  | none => false
+def room (s : Store) : Bool :=
+  s.used < s.approval.limit ∧ s.used < s.approval.tenantLimit
 
 def record (s : Store) (r : Request) (o : Outcome) : Store :=
-  { s with receipts := put s.receipts r.op (some ⟨r, o⟩) }
+  { s with receipts := put s.receipts r.op (some ⟨r.toIntent, o⟩) }
 
-def create (s : Store) (r : Request) (chain : List Nat) : Store :=
+def create (s : Store) (r : Request) : Store :=
   { s with
     entries := s.entries ++
-      [⟨r.key, r.seed, r.room, r.op, chain, if r.fork then .pending else .live, false⟩]
-    used := fun a => if a ∈ chain then s.used a + 1 else s.used a
+      [⟨r.key, r.seed, r.room, r.op, if r.fork then .pending else .live, false⟩]
+    used := s.used + 1
     bound := put s.bound r.key (some s.entries.length)
-    receipts := put s.receipts r.op (some ⟨r, .created s.entries.length⟩) }
+    receipts := put s.receipts r.op (some ⟨r.toIntent, .created s.entries.length⟩) }
 
 /-- An authorized request with no receipt: join the key's birth, refuse, or create. -/
-def admit (s : Store) (r : Request) (chain : List Nat) : Store × Reply :=
+def admit (s : Store) (r : Request) : Store × Reply :=
   match s.bound r.key with
   | some b =>
     match s.entries[b]? with
@@ -134,20 +134,17 @@ def admit (s : Store) (r : Request) (chain : List Nat) : Store × Reply :=
       else (s.record r .conflict, .conflict)
     | none => (s, .denied)
   | none =>
-    if chain.all s.room then
-      (s.create r chain, if r.fork then .pending s.entries.length else .created s.entries.length)
+    if s.room then
+      (s.create r, if r.fork then .pending s.entries.length else .created s.entries.length)
     else (s.record r .exhausted, .exhausted)
 
 def ensure (s : Store) (r : Request) : Store × Reply :=
   if r.gen ≠ s.gen then (s, .gone)
+  else if !s.approval.allows r.holder ensureBit then (s, .denied)
   else
     match s.receipts r.op with
     | some seen => (s, s.replay r seen)
-    | none =>
-      match s.grants[r.grant]? with
-      | some g =>
-        if g.active ∧ createRight ∈ g.rights then s.admit r g.chain else (s, .denied)
-      | none => (s, .denied)
+    | none => s.admit r
 
 def settle (s : Store) (b : Nat) : Store × Reply :=
   match s.entries[b]? with
@@ -157,7 +154,7 @@ def settle (s : Store) (b : Nat) : Store × Reply :=
     else (s, e.phase.reply b)
   | none => (s, .gone)
 
-/-- The authoritative retirement: unbind the key and refund the lineage, once. -/
+/-- The authoritative retirement: unbind the key and refund its charge, once. -/
 def retire (s : Store) (b : Nat) : Store × Reply :=
   match s.entries[b]? with
   | some e =>
@@ -165,7 +162,7 @@ def retire (s : Store) (b : Nat) : Store × Reply :=
     else
       ({ s with
           entries := s.entries.set b { e with phase := .retired }
-          used := fun a => if a ∈ e.chain then s.used a - 1 else s.used a
+          used := s.used - 1
           bound := put s.bound e.key none }, .done)
   | none => (s, .gone)
 
@@ -178,39 +175,26 @@ def erase (s : Store) (b : Nat) : Store × Reply :=
     else (s, .denied)
   | none => (s, .gone)
 
-def delegate (s : Store) (parent limit : Nat) (rights : List Nat) : Store × Reply :=
-  match s.grants[parent]? with
-  | some g =>
-    if g.active ∧ limit ≤ g.limit ∧ rights ⊆ g.rights then
-      ({ s with grants := s.grants ++ [⟨s.grants.length :: g.chain, limit, rights, true⟩] },
-        .created s.grants.length)
-    else (s, .denied)
-  | none => (s, .denied)
-
-def withdraw (g : Nat) (h : Grant) : Grant :=
-  if g ∈ h.chain then { h with active := false } else h
-
-def revoke (s : Store) (g : Nat) : Store × Reply :=
-  ({ s with grants := s.grants.map (withdraw g) }, .done)
+def replace (s : Store) (a : Approval) : Store × Reply :=
+  if a.owner = s.approval.owner then ({ s with approval := a }, .done) else (s, .denied)
 
 def apply (s : Store) : Event → Store × Reply
   | .ensure r => s.ensure r
   | .settle b => s.settle b
   | .retire b => s.retire b
   | .erase b => s.erase b
-  | .delegate p l r => s.delegate p l r
-  | .revoke g => s.revoke g
+  | .replace a => s.replace a
 
 def run (s : Store) : List Event → Store
   | [] => s
   | e :: es => (s.apply e).1.run es
 
 /-- A namespace generation before its first request. -/
-def fresh (gen limit : Nat) (rights : List Nat) : Store :=
+def fresh (gen : Nat) (approval : Approval) : Store :=
   { gen
     entries := []
-    grants := [⟨[0], limit, rights, true⟩]
-    used := fun _ => 0
+    approval
+    used := 0
     bound := fun _ => none
     receipts := fun _ => none }
 

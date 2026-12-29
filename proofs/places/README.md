@@ -1,16 +1,23 @@
 # Places safety checks
 
-A Place namespace is a control record (births, grants, quota and answered
-operations) kept in one Store, a controller that commits to it, and
-launchers that act on its grants without asking it. Four checks cover it.
-Each says what it covers and what it leaves out below.
+The installed App owns one approval for its Place namespace. The approval
+names member groups and configurations of created Places. Each name has its
+own rights. Starting a Place gives it no rights. The controller checks the
+current approval before looking up a receipt or a key. An authorized member
+can retry an operation another member started.
 
 | Check | Covers |
 |---|---|
-| `Places/*.lean` | Every history of the control record and of the bindings a guest holds. |
-| `Places.tla` | Concurrent ensures and forks at quota, removal, controller loss, a partitioned host and a restored Store, in bounded worlds. |
-| `PlacesGrants.tla` | Withdrawing a grant while launchers serve it and its siblings, with partitions, expiry and takeover, in bounded worlds. |
-| `replay/` | An executable control record over the real `store@1`, with a power cut before every write. Its recorded runs are `traces/`, which the Lean definitions and both models replay. |
+| `Places/*.lean` | All histories of the control record, current rights, birth identity, quota and guest bindings. |
+| `Places.tla` | Concurrent ensures and forks at quota, replacement, removal, controller loss, a partitioned host and a restored Store in bounded worlds. |
+| `PlacesGrants.tla` | Withdrawal while launchers have calls and renewals in flight, with partitions, expiry and takeover. |
+| `replay/` | A control record over the real `store@1` with simulated power cuts. Lean and TLC also check its recorded runs. |
+
+The Fleet law [`a_new_approval_changes_holders_and_limits_only`](../../core/programs/fleet/affinity_unit_laws.hirsel)
+uses the production controller. A created Place tries its starter's receipt
+before and after its configuration is named. The member removed from the
+approval tries both the receipt and the key. The law also checks the birth,
+charges, generation and new limit.
 
 ## The host interface
 
@@ -21,15 +28,21 @@ The names follow the `places` operations of
 |---|---|---|---|
 | `generation` | `Store.gen`, `Binding.gen` | `store.gen` | `generation` |
 | `birth`, 41 bytes | an index into `Store.entries` | a slot | the text, never used twice |
-| `grant` | an index into `Store.grants` | an element of `Grants` | text |
+| holder | `Request.holder`, `Binding.holder` | a name in `Holders` | a group or configuration name |
 | `fence` | `Binding.fence`, `Control.fence` | `Fence`, `seen` | `fence` |
 | 1 ensure, 8 fork | `Store.ensure` | `Stage`, `Commit`, `Reply` | `take`, `commit`, `answer` |
 | 7 resolve_cut | `Event.settle` | `settle` | `commit` |
 | 2 remove | `Event.retire`, `Event.erase` | `Stop`, `retire`, `Finish`, `Wipe`, `erase` | `stop`, `commit`, `answer`, `wipe`, `erase` |
 | 22 confirm | `Cell.confirm` | `Confirm` in `TracePlacesGrants` | `confirm` |
 | 23 call | `Cell.run` | `Call`, `Answer` | `start`, `finish` |
-| 24 delegate | `Event.delegate` | `Delegate` | `delegate` |
-| 25 withdraw | `Event.revoke`, `Control.step` | `Withdraw`, `Order`, `Acknowledge`, `Conclude` | `commit`, `order`, `acknowledge`, `conclude` |
+| replace approval | `Store.replace` | `Replace` | `replace` |
+| 25 withdraw | `Control.step` | `Replace`, `Order`, `Acknowledge`, `Conclude` | `replace`, `order`, `acknowledge`, `conclude` |
+
+A replacement changes the holders and limits in one transaction. It keeps
+the generation, births, keys, receipts and charges. A lower limit may leave
+usage above the limit. Each new birth must fit both current limits.
+The registry models ordinary replacement. The launcher model couples a
+replacement to a withdrawal that fences outstanding leases.
 
 The fence is one number for the namespace. Every withdrawal and every new
 controller tenure raises it, and it never falls within a generation. The
@@ -49,11 +62,11 @@ alone. `Places/AxiomAudit.lean` fails the build if a theorem here depends on any
 - **Identity.** `one_birth_per_key`, `retired_for_ever`,
   `late_retry_is_gone`, `reuse_is_a_fresh_birth`,
   `restored_store_refuses_old_requests`.
-- **Attenuation.** `delegation_restricts`, `under_refl`, `under_trans`,
-  `delegation_chain_monotone`, `delegation_closure_monotone`,
-  `absent_right_never_regained`, `revoked_grant_cannot_delegate`,
-  `descendants_share_one_budget`, `revocation_reaches_descendants`,
-  `revocation_spares_a_sibling`, `authority_is_never_made`, `bytes_confer_nothing`.
+- **Approval.** `installation_owns_namespace`, `other_app_refused`,
+  `current_approval`, `only_named_rights`, `denied_before_lookup`,
+  `dropped_holder_is_denied`, `replacement_replays_for_new_holder`,
+  `replacement_keeps_charges`. The typed reference proofs also include
+  `authority_is_never_made` and `bytes_confer_nothing`.
 - **Relay header policy.** `Places/RelayPolicy.lean` proves request-vs-response
   header-redaction predicate separation (`relayRequest_strips_sensitive`,
   `relayRequest_preserves_safe`, `relayResponse_strips_origin_state`,
@@ -65,10 +78,11 @@ alone. `Places/AxiomAudit.lean` fails the build if a theorem here depends on any
   `reference_reaches_only_its_birth`, `retired_reference_never_rebinds`.
 - **Bindings.** `binding_never_moves`, `another_birth_closes`,
   `authority_expires`, `fence_never_falls`, `withdrawn_binding_is_refused`,
-  `stale_fence_is_refused`, `credits_bound_every_reference`.
+  `retained_binding_is_confirmed_again`, `stale_fence_is_refused`,
+  `credits_bound_every_reference`.
 - **Quota.** `quota_is_conserved`, `ensure_debits_its_birth`,
   `racing_ensures_make_one_birth`, `retirement_refunds_once`,
-  `only_retirement_refunds`, `birth_outlives_its_issuer`.
+  `only_retirement_refunds`, `charges_fit_current_limits`.
 
 `mounted_copy_would_resurrect` shows why a restore needs a new generation.
 `Places/Replay.lean` runs the recorded traces through the same definitions
@@ -132,15 +146,22 @@ proofs_check places --module PlacesGrants
 
 | World | Bounds | Generated | Distinct | Depth |
 |---|---|---|---|---|
-| `Places` | three ensures racing for one slot, one takeover | 1,249,550 | 225,862 | 30 |
-| `PlacesFork` | a fork reserving the last slot | 825,433 | 162,873 | 30 |
-| `PlacesRestore` | two ensures issued after a restore, a takeover, a partition | 604,843 | 116,988 | 30 |
-| `PlacesProgress` | liveness, a takeover and a healing partition | 58,405 | 12,960 | 23 |
-| `PlacesGrants` | two launchers, a delegated grant and a sibling, one partition | 1,841,665 | 178,660 | 22 |
-| `PlacesGrantsTakeover` | one launcher, longer validity, a takeover | 149,960 | 25,620 | 18 |
-| `PlacesGrantsProgress` | liveness, a takeover and a partition | 47,969 | 8,403 | 17 |
+| `Places` | three ensures racing for one slot, one takeover | 1,733,934 | 316,478 | 30 |
+| `PlacesFork` | a fork reserving the last slot | 959,756 | 190,737 | 30 |
+| `PlacesRestore` | two ensures issued after a restore, a takeover, a partition | 868,495 | 167,256 | 31 |
+| `PlacesProgress` | liveness, a takeover and a healing partition | 67,771 | 15,168 | 23 |
+| `PlacesGrants` | two launchers, one replacement, one partition | 215,281 | 23,168 | 20 |
+| `PlacesGrantsTakeover` | one launcher, longer validity, a takeover | 25,680 | 4,698 | 15 |
+| `PlacesGrantsProgress` | liveness, a takeover and a partition | 8,741 | 1,656 | 14 |
 | `PlacesRecipe` | two concurrent admissions sharing one object | 7,276 | 2,228 | 29 |
 | `PlacesRecipeProgress` | the same world with fair workers, recovery and input | 7,276 | 2,228 | 29 |
+
+`PlacesApproval.tla` supplies both models with two approvals for one installation.
+The replacement drops `group/web`, keeps `group/jobs` and lets
+`configuration/rooms` call. Only the two groups can call initially.
+A renewal must use the current names. An older lease may still serve until
+the launcher reaches the withdrawal fence and drains, or the lease expires.
+A successor assumes every launcher has a full lease left.
 
 Every world closes with no violation. `Removed` and `Answered` hold in
 `PlacesProgress`, and `Withdrawn` in
@@ -194,7 +215,8 @@ configuration is the name below followed by `Negative.cfg`.
 |---|---|---|
 | `PlacesCheck` | Quota is decided when a request is staged, not when it commits. | `Bounded` |
 | `PlacesFork` | A fork charges when it settles, not when it is reserved. | `Conserved` |
-| `PlacesIssuer` | Withdrawing an issuer clears its counter under standing births. | `Conserved` |
+| `PlacesCharges` | Removing a holder clears the charge for a standing birth. | `Conserved` |
+| `PlacesReceipt` | A dropped holder can read a previously recorded answer. | `CurrentRights` |
 | `PlacesRefund` | Retiring a retired birth refunds again. | `Conserved` |
 | `PlacesFence` | A deposed controller still commits. | `OneBirthPerOperation` |
 | `PlacesForget` | Retirement deletes the operation's answer. | `OneBirthPerOperation` |
@@ -205,15 +227,16 @@ configuration is the name below followed by `Negative.cfg`.
 | `PlacesServing` | A birth retires while its host still serves it. | `RetiredIsQuiet` |
 | `PlacesEager` | A host erases bytes before the retirement is confirmed. | `ErasedIsRetired` |
 | `PlacesEvidence` | Erasure is recorded while the bytes remain. | `ErasedIsProved` |
-| `PlacesGrantsDescendants` | A withdrawal leaves the grants delegated under it. | `WithdrawnIsQuiet` |
+| `PlacesGrantsDropped` | A launcher acknowledges the order while still serving the dropped holder. | `WithdrawnIsQuiet` |
 | `PlacesGrantsDrain` | A launcher acknowledges with a call still running. | `WithdrawnIsQuiet` |
 | `PlacesGrantsPartition` | An unreachable launcher counts as cleared. | `WithdrawnIsQuiet` |
 | `PlacesGrantsDeadline` | A call outlives its lease. | `WithdrawnIsQuiet` |
 | `PlacesGrantsTakeover` | A new controller assumes no renewal is outstanding. | `WithdrawnIsQuiet` |
 | `PlacesGrantsDeposed` | A deposed controller still renews. | `WithdrawnIsQuiet` |
 | `PlacesGrantsForget` | A launcher takes a renewal older than its fence. | `WithdrawnIsQuiet` |
-| `PlacesGrantsOrphan` | A withdrawn grant can still delegate. | `WithdrawnIsQuiet` |
-| `PlacesGrantsSiblings` | A withdrawal closes every grant. | `OthersKeep` |
+| `PlacesGrantsReplaced` | A renewal uses the previous approval. | `CurrentRights` |
+| `PlacesGrantsStarter` | A created Place gets its starter's call right. | `OwnRights` |
+| `PlacesGrantsOthers` | A renewal omits callers the new approval allows. | `OthersKeep` |
 | `PlacesRecipeLackFirst` | The host computes the missing set before reserving existing objects. | `Covered` |
 | `PlacesRecipeIgnorePins` | Collection ignores live reservations. | `Reserved` |
 | `PlacesRecipeEarlyPublish` | The pending record is visible before the last object sync. | `Complete` |
@@ -221,9 +244,9 @@ configuration is the name below followed by `Negative.cfg`.
 ## Replay
 
 The control record in `replay/control.hirsel` runs each act as one Store
-transaction. The laws are:
+transaction. The replay checks three kinds of history.
 
-- **Crashes.** Sixteen acts, each with an answer, births and charges worked out by
+- **Crashes.** Twenty-one acts, each with an answer, births and charges worked out by
   hand. Power is cut before every write of each act, and once more between its
   commit and its answer, keeping or dropping every change no barrier covered.
   Recovery shows the act whole or not at all, and its repeat takes effect once.
@@ -231,9 +254,9 @@ transaction. The laws are:
   replies, cut the power inside grouped commits, partition or lose the host, and
   replace the Store with a stale copy, synced before it is opened. Every row recounts the laws from
   the entries and the history.
-- **Grants.** Seeds run two launchers through renewals, calls,
-  delegation, withdrawal, partitions and takeover, and check that a
-  concluded withdrawal is quiet while its siblings keep their authority.
+- **Launchers.** Seeds run two launchers through renewals, calls, replacement,
+  withdrawal, partitions and takeover. A concluded withdrawal must be quiet.
+  A subsequent renewal must serve both the retained and newly named callers.
 
 ```sh
 HIRSEL_MAX_JOBS=2 hirsel test proofs/places/replay --all -j 2 --test-timeout 300 --grant Tasks --grant Fs
@@ -262,23 +285,23 @@ The first row is the scenario. For `TracePlaces`:
 | Field | Value |
 |---|---|
 | `fence` | the controller's fence before the first event |
-| `requests` | each operation's `operation`, `grant`, `key`, `seed`, `room`, `fork`, and `later` if it is issued only after a restore |
-| `accounts` | each grant's `grant`, `chain` (positions from 1 of the accounts it charges) and `limit`, then the tenant with an empty `grant` |
+| `requests` | each operation's `operation`, `holder`, `key`, `seed`, `room`, `fork`, and `later` if it is issued only after a restore |
+| `initial`, `replacement` | owner, named holders with rights, namespace limit and tenant limit |
 
-For `TracePlacesGrants` it is `hosts`, `validity`, `generation`, `birth` and
-`grants`, each with its `grant`, its `chain` and `absent` if it is delegated
-later.
+`TracePlacesGrants` takes the same pair of approvals together with `hosts`,
+`validity`, `generation`, `birth` and the ordered `names` for indexing held
+bindings. The model uses bit 0 for ensure and bit 2 for the launcher's
+abstract call permission. These masks are local to the proofs.
 
-In these two traces each subsequent row is `{"index", "event", "state"}`, counted from 0, and `state` is
-the whole state after the event.
-`receipts` lists only the operations that settled. `event.opcode` is the operation's number above,
-and 0 for a step no guest or manager asked for: `host` (`seat`, `lost`, `cut`,
-`heal`, `renew`, `receive`) and `control` (`takeover`, `restore`, `tick`). A grant
-event carries the full `binding`: `generation`, `birth`, `grant` and `fence`.
+Each subsequent row is `{"index", "event", "state"}`, counted from 0.
+The state includes the full current approval. Registry rows report usage and
+settled receipts. Launcher rows include the fence, withdrawal mark,
+conclusion and each launcher's lease, pending renewal, holders and busy calls.
+A binding carries generation, birth, holder and fence.
 
-`registry-late` and `grants-late` are the same runs with one false answer: a retired birth
-told as created, and a refused call told as admitted. Lean must refuse the first
-and TLC both, at that row.
+In `registry-late` the dropped holder gets a real birth from an old receipt at
+index 23. In `grants-late` the launcher admits the dropped caller at index 17
+after conclusion. Lean and TLC must refuse each altered run at that row.
 
 ### Recipe traces
 
@@ -327,8 +350,13 @@ checks reservation and cleanup ordering. The worker tests check byte limits.
 
 ## Limits
 
-- The harness is a reference, not the product. No production registry or
-  launcher exists yet to replay, and nothing here proves that one refines these models.
+- The model covers root approval rights for valid holder names. Fleet resolves
+  caller identity and validates approvals. Separate explicit grants, reserved
+  scopes and interaction with other namespaces of the tenant are outside this
+  model. The Fleet law checks concrete examples. There is no refinement proof
+  from the controller or launchers to these definitions.
+- The registry models a key conflict and exhaustion as recorded outcomes.
+  Fleet records successful ensures and can retry a refusal when conditions change.
 - The control record is on a simulated disk through the real Store. The
   launchers, their leases and the messages are values in memory. Writes torn
   by a power cut are covered by the Store's own laws, not here.

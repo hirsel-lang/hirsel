@@ -4,21 +4,10 @@ import Places.Model
 
 namespace Places
 
-def Entry.charges (a : Nat) (e : Entry) : Bool := e.phase ≠ .retired ∧ a ∈ e.chain
-
-/-- `g`, at account `i`, holds no more than any issuer above it. -/
-structure Lineage (grants : List Grant) (i : Nat) (g : Grant) : Prop where
-  nodup : g.chain.Nodup
-  self : i ∈ g.chain
-  below : ∀ a ∈ g.chain, a ≤ i
-  above : ∀ a ∈ g.chain, ∀ h, grants[a]? = some h →
-    g.rights ⊆ h.rights ∧ g.limit ≤ h.limit ∧ (g.active → h.active) ∧ h.chain ⊆ g.chain
+def Entry.charged (e : Entry) : Bool := e.phase ≠ .retired
 
 structure Sound (s : Store) : Prop where
-  lineage : ∀ (i : Nat) (g : Grant), s.grants[i]? = some g → Lineage s.grants i g
-  charged : ∀ (i : Nat) (e : Entry), s.entries[i]? = some e → e.chain.Nodup ∧ ∀ a ∈ e.chain, a < s.grants.length
-  conserved : ∀ a, s.used a = s.entries.countP (Entry.charges a)
-  within : ∀ (a : Nat) (g : Grant), s.grants[a]? = some g → s.used a ≤ g.limit
+  conserved : s.used = s.entries.countP Entry.charged
   binding : ∀ k i, s.bound k = some i ↔
     ∃ e, s.entries[i]? = some e ∧ e.phase ≠ .retired ∧ e.key = k
   receipted : ∀ (op : Nat) (r : Receipt), s.receipts op = some r → r.request.gen = s.gen ∧ r.request.op = op ∧
@@ -30,25 +19,16 @@ theorem lt_of_get {l : List α} {i : Nat} {a : α} (h : l[i]? = some a) : i < l.
   · exact hi
   · simp [List.getElem?_eq_none hi] at h
 
-theorem fresh_inv (gen limit : Nat) (rights : List Nat) : Sound (.fresh gen limit rights) := by
+theorem fresh_inv (gen : Nat) (a : Approval) : Sound (.fresh gen a) := by
   constructor
-  · intro i g h
-    have hi := lt_of_get h
-    simp [Store.fresh] at hi
-    subst hi
-    simp [Store.fresh] at h
-    subst h
-    constructor <;> simp [Store.fresh]
-  · intro i e h; simp [Store.fresh] at h
-  · intro a; simp [Store.fresh]
-  · intro a g _; simp [Store.fresh]
+  · simp [Store.fresh]
   · intro k i; simp [Store.fresh]
   · intro op r h; simp [Store.fresh] at h
 
 theorem record_inv {s : Store} (h : Sound s) (r : Request) (o : Outcome) (hg : r.gen = s.gen)
     (ho : ∀ b, o = .created b → ∃ e : Entry, s.entries[b]? = some e ∧
       e.key = r.key ∧ e.seed = r.seed ∧ e.room = r.room) : Sound (s.record r o) := by
-  refine ⟨h.lineage, h.charged, h.conserved, h.within, h.binding, ?_⟩
+  refine ⟨h.conserved, h.binding, ?_⟩
   intro op x hx
   simp only [Store.record, put] at hx
   split at hx
@@ -57,18 +37,15 @@ theorem record_inv {s : Store} (h : Sound s) (r : Request) (o : Outcome) (hg : r
     exact ⟨hg, heq.symm, ho⟩
   · exact h.receipted op x hx
 
-theorem create_inv {s : Store} (h : Sound s) (r : Request) (g : Grant) (hgen : r.gen = s.gen)
-    (hg : s.grants[r.grant]? = some g) (hfree : s.bound r.key = none)
-    (hroom : g.chain.all s.room = true) : Sound (s.create r g.chain) := by
-  have hl := h.lineage _ _ hg
-  have hsize := lt_of_get hg
-  have old : ∀ {i : Nat} {e : Entry}, s.entries[i]? = some e → (s.create r g.chain).entries[i]? = some e := by
+theorem create_inv {s : Store} (h : Sound s) (r : Request) (hgen : r.gen = s.gen)
+    (hfree : s.bound r.key = none) : Sound (s.create r) := by
+  have old : ∀ {i : Nat} {e : Entry}, s.entries[i]? = some e → (s.create r).entries[i]? = some e := by
     intro i e he
     simp only [Store.create]
     rw [List.getElem?_append_left (lt_of_get he)]
     exact he
-  have new : ∀ {i : Nat} {e : Entry}, (s.create r g.chain).entries[i]? = some e → s.entries[i]? = some e ∨
-      (i = s.entries.length ∧ e.key = r.key ∧ e.chain = g.chain ∧ e.phase ≠ .retired) := by
+  have new : ∀ {i : Nat} {e : Entry}, (s.create r).entries[i]? = some e → s.entries[i]? = some e ∨
+      (i = s.entries.length ∧ e.key = r.key ∧ e.phase ≠ .retired) := by
     intro i e he
     simp only [Store.create, List.getElem?_append] at he
     split at he
@@ -80,31 +57,12 @@ theorem create_inv {s : Store} (h : Sound s) (r : Request) (g : Grant) (hgen : r
       rw [hz] at he
       simp at he
       subst he
-      refine .inr ⟨by omega, rfl, rfl, ?_⟩
+      refine .inr ⟨by omega, rfl, ?_⟩
       dsimp only
       split <;> simp
-  refine ⟨h.lineage, ?_, ?_, ?_, ?_, ?_⟩
-  · intro i e he
-    rcases new he with he | ⟨_, _, hc, _⟩
-    · exact h.charged i e he
-    · rw [hc]
-      exact ⟨hl.nodup, fun a ha => Nat.lt_of_le_of_lt (hl.below a ha) hsize⟩
-  · intro a
-    have hp : (if r.fork then Phase.pending else Phase.live) ≠ .retired := by split <;> simp
-    have hnew : Entry.charges a ⟨r.key, r.seed, r.room, r.op, g.chain,
-        if r.fork then .pending else .live, false⟩ = decide (a ∈ g.chain) := by
-      simp [Entry.charges, hp]
-    simp only [Store.create, List.countP_append, List.countP_singleton]
-    rw [hnew, ← h.conserved a]
-    by_cases ha : a ∈ g.chain <;> simp [ha]
-  · intro a x hx
-    simp only [Store.create] at hx ⊢
-    split
-    · next ha =>
-      have := List.all_eq_true.mp hroom a ha
-      simp only [Store.room, hx, decide_eq_true_eq] at this
-      omega
-    · exact h.within a x hx
+  refine ⟨?_, ?_, ?_⟩
+  · have hp : (if r.fork then Phase.pending else .live) ≠ .retired := by split <;> simp
+    simp [Store.create, List.countP_append, Entry.charged, hp, h.conserved]
   · intro k i
     constructor
     · intro hb
@@ -112,7 +70,7 @@ theorem create_inv {s : Store} (h : Sound s) (r : Request) (g : Grant) (hgen : r
       split at hb
       · next hk =>
         cases hb
-        refine ⟨⟨r.key, r.seed, r.room, r.op, g.chain,
+        refine ⟨⟨r.key, r.seed, r.room, r.op,
           if r.fork then .pending else .live, false⟩, by simp [Store.create], ?_, hk.symm⟩
         dsimp only
         split <;> simp
@@ -120,7 +78,7 @@ theorem create_inv {s : Store} (h : Sound s) (r : Request) (g : Grant) (hgen : r
         exact ⟨e, old he, rest⟩
     · rintro ⟨e, he, hp, hk⟩
       simp only [Store.create, put]
-      rcases new he with he | ⟨hi, hkey, _, _⟩
+      rcases new he with he | ⟨hi, hkey, _⟩
       · have hb := (h.binding k i).mpr ⟨e, he, hp, hk⟩
         split
         · next heq => rw [heq, hfree] at hb; cases hb
@@ -134,7 +92,7 @@ theorem create_inv {s : Store} (h : Sound s) (r : Request) (g : Grant) (hgen : r
       refine ⟨hgen, heq.symm, ?_⟩
       intro b hb
       cases hb
-      exact ⟨⟨r.key, r.seed, r.room, r.op, g.chain,
+      exact ⟨⟨r.key, r.seed, r.room, r.op,
         if r.fork then .pending else .live, false⟩, by simp [Store.create], rfl, rfl, rfl⟩
     · obtain ⟨a, b, c⟩ := h.receipted op x hx
       refine ⟨a, b, fun n hn => ?_⟩
@@ -150,32 +108,29 @@ theorem ensure_inv {s : Store} (h : Sound s) (r : Request) : Sound (s.ensure r).
     split
     · exact h
     · split
-      · next g hg =>
-        split
-        · unfold Store.admit
-          split
-          · next b hb =>
-            split
-            · next e he =>
-              obtain ⟨e', he', _, hk⟩ := (h.binding _ _).mp hb
-              rw [he] at he'
-              cases he'
-              split
-              · next hsame =>
-                refine record_inv h r _ hgen ?_
-                intro n hn
-                cases hn
-                exact ⟨e, he, hk, hsame.1, hsame.2⟩
-              · exact record_inv h r _ hgen (by intro n hn; cases hn)
-            · exact h
-          · next hb =>
-            split
-            · next hroom => exact create_inv h r g hgen hg hb hroom
-            · exact record_inv h r _ hgen (by intro n hn; cases hn)
-        · exact h
       · exact h
+      · unfold Store.admit
+        split
+        · next b hb =>
+          split
+          · next e he =>
+            obtain ⟨e', he', _, hk⟩ := (h.binding _ _).mp hb
+            rw [he] at he'
+            cases he'
+            split
+            · next hsame =>
+              refine record_inv h r _ hgen ?_
+              intro n hn
+              cases hn
+              exact ⟨e, he, hk, hsame.1, hsame.2⟩
+            · exact record_inv h r _ hgen (by intro n hn; cases hn)
+          · exact h
+        · next hb =>
+          split
+          · exact create_inv h r hgen hb
+          · exact record_inv h r _ hgen (by intro n hn; cases hn)
 
-/-- Rewriting one birth's phase or erasure mark keeps what a receipt or lineage names. -/
+/-- Rewriting one birth's phase or erasure mark keeps what a receipt names. -/
 theorem set_kept {s : Store} {b : Nat} {e e' : Entry} (he : s.entries[b]? = some e)
     (i : Nat) (x : Entry) (hx : (s.entries.set b e')[i]? = some x) :
     (i = b ∧ x = e') ∨ (i ≠ b ∧ s.entries[i]? = some x) := by
@@ -238,17 +193,13 @@ theorem settle_inv {s : Store} (h : Sound s) (b : Nat) : Sound (s.settle b).1 :=
   · next e he =>
     split
     · next hp =>
-      refine ⟨h.lineage, ?_, ?_, h.within, ?_, set_receipted h he ⟨rfl, rfl, rfl⟩⟩
-      · intro i x hx
-        rcases set_kept he i x hx with ⟨_, rfl⟩ | ⟨_, hx⟩
-        · exact h.charged b e he
-        · exact h.charged i x hx
-      · intro a
-        have := count_set s.entries b e { e with phase := .live } (Entry.charges a) he
-        have hc := h.conserved a
-        simp only [Entry.charges, hp] at this ⊢
+      refine ⟨?_, ?_, set_receipted h he ⟨rfl, rfl, rfl⟩⟩
+      · have := count_set s.entries b e { e with phase := .live } (Entry.charged) he
+        have hc := h.conserved
+        simp only [Entry.charged, hp] at this ⊢
         rw [hc]
-        by_cases ha : a ∈ e.chain <;> simp [ha] at this ⊢ <;> omega
+        simp at this ⊢
+        omega
       · intro k i
         rw [h.binding k i]
         constructor
@@ -274,21 +225,13 @@ theorem retire_inv {s : Store} (h : Sound s) (b : Nat) : Sound (s.retire b).1 :=
     split
     · exact h
     · next hp =>
-      refine ⟨h.lineage, ?_, ?_, ?_, ?_, set_receipted h he ⟨rfl, rfl, rfl⟩⟩
-      · intro i x hx
-        rcases set_kept he i x hx with ⟨_, rfl⟩ | ⟨_, hx⟩
-        · exact h.charged b e he
-        · exact h.charged i x hx
-      · intro a
-        have := count_set s.entries b e { e with phase := .retired } (Entry.charges a) he
-        have hc := h.conserved a
-        simp only [Entry.charges] at this ⊢ hc
+      refine ⟨?_, ?_, set_receipted h he ⟨rfl, rfl, rfl⟩⟩
+      · have := count_set s.entries b e { e with phase := .retired } (Entry.charged) he
+        have hc := h.conserved
+        simp only [Entry.charged] at this ⊢ hc
         rw [hc]
-        by_cases ha : a ∈ e.chain <;> simp [ha, hp] at this ⊢ <;> omega
-      · intro a g hg
-        have := h.within a g hg
-        dsimp only
-        split <;> omega
+        simp [hp] at this ⊢
+        omega
       · intro k i
         simp only [put]
         constructor
@@ -322,15 +265,10 @@ theorem erase_inv {s : Store} (h : Sound s) (b : Nat) : Sound (s.erase b).1 := b
   · next e he =>
     split
     · next hp =>
-      refine ⟨h.lineage, ?_, ?_, h.within, ?_, set_receipted h he ⟨rfl, rfl, rfl⟩⟩
-      · intro i x hx
-        rcases set_kept he i x hx with ⟨_, rfl⟩ | ⟨_, hx⟩
-        · exact h.charged b e he
-        · exact h.charged i x hx
-      · intro a
-        have := count_set s.entries b e { e with erased := true } (Entry.charges a) he
-        have hc := h.conserved a
-        simp only [Entry.charges, hp] at this ⊢ hc
+      refine ⟨?_, ?_, set_receipted h he ⟨rfl, rfl, rfl⟩⟩
+      · have := count_set s.entries b e { e with erased := true } (Entry.charged) he
+        have hc := h.conserved
+        simp only [Entry.charged, hp] at this ⊢ hc
         rw [hc]
         simpa using this.symm
       · intro k i
@@ -351,116 +289,11 @@ theorem erase_inv {s : Store} (h : Sound s) (b : Nat) : Sound (s.erase b).1 := b
     · exact h
   · exact h
 
-theorem delegate_inv {s : Store} (h : Sound s) (p l : Nat) (rs : List Nat) :
-    Sound (s.delegate p l rs).1 := by
-  unfold Store.delegate
+theorem replace_inv {s : Store} (h : Sound s) (a : Approval) : Sound (s.replace a).1 := by
+  unfold Store.replace
   split
-  · next g hg =>
-    split
-    · next ok =>
-      obtain ⟨hact, hlim, hrights⟩ := ok
-      have hl := h.lineage p g hg
-      have hsize := lt_of_get hg
-      have split_get : ∀ {i : Nat} {x : Grant},
-          (s.grants ++ [⟨s.grants.length :: g.chain, l, rs, true⟩])[i]? = some x →
-          s.grants[i]? = some x ∨
-            (i = s.grants.length ∧ x = ⟨s.grants.length :: g.chain, l, rs, true⟩) := by
-        intro i x hx
-        rw [List.getElem?_append] at hx
-        split at hx
-        · exact .inl hx
-        · have := lt_of_get hx
-          simp at this
-          have hz : i - s.grants.length = 0 := by omega
-          rw [hz] at hx
-          simp at hx
-          exact .inr ⟨by omega, hx.symm⟩
-      refine ⟨?_, ?_, h.conserved, ?_, h.binding, h.receipted⟩
-      · intro i x hx
-        rcases split_get hx with hx | ⟨rfl, rfl⟩
-        · have hi := h.lineage i x hx
-          have hlt := lt_of_get hx
-          refine ⟨hi.nodup, hi.self, hi.below, fun a ha y hy => ?_⟩
-          rcases split_get hy with hy | ⟨rfl, _⟩
-          · exact hi.above a ha y hy
-          · exact absurd (hi.below _ ha) (by omega)
-        · refine ⟨?_, by simp, ?_, ?_⟩
-          · refine List.nodup_cons.mpr ⟨fun hm => ?_, hl.nodup⟩
-            exact absurd (hl.below _ hm) (by omega)
-          · intro a ha
-            rcases List.mem_cons.mp ha with rfl | ha
-            · exact Nat.le_refl _
-            · exact Nat.le_of_lt (Nat.lt_of_le_of_lt (hl.below a ha) hsize)
-          · intro a ha y hy
-            rcases split_get hy with hy | ⟨_, rfl⟩
-            · rcases List.mem_cons.mp ha with rfl | ha
-              · exact absurd (lt_of_get hy) (Nat.lt_irrefl _)
-              · obtain ⟨h1, h2, h3, h4⟩ := hl.above a ha y hy
-                exact ⟨fun _ hm => h1 (hrights hm), Nat.le_trans hlim h2, fun _ => h3 hact,
-                  fun _ hm => List.mem_cons_of_mem _ (h4 hm)⟩
-            · exact ⟨fun _ hm => hm, Nat.le_refl _, id, fun _ hm => hm⟩
-      · intro i e he
-        obtain ⟨hn, hb⟩ := h.charged i e he
-        refine ⟨hn, fun a ha => ?_⟩
-        have := hb a ha
-        simp only [List.length_append, List.length_singleton]
-        omega
-      · intro a x hx
-        rcases split_get hx with hx | ⟨rfl, _⟩
-        · exact h.within a x hx
-        · have hz : s.used s.grants.length = 0 := by
-            rw [h.conserved, List.countP_eq_zero]
-            intro e he
-            obtain ⟨i, hi⟩ := List.mem_iff_getElem?.mp he
-            simp only [Entry.charges, decide_eq_true_eq, not_and]
-            intro _ hm
-            exact absurd ((h.charged i e hi).2 _ hm) (Nat.lt_irrefl _)
-          rw [hz]
-          exact Nat.zero_le _
-    · exact h
+  · exact ⟨h.conserved, h.binding, h.receipted⟩
   · exact h
-
-theorem withdraw_kept (g : Nat) (h : Grant) :
-    (Store.withdraw g h).chain = h.chain ∧ (Store.withdraw g h).limit = h.limit ∧
-      (Store.withdraw g h).rights = h.rights := by
-  unfold Store.withdraw
-  split <;> simp
-
-theorem revoke_inv {s : Store} (h : Sound s) (g : Nat) : Sound (s.revoke g).1 := by
-  have get : ∀ {i : Nat} {x : Grant}, (s.grants.map (Store.withdraw g))[i]? = some x →
-      ∃ y, s.grants[i]? = some y ∧ x = Store.withdraw g y := by
-    intro i x hx
-    rw [List.getElem?_map] at hx
-    cases hy : s.grants[i]? with
-    | none => simp [hy] at hx
-    | some y => exact ⟨y, rfl, by simpa [hy] using hx.symm⟩
-  refine ⟨?_, ?_, h.conserved, ?_, h.binding, h.receipted⟩
-  · intro i x hx
-    obtain ⟨y, hy, rfl⟩ := get hx
-    have hl := h.lineage i y hy
-    obtain ⟨hc, hlim, hr⟩ := withdraw_kept g y
-    refine ⟨by rw [hc]; exact hl.nodup, by rw [hc]; exact hl.self,
-      by rw [hc]; exact hl.below, ?_⟩
-    intro a ha z hz
-    rw [hc] at ha
-    obtain ⟨w, hw, rfl⟩ := get hz
-    obtain ⟨hc', hlim', hr'⟩ := withdraw_kept g w
-    obtain ⟨h1, h2, h3, h4⟩ := hl.above a ha w hw
-    refine ⟨by rw [hr, hr']; exact h1, by rw [hlim, hlim']; exact h2, ?_,
-      by rw [hc, hc']; exact h4⟩
-    unfold Store.withdraw
-    split
-    · simp
-    · next hy' =>
-      rw [ite_eq_right (fun hm => hy' (h4 hm))]
-      exact h3
-  · intro i e he
-    obtain ⟨hn, hb⟩ := h.charged i e he
-    exact ⟨hn, fun a ha => by simpa [Store.revoke] using hb a ha⟩
-  · intro a x hx
-    obtain ⟨y, hy, rfl⟩ := get hx
-    rw [(withdraw_kept g y).2.1]
-    exact h.within a y hy
 
 theorem apply_inv {s : Store} (h : Sound s) (e : Event) : Sound (s.apply e).1 := by
   cases e with
@@ -468,8 +301,7 @@ theorem apply_inv {s : Store} (h : Sound s) (e : Event) : Sound (s.apply e).1 :=
   | settle b => exact settle_inv h b
   | retire b => exact retire_inv h b
   | erase b => exact erase_inv h b
-  | delegate p l r => exact delegate_inv h p l r
-  | revoke g => exact revoke_inv h g
+  | replace a => exact replace_inv h a
 
 theorem run_inv {s : Store} (h : Sound s) (es : List Event) : Sound (s.run es) := by
   induction es generalizing s with

@@ -6,7 +6,7 @@ EXTENDS PlacesGrants, Sequences, Json, IOUtils
 
 VARIABLES
     matched,    \* rows accepted
-    held        \* host -> grant -> the fence of the binding a reference there holds
+    held        \* host -> holder -> the fence of the binding a reference there holds
 
 Log == ndJsonDeserialize(IOEnv.TRACE_FILE)
 Scenario == Log[1]
@@ -17,13 +17,10 @@ After == Row.state
 
 Range(s) == {s[i] : i \in DOMAIN s}
 TraceHosts == 1..Scenario.hosts
-TraceChain == [g \in DOMAIN Scenario.grants |-> Range(Scenario.grants[g].chain)]
-TraceAbsent == {g \in DOMAIN Scenario.grants : Scenario.grants[g].absent}
+TraceInitial == Scenario.initial
+TraceReplacement == Scenario.replacement
 TraceValidity == Scenario.validity
-Grant(text) == CHOOSE g \in Grants : Scenario.grants[g].grant = text
-Named(texts) == {Grant(t) : t \in Range(texts)}
-
-Opcode == [confirm |-> 22, call |-> 23, delegate |-> 24, withdraw |-> 25,
+Opcode == [confirm |-> 22, call |-> 23, replace |-> 0, withdraw |-> 25,
            host |-> 0, control |-> 0]
 
 Honours(h, g) == lease[h] > 0 /\ g \in names[h]
@@ -41,27 +38,21 @@ Start(h, g) ==
        THEN Event.answer = "admitted" /\ Call(h, g)
        ELSE Event.answer = "denied" /\ UNCHANGED vars
 
-Pass(h, g, d) ==
-    /\ Issuer(d) = g /\ Binding.fence = seen[h]
-    /\ IF phase[g] = "on" THEN Event.answer = "granted" /\ Delegate(h, d)
-       ELSE Event.answer = "denied" /\ UNCHANGED vars
-
-Ending(g) ==
-    CASE Event.step = "commit" -> Withdraw(g) /\ Binding.fence = mark'
-      [] Event.step = "order" -> Order(Event.host, Binding.fence)
-      [] Event.step = "acknowledge" -> Acknowledge(Event.host) /\ Binding.fence = seen[Event.host]
-      [] Event.step = "conclude" -> asked = {g} /\ Conclude
+Ending ==
+    /\ Binding.holder \in Dropped
+    /\ CASE Event.step = "order" -> Order(Event.host, Binding.fence)
+         [] Event.step = "acknowledge" -> Acknowledge(Event.host) /\ Binding.fence = seen[Event.host]
+         [] Event.step = "conclude" -> Conclude /\ Binding.fence = Fence
 
 Step ==
-    CASE Event.op = "confirm" -> Confirm(Event.host, Grant(Binding.grant))
+    CASE Event.op = "confirm" -> Confirm(Event.host, Binding.holder)
       [] OTHER ->
         /\ held' = held
-        /\ CASE Event.op = "call" /\ Event.step = "start" -> Start(Event.host, Grant(Binding.grant))
+        /\ CASE Event.op = "call" /\ Event.step = "start" -> Start(Event.host, Binding.holder)
              [] Event.op = "call" /\ Event.step = "finish" ->
-                    Answer(Event.host, Grant(Binding.grant))
-             [] Event.op = "delegate" ->
-                    Pass(Event.host, Grant(Binding.grant), Grant(Event.target))
-             [] Event.op = "withdraw" -> Ending(Grant(Event.target))
+                    Answer(Event.host, Binding.holder)
+             [] Event.op = "replace" -> Event.step = "commit" /\ Replace /\ Binding.fence = mark'
+             [] Event.op = "withdraw" -> Ending
              [] Event.step = "renew" -> Renew(Event.host)
              [] Event.step = "receive" -> Receive(Event.host)
              [] Event.step = "cut" -> Cut(Event.host)
@@ -72,18 +63,18 @@ Step ==
 Left ==
     /\ After.generation = Scenario.generation
     /\ After.fence = Fence' /\ After.mark = mark'
-    /\ \A g \in Grants : After.grants[g].grant = Scenario.grants[g].grant
-                         /\ After.grants[g].phase = phase'[g]
+    /\ After.approval = approval' /\ After.concluded = concluded'
     /\ \A h \in Hosts :
         LET a == After.hosts[h] IN
         /\ a.link = link'[h] /\ a.lease = lease'[h] /\ a.seen = seen'[h]
         /\ a.owed = owed'[h] /\ a.acked = (h \in acked')
         /\ a.mail.left = mail'[h].left /\ a.mail.fence = mail'[h].fence
-        /\ Named(a.mail.grants) = mail'[h].names
-        /\ Named(a.grants) = names'[h] /\ Named(a.busy) = busy'[h]
-        /\ \A g \in Grants : a.held[g] = held'[h][g]
+        /\ Range(a.mail.holders) = mail'[h].names
+        /\ Range(a.holders) = names'[h] /\ Range(a.busy) = busy'[h]
+        /\ \A i \in DOMAIN Scenario.names : a.held[i] = held'[h][Scenario.names[i]]
 
-TraceInit == Init /\ matched = 0 /\ held = [h \in Hosts |-> [g \in Grants |-> 0]]
+TraceInit == Init /\ matched = 0 /\ Range(Scenario.names) = Holders
+             /\ held = [h \in Hosts |-> [g \in Holders |-> 0]]
 TraceNext ==
     /\ matched + 2 <= Len(Log) /\ Row.index = matched
     /\ Event.opcode = Opcode[Event.op]

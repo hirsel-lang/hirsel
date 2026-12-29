@@ -16,13 +16,11 @@ Event == Row.event
 After == Row.state
 
 Range(s) == {s[i] : i \in DOMAIN s}
-TraceChain == [g \in {a \in DOMAIN Scenario.accounts : Scenario.accounts[a].grant # ""} |->
-    Range(Scenario.accounts[g].chain)]
-TraceLimit == [a \in DOMAIN Scenario.accounts |-> Scenario.accounts[a].limit]
-Grant(text) == CHOOSE a \in DOMAIN Scenario.accounts : Scenario.accounts[a].grant = text
+TraceInitial == Scenario.initial
+TraceReplacement == Scenario.replacement
 TraceRequests == [o \in DOMAIN Scenario.requests |->
     LET r == Scenario.requests[o] IN
-    [grant |-> Grant(r.grant), key |-> r.key, seed |-> r.seed, room |-> r.room,
+    [holder |-> r.holder, key |-> r.key, seed |-> r.seed, room |-> r.room,
      fork |-> r.fork]]
 TraceLater == {o \in DOMAIN Scenario.requests : Scenario.requests[o].later}
 
@@ -38,11 +36,11 @@ Receipt(o) ==
     IF at = {} THEN <<"none", 0>>
     ELSE LET r == After.receipts[CHOOSE i \in at : TRUE] IN <<r.outcome, Slot(r.birth)>>
 
-Opcode == [ensure |-> 1, remove |-> 2, resolve_cut |-> 7, fork |-> 8, withdraw |-> 25,
+Opcode == [ensure |-> 1, remove |-> 2, resolve_cut |-> 7, fork |-> 8, replace |-> 0,
            host |-> 0, control |-> 0]
 
 Asked(o) ==
-    /\ Requests[o].fork = (Event.op = "fork") /\ Grant(Event.grant) = Requests[o].grant
+    /\ Requests[o].fork = (Event.op = "fork") /\ Event.holder = Requests[o].holder
     /\ Event.generation = issued[o]
     /\ CASE Event.step = "take" -> Stage(o)
          [] Event.step = "commit" -> \E t \in staged : t.on = o /\ Commit(t)
@@ -60,7 +58,7 @@ Removal(i) ==
 Other ==
     /\ CASE Event.op = "remove" -> Removal(Slot(Event.birth))
          [] Event.op = "resolve_cut" -> Do([do |-> "settle", on |-> Slot(Event.birth)])
-         [] Event.op = "withdraw" -> Do([do |-> "withdraw", on |-> Grant(Event.grant)])
+         [] Event.op = "replace" -> Do([do |-> "replace", on |-> 1])
          [] Event.step = "seat" -> Seat(Slot(Event.birth))
          [] Event.step = "lost" -> HostLost(Slot(Event.birth))
          [] Event.step = "cut" -> Cut
@@ -72,11 +70,11 @@ Other ==
 \* A replacement Store starts a generation, whose fences no older binding is held to.
 Fenced ==
     /\ fence' = After.fence
-    /\ CASE Event.op = "withdraw" \/ Event.step = "takeover" -> fence' > fence
+    /\ CASE Event.step = "takeover" -> fence' = fence + 1
          [] Event.step = "restore" -> fence' > 0
          [] OTHER -> fence' = fence
 
-Named ==
+BirthNames ==
     /\ births' = births \cup {<<After.births[i].birth, store'.gen, i>> : i \in DOMAIN After.births}
     /\ \A x \in births' : Len(x[1]) = 41 /\ SubSeq(x[1], 1, 1) = "c"
     /\ \A x, y \in births' : x[1] = y[1] <=> <<x[2], x[3]>> = <<y[2], y[3]>>
@@ -91,8 +89,7 @@ Left ==
            /\ b.host = host'[i] /\ b.disk = disk'[i] /\ b.confirmed = (i \in confirmed')
     /\ \A i \in DOMAIN After.receipts : \E o \in Ops : After.receipts[i].operation = Text(o)
     /\ \A o \in Ops : Receipt(o) = store'.receipts[o]
-    /\ \A a \in Accounts : After.used[a] = store'.used[a]
-    /\ {Grant(g) : g \in Range(After.withdrawn)} = {g \in Grants : Off(store', g)}
+    /\ After.used = store'.used /\ After.approval = store'.approval
     /\ {Op(o) : o \in Range(After.staged)} = {t.on : t \in staged'}
     /\ After.link = link'
 
@@ -101,7 +98,7 @@ TraceNext ==
     /\ matched + 2 <= Len(Log) /\ Row.index = matched
     /\ Event.opcode = Opcode[Event.op]
     /\ IF Event.op \in {"ensure", "fork"} THEN Asked(Op(Event.operation)) ELSE Other
-    /\ Left /\ Fenced /\ Named
+    /\ Left /\ Fenced /\ BirthNames
     /\ matched' = matched + 1
 TraceSpec == TraceInit /\ [][TraceNext]_<<vars, matched, fence, births>>
 

@@ -1,7 +1,7 @@
 import Places.References
 
 /-!
-The binding a launcher confirms for a reference: generation, birth, grant and fence. A reference
+The binding a launcher confirms for a reference: generation, birth, holder name and fence. A reference
 asks again when its confirmation runs out, and the launcher checks every frame against the
 newest fence it has reached.
 -/
@@ -10,11 +10,11 @@ namespace Places
 
 structure Binding where
   birth : Birth
-  grant : Nat
+  holder : String
   fence : Nat
 deriving DecidableEq, Repr
 
-/-- A confirmation, in milliseconds. Rights are a sum of 1 call, 2 wake and 4 delegate. -/
+/-- A confirmation, in milliseconds. -/
 structure Confirmed where
   binding : Binding
   rights : Nat
@@ -161,10 +161,13 @@ namespace Control
 
 inductive Event
   | commit (e : Places.Event)
+  | withdraw (a : Approval)
   | tenure
 
 def step (c : Control) : Event → Control
-  | .commit (.revoke g) => ⟨(c.store.revoke g).1, c.fence + 1⟩
+  | .withdraw a =>
+    ⟨(c.store.replace a).1, if a.owner = c.store.approval.owner ∧ a ≠ c.store.approval
+                            then c.fence + 1 else c.fence⟩
   | .commit e => ⟨(c.store.apply e).1, c.fence⟩
   | .tenure => ⟨c.store, c.fence + 1⟩
 
@@ -172,13 +175,14 @@ def run (c : Control) : List Event → Control
   | [] => c
   | e :: es => (c.step e).run es
 
-/-- A frame is honoured for a live birth, under an active grant and the newest fence. -/
+/-- A frame is honoured for a live birth, for a named caller and the newest fence. -/
 def honours (c : Control) (b : Binding) : Bool :=
-  c.store.stands b.birth ∧ (c.store.grants[b.grant]?.any (·.active)) = true ∧ b.fence = c.fence
+  c.store.stands b.birth ∧ c.store.approval.allows b.holder callBit ∧ b.fence = c.fence
 
 theorem step_is_a_run (c : Control) (e : Event) : ∃ es, (c.step e).store = c.store.run es := by
   cases e with
   | tenure => exact ⟨[], rfl⟩
+  | withdraw a => exact ⟨[.replace a], rfl⟩
   | commit e =>
     refine ⟨[e], ?_⟩
     cases e <;> rfl
@@ -203,20 +207,16 @@ theorem fence_never_falls (c : Control) (es : List Event) : c.fence ≤ (c.run e
     refine Nat.le_trans ?_ (ih (c.step e))
     cases e with
     | tenure => exact Nat.le_succ _
-    | commit e => cases e <;> first | exact Nat.le_refl _ | exact Nat.le_succ _
+    | commit _ => exact Nat.le_refl _
+    | withdraw a =>
+      simp only [step]
+      split <;> omega
 
-/-- Once a grant is withdrawn, no binding under it or a descendant is honoured again, whatever
-fence it carries. -/
-theorem withdrawn_binding_is_refused (c : Control) {a : Nat} {b : Binding}
-    (under : Under c.store a b.grant) (es : List Event) :
-    ((c.step (.commit (.revoke a))).run es).honours b = false := by
-  obtain ⟨xs, hx⟩ := run_is_a_run (c.step (.commit (.revoke a))) es
-  have off := revocation_reaches_descendants under xs
-  change _ = (c.store.revoke a).1.run xs at hx
-  rw [← hx] at off
-  cases hg : ((c.step (.commit (.revoke a))).run es).store.grants[b.grant]? with
-  | none => simp [honours, hg]
-  | some g => simp [honours, hg, off g hg]
+/-- Even a freshly fenced binding needs the holder's own current call right. -/
+theorem withdrawn_binding_is_refused (c : Control) (a : Approval) (b : Binding)
+    (same : a.owner = c.store.approval.owner) (off : a.allows b.holder callBit = false) :
+    (c.step (.withdraw a)).honours b = false := by
+  simp [step, Store.replace, same, honours, off]
 
 /-- A binding from before a withdrawal or a takeover is refused until it is confirmed again. -/
 theorem stale_fence_is_refused (c : Control) {b : Binding} (old : b.fence ≤ c.fence)
@@ -226,60 +226,52 @@ theorem stale_fence_is_refused (c : Control) {b : Binding} (old : b.fence ≤ c.
   have : b.fence ≠ ((c.step raise).run es).fence := by omega
   simp [honours, this]
 
-/-- Withdrawing a grant leaves a binding outside it one confirmation away: the new fence is all
-it needs. -/
-theorem outside_binding_is_confirmed_again (c : Control) {a : Nat} {b : Binding} {g : Grant}
-    (ok : c.honours b = true) (hg : c.store.grants[b.grant]? = some g) (outside : a ∉ g.chain) :
-    (c.step (.commit (.revoke a))).honours { b with fence := c.fence + 1 } = true := by
-  have keep := revocation_spares_the_rest hg outside
-  simp only [honours, decide_eq_true_eq, hg] at ok
-  simp only [honours, step, keep, decide_eq_true_eq]
-  exact ⟨ok.1, ok.2.1, trivial⟩
+theorem retained_binding_is_confirmed_again (c : Control) (a : Approval) (b : Binding)
+    (ok : c.honours b = true) (same : a.owner = c.store.approval.owner)
+    (keep : a.allows b.holder callBit = true) :
+    let next := c.step (.withdraw a)
+    next.honours { b with fence := next.fence } = true := by
+  simp only [honours, decide_eq_true_eq] at ok
+  simp [step, Store.replace, same, honours, keep, Store.stands, Store.current] at ok ⊢
+  exact of_decide_eq_true ok.1
 
 /-- A retired birth is never honoured again. -/
 theorem retired_binding_is_refused (c : Control) {b : Binding} {e : Entry}
     (he : c.store.entries[b.birth.index]? = some e) (hr : e.phase = .retired)
     (es : List Event) : (c.run es).honours b = false := by
   obtain ⟨xs, hx⟩ := run_is_a_run c es
-  obtain ⟨e', he', _, _, _, _, _, hp, _⟩ := (run_keeps c.store xs).entry _ e he
+  obtain ⟨e', he', _, _, _, _, hp, _⟩ := (run_keeps c.store xs).entry _ e he
   rw [← hx] at he'
   simp [honours, Store.stands, Store.current, he', hp hr, Phase.reply]
 
 end Control
 
-/-! ## Credits
-
-An unanswered call is charged to its reference and to every reference that one was delegated
-from. -/
+/-! ## Credits per reference -/
 
 structure Calls where
   limit : Nat → Nat
-  /-- Each unanswered call, by the references it charges. -/
-  waiting : List (List Nat)
+  waiting : List Nat
 
 namespace Calls
 
-def charged (c : Calls) (a : Nat) : Nat := c.waiting.countP (a ∈ ·)
+def charged (c : Calls) (a : Nat) : Nat := c.waiting.countP (· == a)
 
-def admit (c : Calls) (chain : List Nat) : Calls :=
-  if chain.all fun a => c.charged a < c.limit a then
-    { c with waiting := chain :: c.waiting }
-  else c
+def admit (c : Calls) (a : Nat) : Calls :=
+  if c.charged a < c.limit a then { c with waiting := a :: c.waiting } else c
 
-def answer (c : Calls) (chain : List Nat) : Calls :=
-  { c with waiting := c.waiting.erase chain }
+def answer (c : Calls) (a : Nat) : Calls :=
+  { c with waiting := c.waiting.erase a }
 
 inductive Event
-  | admit (chain : List Nat)
-  | answer (chain : List Nat)
+  | admit (a : Nat)
+  | answer (a : Nat)
 
 def run (c : Calls) : List Event → Calls
   | [] => c
   | .admit x :: es => (c.admit x).run es
   | .answer x :: es => (c.answer x).run es
 
-/-- A reference and everything delegated from it never have more unanswered calls than its
-credits. -/
+/-- Unanswered calls never exceed a reference's credits. -/
 theorem credits_bound_every_reference (limit : Nat → Nat) (es : List Event) (a : Nat) :
     (Calls.run ⟨limit, []⟩ es).charged a ≤ limit a := by
   have keep : ∀ (es : List Event) (c : Calls), (∀ a, c.charged a ≤ c.limit a) →
@@ -302,12 +294,9 @@ theorem credits_bound_every_reference (limit : Nat → Nat) (es : List Event) (a
         unfold admit
         split
         · next ok =>
-          simp only [charged, List.countP_cons, decide_eq_true_eq]
+          simp only [charged, List.countP_cons, beq_iff_eq]
           split
-          · next ha =>
-            have := List.all_eq_true.mp ok a ha
-            simp only [decide_eq_true_eq] at this
-            exact this
+          · next ha => subst a; exact ok
           · exact h a
         · exact h a
   exact keep es ⟨limit, []⟩ (fun _ => Nat.zero_le _) a

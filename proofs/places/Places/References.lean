@@ -93,9 +93,9 @@ theorem retired_reference_never_rebinds {w : World} (h : w.Ok) (r : Ref arg ret)
       | commit ev =>
         rcases hd with hlt | ⟨heq, x, hx, hp⟩
         · exact .inl hlt
-        · obtain ⟨y, hy, _, _, _, _, _, hq, _⟩ := (apply_keeps v.store ev).entry _ x hx
+        · obtain ⟨y, hy, _, _, _, _, hq, _⟩ := (apply_keeps v.store ev).entry _ x hx
           exact .inr ⟨heq, y, hy, hq hp⟩
-      | restore copy l rs =>
+      | restore copy a =>
         refine .inl ?_
         simp only [World.step]
         rcases hd with hlt | ⟨heq, _⟩ <;> omega
@@ -103,11 +103,11 @@ theorem retired_reference_never_rebinds {w : World} (h : w.Ok) (r : Ref arg ret)
 
 /-- No reference made before a restore reaches anything after it. -/
 theorem restored_store_honours_no_old_reference {w : World} (h : w.Ok) (r : Ref arg ret)
-    (old : r.birth.gen ≤ w.register) (copy : Store) (l : Nat) (rs : List Nat)
-    (as : List Act) : r.target ((w.step (.restore copy l rs)).run as).store = none := by
-  have hok := world_run (world_step h (.restore copy l rs)) as
-  have hreg : w.register + 1 ≤ _ := register_grows (w.step (.restore copy l rs)) as
-  have : r.birth.gen ≠ ((w.step (.restore copy l rs)).run as).register := by omega
+    (old : r.birth.gen ≤ w.register) (copy : Store) (a : Approval)
+    (as : List Act) : r.target ((w.step (.restore copy a)).run as).store = none := by
+  have hok := world_run (world_step h (.restore copy a)) as
+  have hreg : w.register + 1 ≤ _ := register_grows (w.step (.restore copy a)) as
+  have : r.birth.gen ≠ ((w.step (.restore copy a)).run as).register := by omega
   simp [Ref.target, Store.stands, hok.current, this]
 
 /-! ## Holding and sending
