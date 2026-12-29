@@ -46,6 +46,18 @@ fn encode_test_lib_v7(
     bindings: List[(String, String, u32, Option[Inline[u8, 32]])],
     sources: List[(String, List[String], Bytes)],
 ) -> (String, Bytes) {
+    encode_versioned_lib(name, major, minor, patch, "", bindings, sources)
+}
+
+fn encode_versioned_lib(
+    name: String,
+    major: u32,
+    minor: u32,
+    patch: u32,
+    pre: String,
+    bindings: List[(String, String, u32, Option[Inline[u8, 32]])],
+    sources: List[(String, List[String], Bytes)],
+) -> (String, Bytes) {
     let mut out: Bytes = list.new()
     write_uleb(mut out, 7u64)
     // min_hirsel 0.6.0
@@ -56,7 +68,7 @@ fn encode_test_lib_v7(
     write_uleb(mut out, int.widen(major))
     write_uleb(mut out, int.widen(minor))
     write_uleb(mut out, int.widen(patch))
-    write_text(mut out, "")
+    write_text(mut out, pre)
     write_text(mut out, "charge-v1")
     // comptime envelope: steps, bytes, activations, package_steps
     write_uleb(mut out, 0u64)
@@ -173,6 +185,286 @@ fn default_bounds() -> wire.Bounds {
         output: 16777216,
         running: reader.content.Release(major: 0, minor: 0, patch: 0),
     )
+}
+
+fn release_pin(pre: String) -> (String, Bytes) {
+    encode_versioned_lib(
+        "fixture.test/lib",
+        1,
+        0,
+        0,
+        pre,
+        [],
+        [("lib.hirsel", ["lib"], b"pub fn one() -> u64 { 1 }\n")],
+    )
+}
+
+fn binding(alias: String, root: String, origin: String) -> String {
+    "(\"\(alias)\", Published(package: \"fixture.test/lib\", major: 1, root: \"sha256:\(root)\", locator: Registry(\"\(origin)\"), authority: []))"
+}
+
+fn with_dependencies(prod: String, tests: String) -> Bytes {
+    string.into_bytes(
+        "pkg_v1.Package(name: \"local/app\", version: \"1.0.0\", min_hirsel: \"0.6.0\", charge: ChargeV1, sources: [(\"main.hirsel\", \"main\")], dependencies: [\(prod)], tests: Some(Tests(sources: [], dependencies: Some([\(tests)]), grants: [], runs: [])))",
+    )
+}
+
+fn decoded(frame: Bytes) -> dp_types.DpRequest {
+    let Ok(
+        take req,
+    ) = dp_input.decode_request(default_bounds(), list.slice(frame, 8, list.len(frame)), []) else {
+        fail("dependency request refused")
+    }
+    take req
+}
+
+@test
+fn registry_updates_follow_semver_prerelease_precedence() -> Result[(), String] {
+    let versions: List[
+        String,
+    ] = [
+        "1.0.0-0",
+        "1.0.0-2",
+        "1.0.0-10",
+        "1.0.0-18446744073709551616",
+        "1.0.0-1a",
+        "1.0.0-A",
+        "1.0.0-alpha",
+        "1.0.0-alpha.1",
+        "1.0.0-alpha.2",
+        "1.0.0-alpha.beta",
+        "1.0.0-beta",
+        "1.0.0-beta.2",
+        "1.0.0-beta.11",
+        "1.0.0-rc.1",
+        "1.0.0",
+        "1.0.1-alpha",
+        "1.1.0-0",
+        "2.0.0-0",
+    ]
+    for i in 0u64 .. list.len(versions) {
+        let left = dp_types.parse_semver(versions[i])?
+        for j in 0u64 .. list.len(versions) {
+            assert(dp_types.semver_lt(left, dp_types.parse_semver(versions[j])?) == (i < j))
+        }
+    }
+    for (
+        from,
+        to,
+        allowed,
+    ) in [
+        ("", "alpha.1", false),
+        ("beta.1", "alpha.1", false),
+        ("alpha.1", "alpha.2", true),
+        ("beta.1", "", true),
+    ] {
+        let old = release_pin(from)
+        let next = release_pin(to)
+        let manifest = with_dependencies(binding("lib", old.0, "https://one.test"), "")
+        let req = decoded(build_dp_frame(
+            0,
+            ".",
+            [("hirsel.hdata", take manifest)],
+            [clone(old), clone(next)],
+            [(2, "lib", clone(next.0), "", [])],
+        ))
+        let ws = dp_workspace.parse_workspace(req.files, "", 3)?
+        let edited = dp_edit.apply_edits(req, ws)
+        if allowed {
+            let files = edited?
+            let after = dp_workspace.parse_workspace(files, "", 3)?
+            let dp_types.DepPublished(root_hex: root, ..) = after.members[0].deps[0].1 else {
+                fail("update lost its binding")
+            }
+            assert(root == next.0)
+        } else {
+            let Error(why) = edited else {
+                fail("accepted a prerelease downgrade")
+            }
+            assert(
+                why
+                    == "fixture.test/lib@1: cannot update \(req.pins[0].version_text) to \(req.pins[1].version_text)",
+            )
+        }
+    }
+    Ok(())
+}
+
+fn expect_refusal[T](got: Result[T, String], expected: String) {
+    let Error(why) = got else {
+        fail("expected \(expected)")
+    }
+    if why != expected {
+        fail("expected \(expected), got \(why)")
+    }
+}
+
+@test
+fn sources_agree_across_tables_and_edits_of_the_same_pin() -> Result[(), String] {
+    let pin = release_pin("")
+    let one = "https://one.test"
+    let two = "https://two.test"
+    let first = binding("first", pin.0, one)
+    let second = binding("second", pin.0, two)
+    let conflict = "fixture.test/lib@1: conflicting sources for sha256:\(pin.0)"
+    for (prod, tests) in [(clone(first), ""), ("", clone(first))] {
+        let req = decoded(build_dp_frame(
+            0,
+            ".",
+            [("hirsel.hdata", with_dependencies(prod, tests))],
+            [clone(pin)],
+            [(0, "second", clone(pin.0), clone(two), [])],
+        ))
+        let ws = dp_workspace.parse_workspace(req.files, "", 3)?
+        expect_refusal(dp_edit.apply_edits(req, ws), conflict)
+    }
+    for tag in [0u8, 1u8] {
+        let req = decoded(build_dp_frame(
+            0,
+            ".",
+            [("hirsel.hdata", with_dependencies("", ""))],
+            [clone(pin)],
+            [
+                (0, "first", clone(pin.0), clone(one), []),
+                (tag, "second", clone(pin.0), clone(two), []),
+            ],
+        ))
+        let ws = dp_workspace.parse_workspace(req.files, "", 3)?
+        expect_refusal(dp_edit.apply_edits(req, ws), conflict)
+        let repeated = build_dp_frame(
+            0,
+            ".",
+            [],
+            [],
+            [(0, "first", clone(pin.0), "", []), (tag, "first", clone(pin.0), "", [])],
+        )
+        assert(
+            serve.answer(default_bounds(), repeated, [])
+                == Error(wire.Rejected("invalid or repeated dependency edit \"first\"")),
+        )
+    }
+    let old = release_pin("beta")
+    let req = decoded(build_dp_frame(
+        0,
+        ".",
+        [("hirsel.hdata", with_dependencies(binding("old", old.0, one), ""))],
+        [clone(old), clone(pin)],
+        [(2, "old", clone(pin.0), "", []), (0, "new", clone(pin.0), clone(two), [])],
+    ))
+    let before = dp_workspace.parse_workspace(req.files, "", 3)?
+    expect_refusal(dp_edit.apply_edits(req, before), conflict)
+    let ws = dp_workspace.parse_workspace(
+        [("hirsel.hdata", with_dependencies(first, second))],
+        "",
+        3,
+    )?
+    let production = dp_workspace.resolve_workspace(ws, req.pins, false, true)?
+    assert(dp_types.row_source_display(production.rows[0]) == "registry:\(one)")
+    expect_refusal(dp_workspace.resolve_workspace(ws, req.pins, true, true), conflict)
+    let same = with_dependencies("\(first), \(binding("again", pin.0, one))", "")
+    let aliases = dp_workspace.parse_workspace([("hirsel.hdata", take same)], "", 3)?
+    let graph = dp_workspace.resolve_workspace(aliases, req.pins, true, true)?
+    assert(graph.rows == production.rows)
+    Ok(())
+}
+
+@test
+fn workspace_tables_reject_duplicate_aliases_members_and_identities() {
+    let rows = "(\"a\", Inherit), (\"b\", Inherit), (\"a\", Inherit)"
+    for manifest in [
+        with_dependencies(rows, ""),
+        with_dependencies("", rows),
+        string.into_bytes("pkg_v1.Workspace(members: [], dependencies: Some([\(rows)]))"),
+    ] {
+        expect_refusal(
+            dp_workspace.parse_workspace([("hirsel.hdata", clone(manifest))], "", 3),
+            "duplicate dependency alias \"a\"",
+        )
+    }
+    for (
+        members,
+        reason,
+    ) in [
+        ("\"a\", \"a\"", "duplicate member directory \"a\""),
+        ("\"a\", \"b\"", "duplicate member local/app@1"),
+    ] {
+        let files: List[
+            (String, Bytes),
+        ] = [
+            ("hirsel.hdata", string.into_bytes("pkg_v1.Workspace(members: [\(members)])")),
+            ("a/hirsel.hdata", with_dependencies("", "")),
+            ("b/hirsel.hdata", with_dependencies("", "")),
+        ]
+        expect_refusal(dp_workspace.parse_workspace(files, "a", 3), "hirsel.hdata: \(reason)")
+    }
+}
+
+@test
+fn lock_package_and_tested_keys_are_unique() -> Result[(), String] {
+    let row = "(\"std@1\", LockRow(kind: Toolchain, edges: []))"
+    let duplicate = "pkg_v1.Lock(packages: [\(row), \(row)])"
+    expect_refusal(
+        dp_workspace.parse_lock_rows(string.as_bytes(duplicate), "hirsel.lock"),
+        "hirsel.lock: duplicate lock package std@1",
+    )
+    let root = release_pin("").0
+    let other = release_pin("beta").0
+    let item = "TestedOverride(edge: \"fixture.test/lib@1\", root: \"sha256:\(root)\")"
+    for second in ["", clone(root), clone(other)] {
+        let mut tested = clone(item)
+        if second != "" {
+            string.push(
+                mut tested, ", TestedOverride(edge: \"fixture.test/lib@1\", root: \"sha256:\(second)\")",
+            )
+        }
+        let raw = "pkg_v1.Lock(packages: [(\"fixture.test/head@1\", LockRow(kind: Published(version: \"1.0.0\", root: \"sha256:\(other)\", source: Store, tested: Some([\(tested)])), edges: [\"fixture.test/lib@1\"]))])"
+        let parsed = dp_workspace.parse_lock_rows(string.as_bytes(raw), "hirsel.test.lock")
+        if second == "" {
+            let rows = parsed?
+            let text = dp_workspace.encode_lock_named(rows, "hirsel.test.lock")
+            assert(dp_workspace.parse_lock_rows(string.as_bytes(text), "hirsel.test.lock")? == rows)
+        } else {
+            expect_refusal(parsed, "hirsel.test.lock: duplicate tested edge fixture.test/lib@1")
+        }
+    }
+    Ok(())
+}
+
+@test
+fn aliases_of_a_substituted_edge_emit_one_tested_override() -> Result[(), String] {
+    let tested = release_pin("beta")
+    let selected = release_pin("")
+    let digest = option.unwrap(hdata_edit.parse_hex32(tested.0))
+    let head = encode_test_lib_v7(
+        "fixture.test/head",
+        1,
+        0,
+        0,
+        [("a", "fixture.test/lib", 1, Some(digest)), ("b", "fixture.test/lib", 1, Some(digest))],
+        [("head.hirsel", ["head"], b"pub fn one() -> u64 { a.one() }\n")],
+    )
+    let dep = "(\"head\", Published(package: \"fixture.test/head\", major: 1, root: \"sha256:\(head.0)\", locator: Store, authority: []))"
+    let req = decoded(build_dp_frame(
+        0,
+        ".",
+        [("hirsel.hdata", with_dependencies(dep, ""))],
+        [take head, clone(selected)],
+        [],
+    ))
+    let mut ws = dp_workspace.parse_workspace(req.files, "", 3)?
+    let edge = dp_types.parse_id("fixture.test/lib@1")?
+    list.push(
+        mut ws.selections,
+        dp_types.SelectionEntry(id: clone(edge), root_hex: clone(selected.0), source: None),
+    )
+    let graph = dp_workspace.resolve_workspace(ws, req.pins, false, false)?
+    let text = dp_workspace.encode_lock_named(graph.rows, "hirsel.lock")
+    let rows = dp_workspace.parse_lock_rows(string.as_bytes(text), "hirsel.lock")?
+    assert(
+        dp_types.row_tested(rows[0])
+            == [dp_types.TestedOverride(edge: take edge, root_hex: clone(tested.0))],
+    )
+    Ok(())
 }
 
 @test
