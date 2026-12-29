@@ -231,6 +231,10 @@ fn history_locator_rows(
 ) -> Result[(), store.Error] waits {
     let width = locate_row_width(depth)
     let row_count = list.len(raw) / width
+    if depth == 0 && row_count != 0 {
+        admit(row_count * (4 * (bytes[u64] + bytes[pages.PackRef] + 16)))?
+        types.capacity(map.try_reserve(mut located.rows, row_count))?
+    }
     for i in 0 .. row_count {
         if i % 64 == 0 {
             let _ = read(file, None)?
@@ -245,10 +249,6 @@ fn history_locator_rows(
                 located.home,
                 located.last_pack,
             )?
-            // This append-only map grows geometrically. Four slots per
-            // insertion fund initial room, growth, and overlap with the old table.
-            admit(4 * (bytes[u64] + bytes[pages.PackRef] + 16))?
-            types.capacity(map.try_reserve(mut located.rows, 1))?
             map.insert(mut located.rows, pack.seq, pack)
             located.last_pack = pack.seq
             continue
@@ -767,15 +767,23 @@ pkg type LocatedNeed =
     NeedPage(page_layout.PagePtr, page_layout.Domain, Option[u8])
     | NeedBlob(page_layout.BlobRef)
 
+fn history_want_charge(pending: Map[u64, List[LocatedNeed]], seq: u64) -> u64 {
+    if map.contains(pending, seq) {
+        4 * bytes[LocatedNeed]
+    } else {
+        8 * (bytes[u64] + bytes[List[LocatedNeed]] + 16) + 4 * bytes[LocatedNeed]
+    }
+}
+
 fn history_want(
     mut pending: Map[u64, List[LocatedNeed]],
     seq: u64,
     need: LocatedNeed,
     admit: scoped fn(u64) -> Result[(), store.Error],
 ) -> Result[(), store.Error] {
-    // The pending map may keep tombstones as packs drain. On growth more
-    // than half its slots were live, or it would compact in place.
-    admit(8 * (bytes[u64] + bytes[List[LocatedNeed]] + 16) + 4 * bytes[LocatedNeed])?
+    // The pending map may keep tombstones as packs drain. A new sequence funds
+    // its map slot and list, while a duplicate only grows the existing list.
+    admit(history_want_charge(pending, seq))?
     let appended = map.update(
         mut pending,
         seq,
@@ -844,6 +852,14 @@ const HISTORY_GRAPH_SLOT: u64 = 4
             + bytes[u64]
     )
 
+fn history_blob_admission(graph: manifest.PageGraph, reference: page_layout.BlobRef) -> u64 {
+    if map.contains(graph.stamps, reference.stamp) {
+        0
+    } else {
+        HISTORY_GRAPH_SLOT + format.round8(reference.len)
+    }
+}
+
 fn history_resolve_page(
     path: String,
     pack: manifest.LoadedPack,
@@ -903,8 +919,24 @@ fn history_resolve_page(
     }
     let mut kids: List[u64] = list.new()
     let mut blobs: List[u64] = list.new()
-    admit(4 * bytes[u64] * page_layout.count(image))?
-    for slot in 0u64 .. page_layout.count(image) {
+    let edge_count = page_layout.count(image)
+    let mut kid_count = 0u64
+    let mut blob_count = 0u64
+    for slot in 0u64 .. edge_count {
+        match page_layout.owning_edge(image, slot) {
+            Some(PageEdge(_)) => {
+                kid_count += 1u64
+            },
+            Some(BlobEdge(_)) => {
+                blob_count += 1u64
+            },
+            None => (),
+        }
+    }
+    admit(4 * bytes[u64] * edge_count)?
+    types.capacity(list.try_reserve(mut kids, kid_count))?
+    types.capacity(list.try_reserve(mut blobs, blob_count))?
+    for slot in 0u64 .. edge_count {
         match page_layout.owning_edge(image, slot) {
             Some(PageEdge(child)) => {
                 if child.stamp != 0 {
@@ -912,7 +944,6 @@ fn history_resolve_page(
                 }
                 if let Some(_) = page_layout.tiered_root_at(image, slot) {
                     manifest.validate_cold_root(inventory, child)?
-                    types.capacity(list.try_reserve(mut kids, 1))?
                     list.push(mut kids, 0u64)
                     continue
                 }
@@ -924,7 +955,6 @@ fn history_resolve_page(
                     }
                     history_want(mut pending, child.pack, need, admit)?
                 }
-                types.capacity(list.try_reserve(mut kids, 1))?
                 list.push(mut kids, child.stamp)
             },
             Some(BlobEdge(reference)) => {
@@ -932,7 +962,6 @@ fn history_resolve_page(
                     return Error(format.disk_fault(path, ptr.offset, Order))
                 }
                 history_want(mut pending, reference.pack, NeedBlob(reference), admit)?
-                types.capacity(list.try_reserve(mut blobs, 1))?
                 list.push(mut blobs, reference.stamp)
             },
             None => (),
@@ -969,7 +998,10 @@ pkg fn history_resolve_pack(
                     admit,
                 )?,
                 NeedBlob(reference) => {
-                    admit(HISTORY_GRAPH_SLOT + format.round8(reference.len))?
+                    let charge = history_blob_admission(graph, reference)
+                    if charge != 0 {
+                        admit(charge)?
+                    }
                     manifest.resolve_blob_frame(path, pack, reference, mut graph)?
                 },
             }
@@ -988,4 +1020,43 @@ pkg fn history_graph_order(mut graph: manifest.PageGraph) {
             order.compare((left.pack, left.offset), (right.pack, right.offset))
         },
     )
+}
+
+@test
+fn history_recovery_duplicate_stamp_budget_is_conserved() -> Result[(), ()] {
+    let mut pending: Map[u64, List[LocatedNeed]] = map.new()
+    let fresh = history_want_charge(pending, 17)
+    map.insert(mut pending, 17, list.new())
+    let duplicate = history_want_charge(pending, 17)
+    if duplicate != 4 * bytes[LocatedNeed] || duplicate >= fresh {
+        fail("duplicate recovery stamp charged a map slot")
+    }
+    let mut graph = manifest.PageGraph(stamps: map.new(), frames: map.new(), postorder: list.new())
+    let reference = page_layout.BlobRef(
+        stamp: 22,
+        len: 31,
+        wire: 31,
+        checksum: 0,
+        pack: 2,
+        offset: 72,
+        body: 0,
+    )
+    let first = history_blob_admission(graph, reference)
+    map.insert(
+        mut graph.stamps,
+        reference.stamp,
+        page_layout.LocatedFrame(
+            pack: 2,
+            offset: 72,
+            logical: 39,
+            wire: 39,
+            checksum: 0,
+            stamp: 22,
+        ),
+    )
+    let second = history_blob_admission(graph, reference)
+    if first == 0 || second != 0 {
+        fail("duplicate blob stamp was charged twice")
+    }
+    Ok(())
 }
