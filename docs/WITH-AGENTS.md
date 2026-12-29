@@ -74,13 +74,13 @@ Commit the untouched starter in Git and mark that revision with a branch named `
 
 > Extend the starter Notes Place with a caller-scoped request key. Write the note and its receipt in one Store transaction. Add a seeded `std.sim.fs` test that cuts power during the write and reopens the same Store. After recovery, retry the same request and assert there is one note and one receipt with the same note ID. Cover a durable commit whose reply was lost and a write interrupted before commit. Print the seed if an assertion fails.
 
-Start with the [Place starter](https://hirsel.ai/docs/places/) and the [seeded disk example](https://hirsel.ai/docs/testing-and-simulation/#deterministic-simulation-stdsim).
+Start with the [Place starter](https://hirsel.ai/docs/places/) and the [seeded disk example](https://hirsel.ai/docs/testing-and-simulation/#deterministic-simulation-hirsel-test-all-sim-stdsim).
 
-### Datastar live board
+### Place-first live board
 
-> Build a shared checklist with one Place. Toggle an item through a transaction. Subscribe to the board query and send committed changes as Datastar SSE patches. Open two browser tabs. Change one item in the first tab and check that the second updates without a reload. Add a test that asserts the subscribed query reflects the committed toggle.
+> Build a shared checklist with one Place. Toggle an item through a Store transaction. Subscribe to the board query over the Place's `/hirsel` WebSocket, and serve plain `index.html`, `app.css`, and `app.js` with the generated browser ESM and `.d.ts` SDK from `hirsel sdk ts . -o web/dist/sdk/main --browser-only`, without npm, Vite, React, Svelte, Datastar, or REST polling. Open two browser tabs. Change one item in the first tab and check that the second updates without a reload. Add a test that asserts the subscribed query reflects the committed toggle.
 
-Read the [Datastar package interface](https://pkg.hirsel.ai/p/hirsel.ai/datastar@3/overview.md) and its authority card before adding it.
+Read [Places](PLACES.md) and [Follow a write into the live view](PLACES.md#follow-a-write-into-the-live-view) before adding the board.
 
 ### Rate-limited webhook worker
 
@@ -94,7 +94,7 @@ Run the checks yourself against the saved starter revision.
 hirsel check && hirsel audit --since starter && hirsel test --all
 ```
 
-In CI, fetch the pull request's base and use it in the audit, for example `hirsel audit --since origin/main`. `hirsel check` checks types, capabilities, and dependency authority ceilings. The audit exits `2` if a workspace export gains a capability kind and prints the witness call path. Review launch grants too, since changing an allowed host or directory can keep the same capability kind. Read the assertions and the failure cases covered by `hirsel test`. The seeded fault tests belong in the project and run with its other tests. [Dependency audits](https://hirsel.ai/docs/spec/cli/#auditing-dependencies)
+In CI, fetch the pull request's base and use it in the audit, for example `hirsel audit --since origin/main`. `hirsel check` checks types, capabilities, and dependency authority ceilings. The audit exits `2` if a workspace export gains a capability kind and prints the witness call path. Review launch grants too, since changing an allowed host or directory can keep the same capability kind. Read the assertions and the failure cases covered by `hirsel test`. The seeded fault tests belong in the project and run with its other tests. [Dependency audits](https://hirsel.ai/docs/spec/cli-tools/#auditing-dependencies)
 
 ### Preview a repair
 

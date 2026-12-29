@@ -146,23 +146,6 @@ reaches native foreign code has no recording build
 ([FFI-8](spec/foreign.md#ffi-8-a-program-that-reaches-foreign-code-is-never-recorded-replayed-or-reused)),
 so its row is `unobserved (FFI-8)`.
 
-**Provisional mechanism.** This mechanism must be built before the rest of 1.3 starts, as
-build item V13-1. The item is accepted when:
-
-- the rows match the returned outcomes on every `std.prop.all` and `search` case in
-  `core/std/tests/prop.hirsel`;
-- a law run with laws on and with laws off makes the same SEM-8 observations, checked in
-  the existing recording same-observation harness.
-
-**Fallback.** If the prototype cannot meet both conditions without changing the
-signature or behaviour of `all`, 1.3 falls back as follows:
-
-- laws keep their explicit match arms;
-- `hirsel check` lints a wildcard or binding arm that returns `Ok` on an `AllOutcome`,
-  `std.model.Outcome` or `Conformance`.
-
-That fallback needs its own spec amendment before it is built.
-
 ## Tripwire reach
 
 A **tripwire** is a check that production code wrote to stop a run whose state is wrong.
@@ -387,9 +370,7 @@ Run the cases with `hirsel test` on small packages.
 ### Laws for tripwire reach
 
 These go in the same harness, with expected values derived by hand from this document.
-L16 goes in the recording same-observation harness that V13-1 names. Until core has
-`assert`, a case written with it uses `option.unwrap`, and the kind in its key changes
-with it.
+L16 goes in the recording same-observation harness and uses core's `assert` tripwire.
 
 | # | Package test | Expected | Bug it catches |
 |---|---|---|---|

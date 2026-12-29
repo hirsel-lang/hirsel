@@ -11,19 +11,19 @@ hirsel test --all
 hirsel test --all --locked --rerun -j 2
 ```
 
-A pure `@test` (taking no capabilities and reaching no [`Foreign`](/docs/foreign/) code) is a function of its checked inputs and limits, so `hirsel test` can reuse a passing verdict across runs unless you pass `--rerun`. Test-only library dependencies live under `tests.dependencies` in `hirsel.hdata` with their own `hirsel.test.lock`, keeping the production dependency closure clean.
+A pure `@test` (taking no capabilities and reaching no [`Foreign`](foreign.md) code) is a function of its checked inputs and limits, so `hirsel test` can reuse a passing verdict across runs unless you pass `--rerun`. Test-only library dependencies live under `tests.dependencies` in `hirsel.hdata` with their own `hirsel.test.lock`, keeping the production dependency closure clean.
 
 To test a full Place (transactions, live query diffs, wire codecs, and relative deadlines), start it in-process with `runner.fixture.start`. The fixture runs `runner.operate` over the real wire path with typed calls, durable replies, `seen_at`, and relative bounds on the Place's clock. Call `runner.fixture.end` to stop and join the Place. The `tests.hirsel` that `hirsel new --place` generates follows this pattern. Its service test builds the Place from the same configuration, entries and request binding that `hirsel dev` serves.
 
 ## Property testing (`std.prop`)
 
-[`std.prop`](/docs/std/prop/) tests invariants over generated inputs (`search` for random sampling with shrinking; `all` for exhaustive bounded choice trees).
+[`std.prop`](../core/std/api/prop.md) tests invariants over generated inputs (`search` for random sampling with shrinking; `all` for exhaustive bounded choice trees).
 
 Every generator draws choices from an explicit `std.prop.Source` backed by a `std.rand.Pcg` seeded from the test's seed and case index, with no global RNG. The engine records each draw (`below`, `word`, `weighted`, `span`) on an internal choice tape and shrinks failing cases by editing that tape and re-running the generator. You never write per-type shrinkers. Replay a failure token with the same generator and bounds. A changed choice tree can invalidate a token.
 
 ## Built-in model checking (`std.model`)
 
-[`std.model`](/docs/std/model/) runs a breadth-first state-space checker inside an ordinary `@test` function. Define a pure reducer `Model[S, A]` with:
+[`std.model`](../core/std/api/model.md) runs a breadth-first state-space checker inside an ordinary `@test` function. Define a pure reducer `Model[S, A]` with:
 
 - `init`: starting states;
 - `actions(s, mut out)`: enabled transitions in stable order;
@@ -150,7 +150,7 @@ Three fail-closed guards keep `--sim` runs honest and reproducible:
 
 ### Stdlib simulation control plane (`std.sim`)
 
-[`std.sim`](/docs/std/sim/) drives both multi-Unit `WorldSim*` capabilities (under `hirsel test --all --sim`) and single-Unit `provide.*` in-memory mocks:
+[`std.sim`](../core/std/api/sim.md) drives both multi-Unit `WorldSim*` capabilities (under `hirsel test --all --sim`) and single-Unit `provide.*` in-memory mocks:
 
 - **`std.sim.net` & `std.sim.udp`:** `cut`, `restore`, `connect_as`, `black_hole`, `abort`, `restore_at`, `udp.link`, and `udp.restore` dispatch directly to `WorldSimNet`/`WorldSimUdp` when `n: Net` is a world-level simulated handle (recording each mutation as a crossing point) and continue to control `provide.net` server tasks identically in single-Unit tests. `std.sim.net.configure` and `std.sim.net.set_allowances` adjust `WorldSimNet` latency/buffer physics and simulated host socket allowances.
 - **`std.sim.fs`:** `crash_dir`, `power_cut_dir`, `rot_dir`, `torn_writes_dir`, `name_changes_dir`, and `receipts_dir` inject crash cuts, durable-only power cuts that tear pending durable writes, and bit rot directly on a `WorldSimFs` `Dir` capability across Units. Single-Unit tests can also mount an explicit `std.sim.fs.Fs` image with `provide.dir` / `std.sim.fs.mount` and call `std.sim.fs.crash` / `power_cut`.
@@ -174,7 +174,7 @@ fn power_cut(take d: Dir, take server: Task[std.sim.fs.Fs], seed: u64) -> std.si
 ### Example: saving while the disk is full
 
 The [`save_draft` package](https://github.com/hirsel-lang/hirsel/blob/main/core/programs/save_draft)
-tests an editor that saves with [`std.file.replace`](/docs/std/file/). The test gives the
+tests an editor that saves with [`std.file.replace`](../core/std/api/file.md). The test gives the
 editor a `provide.dir` that forwards each call to a mounted `std.sim.fs` disk and refuses
 the step the test selects. It reads the disk underneath directly, as a separate reader
 would, and checks that:
@@ -252,7 +252,7 @@ code with Runner. The broken queue exists only in the test's adapter.
 
 A recording is finite, so it can show a wrong answer but never that an answer will
 eventually come. Check progress on a model with
-[`leads_to`](laws.md).
+[`leads_to`](../core/std/api/model.md#liveness).
 
 `--sim-replay` takes a simulation token and `--laws` observes law outcomes.
 Neither records host I/O.
@@ -261,4 +261,4 @@ The contract for [recording-capable runtimes](recording.md#recording-capable-run
 is broader. There, a root that reaches native foreign code still cannot be
 recorded, and spawned helpers that reach native code are opaque during
 replay ([FFI-8](spec/foreign.md#ffi-8-a-program-that-reaches-foreign-code-is-never-recorded-replayed-or-reused)).
-Keep durable state and crash-safe side effects in [Place Store](/docs/place-store/).
+Keep durable state and crash-safe side effects in [Place Store](place-store.md).

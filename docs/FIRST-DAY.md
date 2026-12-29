@@ -18,6 +18,8 @@ hirsel version
 
 This prints your installed release version (for example, `0.5.2-pre`).
 
+> **Version note.** The install command above targets `v0.5.2-pre`. The Place deploy and library publish walkthroughs below describe current `main`, which is preparing `v0.6.0-pre`, so their `0.6.0` App and package steps do not apply unchanged to `v0.5.2-pre`. If you installed `v0.5.2-pre`, run `hirsel docs show guide/first-day` to read the copy shipped with that CLI.
+
 ## Run an application
 
 ```sh

@@ -7,7 +7,7 @@ Hirsel keeps Rust's value ownership and zero-GC memory layout, then cuts three t
 | Rust pattern | Hirsel equivalent | Notes and references |
 | --- | --- | --- |
 | `&T`, `&mut T`, move | View parameter, call-site `mut`, call-site `take` | Modes repeat at the call site (`OWN-7`). Returned views name their anchor with `in param` instead of lifetime parameters ([OWN-7](spec/ownership.md#own-7-parameter-modes), [OWN-20](spec/ownership.md#own-20-scoped-results-name-their-anchor)). |
-| `trait`, `impl` methods, `use` | Module-qualified functions and fixed generic bounds | No imports, methods, or user traits; call `list.push(mut xs, x)` and bound generics with the 14 fixed bounds such as `plain`, `key`, `ordered`, `send`, `cross`, `codec` ([OWN-4](spec/ownership.md#own-4-bounds)). |
+| `trait`, `impl` methods, `use` | Module-qualified functions and fixed generic bounds | No imports, methods, or user traits. Call `list.push(mut xs, x)` and bound generics with 16 fixed bounds. [OWN-4](spec/ownership.md#own-4-bounds) lists 15 of them, including `plain`, `key`, `ordered`, `send`, and `codec`. [CONC-2](spec/tasks.md#conc-2-the-send-bound) defines the additional `cross` bound. |
 | `Result<T, E>` + `From` on `?`; panics | Exact-type `?`, explicit `?=>` mapper, failures | `?` does not implicitly convert errors; map with `e ?=> f`. Failures unwind the task and are caught only by `isolate` ([LANG-18](spec/language.md#lang-18-errors), [FAIL-16](spec/failure.md#fail-16-isolation)). |
 | `Drop` with arbitrary side effects | `resource type` with `drop(r)` and `noalloc_drop` | Owned values free on scope exit; custom cleanup lives on `resource type` finalizers ([OWN-4](spec/ownership.md#own-4-bounds), [MEM-27](spec/budgets.md#mem-27-finalizer-grants)). |
 

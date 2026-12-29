@@ -1,6 +1,6 @@
 # Editor setup
 
-Install Hirsel and run `hirsel --version` to verify that the executable is on `PATH`. `hirsel lsp` serves the Language Server Protocol over standard input and output; editor clients start it when you open a Hirsel file.
+Install Hirsel and run `hirsel version` to verify that the executable is on `PATH`. `hirsel lsp` serves the Language Server Protocol over standard input and output; editor clients start it when you open a Hirsel file.
 
 ## VS Code and Cursor
 

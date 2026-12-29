@@ -9,6 +9,7 @@ Find a guide, library or command. Run `hirsel explain index` for this map. With 
 - Language and examples: `hirsel docs show guide/primer` (`hirsel explain primer` offline), `guide/cookbook`.
 - Install, toolchains and status: `guide/faq`, `guide/building`, `hirsel help toolchain`, `guide/status`.
 - Coding agents: `guide/with-agents`, `hirsel explain --agent-bundle`.
+- Editor setup and Rust migration: `guide/editors`, `guide/porting-from-rust`.
 
 ## Find docs, signatures and packages
 
@@ -48,7 +49,7 @@ Find a guide, library or command. Run `hirsel explain index` for this map. With 
 
 ## Testing and simulation
 
-- `hirsel test`, property tests (`std.prop`), model checking (`std.model`), seeded faults (`std.sim`, `hirsel test --all --sim`). `guide/testing-and-simulation`, `guide/cookbook#9-testing`
+- `hirsel test`, property tests (`std.prop`), model checking (`std.model`), seeded faults (`std.sim`, `hirsel test --all --sim`). `guide/testing-and-simulation`, `guide/laws`, `guide/cookbook#9-testing`
 
 ## Hot reload, debugging and profiling
 
@@ -63,5 +64,6 @@ Find a guide, library or command. Run `hirsel explain index` for this map. With 
 ## Reference
 
 - Specs: `spec/index`, CLI `spec/cli`. Design: `guide/why`. Store ops: [recovery runbook](ops/store-recovery-runbook.md).
+- Documentation style: `guide/style`.
 
 For contributors: [Way of working](agents/way-of-working.md) · [Concurrent lanes](hot-files.md).
