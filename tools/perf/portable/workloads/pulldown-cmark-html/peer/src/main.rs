@@ -15,14 +15,33 @@ fn main() {
     let mut packed = Vec::new();
     for doc in &docs { packed.extend_from_slice(doc.as_bytes()); packed.push(0); }
     let started = Instant::now();
+    let mut raw_events = 0u64;
     let mut events = 0u64;
     let mut content = 0u64;
     let mut html_all = String::new();
     if mode == "parse" {
         for doc in (0..rounds).flat_map(|_| &docs) {
+            // Coalesce adjacent decoded text and the pieces of an HTML
+            // block exactly as in the markdown parity trace.
+            let mut in_text = false;
             for event in Parser::new_ext(doc, options()) {
+                raw_events += 1;
+                match event {
+                    Event::Text(s) | Event::Html(s) => {
+                        if !s.is_empty() {
+                            events += u64::from(!in_text);
+                            content += s.len() as u64;
+                            in_text = true;
+                        }
+                        continue;
+                    }
+                    Event::Code(s) | Event::InlineHtml(s) | Event::FootnoteReference(s) => {
+                        content += s.len() as u64;
+                    }
+                    _ => {}
+                }
+                in_text = false;
                 events += 1;
-                content += match event { Event::Text(s) | Event::Code(s) | Event::Html(s) | Event::InlineHtml(s) => s.len() as u64, _ => 0 };
             }
         }
     } else {
@@ -33,5 +52,5 @@ fn main() {
     }
     let ns = started.elapsed().as_nanos() as u64;
     let hash = if mode == "parse" { digest(&packed) } else { digest(html_all.as_bytes()) };
-    println!("{{\"docs\":{},\"units\":{},\"parse_ns\":{},\"html_ns\":{},\"events\":{},\"content\":{},\"digest\":\"{}\"}}", docs.len(), rounds * docs.len(), if mode == "parse" { ns } else { 0 }, if mode == "html" { ns } else { 0 }, events, content, hash);
+    println!("{{\"docs\":{},\"units\":{},\"parse_ns\":{},\"html_ns\":{},\"raw_events\":{},\"events\":{},\"content\":{},\"digest\":\"{}\"}}", docs.len(), rounds * docs.len(), if mode == "parse" { ns } else { 0 }, if mode == "html" { ns } else { 0 }, raw_events, events, content, hash);
 }
