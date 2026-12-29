@@ -11,13 +11,16 @@ corpus:
 	rustc --edition 2021 -O $(root)corpus.rs -o $(setup)/corpus.gen
 	$(setup)/corpus.gen $(setup)/corpus
 	(cd $(setup)/corpus && sha256sum --quiet -c $(root)corpus.sha256)
+# Every engine and every harness run must end with the same digest, fold, count and size.
 check: all
-	@set -e; mkdir -p $(setup)/check; for row in $(rows); do \
-	  ho=$$($(setup)/hirsel-bin "$$row" $(setup)/check); \
-	  po=$$($(setup)/peer "$$row" $(setup) $(setup)/check); \
-	  h=$$(printf '%s\n' "$$ho" | sed -n 's/.*"digest":"\([0-9]*\)".*/\1/p'); \
-	  p=$$(printf '%s\n' "$$po" | sed -n 's/.*"digest":"\([0-9]*\)".*/\1/p'); \
-	  hf=$$(printf '%s\n' "$$ho" | sed -n 's/.*"fold":"\([0-9]*\)".*/\1/p'); \
-	  pf=$$(printf '%s\n' "$$po" | sed -n 's/.*"fold":"\([0-9]*\)".*/\1/p'); \
-	  test -n "$$h" -a "$$h" = "$$p" -a -n "$$hf" -a "$$hf" = "$$pf" || { echo "check mismatch $$row hirsel=$$ho peer=$$po" >&2; exit 1; }; \
+	@set -e; cd $(setup); mkdir -p check; \
+	for row in $(rows); do \
+	  set -- "hirsel-bin $$row check" "hirsel-bin harness-$$row check" "peer $$row . check" "peer harness-$$row . check"; \
+	  if test $$row = write-cookie-8; then set -- "$$@" "peer $$row . check push_str"; fi; \
+	  want=; \
+	  for run in "$$@"; do \
+	    got=$$(./$$run | sed -n 's/^{"row":"[^"]*",\(.*\),"kernel_ns":[0-9]*}$$/\1/p'); \
+	    want=$${want:-$$got}; \
+	    test -n "$$got" -a "$$got" = "$$want" || { echo "check mismatch: $$run: $$got, want $$want" >&2; exit 1; }; \
+	  done; \
 	done

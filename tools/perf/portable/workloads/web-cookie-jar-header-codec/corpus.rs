@@ -14,16 +14,16 @@ fn main() {
     write(&root, "cookie-1", &["a=1".to_string()]);
     write(&root, "cookie-8", &["a=1; b=two; c=three; d=four; e=five; f=six; g=seven; h=eight".to_string()]);
     write(&root, "cookie-32", &[(0..32).map(|i| format!("c{i:02}=value{i:02}")).collect::<Vec<_>>().join("; ")].into_iter().collect::<Vec<_>>());
-    write(&root, "write-set-noexpires", &["writer".to_string()]);
-    write(&root, "write-set-expires", &["writer".to_string()]);
-    write(&root, "write-cookie-8", &["writer".to_string()]);
+    write(&root, "write-set-noexpires", &["session=alpha-0123456789".to_string()]);
+    write(&root, "write-set-expires", &["session=alpha-0123456789".to_string()]);
+    write(&root, "write-cookie-8", &('a'..='h').map(|x| format!("{x}=value-0123456789")).collect::<Vec<_>>());
     let mut fifty = Vec::new();
     for i in 0..50 { fifty.push(format!("c{i:03}=v{i:03}; Domain=site42.example.test; Path=/app; Secure")); }
     write(&root, "jar-50", &fifty);
     let mut three_thousand = Vec::new();
     for i in 0..3000 {
         let d = i % 300;
-        three_thousand.push(format!("c{i:04}=v{i:04}; Domain=site{d:03}.example.test; Path=/app; Secure"));
+        three_thousand.push(format!("c{i:04}=v{i:04}; Domain=site{d:02}.example.test; Path=/app; Secure"));
     }
     write(&root, "jar-3000", &three_thousand);
     write(&root, "jar-header-3000", &three_thousand);

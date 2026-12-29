@@ -4,6 +4,7 @@ use std::{
     env,
     fmt::Write as FmtWrite,
     fs,
+    hint::black_box,
     io::{Read, Write},
     time::Instant,
 };
@@ -21,7 +22,7 @@ fn feed(mut h: u64, b: &[u8]) -> u64 {
     }
     h
 }
-fn opt_text(mut h: u64, x: Option<&str>) -> u64 {
+fn opt_text(h: u64, x: Option<&str>) -> u64 {
     match x {
         Some(s) => feed(word(h, 1), s.as_bytes()),
         None => word(h, 0),
@@ -43,8 +44,14 @@ fn cookie_digest(mut h: u64, c: &Cookie<'_>) -> u64 {
             None => 0,
         },
     );
-    h = word(h, c.max_age().is_some() as u64);
-    word(h, c.expires_datetime().is_some() as u64)
+    h = match c.max_age() {
+        Some(x) => word(word(h, 1), x.whole_seconds() as u64),
+        None => word(h, 0),
+    };
+    match c.expires_datetime() {
+        Some(x) => word(word(h, 1), x.unix_timestamp() as u64),
+        None => word(h, 0),
+    }
 }
 fn fold_bytes(mut h: u64, b: &[u8]) -> u64 {
     h = word(h, b.len() as u64);
@@ -56,7 +63,7 @@ fn fold_bytes(mut h: u64, b: &[u8]) -> u64 {
     }
     h
 }
-fn fold_opt(mut h: u64, x: Option<&str>) -> u64 {
+fn fold_opt(h: u64, x: Option<&str>) -> u64 {
     match x {
         Some(s) => fold_bytes(word(h, 1), s.as_bytes()),
         None => word(h, 0),
@@ -91,14 +98,6 @@ fn lines(data: &[u8]) -> Vec<Vec<u8>> {
 fn read_lines(root: &str, row: &str) -> Vec<Vec<u8>> {
     lines(&fs::read(format!("{root}/corpus/{row}.txt")).unwrap())
 }
-fn repeats(row: &str) -> u64 {
-    match row {
-        "set-short" | "set-full" | "set-long-4k" | "owned-parse" => 20_000,
-        "cookie-1" | "cookie-8" | "cookie-32" => 50_000,
-        "write-set-noexpires" | "write-set-expires" | "write-cookie-8" => 50_000,
-        _ => 1,
-    }
-}
 fn fifo(path: &str, command: &str) {
     let ctl = format!("{path}/perf.ctl");
     let ack = format!("{path}/perf.ack");
@@ -113,289 +112,373 @@ fn fifo(path: &str, command: &str) {
     f.read_exact(&mut b).unwrap();
     assert_eq!(&b, b"ack\n\0");
 }
-fn header_digest(row: &str, rows: &[Vec<u8>]) -> u64 {
-    let mut h = FNV_OFFSET;
-    for raw in rows {
-        let s = std::str::from_utf8(raw).unwrap();
-        if matches!(row, "set-short" | "set-full" | "set-long-4k") {
-            match Cookie::parse(s) {
-                Ok(c) => {
-                    h = cookie_digest(h, &c);
-                    h = word(h, 1);
-                }
-                Err(_) => h = word(h, 0),
-            }
-        } else if row == "owned-parse" {
-            match Cookie::parse(s) {
-                Ok(c) => {
-                    let c = c.into_owned();
-                    h = feed(feed(h, c.name().as_bytes()), c.value().as_bytes());
-                    h = word(h, 1);
-                }
-                Err(_) => h = word(h, 0),
-            }
-        } else {
-            let mut n = 0;
-            for c in Cookie::split_parse(s) {
-                match c {
-                    Ok(c) => {
-                        n += 1;
-                        h = feed(feed(h, c.name().as_bytes()), c.value().as_bytes());
-                    }
-                    Err(_) => h = word(h, 0),
-                }
-            }
-            h = word(h, n);
+struct Sample {
+    fold: u64,
+    ops: u64,
+    bytes: u64,
+    /// Cookies a jar row's request gets, 0 for the other rows.
+    matched: u64,
+    ns: u128,
+}
+
+/// The timed window: perf's counters and the clock are on between `open` and `close`.
+struct Window<'a> {
+    dir: &'a str,
+    start: Instant,
+}
+impl<'a> Window<'a> {
+    fn open(dir: &'a str) -> Self {
+        fifo(dir, "enable\n");
+        Window {
+            dir,
+            start: Instant::now(),
         }
     }
-    h
+    fn close(self) -> u128 {
+        let ns = self.start.elapsed().as_nanos();
+        fifo(self.dir, "disable\n");
+        ns
+    }
 }
-fn header_timed(row: &str, rows: &[Vec<u8>]) -> (u64, u64, u64) {
+
+fn repeats(row: &str) -> u64 {
+    match row {
+        "set-short" => 800_000,
+        "set-full" => 300_000,
+        "set-long-4k" => 150_000,
+        "owned-parse" => 400_000,
+        "cookie-1" => 2_000_000,
+        "cookie-8" => 300_000,
+        "cookie-32" => 60_000,
+        "write-set-noexpires" | "write-cookie-8" => 1_500_000,
+        "write-set-expires" => 600_000,
+        "jar-50" => 80,
+        "jar-3000" | "jar-header-3000" => 150,
+        "jar-replace" => 1_500,
+        _ => 25_000,
+    }
+}
+fn lookup_rounds(row: &str) -> u64 {
+    if row == "jar-50" {
+        1_000
+    } else {
+        30
+    }
+}
+fn text(raw: &[u8]) -> &str {
+    std::str::from_utf8(raw).unwrap()
+}
+fn total(rows: &[Vec<u8>]) -> u64 {
+    rows.iter().map(|x| x.len() as u64).sum()
+}
+
+fn set_row(row: &str, rows: &[Vec<u8>], codec: bool, dir: &str) -> (u64, Sample) {
+    let ready: Vec<Cookie> = rows.iter().map(|x| Cookie::parse(text(x)).unwrap()).collect();
+    let digest = ready.iter().fold(FNV_OFFSET, cookie_digest);
+    let repeats = repeats(row);
     let mut fold = FNV_OFFSET;
-    let mut ops = 0;
-    let mut total = 0;
-    for _ in 0..repeats(row) {
-        for raw in rows {
-            total += raw.len() as u64;
-            let s = std::str::from_utf8(raw).unwrap();
-            if matches!(row, "set-short" | "set-full" | "set-long-4k") {
-                match Cookie::parse(s) {
-                    Ok(c) => {
-                        fold = fold_cookie(fold, &c);
-                        fold = word(fold, 1);
-                    }
-                    Err(_) => fold = word(fold, 0),
-                }
-            } else if row == "owned-parse" {
-                match Cookie::parse(s) {
-                    Ok(c) => {
-                        let c = c.into_owned();
-                        fold = fold_bytes(fold, c.name().as_bytes());
-                        fold = fold_bytes(fold, c.value().as_bytes());
-                        fold = word(fold, 1);
-                    }
-                    Err(_) => fold = word(fold, 0),
-                }
-            } else {
+    let w = Window::open(dir);
+    if codec {
+        for _ in 0..repeats {
+            for raw in rows {
+                fold = match Cookie::parse(text(raw)) {
+                    Ok(c) => word(fold_cookie(fold, &c), 1),
+                    Err(_) => word(fold, 0),
+                };
+            }
+        }
+    } else {
+        for _ in 0..repeats {
+            for c in &ready {
+                fold = word(fold_cookie(fold, c), 1);
+            }
+        }
+    }
+    let ns = w.close();
+    let ops = repeats * rows.len() as u64;
+    (digest, Sample { fold, ops, bytes: repeats * total(rows), matched: 0, ns })
+}
+
+fn fold_owned(h: u64, c: &Cookie<'_>) -> u64 {
+    fold_bytes(fold_bytes(h, c.name().as_bytes()), c.value().as_bytes())
+}
+fn owned_row(row: &str, rows: &[Vec<u8>], codec: bool, dir: &str) -> (u64, Sample) {
+    let ready: Vec<Cookie<'static>> = rows
+        .iter()
+        .map(|x| Cookie::parse(text(x)).unwrap().into_owned())
+        .collect();
+    let mut digest = FNV_OFFSET;
+    for c in &ready {
+        digest = feed(feed(digest, c.name().as_bytes()), c.value().as_bytes());
+        digest = opt_text(digest, c.domain());
+        digest = opt_text(digest, c.path());
+        digest = word(digest, c.http_only().unwrap_or(false) as u64);
+    }
+    let repeats = repeats(row);
+    let mut fold = FNV_OFFSET;
+    let w = Window::open(dir);
+    if codec {
+        for _ in 0..repeats {
+            for raw in rows {
+                fold = match Cookie::parse(text(raw)) {
+                    Ok(c) => word(fold_owned(fold, &c.into_owned()), 1),
+                    Err(_) => word(fold, 0),
+                };
+            }
+        }
+    } else {
+        for _ in 0..repeats {
+            for c in &ready {
+                fold = word(fold_owned(fold, c), 1);
+            }
+        }
+    }
+    let ns = w.close();
+    let ops = repeats * rows.len() as u64;
+    (digest, Sample { fold, ops, bytes: repeats * total(rows), matched: 0, ns })
+}
+
+fn cookie_row(row: &str, rows: &[Vec<u8>], codec: bool, dir: &str) -> (u64, Sample) {
+    let ready: Vec<Vec<Cookie>> = rows
+        .iter()
+        .map(|x| Cookie::split_parse(text(x)).map(|c| c.unwrap()).collect())
+        .collect();
+    let mut digest = FNV_OFFSET;
+    for cookies in &ready {
+        for c in cookies {
+            digest = feed(feed(digest, c.name().as_bytes()), c.value().as_bytes());
+        }
+        digest = word(digest, cookies.len() as u64);
+    }
+    let repeats = repeats(row);
+    let mut fold = FNV_OFFSET;
+    let w = Window::open(dir);
+    if codec {
+        for _ in 0..repeats {
+            for raw in rows {
                 let mut n = 0;
-                for c in Cookie::split_parse(s) {
+                for c in Cookie::split_parse(text(raw)) {
                     match c {
                         Ok(c) => {
                             n += 1;
-                            fold = fold_bytes(fold, c.name().as_bytes());
-                            fold = fold_bytes(fold, c.value().as_bytes());
+                            fold = fold_owned(fold, &c);
                         }
                         Err(_) => fold = word(fold, 0),
                     }
                 }
                 fold = word(fold, n);
             }
-            ops += 1;
-        }
-    }
-    (fold, ops, total)
-}
-fn writer_once(row: &str) -> String {
-    let mut out = String::with_capacity(512);
-    if row == "write-cookie-8" {
-        for (i, name) in ["a", "b", "c", "d", "e", "f", "g", "h"]
-            .into_iter()
-            .enumerate()
-        {
-            if i > 0 {
-                out.push_str("; ");
-            }
-            let c = Cookie::new(name, "value-0123456789");
-            write!(&mut out, "{}", c.stripped()).unwrap();
         }
     } else {
-        let mut c = Cookie::new("session", "alpha-0123456789");
-        if row == "write-set-expires" {
-            c.set_expires(cookie::time::OffsetDateTime::from_unix_timestamp(2064832496).unwrap());
-        }
-        write!(&mut out, "{c}").unwrap();
-    }
-    out
-}
-fn writer_digest(row: &str) -> u64 {
-    feed(FNV_OFFSET, writer_once(row).as_bytes())
-}
-fn writer_timed(row: &str) -> (u64, u64, u64) {
-    let mut fold = FNV_OFFSET;
-    let mut ops = 0;
-    let mut out = String::with_capacity(512);
-    for _ in 0..repeats(row) {
-        out.clear();
-        if row == "write-cookie-8" {
-            for (i, name) in ["a", "b", "c", "d", "e", "f", "g", "h"]
-                .into_iter()
-                .enumerate()
-            {
-                if i > 0 {
-                    out.push_str("; ");
+        for _ in 0..repeats {
+            for cookies in &ready {
+                for c in cookies {
+                    fold = fold_owned(fold, c);
                 }
-                let c = Cookie::new(name, "value-0123456789");
-                write!(&mut out, "{}", c.stripped()).unwrap();
+                fold = word(fold, cookies.len() as u64);
             }
-        } else {
-            let mut c = Cookie::new("session", "alpha-0123456789");
-            if row == "write-set-expires" {
-                c.set_expires(
-                    cookie::time::OffsetDateTime::from_unix_timestamp(2064832496).unwrap(),
-                );
-            }
-            write!(&mut out, "{c}").unwrap();
         }
-        fold = fold_bytes(fold, out.as_bytes());
-        ops += 1;
     }
-    (fold, ops, out.len() as u64)
+    let ns = w.close();
+    let ops = repeats * rows.len() as u64;
+    (digest, Sample { fold, ops, bytes: repeats * total(rows), matched: 0, ns })
 }
-fn store_all(store: &mut CookieStore, rows: &[Vec<u8>], url: &Url, mut h: u64) -> (u64, u64) {
-    for raw in rows {
-        let s = std::str::from_utf8(raw).unwrap();
-        let stored = match store.parse(s, url) {
-            Ok(StoreAction::Inserted | StoreAction::UpdatedExisting) => 1,
-            Ok(StoreAction::ExpiredExisting) | Err(_) => 0,
-        };
-        h = word(h, stored);
-    }
-    (h, rows.iter().map(|x| x.len() as u64).sum())
-}
-fn jar_digest(row: &str, rows: &[Vec<u8>]) -> u64 {
-    let url = Url::parse("https://site42.example.test/app/index").unwrap();
-    let mut store = CookieStore::new();
-    let (mut h, _) = store_all(&mut store, rows, &url, FNV_OFFSET);
-    let vals: Vec<_> = store.get_request_values(&url).collect();
-    h = word(h, vals.len() as u64);
-    for (name, value) in vals {
-        h = feed(feed(h, name.as_bytes()), value.as_bytes());
-    }
-    if row == "jar-header-3000" {
-        let mut s = String::new();
-        for (i, (name, value)) in store.get_request_values(&url).enumerate() {
-            if i > 0 {
-                s.push_str("; ");
-            }
-            s.push_str(name);
-            s.push('=');
-            s.push_str(value);
+
+/// cookie-rs's own display of a pair, into the caller's buffer.
+fn write_display(out: &mut String, cookies: &[Cookie<'_>]) {
+    for (i, c) in cookies.iter().enumerate() {
+        if i > 0 {
+            out.push_str("; ");
         }
-        h = feed(h, s.as_bytes());
+        write!(out, "{}", c.stripped()).unwrap();
+    }
+}
+/// Plain pushes of the names and values cookie-rs holds, without its writer.
+fn write_push(out: &mut String, cookies: &[Cookie<'_>]) {
+    for (i, c) in cookies.iter().enumerate() {
+        if i > 0 {
+            out.push_str("; ");
+        }
+        out.push_str(c.name());
+        out.push('=');
+        out.push_str(c.value());
+    }
+}
+fn write_session(out: &mut String, name: &str, value: &str, expires: Option<i64>) {
+    let mut c = Cookie::new(name, value);
+    if let Some(at) = expires {
+        c.set_expires(cookie::time::OffsetDateTime::from_unix_timestamp(at).unwrap());
+    }
+    write!(out, "{c}").unwrap();
+}
+fn writer_row(row: &str, rows: &[Vec<u8>], push: bool, codec: bool, dir: &str) -> (u64, Sample) {
+    let pairs: Vec<(&str, &str)> = rows.iter().map(|x| text(x).split_once('=').unwrap()).collect();
+    let cookies: Vec<Cookie> = pairs.iter().map(|&(n, v)| Cookie::new(n, v)).collect();
+    let (name, value) = pairs[0];
+    let expires = black_box((row == "write-set-expires").then_some(2_064_832_496));
+    let mut out = String::with_capacity(512);
+    match (row == "write-cookie-8", push) {
+        (true, false) => write_display(&mut out, &cookies),
+        (true, true) => write_push(&mut out, &cookies),
+        _ => write_session(&mut out, name, value, expires),
+    }
+    let digest = feed(FNV_OFFSET, out.as_bytes());
+    let repeats = repeats(row);
+    let mut fold = FNV_OFFSET;
+    let w = Window::open(dir);
+    if !codec {
+        for _ in 0..repeats {
+            fold = fold_bytes(fold, black_box(&out).as_bytes());
+        }
+    } else if row != "write-cookie-8" {
+        for _ in 0..repeats {
+            out.clear();
+            write_session(&mut out, name, value, expires);
+            fold = fold_bytes(fold, out.as_bytes());
+        }
+    } else if push {
+        for _ in 0..repeats {
+            out.clear();
+            write_push(&mut out, &cookies);
+            fold = fold_bytes(fold, out.as_bytes());
+        }
+    } else {
+        for _ in 0..repeats {
+            out.clear();
+            write_display(&mut out, &cookies);
+            fold = fold_bytes(fold, out.as_bytes());
+        }
+    }
+    let ns = w.close();
+    (digest, Sample { fold, ops: repeats, bytes: repeats * out.len() as u64, matched: 0, ns })
+}
+
+fn store(store: &mut CookieStore, raw: &[u8], url: &Url) -> u64 {
+    match store.parse(text(raw), url) {
+        Ok(StoreAction::Inserted | StoreAction::UpdatedExisting) => 1,
+        Ok(StoreAction::ExpiredExisting) | Err(_) => 0,
+    }
+}
+fn header(store: &CookieStore, url: &Url) -> String {
+    let mut s = String::new();
+    for (i, (name, value)) in store.get_request_values(url).enumerate() {
+        if i > 0 {
+            s.push_str("; ");
+        }
+        s.push_str(name);
+        s.push('=');
+        s.push_str(value);
+    }
+    s
+}
+fn fold_matches<'a>(h: u64, pairs: impl Iterator<Item = (&'a str, &'a str)>) -> u64 {
+    let mut count = 0;
+    let mut first = ("", "");
+    let mut last = ("", "");
+    for pair in pairs {
+        if count == 0 {
+            first = pair;
+        }
+        last = pair;
+        count += 1;
+    }
+    let mut h = word(h, count);
+    if count > 0 {
+        h = fold_bytes(h, first.0.as_bytes());
+        h = fold_bytes(h, last.0.as_bytes());
+        h = fold_bytes(h, first.1.as_bytes());
+        h = fold_bytes(h, last.1.as_bytes());
     }
     h
 }
-fn harness_timed(row: &str, rows: &[Vec<u8>]) -> (u64, u64, u64) {
+/// The page that sets a jar row's cookie, on the host its Domain attribute names.
+fn setter(raw: &[u8]) -> Url {
+    let host = text(raw).split("Domain=").nth(1).unwrap().split(';').next().unwrap();
+    Url::parse(&format!("https://{host}/app/index")).unwrap()
+}
+fn jar_row(row: &str, rows: &[Vec<u8>], codec: bool, dir: &str) -> (u64, Sample) {
+    let at: Vec<Url> = rows.iter().map(|raw| setter(raw)).collect();
+    let lookup = Url::parse("https://site42.example.test/app/index/detail").unwrap();
+    let mut ready = CookieStore::new();
+    let stored: Vec<u64> = rows.iter().zip(&at).map(|(raw, at)| store(&mut ready, raw, at)).collect();
+    let matched: Vec<(&str, &str)> = ready.get_request_values(&lookup).collect();
+    let line = header(&ready, &lookup);
+    let mut digest = stored.iter().fold(FNV_OFFSET, |h, &x| word(h, x));
+    digest = word(digest, matched.len() as u64);
+    for (name, value) in &matched {
+        digest = feed(feed(digest, name.as_bytes()), value.as_bytes());
+    }
+    let with_header = row == "jar-header-3000";
+    if with_header {
+        digest = feed(digest, line.as_bytes());
+    }
+    let repeats = repeats(row);
+    let rounds = lookup_rounds(row);
     let mut fold = FNV_OFFSET;
-    let mut ops = 0;
-    let mut total = 0;
-    if row.starts_with("write-") {
-        let out = writer_once(row);
-        for _ in 0..repeats(row) {
-            fold = fold_bytes(fold, out.as_bytes());
-            ops += 1;
-        }
-        total = out.len() as u64;
-    } else {
-        for _ in 0..repeats(row) {
-            for raw in rows {
-                total += raw.len() as u64;
-                fold = fold_bytes(fold, raw);
-                ops += 1;
+    let w = Window::open(dir);
+    if codec {
+        for _ in 0..repeats {
+            let mut jar = CookieStore::new();
+            for (raw, at) in rows.iter().zip(&at) {
+                fold = word(fold, store(&mut jar, raw, at));
             }
-        }
-        if row.starts_with("jar-") {
-            let rounds = if row == "jar-50" { 1000 } else { 30 };
             for _ in 0..rounds {
-                fold = word(fold, 0);
-                ops += 1;
-            }
-        }
-    }
-    (fold, ops, total)
-}
-fn jar_timed(row: &str, rows: &[Vec<u8>]) -> (u64, u64, u64) {
-    let url = Url::parse("https://site42.example.test/app/index").unwrap();
-    let mut store = CookieStore::new();
-    let (mut fold, total) = store_all(&mut store, rows, &url, FNV_OFFSET);
-    let rounds = if row == "jar-50" { 1000 } else { 30 };
-    let mut ops = rows.len() as u64;
-    for _ in 0..rounds {
-        let mut count = 0u64;
-        let mut first_name = "";
-        let mut first_value = "";
-        let mut last_name = "";
-        let mut last_value = "";
-        for (name, value) in store.get_request_values(&url) {
-            if count == 0 {
-                first_name = name;
-                first_value = value;
-            }
-            last_name = name;
-            last_value = value;
-            count += 1;
-        }
-        fold = word(fold, count);
-        if count > 0 {
-            fold = fold_bytes(fold, first_name.as_bytes());
-            fold = fold_bytes(fold, last_name.as_bytes());
-            fold = fold_bytes(fold, first_value.as_bytes());
-            fold = fold_bytes(fold, last_value.as_bytes());
-        }
-        if row == "jar-header-3000" {
-            let mut s = String::new();
-            for (i, (name, value)) in store.get_request_values(&url).enumerate() {
-                if i > 0 {
-                    s.push_str("; ");
+                fold = fold_matches(fold, jar.get_request_values(&lookup));
+                if with_header {
+                    fold = fold_bytes(fold, header(&jar, &lookup).as_bytes());
                 }
-                s.push_str(name);
-                s.push('=');
-                s.push_str(value);
             }
-            fold = fold_bytes(fold, s.as_bytes());
         }
-        ops += 1;
+    } else {
+        let ends: Vec<(&str, &str)> = matched.first().into_iter().chain(matched.last()).copied().collect();
+        for _ in 0..repeats {
+            for &x in &stored {
+                fold = word(fold, x);
+            }
+            for _ in 0..rounds {
+                fold = word(fold, matched.len() as u64);
+                if let [first, last] = black_box(&ends)[..] {
+                    fold = fold_bytes(fold, first.0.as_bytes());
+                    fold = fold_bytes(fold, last.0.as_bytes());
+                    fold = fold_bytes(fold, first.1.as_bytes());
+                    fold = fold_bytes(fold, last.1.as_bytes());
+                }
+                if with_header {
+                    fold = fold_bytes(fold, line.as_bytes());
+                }
+            }
+        }
     }
-    (fold, ops, total)
+    let ns = w.close();
+    let ops = repeats * (rows.len() as u64 + rounds);
+    (digest, Sample { fold, ops, bytes: repeats * total(rows), matched: matched.len() as u64, ns })
 }
+
+/// `harness-ROW` runs the loop and the fold of ROW over results prepared before the window.
 fn main() {
-    let row = env::args().nth(1).unwrap();
-    let root = env::args().nth(2).unwrap();
-    let sample = env::args().nth(3).unwrap();
-    let actual = row.strip_prefix("harness-").unwrap_or(&row);
-    let rows = read_lines(&root, actual);
-    if row.starts_with("harness-") {
-        fifo(&sample, "enable\n");
-        let start = Instant::now();
-        let (fold, ops, total) = harness_timed(actual, &rows);
-        let ns = start.elapsed().as_nanos();
-        fifo(&sample, "disable\n");
-        println!(
-            r#"{{"row":"{}","digest":"{}","fold":"{}","ops":{},"bytes":{},"kernel_ns":{}}}"#,
-            row, FNV_OFFSET, fold, ops, total, ns
-        );
-        return;
-    }
-    let digest = if row.starts_with("write-") {
-        writer_digest(&row)
-    } else if row.starts_with("jar-") {
-        jar_digest(&row, &rows)
-    } else {
-        header_digest(&row, &rows)
+    let args: Vec<String> = env::args().collect();
+    let (name, root) = (&args[1], &args[2]);
+    // The runner names a sample's folder relative to the setup folder.
+    let dir = &format!("{root}/{}", args[3]);
+    let push = args.get(4).is_some_and(|x| x == "push_str");
+    let (row, codec) = match name.strip_prefix("harness-") {
+        Some(row) => (row, false),
+        None => (name.as_str(), true),
     };
-    fifo(&sample, "enable\n");
-    let start = Instant::now();
-    let (fold, ops, total) = if row.starts_with("write-") {
-        writer_timed(&row)
+    let rows = read_lines(root, row);
+    let (digest, s) = if row.starts_with("write-") {
+        writer_row(row, &rows, push, codec, dir)
     } else if row.starts_with("jar-") {
-        jar_timed(&row, &rows)
+        jar_row(row, &rows, codec, dir)
+    } else if row.starts_with("cookie-") {
+        cookie_row(row, &rows, codec, dir)
+    } else if row == "owned-parse" {
+        owned_row(row, &rows, codec, dir)
     } else {
-        header_timed(&row, &rows)
+        set_row(row, &rows, codec, dir)
     };
-    let ns = start.elapsed().as_nanos();
-    fifo(&sample, "disable\n");
     println!(
-        r#"{{"row":"{}","digest":"{}","fold":"{}","ops":{},"bytes":{},"kernel_ns":{}}}"#,
-        row, digest, fold, ops, total, ns
+        r#"{{"row":"{}","digest":"{}","fold":"{}","ops":{},"bytes":{},"matched":{},"kernel_ns":{}}}"#,
+        name, digest, s.fold, s.ops, s.bytes, s.matched, s.ns
     );
 }
