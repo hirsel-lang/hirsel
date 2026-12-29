@@ -1,6 +1,6 @@
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use http_body_util::StreamBody;
-use std::{convert::Infallible, fs, io::Write, pin::Pin, task::{Context, Poll, RawWaker, RawWakerVTable, Waker}, time::Duration};
+use std::{convert::Infallible, fs, hint::black_box, io::Write, pin::Pin, task::{Context, Poll, RawWaker, RawWakerVTable, Waker}, time::Duration};
 use std::fs::OpenOptions;
 use std::io::Read;
 use tonic::{Code, Request, Status};
@@ -228,8 +228,8 @@ fn timeout_ns(v: &str) -> Option<u64> {
     }))
 }
 
-fn tonic_refused(frame: Bytes) -> bool {
-    let mut s = Streaming::new_request(HashDecoder { owned: false }, body(vec![frame]), None, Some(4 * 1024 * 1024));
+fn tonic_refused(frame: &Bytes) -> bool {
+    let mut s = Streaming::new_request(HashDecoder { owned: false }, body(vec![frame.clone()]), None, Some(4 * 1024 * 1024));
     let w = unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) };
     let mut c = Context::from_waker(&w);
     match Pin::new(&mut s).poll_next(&mut c) {
@@ -239,19 +239,28 @@ fn tonic_refused(frame: Bytes) -> bool {
 }
 
 fn negative_answer() -> Bytes {
+    let bad_frames = [
+        Bytes::from(vec![0x01, 0x00, 0x00, 0x00, 0x00]),
+        Bytes::from(vec![0x02, 0x00, 0x00, 0x00, 0x00]),
+        Bytes::from(vec![0x00, 0xff, 0xff, 0xff, 0xff]),
+        Bytes::from(vec![0x00, 0x00]),
+        Bytes::from(vec![0x00, 0x00, 0x00, 0x00, 0x01]),
+    ];
+    let invalid_bin = Bytes::from(vec![b'Z', b'!', b'8']);
+    let pseudo = String::from(":path");
     let mut out = Vec::with_capacity(NEGATIVE_COUNT);
     for i in 0..NEGATIVE_COUNT {
         let refused = match i % 8 {
-            0 => tonic_refused(Bytes::from_static(b"\x01\x00\x00\x00\x00")),
-            1 => tonic_refused(Bytes::from_static(b"\x02\x00\x00\x00\x00")),
-            2 => tonic_refused(Bytes::from_static(b"\x00\xff\xff\xff\xff")),
-            3 => tonic_refused(Bytes::from_static(b"\x00\x00")),
-            4 => tonic_refused(Bytes::from_static(b"\x00\x00\x00\x00\x01")),
+            0 => tonic_refused(black_box(&bad_frames[0])),
+            1 => tonic_refused(black_box(&bad_frames[1])),
+            2 => tonic_refused(black_box(&bad_frames[2])),
+            3 => tonic_refused(black_box(&bad_frames[3])),
+            4 => tonic_refused(black_box(&bad_frames[4])),
             5 => unsafe {
-                tonic::metadata::MetadataValue::<tonic::metadata::Binary>::from_shared_unchecked(Bytes::from_static(b"Z!8"))
+                tonic::metadata::MetadataValue::<tonic::metadata::Binary>::from_shared_unchecked(black_box(invalid_bin.clone()))
             }.to_bytes().is_err(),
-            6 => ":path".parse::<tonic::metadata::MetadataKey<tonic::metadata::Ascii>>().is_err(),
-            _ => ":path".parse::<tonic::metadata::MetadataKey<tonic::metadata::Ascii>>().is_err(),
+            6 => black_box(pseudo.as_str()).parse::<tonic::metadata::MetadataKey<tonic::metadata::Ascii>>().is_err(),
+            _ => black_box(pseudo.as_str()).parse::<tonic::metadata::MetadataKey<tonic::metadata::Ascii>>().is_err(),
         };
         out.push(refused as u8);
     }
@@ -301,12 +310,19 @@ fn main() {
             (LARGE_COUNT as u64, ans, elapsed)
         },
         "timeouts" => {
-            let xs = ["1n", "10u", "1234S", "00000001M", "99999999M", "0S"];
+            let xs = vec![
+                String::from("1n"),
+                String::from("10u"),
+                String::from("1234S"),
+                String::from("00000001M"),
+                String::from("99999999M"),
+                String::from("0S"),
+            ];
             let (out, elapsed) = timed(fifo, || {
                 let mut out = Vec::with_capacity(METADATA_BATCHES * xs.len() * 8);
                 for _ in 0..METADATA_BATCHES {
-                    for v in xs {
-                        let n = timeout_ns(v).unwrap_or(0);
+                    for v in black_box(&xs) {
+                        let n = timeout_ns(black_box(v.as_str())).unwrap_or(0);
                         let _ = protocol_timeout(n);
                         out.extend(n.to_le_bytes());
                     }
@@ -316,13 +332,14 @@ fn main() {
             (METADATA_BATCHES as u64, Bytes::from(out), elapsed)
         },
         "status" => {
-            let codes = [400u64, 401, 403, 404, 429, 502, 503, 504, 200];
+            let codes = vec![400u64, 401, 403, 404, 429, 502, 503, 504, 200];
+            let message = String::from("Hello ?");
             let (out, elapsed) = timed(fifo, || {
                 let mut out = Vec::with_capacity(METADATA_BATCHES * codes.len() * 10);
                 for _ in 0..METADATA_BATCHES {
-                    for n in codes {
+                    for &n in black_box(&codes) {
                         let c = match n { 400 => Code::Internal, 401 => Code::Unauthenticated, 403 => Code::PermissionDenied, 404 => Code::Unimplemented, 429 | 502 | 503 | 504 => Code::Unavailable, _ => Code::Unknown };
-                        let st = Status::new(c, "Hello ?");
+                        let st = Status::new(c, black_box(message.as_str()));
                         let mut h = http::HeaderMap::new();
                         st.add_header(&mut h).unwrap();
                         let parsed = Status::from_header_map(&h).unwrap();
@@ -336,12 +353,17 @@ fn main() {
             (METADATA_BATCHES as u64, Bytes::from(out), elapsed)
         },
         "bin" => {
-            let xs = [b"f".as_slice(), b"fo", b"foo", b"\0\xff"];
+            let xs = vec![
+                Bytes::from(vec![b'f']),
+                Bytes::from(vec![b'f', b'o']),
+                Bytes::from(vec![b'f', b'o', b'o']),
+                Bytes::from(vec![0, 0xff]),
+            ];
             let (out, elapsed) = timed(fifo, || {
                 let mut out = Vec::with_capacity(METADATA_BATCHES * 32);
                 for _ in 0..METADATA_BATCHES {
-                    for x in xs {
-                        let v = tonic::metadata::MetadataValue::<tonic::metadata::Binary>::from_bytes(x);
+                    for x in black_box(&xs) {
+                        let v = tonic::metadata::MetadataValue::<tonic::metadata::Binary>::from_bytes(black_box(x.as_ref()));
                         out.extend(v.as_encoded_bytes());
                         out.push(0);
                         out.extend(v.to_bytes().unwrap());
@@ -353,14 +375,25 @@ fn main() {
             (METADATA_BATCHES as u64, Bytes::from(out), elapsed)
         },
         "metadata" => {
+            let good_key = String::from("x-a_b.9");
+            let good_value = b"v ~".to_vec();
+            let binary_key = String::from("trace-bin");
+            let binary_value = vec![0, 0xff];
+            let reserved_key = String::from(":path");
+            let bad_value = b"a\nb".to_vec();
             let (out, elapsed) = timed(fifo, || {
-                let key: tonic::metadata::MetadataKey<tonic::metadata::Ascii> = "x-a_b.9".parse().unwrap();
-                let val: tonic::metadata::MetadataValue<tonic::metadata::Ascii> = tonic::metadata::MetadataValue::from_static("v ~");
                 let mut out = Vec::with_capacity(METADATA_BATCHES * 3);
                 for _ in 0..METADATA_BATCHES {
-                    out.push((key.as_str() == "x-a_b.9" && val.as_encoded_bytes() == b"v ~") as u8);
-                    out.push(":path".parse::<tonic::metadata::MetadataKey<tonic::metadata::Ascii>>().is_err() as u8);
-                    out.push(tonic::metadata::MetadataValue::<tonic::metadata::Ascii>::try_from(b"a\nb".as_slice()).is_err() as u8);
+                    let key: tonic::metadata::MetadataKey<tonic::metadata::Ascii> = black_box(good_key.as_str()).parse().unwrap();
+                    let val: tonic::metadata::MetadataValue<tonic::metadata::Ascii> = tonic::metadata::MetadataValue::try_from(black_box(good_value.as_slice())).unwrap();
+                    let binary_key: tonic::metadata::MetadataKey<tonic::metadata::Binary> = black_box(binary_key.as_str()).parse().unwrap();
+                    let binary_value = tonic::metadata::MetadataValue::<tonic::metadata::Binary>::from_bytes(black_box(binary_value.as_slice()));
+                    out.push((key.as_str() == "x-a_b.9"
+                        && val.as_encoded_bytes() == b"v ~"
+                        && binary_key.as_str() == "trace-bin"
+                        && binary_value.to_bytes().unwrap().as_ref() == b"\0\xff") as u8);
+                    out.push(black_box(reserved_key.as_str()).parse::<tonic::metadata::MetadataKey<tonic::metadata::Ascii>>().is_err() as u8);
+                    out.push(tonic::metadata::MetadataValue::<tonic::metadata::Ascii>::try_from(black_box(bad_value.as_slice())).is_err() as u8);
                 }
                 out
             });
