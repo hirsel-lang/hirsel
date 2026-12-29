@@ -2,19 +2,28 @@
 
 // Full JS/TS lexer with template-literal interpolation stack, context-aware regex literals,
 // #private identifiers, BigInt literals (123n), numeric separators, and byte spans.
+
+/// Where a token's text is. A range of the source, or, past its end, of what the tokens spelled
+/// with escapes stand for: `Tokens.spelled`.
+pkg type Text: key + send {
+    start: u32,
+    end: u32
+}
+
 pkg type TokKind: key + send =
     Eof
-    | Num(String)
-    | BigIntLit(String)
-    | Str(Bytes)
-    | TplNoSub(Option[Bytes])
-    | TplHead(Option[Bytes])
-    | TplMid(Option[Bytes])
-    | TplTail(Option[Bytes])
-    | Regex(String, String)
-    | Ident(String)
-    | EscapedReserved(String)
-    | PrivIdent(String)
+    | Num(Text)
+    | BigIntLit(Text)
+    | Str(Text)
+    | TplNoSub(Option[Text])
+    | TplHead(Option[Text])
+    | TplMid(Option[Text])
+    | TplTail(Option[Text])
+    // The pattern. The flags are the rest of the token after its closing slash.
+    | Regex(Text)
+    | Ident(Text)
+    | EscapedReserved(Text)
+    | PrivIdent(Text)
     // Keywords
     | KwLet
     | KwConst
@@ -140,8 +149,14 @@ pkg type Token: send {
     line_before: bool
 }
 
+pkg type Tokens {
+    list: List[Token],
+    spelled: Bytes
+}
+
 scoped type Lexer {
     src: Bytes,
+    spelled: Bytes,
     pos: u64,
     line_before: bool,
     brace_depth: List[u32], // Tracks `${ ... }` template nesting!
@@ -163,7 +178,14 @@ fn hex_val(b: u8) -> Option[u32] {
     Some(int.widen(d))
 }
 
-fn keyword_of(s: String) -> TokKind {
+/// The longest keyword.
+const KEYWORD_BYTES: u64 = 10
+
+/// The keyword `s` is, or the identifier at `text`, where `s` is.
+fn keyword_of(s: String, text: Text) -> TokKind {
+    if string.byte_len(s) > KEYWORD_BYTES {
+        return Ident(text)
+    }
     match s {
         "if" => KwIf,
         "do" => KwDo,
@@ -221,7 +243,7 @@ fn keyword_of(s: String) -> TokKind {
         "satisfies" => KwSatisfies,
         "implements" => KwImplements,
         "instanceof" => KwInstanceof,
-        _ => Ident(clone(s)),
+        _ => Ident(text),
     }
 }
 
@@ -232,7 +254,7 @@ fn allows_regex_after(k: TokKind) -> bool {
         Str(_) => false,
         TplNoSub(_) => false,
         TplTail(_) => false,
-        Regex(_, _) => false,
+        Regex(_) => false,
         Ident(_) => false,
         EscapedReserved(_) => false,
         PrivIdent(_) => false,
@@ -733,12 +755,38 @@ pkg fn in_identifier_property(ranges: List[u32], cp: u32) -> bool {
     false
 }
 
+fn in_source(start: u64, end: u64) -> Text {
+    Text(start: int.narrow(start), end: int.narrow(end))
+}
+
+/// Keeps `text`, which the source spells some other way.
+fn spell(mut lx: Lexer, text: Bytes) -> Text {
+    let start = list.len(lx.src) + list.len(lx.spelled)
+    list.extend(mut lx.spelled, text)
+    in_source(start, start + list.len(text))
+}
+
 fn read_identifier(
     mut lx: Lexer,
     private_name: bool,
     mut meter: val.CompileMeter,
 ) -> Result[TokKind, val.Diagnostic] {
     let start = lx.pos
+    let mut at = start
+    while at < list.len(lx.src) && lx.src[at] < 128u8 && is_ident_part(lx.src[at]) {
+        at += 1
+    }
+    if at > start
+        && !int.is_ascii_digit(lx.src[start])
+        && (at == list.len(lx.src) || (lx.src[at] != b'\\' && lx.src[at] < 128u8)) {
+        let text = in_source(start, at)
+        lx.pos = at
+        if private_name {
+            return Ok(PrivIdent(text))
+        }
+        let name = option.unwrap(string.view_utf8(list.slice(lx.src, start, at)))
+        return Ok(keyword_of(name, text))
+    }
     let mut text: Bytes = list.new()
     let mut escaped = false
     let mut unicode = false
@@ -781,18 +829,23 @@ fn read_identifier(
             pos = next
         }
     }
+    let text = if escaped {
+        spell(mut lx, string.as_bytes(name))
+    } else {
+        in_source(start, lx.pos)
+    }
     if private_name {
-        return Ok(PrivIdent(take name))
+        return Ok(PrivIdent(text))
     }
     if !escaped {
-        return Ok(keyword_of(name))
+        return Ok(keyword_of(name, text))
     }
     // Escapes cannot introduce keywords, including contextual class modifiers.
     // A reserved word is still an IdentifierName after a dot or as a key.
     if name == "debugger" || name == "package" {
-        return Ok(EscapedReserved(take name))
+        return Ok(EscapedReserved(text))
     }
-    match keyword_of(name) {
+    match keyword_of(name, text) {
         Ident(_)
             | KwGet
             | KwSet
@@ -806,7 +859,7 @@ fn read_identifier(
             | KwDeclare
             | KwAbstract
             | KwNamespace
-            | KwUndefined => Ok(Ident(take name)),
+            | KwUndefined => Ok(Ident(text)),
         Eof
             | Num(..)
             | BigIntLit(..)
@@ -919,20 +972,29 @@ fn read_identifier(
             | AmpAmpEq
             | PipePipeEq
             | QuestionQuestionEq
-            | At => Ok(EscapedReserved(take name)),
+            | At => Ok(EscapedReserved(text)),
     }
 }
 
-fn read_string(mut lx: Lexer, quote: u8) -> Result[Bytes, val.Diagnostic] {
+fn read_string(mut lx: Lexer, quote: u8) -> Result[Text, val.Diagnostic] {
     let start = lx.pos
     lx.pos += 1u64
     let n = list.len(lx.src)
-    let mut out: Bytes = list.new()
+    while lx.pos < n
+        && lx.src[lx.pos] != b'\\'
+        && lx.src[lx.pos] != b'\n'
+        && lx.src[lx.pos] != b'\r' {
+        lx.pos += 1
+        if lx.src[lx.pos - 1] == quote {
+            return Ok(in_source(start + 1, lx.pos - 1))
+        }
+    }
+    let mut out: Bytes = clone(list.slice(lx.src, start + 1, lx.pos))
     while lx.pos < n {
         let b = lx.src[lx.pos]
         if b == quote {
             lx.pos += 1u64
-            return Ok(take out)
+            return Ok(spell(mut lx, out))
         }
         if b == b'\n' || b == b'\r' {
             return Error(lex_err(lx.src, start, string.from("unterminated string literal")))
@@ -948,10 +1010,24 @@ fn read_string(mut lx: Lexer, quote: u8) -> Result[Bytes, val.Diagnostic] {
     Error(lex_err(lx.src, start, string.from("unterminated string literal")))
 }
 
+/// The text of a template segment that starts at `from` and ends here, unless it is not `valid`:
+/// what the source has when that is `exact`, else `cooked`.
+fn segment_text(mut lx: Lexer, from: u64, exact: bool, valid: bool, cooked: Bytes) -> Option[Text] {
+    if !valid {
+        None
+    } else if exact {
+        Some(in_source(from, lx.pos))
+    } else {
+        Some(spell(mut lx, cooked))
+    }
+}
+
 fn read_template(mut lx: Lexer, is_head: bool) -> Result[TokKind, val.Diagnostic] {
     // Only the parser knows whether the template is tagged. An invalid
     // escape leaves this segment uncooked but does not hide its delimiters.
     let mut valid = true
+    // Whether the source has the text itself. Until it does not, `out` stays empty.
+    let mut exact = true
     let start = lx.pos
     lx.pos += 1u64 // skip '`' or '}'
     let n = list.len(lx.src)
@@ -959,49 +1035,31 @@ fn read_template(mut lx: Lexer, is_head: bool) -> Result[TokKind, val.Diagnostic
     while lx.pos < n {
         let b = lx.src[lx.pos]
         if b == b'`' {
+            let text = segment_text(mut lx, start + 1, exact, valid, out)
             lx.pos += 1u64
             return Ok(
                 if is_head {
-                    TplNoSub(
-                        if valid {
-                            Some(take out)
-                        } else {
-                            None
-                        },
-                    )
+                    TplNoSub(text)
                 } else {
-                    TplTail(
-                        if valid {
-                            Some(take out)
-                        } else {
-                            None
-                        },
-                    )
+                    TplTail(text)
                 },
             )
         }
         if b == b'$' && lx.pos + 1u64 < n && lx.src[lx.pos + 1u64] == b'{' {
+            let text = segment_text(mut lx, start + 1, exact, valid, out)
             lx.pos += 2u64
             list.push(mut lx.brace_depth, 0u32)
             return Ok(
                 if is_head {
-                    TplHead(
-                        if valid {
-                            Some(take out)
-                        } else {
-                            None
-                        },
-                    )
+                    TplHead(text)
                 } else {
-                    TplMid(
-                        if valid {
-                            Some(take out)
-                        } else {
-                            None
-                        },
-                    )
+                    TplMid(text)
                 },
             )
+        }
+        if exact && (b == b'\\' || b == b'\r') {
+            exact = false
+            list.extend(mut out, list.slice(lx.src, start + 1, lx.pos))
         }
         if b == b'\\' {
             lx.pos += 1u64
@@ -1017,203 +1075,45 @@ fn read_template(mut lx: Lexer, is_head: bool) -> Result[TokKind, val.Diagnostic
                 lx.pos += 1u64
             }
         } else {
-            list.push(mut out, b)
+            if !exact {
+                list.push(mut out, b)
+            }
             lx.pos += 1u64
         }
     }
     Error(lex_err(lx.src, start, string.from("unterminated template literal")))
 }
 
-fn read_regex(mut lx: Lexer) -> Result[TokKind, val.Diagnostic] {
-    let start = lx.pos
-    lx.pos += 1u64 // skip '/'
-    let n = list.len(lx.src)
-    let mut pat: Bytes = list.new()
+/// The ends of the pattern and of the whole of the regex literal that starts at `start`.
+pkg fn regex_ends(src: Bytes, start: u64) -> Result[(u64, u64), val.Diagnostic] {
+    let n = list.len(src)
+    let mut pos = start + 1 // skip '/'
     let mut in_class = false
-    let mut closed = false
-    while lx.pos < n {
-        let b = lx.src[lx.pos]
-        if line_break(lx.src, lx.pos)
-            || (b == b'\\' && lx.pos + 1 < n && line_break(lx.src, lx.pos + 1)) {
-            return Error(lex_err(lx.src, start, string.from("unterminated regex literal")))
+    loop {
+        if pos >= n
+            || line_break(src, pos)
+            || (src[pos] == b'\\' && pos + 1 < n && line_break(src, pos + 1)) {
+            return Error(lex_err(src, start, string.from("unterminated regex literal")))
         }
-        if b == b'\\' && lx.pos + 1u64 < n {
-            list.push(mut pat, b)
-            list.push(mut pat, lx.src[lx.pos + 1u64])
-            lx.pos += 2u64
+        let b = src[pos]
+        if b == b'/' && !in_class {
+            break
+        }
+        if b == b'\\' && pos + 1 < n {
+            pos += 1
         } else if b == b'[' {
             in_class = true
-            list.push(mut pat, b)
-            lx.pos += 1u64
         } else if b == b']' {
             in_class = false
-            list.push(mut pat, b)
-            lx.pos += 1u64
-        } else if b == b'/' && !in_class {
-            lx.pos += 1u64
-            closed = true
-            break
-        } else {
-            list.push(mut pat, b)
-            lx.pos += 1u64
         }
+        pos += 1
     }
-    if !closed {
-        return Error(lex_err(lx.src, start, string.from("unterminated regex literal")))
+    let pattern = pos
+    pos += 1
+    while pos < n && is_ident_part(src[pos]) && space_width(src, pos) == 0 {
+        pos += 1
     }
-    let mut flags: Bytes = list.new()
-    while lx.pos < n && is_ident_part(lx.src[lx.pos]) && space_width(lx.src, lx.pos) == 0 {
-        list.push(mut flags, lx.src[lx.pos])
-        lx.pos += 1u64
-    }
-    let Ok(take pstr) = string.from_utf8(take pat) else {
-        return Error(lex_err(lx.src, start, string.from("invalid UTF-8 in regex")))
-    }
-    let Ok(take fstr) = string.from_utf8(take flags) else {
-        return Error(lex_err(lx.src, start, string.from("invalid UTF-8 in regex flags")))
-    }
-    Ok(Regex(take pstr, take fstr))
-}
-
-pkg fn scan_regex_at(src: Bytes, pos: u64) -> Result[(String, String, u64), val.Diagnostic] {
-    let mut lx = Lexer(
-        src: clone(src),
-        pos: pos,
-        line_before: false,
-        brace_depth: list.new(),
-        starts: list.new(),
-        continues: list.new(),
-        prev_allows_regex: true,
-    )
-    match read_regex(mut lx)? {
-        Regex(take pstr, take fstr) => Ok((take pstr, take fstr, lx.pos)),
-        Eof
-            | Num(..)
-            | BigIntLit(..)
-            | Str(..)
-            | TplNoSub(..)
-            | TplHead(..)
-            | TplMid(..)
-            | TplTail(..)
-            | Ident(..)
-            | EscapedReserved(..)
-            | PrivIdent(..)
-            | KwLet
-            | KwConst
-            | KwVar
-            | KwFunction
-            | KwReturn
-            | KwIf
-            | KwElse
-            | KwWhile
-            | KwDo
-            | KwFor
-            | KwOf
-            | KwIn
-            | KwBreak
-            | KwContinue
-            | KwSwitch
-            | KwCase
-            | KwDefault
-            | KwTry
-            | KwCatch
-            | KwFinally
-            | KwThrow
-            | KwNew
-            | KwThis
-            | KwSuper
-            | KwClass
-            | KwExtends
-            | KwStatic
-            | KwGet
-            | KwSet
-            | KwAsync
-            | KwAwait
-            | KwYield
-            | KwTypeof
-            | KwVoid
-            | KwDelete
-            | KwInstanceof
-            | KwTrue
-            | KwFalse
-            | KwNull
-            | KwUndefined
-            | KwType
-            | KwInterface
-            | KwEnum
-            | KwAs
-            | KwSatisfies
-            | KwReadonly
-            | KwPublic
-            | KwPrivate
-            | KwProtected
-            | KwImplements
-            | KwDeclare
-            | KwAbstract
-            | KwImport
-            | KwExport
-            | KwFrom
-            | KwWith
-            | KwNamespace
-            | LParen
-            | RParen
-            | LBrace
-            | RBrace
-            | LBracket
-            | RBracket
-            | Semi
-            | Comma
-            | Colon
-            | Dot
-            | DotDotDot
-            | Question
-            | QuestionDot
-            | QuestionQuestion
-            | Arrow
-            | Plus
-            | Minus
-            | Star
-            | StarStar
-            | Slash
-            | Percent
-            | PlusPlus
-            | MinusMinus
-            | Eq
-            | EqEq
-            | EqEqEq
-            | BangEq
-            | BangEqEq
-            | Lt
-            | Le
-            | Gt
-            | Ge
-            | LtLt
-            | GtGt
-            | GtGtGt
-            | Amp
-            | Pipe
-            | Caret
-            | Tilde
-            | Bang
-            | AmpAmp
-            | PipePipe
-            | PlusEq
-            | MinusEq
-            | StarEq
-            | StarStarEq
-            | SlashEq
-            | PercentEq
-            | LtLtEq
-            | GtGtEq
-            | GtGtGtEq
-            | AmpEq
-            | PipeEq
-            | CaretEq
-            | AmpAmpEq
-            | PipePipeEq
-            | QuestionQuestionEq
-            | At => Error(lex_err(src, pos, string.from("unterminated regex literal"))),
-    }
+    Ok((pattern, pos))
 }
 
 // Consume exactly one digit sequence. A separator must have a digit of
@@ -1246,6 +1146,15 @@ fn number_digits(mut lx: Lexer, mut raw: Bytes, radix: u32) -> Result[(), val.Di
 fn read_number(mut lx: Lexer) -> Result[TokKind, val.Diagnostic] {
     let start = lx.pos
     let n = list.len(lx.src)
+    let mut at = start
+    while at < n && int.is_ascii_digit(lx.src[at]) {
+        at += 1
+    }
+    if (at == start + 1 || (at > start && lx.src[start] != b'0'))
+        && (at == n || !(is_ident_part(lx.src[at]) || lx.src[at] == b'.' || lx.src[at] == b'\\')) {
+        lx.pos = at
+        return Ok(Num(in_source(start, at)))
+    }
     let mut raw: Bytes = list.new()
     let mut radix = 10u32
     if lx.src[start] == b'0' && start + 1 < n {
@@ -1306,23 +1215,21 @@ fn read_number(mut lx: Lexer) -> Result[TokKind, val.Diagnostic] {
         ) {
         return Error(lex_err(lx.src, lx.pos, string.from("invalid numeric literal suffix")))
     }
-    let s = result.unwrap(string.from_utf8(take raw))
+    let text = spell(mut lx, raw)
     if big {
-        return Ok(BigIntLit(take s))
+        return Ok(BigIntLit(text))
     }
-    Ok(Num(take s))
+    Ok(Num(text))
 }
 
-pkg fn tokenize(
-    source: String,
-    mut meter: val.CompileMeter,
-) -> Result[List[Token], val.Diagnostic] {
+pkg fn tokenize(source: String, mut meter: val.CompileMeter) -> Result[Tokens, val.Diagnostic] {
     let input_bytes = string.byte_len(source)
     // The lexer scans this input and retains a working copy during tokenization.
     val.compile_charge(mut meter, input_bytes, input_bytes)
     let raw: Bytes = clone(string.as_bytes(source))
     let mut lx = Lexer(
         src: take raw,
+        spelled: list.new(),
         pos: 0u64,
         line_before: false,
         brace_depth: list.new(),
@@ -1369,7 +1276,9 @@ pkg fn tokenize(
         } else if is_ident_start(b) || b == b'\\' {
             read_identifier(mut lx, false, mut meter)?
         } else if b == b'/' && lx.prev_allows_regex {
-            read_regex(mut lx)?
+            let (pattern, end) = regex_ends(lx.src, start)?
+            lx.pos = end
+            Regex(in_source(start + 1, pattern))
         } else {
             let b1: u8 = if start + 1u64 < n {
                 lx.src[start + 1u64]
@@ -1606,11 +1515,12 @@ pkg fn tokenize(
         }
         lx.prev_allows_regex = regex_may_follow(out, kind)
         let sp = val.Span(start: int.narrow(start), end: int.narrow(lx.pos))
-        list.push(mut out, Token(kind: take kind, span: sp, line_before: lb))
+        list.push(mut out, Token(kind: kind, span: sp, line_before: lb))
     }
     val.compile_refund(
         mut meter,
         input_bytes + (list.len(lx.starts) + list.len(lx.continues)) * bytes[u32],
     )
-    Ok(take out)
+    let Lexer(spelled: take spelled, ..) = take lx
+    Ok(Tokens(list: take out, spelled: take spelled))
 }

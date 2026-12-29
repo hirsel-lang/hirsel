@@ -57,7 +57,8 @@ pkg type Shape: send {
     alive: bool,
     mark: bool,
     props: List[ShapeProp],
-    index: Map[u32, u32], // prop key -> index into props
+    // Where each property is in `props`, by key, once there are more than `SCANNED_PROPS`. Empty before.
+    index: Map[u32, u32],
     // (key, descriptor flags) -> next shape id for data props. The entries are weak: the collector
     // removes the entry of a shape it frees.
     transitions: Map[u64, u32],
@@ -186,7 +187,8 @@ pkg type JsClosure: send {
 }
 
 pkg type NativeId: send =
-    NHostTool(String)
+// The place of the tool in the program's `tool_names`.
+    NHostTool(u32)
     | NBuiltin(u32)
     | NPromiseResolve(u32, u32)
     | NPromiseReject(u32, u32)
@@ -197,7 +199,9 @@ pkg type JsNative: send {
     alive: bool,
     mark: bool,
     id: NativeId,
-    name: String,
+    // The property key it was made for (ECMA-262 §10.2.9 SetFunctionName), and whether as its getter.
+    name: u32,
+    getter: bool,
     bound_receiver: u64
 }
 
@@ -739,12 +743,14 @@ pkg fn alloc_upval(mut h: JsHeap, stack_idx: u64) -> u32 {
 
 pkg fn alloc_native(
     mut h: JsHeap,
-    take id_kind: NativeId,
-    take name: String,
+    id_kind: NativeId,
+    name: u32,
+    getter: bool,
     receiver: u64,
 ) -> Result[u32, String] {
     charge(mut h, NATIVE_BYTES)?
     gc_shade(mut h, receiver)
+    gc_shade_key(mut h, name)
     match id_kind {
         NPromiseResolve(pid, _) => gc_shade(mut h, promise_value(pid)),
         NPromiseReject(pid, _) => gc_shade(mut h, promise_value(pid)),
@@ -755,16 +761,17 @@ pkg fn alloc_native(
         props: NO_HANDLE,
         alive: true,
         mark: gc_new_mark(h),
-        id: take id_kind,
-        name: take name,
+        id: id_kind,
+        name: name,
+        getter: getter,
         bound_receiver: receiver,
     )
     if let Some(free) = list.pop(mut h.free_natives) {
-        h.natives[int.widen(free)] = take native
+        h.natives[int.widen(free)] = native
         return Ok(free)
     }
     let id: u32 = int.narrow(list.len(h.natives))
-    list.push(mut h.natives, take native)
+    list.push(mut h.natives, native)
     Ok(id)
 }
 
@@ -977,6 +984,17 @@ pkg fn alloc_bigint(mut h: JsHeap, take bi: bigint_js.BigInt) -> Result[u32, Str
     Ok(place(mut h.bigints, mut h.free_bigints, take value))
 }
 
+/// The name of a function made for property `key` (ECMA-262 §10.2.9 SetFunctionName).
+pkg fn key_name(h: JsHeap, key: u32) -> String {
+    if !key_is_sym(key) {
+        return str_js.to_utf8_string(h.strs, key)
+    }
+    match h.symbols[int.widen(key_sym_id(key))].desc {
+        Some(text) => "[\(text)]",
+        None => string.new(),
+    }
+}
+
 fn symbol_bytes(symbol: JsSymbol) -> u64 {
     match symbol.desc {
         Some(text) => 32 + string.byte_len(text),
@@ -1066,10 +1084,53 @@ pkg fn charge_strs(mut h: JsHeap, before: u64) -> Result[(), String] {
 
 pkg fn shape_lookup(h: JsHeap, shape_id: u32, key: u32) -> Option[ShapeProp] {
     let sh = view h.shapes[int.widen(shape_id)]
-    let Some(idx) = map.get(sh.index, key) else {
+    let Some(at) = prop_place(sh.props, sh.index, key) else {
         return None
     }
-    Some(sh.props[int.widen(idx)])
+    Some(sh.props[at])
+}
+
+/// A search of this many properties costs less than a map does, and most objects have no more.
+const SCANNED_PROPS: u64 = 8
+
+/// Where `key` is in the `props` of a shape or of an object being built, whose index is `index`.
+fn prop_place(props: List[ShapeProp], index: Map[u32, u32], key: u32) -> Option[u64] {
+    if list.len(props) > SCANNED_PROPS {
+        return match map.get(index, key) {
+            Some(at) => Some(int.widen(at)),
+            None => None,
+        }
+    }
+    // No property of so short a list is `PROP_GONE`: one stays in place only in a long list, and a
+    // list gets shorter only as it loses all of those.
+    for at in 0u64 .. list.len(props) {
+        if props[at].key == key {
+            return Some(at)
+        }
+    }
+    None
+}
+
+/// Brings `index` up to date with `props`, which changed from place `from` on.
+fn index_props(props: List[ShapeProp], mut index: Map[u32, u32], from: u64) {
+    let count = list.len(props)
+    if count <= SCANNED_PROPS {
+        if map.len(index) != 0 {
+            index = map.new()
+        }
+        return
+    }
+    let first = if map.len(index) == 0 {
+        map.reserve(mut index, count)
+        0u64
+    } else {
+        from
+    }
+    for at in first .. count {
+        if props[at].kind != PROP_GONE {
+            map.insert(mut index, props[at].key, int.narrow(at))
+        }
+    }
 }
 
 /// The array index a string key names (ECMA-262 §6.1.7: a canonical numeric string below
@@ -1141,11 +1202,14 @@ fn insert_prop(mut props: List[ShapeProp], mut index: Map[u32, u32], at: u64, pr
     while from > at {
         let moved = props[from - 1]
         props[from] = moved
-        map.insert(mut index, moved.key, int.narrow(from))
         from -= 1
     }
     props[at] = prop
-    map.insert(mut index, prop.key, int.narrow(at))
+    index_props(props, mut index, at)
+}
+
+fn index_shape(mut shape: Shape, from: u64) {
+    index_props(shape.props, mut shape.index, from)
 }
 
 /// A new shape starts own when it has no transition parent. The JSON parser may publish its
@@ -1290,7 +1354,7 @@ fn grow_own(mut h: JsHeap, shape_id: u32, prop: ShapeProp, width: u32) -> Result
     let mut added = prop
     added.slot = h.shapes[at].slot_count
     list.push(mut h.shapes[at].props, added)
-    map.insert(mut h.shapes[at].index, prop.key, int.narrow(held))
+    index_shape(mut h.shapes[at], held)
     h.shapes[at].slot_count += width
     h.shapes[at].ragged = ragged
     Ok(id)
@@ -1466,8 +1530,8 @@ pkg fn object_member(
     key: u32,
     value: u64,
 ) -> Result[u64, String] {
-    if let Some(at) = map.get(obj.index, key) {
-        obj.slots[int.widen(obj.props[int.widen(at)].slot)] = value
+    if let Some(at) = prop_place(obj.props, obj.index, key) {
+        obj.slots[int.widen(obj.props[at].slot)] = value
         return Ok(0)
     }
     let slot: u32 = int.narrow(list.len(obj.slots))
@@ -1516,9 +1580,21 @@ pkg fn set_pairs(mut h: JsHeap, id: u64, take pairs: List[(String, String)]) -> 
     Ok(())
 }
 
-/// Charges and makes room for `more` builtin methods, which `add_method` adds one at a time.
-pkg fn admit_methods(mut h: JsHeap, mut obj: ObjectMembers, more: u64) -> Result[(), String] {
+/// A builtin method: the string id of its name, and its entry in the builtin registry.
+pkg type Method {
+    name: u32,
+    bid: u32
+}
+
+/// Adds `methods`, whose names are new to `obj` and no array indices. Only the installer of
+/// builtins calls this, before any native is freed and while no collection runs.
+pkg fn add_methods(
+    mut h: JsHeap,
+    mut obj: ObjectMembers,
+    methods: List[Method],
+) -> Result[(), String] {
     let count = list.len(obj.props)
+    let more = list.len(methods)
     let previous = if count == 0 {
         0u64
     } else {
@@ -1527,40 +1603,38 @@ pkg fn admit_methods(mut h: JsHeap, mut obj: ObjectMembers, more: u64) -> Result
     charge(mut h, shape_storage(count + more) - previous + more * (bytes[u64] + NATIVE_BYTES))?
     // Most classes add a constructor and one more member.
     list.reserve(mut obj.props, more + 2)
-    map.reserve(mut obj.index, more + 2)
     list.reserve(mut obj.slots, more + 2)
+    let mark = gc_new_mark(h)
+    for method in methods {
+        let native: u32 = int.narrow(list.len(h.natives))
+        list.push(
+            mut h.natives,
+            JsNative(
+                deleted: 0,
+                props: NO_HANDLE,
+                alive: true,
+                mark,
+                id: NBuiltin(method.bid),
+                name: key_from_str(method.name),
+                getter: false,
+                bound_receiver: val.UNDEFINED,
+            ),
+        )
+        list.push(
+            mut obj.props,
+            ShapeProp(
+                key: key_from_str(method.name),
+                slot: int.narrow(list.len(obj.slots)),
+                kind: PROP_DATA,
+                enumerable: false,
+                writable: true,
+                configurable: true,
+            ),
+        )
+        list.push(mut obj.slots, val.box_obj(val.KIND_NATIVE, native))
+    }
+    index_props(obj.props, mut obj.index, count)
     Ok(())
-}
-
-/// Adds a method `admit_methods` made room for. `key` is new to `obj` and names no array index.
-/// Only the installer of builtins calls this, before any native is freed and while no collection runs.
-pkg fn add_method(mut h: JsHeap, mut obj: ObjectMembers, key: u32, take name: String, bid: u32) {
-    let native: u32 = int.narrow(list.len(h.natives))
-    list.push(
-        mut h.natives,
-        JsNative(
-            deleted: 0,
-            props: NO_HANDLE,
-            alive: true,
-            mark: gc_new_mark(h),
-            id: NBuiltin(bid),
-            name: take name,
-            bound_receiver: val.UNDEFINED,
-        ),
-    )
-    map.insert(mut obj.index, key, int.narrow(list.len(obj.props)))
-    list.push(
-        mut obj.props,
-        ShapeProp(
-            key: key,
-            slot: int.narrow(list.len(obj.slots)),
-            kind: PROP_DATA,
-            enumerable: false,
-            writable: true,
-            configurable: true,
-        ),
-    )
-    list.push(mut obj.slots, val.box_obj(val.KIND_NATIVE, native))
 }
 
 /// Adds a member that is not there yet: `prop` names the next slot, which `value` fills, and an
@@ -1594,7 +1668,7 @@ pkg fn object_member_with(
         }
     }
     list.push(mut obj.props, prop)
-    map.insert(mut obj.index, prop.key, int.narrow(count))
+    index_props(obj.props, mut obj.index, count)
     list.push(mut obj.slots, value)
     if let Some(second) = setter {
         list.push(mut obj.slots, second)
@@ -1632,9 +1706,7 @@ fn order_props(mut h: JsHeap, mut props: List[ShapeProp], mut index: Map[u32, u3
     }
     list.extend(mut sorted, named)
     list.extend(mut sorted, symbols)
-    for at in 0u64 .. list.len(sorted) {
-        map.insert(mut index, sorted[at].key, int.narrow(at))
-    }
+    index_props(sorted, mut index, 0)
     props = take sorted
     h.owed += count * 4
 }
@@ -1876,7 +1948,7 @@ pkg fn redefine(
         return redefine_in_place(mut h, id, prop, first, second)
     }
     let sh: u64 = int.widen(ordered_shape(mut h, id))
-    let at: u64 = int.widen(option.unwrap(map.get(h.shapes[sh].index, prop.key)))
+    let at = option.unwrap(prop_place(h.shapes[sh].props, h.shapes[sh].index, prop.key))
     let old = h.shapes[sh].props[at]
     let base: u64 = int.widen(old.slot)
     let pair = prop.kind == PROP_ACCESSOR
@@ -1968,7 +2040,7 @@ fn redefine_in_place(
                 return Error(take e)
             },
         }
-        let at: u64 = int.widen(option.unwrap(map.get(h.shapes[sh].index, prop.key)))
+        let at = option.unwrap(prop_place(h.shapes[sh].props, h.shapes[sh].index, prop.key))
         if recast {
             h.shapes[sh].dead += 1
             if pair {
@@ -2056,8 +2128,6 @@ pkg fn obj_delete(mut h: JsHeap, obj_id: u32, key: u32) -> bool {
             continue
         }
         let slot: u32 = int.narrow(list.len(new_slots))
-        let pidx: u32 = int.narrow(list.len(new_props))
-        map.insert(mut new_index, p.key, pidx)
         list.push(
             mut new_props,
             ShapeProp(
@@ -2075,6 +2145,7 @@ pkg fn obj_delete(mut h: JsHeap, obj_id: u32, key: u32) -> bool {
             list.push(mut new_slots, old_slots[pslot + 1u64])
         }
     }
+    index_props(new_props, mut new_index, 0)
     let kept = list.len(new_slots)
     let sc: u32 = int.narrow(kept)
     let next_id = new_shape(mut h, take new_props, take new_index, sc, NO_HANDLE, 0)
@@ -2631,7 +2702,8 @@ pkg fn gc_trace(mut h: JsHeap, room: u64) -> u64 {
                 let props = h.natives[at].props
                 gc_shade_obj(mut h, props)
                 let receiver = h.natives[at].bound_receiver
-                let settles = match view h.natives[at].id {
+                gc_shade_key(mut h, h.natives[at].name)
+                let settles = match h.natives[at].id {
                     NPromiseResolve(pid, _) => promise_value(pid),
                     NPromiseReject(pid, _) => promise_value(pid),
                     NHostTool(..) | NBuiltin(..) => val.UNDEFINED,
@@ -3098,7 +3170,8 @@ fn gc_free(mut h: JsHeap, table: u8, i: u64) -> u64 {
                 alive: false,
                 mark: bit,
                 id: NBuiltin(0),
-                name: string.new(),
+                name: 0,
+                getter: false,
                 bound_receiver: val.UNDEFINED,
             )
             list.push(mut h.free_natives, id)
