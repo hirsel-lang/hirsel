@@ -1,0 +1,254 @@
+// RFC 9106 section 3.5. Registers 0..7 hold A, B, C, D in pairs. Each
+// AVX2 register holds four quarter rounds, with two rows or two columns
+// in flight. On arm64 the pair holds the four quarters of a single round.
+
+// a += b + 2 * low32(a) * low32(b), then d = rotr(d xor a, bits).
+fn x86_argon_mix(mut code: Bytes, a: u8, b: u8, d: u8, bits: u8) {
+    for i in 0u8 .. 2 {
+        vex_reg(mut code, true, vpmuludq, 8 + i, a + i, b + i)
+        vex_reg(mut code, true, vpaddq, a + i, a + i, b + i)
+    }
+    for i in 0u8 .. 2 {
+        let t = 8 + i
+        let r = d + i
+        vex_reg(mut code, true, vpaddq, t, t, t)
+        vex_reg(mut code, true, vpaddq, a + i, a + i, t)
+        vex_reg(mut code, true, vpxor, r, r, a + i)
+        if bits == 32 {
+            vex_imm(mut code, vpshufd, r, 0, r, 0xb1)
+        } else if bits == 63 {
+            vex_shift(mut code, 0x1173, 2, t, r, 63)
+            vex_reg(mut code, true, vpaddq, r, r, r)
+            vex_reg(mut code, true, vpor, r, r, t)
+        } else {
+            vex_reg(
+                mut code,
+                true,
+                vpshufb,
+                r,
+                r,
+                if bits == 24 {
+                    14
+                } else {
+                    15
+                },
+            )
+        }
+    }
+}
+
+fn x86_argon_quarters(mut code: Bytes) {
+    x86_argon_mix(mut code, 0, 2, 6, 32)
+    x86_argon_mix(mut code, 4, 6, 2, 24)
+    x86_argon_mix(mut code, 0, 2, 6, 16)
+    x86_argon_mix(mut code, 4, 6, 2, 63)
+}
+
+// VPERMQ uses VEX.W=1. Rotate B, C, D left by one, two, three words
+// for the diagonals and undo the rotations before writing the row.
+fn x86_argon_diagonal(mut code: Bytes, inverse: bool) {
+    for r in 2u8 .. 8 {
+        list.append(mut code, b"\xc4\xe3\xfd\x00")
+        list.push(mut code, 0xc0 + 9 * r)
+        if r == 4 || r == 5 {
+            list.push(mut code, 0x4e)
+        } else if (r < 4) != inverse {
+            list.push(mut code, 0x39)
+        } else {
+            list.push(mut code, 0x93)
+        }
+    }
+}
+
+fn x86_argon_round(mut code: Bytes) {
+    x86_argon_quarters(mut code)
+    x86_argon_diagonal(mut code, false)
+    x86_argon_quarters(mut code)
+    x86_argon_diagonal(mut code, true)
+}
+
+fn x86_argon2_block(mut code: Bytes) {
+    // Broadcast the byte permutations for rotations by 24 and 16.
+    list.append(mut code, b"\xeb\x20")
+    list.append(mut code, b"\x03\x04\x05\x06\x07\x00\x01\x02\x0b\x0c\x0d\x0e\x0f\x08\x09\x0a")
+    list.append(mut code, b"\x02\x03\x04\x05\x06\x07\x00\x01\x0a\x0b\x0c\x0d\x0e\x0f\x08\x09")
+    list.append(mut code, b"\x48\x8d\x05\xd9\xff\xff\xff") // lea rax,[rip-39]
+    vex_mem(mut code, true, vbroadcasti128, 14, 0, 0, 0)
+    vex_mem(mut code, true, vbroadcasti128, 15, 0, 0, 16)
+    list.append(mut code, b"\x48\x81\xec\x00\x04\x00\x00\x48\x89\xe0\x41\xb8\x04\x00\x00\x00")
+    // RAX walks the stack block. Read both rows before writing R to out,
+    // since address generation calls with x == out and y == null.
+    let rows = list.len(code)
+    for r in 0u8 .. 8 {
+        vector_load(mut code, r, rsi, argon_row_offset(r))
+    }
+    list.append(mut code, b"\x48\x85\xd2")
+    let no_y = branch(mut code, je)
+    for r in 0u8 .. 8 {
+        vex_mem(mut code, true, vpxor, r, r, rdx, argon_row_offset(r))
+    }
+    list.append(mut code, b"\x48\x81\xc2\x00\x01\x00\x00")
+    patch_forward(mut code, no_y)
+    list.append(mut code, b"\x48\x85\xc9")
+    let first = branch(mut code, je)
+    for r in 0u8 .. 8 {
+        let off = argon_row_offset(r)
+        vex_mem(mut code, true, vpxor, 8, r, rdi, off)
+        vector_store(mut code, 8, rdi, off)
+    }
+    let stored = jump(false, mut code)
+    patch_forward(mut code, first)
+    for r in 0u8 .. 8 {
+        vector_store(mut code, r, rdi, argon_row_offset(r))
+    }
+    patch_forward(mut code, stored)
+    x86_argon_round(mut code)
+    for r in 0u8 .. 8 {
+        vector_store(mut code, r, 0, argon_row_offset(r))
+    }
+    list.append(mut code, b"\x48\x05\x00\x01\x00\x00\x48\x81\xc6\x00\x01\x00\x00")
+    list.append(mut code, b"\x48\x81\xc7\x00\x01\x00\x00\x41\xff\xc8")
+    branch_back(mut code, jne, rows)
+
+    // Two adjacent 16-byte columns occupy the low and high halves of
+    // each load. The same 2x2 transpose restores row order for the XOR.
+    list.append(mut code, b"\x48\x89\xe0\x48\x81\xef\x00\x04\x00\x00\x41\xb8\x04\x00\x00\x00")
+    vex_reg(mut code, true, vpxor, 10, 10, 10)
+    let columns = list.len(code)
+    for pair in 0u8 .. 4 {
+        let off = int.widen::[u8, u64](pair) * 256
+        vector_load(mut code, 8, 0, off)
+        vector_load(mut code, 9, 0, off + 128)
+        vex_imm(mut code, vperm2i128, 2 * pair, 8, 9, 0x20)
+        vex_imm(mut code, vperm2i128, 2 * pair + 1, 8, 9, 0x31)
+    }
+    x86_argon_round(mut code)
+    for pair in 0u8 .. 4 {
+        let a = 2 * pair
+        vex_imm(mut code, vperm2i128, 8, a, a + 1, 0x20)
+        vex_imm(mut code, vperm2i128, 9, a, a + 1, 0x31)
+        for i in 0u8 .. 2 {
+            let off = int.widen::[u8, u64](a + i) * 128
+            vex_mem(mut code, true, vpxor, 8 + i, 8 + i, rdi, off)
+            vector_store(mut code, 8 + i, rdi, off)
+            vector_store(mut code, 10, 0, off) // wipe the consumed stack columns
+        }
+    }
+    list.append(mut code, b"\x48\x83\xc0\x20\x48\x83\xc7\x20\x41\xff\xc8")
+    branch_back(mut code, jne, columns)
+    list.append(mut code, b"\xc5\xfc\x77\x48\x81\xc4\x00\x04\x00\x00") // vzeroall, release block
+}
+
+fn argon_row_offset(r: u8) -> u64 {
+    int.widen::[u8, u64](r / 2) * 32 + int.widen::[u8, u64](r % 2) * 128
+}
+
+fn arm_argon_mix(mut code: Bytes, a: u64, b: u64, d: u64, bits: u64) {
+    arm_op(mut code, 0x0ea12814 | (a << 5)) // xtn v20.2s,va.2d
+    arm_op(mut code, 0x0ea12815 | (b << 5))
+    arm_op(mut code, 0x2eb5c294) // umull v20.2d,v20.2s,v21.2s
+    arm_op(mut code, 0x4ee08400 | (b << 16) | (a << 5) | a)
+    arm_op(mut code, 0x4f415694) // shl v20.2d,v20.2d,#1
+    arm_op(mut code, 0x4ef48400 | (a << 5) | a)
+    arm_op(mut code, 0x6e201c14 | (a << 16) | (d << 5))
+    if bits == 32 {
+        arm_op(mut code, 0x4ea00a80 | d) // rev64 vd.4s,v20.4s
+    } else {
+        let shift = (128 - bits) << 16
+        arm_op(mut code, 0x6f000680 | shift | d) // ushr vd.2d,v20.2d,#bits
+        arm_op(mut code, 0x6f005680 | shift | d) // sli vd.2d,v20.2d,#(64-bits)
+    }
+}
+
+fn arm_argon_quarters(mut code: Bytes, a: u64, b: u64, c: u64, d: u64) {
+    arm_argon_mix(mut code, a, b, d, 32)
+    arm_argon_mix(mut code, c, d, b, 24)
+    arm_argon_mix(mut code, a, b, d, 16)
+    arm_argon_mix(mut code, c, d, b, 63)
+}
+
+fn arm_argon_round(mut code: Bytes) {
+    arm_argon_quarters(mut code, 0, 2, 4, 6)
+    arm_argon_quarters(mut code, 1, 3, 5, 7)
+    // EXT by one word rotates B left and D right. Swap C's registers.
+    arm_op(mut code, 0x6e034050) // ext v16.16b,v2.16b,v3.16b,#8
+    arm_op(mut code, 0x6e024071)
+    arm_op(mut code, 0x6e0640f2)
+    arm_op(mut code, 0x6e0740d3)
+    arm_argon_quarters(mut code, 0, 16, 5, 18)
+    arm_argon_quarters(mut code, 1, 17, 4, 19)
+    arm_op(mut code, 0x6e104222) // ext v2.16b,v17.16b,v16.16b,#8
+    arm_op(mut code, 0x6e114203)
+    arm_op(mut code, 0x6e134246)
+    arm_op(mut code, 0x6e124267)
+}
+
+// Load eight word pairs from base, XOR them with v0..7 and write to
+// v[to..to+7]. Stride is measured in 16-byte pairs.
+fn arm_argon_xor(mut code: Bytes, base: u64, stride: u64, to: u64) {
+    for r in 0u64 .. 8 {
+        arm_op(mut code, 0x3dc00010 | (r * stride << 10) | (base << 5) | r)
+        arm_op(mut code, 0x6e301c00 | (r << 16) | (r << 5) | (to + r))
+    }
+}
+
+fn arm_argon2_block(mut code: Bytes) {
+    arm_op(mut code, 0xd11003ff) // sub sp,sp,#1024
+    arm_op(mut code, 0x910003e4) // mov x4,sp
+    arm_op(mut code, 0xd2800105) // mov x5,#8
+    let rows = list.len(code)
+    for r in 0u64 .. 8 {
+        arm_op(mut code, 0x3dc00020 | (r << 10) | r) // ldr qr,[x1,#16*r]
+    }
+    let no_y = hole(mut code)
+    arm_argon_xor(mut code, 2, 1, 0)
+    arm_op(mut code, 0x91020042) // add x2,x2,#128
+    arm_patch_cond(mut code, no_y, 0xb4000002) // cbz x2
+    let first = hole(mut code)
+    arm_argon_xor(mut code, 0, 1, 16)
+    for r in 0u64 .. 8 {
+        arm_op(mut code, 0x3d800010 | (r << 10) | r)
+    }
+    let stored = hole(mut code)
+    arm_patch_cond(mut code, first, 0xb4000003) // cbz x3
+    for r in 0u64 .. 8 {
+        arm_op(mut code, 0x3d800000 | (r << 10) | r)
+    }
+    arm_patch_cond(mut code, stored, 0x5400000e) // b.al
+    arm_argon_round(mut code)
+    for r in 0u64 .. 8 {
+        arm_op(mut code, 0x3d800080 | (r << 10) | r) // str qr,[x4,#16*r]
+    }
+    arm_op(mut code, 0x91020021) // advance x, out and scratch one row
+    arm_op(mut code, 0x91020000)
+    arm_op(mut code, 0x91020084)
+    arm_op(mut code, 0xf10004a5) // subs x5,x5,#1
+    arm_again(mut code, rows)
+
+    arm_op(mut code, 0xd1100000) // sub x0,x0,#1024
+    arm_op(mut code, 0x910003e4)
+    arm_op(mut code, 0xd2800105)
+    let columns = list.len(code)
+    for r in 0u64 .. 8 {
+        arm_op(mut code, 0x3dc00080 | (r << 13) | r) // ldr qr,[x4,#128*r]
+    }
+    arm_argon_round(mut code)
+    arm_argon_xor(mut code, 0, 8, 0)
+    for r in 0u64 .. 8 {
+        arm_op(mut code, 0x3d800000 | (r << 13) | r)
+    }
+    arm_op(mut code, 0x91004000) // advance out and scratch one column
+    arm_op(mut code, 0x91004084)
+    arm_op(mut code, 0xf10004a5)
+    arm_again(mut code, columns)
+
+    // Wipe all used vector registers and the entire stack block.
+    for r in 0u64 .. 8 {
+        arm_op(mut code, 0x4f00e400 | r)
+        arm_op(mut code, 0x4f00e410 | r)
+    }
+    for i in 0u64 .. 32 {
+        arm_op(mut code, 0xad0043f0 | (i << 16)) // stp q16,q16,[sp,#32*i]
+    }
+    arm_op(mut code, 0x911003ff)
+}

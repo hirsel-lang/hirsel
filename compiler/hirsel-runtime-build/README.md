@@ -315,6 +315,12 @@ shuffle and increment at 432 and 448. All loads use fixed offsets.
 * `rt.poly1305_blocks(state, src, blocks, mode)` adds whole blocks to the authenticator in
   `state`: r0, r1, 5 × (r1 >> 2), then the three words of h. In both, mode 1 is the result of
   `rt.avx2_supported()` and lets x86-64 take wider steps. Arm64 ignores it.
+* `rt.argon2_block(out, x, y, xor_old)` combines one 1 KiB block using the
+  row and column rounds of RFC 9106. A null `y` means zero, `out` may equal
+  `x`, and nonzero `xor_old` includes the previous output. Direct selects
+  Advanced SIMD on arm64 and checks `rt.avx2_supported()` on x86-64 before
+  calling this operation. Other x86-64 processors use the scalar rounds.
+  Both emitters clear their stack block and vector registers before returning.
 * `rt.reverse64(x)` reverses byte order.
 * `rt.add25519(dst, a, b)` and `rt.sub25519(dst, a, b)` operate limbwise
   on five radix-2⁵¹ limbs. Subtraction adds 3p before subtracting.
