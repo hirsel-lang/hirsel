@@ -415,9 +415,68 @@ fn prefer_dispatch(b: ir.Body, depth: List[u64], mut tests: List[Option[Equality
     }
 }
 
+// A common join with several earlier guards can enter the checked loop before
+// the fast loop. Charging half the traffic at each guard starves the fast loop
+// of registers.
+fn guarded_entry(b: ir.Body, f: Flow, head: u64, s: u64) -> bool {
+    if b.blocks[s].params.len == 0 {
+        return false
+    }
+    let mut guards = 0u64
+    for i in f.first[s] .. f.first[s + 1] {
+        let p = f.preds[i]
+        if f.at[p] < f.at[head] {
+            if let ir.Branch(..) = b.blocks[p].term {
+                guards += 1
+            }
+        }
+    }
+    guards >= 3
+}
+
+// In a task the exit first writes back the steps it used and the common
+// entry can be a preheader. Follow only forward jumps to a sibling loop.
+fn checked_loops(b: ir.Body, f: Flow, inner: List[u64], around: List[u64], mut rare: List[bool]) {
+    for t in f.order {
+        if inner[t] != t || b.blocks[t].params.len == 0 {
+            continue
+        }
+        let ir.Branch(yes: y, no: n, ..) = b.blocks[t].term else {
+            continue
+        }
+        for id in [y, n] {
+            let exit: u64 = int.widen(b.edges[int.widen(id.id)].target.id)
+            if inner[exit] == t {
+                continue
+            }
+            let mut s = exit
+            let mut join = UNSEEN
+            while f.at[s] > f.at[t] {
+                if guarded_entry(b, f, t, s) {
+                    join = s
+                }
+                if inner[s] == s {
+                    if join != UNSEEN && b.blocks[t].insts.len == 1 && b.blocks[s].params.len == 1 {
+                        rare[join] = true
+                    }
+                    break
+                }
+                let ir.Jump(e) = b.blocks[s].term else {
+                    break
+                }
+                let next: u64 = int.widen(b.edges[int.widen(e.id)].target.id)
+                if f.at[next] <= f.at[s] {
+                    break
+                }
+                s = next
+            }
+        }
+    }
+}
+
 // How often each block runs, where a call of the function is `ONCE`: a loop turns `TURNS`
 // times and shares its one end among its ways out, a way that fails is never taken, one that
-// grows a list is taken once in `RARE` times when there is another, two integers are equal
+// grows a list or enters a checked copy is taken once in `RARE` times, two integers are equal
 // once in `EQUAL` times unless the way to the test decides it, and the other ways on from a
 // block are alike.
 pkg fn block_weights(b: ir.Body) -> List[u64] {
@@ -447,18 +506,18 @@ fn weights_in(
     let (take depth, take inner, take around) = nested(b, f, up)
     let cold = likelihood(b, f)
     let mut tests: List[Option[Equality]] = list.with_capacity(n)
-    let mut growth: List[bool] = list.with_capacity(n)
+    let mut rare: List[bool] = list.with_capacity(n)
     for t in 0u64 .. n {
         list.push(mut tests, equality(b, consts, t))
-        list.push(mut growth, grows(b, t))
+        list.push(mut rare, grows(b, t))
+    }
+    if f.loops && b.packed.len != 0 {
+        checked_loops(b, f, inner, around, mut rare)
     }
     prefer_dispatch(b, depth, mut tests)
     let mut kept: List[u64] = ir.empty_list()
     ir.fill(mut kept, n, WHOLE)
-    let (
-        take first,
-        take gone,
-    ) = weigh(b, f, depth, inner, around, cold, kept, consts, tests, growth)
+    let (take first, take gone) = weigh(b, f, depth, inner, around, cold, kept, consts, tests, rare)
     if save_layout {
         ir.extend(mut layout, first)
     }
@@ -487,7 +546,7 @@ fn weights_in(
             let (
                 take w,
                 take l,
-            ) = weigh(b, f, depth, inner, around, cold, kept, consts, tests, growth)
+            ) = weigh(b, f, depth, inner, around, cold, kept, consts, tests, rare)
             weight = take w
             left = take l
         }
@@ -508,7 +567,7 @@ fn weigh(
     kept: List[u64],
     consts: Consts,
     tests: List[Option[Equality]],
-    growth: List[bool],
+    rare: List[bool],
 ) -> (List[u64], List[u64]) {
     let n = list.len(b.blocks)
     let mut left: List[u64] = ir.empty_list()
@@ -537,7 +596,7 @@ fn weigh(
         ir.successors(b, t, mut out)
         let mut ways = 0u64
         for s in out {
-            if cold[s] != FAIL_PATH && depth[s] >= depth[t] && !growth[s] {
+            if cold[s] != FAIL_PATH && depth[s] >= depth[t] && !rare[s] {
                 ways += 1
             }
         }
@@ -554,7 +613,7 @@ fn weigh(
                 continue
             }
             let mut share = weight[t]
-            if ways > 0 && growth[s] {
+            if ways > 0 && rare[s] {
                 share = share / RARE
             } else if depth[s] >= depth[t] {
                 if let Some(e) = equal {
@@ -571,11 +630,11 @@ fn weigh(
                         share - same
                     }
                 } else if ranked {
-                    let rare = share * 3 / 8
+                    let less = share * 3 / 8
                     share = if cold[s] > cold[out[1 - x]] {
-                        rare
+                        less
                     } else {
-                        share - rare
+                        share - less
                     }
                 } else if ways > 0 {
                     share = share / ways

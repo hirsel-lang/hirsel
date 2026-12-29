@@ -5079,6 +5079,119 @@ fn x86_wide_loops_hold_no_row_past_a_store_whose_address_depends_on_the_way() {
     }
 }
 
+fn guarded_gather() -> ir.Body {
+    let source =
+        #|type U8 = Simd[u32, 8]
+        #|
+        #|fn fold(mut out: List[u32], s: List[u32], at: List[u32], by: List[u32], i: u64, j: u64, k: u64) {
+        #|    for x in 0u64 .. list.len(out) / 8 {
+        #|        let from: u64 = int.widen(at[i + x])
+        #|        let far: U8 = list.lanes(s, from + k + 8) ^ simd.splat(by[j + x * 2 + 1])
+        #|        let near: U8 = list.lanes(s, from + k) ^ simd.splat(by[j + x * 2])
+        #|        list.set_lanes(mut out, x * 8, simd.max(near, far) ^ list.lanes(out, x * 8))
+        #|    }
+        #|}
+        #|
+    compiled_packed_body(source)
+}
+
+// The checked copy still needs the original bounds. Its guards must not
+// displace the base, bound and trip count used on every fast turn.
+@test
+fn x86_guarded_gather_keeps_the_wide_turn_off_the_frame() {
+    let b = guarded_gather()
+    let (take p, _, take live) = result.unwrap(direct.native_selection(b))
+    assert(direct_check.native_plan(b, p) == Ok(()))
+    let m = result.unwrap(x86_64.encode_target(b, live, take p, 0, true))
+    assert(direct_check.references([clone(m)], 0) == Ok(()))
+    let evidence.Traffic(
+        reloads: take reloads,
+        frame_loads: take loads,
+        spills: take spills,
+        frame_stores: take stores,
+        ..,
+    ) = result.unwrap(evidence.native_traffic(b, m, m.bytes, 0))
+    let frame = [take reloads, take loads, take spills, take stores]
+    let code = code_of(m)
+    let insns = decoded(code)
+    let mut turns = 0u64
+    for back in insns {
+        let Some(rel) = back.rel else {
+            continue
+        }
+        if rel >= 0 || back.opcode == 0xE8 || back.opcode == 0xE9 || back.opcode == 0xEB {
+            continue
+        }
+        let top = back.at + back.len - int.truncate::[i64, u64](-rel)
+        for i in insns {
+            let at = i.at
+            // VPMAXUD on eight lanes, excluding the two halves in the checked copy.
+            if at >= top
+                && at < back.at
+                && code[at] == 0xC4
+                && code[at + 1] & 31 == 2
+                && code[at + 2] & 4 != 0
+                && code[at + 3] == 0x3F {
+                turns += 1
+                for sites in frame {
+                    for site in sites {
+                        assert(site < top || site > back.at)
+                    }
+                }
+            }
+        }
+    }
+    assert(turns == 1)
+}
+
+// The checked loop must get the initial index on a guard failure and
+// the advanced one on exit from the fast loop, even if homes coalesce.
+@test
+fn x86_guarded_gather_checks_both_ways_into_the_checked_loop() {
+    let b = guarded_gather()
+    let (take p, _, _) = result.unwrap(direct.native_selection(b))
+    assert(direct_check.native_plan(b, p) == Ok(()))
+    let heads = direct.loop_headers(b)
+    let mut guards = 0u64
+    let mut exits = 0u64
+    for t in 0u64 .. list.len(b.blocks) {
+        let ir.Branch(yes: y, no: n, ..) = b.blocks[t].term else {
+            continue
+        }
+        for id in [y, n] {
+            let e: u64 = int.widen(id.id)
+            let s: u64 = int.widen(b.edges[e].target.id)
+            if !list.contains(heads[s], s)
+                || list.contains(heads[t], s)
+                || b.edges[e].args.len == 0 {
+                continue
+            }
+            if list.is_empty(heads[t]) {
+                guards += 1
+            } else {
+                exits += 1
+            }
+            let mut bad = clone(p)
+            let i = block_of_kind(p, machine.Edge(edge: e))
+            let j = list.len(p.blocks[i].ops) - 1
+            let home = p.homes[int.widen(p.params[s].start)]
+            list.insert(mut bad.blocks[i].ops, j, machine.Imm(dst: machine.RAX, bits: 1))
+            list.insert(
+                mut bad.blocks[i].ops,
+                j + 1,
+                machine.Move(dst: home, src: machine.Reg(machine.RAX)),
+            )
+            let Error(
+                direct_check.EdgeArgument(edge: rejected, param: x, ..),
+            ) = direct_check.native_plan(b, bad) else {
+                fail("corrupt loop argument was not diagnosed")
+            }
+            assert(rejected == e && x == ir.value_name(ir.param(b, s, 0)))
+        }
+    }
+    assert(guards >= 2 && exits == 1)
+}
+
 // How many operations the shortest loop of `code` that holds `wanted` runs each turn, and how many
 // of them are `wanted`.
 fn shortest_turn(code: List[u8], wanted: u64) -> (u64, u64) {
