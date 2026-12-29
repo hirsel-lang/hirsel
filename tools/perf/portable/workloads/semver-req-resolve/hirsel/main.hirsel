@@ -1,0 +1,237 @@
+fn perf_ctl(d: Dir, dir: Option[String], command: String) -> Result[(), String] waits {
+    let Some(at) = dir else {
+        return Ok(())
+    }
+    let mut ctl = std.file.open(d, "\(at)/perf.ctl", Write) ?=> |_| "cannot open perf.ctl"
+    std.file.write_all(mut ctl, string.as_bytes(command)) ?=> |_| "cannot write perf.ctl"
+    std.file.close(take ctl) ?=> |_| "cannot close perf.ctl"
+    let mut ack = std.file.open(d, "\(at)/perf.ack", Read) ?=> |_| "cannot open perf.ack"
+    let mut got: Bytes = list.with_capacity(5)
+    while list.len(got) < 5 limit 5 {
+        let n = std.file.read_into(mut ack, mut got) ?=> |_| "cannot read perf.ack"
+        if n == 0 {
+            return Error("perf.ack closed")
+        }
+    }
+    std.file.close(take ack) ?=> |_| "cannot close perf.ack"
+    if got != b"ack\n\x00" {
+        return Error("perf did not acknowledge")
+    }
+    Ok(())
+}
+
+fn counted(d: Dir, argv: Args, at: u64) -> Option[String] waits {
+    let Some(dir) = args.get(argv, at) else {
+        return None
+    }
+    if result.is_ok(std.dir.stat(d, "\(dir)/perf.ctl")) {
+        Some(clone(dir))
+    } else {
+        None
+    }
+}
+
+fn word_at(argv: Args, at: u64) -> String {
+    match args.get(argv, at) {
+        Some(text) => clone(text),
+        None => "",
+    }
+}
+
+fn parsed(raw: List[String]) -> Result[List[semver.Version], String] {
+    let mut versions: List[semver.Version] = list.with_capacity(VALID)
+    for i in 0u64 .. list.len(raw) {
+        match semver.parse(raw[i]) {
+            Ok(v) => {
+                if i % 16 == 15 {
+                    return Error("accepted invalid version \(i)")
+                }
+                list.push(mut versions, take v)
+            },
+            Error(_) => {
+                if i % 16 != 15 {
+                    return Error("rejected version \(i)")
+                }
+            },
+        }
+    }
+    Ok(take versions)
+}
+
+fn candidates(versions: List[semver.Version], i: u64) -> View[List[semver.Version]] in versions {
+    let start = i % (list.len(versions) / WIDTH) * WIDTH
+    list.slice(versions, start, start + WIDTH)
+}
+
+fn append_version(mut text: String, v: semver.Version) {
+    string.push(mut text, semver.format(v))
+    string.push_char(mut text, '\n')
+}
+
+fn append_choice(mut text: String, chosen: Option[semver.Version]) {
+    match chosen {
+        Some(v) => append_version(mut text, v),
+        None => string.push(mut text, "NONE\n"),
+    }
+}
+
+fn oracle(d: Dir, raw: List[String], reqs: List[String]) -> Result[(), String] waits {
+    let mut versions = parsed(raw)?
+    let mut fields = string.with_capacity(1048576)
+    for s in raw {
+        match semver.parse(s) {
+            Error(_) => string.push(mut fields, "ERR\n"),
+            Ok(v) => {
+                string.push(mut fields, "\(v.major)\t\(v.minor)\t\(v.patch)\t")
+                for i in 0u64 .. list.len(v.pre) {
+                    if i != 0 {
+                        string.push_char(mut fields, '.')
+                    }
+                    match v.pre[i] {
+                        semver.Numeric(n) => string.push_uint(mut fields, n, 10, 1, '0'),
+                        semver.AlphaNumeric(a) => string.push(mut fields, a),
+                    }
+                }
+                string.push_char(mut fields, '\t')
+                string.join(mut fields, v.build, ".")
+                string.push_char(mut fields, '\n')
+            },
+        }
+    }
+    std.file.write(d, "fields.hirsel", string.as_bytes(fields)) ?=> |_| "write fields"
+    let mut matrix = string.with_capacity(REQUIREMENTS * (WIDTH + 1))
+    let mut choices = string.new()
+    for i in 0u64 .. list.len(reqs) {
+        let req = semver.parse_req(reqs[i]) ?=> |_| "rejected requirement \(i)"
+        let pool = candidates(versions, i)
+        for v in pool {
+            string.push_char(
+                mut matrix,
+                if semver.matches(req, v) {
+                    '1'
+                } else {
+                    '0'
+                },
+            )
+        }
+        string.push_char(mut matrix, '\n')
+        append_choice(mut choices, semver.max_satisfying(req, pool))
+    }
+    let invalid = read_lines(d, "invalid-reqs.txt", 16)?
+    for s in invalid {
+        if result.is_ok(semver.parse_req(s)) {
+            return Error("accepted invalid requirement \(s)")
+        }
+        string.push(mut matrix, "ERR\n")
+    }
+    std.file.write(d, "matches.hirsel", string.as_bytes(matrix)) ?=> |_| "write matrix"
+    std.file.write(d, "choices.hirsel", string.as_bytes(choices)) ?=> |_| "write choices"
+    semver.sort_versions(mut versions)
+    let mut sorted = string.new()
+    for v in versions {
+        append_version(mut sorted, v)
+    }
+    std.file.write(d, "sorted.hirsel", string.as_bytes(sorted)) ?=> |_| "write order"
+    Ok(())
+}
+
+fn parse_pass(raw: List[String]) -> u64 {
+    let mut guard = 0u64
+    for s in raw {
+        let token = match semver.parse(s) {
+            Ok(v) => v.major ^ (v.minor << 8) ^ (v.patch << 16),
+            Error(_) => 0xffffffffu64,
+        }
+        guard = int.wrapping_mul(guard ^ token, 1000003)
+    }
+    guard
+}
+
+fn run(
+    d: Dir,
+    clock: Clock,
+    out: Stdout,
+    op: String,
+    passes: u64,
+    raw: List[String],
+    reqs: List[String],
+    dir: Option[String],
+) -> Result[(), String] waits {
+    let mut text = string.new()
+    let mut ns = 0u64
+    let mut units = 0u64
+    if op == "parse" {
+        units = VERSIONS * passes
+        let mut guards: List[u64] = list.with_capacity(passes)
+        perf_ctl(d, dir, "enable\n")?
+        let start = host.mono_ns(clock)
+        for _ in 0u64 .. passes {
+            list.push(mut guards, parse_pass(raw))
+        }
+        ns = host.mono_ns(clock) - start
+        perf_ctl(d, dir, "disable\n")?
+        for g in guards {
+            string.push(mut text, "\(g)\n")
+        }
+    } else if op == "sort" {
+        units = VALID * passes
+        let mut inputs: List[List[semver.Version]] = list.with_capacity(passes)
+        for _ in 0u64 .. passes {
+            list.push(mut inputs, parsed(raw)?)
+        }
+        perf_ctl(d, dir, "enable\n")?
+        let start = host.mono_ns(clock)
+        for i in 0u64 .. passes {
+            semver.sort_versions(mut inputs[i])
+        }
+        ns = host.mono_ns(clock) - start
+        perf_ctl(d, dir, "disable\n")?
+        for batch in inputs {
+            for v in batch {
+                append_version(mut text, v)
+            }
+        }
+    } else if op == "resolve" {
+        units = REQUIREMENTS * passes
+        let versions = parsed(raw)?
+        let mut choices: List[Option[semver.Version]] = list.with_capacity(units)
+        perf_ctl(d, dir, "enable\n")?
+        let start = host.mono_ns(clock)
+        for _ in 0u64 .. passes {
+            for i in 0u64 .. list.len(reqs) {
+                let req = semver.parse_req(reqs[i]) ?=> |_| "bad requirement"
+                list.push(mut choices, semver.max_satisfying(req, candidates(versions, i)))
+            }
+        }
+        ns = host.mono_ns(clock) - start
+        perf_ctl(d, dir, "disable\n")?
+        for choice in choices {
+            append_choice(mut text, choice)
+        }
+    } else {
+        return Error("unknown row")
+    }
+    let digest = std.sha256.hex(string.as_bytes(text))
+    stdout.write(
+        out, "{\"op\":\"\(op)\",\"passes\":\(passes),\"units\":\(units),\"digest\":\"\(digest)\",\"kernel_ns\":\(ns)}\n",
+    )
+        ?=> |_| "stdout"
+    Ok(())
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let op = word_at(argv, 0)
+    if op == "generate" {
+        return generate(d)
+    }
+    let raw = read_lines(d, "versions.txt", VERSIONS)?
+    let reqs = read_lines(d, "requirements.txt", REQUIREMENTS)?
+    if op == "oracle" {
+        return oracle(d, raw, reqs)
+    }
+    let passes: u64 = int.parse(word_at(argv, 1)) ?=> |_| "pass count"
+    if passes == 0 || passes > 64 {
+        return Error("expected 1 to 64 passes")
+    }
+    run(d, clock, out, op, passes, raw, reqs, counted(d, argv, 2))
+}
