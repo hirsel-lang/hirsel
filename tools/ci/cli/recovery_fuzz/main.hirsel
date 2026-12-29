@@ -18,6 +18,10 @@ const USAGE: String = "usage: recovery-fuzz [--seed S] [--count N] [--failure-di
 
 const STORE_RESET_INTERVAL: u64 = 200
 
+const MAX_SAVED_FAILURES: u64 = 20
+
+const MAX_SAVED_BYTES: u64 = 16777216
+
 type Host: send {
     out: Stdout,
     err: Stderr,
@@ -318,64 +322,28 @@ fn check_only(h: Host, mut w: Worker, phase: String, fresh: bool) -> Result[Repo
     Ok(report)
 }
 
-fn safe_fix_files(c: Case) -> List[bool] {
-    let mut touched: List[bool] = [false, false, false]
-    for (f, i) in c.injected {
-        let (_, _, fixes) = spec(c.files[f][i].kind)
-        if fixes > 0 {
-            touched[f] = true
-        }
-    }
-    touched
-}
-
-// `hirsel fix` formats every candidate source file before checking it. Build the expected
-// post-fix bytes with the same formatter, but only for files that received a safe repair. A
-// formatter refusal means the fix round is intentionally unwritten and is handled by check_case.
-fn format_expected(
-    h: Host,
-    w: Worker,
-    raw: List[String],
-    touched: List[bool],
-) -> Result[List[String], Failure] waits {
-    let mut args: List[String] = ["fmt"]
+// `hirsel fix` formats every candidate source file before checking it, and isolates any
+// unformattable file while still applying independent safe repairs in other files. Format each
+// touched file independently so the oracle predicts the exact per-file bytes and refusal set.
+fn format_file(h: Host, w: Worker, name: String, raw: String) -> Option[String] waits {
     let path = "\(w.path)/format-expected"
     let _ = std.dir.remove_all(h.root, path)
-    let _ = std.dir.create_dir_all(h.root, path) ?=> |_| io("cannot create \(path)")
-    for f in 0u64 .. list.len(files()) {
-        write_text(h, "\(path)/\(files()[f])", raw[f])?
-        if touched[f] {
-            list.push(mut args, clone(files()[f]))
-        }
+    if let Error(_) = std.dir.create_dir_all(h.root, path) {
+        return None
     }
-    if list.len(args) > 1 {
-        let mut cmd = tool.command.new("hirsel", "repo", args)
-        cmd.path = clone(path)
-        let ran = tool.command.output(h.tasks, h.programs, cmd)
-        match ran {
-            Error(why) => {
-                let _ = std.dir.remove_all(h.root, path)
-                return Error(fail("fix_request", "fix formatter: \(why)"))
-            },
-            Ok(text) if text.code != 0 => {
-                let _ = std.dir.remove_all(h.root, path)
-                return Error(fail(
-                    "fix_request", "fix formatter exited \(text.code): \(clip(string.from(string.trim(text.err))))",
-                ))
-            },
-            Ok(_) => {},
-        }
+    if let Error(_) = write_text(h, "\(path)/\(name)", raw) {
+        let _ = std.dir.remove_all(h.root, path)
+        return None
     }
-    let mut out: List[String] = list.new()
-    for name in files() {
-        let Some(text) = read_text(h, "\(path)/\(name)") else {
-            let _ = std.dir.remove_all(h.root, path)
-            return Error(fail("fix_request", "fix formatter did not write \(name)"))
-        }
-        list.push(mut out, take text)
+    let mut cmd = tool.command.new("hirsel", "repo", ["fmt", clone(name)])
+    cmd.path = clone(path)
+    let ran = tool.command.output(h.tasks, h.programs, cmd)
+    let out = match ran {
+        Ok(text) if text.code == 0 => read_text(h, "\(path)/\(name)"),
+        Ok(_) | Error(_) => None,
     }
     let _ = std.dir.remove_all(h.root, path)
-    Ok(take out)
+    out
 }
 
 fn expect(report: Report, want: List[Diag], phase: String) -> Result[(), Failure] {
@@ -487,60 +455,60 @@ fn check_case(h: Host, mut w: Worker, c: Case) -> Result[(), Failure] waits {
     let report = check_only(h, mut w, "check_refused", false)?
     expect(report, expected(c, c.injected), "poison_diagnostics")?
 
-    let mut remaining: List[(u64, u64)] = list.new()
-    let mut safe = 0u64
+    let broken_sources = render(c, c.injected)
+    let mut unfixable: List[(u64, u64)] = list.new()
+    let mut safe_per_file: List[u64] = [0, 0, 0]
     for (f, i) in c.injected {
         let (_, _, fixes) = spec(c.files[f][i].kind)
         if fixes == 0 {
+            list.push(mut unfixable, (f, i))
+        } else {
+            safe_per_file[f] = safe_per_file[f] + fixes
+        }
+    }
+    let repaired_sources = render(c, unfixable)
+    let mut want_sources: List[String] = list.new()
+    let mut file_applied: List[bool] = [false, false, false]
+    let mut applied_safe = 0u64
+    let mut unformattable = false
+    for f in 0u64 .. list.len(files()) {
+        if safe_per_file[f] > 0 {
+            match format_file(h, w, files()[f], repaired_sources[f]) {
+                Some(take formatted) => {
+                    list.push(mut want_sources, take formatted)
+                    file_applied[f] = true
+                    applied_safe = applied_safe + safe_per_file[f]
+                },
+                None => {
+                    list.push(mut want_sources, clone(broken_sources[f]))
+                    unformattable = true
+                },
+            }
+        } else {
+            list.push(mut want_sources, clone(broken_sources[f]))
+        }
+    }
+    let mut remaining: List[(u64, u64)] = list.new()
+    for (f, i) in c.injected {
+        let (_, _, fixes) = spec(c.files[f][i].kind)
+        if fixes == 0 || !file_applied[f] {
             list.push(mut remaining, (f, i))
         }
-        safe = safe + fixes
     }
-    let mut want_sources = render(c, remaining)
-    let touched = safe_fix_files(c)
-    let formatter_refused = if safe > 0 {
-        match format_expected(h, w, want_sources, touched) {
-            Ok(formatted) => {
-                want_sources = take formatted
-                false
-            },
-            Error(_) => true,
-        }
-    } else {
-        false
-    }
-    let passes: List[u64] = if safe > 0 {
-        [safe, 0]
+    let want_converged = !unformattable
+    let passes: List[u64] = if applied_safe > 0 {
+        [applied_safe, 0]
     } else {
         [0]
     }
     for want in passes {
-        let fixed = cli(h, mut w, "fix", "fix_request", false)
-        if formatter_refused {
-            let Error(f) = fixed else {
-                return Error(fail(
-                    "fix_request",
-                    "formatter accepted a candidate that the oracle refused",
-                ))
-            }
-            if f.kind != "fix_request" {
-                return Error(f)
-            }
-            let broken_sources = render(c, c.injected)
-            for f in 0u64 .. list.len(files()) {
-                if read_text(h, "\(w.path)/\(files()[f])") != Some(clone(broken_sources[f])) {
-                    return Error(fail("fix_request", "formatter refusal changed \(files()[f])"))
-                }
-            }
-            break
-        }
-        let (_, fix) = fixed?
+        let (_, fix) = cli(h, mut w, "fix", "fix_request", false)?
         let Some((converged, applied)) = fix else {
             return Error(fail("fix_request", "fix returned no fix result"))
         }
-        if !converged || applied != want {
+        if converged != want_converged || applied != want {
             return Error(fail(
-                "fix_convergence", "wanted \(want) repairs, got \(applied) (converged=\(converged))",
+                "fix_convergence", "wanted \(want) repairs (converged=\(want_converged)), got \(applied) (converged=\(converged))",
             ))
         }
         for f in 0u64 .. list.len(files()) {
@@ -552,7 +520,7 @@ fn check_case(h: Host, mut w: Worker, c: Case) -> Result[(), Failure] waits {
             }
         }
         let checked = check_only(h, mut w, "fix_convergence", false)?
-        if safe > 0 {
+        if applied_safe > 0 {
             expect_formatted(checked, expected(c, remaining), "fix_convergence")?
         } else {
             expect(checked, expected(c, remaining), "fix_convergence")?
@@ -572,19 +540,40 @@ fn diag_rows(xs: Option[List[Diag]]) -> doc.json.Value {
     Arr(take rows)
 }
 
-/// Saves the worker's current sources and the epoch's history under DIR/seed-S.
-fn save(h: Host, w: Worker, o: Options, seed: u64, f: Failure) -> Result[String, String] waits {
+type SaveBudget {
+    max_failures: u64,
+    max_bytes: u64,
+    saved: u64,
+    bytes: u64,
+    suppressed: u64,
+}
+
+fn save_budget(max_failures: u64, max_bytes: u64) -> SaveBudget {
+    SaveBudget(max_failures: max_failures, max_bytes: max_bytes, saved: 0, bytes: 0, suppressed: 0)
+}
+
+fn save_measured(
+    h: Host,
+    w: Worker,
+    o: Options,
+    seed: u64,
+    f: Failure,
+) -> Result[(String, u64), String] waits {
     let dir = "\(o.failure_dir)/seed-\(seed)"
     let _ = std.dir.create_dir_all(h.root, o.failure_dir) ?=> |_| "cannot create \(o.failure_dir)"
     let _ = std.dir.create_dir_all(h.root, dir) ?=> |_| "cannot create \(dir)"
     let final_sources = sources(h, w)
+    let mut written = 0u64
     for name in files() {
         if let Some(text) = read_text(h, "\(w.path)/\(name)") {
-            std.file.write(h.root, "\(dir)/\(name)", string.as_bytes(text))
-                ?=> |_| "cannot write \(dir)/\(name)"
+            let raw = string.as_bytes(text)
+            written = written + list.len(raw)
+            std.file.write(h.root, "\(dir)/\(name)", raw) ?=> |_| "cannot write \(dir)/\(name)"
         }
     }
-    std.file.write(h.root, "\(dir)/hirsel.hdata", string.as_bytes(MANIFEST))
+    let manifest_bytes = string.as_bytes(MANIFEST)
+    written = written + list.len(manifest_bytes)
+    std.file.write(h.root, "\(dir)/hirsel.hdata", manifest_bytes)
         ?=> |_| "cannot write \(dir)/hirsel.hdata"
     let history: doc.json.Value = Obj([
         ("seed", doc.json.num(seed)),
@@ -602,10 +591,39 @@ fn save(h: Host, w: Worker, o: Options, seed: u64, f: Failure) -> Result[String,
         ("commands", Arr(clone(w.history))),
         ("final_sources", take final_sources),
     ])
-    let text = doc.json.pretty(history, 100)
-    std.file.write(h.root, "\(dir)/history.json", string.as_bytes("\(text)\n"))
+    let text = "\(doc.json.pretty(history, 100))\n"
+    let history_bytes = string.as_bytes(text)
+    written = written + list.len(history_bytes)
+    std.file.write(h.root, "\(dir)/history.json", history_bytes)
         ?=> |_| "cannot write \(dir)/history.json"
-    Ok(dir)
+    Ok((take dir, written))
+}
+
+/// Saves the worker's current sources and the epoch's history under DIR/seed-S.
+fn save(h: Host, w: Worker, o: Options, seed: u64, f: Failure) -> Result[String, String] waits {
+    let (dir, _) = save_measured(h, w, o, seed, f)?
+    Ok(take dir)
+}
+
+/// Saves a failure artifact while within the count/byte budget, always keeping the first failure
+/// of a new kind as long as the byte cap has not been reached.
+fn save_bounded(
+    h: Host,
+    w: Worker,
+    o: Options,
+    seed: u64,
+    f: Failure,
+    mut budget: SaveBudget,
+    new_kind: bool,
+) -> Result[Option[String], String] waits {
+    if budget.bytes >= budget.max_bytes || (budget.saved >= budget.max_failures && !new_kind) {
+        budget.suppressed = budget.suppressed + 1
+        return Ok(None)
+    }
+    let (dir, written) = save_measured(h, w, o, seed, f)?
+    budget.saved = budget.saved + 1
+    budget.bytes = budget.bytes + written
+    Ok(Some(take dir))
 }
 
 fn warn(h: Host, s: String) waits {
@@ -642,6 +660,7 @@ fn run(h: Host, words: List[String]) -> Result[bool, String] waits {
         ?=> |_| "cannot write \(path)/hirsel.hdata"
     let mut w = Worker(path: clone(path), uses: 0, epoch: 0, history: list.new())
     let mut kinds: List[(String, u64)] = list.new()
+    let mut budget = save_budget(MAX_SAVED_FAILURES, MAX_SAVED_BYTES)
     let mut failed = 0u64
     for seed in o.seed .. o.seed + o.count {
         let c = generate(seed)
@@ -649,15 +668,6 @@ fn run(h: Host, words: List[String]) -> Result[bool, String] waits {
             continue
         }
         failed = failed + 1
-        match save(h, w, o, seed, f) {
-            Ok(dir) => warn(h, "seed \(seed): saved recovery artifact at \(dir)"),
-            Error(why) => warn(h, "seed \(seed): \(why)"),
-        }
-        warn(h, "seed \(seed): \(f.kind): \(f.message)")
-        warn(h, "  repro: \(repro(seed + 1 - w.uses, w.uses))")
-        if o.count == 1 {
-            warn(h, describe(c))
-        }
         let mut found = false
         for k in 0u64 .. list.len(kinds) {
             if kinds[k].0 == f.kind {
@@ -665,8 +675,31 @@ fn run(h: Host, words: List[String]) -> Result[bool, String] waits {
                 found = true
             }
         }
-        if !found {
+        let new_kind = !found
+        if new_kind {
             list.push(mut kinds, (clone(f.kind), 1))
+        }
+        match save_bounded(h, w, o, seed, f, mut budget, new_kind) {
+            Ok(Some(dir)) => {
+                warn(h, "seed \(seed): saved recovery artifact at \(dir)")
+                warn(h, "seed \(seed): \(f.kind): \(f.message)")
+                warn(h, "  repro: \(repro(seed + 1 - w.uses, w.uses))")
+                if o.count == 1 {
+                    warn(h, describe(c))
+                }
+            },
+            Ok(None) => {
+                if budget.suppressed == 1 {
+                    warn(
+                        h, "recovery-fuzz: failure artifact limit reached (\(budget.saved) saved, \(budget.bytes) bytes); suppressing further artifact dumps",
+                    )
+                }
+            },
+            Error(why) => {
+                warn(h, "seed \(seed): \(why)")
+                warn(h, "seed \(seed): \(f.kind): \(f.message)")
+                warn(h, "  repro: \(repro(seed + 1 - w.uses, w.uses))")
+            },
         }
     }
     let _ = std.dir.remove_all(h.root, path)
