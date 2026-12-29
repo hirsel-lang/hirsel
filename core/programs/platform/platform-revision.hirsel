@@ -35,12 +35,12 @@ type DeploymentMemberRow: codec + send {
     begin: Bytes,
     intent_digest: Bytes,
     dependencies: List[operator.DeploymentDependency],
-    job: bool,
+    removed job: bool,
     already_at: bool,
     predecessor: DeploymentTarget,
     candidate: DeploymentTarget,
     approval: Option[operator.DeploymentApproval],
-    job_result: Option[operator.DeploymentJobResult],
+    removed job_result: Option[operator.FormerDeploymentJobResult],
     dispatch_failure: Option[operator.DeploymentFailure],
     replaces: Option[ReplacedMember] = None,
 }
@@ -148,7 +148,7 @@ fn deployment_history(
             for id in revision.requests {
                 let member = st(store.get(reader, snap, t.deployment_members, id))?
                     ?=> |_| Missing("deployment revision member")
-                if !member.job && !deployment_installed(reader, snap, t, member)? {
+                if !deployment_installed(reader, snap, t, member)? {
                     // A restart may have lowered the setting after the rollback was saved.
                     count = std.order.max(count, int.saturating_add(revision.saved_window, 1u64))
                     break
@@ -208,7 +208,6 @@ fn restores_installed(h: Host, name: String, input: operator.Input) -> Result[bo
                 continue
             }
             if member.name == name
-                && !member.job
                 && member.candidate.recipe == recipe
                 && deployment_installed(reader, snap, h.t, member)? {
                 return Ok(true)
@@ -234,9 +233,6 @@ fn deployment_roots(
         for id in revision.requests {
             let member = st(store.get(reader, snap, t.deployment_members, id))?
                 ?=> |_| Missing("deployment revision member")
-            if member.job {
-                continue
-            }
             let installed = deployment_installed(reader, snap, t, member)?
             if at == 0u64 && !installed {
                 settled = false
@@ -350,7 +346,6 @@ fn deployment_intent(
             | operator.DeploymentSaveAsk(..)
             | operator.DeploymentStatusAsk(..)
             | operator.DeploymentDecideAsk(..)
-            | operator.DeploymentJobResultAsk(..)
             | operator.LauncherIncidentAsk
             | operator.RegistrationAsk(..)
             | operator.PlacementAsk(..)
@@ -514,13 +509,6 @@ fn deployment_validate_graph(roots: List[DeploymentMemberRow]) -> Result[(), Dep
                 }
                 return Error(DeploymentInvalid("unknown required dependency \(edge.group)"))
             }
-            match edge.condition {
-                DependencyCompletedJob if !roots[other]
-                    .job => return Error(DeploymentInvalid("\(edge.group) is not a release job")),
-                operator.DependencyStarted
-                    | operator.DependencyHealthy
-                    | operator.DependencyCompletedJob => (),
-            }
             remaining[i] += 1u64
             list.push(mut dependents[other], i)
         }
@@ -649,14 +637,8 @@ fn deployment_validate_new(
     }
     let mut providers: Map[String, (String, String)] = map.new()
     for root in roots {
-        if !root.job {
-            let (_, _, spec, _) = deployment_intent(root)?
-            map.insert(
-                mut providers,
-                clone(spec.name),
-                (clone(spec.listen), clone(spec.stream_listen)),
-            )
-        }
+        let (_, _, spec, _) = deployment_intent(root)?
+        map.insert(mut providers, clone(spec.name), (clone(spec.listen), clone(spec.stream_listen)))
     }
     let mut tenants: Map[String, u64] = map.new()
     let mut declared: Map[String, String] = map.new()
@@ -714,7 +696,7 @@ fn deployment_replaces(
     let revision = deployment_current(h, head)?
     for id in revision.requests {
         let row = deployment_member(h, id)?
-        if row.name != name || row.job {
+        if row.name != name {
             continue
         }
         if deployment_member_serves(h, id, row)? {
@@ -887,7 +869,6 @@ fn deployment_new_member(
             | operator.DeploymentSaveAsk(..)
             | operator.DeploymentStatusAsk(..)
             | operator.DeploymentDecideAsk(..)
-            | operator.DeploymentJobResultAsk(..)
             | operator.LauncherIncidentAsk
             | operator.RegistrationAsk(..)
             | operator.PlacementAsk(..)
@@ -996,7 +977,7 @@ fn deployment_new_member(
         generation: None,
     )
     let replaces = deployment_replaces(h, prior, subject.name)?
-    if !root.job && !publication && keeps_offers(h, installation, name, subject.name, replaces)? {
+    if !publication && keeps_offers(h, installation, name, subject.name, replaces)? {
         if let BeginAsk(_, _, input, foreign, exec, _, _) = fields {
             if let Ok(Some(g)) = group_row(h, subject.name) {
                 if option
@@ -1016,12 +997,10 @@ fn deployment_new_member(
         begin: clone(root.begin),
         intent_digest: clone(root.intent_digest),
         dependencies: clone(root.dependencies),
-        job: root.job,
         already_at: already_at,
         predecessor: take predecessor,
         candidate: take candidate,
         approval: None,
-        job_result: None,
         dispatch_failure: None,
         replaces: take replaces,
     ))
@@ -1031,9 +1010,6 @@ fn deployment_root_already_at(
     h: Host,
     root: operator.DeploymentMember,
 ) -> Result[Option[(Bytes, Bytes)], DeploymentError] waits {
-    if root.job {
-        return Ok(None)
-    }
     if digest_of(root.begin) != root.intent_digest {
         return Error(DeploymentInvalid("the root intent digest does not match its saved request"))
     }
@@ -1237,10 +1213,7 @@ fn deployment_record(
                 list.push(mut seen, take id)
                 let member = deployment_member(h, prior_revision.requests[i])?
                 let deps = plan_bytes(root.dependencies)
-                if member.name != subject.name
-                    || root.job
-                    || member.job
-                    || deps != plan_bytes(member.dependencies) {
+                if member.name != subject.name || deps != plan_bytes(member.dependencies) {
                     all_matched = false
                     break
                 }
@@ -1300,8 +1273,7 @@ fn deployment_record(
                 if m.app_key != plan.name
                     || m.begin != root.begin
                     || m.intent_digest != root.intent_digest
-                    || plan_bytes(m.dependencies) != plan_bytes(root.dependencies)
-                    || m.job != root.job {
+                    || plan_bytes(m.dependencies) != plan_bytes(root.dependencies) {
                     return Error(DeploymentConflict(
                         "root request ID already belongs to another intent",
                     ))
@@ -1322,9 +1294,7 @@ fn deployment_record(
         }
         list.push(mut requests, take id)
         list.push(mut roots, take member)
-        if !root.job {
-            list.push(mut sites, group_sites(spec))
-        }
+        list.push(mut sites, group_sites(spec))
     }
     deployment_validate_graph(roots)?
     let revision = DeploymentRevision(
@@ -1533,11 +1503,6 @@ fn deployment_satisfies(
     root: DeploymentMemberRow,
     edge: operator.DeploymentDependency,
 ) -> Result[bool, DeploymentError] waits {
-    if let Some(result) = root.job_result {
-        if let DependencyCompletedJob = edge.condition {
-            return Ok(result.succeeded || edge.optional)
-        }
-    }
     if !root.already_at {
         let Some(row) = deployment_request(h, id)? else {
             return Ok(false)
@@ -1560,9 +1525,7 @@ fn deployment_satisfies(
             (DependencyStarted, MemberReady) => true,
             (DependencyHealthy, MemberReady) => true,
             (
-                operator.DependencyStarted
-                    | operator.DependencyHealthy
-                    | operator.DependencyCompletedJob,
+                operator.DependencyStarted | operator.DependencyHealthy,
                 operator.MemberCold
                     | operator.MemberStarting
                     | operator.MemberReady
@@ -1665,7 +1628,6 @@ fn deployment_allow(
                         | operator.DeploymentSaveAsk(..)
                         | operator.DeploymentStatusAsk(..)
                         | operator.DeploymentDecideAsk(..)
-                        | operator.DeploymentJobResultAsk(..)
                         | operator.LauncherIncidentAsk
                         | operator.RegistrationAsk(..)
                         | operator.PlacementAsk(..)
@@ -1840,9 +1802,6 @@ fn deployment_wake_upstream(
     let digest = deployment_get(h, h.t.deployment_heads, member.app_key)? ?=> |_| DeploymentUnknown
     let revision = deployment_current(h, digest)?
     for edge in deployment_blocked(h, revision, member)? {
-        if let DependencyCompletedJob = edge.condition {
-            continue
-        }
         for other in revision.requests {
             let upstream = deployment_member(h, other)?
             if upstream.name == edge.group
@@ -2019,7 +1978,6 @@ fn deployment_status(h: Host, digest: Bytes) -> Result[operator.Answer, Deployme
                 selected: take actual,
                 readiness: readiness,
                 blocked: take blocked,
-                job: clone(member.job_result),
                 dispatch_failure: clone(member.dispatch_failure),
                 node: member_node(h, id, member.name) ?=> |e| DeploymentStore(take e),
                 passing,
@@ -2127,59 +2085,6 @@ fn deployment_decide(
                     st(store.put(mut tx, e.0.deployment_members, e.1[i].request, clone(e.2[i])))?
                 }
                 Ok(())
-            },
-        )
-    }
-    decided(mut h, take made) ?=> |e| DeploymentStore(take e)
-    Ok(())
-}
-
-fn deployment_record_job(
-    mut h: Host,
-    digest: Bytes,
-    id: Bytes,
-    selection: operator.DeploymentSelection,
-    result: operator.DeploymentJobResult,
-) -> Result[(), DeploymentError] waits {
-    let revision = deployment_current(h, digest)?
-    if !deployment_has(revision, id) {
-        return Error(DeploymentConflict("the job is outside the revision"))
-    }
-    let mut member = deployment_member(h, id)?
-    if !member.job || list.len(result.receipt) != 32u64 {
-        return Error(DeploymentInvalid(
-            "job completion requires a declared job and a receipt digest",
-        ))
-    }
-    let row = deployment_request(h, id)?
-        ?=> |_| DeploymentConflict("the job has no operator operation")
-    if let Some(candidate) = member.candidate.selection {
-        if option.is_none(candidate.generation) || plan_bytes(candidate) != plan_bytes(selection) {
-            return Error(DeploymentConflict("job evidence names a different candidate"))
-        }
-    } else {
-        return Error(DeploymentConflict("the job has no candidate"))
-    }
-    if let Done(InstalledPhase(_, _, _)) = row.status {
-        ()
-    } else {
-        return Error(DeploymentConflict("the job candidate is not installed"))
-    }
-    if let Some(known) = member.job_result {
-        if plan_bytes(known) == plan_bytes(result) {
-            return Ok(())
-        }
-        return Error(DeploymentConflict("the job already has a different result"))
-    }
-    member.job_result = Some(clone(result))
-    let made = {
-        let t = view h.t
-        store.run(
-            mut h.db,
-            None,
-            (store.copy_env(t), store.copy_env(id), store.copy_env(member)),
-            fn(mut tx, e) -> Result[(), Refused] {
-                st(store.put(mut tx, e.0.deployment_members, e.1, clone(e.2)))
             },
         )
     }
@@ -2555,25 +2460,6 @@ fn deployment_rollback(h: Host, digest: Bytes) -> Result[operator.Answer, Deploy
         i -= 1u64
         let id = view revision.requests[i]
         let member = deployment_member(h, id)?
-        if member.job {
-            if option.is_some(revision.installation) {
-                let Some(proof) = view member.job_result else {
-                    return Error(DeploymentConflict("the retained job has no durable result"))
-                }
-                if !proof.succeeded {
-                    return Error(DeploymentConflict("the retained job did not succeed"))
-                }
-            }
-            list.push(
-                mut roots,
-                operator.DeploymentRollbackMember(
-                    name: string.from(member.name),
-                    job: true,
-                    action: RollbackUnchanged("release job"),
-                ),
-            )
-            continue
-        }
         let target = deployment_target(member, is_current)
         let restorable = is_current
             || deployment_installed(reader, snap, h.t, member) ?=> |e| DeploymentStore(take e)
@@ -2589,7 +2475,6 @@ fn deployment_rollback(h: Host, digest: Bytes) -> Result[operator.Answer, Deploy
                 begin: clone(member.begin),
                 intent_digest: clone(member.intent_digest),
                 dependencies: [],
-                job: false,
             )
             Some(rollback_registration(digest, saved)?)
         }
@@ -2693,11 +2578,7 @@ fn deployment_rollback(h: Host, digest: Bytes) -> Result[operator.Answer, Deploy
         }
         list.push(
             mut roots,
-            operator.DeploymentRollbackMember(
-                name: string.from(member.name),
-                job: false,
-                action: take action,
-            ),
+            operator.DeploymentRollbackMember(name: string.from(member.name), action: take action),
         )
     }
     let mut installation: Option[operator.InstallPlan] = None

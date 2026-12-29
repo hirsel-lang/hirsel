@@ -209,7 +209,7 @@ refusals.
 
 A rollback saves a new revision after the current head and runs it through the ordinary deploy. Each
 member that `REV` deployed gets the release, memory, grants, arguments and listeners it had in `REV`,
-in the order `REV` declared. Release jobs don't run again. A member already at that release keeps
+in the order `REV` declared. A member already at that release keeps
 running and isn't restarted. A retained release that can't read what the current release stored is
 refused as any deploy is: `migration refused: ` and the refusal's line, with its code, collection,
 field path, stored schema number, row count and remedy

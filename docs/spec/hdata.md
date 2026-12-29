@@ -794,14 +794,14 @@ backslashes, or empty, `.` or `..` path components. See
 ### Deployment declarations
 
 Hosted release composition, serving sites, memory limits, class bindings,
-retention, placement, readiness prerequisites, jobs, and staged assets are
+retention, placement and staged assets are
 declared in [`app.hirsel`](app.md#app-8-hosted-release-and-durable-identity)
 rather than in `hirsel.hdata` ([APP-9](app.md#app-9-single-authoring-surface)).
 `Program.grants` in `hirsel.hdata` remains the sole source of requested program
 authority, and operator settings supply sealed secret names, tenancy, trusted
 publisher approval, and target selection.
 
-When a hosted root or job stages immutable release files (`app.place_assets`),
+When a hosted root stages immutable release files (`app.place_assets`),
 the CLI captures local trees (preserving dotfiles such as `.well-known/` and
 `.svelte-kit/` and refusing symbolic links) and streams content-addressed blobs
 independently of `host.operator.source_bytes`. Targets cannot shadow one

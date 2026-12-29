@@ -5,8 +5,7 @@
 A program or Place reference pairs an explicit member key with a package
 directory, and `program_entry` or `place_entry` selects a specific public entry
 function within that package. Creating a reference has no effect. Return a `List[app.Decl]`
-from `compose()` to register entries, hosted Places, local providers and
-release jobs. `host_program` hosts a standalone program on the App's group: it
+from `compose()` to register entries, hosted Places and local providers. `host_program` hosts a standalone program on the App's group: it
 keeps its package's program grants and `program_*` facts and owns no Place
 creation capabilities, publications, Place assets or private Env. `group` flattens nested declarations without assigning new names.
 `grants` and `program_grants` narrow a Place's or program's grant ceiling
@@ -18,7 +17,7 @@ Exec profile. A site input uses `optional` or `require` and needs a matching
 [HTTP publication](http.md). For a private service, use `endpoint` or
 `program_endpoint`, declare the export with `expose` and name the consumer
 input with `argument`, `program_argument`, `program_input` or `private_env`. An address supplies
-no authority. Only explicit readiness predicates block startup.
+no authority. Endpoint values are delivered even when a peer is down.
 
 A Place that is only created at run time is a configuration: a Place reference
 that no declaration registers as a member. `create(holder, configuration, limit)`

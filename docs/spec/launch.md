@@ -1070,9 +1070,9 @@ stays while the host accepts the revision.
 The **rollback window** of an App follows each revision's saved predecessor from the current
 head. [`host.operator.rollback_revisions`](../launch-settings.md#host-operator-rollback-revisions)
 sets the count including the head and defaults to 8. The head records the window used when
-it was saved so lowering the count leaves a pending rollback intact. For each non-job
+it was saved so lowering the count leaves a pending rollback intact. For each
 member of a revision in the window, the release that the revision installed is a root. For the
-head, so is the release that each member held before it. While a non-job member of the head has
+head, so is the release that each member held before it. While a member of the head has
 no installed release, the roots also include everything that the previous head's window could
 restore, because saving a rollback moves the window before its target is admitted. A member
 whose group is gone, or was registered again since, roots nothing. The host derives these roots
@@ -1692,8 +1692,7 @@ it. A release carries the policy file with the Place. Its recipe binds the exact
 path and selected profiles. A change to the file changes the release, and a cached assembly or
 a restart uses the policy of that release. A Packed room cannot supply `Exec`.
 
-An App session refuses a selected job or `app.local_program`, a site, a policy and a readiness
-rule before it starts the host. A foreground program starts in the App's workspace directory,
+An App session refuses a selected `app.local_program`, a site or a policy before it starts the host. A foreground program starts in the App's workspace directory,
 as under `hirsel run`. Both foreground and hosted programs can take the HTTP origins of
 several selected members.
 It refuses an entry function other than `main.main`, and an `app.root_limit` that the Place's own
@@ -2300,8 +2299,9 @@ The caller supplies the launcher's Bucket backing.
 ### Deployment revision reconciliation
 
 A hosted [`app.hirsel`](app.md#app-8-hosted-release-and-durable-identity) App release lowers to a
-deployment revision named by the App key, with declared `app.host` and `app.job` members as roots
-and `app.readiness` edges as dependencies. The host keeps each revision in its durable `Deployment*`
+deployment revision named by the App key, with its hosted members as roots in key order.
+An App supplies no startup dependencies. A member can receive its endpoint while its peer is down.
+The host keeps each revision in its durable `Deployment*`
 operator records under the `hirsel.operator.deployment.*` and `hirsel.host.deployment.*` digest
 domains; the records remain inspectable and recoverable independently of `app.hirsel` ([APP-9](app.md#app-9-single-authoring-surface)). A deployment revision names an ordered set of root
 group operations and their dependency graph. Each root names the original canonical Begin or
@@ -2323,7 +2323,7 @@ digests. The review authorizes submission of exactly this deployment revision. E
 held decision still needs its own review.
 
 Before first submission the operator durably publishes a private parent map
-and a dispatch marker under the parent request. Each new root or job receives
+and a dispatch marker under the parent request. Each new root receives
 a fresh 16-byte request. The map binds its role, operation kind, Catalog,
 group, full predecessor, input and intent digests. A retained installation
 member keeps its existing committed identity. A conflicting map, missing
@@ -2355,8 +2355,7 @@ A session of `hirsel dev` always names the current one, so its next publication 
 It may answer `AlreadyAt` when the current revision has the same ordered roots,
 dependency graph and parallel limit, and each root still selects the release
 recorded by that revision at the submitted input and policy. The answer carries
-the digest of the whole desired state. A revision with a release job goes through
-ordinary submission so each new job request can record its own completion.
+the digest of the whole desired state.
 
 The client submits each child on its own ordinary deploy exchange with the original
 request bytes. The host checks the active deployment revision before opening an operation or
@@ -2376,13 +2375,7 @@ group that has no run, the host starts that group, as for an arriving request. T
 identifies a ready Place with a public route separately. Public route status records catalog and launcher evidence.
 Clients can probe external reachability separately.
 
-A root declared as a release job may satisfy `completed-job`. The operator records the
-job's durable result with `DeploymentJobResult`, tied to the exact installed candidate and the
-digest of its completion receipt. Repeating the same receipt is idempotent. Another
-result for that job request conflicts. A required job needs success. An optional
-dependency with a failed terminal operation or a recorded failed job result may be
-skipped. A failed or uncertain job can be located by its deployment revision and child
-request ID. The operator owns the job invocation and recovery of uncertain external effects.
+An optional dependency may be skipped if its upstream operation failed.
 
 Each root retains its own grant and entry review. The operator can inspect or decide
 a held child by its qualified request ID. `DeploymentDecide` stores a set of exact reviewed
@@ -3213,7 +3206,7 @@ and current authority, consumes the right and journals acceptance in one
 transaction. The authenticated trigger is recorded separately from the request
 principal. After durable acceptance the host drives saved requests under their
 original author with the usual admission, dependency and parallelism checks.
-Changed facts, missing inputs, confirmation, new holds and missing job evidence
+Changed facts, missing inputs, confirmation and new holds
 return control to the operator. A repeated trigger is denied. Current read
 authority permits recovery of the outcome after a lost reply. Revocation cannot
 undo accepted work. Before acceptance the operator can reclaim the exact decision

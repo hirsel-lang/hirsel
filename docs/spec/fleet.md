@@ -1746,7 +1746,7 @@ registration. A member that asks for nothing new is held too. A member that an
 accepted parked release started is not. One
 [decision](cli.md#deciding-a-held-deployment) covers every held member. `--yes`
 supplies it with the same credential if authorized. `--plan` stops before saving the revision. The revision and member
-receipts survive interruption, including release job results. A retry sends only
+receipts survive interruption. A retry sends only
 missing objects and follows the original operation through placement and readiness.
 The low-level publication modes below are also used by development tools.
 
