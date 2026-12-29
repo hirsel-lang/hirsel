@@ -22,8 +22,8 @@ one dedicated Place and creates none.
 
 ## Reading a receipt
 
-The caller issues one write at a time with a distinct ID. It names
-the entry directly. The operation ID on stderr marks a write ready for delivery.
+The caller issues one write at a time and names the entry directly. The request ID
+includes the installation so both callers can use the same catalog after drain. The operation ID on stderr marks a write ready for delivery.
 Attempts that cannot open the member before the first admission count as
 `before_admission`. The full row kills a host. From the kill to the first correct
 answer on the other host, calls that cannot be opened count as
