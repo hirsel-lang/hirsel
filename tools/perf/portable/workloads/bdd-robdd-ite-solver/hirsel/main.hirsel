@@ -1,0 +1,143 @@
+const DAG_SHA: String = "446d52f379399466b3e1de685ab39a11a90c4362ef2d47a4a456026bc84a11c9"
+
+const VERDICT_SHA: String = "5af9d8c3d0d822e5c972de8585939bde2ccd68365eb159032249bb33fb2e7650"
+
+fn record(mut out: Bytes, i: u64, d: Dag, t: bdd.Table, values: List[bdd.Word]) {
+    let index: u32 = int.narrow(i)
+    list.put_word_le(mut out, index)
+    if i >= 323 {
+        assert(bdd.exhausted(t) && list.is_empty(values), "expected node exhaustion at \(i)")
+        list.push(mut out, 3)
+        return
+    }
+    assert(!t.full && list.len(t.chosen) == d.capacity, "unexpected limit or resize at \(i)")
+    let f = values[list.len(values) - 1][0]
+    let mut mask = 0u64
+    if d.width == 0 {
+        assert(f > bdd.YES)
+        mask = witness(d, t, f, bdd.example(t, f))
+        list.push(mut out, 2)
+    } else {
+        assert(f <= bdd.YES)
+        list.push(mut out, int.narrow(f))
+    }
+    list.put_word_le(mut out, mask)
+    for word in values {
+        for bit in word {
+            list.put_word_le(mut out, bdd.count(t, bit))
+        }
+    }
+}
+
+fn selected(op: String) -> List[u64] {
+    let mut ids: List[u64] = []
+    for i in 0u64 .. 325 {
+        if op == "verify"
+            || op == "ite" && (i < 3 || i >= 259 && i < 323)
+            || op == "prove" && i >= 3 && i < 259
+            || op == "example" && i >= 259 && i < 323 {
+            list.push(mut ids, i)
+        }
+    }
+    take ids
+}
+
+fn build(
+    mut tables: List[bdd.Table],
+    ids: List[u64],
+    dags: List[Dag],
+    mut results: List[List[bdd.Word]],
+) {
+    for j in 0u64 .. list.len(ids) {
+        list.push(mut results, solve(mut tables[j], dags[ids[j]]))
+    }
+}
+
+fn batch(
+    d: Dir,
+    clock: Clock,
+    fifo: Option[String],
+    extract: bool,
+    ids: List[u64],
+    dags: List[Dag],
+    mut answer: Bytes,
+) -> Result[u64, String] waits {
+    let mut tables: List[bdd.Table] = []
+    for i in ids {
+        list.push(mut tables, bdd.prepared(dags[i].capacity))
+    }
+    let mut results: List[List[bdd.Word]] = list.with_capacity(list.len(ids))
+    if extract {
+        build(mut tables, ids, dags, mut results)
+        for t in tables {
+            assert(!t.full)
+        }
+        let mut masks: List[List[u32]] = list.with_capacity(1024 * list.len(ids))
+        perf_ctl(d, fifo, "enable\n")?
+        let begin = host.mono_ns(clock)
+        for _ in 0u64 .. 1024 {
+            for j in 0u64 .. list.len(ids) {
+                list.push(mut masks, bdd.example(tables[j], results[j][0][0]))
+            }
+        }
+        let ns = host.mono_ns(clock) - begin
+        perf_ctl(d, fifo, "disable\n")?
+        for k in 0u64 .. list.len(masks) {
+            let j = k % list.len(ids)
+            list.put_word_le(
+                mut answer,
+                witness(dags[ids[j]], tables[j], results[j][0][0], masks[k]),
+            )
+        }
+        return Ok(ns)
+    }
+    perf_ctl(d, fifo, "enable\n")?
+    let begin = host.mono_ns(clock)
+    build(mut tables, ids, dags, mut results)
+    let ns = host.mono_ns(clock) - begin
+    perf_ctl(d, fifo, "disable\n")?
+    for j in 0u64 .. list.len(ids) {
+        record(mut answer, ids[j], dags[ids[j]], tables[j], results[j])
+    }
+    Ok(ns)
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let op = word_at(argv, 0)
+    let fifo = counted(d, argv, 1)
+    let ids = selected(op)
+    if list.is_empty(ids) {
+        return Error("expected verify, ite, prove or example")
+    }
+    let mut raw: Bytes = []
+    std.file.read_bounded(d, mut raw, "dag.bin", 1048576) ?=> |_| "cannot read dag.bin"
+    if std.sha256.hex(raw) != DAG_SHA {
+        return Error("wrong circuit corpus")
+    }
+    let dags = decode(raw)
+    let mut at = 0u64
+    let mut answer: Bytes = []
+    let mut ns = 0u64
+    while at < list.len(ids) {
+        let end = order.min(at + 8, list.len(ids))
+        ns += batch(d, clock, fifo, op == "example", list.slice(ids, at, end), dags, mut answer)?
+        at = end
+    }
+    let digest = std.sha256.hex(answer)
+    if op == "verify" {
+        std.file.write(d, "hirsel.bin", answer) ?=> |_| "cannot write oracle"
+        if digest != VERDICT_SHA {
+            return Error("wrong verdict digest \(digest)")
+        }
+    }
+    let units = if op == "example" {
+        list.len(ids) * 1024
+    } else {
+        list.len(ids)
+    }
+    stdout.write(
+        out, "{\"op\":\"\(op)\",\"units\":\(units),\"digest\":\"\(digest)\",\"kernel_ns\":\(ns)}\n",
+    )
+        ?=> |_| "stdout"
+    Ok(())
+}
