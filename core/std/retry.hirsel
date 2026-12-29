@@ -1,32 +1,153 @@
-pub type Jitter: key = None | Full | Equal | Decorrelated
+pub type Jitter: key + send = None | Full | Equal | Decorrelated
 
-pub type Policy {
-    max_attempts: u64,
-    base_delay_ms: u64,
-    max_delay_ms: u64,
-    multiplier_num: u64,
-    multiplier_den: u64,
+pub type Curve: key + send =
+    Fixed(delay_ms: u64)
+    | Exponential(base_ms: u64, cap_ms: u64, mul_num: u64, mul_den: u64)
+
+pub type Phase: key + send {
+    curve: Curve,
     jitter: Jitter,
+    max_steps: u64,
 }
 
-pub type Error: key = InvalidMultiplier(u64, u64)
+pub type Spec: send {
+    phases: List[Phase],
+    max_attempts: u64,
+    max_elapsed_ms: Option[u64],
+    min_attempt_ms: u64,
+}
 
-pub opaque type State {
-    policy: Policy,
+pub type Stop: key + send = Exhausted | DeadlineExceeded | BudgetDepleted
+
+pub type Error: key + send = InvalidMultiplier(u64, u64) | EmptyPhases | InvalidBudgetConfig
+
+pub opaque type State: send {
+    phases: List[Phase],
+    phase_index: u64,
+    phase_step: u64,
     remaining: u64,
+    elapsed_deadline_ns: Option[u64],
+    min_attempt_ms: u64,
     delay: u64,
     previous: u64,
 }
 
-/// Counts the initial attempt in max_attempts. Fails: InvalidMultiplier for
-/// a zero denominator or a factor below one. Alloc: nothing.
-pub fn new(policy: Policy) -> Result[State, Error] noalloc {
-    if policy.multiplier_den == 0 || policy.multiplier_num < policy.multiplier_den {
-        return Error(InvalidMultiplier(policy.multiplier_num, policy.multiplier_den))
+pub type BudgetConfig: key + send {
+    ttl_ms: u64,
+    min_retries_per_sec: u32,
+    retry_ratio_bps: u32,
+}
+
+pub opaque type RetryBudget: send {
+    ttl_ns: u64,
+    slot_ns: u64,
+    deposit_tokens: u64,
+    reserve_rate: u64,
+    reserve_cap: u64,
+    reserve_tokens: u64,
+    reserve_rem: u64,
+    last_ns: u64,
+    slot_rem_ns: u64,
+    head: u64,
+    slots: Inline[u64, 10],
+}
+
+const BUDGET_SLOTS: u64 = 10
+
+const BPS_SCALE: u64 = 10000
+
+const NS_PER_MS: u64 = 1000000
+
+const NS_PER_SEC: u64 = 1000000000
+
+const NS_PER_SLOT_MS: u64 = 100000
+
+const MAX_WAIT_MS_NS: u64 = 18446744073709
+
+const MAX_TTL_MS: u64 = 9223372036854
+
+/// Convenience constructor for a single-phase doubling exponential Spec without
+/// an elapsed ceiling or minimum attempt reserve. Alloc: one Phase entry.
+pub fn exponential_policy(max_attempts: u64, base_ms: u64, cap_ms: u64, jitter: Jitter) -> Spec {
+    Spec(
+        phases: [
+            Phase(
+                curve: Exponential(base_ms, cap_ms, mul_num: 2, mul_den: 1),
+                jitter,
+                max_steps: 0,
+            ),
+        ],
+        max_attempts,
+        max_elapsed_ms: None,
+        min_attempt_ms: 0,
+    )
+}
+
+fn curve_initial(curve: Curve) -> u64 noalloc {
+    match curve {
+        Fixed(delay_ms) => delay_ms,
+        Exponential(base_ms, cap_ms, ..) => order.min(base_ms, cap_ms),
     }
-    let base = order.min(policy.base_delay_ms, policy.max_delay_ms)
-    let remaining = int.saturating_sub(policy.max_attempts, 1)
-    Ok(State(policy, remaining, delay: base, previous: base))
+}
+
+fn curve_cap(curve: Curve) -> u64 noalloc {
+    match curve {
+        Fixed(delay_ms) => delay_ms,
+        Exponential(cap_ms, ..) => cap_ms,
+    }
+}
+
+fn curve_next(delay: u64, curve: Curve) -> u64 noalloc {
+    match curve {
+        Fixed(delay_ms) => delay_ms,
+        Exponential(cap_ms, mul_num, mul_den, ..) => {
+            if mul_num == 2 && mul_den == 1 {
+                return doubling(delay, cap_ms, 1)
+            }
+            let (hi, lo) = int.mul_wide(delay, mul_num)
+            match int.div_wide(hi, lo, mul_den) {
+                Some((q, _)) => order.min(q, cap_ms),
+                None => cap_ms,
+            }
+        },
+    }
+}
+
+fn ms_deadline(start_ns: u64, ms: u64) -> u64 noalloc {
+    int.saturating_add(start_ns, int.saturating_mul(ms, NS_PER_MS))
+}
+
+/// Compiles a retry schedule anchored at start_ns. Counts the initial attempt
+/// in max_attempts (0 and 1 yield no retries). Fails: EmptyPhases when phases
+/// is empty, or InvalidMultiplier when any Exponential phase has a zero
+/// denominator or a factor below one. Alloc: copy of spec.phases.
+pub fn compile(spec: Spec, start_ns: u64) -> Result[State, Error] {
+    if list.is_empty(spec.phases) {
+        return Error(EmptyPhases)
+    }
+    for p in spec.phases {
+        if let Exponential(mul_num, mul_den, ..) = p.curve {
+            if mul_den == 0 || mul_num < mul_den {
+                return Error(InvalidMultiplier(mul_num, mul_den))
+            }
+        }
+    }
+    let init = curve_initial(spec.phases[0].curve)
+    let remaining = int.saturating_sub(spec.max_attempts, 1)
+    let elapsed_deadline_ns = match spec.max_elapsed_ms {
+        Some(ms) => Some(ms_deadline(start_ns, ms)),
+        None => None,
+    }
+    Ok(State(
+        phases: clone(spec.phases),
+        phase_index: 0,
+        phase_step: 0,
+        remaining,
+        elapsed_deadline_ns,
+        min_attempt_ms: spec.min_attempt_ms,
+        delay: init,
+        previous: init,
+    ))
 }
 
 /// Returns min(cap, base * 2^exponent) in the caller's time unit. Cost: O(1).
@@ -40,17 +161,6 @@ pub fn doubling(base: u64, cap: u64, exponent: u64) -> u64 noalloc {
     base << exponent
 }
 
-fn scale(delay: u64, p: Policy) -> u64 noalloc {
-    if p.multiplier_num == 2 && p.multiplier_den == 1 {
-        return doubling(delay, p.max_delay_ms, 1)
-    }
-    let (hi, lo) = int.mul_wide(delay, p.multiplier_num)
-    match int.div_wide(hi, lo, p.multiplier_den) {
-        Some((q, _)) => order.min(q, p.max_delay_ms),
-        None => p.max_delay_ms,
-    }
-}
-
 fn uniform(mut rng: rand.Pcg, low: u64, high: u64) -> u64 noalloc {
     let width = high - low
     if width == 0xffffffffffffffff {
@@ -59,50 +169,282 @@ fn uniform(mut rng: rand.Pcg, low: u64, high: u64) -> u64 noalloc {
     low + rand.below(mut rng, width + 1)
 }
 
-/// Returns the next wait after a failed attempt. Retry-After floors the
-/// jittered wait within the cap. Exhaustion leaves both inputs untouched.
-/// Alloc: nothing. Cost: one bounded draw with jitter, none without.
-pub fn next_delay_ms(
+fn effective_deadline(a: Option[u64], b: Option[u64]) -> Option[u64] noalloc {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(order.min(x, y)),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
+fn fits_deadline(wait_ms: u64, rem_ns: u64, min_attempt_ms: u64) -> bool noalloc {
+    if wait_ms > MAX_WAIT_MS_NS || min_attempt_ms > MAX_WAIT_MS_NS {
+        return false
+    }
+    let delay_ns = wait_ms * NS_PER_MS
+    if delay_ns > rem_ns {
+        return false
+    }
+    let after_sleep_ns = rem_ns - delay_ns
+    let min_ns = min_attempt_ms * NS_PER_MS
+    if min_ns == 0 {
+        after_sleep_ns > 0
+    } else {
+        after_sleep_ns >= min_ns
+    }
+}
+
+/// Returns the next wait in milliseconds after a failed attempt, or why
+/// retrying must stop. Retry-After sets a minimum wait floor. Refuses with
+/// DeadlineExceeded when waiting plus min_attempt_ms would leave insufficient
+/// time before the tighter of max_elapsed_ms and deadline_ns. Exhaustion or
+/// refusal leaves state untouched. Alloc: nothing.
+pub fn next(
     mut state: State,
     mut rng: rand.Pcg,
+    now_ns: u64,
     retry_after_ms: Option[u64],
-) -> Option[u64] noalloc {
-    if state.remaining == 0 {
-        return None
+    deadline_ns: Option[u64],
+) -> Result[u64, Stop] noalloc {
+    if state.remaining == 0 || state.phase_index >= list.len(state.phases) {
+        return Error(Exhausted)
     }
-    let p = state.policy
+    let limit = effective_deadline(state.elapsed_deadline_ns, deadline_ns)
+    if let Some(dl) = limit {
+        if now_ns >= dl {
+            return Error(DeadlineExceeded)
+        }
+        let rem_ns = dl - now_ns
+        if !fits_deadline(0, rem_ns, state.min_attempt_ms) {
+            return Error(DeadlineExceeded)
+        }
+        if let Some(ra) = retry_after_ms {
+            if !fits_deadline(ra, rem_ns, state.min_attempt_ms) {
+                return Error(DeadlineExceeded)
+            }
+        }
+    }
+    let phase = state.phases[state.phase_index]
+    let base = curve_initial(phase.curve)
+    let cap = curve_cap(phase.curve)
     let d = state.delay
-    let wait = match p.jitter {
+    let sampled = match phase.jitter {
         None => d,
         Full => uniform(mut rng, 0, d),
         Equal => uniform(mut rng, d / 2, d),
-        Decorrelated => uniform(
-            mut rng,
-            order.min(p.base_delay_ms, p.max_delay_ms),
-            int.saturating_mul(state.previous, 3),
+        Decorrelated => order.min(
+            cap,
+            uniform(mut rng, base, int.saturating_mul(state.previous, 3)),
         ),
     }
-    let floor = match retry_after_ms {
-        Some(ms) => ms,
-        None => 0,
+    let wait = match retry_after_ms {
+        Some(ms) => order.max(ms, sampled),
+        None => sampled,
     }
-    state.previous = order.min(p.max_delay_ms, order.max(floor, wait))
+    if let Some(dl) = limit {
+        let rem_ns = dl - now_ns
+        if !fits_deadline(wait, rem_ns, state.min_attempt_ms) {
+            return Error(DeadlineExceeded)
+        }
+    }
     state.remaining -= 1
-    if state.remaining != 0 && p.jitter != Decorrelated {
-        state.delay = scale(d, p)
+    state.phase_step += 1
+    if phase.max_steps != 0 && state.phase_step >= phase.max_steps {
+        state.phase_index += 1
+        state.phase_step = 0
+        if state.phase_index < list.len(state.phases) {
+            let next_init = curve_initial(state.phases[state.phase_index].curve)
+            state.delay = next_init
+            state.previous = next_init
+        }
+    } else {
+        state.previous = order.min(cap, wait)
+        if state.remaining != 0 && phase.jitter != Decorrelated {
+            state.delay = curve_next(d, phase.curve)
+        }
     }
-    Some(state.previous)
+    Ok(wait)
 }
 
-/// Simulates up to count further retries without server hints or changes
-/// to the caller's state or stream. Alloc: one u64 per returned wait.
-pub fn schedule(state: State, rng: rand.Pcg, count: u64) -> List[u64] {
-    let mut s = state
+/// Simulates up to count further retries starting at now_ns, advancing the
+/// simulated clock by each returned wait, without modifying state or rng.
+/// Alloc: a copy of state.phases and one u64 per returned wait.
+pub fn schedule(
+    state: State,
+    rng: rand.Pcg,
+    now_ns: u64,
+    deadline_ns: Option[u64],
+    count: u64,
+) -> List[u64] {
+    let mut s = State(
+        phases: clone(state.phases),
+        phase_index: state.phase_index,
+        phase_step: state.phase_step,
+        remaining: state.remaining,
+        elapsed_deadline_ns: state.elapsed_deadline_ns,
+        min_attempt_ms: state.min_attempt_ms,
+        delay: state.delay,
+        previous: state.previous,
+    )
     let mut g = rng
-    let n = order.min(count, s.remaining)
-    let mut out: List[u64] = list.with_capacity(n)
-    for _ in 0 .. n {
-        list.push(mut out, option.unwrap(next_delay_ms(mut s, mut g, None)))
+    let mut sim_ns = now_ns
+    let limit = order.min(count, s.remaining)
+    let mut out: List[u64] = list.new()
+    for _ in 0 .. limit {
+        match next(mut s, mut g, sim_ns, None, deadline_ns) {
+            Ok(wait_ms) => {
+                list.push(mut out, wait_ms)
+                sim_ns = ms_deadline(sim_ns, wait_ms)
+            },
+            Error(_) => break,
+        }
     }
     take out
+}
+
+/// Creates a monotonic retry-ratio token bucket anchored at now_ns. Fails:
+/// InvalidBudgetConfig when ttl_ms is zero, exceeds the monotonic horizon, or
+/// retry_ratio_bps exceeds 10000 (100%). Alloc: nothing.
+pub fn budget_new(cfg: BudgetConfig, now_ns: u64) -> Result[RetryBudget, Error] noalloc {
+    if cfg.ttl_ms == 0 || cfg.ttl_ms > MAX_TTL_MS || cfg.retry_ratio_bps > 10000 {
+        return Error(InvalidBudgetConfig)
+    }
+    let ttl_ns = cfg.ttl_ms * NS_PER_MS
+    let slot_ns = cfg.ttl_ms * NS_PER_SLOT_MS
+    let deposit_tokens: u64 = int.widen(cfg.retry_ratio_bps)
+    let min_rps: u64 = int.widen(cfg.min_retries_per_sec)
+    let reserve_rate = min_rps * BPS_SCALE
+    let reserve_cap = int.saturating_mul(int.saturating_mul(min_rps, cfg.ttl_ms), 10u64)
+    Ok(RetryBudget(
+        ttl_ns,
+        slot_ns,
+        deposit_tokens,
+        reserve_rate,
+        reserve_cap,
+        reserve_tokens: reserve_cap,
+        reserve_rem: 0,
+        last_ns: now_ns,
+        slot_rem_ns: 0,
+        head: 0,
+        slots: [0u64; 10],
+    ))
+}
+
+fn budget_advance(mut b: RetryBudget, now_ns: u64) noalloc {
+    if now_ns <= b.last_ns {
+        return
+    }
+    let dt_ns = now_ns - b.last_ns
+    b.last_ns = now_ns
+    if dt_ns >= b.ttl_ns {
+        b.slots = [0u64; 10]
+        b.head = 0
+        b.slot_rem_ns = 0
+        b.reserve_tokens = b.reserve_cap
+        b.reserve_rem = 0
+        return
+    }
+    let total_ns = b.slot_rem_ns + dt_ns
+    let steps = total_ns / b.slot_ns
+    b.slot_rem_ns = total_ns % b.slot_ns
+    if steps >= BUDGET_SLOTS {
+        b.slots = [0u64; 10]
+        b.head = 0
+    } else {
+        for _ in 0 .. steps {
+            b.head = (b.head + 1) % BUDGET_SLOTS
+            b.slots[b.head] = 0
+        }
+    }
+    if b.reserve_tokens < b.reserve_cap && b.reserve_rate != 0 {
+        let (hi0, lo0) = int.mul_wide(dt_ns, b.reserve_rate)
+        let lo = int.wrapping_add(lo0, b.reserve_rem)
+        let hi = if lo < lo0 {
+            hi0 + 1
+        } else {
+            hi0
+        }
+        match int.div_wide(hi, lo, NS_PER_SEC) {
+            Some((gained, rem)) => {
+                let next_reserve = int.saturating_add(b.reserve_tokens, gained)
+                if next_reserve >= b.reserve_cap {
+                    b.reserve_tokens = b.reserve_cap
+                    b.reserve_rem = 0
+                } else {
+                    b.reserve_tokens = next_reserve
+                    b.reserve_rem = rem
+                }
+            },
+            None => {
+                b.reserve_tokens = b.reserve_cap
+                b.reserve_rem = 0
+            },
+        }
+    }
+}
+
+/// Records one logical request against the retry budget at monotonic now_ns.
+/// Alloc: nothing. Cost: O(1).
+pub fn budget_deposit(mut b: RetryBudget, now_ns: u64) noalloc {
+    budget_advance(mut b, now_ns)
+    b.slots[b.head] = int.saturating_add(b.slots[b.head], b.deposit_tokens)
+}
+
+/// Attempts to withdraw one retry allowance at monotonic now_ns. Consumes the
+/// oldest unexpired deposits first, then the min_retries_per_sec floor reserve.
+/// Returns false without spending tokens when insufficient allowance remains.
+/// Alloc: nothing. Cost: O(1).
+pub fn budget_try_withdraw(mut b: RetryBudget, now_ns: u64) -> bool noalloc {
+    budget_advance(mut b, now_ns)
+    let mut available = b.reserve_tokens
+    for i in 0 .. BUDGET_SLOTS {
+        available = int.saturating_add(available, b.slots[i])
+    }
+    if available < BPS_SCALE {
+        return false
+    }
+    let mut need = BPS_SCALE
+    let oldest = (b.head + 1) % BUDGET_SLOTS
+    for offset in 0 .. BUDGET_SLOTS {
+        if need == 0 {
+            break
+        }
+        let idx = (oldest + offset) % BUDGET_SLOTS
+        let take_tokens = order.min(b.slots[idx], need)
+        b.slots[idx] -= take_tokens
+        need -= take_tokens
+    }
+    if need > 0 {
+        b.reserve_tokens -= need
+    }
+    true
+}
+
+/// Computes the next retry delay against clock, withdraws from budget when
+/// provided, and sleeps until the wakeup deadline. Checks exhaustion and
+/// deadlines before withdrawing from budget so stopped attempts never spend a
+/// token. Returns the waited milliseconds or the Stop reason without sleeping.
+/// Alloc: nothing.
+pub fn wait_next(
+    mut state: State,
+    mut rng: rand.Pcg,
+    clock: Clock,
+    retry_after_ms: Option[u64],
+    deadline_ns: Option[u64],
+    mut budget: Option[RetryBudget],
+) -> Result[u64, Stop] waits noalloc {
+    let now_ns = host.mono_ns(clock)
+    let wait_ms = next(mut state, mut rng, now_ns, retry_after_ms, deadline_ns)?
+    if let Some(b_val) = budget {
+        let mut b = b_val
+        let allowed = budget_try_withdraw(mut b, now_ns)
+        budget = Some(b)
+        if !allowed {
+            return Error(BudgetDepleted)
+        }
+    }
+    let wake = ms_deadline(now_ns, wait_ms)
+    host.sleep_until(clock, wake)
+    Ok(wait_ms)
 }
