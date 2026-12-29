@@ -37,8 +37,9 @@ Times are per process. The counters cover user-mode execution.
 
 ## Release comparison
 
-The baseline is `69344da81b6`. Both sides used the shared self-host kit
-`6ceb70bdeb91` with `HIRSEL_NO_RESIDENT=1`, `--release` and `--libraries core`.
+A is the baseline from `69344da81b6`. B is the candidate. Both sides used
+the shared self-host kit `6ceb70bdeb91` with `HIRSEL_NO_RESIDENT=1`,
+`--release` and `--libraries core`.
 The build command requires the library root to match the kit's capture.
 The scratch packages therefore used the matching core root and listed the
 six source files as local `std.*` modules on **both** sides. The workload
@@ -62,6 +63,81 @@ Pin perf to the CPU list in `/sys/devices/cpu_core/cpus`, then pin the
 command to one P-core with `taskset -c`. Every `cpu_atom` event must
 read `<not counted>`. Shared-machine scheduling affects wall times and
 cache counts. These pairs do not establish small differences in speed.
+
+### Final comparison on bazelbox-05
+
+B contains the source changes in `b6af886797a`. All 96 runs used logical
+CPU 5 on an i9-13900. Each run recorded all four P-core counters for the
+full interval and no Atom counts. All 15 cases matched the expected results
+across builds and peers.
+
+The sparse-hi-miner input executed 84% fewer instructions after the change.
+Both passes improved, but the individual measurements varied substantially.
+A took 1,298 and 558 ms. B took 195 and 120 ms. The two EnTT runs took
+752 and 699 ms. The primary evidence is the reduction in work at the same
+checksum. The mean wall times describe these runs only.
+
+| Case | Build | Wall ms | M instructions | M cycles | Cache misses | Branch misses |
+|---|---|---:|---:|---:|---:|---:|
+| Gaps | A | 38.98 | 480.14 | 134.59 | 47492 | 212302 |
+| Gaps | B | 19.24 | 150 | 55.99 | 25692 | 224646 |
+| Gaps | C++ | 23.17 | 318.57 | 68.91 | 42098 | 218280 |
+| Dense | A | 77.94 | 726.99 | 271.24 | 40210 | 531309 |
+| Dense | B | 72.88 | 681.12 | 266.47 | 31479 | 530971 |
+| Dense | C++ | 14.47 | 192.78 | 47.61 | 26582 | 13095 |
+| Pool | A | 138.49 | 1611.71 | 472.57 | 14167670 | 781561 |
+| Pool | B | 92.89 | 1224.23 | 309.52 | 9246168 | 768731 |
+| Pool | SlotMap | 53.9 | 244.22 | 160.51 | 4616837 | 6568 |
+| Walk | A | 50.98 | 219.86 | 158.07 | 4150084 | 8067 |
+| Walk | B | 52.32 | 216.11 | 159.28 | 4274606 | 8291 |
+| Walk | SlotMap | 42.28 | 90.87 | 129.35 | 3115354 | 7010 |
+| Churn | A | 117.73 | 1360.43 | 426.85 | 384383 | 989183 |
+| Churn | B | 110.15 | 946.85 | 403.9 | 296472 | 893674 |
+| Churn | IndexMap | 133.91 | 736.21 | 500.35 | 457847 | 137913 |
+| Bulk | A | 280.22 | 2901.11 | 1019.04 | 63603 | 146920 |
+| Bulk | B | 13.11 | 123.15 | 36.31 | 10218 | 13080 |
+| Bulk | RoaringBitmap | 6.89 | 45.08 | 15.32 | 8511 | 9660 |
+| Bulk | C++ | 3.63 | 11.1 | 5.52 | 15678 | 13426 |
+| Sweep | A | 107 | 916.41 | 342.35 | 1051500 | 474169 |
+| Sweep | B | 85.15 | 648.08 | 281.42 | 626815 | 232859 |
+| Sweep | BTreeMap | 82.31 | 500.06 | 271.14 | 314189 | 1480364 |
+| sparse-hi-miner | A | 927.83 | 11903.69 | 3153.89 | 1487107 | 759372 |
+| sparse-hi-miner | B | 157.85 | 1901.03 | 550.32 | 723039 | 101135 |
+| sparse-hi-miner | EnTT + C++ | 725.29 | 9390.48 | 2541.48 | 1239971 | 5566180 |
+
+### Control workloads on the same core
+
+Instruction counts agreed to the precision shown for every A/B pair below.
+These controls do not establish a speed change. For example, the identical
+ordered-index executables differed by 103 ms in mean wall time.
+
+| Case | Build | Wall ms | M instructions | M cycles | Cache misses | Branch misses |
+|---|---|---:|---:|---:|---:|---:|
+| sparse | A | 5.28 | 41.56 | 13.32 | 4456 | 12501 |
+| sparse | B | 5.27 | 41.56 | 13.34 | 6288 | 10906 |
+| sparse | C++ | 5.21 | 30.45 | 12.34 | 18039 | 19642 |
+| roaring | A | 12.2 | 92.7 | 36.02 | 8832 | 30380 |
+| roaring | B | 11.97 | 92.7 | 36.12 | 8892 | 30009 |
+| roaring | CRoaring | 7.31 | 56.59 | 21 | 7185 | 5889 |
+| data-structures | A | 24.25 | 77.53 | 72.41 | 120673 | 234239 |
+| data-structures | B | 25.09 | 77.53 | 74.74 | 122904 | 235033 |
+| data-structures | Rust | 26.54 | 58.56 | 72.5 | 157923 | 180743 |
+| data-structures | C | 16.12 | 56.61 | 44.78 | 67203 | 177079 |
+| orderbook | A | 404.69 | 3168.6 | 1429.14 | 424116 | 25783295 |
+| orderbook | B | 400.02 | 3168.6 | 1426.52 | 393906 | 25777266 |
+| orderbook | C++ | 414.59 | 1463.13 | 1475.63 | 479079 | 27144085 |
+| spatial-rtree | A | 147.68 | 1432.83 | 532.49 | 44015 | 2925164 |
+| spatial-rtree | B | 149.84 | 1432.83 | 535.69 | 55292 | 2931368 |
+| spatial-rtree | nanoflann | 150.72 | 990.42 | 525.93 | 89075 | 8195050 |
+| clickbench | A | 72.99 | 745.75 | 209.05 | 538426 | 335084 |
+| clickbench | B | 71.67 | 745.75 | 207.57 | 644087 | 329412 |
+| clickbench | DuckDB | 89.51 | 508.24 | 234.76 | 1371474 | 766144 |
+| join-index | A | 1527.85 | 3236.09 | 5183.23 | 97092456 | 3022733 |
+| join-index | B | 1630.57 | 3236.09 | 5154.54 | 99861648 | 3071997 |
+| join-index | BTreeMap | 1075.49 | 1480.96 | 3250.92 | 59938029 | 18547432 |
+| join-index | C | 1071.28 | 1499.79 | 3430.35 | 64214636 | 26890134 |
+
+### Initial comparison on bazelbox-03
 
 On bazelbox-03 the dense and gaps rows used P-core 10 after separating
 the gap helper. The other cases used P-core 8. The first pairs for the
@@ -121,8 +197,7 @@ for six control rows. Roaring had identical `.text` sections.
 
 All eight final workload outputs agreed with their peers. DuckDB and the
 candidate also matched the full ClickBench answer file, and the generated
-table matched its SHA-256. The seven control cases have output checks
-only here. The attempted timing runs found no free P-core.
+table matched its SHA-256.
 
 ## Findings and rejected changes
 
@@ -131,7 +206,7 @@ only here. The attempted timing runs found no free P-core.
   into a helper kept the first-word return small.
 - A five-probe flat-key OMap search over 16–32 entries cut instructions
   from 3,236 million to 3,135 million on ordered-index-l3. Elapsed time
-  and cycles did not improve consistently, so the existing search stays.
+  and cycles rose in both trials, so the existing search stays.
   An ordered persistent map requires ordered separators and versioned
   roots. A hash index would add storage and maintenance to this path.
 - The generation column lets stale handles fail early. Slot-order walking
@@ -142,3 +217,25 @@ only here. The attempted timing runs found no free P-core.
   parameter because the condition does not refine the static bound to
   `plain`. This is a question for the generic checker. The experiment
   established no missing popcount or trailing-zero instruction.
+
+### Rejected variants on bazelbox-03
+
+These trials used the same A, variant, A, variant order followed by two
+runs per peer. The five-probe search saved about 3% of instructions, but
+mean cycles increased on both cores. Wall times varied widely. On core 8,
+the two baseline ordered-index runs took 1.37 and 3.82 seconds. The
+final ordered-index executable matches A byte for byte.
+
+| Case | P-core | Build | Wall ms | M instructions | M cycles | Cache misses | Branch misses |
+|---|---:|---|---:|---:|---:|---:|---:|
+| Dense | 8 | A | 63.58 | 727 | 287.95 | 13982 | 515814 |
+| Dense | 8 | Inline SIMD | 93.68 | 1291.86 | 423.61 | 18800 | 534268 |
+| Dense | 8 | C++ | 17.25 | 192.78 | 71.44 | 10814 | 13321 |
+| join-index | 8 | A | 2590.79 | 3236.09 | 5865.92 | 104503598 | 3493774 |
+| join-index | 8 | Five probes | 2776.61 | 3135.37 | 6235.4 | 99940041 | 2932506 |
+| join-index | 8 | Rust BTreeMap | 2811.6 | 1480.96 | 4370.92 | 73208110 | 19751029 |
+| join-index | 8 | C B+Tree | 2557.21 | 1499.72 | 4061.17 | 70189443 | 28132993 |
+| join-index | 10 | A | 1272.66 | 3236.09 | 5617.18 | 83212236 | 3095258 |
+| join-index | 10 | Five probes | 1920.88 | 3135.36 | 6081.33 | 84124887 | 2650261 |
+| join-index | 10 | Rust BTreeMap | 1148.13 | 1480.96 | 4201.99 | 54253500 | 18735882 |
+| join-index | 10 | C B+Tree | 2435.92 | 1499.72 | 4530.23 | 70611743 | 27584513 |
