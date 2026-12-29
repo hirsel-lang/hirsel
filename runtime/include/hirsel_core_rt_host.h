@@ -446,6 +446,7 @@ HirselCoreHostOutcome hirsel_core_host_recv_ready(HirselCoreContext *, uint64_t,
    Success writes 32 bytes padded with zeros and returns the key length in
    value. Errors 1..6 are NotTerminal, Busy, Eof, Aborted, TimedOut and
    Other, with the host code in the high word. */
+/* CODE (218) reaches the module pool of a task shell, and the mode selects the call. */
 /* STDIN_SECRET (182): one echo-off terminal line, sealed by the host under
    the policy in the String carrier. Outcome.value is the Secret's
    designation. Errors: 1 NotTerminal, 2 Busy, 3 Empty, 4 TooLong, 5 Eof,
