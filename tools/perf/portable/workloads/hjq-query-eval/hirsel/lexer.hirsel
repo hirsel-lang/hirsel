@@ -1,0 +1,542 @@
+pub type TokKind =
+    TkEof
+    | TkDot
+    | TkDotDot
+    | TkPipe
+    | TkComma
+    | TkSemi
+    | TkColon
+    | TkQuest
+    | TkAlt
+    | TkAltDestruct
+    | TkLParen
+    | TkRParen
+    | TkLBrack
+    | TkRBrack
+    | TkLBrace
+    | TkRBrace
+    | TkPlus
+    | TkMinus
+    | TkStar
+    | TkSlash
+    | TkPercent
+    | TkEq
+    | TkNe
+    | TkLt
+    | TkLe
+    | TkGt
+    | TkGe
+    | TkAssign
+    | TkUpdate
+    | TkPlusAssign
+    | TkMinusAssign
+    | TkStarAssign
+    | TkSlashAssign
+    | TkPercentAssign
+    | TkAltAssign
+    | TkNum(f64, NumericSource)
+    | TkStr(String)
+    | TkStrStart(String)
+    | TkStrMid(String)
+    | TkStrEnd(String)
+    | TkFormat(String)
+    | TkVar(String)
+    | TkField(String)
+    | TkIdent(String)
+
+pub type Token {
+    kind: TokKind,
+    line: u64,
+    col: u64,
+}
+
+type Lexer {
+    src: Bytes,
+    at: u64,
+    line: u64,
+    col: u64,
+    interp_stack: List[u64],
+}
+
+fn lex_peek(l: Lexer) -> Option[u8] noalloc {
+    if l.at < list.len(l.src) {
+        Some(l.src[l.at])
+    } else {
+        None
+    }
+}
+
+fn lex_peek_at(l: Lexer, offset: u64) -> Option[u8] noalloc {
+    let idx = l.at + offset
+    if idx < list.len(l.src) {
+        Some(l.src[idx])
+    } else {
+        None
+    }
+}
+
+fn lex_bump(mut l: Lexer) -> u8 noalloc {
+    let c = l.src[l.at]
+    l.at += 1
+    if c == b'\n' {
+        l.line += 1
+        l.col = 1
+    } else {
+        l.col += 1
+    }
+    c
+}
+
+fn is_ident_start(c: u8) -> bool noalloc {
+    (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || c == b'_'
+}
+
+fn is_ident_cont(c: u8) -> bool noalloc {
+    is_ident_start(c) || (c >= b'0' && c <= b'9')
+}
+
+fn lex_hex4(mut l: Lexer) -> Result[u32, CompileError] {
+    let mut cp: u32 = 0
+    for _ in 0u64 .. 4 {
+        let Some(c) = lex_peek(l) else {
+            return Error(compile_err("Invalid escape: truncated \\u escape", l.line, l.col))
+        }
+        let d = std.hex.digit(c)
+        if d > 15 {
+            return Error(compile_err("Invalid escape: invalid hex digit", l.line, l.col))
+        }
+        let _ = lex_bump(mut l)
+        cp = (cp << 4) | int.widen(d)
+    }
+    Ok(cp)
+}
+
+fn lex_string_chunk(mut l: Lexer, is_cont: bool) -> Result[Token, CompileError] {
+    let start_line = l.line
+    let start_col = l.col
+    let mut out: Bytes = list.new()
+    loop {
+        let Some(c) = lex_peek(l) else {
+            return Error(compile_err("Unfinished string at EOF", start_line, start_col))
+        }
+        if c == b'"' {
+            let _ = lex_bump(mut l)
+            let s = match string.from_utf8(take out) {
+                Ok(take t) => take t,
+                Error(take bad) => string.lossy_utf8(bad),
+            }
+            if is_cont {
+                return Ok(Token(kind: TkStrEnd(take s), line: start_line, col: start_col))
+            } else {
+                return Ok(Token(kind: TkStr(take s), line: start_line, col: start_col))
+            }
+        }
+        if c < 0x20 {
+            return Error(compile_err(
+                "Invalid string: control characters from U+0000 through U+001F must be escaped",
+                l.line,
+                l.col,
+            ))
+        }
+        if c == b'\\' {
+            let _ = lex_bump(mut l)
+            let Some(e) = lex_peek(l) else {
+                return Error(compile_err("Unfinished string escape at EOF", l.line, l.col))
+            }
+            if e == b'(' {
+                let _ = lex_bump(mut l)
+                list.push(mut l.interp_stack, 0u64)
+                let s = match string.from_utf8(take out) {
+                    Ok(take t) => take t,
+                    Error(take bad) => string.lossy_utf8(bad),
+                }
+                if is_cont {
+                    return Ok(Token(kind: TkStrMid(take s), line: start_line, col: start_col))
+                } else {
+                    return Ok(Token(kind: TkStrStart(take s), line: start_line, col: start_col))
+                }
+            }
+            let _ = lex_bump(mut l)
+            match e {
+                b'"' => list.push(mut out, b'"'),
+                b'\\' => list.push(mut out, b'\\'),
+                b'/' => list.push(mut out, b'/'),
+                b'b' => list.push(mut out, 0x08),
+                b'f' => list.push(mut out, 0x0C),
+                b'n' => list.push(mut out, b'\n'),
+                b'r' => list.push(mut out, b'\r'),
+                b't' => list.push(mut out, b'\t'),
+                b'u' => {
+                    let cp1 = lex_hex4(mut l)?
+                    if cp1 >= 0xD800 && cp1 <= 0xDBFF {
+                        let is_pair = match (lex_peek(l), lex_peek_at(l, 1)) {
+                            (Some(b'\\'), Some(b'u')) => true,
+                            (None | Some(..), None | Some(..)) => false,
+                        }
+                        if is_pair {
+                            let _ = lex_bump(mut l)
+                            let _ = lex_bump(mut l)
+                            let cp2 = lex_hex4(mut l)?
+                            if cp2 >= 0xDC00 && cp2 <= 0xDFFF {
+                                let combined = 0x10000u32 + ((cp1 - 0xD800) << 10) + (cp2 - 0xDC00)
+                                push_codepoint(mut out, combined)
+                            } else {
+                                push_codepoint(mut out, 0xFFFD)
+                            }
+                        } else {
+                            push_codepoint(mut out, 0xFFFD)
+                        }
+                    } else if cp1 >= 0xDC00 && cp1 <= 0xDFFF {
+                        push_codepoint(mut out, 0xFFFD)
+                    } else {
+                        push_codepoint(mut out, cp1)
+                    }
+                },
+                _ => return Error(compile_err("Invalid escape", l.line, l.col)),
+            }
+        } else {
+            let _ = lex_bump(mut l)
+            list.push(mut out, c)
+        }
+    }
+}
+
+fn lex_number(mut l: Lexer) -> Result[Token, CompileError] {
+    let start = l.at
+    let start_line = l.line
+    let start_col = l.col
+    let mut saw_dot = false
+    if let Some(b'.') = lex_peek(l) {
+        saw_dot = true
+        let _ = lex_bump(mut l)
+    }
+    while let Some(c) = lex_peek(l) {
+        if c >= b'0' && c <= b'9' {
+            let _ = lex_bump(mut l)
+        } else {
+            break
+        }
+    }
+    if !saw_dot {
+        if let Some(b'.') = lex_peek(l) {
+            if let Some(d) = lex_peek_at(l, 1) {
+                if d >= b'0' && d <= b'9' {
+                    let _ = lex_bump(mut l)
+                    while let Some(c) = lex_peek(l) {
+                        if c >= b'0' && c <= b'9' {
+                            let _ = lex_bump(mut l)
+                        } else {
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(e) = lex_peek(l) {
+        if e == b'e' || e == b'E' {
+            let _ = lex_bump(mut l)
+            if let Some(sign) = lex_peek(l) {
+                if sign == b'+' || sign == b'-' {
+                    let _ = lex_bump(mut l)
+                }
+            }
+            let mut has_exp_digit = false
+            while let Some(c) = lex_peek(l) {
+                if c >= b'0' && c <= b'9' {
+                    has_exp_digit = true
+                    let _ = lex_bump(mut l)
+                } else {
+                    break
+                }
+            }
+            if !has_exp_digit {
+                return Error(compile_err("Invalid numeric literal", start_line, start_col))
+            }
+        }
+    }
+    let slice = list.slice(l.src, start, l.at)
+    let mut num_bytes: Bytes = list.new()
+    if list.len(slice) > 0 && slice[0] == b'.' {
+        list.push(mut num_bytes, b'0')
+    }
+    list.append(mut num_bytes, slice)
+    let Some(s) = string.view_utf8(num_bytes) else {
+        return Error(compile_err("Invalid numeric literal", start_line, start_col))
+    }
+    let val = match float.parse64(s) {
+        Ok(v) => v,
+        Error(OutOfRange) => f64_inf(),
+        Error(
+            Empty | Invalid(..),
+        ) => return Error(compile_err("Invalid numeric literal", start_line, start_col)),
+    }
+    Ok(Token(kind: TkNum(val, decimal_text(s)), line: start_line, col: start_col))
+}
+
+fn lex_ident_text(mut l: Lexer) -> String {
+    let start = l.at
+    while let Some(c) = lex_peek(l) {
+        if is_ident_cont(c) {
+            let _ = lex_bump(mut l)
+        } else {
+            break
+        }
+    }
+    let slice = list.slice(l.src, start, l.at)
+    match string.view_utf8(slice) {
+        Some(s) => string.from(s),
+        None => string.lossy_utf8(slice),
+    }
+}
+
+pub fn tokenize(src: String) -> Result[List[Token], CompileError] {
+    let mut l = Lexer(
+        src: clone(string.as_bytes(src)),
+        at: 0,
+        line: 1,
+        col: 1,
+        interp_stack: list.new(),
+    )
+    let mut toks: List[Token] = list.new()
+    loop {
+        // Skip whitespace and comments
+        loop {
+            let Some(c) = lex_peek(l) else {
+                break
+            }
+            match c {
+                b' ' | b'\t' | b'\n' | b'\r' => {
+                    let _ = lex_bump(mut l)
+                },
+                b'#' => {
+                    while let Some(ch) = lex_peek(l) {
+                        let _ = lex_bump(mut l)
+                        if ch == b'\n' {
+                            break
+                        }
+                        if ch == b'\\' {
+                            if let Some(b'\n') = lex_peek(l) {
+                                let _ = lex_bump(mut l)
+                            } else if let (
+                                Some(b'\r'),
+                                Some(b'\n'),
+                            ) = (lex_peek(l), lex_peek_at(l, 1)) {
+                                let _ = lex_bump(mut l)
+                                let _ = lex_bump(mut l)
+                            }
+                        }
+                    }
+                },
+                _ => break,
+            }
+        }
+        let line = l.line
+        let col = l.col
+        let Some(c) = lex_peek(l) else {
+            if list.len(l.interp_stack) > 0 {
+                return Error(compile_err("Unfinished string interpolation at EOF", line, col))
+            }
+            list.push(mut toks, Token(kind: TkEof, line: line, col: col))
+            return Ok(take toks)
+        }
+        if c == b'"' {
+            let _ = lex_bump(mut l)
+            let tok = lex_string_chunk(mut l, false)?
+            list.push(mut toks, take tok)
+        } else if c == b'(' {
+            let _ = lex_bump(mut l)
+            let slen = list.len(l.interp_stack)
+            if slen > 0 {
+                l.interp_stack[slen - 1] = l.interp_stack[slen - 1] + 1
+            }
+            list.push(mut toks, Token(kind: TkLParen, line: line, col: col))
+        } else if c == b')' {
+            let _ = lex_bump(mut l)
+            let slen = list.len(l.interp_stack)
+            if slen > 0 && l.interp_stack[slen - 1] == 0 {
+                let _ = list.pop(mut l.interp_stack)
+                let tok = lex_string_chunk(mut l, true)?
+                list.push(mut toks, take tok)
+            } else {
+                if slen > 0 {
+                    l.interp_stack[slen - 1] = l.interp_stack[slen - 1] - 1
+                }
+                list.push(mut toks, Token(kind: TkRParen, line: line, col: col))
+            }
+        } else if c == b'[' {
+            let _ = lex_bump(mut l)
+            list.push(mut toks, Token(kind: TkLBrack, line: line, col: col))
+        } else if c == b']' {
+            let _ = lex_bump(mut l)
+            list.push(mut toks, Token(kind: TkRBrack, line: line, col: col))
+        } else if c == b'{' {
+            let _ = lex_bump(mut l)
+            list.push(mut toks, Token(kind: TkLBrace, line: line, col: col))
+        } else if c == b'}' {
+            let _ = lex_bump(mut l)
+            list.push(mut toks, Token(kind: TkRBrace, line: line, col: col))
+        } else if c == b',' {
+            let _ = lex_bump(mut l)
+            list.push(mut toks, Token(kind: TkComma, line: line, col: col))
+        } else if c == b';' {
+            let _ = lex_bump(mut l)
+            list.push(mut toks, Token(kind: TkSemi, line: line, col: col))
+        } else if c == b':' {
+            let _ = lex_bump(mut l)
+            list.push(mut toks, Token(kind: TkColon, line: line, col: col))
+        } else if c == b'.' {
+            match lex_peek_at(l, 1) {
+                Some(b'.') => {
+                    let _ = lex_bump(mut l)
+                    let _ = lex_bump(mut l)
+                    list.push(mut toks, Token(kind: TkDotDot, line: line, col: col))
+                },
+                Some(d) => {
+                    if d >= b'0' && d <= b'9' {
+                        let tok = lex_number(mut l)?
+                        list.push(mut toks, take tok)
+                    } else if is_ident_start(d) {
+                        let _ = lex_bump(mut l)
+                        let name = lex_ident_text(mut l)
+                        list.push(mut toks, Token(kind: TkField(take name), line: line, col: col))
+                    } else {
+                        let _ = lex_bump(mut l)
+                        list.push(mut toks, Token(kind: TkDot, line: line, col: col))
+                    }
+                },
+                None => {
+                    let _ = lex_bump(mut l)
+                    list.push(mut toks, Token(kind: TkDot, line: line, col: col))
+                },
+            }
+        } else if c == b'|' {
+            let _ = lex_bump(mut l)
+            if let Some(b'=') = lex_peek(l) {
+                let _ = lex_bump(mut l)
+                list.push(mut toks, Token(kind: TkUpdate, line: line, col: col))
+            } else {
+                list.push(mut toks, Token(kind: TkPipe, line: line, col: col))
+            }
+        } else if c == b'?' {
+            let _ = lex_bump(mut l)
+            if let (Some(b'/'), Some(b'/')) = (lex_peek(l), lex_peek_at(l, 1)) {
+                let _ = lex_bump(mut l)
+                let _ = lex_bump(mut l)
+                list.push(mut toks, Token(kind: TkAltDestruct, line: line, col: col))
+            } else {
+                list.push(mut toks, Token(kind: TkQuest, line: line, col: col))
+            }
+        } else if c == b'/' {
+            let _ = lex_bump(mut l)
+            match lex_peek(l) {
+                Some(b'/') => {
+                    let _ = lex_bump(mut l)
+                    if let Some(b'=') = lex_peek(l) {
+                        let _ = lex_bump(mut l)
+                        list.push(mut toks, Token(kind: TkAltAssign, line: line, col: col))
+                    } else {
+                        list.push(mut toks, Token(kind: TkAlt, line: line, col: col))
+                    }
+                },
+                Some(b'=') => {
+                    let _ = lex_bump(mut l)
+                    list.push(mut toks, Token(kind: TkSlashAssign, line: line, col: col))
+                },
+                None | Some(..) => list.push(mut toks, Token(kind: TkSlash, line: line, col: col)),
+            }
+        } else if c == b'+' {
+            let _ = lex_bump(mut l)
+            if let Some(b'=') = lex_peek(l) {
+                let _ = lex_bump(mut l)
+                list.push(mut toks, Token(kind: TkPlusAssign, line: line, col: col))
+            } else {
+                list.push(mut toks, Token(kind: TkPlus, line: line, col: col))
+            }
+        } else if c == b'-' {
+            let _ = lex_bump(mut l)
+            if let Some(b'=') = lex_peek(l) {
+                let _ = lex_bump(mut l)
+                list.push(mut toks, Token(kind: TkMinusAssign, line: line, col: col))
+            } else {
+                list.push(mut toks, Token(kind: TkMinus, line: line, col: col))
+            }
+        } else if c == b'*' {
+            let _ = lex_bump(mut l)
+            if let Some(b'=') = lex_peek(l) {
+                let _ = lex_bump(mut l)
+                list.push(mut toks, Token(kind: TkStarAssign, line: line, col: col))
+            } else {
+                list.push(mut toks, Token(kind: TkStar, line: line, col: col))
+            }
+        } else if c == b'%' {
+            let _ = lex_bump(mut l)
+            if let Some(b'=') = lex_peek(l) {
+                let _ = lex_bump(mut l)
+                list.push(mut toks, Token(kind: TkPercentAssign, line: line, col: col))
+            } else {
+                list.push(mut toks, Token(kind: TkPercent, line: line, col: col))
+            }
+        } else if c == b'=' {
+            let _ = lex_bump(mut l)
+            if let Some(b'=') = lex_peek(l) {
+                let _ = lex_bump(mut l)
+                list.push(mut toks, Token(kind: TkEq, line: line, col: col))
+            } else {
+                list.push(mut toks, Token(kind: TkAssign, line: line, col: col))
+            }
+        } else if c == b'!' {
+            let _ = lex_bump(mut l)
+            if let Some(b'=') = lex_peek(l) {
+                let _ = lex_bump(mut l)
+                list.push(mut toks, Token(kind: TkNe, line: line, col: col))
+            } else {
+                return Error(compile_err("Unexpected character '!'", line, col))
+            }
+        } else if c == b'<' {
+            let _ = lex_bump(mut l)
+            if let Some(b'=') = lex_peek(l) {
+                let _ = lex_bump(mut l)
+                list.push(mut toks, Token(kind: TkLe, line: line, col: col))
+            } else {
+                list.push(mut toks, Token(kind: TkLt, line: line, col: col))
+            }
+        } else if c == b'>' {
+            let _ = lex_bump(mut l)
+            if let Some(b'=') = lex_peek(l) {
+                let _ = lex_bump(mut l)
+                list.push(mut toks, Token(kind: TkGe, line: line, col: col))
+            } else {
+                list.push(mut toks, Token(kind: TkGt, line: line, col: col))
+            }
+        } else if c == b'$' {
+            let _ = lex_bump(mut l)
+            let Some(next) = lex_peek(l) else {
+                return Error(compile_err("Expected variable name after '$'", line, col))
+            }
+            if !is_ident_start(next) {
+                return Error(compile_err("Expected variable name after '$'", line, col))
+            }
+            let name = lex_ident_text(mut l)
+            list.push(mut toks, Token(kind: TkVar(take name), line: line, col: col))
+        } else if c == b'@' {
+            let _ = lex_bump(mut l)
+            let Some(next) = lex_peek(l) else {
+                return Error(compile_err("Expected format name after '@'", line, col))
+            }
+            if !is_ident_start(next) {
+                return Error(compile_err("Expected format name after '@'", line, col))
+            }
+            let name = lex_ident_text(mut l)
+            list.push(mut toks, Token(kind: TkFormat(take name), line: line, col: col))
+        } else if c >= b'0' && c <= b'9' {
+            let tok = lex_number(mut l)?
+            list.push(mut toks, take tok)
+        } else if is_ident_start(c) {
+            let name = lex_ident_text(mut l)
+            list.push(mut toks, Token(kind: TkIdent(take name), line: line, col: col))
+        } else {
+            return Error(compile_err("Unexpected character in filter", line, col))
+        }
+    }
+}

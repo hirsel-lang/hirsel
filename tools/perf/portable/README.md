@@ -195,6 +195,7 @@ Workloads outside the catalog, such as your own, stay in `results/`.
 | [`yaml-tree-drop`](workloads/yaml-tree-drop/) | YAML 1.2 Core Schema owned `Value` parse, prune, replace and recursive teardown with `hirsel.ai/yaml` against rapidyaml and an owned C++ tree |
 | [`std-float-parse`](workloads/std-float-parse/README.md) | Exact IEEE-754 decimal `f64` and `f32` parsing (`std.float.parse64` / `parse32`) across 4,000,000 frozen tokens against `fast_float` 9.0.2 |
 | [`brotli-codec`](workloads/brotli-codec/README.md) | RFC 7932 Brotli decode and encode (q1, q4, q6, `lgwin=22`) with `hirsel.ai/brotli` across four 8 MiB profiles against `google/brotli` |
+| [`hjq-query-eval`](workloads/hjq-query-eval/README.md) | Seventeen frozen jq filter compilation, JSON parsing, streaming/tree evaluation and compact output workloads with `hirsel-lang/hjq` against `jaq` 3.2.0 |
 | `opus-dsp` | CELT transforms, pitch, comb and LPC, SILK resampling and PVQ decoding against scalar and x86 libopus |
 | [GPT-2 training](workloads/gpt2-training/) | GPT-2 FP32 forward and training steps with `hirsel.ai/math`, bit-equal to llm.c built strict and with OpenMP |
 | `pinned` | Libraries at fixed revisions: DEFLATE, Zstd, vector search, HTTP/2, QUIC frames and recovery, protobuf and JPEG |

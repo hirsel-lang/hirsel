@@ -1,0 +1,754 @@
+const RE_NONE: u64 = 0xffffffffffffffffu64
+
+const BACKTRACK_BUDGET: u64 = 1048576
+
+const KEPT_REGEXES: u64 = 8
+
+pub type ReFlags: plain + key {
+    global: bool,
+    icase: bool,
+    dotall: bool,
+    extended: bool,
+    ignore_empty: bool,
+    longest: bool,
+}
+
+pub fn parse_re_flags(s: String) -> Result[ReFlags, EvalError] {
+    let mut f = ReFlags(
+        global: false,
+        icase: false,
+        dotall: false,
+        extended: false,
+        ignore_empty: false,
+        longest: false,
+    )
+    let b = string.as_bytes(s)
+    for i in 0u64 .. list.len(b) {
+        let c = b[i]
+        match c {
+            b'g' => {
+                f.global = true
+            },
+            b'i' => {
+                f.icase = true
+            },
+            b'm' | b'p' => {
+                f.dotall = true
+            },
+            b's' => {},
+            b'x' => {
+                f.extended = true
+            },
+            b'n' => {
+                f.ignore_empty = true
+            },
+            b'l' => {
+                f.longest = true
+            },
+            _ => return Error(runtime_err("\(s) is not a valid regex flag")),
+        }
+    }
+    Ok(take f)
+}
+
+type RegexEngine =
+    Fast(regex.Regex, regex.Cache, regex.Groups)
+    | Backtrack(regex.backtrack.Regex, regex.backtrack.Scratch)
+
+pub type CompiledRegex {
+    pattern: String,
+    engine: RegexEngine,
+    group_count: u64,
+    group_names: List[Option[String]],
+    named: ObjData,
+    flags: ReFlags,
+}
+
+pub type ReMatch {
+    slots: List[u64],
+}
+
+fn prepare_pattern(pattern: String, flags: ReFlags) -> String {
+    if !flags.dotall && !flags.extended {
+        return clone(pattern)
+    }
+    let mut out = string.with_capacity(string.byte_len(pattern) + 5)
+    string.push(mut out, "(?")
+    if flags.dotall {
+        string.push_char(mut out, 's')
+    }
+    if flags.extended {
+        string.push_char(mut out, 'x')
+    }
+    string.push_char(mut out, ')')
+    string.push(mut out, pattern)
+    take out
+}
+
+fn skip_free_space(source: String, start: u64) -> u64 {
+    let b = string.as_bytes(source)
+    let n = list.len(b)
+    let mut i = start
+    while i < n {
+        let Some((ch, next)) = string.next_scalar(source, i) else {
+            break
+        }
+        if char.is_whitespace(ch) {
+            i = next
+        } else if b[i] == b'#' {
+            i = next
+            while i < n && b[i] != b'\n' {
+                i += 1
+            }
+        } else {
+            break
+        }
+    }
+    i
+}
+
+fn extract_group_names(source: String, expected: u64, is_pcre: bool) -> List[Option[String]] {
+    if expected == 0 {
+        return list.new()
+    }
+    let b = string.as_bytes(source)
+    let n = list.len(b)
+    let mut names: List[Option[String]] = list.with_capacity(expected)
+    let mut scopes: List[(bool, bool)] = list.new()
+    let mut class_depth = 0u64
+    let mut class_first = false
+    let mut quoted = false
+    let mut free_space = false
+    let mut no_capture = false
+    let mut i = 0u64
+    while i < n {
+        let c = b[i]
+        if quoted {
+            if c == b'\\' && i + 1 < n && b[i + 1] == b'E' {
+                quoted = false
+                i += 2
+            } else {
+                i += 1
+            }
+            continue
+        }
+        if class_depth > 0 {
+            if !is_pcre && free_space && c == b'#' {
+                while i < n && b[i] != b'\n' {
+                    i += 1
+                }
+                continue
+            }
+            if c == b'\\' && i + 1 < n {
+                if b[i + 1] == b'Q' {
+                    quoted = true
+                    i += 2
+                } else {
+                    match string.next_scalar(source, i + 1) {
+                        Some((_, next)) => {
+                            i = next
+                        },
+                        None => {
+                            i = n
+                        },
+                    }
+                }
+                class_first = false
+                continue
+            }
+            if c == b'['
+                && i + 1 < n
+                && (b[i + 1] == b':' || b[i + 1] == b'.' || b[i + 1] == b'=') {
+                let delim = b[i + 1]
+                let mut j = i + 2
+                let mut closed = false
+                while j + 1 < n {
+                    if b[j] == delim && b[j + 1] == b']' {
+                        i = j + 2
+                        closed = true
+                        break
+                    }
+                    j += 1
+                }
+                if closed {
+                    class_first = false
+                    continue
+                }
+            }
+            if !is_pcre && c == b'[' {
+                class_depth += 1
+                i += 1
+                if free_space {
+                    i = skip_free_space(source, i)
+                }
+                if i < n && b[i] == b'^' {
+                    i += 1
+                }
+                class_first = true
+                continue
+            }
+            if c == b']' && !class_first {
+                class_depth -= 1
+                i += 1
+                continue
+            }
+            class_first = false
+            i += 1
+            continue
+        }
+        if free_space && c == b'#' {
+            while i < n && b[i] != b'\n' {
+                i += 1
+            }
+            continue
+        }
+        if c == b'\\' && i + 1 < n {
+            if b[i + 1] == b'Q' {
+                quoted = true
+                i += 2
+            } else {
+                match string.next_scalar(source, i + 1) {
+                    Some((_, next)) => {
+                        i = next
+                    },
+                    None => {
+                        i = n
+                    },
+                }
+            }
+            continue
+        }
+        if c == b'[' {
+            class_depth = 1
+            i += 1
+            if !is_pcre && free_space {
+                i = skip_free_space(source, i)
+            }
+            if i < n && b[i] == b'^' {
+                i += 1
+            }
+            class_first = true
+            continue
+        }
+        if c == b'(' {
+            i += 1
+            if !is_pcre && free_space {
+                i = skip_free_space(source, i)
+            }
+            if i < n && b[i] == b'?' {
+                i += 1
+                if i < n && b[i] == b'#' {
+                    i += 1
+                    while i < n && b[i] != b')' {
+                        i += 1
+                    }
+                    if i < n {
+                        i += 1
+                    }
+                } else if i < n
+                    && b[i] == b'<'
+                    && i + 1 < n
+                    && b[i + 1] != b'='
+                    && b[i + 1] != b'!' {
+                    i += 1
+                    let name_start = i
+                    while i < n && b[i] != b'>' {
+                        i += 1
+                    }
+                    list.push(mut names, Some(string.from(string.slice(source, name_start, i))))
+                    list.push(mut scopes, (free_space, no_capture))
+                    if i < n {
+                        i += 1
+                    }
+                } else if i + 1 < n && b[i] == b'P' && b[i + 1] == b'<' {
+                    i += 2
+                    let name_start = i
+                    while i < n && b[i] != b'>' {
+                        i += 1
+                    }
+                    list.push(mut names, Some(string.from(string.slice(source, name_start, i))))
+                    list.push(mut scopes, (free_space, no_capture))
+                    if i < n {
+                        i += 1
+                    }
+                } else if is_pcre && i < n && b[i] == b'\'' {
+                    i += 1
+                    let name_start = i
+                    while i < n && b[i] != b'\'' {
+                        i += 1
+                    }
+                    list.push(mut names, Some(string.from(string.slice(source, name_start, i))))
+                    list.push(mut scopes, (free_space, no_capture))
+                    if i < n {
+                        i += 1
+                    }
+                } else if is_pcre && i + 1 < n && b[i] == b'P' && b[i + 1] == b'=' {
+                    i += 2
+                    while i < n && b[i] != b')' {
+                        i += 1
+                    }
+                    if i < n {
+                        i += 1
+                    }
+                } else if i < n && (b[i] == b':' || b[i] == b'=' || b[i] == b'!' || b[i] == b'>') {
+                    list.push(mut scopes, (free_space, no_capture))
+                    i += 1
+                } else if i + 1 < n && b[i] == b'<' && (b[i + 1] == b'=' || b[i + 1] == b'!') {
+                    list.push(mut scopes, (free_space, no_capture))
+                    i += 2
+                } else {
+                    let mut new_x = free_space
+                    let mut new_n = no_capture
+                    let mut neg = false
+                    if is_pcre && i < n && b[i] == b'^' {
+                        new_x = false
+                        new_n = false
+                        i += 1
+                    }
+                    while i < n && b[i] != b':' && b[i] != b')' {
+                        let fc = b[i]
+                        i += 1
+                        if fc == b'-' {
+                            neg = true
+                        } else if fc == b'x' {
+                            new_x = !neg
+                        } else if is_pcre && fc == b'n' {
+                            new_n = !neg
+                        }
+                    }
+                    if i < n && b[i] == b')' {
+                        free_space = new_x
+                        no_capture = new_n
+                        i += 1
+                    } else if i < n && b[i] == b':' {
+                        list.push(mut scopes, (free_space, no_capture))
+                        free_space = new_x
+                        no_capture = new_n
+                        i += 1
+                    }
+                }
+            } else {
+                list.push(mut scopes, (free_space, no_capture))
+                if !no_capture {
+                    list.push(mut names, None)
+                }
+            }
+            continue
+        }
+        if c == b')' {
+            if let Some((old_x, old_n)) = list.pop(mut scopes) {
+                free_space = old_x
+                no_capture = old_n
+            }
+            i += 1
+            continue
+        }
+        i += 1
+    }
+    while list.len(names) < expected {
+        list.push(mut names, None)
+    }
+    if list.len(names) > expected {
+        list.truncate(mut names, expected)
+    }
+    take names
+}
+
+// The object of a match's named groups, before any has a value.
+fn named_groups(names: List[Option[String]]) -> ObjData {
+    let mut out = obj_empty()
+    for name in names {
+        if let Some(held) = name {
+            obj_set(mut out, clone(held), Null)
+        }
+    }
+    take out
+}
+
+fn capture_object(re: CompiledRegex, m: ReMatch, hay: String) -> Value {
+    let mut out = obj_clone(re.named)
+    for g in 1u64 .. re.group_count + 1 {
+        if let Some(name) = view re.group_names[g - 1] {
+            if let Some(at) = obj_find(out, name) {
+                let start = m.slots[g * 2]
+                let end = m.slots[g * 2 + 1]
+                out.vals[at] = if start == RE_NONE || end == RE_NONE {
+                    Null
+                } else {
+                    Str(string.from(string.slice(hay, start, end)))
+                }
+            }
+        }
+    }
+    object(take out)
+}
+
+fn format_regex_error(source: String, err: regex.Error) -> String {
+    match err {
+        regex.TooBig(_) => "Invalid regex: pattern too large",
+        regex.Syntax(se) => match regex.unicode_property_message(source, se) {
+            Some(take msg) => "Invalid regex: \(msg)",
+            None => "Invalid regex: syntax error",
+        },
+    }
+}
+
+pub fn compile_regex(pattern: String, flags: ReFlags) -> Result[CompiledRegex, EvalError] {
+    let source = prepare_pattern(pattern, flags)
+    let fast_opts = regex.Options(
+        syntax: regex.Perl,
+        longest: flags.longest,
+        ignore_case: flags.icase,
+        newline: false,
+    )
+    match regex.new_with(source, fast_opts) {
+        Ok(take re) => {
+            let group_count = regex.group_len(re) - 1
+            let group_names = extract_group_names(source, group_count, false)
+            let cache = regex.cache(re)
+            let groups = regex.groups(re)
+            Ok(CompiledRegex(
+                pattern: string.from(pattern),
+                engine: Fast(take re, take cache, take groups),
+                group_count: group_count,
+                named: named_groups(group_names),
+                group_names: take group_names,
+                flags: flags,
+            ))
+        },
+        Error(take fast_err) => {
+            if !flags.longest {
+                let bt_opts = regex.backtrack.Options(
+                    syntax: regex.backtrack.Pcre,
+                    ignore_case: flags.icase,
+                    newline: false,
+                )
+                if let Ok(take bt) = regex.backtrack.new(source, bt_opts) {
+                    let group_count = regex.backtrack.group_len(bt) - 1
+                    let group_names = extract_group_names(source, group_count, true)
+                    let scratch = regex.backtrack.scratch(bt, BACKTRACK_BUDGET)
+                    return Ok(CompiledRegex(
+                        pattern: string.from(pattern),
+                        engine: Backtrack(take bt, take scratch),
+                        group_count: group_count,
+                        named: named_groups(group_names),
+                        group_names: take group_names,
+                        flags: flags,
+                    ))
+                }
+            }
+            Error(runtime_err(format_regex_error(source, fast_err)))
+        },
+    }
+}
+
+// The compiled regex kept from an earlier call, or a new one. The caller hands it back with
+// `keep_regex`, so a filter compiles a pattern once and not once per input.
+fn take_regex(
+    mut st: EvalState,
+    pattern: String,
+    flags: ReFlags,
+) -> Result[CompiledRegex, EvalError] {
+    for i in 0u64 .. list.len(st.regexes) {
+        if st.regexes[i].flags == flags && st.regexes[i].pattern == pattern {
+            return Ok(list.remove(mut st.regexes, i))
+        }
+    }
+    compile_regex(pattern, flags)
+}
+
+fn keep_regex(mut st: EvalState, take re: CompiledRegex) {
+    if list.len(st.regexes) == KEPT_REGEXES {
+        let _ = list.remove(mut st.regexes, 0)
+    }
+    list.push(mut st.regexes, take re)
+}
+
+fn find_one_fast(
+    re: regex.Regex,
+    mut cache: regex.Cache,
+    mut groups: regex.Groups,
+    hay_str: String,
+    start_byte: u64,
+    ignore_empty: bool,
+) -> Option[ReMatch] {
+    let n = string.byte_len(hay_str)
+    let mut pos = start_byte
+    while pos <= n {
+        if !regex.captures(re, mut cache, hay_str, pos, mut groups) {
+            return None
+        }
+        let Some(whole) = regex.group(groups, 0) else {
+            return None
+        }
+        if !ignore_empty || whole.end > whole.start {
+            let glen = regex.group_len(re)
+            let mut slots = list.filled(glen * 2, RE_NONE)
+            slots[0] = whole.start
+            slots[1] = whole.end
+            for g in 1u64 .. glen {
+                if let Some(sp) = regex.group(groups, g) {
+                    slots[g * 2] = sp.start
+                    slots[g * 2 + 1] = sp.end
+                }
+            }
+            return Some(ReMatch(slots: take slots))
+        }
+        if whole.start >= n {
+            return None
+        }
+        let Some((_, next)) = string.next_scalar(hay_str, whole.start) else {
+            return None
+        }
+        pos = next
+    }
+    None
+}
+
+fn find_one_backtrack(
+    bt: regex.backtrack.Regex,
+    mut scratch: regex.backtrack.Scratch,
+    hay_str: String,
+    start_byte: u64,
+    ignore_empty: bool,
+) -> Result[Option[ReMatch], EvalError] {
+    let hay = string.as_bytes(hay_str)
+    let n = list.len(hay)
+    let mut pos = start_byte
+    while pos <= n {
+        match regex.backtrack.find(bt, mut scratch, hay, pos, regex.backtrack.DEFAULT_STEPS) {
+            regex.backtrack.Found(whole) => {
+                if !ignore_empty || whole.end > whole.start {
+                    let glen = regex.backtrack.group_len(bt)
+                    let mut slots = list.filled(glen * 2, RE_NONE)
+                    slots[0] = whole.start
+                    slots[1] = whole.end
+                    for g in 1u64 .. glen {
+                        if let Some(sp) = regex.backtrack.group(scratch, g) {
+                            slots[g * 2] = sp.start
+                            slots[g * 2 + 1] = sp.end
+                        }
+                    }
+                    return Ok(Some(ReMatch(slots: take slots)))
+                }
+                if whole.start >= n {
+                    return Ok(None)
+                }
+                let Some((_, next)) = string.next_scalar(hay_str, whole.start) else {
+                    return Ok(None)
+                }
+                pos = next
+            },
+            regex.backtrack.NotFound => return Ok(None),
+            regex.backtrack.StepLimit => {
+                return Error(runtime_err("Invalid regex: match step limit exceeded"))
+            },
+            regex.backtrack.MemoryLimit => {
+                return Error(runtime_err("Invalid regex: match memory limit exceeded"))
+            },
+        }
+    }
+    Ok(None)
+}
+
+pub fn regex_test(mut re: CompiledRegex, hay_str: String) -> Result[bool, EvalError] {
+    if !re.flags.ignore_empty {
+        if let Fast(rx, mut cache, _) = re.engine {
+            return Ok(regex.is_match(rx, mut cache, hay_str, 0))
+        }
+    }
+    match regex_find_from(mut re, hay_str, 0)? {
+        Some(_) => Ok(true),
+        None => Ok(false),
+    }
+}
+
+fn regex_find_from(
+    mut re: CompiledRegex,
+    hay_str: String,
+    start_byte: u64,
+) -> Result[Option[ReMatch], EvalError] {
+    match re.engine {
+        Fast(rx, mut cache, mut groups) => {
+            Ok(find_one_fast(rx, mut cache, mut groups, hay_str, start_byte, re.flags.ignore_empty))
+        },
+        Backtrack(bt, mut scratch) => {
+            find_one_backtrack(bt, mut scratch, hay_str, start_byte, re.flags.ignore_empty)
+        },
+    }
+}
+
+pub fn regex_find_all(mut re: CompiledRegex, hay_str: String) -> Result[List[ReMatch], EvalError] {
+    let mut out: List[ReMatch] = list.new()
+    let n = string.byte_len(hay_str)
+    let mut pos = 0u64
+    match re.engine {
+        Fast(rx, mut cache, mut groups) => {
+            loop {
+                let Some(
+                    take m,
+                ) = find_one_fast(
+                    rx,
+                    mut cache,
+                    mut groups,
+                    hay_str,
+                    pos,
+                    re.flags.ignore_empty,
+                ) else {
+                    break
+                }
+                let m_start = m.slots[0]
+                let m_end = m.slots[1]
+                list.push(mut out, take m)
+                if !re.flags.global {
+                    break
+                }
+                if m_end > m_start {
+                    pos = m_end
+                } else if m_end < n {
+                    let Some((_, next)) = string.next_scalar(hay_str, m_end) else {
+                        break
+                    }
+                    pos = next
+                } else {
+                    break
+                }
+            }
+        },
+        Backtrack(bt, mut scratch) => {
+            loop {
+                let Some(
+                    take m,
+                ) = find_one_backtrack(bt, mut scratch, hay_str, pos, re.flags.ignore_empty)? else {
+                    break
+                }
+                let m_start = m.slots[0]
+                let m_end = m.slots[1]
+                list.push(mut out, take m)
+                if !re.flags.global {
+                    break
+                }
+                if m_end > m_start {
+                    pos = m_end
+                } else if m_end < n {
+                    let Some((_, next)) = string.next_scalar(hay_str, m_end) else {
+                        break
+                    }
+                    pos = next
+                } else {
+                    break
+                }
+            }
+        },
+    }
+    Ok(take out)
+}
+
+// Where each match lies, for a caller that reads no groups.
+fn regex_spans(mut re: CompiledRegex, hay_str: String) -> Result[List[(u64, u64)], EvalError] {
+    let mut out: List[(u64, u64)] = list.new()
+    if let Fast(rx, mut cache, _) = re.engine {
+        let mut pos = 0u64
+        while let Some(m) = regex.find(rx, mut cache, hay_str, pos) {
+            if m.end > m.start || !re.flags.ignore_empty {
+                list.push(mut out, (m.start, m.end))
+                if !re.flags.global {
+                    break
+                }
+            }
+            if m.end > m.start {
+                pos = m.end
+                continue
+            }
+            let Some((_, next)) = string.next_scalar(hay_str, m.end) else {
+                break
+            }
+            pos = next
+        }
+        return Ok(take out)
+    }
+    for m in regex_find_all(mut re, hay_str)? {
+        list.push(mut out, (m.slots[0], m.slots[1]))
+    }
+    Ok(take out)
+}
+
+type MatchCursor {
+    byte_pos: u64,
+    char_idx: u64,
+    order: List[u64],
+    indices: List[u64],
+}
+
+fn advance_chars(mut cursor: MatchCursor, hay: String, end: u64) -> u64 noalloc {
+    if end > cursor.byte_pos {
+        cursor.char_idx += string.scalar_count(string.slice(hay, cursor.byte_pos, end))
+        cursor.byte_pos = end
+        cursor.char_idx
+    } else if end < cursor.byte_pos {
+        cursor.char_idx - string.scalar_count(string.slice(hay, end, cursor.byte_pos))
+    } else {
+        cursor.char_idx
+    }
+}
+
+fn regex_match_to_value(
+    re: CompiledRegex,
+    hay_str: String,
+    m: ReMatch,
+    mut cursor: MatchCursor,
+) -> Value {
+    let s0 = m.slots[0]
+    let e0 = m.slots[1]
+    let off = advance_chars(mut cursor, hay_str, s0)
+    if re.group_count > 0 {
+        list.clear(mut cursor.order)
+        for i in 2u64 .. list.len(m.slots) {
+            if m.slots[i] != RE_NONE {
+                list.push(mut cursor.order, i)
+            }
+        }
+        list.sort(
+            mut cursor.order,
+            scoped fn(a: u64, b: u64) -> Order {
+                order.cmp(m.slots[a], m.slots[b])
+            },
+        )
+        for i in 0u64 .. list.len(cursor.order) {
+            let slot = cursor.order[i]
+            let index = advance_chars(mut cursor, hay_str, m.slots[slot])
+            cursor.indices[slot - 2] = index
+        }
+    }
+    let end_c = advance_chars(mut cursor, hay_str, e0)
+    let matched = string.from(string.slice(hay_str, s0, e0))
+    let mut caps: List[Value] = list.with_capacity(re.group_count)
+    for g in 1u64 .. re.group_count + 1 {
+        let gs = m.slots[g * 2]
+        let ge = m.slots[g * 2 + 1]
+        let mut cap_obj = obj_empty()
+        if gs == RE_NONE || ge == RE_NONE {
+            obj_set(mut cap_obj, "offset", number(-1.0))
+            obj_set(mut cap_obj, "length", number(0.0))
+            obj_set(mut cap_obj, "string", Null)
+        } else {
+            let coff = cursor.indices[g * 2 - 2]
+            let cend = cursor.indices[g * 2 - 1]
+            obj_set(mut cap_obj, "offset", number(float.from_int(coff)))
+            obj_set(mut cap_obj, "length", number(float.from_int(cend - coff)))
+            obj_set(mut cap_obj, "string", Str(string.from(string.slice(hay_str, gs, ge))))
+        }
+        let gname_val = match view re.group_names[g - 1] {
+            Some(nm) => Str(clone(nm)),
+            None => Null,
+        }
+        obj_set(mut cap_obj, "name", take gname_val)
+        list.push(mut caps, object(take cap_obj))
+    }
+    let mut obj = obj_empty()
+    obj_set(mut obj, "offset", number(float.from_int(off)))
+    obj_set(mut obj, "length", number(float.from_int(end_c - off)))
+    obj_set(mut obj, "string", Str(take matched))
+    obj_set(mut obj, "captures", array(take caps))
+    object(take obj)
+}
