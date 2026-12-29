@@ -1820,6 +1820,30 @@ fn float_insns(
         }
         return set_bit(mut a, cond, d)
     }
+    if op == machine.FCanonical && d < 16 && left < 16 {
+        if wide {
+            if d != left {
+                reg_op(mut a, 0x89, left, d)?
+            }
+        } else {
+            mov_low32(mut a, left, d)?
+        }
+        xmm_move(mut a, 0x6E, wide, 0, left)?
+        ucomis(mut a, wide, 0, 0)?
+        let ordered = skip(mut a, 0x7B)?
+        mov_imm(
+            mut a,
+            wide,
+            d,
+            if wide {
+                0x7ff8000000000000
+            } else {
+                0x7fc00000
+            },
+        )?
+        land(mut a, ordered)
+        return Ok(())
+    }
     let out = float_result(mut a, op, wide, z, x, y)?
     if d >= 16 {
         return xmm_copy(mut a, d - 16, z)
@@ -2292,6 +2316,15 @@ fn past_fma(ops: List[machine.Op], call: u64) -> u64 {
     call + 1
 }
 
+fn mov_low32(mut a: Asm, src: u8, dst: u8) -> Result[(), EncodeFault] {
+    start(mut a)
+    if src >= 8 || dst >= 8 {
+        byte(mut a, rex(false, src, dst))?
+    }
+    byte(mut a, 0x89)?
+    byte(mut a, modrm(3, src, dst))
+}
+
 fn emit_float_stubbed(
     mut a: Asm,
     at: At,
@@ -2300,6 +2333,7 @@ fn emit_float_stubbed(
     d: u8,
     left: u8,
     right: u8,
+    clear_high32: bool,
     mut nans: List[NanStub],
     mut u64_floats: List[U64FloatStub],
 ) -> Result[(), EncodeFault] {
@@ -2354,6 +2388,17 @@ fn emit_float_stubbed(
     }
     if op == machine.FCanonical && left >= 16 {
         return emit_canon_float(mut a, at, wide, d, left, mut nans)
+    }
+    if op == machine.FCanonical && left < 16 {
+        if wide {
+            if d != left {
+                reg_op(mut a, 0x89, left, d)?
+            }
+        } else if d != left || !clear_high32 {
+            mov_low32(mut a, left, d)?
+        }
+        xmm_move(mut a, 0x6E, wide, 0, left)?
+        return open_nan_reg(mut a, at, wide, d, 0, mut nans)
     }
     let x = xmm_input(mut a, wide, left, 0)?
     let y = if right == left || machine.float_operands(op) == 1 {
@@ -3055,7 +3100,7 @@ fn probe_rsp(mut a: Asm) -> Result[(), EncodeFault] {
     le32(mut a, 0)
 }
 
-type BmiInput = Count | LowBit | Factor(u8) | ConstantFactor(u64)
+type BmiInput = Count | LowBit | AndNot | Factor(u8) | ConstantFactor(u64)
 
 type Bmi {
     start: u64,
@@ -3065,6 +3110,7 @@ type Bmi {
     dst: u8,
     src: u8,
     other: u8,
+    wide: bool,
     input: BmiInput,
 }
 
@@ -3073,6 +3119,7 @@ fn bmi_opcode(mut a: Asm, input: BmiInput) -> Result[u8, EncodeFault] {
     match input {
         Count => Ok(0xf7),
         LowBit => Ok(0xf3),
+        AndNot => Ok(0xf2),
         Factor(r) => {
             if r != machine.RDX {
                 reg_op(mut a, 0x89, r, machine.RDX)?
@@ -3104,7 +3151,18 @@ fn bmi_load_op(mut a: Asm, b: Bmi, x: machine.Sum) -> Result[(), EncodeFault] {
     start(mut a)
     byte(mut a, 0xc4)?
     byte(mut a, 0xe2 ^ ((b.dst & 8) << 4) ^ index ^ ((x.base & 8) << 2))?
-    byte(mut a, 0x80 | ((15 ^ b.other) << 3) | b.pp)?
+    byte(
+        mut a,
+        (
+            if b.wide {
+                0x80
+            } else {
+                0
+            }
+        )
+            | ((15 ^ b.other) << 3)
+            | b.pp,
+    )?
     byte(mut a, opcode)?
     sum_tail(mut a, b.dst, x, x.base, mode)
 }
@@ -3114,7 +3172,18 @@ fn bmi_op(mut a: Asm, b: Bmi) -> Result[(), EncodeFault] {
     start(mut a)
     byte(mut a, 0xc4)?
     byte(mut a, 0xe2 ^ ((b.dst & 8) << 4) ^ ((b.src & 8) << 2))?
-    byte(mut a, 0x80 | ((15 ^ b.other) << 3) | b.pp)?
+    byte(
+        mut a,
+        (
+            if b.wide {
+                0x80
+            } else {
+                0
+            }
+        )
+            | ((15 ^ b.other) << 3)
+            | b.pp,
+    )?
     byte(mut a, opcode)?
     byte(mut a, modrm(3, b.dst, b.src))
 }
@@ -3168,7 +3237,17 @@ fn bmi_shift(ops: List[machine.Op], j: u64) -> Option[Bmi] {
         machine.ShiftArith => 2,
         machine.ShiftRight => 3,
     }
-    Some(Bmi(start: at, end: end, dead: dead, pp: pp, dst: d, src: d, other: count, input: Count))
+    Some(Bmi(
+        start: at,
+        end: end,
+        dead: dead,
+        pp: pp,
+        dst: d,
+        src: d,
+        other: count,
+        wide: true,
+        input: Count,
+    ))
 }
 
 fn bmi_product(ops: List[machine.Op], j: u64) -> Option[Bmi] {
@@ -3234,6 +3313,7 @@ fn bmi_product(ops: List[machine.Op], j: u64) -> Option[Bmi] {
             right
         },
         other: lo,
+        wide: true,
         input: if let Some(n) = constant {
             ConstantFactor(n)
         } else {
@@ -3351,10 +3431,21 @@ fn bmi_low_bit(ops: List[machine.Op], j: u64) -> Option[Bmi] {
     if at >= list.len(ops) || !flags_dead(ops, at) {
         return None
     }
-    let machine.Arith(op: machine.And, dst: d, src: s) = ops[at] else {
-        return None
-    }
-    if !((d == tmp && s == original) || (d == original && s == tmp)) {
+    let (
+        d,
+        s,
+        comb_ext,
+    ) = if let machine.Arith(op: machine.And, dst: d, src: s) = ops[at] && (ext == 1 || ext == 3) {
+        if !((d == tmp && s == original) || (d == original && s == tmp)) {
+            return None
+        }
+        (d, s, ext)
+    } else if let machine.Arith(op: machine.Xor, dst: d, src: s) = ops[at] && ext == 1 {
+        if !((d == tmp && s == original) || (d == original && s == tmp)) {
+            return None
+        }
+        (d, s, 2u8)
+    } else {
         return None
     }
     let copied = if original == x {
@@ -3367,10 +3458,225 @@ fn bmi_low_bit(ops: List[machine.Op], j: u64) -> Option[Bmi] {
         end: at + 1,
         dead: (reg_bit(tmp) | copied) & ~reg_bit(d),
         pp: 0,
-        dst: ext,
+        dst: comb_ext,
         src: x,
         other: d,
+        wide: true,
         input: LowBit,
+    ))
+}
+
+fn bmi_and_not(p: machine.Plan, ops: List[machine.Op], j: u64) -> Option[Bmi] {
+    let mut at = j
+    let mut written = 0u64
+    let mut mask_reg: Option[u8] = None
+    let mut wide = true
+    let mut pre_dst: Option[u8] = None
+    let mut pre_src = 0u8
+    let mut tmp = 0u8
+    let mut inv = 0u8
+    if let machine.Imm(dst: r, bits: n) = ops[at] {
+        if r >= 16 || (n != 0xFFFFFFFFFFFFFFFF && n != 0xFFFFFFFF) {
+            return None
+        }
+        mask_reg = Some(r)
+        wide = n == 0xFFFFFFFFFFFFFFFF
+        written = written | reg_bit(r)
+        at = past(ops, at + 1)
+        if at >= list.len(ops) {
+            return None
+        }
+        if let Some((d1, s1)) = word_move(ops, at) {
+            if d1 == r || s1 == r {
+                return None
+            }
+            written = written | reg_bit(d1)
+            at = past(ops, at + 1)
+            if at >= list.len(ops) {
+                return None
+            }
+            let machine.Arith(op: machine.Xor, dst: xt, src: xs) = ops[at] else {
+                return None
+            }
+            if xt >= 16 || xs >= 16 {
+                return None
+            }
+            if xs == r && xt == d1 {
+                tmp = d1
+                inv = s1
+            } else if xt == r && xs == d1 {
+                tmp = r
+                inv = s1
+            } else if xs == r && xt != r {
+                pre_dst = Some(d1)
+                pre_src = s1
+                tmp = xt
+                inv = xt
+            } else if xt == r && xs != r {
+                pre_dst = Some(d1)
+                pre_src = s1
+                tmp = r
+                inv = xs
+            } else {
+                return None
+            }
+            written = written | reg_bit(tmp)
+            at = past(ops, at + 1)
+        } else {
+            let machine.Arith(op: machine.Xor, dst: xt, src: xs) = ops[at] else {
+                return None
+            }
+            if xt >= 16 || xs >= 16 {
+                return None
+            }
+            if xs == r && xt != r {
+                tmp = xt
+                inv = xt
+            } else if xt == r && xs != r {
+                tmp = r
+                inv = xs
+            } else {
+                return None
+            }
+            written = written | reg_bit(tmp)
+            at = past(ops, at + 1)
+        }
+    } else if let machine.ArithImm(op: machine.Xor, dst: t, imm: -1) = ops[at] {
+        if t >= 16 {
+            return None
+        }
+        tmp = t
+        inv = t
+        wide = true
+        written = written | reg_bit(t)
+        at = past(ops, at + 1)
+    } else if let Some((d1, s1)) = word_move(ops, at) {
+        written = written | reg_bit(d1)
+        at = past(ops, at + 1)
+        if at >= list.len(ops) {
+            return None
+        }
+        if let machine.ArithImm(op: machine.Xor, dst: t, imm: -1) = ops[at] {
+            if t >= 16 {
+                return None
+            }
+            if t == d1 {
+                tmp = d1
+                inv = s1
+            } else {
+                pre_dst = Some(d1)
+                pre_src = s1
+                tmp = t
+                inv = t
+            }
+            wide = true
+            written = written | reg_bit(tmp)
+            at = past(ops, at + 1)
+        } else if let machine.Imm(dst: r, bits: n) = ops[at] {
+            if r >= 16 || r == d1 || (n != 0xFFFFFFFFFFFFFFFF && n != 0xFFFFFFFF) {
+                return None
+            }
+            mask_reg = Some(r)
+            wide = n == 0xFFFFFFFFFFFFFFFF
+            written = written | reg_bit(r)
+            at = past(ops, at + 1)
+            if at >= list.len(ops) {
+                return None
+            }
+            let machine.Arith(op: machine.Xor, dst: xt, src: xs) = ops[at] else {
+                return None
+            }
+            if xt >= 16 || xs >= 16 {
+                return None
+            }
+            if xs == r && xt == d1 {
+                tmp = d1
+                inv = s1
+            } else if xt == r && xs == d1 {
+                tmp = r
+                inv = s1
+            } else {
+                return None
+            }
+            written = written | reg_bit(tmp)
+            at = past(ops, at + 1)
+        } else {
+            return None
+        }
+    } else {
+        return None
+    }
+    if at >= list.len(ops) {
+        return None
+    }
+    let mut comp_copy: Option[u8] = None
+    let mut post_dst: Option[u8] = None
+    let mut post_src = 0u8
+    if pre_dst == None {
+        if let Some((d2, s2)) = word_move(ops, at) {
+            if d2 == tmp {
+                return None
+            }
+            if s2 == tmp {
+                comp_copy = Some(d2)
+                written = written | reg_bit(d2)
+                at = past(ops, at + 1)
+            } else if reg_bit(s2) & written == 0 {
+                post_dst = Some(d2)
+                post_src = s2
+                written = written | reg_bit(d2)
+                at = past(ops, at + 1)
+            } else {
+                return None
+            }
+        }
+    }
+    if at >= list.len(ops) || !flags_dead(ops, at) {
+        return None
+    }
+    let machine.Arith(op: machine.And, dst: d, src: s) = ops[at] else {
+        return None
+    }
+    if d >= 16 || s >= 16 {
+        return None
+    }
+    let comp = option.unwrap_or(comp_copy, tmp)
+    let other_op = if d == comp {
+        s
+    } else if s == comp {
+        d
+    } else {
+        return None
+    }
+    if other_op == tmp || comp_copy == Some(other_op) {
+        return None
+    }
+    let keep = if pre_dst == Some(other_op) {
+        pre_src
+    } else if post_dst == Some(other_op) {
+        post_src
+    } else {
+        if pre_dst != None || post_dst != None || reg_bit(other_op) & written != 0 {
+            return None
+        }
+        other_op
+    }
+    if mask_reg == Some(keep) {
+        return None
+    }
+    if !wide && !bits_clear(p, ops, j, keep, 0xFFFFFFFF00000000) {
+        return None
+    }
+    Some(Bmi(
+        start: at,
+        end: at + 1,
+        dead: written & ~reg_bit(d),
+        pp: 0,
+        dst: d,
+        src: keep,
+        other: inv,
+        wide: wide,
+        input: AndNot,
     ))
 }
 
@@ -3415,7 +3721,7 @@ fn shift_over_count(ops: List[machine.Op], j: u64) -> Option[Bmi] {
     Some(t)
 }
 
-fn bmi(ops: List[machine.Op], j: u64) -> Option[Bmi] {
+fn bmi(p: machine.Plan, ops: List[machine.Op], j: u64) -> Option[Bmi] {
     if let Some((d, s)) = word_move(ops, j) && d != machine.RCX {
         let next = past(ops, j + 1)
         if let Some(shift) = bmi_shift(ops, next) && shift.dst == d {
@@ -3429,6 +3735,13 @@ fn bmi(ops: List[machine.Op], j: u64) -> Option[Bmi] {
     }
     if let Some(shift) = shift_over_count(ops, j) {
         return Some(shift)
+    }
+    if let machine.Imm(..)
+        | machine.ArithImm(op: machine.Xor, imm: -1, ..)
+        | machine.Move(dst: machine.Reg(_), src: machine.Reg(_)) = ops[j] {
+        if let Some(bits) = bmi_and_not(p, ops, j) {
+            return Some(bits)
+        }
     }
     if let machine.Imm(bits: 0, ..)
         | machine.Address(..)
@@ -5833,14 +6146,21 @@ fn encode_entry_with(
                             continue
                         }
                     }
-                    if let Some(found) = bmi(blk.ops, j) && !prefer_mul(blk.ops, found) {
+                    if let Some(
+                        found,
+                    ) = bmi(p, blk.ops, j) && found.end <= table_at && !prefer_mul(blk.ops, found) {
                         let mut t = found
                         if t.dead != 0 && list.is_empty(ins) {
                             find_live_ins(p, mut ins, mut scratch)
                         }
                         let fits = t.dead == 0
                             || live_at(p, ins, mut scratch.tail, i, t.end) & t.dead == 0
-                        if fits || t.start == j {
+                        let can_fallback = if let Factor(_) | ConstantFactor(_) = t.input {
+                            t.start == j
+                        } else {
+                            false
+                        }
+                        if fits || can_fallback {
                             if !fits {
                                 t.dst = machine.RDX
                                 t.other = machine.RAX
@@ -6961,6 +7281,12 @@ fn encode_entry_with(
                     continue
                 }
                 machine.Float(op: fo, wide: w, dst: d, left: l, right: r) => {
+                    let clear_high32 = fo == machine.FCanonical
+                        && !w
+                        && d < 16
+                        && l < 16
+                        && d == l
+                        && bits_clear(p, blk.ops, j, l, 0xFFFFFFFF00000000)
                     emit_float_stubbed(
                         mut a,
                         At(block: i, op: j),
@@ -6969,6 +7295,7 @@ fn encode_entry_with(
                         d,
                         l,
                         r,
+                        clear_high32,
                         mut nans,
                         mut u64_floats,
                     )?
