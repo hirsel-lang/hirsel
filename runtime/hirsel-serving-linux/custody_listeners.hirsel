@@ -185,7 +185,6 @@ fn report_arrivals(s: u64, polled: u64) -> bool noalloc {
     ok
 }
 
-// "host-run: the public ingress did not take a Front within 10 seconds\n"
 const front_untaken: Inline[
     u64,
     9,
@@ -195,33 +194,35 @@ const front_untaken: Inline[
     0x676e692063696c62,
     0x6469642073736572,
     0x6b617420746f6e20,
-    0x6e6f724620612065,
-    0x6e69687469772074,
-    0x6f63657320303120,
-    0xa73646e,
+    0x6b636f7320612065,
+    0x6968746977207465,
+    0x636573203031206e,
+    0xa73646e6f,
 ]
 
-// Make room for one more held copy before its socket is sent.
 @private_kernel
-fn grow_held(s: u64) -> bool noalloc {
+fn grow_held(s: u64, need: u64) -> bool noalloc {
     let session = rt.borrow_mut(ServingSession, s)
     let count = session.held_count
     let old = session.held_capacity
-    if count < old {
+    if count + need <= old {
         true
     } else {
-        let cap = if old == 0 {
+        let mut cap = if old == 0 {
             16
         } else {
-            old * 2
+            old
         }
-        let table = mapped(cap * bytes[HeldFront])
+        while cap < count + need {
+            cap = cap * 2
+        }
+        let table = mapped(cap * bytes[HeldSocket])
         if bad(table) {
             false
         } else {
             if old != 0 {
-                rt.copy(table, session.held, count * bytes[HeldFront])
-                let freed = os_unmap(session.held, old * bytes[HeldFront])
+                rt.copy(table, session.held, count * bytes[HeldSocket])
+                let freed = os_unmap(session.held, old * bytes[HeldSocket])
             }
             session.held = table
             session.held_capacity = cap
@@ -231,12 +232,13 @@ fn grow_held(s: u64) -> bool noalloc {
 }
 
 @private_kernel
-fn hold_front(s: u64, transfer: u64, socket: u64) noalloc {
+fn hold_socket(s: u64, kind: u64, transfer: u64, socket: u64, until: u64) noalloc {
     let session = rt.borrow_mut(ServingSession, s)
-    let row = rt.borrow_mut(HeldFront, session.held + session.held_count * bytes[HeldFront])
+    let row = rt.borrow_mut(HeldSocket, session.held + session.held_count * bytes[HeldSocket])
+    row.kind = kind
     row.transfer = transfer
     row.socket = socket
-    row.until = now_custody() + 10000
+    row.until = until
     session.held_count = session.held_count + 1
 }
 
@@ -244,49 +246,71 @@ fn hold_front(s: u64, transfer: u64, socket: u64) noalloc {
 fn release_held(s: u64, row: u64) noalloc {
     let session = rt.borrow_mut(ServingSession, s)
     let last = session.held_count - 1
-    close_fd(rt.borrow(HeldFront, row).socket)
-    rt.copy(row, session.held + last * bytes[HeldFront], bytes[HeldFront])
+    let tail = session.held + last * bytes[HeldSocket]
+    close_fd(rt.borrow(HeldSocket, row).socket)
+    if row != tail {
+        rt.copy(row, tail, bytes[HeldSocket])
+    }
     session.held_count = last
 }
 
-// Attached, Refused and FrontCapacity each answer one transfer after the ingress took its sockets.
+@private_kernel
+fn release_held_transfer(s: u64, kind: u64, transfer: u64) noalloc {
+    let session = rt.borrow(ServingSession, s)
+    let mut i = 0
+    while i < session.held_count {
+        let row = session.held + i * bytes[HeldSocket]
+        let held = rt.borrow(HeldSocket, row)
+        if held.kind == kind && held.transfer == transfer {
+            release_held(s, row)
+        } else {
+            i = i + 1
+        }
+    }
+}
+
+@private_kernel
+fn release_held_kind(s: u64, kind: u64) noalloc {
+    let session = rt.borrow(ServingSession, s)
+    let mut i = 0
+    while i < session.held_count {
+        let row = session.held + i * bytes[HeldSocket]
+        if rt.borrow(HeldSocket, row).kind == kind {
+            release_held(s, row)
+        } else {
+            i = i + 1
+        }
+    }
+}
+
 @private_kernel
 fn front_answered(s: u64, body: u64, n: u64) noalloc {
     let session = rt.borrow(ServingSession, s)
     let frame = body - rt.offset_of(IngressFrame, kind)
     let kind = rt.load8(frame + rt.offset_of(IngressFrame, kind))
     if session.held_count != 0 && n >= 9 && (kind == 1 || kind == 2 || kind == 6) {
-        let transfer = rt.load64(frame + rt.offset_of(IngressFrame, transfer))
-        let mut i = 0
-        while i < session.held_count {
-            let row = session.held + i * bytes[HeldFront]
-            if rt.borrow(HeldFront, row).transfer == transfer {
-                release_held(s, row)
-            } else {
-                i = i + 1
-            }
-        }
+        release_held_transfer(s, 0, rt.load64(frame + rt.offset_of(IngressFrame, transfer)))
     }
 }
 
-// The time until the first held copy is overdue, at most `wait`.
 @private_kernel
 fn held_wait(s: u64, wait: u64) -> u64 noalloc {
     let session = rt.borrow(ServingSession, s)
     let mut least = wait
     let mut i = 0
     while i < session.held_count {
-        let row = session.held + i * bytes[HeldFront]
-        let left = remaining(rt.borrow(HeldFront, row).until)
-        if left < least {
-            least = left
+        let held = rt.borrow(HeldSocket, session.held + i * bytes[HeldSocket])
+        if held.kind == 0 {
+            let left = remaining(held.until)
+            if left < least {
+                least = left
+            }
         }
         i = i + 1
     }
     least
 }
 
-// Refuse every transfer that the ingress left unanswered, so that its child stops.
 @private_kernel
 fn refuse_overdue(s: u64) -> bool noalloc {
     let session = rt.borrow(ServingSession, s)
@@ -295,17 +319,15 @@ fn refuse_overdue(s: u64) -> bool noalloc {
     let mut i = 0
     let mut ok = true
     while ok && i < session.held_count {
-        let row = session.held + i * bytes[HeldFront]
-        if remaining(rt.borrow(HeldFront, row).until) == 0 {
+        let row = session.held + i * bytes[HeldSocket]
+        let held = rt.borrow(HeldSocket, row)
+        if held.kind == 0 && remaining(held.until) == 0 {
             let written = os_write(2, rt.global(front_untaken), length(rt.global(front_untaken)))
             rt.zero(head, bytes[CustodyFrame])
             rt.store32(head + rt.offset_of(CustodyFrame, kind), 5)
             rt.store32(head + rt.offset_of(CustodyFrame, length), 9)
             rt.store8(frame + rt.offset_of(IngressFrame, kind), 2)
-            rt.store64(
-                frame + rt.offset_of(IngressFrame, transfer),
-                rt.borrow(HeldFront, row).transfer,
-            )
+            rt.store64(frame + rt.offset_of(IngressFrame, transfer), held.transfer)
             release_held(s, row)
             ok = send_all(session.stream, head, bytes[CustodyFrame])
                 && send_all(session.stream, frame + rt.offset_of(IngressFrame, kind), 9)
@@ -323,13 +345,28 @@ fn drop_held(s: u64) noalloc {
         release_held(s, session.held)
     }
     if session.held_capacity != 0 {
-        let freed = os_unmap(session.held, session.held_capacity * bytes[HeldFront])
+        let freed = os_unmap(session.held, session.held_capacity * bytes[HeldSocket])
         session.held = 0
         session.held_capacity = 0
     }
 }
 
-// With `keep`, the sent Front stays open here until the ingress answers for it.
+@private_kernel
+fn attach_fleet_stream(s: u64, stream: u64, keep: bool) -> bool noalloc {
+    let session = rt.borrow(ServingSession, s)
+    let transfer = if session.receiver == 0 || (keep && !grow_held(s, 1)) {
+        0
+    } else {
+        send_fleet_stream(session.receiver, stream)
+    }
+    if keep && transfer != 0 {
+        hold_socket(s, 0, transfer, stream, now_custody() + 10000)
+    } else {
+        close_fd(stream)
+    }
+    transfer != 0
+}
+
 @private_kernel
 fn attach_front(s: u64, op: u64, id: u64, body: u64, n: u64, keep: bool) -> bool noalloc {
     let session = rt.borrow(ServingSession, s)
@@ -339,7 +376,7 @@ fn attach_front(s: u64, op: u64, id: u64, body: u64, n: u64, keep: bool) -> bool
     let row = listener_at(s, id)
     if front == 0 {
         custody_reply(s, 6, op, 0, 0)
-    } else if (id != 0 && row == 0) || (keep && !grow_held(s)) {
+    } else if (id != 0 && row == 0) || (keep && !grow_held(s, 1)) {
         close_fd(front)
         false
     } else {
@@ -353,7 +390,7 @@ fn attach_front(s: u64, op: u64, id: u64, body: u64, n: u64, keep: bool) -> bool
             front,
         )
         if keep && transfer != 0 {
-            hold_front(s, transfer, front)
+            hold_socket(s, 0, transfer, front, now_custody() + 10000)
         } else {
             close_fd(front)
         }

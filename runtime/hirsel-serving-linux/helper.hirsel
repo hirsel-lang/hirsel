@@ -510,7 +510,17 @@ fn journal_close_receiver(s: u64) noalloc {
         close_fd(fd)
     }
     rt.zero(s + rt.offset_of(ServingSession, journal), bytes[IngressReceiver])
-    let count = rt.borrow(ServingSession, s).count
+    release_held_kind(s, 1)
+    let session = rt.borrow(ServingSession, s)
+    let mut offer = 0
+    while offer < session.offer_count {
+        rt.store64(
+            session.offers + offer * bytes[JournalOffer] + rt.offset_of(JournalOffer, transfer),
+            0,
+        )
+        offer = offer + 1
+    }
+    let count = session.count
     let mut i = 0
     while i < count {
         let entry = rt.borrow_mut(CustodyNode, node_at(s, i))
@@ -788,11 +798,21 @@ fn link_start(s: u64, op: u64, body: u64, n: u64) -> bool noalloc {
         )
         code = start_code(error)
     }
-    if code == 0 && !fleet_stream(session.receiver, rt.u64(rt.borrow(ServingPair, pair).first)) {
-        code = 5
+    let mut handed = false
+    if code == 0 {
+        handed = true
+        if !attach_fleet_stream(
+            s,
+            rt.u64(rt.borrow(ServingPair, pair).first),
+            os_sent_socket_needs_sender(),
+        ) {
+            code = 5
+        }
     }
     if paired {
-        close_fd(rt.u64(rt.borrow(ServingPair, pair).first))
+        if !handed {
+            close_fd(rt.u64(rt.borrow(ServingPair, pair).first))
+        }
         close_fd(rt.u64(rt.borrow(ServingPair, pair).second))
     }
     if !bad(socket) {
@@ -881,9 +901,11 @@ fn journal_take_offer(s: u64, op: u64, out_fds: u64) -> bool noalloc {
     let base = session.offers
     let mut i = 0
     let mut found = false
+    let mut transfer = 0
     while !found && i < count {
         let row = base + i * bytes[JournalOffer]
         if rt.borrow(JournalOffer, row).op == op {
+            transfer = rt.borrow(JournalOffer, row).transfer
             rt.store32(
                 out_fds + rt.offset_of(JournalDescriptors, data),
                 rt.u64(rt.borrow(JournalOffer, row).data),
@@ -905,7 +927,24 @@ fn journal_take_offer(s: u64, op: u64, out_fds: u64) -> bool noalloc {
         }
         i = i + 1
     }
+    if transfer != 0 {
+        release_held_transfer(s, 1, transfer)
+    }
     found
+}
+
+@private_kernel
+fn hold_offer(s: u64, transfer: u64, fds: u64) noalloc {
+    let held = rt.borrow(JournalDescriptors, fds)
+    let ends = [rt.u64(held.data), rt.u64(held.control), rt.u64(held.observer)]
+    let mut i = 0
+    while i < 3 {
+        let fd = rt.load64(rt.ptr(ends) + i * bytes[u64])
+        if fd != 0 {
+            hold_socket(s, 1, transfer, fd, 0)
+        }
+        i = i + 1
+    }
 }
 
 // Close the ends an offer holds. A fork's offer has no observer, and may have no control.
@@ -935,7 +974,7 @@ fn journal_drop(s: u64, op: u64) -> bool noalloc {
 // Make the streams of a journal slot, or the `links` links of a fork worker, and send one end of
 // each to the journal helper. The other ends wait for the start that `op` names.
 @private_kernel
-fn journal_offer(s: u64, op: u64, links: u64) -> bool noalloc {
+fn journal_offer(s: u64, op: u64, links: u64, keep: bool) -> bool noalloc {
     let session = rt.borrow_mut(ServingSession, s)
     let count = if links == 0 {
         3
@@ -952,6 +991,7 @@ fn journal_offer(s: u64, op: u64, links: u64) -> bool noalloc {
     )
         != 0
         && grow_offers(s)
+        && (!keep || grow_held(s, count))
     let mut i = 0
     while made && i < count {
         made = os_stream_pair(pair) == 0
@@ -972,7 +1012,11 @@ fn journal_offer(s: u64, op: u64, links: u64) -> bool noalloc {
     } else {
         0
     }
-    close_offer(theirs)
+    if keep && transfer != 0 {
+        hold_offer(s, transfer, theirs)
+    } else {
+        close_offer(theirs)
+    }
     if transfer == 0 {
         close_offer(ours)
         custody_reply(s, 3, op, 5, 0)
@@ -984,6 +1028,7 @@ fn journal_offer(s: u64, op: u64, links: u64) -> bool noalloc {
         rt.store32(row + rt.offset_of(JournalOffer, data), rt.u64(kept.data))
         rt.store32(row + rt.offset_of(JournalOffer, control), rt.u64(kept.control))
         rt.store32(row + rt.offset_of(JournalOffer, observer), rt.u64(kept.observer))
+        rt.store64(row + rt.offset_of(JournalOffer, transfer), transfer)
         session.offer_count = held + 1
         custody_reply(s, 9, op, transfer, 0)
     }

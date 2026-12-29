@@ -5382,7 +5382,9 @@ A transfer of the Fleet route stream ([HC-8](fleet.md)) carries one right, a con
 stream, and the launcher orders `FleetStream(12, transfer)` after it. The ingress answers
 `Attached(1, transfer)` and serves the stream, ending the one it served before, or
 `Refused(2, transfer)` for a transfer that is not newer than its last route stream or that
-delivered no stream. The process at the other end inherits its end as descriptor 6 with
+delivered no stream. On macOS the host keeps its copy of the route stream until the ingress
+answers the transfer, or closes it after 10 seconds with the same log and `Refused(2, transfer)`
+notice as a Front attachment; on Linux it closes its copy at once. The process at the other end inherits its end as descriptor 6 with
 `HIRSEL_FLEET_STREAM` naming the launcher's process ID, as the link helper inherits its UDP
 socket; the runtime refuses to start when the name is not its parent or the descriptor is
 not a connected Unix stream, and gives the stream out once.
@@ -6732,7 +6734,10 @@ generation, place, closure)`, not by a worker. The launcher makes one fresh sock
 per link (`place`, plus `code` for a read or plan), passes the helper ends in one datagram
 under a fresh transfer number on the descriptor-transfer channel used by the journal slot
 right below, and holds the worker ends and the job; a fork transfer and a journal slot
-transfer never share a transfer number. It offers only while no fork runs and no journal
+transfer never share a transfer number. On macOS the host also keeps its copies of the
+helper ends until the offer is taken for the worker start (after the helper's serve
+answer) or dropped on refusal, abandonment, helper loss or shutdown; on Linux it closes
+them at once. It offers only while no fork runs and no journal
 transfer waits. The Catalog answers with `Request::ForkLinkDecision(transfer, attempt,
 generation, refusal)`: `None` starts the worker with the bucket coordinates and its link
 descriptors (`ForkReader::{Place, Code}`, `BucketFounder::{Place, Code}`, set-3 fields
@@ -6783,7 +6788,10 @@ with the catalog-authorized child identity and Place prefix. The helper binds al
 the same ordinary slot and answers admission before the launcher delivers the child ends.
 The helper supplies the stream ID, coordinates, root and Store slot limits for Runner to
 validate against the seat before open. The launcher closes its copies after transfer and
-participates in no slot traffic. An incomplete or refused transfer closes all three pairs.
+participates in no slot traffic — on Linux at once, and on macOS once the offer is taken
+for the child start (after the helper's admission answer) or dropped on refusal,
+abandonment, helper loss or replacement, or shutdown. An incomplete or refused transfer
+closes all three pairs.
 
 A dedicated child inherits the triple in its seat (descriptors `10`, `11` and `14`). The
 seat record designates the three descriptor numbers (`10`, `11`, `13` in set 3) and carries
