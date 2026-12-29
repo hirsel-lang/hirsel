@@ -2298,7 +2298,8 @@ and nothing in either names a process, a host or an application.
   bytes, so two `Places` parameters of one App never meet. An application key is at most
   1,024 bytes. The Catalog checks its own program's call grants, and the controller
   decides births and retirements. A retry and a new operation on a key that is live on the
-  host are answered there. If the host cannot record a birth it was given, a retry with
+  host are answered there, by the rights the installed release declares. Such an answer makes
+  no birth and charges nothing, so it does not wait for the controller. If the host cannot record a birth it was given, a retry with
   the same operation ID gets the same birth.
 - **Rights.** Ensure needs right 1, list and inspect 2, retire 4, delegate 128 and
   withdraw 256. A delegated grant holds a subset of the rights of the grant that made it.
