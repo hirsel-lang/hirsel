@@ -1,6 +1,6 @@
 # `encodings_base58_codec`
 
-Base58 encoding, decoding, and malformed-input refusal for `hirsel.ai/encodings` (`base58.hirsel`) against two Rust reference crates compiled for the same `x86-64-v3` target (`rustc 1.99.0`, `-C opt-level=3 -C lto=fat -C codegen-units=1 -C target-cpu=x86-64-v3`):
+Base58 encoding, decoding, and malformed-input refusal for `hirsel.ai/encodings` (`base58.hirsel`) against two Rust reference crates compiled for the same `x86-64-v3` target (`rustc 1.99.1`, `-C opt-level=3 -C lto=fat -C codegen-units=1 -C target-cpu=x86-64-v3`):
 
 - **`bs58` 0.5.1** (`Nullus157/bs58-rs`, commit `7d3c9282d2595612e5474df93dd0e017db9b684f`, `std` + `alloc`): general-purpose Bitcoin & Flickr variable-length codec (allocating `into_string` / `into_vec` and caller-buffer `onto` control rows).
 - **`five8` 1.0.0** (`firedancer-io/five8`, commit `311279fb81461df36e730458a0463a6a322042d7`, `five8` + `five8_core`): fixed-width 32-byte and 64-byte Bitcoin-only SIMD/scalar codec writing directly into caller stack buffers (`encode_32`, `decode_32`, `encode_64`, `decode_64`).
@@ -22,42 +22,48 @@ The deterministic corpus (`SplitMix64` seed `0x42353831`, verified by [`corpus.s
 ## Work Only One Side Does
 
 - **Heap allocation vs caller buffer:** `hirsel.ai/encodings` `base58.encode` returns a newly allocated `String` and `base58.decode` returns a newly allocated `Result[Bytes, Error]`. `bs58::into_string` / `into_vec` match this contract, while `bs58::onto` and `five8::encode_32`/`decode_32`/`encode_64`/`decode_64` write into a reused caller stack buffer with zero heap allocation. The `encode-32-onto` and `decode-32-onto` rows isolate that gap directly (`bs58` drops from 936.5 M to 897.7 M insns on encode-32 and 649.0 M to 620.2 M insns on decode-32).
-- **UTF-8 validation on encode:** `hirsel.ai/encodings` constructs the output `String` via `string.from_utf8(take out)` (`core/core/string.hirsel:20`), which rescans every generated ASCII byte through `utf8_valid` even though every byte came from the ASCII `BITCOIN_BYTES`/`FLICKR_BYTES` table. Neither `bs58` (uses `String::from_utf8_unchecked`) nor `five8` (writes `&mut [u8; 44]`/`[u8; 88]`) pays for a post-encode UTF-8 validation pass.
-- **SIMD width and scope (`five8`):** `five8::encode_32` and `encode_64` use AVX2 (`_mm256_mul_epu32`, `_mm256_shuffle_epi8`) specialized to fixed 32-byte and 64-byte Bitcoin-alphabet inputs. `base58.encode` is scalar and handles arbitrary lengths and both Bitcoin and Flickr alphabets.
+- **UTF-8 validation on encode:** `base58.encode` builds its `String` with `string.from_utf8`, which checks bytes that came from an ASCII table. In a cycle profile of `encode-32` that check is about a tenth of the time, and allocating and freeing the string is nearly a fifth. `bs58` uses `String::from_utf8_unchecked`, and `five8` writes to `&mut [u8; 44]`/`[u8; 88]`, so neither pays for the check.
+- **SIMD width and scope (`five8`):** `five8::encode_32` and `encode_64` use AVX2 (`_mm256_mul_epu32`, `_mm256_shuffle_epi8`) specialized to fixed 32-byte and 64-byte Bitcoin-alphabet inputs. `base58.encode` does its arithmetic in scalar code and handles arbitrary lengths and both Bitcoin and Flickr alphabets.
 - **Refusal handling:** `base58.decode` takes a validated `String` (so non-UTF-8 sequences are refused at `string.from_utf8` before `base58.decode`) and rejects invalid digits without allocating an output buffer; `bs58::decode::into_vec` accepts `&[u8]` and pre-allocates an output vector before scanning digits.
 
-## Measurements (`ee5e65555f6`, i9-13900 P-core 10, `cpu_core` 100%, `cpu_atom` `<not counted>`)
+## Measurements
 
-Both runs below are **smoke** (not qualified) because the shared i9-13900 host load was non-idle (baseline on `bazelbox-03` load 8.43..15.42; final on `bazelbox-05` load 6.28..11.71). Instruction counts (`Minsn`) are deterministic user-space P-core retired instructions across 6 alternating pairs (medians in [`measurements.tsv`](measurements.tsv)):
+Library `79e861e`, built with Hirsel `09747eb3e85`, on an i9-13900 (`bazelbox-03`). Every sample ran on one P-core with `cpu_core` at 100% and `cpu_atom` `<not counted>`. The host was shared (load 17..22), so these are **smoke** timings; instruction counts repeat to within a few hundred. The table gives medians of the six alternating pairs in [`measurements.tsv`](measurements.tsv). `encode-large`, `decode-large` and the short rows ran at the same time on separate physical cores. The first column is the previous library, `4e85593`, as measured with Hirsel `ee5e65555f6`.
 
-| Row | Baseline Hirsel (`20f2f5f`) Minsn | Final Hirsel (`4e85593`) Minsn / ms / Mcyc | `bs58` 0.5.1 Minsn / ms / Mcyc | `five8` 1.0.0 Minsn / ms / Mcyc |
+| Row | `4e85593` Minsn | Hirsel Minsn / ms / Mcyc | `bs58` 0.5.1 Minsn / ms / Mcyc | `five8` 1.0.0 Minsn / ms / Mcyc |
 |---|---:|---:|---:|---:|
-| `encode-20` (65,536) | 70.26 | **58.99** / 5.16 ms / 20.48 | 209.35 / 20.86 ms / 84.94 | — |
-| `decode-20` (65,536) | 60.25 | **48.82** / 3.71 ms / 15.32 | 153.31 / 11.99 ms / 49.54 | — |
-| `encode-32` (131,072) | 193.17 | **142.73** / 16.59 ms / 35.08 | 936.50 / 141.35 ms / 318.61 | 47.19 / 7.63 ms / 20.09 |
-| `decode-32` (131,072) | 158.04 | **127.01** / 9.89 ms / 22.75 | 649.04 / 66.43 ms / 142.99 | 131.33 / 12.78 ms / 26.35 |
-| `encode-64` (65,536) | 187.49 | **122.22** / 7.75 ms / 32.02 | 1709.52 / 195.43 ms / 790.40 | 61.48 / 5.55 ms / 23.81 |
-| `decode-64` (65,536) | 139.13 | **109.75** / 8.31 ms / 35.17 | 1124.02 / 86.73 ms / 369.75 | 147.54 / 13.73 ms / 56.63 |
-| `encode-large` (11.83 MB) | 2616.08 | **2556.09** / 240.53 ms / 717.31 | 71892.37 / 14888.88 ms / 46421.08 | — |
-| `decode-large` (11.83 MB) | 968.61 | **944.70** / 104.47 ms / 202.67 | 44363.46 / 9382.49 ms / 17083.77 | — |
-| `refuse` (65,536) | 214.11 | **186.70** / 17.79 ms / 38.20 | 6913.61 / 1093.03 ms / 2524.93 | — |
-| `encode-32-onto` (131,072) | 193.17 | **142.73** / 12.34 ms / 51.59 | 897.66* / 96.61 ms / 411.78 | 47.19 / 5.65 ms / 23.71 |
-| `decode-32-onto` (131,072) | 158.04 | **127.01** / 9.95 ms / 41.06 | 620.20* / 48.06 ms / 199.01 | 131.33 / 11.32 ms / 48.07 |
+| `encode-20` (65,536) | 58.99 | **53.28** / 4.64 ms / 16.11 | 209.35 / 22.12 ms / 78.58 | — |
+| `decode-20` (65,536) | 48.82 | **48.82** / 3.71 ms / 13.40 | 153.31 / 11.93 ms / 43.01 | — |
+| `encode-32` (131,072) | 142.73 | **125.57** / 10.49 ms / 38.52 | 936.50 / 99.83 ms / 373.88 | 47.19 / 5.55 ms / 20.64 |
+| `decode-32` (131,072) | 127.01 | **127.01** / 6.05 ms / 24.66 | 649.04 / 37.04 ms / 148.93 | 131.33 / 9.06 ms / 36.38 |
+| `encode-64` (65,536) | 122.22 | **108.32** / 7.15 ms / 29.20 | 1709.52 / 189.05 ms / 778.34 | 61.48 / 5.29 ms / 21.86 |
+| `decode-64` (65,536) | 109.75 | **109.75** / 4.95 ms / 20.39 | 1124.02 / 69.91 ms / 291.39 | 147.54 / 8.78 ms / 36.28 |
+| `encode-large` (11.83 MB) | 2556.09 | **2555.71** / 120.40 ms / 486.35 | 71892.37 / 10898.04 ms / 46292.75 | — |
+| `decode-large` (11.83 MB) | 944.70 | **944.70** / 69.53 ms / 288.34 | 44363.46 / 4145.06 ms / 17145.82 | — |
+| `refuse` (65,536) | 186.70 | **186.70** / 15.26 ms / 55.73 | 6913.61 / 740.76 ms / 2720.81 | — |
+| `encode-32-onto` (131,072) | 142.73 | **125.57** / 7.69 ms / 31.25 | 897.66* / 76.33 ms / 311.64 | 47.19 / 4.87 ms / 19.71 |
+| `decode-32-onto` (131,072) | 127.01 | **127.01** / 6.61 ms / 26.53 | 620.20* / 34.09 ms / 138.36 | 131.33 / 6.66 ms / 26.67 |
 
 `*` `bs58-onto` uses `bs58::encode/decode::onto` into a reused stack buffer.
 
-## Landed Improvements (`hirsel-lang/encodings` `4e85593`)
+`five8` still encodes faster: Hirsel takes 1.59 to 1.87 times its cycles on 32-byte keys and 1.34 times on 64-byte signatures. The Hirsel call in `encode-32` and `encode-32-onto` is the same, so the spread between those two rows is host noise.
+
+## Landed Improvements (`hirsel-lang/encodings` `79e861e`)
+
+The short encoder used to test each limb for leading zeros and move its write position to match. That branch mispredicted about once in six 32-byte keys. `emit_base58_5_limbs` now writes five digits for every limb at a fixed offset and finds the first digit that is not a `1` with a 16-lane compare. `load_be_u256` loads whole words whatever the leading zeros, and `encode` counts leading zero bytes a word at a time. With the same compiler on both sides, `encode-32` lost 12% of its instructions and about 13% of its cycles, and its branch misses fell from about 20,000 to under 500 per 131,072 keys. `encode-64` lost 11% and 8%.
+
+## Earlier Improvements (`4e85593`)
 
 1. **Eliminated per-call 256 B / 58 B constant-table copies:** passing `BITCOIN_*`/`FLICKR_*` directly from each `match kind` arm into `encode_with`/`decode_with` eliminated `move_bytes` (256 B) in `decode` and 4× `vmovdqu` in `encode` (largest win on `decode-20`/`decode-32`/`refuse`).
 2. **Direct base-$2^{32} \to 58^5$ constant-matrix encoders (`encode_u256`, `encode_u512`):** replaced iterative 7-byte big-integer division for `<=32` B (with a 20 B / 5-word fast path) and `33..64` B payloads, paired with a 2-digit pair LUT (`Inline[u16, 3364]`) and `put_10_digits` (`u64` + `u16` writes, skipping whole-buffer `'1'` prefill). Cut `encode-32` by -26% insns and `encode-64` by -35% insns.
-3. **Scalar 5-limb `decode_u256` (`<=44` digits) and fused 20-digit `decode_small` (`<=240` digits):** eliminated stack-array indexing on 20 B / 32 B decodes and halved limb sweeps on 64 B..175 B decodes; rewrote `read_ten` with `word_le[u64]` + `word_le[u16]` (2 bounds checks instead of 10) and `INVALID_TEN` sentinel. Hirsel now beats `five8` on both `decode-32` (127.0 M vs 131.3 M insns; 22.75 M vs 26.35 M cyc) and `decode-64` (109.8 M vs 147.5 M insns; 35.17 M vs 56.63 M cyc).
+3. **Scalar 5-limb `decode_u256` (`<=44` digits) and fused 20-digit `decode_small` (`<=240` digits):** eliminated stack-array indexing on 20 B / 32 B decodes and halved limb sweeps on 64 B..175 B decodes; rewrote `read_ten` with `word_le[u64]` + `word_le[u16]` (2 bounds checks instead of 10) and `INVALID_TEN` sentinel. Hirsel uses fewer instructions than `five8` on both `decode-32` and `decode-64`.
 4. **Fused 2×7-byte sweeps in `encode_small` / `encode_large`:** halved limb-array passes and replaced branchy remainder reduction with branchless `cmovb`.
 
 ## Compiler & Stdlib Findings
 
 - **New vein [`const-inline-match-copies`](../../../mine/veins/const-inline-match-copies/):** `let lut = match kind { A => CONST_A, B => CONST_B }` copies the entire immutable `const Inline[u8, 256]` onto the stack via `move_bytes` on every call instead of selecting a `.rodata` pointer (5.18× instructions, 2.83× cycles vs `gcc -O3`). Root cause in `compiler/hirsel-compiler/lower_core.hirsel:399-410` (`inline_home` only recognizes direct `static_constant` expressions) and `compiler/hirsel-compiler/lower_text.hirsel:2393-2425` (`static_constant`/`static_field` do not propagate through `Match`/`If` expressions whose arms are static constants). Registered with probe in `tools/perf/mine/defect_probes.hirsel`.
-- **Existing veins observed on `ee5e65555f6`:** `short-row-versioning` (leading-zero scan in `emit_base58_5_limbs` emits a `<8` branch on 6- and 9-limb fixed arrays) and `x64-u64-divmod-narrow-check` (`put_10_digits` re-checks `d0 < 58` on every limb even though `hi < 58^5`). Both now list `encodings_base58_codec` in their `origins`.
-- **Stdlib note (`core/core/string.hirsel:20`):** `string.from_utf8` always runs `utf8_valid` over the entire buffer. Providing an ASCII-proven `String` construction path (or compiler elision when all bytes are provably `< 0x80`) would save ~60–100 instructions per short encode.
+- **Existing veins observed in `4e85593` on `ee5e65555f6`:** `short-row-versioning` (the leading-zero scan then in `emit_base58_5_limbs` emitted a `<8` branch on 6- and 9-limb fixed arrays) and `x64-u64-divmod-narrow-check` (`put_10_digits` re-checks `d0 < 58` on every limb even though `hi < 58^5`). Both now list `encodings_base58_codec` in their `origins`.
+- **Stdlib note:** `string.from_utf8` checks the whole buffer even when every byte is known to be ASCII. Hirsel `655b364e1e8` made that check use AVX2, but a 44-byte string gains little from it.
 
 ## Proposed Future API (Not Added Here)
 

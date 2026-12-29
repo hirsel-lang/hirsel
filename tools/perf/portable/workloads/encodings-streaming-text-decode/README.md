@@ -67,34 +67,42 @@ bytes and accumulated guard across engines.
 ## Admission run
 
 [Raw samples](measurements.tsv) were collected on an Intel Core i9-13900,
-logical CPU 14, with Hirsel `243a7f4e4a1d802670a5996f8b933bb875595ead`
-and rustc 1.93.1. After warming each executable once per row, the order was
-Hirsel, encoding_rs, Hirsel, encoding_rs. Each cell gives the two-run mean
+logical CPU 0, with Hirsel `09747eb3e8541ac82fa712d206ce55bc4f12d935`
+and rustc 1.99.1. After warming each executable once per row, six pairs
+alternated which engine ran first. Each cell gives the six-run mean
 per raw byte, Hirsel first and encoding_rs second. These are short paired
-measurements. The UTF-8 one-shot result includes Rust's borrowed return path.
-Before the decoder read UTF-16 in blocks of eight units and single bytes from a
-table, the UTF-16 rows took 1.74 to 2.11 times the peer's cycles and the
-Windows-1252 rows 1.78 to 1.85 times.
+measurements on a shared host, load 17 to 22.
+
+The decoder has not changed since the previous run on Hirsel `243a7f4e`, when
+`utf8-once` took 18.95 times the peer's cycles. About nine tenths of that row was
+the runtime's byte-at-a-time UTF-8 check, which the UTF-16 rows also run on
+each block they produce. Hirsel `655b364e1e8` replaced it with an AVX2 check.
+`utf8-once` now takes 1.28 times the peer's cycles. The rest is the copy into an
+owned `String`: the peer returns the input borrowed. A caller that can borrow
+may use `detect_bom` and `string.view_utf8` instead.
+
+The other one-shot rows take 0.18 to 0.34 times the peer's cycles. The UTF-16
+streaming rows are level with it on cycles and take 1.44 times its instructions.
 
 | Row | ns/B | Instructions/B | Cycles/B |
 | --- | ---: | ---: | ---: |
-| utf8-once | 1.3737 / 0.0800 | 4.1803 / 0.5105 | 5.8280 / 0.3075 |
-| utf8-stream | 2.9999 / 4.9839 | 13.7602 / 16.4740 | 9.4003 / 15.5439 |
-| utf16le-once | 3.6734 / 3.3117 | 16.0939 / 12.9335 | 11.7763 / 10.7172 |
-| utf16le-stream | 4.7591 / 4.2363 | 33.5661 / 23.1671 | 18.3066 / 17.0338 |
-| utf16be-once | 2.9436 / 2.8695 | 16.2698 / 12.9273 | 12.0095 / 11.4560 |
-| utf16be-stream | 5.2954 / 5.4001 | 33.8288 / 23.1578 | 18.5957 / 17.5153 |
-| windows1252-once | 5.4878 / 7.0784 | 32.6482 / 34.7674 | 17.0627 / 21.8223 |
-| windows1252-stream | 6.1928 / 7.6818 | 41.4723 / 41.4302 | 21.6507 / 26.4361 |
+| utf8-once | 0.0848 / 0.0666 | 0.5697 / 0.4952 | 0.3149 / 0.2466 |
+| utf8-stream | 2.2585 / 4.0098 | 13.0258 / 16.6317 | 8.5234 / 15.5093 |
+| utf16le-once | 0.7467 / 2.6783 | 10.3192 / 12.6175 | 2.8406 / 10.3411 |
+| utf16le-stream | 5.0381 / 5.0333 | 32.9300 / 22.8688 | 19.4007 / 19.2229 |
+| utf16be-once | 1.2561 / 3.6660 | 10.4370 / 12.6114 | 4.7533 / 13.9517 |
+| utf16be-stream | 4.6898 / 4.4586 | 33.1101 / 22.8594 | 18.0378 / 17.2673 |
+| windows1252-once | 1.1337 / 6.1793 | 21.1905 / 38.4242 | 4.3511 / 23.8638 |
+| windows1252-stream | 3.7285 / 7.4731 | 34.5564 / 45.0918 | 14.3129 / 28.7502 |
 
 For an individual sample, run the following in the setup directory after
 `make check`. Use a new sample name for each invocation and select a free
-P-core. The two FIFOs delimit the counted section. All 32 samples had
+P-core. The two FIFOs delimit the counted section. All 96 samples had
 100.00% running time for both `cpu_core` events and `<not counted>` for
 both `cpu_atom` events. Every row matched on units, passes and guard.
 
 ```bash
-cpu=14 engine=hirsel row=utf16le-stream sample=one
+cpu=0 engine=hirsel row=utf16le-stream sample=one
 mkdir "$sample" && mkfifo "$sample/perf.ctl" "$sample/perf.ack"
 taskset -c "$cpu" perf stat -D -1 --control="fifo:$sample/perf.ctl,$sample/perf.ack" \
   --no-big-num -x ';' -o "$sample/counts" -e cycles:u,instructions:u \
