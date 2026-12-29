@@ -896,6 +896,10 @@ pub type DevApp {
     hosted: List[DevEntry],
     assembly: dev_launch_core.AssemblyPackages,
     entry: Option[DevEntry],
+    // The helper programs that the entry ships, each with what its review read, and the `Exec` its
+    // own manifest declares.
+    helpers: List[(app_helpers.BundledHelper, compiler_flags_core.Reviewed)],
+    exec: Option[app_helpers.OwnExec],
     // What the selected Places and the program reach. Empty when `unsupported` says why nothing
     // starts.
     review: app_authority.Review,
@@ -934,25 +938,32 @@ fn app_member_kind(kind: std.app.Kind) -> bool {
         std.app.Entry | std.app.Host | std.app.Local | std.app.LocalProgram => true,
         std.app.Default
             | std.app.Assets
+            | std.app.Bundle
             | std.app.Publish
             | std.app.Link
             | std.app.Export
             | std.app.Argument
             | std.app.Sdk
             | std.app.Workdir
+            | std.app.Tool
             | std.app.Create
+            | std.app.Placement
             | std.app.Memory
+            | std.app.Retention
             | std.app.Policy
             | std.app.PlaceAssets
             | std.app.PrivateEnv
             | std.app.Rooms
+            | std.app.ProtocolSdk
             | std.app.ProgramInput
             | std.app.ProgramExport
+            | std.app.RouteTool
             | std.app.Grants
             | std.app.RootLimit
             | std.app.Publication
             | std.app.Manage
             | std.app.Publications
+            | std.app.Network
             | std.app.Surface
             | std.app.AssetBytes => false,
     }
@@ -965,7 +976,9 @@ fn dev_serves(row: std.app.Fact, program: bool) -> bool {
             | std.app.Local
             | std.app.Default
             | std.app.Export
+            | std.app.Placement
             | std.app.Memory
+            | std.app.Retention
             | std.app.Grants
             | std.app.Publish
             | std.app.Create
@@ -980,12 +993,17 @@ fn dev_serves(row: std.app.Fact, program: bool) -> bool {
         std.app.Sdk => !program && source.app_archive.own_web_sdk(row),
         std.app.Entry
             | std.app.Assets
+            | std.app.Bundle
             | std.app.Link
             | std.app.Workdir
+            | std.app.Tool
             | std.app.Policy
             | std.app.PrivateEnv
+            | std.app.ProtocolSdk
+            | std.app.RouteTool
             | std.app.LocalProgram
             | std.app.Publication
+            | std.app.Network
             | std.app.Surface => false,
     }
 }
@@ -995,6 +1013,7 @@ fn dev_delivers(kind: std.app.Kind) -> bool {
     match kind {
         std.app.Entry
             | std.app.Assets
+            | std.app.Bundle
             | std.app.Link
             | std.app.Argument
             | std.app.ProgramInput
@@ -1006,18 +1025,24 @@ fn dev_delivers(kind: std.app.Kind) -> bool {
             | std.app.Export
             | std.app.Sdk
             | std.app.Workdir
+            | std.app.Tool
             | std.app.Create
+            | std.app.Placement
             | std.app.Memory
+            | std.app.Retention
             | std.app.Policy
             | std.app.PlaceAssets
             | std.app.Rooms
+            | std.app.ProtocolSdk
             | std.app.ProgramExport
+            | std.app.RouteTool
             | std.app.LocalProgram
             | std.app.Grants
             | std.app.RootLimit
             | std.app.Publication
             | std.app.Manage
             | std.app.Publications
+            | std.app.Network
             | std.app.Surface
             | std.app.AssetBytes => false,
     }
@@ -1384,6 +1409,8 @@ fn dev_app(
         hosted: take hosted,
         assembly: option.unwrap(take assembly),
         entry: take entry,
+        helpers: [],
+        exec: None,
         review: app_authority.Review(
             program: clone(plan.checked.key),
             target: "",
@@ -2036,6 +2063,20 @@ fn live_enforceable_check(
         ))
     }
     for m in review.members {
+        let mut unique_regions: List[String] = []
+        for reg in m.regions {
+            if !list.contains(unique_regions, reg) {
+                list.push(mut unique_regions, clone(reg))
+            }
+        }
+        if list.len(unique_regions) > 1 {
+            return Error(app_diag(
+                "APP-CHECK", "\(m.key): a single local host cannot place a member across multiple regions",
+                m.key,
+                "",
+                None,
+            ))
+        }
         if !list.is_empty(m.unbound) {
             return Error(app_diag(
                 "APP-CHECK", "\(m.key): missing required recipe for created Place \(m.unbound[0]); bind it with --recipe \(m.unbound[0])=HASH",
@@ -2387,6 +2428,47 @@ fn lower_ceiling_strings(
     Ok((take other, cores))
 }
 
+fn live_net_allowances(
+    plan: AppPlan,
+    key: String,
+) -> Result[Option[release_input.NetAllowances], String] {
+    let mut tcp = 0u64
+    let mut udp = 0u64
+    let mut busy = 0u32
+    let mut hw = false
+    for (row, _) in plan.checked.provenance {
+        let Owned(member: m, detail: Network(allowance)) = row else {
+            continue
+        }
+        if m.key != key {
+            continue
+        }
+        match allowance {
+            TcpKernelBytes(amount) => {
+                tcp = amount
+            },
+            UdpKernelBytes(amount) => {
+                udp = amount
+            },
+            BusyPollUs(amount) => {
+                busy = amount
+            },
+            HwTimestamps(on) => {
+                hw = on
+            },
+        }
+    }
+    if tcp == 0 && udp == 0 && busy == 0 && !hw {
+        return Ok(None)
+    }
+    Ok(Some(release_input.NetAllowances(
+        tcp_kernel_bytes: tcp,
+        udp_kernel_bytes: udp,
+        busy_poll_us: busy,
+        hw_timestamps: hw,
+    )))
+}
+
 fn live_member_assets(
     input: AppSource,
     plan: AppPlan,
@@ -2600,9 +2682,17 @@ fn live_member_classes(
             ([], None)
         }
         called_ceiling(service_commands.targets(facts, child_key), mut ceiling_other)
+        let net_allowances = live_net_allowances(plan, child_key)?
         if room == Some(release_input.PackedRoom) {
             if let Some(c) = ceiling_cores && c > 0u32 {
                 return Error("\(child_key): positive cores require room: Process")
+            }
+            if let Some(net) = view net_allowances {
+                if net.busy_poll_us > 0u32 || net.hw_timestamps {
+                    return Error(
+                        "\(child_key): net allowances requiring busy_poll_us or hw_timestamps require room: Process",
+                    )
+                }
             }
             for b in ceiling_other {
                 match launch_grant.isolation(b.kind) {
@@ -2646,6 +2736,7 @@ fn live_member_classes(
                 fork,
                 origin_suffix: take origin_suffix,
                 asset_bytes,
+                net_allowances: take net_allowances,
                 delegation: take delegation,
             ),
         )
@@ -2764,6 +2855,7 @@ fn lower_live_release(
         let fronts = member_fronts(m)?
         let classes = live_member_classes(workspace, plan, facts, m.key, packages)?
         let assets = live_member_assets(input, plan, m.key)?
+        let net_allowances = live_net_allowances(plan, m.key)?
         let core_allowances = live_member_cores(pkg)
         let recipe = match view m.recipe {
             Some(hex) => Some(std.hex.decode_fixed32(hex) ?=> |_| "\(m.key): invalid recipe hash"),
@@ -2787,6 +2879,10 @@ fn lower_live_release(
         let name = group(m.key)
         let digest = app_review_core.member_desired_digest(plan.checked, m.key)
         let desired = live_desired_json(name, digest, m.recipe)
+        let retention = match m.retention {
+            Some(seconds) => release_input.RetainRecords(seconds, pitr_days: None),
+            None => release_input.NoRetention,
+        }
         list.push(
             mut members,
             release_input.Member(
@@ -2804,9 +2900,11 @@ fn lower_live_release(
                 entry: None,
                 withheld: take withheld,
                 args: take args,
+                retention,
                 fronts: take fronts,
                 classes: take classes,
                 assets: take assets,
+                net_allowances: take net_allowances,
                 core_allowances,
                 dependencies: [],
                 recipe,

@@ -397,6 +397,214 @@ fn a_compile_takes_only_the_manifest_that_the_review_read() {
     }
 }
 
+const OWNER: String = "Env, Dir(\"api-data\")"
+
+fn helper_plan(owner: String, grants: String) -> Result[app_review_core.CheckedPlan, String] {
+    let mut bundle = app_fact(std.app.Bundle, "api", "", "tools/cc")
+    bundle.slot = "cc"
+    let mut input = app_input(
+        [app_fact(std.app.Entry, "api", "", ""), take bundle],
+        [(0, 0), (1, 0)],
+    )
+    map.insert(mut input.resolved_grants, "api", read_grants(owner)?)
+    map.insert(mut input.resolved_grants, "tools/cc", read_grants(grants)?)
+    let plan = app_review_core.assemble_review_plan(input) ?=> |why| "\(why.slot): \(why.message)"
+    Ok(take plan)
+}
+
+// What an App ships beside a program: the helper's own grants and never the program's, and by
+// name each grant that a helper cannot hold.
+@test
+fn a_checked_plan_lists_what_each_bundled_helper_may_do() -> Result[(), String] {
+    let named = helper_plan(
+        OWNER,
+        "Clock, Dir(\"out\"), ReadOnlyDir(\"/usr/include\"), Dir(\"/var/tmp\"), Env([\"TZ\", \"HOME\"]), DirView(path: \"d\", read_only: true, rights: [])",
+    )?
+    let app_helpers.BundledHelper(
+        owner,
+        slot,
+        package,
+        writes,
+        env,
+        any_env,
+        ..,
+    ) = view named.helpers[0]
+    assert(list.len(named.helpers) == 1 && owner == "api" && slot == "cc" && package == "tools/cc")
+    assert(writes == ["out", "/var/tmp"] && env == ["HOME", "TZ"] && !any_env)
+    let open = helper_plan(OWNER, "Env")?
+    assert(open.helpers[0].any_env && list.is_empty(open.helpers[0].env))
+    for (
+        grants,
+        grant,
+    ) in [
+        ("Env([\"A\", \"LD_PRELOAD\"])", "LD_PRELOAD"),
+        ("Env([\"DYLD_X\"])", "DYLD_X"),
+        ("Env([\"HIRSEL_X\"])", "HIRSEL_X"),
+        ("Env([\"HIRSEL_*\"])", "HIRSEL_*"),
+        ("Env([\"LISTEN_FDS\"])", "LISTEN_FDS"),
+    ] {
+        match helper_plan(OWNER, grants) {
+            Error(
+                why,
+            ) => assert(string.starts_with(why, "cc: ") && string.contains(why, "`\(grant)`"), why),
+            Ok(_) => fail("a helper may hold \(grants)"),
+        }
+    }
+    Ok(())
+}
+
+@test
+fn bundled_grants_are_limited_to_what_the_owner_keeps() -> Result[(), String] {
+    for (
+        grant,
+        weaker,
+    ) in [
+        (
+            "Secret(parameter: \"key\", source: File(\"k\"), policy: \"mac\")",
+            "Secret(parameter: \"key\", source: File(\"k\"), policy: \"verify\")",
+        ),
+        (
+            "Cred(parameter: \"role\", source: \"sealed:writer\", policy: \"kdf\")",
+            "Cred(parameter: \"role\", source: \"sealed:reader\", policy: \"kdf\")",
+        ),
+        ("ScopedDir(kind: StateDir, app: \"demo\")", "ScopedDir(kind: StateDir, app: \"another\")"),
+        (
+            "DirView(path: \"work\", read_only: false, rights: [CreateLink])",
+            "DirView(path: \"work\", read_only: false, rights: [])",
+        ),
+        (
+            "InstalledDirView(up: 1, read_only: false, rights: [])",
+            "InstalledDirView(up: 1, read_only: true, rights: [])",
+        ),
+        (
+            "Exec(policy: \"p.hdata\", profiles: [\"run\"])",
+            "Exec(policy: \"p.hdata\", profiles: [\"other\"])",
+        ),
+        (
+            "InstalledExec(policy: \"p.hdata\", profiles: [\"run\"])",
+            "InstalledExec(policy: \"p.hdata\", profiles: [\"other\"])",
+        ),
+        ("HostExec", "Exec(policy: \"p.hdata\", profiles: [\"run\"])"),
+    ] {
+        let plan = helper_plan("\(grant), Clock", grant)?
+        assert(plan.helpers[0].grants == read_grants(grant)?, grant)
+        for owner in [OWNER, clone(weaker)] {
+            let Error(why) = helper_plan(owner, grant) else {
+                fail("passed \(grant) from \(owner)")
+            }
+            assert(string.contains(why, "owner"), why)
+        }
+        let Some(why) = app_helpers.owner_refusal(plan.helpers[0], read_grants(grant)?, []) else {
+            fail("passed a withheld \(grant)")
+        }
+        assert(string.contains(why, "cc"), why)
+    }
+    Ok(())
+}
+
+fn cc_helper(slot: String, grants: String) -> Result[app_helpers.BuiltHelper, String] {
+    let helper = app_helpers.helper("api", slot, "tools/\(slot)", read_grants(grants)?)?
+    app_helpers.built(
+        app_helpers.HelperBuild(
+            helper: take helper,
+            target: "x86_64-unknown-linux-gnu",
+            image: app_helpers.default_image(slot),
+        ),
+        string.as_bytes(slot),
+    )
+}
+
+// The build writes an installation's record and the compiler reads it back. What the operator
+// wrote in the policy stays, and a name that leads nowhere is refused by name.
+@test
+fn an_installation_record_joins_the_policy_and_the_helpers() -> Result[(), String] {
+    let target = "x86_64-unknown-linux-gnu"
+    let helpers: List[
+        app_helpers.BuiltHelper,
+    ] = [cc_helper("cc", "Dir(\"out\"), Env([\"TZ\", \"HOME\"])")?, cc_helper("ld", "Env")?]
+    let policy =
+        #|exec_v1.Policy(profiles: [
+        #|    // The operator's own words.
+        #|    ("git", Profile(image: "/usr/bin/git", argv0: "git", args: [[Lit("é\"")]], env: [], dirs: [("work", "/srv")])),
+        #|    ("held", Profile(image: "/usr/bin/hirsel-confine", argv0: "held", args: [[Lit("--system=libc.so.6"), BundledSha256("--sha256=", "ld"), Bundled("ld"), Rest]], env: [], dirs: [("work", "/srv")])),
+        #|])
+    let own = scoped fn(names: List[String]) -> Option[app_helpers.OwnExec] {
+        Some(app_helpers.OwnExec(
+            policy: "exec.hdata",
+            profiles: clone(names),
+            text: Some(clone(string.as_bytes(policy))),
+        ))
+    }
+    let made = app_helpers.starts(
+        target,
+        [("assets/a \"b\"\u{202e}", std.sha256.hex(b"asset"))],
+        helpers,
+        own(["held", "git", "cc"]),
+    )?
+    assert(made.names == ["cc", "git", "held"] && made.writes == [("cc", ["out"]), ("ld", [])])
+    let mut names = ""
+    string.join(mut names, made.names, ",")
+    let (
+        take profiles,
+        take read,
+    ) = hcompiler.check.run_exec_profiles(clone(made.record), names, target)?
+    let Some(take install) = take read else {
+        return Error("no installation")
+    }
+    assert(
+        map.contains(install.files, "assets/a \"b\"\u{202e}")
+            && map.contains(install.files, "libexec/ld"),
+    )
+    let Some(cc) = map.get(install.bundled, "cc") else {
+        return Error("no helper cc")
+    }
+    assert(cc.image == "libexec/cc" && cc.env == [("HOME", None), ("TZ", None)])
+    let Some(ld) = map.get(install.bundled, "ld") else {
+        return Error("no helper ld")
+    }
+    assert(list.len(ld.env) == 1)
+    let shown = [clone(profiles[1].image), clone(profiles[2].image)]
+    assert(shown == ["/usr/bin/git", "/usr/bin/hirsel-confine"])
+    assert(profiles[1].forms == [[(0, "é\"")]] && profiles[0].bundled)
+
+    let alone = app_helpers.starts(target, [], helpers, None)?
+    assert(alone.names == ["cc", "ld"])
+    let _ = hcompiler.check.run_exec_profiles(clone(alone.record), "cc,ld", target)?
+    let git = cc_helper("git", "Clock")?
+    let near = cc_helper("ld", "ReadOnlyDir(\"lib\")")?
+    let mut linked = cc_helper("ld", "Env")?
+    linked.libraries = ["libc.so.6", "libm.so.6"]
+    let mut wider = ""
+    string.push_replaced(
+        mut wider,
+        policy,
+        "Lit(\"--system=libc.so.6\")",
+        "Lit(\"--system=libc.so.6\"), Lit(\"--read=/opt/lib\")",
+    )
+    let reads = app_helpers.OwnExec(
+        policy: "exec.hdata",
+        profiles: ["held"],
+        text: Some(clone(string.as_bytes(wider))),
+    )
+    let _ = app_helpers.starts(target, [], [clone(linked)], Some(take reads))?
+    let refused: List[
+        (List[app_helpers.BuiltHelper], List[String], String),
+    ] = [
+        (clone(helpers), ["held", "cc", "gone"], "gone"),
+        (clone(helpers), ["cc", "git"], "ld"),
+        ([take git], ["git"], "git"),
+        ([take near], ["held", "ld"], "ld"),
+        ([take linked], ["held"], "--system=libm.so.6"),
+    ]
+    for (given, profiles, name) in refused {
+        match app_helpers.starts(target, [], given, own(profiles)) {
+            Error(why) => assert(string.contains(why, "`\(name)`"), why),
+            Ok(_) => fail("a record names \(name)"),
+        }
+    }
+    Ok(())
+}
+
 // Each configuration without a package resolves from its own declaration, never from a
 // manifest or from another configuration, and bounds the version published into it.
 @test
@@ -449,14 +657,15 @@ fn configurations_without_a_package_resolve_their_declared_ceilings() -> Result[
 @test
 fn installed_directory_modes_optional_fields_and_review_parity() -> Result[(), String] {
     let dir_matrix: List[
-        (String, String, bool, List[String]),
+        (String, String, bool, bool, List[String]),
     ] = [
-        ("Dir(\"/srv/rw\")", "Dir", false, []),
-        ("ReadOnlyDir(\"/srv/ro\")", "ReadOnlyDir", true, []),
-        ("InstalledDir(\"assets\")", "InstalledDir", true, []),
+        ("Dir(\"/srv/rw\")", "Dir", false, true, []),
+        ("ReadOnlyDir(\"/srv/ro\")", "ReadOnlyDir", true, true, []),
+        ("InstalledDir(\"assets\")", "InstalledDir", true, true, []),
         (
             "DirView(path: \"/srv/v\", read_only: false, rights: [DiscoverCwd, CreateLink])",
             "DirView",
+            false,
             false,
             ["CreateLink", "DiscoverCwd"],
         ),
@@ -464,12 +673,14 @@ fn installed_directory_modes_optional_fields_and_review_parity() -> Result[(), S
             "DirView(path: \"/srv/v\", read_only: true, rights: [ReadLinkData, ReadVolume])",
             "DirView",
             true,
+            true,
             ["ReadLinkData", "ReadVolume"],
         ),
-        ("ReadOnlyDirView(\"/srv/rov\")", "ReadOnlyDirView", true, []),
+        ("ReadOnlyDirView(\"/srv/rov\")", "ReadOnlyDirView", true, true, []),
         (
             "InstalledDirView(up: 1, read_only: false, rights: [CreateLink])",
             "InstalledDirView",
+            false,
             false,
             ["CreateLink"],
         ),
@@ -477,11 +688,12 @@ fn installed_directory_modes_optional_fields_and_review_parity() -> Result[(), S
             "InstalledDirView(up: 2, read_only: true, rights: [ReadLinkData, ClassifyExecutable, ReadHostProcesses])",
             "InstalledDirView",
             true,
+            true,
             ["ClassifyExecutable", "ReadHostProcesses", "ReadLinkData"],
         ),
-        ("ScopedDir(kind: StateDir, app: \"demo\")", "ScopedDir", false, []),
+        ("ScopedDir(kind: StateDir, app: \"demo\")", "ScopedDir", false, false, []),
     ]
-    for (expr, expected_kind, expect_read_only, expected_rights) in dir_matrix {
+    for (expr, expected_kind, expect_read_only, helper_allowed, expected_rights) in dir_matrix {
         let parsed = read_grants(clone(expr))?
         assert(list.len(parsed) == 1u64)
         let g = view parsed[0]
@@ -518,6 +730,14 @@ fn installed_directory_modes_optional_fields_and_review_parity() -> Result[(), S
             }
         }
         assert(seen_rights == expected_rights)
+
+        match helper_plan(OWNER, clone(expr)) {
+            Ok(_) => assert(helper_allowed, "helper unexpectedly accepted \(expr)"),
+            Error(why) => {
+                assert(!helper_allowed, "helper unexpectedly refused \(expr): \(why)")
+                assert(string.contains(why, "`\(expected_kind)`"), why)
+            },
+        }
     }
 
     for bad in [
