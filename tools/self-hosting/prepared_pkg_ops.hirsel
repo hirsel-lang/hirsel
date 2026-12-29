@@ -1579,12 +1579,230 @@ fn reread(
 }
 
 type Moved {
+    id: String,
     row: String,
+    old_root: Inline[u8, 32],
     old: String,
     new: String,
     // Each pin with its commit when it has one.
     shown: (String, String),
     reference: Option[String],
+}
+
+fn card_verdict_label(card: check.AuditCardInfo) -> String {
+    if option.is_some(card.unresolved) {
+        return "unknown"
+    }
+    if card.kinds_mask != 0u32 {
+        let names = check.audit_grant_names(card.kinds_mask)
+        let mut out = string.new()
+        for i in 0u64 .. list.len(names) {
+            if i > 0 {
+                string.push(mut out, ", ")
+            }
+            string.push(mut out, names[i])
+        }
+        return take out
+    }
+    for e in card.exports {
+        if (e.takes_mask | e.returns_mask) != 0u32 {
+            return "conditional"
+        }
+    }
+    "pure"
+}
+
+fn audit_card_to_diff(card: check.AuditCardInfo) -> audit_diff.Card {
+    let mut exports: Map[String, audit_diff.Export] = map.new()
+    for e in card.exports {
+        map.insert(
+            mut exports,
+            clone(e.name),
+            audit_diff.Export(
+                operations: clone(e.operations),
+                reached: check.audit_grant_names(e.kinds_mask),
+                takes: check.audit_carried_names(e.takes_mask),
+                returns: check.audit_carried_names(e.returns_mask),
+                provided: check.audit_grant_names(e.provided_mask),
+                contained: [],
+                witnesses: clone(e.witnesses),
+                operation_witnesses: clone(e.operation_witnesses),
+                unresolved: clone(e.unresolved),
+            ),
+        )
+    }
+    audit_diff.Card(
+        verdict: card_verdict_label(card),
+        unresolved: clone(card.unresolved),
+        exports: take exports,
+    )
+}
+
+fn load_library_closure(
+    tools: Result[Dir, String],
+    store: Option[Dir],
+    libraries_opt: Option[String],
+    acquired: pkg_archive.Acquisition,
+    old_locked: Map[String, Inline[u8, 32]],
+    after_libraries: Map[String, Library],
+    root_id: String,
+    root_hash: Inline[u8, 32],
+) -> Result[Map[String, Library], String] waits {
+    let mut pool: Map[String, pkg_archive.DecodedContent] = map.new()
+    let mut out: Map[String, Library] = map.new()
+    let mut pending: List[(String, Inline[u8, 32])] = [(clone(root_id), root_hash)]
+    let mut at = 0u64
+    while at < list.len(pending) {
+        let (id, hash) = clone(pending[at])
+        at += 1
+        if map.contains(out, id) {
+            continue
+        }
+        let hex = pkg_archive.hex_digest(hash)
+        let content = if let Some(c) = map.get(acquired.contents, hex) {
+            clone(c)
+        } else {
+            stored_library(tools, store, hash)?
+        }
+        let lib = library(content, hash, "store")?
+        for b in lib.bindings {
+            if b.id == "std@1" || map.contains(out, b.id) {
+                continue
+            }
+            if b.tag == 0u8 {
+                let entry = library_entry(tools, libraries_opt, b.id, mut pool)
+                    ?=> |why| clone(why.message)
+                map.insert(mut out, clone(b.id), take entry)
+            } else if let Some(dep_root) = b.root {
+                list.push(mut pending, (clone(b.id), dep_root))
+            } else if let Some(dep_root) = option.copied(map.get(old_locked, b.id)) {
+                list.push(mut pending, (clone(b.id), dep_root))
+            } else if let Some(after_lib) = map.get(after_libraries, b.id) {
+                list.push(mut pending, (clone(b.id), after_lib.root))
+            } else {
+                return Error("\(b.id): prior root is unavailable")
+            }
+        }
+        map.insert(mut out, take id, take lib)
+    }
+    Ok(take out)
+}
+
+fn check_single_library_card(
+    d: Dir,
+    ws: pkg_resolve.DepWorkspace,
+    libraries: Map[String, Library],
+    id: String,
+    std_bytes: Bytes,
+    mut reads: check.SourceReads,
+) -> Option[check.AuditCardInfo] waits {
+    let mut reference: Option[check_revision.Reference] = None
+    let Ok(
+        found,
+    ) = check_trial_graph(
+        d,
+        mut reference,
+        map.new(),
+        ws,
+        libraries,
+        [clone(id)],
+        map.new(),
+        [],
+        [clone(id)],
+        std_bytes,
+        true,
+        mut reads,
+    ) else {
+        return None
+    }
+    for card in found.cards {
+        if card.id == id {
+            return Some(clone(card))
+        }
+    }
+    None
+}
+
+fn moved_authority_diffs(
+    site: driver.Site,
+    t: Dir,
+    tools: Result[Dir, String],
+    ws: pkg_resolve.DepWorkspace,
+    moved: List[Moved],
+    result: Trial,
+    opts: EditOptions,
+    store: Option[Dir],
+    acquired: pkg_archive.Acquisition,
+) -> List[(String, String)] waits {
+    let mut out: List[(String, String)] = []
+    if list.is_empty(moved) {
+        return take out
+    }
+    let mut std_bytes: Bytes = []
+    if let Error(_) = std.file.read(t, mut std_bytes, "std@1.capture") {
+        for _ in moved {
+            list.push(mut out, ("", ""))
+        }
+        return take out
+    }
+    let mut reads = check.source_reads_cached(false, check.empty_parse_cache())
+    let mut cache: Map[(String, String, String), (String, String)] = map.new()
+    for change in moved {
+        let key = (clone(change.id), clone(change.old), clone(change.new))
+        if let Some(cached) = map.get(cache, key) {
+            list.push(mut out, clone(cached))
+            continue
+        }
+        let after_card = match map.get(result.cards, change.id) {
+            Some(c) => Some(clone(c)),
+            None => check_single_library_card(
+                site.root,
+                ws,
+                result.libraries,
+                change.id,
+                std_bytes,
+                mut reads,
+            ),
+        }
+        let diff = match after_card {
+            Some(
+                after_info,
+            ) => match load_library_closure(
+                tools,
+                store,
+                opts.libraries,
+                acquired,
+                result.locked,
+                result.libraries,
+                change.id,
+                change.old_root,
+            ) {
+                Ok(
+                    old_libs,
+                ) => match check_single_library_card(
+                    site.root,
+                    ws,
+                    old_libs,
+                    change.id,
+                    std_bytes,
+                    mut reads,
+                ) {
+                    Some(
+                        before_info,
+                    ) => audit_diff.diff_card(
+                        audit_card_to_diff(before_info),
+                        audit_card_to_diff(after_info),
+                    ),
+                    None => ("", ""),
+                },
+                Error(_) => ("", ""),
+            },
+            None => ("", ""),
+        }
+        map.insert(mut cache, take key, clone(diff))
+        list.push(mut out, take diff)
+    }
+    take out
 }
 
 /// The binding with its commit looked up again when it names a branch or tag.
@@ -1853,7 +2071,9 @@ fn update(
             list.push(
                 mut moved,
                 Moved(
+                    id: clone(id),
                     row: "\(manifest): \(field).\(dep.alias)",
+                    old_root: old,
                     old: pkg_archive.format_root_hex(old),
                     new: pkg_archive.format_root_hex(next),
                     shown: (
@@ -1884,10 +2104,39 @@ fn update(
         return Error(dep_edit_core.invalid("no dependency matches \(given)"))
     }
 
-    let result = trial(site, t, tools, ws, edits, [], false, opts, store, mut acquired)?
+    let mut moved_ids: List[String] = []
+    for change in moved {
+        if !list.contains(moved_ids, change.id) {
+            list.push(mut moved_ids, clone(change.id))
+        }
+    }
+    let result = trial(
+        site,
+        t,
+        tools,
+        ws,
+        edits,
+        moved_ids,
+        false,
+        !list.is_empty(moved),
+        opts,
+        store,
+        mut acquired,
+    )?
     if !list.is_empty(result.violations) {
         return Ok(ops_update_needs_allow(opts.plan, result.violations, opts.json))
     }
+    let authority_diffs = moved_authority_diffs(
+        site,
+        t,
+        tools,
+        ws,
+        moved,
+        result,
+        opts,
+        store,
+        acquired,
+    )
     let plan = dep_edit_core.EditPlan(
         command: "update",
         operands: take operands,
@@ -1902,7 +2151,11 @@ fn update(
         let Moved(row: row, old: old, new: new, ..) = view moved[i]
         string.push(mut evidence, "{\"row\":")
         std.json.push_quoted(mut evidence, row)
-        string.push(mut evidence, ",\"old\":\"\(old)\",\"new\":\"\(new)\"}")
+        string.push(mut evidence, ",\"old\":\"\(old)\",\"new\":\"\(new)\"")
+        if !string.is_empty(authority_diffs[i].0) {
+            string.push(mut evidence, ",\"authority\":\(authority_diffs[i].0)")
+        }
+        string.push_char(mut evidence, '}')
     }
     string.push(mut evidence, "]}")
     if let Some(given) = view receipt {
@@ -1946,11 +2199,15 @@ fn update(
     } else {
         "updated"
     }
-    for change in moved {
+    for i in 0u64 .. list.len(moved) {
+        let change = view moved[i]
         let (old, new) = view change.shown
         string.push(mut out, "hirsel: \(verb) \(change.row): \(old) -> \(new)\n")
         if let Some(why) = view change.reference {
             string.push(mut out, "  \(why)\n")
+        }
+        if !string.is_empty(authority_diffs[i].1) {
+            string.push(mut out, authority_diffs[i].1)
         }
     }
     for i in list.len(edits) .. list.len(plan.edits) {

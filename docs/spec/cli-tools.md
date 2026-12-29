@@ -1460,7 +1460,7 @@ agree on one root, selects the highest root every edge accepts and writes it to 
 manifest's [`selections` field](hdata.md#selections). It checks the edited workspace
 on an overlay first and writes nothing when the check fails. It prints each changed package's versions and roots, each
 library now built against another version than it was published with, and each package's
-per-export authority diff. Named registry selection verifies inclusion and replays the status
+per-export authority diff, including newly reached kinds and operations with their witness paths. Named registry selection verifies inclusion and replays the status
 log under the configured trust policy. Unqualified add and update require the minimum age
 set by [`host.registry.min_age_s`](../launch-settings.md#host-registry-min-age-s). An exact
 version bypasses age only. A retired pin whose sole fix is younger blocks update and reports the
@@ -1789,8 +1789,11 @@ the report keeps changes to independently checked providers and the caller's kno
 references. An unreadable revision or manifest refuses the command.
 
 `result.authority` reports its own status and `packages`, including newly reached
-kinds and their witness paths. Kinds are coarse, so a wider directory or address range
-under a kind already reached does not show. The command exits 2 on a new kind, loss of a
+kinds, newly reached authority-carrying operations (by public name, such as `host.open` or
+`host.remove_tree`), and a witness call path for each added kind and added operation. Adding a
+new operation under a kind already held is reported with its witness path and does not cause
+exit 2; a wider directory or address range using the same operations under a kind already
+reached does not show. The command exits 2 on a new kind, loss of a
 public `noalloc` promise, a ceiling violation or an incomplete comparison. It reads no
 registry status and makes no compatibility verdict.
 

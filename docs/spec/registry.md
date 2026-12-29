@@ -531,7 +531,11 @@ signature and optional doc).
 `Card` has the same fields and meanings as the §11 audit projection: `carried` maps export
 to `{takes,returns}`, `reached` maps export to `{kinds,operations,provided,contained,unresolved}`, and
 `verdict` is pure, conditional, unknown or the reached-kind list. `operations` is the set of
-reached operation names and is encoded as a sorted JSON array. Compute this from the
+every reached authority-carrying operation across all grant kinds, recorded under its public
+name (for example `host.open`, `host.remove_tree`, `host.resolve`, `cred.fetch`) and encoded as
+a sorted JSON array. Operations with an empty authority mask are omitted, and when `HostExec`
+alone answers for a process without an `Exec` profile, `Exec`-only child-process operations are
+omitted with `Exec`. Compute this from the
 checked program. Later instantiations and consumer ceilings still get checked on every build.
 Publish the RFC 8785 encoding of the success object as a sidecar. Discovery checks the digest of the intent at `e/<intent-digest>`, its canonical envelope,
 registry origin, action, release fields and checked alias coverage before exposing declarations.
