@@ -649,8 +649,12 @@ fn start_sealed_launcher(
     raw_sha: Bytes,
     triple: String,
     bodies: Option[Bytes],
+    jobs: u64,
 ) -> Result[u64, String] waits {
     let mut argv: List[String] = ["launcher-builder"]
+    if jobs > 1 {
+        list.push(mut argv, "--jobs=\(jobs)")
+    }
     if let Some(held) = view bodies {
         list.push(mut argv, "--bodies=\(list.len(held))")
     }
@@ -667,14 +671,14 @@ fn start_sealed_launcher(
     start_sealed(d, mut pool, "launcher", builder, argv, payload)
 }
 
-// A checkout from before `--bodies` has a builder that does not know it.
-fn builder_keeps_bodies(d: Dir) -> Result[bool, String] waits {
+// A checkout from before `--bodies` or `--jobs` has a builder that does not know them.
+fn builder_has_flag(d: Dir, flag: Bytes) -> Result[bool, String] waits {
     let source = read_regular_bounded(
         d,
         "tools/self-hosting/launcher_builder.hirsel",
         SOURCE_FILE_LIMIT_BYTES,
     )?
-    Ok(std.list.find_bytes(source, 0, b"--bodies=") != None)
+    Ok(std.list.find_bytes(source, 0, flag) != None)
 }
 
 fn driver_fixpoint(evidence: BootEvidence) -> String {
@@ -1067,6 +1071,62 @@ pub fn serve_stage(
         None
     }
 
+    let mut memory_shell_digest: Bytes = []
+    let memory_shell: Option[Bytes] = if let Some(path) = take memory_path {
+        let raw = match read_regular_bounded(d, path, LAUNCHER_LIMIT_BYTES) {
+            Ok(take b) => take b,
+            Error(why) => return sh_err(1, "cannot read --memory-shell: \(why)"),
+        }
+        let Ok(take parsed) = standalone.read_shell(member.X86_64Linux, raw) else {
+            return sh_err(1, "invalid --memory-shell")
+        }
+        if object_target != None || !standalone.sim_shell(parsed) {
+            return sh_err(1, "--memory-shell requires a Linux x86-64 Tasks shell")
+        }
+        memory_shell_digest = sha256_vec(raw)
+        Some(take raw)
+    } else {
+        None
+    }
+
+    let mut observing_shell_digest: Bytes = []
+    let observing_shell: Option[Bytes] = if let Some(path) = take observing_path {
+        let raw = match read_regular_bounded(d, path, LAUNCHER_LIMIT_BYTES) {
+            Ok(take b) => take b,
+            Error(why) => return sh_err(1, "cannot read --observing-shell: \(why)"),
+        }
+        let Ok(take parsed) = standalone.read_shell(member.X86_64Linux, raw) else {
+            return sh_err(1, "invalid --observing-shell")
+        }
+        if object_target != None
+            || !standalone.sim_shell(parsed)
+            || std.list.find_bytes(raw, 0, b"HIRSEL_PROFILE_TASKS\x00") == None {
+            return sh_err(1, "--observing-shell requires a Linux x86-64 shell that records tasks")
+        }
+        observing_shell_digest = sha256_vec(raw)
+        Some(take raw)
+    } else {
+        None
+    }
+
+    let mut windows_session_digest: Bytes = []
+    let windows_session_bytes: Option[Bytes] = if let Some(path) = take windows_session {
+        let raw = match read_regular_bounded(d, path, SOURCE_FILE_LIMIT_BYTES) {
+            Ok(take b) => take b,
+            Error(why) => return sh_err(1, "cannot read --windows-session: \(why)"),
+        }
+        // A relocatable ELF object for x86-64, which the build of a Windows program places.
+        if list.len(raw) < 64
+            || list.slice(raw, 0, 6) != b"\x7fELF\x02\x01"
+            || list.slice(raw, 16, 20) != b"\x01\0\x3e\0" {
+            return sh_err(1, "--windows-session requires a relocatable x86-64 object")
+        }
+        windows_session_digest = sha256_vec(raw)
+        Some(take raw)
+    } else {
+        None
+    }
+
     let launcher_shell = if let Some((path, digest)) = supplied_shell {
         let Ok(take raw) = read_regular_bounded(d, path, LAUNCHER_LIMIT_BYTES) else {
             return sh_err(1, "cannot read launcher shell")
@@ -1166,9 +1226,33 @@ pub fn serve_stage(
         Ok(take run) => take run,
         Error(msg) => return sh_err(1, msg),
     }
-    let mut builder: Option[Component] = None
+    let host_launcher_shell: Option[
+        Bytes,
+    ] = if prepared_run.host_triple() == "x86_64-unknown-linux-gnu" {
+        if standalone.shell_triple(launcher_shell) == "x86_64-unknown-linux-gnu" {
+            Some(clone(launcher_shell))
+        } else {
+            match prepared_run.load_launcher_shell(t) {
+                Ok(take raw) if standalone.shell_triple(raw) == "x86_64-unknown-linux-gnu" => {
+                    Some(take raw)
+                },
+                Ok(_) | Error(_) => None,
+            }
+        }
+    } else {
+        None
+    }
+    let mut builder: Option[LauncherBuilder] = None
     if !own {
-        builder = match start_launcher_builder(d, mut pool, cache, boot, snap1.units, fresh) {
+        builder = match start_launcher_builder(
+            d,
+            mut pool,
+            cache,
+            boot,
+            snap1.units,
+            clone(host_launcher_shell),
+            fresh,
+        ) {
             Ok(take run) => Some(take run),
             Error(msg) => return sh_err(1, msg),
         }
@@ -1218,60 +1302,25 @@ pub fn serve_stage(
         }
     }
 
-    let mut memory_shell_digest: Bytes = []
     let staged_memory = "\(out_rel)/toolchain/memory-shell"
-    if let Some(path) = memory_path {
-        let Ok(take raw) = read_regular_bounded(d, path, LAUNCHER_LIMIT_BYTES) else {
-            return sh_err(1, "cannot read --memory-shell")
-        }
-        let Ok(take parsed) = standalone.read_shell(member.X86_64Linux, raw) else {
-            return sh_err(1, "invalid --memory-shell")
-        }
-        if object_target != None || !standalone.sim_shell(parsed) {
-            return sh_err(1, "--memory-shell requires a Linux x86-64 Tasks shell")
-        }
-        memory_shell_digest = sha256_vec(raw)
-        if let Error(msg) = write_staged_rel(d, staged_memory, raw, MODE_STAGE_DATA) {
+    if let Some(live) = take memory_shell {
+        if let Error(msg) = write_staged_rel(d, staged_memory, live, MODE_STAGE_DATA) {
             return sh_err(1, msg)
         }
     } else if let Error(msg) = prepared_run.remove_stale(d, staged_memory) {
         return sh_err(1, msg)
     }
-    let mut observing_shell_digest: Bytes = []
     let staged_observing = "\(out_rel)/toolchain/observing-shell"
-    if let Some(path) = observing_path {
-        let Ok(take raw) = read_regular_bounded(d, path, LAUNCHER_LIMIT_BYTES) else {
-            return sh_err(1, "cannot read --observing-shell")
-        }
-        let Ok(take parsed) = standalone.read_shell(member.X86_64Linux, raw) else {
-            return sh_err(1, "invalid --observing-shell")
-        }
-        if object_target != None
-            || !standalone.sim_shell(parsed)
-            || std.list.find_bytes(raw, 0, b"HIRSEL_PROFILE_TASKS\x00") == None {
-            return sh_err(1, "--observing-shell requires a Linux x86-64 shell that records tasks")
-        }
-        observing_shell_digest = sha256_vec(raw)
-        if let Error(msg) = write_staged_rel(d, staged_observing, raw, MODE_STAGE_DATA) {
+    if let Some(live) = take observing_shell {
+        if let Error(msg) = write_staged_rel(d, staged_observing, live, MODE_STAGE_DATA) {
             return sh_err(1, msg)
         }
     } else if let Error(msg) = prepared_run.remove_stale(d, staged_observing) {
         return sh_err(1, msg)
     }
-    let mut windows_session_digest: Bytes = []
     let staged_session = "\(out_rel)/toolchain/targets/x86_64-pc-windows-msvc/system/session.o"
-    if let Some(path) = windows_session {
-        let Ok(take raw) = read_regular_bounded(d, path, SOURCE_FILE_LIMIT_BYTES) else {
-            return sh_err(1, "cannot read --windows-session")
-        }
-        // A relocatable ELF object for x86-64, which the build of a Windows program places.
-        if list.len(raw) < 64
-            || list.slice(raw, 0, 6) != b"\x7fELF\x02\x01"
-            || list.slice(raw, 16, 20) != b"\x01\0\x3e\0" {
-            return sh_err(1, "--windows-session requires a relocatable x86-64 object")
-        }
-        windows_session_digest = sha256_vec(raw)
-        if let Error(msg) = write_staged_rel(d, staged_session, raw, MODE_STAGE_DATA) {
+    if let Some(live) = take windows_session_bytes {
+        if let Error(msg) = write_staged_rel(d, staged_session, live, MODE_STAGE_DATA) {
             return sh_err(1, msg)
         }
     } else if let Error(msg) = prepared_run.remove_stale(d, staged_session) {
@@ -1378,13 +1427,31 @@ pub fn serve_stage(
             load_launcher_bodies(cache, linker, boot.digest, triple)
         }
         if let Some(take run) = take builder {
-            let image = match finish_component(mut pool, cache, boot.shell, None, take run) {
-                Ok((take image, _, _)) => take image,
+            let (
+                take image,
+                worker_builder,
+            ) = match finish_launcher_builder(
+                mut pool,
+                cache,
+                boot,
+                host_launcher_shell,
+                take run,
+            ) {
+                Ok(take built) => take built,
                 Error(msg) => return sh_err(1, msg),
             }
-            framed = match builder_keeps_bodies(d) {
+            framed = match builder_has_flag(d, b"--bodies=") {
                 Ok(yes) => yes,
                 Error(msg) => return sh_err(1, msg),
+            }
+            let accepts_jobs = match builder_has_flag(d, b"--jobs=") {
+                Ok(yes) => yes,
+                Error(msg) => return sh_err(1, msg),
+            }
+            let builder_jobs = if worker_builder && accepts_jobs {
+                prepared_run.pool_limit(pool)
+            } else {
+                1u64
             }
             linking = match start_sealed_launcher(
                 d,
@@ -1400,6 +1467,7 @@ pub fn serve_stage(
                 } else {
                     None
                 },
+                builder_jobs,
             ) {
                 Ok(run) => Some(run),
                 Error(msg) => return sh_err(1, msg),

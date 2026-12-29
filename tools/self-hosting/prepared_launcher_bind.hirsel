@@ -1242,11 +1242,12 @@ fn native_shell(
     cache: BuildCache,
     seed_shell: Bytes,
     seed_descriptor: Bytes,
+    host_worker_shell: Option[Bytes],
     compiler_pin: Bytes,
     compiler_rel: String,
     snap: CompilerSnapshot,
     fresh: bool,
-) -> Result[(Bytes, Bytes, Option[(Bytes, u64)]), String] waits {
+) -> Result[(Bytes, Bytes, Option[(Bytes, u64, bool)]), String] waits {
     let role = "hirsel-runtime-build"
     let inputs_hex = st_inputs_fingerprint(d, compiler_rel, role, "", "")?
     let Some(
@@ -1279,9 +1280,17 @@ fn native_shell(
         }
     }
     let started_ns = prepared_run.now_ns()
-    let image = match take held {
-        Some(take image) => take image,
-        None => compile_c1_in_process(seed_shell, hex_encode(seed_descriptor), snap.units)?,
+    let (take image, c1_worker) = match take held {
+        Some(take image) => (take image, false),
+        None => match view host_worker_shell {
+            Some(
+                worker_shell,
+            ) => (compile_c1_worker_in_process(worker_shell, compiler_pin, snap.units)?, true),
+            None => (
+                compile_c1_in_process(seed_shell, hex_encode(seed_descriptor), snap.units)?,
+                false,
+            ),
+        },
     }
     let image_ns = prepared_run.now_ns() - started_ns
     let std_entries = capture_std_library(d)?
@@ -1334,7 +1343,7 @@ fn native_shell(
         }
     }
     let _ = cache_store(cache, scope, key, shell)?
-    Ok((take shell, take descriptor, Some((take image, image_ns))))
+    Ok((take shell, take descriptor, Some((take image, image_ns, c1_worker))))
 }
 
 fn fixed_point_key(
@@ -1408,6 +1417,20 @@ fn start_driver(
     }
     let compiler_pin = prepared_run.compiler_digest(launcher)
     let snap1 = load_compiler_snapshot(d, clone(compiler_rel))?
+    let host_worker_shell: Option[
+        Bytes,
+    ] = if prepared_run.host_triple() == "x86_64-unknown-linux-gnu"
+        && compiler_supports_marker(snap1.units, b"fn worker_startup_image")
+        && compiler_supports_marker(snap1.units, b"--jobs=") {
+        match prepared_run.load_launcher_shell(t) {
+            Ok(take raw) if standalone.shell_triple(raw) == "x86_64-unknown-linux-gnu" => {
+                Some(take raw)
+            },
+            Ok(_) | Error(_) => None,
+        }
+    } else {
+        None
+    }
     let (
         take shell,
         take descriptor,
@@ -1418,6 +1441,7 @@ fn start_driver(
         cache,
         seed_shell,
         seed_descriptor,
+        clone(host_worker_shell),
         compiler_pin,
         clone(compiler_rel),
         snap1,
@@ -1452,18 +1476,37 @@ fn start_driver(
     }
 
     // What C1 builds does not depend on the shell C1 itself stands on.
-    let (take c1, c1_ns) = match take held {
+    let (take c1, c1_ns, c1_worker) = match take held {
         Some(take made) => take made,
         None => {
             let t_c1 = prepared_run.now_ns()
-            let made = compile_c1_in_process(shell, clone(descriptor_hex), snap1.units)?
-            (take made, prepared_run.now_ns() - t_c1)
+            let (take made, worker) = match view host_worker_shell {
+                Some(
+                    worker_shell,
+                ) => (compile_c1_worker_in_process(worker_shell, compiler_pin, snap1.units)?, true),
+                None => (compile_c1_in_process(shell, clone(descriptor_hex), snap1.units)?, false),
+            }
+            (take made, prepared_run.now_ns() - t_c1, worker)
         },
     }
     let (take payload, take unit_args) = bootstrap_payload(shell, snap1.units)
 
     let t_c2 = prepared_run.now_ns()
-    let c2 = run_bootstrap_stage(d, "c2", c1, shell, clone(descriptor_hex), unit_args, payload)?
+    let c2_jobs = if c1_worker {
+        prepared_run.pool_limit(pool)
+    } else {
+        1u64
+    }
+    let c2 = run_bootstrap_stage(
+        d,
+        "c2",
+        c1,
+        shell,
+        clone(descriptor_hex),
+        unit_args,
+        payload,
+        c2_jobs,
+    )?
     let c2_ns = prepared_run.now_ns() - t_c2
 
     let started_ns = prepared_run.now_ns()

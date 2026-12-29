@@ -1209,16 +1209,64 @@ fn valid_launcher_image(triple: String, data: Bytes) -> bool {
     }
 }
 
+fn valid_worker_object(data: Bytes, limit: u64) -> bool {
+    let n = list.len(data)
+    if n < 24 || n > limit {
+        return false
+    }
+    let first = read_u64_le(data, 0)
+    let end = read_u64_le(data, 8)
+    let size = read_u64_le(data, 16)
+    first != 0
+        && first <= n
+        && size < n
+        && first + 64 == end
+        && end < size
+        && 24 + size < n
+        && data[24 + first] == 0x0Fu8
+        && data[24 + first + 1] == 0x0Bu8
+}
+
+fn worker_object_words(units: List[(String, Bytes)]) -> (List[String], Bytes) {
+    let mut total_bytes = 0u64
+    for u in units {
+        total_bytes += list.len(u.1)
+    }
+    let mut payload: Bytes = list.with_capacity(total_bytes)
+    let mut argv: List[String] = list.with_capacity(list.len(units) + 2)
+    list.push(mut argv, "hirsel-compiler")
+    list.push(mut argv, "worker-object")
+    for u in units {
+        list.push(mut argv, "\(u.0):\(list.len(u.1))")
+        list.append(mut payload, u.1)
+    }
+    (take argv, take payload)
+}
+
+fn compiler_supports_marker(units: List[(String, Bytes)], marker: Bytes) -> bool {
+    for u in units {
+        if is_module(u.0, "main") {
+            return std.list.find_bytes(u.1, 0, marker) != None
+        }
+    }
+    false
+}
+
+type LauncherBuilder = StandaloneBuilder(Component) | WorkerBuilder(Component)
+
 // The program that links a launcher with the compiler of `boot`. It is told what it links, so it
-// stays the same until the compiler or its own source changes.
+// stays the same until the compiler or its own source changes. On x86-64 Linux, when the compiler
+// and builder support worker mode, it is built as a launcher-shell worker object so linking uses
+// the host's unit pool across multiple cores.
 fn start_launcher_builder(
     d: Dir,
     mut pool: prepared_run.SealedPool,
     cache: BuildCache,
     boot: DriverBoot,
     compiler_units: List[(String, Bytes)],
+    host_launcher_shell: Option[Bytes],
     fresh: bool,
-) -> Result[Component, String] waits {
+) -> Result[LauncherBuilder, String] waits {
     let mut units: List[(String, Bytes)] = list.new()
     for u in compiler_units {
         if !is_module(u.0, "main") {
@@ -1230,9 +1278,49 @@ fn start_launcher_builder(
         "tools/self-hosting/launcher_builder.hirsel",
         SOURCE_FILE_LIMIT_BYTES,
     )?
+    let use_worker = option.is_some(view host_launcher_shell)
+        && prepared_run.host_triple() == "x86_64-unknown-linux-gnu"
+        && compiler_supports_marker(compiler_units, b"\"worker-object\"")
+        && std.list.find_bytes(main, 0, b"fn worker_startup_image") != None
     list.push(mut units, ("main", take main))
+    if use_worker {
+        let Some(
+            key,
+        ) = cache_auth.derive_component_key(
+            boot.digest,
+            boot.digest,
+            boot.descriptor,
+            boot.shell,
+            "x86_64-unknown-linux-gnu",
+            "launcher-builder-worker-object",
+            [],
+            units,
+            [],
+        ) else {
+            return Error("failed to derive launcher-builder cache key")
+        }
+        let mut held: Option[Bytes] = None
+        if let Some((take cached, _)) = cache_lookup(cache, key.0, key.1)? {
+            if !valid_worker_object(cached, PRODUCER_LIMIT_BYTES) {
+                return Error("cached launcher-builder worker object is invalid")
+            }
+            held = Some(take cached)
+        }
+        let mut run: Option[u64] = None
+        if fresh || held == None {
+            let (argv, payload) = worker_object_words(units)
+            run = Some(start_sealed(d, mut pool, "launcher-builder", boot.image, argv, payload)?)
+        }
+        return Ok(WorkerBuilder(Component(
+            label: "launcher-builder",
+            key: take key,
+            limit: PRODUCER_LIMIT_BYTES,
+            held: take held,
+            run,
+        )))
+    }
     let on = HelperTarget(shell: clone(boot.shell), descriptor: clone(boot.descriptor), link: None)
-    start_helper(
+    let comp = start_helper(
         d,
         mut pool,
         on,
@@ -1244,7 +1332,46 @@ fn start_launcher_builder(
         [],
         PRODUCER_LIMIT_BYTES,
         fresh,
-    )
+    )?
+    Ok(StandaloneBuilder(take comp))
+}
+
+fn finish_launcher_builder(
+    mut pool: prepared_run.SealedPool,
+    cache: BuildCache,
+    boot: DriverBoot,
+    host_launcher_shell: Option[Bytes],
+    take builder: LauncherBuilder,
+) -> Result[(Bytes, bool), String] waits {
+    match take builder {
+        StandaloneBuilder(take run) => {
+            let (take image, _, _) = finish_component(mut pool, cache, boot.shell, None, take run)?
+            Ok((take image, false))
+        },
+        WorkerBuilder(take run) => {
+            let Some(shell) = view host_launcher_shell else {
+                return Error("missing host launcher shell for launcher-builder worker")
+            }
+            let Component(label, key, limit, held: take held, run: ticket) = take run
+            let obj = match ticket {
+                None => match take held {
+                    Some(take cached) => take cached,
+                    None => return Error("\(label) was neither held nor built"),
+                },
+                Some(id) => {
+                    let built = finish_sealed(mut pool, label, id)?
+                    if !valid_worker_object(built, limit) {
+                        return Error("\(label) worker object is invalid (\(list.len(built)) bytes)")
+                    }
+                    store_built(cache, label, key, held, built)?
+                    take built
+                },
+            }
+            let image = bind_worker_elf(shell, obj, boot.digest, native.WorkerArgs)
+                ?=> |why| "\(label) worker bind failed: \(why)"
+            Ok((take image, true))
+        },
+    }
 }
 
 const ES_EMPTY_ABI: String = "hirsel-direct-empty-v1 linux-lp64 empty\n"
