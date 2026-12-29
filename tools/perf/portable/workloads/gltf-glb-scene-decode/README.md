@@ -99,6 +99,10 @@ One pass that keeps all documents peaked at 82,380 KiB for Hirsel and
 
 The compiler was built from `06c062bbe28`. It lacks the later changes
 to float registers in `55349fa4a9f`.
+The library was
+[gltf at `7fe1b25f3f8c`](https://github.com/hirsel-lang/gltf/tree/7fe1b25f3f8c757a6dd2ba57510704a54bc84c7b).
+The version packed here since then changes how JSON names are declared. It has
+not been timed.
 
 ## Where the time goes
 
