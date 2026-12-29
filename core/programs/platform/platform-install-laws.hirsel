@@ -2449,6 +2449,17 @@ fn call_fate(r: Rig, conn: u64) -> CallFate {
     Refused
 }
 
+/// The answer to a call that was sent before the update: it may have been applied, and no repeat
+/// reads its outcome.
+fn call_outlived(r: Rig, conn: u64) -> bool {
+    let ErrorAnswer(_, why) = view got_on(r, conn)[0] else {
+        return false
+    }
+    call_fate(r, conn) == InDoubt
+        && string.contains(why, "cannot read its outcome")
+        && string.contains(why, "Read the App's data")
+}
+
 /// The App changed under a selection that is still approved: the call is refused as not applied.
 fn consent_paused(mut r: Rig, grant: operator.AppGrant, selection: operator.AppSelection) waits {
     let before = held_operations(r)
@@ -2654,6 +2665,8 @@ fn calls_during_takeover(c: Clock, rnd: Random) waits {
     let late = r.conns
     send(mut r, late, AppIssueAsk(clone(grant), request_id(3), clone(choice), plan_bytes(7u64)))
     expect(call_fate(r, late) == NotAppliedYet, "a call to the replaced version was not explained")
+    let repeated = call_sent(mut r, grant, choice, sent)
+    expect(call_outlived(r, repeated), "a sent call was not explained after the update")
     unplug(mut r)
 }
 
@@ -4325,8 +4338,11 @@ fn offer_keys(page: operator.AppPermissions) -> List[String] {
     keys
 }
 
-/// The App's next record, in which its installation no longer approves "write".
-fn withdrawn_release(record: AdmissionRecord, before: Bytes) -> AdmissionRecord {
+/// How an update ends on the host that has the App, and whether the owner still approves "write".
+type HolderUpdate: key = FailsToOpen | WithdrawsWrite | KeepsWrite
+
+/// The App's next record. Its installation approves "write" only if `update` keeps it.
+fn later_release(record: AdmissionRecord, before: Bytes, update: HolderUpdate) -> AdmissionRecord {
     let mut next = clone(record)
     next.serial = record.serial + 1u64
     next.previous = Some(digest_of(before))
@@ -4337,7 +4353,7 @@ fn withdrawn_release(record: AdmissionRecord, before: Bytes) -> AdmissionRecord 
     held.revision = image_three()
     let mut offers: List[runner.PermissionOffer] = list.new()
     for offer in held.plan.permissions {
-        if offer.key != "write" {
+        if update == KeepsWrite || offer.key != "write" {
             list.push(mut offers, clone(offer))
         }
     }
@@ -4379,7 +4395,7 @@ fn holder_answers(
     raw: Bytes,
     next: Bytes,
     neighbour: Bytes,
-    installs: bool,
+    update: HolderUpdate,
 ) waits {
     let mut r = other_host(c, rnd)
     r.h.calls.origin = Some(0)
@@ -4437,6 +4453,9 @@ fn holder_answers(
     consent_choose(mut r, 9001u64, grant, [clone(read), clone(write)])
     consent_attempt(mut r, grant, write, true)
 
+    let sent = consent_issued(mut r, grant, request_id(61), write, plan_bytes(7u64))
+    let _ = pause_law_dispatch(mut r, grant, write, sent)
+    let unsent = consent_issued(mut r, grant, request_id(62), write, plan_bytes(7u64))
     let old = last(r, api)
     let running = consent_queue(mut r, 9002u64, grant, write)
     let order = upgrade_order(r, next, 2u64)
@@ -4455,7 +4474,7 @@ fn holder_answers(
         ],
     )
     let _ = install_law_cutover(mut r, api, 0u64, a, image_three(), 1u64)
-    if !installs {
+    if update == FailsToOpen {
         answer(mut r, old, CutRefused("NEW did not open"))
         let AppServing(kept) = asks_member(mut r, "api") else {
             fail("a failed update ended the App's answers")
@@ -4467,8 +4486,22 @@ fn holder_answers(
         unplug(mut r)
         return
     }
+    if update == KeepsWrite {
+        feed(mut r, [Placed(clone(old), PlaceCallAnswer(running, b"\x00done"))])
+        expect(call_fate(r, 9002u64) == Answered, "a call accepted before the update was lost")
+    }
     answer(mut r, old, CutInstalled(2u64, true))
     consent_open(mut r, api, candidate, 2u64)
+    if update == KeepsWrite {
+        finish(mut r, old, Code(0i32), None)
+        let repeated = call_sent(mut r, grant, write, sent)
+        expect(call_outlived(r, repeated), "a sent call was not explained after the update")
+        let late = call_sent(mut r, grant, write, unsent)
+        expect(call_fate(r, late) == NotAppliedYet, "an update was reported as a withdrawn right")
+        consent_paused(mut r, grant, write)
+        unplug(mut r)
+        return
+    }
     expect(
         !map.contains(r.h.calls.apps, running) && errored(r, 9002u64, BusyClass),
         "a running call outlived the permission that its owner withdrew",
@@ -4503,10 +4536,11 @@ fn an_apps_holder_answers_for_its_installation(c: Clock, rnd: Random) -> Result[
     let (_, _, record) = asked_record(home)
     expect(record.group.name == api, "the last record is not the member's")
     let raw = signed_record(home, record)
-    let next = signed_record(home, withdrawn_release(record, raw))
     let neighbour = signed_record(home, neighbour_release(record, "\(original.name)-db"))
-    for installs in [false, true] {
-        holder_answers(c, rnd, api, first, raw, next, neighbour, installs)
+    let updates: List[HolderUpdate] = [FailsToOpen, WithdrawsWrite, KeepsWrite]
+    for update in updates {
+        let next = signed_record(home, later_release(record, raw, update))
+        holder_answers(c, rnd, api, first, raw, next, neighbour, update)
     }
     unplug(mut home)
     Ok(())

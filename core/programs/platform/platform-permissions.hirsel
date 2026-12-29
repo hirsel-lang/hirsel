@@ -1301,7 +1301,11 @@ fn app_gap(
     let Some(
         head,
     ) = deployment_get(h, h.t.installations, install_key(scope.tenant, scope.alias))? else {
-        return Ok(AppWithdrawn)
+        return if option.is_some(owner) {
+            Ok(AppWithdrawn)
+        } else {
+            held_gap(h, selection)
+        }
     }
     let revision = deployment_current(h, head)?
     let Some(state) = view revision.installation else {
@@ -1403,15 +1407,37 @@ fn app_gap_error(
         Ok(found) => found,
         Error(take e) => return take e,
     }
-    app_gap_refusal(gap, spent)
+    app_gap_refusal(h, selection, gap, spent)
 }
 
-fn app_gap_refusal(gap: AppGap, spent: bool) -> DeploymentError {
+fn app_gap_refusal(
+    h: Host,
+    selection: operator.AppSelection,
+    gap: AppGap,
+    spent: bool,
+) -> DeploymentError waits {
     match gap {
         AppWithdrawn => app_denied(),
+        AppReplaced | AppPaused if spent && app_outlived(h, selection, gap) => {
+            DeploymentWait(operator.APP_OUTLIVED)
+        },
         AppReplaced | AppPaused if spent => DeploymentWait(APP_SPENT),
         AppReplaced => DeploymentMoved(operator.APP_REPLACED),
         AppPaused => DeploymentMoved(operator.APP_PAUSED),
+    }
+}
+
+/// Whether the App already has a later release than the one that `selection` approved. No later
+/// answer of the App can then reach a call that was sent with it.
+fn app_outlived(h: Host, selection: operator.AppSelection, gap: AppGap) -> bool waits {
+    if gap == AppReplaced {
+        return true
+    }
+    let scope = view selection.scope
+    if let Ok(Some(group)) = group_row(h, "app-\(scope.install_id:x)-\(scope.member)") {
+        group.incarnation == scope.birth && group.activation > scope.activation
+    } else {
+        false
     }
 }
 
@@ -2548,6 +2574,22 @@ fn app_lost(call: AppCall, standing: AppStanding) -> String {
     }
 }
 
+/// What the operator reads of a call that was sent and has no answer. After an update no repeat of
+/// it can read the outcome.
+fn app_unanswered(h: Host, call: AppCall, standing: AppStanding) -> String waits {
+    if call.kind == OwnerInvoke && call.may_write {
+        let owner = match map.get(h.sessions, call.grant.grant) {
+            Some(session) => app_session_owner(session),
+            None => None,
+        }
+        let gap = result.unwrap_or(app_gap(h, call.selection, owner), AppWithdrawn)
+        if app_outlived(h, call.selection, gap) {
+            return clone(operator.APP_OUTLIVED)
+        }
+    }
+    app_lost(call, standing)
+}
+
 /// Moves on every call that waits for its App: delivers it once the App runs, wakes an idle App,
 /// and refuses what can no longer be delivered. A read that lost its App waits again.
 fn drive_app_calls(mut h: Host, now: Now, mut out: List[launcher.Request]) waits {
@@ -2656,7 +2698,7 @@ fn app_doubt(mut h: Host, call: AppCall) -> Option[String] waits {
         Withdrawn => Withdrawn,
         RunEnded | StillHeld => RunEnded,
     }
-    Some(app_lost(call, standing))
+    Some(app_unanswered(h, call, standing))
 }
 
 /// The offer that takes a waiting call now, or `None` while its App is not up. An idle App is
@@ -2762,7 +2804,7 @@ fn app_withdrawn(mut h: Host, call: AppCall) -> DeploymentError waits {
 /// The refusal of a call that no run of the App took, which frees its request.
 fn app_unsent(mut h: Host, call: AppCall, gap: AppGap) -> DeploymentError waits {
     match app_release_unsent(mut h, call.grant, call.binding) {
-        Ok(released) => app_gap_refusal(gap, !released && call.may_write),
+        Ok(released) => app_gap_refusal(h, call.selection, gap, !released && call.may_write),
         Error(take why) => take why,
     }
 }
@@ -2904,7 +2946,8 @@ fn app_answer(
         } else if released {
             refuse(mut h, call.conn, ConflictClass, operator.APP_REPLACED)
         } else {
-            refuse(mut h, call.conn, BusyClass, app_lost(call, standing))
+            let why = app_unanswered(h, call, standing)
+            refuse(mut h, call.conn, BusyClass, why)
         }
         return
     }
@@ -2936,7 +2979,8 @@ fn app_answer(
     } else if call.kind == GuestSubscribe {
         deployment_refuse(mut h, call.conn, app_denied())
     } else {
-        refuse(mut h, call.conn, BusyClass, app_lost(call, standing))
+        let why = app_unanswered(h, call, standing)
+        refuse(mut h, call.conn, BusyClass, why)
     }
 }
 
@@ -2994,19 +3038,13 @@ fn app_cancel(mut h: Host, conn: Option[u64], reset: bool, mut out: List[launche
         } else if call.kind == GuestSubscribe {
             deployment_refuse(mut h, call.conn, app_denied())
         } else {
-            refuse(
-                mut h,
-                call.conn,
-                BusyClass,
-                app_lost(
-                    call,
-                    if reset {
-                        Withdrawn
-                    } else {
-                        standing
-                    },
-                ),
-            )
+            let ended = if reset {
+                Withdrawn
+            } else {
+                standing
+            }
+            let why = app_unanswered(h, call, ended)
+            refuse(mut h, call.conn, BusyClass, why)
         }
     }
 }

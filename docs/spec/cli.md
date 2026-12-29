@@ -419,7 +419,9 @@ another host of the Fleet after the App moved there. An entry without recovery i
 not sent a second time to the host that it was sent to. Read the App before you
 call it on another host. A call that was given `--request-id` also
 saves its answer, and repeating it prints that answer. A changed intent or
-a session whose binding has changed is refused. The direct call ends its session after a reply.
+a session whose binding has changed is refused. If the App was updated after the
+call was sent, the call says that its outcome can no longer be read, and exits with 1.
+The direct call ends its session after a reply.
 
 `hirsel mcp --instance` opens one session and ends it when its input ends.
 It exposes all callable offers by default. Repeat `--allow ENTRY` to expose

@@ -924,7 +924,9 @@ two cases. In both it releases the operation and request together first.
 
 Retry with the same operation ID, issuing a new request against the serving
 release with its current approval. If an earlier attempt was sent, the host
-says instead that it may have been applied. A lost reply, cancellation,
+says instead that it may have been applied. After an update it also says that
+repeating the call cannot read its outcome, so the caller has to read the App.
+A lost reply, cancellation,
 competing dispatch or restart leaves the original binding in place. A pause on
 a later attempt cannot settle an earlier one. A hosted caller receives
 `platform.hosted.NotApplied`. `hirsel call --instance` retries by itself
