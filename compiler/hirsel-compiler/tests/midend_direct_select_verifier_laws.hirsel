@@ -1,0 +1,1080 @@
+// Permanent `$wholehog` IR-emission and `direct.select` verifier laws (Lead /strictlybusiness #332).
+//
+// Mid-end optimization passes (`lower_loops`, `lower_reuse`, `lower_vacant`, `lower_bounds`,
+// `lower_facts`, `lower_forward`, `lower_inline`, `lower_simd`) must NEVER emit IR that passes
+// `ir.validate` yet fails native selection or encoding during `self-host stage` (the exact bug
+// classes behind `4cbb5e8ab51` — orphaned/illegal `ir.Place`/`DataBase`/`ValueBase` — and
+// `4bab979f892` — `U64` wrapping `Sub` without a fault edge).
+//
+// Every corpus test below runs EVERY lowered body through BOTH `lower.compiled_body` and
+// `lower.settled`, verifies structural IR invariants relied on by `direct.select`, and then
+// selects, plan-checks, and encodes for:
+//   - x86-64 Ordinary (`direct.select` + `direct_check.plan`),
+//   - x86-64 Native baseline (`direct.native_selection` + `direct_check.native_plan` +
+//     `x86_64.encode_target(..., v3: false)` + `direct_check.decode`),
+//   - x86-64-v3 (`x86_64.encode_target(..., v3: true)` + `direct_check.decode`), AND
+//   - AArch64 (`direct_aarch64.selection` + `direct_aarch64.select` +
+//     `direct_check.arm_plan` + `direct_aarch64.encode_native`).
+
+fn mds_int_name(ty: ir.Int) -> String {
+    match ty {
+        ir.I8 => "i8",
+        ir.I16 => "i16",
+        ir.I32 => "i32",
+        ir.I64 => "i64",
+        ir.U8 => "u8",
+        ir.U16 => "u16",
+        ir.U32 => "u32",
+        ir.U64 => "u64",
+    }
+}
+
+fn mds_binop_name(op: ir.BinaryOp) -> String {
+    match op {
+        ir.Add => "Add",
+        ir.Sub => "Sub",
+        ir.Mul => "Mul",
+        ir.Div => "Div",
+        ir.Rem => "Rem",
+        ir.Shl => "Shl",
+        ir.Shr => "Shr",
+        ir.BitAnd => "BitAnd",
+        ir.BitOr => "BitOr",
+        ir.BitXor => "BitXor",
+        ir.Min => "Min",
+        ir.Max => "Max",
+    }
+}
+
+fn mds_mark_addr_use(mut uses: List[u64], a: ir.AddressId) {
+    let idx: u64 = int.widen(a.id)
+    if idx < list.len(uses) {
+        uses[idx] += 1
+    }
+}
+
+/// Validates structural IR invariants relied on by `direct.select`, `direct.native_selection`,
+/// and `direct_aarch64.selection` beyond what `ir.validate` checks. Returns `None` when clean,
+/// or `Some("<detail>")` naming the offending instruction index and reason.
+fn mds_ir_invariant_error(b: ir.Body) -> Option[String] {
+    if let Error(take fault) = ir.validate(b, ir.After) {
+        return Some("ir.validate: \(ir.diagnostic(take fault))")
+    }
+    let n_addrs = list.len(b.addresses)
+    let n_insts = list.len(b.insts)
+    let mut inst_block: List[u64] = list.new()
+    list.fill(mut inst_block, n_insts, RN_NONE)
+    for t in 0u64 .. list.len(b.blocks) {
+        let span = b.blocks[t].insts
+        for k in int.widen(span.start) .. ir.end(span) {
+            if inst_block[k] != RN_NONE {
+                return Some("i\(k): belongs to multiple blocks (\(inst_block[k]) and \(t))")
+            }
+            inst_block[k] = t
+        }
+        if let ir.Return(r) = b.blocks[t].term && r.len > 2 {
+            return Some("b\(t): Return has \(r.len) results (native max 2)")
+        }
+    }
+    let mut place_count: List[u64] = list.new()
+    let mut place_first: List[u64] = list.new()
+    let mut addr_uses: List[u64] = list.new()
+    list.fill(mut place_count, n_addrs, 0)
+    list.fill(mut place_first, n_addrs, RN_NONE)
+    list.fill(mut addr_uses, n_addrs, 0)
+
+    for k in 0u64 .. n_insts {
+        if inst_block[k] == RN_NONE {
+            return Some("i\(k): orphaned instruction outside all block ranges")
+        }
+        match view b.insts[k] {
+            ir.Binary(op: op, ty: ty, fail: f, ..) => {
+                match op {
+                    ir.Add | ir.Sub | ir.Mul => {
+                        if f == None && ty != ir.I64 {
+                            return Some(
+                                "i\(k): unchecked \(mds_binop_name(op)) without fail edge requires I64, got \(mds_int_name(ty))",
+                            )
+                        }
+                    }
+                    ir.BitAnd | ir.BitOr | ir.BitXor => {
+                        if f != None {
+                            return Some(
+                                "i\(k): bitwise \(mds_binop_name(op)) must not carry a fail edge",
+                            )
+                        }
+                    }
+                    ir.Min | ir.Max => {
+                        return Some(
+                            "i\(k): scalar \(mds_binop_name(op)) is unsupported by native x86 selection",
+                        )
+                    }
+                    ir.Div | ir.Rem | ir.Shl | ir.Shr => {}
+                }
+            }
+            ir.Place(address: a, ..) => {
+                let aid: u64 = int.widen(a.id)
+                if aid >= n_addrs {
+                    return Some("i\(k): Place references out-of-range address a\(aid)")
+                }
+                if place_count[aid] > 0 {
+                    return Some(
+                        "i\(k): duplicate ir.Place for address a\(aid) (first placed at i\(place_first[aid]))",
+                    )
+                }
+                place_count[aid] = 1
+                place_first[aid] = k
+                let row = b.addresses[aid]
+                match row.base {
+                    ir.SlotBase(_) => {
+                        if row.steps.len != 0 {
+                            return Some(
+                                "i\(k): SlotBase address a\(aid) has \(row.steps.len) steps (native requires 0)",
+                            )
+                        }
+                    }
+                    ir.ValueBase(_) => {
+                        if row.steps.len != 1 {
+                            return Some(
+                                "i\(k): ValueBase address a\(aid) has \(row.steps.len) steps (native requires 1)",
+                            )
+                        }
+                        match b.steps[int.widen(row.steps.start)] {
+                            ir.Field(_) | ir.Lane(..) | ir.Byte(_) => {}
+                            ir.Index(..) | ir.Element(..) | ir.Deref => {
+                                return Some(
+                                    "i\(k): ValueBase address a\(aid) uses unlowered Index/Element/Deref step",
+                                )
+                            }
+                        }
+                    }
+                    ir.DataBase(_) => {
+                        return Some(
+                            "i\(k): DataBase address a\(aid) is illegal in non-contained native ir.Place",
+                        )
+                    }
+                    ir.FunctionBase(_) => {
+                        return Some(
+                            "i\(k): FunctionBase address a\(aid) is illegal in non-contained native ir.Place",
+                        )
+                    }
+                    ir.StackBase | ir.ContextBase | ir.BaseAddress(_) => {
+                        return Some(
+                            "i\(k): StackBase/ContextBase/BaseAddress a\(aid) is illegal in non-contained native ir.Place",
+                        )
+                    }
+                }
+            }
+            ir.Read(address: a, ..)
+                | ir.Store(address: a, ..)
+                | ir.Locate(address: a, ..)
+                | ir.Drop(address: a, ..) => {
+                mds_mark_addr_use(mut addr_uses, a)
+            }
+            ir.Tick(stack: s, ..) => {
+                if s != None {
+                    return Some("i\(k): Tick with stack slot is illegal in non-contained native IR")
+                }
+            }
+            ir.Call(call: c) => {
+                let row = b.calls[int.widen(c.id)]
+                for j in int.widen(row.args.start) .. ir.end(row.args) {
+                    if let ir.ByAddress(a) = b.args[j] {
+                        mds_mark_addr_use(mut addr_uses, a)
+                    }
+                }
+                match row.callee {
+                    ir.Closure(..) | ir.Import(..) | ir.Indirect(..) => {
+                        return Some(
+                            "i\(k): unsupported native callee kind (Closure/Import/Indirect)",
+                        )
+                    }
+                    ir.Direct(..) | ir.Runtime(..) | ir.TaskEntry(..) => {}
+                }
+                if row.results.len > 2 {
+                    return Some("i\(k): Call returns \(row.results.len) results (native max 2)")
+                }
+                let is_inline = machine.inline_float(b, k) != None
+                    || machine.inline_pack(b, k) != None
+                    || machine.inline_count(b, k) != None
+                    || machine.inline_bit_count(b, k) != None
+                    || machine.inline_select(b, k)
+                    || machine.inline_prefetch(b, k)
+                    || machine.inline_stack_pointer(b, k)
+                    || machine.inline_narrow(b, k)
+                    || machine.inline_mul_wide(b, k)
+                    || machine.fixed_words(b, k) != None
+                    || machine.inline_task_guard(b, k) != None
+                if !is_inline && int.widen(row.args.len) > machine.ARGS {
+                    return Some(
+                        "i\(k): Call passes \(row.args.len) args (native max \(machine.ARGS))",
+                    )
+                }
+            }
+            ir.Const(..) | ir.Literal(..) | ir.Compare(..) => {}
+        }
+    }
+
+    for t in 0u64 .. list.len(b.blocks) {
+        if let ir.Raise(cause: cause, ..) = b.blocks[t].term {
+            match cause {
+                ir.Unwrap(Some(a)) | ir.Fail(a) => mds_mark_addr_use(mut addr_uses, a),
+                ir.Assert(text: ta, left: la, right: ra, ..) => {
+                    mds_mark_addr_use(mut addr_uses, ta)
+                    mds_mark_addr_use(mut addr_uses, la)
+                    mds_mark_addr_use(mut addr_uses, ra)
+                }
+                ir.Bounds | ir.Recorded | ir.Stack | ir.Unwrap(None) | ir.Capacity(..) => {}
+            }
+        }
+    }
+
+    for aid in 0u64 .. n_addrs {
+        if addr_uses[aid] > 0 && place_count[aid] == 0 {
+            return Some("a\(aid): address is used (\(addr_uses[aid])x) without any live ir.Place")
+        }
+        if place_count[aid] > 0 && addr_uses[aid] == 0 {
+            return Some("i\(place_first[aid]): orphaned ir.Place for address a\(aid) has zero uses")
+        }
+    }
+    None
+}
+
+/// Runs the full native selection, plan-check, and encoding verifier on a single IR body across:
+/// - IR structural invariants (`mds_ir_invariant_error`)
+/// - x86-64 Ordinary (`direct.select` + `direct_check.plan`)
+/// - x86-64 Native baseline (`direct.native_selection` + `direct_check.native_plan` +
+///   `x86_64.encode_target(..., v3: false)` + `direct_check.decode`)
+/// - x86-64-v3 (`x86_64.encode_target(..., v3: true)` + `direct_check.decode`)
+/// - AArch64 Native & Ordinary (`direct_aarch64.selection` + `direct_aarch64.select` +
+///   `direct_check.arm_plan` + `direct_aarch64.encode_native`)
+fn verify_body_native_selection(label: String, b: ir.Body, id: u32) {
+    if let Some(reason) = mds_ir_invariant_error(b) {
+        fail("\(label): IR invariant failed: \(reason)\n\(graph.print(b))")
+    }
+    // 1. x86-64 Ordinary selection + plan check (`direct.select` + `direct_check.plan`) for
+    // scalar bodies (Ordinary convention does not enable the packed/float bank).
+    if b.packed.len == 0 {
+        let ord_plan = match direct.select(b) {
+            Ok(take p) => take p,
+            Error(
+                take e,
+            ) => fail(
+                "\(label): direct.select failed: \(direct_error.select_error_text(e, ir.names(b)))\n\(graph.print(b))",
+            ),
+        }
+        if let Error(f) = direct_check.plan(b, ord_plan) {
+            fail(
+                "\(label): direct_check.plan failed: \(direct_error.plan_fault_text(f, b, ord_plan))\n\(graph.print(b))",
+            )
+        }
+    }
+    // 2. x86-64 Native selection + plan check + baseline & v3 encoding + machine-code decode.
+    let (take plan, _, take live) = match direct.native_selection(b) {
+        Ok(take selected) => take selected,
+        Error(
+            take e,
+        ) => fail(
+            "\(label): direct.native_selection failed: \(direct_error.select_error_text(e, ir.names(b)))\n\(graph.print(b))",
+        ),
+    }
+    if let Error(f) = direct_check.native_plan(b, plan) {
+        fail(
+            "\(label): direct_check.native_plan failed: \(direct_error.plan_fault_text(f, b, plan))\n\(graph.print(b))",
+        )
+    }
+    let base_member = match x86_64.encode_target(b, clone(live), clone(plan), id, false) {
+        Ok(take m) => take m,
+        Error(
+            f,
+        ) => fail(
+            "\(label): x86-64 baseline encode failed: \(direct_error.x86_encode_text(f))\n\(graph.print(b))",
+        ),
+    }
+    if let Error(f) = direct_check.decode(code_of(base_member)) {
+        fail(
+            "\(label): x86-64 baseline decode failed: \(direct_error.ref_fault_text(base_member.refs, f))",
+        )
+    }
+    let v3_member = match x86_64.encode_target(b, live, take plan, id, true) {
+        Ok(take m) => take m,
+        Error(
+            f,
+        ) => fail(
+            "\(label): x86-64-v3 encode failed: \(direct_error.x86_encode_text(f))\n\(graph.print(b))",
+        ),
+    }
+    if let Error(f) = direct_check.decode(code_of(v3_member)) {
+        fail("\(label): x86-64-v3 decode failed: \(direct_error.ref_fault_text(v3_member.refs, f))")
+    }
+    // 3. AArch64 Ordinary + Native selection + plan check + encoding.
+    let arm_ord = match direct_aarch64.select(b) {
+        Ok(take p) => take p,
+        Error(
+            f,
+        ) => fail(
+            "\(label): direct_aarch64.select failed: \(direct_error.aarch64_select_text(f, ir.names(b)))\n\(graph.print(b))",
+        ),
+    }
+    if let Error(f) = direct_check.arm_plan(b, arm_ord) {
+        fail(
+            "\(label): direct_check.arm_plan (ordinary) failed: \(direct_error.check_fault_text(f))\n\(graph.print(b))",
+        )
+    }
+    let (take arm_plan, take arm_native) = match direct_aarch64.selection(b) {
+        Ok(take selected) => take selected,
+        Error(
+            f,
+        ) => fail(
+            "\(label): direct_aarch64.selection failed: \(direct_error.aarch64_select_text(f, ir.names(b)))\n\(graph.print(b))",
+        ),
+    }
+    if let Error(f) = direct_check.arm_plan(b, arm_plan) {
+        fail(
+            "\(label): direct_check.arm_plan (native) failed: \(direct_error.check_fault_text(f))\n\(graph.print(b))",
+        )
+    }
+    if let Error(
+        f,
+    ) = direct_aarch64.encode_native(b, arm_native, take arm_plan, id, member.Aarch64Linux) {
+        fail(
+            "\(label): direct_aarch64.encode_native failed: \(direct_error.aarch64_encode_text(f))\n\(graph.print(b))",
+        )
+    }
+}
+
+fn mds_body_label(m: source.syntax.Module, i: u64) -> String {
+    if i < list.len(m.functions) {
+        check.token_text(m, m.functions[i].name)
+    } else {
+        "helper_\(i)"
+    }
+}
+
+/// Shared `$wholehog` verifier: lowers every function and generated helper in `source` through
+/// the full native lowering pipeline, runs BOTH `lower.compiled_body` (all mid-end optimization
+/// passes enabled) and `lower.settled`, and verifies every resulting body against IR invariants,
+/// x86-64 baseline, x86-64-v3, and AArch64 selection + plan check + encoding.
+fn verify_full_native_selection(
+    source: String,
+) -> (source.syntax.Module, check.Checked, List[ir.Body], List[ir.Body]) {
+    let (take m, take c, take raw) = wf_lower(source)
+    let mut compiled: List[ir.Body] = list.new()
+    for i in 0u64 .. list.len(raw) {
+        let name = mds_body_label(m, i)
+        let id: u32 = int.narrow(i)
+        let mut work = lower.no_passes()
+        let opt = match lower.compiled_body(raw[i], mut work, still_clock) {
+            Ok(take done) => option.unwrap_or(take done, clone(raw[i])),
+            Error(take fault) => fail("\(name)[compiled]: \(ir.diagnostic(take fault))"),
+        }
+        verify_body_native_selection("\(name)[compiled]", opt, id)
+        let settled0 = match lower.settled(clone(raw[i])) {
+            Ok(take done) => take done,
+            Error(take fault) => fail("\(name)[settled]: \(ir.diagnostic(take fault))"),
+        }
+        let settled = if settled0.packed.len == 0 {
+            with_whole_vectors(take settled0)
+        } else {
+            take settled0
+        }
+        verify_body_native_selection("\(name)[settled]", settled, id)
+        list.push(mut compiled, take opt)
+    }
+    (take m, take c, take raw, take compiled)
+}
+
+fn mds_count_binop(b: ir.Body, want: ir.BinaryOp) -> u64 {
+    let mut n = 0u64
+    for inst in b.insts {
+        if let ir.Binary(op: op, ..) = inst && op == want {
+            n += 1
+        }
+    }
+    n
+}
+
+fn mds_count_checked_shifts(b: ir.Body) -> u64 {
+    let mut n = 0u64
+    for inst in b.insts {
+        if let ir.Binary(op: op, fail: Some(_), ..) = inst && (op == ir.Shl || op == ir.Shr) {
+            n += 1
+        }
+    }
+    n
+}
+
+fn mds_count_pack_calls(b: ir.Body) -> u64 {
+    let mut n = 0u64
+    for k in 0u64 .. list.len(b.insts) {
+        if machine.pack_call(b, k) != None {
+            n += 1
+        }
+    }
+    n
+}
+
+fn mds_load_with_origins(text: String) -> ir.Body {
+    let mut b = load(text)
+    if list.is_empty(b.origins) {
+        list.fill(mut b.origins, list.len(b.insts), ir.origin(0, false, 0))
+    }
+    if list.is_empty(b.raises) {
+        list.fill(mut b.raises, list.len(b.blocks), 0)
+    }
+    take b
+}
+
+// -----------------------------------------------------------------------------
+// 1. Self-test: prove the verifier catches BOTH escaped bug classes loudly.
+// -----------------------------------------------------------------------------
+@test
+fn midend_direct_select_verifier_rejects_escaped_bug_classes() {
+    // Class A (4bab979f892): `U64` wrapping `Sub` without a fault edge.
+    let mut bad_sub = mds_load_with_origins(
+        "graph v1\nvalues 3\nb0(v0, v1):\n  v2 = sub v0, v1\n  return v2\n",
+    )
+    assert(mds_ir_invariant_error(bad_sub) == None)
+    verify_body_native_selection("good_i64_sub", bad_sub, 0)
+    bad_sub.insts[
+        0
+    ] = ir.Binary(
+        op: ir.Sub,
+        ty: ir.U64,
+        result: ir.ValueId(id: 2),
+        left: ir.ValueId(id: 0),
+        right: ir.ValueId(id: 1),
+        fail: None,
+    )
+    // Passes `ir.validate`, yet MUST be caught by both the structural invariant verifier and
+    // x86/AArch64 native selection!
+    assert(ir.validate(bad_sub, ir.After) == Ok(()))
+    assert(mds_ir_invariant_error(bad_sub) != None, "must catch unchecked U64 Sub")
+    let Error(e_ord) = direct.select(bad_sub) else {
+        fail("direct.select must reject unchecked U64 Sub at i0")
+    }
+    assert(e_ord == direct.Unsupported(inst: 0))
+    let Error(e_nat) = direct.native_selection(bad_sub) else {
+        fail("native_selection must reject unchecked U64 Sub at i0")
+    }
+    assert(e_nat == direct.Unsupported(inst: 0))
+    let Error(e_arm) = direct_aarch64.selection(bad_sub) else {
+        fail("aarch64 selection must reject unchecked U64 Sub at i0")
+    }
+    assert(e_arm == direct_aarch64.Refused(direct.Unsupported(inst: 0)))
+
+    // Class B1 (4cbb5e8ab51): `ir.Place` on `ir.DataBase` in non-contained native IR.
+    let mut bad_data = mds_load_with_origins(
+        "graph v1\nvalues 2\naddr a0 = v0 field 0\nb0(v0):\n  address a0\n  v1 = read a0\n  return v1\n",
+    )
+    verify_body_native_selection("good_value_base_place", bad_data, 0)
+    bad_data.addresses[0] = ir.AddressRow(base: ir.DataBase(0), steps: ir.Range(start: 0, len: 0))
+    assert(ir.validate(bad_data, ir.After) == Ok(()))
+    assert(mds_ir_invariant_error(bad_data) != None, "must catch native DataBase Place")
+    let Error(e_data_ord) = direct.select(bad_data) else {
+        fail("direct.select must reject native DataBase Place at i0")
+    }
+    assert(e_data_ord == direct.Unsupported(inst: 0))
+    let Error(e_data_nat) = direct.native_selection(bad_data) else {
+        fail("native_selection must reject native DataBase Place at i0")
+    }
+    assert(e_data_nat == direct.Unsupported(inst: 0))
+
+    // Class B2 (4cbb5e8ab51): `ir.ValueBase` with illegal step count (`steps.len == 0`).
+    let mut bad_steps = mds_load_with_origins(
+        "graph v1\nvalues 2\naddr a0 = v0 field 0\nb0(v0):\n  address a0\n  v1 = read a0\n  return v1\n",
+    )
+    bad_steps.addresses[
+        0
+    ] = ir.AddressRow(base: ir.ValueBase(ir.ValueId(id: 0)), steps: ir.Range(start: 0, len: 0))
+    assert(ir.validate(bad_steps, ir.After) == Ok(()))
+    assert(mds_ir_invariant_error(bad_steps) != None, "must catch ValueBase with 0 steps")
+    let Error(e_steps) = direct.select(bad_steps) else {
+        fail("direct.select must reject ValueBase with 0 steps at i0")
+    }
+    assert(e_steps == direct.Unsupported(inst: 0))
+
+    // Class B3 (4cbb5e8ab51): duplicate `ir.Place` reusing the same `AddressId` and orphaned `ir.Place`.
+    let dup_place = mds_load_with_origins(
+        "graph v1\nvalues 2\naddr a0 = v0 field 0\nb0(v0):\n  address a0\n  address a0\n  v1 = read a0\n  return v1\n",
+    )
+    assert(ir.validate(dup_place, ir.After) == Ok(()))
+    assert(mds_ir_invariant_error(dup_place) != None, "must catch duplicate AddressId ir.Place")
+
+    let orphan_place = mds_load_with_origins(
+        "graph v1\nvalues 1\naddr a0 = v0 field 0\nb0(v0):\n  address a0\n  return v0\n",
+    )
+    assert(ir.validate(orphan_place, ir.After) == Ok(()))
+    assert(mds_ir_invariant_error(orphan_place) != None, "must catch orphaned ir.Place")
+}
+
+// -----------------------------------------------------------------------------
+// 2. Sparse equality chains (`lower_reuse` — 4bab979f892 & macho_input:321 class)
+// -----------------------------------------------------------------------------
+@test
+fn midend_direct_select_sparse_equality_chains_and_macho_shape() {
+    let source =
+        #|type Symbol {
+        #|    name: Bytes,
+        #|    kind: u8,
+        #|    value: u64,
+        #|}
+        #|fn debug(s: Symbol) -> bool {
+        #|    (s.kind & 0xe0) != 0
+        #|}
+        #|fn defines(s: Symbol) -> bool {
+        #|    let k = s.kind & 14
+        #|    !debug(s) && (s.kind & 1) != 0 && (k == 14 || k == 2 || k == 10 || (k == 0 && s.value != 0))
+        #|}
+        #|fn definitions(syms: List[Symbol]) -> List[Bytes] {
+        #|    let mut names: List[Bytes] = []
+        #|    for s in syms {
+        #|        if defines(s) {
+        #|            list.push(mut names, clone(s.name))
+        #|        }
+        #|    }
+        #|    take names
+        #|}
+        #|fn chain3(ch: u8) -> bool {
+        #|    ch == 35 || ch == 47 || ch == 63
+        #|}
+        #|fn chain8(ch: u8) -> bool {
+        #|    ch == 9 || ch == 10 || ch == 13 || ch == 32 || ch == 35 || ch == 47 || ch == 58 || ch == 63
+        #|}
+        #|fn high_bits(ch: u8) -> bool {
+        #|    ch == 0x80 || ch == 0x9f || ch == 0xb7 || ch == 0xbf
+        #|}
+        #|fn mixed_polarity(ch: u8) -> u64 {
+        #|    if ch == 10 { 1 }
+        #|    else if ch != 20 { 2 }
+        #|    else if ch == 30 { 3 }
+        #|    else { 4 }
+        #|}
+        #|fn valid_prefix(ch: u8, flag: bool) -> u64 {
+        #|    if ch == 35 || ch == 47 || ch == 63 { 1 }
+        #|    else if flag { 4 }
+        #|    else { 5 }
+        #|}
+        #|fn wide_span(ch: u8) -> bool {
+        #|    ch == 10 || ch == 74 || ch == 120
+        #|}
+        #|fn main() -> u64 {
+        #|    let mut total = 0u64
+        #|    let syms: List[Symbol] = [
+        #|        Symbol(name: [b'a'], kind: 15, value: 0),
+        #|        Symbol(name: [b'b'], kind: 3, value: 0),
+        #|        Symbol(name: [b'c'], kind: 11, value: 0),
+        #|        Symbol(name: [b'd'], kind: 1, value: 7),
+        #|        Symbol(name: [b'e'], kind: 1, value: 0),
+        #|        Symbol(name: [b'f'], kind: 0x2f, value: 9),
+        #|    ]
+        #|    total += list.len(definitions(syms)) * 1000
+        #|    for i in 0u64 .. 256u64 {
+        #|        let ch: u8 = int.narrow(i)
+        #|        if chain3(ch) { total += 1 }
+        #|        if chain8(ch) { total += 2 }
+        #|        if high_bits(ch) { total += 4 }
+        #|        if wide_span(ch) { total += 8 }
+        #|        total += valid_prefix(ch, i & 1 == 0)
+        #|    }
+        #|    total += mixed_polarity(10) + mixed_polarity(20) + mixed_polarity(30) + mixed_polarity(99)
+        #|    total
+        #|}
+        #|
+    let (m, c, raw, compiled) = verify_full_native_selection(source)
+    // Non-tautology: sparse-equality mask folding MUST have fired on the dense chains & macho_input
+    // definitions body, and MUST NOT have fired on wide_span or mixed_polarity.
+    for name in ["definitions", "chain8", "high_bits", "valid_prefix"] {
+        let idx = wf_fn_index(m, name)
+        assert(
+            mds_count_binop(compiled[idx], ir.Shr)
+                >= 1, "\(name) must trigger sparse-equality mask shift\n\(graph.print(compiled[idx]))",
+        )
+    }
+    for name in ["wide_span", "mixed_polarity"] {
+        let idx = wf_fn_index(m, name)
+        assert(
+            mds_count_binop(compiled[idx], ir.Shr)
+                == 0, "\(name) must not fold into sparse mask\n\(graph.print(compiled[idx]))",
+        )
+    }
+    let want = rn_start(c, raw)
+    let got = rn_start(c, compiled)
+    assert(want.leaked == 0 && got.leaked == 0 && got.result == want.result)
+}
+
+// -----------------------------------------------------------------------------
+// 3. Static table & constant-array loops (`lower_loops` — 4cbb5e8ab51 class)
+// -----------------------------------------------------------------------------
+@test
+fn midend_direct_select_static_table_and_const_array_loops() {
+    let source =
+        #|type Lut8 = Inline[u8, 8]
+        #|type Lut64 = Inline[u64, 8]
+        #|type StepRow: plain { mask: u64, shift: u8 }
+        #|const BYTE_LUT: Lut8 = [1, 2, 4, 8, 16, 32, 64, 128]
+        #|const ALT_LUT: Lut8 = [3, 5, 7, 11, 13, 17, 19, 23]
+        #|const WORD_LUT: Lut64 = [
+        #|    0x9e3779b97f4a7c15,
+        #|    0xbf58476d1ce4e5b9,
+        #|    0x94d049bb133111eb,
+        #|    0x2545f4914f6cdd1d,
+        #|    0x517cc1b727220a95,
+        #|    0x27d4eb2f165667c5,
+        #|    0x165667b19e3779f9,
+        #|    0x85ebca77c2b2ae63,
+        #|]
+        #|const ROWS: Inline[StepRow, 4] = [
+        #|    StepRow(mask: 0xff, shift: 1),
+        #|    StepRow(mask: 0x3ff, shift: 2),
+        #|    StepRow(mask: 0x7ff, shift: 3),
+        #|    StepRow(mask: 0xfff, shift: 4),
+        #|]
+        #|fn nested_table_step(mut r: Bytes, g: Bytes, d: Bytes) -> u64 {
+        #|    let last = list.len(g) - 1
+        #|    let mut acc = 0u64
+        #|    for b in d {
+        #|        let f = b ^ r[0]
+        #|        for i in 0u64 .. last {
+        #|            r[i] = if g[i] == 0 || f == 0 {
+        #|                r[i + 1]
+        #|            } else {
+        #|                let a: u64 = int.widen(BYTE_LUT[int.widen(g[i]) & 7])
+        #|                let c: u64 = int.widen(BYTE_LUT[int.widen(f) & 7])
+        #|                r[i + 1] ^ BYTE_LUT[(a + c) & 7]
+        #|            }
+        #|            acc ^= int.widen(r[i])
+        #|        }
+        #|    }
+        #|    acc
+        #|}
+        #|fn multi_table_mix(xs: Bytes) -> u64 {
+        #|    let mut h = 0x123456789abcdef0u64
+        #|    for i in 0u64 .. list.len(xs) {
+        #|        let b: u64 = int.widen(xs[i])
+        #|        let k = b & 7
+        #|        let row = ROWS[b & 3]
+        #|        let w = WORD_LUT[k] ^ int.widen(ALT_LUT[(k + 3) & 7])
+        #|        if (b & 16) != 0 {
+        #|            h = int.wrapping_add(h ^ w, (int.widen(BYTE_LUT[k]) << int.widen(row.shift)) & row.mask)
+        #|        } else {
+        #|            h = int.wrapping_mul(h ^ (w & row.mask), 0x100000001b3)
+        #|        }
+        #|    }
+        #|    h
+        #|}
+        #|fn main() -> u64 {
+        #|    let mut r: Bytes = [1, 2, 3, 4, 5, 6]
+        #|    let g: Bytes = [0, 3, 5, 2, 7, 1]
+        #|    let d: Bytes = [9, 0, 17, 24]
+        #|    nested_table_step(mut r, g, d) ^ multi_table_mix(d)
+        #|}
+        #|
+    let (m, c, raw, compiled) = verify_full_native_selection(source)
+    for name in ["nested_table_step", "multi_table_mix"] {
+        let idx = wf_fn_index(m, name)
+        let inside = loop_blocks(compiled[idx])
+        let mut has_loop = false
+        for flag in inside {
+            if flag {
+                has_loop = true
+            }
+        }
+        assert(has_loop, "\(name) must keep its loop live")
+    }
+    let want = rn_start(c, raw)
+    let got = rn_start(c, compiled)
+    assert(want.leaked == 0 && got.leaked == 0 && got.result == want.result)
+}
+
+// -----------------------------------------------------------------------------
+// 4. Bounds elimination & advance loops (`lower_bounds` — 4dce03881ef class)
+// -----------------------------------------------------------------------------
+@test
+fn midend_direct_select_bounds_elimination_and_advance_loops() {
+    let source =
+        #|fn stripe_words(xs: Bytes) -> u64 noalloc {
+        #|    let n = list.len(xs)
+        #|    let mut at = 0u64
+        #|    let mut acc = 0u64
+        #|    while at + 32 <= n {
+        #|        let a: u64 = list.word_le(xs, at)
+        #|        let b: u64 = list.word_le(xs, at + 8)
+        #|        let c: u64 = list.word_le(xs, at + 16)
+        #|        let d: u64 = list.word_le(xs, at + 24)
+        #|        acc = int.wrapping_add(acc ^ a ^ b, c ^ d)
+        #|        at += 32
+        #|    }
+        #|    acc
+        #|}
+        #|fn reverse_records(xs: Bytes) -> u64 noalloc {
+        #|    let mut k = list.len(xs) / 40
+        #|    let mut sum = 0u64
+        #|    while k > 0 {
+        #|        k -= 1
+        #|        let at = k * 40
+        #|        let a: u64 = list.word_le(xs, at)
+        #|        let b: u64 = list.word_le(xs, at + 32)
+        #|        sum = int.wrapping_add(sum, a ^ b ^ int.widen(xs[at + 17]))
+        #|    }
+        #|    sum
+        #|}
+        #|fn guarded_advance(xs: Bytes, mode: u64) -> u64 noalloc {
+        #|    let n = list.len(xs)
+        #|    let mut at = 0u64
+        #|    let mut acc = 0u64
+        #|    while at < n {
+        #|        let tag = xs[at]
+        #|        let step: u64 = if tag == 0 {
+        #|            0
+        #|        } else if mode == 1 {
+        #|            2
+        #|        } else {
+        #|            1
+        #|        }
+        #|        if step == 0 || at + step > n {
+        #|            break
+        #|        }
+        #|        acc = int.wrapping_add(acc, int.widen(xs[at]) + int.widen(xs[at + step - 1]))
+        #|        at += step
+        #|    }
+        #|    acc
+        #|}
+        #|fn reverse_falling_scan(xs: Bytes) -> u64 noalloc {
+        #|    let mut k = list.len(xs)
+        #|    let mut sum = 0u64
+        #|    while k > 0 {
+        #|        k -= 1
+        #|        sum = int.wrapping_add(sum * 31, int.widen(xs[k]))
+        #|    }
+        #|    sum
+        #|}
+        #|fn scaled_records(xs: Bytes) -> u64 noalloc {
+        #|    let count = list.len(xs) / 40
+        #|    let mut sum = 0u64
+        #|    for k in 0u64 .. count {
+        #|        let at = k * 40
+        #|        let a: u64 = list.word_le(xs, at)
+        #|        let b: u64 = list.word_le(xs, at + 32)
+        #|        sum = int.wrapping_add(sum, a ^ b ^ int.widen(xs[at + 17]))
+        #|    }
+        #|    sum
+        #|}
+        #|fn main() -> u64 {
+        #|    let mut buf: Bytes = []
+        #|    for i in 0u64 .. 80u64 {
+        #|        list.push(mut buf, int.narrow((i * 7 + 1) & 0xff))
+        #|    }
+        #|    stripe_words(buf)
+        #|        ^ reverse_records(buf)
+        #|        ^ reverse_falling_scan(buf)
+        #|        ^ scaled_records(buf)
+        #|        ^ guarded_advance(buf, 1)
+        #|        ^ guarded_advance(buf, 0)
+        #|}
+        #|
+    let (m, c, raw, compiled) = verify_full_native_selection(source)
+    for name in ["stripe_words", "reverse_falling_scan", "scaled_records", "guarded_advance"] {
+        let idx = wf_fn_index(m, name)
+        assert(
+            bounds_count(compiled[idx])
+                < bounds_count(
+                    raw[idx],
+                ), "\(name) must eliminate bounds checks (raw=\(bounds_count(raw[idx])), compiled=\(bounds_count(compiled[idx])))",
+        )
+    }
+    let rev_idx = wf_fn_index(m, "reverse_records")
+    assert(
+        sub_checks(compiled[rev_idx])
+            < sub_checks(
+                raw[rev_idx],
+            ), "reverse_records must eliminate checked sub (raw=\(sub_checks(raw[rev_idx])), compiled=\(sub_checks(compiled[rev_idx])))",
+    )
+    let want = rn_start(c, raw)
+    let got = rn_start(c, compiled)
+    assert(want.leaked == 0 && got.leaked == 0 && got.result == want.result)
+}
+
+// -----------------------------------------------------------------------------
+// 5. Ownership / vacancy / borrowing / reuse (`lower_vacant`, `lower_forward`, `lower_reuse`)
+// -----------------------------------------------------------------------------
+@test
+fn midend_direct_select_vacancy_borrowing_and_reuse() {
+    let source =
+        #|pub opaque type SliceTape {
+        #|    input: Bytes,
+        #|    pos: u64,
+        #|} parts {
+        #|    data = input,
+        #|    cursor = pos,
+        #|}
+        #|pub fn next_chunk(
+        #|    mut t: SliceTape {data, mut cursor},
+        #|    len: u64,
+        #|) -> Option[View[Bytes]] in t.data noalloc {
+        #|    if t.pos + len > list.len(t.input) {
+        #|        return None
+        #|    }
+        #|    let start = t.pos
+        #|    t.pos += len
+        #|    Some(list.slice(t.input, start, t.pos))
+        #|}
+        #|type Token {
+        #|    tag: u8,
+        #|    raw: Bytes,
+        #|}
+        #|fn collect_interesting(mut t: SliceTape) -> List[Bytes] {
+        #|    let mut out: List[Bytes] = []
+        #|    let mut prev: Option[Token] = None
+        #|    while let Some(chunk) = next_chunk(mut t, 4) {
+        #|        let ch = chunk[0]
+        #|        if ch == 10 || ch == 13 || ch == 35 || ch == 47 || ch == 63 {
+        #|            let tok = Token(tag: ch, raw: clone(chunk))
+        #|            if let Some(take old) = replace(mut prev, Some(take tok)) {
+        #|                let Token(tag: old_tag, raw: take old_raw) = take old
+        #|                if old_tag != 13 {
+        #|                    list.push(mut out, take old_raw)
+        #|                }
+        #|            }
+        #|        }
+        #|    }
+        #|    if let Some(take last) = take prev {
+        #|        let Token(raw: take last_raw, ..) = take last
+        #|        list.push(mut out, take last_raw)
+        #|    }
+        #|    take out
+        #|}
+        #|fn main() -> u64 {
+        #|    let mut tape = SliceTape(
+        #|        input: [10, 1, 2, 3, 13, 4, 5, 6, 35, 7, 8, 9, 47, 10, 11, 12, 99, 0, 0, 0],
+        #|        pos: 0,
+        #|    )
+        #|    let items = collect_interesting(mut tape)
+        #|    let mut sum = list.len(items) * 100
+        #|    for item in items {
+        #|        sum += int.widen(item[0]) + int.widen(item[3])
+        #|    }
+        #|    sum
+        #|}
+        #|
+    let (m, c, raw, compiled) = verify_full_native_selection(source)
+    let idx = wf_fn_index(m, "collect_interesting")
+    // Non-tautology: sparse equality chain inside the owning-move/borrow loop actually triggered.
+    assert(
+        mds_count_binop(compiled[idx], ir.Shr)
+            >= 1, "collect_interesting must trigger sparse-equality reuse\n\(graph.print(compiled[idx]))",
+    )
+    let want = rn_start(c, raw)
+    let got = rn_start(c, compiled)
+    assert(want.leaked == 0 && got.leaked == 0 && got.result == want.result)
+}
+
+// -----------------------------------------------------------------------------
+// 6. Facts / arithmetic / division / shifts (`lower_facts`, `lower_divide`)
+// -----------------------------------------------------------------------------
+@test
+fn midend_direct_select_facts_division_and_shifts() {
+    let source =
+        #|fn div_rem_pair(x: u64, d: u64) -> u64 noalloc {
+        #|    if d == 0 { return 0 }
+        #|    let q = x / d
+        #|    let r = x % d
+        #|    q * 31 + r
+        #|}
+        #|fn radix10_digits(n0: u64) -> u64 noalloc {
+        #|    let mut n = n0
+        #|    let mut sum = 0u64
+        #|    while n > 0 {
+        #|        let d = n % 10
+        #|        n = n / 10
+        #|        sum = sum * 17 + d
+        #|    }
+        #|    sum
+        #|}
+        #|fn const_div_mix(x: u64) -> u64 noalloc {
+        #|    (x / 7) ^ (x % 7) ^ (x / 3) ^ (x / 10)
+        #|}
+        #|fn shared_shifts(x: u64, y: u32, s: u64, t: u32) -> u64 noalloc {
+        #|    let a = x >> s
+        #|    let b = if x > 10 { (x + 17) >> s } else { a }
+        #|    let c: u64 = int.widen(y >> (t & 31))
+        #|    let d = x << (s & 63)
+        #|    b ^ c ^ d
+        #|}
+        #|fn main() -> u64 {
+        #|    div_rem_pair(987654321, 13)
+        #|        ^ radix10_digits(123456789)
+        #|        ^ const_div_mix(9999991)
+        #|        ^ shared_shifts(0x123456789abcdef, 0x87654321, 5, 11)
+        #|}
+        #|
+    let (m, c, raw, compiled) = verify_full_native_selection(source)
+    let radix = wf_fn_index(m, "radix10_digits")
+    let raw_divs = mds_count_binop(raw[radix], ir.Div) + mds_count_binop(raw[radix], ir.Rem)
+    let opt_divs = mds_count_binop(compiled[radix], ir.Div)
+        + mds_count_binop(compiled[radix], ir.Rem)
+    assert(
+        opt_divs
+            < raw_divs, "radix10_digits must expand constant div/rem (raw=\(raw_divs), compiled=\(opt_divs))",
+    )
+    let shifts = wf_fn_index(m, "shared_shifts")
+    assert(
+        mds_count_checked_shifts(compiled[shifts])
+            < mds_count_checked_shifts(
+                raw[shifts],
+            ), "shared_shifts must eliminate redundant shift checks (raw=\(mds_count_checked_shifts(raw[shifts])), compiled=\(mds_count_checked_shifts(compiled[shifts])))",
+    )
+    let want = rn_start(c, raw)
+    let got = rn_start(c, compiled)
+    assert(want.leaked == 0 && got.leaked == 0 && got.result == want.result)
+}
+
+// -----------------------------------------------------------------------------
+// 7. Scoped-record & slice-view inlining (`check_inline` / `lower_inline`)
+// -----------------------------------------------------------------------------
+@test
+fn midend_direct_select_scoped_record_inlining() {
+    let source =
+        #|scoped type Cur {
+        #|    input: View[Bytes],
+        #|    pos: u64,
+        #|}
+        #|fn left(c: Cur) -> u64 noalloc {
+        #|    list.len(c.input) - c.pos
+        #|}
+        #|fn peek(c: Cur) -> u64 noalloc {
+        #|    int.widen(c.input[c.pos])
+        #|}
+        #|fn step(mut c: Cur) -> u64 noalloc {
+        #|    c.pos += 1
+        #|    c.pos
+        #|}
+        #|fn hash16(rows: Bytes, row: u64) -> u64 noalloc {
+        #|    let part = list.slice(rows, row, row + 16)
+        #|    let a: u64 = list.word_le(part, 0)
+        #|    let b: u64 = list.word_le(part, 8)
+        #|    let (hi, lo) = int.mul_wide(a ^ 17, b ^ 23)
+        #|    hi ^ lo
+        #|}
+        #|fn walk(xs: Bytes) -> u64 noalloc {
+        #|    let mut out = 0u64
+        #|    let mut c = Cur(input: view xs, pos: 0)
+        #|    while left(c) >= 16 {
+        #|        let p = peek(c)
+        #|        out = int.wrapping_add(out ^ p, hash16(xs, c.pos))
+        #|        let _ = step(mut c)
+        #|    }
+        #|    out
+        #|}
+        #|fn main() -> u64 {
+        #|    let mut xs: Bytes = []
+        #|    for i in 0u64 .. 32u64 {
+        #|        list.push(mut xs, int.narrow((i * 13 + 5) & 0xff))
+        #|    }
+        #|    walk(xs)
+        #|}
+        #|
+    let (m, c, raw, compiled) = verify_full_native_selection(source)
+    let walk = wf_fn_index(m, "walk")
+    for helper in ["left", "peek", "hash16"] {
+        let hidx = wf_fn_index(m, helper)
+        assert(check.inlined(m, c, hidx) == Some(true), "\(helper) must be marked inline")
+        assert(
+            list
+                .is_empty(calls_of(
+                compiled[walk],
+                hidx,
+            )), "\(helper) must be inlined into walk\n\(graph.print(compiled[walk]))",
+        )
+    }
+    let want = rn_start(c, raw)
+    let got = rn_start(c, compiled)
+    assert(want.leaked == 0 && got.leaked == 0 && got.result == want.result)
+}
+
+// -----------------------------------------------------------------------------
+// 8. SIMD widening, AVX2 f64/f32 FMA loops, byte scans & masked min/max selects (`lower_simd`)
+// -----------------------------------------------------------------------------
+@test
+fn midend_direct_select_simd_widening_fma_and_selects() {
+    let source =
+        #|fn fma_f64(mut x: List[f64], n: u64) -> u64 noalloc {
+        #|    let minus: Simd[f64, 4] = simd.splat(-1.0)
+        #|    for k in 0u64 .. n {
+        #|        let j = (k & 31) * 4
+        #|        let a: Simd[f64, 4] = list.lanes(x, j)
+        #|        let b: Simd[f64, 4] = list.lanes(x, j + 128)
+        #|        list.set_lanes(mut x, j, simd.mul_add(a, minus, b))
+        #|    }
+        #|    float.to_bits64(x[0])
+        #|}
+        #|fn fma_f32(mut x: List[f32], n: u64) -> u64 noalloc {
+        #|    let scale: Simd[f32, 8] = simd.splat(1.25f32)
+        #|    for k in 0u64 .. n {
+        #|        let j = (k & 15) * 8
+        #|        let a: Simd[f32, 8] = list.lanes(x, j)
+        #|        let b: Simd[f32, 8] = list.lanes(x, j + 128)
+        #|        list.set_lanes(mut x, j, simd.mul_add(a, scale, b))
+        #|    }
+        #|    int.widen(float.to_bits32(x[0]))
+        #|}
+        #|fn auto_byte_scan(xs: Bytes, start: u64, stop: u64, a: u8, b: u8, c: u8) -> u64 noalloc {
+        #|    let mut i = start
+        #|    while i < list.len(xs) {
+        #|        let x = xs[i]
+        #|        if i == stop { break }
+        #|        if x == a || x == b || x == c { break }
+        #|        i += 1
+        #|    }
+        #|    i
+        #|}
+        #|fn explicit_byte_scan(raw: Bytes, at0: u64) -> u64 noalloc {
+        #|    let n = list.len(raw)
+        #|    let mut at = at0
+        #|    while n - at >= 32 {
+        #|        let r: Simd[u8, 32] = list.lanes(raw, at)
+        #|        let s = simd.eq(r, simd.splat(b'\n')) | simd.eq(r, simd.splat(b':'))
+        #|        let m = simd.bitmask(s)
+        #|        if m != 0 { return at + int.widen(int.trailing_zeros(m)) }
+        #|        at += 32
+        #|    }
+        #|    at
+        #|}
+        #|fn masked_minmax(xs: List[f32], ys: List[f64], n: u64) -> u64 noalloc {
+        #|    let bound32: Simd[f32, 4] = list.lanes(xs, 0)
+        #|    let bound64: Simd[f64, 2] = list.lanes(ys, 0)
+        #|    let mut acc32: Simd[u32, 4] = simd.splat(0u32)
+        #|    let mut acc64: Simd[u64, 2] = simd.splat(0u64)
+        #|    for i in 0u64 .. n {
+        #|        let v32: Simd[f32, 4] = list.lanes(xs, (i & 7) * 4)
+        #|        let lo32 = simd.select(simd.lt(v32, bound32), v32, bound32)
+        #|        let hi32 = simd.select(simd.lt(bound32, v32), v32, bound32)
+        #|        acc32 = simd.wrapping_add(acc32, simd.to_bits(lo32) ^ simd.to_bits(hi32))
+        #|        let v64: Simd[f64, 2] = list.lanes(ys, (i & 7) * 2)
+        #|        let lo64 = simd.select(simd.lt(v64, bound64), v64, bound64)
+        #|        let hi64 = simd.select(simd.lt(bound64, v64), v64, bound64)
+        #|        acc64 = simd.wrapping_add(acc64, simd.to_bits(lo64) ^ simd.to_bits(hi64))
+        #|    }
+        #|    let mut out32: Inline[u32, 4] = [0; 4]
+        #|    let mut out64: Inline[u64, 2] = [0; 2]
+        #|    inline.set_lanes(mut out32, 0, acc32)
+        #|    inline.set_lanes(mut out64, 0, acc64)
+        #|    int.widen(out32[0]) ^ out64[0]
+        #|}
+        #|
+    let (m, _, _, compiled) = verify_full_native_selection(source)
+    // Non-tautology: SIMD widening & vectorization MUST have emitted packed operations on every
+    // kernel, including auto-vectorized PackMaskI8 on `auto_byte_scan`.
+    for name in ["fma_f64", "fma_f32", "explicit_byte_scan", "masked_minmax"] {
+        let idx = wf_fn_index(m, name)
+        assert(
+            mds_count_pack_calls(compiled[idx])
+                > 0, "\(name) must keep packed SIMD ops\n\(graph.print(compiled[idx]))",
+        )
+    }
+    let scan = wf_fn_index(m, "auto_byte_scan")
+    assert(
+        packs(compiled[scan], machine.PackMaskI8)
+            > 0, "auto_byte_scan must auto-vectorize to PackMaskI8\n\(graph.print(compiled[scan]))",
+    )
+}
