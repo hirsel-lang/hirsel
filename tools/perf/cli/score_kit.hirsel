@@ -1,0 +1,960 @@
+// `hirsel-perf score-kit`: pure-Hirsel 5-suite, 3-arm interleaved compiler-kit scorer.
+//
+// Scores every promoted compiler-kit across AWFY, LangArena, JSON, HTTP, and Store
+// comparing `prev` (previous promoted kit), `curr` (current promoted kit), and `peer`
+// (Rust / serde_json / Tokio+Axum / redb) on one quiet unreserved box using strictly
+// affinity-mask-derived physical P-cores.
+
+type HostProbe {
+    host: String,
+    load_milli: u64,
+    allowed_cpus: String,
+    cpu_core_cpus: Option[String],
+    siblings_text: String,
+    staged_count: u64,
+    curr_kit_path: String,
+    curr_kit_sha: String,
+    curr_kit_label: String,
+    driver_digest: String,
+    prev_kit_path: String,
+    prev_kit_sha: String,
+    prev_kit_label: String,
+}
+
+fn split_dir_and_file(path: String) -> (String, String) {
+    let mut last_slash: Option[u64] = None
+    let bs = string.as_bytes(path)
+    for i in 0u64 .. list.len(bs) {
+        if bs[i] == b'/' {
+            last_slash = Some(i)
+        }
+    }
+    match last_slash {
+        None => (string.from("."), clone(path)),
+        Some(idx) => {
+            let dir = if idx == 0u64 {
+                string.from(".")
+            } else {
+                clone(string.slice(path, 0u64, idx))
+            }
+            let file = clone(string.slice(path, idx + 1u64, string.byte_len(path)))
+            (dir, file)
+        },
+    }
+}
+
+fn score_probe_script(curr_arg: Option[String], prev_arg: Option[String]) -> String {
+    let curr_q = match curr_arg {
+        Some(v) => shell_quote(remote_home_path(v)),
+        None => string.from("''"),
+    }
+    let prev_q = match prev_arg {
+        Some(v) => shell_quote(remote_home_path(v)),
+        None => string.from("''"),
+    }
+    let mut s = string.new()
+    string.push(mut s, "set -u\n")
+    string.push(mut s, "CURR_ARG=\(curr_q)\n")
+    string.push(mut s, "PREV_ARG=\(prev_q)\n")
+    // 1. Load per CPU in thousandths
+    string.push(
+        mut s,
+        "NCPU=$(nproc 2>/dev/null || echo 1)\nLOAD1=$(awk '{print $1}' /proc/loadavg 2>/dev/null || echo 0)\nLOAD_MILLI=$(awk -v l=\"$LOAD1\" -v n=\"$NCPU\" 'BEGIN{printf \"%d\", (l * 1000.0) / (n > 0 ? n : 1)}')\necho \"LOAD_MILLI=$LOAD_MILLI\"\n",
+    )
+    // 2. Affinity mask strictly from /proc/self/status
+    string.push(
+        mut s,
+        "ALLOWED=$(awk -F':\\t*' '/^Cpus_allowed_list:/{print $2; exit}' /proc/self/status)\necho \"ALLOWED=$ALLOWED\"\n",
+    )
+    // 3. Hybrid PMU cpu_core/cpus if present
+    string.push(
+        mut s,
+        "if [ -r /sys/devices/cpu_core/cpus ]; then echo \"CPU_CORE=$(cat /sys/devices/cpu_core/cpus)\"; else echo \"CPU_CORE=\"; fi\n",
+    )
+    // 4. Thread siblings list for online CPUs
+    string.push(
+        mut s,
+        "for f in /sys/devices/system/cpu/cpu[0-9]*/topology/thread_siblings_list; do [ -r \"$f\" ] || continue; id=${f#/sys/devices/system/cpu/cpu}; id=${id%%/topology/*}; echo \"SIB=$id:$(cat \"$f\")\"; done\n",
+    )
+    // 5. Count staged suites under $HOME/.cache/hirsel-bench-peers
+    string.push(
+        mut s,
+        "P=\"$HOME/.cache/hirsel-bench-peers\"\nSTAGED=0\n",
+    )
+    string.push(
+        mut s,
+        "[ -d \"$P/sources/awfy/hirsel\" ] && [ -x \"$P/awfy-rust/awfy-rust-harness\" ] && STAGED=$((STAGED+1))\n",
+    )
+    string.push(
+        mut s,
+        "[ -d \"$P/langarena/repo\" ] && [ -x \"$P/langarena-rust/target/release/benchmarks\" ] && STAGED=$((STAGED+1))\n",
+    )
+    string.push(
+        mut s,
+        "[ -d \"$P/sources/json/typed\" ] && [ -x \"$P/json-serde/json-serde-peer\" ] && STAGED=$((STAGED+1))\n",
+    )
+    string.push(
+        mut s,
+        "[ -d \"$P/http-src/server\" ] && [ -x \"$P/http-axum/axum-peer\" ] && STAGED=$((STAGED+1))\n",
+    )
+    string.push(
+        mut s,
+        "STORE_SRC=$(ls -td \"$P\"/sources/store-* 2>/dev/null | head -1)\n[ -n \"$STORE_SRC\" ] && [ -x \"$P/store-redb/store-redb-peer\" ] && STAGED=$((STAGED+1))\n",
+    )
+    string.push(mut s, "echo \"STAGED=$STAGED\"\n")
+    // 6. Resolve curr and prev compiler kits
+    string.push(mut s, "resolve_kit() {\n")
+    string.push(mut s, "  local arg=\"$1\"\n")
+    string.push(mut s, "  arg=\"${arg/\\$HOME/$HOME}\"\n")
+    string.push(mut s, "  if [ -x \"$arg\" ] && [ ! -d \"$arg\" ]; then echo \"$(readlink -f \"$arg\")\"; return; fi\n")
+    string.push(mut s, "  if [ -x \"$arg/hirsel\" ]; then echo \"$(readlink -f \"$arg/hirsel\")\"; return; fi\n")
+    string.push(mut s, "  if [ -x \"$HOME/.cache/hirsel/compiler-kits/$arg/hirsel\" ]; then echo \"$(readlink -f \"$HOME/.cache/hirsel/compiler-kits/$arg/hirsel\")\"; return; fi\n")
+    string.push(mut s, "  local hit=$(ls -1dt \"$HOME/.cache/hirsel/compiler-kits/$arg\"* 2>/dev/null | head -1)\n")
+    string.push(mut s, "  if [ -n \"$hit\" ] && [ -x \"$hit/hirsel\" ]; then echo \"$(readlink -f \"$hit/hirsel\")\"; return; fi\n")
+    string.push(mut s, "  echo \"\"\n")
+    string.push(mut s, "}\n")
+    string.push(mut s, "kit_sha() {\n")
+    string.push(mut s, "  local dir=\"$(dirname \"$1\")\"\n")
+    string.push(mut s, "  if [ -r \"$dir/revision\" ]; then tr -d ' \\t\\r\\n' < \"$dir/revision\"; return; fi\n")
+    string.push(mut s, "  basename \"$dir\" | cut -d- -f1\n")
+    string.push(mut s, "}\n")
+    string.push(mut s, "if [ -n \"$CURR_ARG\" ]; then CURR_BIN=$(resolve_kit \"$CURR_ARG\"); else CURR_BIN=$(readlink -f \"$HOME/.cache/hirsel/compiler-kit/hirsel\" 2>/dev/null || echo \"\"); fi\n")
+    string.push(mut s, "CURR_DIR=$(dirname \"$CURR_BIN\" 2>/dev/null || echo \"\")\n")
+    string.push(mut s, "CURR_SHA=$(kit_sha \"$CURR_BIN\" 2>/dev/null || echo \"\")\n")
+    string.push(mut s, "CURR_LABEL=$(basename \"$CURR_DIR\" 2>/dev/null || echo \"\")\n")
+    string.push(mut s, "DRIVER_DIGEST=$(sha256sum \"$CURR_BIN\" 2>/dev/null | awk '{print $1}')\n")
+    string.push(mut s, "if [ -n \"$PREV_ARG\" ]; then\n  PREV_BIN=$(resolve_kit \"$PREV_ARG\")\nelse\n  PREV_BIN=\"\"\n  for d in $(ls -1dt \"$HOME/.cache/hirsel/compiler-kits\"/* 2>/dev/null); do\n    [ -x \"$d/hirsel\" ] || continue\n    cand_bin=$(readlink -f \"$d/hirsel\")\n    cand_sha=$(kit_sha \"$cand_bin\")\n    if [ \"$cand_bin\" != \"$CURR_BIN\" ] && [ \"$cand_sha\" != \"$CURR_SHA\" ]; then\n      PREV_BIN=\"$cand_bin\"\n      break\n    fi\n  done\n  if [ -z \"$PREV_BIN\" ]; then\n    for d in $(ls -1dt \"$HOME/.cache/hirsel/compiler-kits\"/* 2>/dev/null); do\n      [ -x \"$d/hirsel\" ] || continue\n      cand_bin=$(readlink -f \"$d/hirsel\")\n      if [ \"$cand_bin\" != \"$CURR_BIN\" ]; then PREV_BIN=\"$cand_bin\"; break; fi\n    done\n  fi\nfi\n")
+    string.push(mut s, "PREV_DIR=$(dirname \"$PREV_BIN\" 2>/dev/null || echo \"\")\n")
+    string.push(mut s, "PREV_SHA=$(kit_sha \"$PREV_BIN\" 2>/dev/null || echo \"\")\n")
+    string.push(mut s, "PREV_LABEL=$(basename \"$PREV_DIR\" 2>/dev/null || echo \"\")\n")
+    string.push(mut s, "echo \"CURR_BIN=$CURR_BIN\"\n")
+    string.push(mut s, "echo \"CURR_SHA=$CURR_SHA\"\n")
+    string.push(mut s, "echo \"CURR_LABEL=$CURR_LABEL\"\n")
+    string.push(mut s, "echo \"DRIVER_DIGEST=$DRIVER_DIGEST\"\n")
+    string.push(mut s, "echo \"PREV_BIN=$PREV_BIN\"\n")
+    string.push(mut s, "echo \"PREV_SHA=$PREV_SHA\"\n")
+    string.push(mut s, "echo \"PREV_LABEL=$PREV_LABEL\"\n")
+    s
+}
+
+fn parse_host_probe(host: String, text: String) -> Result[HostProbe, String] {
+    let mut load_milli = 0u64
+    let mut allowed = string.new()
+    let mut cpu_core: Option[String] = None
+    let mut sibs = string.new()
+    let mut staged = 0u64
+    let mut curr_bin = string.new()
+    let mut curr_sha = string.new()
+    let mut curr_label = string.new()
+    let mut driver = string.new()
+    let mut prev_bin = string.new()
+    let mut prev_sha = string.new()
+    let mut prev_label = string.new()
+
+    let mut at = 0u64
+    while let Some((raw, next)) = string.next_line(text, at) {
+        at = next
+        let line = string.from(string.trim(raw))
+        if let Some(v) = string.strip_prefix(line, "LOAD_MILLI=") {
+            load_milli = result.unwrap_or(int.parse_uint(string.from(v), 10u32), 0u64)
+        } else if let Some(v) = string.strip_prefix(line, "ALLOWED=") {
+            allowed = string.from(string.trim(v))
+        } else if let Some(v) = string.strip_prefix(line, "CPU_CORE=") {
+            let t = string.from(string.trim(v))
+            if string.byte_len(t) > 0u64 {
+                cpu_core = Some(t)
+            }
+        } else if let Some(v) = string.strip_prefix(line, "SIB=") {
+            string.push(mut sibs, v)
+            string.push(mut sibs, "\n")
+        } else if let Some(v) = string.strip_prefix(line, "STAGED=") {
+            staged = result.unwrap_or(int.parse_uint(string.from(v), 10u32), 0u64)
+        } else if let Some(v) = string.strip_prefix(line, "CURR_BIN=") {
+            curr_bin = string.from(string.trim(v))
+        } else if let Some(v) = string.strip_prefix(line, "CURR_SHA=") {
+            curr_sha = string.from(string.trim(v))
+        } else if let Some(v) = string.strip_prefix(line, "CURR_LABEL=") {
+            curr_label = string.from(string.trim(v))
+        } else if let Some(v) = string.strip_prefix(line, "DRIVER_DIGEST=") {
+            driver = string.from(string.trim(v))
+        } else if let Some(v) = string.strip_prefix(line, "PREV_BIN=") {
+            prev_bin = string.from(string.trim(v))
+        } else if let Some(v) = string.strip_prefix(line, "PREV_SHA=") {
+            prev_sha = string.from(string.trim(v))
+        } else if let Some(v) = string.strip_prefix(line, "PREV_LABEL=") {
+            prev_label = string.from(string.trim(v))
+        }
+    }
+    if string.byte_len(allowed) == 0u64 {
+        return Error("host \(host): missing Cpus_allowed_list from /proc/self/status")
+    }
+    if string.byte_len(curr_bin) == 0u64 {
+        return Error("host \(host): could not resolve current compiler-kit binary")
+    }
+    if string.byte_len(prev_bin) == 0u64 {
+        return Error("host \(host): could not resolve previous compiler-kit binary")
+    }
+    Ok(HostProbe(
+        host: clone(host),
+        load_milli: load_milli,
+        allowed_cpus: allowed,
+        cpu_core_cpus: cpu_core,
+        siblings_text: sibs,
+        staged_count: staged,
+        curr_kit_path: curr_bin,
+        curr_kit_sha: curr_sha,
+        curr_kit_label: curr_label,
+        driver_digest: driver,
+        prev_kit_path: prev_bin,
+        prev_kit_sha: prev_sha,
+        prev_kit_label: prev_label,
+    ))
+}
+
+fn arm_token(arm: mine.kit_score.ScoreArm) -> String {
+    match arm {
+        Prev => string.from("prev"),
+        Curr => string.from("curr"),
+        Peer => string.from("peer"),
+    }
+}
+
+fn schedule_words(reps: u64) -> String {
+    let plan = mine.kit_score.interleaved_schedule(reps)
+    let mut out = string.new()
+    for i in 0u64 .. list.len(plan) {
+        let (rep, arm) = plan[i]
+        if i > 0u64 {
+            string.push(mut out, " ")
+        }
+        string.push(mut out, "\(rep):\(arm_token(arm))")
+    }
+    out
+}
+
+/// Shared remote shell helper preamble: runs a command pinned to `$CORE` under `perf stat -x ';'`
+/// and prints `SAMPLE\t<workload>\t<arm>\t<rep>\t<cycles>\t<instructions>` or
+/// `FAIL\t<workload>\t<arm>\t<exit_code>\t<detail>`.
+fn remote_suite_preamble(
+    prev_bin: String,
+    curr_bin: String,
+    core0: u64,
+    core1: u64,
+    pmu: String,
+    reps: u64,
+) -> String {
+    let mut s = string.new()
+    string.push(mut s, "set -u\n")
+    string.push(mut s, "PREV_KIT=\(shell_quote(prev_bin))\n")
+    string.push(mut s, "CURR_KIT=\(shell_quote(curr_bin))\n")
+    string.push(mut s, "CORE0=\(core0)\n")
+    string.push(mut s, "CORE1=\(core1)\n")
+    string.push(mut s, "PMU=\(shell_quote(pmu))\n")
+    string.push(mut s, "SCHEDULE=\(shell_quote(schedule_words(reps)))\n")
+    string.push(mut s, "P=\"$HOME/.cache/hirsel-bench-peers\"\n")
+    string.push(mut s, "WORK=$(mktemp -d /tmp/hirsel-score-kit.XXXXXX)\n")
+    string.push(mut s, "trap 'rm -rf \"$WORK\"' EXIT\n")
+    string.push(mut s, "parse_perf_pair() {\n")
+    string.push(mut s, "  awk -F';' '\n")
+    string.push(mut s, "    $1 ~ /^[0-9]+$/ && $3 ~ /instructions/ && insn == \"\" { insn = $1 }\n")
+    string.push(mut s, "    $1 ~ /^[0-9]+$/ && $3 ~ /cycles/ && cyc == \"\" { cyc = $1 }\n")
+    string.push(mut s, "    END { if (cyc != \"\" && insn != \"\") printf \"%s\\t%s\", cyc, insn }\n")
+    string.push(mut s, "  ' \"$1\"\n")
+    string.push(mut s, "}\n")
+    string.push(mut s, "measure_cmd() {\n")
+    string.push(mut s, "  local wl=\"$1\" arm=\"$2\" rep=\"$3\" oracle=\"$4\"; shift 4\n")
+    string.push(mut s, "  local pf=\"$WORK/perf.csv\" outf=\"$WORK/out.txt\" errf=\"$WORK/err.txt\"\n")
+    string.push(mut s, "  : > \"$pf\"; : > \"$outf\"; : > \"$errf\"\n")
+    string.push(mut s, "  perf stat -x ';' -e \"$PMU\" -o \"$pf\" -- taskset -c \"$CORE0\" \"$@\" >\"$outf\" 2>\"$errf\"\n")
+    string.push(mut s, "  local rc=$?\n")
+    string.push(mut s, "  if [ \"$rc\" -ne 0 ]; then\n")
+    string.push(mut s, "    local detail=$(tr '\\r\\n\\t' '   ' < \"$errf\" | head -c 240)\n")
+    string.push(mut s, "    [ -z \"$detail\" ] && detail=$(tr '\\r\\n\\t' '   ' < \"$outf\" | head -c 240)\n")
+    string.push(mut s, "    [ -z \"$detail\" ] && detail=\"(empty stderr/stdout)\"\n")
+    string.push(mut s, "    printf 'FAIL\\t%s\\t%s\\t%d\\t%s\\n' \"$wl\" \"$arm\" \"$rc\" \"$detail\"\n")
+    string.push(mut s, "    return 1\n")
+    string.push(mut s, "  fi\n")
+    string.push(mut s, "  if [ -n \"$oracle\" ] && ! grep -qE \"$oracle\" \"$outf\"; then\n")
+    string.push(mut s, "    local got=$(tr '\\r\\n\\t' '   ' < \"$outf\" | head -c 200)\n")
+    string.push(mut s, "    printf 'FAIL\\t%s\\t%s\\t255\\toracle mismatch (expected /%s/, got: %s)\\n' \"$wl\" \"$arm\" \"$oracle\" \"$got\"\n")
+    string.push(mut s, "    return 1\n")
+    string.push(mut s, "  fi\n")
+    string.push(mut s, "  local pair=$(parse_perf_pair \"$pf\")\n")
+    string.push(mut s, "  if [ -z \"$pair\" ]; then\n")
+    string.push(mut s, "    local pmsg=$(tr '\\r\\n\\t' '   ' < \"$pf\" | head -c 200)\n")
+    string.push(mut s, "    printf 'FAIL\\t%s\\t%s\\t254\\tmissing perf counters (%s)\\n' \"$wl\" \"$arm\" \"$pmsg\"\n")
+    string.push(mut s, "    return 1\n")
+    string.push(mut s, "  fi\n")
+    string.push(mut s, "  printf 'SAMPLE\\t%s\\t%s\\t%s\\t%s\\n' \"$wl\" \"$arm\" \"$rep\" \"$pair\"\n")
+    string.push(mut s, "}\n")
+    s
+}
+
+fn awfy_script(
+    prev_bin: String,
+    curr_bin: String,
+    core0: u64,
+    core1: u64,
+    pmu: String,
+    reps: u64,
+) -> String {
+    let mut s = remote_suite_preamble(prev_bin, curr_bin, core0, core1, pmu, reps)
+    string.push(mut s, "if [ ! -d \"$P/sources/awfy/hirsel\" ] || [ ! -x \"$P/awfy-rust/awfy-rust-harness\" ]; then\n")
+    string.push(mut s, "  printf 'NOT_MEASURED\\tAWFY sources or Rust peer binary missing under ~/.cache/hirsel-bench-peers\\n'; exit 0\nfi\n")
+    string.push(mut s, "cp -a \"$P/sources/awfy\" \"$WORK/awfy-prev\"\n")
+    string.push(mut s, "cp -a \"$P/sources/awfy\" \"$WORK/awfy-curr\"\n")
+    string.push(mut s, "(cd \"$WORK/awfy-prev\" && HIRSEL_CACHE_DIR=\"$HOME/.cache/hirsel\" \"$PREV_KIT\" build hirsel --release --set build.root_limit=67108864 -o \"$WORK/awfy-prev-bin\") >\"$WORK/bprev.log\" 2>&1 || { printf 'NOT_MEASURED\\tprev kit failed to build AWFY: %s\\n' \"$(tail -n 3 \"$WORK/bprev.log\" | tr '\\n\\t' '  ')\"; exit 0; }\n")
+    string.push(mut s, "(cd \"$WORK/awfy-curr\" && HIRSEL_CACHE_DIR=\"$HOME/.cache/hirsel\" \"$CURR_KIT\" build hirsel --release --set build.root_limit=67108864 -o \"$WORK/awfy-curr-bin\") >\"$WORK/bcurr.log\" 2>&1 || { printf 'NOT_MEASURED\\tcurr kit failed to build AWFY: %s\\n' \"$(tail -n 3 \"$WORK/bcurr.log\" | tr '\\n\\t' '  ')\"; exit 0; }\n")
+    string.push(mut s, "RAP_JSON=$(cat \"$P/awfy-rust/rap.json\")\n")
+    string.push(mut s, "run_awfy_one() {\n")
+    string.push(mut s, "  local name=\"$1\" inner=\"$2\" extra=\"$3\"\n")
+    string.push(mut s, "  for step in $SCHEDULE; do\n")
+    string.push(mut s, "    local rep=\"${step%%:*}\" arm=\"${step#*:}\"\n")
+    string.push(mut s, "    if [ \"$arm\" = \"peer\" ]; then\n")
+    string.push(mut s, "      measure_cmd \"$name\" peer \"$rep\" 'Total Runtime:' \"$P/awfy-rust/awfy-rust-harness\" \"$name\" 1 \"$inner\" || true\n")
+    string.push(mut s, "    else\n")
+    string.push(mut s, "      local bin=\"$WORK/awfy-$arm-bin\"\n")
+    string.push(mut s, "      if [ \"$name\" = \"Json\" ]; then\n")
+    string.push(mut s, "        measure_cmd \"$name\" \"$arm\" \"$rep\" 'verified' \"$bin\" \"$name\" 1 \"$inner\" \"$RAP_JSON\" || true\n")
+    string.push(mut s, "      elif [ -n \"$extra\" ]; then\n")
+    string.push(mut s, "        measure_cmd \"$name\" \"$arm\" \"$rep\" 'verified' \"$bin\" \"$name\" 1 \"$inner\" \"$extra\" || true\n")
+    string.push(mut s, "      else\n")
+    string.push(mut s, "        measure_cmd \"$name\" \"$arm\" \"$rep\" 'verified' \"$bin\" \"$name\" 1 \"$inner\" || true\n")
+    string.push(mut s, "      fi\n")
+    string.push(mut s, "    fi\n")
+    string.push(mut s, "  done\n")
+    string.push(mut s, "}\n")
+    string.push(mut s, "run_awfy_one DeltaBlue 12000 ''\n")
+    string.push(mut s, "run_awfy_one Richards 100 10000\n")
+    string.push(mut s, "run_awfy_one Json 100 ''\n")
+    string.push(mut s, "run_awfy_one CD 250 ''\n")
+    string.push(mut s, "run_awfy_one Havlak 1500 ''\n")
+    string.push(mut s, "run_awfy_one Bounce 1500 50\n")
+    string.push(mut s, "run_awfy_one List 1500 15\n")
+    string.push(mut s, "run_awfy_one Mandelbrot 500 ''\n")
+    string.push(mut s, "run_awfy_one NBody 250000 ''\n")
+    string.push(mut s, "run_awfy_one Permute 1000 6\n")
+    string.push(mut s, "run_awfy_one Queens 1000 88888888\n")
+    string.push(mut s, "run_awfy_one Sieve 3000 5000\n")
+    string.push(mut s, "run_awfy_one Storage 1000 7\n")
+    string.push(mut s, "run_awfy_one Towers 600 13\n")
+    s
+}
+
+fn langarena_script(
+    prev_bin: String,
+    curr_bin: String,
+    core0: u64,
+    core1: u64,
+    pmu: String,
+    reps: u64,
+) -> String {
+    let mut s = remote_suite_preamble(prev_bin, curr_bin, core0, core1, pmu, reps)
+    string.push(mut s, "REPO=\"$P/langarena/repo\"\n")
+    string.push(mut s, "RUST_BIN=\"$P/langarena-rust/target/release/benchmarks\"\n")
+    string.push(mut s, "if [ ! -d \"$REPO\" ] || [ ! -x \"$RUST_BIN\" ] || [ ! -r \"$REPO/rust/run.js\" ]; then\n")
+    string.push(mut s, "  printf 'NOT_MEASURED\\tLangArena repo or Rust peer binary missing under ~/.cache/hirsel-bench-peers\\n'; exit 0\nfi\n")
+    string.push(mut s, "build_langarena_arm() {\n")
+    string.push(mut s, "  local arm=\"$1\" kit=\"$2\"\n")
+    string.push(mut s, "  local src=\"$WORK/la-$arm-src\" out=\"$WORK/la-$arm-bin\"\n")
+    string.push(mut s, "  mkdir -p \"$src\" \"$out\"\n")
+    string.push(mut s, "  cp -a \"$REPO\"/*.hirsel \"$REPO/hirsel.hdata\" \"$REPO/hirsel.lock\" \"$src/\"\n")
+    string.push(mut s, "  [ -d \"$REPO/tests\" ] && cp -a \"$REPO/tests\" \"$src/\"\n")
+    string.push(mut s, "  (cd \"$src\" && HIRSEL_CACHE_DIR=\"$HOME/.cache/hirsel\" \"$kit\" build . --release --frozen --offline --entry local/langarena@1/matmul/main --grant Stdout --grant Args --grant Tasks --grant Cores=16 --dir \"$REPO/rust\" -o \"$out/matmul\") >\"$WORK/la-$arm-matmul.log\" 2>&1 || return 1\n")
+    string.push(mut s, "  grep -vE '\"(matmul|waiting)\"' \"$src/hirsel.hdata\" > \"$src/hirsel.hdata.new\" && mv \"$src/hirsel.hdata.new\" \"$src/hirsel.hdata\"\n")
+    string.push(mut s, "  local mods=\"base64 binarytrees brainfuck calculator clbg compress distance graph hash json maze sort template sieve text_raytracer neural_net cache_simulation game_of_life words\"\n")
+    string.push(mut s, "  printf '%s\\n' $mods | xargs -P 8 -I{} sh -c 'cd \"$1\" && HIRSEL_CACHE_DIR=\"$HOME/.cache/hirsel\" \"$2\" build . --release --frozen --offline --entry \"local/langarena@1/$4/main\" --grant Stdout --grant Args --dir \"$3\" -o \"$5/$4\" >/dev/null 2>&1' _ \"$src\" \"$kit\" \"$REPO/rust\" {} \"$out\" || return 1\n")
+    string.push(mut s, "}\n")
+    string.push(mut s, "build_langarena_arm prev \"$PREV_KIT\" || { printf 'NOT_MEASURED\\tprev kit failed to build LangArena modules\\n'; exit 0; }\n")
+    string.push(mut s, "build_langarena_arm curr \"$CURR_KIT\" || { printf 'NOT_MEASURED\\tcurr kit failed to build LangArena modules\\n'; exit 0; }\n")
+    // Read moved() unported tasks from laws.hirsel (fallback to canonical 3)
+    string.push(mut s, "MOVED_LIST=\"\"\n")
+    string.push(mut s, "if [ -r \"$REPO/laws.hirsel\" ]; then\n")
+    string.push(mut s, "  MOVED_LIST=$(awk '/fn moved\\(\\)/{f=1;next} f && /\\]/{print; f=0} f{print}' \"$REPO/laws.hirsel\" | grep -oE '\"[A-Za-z0-9]+::[A-Za-z0-9_]+\"' | tr -d '\"')\n")
+    string.push(mut s, "fi\n")
+    string.push(mut s, "if [ -z \"$MOVED_LIST\" ]; then MOVED_LIST=$(printf 'CSV::Parse\\nEtc::LogParser\\nTemplate::Regex\\n'); fi\n")
+    string.push(mut s, "for u in $MOVED_LIST; do printf 'UNPORTED\\t%s\\n' \"$u\"; done\n")
+    string.push(mut s, "mod_for_task() {\n")
+    string.push(mut s, "  case \"$1\" in\n")
+    string.push(mut s, "    Etc::Sieve) echo sieve ;;\n")
+    string.push(mut s, "    Etc::TextRaytracer) echo text_raytracer ;;\n")
+    string.push(mut s, "    Etc::NeuralNet) echo neural_net ;;\n")
+    string.push(mut s, "    Etc::CacheSimulation) echo cache_simulation ;;\n")
+    string.push(mut s, "    Etc::GameOfLife) echo game_of_life ;;\n")
+    string.push(mut s, "    Etc::Words) echo words ;;\n")
+    string.push(mut s, "    *) printf '%s' \"${1%%::*}\" | tr '[:upper:]' '[:lower:]' ;;\n")
+    string.push(mut s, "  esac\n")
+    string.push(mut s, "}\n")
+    string.push(mut s, "TASKS=$(grep -oE '\"[A-Za-z0-9]+::[A-Za-z0-9_]+\"' \"$REPO/rust/run.js\" | tr -d '\"' | grep -vE '::T[0-9]+$' | awk '!seen[$0]++')\n")
+    string.push(mut s, "cd \"$REPO/rust\"\n")
+    string.push(mut s, "for task in $TASKS; do\n")
+    string.push(mut s, "  if printf '%s\\n' \"$MOVED_LIST\" | grep -Fxq \"$task\"; then continue; fi\n")
+    string.push(mut s, "  mod=$(mod_for_task \"$task\")\n")
+    string.push(mut s, "  if [ ! -x \"$WORK/la-curr-bin/$mod\" ]; then\n")
+    string.push(mut s, "    printf 'UNPORTED\\t%s\\n' \"$task\"\n")
+    string.push(mut s, "    continue\n")
+    string.push(mut s, "  fi\n")
+    string.push(mut s, "  for step in $SCHEDULE; do\n")
+    string.push(mut s, "    rep=\"${step%%:*}\" arm=\"${step#*:}\"\n")
+    string.push(mut s, "    if [ \"$arm\" = \"peer\" ]; then\n")
+    string.push(mut s, "      measure_cmd \"$task\" peer \"$rep\" ': OK in ' \"$RUST_BIN\" run.js \"$task\" || break\n")
+    string.push(mut s, "    else\n")
+    string.push(mut s, "      measure_cmd \"$task\" \"$arm\" \"$rep\" 'status=OK' \"$WORK/la-$arm-bin/$mod\" run.js \"$task\" || break\n")
+    string.push(mut s, "    fi\n")
+    string.push(mut s, "  done\n")
+    string.push(mut s, "done\n")
+    s
+}
+
+fn json_script(
+    prev_bin: String,
+    curr_bin: String,
+    core0: u64,
+    core1: u64,
+    pmu: String,
+    reps: u64,
+) -> String {
+    let mut s = remote_suite_preamble(prev_bin, curr_bin, core0, core1, pmu, reps)
+    string.push(mut s, "PEER=\"$P/json-serde/json-serde-peer\"\n")
+    string.push(mut s, "if [ ! -d \"$P/sources/json/typed\" ] || [ ! -x \"$PEER\" ]; then\n")
+    string.push(mut s, "  printf 'NOT_MEASURED\\tJSON sources or serde_json peer binary missing under ~/.cache/hirsel-bench-peers\\n'; exit 0\nfi\n")
+    string.push(mut s, "for arm in prev curr; do\n")
+    string.push(mut s, "  kit=\"$PREV_KIT\"; [ \"$arm\" = \"curr\" ] && kit=\"$CURR_KIT\"\n")
+    string.push(mut s, "  cp -a \"$P/sources/json\" \"$WORK/json-$arm\"\n")
+    string.push(mut s, "  for pkg in typed patch sums; do\n")
+    string.push(mut s, "    (cd \"$WORK/json-$arm\" && HIRSEL_CACHE_DIR=\"$HOME/.cache/hirsel\" \"$kit\" build \"$pkg\" --release --grant Stdout -o \"$WORK/json-$arm-$pkg\") >\"$WORK/j-$arm-$pkg.log\" 2>&1 || { printf 'NOT_MEASURED\\t%s kit failed to build json/%s: %s\\n' \"$arm\" \"$pkg\" \"$(tail -n 3 \"$WORK/j-$arm-$pkg.log\" | tr '\\n\\t' '  ')\"; exit 0; }\n")
+    string.push(mut s, "  done\n")
+    string.push(mut s, "done\n")
+    string.push(mut s, "run_json_one() {\n")
+    string.push(mut s, "  local wl=\"$1\" pkg=\"$2\" p_suite=\"$3\" op=\"$4\" sub=\"$5\"\n")
+    string.push(mut s, "  for step in $SCHEDULE; do\n")
+    string.push(mut s, "    local rep=\"${step%%:*}\" arm=\"${step#*:}\"\n")
+    string.push(mut s, "    if [ \"$arm\" = \"peer\" ]; then\n")
+    string.push(mut s, "      measure_cmd \"$wl\" peer \"$rep\" '\"rows\":' \"$PEER\" \"$p_suite\" \"$op\" 40 || true\n")
+    string.push(mut s, "    else\n")
+    string.push(mut s, "      if [ -n \"$sub\" ]; then\n")
+    string.push(mut s, "        measure_cmd \"$wl\" \"$arm\" \"$rep\" '\"rows\":' \"$WORK/json-$arm-$pkg\" \"$sub\" \"$op\" 40 || true\n")
+    string.push(mut s, "      else\n")
+    string.push(mut s, "        measure_cmd \"$wl\" \"$arm\" \"$rep\" '\"rows\":' \"$WORK/json-$arm-$pkg\" \"$op\" 40 || true\n")
+    string.push(mut s, "      fi\n")
+    string.push(mut s, "    fi\n")
+    string.push(mut s, "  done\n")
+    string.push(mut s, "}\n")
+    string.push(mut s, "run_json_one typed/decode typed typed decode ''\n")
+    string.push(mut s, "run_json_one typed/encode typed typed encode ''\n")
+    string.push(mut s, "run_json_one patch/decode patch patch decode ''\n")
+    string.push(mut s, "run_json_one patch/encode patch patch encode ''\n")
+    string.push(mut s, "run_json_one sums-plain/decode sums sums-plain decode plain\n")
+    string.push(mut s, "run_json_one sums-plain/encode sums sums-plain encode plain\n")
+    string.push(mut s, "run_json_one sums-named/decode sums sums-named decode named\n")
+    string.push(mut s, "run_json_one sums-named/encode sums sums-named encode named\n")
+    string.push(mut s, "run_json_one sums-moved/decode sums sums-moved decode moved\n")
+    s
+}
+
+fn http_script(
+    prev_bin: String,
+    curr_bin: String,
+    core0: u64,
+    core1: u64,
+    pmu: String,
+    reps: u64,
+) -> String {
+    let mut s = remote_suite_preamble(prev_bin, curr_bin, core0, core1, pmu, reps)
+    string.push(mut s, "PEER=\"$P/http-axum/axum-peer\"\n")
+    string.push(mut s, "if [ ! -d \"$P/http-src/server\" ] || [ ! -x \"$PEER\" ] || ! command -v curl >/dev/null 2>&1; then\n")
+    string.push(mut s, "  printf 'NOT_MEASURED\\tHTTP sources, axum-peer binary, or curl missing on host\\n'; exit 0\nfi\n")
+    string.push(mut s, "for arm in prev curr; do\n")
+    string.push(mut s, "  kit=\"$PREV_KIT\"; [ \"$arm\" = \"curr\" ] && kit=\"$CURR_KIT\"\n")
+    string.push(mut s, "  cp -a \"$P/http-src\" \"$WORK/http-$arm\"\n")
+    string.push(mut s, "  (cd \"$WORK/http-$arm\" && HIRSEL_CACHE_DIR=\"$HOME/.cache/hirsel\" \"$kit\" build server --release -o \"$WORK/http-$arm-srv\") >\"$WORK/h-$arm.log\" 2>&1 || { printf 'NOT_MEASURED\\t%s kit failed to build http server: %s\\n' \"$arm\" \"$(tail -n 3 \"$WORK/h-$arm.log\" | tr '\\n\\t' '  ')\"; exit 0; }\n")
+    string.push(mut s, "done\n")
+    string.push(mut s, "PORT_BASE=$((22000 + ($$ % 4000)))\n")
+    string.push(mut s, "PORT_OFF=0\n")
+    string.push(mut s, "measure_http_one() {\n")
+    string.push(mut s, "  local wl=\"$1\" route=\"$2\" expect=\"$3\" arm=\"$4\" rep=\"$5\"\n")
+    string.push(mut s, "  local port=$((PORT_BASE + PORT_OFF)); PORT_OFF=$((PORT_OFF + 1))\n")
+    string.push(mut s, "  local pf=\"$WORK/http.perf\"\n")
+    string.push(mut s, "  : > \"$pf\"\n")
+    string.push(mut s, "  if [ \"$arm\" = \"peer\" ]; then\n")
+    string.push(mut s, "    perf stat -x ';' -e \"$PMU\" -o \"$pf\" -- taskset -c \"$CORE0\" \"$PEER\" plain \"$port\" >/dev/null 2>&1 &\n")
+    string.push(mut s, "  else\n")
+    string.push(mut s, "    perf stat -x ';' -e \"$PMU\" -o \"$pf\" -- taskset -c \"$CORE0\" \"$WORK/http-$arm-srv\" \"$port\" 256 10000 >/dev/null 2>&1 &\n")
+    string.push(mut s, "  fi\n")
+    string.push(mut s, "  local ppid=$!\n")
+    string.push(mut s, "  local ready=0\n")
+    string.push(mut s, "  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do\n")
+    string.push(mut s, "    if curl -sf --http1.1 \"http://127.0.0.1:$port$route\" >\"$WORK/hbody.txt\" 2>/dev/null; then ready=1; break; fi\n")
+    string.push(mut s, "    sleep 0.05\n")
+    string.push(mut s, "  done\n")
+    string.push(mut s, "  if [ \"$ready\" -ne 1 ]; then\n")
+    string.push(mut s, "    pkill -TERM -P \"$ppid\" 2>/dev/null || kill -TERM \"$ppid\" 2>/dev/null || true\n")
+    string.push(mut s, "    wait \"$ppid\" 2>/dev/null || true\n")
+    string.push(mut s, "    printf 'FAIL\\t%s\\t%s\\t1\\tserver failed to answer on port %d\\n' \"$wl\" \"$arm\" \"$port\"\n")
+    string.push(mut s, "    return 1\n")
+    string.push(mut s, "  fi\n")
+    string.push(mut s, "  if ! grep -Fq \"$expect\" \"$WORK/hbody.txt\"; then\n")
+    string.push(mut s, "    local got=$(tr '\\r\\n\\t' '   ' < \"$WORK/hbody.txt\" | head -c 120)\n")
+    string.push(mut s, "    pkill -TERM -P \"$ppid\" 2>/dev/null || kill -TERM \"$ppid\" 2>/dev/null || true\n")
+    string.push(mut s, "    wait \"$ppid\" 2>/dev/null || true\n")
+    string.push(mut s, "    printf 'FAIL\\t%s\\t%s\\t255\\toracle mismatch (expected %s, got %s)\\n' \"$wl\" \"$arm\" \"$expect\" \"$got\"\n")
+    string.push(mut s, "    return 1\n")
+    string.push(mut s, "  fi\n")
+    string.push(mut s, "  taskset -c \"$CORE1\" curl -sf --http1.1 -o /dev/null \"http://127.0.0.1:$port$route?[1-1500]\" 2>\"$WORK/hcurl.err\"\n")
+    string.push(mut s, "  local crc=$?\n")
+    string.push(mut s, "  pkill -TERM -P \"$ppid\" 2>/dev/null || kill -TERM \"$ppid\" 2>/dev/null || true\n")
+    string.push(mut s, "  wait \"$ppid\" 2>/dev/null || true\n")
+    string.push(mut s, "  if [ \"$crc\" -ne 0 ]; then\n")
+    string.push(mut s, "    local cerr=$(tr '\\r\\n\\t' '   ' < \"$WORK/hcurl.err\" | head -c 180)\n")
+    string.push(mut s, "    printf 'FAIL\\t%s\\t%s\\t%d\\tcurl load batch failed: %s\\n' \"$wl\" \"$arm\" \"$crc\" \"$cerr\"\n")
+    string.push(mut s, "    return 1\n")
+    string.push(mut s, "  fi\n")
+    string.push(mut s, "  local pair=$(parse_perf_pair \"$pf\")\n")
+    string.push(mut s, "  if [ -z \"$pair\" ]; then\n")
+    string.push(mut s, "    printf 'FAIL\\t%s\\t%s\\t254\\tmissing perf counters on HTTP server\\n' \"$wl\" \"$arm\"\n")
+    string.push(mut s, "    return 1\n")
+    string.push(mut s, "  fi\n")
+    string.push(mut s, "  printf 'SAMPLE\\t%s\\t%s\\t%s\\t%s\\n' \"$wl\" \"$arm\" \"$rep\" \"$pair\"\n")
+    string.push(mut s, "}\n")
+    string.push(mut s, "for spec in 'h1/plaintext|/plaintext|Hello, World!' 'h1/json|/json|\"message\"' 'h1/vary|/vary/0|Hello, World!'; do\n")
+    string.push(mut s, "  wl=\"${spec%%|*}\" rest=\"${spec#*|}\" route=\"${rest%%|*}\" expect=\"${rest#*|*}\"\n")
+    string.push(mut s, "  for step in $SCHEDULE; do\n")
+    string.push(mut s, "    rep=\"${step%%:*}\" arm=\"${step#*:}\"\n")
+    string.push(mut s, "    measure_http_one \"$wl\" \"$route\" \"$expect\" \"$arm\" \"$rep\" || true\n")
+    string.push(mut s, "  done\n")
+    string.push(mut s, "done\n")
+    s
+}
+
+fn store_script(
+    prev_bin: String,
+    curr_bin: String,
+    core0: u64,
+    core1: u64,
+    pmu: String,
+    reps: u64,
+) -> String {
+    let mut s = remote_suite_preamble(prev_bin, curr_bin, core0, core1, pmu, reps)
+    string.push(mut s, "PEER=\"$P/store-redb/store-redb-peer\"\n")
+    string.push(mut s, "STORE_SRC=$(ls -td \"$P\"/sources/store-* 2>/dev/null | head -1)\n")
+    string.push(mut s, "if [ -z \"$STORE_SRC\" ] || [ ! -x \"$PEER\" ]; then\n")
+    string.push(mut s, "  printf 'NOT_MEASURED\\tStore sources or redb peer binary missing under ~/.cache/hirsel-bench-peers\\n'; exit 0\nfi\n")
+    string.push(mut s, "mkdir -p \"$WORK/run\"\n")
+    string.push(mut s, "printf xx > \"$WORK/run/gate\"\n")
+    string.push(mut s, "for arm in prev curr; do\n")
+    string.push(mut s, "  kit=\"$PREV_KIT\"; [ \"$arm\" = \"curr\" ] && kit=\"$CURR_KIT\"\n")
+    string.push(mut s, "  mkdir -p \"$WORK/store-$arm\"\n")
+    string.push(mut s, "  cp -a \"$STORE_SRC/.\" \"$WORK/store-$arm/\"\n")
+    string.push(mut s, "  (cd \"$WORK/store-$arm\" && HIRSEL_CACHE_DIR=\"$HOME/.cache/hirsel\" \"$kit\" build programs/store --package-store vendor --frozen --release --entry store@1/bench/main --dir \"$WORK/run\" --grant Clock --grant Random --grant Tasks --grant Stdout --set build.root_limit=1073741824 -o \"$WORK/store-$arm-r3\") >\"$WORK/s-$arm.log\" 2>&1 || { printf 'NOT_MEASURED\\t%s kit failed to build store/r3: %s\\n' \"$arm\" \"$(tail -n 3 \"$WORK/s-$arm.log\" | tr '\\n\\t' '  ')\"; exit 0; }\n")
+    string.push(mut s, "done\n")
+    string.push(mut s, "cd \"$WORK/run\"\n")
+    string.push(mut s, "for step in $SCHEDULE; do\n")
+    string.push(mut s, "  rep=\"${step%%:*}\" arm=\"${step#*:}\"\n")
+    string.push(mut s, "  if [ \"$arm\" = \"peer\" ]; then\n")
+    string.push(mut s, "    measure_cmd 'store/r3' peer \"$rep\" '^DONE 4994343687 ' \"$PEER\" r3 || true\n")
+    string.push(mut s, "  else\n")
+    string.push(mut s, "    measure_cmd 'store/r3' \"$arm\" \"$rep\" '^DONE 4994343687 ' \"$WORK/store-$arm-r3\" R3 || true\n")
+    string.push(mut s, "  fi\n")
+    string.push(mut s, "done\n")
+    // Also build & run tiered read_bench (resident/1 and lazy-checkpoint/1) if read_bench.hirsel is present
+    string.push(mut s, "if [ -r \"$STORE_SRC/programs/store/read_bench.hirsel\" ]; then\n")
+    string.push(mut s, "  READ_OK=1\n")
+    string.push(mut s, "  for arm in prev curr; do\n")
+    string.push(mut s, "    kit=\"$PREV_KIT\"; [ \"$arm\" = \"curr\" ] && kit=\"$CURR_KIT\"\n")
+    string.push(mut s, "    mkdir -p \"$WORK/read-$arm\"\n")
+    string.push(mut s, "    cp -a \"$STORE_SRC/.\" \"$WORK/read-$arm/\"\n")
+    string.push(mut s, "    cat \"$WORK/read-$arm/programs/store/read_bench.hirsel\" >> \"$WORK/read-$arm/programs/store/store.hirsel\"\n")
+    string.push(mut s, "    awk 'BEGIN{in_t=0; in_s=0; in_d=0} /^    tests: Some\\(Tests\\(/{in_t=1; next} in_t && /^        sources: \\[/{in_s=1; next} in_s && /^        \\],/{in_s=0; next} in_s{ts=ts $0 \"\\n\"; next} in_t && /^        dependencies: Some\\(\\[/{in_d=1; next} in_d && /^        \\]\\),/{in_d=0; next} in_d{td=td $0 \"\\n\"; next} in_t && /^    \\)\\),/{in_t=0; next} in_t{next} {lines[++n]=$0} END{for(i=1;i<=n;i++){print lines[i]; if(lines[i]==\"    sources: [\" && ts!=\"\") printf \"%s\", ts; if(lines[i]==\"    dependencies: [\" && td!=\"\") printf \"%s\", td}}' \"$WORK/read-$arm/programs/store/hirsel.hdata\" > \"$WORK/read-$arm/programs/store/hirsel.hdata.new\" && mv \"$WORK/read-$arm/programs/store/hirsel.hdata.new\" \"$WORK/read-$arm/programs/store/hirsel.hdata\"\n")
+    string.push(mut s, "    (cd \"$WORK/read-$arm\" && HIRSEL_CACHE_DIR=\"$HOME/.cache/hirsel\" \"$kit\" lock . --offline --package-store vendor >/dev/null 2>&1 && HIRSEL_CACHE_DIR=\"$HOME/.cache/hirsel\" \"$kit\" build programs/store --package-store vendor --frozen --release --entry store@1/store/read_bench_main --dir \"$WORK/run\" --grant Clock --grant Random --grant Tasks --grant Stdout --grant Stderr --grant Cores=1 --set build.root_limit=1073741824 -o \"$WORK/store-$arm-read\") >\"$WORK/sr-$arm.log\" 2>&1 || READ_OK=0\n")
+    string.push(mut s, "  done\n")
+    string.push(mut s, "  if [ \"$READ_OK\" -eq 1 ]; then\n")
+    string.push(mut s, "    for mode in resident lazy-checkpoint; do\n")
+    string.push(mut s, "      wl=\"$mode/1\"\n")
+    string.push(mut s, "      for step in $SCHEDULE; do\n")
+    string.push(mut s, "        rep=\"${step%%:*}\" arm=\"${step#*:}\"\n")
+    string.push(mut s, "        if [ \"$arm\" = \"peer\" ]; then\n")
+    string.push(mut s, "          rm -f \"$WORK/run/peer-$mode.redb\"\n")
+    string.push(mut s, "          measure_cmd \"$wl\" peer \"$rep\" '^DONE ' \"$PEER\" \"$mode\" \"$WORK/run/peer-$mode.redb\" || true\n")
+    string.push(mut s, "        else\n")
+    string.push(mut s, "          rm -rf \"$WORK/run/tier\"\n")
+    string.push(mut s, "          measure_cmd \"$wl\" \"$arm\" \"$rep\" '^DONE ' \"$WORK/store-$arm-read\" tier/v1 \"$mode\" 1 || true\n")
+    string.push(mut s, "        fi\n")
+    string.push(mut s, "      done\n")
+    string.push(mut s, "    done\n")
+    string.push(mut s, "  fi\n")
+    string.push(mut s, "fi\n")
+    s
+}
+
+/// Parses structured tab-separated suite output (`SAMPLE`, `FAIL`, `UNPORTED`, `NOT_MEASURED`)
+/// into a `mine.kit_score.SuiteInput`.
+pub fn parse_suite_stream(
+    suite: String,
+    peer_name: String,
+    stream: String,
+) -> mine.kit_score.SuiteInput {
+    let mut not_measured: Option[String] = None
+    let mut unported: List[String] = list.new()
+    let mut order: List[String] = list.new()
+    let mut prev_map: Map[String, List[mine.kit_score.ArmSample]] = map.new()
+    let mut curr_map: Map[String, List[mine.kit_score.ArmSample]] = map.new()
+    let mut peer_map: Map[String, List[mine.kit_score.ArmSample]] = map.new()
+    let mut fail_map: Map[String, mine.kit_score.ArmFailure] = map.new()
+
+    let mut at = 0u64
+    while let Some((raw, next)) = string.next_line(stream, at) {
+        at = next
+        let line = string.from(string.trim(raw))
+        if string.byte_len(line) == 0u64 {
+            continue
+        }
+        let mut cols: List[String] = list.new()
+        let mut pos = 0u64
+        while let Some((part, after)) = string.next_split(line, pos, "\t") {
+            pos = after
+            list.push(mut cols, string.from(part))
+        }
+        if list.is_empty(cols) {
+            continue
+        }
+        let tag = cols[0]
+        if tag == "NOT_MEASURED" && list.len(cols) >= 2u64 {
+            not_measured = Some(clone(cols[1]))
+        } else if tag == "UNPORTED" && list.len(cols) >= 2u64 {
+            let task = clone(cols[1])
+            if !list.contains(unported, task) {
+                list.push(mut unported, take task)
+            }
+        } else if tag == "SAMPLE" && list.len(cols) >= 6u64 {
+            let wl = clone(cols[1])
+            let arm = cols[2]
+            let Ok(rep) = int.parse_uint(cols[3], 10u32) else {
+                continue
+            }
+            let Ok(cyc) = int.parse_uint(cols[4], 10u32) else {
+                continue
+            }
+            let Ok(insn) = int.parse_uint(cols[5], 10u32) else {
+                continue
+            }
+            if !list.contains(order, wl) {
+                list.push(mut order, clone(wl))
+            }
+            let sample = mine.kit_score.ArmSample(rep: rep, cycles: cyc, instructions: insn)
+            if arm == "prev" {
+                let mut xs = match map.remove(mut prev_map, wl) {
+                    Some(take existing) => existing,
+                    None => list.new(),
+                }
+                list.push(mut xs, sample)
+                map.insert(mut prev_map, take wl, take xs)
+            } else if arm == "curr" {
+                let mut xs = match map.remove(mut curr_map, wl) {
+                    Some(take existing) => existing,
+                    None => list.new(),
+                }
+                list.push(mut xs, sample)
+                map.insert(mut curr_map, take wl, take xs)
+            } else if arm == "peer" {
+                let mut xs = match map.remove(mut peer_map, wl) {
+                    Some(take existing) => existing,
+                    None => list.new(),
+                }
+                list.push(mut xs, sample)
+                map.insert(mut peer_map, take wl, take xs)
+            }
+        } else if tag == "FAIL" && list.len(cols) >= 5u64 {
+            let wl = clone(cols[1])
+            let arm = clone(cols[2])
+            let code = result.unwrap_or(int.parse_int(cols[3], 10u32), 1i64)
+            let detail = clone(cols[4])
+            if !list.contains(order, wl) {
+                list.push(mut order, clone(wl))
+            }
+            if !map.contains(fail_map, wl) {
+                map.insert(
+                    mut fail_map,
+                    take wl,
+                    mine.kit_score.ArmFailure(arm: arm, exit_code: code, stderr: detail),
+                )
+            }
+        }
+    }
+
+    let mut rows: List[mine.kit_score.RowMeasurement] = list.new()
+    for wl in order {
+        let prev_s = match map.remove(mut prev_map, wl) {
+            Some(take xs) => xs,
+            None => list.new(),
+        }
+        let curr_s = match map.remove(mut curr_map, wl) {
+            Some(take xs) => xs,
+            None => list.new(),
+        }
+        let peer_s = match map.remove(mut peer_map, wl) {
+            Some(take xs) => xs,
+            None => list.new(),
+        }
+        let failure = map.remove(mut fail_map, wl)
+        list.push(
+            mut rows,
+            mine.kit_score.RowMeasurement(
+                suite: clone(suite),
+                workload: clone(wl),
+                peer_name: clone(peer_name),
+                prev_samples: take prev_s,
+                curr_samples: take curr_s,
+                peer_samples: take peer_s,
+                failure: take failure,
+            ),
+        )
+    }
+
+    mine.kit_score.SuiteInput(
+        suite: clone(suite),
+        peer_name: clone(peer_name),
+        not_measured_reason: take not_measured,
+        unported: take unported,
+        rows: take rows,
+    )
+}
+
+fn ssh_run_script(
+    env: RuntimeEnv,
+    box: String,
+    script: String,
+    timeout_s: u64,
+) -> Result[String, Fail] waits {
+    let mut b64 = string.new()
+    std.base64.encode(mut b64, string.as_bytes(script))
+    let cmd = "printf '%s' '\(b64)' | base64 -d | bash"
+    exec(env, SSH, ssh_args(box, cmd), "", timeout_s)
+}
+
+fn pick_score_host(
+    env: RuntimeEnv,
+    op: args.ScoreKitArgs,
+) -> Result[HostProbe, Fail] waits {
+    let reserved_text = option.unwrap_or(
+        read_text(env.briefs, "tools/pick-box.reserved", 1048576u64)?,
+        string.new(),
+    )
+    let reservations = mine.fanout.parse_reservations(reserved_text, env.now)
+    let reserved_hosts = mine.fanout.active_reserved_hosts(reservations)
+
+    let mut candidates: List[String] = list.new()
+    match op.hosts {
+        Some(hs) => {
+            for h in hs {
+                if !list.contains(reserved_hosts, h) {
+                    list.push(mut candidates, clone(h))
+                }
+            }
+        },
+        None => {
+            for h in mine.pcore.NATIVE_HOSTS {
+                if !list.contains(reserved_hosts, h) {
+                    list.push(mut candidates, clone(h))
+                }
+            }
+        },
+    }
+    if list.is_empty(candidates) {
+        return Error(Unavailable("all candidate hosts are currently reserved in pick-box.reserved"))
+    }
+
+    let probe_cmd = score_probe_script(op.curr, op.prev)
+    let mut best: Option[HostProbe] = None
+    let mut last_err = string.from("no candidate host answered SSH probe")
+    for h in candidates {
+        match ssh_run_script(env, h, probe_cmd, 25u64) {
+            Ok(out) => match parse_host_probe(h, out) {
+                Ok(take p) => {
+                    let take_this = match best {
+                        None => true,
+                        Some(cur) => {
+                            p.staged_count > cur.staged_count
+                                || (p.staged_count == cur.staged_count
+                                    && p.load_milli < cur.load_milli)
+                        },
+                    }
+                    if take_this {
+                        best = Some(take p)
+                    }
+                },
+                Error(why) => {
+                    last_err = why
+                },
+            },
+            Error(f) => {
+                last_err = "\(h): \(fail_text(f))"
+            },
+        }
+    }
+    match take best {
+        Some(take p) => Ok(take p),
+        None => Error(Unavailable("score-kit host selection failed: \(last_err)")),
+    }
+}
+
+fn run_one_suite(
+    env: RuntimeEnv,
+    probe: HostProbe,
+    suite: String,
+    core0: u64,
+    core1: u64,
+    pmu: String,
+    reps: u64,
+) -> mine.kit_score.SuiteInput waits {
+    let peer_name = mine.kit_score.default_peer_name(suite)
+    let script = if suite == "awfy" {
+        awfy_script(probe.prev_kit_path, probe.curr_kit_path, core0, core1, pmu, reps)
+    } else if suite == "langarena" {
+        langarena_script(probe.prev_kit_path, probe.curr_kit_path, core0, core1, pmu, reps)
+    } else if suite == "json" {
+        json_script(probe.prev_kit_path, probe.curr_kit_path, core0, core1, pmu, reps)
+    } else if suite == "http" {
+        http_script(probe.prev_kit_path, probe.curr_kit_path, core0, core1, pmu, reps)
+    } else if suite == "store" {
+        store_script(probe.prev_kit_path, probe.curr_kit_path, core0, core1, pmu, reps)
+    } else {
+        return mine.kit_score.SuiteInput(
+            suite: clone(suite),
+            peer_name: peer_name,
+            not_measured_reason: Some("unknown suite \(suite)"),
+            unported: list.new(),
+            rows: list.new(),
+        )
+    }
+
+    match ssh_run_script(env, probe.host, script, 900u64) {
+        Ok(out) => {
+            let parsed = parse_suite_stream(suite, peer_name, out)
+            if option.is_none(parsed.not_measured_reason) && list.is_empty(parsed.rows) {
+                mine.kit_score.SuiteInput(
+                    suite: clone(suite),
+                    peer_name: peer_name,
+                    not_measured_reason: Some("suite command completed with zero measured rows"),
+                    unported: clone(parsed.unported),
+                    rows: list.new(),
+                )
+            } else {
+                parsed
+            }
+        },
+        Error(f) => mine.kit_score.SuiteInput(
+            suite: clone(suite),
+            peer_name: peer_name,
+            not_measured_reason: Some("remote execution failed: \(fail_text(f))"),
+            unported: list.new(),
+            rows: list.new(),
+        ),
+    }
+}
+
+fn append_history_tsv(
+    root: Dir,
+    history_path: String,
+    new_rows: String,
+) -> Result[(), Fail] waits {
+    if string.byte_len(new_rows) == 0u64 {
+        return Ok(())
+    }
+    let rel_hist = data_path(root, history_path)?
+    let (dir_path, file_name) = split_dir_and_file(rel_hist)
+    let target_dir = if dir_path == "." {
+        clone(root)
+    } else {
+        subdir(root, dir_path)?
+    }
+    let existing = match read_text(target_dir, file_name, 67108864u64)? {
+        Some(text) => text,
+        None => "\(mine.kit_score.HISTORY_TSV_HEADER)\n",
+    }
+    let mut combined = clone(existing)
+    if string.byte_len(combined) > 0u64 && !string.ends_with(combined, "\n") {
+        string.push(mut combined, "\n")
+    }
+    string.push(mut combined, new_rows)
+    put(target_dir, file_name, combined)
+}
+
+pub fn run_score_kit(env: RuntimeEnv, op: args.ScoreKitArgs) -> Result[Report, Fail] waits {
+    let probe = pick_score_host(env, op)?
+    let pinned = mine.kit_score.select_allowed_pcores(
+        probe.allowed_cpus,
+        probe.cpu_core_cpus,
+        probe.siblings_text,
+        2u64,
+    ) ?=> |e| Unavailable("affinity core selection failed on \(probe.host): \(e)")
+    let core0 = pinned[0]
+    let core1 = if list.len(pinned) >= 2u64 {
+        pinned[1]
+    } else {
+        pinned[0]
+    }
+    let pmu = mine.kit_score.pmu_events(option.is_some(probe.cpu_core_cpus))
+
+    let mut inputs: List[mine.kit_score.SuiteInput] = list.new()
+    for name in mine.kit_score.CANONICAL_SUITES {
+        if list.contains(op.suites, name) {
+            list.push(mut inputs, run_one_suite(env, probe, name, core0, core1, pmu, op.reps))
+        } else {
+            list.push(
+                mut inputs,
+                mine.kit_score.SuiteInput(
+                    suite: clone(name),
+                    peer_name: mine.kit_score.default_peer_name(name),
+                    not_measured_reason: Some("excluded by --suites filter"),
+                    unported: list.new(),
+                    rows: list.new(),
+                ),
+            )
+        }
+    }
+
+    let curr_sha = match env.head {
+        Some(h) => clone(h),
+        None => clone(probe.curr_kit_sha),
+    }
+    let board = mine.kit_score.build_board(
+        env.now,
+        probe.host,
+        probe.allowed_cpus,
+        pinned,
+        pmu,
+        probe.prev_kit_sha,
+        probe.prev_kit_label,
+        curr_sha,
+        probe.curr_kit_label,
+        probe.driver_digest,
+        op.reps,
+        inputs,
+    )
+
+    let json_text = mine.kit_score.render_json(board)
+    let md_text = mine.kit_score.render_markdown(board)
+    let html_text = mine.kit_score.render_html(board)
+
+    // 1. Atomic publish to live site (`kit-score/*` + top-level `kit-score.html`)
+    let site_sub = subdir(env.site, "kit-score")?
+    put(site_sub, "latest.json", json_text)?
+    put(site_sub, "latest.md", md_text)?
+    put(site_sub, "index.html", html_text)?
+    put(env.site, "kit-score.html", html_text)?
+
+    // 2. Atomic publish to --out directory (under env.root)
+    let out_rel = data_path(env.root, op.out)?
+    let out_dir = subdir(env.root, out_rel)?
+    put(out_dir, "latest.json", json_text)?
+    put(out_dir, "latest.md", md_text)?
+    put(out_dir, "index.html", html_text)?
+
+    // 3. Append 15-column rows to history.tsv when requested
+    if let Some(hist_path) = op.history {
+        let tsv_rows = mine.kit_score.render_history_tsv_rows(board)
+        append_history_tsv(env.root, hist_path, tsv_rows)?
+    }
+
+    Ok(said(md_text))
+}

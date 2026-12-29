@@ -1,0 +1,1480 @@
+// Pure-Hirsel 5-suite, 3-arm interleaved compiler-kit scorer.
+//
+// Scores every promoted compiler-kit across AWFY, LangArena, JSON, HTTP, and Store
+// comparing `prev` (previous promoted kit), `curr` (current promoted kit), and `peer`
+// (Rust / serde_json / Tokio+Axum / redb) using strict affinity-mask core selection.
+
+pub const SCHEMA: String = "hirsel-kit-score/v1"
+
+pub const OUTLIER_RATIO_HIGH: f64 = 10.0
+
+pub const OUTLIER_RATIO_LOW: f64 = 0.1
+
+pub const CANONICAL_SUITES: Inline[String, 5] = ["awfy", "langarena", "json", "http", "store"]
+
+/// Tasks explicitly listed in `hirsel-public-benchmarks/langarena/laws.hirsel` `moved()` as unported.
+pub const LANGARENA_MOVED_UNPORTED: Inline[String, 3] = [
+    "CSV::Parse",
+    "Etc::LogParser",
+    "Template::Regex",
+]
+
+pub const HISTORY_TSV_HEADER: String =
+    "measured_at_utc\tmeasured_epoch\ttier\tsuite\thost\thirsel_sha\tdriver_digest\tworkload\tmetric\thirsel_num\thirsel_display\tpeer_name\tpeer_num\tpeer_display\tratio_display"
+
+pub type ScoreArm: codec + key + send = Prev | Curr | Peer
+
+pub type PerfCounts: codec + key + send {
+    instructions: u64,
+    cycles: u64,
+}
+
+pub type ArmSample: codec + key + send {
+    rep: u64,
+    cycles: u64,
+    instructions: u64,
+}
+
+pub type ArmFailure: codec + key + send {
+    arm: String,
+    exit_code: i64,
+    stderr: String,
+}
+
+pub type ArmStats: codec + send {
+    reps: u64,
+    min_cycles: u64,
+    max_cycles: u64,
+    min_instructions: u64,
+    max_instructions: u64,
+    spread_cycles: f64,
+    spread_instructions: f64,
+}
+
+pub type RowMeasurement: codec + send {
+    suite: String,
+    workload: String,
+    peer_name: String,
+    prev_samples: List[ArmSample],
+    curr_samples: List[ArmSample],
+    peer_samples: List[ArmSample],
+    failure: Option[ArmFailure],
+}
+
+pub type RowScore: codec + send {
+    suite: String,
+    workload: String,
+    peer_name: String,
+    status: String,
+    prev: Option[ArmStats],
+    curr: Option[ArmStats],
+    peer: Option[ArmStats],
+    curr_vs_prev_cycles: Option[f64],
+    curr_vs_prev_instructions: Option[f64],
+    curr_vs_peer_cycles: Option[f64],
+    curr_vs_peer_instructions: Option[f64],
+    run_spread_cycles: f64,
+    run_spread_instructions: f64,
+    peer_outlier_10x: bool,
+    kit_outlier_10x: bool,
+    regressed_cycles: bool,
+    regressed_instructions: bool,
+    owner: Option[String],
+    failure_arm: Option[String],
+    failure_exit_code: Option[i64],
+    failure_stderr: String,
+}
+
+pub type SuiteInput: codec + send {
+    suite: String,
+    peer_name: String,
+    not_measured_reason: Option[String],
+    unported: List[String],
+    rows: List[RowMeasurement],
+}
+
+pub type SuiteSummary: codec + send {
+    suite: String,
+    peer_name: String,
+    status: String,
+    reason: String,
+    unported: List[String],
+    measured_rows: u64,
+    failed_rows: u64,
+    peer_outlier_rows: u64,
+    kit_outlier_rows: u64,
+    regressed_rows: u64,
+    geomean_curr_vs_prev_cycles: Option[f64],
+    geomean_curr_vs_prev_instructions: Option[f64],
+    geomean_curr_vs_peer_cycles: Option[f64],
+    geomean_curr_vs_peer_instructions: Option[f64],
+    geomean_curr_vs_prev_cycles_no_outliers: Option[f64],
+    geomean_curr_vs_prev_instructions_no_outliers: Option[f64],
+    geomean_curr_vs_peer_cycles_no_outliers: Option[f64],
+    geomean_curr_vs_peer_instructions_no_outliers: Option[f64],
+    median_spread_cycles: f64,
+    median_spread_instructions: f64,
+    max_spread_cycles: f64,
+    max_spread_instructions: f64,
+    rows: List[RowScore],
+}
+
+pub type KitScoreBoard: codec + send {
+    schema: String,
+    measured_at_utc: String,
+    measured_epoch: u64,
+    host: String,
+    allowed_cpus: String,
+    pinned_cpus: List[u64],
+    pmu_events: String,
+    prev_kit_sha: String,
+    prev_kit_label: String,
+    curr_kit_sha: String,
+    curr_kit_label: String,
+    driver_digest: String,
+    reps: u64,
+    suites: List[SuiteSummary],
+}
+
+// ---------------------------------------------------------------------------
+// Affinity-mask core selection (never hardcode 0..N)
+// ---------------------------------------------------------------------------
+
+/// Extracts `Cpus_allowed_list` from `/proc/self/status` and parses the exact CPU IDs.
+pub fn parse_proc_status_allowed_cpus(status_text: String) -> Result[List[u64], String] {
+    let mut at = 0u64
+    while let Some((raw, next)) = string.next_line(status_text, at) {
+        at = next
+        let line = string.from(string.trim(raw))
+        if let Some(rest) = string.strip_prefix(line, "Cpus_allowed_list:") {
+            let list_text = string.from(string.trim(rest))
+            let cpus = pcore.parse_cpu_list(list_text)?
+            if list.is_empty(cpus) {
+                return Error("Cpus_allowed_list in /proc/self/status is empty")
+            }
+            return Ok(cpus)
+        }
+    }
+    Error("Cpus_allowed_list not found in /proc/self/status")
+}
+
+/// Parses `<cpu_id>:<thread_siblings_list>` lines into a lookup map.
+pub fn parse_siblings_map(siblings_text: String) -> Result[Map[u64, List[u64]], String] {
+    let mut out: Map[u64, List[u64]] = map.new()
+    let mut at = 0u64
+    while let Some((raw, next)) = string.next_line(siblings_text, at) {
+        at = next
+        let line = string.from(string.trim(raw))
+        if string.byte_len(line) == 0u64 {
+            continue
+        }
+        let Some((id_s, sib_s)) = string.split_once(line, ":") else {
+            return Error("invalid siblings line (expected cpu:list): \(line)")
+        }
+        let Ok(cpu) = int.parse_uint(string.from(string.trim(id_s)), 10u32) else {
+            return Error("invalid cpu id in siblings map: \(line)")
+        }
+        let sibs = pcore.parse_cpu_list(string.from(string.trim(sib_s)))?
+        map.insert(mut out, cpu, take sibs)
+    }
+    Ok(out)
+}
+
+fn canonical_sibling_key(cpu: u64, siblings: Map[u64, List[u64]]) -> u64 {
+    let Some(sibs) = map.get(siblings, cpu) else {
+        return cpu
+    }
+    if list.is_empty(sibs) {
+        return cpu
+    }
+    let mut lo = sibs[0]
+    for s in sibs {
+        if s < lo {
+            lo = s
+        }
+    }
+    lo
+}
+
+/// Selects up to `max_count` distinct physical P-cores strictly from the process affinity mask.
+///
+/// Never assumes contiguous `0..N` CPU numbering. If `cpu_core_cpus_text` is present (Intel hybrid
+/// PMU), only allowed CPUs present in `cpu_core/cpus` are eligible (falling back to all allowed
+/// CPUs only when the intersection is empty). SMT siblings are deduplicated so each returned CPU
+/// sits on a distinct physical core.
+pub fn select_allowed_pcores(
+    allowed_cpus_text: String,
+    cpu_core_cpus_text: Option[String],
+    siblings_text: String,
+    max_count: u64,
+) -> Result[List[u64], String] {
+    if max_count == 0u64 {
+        return Error("max_count must be positive")
+    }
+    let allowed = pcore.parse_cpu_list(allowed_cpus_text)?
+    if list.is_empty(allowed) {
+        return Error("allowed CPU mask is empty")
+    }
+    let pcore_filter: List[u64] = match cpu_core_cpus_text {
+        Some(text) => {
+            let trimmed = string.from(string.trim(text))
+            if string.byte_len(trimmed) == 0u64 {
+                list.new()
+            } else {
+                pcore.parse_cpu_list(trimmed)?
+            }
+        },
+        None => list.new(),
+    }
+    let mut candidates: List[u64] = list.new()
+    if !list.is_empty(pcore_filter) {
+        for c in allowed {
+            if list.contains(pcore_filter, c) {
+                list.push(mut candidates, c)
+            }
+        }
+    }
+    if list.is_empty(candidates) {
+        candidates = clone(allowed)
+    }
+    let siblings = parse_siblings_map(siblings_text)?
+    let mut chosen: List[u64] = list.new()
+    let mut seen_phys: List[u64] = list.new()
+    for c in candidates {
+        let phys = canonical_sibling_key(c, siblings)
+        if list.contains(seen_phys, phys) {
+            continue
+        }
+        list.push(mut seen_phys, phys)
+        list.push(mut chosen, c)
+        if list.len(chosen) >= max_count {
+            break
+        }
+    }
+    if list.is_empty(chosen) {
+        return Error("no selectable physical core inside allowed CPU mask")
+    }
+    Ok(chosen)
+}
+
+// ---------------------------------------------------------------------------
+// PMU events & `perf stat -x ';'` parser
+// ---------------------------------------------------------------------------
+
+pub fn pmu_events(has_hybrid_core: bool) -> String {
+    if has_hybrid_core {
+        string.from("cpu_core/instructions/u,cpu_core/cycles/u")
+    } else {
+        string.from("instructions:u,cycles:u")
+    }
+}
+
+pub fn parse_perf_stat_csv(stderr_text: String) -> Result[PerfCounts, String] {
+    let mut insns: Option[u64] = None
+    let mut cycles: Option[u64] = None
+    let mut at = 0u64
+    while let Some((raw, next)) = string.next_line(stderr_text, at) {
+        at = next
+        let line = string.from(string.trim(raw))
+        if string.byte_len(line) == 0u64 || string.starts_with(line, "#") {
+            continue
+        }
+        let mut cols: List[String] = list.new()
+        let mut pos = 0u64
+        while let Some((part, after)) = string.next_split(line, pos, ";") {
+            pos = after
+            list.push(mut cols, string.from(string.trim(part)))
+        }
+        if list.len(cols) < 3u64 {
+            continue
+        }
+        let val_s = cols[0]
+        let ev = cols[2]
+        if string.byte_len(val_s) == 0u64
+            || string.starts_with(val_s, "<")
+            || val_s == "not counted"
+            || val_s == "not supported" {
+            continue
+        }
+        let Ok(v) = int.parse_uint(val_s, 10u32) else {
+            continue
+        }
+        if string.contains(ev, "instructions") && insns == None {
+            insns = Some(v)
+        } else if string.contains(ev, "cycles") && cycles == None {
+            cycles = Some(v)
+        }
+    }
+    let Some(i) = insns else {
+        return Error("missing instructions counter in perf stat output")
+    }
+    let Some(c) = cycles else {
+        return Error("missing cycles counter in perf stat output")
+    }
+    if i == 0u64 || c == 0u64 {
+        return Error("perf stat reported zero counter (insns=\(i), cycles=\(c))")
+    }
+    Ok(PerfCounts(instructions: i, cycles: c))
+}
+
+// ---------------------------------------------------------------------------
+// 3-arm interleaved schedule & owner mapping
+// ---------------------------------------------------------------------------
+
+pub fn interleaved_schedule(reps: u64) -> List[(u64, ScoreArm)] {
+    let mut out: List[(u64, ScoreArm)] = list.new()
+    for r in 0u64 .. reps {
+        let phase = r % 3u64
+        if phase == 0u64 {
+            list.push(mut out, (r, Prev))
+            list.push(mut out, (r, Curr))
+            list.push(mut out, (r, Peer))
+        } else if phase == 1u64 {
+            list.push(mut out, (r, Curr))
+            list.push(mut out, (r, Peer))
+            list.push(mut out, (r, Prev))
+        } else {
+            list.push(mut out, (r, Peer))
+            list.push(mut out, (r, Prev))
+            list.push(mut out, (r, Curr))
+        }
+    }
+    out
+}
+
+pub fn default_peer_name(suite: String) -> String {
+    if suite == "awfy" || suite == "langarena" {
+        string.from("Rust")
+    } else if suite == "json" {
+        string.from("serde_json")
+    } else if suite == "http" {
+        string.from("Tokio+Axum")
+    } else if suite == "store" {
+        string.from("redb")
+    } else {
+        string.from("peer")
+    }
+}
+
+/// Maps any regression or failure to exactly one named owner:
+/// `Compiler Core`, `Stdlib & DX`, `Runtime`, or `Store & Runner`.
+pub fn owner_for(suite: String, workload: String) -> String {
+    if suite == "store" {
+        return string.from("Store & Runner")
+    }
+    if suite == "http" {
+        return string.from("Runtime")
+    }
+    if suite == "json" {
+        return string.from("Stdlib & DX")
+    }
+    if suite == "awfy" && workload == "Json" {
+        return string.from("Stdlib & DX")
+    }
+    if suite == "langarena" {
+        if string.starts_with(workload, "Template::")
+            || string.starts_with(workload, "Json::")
+            || string.starts_with(workload, "Base64::")
+            || string.starts_with(workload, "Compress::")
+            || string.starts_with(workload, "Hash::")
+            || string.starts_with(workload, "Csv::")
+            || string.starts_with(workload, "Sort::")
+            || workload == "Etc::Words" {
+            return string.from("Stdlib & DX")
+        }
+    }
+    string.from("Compiler Core")
+}
+
+// ---------------------------------------------------------------------------
+// Scoring, spread, >10x outliers, and geomeans
+// ---------------------------------------------------------------------------
+
+pub fn is_outlier_10x(ratio: f64) -> bool {
+    std.float.is_finite(ratio)
+        && ratio > 0.0
+        && (ratio > OUTLIER_RATIO_HIGH || ratio < OUTLIER_RATIO_LOW)
+}
+
+pub fn geomean(values: List[f64]) -> Option[f64] {
+    let mut sum_ln: f64 = 0.0
+    let mut n = 0u64
+    for v in values {
+        if std.float.is_finite(v) && v > 0.0 {
+            sum_ln = sum_ln + std.float.ln(v)
+            n += 1u64
+        }
+    }
+    if n == 0u64 {
+        return None
+    }
+    let n_f: f64 = float.from_int(n)
+    Some(std.float.exp(sum_ln / n_f))
+}
+
+fn sort_f64(mut xs: List[f64]) {
+    list.sort(
+        mut xs,
+        fn(a: f64, b: f64) -> Order {
+            if a < b {
+                Less
+            } else if b < a {
+                Greater
+            } else {
+                Equal
+            }
+        },
+    )
+}
+
+fn median_f64(values: List[f64]) -> f64 {
+    let n = list.len(values)
+    if n == 0u64 {
+        return 0.0
+    }
+    let mut xs = clone(values)
+    sort_f64(mut xs)
+    if n % 2u64 == 1u64 {
+        xs[n / 2u64]
+    } else {
+        (xs[n / 2u64 - 1u64] + xs[n / 2u64]) / 2.0
+    }
+}
+
+fn max_f64(a: f64, b: f64) -> f64 {
+    if a >= b {
+        a
+    } else {
+        b
+    }
+}
+
+pub fn summarize_arm(samples: List[ArmSample]) -> Option[ArmStats] {
+    if list.is_empty(samples) {
+        return None
+    }
+    let mut min_c = int.U64_MAX
+    let mut max_c = 0u64
+    let mut min_i = int.U64_MAX
+    let mut max_i = 0u64
+    let mut valid = 0u64
+    for s in samples {
+        if s.cycles == 0u64 || s.instructions == 0u64 {
+            continue
+        }
+        if s.cycles < min_c {
+            min_c = s.cycles
+        }
+        if s.cycles > max_c {
+            max_c = s.cycles
+        }
+        if s.instructions < min_i {
+            min_i = s.instructions
+        }
+        if s.instructions > max_i {
+            max_i = s.instructions
+        }
+        valid += 1u64
+    }
+    if valid == 0u64 {
+        return None
+    }
+    let spread_c: f64 = float.from_int(max_c - min_c) / float.from_int(min_c)
+    let spread_i: f64 = float.from_int(max_i - min_i) / float.from_int(min_i)
+    Some(ArmStats(
+        reps: valid,
+        min_cycles: min_c,
+        max_cycles: max_c,
+        min_instructions: min_i,
+        max_instructions: max_i,
+        spread_cycles: spread_c,
+        spread_instructions: spread_i,
+    ))
+}
+
+fn ratio_u64(num: u64, den: u64) -> Option[f64] {
+    if num == 0u64 || den == 0u64 {
+        return None
+    }
+    let num_f: f64 = float.from_int(num)
+    let den_f: f64 = float.from_int(den)
+    Some(num_f / den_f)
+}
+
+pub fn score_row(m: RowMeasurement) -> RowScore {
+    let prev = summarize_arm(m.prev_samples)
+    let curr = summarize_arm(m.curr_samples)
+    let peer = summarize_arm(m.peer_samples)
+    let curr_vs_prev_c = match (curr, prev) {
+        (Some(c), Some(p)) => ratio_u64(c.min_cycles, p.min_cycles),
+        (None | Some(..), None | Some(..)) => None,
+    }
+    let curr_vs_prev_i = match (curr, prev) {
+        (Some(c), Some(p)) => ratio_u64(c.min_instructions, p.min_instructions),
+        (None | Some(..), None | Some(..)) => None,
+    }
+    let curr_vs_peer_c = match (curr, peer) {
+        (Some(c), Some(p)) => ratio_u64(c.min_cycles, p.min_cycles),
+        (None | Some(..), None | Some(..)) => None,
+    }
+    let curr_vs_peer_i = match (curr, peer) {
+        (Some(c), Some(p)) => ratio_u64(c.min_instructions, p.min_instructions),
+        (None | Some(..), None | Some(..)) => None,
+    }
+    let spread_c = match (prev, curr) {
+        (Some(p), Some(c)) => max_f64(p.spread_cycles, c.spread_cycles),
+        (None, Some(c)) => c.spread_cycles,
+        (Some(p), None) => p.spread_cycles,
+        (None, None) => 0.0,
+    }
+    let spread_i = match (prev, curr) {
+        (Some(p), Some(c)) => max_f64(p.spread_instructions, c.spread_instructions),
+        (None, Some(c)) => c.spread_instructions,
+        (Some(p), None) => p.spread_instructions,
+        (None, None) => 0.0,
+    }
+    let peer_out = match (curr_vs_peer_c, curr_vs_peer_i) {
+        (Some(rc), Some(ri)) => is_outlier_10x(rc) || is_outlier_10x(ri),
+        (Some(rc), None) => is_outlier_10x(rc),
+        (None, Some(ri)) => is_outlier_10x(ri),
+        (None, None) => false,
+    }
+    let kit_out = match (curr_vs_prev_c, curr_vs_prev_i) {
+        (Some(rc), Some(ri)) => is_outlier_10x(rc) || is_outlier_10x(ri),
+        (Some(rc), None) => is_outlier_10x(rc),
+        (None, Some(ri)) => is_outlier_10x(ri),
+        (None, None) => false,
+    }
+    let reg_c = match curr_vs_prev_c {
+        Some(r) => r > 1.0 + spread_c && r > 1.001,
+        None => false,
+    }
+    let reg_i = match curr_vs_prev_i {
+        Some(r) => r > 1.0 + spread_i && r > 1.001,
+        None => false,
+    }
+    let failed = option.is_some(m.failure) || option.is_none(curr)
+    let (fail_arm, fail_code, fail_err) = match m.failure {
+        Some(f) => (Some(clone(f.arm)), Some(f.exit_code), clone(f.stderr)),
+        None => (None, None, string.new()),
+    }
+    let status = if failed {
+        string.from("failed")
+    } else {
+        string.from("ok")
+    }
+    let owner = if failed || reg_c || reg_i {
+        Some(owner_for(m.suite, m.workload))
+    } else {
+        None
+    }
+    RowScore(
+        suite: clone(m.suite),
+        workload: clone(m.workload),
+        peer_name: clone(m.peer_name),
+        status: status,
+        prev: prev,
+        curr: curr,
+        peer: peer,
+        curr_vs_prev_cycles: curr_vs_prev_c,
+        curr_vs_prev_instructions: curr_vs_prev_i,
+        curr_vs_peer_cycles: curr_vs_peer_c,
+        curr_vs_peer_instructions: curr_vs_peer_i,
+        run_spread_cycles: spread_c,
+        run_spread_instructions: spread_i,
+        peer_outlier_10x: peer_out,
+        kit_outlier_10x: kit_out,
+        regressed_cycles: reg_c,
+        regressed_instructions: reg_i,
+        owner: owner,
+        failure_arm: fail_arm,
+        failure_exit_code: fail_code,
+        failure_stderr: fail_err,
+    )
+}
+
+pub fn score_suite(input: SuiteInput) -> SuiteSummary {
+    if let Some(reason) = input.not_measured_reason {
+        return SuiteSummary(
+            suite: clone(input.suite),
+            peer_name: clone(input.peer_name),
+            status: string.from("not measured"),
+            reason: clone(reason),
+            unported: clone(input.unported),
+            measured_rows: 0u64,
+            failed_rows: 0u64,
+            peer_outlier_rows: 0u64,
+            kit_outlier_rows: 0u64,
+            regressed_rows: 0u64,
+            geomean_curr_vs_prev_cycles: None,
+            geomean_curr_vs_prev_instructions: None,
+            geomean_curr_vs_peer_cycles: None,
+            geomean_curr_vs_peer_instructions: None,
+            geomean_curr_vs_prev_cycles_no_outliers: None,
+            geomean_curr_vs_prev_instructions_no_outliers: None,
+            geomean_curr_vs_peer_cycles_no_outliers: None,
+            geomean_curr_vs_peer_instructions_no_outliers: None,
+            median_spread_cycles: 0.0,
+            median_spread_instructions: 0.0,
+            max_spread_cycles: 0.0,
+            max_spread_instructions: 0.0,
+            rows: list.new(),
+        )
+    }
+    let mut rows: List[RowScore] = list.new()
+    let mut measured = 0u64
+    let mut failed = 0u64
+    let mut peer_outliers = 0u64
+    let mut kit_outliers = 0u64
+    let mut regressed = 0u64
+
+    let mut cp_c_all: List[f64] = list.new()
+    let mut cp_i_all: List[f64] = list.new()
+    let mut cr_c_all: List[f64] = list.new()
+    let mut cr_i_all: List[f64] = list.new()
+
+    let mut cp_c_no: List[f64] = list.new()
+    let mut cp_i_no: List[f64] = list.new()
+    let mut cr_c_no: List[f64] = list.new()
+    let mut cr_i_no: List[f64] = list.new()
+
+    let mut spreads_c: List[f64] = list.new()
+    let mut spreads_i: List[f64] = list.new()
+    let mut max_sc: f64 = 0.0
+    let mut max_si: f64 = 0.0
+
+    for m in input.rows {
+        let r = score_row(m)
+        if r.status == "failed" {
+            failed += 1u64
+        } else {
+            measured += 1u64
+            list.push(mut spreads_c, r.run_spread_cycles)
+            list.push(mut spreads_i, r.run_spread_instructions)
+            max_sc = max_f64(max_sc, r.run_spread_cycles)
+            max_si = max_f64(max_si, r.run_spread_instructions)
+            if r.peer_outlier_10x {
+                peer_outliers += 1u64
+            }
+            if r.kit_outlier_10x {
+                kit_outliers += 1u64
+            }
+            if r.regressed_cycles || r.regressed_instructions {
+                regressed += 1u64
+            }
+            if let Some(v) = r.curr_vs_prev_cycles {
+                list.push(mut cp_c_all, v)
+                if !r.kit_outlier_10x {
+                    list.push(mut cp_c_no, v)
+                }
+            }
+            if let Some(v) = r.curr_vs_prev_instructions {
+                list.push(mut cp_i_all, v)
+                if !r.kit_outlier_10x {
+                    list.push(mut cp_i_no, v)
+                }
+            }
+            if let Some(v) = r.curr_vs_peer_cycles {
+                list.push(mut cr_c_all, v)
+                if !r.peer_outlier_10x {
+                    list.push(mut cr_c_no, v)
+                }
+            }
+            if let Some(v) = r.curr_vs_peer_instructions {
+                list.push(mut cr_i_all, v)
+                if !r.peer_outlier_10x {
+                    list.push(mut cr_i_no, v)
+                }
+            }
+        }
+        list.push(mut rows, take r)
+    }
+
+    let status = if measured == 0u64 && failed == 0u64 {
+        string.from("not measured")
+    } else {
+        string.from("measured")
+    }
+    let reason = if measured == 0u64 && failed == 0u64 {
+        string.from("no workloads produced measurements")
+    } else {
+        string.new()
+    }
+    SuiteSummary(
+        suite: clone(input.suite),
+        peer_name: clone(input.peer_name),
+        status: status,
+        reason: reason,
+        unported: clone(input.unported),
+        measured_rows: measured,
+        failed_rows: failed,
+        peer_outlier_rows: peer_outliers,
+        kit_outlier_rows: kit_outliers,
+        regressed_rows: regressed,
+        geomean_curr_vs_prev_cycles: geomean(cp_c_all),
+        geomean_curr_vs_prev_instructions: geomean(cp_i_all),
+        geomean_curr_vs_peer_cycles: geomean(cr_c_all),
+        geomean_curr_vs_peer_instructions: geomean(cr_i_all),
+        geomean_curr_vs_prev_cycles_no_outliers: geomean(cp_c_no),
+        geomean_curr_vs_prev_instructions_no_outliers: geomean(cp_i_no),
+        geomean_curr_vs_peer_cycles_no_outliers: geomean(cr_c_no),
+        geomean_curr_vs_peer_instructions_no_outliers: geomean(cr_i_no),
+        median_spread_cycles: median_f64(spreads_c),
+        median_spread_instructions: median_f64(spreads_i),
+        max_spread_cycles: max_sc,
+        max_spread_instructions: max_si,
+        rows: rows,
+    )
+}
+
+/// Builds a complete 5-suite board. Any canonical suite omitted from `inputs` is emitted
+/// explicitly as `"not measured"` with a concrete reason — never silently dropped.
+pub fn build_board(
+    measured_epoch: u64,
+    host: String,
+    allowed_cpus: String,
+    pinned_cpus: List[u64],
+    pmu: String,
+    prev_kit_sha: String,
+    prev_kit_label: String,
+    curr_kit_sha: String,
+    curr_kit_label: String,
+    driver_digest: String,
+    reps: u64,
+    inputs: List[SuiteInput],
+) -> KitScoreBoard {
+    let mut suites: List[SuiteSummary] = list.new()
+    for name in CANONICAL_SUITES {
+        let mut found: Option[SuiteInput] = None
+        for inp in inputs {
+            if inp.suite == name {
+                found = Some(clone(inp))
+                break
+            }
+        }
+        match take found {
+            Some(inp) => list.push(mut suites, score_suite(inp)),
+            None => list.push(
+                mut suites,
+                score_suite(SuiteInput(
+                    suite: clone(name),
+                    peer_name: default_peer_name(name),
+                    not_measured_reason: Some(string.from("suite omitted from run selection")),
+                    unported: list.new(),
+                    rows: list.new(),
+                )),
+            ),
+        }
+    }
+    KitScoreBoard(
+        schema: SCHEMA,
+        measured_at_utc: format_utc(measured_epoch),
+        measured_epoch: measured_epoch,
+        host: clone(host),
+        allowed_cpus: clone(allowed_cpus),
+        pinned_cpus: clone(pinned_cpus),
+        pmu_events: clone(pmu),
+        prev_kit_sha: clone(prev_kit_sha),
+        prev_kit_label: clone(prev_kit_label),
+        curr_kit_sha: clone(curr_kit_sha),
+        curr_kit_label: clone(curr_kit_label),
+        driver_digest: clone(driver_digest),
+        reps: reps,
+        suites: suites,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Pure formatting helpers (UTC, fixed-point decimals, JSON/HTML escaping)
+// ---------------------------------------------------------------------------
+
+fn pad2(v: u64) -> String {
+    if v < 10u64 {
+        "0\(v)"
+    } else {
+        "\(v)"
+    }
+}
+
+fn pad4(v: u64) -> String {
+    if v < 10u64 {
+        "000\(v)"
+    } else if v < 100u64 {
+        "00\(v)"
+    } else if v < 1000u64 {
+        "0\(v)"
+    } else {
+        "\(v)"
+    }
+}
+
+/// Converts Unix epoch seconds into ISO-8601 UTC (`YYYY-MM-DDTHH:MM:SSZ`).
+pub fn format_utc(epoch: u64) -> String {
+    let days = epoch / 86400u64
+    let rem = epoch % 86400u64
+    let hour = rem / 3600u64
+    let minute = (rem % 3600u64) / 60u64
+    let second = rem % 60u64
+    // Howard Hinnant's civil_from_days algorithm (epoch >= 0 => z >= 719468)
+    let z = days + 719468u64
+    let era = z / 146097u64
+    let doe = z - era * 146097u64
+    let yoe = (doe - doe / 1460u64 + doe / 36524u64 - doe / 146096u64) / 365u64
+    let y0 = yoe + era * 400u64
+    let doy = doe - (365u64 * yoe + yoe / 4u64 - yoe / 100u64)
+    let mp = (5u64 * doy + 2u64) / 153u64
+    let d = doy - (153u64 * mp + 2u64) / 5u64 + 1u64
+    let m = if mp < 10u64 {
+        mp + 3u64
+    } else {
+        mp - 9u64
+    }
+    let y = if m <= 2u64 {
+        y0 + 1u64
+    } else {
+        y0
+    }
+    "\(pad4(y))-\(pad2(m))-\(pad2(d))T\(pad2(hour)):\(pad2(minute)):\(pad2(second))Z"
+}
+
+fn pow10(n: u64) -> u64 {
+    let mut p = 1u64
+    for _ in 0u64 .. n {
+        p = p * 10u64
+    }
+    p
+}
+
+pub fn format_fixed(v: f64, decimals: u64) -> String {
+    if !std.float.is_finite(v) {
+        return string.from("N/A")
+    }
+    let neg = v < 0.0
+    let mag = if neg {
+        0.0 - v
+    } else {
+        v
+    }
+    let scale = pow10(decimals)
+    let scale_f: f64 = float.from_int(scale)
+    let scaled = result.unwrap_or(float.to_int(float.round(mag * scale_f)), 0u64)
+    let whole = scaled / scale
+    let frac = scaled % scale
+    let sign = if neg && scaled > 0u64 {
+        "-"
+    } else {
+        ""
+    }
+    if decimals == 0u64 {
+        return "\(sign)\(whole)"
+    }
+    let mut frac_s = "\(frac)"
+    while string.byte_len(frac_s) < decimals {
+        frac_s = "0\(frac_s)"
+    }
+    "\(sign)\(whole).\(frac_s)"
+}
+
+fn fmt_ratio(v: Option[f64]) -> String {
+    match v {
+        Some(x) => "\(format_fixed(x, 3u64))x",
+        None => string.from("—"),
+    }
+}
+
+fn fmt_pct(v: f64) -> String {
+    "\(format_fixed(v * 100.0, 2u64))%"
+}
+
+fn fmt_count_compact(v: u64) -> String {
+    let vf: f64 = float.from_int(v)
+    if v >= 1000000000u64 {
+        "\(format_fixed(vf / 1000000000.0, 2u64))G"
+    } else if v >= 1000000u64 {
+        "\(format_fixed(vf / 1000000.0, 2u64))M"
+    } else if v >= 1000u64 {
+        "\(format_fixed(vf / 1000.0, 1u64))K"
+    } else {
+        "\(v)"
+    }
+}
+
+fn fmt_opt_count(arm: Option[ArmStats], is_cycles: bool) -> String {
+    match arm {
+        Some(a) => fmt_count_compact(if is_cycles {
+            a.min_cycles
+        } else {
+            a.min_instructions
+        }),
+        None => string.from("—"),
+    }
+}
+
+fn short_sha(sha: String) -> String {
+    if string.byte_len(sha) > 12u64 {
+        clone(string.slice(sha, 0u64, 12u64))
+    } else {
+        clone(sha)
+    }
+}
+
+fn json_escape(s: String) -> String {
+    let mut out = string.from("\"")
+    for b in string.as_bytes(s) {
+        if b == b'"' {
+            string.push(mut out, "\\\"")
+        } else if b == b'\\' {
+            string.push(mut out, "\\\\")
+        } else if b == b'\n' {
+            string.push(mut out, "\\n")
+        } else if b == b'\r' {
+            string.push(mut out, "\\r")
+        } else if b == b'\t' {
+            string.push(mut out, "\\t")
+        } else if b < 32u8 {
+            string.push(mut out, " ")
+        } else {
+            let mut one: Bytes = list.new()
+            list.push(mut one, b)
+            match string.from_utf8(take one) {
+                Ok(ch) => string.push(mut out, ch),
+                Error(_) => string.push(mut out, "?"),
+            }
+        }
+    }
+    string.push(mut out, "\"")
+    out
+}
+
+fn json_opt_f64(v: Option[f64]) -> String {
+    match v {
+        Some(x) if std.float.is_finite(x) => format_fixed(x, 6u64),
+        Some(..) | None => string.from("null"),
+    }
+}
+
+fn json_opt_str(v: Option[String]) -> String {
+    match v {
+        Some(s) => json_escape(s),
+        None => string.from("null"),
+    }
+}
+
+fn json_opt_i64(v: Option[i64]) -> String {
+    match v {
+        Some(n) => "\(n)",
+        None => string.from("null"),
+    }
+}
+
+fn json_arm_stats(a: Option[ArmStats]) -> String {
+    match a {
+        None => string.from("null"),
+        Some(s) => "{\"reps\":\(s.reps),\"min_cycles\":\(s.min_cycles),\"max_cycles\":\(s.max_cycles),\"min_instructions\":\(s.min_instructions),\"max_instructions\":\(s.max_instructions),\"spread_cycles\":\(format_fixed(s.spread_cycles, 6u64)),\"spread_instructions\":\(format_fixed(s.spread_instructions, 6u64))}",
+    }
+}
+
+fn html_escape(s: String) -> String {
+    let mut out = string.new()
+    string.push_replaced(mut out, s, "&", "&amp;")
+    let mut out2 = string.new()
+    string.push_replaced(mut out2, out, "<", "&lt;")
+    let mut out3 = string.new()
+    string.push_replaced(mut out3, out2, ">", "&gt;")
+    let mut out4 = string.new()
+    string.push_replaced(mut out4, out3, "\"", "&quot;")
+    out4
+}
+
+fn csv_u64(xs: List[u64]) -> String {
+    let mut out = string.new()
+    for i in 0u64 .. list.len(xs) {
+        if i > 0u64 {
+            string.push(mut out, ",")
+        }
+        string.push(mut out, "\(xs[i])")
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Hirsel Renderers: JSON, Markdown, HTML, history.tsv
+// ---------------------------------------------------------------------------
+
+pub fn render_json(board: KitScoreBoard) -> String {
+    let mut out = string.from("{\n")
+    string.push(mut out, "  \"schema\": \(json_escape(board.schema)),\n")
+    string.push(mut out, "  \"measured_at_utc\": \(json_escape(board.measured_at_utc)),\n")
+    string.push(mut out, "  \"measured_epoch\": \(board.measured_epoch),\n")
+    string.push(mut out, "  \"host\": \(json_escape(board.host)),\n")
+    string.push(mut out, "  \"allowed_cpus\": \(json_escape(board.allowed_cpus)),\n")
+    string.push(mut out, "  \"pinned_cpus\": [\(csv_u64(board.pinned_cpus))],\n")
+    string.push(mut out, "  \"pmu_events\": \(json_escape(board.pmu_events)),\n")
+    string.push(mut out, "  \"prev_kit_sha\": \(json_escape(board.prev_kit_sha)),\n")
+    string.push(mut out, "  \"prev_kit_label\": \(json_escape(board.prev_kit_label)),\n")
+    string.push(mut out, "  \"curr_kit_sha\": \(json_escape(board.curr_kit_sha)),\n")
+    string.push(mut out, "  \"curr_kit_label\": \(json_escape(board.curr_kit_label)),\n")
+    string.push(mut out, "  \"driver_digest\": \(json_escape(board.driver_digest)),\n")
+    string.push(mut out, "  \"reps\": \(board.reps),\n")
+
+    // Top-level regressions and failures lists
+    string.push(mut out, "  \"regressions\": [")
+    let mut first_reg = true
+    for s in board.suites {
+        for r in s.rows {
+            if r.regressed_cycles || r.regressed_instructions {
+                if !first_reg {
+                    string.push(mut out, ",")
+                }
+                first_reg = false
+                string.push(
+                    mut out,
+                    "\n    {\"suite\":\(json_escape(r.suite)),\"workload\":\(json_escape(r.workload)),\"curr_vs_prev_cycles\":\(json_opt_f64(r.curr_vs_prev_cycles)),\"curr_vs_prev_instructions\":\(json_opt_f64(r.curr_vs_prev_instructions)),\"run_spread_cycles\":\(format_fixed(r.run_spread_cycles, 6u64)),\"run_spread_instructions\":\(format_fixed(r.run_spread_instructions, 6u64)),\"owner\":\(json_opt_str(r.owner))}",
+                )
+            }
+        }
+    }
+    if !first_reg {
+        string.push(mut out, "\n  ")
+    }
+    string.push(mut out, "],\n")
+
+    string.push(mut out, "  \"failures\": [")
+    let mut first_fail = true
+    for s in board.suites {
+        for r in s.rows {
+            if r.status == "failed" {
+                if !first_fail {
+                    string.push(mut out, ",")
+                }
+                first_fail = false
+                string.push(
+                    mut out,
+                    "\n    {\"suite\":\(json_escape(r.suite)),\"workload\":\(json_escape(r.workload)),\"arm\":\(json_opt_str(r.failure_arm)),\"exit_code\":\(json_opt_i64(r.failure_exit_code)),\"stderr\":\(json_escape(r.failure_stderr)),\"owner\":\(json_opt_str(r.owner))}",
+                )
+            }
+        }
+    }
+    if !first_fail {
+        string.push(mut out, "\n  ")
+    }
+    string.push(mut out, "],\n")
+
+    string.push(mut out, "  \"suites\": [\n")
+    for si in 0u64 .. list.len(board.suites) {
+        let s = board.suites[si]
+        string.push(mut out, "    {\n")
+        string.push(mut out, "      \"suite\": \(json_escape(s.suite)),\n")
+        string.push(mut out, "      \"peer_name\": \(json_escape(s.peer_name)),\n")
+        string.push(mut out, "      \"status\": \(json_escape(s.status)),\n")
+        string.push(mut out, "      \"reason\": \(json_escape(s.reason)),\n")
+        string.push(mut out, "      \"unported\": [")
+        for ui in 0u64 .. list.len(s.unported) {
+            if ui > 0u64 {
+                string.push(mut out, ", ")
+            }
+            string.push(mut out, json_escape(s.unported[ui]))
+        }
+        string.push(mut out, "],\n")
+        string.push(mut out, "      \"measured_rows\": \(s.measured_rows),\n")
+        string.push(mut out, "      \"failed_rows\": \(s.failed_rows),\n")
+        string.push(mut out, "      \"peer_outlier_rows\": \(s.peer_outlier_rows),\n")
+        string.push(mut out, "      \"kit_outlier_rows\": \(s.kit_outlier_rows),\n")
+        string.push(mut out, "      \"regressed_rows\": \(s.regressed_rows),\n")
+        string.push(
+            mut out,
+            "      \"geomean_curr_vs_prev_cycles\": \(json_opt_f64(s.geomean_curr_vs_prev_cycles)),\n",
+        )
+        string.push(
+            mut out,
+            "      \"geomean_curr_vs_prev_instructions\": \(json_opt_f64(s.geomean_curr_vs_prev_instructions)),\n",
+        )
+        string.push(
+            mut out,
+            "      \"geomean_curr_vs_peer_cycles\": \(json_opt_f64(s.geomean_curr_vs_peer_cycles)),\n",
+        )
+        string.push(
+            mut out,
+            "      \"geomean_curr_vs_peer_instructions\": \(json_opt_f64(s.geomean_curr_vs_peer_instructions)),\n",
+        )
+        string.push(
+            mut out,
+            "      \"geomean_curr_vs_prev_cycles_no_outliers\": \(json_opt_f64(s.geomean_curr_vs_prev_cycles_no_outliers)),\n",
+        )
+        string.push(
+            mut out,
+            "      \"geomean_curr_vs_prev_instructions_no_outliers\": \(json_opt_f64(s.geomean_curr_vs_prev_instructions_no_outliers)),\n",
+        )
+        string.push(
+            mut out,
+            "      \"geomean_curr_vs_peer_cycles_no_outliers\": \(json_opt_f64(s.geomean_curr_vs_peer_cycles_no_outliers)),\n",
+        )
+        string.push(
+            mut out,
+            "      \"geomean_curr_vs_peer_instructions_no_outliers\": \(json_opt_f64(s.geomean_curr_vs_peer_instructions_no_outliers)),\n",
+        )
+        string.push(
+            mut out,
+            "      \"median_spread_cycles\": \(format_fixed(s.median_spread_cycles, 6u64)),\n",
+        )
+        string.push(
+            mut out,
+            "      \"median_spread_instructions\": \(format_fixed(s.median_spread_instructions, 6u64)),\n",
+        )
+        string.push(
+            mut out,
+            "      \"max_spread_cycles\": \(format_fixed(s.max_spread_cycles, 6u64)),\n",
+        )
+        string.push(
+            mut out,
+            "      \"max_spread_instructions\": \(format_fixed(s.max_spread_instructions, 6u64)),\n",
+        )
+        string.push(mut out, "      \"rows\": [")
+        for ri in 0u64 .. list.len(s.rows) {
+            let r = s.rows[ri]
+            if ri > 0u64 {
+                string.push(mut out, ",")
+            }
+            string.push(
+                mut out,
+                "\n        {\"workload\":\(json_escape(r.workload)),\"status\":\(json_escape(r.status)),\"prev\":\(json_arm_stats(r.prev)),\"curr\":\(json_arm_stats(r.curr)),\"peer\":\(json_arm_stats(r.peer)),\"curr_vs_prev_cycles\":\(json_opt_f64(r.curr_vs_prev_cycles)),\"curr_vs_prev_instructions\":\(json_opt_f64(r.curr_vs_prev_instructions)),\"curr_vs_peer_cycles\":\(json_opt_f64(r.curr_vs_peer_cycles)),\"curr_vs_peer_instructions\":\(json_opt_f64(r.curr_vs_peer_instructions)),\"run_spread_cycles\":\(format_fixed(r.run_spread_cycles, 6u64)),\"run_spread_instructions\":\(format_fixed(r.run_spread_instructions, 6u64)),\"peer_outlier_10x\":\(r.peer_outlier_10x),\"kit_outlier_10x\":\(r.kit_outlier_10x),\"regressed_cycles\":\(r.regressed_cycles),\"regressed_instructions\":\(r.regressed_instructions),\"owner\":\(json_opt_str(r.owner)),\"failure_arm\":\(json_opt_str(r.failure_arm)),\"failure_exit_code\":\(json_opt_i64(r.failure_exit_code)),\"failure_stderr\":\(json_escape(r.failure_stderr))}",
+            )
+        }
+        if !list.is_empty(s.rows) {
+            string.push(mut out, "\n      ")
+        }
+        string.push(mut out, "]\n    }")
+        if si + 1u64 < list.len(board.suites) {
+            string.push(mut out, ",")
+        }
+        string.push(mut out, "\n")
+    }
+    string.push(mut out, "  ]\n}\n")
+    out
+}
+
+pub fn render_markdown(board: KitScoreBoard) -> String {
+    let mut out = string.new()
+    string.push(mut out, "# Hirsel Compiler-Kit 5-Suite Scoreboard\n\n")
+    string.push(mut out, "- **Measured (UTC):** `\(board.measured_at_utc)` (`\(board.measured_epoch)`)\n")
+    string.push(mut out, "- **Host:** `\(board.host)` | **Allowed CPUs:** `\(board.allowed_cpus)` | **Pinned P-cores:** `\(csv_u64(board.pinned_cpus))`\n")
+    string.push(mut out, "- **PMU Events:** `\(board.pmu_events)` | **Interleaved Reps:** `\(board.reps)`\n")
+    string.push(mut out, "- **Prev Kit:** `\(short_sha(board.prev_kit_sha))` (`\(board.prev_kit_label)`)\n")
+    string.push(mut out, "- **Curr Kit:** `\(short_sha(board.curr_kit_sha))` (`\(board.curr_kit_label)`)\n\n")
+
+    string.push(mut out, "## 5-Suite Summary (Lower Ratio = Better)\n\n")
+    string.push(
+        mut out,
+        "| Suite | Peer | Status | Rows (OK/Fail) | Curr/Prev Cyc (All / No >10x) | Curr/Prev Insn (All / No >10x) | Curr/Peer Cyc (All / No >10x) | Curr/Peer Insn (All / No >10x) | Med Spread (Cyc/Insn) | >10x Outliers | Regressions |\n",
+    )
+    string.push(
+        mut out,
+        "|---|---|---|---|---|---|---|---|---|---|---|\n",
+    )
+    for s in board.suites {
+        let status_cell = if s.status == "measured" {
+            string.from("measured")
+        } else {
+            "not measured (\(s.reason))"
+        }
+        string.push(
+            mut out,
+            "| \(s.suite) | \(s.peer_name) | \(status_cell) | \(s.measured_rows)/\(s.failed_rows) | \(fmt_ratio(s.geomean_curr_vs_prev_cycles)) / \(fmt_ratio(s.geomean_curr_vs_prev_cycles_no_outliers)) | \(fmt_ratio(s.geomean_curr_vs_prev_instructions)) / \(fmt_ratio(s.geomean_curr_vs_prev_instructions_no_outliers)) | \(fmt_ratio(s.geomean_curr_vs_peer_cycles)) / \(fmt_ratio(s.geomean_curr_vs_peer_cycles_no_outliers)) | \(fmt_ratio(s.geomean_curr_vs_peer_instructions)) / \(fmt_ratio(s.geomean_curr_vs_peer_instructions_no_outliers)) | \(fmt_pct(s.median_spread_cycles)) / \(fmt_pct(s.median_spread_instructions)) | \(s.peer_outlier_rows) | \(s.regressed_rows) |\n",
+        )
+    }
+
+    string.push(mut out, "\n## Regressions Above Spread (Auto-Owned)\n\n")
+    let mut any_reg = false
+    for s in board.suites {
+        for r in s.rows {
+            if r.regressed_cycles || r.regressed_instructions {
+                if !any_reg {
+                    string.push(
+                        mut out,
+                        "| Suite | Workload | Curr/Prev Cyc | Spread Cyc | Curr/Prev Insn | Spread Insn | Owner |\n|---|---|---|---|---|---|---|\n",
+                    )
+                    any_reg = true
+                }
+                let owner = option.unwrap_or(clone(r.owner), string.from("Compiler Core"))
+                string.push(
+                    mut out,
+                    "| \(r.suite) | `\(r.workload)` | \(fmt_ratio(r.curr_vs_prev_cycles)) | \(fmt_pct(r.run_spread_cycles)) | \(fmt_ratio(r.curr_vs_prev_instructions)) | \(fmt_pct(r.run_spread_instructions)) | **\(owner)** |\n",
+                )
+            }
+        }
+    }
+    if !any_reg {
+        string.push(mut out, "None — no row regressed beyond its own interleaved run spread.\n")
+    }
+
+    string.push(mut out, "\n## Failures Captured\n\n")
+    let mut any_fail = false
+    for s in board.suites {
+        for r in s.rows {
+            if r.status == "failed" {
+                if !any_fail {
+                    string.push(
+                        mut out,
+                        "| Suite | Workload | Arm | Exit | Owner | Stderr / Detail |\n|---|---|---|---|---|---|\n",
+                    )
+                    any_fail = true
+                }
+                let arm = option.unwrap_or(clone(r.failure_arm), string.from("curr"))
+                let code = match r.failure_exit_code {
+                    Some(c) => "\(c)",
+                    None => string.from("?"),
+                }
+                let owner = option.unwrap_or(clone(r.owner), string.from("Compiler Core"))
+                let mut detail = string.new()
+                string.push_replaced(mut detail, r.failure_stderr, "\n", " ")
+                let mut clean_detail = string.new()
+                string.push_replaced(mut clean_detail, detail, "|", "/")
+                string.push(
+                    mut out,
+                    "| \(r.suite) | `\(r.workload)` | `\(arm)` | \(code) | **\(owner)** | `\(clean_detail)` |\n",
+                )
+            }
+        }
+    }
+    if !any_fail {
+        string.push(mut out, "None.\n")
+    }
+
+    string.push(mut out, "\n## Per-Suite Breakdown\n")
+    for s in board.suites {
+        string.push(mut out, "\n### \(s.suite) (Peer: \(s.peer_name))\n\n")
+        if s.status != "measured" {
+            string.push(mut out, "**Status:** `not measured` — \(s.reason)\n")
+            continue
+        }
+        if !list.is_empty(s.unported) {
+            let mut ulist = string.new()
+            string.join(mut ulist, s.unported, ", ")
+            string.push(mut out, "_Unported (moved, skipped explicitly):_ `\(ulist)`\n\n")
+        }
+        string.push(
+            mut out,
+            "| Workload | Prev Cyc | Curr Cyc | Peer Cyc | Curr/Prev Cyc | Curr/Peer Cyc | Curr/Prev Insn | Curr/Peer Insn | Spread Cyc | Flags | Owner |\n",
+        )
+        string.push(mut out, "|---|---|---|---|---|---|---|---|---|---|---|\n")
+        for r in s.rows {
+            let mut flags = string.new()
+            if r.status == "failed" {
+                string.push(mut flags, "FAIL")
+            }
+            if r.peer_outlier_10x {
+                if string.byte_len(flags) > 0u64 {
+                    string.push(mut flags, ",")
+                }
+                string.push(mut flags, ">10x-peer")
+            }
+            if r.kit_outlier_10x {
+                if string.byte_len(flags) > 0u64 {
+                    string.push(mut flags, ",")
+                }
+                string.push(mut flags, ">10x-kit")
+            }
+            if r.regressed_cycles || r.regressed_instructions {
+                if string.byte_len(flags) > 0u64 {
+                    string.push(mut flags, ",")
+                }
+                string.push(mut flags, "REGR")
+            }
+            if string.byte_len(flags) == 0u64 {
+                flags = string.from("—")
+            }
+            let owner = option.unwrap_or(clone(r.owner), string.from("—"))
+            string.push(
+                mut out,
+                "| `\(r.workload)` | \(fmt_opt_count(r.prev, true)) | \(fmt_opt_count(r.curr, true)) | \(fmt_opt_count(r.peer, true)) | \(fmt_ratio(r.curr_vs_prev_cycles)) | \(fmt_ratio(r.curr_vs_peer_cycles)) | \(fmt_ratio(r.curr_vs_prev_instructions)) | \(fmt_ratio(r.curr_vs_peer_instructions)) | \(fmt_pct(r.run_spread_cycles)) | \(flags) | \(owner) |\n",
+            )
+        }
+    }
+    out
+}
+
+pub fn render_html(board: KitScoreBoard) -> String {
+    let mut out = string.new()
+    string.push(mut out, "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n")
+    string.push(mut out, "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n")
+    string.push(mut out, "<title>Hirsel Compiler-Kit 5-Suite Scoreboard</title>\n")
+    string.push(mut out, "<style>\n")
+    string.push(mut out, ":root{--bg:#0d1117;--panel:#161b22;--border:#30363d;--fg:#e6edf3;--muted:#8b949e;--good:#3fb950;--warn:#d29922;--bad:#f85149;--accent:#58a6ff;}\n")
+    string.push(mut out, "body{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;background:var(--bg);color:var(--fg);margin:0;padding:24px;line-height:1.45;}\n")
+    string.push(mut out, "h1,h2,h3{margin:0 0 12px 0;font-weight:600;}\n")
+    string.push(mut out, "a{color:var(--accent);text-decoration:none;} a:hover{text-decoration:underline;}\n")
+    string.push(mut out, ".meta{background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:14px 16px;margin-bottom:20px;font-size:13px;}\n")
+    string.push(mut out, ".cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px;margin-bottom:24px;}\n")
+    string.push(mut out, ".card{background:var(--panel);border:1px solid var(--border);border-radius:8px;padding:14px;}\n")
+    string.push(mut out, ".badge{display:inline-block;padding:2px 7px;border-radius:12px;font-size:11px;font-weight:600;}\n")
+    string.push(mut out, ".ok{background:#122d1b;color:var(--good);} .warn{background:#2e240d;color:var(--warn);} .bad{background:#341315;color:var(--bad);}\n")
+    string.push(mut out, "table{width:100%;border-collapse:collapse;margin-bottom:24px;font-size:12px;background:var(--panel);border:1px solid var(--border);}\n")
+    string.push(mut out, "th,td{padding:7px 9px;border-bottom:1px solid var(--border);text-align:left;white-space:nowrap;}\n")
+    string.push(mut out, "th{color:var(--muted);background:#12171e;}\n")
+    string.push(mut out, "td.num{text-align:right;} .muted{color:var(--muted);} .regr{color:var(--bad);font-weight:600;} .win{color:var(--good);}\n")
+    string.push(mut out, "</style>\n</head>\n<body>\n")
+    string.push(mut out, "<h1>Hirsel Compiler-Kit 5-Suite Scoreboard</h1>\n")
+    string.push(mut out, "<div class=\"meta\">\n")
+    string.push(mut out, "<strong>UTC:</strong> \(html_escape(board.measured_at_utc)) &middot; ")
+    string.push(mut out, "<strong>Host:</strong> \(html_escape(board.host)) &middot; ")
+    string.push(mut out, "<strong>Allowed CPUs:</strong> \(html_escape(board.allowed_cpus)) &middot; ")
+    string.push(mut out, "<strong>Pinned P-cores:</strong> \(csv_u64(board.pinned_cpus)) &middot; ")
+    string.push(mut out, "<strong>PMU:</strong> \(html_escape(board.pmu_events)) &middot; ")
+    string.push(mut out, "<strong>Reps:</strong> \(board.reps)<br>\n")
+    string.push(mut out, "<strong>Prev Kit:</strong> <code>\(html_escape(short_sha(board.prev_kit_sha)))</code> (\(html_escape(board.prev_kit_label))) &rarr; ")
+    string.push(mut out, "<strong>Curr Kit:</strong> <code>\(html_escape(short_sha(board.curr_kit_sha)))</code> (\(html_escape(board.curr_kit_label))) &middot; ")
+    string.push(mut out, "<a href=\"latest.json\">latest.json</a> &middot; <a href=\"latest.md\">latest.md</a> &middot; <a href=\"../\">Site Root</a>\n")
+    string.push(mut out, "</div>\n")
+
+    // Summary cards for all 5 suites
+    string.push(mut out, "<div class=\"cards\">\n")
+    for s in board.suites {
+        let badge_cls = if s.status != "measured" {
+            "warn"
+        } else if s.regressed_rows > 0u64 || s.failed_rows > 0u64 {
+            "bad"
+        } else {
+            "ok"
+        }
+        string.push(mut out, "<div class=\"card\">\n")
+        string.push(mut out, "<h3>\(html_escape(s.suite)) <span class=\"badge \(badge_cls)\">\(html_escape(s.status))</span></h3>\n")
+        string.push(mut out, "<div class=\"muted\">Peer: \(html_escape(s.peer_name)) &middot; OK \(s.measured_rows) / Fail \(s.failed_rows)</div>\n")
+        if s.status != "measured" {
+            string.push(mut out, "<p class=\"muted\">\(html_escape(s.reason))</p>\n")
+        } else {
+            string.push(mut out, "<div>Curr/Prev Cyc: <strong>\(fmt_ratio(s.geomean_curr_vs_prev_cycles))</strong> (no &gt;10x: \(fmt_ratio(s.geomean_curr_vs_prev_cycles_no_outliers)))</div>\n")
+            string.push(mut out, "<div>Curr/Prev Insn: <strong>\(fmt_ratio(s.geomean_curr_vs_prev_instructions))</strong> (no &gt;10x: \(fmt_ratio(s.geomean_curr_vs_prev_instructions_no_outliers)))</div>\n")
+            string.push(mut out, "<div>Curr/Peer Cyc: <strong>\(fmt_ratio(s.geomean_curr_vs_peer_cycles))</strong> (no &gt;10x: \(fmt_ratio(s.geomean_curr_vs_peer_cycles_no_outliers)))</div>\n")
+            string.push(mut out, "<div>Curr/Peer Insn: <strong>\(fmt_ratio(s.geomean_curr_vs_peer_instructions))</strong> (no &gt;10x: \(fmt_ratio(s.geomean_curr_vs_peer_instructions_no_outliers)))</div>\n")
+            string.push(mut out, "<div class=\"muted\">Med spread: \(fmt_pct(s.median_spread_cycles)) cyc / \(fmt_pct(s.median_spread_instructions)) insn &middot; Outliers: \(s.peer_outlier_rows) &middot; Regressions: \(s.regressed_rows)</div>\n")
+        }
+        string.push(mut out, "</div>\n")
+    }
+    string.push(mut out, "</div>\n")
+
+    // Regressions & Failures section
+    string.push(mut out, "<h2>Regressions Above Spread &amp; Captured Failures</h2>\n")
+    string.push(mut out, "<table><thead><tr><th>Suite</th><th>Workload</th><th>Kind</th><th>Curr/Prev Cyc</th><th>Spread</th><th>Detail</th><th>Owner</th></tr></thead><tbody>\n")
+    let mut alert_count = 0u64
+    for s in board.suites {
+        for r in s.rows {
+            if r.status == "failed" {
+                alert_count += 1u64
+                let owner = option.unwrap_or(clone(r.owner), string.from("Compiler Core"))
+                let code = match r.failure_exit_code {
+                    Some(c) => "exit \(c)",
+                    None => string.from("failed"),
+                }
+                string.push(
+                    mut out,
+                    "<tr><td>\(html_escape(r.suite))</td><td><code>\(html_escape(r.workload))</code></td><td class=\"regr\">FAIL (\(code))</td><td class=\"num\">—</td><td class=\"num\">—</td><td>\(html_escape(r.failure_stderr))</td><td><strong>\(html_escape(owner))</strong></td></tr>\n",
+                )
+            } else if r.regressed_cycles || r.regressed_instructions {
+                alert_count += 1u64
+                let owner = option.unwrap_or(clone(r.owner), string.from("Compiler Core"))
+                string.push(
+                    mut out,
+                    "<tr><td>\(html_escape(r.suite))</td><td><code>\(html_escape(r.workload))</code></td><td class=\"regr\">REGRESSION</td><td class=\"num regr\">\(fmt_ratio(r.curr_vs_prev_cycles))</td><td class=\"num\">\(fmt_pct(r.run_spread_cycles))</td><td>insn \(fmt_ratio(r.curr_vs_prev_instructions)) (spread \(fmt_pct(r.run_spread_instructions)))</td><td><strong>\(html_escape(owner))</strong></td></tr>\n",
+                )
+            }
+        }
+    }
+    if alert_count == 0u64 {
+        string.push(mut out, "<tr><td colspan=\"7\" class=\"muted\">No regressions beyond spread and no failures.</td></tr>\n")
+    }
+    string.push(mut out, "</tbody></table>\n")
+
+    // Per-suite detail tables
+    for s in board.suites {
+        string.push(mut out, "<h2>\(html_escape(s.suite)) (Peer: \(html_escape(s.peer_name)))</h2>\n")
+        if s.status != "measured" {
+            string.push(mut out, "<p class=\"muted\">Not measured: \(html_escape(s.reason))</p>\n")
+            continue
+        }
+        if !list.is_empty(s.unported) {
+            let mut ulist = string.new()
+            string.join(mut ulist, s.unported, ", ")
+            string.push(mut out, "<p class=\"muted\">Unported (moved, skipped explicitly): <code>\(html_escape(ulist))</code></p>\n")
+        }
+        string.push(mut out, "<table><thead><tr><th>Workload</th><th class=\"num\">Prev Cyc</th><th class=\"num\">Curr Cyc</th><th class=\"num\">Peer Cyc</th><th class=\"num\">Curr/Prev Cyc</th><th class=\"num\">Curr/Peer Cyc</th><th class=\"num\">Curr/Prev Insn</th><th class=\"num\">Curr/Peer Insn</th><th class=\"num\">Spread Cyc</th><th>Flags</th><th>Owner</th></tr></thead><tbody>\n")
+        for r in s.rows {
+            let mut flags = string.new()
+            if r.status == "failed" {
+                string.push(mut flags, "FAIL")
+            }
+            if r.peer_outlier_10x {
+                if string.byte_len(flags) > 0u64 {
+                    string.push(mut flags, ",")
+                }
+                string.push(mut flags, ">10x-peer")
+            }
+            if r.regressed_cycles || r.regressed_instructions {
+                if string.byte_len(flags) > 0u64 {
+                    string.push(mut flags, ",")
+                }
+                string.push(mut flags, "REGR")
+            }
+            if string.byte_len(flags) == 0u64 {
+                flags = string.from("—")
+            }
+            let owner = option.unwrap_or(clone(r.owner), string.from("—"))
+            let cp_cls = if r.regressed_cycles {
+                "num regr"
+            } else {
+                "num"
+            }
+            string.push(
+                mut out,
+                "<tr><td><code>\(html_escape(r.workload))</code></td><td class=\"num\">\(fmt_opt_count(r.prev, true))</td><td class=\"num\">\(fmt_opt_count(r.curr, true))</td><td class=\"num\">\(fmt_opt_count(r.peer, true))</td><td class=\"\(cp_cls)\">\(fmt_ratio(r.curr_vs_prev_cycles))</td><td class=\"num\">\(fmt_ratio(r.curr_vs_peer_cycles))</td><td class=\"num\">\(fmt_ratio(r.curr_vs_prev_instructions))</td><td class=\"num\">\(fmt_ratio(r.curr_vs_peer_instructions))</td><td class=\"num\">\(fmt_pct(r.run_spread_cycles))</td><td>\(html_escape(flags))</td><td>\(html_escape(owner))</td></tr>\n",
+            )
+        }
+        string.push(mut out, "</tbody></table>\n")
+    }
+    string.push(mut out, "</body>\n</html>\n")
+    out
+}
+
+fn ratio_prose(ratio: f64, peer_name: String) -> String {
+    if !std.float.is_finite(ratio) || ratio <= 0.0 {
+        return string.from("N/A")
+    }
+    if ratio >= 1.0 {
+        "\(format_fixed(ratio, 2u64))× slower than \(peer_name)"
+    } else {
+        "\(format_fixed(1.0 / ratio, 2u64))× faster than \(peer_name)"
+    }
+}
+
+/// Renders 15-column TSV lines ready to append to `history.tsv`.
+/// Schema:
+/// measured_at_utc measured_epoch tier suite host hirsel_sha driver_digest workload metric
+/// hirsel_num hirsel_display peer_name peer_num peer_display ratio_display
+pub fn render_history_tsv_rows(board: KitScoreBoard) -> String {
+    let mut out = string.new()
+    for s in board.suites {
+        if s.status != "measured" {
+            continue
+        }
+        for r in s.rows {
+            if r.status != "ok" {
+                continue
+            }
+            let (Some(curr), Some(peer)) = (r.curr, r.peer) else {
+                continue
+            }
+            if let Some(rc) = r.curr_vs_peer_cycles {
+                string.push(
+                    mut out,
+                    "\(board.measured_at_utc)\t\(board.measured_epoch)\tkit-score\t\(s.suite)\t\(board.host)\t\(board.curr_kit_sha)\t\(board.driver_digest)\t\(r.workload)\tcycles\t\(curr.min_cycles)\t\(fmt_count_compact(curr.min_cycles)) cyc (spread \(fmt_pct(r.run_spread_cycles)))\t\(s.peer_name)\t\(peer.min_cycles)\t\(fmt_count_compact(peer.min_cycles)) cyc\t\(ratio_prose(rc, s.peer_name))\n",
+                )
+            }
+            if let Some(ri) = r.curr_vs_peer_instructions {
+                string.push(
+                    mut out,
+                    "\(board.measured_at_utc)\t\(board.measured_epoch)\tkit-score\t\(s.suite)\t\(board.host)\t\(board.curr_kit_sha)\t\(board.driver_digest)\t\(r.workload)\tinstructions\t\(curr.min_instructions)\t\(fmt_count_compact(curr.min_instructions)) insn (spread \(fmt_pct(r.run_spread_instructions)))\t\(s.peer_name)\t\(peer.min_instructions)\t\(fmt_count_compact(peer.min_instructions)) insn\t\(ratio_prose(ri, s.peer_name))\n",
+                )
+            }
+        }
+    }
+    out
+}
