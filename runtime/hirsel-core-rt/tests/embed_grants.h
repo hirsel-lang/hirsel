@@ -38,6 +38,9 @@ static void linked_name(HirselCoreContext *ctx, word dir, const char *link, word
     r = hirsel_core_host_op(ctx,0,dir,&name[FILE_],3,0);
     assert(r.error.tag == change && (change || !hirsel_core_host_op(ctx,3,r.value,NULL,0,0).error.tag));
     assert(hirsel_core_host_dir_entry(ctx,14,dir,&name[FILE_],&name[MOVED],0).error.tag == change);
+    assert(hirsel_core_host_dir_entry(ctx,95,dir,&name[MOVED],&name[INNER],0).error.tag == (change ? change : 3));
+    assert(hirsel_core_host_dir_entry(ctx,95,dir,&name[MOVED],&name[FILE_],0).error.tag == change);
+    assert(hirsel_core_host_dir_entry(ctx,95,dir,&name[FILE_],&name[MOVED],0).error.tag == change);
     assert(hirsel_core_host_dir_entry(ctx,214,dir,&name[NEST],&name[FILE_],0).error.tag == 2);
     assert(hirsel_core_host_op(ctx,8,dir,&name[MOVED],0,0).error.tag == change);
     assert(hirsel_core_host_op(ctx,94,dir,&name[INNER],0,0).error.tag == 2);

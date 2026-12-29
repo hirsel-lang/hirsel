@@ -223,7 +223,7 @@ static void lowered_operations(HirselCoreContext *ctx, word rw, word ro) {
             r = hirsel_core_host_dir_entry(ctx,op,file,(void *)2,(void *)3,0);
             shut = opened(ctx,ro,"from",0);
             assert(io_err(hirsel_core_host_dir_entry(ctx,op,shut,NULL,(void *)1,0).error, 2, 0));
-        } else if (!second && (op == 14 || op == 214)) {
+        } else if (!second && (op == 14 || op == 95 || op == 214)) {
             assert(io_err(hirsel_core_host_dir_entry(ctx,op,ro,&from,&to,0).error, 2, 0));
             r = hirsel_core_host_dir_entry(ctx,op,rw,&from,&to,0);
             assert(access("scope/from",F_OK) && !rename("scope/to","scope/from"));
@@ -322,18 +322,26 @@ static void renames(HirselCoreContext *ctx, word rw) {
     put("scope/b","two");
     assert(!mkdir("scope/d",0700));
     assert(hirsel_core_host_dir_entry(ctx,214,rw,&a,&b,0).error.tag == 3);
+    assert(hirsel_core_host_dir_entry(ctx,95,rw,&a,&b,0).error.tag == 3);
+    holds("scope/a","one",3);
+    holds("scope/b","two",3);
+    assert(!hirsel_core_host_dir_entry(ctx,95,rw,&a,&below,0).error.tag);
+    holds("scope/d/b","one",3);
+    assert(!hirsel_core_host_dir_entry(ctx,95,rw,&below,&a,0).error.tag);
     assert(!hirsel_core_host_dir_entry(ctx,14,rw,&a,&b,0).error.tag);
     holds("scope/b","one",3);
     assert(hirsel_core_host_dir_entry(ctx,14,rw,&a,&b,0).error.tag == 1);
     assert(!hirsel_core_host_dir_entry(ctx,14,rw,&b,&below,0).error.tag);
-    for (byte op=14;;op=214) {
+    byte rename_ops[3] = {14, 95, 214};
+    for (int oi = 0; oi < 3; oi++) {
+        byte op = rename_ops[oi];
         assert(io_err(hirsel_core_host_dir_entry(ctx,op,rw,&below,&up,0).error, 2, 0));
         assert(io_err(hirsel_core_host_dir_entry(ctx,op,rw,&below,NULL,0).error, 2, 0));
         assert(hirsel_core_host_dir_entry(ctx,op,rw,&below,&out,0).error.tag == 2);
         // A link to a secret's source file can be neither moved nor replaced.
         assert(hirsel_core_host_dir_entry(ctx,op,rw,&hard,&a,0).error.tag == 2);
-        assert(hirsel_core_host_dir_entry(ctx,op,rw,&below,&hard,0).error.tag == 2);
-        if (op == 214) break;
+        if (op == 95) assert(hirsel_core_host_dir_entry(ctx,op,rw,&below,&hard,0).error.tag == 3);
+        else assert(hirsel_core_host_dir_entry(ctx,op,rw,&below,&hard,0).error.tag == 2);
     }
     assert(!access("scope/hard",F_OK));
     holds("scope/d/b","one",3);

@@ -2950,6 +2950,74 @@
     leave
     finish rbx
 
+# dir_rename_new(dir, from, to) moves a regular file within a writable Dir only if `to` is
+# absent, using renameat2(..., RENAME_NOREPLACE) without inspecting `to` first.
+.section .text.dir_rename_new,"ax"
+    keep rbx
+    push rbp
+    mov rbp, rsp
+    sub rsp, 4352
+    mov r9, rdi
+    mov QWORD PTR [rbp-200], -1
+    mov QWORD PTR [rbp-216], -1
+    mov [rbp-232], rdx
+    mov rax, 0x100000000
+    and rax, r9
+    jnz .Lmvnew_denied
+    beneath_path .Lmvnew_denied, .Lmvnew_long
+    mov [rbp-248], rdx
+    sub rsp, 4112
+    mov rsi, [rbp-232]
+    beneath_path .Lmvnew_denied, .Lmvnew_long
+    mov [rbp-224], rdx
+    lea rbx, [rbp-4352]
+    mov r8, [rbp-248]
+    parent_open 200, 208, .Lmvnew_done
+    mov edi, eax
+    mov rsi, [rbp-208]
+    lea rdx, [rbp-192]
+    mov r10d, 0x100                  # AT_SYMLINK_NOFOLLOW
+    mov eax, 262
+    syscall
+    xor ecx, ecx
+    cmp rax, -2
+    je .Lmvnew_source
+    test rax, rax
+    js .Lmvnew_done
+    mov ecx, [rbp-168]
+    and ecx, 0xf000
+.Lmvnew_source:
+    mov [rbp-248], rcx
+    mov rbx, rsp
+    mov r8, [rbp-224]
+    parent_open 216, 224, .Lmvnew_done
+    mov rcx, [rbp-248]
+    test rcx, rcx
+    jz .Lmvnew_absent
+    cmp ecx, 0x8000
+    jne .Lmvnew_denied
+    mov rdi, [rbp-200]
+    mov rsi, [rbp-208]
+    mov rdx, [rbp-216]
+    mov r10, [rbp-224]
+    mov r8d, 1                       # RENAME_NOREPLACE
+    mov eax, 316
+    syscall
+    jmp .Lmvnew_done
+.Lmvnew_absent:
+    mov rax, -2
+    jmp .Lmvnew_done
+.Lmvnew_long:
+    mov rax, -36
+    jmp .Lmvnew_done
+.Lmvnew_denied:
+    mov rax, -13
+.Lmvnew_done:
+    parent_close 200
+    parent_close 216
+    leave
+    finish rbx
+
 # dir_remove(dir, path) unlinks a name in a writable Dir, or removes it as an empty directory
 # when unlinkat refuses a directory. A name that is no directory keeps the first error.
 .section .text.dir_remove,"ax"

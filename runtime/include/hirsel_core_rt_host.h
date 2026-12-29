@@ -74,7 +74,8 @@ void hirsel_core_ready(uint64_t token);
    94 RemoveEmptyDir returns value 1 when removed and 0 when not empty.
    Call hirsel_core_host_stat for Stat and StatFile. */
 HirselCoreHostOutcome hirsel_core_host_op(HirselCoreContext *, uint8_t op, uint64_t handle, HirselCoreBuffer *operand, uint8_t mode, uint64_t site);
-/* Live only. 14 Rename and 214 RenameDir take two paths of one or more components.
+/* Live only. 14 Rename, 95 RenameNew and 214 RenameDir take two paths of one or more
+   components. 95 refuses an existing target in one syscall without replacing it.
    214 follows no link in them and refuses an existing target. 173 ZeroAt takes an open
    file, a byte offset in place of name and a length in place of data. 178 WriteBehind
    takes the same operands, starts writeback of that range, waits for the bytes before

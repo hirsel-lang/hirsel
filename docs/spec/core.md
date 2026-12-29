@@ -856,7 +856,12 @@ Outcome: success.
   When both names identify the same file or symbolic link it succeeds and changes nothing.
   Native hosts inspect the final kinds before `renameat`; if a concurrent change wins that
   check, the underlying descriptor-relative rename still never follows a final link or
-  leaves `d`, and POSIX rename semantics decide the changed entry's result. Its atomicity is
+  leaves `d`, and POSIX rename semantics decide the changed entry's result. `host.rename_new(d, from, to)`
+  moves the regular file (or symbolic link when `d` holds `CreateLink`) `from` to `to` only
+  when `to` is absent, failing `Exists` without replacing an existing entry in one syscall
+  (`renameat2(..., RENAME_NOREPLACE)` on Linux, `renameatx_np(..., RENAME_EXCL)` on macOS,
+  `MoveFileExA(..., 0)` on Windows); where the filesystem cannot do that, it fails and moves
+  nothing. Its atomicity is
   visibility only: an `open` of `to` finds the old entry or the new one, never neither, and
   `rename` makes nothing durable, so after a host crash either name may hold the entry unless
   a later `host.sync_dir(d)` returned `Ok(())`. The Windows runtime refuses a symlink or
@@ -911,7 +916,7 @@ Outcome: success.
   `host.path_bytes(p)` borrows the exact bytes. `host.path_text(p)` returns a borrowed
   text view only for valid UTF-8. A host that cannot encode a name without changing its
   bytes reports `Other(host.PATH_ENCODING)` (92, Darwin EILSEQ). A path conveys no directory rights and pins no inode.
-  Raw forms of open, stat, narrow, entries, remove, remove_empty_dir, remove_tree, mkdir, rename, hard_link,
+  Raw forms of open, stat, narrow, entries, remove, remove_empty_dir, remove_tree, mkdir, rename, rename_new, hard_link,
   set_times and sync_dir_at use the same host operations, tape arguments, rights and
   containment as their text forms. Only the text form of sync_dir_at also accepts `""`
   or `"."` for the grant root. Use `sync_dir` for that directory.
