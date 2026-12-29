@@ -135,13 +135,13 @@ The same miner schedules each selected portable row in one invocation. The runne
 the driver's JSON in `product_samples` even on a failed exit. This is a product comparison
 with no cycle attribution. The usual paired-sample floor still applies to profiles.
 
-| Series | Fast, on changed inputs or after 30 minutes | Longer runs |
+| Series | Fast, on changed inputs or after 30 minutes | Longer runs (every three hours) |
 |---|---|---|
-| Hot durable writes and verified Create versus Wake | `place-objects/small` | `place-objects/full` nightly |
-| Actor churn | `actor-churn/churn-50` against local workerd | External 1,000-actor nightly receipts for RivetKit and workerd |
-| Packed density and verified idle to zero | `place-density/small` | `place-density/full` nightly |
+| Hot durable writes and verified Create versus Wake | `place-objects/small` | `place-objects/full` every three hours |
+| Actor churn | `actor-churn/churn-50` against local workerd | External 1,000-actor sub-daily receipts for RivetKit and workerd |
+| Packed density and verified idle to zero | `place-density/small` | `place-density/full` every three hours |
 | Fleet deploy, update, move and failover | `fleet-deploy/small` on loopback | `fleet-deploy/full` every three hours on two machines |
-| Packed startup | | `cold-deploy/packed` nightly, with restart readback |
+| Packed startup | | `cold-deploy/packed` every three hours, with restart readback |
 
 The regular sweep takes the small row for each built-in workload. Use its `-full` portfolio
 ID to select the longer run. A missing driver or second host produces an explicit refusal.
