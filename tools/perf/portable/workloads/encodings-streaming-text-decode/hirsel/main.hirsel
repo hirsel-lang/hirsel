@@ -1,0 +1,282 @@
+fn perf_ctl(d: Dir, dir: Option[String], command: String) -> Result[(), String] waits {
+    let Some(at) = dir else {
+        return Ok(())
+    }
+    let mut ctl = std.file.open(d, "\(at)/perf.ctl", Write) ?=> |_| "cannot open perf.ctl"
+    std.file.write_all(mut ctl, string.as_bytes(command)) ?=> |_| "cannot write perf.ctl"
+    std.file.close(take ctl) ?=> |_| "cannot close perf.ctl"
+    let mut ack = std.file.open(d, "\(at)/perf.ack", Read) ?=> |_| "cannot open perf.ack"
+    let mut got: Bytes = list.with_capacity(5)
+    while list.len(got) < 5 limit 5 {
+        let n = std.file.read_into(mut ack, mut got) ?=> |_| "cannot read perf.ack"
+        if n == 0 {
+            return Error("perf.ack closed")
+        }
+    }
+    std.file.close(take ack) ?=> |_| "cannot close perf.ack"
+    if got != b"ack\n\x00" {
+        return Error("perf did not acknowledge")
+    }
+    Ok(())
+}
+
+fn counted(d: Dir, argv: Args, at: u64) -> Option[String] waits {
+    let Some(dir) = args.get(argv, at) else {
+        return None
+    }
+    if result.is_ok(std.dir.stat(d, "\(dir)/perf.ctl")) {
+        Some(clone(dir))
+    } else {
+        None
+    }
+}
+
+fn word_at(argv: Args, at: u64) -> String {
+    match args.get(argv, at) {
+        Some(text) => clone(text),
+        None => "",
+    }
+}
+
+const WIDTH: u64 = 65536
+
+fn encoding(name: String) -> Result[text.Encoding, String] {
+    match name {
+        "utf8" => Ok(text.Utf8),
+        "utf16le" => Ok(text.Utf16Le),
+        "utf16be" => Ok(text.Utf16Be),
+        "windows1252" => Ok(text.Windows1252),
+        "utf32le" => Ok(text.Utf32Le),
+        "utf32be" => Ok(text.Utf32Be),
+        "latin1" => Ok(text.Latin1),
+        _ => Error("unknown encoding"),
+    }
+}
+
+fn documents(name: String) -> u64 noalloc {
+    if name == "utf8" {
+        128
+    } else {
+        64
+    }
+}
+
+fn read(d: Dir, name: String, n: u64) -> Result[Bytes, String] waits {
+    let mut raw: Bytes = list.with_capacity(n + 1)
+    std.file.read(d, mut raw, "\(name).bin") ?=> |_| "cannot read \(name)"
+    if list.len(raw) != n {
+        return Error("wrong \(name) size")
+    }
+    Ok(take raw)
+}
+
+fn ends(n: u64) -> List[u64] {
+    let mut cuts: List[u64] = []
+    let mut pos = 0u64
+    while pos < n {
+        let step = if pos < 12 || n <= 64 {
+            1
+        } else {
+            1 + (list.len(cuts) - 12) % 73
+        }
+        pos = if n - pos < step {
+            n
+        } else {
+            pos + step
+        }
+        list.push(mut cuts, pos)
+    }
+    take cuts
+}
+
+fn explicit(enc: text.Encoding) -> bool noalloc {
+    enc == text.Windows1252 || enc == text.Latin1
+}
+
+fn once(enc: text.Encoding, raw: Bytes) -> Result[text.Decoded, text.Error] {
+    if explicit(enc) {
+        let value = text.decode_as(raw, enc)?
+        return Ok(text.Decoded(text: take value, encoding: enc, bom_len: 0))
+    }
+    text.decode(raw)
+}
+
+fn stream(
+    enc: text.Encoding,
+    raw: Bytes,
+    cuts: List[u64],
+    mut out: String,
+) -> Result[text.Decoder, text.Error] {
+    string.clear(mut out)
+    let mut decoder = if explicit(enc) {
+        text.with_encoding(enc)
+    } else {
+        text.auto()
+    }
+    let mut pos = 0u64
+    for end in cuts {
+        text.feed(mut decoder, list.slice(raw, pos, end), mut out)?
+        pos = end
+    }
+    text.finish(mut decoder, mut out)?
+    Ok(take decoder)
+}
+
+fn check_document(
+    enc: text.Encoding,
+    raw: Bytes,
+    bom: u64,
+    expected: String,
+    cuts: List[u64],
+    mut out: String,
+) -> Result[(), String] {
+    let mark = if bom == 0 {
+        None
+    } else {
+        Some((enc, bom))
+    }
+    if text.detect_bom(raw) != mark {
+        return Error("BOM detection")
+    }
+    let whole = once(enc, raw) ?=> |_| "one-shot rejection"
+    if whole.encoding != enc || whole.bom_len != bom || whole.text != expected {
+        return Error("one-shot mismatch")
+    }
+    let decoder = stream(enc, raw, cuts, mut out) ?=> |_| "stream rejection"
+    if text.encoding(decoder) != Some(enc)
+        || text.bom_len(decoder) != bom
+        || text.bytes_consumed(decoder) != list.len(raw)
+        || out != expected {
+        return Error("stream mismatch")
+    }
+    Ok(())
+}
+
+fn expected_bom(enc: text.Encoding, i: u64) -> u64 noalloc {
+    match enc {
+        Utf8 => if i < 64 {
+            0
+        } else {
+            3
+        },
+        Utf16Le | Utf16Be => 2,
+        Utf32Le | Utf32Be => 4,
+        Windows1252 | Latin1 => 0,
+    }
+}
+
+fn check_fault(raw: Bytes, i: u64, cuts: List[u64], mut out: String) -> Result[(), String] {
+    let (enc, offset, kind) = match i % 8 {
+        0 => (text.Utf8, 62u64, text.InvalidByte),
+        1 => (text.Utf8, 61u64, text.InvalidByte),
+        2 => (text.Utf8, 61u64, text.Truncated),
+        3 | 4 => (text.Utf16Le, 60u64, text.LoneSurrogate),
+        5 | 6 => (text.Utf16Be, 60u64, text.LoneSurrogate),
+        _ => (text.Windows1252, 63u64, text.InvalidByte),
+    }
+    let Error(a) = once(enc, raw) else {
+        return Error("accepted negative \(i)")
+    }
+    let Error(b) = stream(enc, raw, cuts, mut out) else {
+        return Error("stream accepted negative \(i)")
+    }
+    if a != b || a.offset != offset || a.kind != kind {
+        return Error("negative \(i) offsets \(a.offset), \(b.offset)")
+    }
+    Ok(())
+}
+
+fn oracle(d: Dir) -> Result[(), String] waits {
+    let cuts = ends(WIDTH)
+    let mut buffer = string.with_capacity(3 * WIDTH)
+    for name in ["utf8", "utf16le", "utf16be", "windows1252", "utf32le", "utf32be", "latin1"] {
+        let enc = encoding(name)?
+        let rows = documents(name)
+        let raw = read(d, name, rows * WIDTH)?
+        let mut plain = string.new()
+        std.file.read_string(d, mut plain, "\(name).utf8") ?=> |_| "cannot read \(name) answers"
+        let lines = string.split_lines(plain)
+        if string.piece_count(lines) != rows {
+            return Error("wrong \(name) answer count")
+        }
+        for i in 0u64 .. rows {
+            let doc = list.slice(raw, i * WIDTH, (i + 1) * WIDTH)
+            let line = option.unwrap(string.piece(lines, i))
+            check_document(enc, doc, expected_bom(enc, i), "\(line)\n", cuts, mut buffer)
+                ?=> |why| "\(name) \(i) \(why)"
+        }
+    }
+    let bad = read(d, "bad", 256 * 64)?
+    let splits = ends(64)
+    for i in 0u64 .. 256 {
+        check_fault(list.slice(bad, i * 64, (i + 1) * 64), i, splits, mut buffer)?
+    }
+    Ok(())
+}
+
+fn observe(s: String) -> u64 noalloc {
+    let n = string.byte_len(s)
+    let data = string.as_bytes(s)
+    (n << 16) | (int.widen(data[0]) << 8) | int.widen(data[n - 1])
+}
+
+fn measure(
+    enc: text.Encoding,
+    streaming: bool,
+    passes: u64,
+    raw: Bytes,
+    cuts: List[u64],
+    mut out: String,
+) -> Result[u64, text.Error] {
+    let mut guard = 0u64
+    for _ in 0u64 .. passes {
+        for i in 0u64 .. list.len(raw) / WIDTH {
+            let doc = list.slice(raw, i * WIDTH, (i + 1) * WIDTH)
+            if streaming {
+                let _ = stream(enc, doc, cuts, mut out)?
+                guard += observe(out)
+            } else {
+                let value = once(enc, doc)?
+                guard += observe(value.text)
+            }
+        }
+    }
+    Ok(guard)
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let name = word_at(argv, 0)
+    if name == "oracle" {
+        oracle(d)?
+        stdout.write(out, "Hirsel verified 512 documents and 256 rejections\n") ?=> |_| "stdout"
+        return Ok(())
+    }
+    let Some((codec, mode)) = string.split_once(name, "-") else {
+        return Error("expected encoding-mode")
+    }
+    let enc = encoding(codec)?
+    let streaming = match mode {
+        "once" => false,
+        "stream" => true,
+        _ => return Error("unknown mode"),
+    }
+    let passes: u64 = int.parse(word_at(argv, 1)) ?=> |_| "pass count"
+    if passes == 0 || passes > 64 {
+        return Error("expected 1 to 64 passes")
+    }
+    let raw = read(d, codec, documents(codec) * WIDTH)?
+    let units = list.len(raw) * passes
+    let mut buffer = string.with_capacity(3 * WIDTH)
+    let cuts = ends(WIDTH)
+    let dir = counted(d, argv, 2)
+    perf_ctl(d, dir, "enable\n")?
+    let start = host.mono_ns(clock)
+    let guard = measure(enc, streaming, passes, raw, cuts, mut buffer) ?=> |_| "decode failed"
+    let ns = host.mono_ns(clock) - start
+    perf_ctl(d, dir, "disable\n")?
+    stdout.write(
+        out, "{\"op\":\"\(name)\",\"passes\":\(passes),\"units\":\(units),\"digest\":\"\(guard)\",\"kernel_ns\":\(ns)}\n",
+    )
+        ?=> |_| "stdout"
+    Ok(())
+}

@@ -1,0 +1,1014 @@
+//! Streaming text decoder with longest-BOM-first detection and exact byte error positions.
+
+pub type Encoding: key + send = Utf8 | Utf16Le | Utf16Be | Utf32Le | Utf32Be | Windows1252 | Latin1
+
+pub type ErrorKind: key + send = InvalidByte | LoneSurrogate | Truncated | AlreadyFinished
+
+pub type Error: key + send {
+    kind: ErrorKind,
+    offset: u64,
+    len: u64,
+}
+
+pub type Decoded: key + send {
+    text: String,
+    encoding: Encoding,
+    bom_len: u64,
+}
+
+type Phase: key + send = Sniffing | Decoding | Done | Failed
+
+pub type Decoder: send {
+    phase: Phase,
+    encoding: Encoding,
+    bom_detected: u8,
+    bom_len: u8,
+    bom_buf: Inline[u8, 4],
+    pending_len: u8,
+    pending_need: u8,
+    pending_lo: u8,
+    pending_hi: u8,
+    pending_buf: Inline[u8, 4],
+    pending_offset: u64,
+    high_surrogate: u16,
+    high_offset: u64,
+    consumed: u64,
+}
+
+const CP1252_HIGH: Inline[
+    u32,
+    32,
+] = [
+    0x20AC,
+    0,
+    0x201A,
+    0x0192,
+    0x201E,
+    0x2026,
+    0x2020,
+    0x2021,
+    0x02C6,
+    0x2030,
+    0x0160,
+    0x2039,
+    0x0152,
+    0,
+    0x017D,
+    0,
+    0,
+    0x2018,
+    0x2019,
+    0x201C,
+    0x201D,
+    0x2022,
+    0x2013,
+    0x2014,
+    0x02DC,
+    0x2122,
+    0x0161,
+    0x203A,
+    0x0153,
+    0,
+    0x017E,
+    0x0178,
+]
+
+const CP1252_UTF8: Inline[u32, 32] = make_cp1252_utf8()
+
+const UTF16LE_ASCII_MASK: Inline[
+    u8,
+    16,
+] = [0x80, 0xFF, 0x80, 0xFF, 0x80, 0xFF, 0x80, 0xFF, 0x80, 0xFF, 0x80, 0xFF, 0x80, 0xFF, 0x80, 0xFF]
+
+const UTF16BE_ASCII_MASK: Inline[
+    u8,
+    16,
+] = [0xFF, 0x80, 0xFF, 0x80, 0xFF, 0x80, 0xFF, 0x80, 0xFF, 0x80, 0xFF, 0x80, 0xFF, 0x80, 0xFF, 0x80]
+
+fn make_cp1252_utf8() -> Inline[u32, 32] noalloc {
+    let mut table: Inline[u32, 32] = [0; 32]
+    for i in 0u64 .. 32 {
+        let cp = CP1252_HIGH[i]
+        if cp == 0 {
+            table[i] = 0
+        } else if cp < 0x800 {
+            let b0 = 0xC0 | (cp >> 6)
+            let b1 = 0x80 | (cp & 0x3F)
+            table[i] = (2u32 << 24) | (b0 << 16) | (b1 << 8)
+        } else {
+            let b0 = 0xE0 | (cp >> 12)
+            let b1 = 0x80 | ((cp >> 6) & 0x3F)
+            let b2 = 0x80 | (cp & 0x3F)
+            table[i] = (3u32 << 24) | (b0 << 16) | (b1 << 8) | b2
+        }
+    }
+    table
+}
+
+/// Detects a leading byte-order mark, checking four-byte marks before two-byte prefixes.
+pub fn detect_bom(data: Bytes) -> Option[(Encoding, u64)] noalloc {
+    let n = list.len(data)
+    if n >= 4 {
+        if data[0] == 0xFF && data[1] == 0xFE && data[2] == 0x00 && data[3] == 0x00 {
+            return Some((Utf32Le, 4))
+        }
+        if data[0] == 0x00 && data[1] == 0x00 && data[2] == 0xFE && data[3] == 0xFF {
+            return Some((Utf32Be, 4))
+        }
+    }
+    if n >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF {
+        return Some((Utf8, 3))
+    }
+    if n >= 2 {
+        if data[0] == 0xFF && data[1] == 0xFE {
+            return Some((Utf16Le, 2))
+        }
+        if data[0] == 0xFE && data[1] == 0xFF {
+            return Some((Utf16Be, 2))
+        }
+    }
+    None
+}
+
+/// Streaming decoder that sniffs a leading BOM (longest first) and defaults to UTF-8.
+pub fn auto() -> Decoder noalloc {
+    Decoder(
+        phase: Sniffing,
+        encoding: Utf8,
+        bom_detected: 0,
+        bom_len: 0,
+        bom_buf: [0, 0, 0, 0],
+        pending_len: 0,
+        pending_need: 0,
+        pending_lo: 0x80,
+        pending_hi: 0xBF,
+        pending_buf: [0, 0, 0, 0],
+        pending_offset: 0,
+        high_surrogate: 0,
+        high_offset: 0,
+        consumed: 0,
+    )
+}
+
+/// Streaming decoder pinned to an explicit encoding with no BOM stripping.
+pub fn with_encoding(encoding: Encoding) -> Decoder noalloc {
+    Decoder(
+        phase: Decoding,
+        encoding: encoding,
+        bom_detected: 0,
+        bom_len: 0,
+        bom_buf: [0, 0, 0, 0],
+        pending_len: 0,
+        pending_need: 0,
+        pending_lo: 0x80,
+        pending_hi: 0xBF,
+        pending_buf: [0, 0, 0, 0],
+        pending_offset: 0,
+        high_surrogate: 0,
+        high_offset: 0,
+        consumed: 0,
+    )
+}
+
+pub fn encoding(d: Decoder) -> Option[Encoding] noalloc {
+    if d.phase == Sniffing {
+        None
+    } else {
+        Some(d.encoding)
+    }
+}
+
+pub fn bom_len(d: Decoder) -> u64 noalloc {
+    int.widen(d.bom_detected)
+}
+
+pub fn has_bom(d: Decoder) -> bool noalloc {
+    d.bom_detected != 0
+}
+
+pub fn bytes_consumed(d: Decoder) -> u64 noalloc {
+    d.consumed
+}
+
+fn fail(mut d: Decoder, kind: ErrorKind, offset: u64, len: u64) -> Result[(), Error] noalloc {
+    d.phase = Failed
+    Error(Error(kind: kind, offset: offset, len: len))
+}
+
+fn utf8_lead_len(b: u8) -> u64 noalloc {
+    if b < 0x80 {
+        1
+    } else if b >= 0xC2 && b <= 0xDF {
+        2
+    } else if b >= 0xE0 && b <= 0xEF {
+        3
+    } else if b >= 0xF0 && b <= 0xF4 {
+        4
+    } else {
+        0
+    }
+}
+
+fn utf8_bulk_split(src: Bytes, start: u64, end: u64) -> u64 noalloc {
+    if end <= start || src[end - 1] < 0x80 {
+        return end
+    }
+    let max_back = if end - start < 3 {
+        end - start
+    } else {
+        3
+    }
+    let mut back = 1u64
+    while back <= max_back {
+        let idx = end - back
+        let b = src[idx]
+        if (b & 0xC0) != 0x80 {
+            let need = utf8_lead_len(b)
+            if need > back {
+                return idx
+            }
+            return end
+        }
+        back += 1
+    }
+    end
+}
+
+fn decode_utf8_byte(mut d: Decoder, b: u8, cur_offset: u64, mut out: String) -> Result[(), Error] {
+    if d.pending_len == 0 {
+        if b < 0x80 {
+            string.push_char(mut out, option.unwrap(char.from_u32(int.widen(b))))
+            return Ok(())
+        }
+        if b >= 0xC2 && b <= 0xDF {
+            d.pending_buf[0] = b
+            d.pending_len = 1
+            d.pending_need = 2
+            d.pending_lo = 0x80
+            d.pending_hi = 0xBF
+            d.pending_offset = cur_offset
+            return Ok(())
+        }
+        if b == 0xE0 {
+            d.pending_buf[0] = b
+            d.pending_len = 1
+            d.pending_need = 3
+            d.pending_lo = 0xA0
+            d.pending_hi = 0xBF
+            d.pending_offset = cur_offset
+            return Ok(())
+        }
+        if (b >= 0xE1 && b <= 0xEC) || (b >= 0xEE && b <= 0xEF) {
+            d.pending_buf[0] = b
+            d.pending_len = 1
+            d.pending_need = 3
+            d.pending_lo = 0x80
+            d.pending_hi = 0xBF
+            d.pending_offset = cur_offset
+            return Ok(())
+        }
+        if b == 0xED {
+            d.pending_buf[0] = b
+            d.pending_len = 1
+            d.pending_need = 3
+            d.pending_lo = 0x80
+            d.pending_hi = 0x9F
+            d.pending_offset = cur_offset
+            return Ok(())
+        }
+        if b == 0xF0 {
+            d.pending_buf[0] = b
+            d.pending_len = 1
+            d.pending_need = 4
+            d.pending_lo = 0x90
+            d.pending_hi = 0xBF
+            d.pending_offset = cur_offset
+            return Ok(())
+        }
+        if b >= 0xF1 && b <= 0xF3 {
+            d.pending_buf[0] = b
+            d.pending_len = 1
+            d.pending_need = 4
+            d.pending_lo = 0x80
+            d.pending_hi = 0xBF
+            d.pending_offset = cur_offset
+            return Ok(())
+        }
+        if b == 0xF4 {
+            d.pending_buf[0] = b
+            d.pending_len = 1
+            d.pending_need = 4
+            d.pending_lo = 0x80
+            d.pending_hi = 0x8F
+            d.pending_offset = cur_offset
+            return Ok(())
+        }
+        return fail(mut d, InvalidByte, cur_offset, 1)
+    }
+
+    if b < d.pending_lo || b > d.pending_hi {
+        if d.pending_len == 1 && d.pending_buf[0] == 0xED && b >= 0xA0 && b <= 0xBF {
+            return fail(mut d, LoneSurrogate, d.pending_offset, 1)
+        }
+        return fail(mut d, InvalidByte, d.pending_offset, int.widen(d.pending_len))
+    }
+
+    let idx: u64 = int.widen(d.pending_len)
+    d.pending_buf[idx] = b
+    d.pending_len += 1
+    d.pending_lo = 0x80
+    d.pending_hi = 0xBF
+
+    if d.pending_len == d.pending_need {
+        let need: u64 = int.widen(d.pending_need)
+        let snap = d.pending_buf
+        string.push(mut out, option.unwrap(string.view_utf8(bytebuf.view_inline(snap, 0, need))))
+        d.pending_len = 0
+    }
+    Ok(())
+}
+
+fn decode_utf8_span(
+    mut d: Decoder,
+    src: Bytes,
+    start: u64,
+    end: u64,
+    base_offset: u64,
+    mut out: String,
+) -> Result[(), Error] {
+    let mut i = start
+    while i < end && d.pending_len > 0 {
+        decode_utf8_byte(mut d, src[i], base_offset + (i - start), mut out)?
+        i += 1
+    }
+    if i >= end {
+        return Ok(())
+    }
+
+    let split = utf8_bulk_split(src, i, end)
+    if split > i {
+        let span = list.slice(src, i, split)
+        if let Some(valid) = string.view_utf8(span) {
+            string.push(mut out, valid)
+            i = split
+        } else if let Error(err) = string.validate_utf8(span) {
+            if err.valid_up_to > 0 {
+                let prefix = list.slice(src, i, i + err.valid_up_to)
+                string.push(mut out, option.unwrap(string.view_utf8(prefix)))
+                i += err.valid_up_to
+            }
+        }
+    }
+
+    while i < end {
+        decode_utf8_byte(mut d, src[i], base_offset + (i - start), mut out)?
+        i += 1
+    }
+    Ok(())
+}
+
+fn flush_stage_ref(mut out: String, stage: Inline[u8, 2048], mut slen: u64) {
+    if slen > 0 {
+        string.push(mut out, option.unwrap(string.view_utf8(bytebuf.view_inline(stage, 0, slen))))
+        slen = 0
+    }
+}
+
+fn stage_cp(mut stage: Inline[u8, 2048], mut slen: u64, cp: u32, mut out: String) {
+    if slen > 2044 {
+        flush_stage_ref(mut out, stage, mut slen)
+    }
+    if cp < 0x80 {
+        stage[slen] = int.truncate(cp)
+        slen += 1
+    } else if cp < 0x800 {
+        stage[slen] = int.truncate(0xC0 | (cp >> 6))
+        stage[slen + 1] = int.truncate(0x80 | (cp & 0x3F))
+        slen += 2
+    } else if cp < 0x10000 {
+        stage[slen] = int.truncate(0xE0 | (cp >> 12))
+        stage[slen + 1] = int.truncate(0x80 | ((cp >> 6) & 0x3F))
+        stage[slen + 2] = int.truncate(0x80 | (cp & 0x3F))
+        slen += 3
+    } else {
+        stage[slen] = int.truncate(0xF0 | (cp >> 18))
+        stage[slen + 1] = int.truncate(0x80 | ((cp >> 12) & 0x3F))
+        stage[slen + 2] = int.truncate(0x80 | ((cp >> 6) & 0x3F))
+        stage[slen + 3] = int.truncate(0x80 | (cp & 0x3F))
+        slen += 4
+    }
+}
+
+fn decode_utf16_unit_staged(
+    mut d: Decoder,
+    unit: u16,
+    unit_offset: u64,
+    mut stage: Inline[u8, 2048],
+    mut slen: u64,
+    mut out: String,
+) -> Result[(), Error] {
+    if d.high_surrogate != 0 {
+        if unit >= 0xDC00 && unit <= 0xDFFF {
+            let hi: u32 = int.widen(d.high_surrogate - 0xD800)
+            let lo: u32 = int.widen(unit - 0xDC00)
+            let cp: u32 = 0x10000 + ((hi << 10) | lo)
+            stage_cp(mut stage, mut slen, cp, mut out)
+            d.high_surrogate = 0
+            return Ok(())
+        }
+        flush_stage_ref(mut out, stage, mut slen)
+        return fail(mut d, LoneSurrogate, d.high_offset, 2)
+    }
+    if unit < 0xD800 || unit > 0xDFFF {
+        stage_cp(mut stage, mut slen, int.widen(unit), mut out)
+        return Ok(())
+    }
+    if unit <= 0xDBFF {
+        d.high_surrogate = unit
+        d.high_offset = unit_offset
+        return Ok(())
+    }
+    flush_stage_ref(mut out, stage, mut slen)
+    fail(mut d, LoneSurrogate, unit_offset, 2)
+}
+
+fn decode_utf16_span(
+    mut d: Decoder,
+    src: Bytes,
+    start: u64,
+    end: u64,
+    base_offset: u64,
+    le: bool,
+    mut out: String,
+) -> Result[(), Error] {
+    let mut i = start
+    let mut stage: Inline[u8, 2048] = [0; 2048]
+    let mut slen = 0u64
+
+    if d.pending_len == 1 && i < end {
+        let b0: u16 = int.widen(d.pending_buf[0])
+        let b1: u16 = int.widen(src[i])
+        let unit: u16 = if le {
+            b0 | (b1 << 8)
+        } else {
+            (b0 << 8) | b1
+        }
+        d.pending_len = 0
+        decode_utf16_unit_staged(mut d, unit, d.pending_offset, mut stage, mut slen, mut out)?
+        i += 1
+    }
+
+    if le {
+        let mask_le: Simd[u8, 16] = simd.from(UTF16LE_ASCII_MASK)
+        while i + 1 < end {
+            let unit: u16 = list.word_le(src, i)
+            if d.high_surrogate == 0 && unit < 0x80 {
+                if slen >= 2048 {
+                    flush_stage_ref(mut out, stage, mut slen)
+                }
+                stage[slen] = int.truncate(unit)
+                slen += 1
+                i += 2
+                if i + 8 <= end && (list.word_le::[u64](src, i) & 0xff80ff80ff80ff80u64) == 0 {
+                    while i + 32 <= end {
+                        let v0: Simd[u8, 16] = list.lanes(src, i)
+                        let v1: Simd[u8, 16] = list.lanes(src, i + 16)
+                        if simd.any((v0 | v1) & mask_le) {
+                            break
+                        }
+                        if slen > 2032 {
+                            flush_stage_ref(mut out, stage, mut slen)
+                        }
+                        let packed: Simd[
+                            u8,
+                            16,
+                        ] = simd.shuffle(
+                            v0,
+                            v1,
+                            [0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30],
+                        )
+                        inline.set_lanes(mut stage, slen, packed)
+                        slen += 16
+                        i += 32
+                    }
+                    while i + 8 <= end {
+                        let w: u64 = list.word_le(src, i)
+                        if (w & 0xff80ff80ff80ff80u64) != 0 {
+                            break
+                        }
+                        if slen > 2044 {
+                            flush_stage_ref(mut out, stage, mut slen)
+                        }
+                        let t = (w | (w >> 8)) & 0x0000ffff0000ffffu64
+                        let packed: u32 = int.truncate(t | (t >> 16))
+                        inline.set_word_le(mut stage, slen, packed)
+                        slen += 4
+                        i += 8
+                    }
+                }
+                continue
+            }
+            if d.high_surrogate == 0 && (unit < 0xD800 || unit > 0xDFFF) {
+                if slen > 2044 {
+                    flush_stage_ref(mut out, stage, mut slen)
+                }
+                let cp: u32 = int.widen(unit)
+                if cp < 0x800 {
+                    stage[slen] = int.truncate(0xC0 | (cp >> 6))
+                    stage[slen + 1] = int.truncate(0x80 | (cp & 0x3F))
+                    slen += 2
+                } else {
+                    stage[slen] = int.truncate(0xE0 | (cp >> 12))
+                    stage[slen + 1] = int.truncate(0x80 | ((cp >> 6) & 0x3F))
+                    stage[slen + 2] = int.truncate(0x80 | (cp & 0x3F))
+                    slen += 3
+                }
+            } else {
+                decode_utf16_unit_staged(
+                    mut d,
+                    unit,
+                    base_offset + (i - start),
+                    mut stage,
+                    mut slen,
+                    mut out,
+                )?
+            }
+            i += 2
+        }
+    } else {
+        let mask_be: Simd[u8, 16] = simd.from(UTF16BE_ASCII_MASK)
+        while i + 1 < end {
+            let unit: u16 = list.word_be(src, i)
+            if d.high_surrogate == 0 && unit < 0x80 {
+                if slen >= 2048 {
+                    flush_stage_ref(mut out, stage, mut slen)
+                }
+                stage[slen] = int.truncate(unit)
+                slen += 1
+                i += 2
+                if i + 8 <= end && (list.word_be::[u64](src, i) & 0xff80ff80ff80ff80u64) == 0 {
+                    while i + 32 <= end {
+                        let v0: Simd[u8, 16] = list.lanes(src, i)
+                        let v1: Simd[u8, 16] = list.lanes(src, i + 16)
+                        if simd.any((v0 | v1) & mask_be) {
+                            break
+                        }
+                        if slen > 2032 {
+                            flush_stage_ref(mut out, stage, mut slen)
+                        }
+                        let packed: Simd[
+                            u8,
+                            16,
+                        ] = simd.shuffle(
+                            v0,
+                            v1,
+                            [1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31],
+                        )
+                        inline.set_lanes(mut stage, slen, packed)
+                        slen += 16
+                        i += 32
+                    }
+                    while i + 8 <= end {
+                        let w: u64 = list.word_be(src, i)
+                        if (w & 0xff80ff80ff80ff80u64) != 0 {
+                            break
+                        }
+                        if slen > 2044 {
+                            flush_stage_ref(mut out, stage, mut slen)
+                        }
+                        let t = (w | (w >> 8)) & 0x0000ffff0000ffffu64
+                        let packed: u32 = int.truncate(t | (t >> 16))
+                        inline.set_word_be(mut stage, slen, packed)
+                        slen += 4
+                        i += 8
+                    }
+                }
+                continue
+            }
+            if d.high_surrogate == 0 && (unit < 0xD800 || unit > 0xDFFF) {
+                if slen > 2044 {
+                    flush_stage_ref(mut out, stage, mut slen)
+                }
+                let cp: u32 = int.widen(unit)
+                if cp < 0x800 {
+                    stage[slen] = int.truncate(0xC0 | (cp >> 6))
+                    stage[slen + 1] = int.truncate(0x80 | (cp & 0x3F))
+                    slen += 2
+                } else {
+                    stage[slen] = int.truncate(0xE0 | (cp >> 12))
+                    stage[slen + 1] = int.truncate(0x80 | ((cp >> 6) & 0x3F))
+                    stage[slen + 2] = int.truncate(0x80 | (cp & 0x3F))
+                    slen += 3
+                }
+            } else {
+                decode_utf16_unit_staged(
+                    mut d,
+                    unit,
+                    base_offset + (i - start),
+                    mut stage,
+                    mut slen,
+                    mut out,
+                )?
+            }
+            i += 2
+        }
+    }
+
+    flush_stage_ref(mut out, stage, mut slen)
+
+    if i < end {
+        d.pending_buf[0] = src[i]
+        d.pending_len = 1
+        d.pending_offset = base_offset + (i - start)
+    }
+    Ok(())
+}
+
+fn decode_utf32_word_staged(
+    mut d: Decoder,
+    cp: u32,
+    unit_offset: u64,
+    mut stage: Inline[u8, 2048],
+    mut slen: u64,
+    mut out: String,
+) -> Result[(), Error] {
+    if cp >= 0xD800 && cp <= 0xDFFF {
+        flush_stage_ref(mut out, stage, mut slen)
+        return fail(mut d, LoneSurrogate, unit_offset, 4)
+    }
+    if cp > 0x10FFFF {
+        flush_stage_ref(mut out, stage, mut slen)
+        return fail(mut d, InvalidByte, unit_offset, 4)
+    }
+    stage_cp(mut stage, mut slen, cp, mut out)
+    Ok(())
+}
+
+fn decode_utf32_span(
+    mut d: Decoder,
+    src: Bytes,
+    start: u64,
+    end: u64,
+    base_offset: u64,
+    le: bool,
+    mut out: String,
+) -> Result[(), Error] {
+    let mut i = start
+    let mut stage: Inline[u8, 2048] = [0; 2048]
+    let mut slen = 0u64
+
+    if d.pending_len > 0 {
+        while i < end && d.pending_len < 4 {
+            let idx: u64 = int.widen(d.pending_len)
+            d.pending_buf[idx] = src[i]
+            d.pending_len += 1
+            i += 1
+        }
+        if d.pending_len < 4 {
+            return Ok(())
+        }
+        let cp: u32 = if le {
+            inline.word_le(d.pending_buf, 0)
+        } else {
+            inline.word_be(d.pending_buf, 0)
+        }
+        d.pending_len = 0
+        decode_utf32_word_staged(mut d, cp, d.pending_offset, mut stage, mut slen, mut out)?
+    }
+
+    if le {
+        while i + 3 < end {
+            let cp: u32 = list.word_le(src, i)
+            if cp < 0x80 {
+                if slen >= 2048 {
+                    flush_stage_ref(mut out, stage, mut slen)
+                }
+                stage[slen] = int.truncate(cp)
+                slen += 1
+                i += 4
+                while i + 16 <= end {
+                    let w0: u64 = list.word_le(src, i)
+                    let w1: u64 = list.word_le(src, i + 8)
+                    if ((w0 | w1) & 0xffffff80ffffff80u64) != 0 {
+                        break
+                    }
+                    if slen > 2044 {
+                        flush_stage_ref(mut out, stage, mut slen)
+                    }
+                    let packed: u32 = int.truncate(w0 & 0xff)
+                        | (int.truncate((w0 >> 32) & 0xff) << 8)
+                        | (int.truncate(w1 & 0xff) << 16)
+                        | (int.truncate((w1 >> 32) & 0xff) << 24)
+                    inline.set_word_le(mut stage, slen, packed)
+                    slen += 4
+                    i += 16
+                }
+                continue
+            }
+            if cp < 0xD800 || (cp > 0xDFFF && cp <= 0x10FFFF) {
+                stage_cp(mut stage, mut slen, cp, mut out)
+            } else {
+                decode_utf32_word_staged(
+                    mut d,
+                    cp,
+                    base_offset + (i - start),
+                    mut stage,
+                    mut slen,
+                    mut out,
+                )?
+            }
+            i += 4
+        }
+    } else {
+        while i + 3 < end {
+            let cp: u32 = list.word_be(src, i)
+            if cp < 0x80 {
+                if slen >= 2048 {
+                    flush_stage_ref(mut out, stage, mut slen)
+                }
+                stage[slen] = int.truncate(cp)
+                slen += 1
+                i += 4
+                while i + 16 <= end {
+                    let w0: u64 = list.word_be(src, i)
+                    let w1: u64 = list.word_be(src, i + 8)
+                    if ((w0 | w1) & 0xffffff80ffffff80u64) != 0 {
+                        break
+                    }
+                    if slen > 2044 {
+                        flush_stage_ref(mut out, stage, mut slen)
+                    }
+                    let packed: u32 = int.truncate((w0 >> 32) & 0xff)
+                        | (int.truncate(w0 & 0xff) << 8)
+                        | (int.truncate((w1 >> 32) & 0xff) << 16)
+                        | (int.truncate(w1 & 0xff) << 24)
+                    inline.set_word_le(mut stage, slen, packed)
+                    slen += 4
+                    i += 16
+                }
+                continue
+            }
+            if cp < 0xD800 || (cp > 0xDFFF && cp <= 0x10FFFF) {
+                stage_cp(mut stage, mut slen, cp, mut out)
+            } else {
+                decode_utf32_word_staged(
+                    mut d,
+                    cp,
+                    base_offset + (i - start),
+                    mut stage,
+                    mut slen,
+                    mut out,
+                )?
+            }
+            i += 4
+        }
+    }
+
+    flush_stage_ref(mut out, stage, mut slen)
+
+    if i < end {
+        d.pending_offset = base_offset + (i - start)
+        let mut k = 0u64
+        while i < end {
+            d.pending_buf[k] = src[i]
+            k += 1
+            i += 1
+        }
+        d.pending_len = int.narrow(k)
+    }
+    Ok(())
+}
+
+fn decode_single_byte_span(
+    mut d: Decoder,
+    src: Bytes,
+    start: u64,
+    end: u64,
+    base_offset: u64,
+    windows1252: bool,
+    mut out: String,
+) -> Result[(), Error] {
+    let mut i = start
+    if end - i >= 128 {
+        let mut scan = i
+        while scan + 8 <= end && (list.word_le::[u64](src, scan) & 0x8080808080808080u64) == 0 {
+            scan += 8
+        }
+        while scan < end && src[scan] < 0x80 {
+            scan += 1
+        }
+        if scan - i >= 128 {
+            string.push(mut out, option.unwrap(string.view_utf8(list.slice(src, i, scan))))
+            i = scan
+        }
+    }
+    let mut stage: Inline[u8, 2048] = [0; 2048]
+    let mut slen = 0u64
+    while i < end {
+        while i + 8 <= end {
+            let w: u64 = list.word_le(src, i)
+            if (w & 0x8080808080808080u64) != 0 {
+                break
+            }
+            if slen > 2040 {
+                flush_stage_ref(mut out, stage, mut slen)
+            }
+            inline.set_word_le(mut stage, slen, w)
+            slen += 8
+            i += 8
+        }
+        while i < end && src[i] < 0x80 {
+            if slen >= 2048 {
+                flush_stage_ref(mut out, stage, mut slen)
+            }
+            stage[slen] = src[i]
+            slen += 1
+            i += 1
+        }
+        if i < end {
+            let b = src[i]
+            if slen > 2044 {
+                flush_stage_ref(mut out, stage, mut slen)
+            }
+            if windows1252 && b < 0xA0 {
+                let entry = CP1252_UTF8[int.widen(b - 0x80)]
+                if entry == 0 {
+                    flush_stage_ref(mut out, stage, mut slen)
+                    return fail(mut d, InvalidByte, base_offset + (i - start), 1)
+                }
+                let nbytes = entry >> 24
+                stage[slen] = int.truncate(entry >> 16)
+                stage[slen + 1] = int.truncate(entry >> 8)
+                if nbytes == 3 {
+                    stage[slen + 2] = int.truncate(entry)
+                    slen += 3
+                } else {
+                    slen += 2
+                }
+            } else {
+                stage[slen] = 0xC0 | (b >> 6)
+                stage[slen + 1] = 0x80 | (b & 0x3F)
+                slen += 2
+            }
+            i += 1
+        }
+    }
+    flush_stage_ref(mut out, stage, mut slen)
+    Ok(())
+}
+
+fn decode_span(
+    mut d: Decoder,
+    src: Bytes,
+    start: u64,
+    end: u64,
+    base_offset: u64,
+    mut out: String,
+) -> Result[(), Error] {
+    if start >= end {
+        return Ok(())
+    }
+    match d.encoding {
+        Utf8 => decode_utf8_span(mut d, src, start, end, base_offset, mut out),
+        Utf16Le => decode_utf16_span(mut d, src, start, end, base_offset, true, mut out),
+        Utf16Be => decode_utf16_span(mut d, src, start, end, base_offset, false, mut out),
+        Utf32Le => decode_utf32_span(mut d, src, start, end, base_offset, true, mut out),
+        Utf32Be => decode_utf32_span(mut d, src, start, end, base_offset, false, mut out),
+        Windows1252 => decode_single_byte_span(mut d, src, start, end, base_offset, true, mut out),
+        Latin1 => decode_single_byte_span(mut d, src, start, end, base_offset, false, mut out),
+    }
+}
+
+fn resolve_bom(mut d: Decoder, enc: Encoding, bom_bytes: u8, mut out: String) -> Result[(), Error] {
+    d.phase = Decoding
+    d.encoding = enc
+    d.bom_detected = bom_bytes
+    let replay_start: u64 = int.widen(bom_bytes)
+    let replay_end: u64 = int.widen(d.bom_len)
+    if replay_start >= replay_end {
+        return Ok(())
+    }
+    let snap = d.bom_buf
+    let replay = bytebuf.view_inline(snap, replay_start, replay_end)
+    decode_span(mut d, replay, 0, replay_end - replay_start, replay_start, mut out)
+}
+
+/// Feeds the next chunk of input bytes and appends decoded UTF-8 scalars to `out`.
+pub fn feed(mut d: Decoder, chunk: Bytes, mut out: String) -> Result[(), Error] {
+    if d.phase == Done || d.phase == Failed {
+        return Error(Error(kind: AlreadyFinished, offset: d.consumed, len: 0))
+    }
+    let n = list.len(chunk)
+    if n == 0 {
+        return Ok(())
+    }
+    let mut pos = 0u64
+    if d.phase == Sniffing {
+        if d.bom_len == 0 {
+            let b0 = chunk[0]
+            if b0 != 0xFF && b0 != 0xFE && b0 != 0xEF && b0 != 0x00 {
+                d.phase = Decoding
+                d.encoding = Utf8
+                d.bom_detected = 0
+            }
+        }
+        while d.phase == Sniffing && pos < n {
+            let idx: u64 = int.widen(d.bom_len)
+            d.bom_buf[idx] = chunk[pos]
+            d.bom_len += 1
+            pos += 1
+            d.consumed += 1
+            let b0 = d.bom_buf[0]
+            if b0 == 0xFF {
+                if d.bom_len == 2 && d.bom_buf[1] != 0xFE {
+                    resolve_bom(mut d, Utf8, 0, mut out)?
+                } else if d.bom_len == 3 && d.bom_buf[2] != 0x00 {
+                    resolve_bom(mut d, Utf16Le, 2, mut out)?
+                } else if d.bom_len == 4 {
+                    if d.bom_buf[3] == 0x00 {
+                        resolve_bom(mut d, Utf32Le, 4, mut out)?
+                    } else {
+                        resolve_bom(mut d, Utf16Le, 2, mut out)?
+                    }
+                }
+            } else if b0 == 0x00 {
+                if d.bom_len == 2 && d.bom_buf[1] != 0x00 {
+                    resolve_bom(mut d, Utf8, 0, mut out)?
+                } else if d.bom_len == 3 && d.bom_buf[2] != 0xFE {
+                    resolve_bom(mut d, Utf8, 0, mut out)?
+                } else if d.bom_len == 4 {
+                    if d.bom_buf[3] == 0xFF {
+                        resolve_bom(mut d, Utf32Be, 4, mut out)?
+                    } else {
+                        resolve_bom(mut d, Utf8, 0, mut out)?
+                    }
+                }
+            } else if b0 == 0xEF {
+                if d.bom_len == 2 && d.bom_buf[1] != 0xBB {
+                    resolve_bom(mut d, Utf8, 0, mut out)?
+                } else if d.bom_len == 3 {
+                    if d.bom_buf[2] == 0xBF {
+                        resolve_bom(mut d, Utf8, 3, mut out)?
+                    } else {
+                        resolve_bom(mut d, Utf8, 0, mut out)?
+                    }
+                }
+            } else if b0 == 0xFE {
+                if d.bom_len == 2 {
+                    if d.bom_buf[1] == 0xFF {
+                        resolve_bom(mut d, Utf16Be, 2, mut out)?
+                    } else {
+                        resolve_bom(mut d, Utf8, 0, mut out)?
+                    }
+                }
+            }
+        }
+    }
+    if pos < n {
+        let base_offset = d.consumed
+        d.consumed += n - pos
+        decode_span(mut d, chunk, pos, n, base_offset, mut out)?
+    }
+    Ok(())
+}
+
+/// Finishes the stream, resolving any pending BOM prefix and rejecting truncated tails.
+pub fn finish(mut d: Decoder, mut out: String) -> Result[(), Error] {
+    if d.phase == Done || d.phase == Failed {
+        return Error(Error(kind: AlreadyFinished, offset: d.consumed, len: 0))
+    }
+    if d.phase == Sniffing {
+        if d.bom_len >= 2 && d.bom_buf[0] == 0xFF && d.bom_buf[1] == 0xFE {
+            resolve_bom(mut d, Utf16Le, 2, mut out)?
+        } else {
+            resolve_bom(mut d, Utf8, 0, mut out)?
+        }
+    }
+    if d.high_surrogate != 0 {
+        let len: u64 = 2 + int.widen(d.pending_len)
+        return fail(mut d, Truncated, d.high_offset, len)
+    }
+    if d.pending_len > 0 {
+        return fail(mut d, Truncated, d.pending_offset, int.widen(d.pending_len))
+    }
+    d.phase = Done
+    Ok(())
+}
+
+/// Decodes a complete byte slice using longest-BOM-first detection, defaulting to UTF-8.
+pub fn decode(data: Bytes) -> Result[Decoded, Error] {
+    let mut d = auto()
+    let mut out = string.with_capacity(list.len(data))
+    feed(mut d, data, mut out)?
+    finish(mut d, mut out)?
+    Ok(Decoded(text: take out, encoding: d.encoding, bom_len: int.widen(d.bom_detected)))
+}
+
+/// Decodes a complete byte slice with an explicit encoding and no BOM stripping.
+pub fn decode_as(data: Bytes, encoding: Encoding) -> Result[String, Error] {
+    let mut d = with_encoding(encoding)
+    let mut out = string.with_capacity(list.len(data))
+    feed(mut d, data, mut out)?
+    finish(mut d, mut out)?
+    Ok(take out)
+}

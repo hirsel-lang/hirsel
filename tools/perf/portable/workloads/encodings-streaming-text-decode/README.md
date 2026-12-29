@@ -1,0 +1,135 @@
+# Streaming text decoding
+
+The driver calls the unmodified [Hirsel decoder](hirsel/text.hirsel) from
+[hirsel-lang/encodings at 20f2f5f4](https://github.com/hirsel-lang/encodings/blob/20f2f5f42fd341a2932ebc0bfa9726d80bd2049e/text.hirsel)
+under its [MIT license](LICENSE). Its SHA-256 is
+`117307072bfa936c6921ccde9be3fde0d11f44ed4daafecf2bbe6076be3982b0`.
+The [peer](peer.rs) uses [encoding_rs 0.8.44](https://github.com/hsivonen/encoding_rs/tree/8e8556af3cf976392b993a9dbe07456a5ef58469).
+The [Makefile](Makefile) fetches that commit and checks the five dependency archives
+against [crates.sha256](crates.sha256). It compiles the library with its default
+`alloc` feature and the driver with the same flags.
+
+## Corpus and oracle
+
+The portable setup runs `make check`. SplitMix64 starts at `0x454e4331` and
+generates 512 independent 64 KiB documents. UTF-8 has 64 ASCII documents
+without a BOM and 64 marked documents mixing Latin, Cyrillic, CJK and emoji.
+Each of UTF-16LE, UTF-16BE, Windows-1252, UTF-32LE, UTF-32BE and Latin-1 has
+64 documents. Unicode documents with a BOM start with a supplementary
+scalar. The first 12 bytes arrive individually, splitting every BOM and the
+first multibyte scalar or surrogate pair. The remaining chunks cycle through
+1 to 73 bytes, ending at the document boundary. Each document ends with one LF.
+
+The generator retains the source text for every document. On all 320 shared
+documents the Rust oracle checks `Encoding::for_bom`, strict one-shot decoding
+after BOM removal and a fresh streaming decoder with BOM removal and a final
+empty feed. Both results must equal that text. The Hirsel oracle checks
+`detect_bom`, the reported encoding and BOM length, the exact number of bytes
+consumed, and every decoded byte against the same text in both modes.
+This also checks both UTF-32 byte orders and Latin-1 independently of chunking.
+Windows-1252 and Latin-1 use explicit encodings. Other documents use detection.
+
+Both drivers check 256 additional 64-byte inputs whole and one byte at a time.
+Both reject 96 overlong or truncated UTF-8 inputs and 128 lone high or low
+UTF-16 surrogates. For the other 32, Hirsel rejects undefined Windows-1252
+bytes 81, 8D, 8F, 90 and 9D (hex). The WHATWG decoder maps them to C1 controls,
+which the peer checks explicitly. Hirsel also checks the error kind and exact
+byte offset and requires the complete error to match across feeds.
+
+[corpus.sha256](corpus.sha256) pins the raw files, UTF-8 answers and negatives.
+In the order UTF-8, UTF-16LE, UTF-16BE, Windows-1252, UTF-32LE, UTF-32BE,
+Latin-1, the SHA-256 digests of the concatenations are
+
+| Data | Bytes | SHA-256 |
+| --- | ---: | --- |
+| Valid input | 33,554,432 | `6b03d8dc1517eb4f36251d66c7d4b6996bdeea467a74056b7d5a67cdd48ba393` |
+| Decoded UTF-8 | 32,590,847 | `299109a7ead2d617408e44c76d7e0acbe68e98f732dabfb09ea9f301d798e1e6` |
+
+## Measurement
+
+In the extracted bundle, run
+`bash hirsel-perf/run --prepare --rows encodings-streaming-text-decode`
+and then `bash hirsel-perf/run --measure --rows encodings-streaming-text-decode`.
+Both engines target x86-64-v3. The build uses
+`hirsel build --release --target-cpu x86-64-v3` and
+`rustc --edition 2024 -C opt-level=3 -C lto=fat -C codegen-units=1 -C target-cpu=x86-64-v3`.
+
+Each invocation reads the immutable input, computes chunk boundaries and
+reserves a 192 KiB string before enabling counters. The streaming rows reuse
+that string across documents and include decoder construction, every feed
+and finalization. One-shot rows include the native result cost of
+`decode` or `decode_as` and the peer's strict decode, which can borrow UTF-8.
+The timed loop makes two passes and accumulates lengths and boundary bytes.
+The full comparison, SHA-256, file I/O, startup and profiling are outside the
+timed interval. The portable runner checks the operation, pass count, input
+bytes and accumulated guard across engines.
+
+## Admission run
+
+[Raw samples](measurements.tsv) were collected on an Intel Core i9-13900,
+logical CPU 10, with Hirsel `243a7f4e4a1d802670a5996f8b933bb875595ead`
+and rustc 1.93.1. After warming each executable once per row, the order was
+Hirsel, encoding_rs, Hirsel, encoding_rs. Each cell gives the two-run mean
+per raw byte, Hirsel first and encoding_rs second. These are short paired
+measurements. The UTF-8 one-shot result includes Rust's borrowed return path.
+
+| Row | ns/B | Instructions/B | Cycles/B |
+| --- | ---: | ---: | ---: |
+| utf8-once | 1.0825 / 0.0418 | 4.1804 / 0.5105 | 5.7041 / 0.2297 |
+| utf8-stream | 1.7022 / 2.7964 | 13.7602 / 16.4763 | 9.3395 / 15.5596 |
+| utf16le-once | 4.1149 / 1.9500 | 32.1956 / 12.9337 | 22.9412 / 10.8599 |
+| utf16le-stream | 5.4382 / 3.1270 | 46.8464 / 23.1671 | 30.3314 / 17.4145 |
+| utf16be-once | 4.4082 / 2.1450 | 33.3770 / 12.9274 | 23.8787 / 11.5123 |
+| utf16be-stream | 5.6917 / 3.1835 | 47.9604 / 23.1579 | 31.2917 / 17.6694 |
+| windows1252-once | 7.2796 / 3.9513 | 55.3870 / 34.7675 | 40.4796 / 21.9203 |
+| windows1252-stream | 8.4838 / 4.7708 | 68.3824 / 41.4303 | 47.1158 / 26.4075 |
+
+For an individual sample, run the following in the setup directory after
+`make check`. Use a new sample name for each invocation and select a free
+P-core. The two FIFOs delimit the counted section. All 32 samples had
+100.00% running time for both `cpu_core` events and `<not counted>` for
+both `cpu_atom` events. Every row matched on units, passes and guard.
+
+```bash
+cpu=10 engine=hirsel row=utf16le-stream sample=one
+mkdir "$sample" && mkfifo "$sample/perf.ctl" "$sample/perf.ack"
+taskset -c "$cpu" perf stat -D -1 --control="fifo:$sample/perf.ctl,$sample/perf.ack" \
+  --no-big-num -x ';' -o "$sample/counts" -e cycles:u,instructions:u \
+  -- "./$engine" "$row" 2 "$sample"
+```
+
+## Sampled compiler issue
+
+Two separate `perf record -e cpu_core/cycles/u -c 200003` captures of
+`hirsel utf16le-stream 64` retained 3,319 and 3,446 samples and lost none.
+The release image and the build with `--report-frames --emit-evidence --json`
+had the same SHA-256,
+`3f70c264bad2cd75c52337a43e6ebcdcdcdea5958c0bccbf8edaba274b39e009`.
+The compiler placed `decode_utf16_span` at file offset `0x161a0` with 4,531
+code bytes and a 2,544-byte frame. Its range contained 1,762 and 1,856 samples.
+Compiler remarks included `spill_hoist_no_saving` and `sel_place_unfolded_offset`.
+The duplicate range check is visible in the instructions for the ASCII store
+at [text.hirsel line 469](hirsel/text.hirsel#L469).
+
+```asm
+167a2  mov -0x928(%rbp),%r8
+167a9  cmp $0x800,%r8
+167b0  jae 16d39
+167b6  mov -0x928(%rbp),%r8
+167bd  cmp $0x800,%r8
+167c4  jae 17143
+167ca  mov -0x38(%rbp),%r10
+167ce  mov %sil,(%r8,%r10,1)
+```
+
+The first compare received 334 samples across both captures. Its fallthrough reloads the same
+unchanged index and checks it against 2,048 again. The
+[inline-store-range-recheck reduction](../../../mine/veins/inline-store-range-recheck/)
+has the same two checks on the fast path at `0x72a4` and `0x7267`.
+The matching [probe](../../../mine/defect_probes.hirsel) looks for the store
+guard within a sampled loop that already tests capacity. GCC 15.2.0 emits
+one check at `0x1155` for the bounds-checked C twin. Seven alternating pairs
+at each of 100,003, 10,100,003 and 20,100,003 iterations had identical ordered
+output. Swapping the first two bytes in the twin's fold changed the result.
+The measured three-point slopes were 1.438464 times GCC's instructions and
+1.273777 times its cycles. Those ratios describe the reduction alone.
