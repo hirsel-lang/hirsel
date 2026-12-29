@@ -1,6 +1,8 @@
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use http_body_util::StreamBody;
 use std::{convert::Infallible, fs, io::Write, pin::Pin, task::{Context, Poll, RawWaker, RawWakerVTable, Waker}, time::Duration};
+use std::fs::OpenOptions;
+use std::io::Read;
 use tonic::{Code, Request, Status};
 use tonic::codec::{DecodeBuf, Decoder, EncodeBody, EncodeBuf, Encoder, Streaming};
 use http_body::{Body, Frame};
@@ -8,10 +10,27 @@ use tokio_stream::Stream;
 use sha2::Digest;
 
 const SEED: u64 = 0x47525043;
-const SMALL_COUNT: usize = 524_288;
-const LARGE_COUNT: usize = 8_192;
+const SMALL_COUNT: usize = 100_000;
+const LARGE_COUNT: usize = 1_024;
 const METADATA_BATCHES: usize = 131_072;
 const NEGATIVE_COUNT: usize = 256;
+
+fn perf_ctl(fifo: Option<(&str, &str)>, command: &[u8]) {
+    let Some((ctl_path, ack_path)) = fifo else { return };
+    OpenOptions::new().write(true).open(ctl_path).unwrap().write_all(command).unwrap();
+    let mut ack = [0u8; 5];
+    fs::File::open(ack_path).unwrap().read_exact(&mut ack).unwrap();
+    assert_eq!(&ack, b"ack\n\0");
+}
+
+fn timed<T>(fifo: Option<(&str, &str)>, f: impl FnOnce() -> T) -> (T, u128) {
+    perf_ctl(fifo, b"enable\n");
+    let start = std::time::Instant::now();
+    let value = f();
+    let elapsed = start.elapsed().as_nanos();
+    perf_ctl(fifo, b"disable\n");
+    (value, elapsed)
+}
 
 fn next(x: &mut u64) -> u64 {
     *x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -248,101 +267,108 @@ fn main() {
         return;
     }
     let dir = a.get(2).map(String::as_str).unwrap_or(".");
+    let fifo = match (a.get(3), a.get(4), a.get(5)) {
+        (Some(flag), Some(ctl), Some(ack)) if flag == "--perf-fifo" => Some((ctl.as_str(), ack.as_str())),
+        (None, None, None) => None,
+        _ => panic!("invalid perf fifo arguments"),
+    };
     let (units, ans, elapsed) = match op.as_str() {
         "small-16k" | "small-frag" | "decode-owned" => {
             let frames = read_items(&format!("{dir}/small.bin"));
             let chunks = pack_16k(&frames);
             let chunks = if op == "small-frag" { split_chunks(&chunks) } else { chunks };
             let owned = op == "decode-owned";
-            let t = std::time::Instant::now();
-            let xs = tonic_decode_all(chunks, owned);
-            let elapsed = t.elapsed().as_nanos();
+            let (xs, elapsed) = timed(fifo, || tonic_decode_all(chunks, owned));
             let mut out = Vec::with_capacity(xs.len() * 8);
             for x in xs { out.extend(x.to_le_bytes()); }
             (SMALL_COUNT as u64, Bytes::from(out), elapsed)
         },
         "large" => {
             let frames = read_items(&format!("{dir}/large.bin"));
-            let t = std::time::Instant::now();
-            let xs = tonic_decode_all(frames, false);
-            let elapsed = t.elapsed().as_nanos();
+            let (xs, elapsed) = timed(fifo, || tonic_decode_all(frames, false));
             let mut out = Vec::with_capacity(xs.len() * 8);
             for x in xs { out.extend(x.to_le_bytes()); }
             (LARGE_COUNT as u64, Bytes::from(out), elapsed)
         },
         "frame-small" => {
             let xs = read_items(&format!("{dir}/small_messages.bin"));
-            let t = std::time::Instant::now();
-            let ans = tonic_encode(xs);
-            (SMALL_COUNT as u64, ans, t.elapsed().as_nanos())
+            let (ans, elapsed) = timed(fifo, || tonic_encode(xs));
+            (SMALL_COUNT as u64, ans, elapsed)
         },
         "frame-large" => {
             let xs = read_items(&format!("{dir}/large_messages.bin"));
-            let t = std::time::Instant::now();
-            let ans = tonic_encode(xs);
-            (LARGE_COUNT as u64, ans, t.elapsed().as_nanos())
+            let (ans, elapsed) = timed(fifo, || tonic_encode(xs));
+            (LARGE_COUNT as u64, ans, elapsed)
         },
         "timeouts" => {
             let xs = ["1n", "10u", "1234S", "00000001M", "99999999M", "0S"];
-            let t = std::time::Instant::now();
-            let mut out = Vec::with_capacity(METADATA_BATCHES * xs.len() * 8);
-            for _ in 0..METADATA_BATCHES {
-                for v in xs {
-                    let n = timeout_ns(v).unwrap_or(0);
-                    let _ = protocol_timeout(n);
-                    out.extend(n.to_le_bytes());
+            let (out, elapsed) = timed(fifo, || {
+                let mut out = Vec::with_capacity(METADATA_BATCHES * xs.len() * 8);
+                for _ in 0..METADATA_BATCHES {
+                    for v in xs {
+                        let n = timeout_ns(v).unwrap_or(0);
+                        let _ = protocol_timeout(n);
+                        out.extend(n.to_le_bytes());
+                    }
                 }
-            }
-            (METADATA_BATCHES as u64, Bytes::from(out), t.elapsed().as_nanos())
+                out
+            });
+            (METADATA_BATCHES as u64, Bytes::from(out), elapsed)
         },
         "status" => {
             let codes = [400u64, 401, 403, 404, 429, 502, 503, 504, 200];
-            let t = std::time::Instant::now();
-            let mut out = Vec::with_capacity(METADATA_BATCHES * codes.len() * 10);
-            for _ in 0..METADATA_BATCHES {
-                for n in codes {
-                    let c = match n { 400 => Code::Internal, 401 => Code::Unauthenticated, 403 => Code::PermissionDenied, 404 => Code::Unimplemented, 429 | 502 | 503 | 504 => Code::Unavailable, _ => Code::Unknown };
-                    let st = Status::new(c, "Hello ?");
-                    let mut h = http::HeaderMap::new();
-                    st.add_header(&mut h).unwrap();
-                    let parsed = Status::from_header_map(&h).unwrap();
-                    out.push(c as i32 as u8);
-                    out.extend(parsed.message().as_bytes());
-                    out.push(0);
+            let (out, elapsed) = timed(fifo, || {
+                let mut out = Vec::with_capacity(METADATA_BATCHES * codes.len() * 10);
+                for _ in 0..METADATA_BATCHES {
+                    for n in codes {
+                        let c = match n { 400 => Code::Internal, 401 => Code::Unauthenticated, 403 => Code::PermissionDenied, 404 => Code::Unimplemented, 429 | 502 | 503 | 504 => Code::Unavailable, _ => Code::Unknown };
+                        let st = Status::new(c, "Hello ?");
+                        let mut h = http::HeaderMap::new();
+                        st.add_header(&mut h).unwrap();
+                        let parsed = Status::from_header_map(&h).unwrap();
+                        out.push(c as i32 as u8);
+                        out.extend(parsed.message().as_bytes());
+                        out.push(0);
+                    }
                 }
-            }
-            (METADATA_BATCHES as u64, Bytes::from(out), t.elapsed().as_nanos())
+                out
+            });
+            (METADATA_BATCHES as u64, Bytes::from(out), elapsed)
         },
         "bin" => {
             let xs = [b"f".as_slice(), b"fo", b"foo", b"\0\xff"];
-            let t = std::time::Instant::now();
-            let mut out = Vec::with_capacity(METADATA_BATCHES * 32);
-            for _ in 0..METADATA_BATCHES {
-                for x in xs {
-                    let v = tonic::metadata::MetadataValue::<tonic::metadata::Binary>::from_bytes(x);
-                    out.extend(v.as_encoded_bytes());
-                    out.push(0);
-                    out.extend(v.to_bytes().unwrap());
-                    out.push(0);
+            let (out, elapsed) = timed(fifo, || {
+                let mut out = Vec::with_capacity(METADATA_BATCHES * 32);
+                for _ in 0..METADATA_BATCHES {
+                    for x in xs {
+                        let v = tonic::metadata::MetadataValue::<tonic::metadata::Binary>::from_bytes(x);
+                        out.extend(v.as_encoded_bytes());
+                        out.push(0);
+                        out.extend(v.to_bytes().unwrap());
+                        out.push(0);
+                    }
                 }
-            }
-            (METADATA_BATCHES as u64, Bytes::from(out), t.elapsed().as_nanos())
+                out
+            });
+            (METADATA_BATCHES as u64, Bytes::from(out), elapsed)
         },
         "metadata" => {
-            let t = std::time::Instant::now();
-            let key: tonic::metadata::MetadataKey<tonic::metadata::Ascii> = "x-a_b.9".parse().unwrap();
-            let val: tonic::metadata::MetadataValue<tonic::metadata::Ascii> = tonic::metadata::MetadataValue::from_static("v ~");
-            let mut out = Vec::with_capacity(METADATA_BATCHES * 3);
-            for _ in 0..METADATA_BATCHES {
-                out.push((key.as_str() == "x-a_b.9" && val.as_encoded_bytes() == b"v ~") as u8);
-                out.push(":path".parse::<tonic::metadata::MetadataKey<tonic::metadata::Ascii>>().is_err() as u8);
-                out.push(tonic::metadata::MetadataValue::<tonic::metadata::Ascii>::try_from(b"a\nb".as_slice()).is_err() as u8);
-            }
-            (METADATA_BATCHES as u64, Bytes::from(out), t.elapsed().as_nanos())
+            let (out, elapsed) = timed(fifo, || {
+                let key: tonic::metadata::MetadataKey<tonic::metadata::Ascii> = "x-a_b.9".parse().unwrap();
+                let val: tonic::metadata::MetadataValue<tonic::metadata::Ascii> = tonic::metadata::MetadataValue::from_static("v ~");
+                let mut out = Vec::with_capacity(METADATA_BATCHES * 3);
+                for _ in 0..METADATA_BATCHES {
+                    out.push((key.as_str() == "x-a_b.9" && val.as_encoded_bytes() == b"v ~") as u8);
+                    out.push(":path".parse::<tonic::metadata::MetadataKey<tonic::metadata::Ascii>>().is_err() as u8);
+                    out.push(tonic::metadata::MetadataValue::<tonic::metadata::Ascii>::try_from(b"a\nb".as_slice()).is_err() as u8);
+                }
+                out
+            });
+            (METADATA_BATCHES as u64, Bytes::from(out), elapsed)
         },
         "negative" => {
-            let t = std::time::Instant::now();
-            (NEGATIVE_COUNT as u64, negative_answer(), t.elapsed().as_nanos())
+            let (ans, elapsed) = timed(fifo, negative_answer);
+            (NEGATIVE_COUNT as u64, ans, elapsed)
         },
         _ => panic!("unknown {op}"),
     };
