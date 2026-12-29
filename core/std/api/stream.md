@@ -49,6 +49,12 @@ If the head deadline comes first, the server returns 503.
 Desk senders cannot be compared, so a paired guard also checks both
 readers every 100 ms in case the other authority sweeps a different desk.
 
+For a managed SSE event, the writer checks the release fence after each
+authorization probe until it sends the first byte of the chunk prefix or
+unchunked payload. If the event was superseded, the owner receives
+`UnitDropped` and can send a reset. Once a byte has left, a later fence
+change does not split the event.
+
 The observer forwards a failed producer task's cause chain when the owner
 receives its join notification. A producer that reports an error through
 `next` can end the body without raising a task failure. Cancellation can

@@ -1900,10 +1900,13 @@ type StreamTrial: key + send =
     | SuffixBlocked
     | TerminalRevoked
     | FirstFailure
+    | ChunkedSse
+    | PlainSse
 
 type StreamDriver: send {
     trial: StreamTrial,
-    started: Sender[()]
+    started: Sender[()],
+    supersede: Sender[(std.http.ReleaseGate, u64)]
 }
 
 fn one_then_stall(mut index: u64) -> Result[Option[Bytes], Capacity] waits {
@@ -1927,6 +1930,100 @@ fn managed_trial(trial: StreamTrial) -> bool noalloc {
         || trial == SuffixBlocked
         || trial == TerminalRevoked
         || trial == FirstFailure
+        || trial == ChunkedSse
+        || trial == PlainSse
+}
+
+// Always approve authorization. Publish a newer fence while the chosen probe waits.
+fn sse_authority(
+    take requests: Receiver[std.stream_watch.Probe],
+    take changes: Receiver[(std.http.ReleaseGate, u64)],
+) waits {
+    let mut pending: Option[std.http.ReleaseGate] = None
+    let mut left = 0u64
+    while let Ok(Probe(key: _, reply)) = channel.receive(requests) {
+        if let Ok((take gate, after)) = channel.try_receive(changes) {
+            left = after
+            pending = Some(take gate)
+        }
+        if left > 0 {
+            left -= 1
+            if left == 0 {
+                let gate = option.unwrap(replace(mut pending, None))
+                latest.publish(gate.fence, arc.new(std.http.ReleaseFence(prior: 1, latest: 2)))
+                latest.publish(gate.round, arc.new(std.http.ReleaseRound(at: 2)))
+            }
+        }
+        let _ = channel.try_send(reply, true)
+    }
+}
+
+fn fenced_sse(
+    active: std.stream.ManagedWriter,
+    events: Receiver[std.stream.Delivery],
+    supersede: Sender[(std.http.ReleaseGate, u64)],
+    c: Clock,
+) waits {
+    // Let the idle watch finish its initial probe before counting writer probes.
+    host.sleep_until(c, after_ms(host.mono_ns(c), 1))
+    // The writer probes once before accepting a unit. Probe two precedes its
+    // first byte. By probe three the prefix or first body fragment has left.
+    for probe in [0u64, 2u64, 3u64] {
+        let gate = std.http.ReleaseGate(
+            round: latest.new(arc.new(std.http.ReleaseRound(at: 1))),
+            fence: latest.new(arc.new(std.http.ReleaseFence(prior: 0, latest: 1))),
+            version: 1,
+            retry_s: 1,
+        )
+        let observed = latest.handle(gate.round)
+        if probe != 0 {
+            let change = std.http.ReleaseGate(
+                round: latest.handle(gate.round),
+                fence: latest.handle(gate.fence),
+                version: 1,
+                retry_s: 1,
+            )
+            result.unwrap(channel.send(supersede, (take change, probe)))
+        }
+        let write: std.http.BodyWriter = fn(
+            mut _out: Bytes,
+            flush: scoped fn(Bytes) -> bool waits,
+        ) -> bool waits {
+            flush(b"data: ")
+                && flush(
+                    if probe == 2 {
+                        b"y\n\n"
+                    } else {
+                        b"x\n\n"
+                    },
+                )
+        }
+        let event = std.stream.MeasuredEvent(length: 9, body: take write, gate: Some(take gate))
+        let end = after_ms(host.mono_ns(c), 500)
+        assert(std.stream.managed_offer(active, take event, end, probe == 0))
+        loop {
+            let Ok(take message) = channel.receive_until(events, At(c, end)) else {
+                fail("no SSE write outcome")
+            }
+            if let Committed(_) | Tick = message {
+                continue
+            }
+            if probe != 0 {
+                assert(latest.read(observed).at == 2)
+            }
+            if probe == 2 {
+                let UnitDropped = message else {
+                    fail("superseded SSE event escaped the probe")
+                }
+            } else {
+                let Sent(ItemSent) = message else {
+                    fail("SSE event did not finish")
+                }
+            }
+            break
+        }
+    }
+    std.stream.managed_terminal(active, after_ms(host.mono_ns(c), 500))
 }
 
 fn run_stream_trial(take work: std.stream.Work, take driver: StreamDriver) waits {
@@ -1942,7 +2039,9 @@ fn run_stream_trial(take work: std.stream.Work, take driver: StreamDriver) waits
     let Ok(Staged(..)) = channel.receive(events) else {
         fail("writer did not stage")
     }
-    if trial == FirstFailure {
+    if trial == ChunkedSse || trial == PlainSse {
+        fenced_sse(active, events, driver.supersede, c)
+    } else if trial == FirstFailure {
         std.stream.managed_failure(active, result.unwrap(std.http.response(403, b"", true)), None)
     } else {
         let write: std.http.BodyWriter = fn(
@@ -1974,7 +2073,7 @@ fn serve_stream_trial(take transport: std.stream.Transport, take driver: StreamD
 fn exercise_stream(n: Net, c: Clock, tasks: Tasks, trial: StreamTrial) waits {
     let managed = managed_trial(trial)
     let lease_cut = trial == LeaseLoss || trial == InFlightLoss
-    let spec = stream_fixture(
+    let mut spec = stream_fixture(
         n,
         c,
         tasks,
@@ -1984,9 +2083,13 @@ fn exercise_stream(n: Net, c: Clock, tasks: Tasks, trial: StreamTrial) waits {
             "raw"
         },
     )
+    let sse = trial == ChunkedSse || trial == PlainSse
+    if sse {
+        result.unwrap(std.stream.header(mut spec, b"Content-Type", b"text/event-stream"))
+    }
     let start = host.mono_ns(c)
     let until = At(c, after_ms(start, 900))
-    let version = if trial == AuthFirst || trial == AuthTie {
+    let version = if trial == AuthFirst || trial == AuthTie || trial == PlainSse {
         0u8
     } else {
         1u8
@@ -2028,14 +2131,15 @@ fn exercise_stream(n: Net, c: Clock, tasks: Tasks, trial: StreamTrial) waits {
     } else {
         20u64
     }
-    let reader = task.spawn(
-        tasks,
-        bytes 4096,
-        take requests,
-        c,
-        after_ms(start, deny),
-        approve_stream_until,
-    )
+    let (
+        supersede,
+        changes,
+    ): (Sender[(std.http.ReleaseGate, u64)], Receiver[(std.http.ReleaseGate, u64)]) = channel.new(1)
+    let reader = if sse {
+        task.spawn(tasks, bytes 4096, take requests, take changes, sse_authority)
+    } else {
+        task.spawn(tasks, bytes 4096, take requests, c, after_ms(start, deny), approve_stream_until)
+    }
     if trial == AuthFirst || trial == AuthTie || trial == HeadFirst {
         offer.expires_at_ms = Some(host.wall_ms(c) + 50)
     } else if trial == FirstFailure {
@@ -2055,7 +2159,7 @@ fn exercise_stream(n: Net, c: Clock, tasks: Tasks, trial: StreamTrial) waits {
         HeadRevoked | HeadFirst | AuthFirst | AuthTie | LateCommit => 0u64,
         LeaseLoss | InFlightLoss | ReadLoss | ExpiryLoss | PrefixBlocked => offer.head_len,
         SuffixBlocked => offer.head_len + 4,
-        TerminalRevoked | FirstFailure => 4096u64,
+        TerminalRevoked | FirstFailure | ChunkedSse | PlainSse => 4096u64,
     }
     let mut pad: Bytes = list.with_capacity(4096)
     list.fill(mut pad, 4096 - free, b'-')
@@ -2089,7 +2193,7 @@ fn exercise_stream(n: Net, c: Clock, tasks: Tasks, trial: StreamTrial) waits {
         tasks,
         bytes 1048576,
         take job,
-        StreamDriver(trial, started: take started),
+        StreamDriver(trial, started: take started, supersede: take supersede),
         serve_stream_trial,
     )
     host.sleep_until(c, after_ms(start, 5))
@@ -2145,7 +2249,23 @@ fn exercise_stream(n: Net, c: Clock, tasks: Tasks, trial: StreamTrial) waits {
         LateCommit | PrefixBlocked => assert(h.status == 200 && list.len(body) == 0),
         SuffixBlocked => assert(h.status == 200 && body == b"1\r\nx"),
         TerminalRevoked => assert(h.status == 200 && body == b"1\r\nx\r\n"),
+        ChunkedSse => assert(
+            h.status == 200 && body == b"9\r\ndata: x\n\n\r\n9\r\ndata: x\n\n\r\n0\r\n\r\n",
+        ),
+        PlainSse => assert(h.status == 200 && body == b"data: x\n\ndata: x\n\n"),
     }
+}
+
+@test
+fn stream_sse_rechecks_release_after_authorization_before_the_first_byte(tasks: Tasks) waits {
+    network.simulated_uncut(
+        tasks,
+        scoped fn(n: Net, c: Clock, jobs: Tasks) -> bool waits {
+            exercise_stream(n, c, jobs, ChunkedSse)
+            exercise_stream(n, c, jobs, PlainSse)
+            true
+        },
+    )
 }
 
 fn stream_abort_matrix(n: Net, c: Clock, tasks: Tasks) -> bool waits {
