@@ -1,0 +1,290 @@
+type Sink = Terminal(Stdout) | Temp(HostFile)
+
+type Plan {
+    matcher: sd.Matcher,
+    rep: sd.Replacement,
+    limit: u64,
+    blocks: bool,
+    bytes: bool
+}
+
+fn argument(argv: Args, mut i: u64) -> Result[String, String] {
+    let Some(s) = args.get(argv, i) else {
+        return Error("missing argument")
+    }
+    i += 1
+    Ok(string.from(s))
+}
+
+fn write(mut sink: Sink, data: Bytes) -> Result[(), String] waits {
+    match sink {
+        Terminal(out) => {
+            stdout.write_bytes(out, data) ?=> |_| "cannot write stdout"
+        },
+        Temp(mut f) => {
+            std.file.write_all(mut f, data) ?=> |_| "cannot write temporary file"
+        },
+    }
+    Ok(())
+}
+
+fn literal(
+    take src: std.io.Input,
+    mut sink: Sink,
+    items: List[String],
+    limit: u64,
+) -> Result[u64, String] waits {
+    let mut st = sd.stream(items[0], items[1], limit)?
+    let mut source = take src
+    let mut data: Bytes = list.with_capacity(65536)
+    let mut output: Bytes = list.with_capacity(65536)
+    loop {
+        list.clear(mut data)
+        list.clear(mut output)
+        let n = match source {
+            File(mut file) => std.file.read_into(mut file, mut data) ?=> |_| "cannot read file",
+            Stdin(input) => stdin.read(input, mut data, Never) ?=> |_| "cannot read stdin",
+        }
+        let count = sd.feed(mut st, data, n == 0, mut output)
+        write(mut sink, output)?
+        if n == 0 {
+            return Ok(count)
+        }
+    }
+}
+
+fn linesafe(p: String) -> bool {
+    let mut at = 0u64
+    while let Some((c, next)) = string.next_scalar(p, at) {
+        match c {
+            '^' | '$' | '?' | ':' | '\n' => return false,
+            '\\' => {
+                let Some((d, end)) = string.next_scalar(p, next) else {
+                    return false
+                }
+                if d != 'd' && d != 'w' && d != 'b' && d != 't' {
+                    return false
+                }
+                at = end
+                continue
+            },
+            _ => {},
+        }
+        at = next
+    }
+    true
+}
+
+fn transform(
+    take source: std.io.Input,
+    mut sink: Sink,
+    mut p: Plan,
+    items: List[String],
+) -> Result[u64, String] waits {
+    if p.bytes {
+        return literal(take source, mut sink, items, p.limit)
+    }
+    let mut src = std.io.buffered_input(take source, 65536)
+    let mut data: Bytes = list.with_capacity(65536)
+    let mut output = string.new()
+    let mut done = 0u64
+    loop {
+        list.clear(mut data)
+        let mut eof = false
+        while !p.blocks || list.len(data) < 65536 {
+            if !(std.io.read_until_lf(mut src, mut data) ?=> |_| "read failed") {
+                eof = true
+                break
+            }
+        }
+        let Some(s) = string.view_utf8(data) else {
+            return Error("invalid UTF-8")
+        }
+        string.clear(mut output)
+        let n = if p.limit != 0 && done == p.limit {
+            0u64
+        } else {
+            sd.rewrite(
+                mut p.matcher,
+                p.rep,
+                s,
+                0,
+                if p.limit == 0 {
+                    0u64
+                } else {
+                    p.limit - done
+                },
+                mut output,
+            )
+        }
+        if n == 0 {
+            write(mut sink, data)?
+        } else {
+            write(mut sink, string.as_bytes(output))?
+        }
+        done += n
+        if eof {
+            return Ok(done)
+        }
+    }
+}
+
+fn commit(
+    dir: Dir,
+    tmp: String,
+    name: String,
+    take sink: Sink,
+    mode: u16,
+) -> Result[(), String] waits {
+    let Temp(take handle) = take sink else {
+        return Error("expected a file")
+    }
+    let mut f = take handle
+    std.file.set_mode(mut f, mode & 511) ?=> |_| "cannot preserve file permissions"
+    host.sync(mut f) ?=> |_| "cannot sync temporary file"
+    std.file.close(take f) ?=> |_| "cannot close temporary file"
+    host.rename(dir, tmp, name) ?=> |_| "cannot rename temporary file"
+    Ok(())
+}
+
+fn edit(
+    root: Dir,
+    random: Random,
+    path: String,
+    mut p: Plan,
+    items: List[String],
+) -> Result[(), String] waits {
+    let dir = match std.path.parent(path) {
+        Some(parent) => std.dir.narrow(root, parent) ?=> |_| "cannot open parent directory",
+        None => root,
+    }
+    let name = std.path.name(path)
+    let file = std.file.open(dir, name, Read) ?=> |_| "cannot open \(path)"
+    let meta = std.file.posix_metadata(file) ?=> |_| "cannot stat \(path)"
+    let File = meta.kind else {
+        return Error("not a regular file: \(path)")
+    }
+    let mut entropy: Bytes = list.with_capacity(16)
+    host.random(random, mut entropy)
+    let tmp = ".hsd-\(std.hex.encode(entropy))"
+    let component = std.dir.component(clone(string.as_bytes(tmp))) ?=> |_| "invalid temporary name"
+    let handle = std.file.create_mode(dir, component, 0o600) ?=> |_| "cannot create temporary file"
+    let mut sink: Sink = Temp(take handle)
+    match transform(File(take file), mut sink, mut p, items) {
+        Error(take e) => {
+            std.file.remove(dir, tmp) ?=> |_| "\(e), also failed to remove \(tmp)"
+            Error(take e)
+        },
+        Ok(0) => {
+            std.file.remove(dir, tmp) ?=> |_| "cannot remove temporary file"
+            Ok(())
+        },
+        Ok(_) => {
+            if let Error(take e) = commit(dir, tmp, name, take sink, meta.mode) {
+                std.file.remove(dir, tmp) ?=> |_| "\(e), also failed to remove \(tmp)"
+                return Error(take e)
+            }
+            host.sync_dir(dir) ?=> |_| "replaced file but could not sync directory"
+            Ok(())
+        },
+    }
+}
+
+fn run(
+    argv: Args,
+    input: Stdin,
+    out: Stdout,
+    root: Dir,
+    random: Random,
+) -> Result[(), String] waits {
+    let mut fixed = false
+    let mut preview = false
+    let mut limit = 0u64
+    let mut i = 0u64
+    let mut items: List[String] = list.new()
+    let mut flags = true
+    while i < args.len(argv) {
+        let arg = argument(argv, mut i)?
+        if flags && arg == "--" {
+            flags = false
+        } else if flags && (arg == "-F" || arg == "--fixed-strings") {
+            fixed = true
+        } else if flags && (arg == "-p" || arg == "--preview") {
+            preview = true
+        } else if flags && (arg == "-Fp" || arg == "-pF") {
+            fixed = true
+            preview = true
+        } else if flags && (arg == "-n" || arg == "--max-replacements") {
+            let num = argument(argv, mut i)?
+            limit = int.parse_uint(num, 10) ?=> |_| "invalid replacement limit"
+        } else if flags
+            && (string.starts_with(arg, "--max-replacements=") || string.starts_with(arg, "-n")) {
+            let start = if string.starts_with(arg, "-n") {
+                2u64
+            } else {
+                19u64
+            }
+            limit = int.parse_uint(string.slice(arg, start, string.byte_len(arg)), 10)
+                ?=> |_| "invalid replacement limit"
+        } else {
+            list.push(mut items, take arg)
+        }
+    }
+    if list.len(items) < 2 {
+        return Error("usage: hsd [-Fp] [-n LIMIT] FIND REPLACE [FILE...]")
+    }
+    let mode: sd.Syntax = if fixed {
+        Fixed
+    } else {
+        Perl
+    }
+    let mut m = sd.compile(items[0], mode, false)?
+    let blocks = linesafe(items[0]) && !sd.matches(mut m, "")
+    let mut p = Plan(
+        matcher: take m,
+        rep: sd.replacement(items[1], mode),
+        limit,
+        blocks,
+        bytes: fixed && !string.is_empty(items[0]),
+    )
+    if list.len(items) == 2 {
+        let mut sink: Sink = Terminal(out)
+        let _ = transform(Stdin(input), mut sink, mut p, items)?
+        return Ok(())
+    }
+    let colored = sd.replacement("\u{1b}[34m\(items[1])\u{1b}[0m", mode)
+    for j in 2u64 .. list.len(items) {
+        let label = items[j]
+        let mut path = string.new()
+        std.host_path.normalize(mut path, label)
+        if preview {
+            let mut s = string.new()
+            std.file.read_string(root, mut s, path) ?=> |_| "cannot read \(label)"
+            let mut dst = string.new()
+            if sd.rewrite(mut p.matcher, colored, s, 0, limit, mut dst) != 0 {
+                if list.len(items) > 3 {
+                    stdout.write_line(out, "----- FILE \(label) -----") ?=> |_| "write failed"
+                }
+                stdout.write_line(out, dst) ?=> |_| "write failed"
+            }
+        } else {
+            edit(root, random, path, mut p, items)?
+        }
+    }
+    Ok(())
+}
+
+pub fn main(
+    argv: Args,
+    input: Stdin,
+    out: Stdout,
+    err: Stderr,
+    root: Dir,
+    random: Random,
+) -> Result[(), Exit] waits {
+    if let Error(e) = run(argv, input, out, root, random) {
+        let _ = stderr.write_line(err, "hsd: \(e)")
+        return Error(Exit(status: 2))
+    }
+    Ok(())
+}
