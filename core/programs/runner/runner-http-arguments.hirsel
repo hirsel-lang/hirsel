@@ -17,7 +17,13 @@ fn http_assemble(
     if !http_request_media(req, operation.media) {
         return Error(MediaType)
     }
-    let body = http_request_body_bytes(mut resp, operation.media != EmptyBody)?
+    let body = http_request_body_bytes(
+        mut resp,
+        std.http.request_framing(req),
+        operation.media,
+        operation.binding.body_max,
+        operation.binding.arg_max,
+    )?
     http_assemble_fields(req, operation, body)
 }
 
@@ -51,6 +57,9 @@ fn http_assemble_fields(
 ) -> Result[Bytes, HttpAssemblyError] {
     let binding = view operation.binding
     let plan = view operation.input
+    if list.len(body) > binding.arg_max {
+        return Error(ArgumentCapacity)
+    }
     let args = http_argument_sources(plan, binding, operation.alias)
     let assembled = bound bytes binding.arg_max {
         let assembled_field = bound steps binding.steps {
@@ -77,19 +86,49 @@ fn http_argument_source(source: Source, alias: bool) -> Source noalloc {
 
 fn http_request_body_bytes(
     mut resp: std.http.Responder,
-    allow_body: bool,
+    frame: std.http.Framing,
+    media: HttpBodyMedia,
+    body_max: u64,
+    limit: u64,
 ) -> Result[Bytes, HttpAssemblyError] waits {
-    if allow_body {
-        let mut body: Bytes = list.new()
-        std.http.read_body(mut resp, mut body) ?=> RequestBody
-        return Ok(take body)
+    let mut body: Bytes = list.new()
+    if media != EmptyBody {
+        if let ContentLength(n) = frame {
+            if n > limit {
+                return Error(ArgumentCapacity)
+            }
+        }
+        // Known lengths and routes already capped by the transport can use its bulk reader.
+        if body_max <= limit || (frame != Chunked && frame != CloseDelimited) {
+            std.http.read_body(mut resp, mut body) ?=> RequestBody
+            return Ok(take body)
+        }
+        // read appends only within spare capacity. Grow geometrically, with
+        // exact capacity at the limit, then probe a single byte for EOF.
+        let mut capacity = order.min(8192u64, limit)
+        body = list.with_capacity(capacity)
+        while list.len(body) < limit {
+            if list.len(body) == capacity {
+                capacity = order.min(limit, int.saturating_add(capacity, capacity))
+                let mut larger: Bytes = list.with_capacity(capacity)
+                list.append(mut larger, body)
+                body = take larger
+            }
+            let read = std.http.read(mut resp, mut body) ?=> RequestBody
+            if read == 0u64 {
+                return Ok(take body)
+            }
+        }
     }
-    let mut probe: Bytes = list.with_capacity(1)
+    let mut probe: Bytes = list.with_capacity(1u64)
     let n = std.http.read(mut resp, mut probe) ?=> RequestBody
-    if n != 0 {
-        return Error(BadArgument(1u32))
+    if n != 0u64 {
+        if media == EmptyBody {
+            return Error(BadArgument(1u32))
+        }
+        return Error(ArgumentCapacity)
     }
-    Ok(take probe)
+    Ok(take body)
 }
 
 fn http_body_content_type(media: HttpBodyMedia) -> String noalloc {
@@ -100,7 +139,7 @@ fn http_body_content_type(media: HttpBodyMedia) -> String noalloc {
     }
 }
 
-fn http_request_media(req: std.http.Request, expected: HttpBodyMedia) -> bool noalloc {
+fn http_request_media(req: std.http.Request, expected: HttpBodyMedia) -> bool {
     if expected == EmptyBody {
         return true
     }
@@ -110,27 +149,27 @@ fn http_request_media(req: std.http.Request, expected: HttpBodyMedia) -> bool no
     let Some(raw) = std.http.field(req, string.as_bytes("content-type")) else {
         return false
     }
+    http_content_type(raw, expected)
+}
+
+fn http_content_type(raw: Bytes, expected: HttpBodyMedia) -> bool {
     let Some(media) = string.view_utf8(raw) else {
         return false
     }
     let content_type = http_body_content_type(expected)
-    if let Some((kind, attr)) = string.split_once(media, ";") {
-        return std.string.eq_ignore_ascii_case(string.trim_ascii(kind), content_type)
-            && http_utf8_charset(string.trim_ascii(attr))
+    let Some((kind, _)) = string.split_once(media, ";") else {
+        return std.string.eq_ignore_ascii_case(string.trim_ascii(media), content_type)
     }
-    std.string.eq_ignore_ascii_case(string.trim_ascii(media), content_type)
-}
-
-fn http_utf8_charset(attr: String) -> bool noalloc {
-    let Some((name, value)) = string.split_once(attr, "=") else {
+    if !std.string.eq_ignore_ascii_case(string.trim_ascii(kind), content_type) {
         return false
     }
-    let text = string.trim_ascii(value)
-    std.string.eq_ignore_ascii_case(string.trim_ascii(name), "charset")
-        && (
-            std.string.eq_ignore_ascii_case(text, "utf-8")
-                || std.string.eq_ignore_ascii_case(text, "\"utf-8\"")
-        )
+    let Ok(take parsed) = std.media_type.parse(raw) else {
+        return false
+    }
+    match std.media_type.parameter(parsed, b"charset") {
+        Some(charset) => std.http1.equal_ascii(charset, b"utf-8"),
+        None => true,
+    }
 }
 
 fn http_argument_bytes(
@@ -257,12 +296,14 @@ fn http_pair_fields(
         let mut member = string.new()
         std.uri.form_decode_text(raw, value, mut member)
             ?=> |error| http_pair_failure(error, expected)
-        let mut values = match map.remove(mut found, name) {
-            Some(take prior) => take prior,
-            None => list.new(),
-        }
-        list.push(mut values, take member)
-        map.insert(mut found, take name, take values)
+        map.update_or_insert(
+            mut found,
+            take name,
+            list.new(),
+            scoped fn(mut values: List[String]) {
+                list.push(mut values, replace(mut member, string.new()))
+            },
+        )
         at = next
     }
     Ok(take found)
@@ -331,7 +372,7 @@ fn http_scalar_text(
     let Atom(op) = plan.shapes[plan.facts[shape].form] else {
         fail("HTTP scalar field has a scalar schema")
     }
-    if op == 2u8 || op == 6u8 || op == 10u8 || op == 13u8 {
+    if op == 2u8 || op == 13u8 {
         return Ok(std.json.quote(value))
     }
     if op == 1u8 {
@@ -346,13 +387,18 @@ fn http_scalar_text(
     } else {
         0u64
     }
-    if digits_at == list.len(b) {
+    if digits_at == list.len(b)
+        || (digits_at == 1u64 && op <= 6u8)
+        || (list.len(b) > 1u64 && b[digits_at] == b'0') {
         return Error(BadArgument(1u32))
     }
     for byte in list.slice(b, digits_at, list.len(b)) {
         if !int.is_ascii_digit(byte) {
             return Error(BadArgument(1u32))
         }
+    }
+    if op == 6u8 || op == 10u8 {
+        return Ok(std.json.quote(value))
     }
     Ok(string.from(value))
 }

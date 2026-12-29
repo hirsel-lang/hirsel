@@ -55,6 +55,7 @@ pub type SizeReport: codec + send {
 
 pub opaque type SizePlan {
     shape: SizingShape,
+    pins: SizeOverrides,
     sizes: EffectiveSizes,
     report: SizeReport,
 }
@@ -67,23 +68,24 @@ pub fn sizing_report(plan: SizePlan) -> SizeReport {
     clone(plan.report)
 }
 
-pub fn sizing_shape(
-    description: Describe,
-    bindings: SizeBindings,
-) -> Result[SizingShape, SizeError] {
-    let count = list.len(bindings.owners)
+fn validate_size_owners(
+    owners: List[SizeDebit],
+    place: bool,
+    ingress: bool,
+) -> Result[(), SizeError] {
+    let count = list.len(owners)
     if count > 4096u64 {
         return Error(InvalidField(path: "root_limit", reason: "at most 4096 declared owners"))
     }
-    if count == 0u64 && option.is_none(bindings.place) && option.is_none(bindings.ingress) {
+    if count == 0u64 && !place && !ingress {
         return Error(NeedsInput(path: "root_limit", input: "executable owner declarations"))
     }
     let mut paths: Map[String, u64] = map.new()
     for i in 0 .. count {
-        let row = view bindings.owners[i]
-        let reserved_place = option.is_some(bindings.place)
+        let row = view owners[i]
+        let reserved_place = place
             && (row.path == "place" || string.starts_with(row.path, "place."))
-        let reserved_ingress = option.is_some(bindings.ingress)
+        let reserved_ingress = ingress
             && (row.path == "ingress" || string.starts_with(row.path, "ingress."))
         if row.path == ""
             || list.len(string.as_bytes(row.path)) > 1024u64
@@ -98,6 +100,18 @@ pub fn sizing_shape(
         }
         map.insert(mut paths, string.from(row.path), i)
     }
+    Ok(())
+}
+
+pub fn sizing_shape(
+    description: Describe,
+    bindings: SizeBindings,
+) -> Result[SizingShape, SizeError] {
+    validate_size_owners(
+        bindings.owners,
+        option.is_some(bindings.place),
+        option.is_some(bindings.ingress),
+    )?
     if let Some(place) = view bindings.place {
         let release = contract_release(
             description.exported,
@@ -144,11 +158,53 @@ fn quote_size_root(
     Ok(EffectiveSizes(place: take place, ingress))
 }
 
+fn size_quote_at(
+    request: Sizing,
+    shape: SizingShape,
+    pins: SizeOverrides,
+    ladder: u64,
+    take cached: Option[(u64, EffectiveSizes)],
+) -> Result[EffectiveSizes, SizeError] {
+    if let Some((rung, take sizes)) = take cached {
+        if rung == ladder {
+            return Ok(take sizes)
+        }
+    }
+    quote_size_root(request, shape, pins, ladder)
+}
+
+fn size_plan_digest(
+    shape: SizingShape,
+    pins: SizeOverrides,
+    sizes: EffectiveSizes,
+    root: SizeRootProof,
+) -> Result[Bytes, SizeError] {
+    let mut proof_inputs: Bytes = clone(shape.identity)
+    std.codec.encode((std.codec.of() : std.codec.Codec[SizeOverrides]), mut proof_inputs, pins)
+        ?=> |_| SizeOverflow(path: "root_limit", operation: "sizing overrides encoding")
+    bind_resolved_sizes(mut proof_inputs, sizes)
+    size_root_digest(proof_inputs, root)
+}
+
+fn verify_size_digest(plan: SizePlan) -> Result[(), SizeError] {
+    let digest = size_plan_digest(plan.shape, plan.pins, plan.sizes, plan.report.root)?
+    if digest != plan.report.digest {
+        return Error(InvalidField(
+            path: "sizing.digest",
+            reason: "the plan does not match its shape",
+        ))
+    }
+    Ok(())
+}
+
 pub fn fit(
     request: Sizing,
     shape: SizingShape,
     pins: SizeOverrides,
 ) -> Result[SizePlan, SizeError] {
+    // Keep at most one quote. A lower winning rung replaces the last
+    // candidate on the first growth proposal and is reused for final funding.
+    let cached: Cell[Option[(u64, EffectiveSizes)]] = cell.new(None)
     let root = fit_size_root(
         request,
         scoped fn(ladder: u64) -> Result[SizeDraft, SizeError] {
@@ -161,31 +217,33 @@ pub fn fit(
             if let Some(ingress) = sizes.ingress {
                 add_size_ingress(mut rows, ingress)?
             }
+            cell.set(cached, Some((ladder, take sizes)))
             Ok(SizeDraft(debits: take rows, pools: take pools))
         },
         scoped fn(ladder: u64, pool: SizePool, quota: u64) -> Result[SizePoolGrowth, SizeError] {
             let Some(binding) = view shape.bindings.place else {
                 return Error(InvalidField(path: "place", reason: "missing pool owner"))
             }
-            let base = quote_size_place(binding, request, shape.target_bytes, pins, ladder)?
-            size_place_growth(binding, base, pool, quota)
+            let sizes = size_quote_at(request, shape, pins, ladder, cell.replace(cached, None))?
+            let Some(base) = view sizes.place else {
+                return Error(InvalidField(path: "place", reason: "missing pool quote"))
+            }
+            let growth = size_place_growth(binding, base, pool, quota)
+            cell.set(cached, Some((ladder, take sizes)))
+            take growth
         },
     )?
     let EffectiveSizes(
         place: take held,
         ingress,
-    ) = quote_size_root(request, shape, pins, root.ladder)?
+    ) = size_quote_at(request, shape, pins, root.ladder, cell.into_inner(take cached))?
     let place = if let (Some(binding), Some(place)) = (view shape.bindings.place, view held) {
         Some(fund_size_place(binding, place, root, list.len(shape.bindings.owners))?)
     } else {
         None
     }
     let sizes = EffectiveSizes(place: take place, ingress)
-    let mut proof_inputs: Bytes = clone(shape.identity)
-    std.codec.encode((std.codec.of() : std.codec.Codec[SizeOverrides]), mut proof_inputs, pins)
-        ?=> |_| SizeOverflow(path: "root_limit", operation: "sizing overrides encoding")
-    bind_resolved_sizes(mut proof_inputs, sizes)
-    let digest = size_root_digest(proof_inputs, root)?
+    let digest = size_plan_digest(shape, pins, sizes, root)?
     let h3 = if let Some(edge) = view sizes.ingress {
         if let Some((limits, task_bytes)) = edge.h3 {
             Some(SizeH3Report(
@@ -212,6 +270,7 @@ pub fn fit(
     }
     Ok(SizePlan(
         shape: clone(shape),
+        pins: clone(pins),
         sizes: take sizes,
         report: SizeReport(root: take root, digest: take digest, h3, resident),
     ))

@@ -2092,3 +2092,61 @@ fn http_relay_position_churn(tasks: Tasks) -> Result[(), ()] waits {
     let _ = std.task.cancel_join(take owner)
     Ok(())
 }
+
+@test
+fn http_relay_overload_never_arms_a_watch(clock: Clock, tasks: Tasks) -> Result[(), ()] waits {
+    let reg = result.unwrap(placed(http_op_original, HTTP_LAW_PLACE_BYTES))
+    let key = http_law_key(reg.t.exported[0u64])
+    let cfg = RelayConfig(http_max: 1u64, sends_max: 1u64, positions_max: 1u64, arg_max: 1024u64)
+    let (head, _posted): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(1u64)
+    let (to, from): (Sender[Relay], Receiver[Relay]) = channel.new(1u64)
+    let (
+        take _owner,
+        take incoming,
+        take credits,
+        take ends,
+    ) = option
+        .unwrap(relay_boot(RelayStart(
+        telemetry: None,
+        to: take to,
+        head: take head,
+        clock,
+        tasks,
+        config: cfg,
+        principal_max: operator.http_defaults().relay_principal_max,
+        inbox_size: option.unwrap(relay_inbox_size(cfg)),
+        key_max: relay_key_max(reg.t),
+    )))
+    let endpoint = result.unwrap(channel.receive(from))
+    let deadline = std.clock.deadline_after_ms(host.mono_ns(clock), 60000u64)
+    let send = l15_send(reg, key, clock, 1u32, 0u64, 1000u64)
+    let held = burst_ask(endpoint, RecoveredAsk(clone(send)), deadline)
+    let (
+        service,
+        probes,
+    ): (Sender[std.stream_watch.Probe], Receiver[std.stream_watch.Probe]) = channel.new(1u64)
+    let guard = Some(std.stream_watch.release_guard(service, b"key", None))
+    for _ in 0 .. 32u64 {
+        let call = RecoveredAsk(clone(send))
+        // Enough room for the reply channels, but not a single 4096-byte watch task.
+        let refused = bound bytes 2048u64 {
+            relay_call_watched(endpoint, take call, clock, tasks, deadline, None, guard, None)
+        }
+        let Ok(RefusedBeforePost(Overloaded)) = refused else {
+            return Error(())
+        }
+    }
+    assert(channel.depth(probes) == 0u64 && channel.depth(incoming) == 1u64)
+    relay_refund(result.unwrap(channel.try_receive(incoming)), credits, ends)
+    assert(channel.depth(credits) == 0u64)
+    // The full non-Ask envelope still leaves the reserved Ask slot available.
+    for _ in 0 .. cfg.http_max + cfg.sends_max + cfg.positions_max {
+        let (ack, _done): (Sender[()], Receiver[()]) = channel.new(1u64)
+        result.unwrap(channel.try_send(endpoint.inbox, RelayEnd(b"held", take ack)))
+    }
+    let next = burst_ask(endpoint, RecoveredAsk(take send), deadline)
+    assert(channel.depth(incoming) == option.unwrap(relay_inbox_size(cfg)))
+    let _ = take held
+    let _ = take next
+    Ok(())
+}

@@ -541,6 +541,7 @@ type HttpKeyedInfo: shareable + send {
 }
 
 type HttpRegData: shareable + send {
+    claim_lifetime: Option[Arc[Bytes]],
     exported: List[Exported],
     rows: List[SlotRow],
     by_key: Map[Bytes, u64],
@@ -621,6 +622,7 @@ fn http_reg_data[G: send, H: shareable + inert + send](r: Registry[G, H]) -> Htt
         )
     }
     HttpRegData(
+        claim_lifetime: None,
         exported: clone(r.t.exported),
         rows: clone(r.t.rows),
         by_key: clone(r.t.by_key),
@@ -830,10 +832,16 @@ fn copy_claim_request(
     headers_wanted: List[String],
     claim_bytes: u64,
 ) -> Option[ClaimRequest] {
+    if list.len(body) > claim_bytes {
+        return None
+    }
     let copied = bound bytes claim_bytes {
         isolate(
             scoped fn() -> ClaimRequest {
                 let mut headers: List[(String, Bytes)] = list.new()
+                if list.is_empty(headers_wanted) {
+                    return ClaimRequest(headers: take headers, body: std.http.copy_bytes(body))
+                }
                 let mut i = 0u64
                 while let Some((name, value)) = std.http.header_at(req, i) {
                     for listed in headers_wanted {
@@ -867,10 +875,10 @@ fn derive_claim_request[G: send](
     clock: Clock,
     deadline: u64,
 ) -> Result[Result[Claimed, BindRefusal], Fault] waits {
-    let seed = ask_mint(mint, ())?
     let Some(take request) = copy_claim_request(req, body, claim.headers, claim.claim_bytes) else {
         return Ok(Error(Rejected))
     }
+    let seed = ask_mint(mint, ())?
     let job = ClaimJob(
         seed: take seed,
         derive: claim.f,
@@ -925,11 +933,18 @@ type HttpClaimFactory: send {
     make: own[send] fn() -> Option[HttpClaimOps],
 }
 
-type HttpClaimStore[G: send] = Latest[Map[u64, Arc[Map[Bytes, Claim[G]]]]]
+type HttpClaimTable[G: send] = Latest[Map[u64, Arc[Map[Bytes, Claim[G]]]]]
+
+// Only the head writes. Keep generation pins out of the reader snapshots so a
+// long-running mint cannot keep every other generation in its snapshot alive.
+type HttpClaimStore[G: send]: send {
+    table: HttpClaimTable[G],
+    pins: Latest[List[(u64, Arc[Bytes])]],
+}
 
 fn new_http_claim_store[G: send]() -> HttpClaimStore[G] {
     let empty: Map[u64, Arc[Map[Bytes, Claim[G]]]] = map.new()
-    latest.new(arc.new(take empty))
+    HttpClaimStore(table: latest.new(arc.new(take empty)), pins: latest.new(arc.new(list.new())))
 }
 
 fn extract_claims[G: send](keyed: Map[Bytes, KeyedRegistration[G]]) -> Map[Bytes, Claim[G]] {
@@ -944,10 +959,32 @@ fn register_http_claims[G: send](
     store: HttpClaimStore[G],
     handle: u64,
     keyed: Map[Bytes, KeyedRegistration[G]],
+    take pin: Option[Arc[Bytes]],
 ) {
-    let mut updated: Map[u64, Arc[Map[Bytes, Claim[G]]]] = clone(latest.read(store))
-    map.insert(mut updated, handle, arc.new(extract_claims(keyed)))
-    latest.publish(store, arc.new(take updated))
+    let mut updated: Map[u64, Arc[Map[Bytes, Claim[G]]]] = clone(latest.read(store.table))
+    let previous = latest.read(store.pins)
+    latest.publish(store.pins, arc.new(list.new()))
+    let mut pins: List[(u64, Arc[Bytes])] = list.new()
+    for take (prior, take held) in result.unwrap(arc.try_unwrap(take previous)) {
+        if prior != handle {
+            match arc.try_unwrap(take held) {
+                Ok(_) => {
+                    let _ = map.remove(mut updated, prior)
+                },
+                Error(take live) => list.push(mut pins, (prior, take live)),
+            }
+        }
+    }
+    if map.len(keyed) != 0u64 {
+        map.insert(mut updated, handle, arc.new(extract_claims(keyed)))
+        if let Some(take marker) = take pin {
+            list.push(mut pins, (handle, take marker))
+        }
+    } else {
+        let _ = map.remove(mut updated, handle)
+    }
+    latest.publish(store.pins, arc.new(take pins))
+    latest.publish(store.table, arc.new(take updated))
 }
 
 fn open_http_claims[G: send, H: shareable + inert + send](
@@ -956,13 +993,30 @@ fn open_http_claims[G: send, H: shareable + inert + send](
     handle: u64,
 ) -> (HttpClaimFactory, HttpClaimStore[G]) {
     let claims: HttpClaimStore[G] = new_http_claim_store()
-    register_http_claims(claims, handle, registry.t.keyed)
-    (http_claim_factory(take mint, latest.handle(claims)), take claims)
+    // The initial HTTP generation clones these rows. A retirement-only initial
+    // registry has no row, so retain that one table for the lifetime of the server.
+    let pin = match list.get(registry.t.rows, 0u64) {
+        Some(row) => Some(arc.share(row.key)),
+        None => None,
+    }
+    register_http_claims(claims, handle, registry.t.keyed, take pin)
+    (http_claim_factory(take mint, latest.handle(claims.table)), take claims)
+}
+
+// Release the table snapshot before a possibly blocking mint. Only the
+// selected generation's claims need to remain live for this request.
+fn active_http_claims[G: send](
+    root: HttpClaimTable[G],
+    handle: u64,
+) -> Option[Arc[Map[Bytes, Claim[G]]]] {
+    let table = latest.read(root)
+    let selected = map.get(table, handle)?
+    Some(arc.share(selected))
 }
 
 fn http_claim_factory[G: send](
     take mint: Option[Sender[MintRequest[(), G]]],
-    take store: HttpClaimStore[G],
+    take store: HttpClaimTable[G],
 ) -> HttpClaimFactory {
     HttpClaimFactory(
         make: fn() -> Option[HttpClaimOps] {
@@ -981,11 +1035,10 @@ fn http_claim_factory[G: send](
                     clock: Clock,
                     deadline: u64,
                 ) -> Result[Result[Claimed, BindRefusal], Fault] waits {
-                    let table = latest.read(claims_root)
-                    let Some(gen_claims) = map.get(table, handle) else {
+                    let Some(take selected) = active_http_claims(claims_root, handle) else {
                         return Ok(Error(Rejected))
                     }
-                    let Some(claim) = map.get(gen_claims, name) else {
+                    let Some(claim) = map.get(selected, name) else {
                         return Ok(Error(Rejected))
                     }
                     derive_claim_request(sender, claim, req, body, tasks, clock, deadline)
@@ -1042,7 +1095,7 @@ type PlaceHttpLink[G: send, H: shareable + inert + send, A: send]: send {
         Registry[G, H],
         u64,
     ) -> (HttpClaimFactory, HttpClaimStore[G]),
-    register: fn(HttpClaimStore[G], u64, Map[Bytes, KeyedRegistration[G]]),
+    register: fn(HttpClaimStore[G], u64, Map[Bytes, KeyedRegistration[G]], take Option[Arc[Bytes]]),
     size: fn(
         Registry[G, H],
         PlaceHttp[G, H, A],

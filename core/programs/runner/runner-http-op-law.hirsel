@@ -1341,3 +1341,129 @@ fn direct_http_binding_matrix_refused() -> Result[(), ()] {
     }
     Ok(())
 }
+
+@test
+fn http_media_and_integer_lexemes() -> Result[(), ()] {
+    assert(http_content_type(b"application/json; charset=utf-8; version=1", JsonBody))
+    assert(http_content_type(b"application/json; tag=\"a;b\"; Charset=\"UTF-8\"", JsonBody))
+    assert(!http_content_type(b"application/json; v=1; charset=latin1", JsonBody))
+    assert(!http_content_type(b"application/json; charset=utf-8; Charset=utf-8", JsonBody))
+    let plan = http_law_json_plan((std.codec.of() : std.codec.Codec[i32]))
+    let wide = http_law_json_plan((std.codec.of() : std.codec.Codec[i64]))
+    for text in ["0", "-0", "10", "-10", "01", "-00", "-01"] {
+        let scalar = http_scalar_text(plan, plan.root, text)
+        let mut bytes_out: Bytes = list.new()
+        let json = std.json.wire_bytes(mut bytes_out, plan, text)
+        assert(result.is_ok(scalar) == result.is_ok(json))
+        let wide_scalar = http_scalar_text(wide, wide.root, text)
+        let wide_json = std.json.wire_bytes(mut bytes_out, wide, std.json.quote(text))
+        assert(result.is_ok(wide_scalar) == result.is_ok(wide_json))
+        assert(result.is_ok(scalar) == (text == "0" || text == "10" || text == "-10"))
+    }
+    Ok(())
+}
+
+type HttpArgumentProbe: send {
+    clock: Clock,
+    tasks: Tasks,
+    mint: Sender[MintRequest[(), ()]],
+}
+
+fn http_argument_probe(
+    req: std.http.Request,
+    _scratch: Region,
+    mut resp: std.http.Responder,
+    state: HttpArgumentProbe,
+) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    let read = http_request_body_bytes(
+        mut resp,
+        std.http.request_framing(req),
+        JsonBody,
+        1024u64,
+        8u64,
+    )
+    let status = match take read {
+        Error(ArgumentCapacity) => 503u16,
+        Error(RequestBody(..) | MediaType | BadArgument(..)) => 400u16,
+        Ok(take body) => {
+            let mut claim = keyed_http_law_claim()
+            claim.claim_bytes = 4u64
+            let Ok(
+                Error(Rejected),
+            ) = derive_claim_request(
+                state.mint,
+                claim,
+                req,
+                body,
+                state.tasks,
+                state.clock,
+                std.http.handler_deadline(req),
+            ) else {
+                return http_law_reply(500u16, list.new(), false)
+            }
+            if body == b"12345678" {
+                200u16
+            } else {
+                400u16
+            }
+        },
+    }
+    http_law_reply(status, list.new(), false)
+}
+
+fn http_probe_server(take job: (Listener, HttpArgumentProbe)) waits {
+    let (take listener, take state) = take job
+    let mut routes: std.router.Builder[HttpArgumentProbe] = std.router.builder()
+    result.unwrap(std.router.add(mut routes, "POST", "/probe", std.router.raw(http_argument_probe)))
+    result
+        .unwrap(std.http.serve_with_factory(
+        [take listener],
+        state.clock,
+        state.tasks,
+        http_law_log(),
+        http_law_config(),
+        result.unwrap(std.router.build(take routes)),
+        2097152u64,
+        scoped fn() -> HttpArgumentProbe {
+            HttpArgumentProbe(
+                clock: state.clock,
+                tasks: state.tasks,
+                mint: channel.sender(state.mint),
+            )
+        },
+        None,
+    ))
+}
+
+@test
+fn http_body_and_claim_limits_precede_mint(
+    clock: Clock,
+    tasks: Tasks,
+    n: Net,
+) -> Result[(), ()] waits {
+    let (take listener, address) = result.unwrap(host.listen(n, std.net.localhost(0u16), 8u16))
+    let (
+        mint,
+        inbox,
+    ): (Sender[MintRequest[(), ()]], Receiver[MintRequest[(), ()]]) = channel.new(1u64)
+    let state = HttpArgumentProbe(clock, tasks, mint: take mint)
+    let server = task.spawn(tasks, bytes 4194304u64, (take listener, take state), http_probe_server)
+    for (
+        framed,
+        expected,
+    ) in [
+        ("Content-Length: 9\r\n\r\n123456789", 503u16),
+        ("Transfer-Encoding: chunked\r\n\r\n8\r\n12345678\r\n1\r\n9\r\n0\r\n\r\n", 503u16),
+        ("Content-Length: 8\r\n\r\n12345678", 200u16),
+        ("Transfer-Encoding: chunked\r\n\r\n8\r\n12345678\r\n0\r\n\r\n", 200u16),
+    ] {
+        let request = "POST /probe HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\(framed)"
+        let reply = http_law_exchange(n, clock, address, string.as_bytes(request))
+        if reply.status != expected {
+            fail("body probe \(framed) returned \(reply.status) instead of \(expected)")
+        }
+        assert(channel.depth(inbox) == 0u64)
+    }
+    let _ = std.task.cancel_join(take server)
+    Ok(())
+}

@@ -169,6 +169,9 @@ pub fn place_sizing_settled[G: send, H: shareable + inert + send, S: send, A: se
         bytes[Option[ParkedWireService[G]]],
         bytes[WireCallState[G]],
     )
+    let Some(park_bytes) = int.checked_sub(parked_head, fixed_head) else {
+        return Error(SizeOverflow(path: "place", operation: "parked head subtraction"))
+    }
     Ok(SizePlaceBinding(
         demand: clone(demand),
         release: take release,
@@ -176,7 +179,7 @@ pub fn place_sizing_settled[G: send, H: shareable + inert + send, S: send, A: se
         rooms,
         room_sources: take room_sources,
         fixed,
-        park_bytes: parked_head - fixed_head,
+        park_bytes,
         persistent: persistent_backing(config.backing),
         wire: take sized_wire,
         wire_enabled: config.max_sessions != 0u64,
@@ -365,7 +368,7 @@ fn quote_size_place(
         demand,
         pins.place,
     )?
-    let publisher_floor = room_publisher_floor(sized_wire.rooms)
+    let publisher_floor = size_room_publisher_bytes(sized_wire.rooms)?
     let http = if let Some(app) = view binding.http {
         let mut app_pins = http_pins
         app_pins.publisher_bytes = None
@@ -512,8 +515,11 @@ fn add_size_place(
         ),
     )
     let publisher = list.len(rows)
-    let room_grants = room_publisher_floor(sizes.wire.rooms)
-    add_size_owner_row(mut rows, place, "place.publisher", sizes.publisher_bytes - room_grants)
+    let room_grants = size_room_publisher_bytes(sizes.wire.rooms)?
+    let Some(publisher_bytes) = int.checked_sub(sizes.publisher_bytes, room_grants) else {
+        return Error(SizeOverflow(path: "place.publisher", operation: "room grant subtraction"))
+    }
+    add_size_owner_row(mut rows, place, "place.publisher", publisher_bytes)
     if let Some(e) = sizes.wire.rooms {
         list.push(
             mut rows,
@@ -530,6 +536,9 @@ fn add_size_place(
     let app_sockets = if let Some(app) = view sizes.http {
         let need = place_http_server_need(app.transport, app.sessions, app.relay)
             ?=> size_place_capacity
+        let Some(server_bytes) = int.checked_sub(app.server_bytes, need) else {
+            return Error(SizeOverflow(path: "place.http", operation: "server capacity subtraction"))
+        }
         let http = list.len(rows)
         list.push(
             mut rows,
@@ -537,7 +546,7 @@ fn add_size_place(
                 path: "place.http",
                 parent: Some(place),
                 multiplicity: 1u64,
-                own_bytes: app.server_bytes - need,
+                own_bytes: server_bytes,
                 grant: Some(app.server_bytes),
                 task_result_bytes: Some(bytes[Result[(), HttpServeError]]),
             ),
@@ -566,13 +575,8 @@ fn add_size_place(
         ),
     )
     let wire = list.len(rows)
-    add_size_owner_row(
-        mut rows,
-        place,
-        "place.wire",
-        size_place_wire_charge(binding, sizes.wire, sizes.admission)? -
-            size_room_wire_bytes(sizes.wire),
-    )
+    let wire_bytes = size_wire_own_bytes(binding, sizes.wire, sizes.admission)?
+    add_size_owner_row(mut rows, place, "place.wire", wire_bytes)
     if let Some(e) = sizes.wire.rooms {
         let c = view sizes.wire.config
         let source = if c.socket.max_frame <= int.widen(c.room_policy.live_bytes) {
@@ -586,7 +590,8 @@ fn add_size_place(
             ""
         }
         let (member_source, live_source) = view binding.room_sources
-        let path = "place.wire.room_owner M=\(e.members) from \(member_source) max_subs=\(c.max_subs) F=\(e.live_bytes) from \(source) (requested from \(live_source)) required_live=\(binding.rooms.sizing.min_frame) required_input=\(binding.rooms.sizing.input_frame)\(advisory)"
+        let mut path = "place.wire.room_owner M=\(e.members) from \(member_source) max_subs=\(c.max_subs) F=\(e.live_bytes) from \(source) (requested from \(live_source)) required_live=\(binding.rooms.sizing.min_frame) required_input=\(binding.rooms.sizing.input_frame)\(advisory)"
+        std.string.truncate_fit(mut path, 1024u64)
         list.push(
             mut rows,
             SizeDebit(
@@ -618,11 +623,32 @@ fn add_size_place(
     Ok(())
 }
 
-fn size_room_wire_bytes(wire: SizeWireQuote) -> u64 {
-    let Some(e) = wire.rooms else {
-        return 0u64
+fn size_wire_own_bytes(
+    binding: SizePlaceBinding,
+    sized_wire: SizeWireQuote,
+    admission: PlaceAdmission,
+) -> Result[u64, SizeError] {
+    let charge = size_place_wire_charge(binding, sized_wire, admission)?
+    let room_bytes = size_room_wire_bytes(sized_wire)?
+    let Some(own) = int.checked_sub(charge, room_bytes) else {
+        return Error(SizeOverflow(path: "place.wire", operation: "room charge subtraction"))
     }
-    wire.sessions * e.owner_bytes + e.relay_floor
+    Ok(own)
+}
+
+fn size_room_publisher_bytes(rooms: Option[RoomEnvelope]) -> Result[u64, SizeError] {
+    let Some(e) = rooms else {
+        return Ok(0u64)
+    }
+    size_product("place.publisher", e.owners, e.grant_publisher_bytes)
+}
+
+fn size_room_wire_bytes(wire: SizeWireQuote) -> Result[u64, SizeError] {
+    let Some(e) = wire.rooms else {
+        return Ok(0u64)
+    }
+    let owner = size_product("place.wire", wire.sessions, e.owner_bytes)?
+    size_sum("place.wire", owner, e.relay_floor)
 }
 
 fn size_place_growth(
@@ -635,18 +661,17 @@ fn size_place_growth(
         let grant = size_wire_pool_ceiling(base.wire, binding.window, quota)?
         let mut sized_wire: SizeWireQuote = clone(base.wire)
         sized_wire.config.n_pool = grant
-        return Ok(SizePoolGrowth(
-            grant,
-            own_bytes: size_place_wire_charge(binding, sized_wire, base.admission)? -
-                size_room_wire_bytes(sized_wire),
-        ))
+        let wire_bytes = size_wire_own_bytes(binding, sized_wire, base.admission)?
+        return Ok(SizePoolGrowth(grant, own_bytes: wire_bytes))
     }
     let grant = size_sum("store.share", pool.grant, quota)?
     let store = size_store_share(binding.store, base.settings, grant)?
     if size_store_parks(binding, store)?
         && !size_store_parks(binding, base.store)?
         && quota > binding.park_bytes {
-        let fitted = grant - binding.park_bytes
+        let Some(fitted) = int.checked_sub(grant, binding.park_bytes) else {
+            return Error(SizeOverflow(path: "store.share", operation: "park subtraction"))
+        }
         let paged = size_store_share(binding.store, base.settings, fitted)?
         return Ok(SizePoolGrowth(
             grant: fitted,
@@ -656,15 +681,55 @@ fn size_place_growth(
     Ok(SizePoolGrowth(grant, own_bytes: size_place_store_charge(binding, store)?))
 }
 
+// SizePoolResult names a charge by index. The debit path identifies its
+// kind, independently of the order in which the results were serialized.
+fn size_place_pools(proof: SizeRootProof) -> Result[(u64, u64, u64), SizeError] {
+    if list.len(proof.pools) != 2u64 {
+        return Error(InvalidField(path: "pools", reason: "expected a wire and a Store pool"))
+    }
+    let mut wire: Option[u64] = None
+    let mut store: Option[u64] = None
+    let mut parent: Option[u64] = None
+    for pool in proof.pools {
+        let Some(row) = list.get(proof.charges, pool.owner) else {
+            return Error(InvalidField(path: "pools", reason: "unknown pool owner"))
+        }
+        let Some(place) = row.debit.parent else {
+            return Error(InvalidField(path: "pools", reason: "missing Place owner"))
+        }
+        if place >= pool.owner
+            || proof.charges[place].debit.path != "place"
+            || (option.is_some(parent) && parent != Some(place))
+            || pool.grant > row.charge.grant
+            || pool.unused_quota > proof.free {
+            return Error(InvalidField(path: "pools", reason: "inconsistent pool charge"))
+        }
+        parent = Some(place)
+        if row.debit.path == "place.wire" {
+            wire = Some(pool.grant)
+        } else if row.debit.path == "place.store" {
+            store = Some(pool.grant)
+        }
+    }
+    let (Some(owner), Some(network), Some(share)) = (parent, wire, store) else {
+        return Error(InvalidField(path: "pools", reason: "missing or repeated pool owner"))
+    }
+    Ok((owner, network, share))
+}
+
 fn fund_size_place(
     binding: SizePlaceBinding,
     base: EffectivePlaceSizes,
     proof: SizeRootProof,
     place_index: u64,
 ) -> Result[EffectivePlaceSizes, SizeError] {
+    let (parent, wire, store) = size_place_pools(proof)?
+    if parent != place_index {
+        return Error(InvalidField(path: "place", reason: "pool owners belong to a different Place"))
+    }
     let mut funded: EffectivePlaceSizes = clone(base)
-    funded.wire.config.n_pool = proof.pools[0u64].grant
-    funded.store = size_store_share(binding.store, base.settings, proof.pools[1u64].grant)?
+    funded.wire.config.n_pool = wire
+    funded.store = size_store_share(binding.store, base.settings, store)?
     funded.grant = proof.charges[place_index].charge.grant
     Ok(take funded)
 }
@@ -702,6 +767,7 @@ pub fn apply_place_settled[G: send, H: shareable + inert + send, S: send, A: sen
     let Some(selected) = view plan.sizes.place else {
         return Error(InvalidField(path: "place", reason: "the plan has no resolved Place"))
     }
+    verify_size_digest(plan)?
     let before = place_sizing_settled(config, binding.demand, settings)?
     let actual_target = launch_bytes(launch_target_bytes())
     let reviewed_target = string.as_bytes(plan.shape.target)
