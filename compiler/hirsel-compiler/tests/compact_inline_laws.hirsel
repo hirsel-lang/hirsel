@@ -4119,3 +4119,239 @@ fn packed_inline_list_mutations_match_unpacked_reference_across_shapes() {
         #|
     let _ = ci_check_plan_x86_and_arm(swap_probe, "plain_reverse_store")
 }
+
+fn ci_entry_calls_runtime(b: ir.Body, want: String) -> bool {
+    let r = b.blocks[0].insts
+    for i in int.widen(r.start) .. ir.end(r) {
+        let ir.Call(call: id) = b.insts[i] else {
+            continue
+        }
+        if let ir.Runtime(word) = b.calls[int.widen(id.id)].callee && ir.spelled(b, word, want) {
+            return true
+        }
+    }
+    false
+}
+
+@test
+fn list_grow_room_try_reserve_and_plain_clone_laws() {
+    // 1. IR + x86/ARM plan laws: grow_room skips list_reserve in the entry block;
+    //    try_reserve(0) emits no runtime calls; plain-list clone uses list_one_block +
+    //    move_bytes without a dead list_reserve.
+    let probe =
+        #|fn add_line(mut lines: Bytes, name: String, value: String) {
+        #|    bytebuf.write(mut lines, "\(name): \(value)\r\n")
+        #|}
+        #|fn reserve_u64(mut xs: List[u64], n: u64) {
+        #|    list.reserve(mut xs, n)
+        #|}
+        #|fn try_zero(mut xs: List[u64]) -> Result[(), Capacity] {
+        #|    list.try_reserve(mut xs, 0)
+        #|}
+        #|fn try_dyn(mut xs: List[u64], n: u64) -> Result[(), Capacity] {
+        #|    list.try_reserve(mut xs, n)
+        #|}
+        #|fn clone_u64(xs: List[u64]) -> List[u64] {
+        #|    clone(xs)
+        #|}
+        #|fn clone_bytes(xs: Bytes) -> Bytes {
+        #|    clone(xs)
+        #|}
+        #|fn main() -> u64 { 0 }
+        #|
+    let (add_b, _, _) = ci_check_plan_x86_and_arm(probe, "add_line")
+    assert(calls_runtime(add_b, "list_reserve"))
+    assert(!ci_entry_calls_runtime(add_b, "list_reserve"))
+
+    let (res_b, _, _) = ci_check_plan_x86_and_arm(probe, "reserve_u64")
+    assert(calls_runtime(res_b, "list_reserve"))
+    assert(!ci_entry_calls_runtime(res_b, "list_reserve"))
+
+    let (zero_b, _, _) = ci_check_plan_x86_and_arm(probe, "try_zero")
+    assert(!calls_runtime(zero_b, "list_reserve"))
+    assert(!calls_runtime(zero_b, "list_one_block"))
+    assert(!calls_runtime(zero_b, "list_new"))
+
+    let (clone_u64_b, _, _) = ci_check_plan_x86_and_arm(probe, "clone_u64")
+    assert(calls_runtime(clone_u64_b, "list_one_block"))
+    assert(calls_runtime(clone_u64_b, "move_bytes"))
+    assert(!calls_runtime(clone_u64_b, "list_reserve"))
+
+    let (clone_bytes_b, _, _) = ci_check_plan_x86_and_arm(probe, "clone_bytes")
+    assert(calls_runtime(clone_bytes_b, "list_one_block"))
+    assert(calls_runtime(clone_bytes_b, "move_bytes"))
+    assert(!calls_runtime(clone_bytes_b, "list_reserve"))
+
+    // 2. Task-mode try_reserve IR: inline spare_capacity check guards task_list_try_reserve;
+    //    constant 0 emits no runtime calls.
+    let mut tm = read_single(probe)
+    let mut tsem = check.session()
+    let (tc, _) = match check.check_session(mut tsem, mut tm) {
+        Ok(take pair) => pair,
+        Error(e) => fail("unchecked task probe: \(e.message)"),
+    }
+    let mut tp = lower.program(tm, tc)
+    tp.tasks = true
+    tp.verifier_units = check.verifier_units(tm)
+    let Ok(
+        lower.Core(body: take task_dyn_b, ..),
+    ) = lower.core(tm, tc, int.narrow(wf_fn_index(tm, "try_dyn")), mut tp) else {
+        fail("task try_dyn lowering failed")
+    }
+    assert(calls_runtime(task_dyn_b, "task_list_try_reserve"))
+    assert(!ci_entry_calls_runtime(task_dyn_b, "task_list_try_reserve"))
+    assert(!ci_entry_calls_runtime(task_dyn_b, "list_new"))
+    let Ok(
+        lower.Core(body: take task_zero_b, ..),
+    ) = lower.core(tm, tc, int.narrow(wf_fn_index(tm, "try_zero")), mut tp) else {
+        fail("task try_zero lowering failed")
+    }
+    assert(!calls_runtime(task_zero_b, "task_list_try_reserve"))
+    assert(!calls_runtime(task_zero_b, "list_new"))
+
+    // 3. Task-runtime positive + negative soundness (fast path, OOM/Capacity refusal,
+    //    u64 overflow, empty sentinel, ZST, large one-block fallback, non-aliasing clone).
+    let mut empty: List[u64] = []
+    let zero_res = bound bytes 0 {
+        list.try_reserve(mut empty, 0)
+    }
+    let Ok(Ok(_)) = zero_res else {
+        fail("expected Ok(Ok(())) on empty list try_reserve(0) under 0-byte bound")
+    }
+    assert(list.len(empty) == 0)
+
+    let empty_oom = bound bytes 0 {
+        list.try_reserve(mut empty, 1)
+    }
+    let Ok(Error(empty_cap)) = empty_oom else {
+        fail("expected clean Ok(Error(Capacity)) on empty list under 0-byte bound")
+    }
+    assert(empty_cap.requested >= 32 && empty_cap.available == 0 && list.len(empty) == 0)
+
+    assert(result.is_ok(list.try_reserve(mut empty, 8)))
+    list.push(mut empty, 10)
+    list.push(mut empty, 20)
+    // Remaining spare capacity is 6 (8 - 2): fits under 0-byte bound via inline fast path.
+    let fits_res = bound bytes 0 {
+        list.try_reserve(mut empty, 6)
+    }
+    let Ok(Ok(_)) = fits_res else {
+        fail("expected fast-path Ok(Ok(())) for spare capacity under 0-byte bound")
+    }
+    assert(list.len(empty) == 2 && empty[0] == 10 && empty[1] == 20)
+    // Requesting 7 exceeds remaining spare capacity by 1 and must fail cleanly under 0-byte bound.
+    let over_res = bound bytes 0 {
+        list.try_reserve(mut empty, 7)
+    }
+    let Ok(Error(_)) = over_res else {
+        fail("expected clean Ok(Error(Capacity)) when exceeding spare capacity by 1")
+    }
+    assert(list.len(empty) == 2 && empty[0] == 10 && empty[1] == 20)
+    // Overflow requests must not wrap len + count or underflow cap - len.
+    for huge in [int.U64_MAX, int.U64_MAX - 1, int.U64_MAX - 2] {
+        match list.try_reserve(mut empty, huge) {
+            Error(c) => assert(c.requested == int.U64_MAX && list.len(empty) == 2),
+            Ok(_) => fail("expected overflow Capacity refusal"),
+        }
+    }
+
+    // Pre-reserved ByteBuffer: repeated bytebuf.write + list.reserve fit under 0-byte bound.
+    let mut lines: Bytes = list.new()
+    list.reserve(mut lines, 160)
+    let wrote = bound bytes 0 {
+        bytebuf.write(mut lines, "Host: example.test\r\n")
+        let key = "Content-Type"
+        let val = "text/plain"
+        bytebuf.write(mut lines, "\(key): \(val)\r\n")
+        list.reserve(mut lines, 16)
+        bytebuf.write(mut lines, "")
+    }
+    assert(result.is_ok(wrote))
+    assert(lines == b"Host: example.test\r\nContent-Type: text/plain\r\n")
+    // Growing past pre-reserved capacity still works outside the 0-byte bound.
+    let pad = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    bytebuf.write(mut lines, "\(pad)\(pad)\(pad)")
+    assert(list.len(lines) == 46 + 192)
+
+    // Plain-list clone: empty, small, large (> one-block limit), static bytes, ZST, non-aliasing.
+    let empty_src: List[u64] = []
+    let mut empty_copy = clone(empty_src)
+    assert(list.len(empty_copy) == 0)
+    list.push(mut empty_copy, 99)
+    assert(list.len(empty_src) == 0 && list.len(empty_copy) == 1 && empty_copy[0] == 99)
+
+    let empty_b: Bytes = []
+    let mut empty_b_copy = clone(empty_b)
+    assert(list.len(empty_b_copy) == 0)
+    list.push(mut empty_b_copy, 65u8)
+    assert(list.len(empty_b) == 0 && empty_b_copy == b"A")
+
+    let mut big: List[u64] = list.with_capacity(1024)
+    for i in 0u64 .. 1024 {
+        list.push(mut big, i * 3 + 7)
+    }
+    let mut big_copy = clone(big)
+    assert(big_copy == big)
+    big_copy[0] = 12345
+    big_copy[1023] = 67890
+    assert(big[0] == 7 && big[1023] == 1023 * 3 + 7)
+    big[500] = 99999
+    assert(big_copy[500] == 500 * 3 + 7)
+
+    let lit = "static-clone-check"
+    let mut lit_copy = clone(lit)
+    string.push(mut lit_copy, "!")
+    assert(lit == "static-clone-check" && lit_copy == "static-clone-check!")
+
+    let mut zs: List[()] = []
+    assert(result.is_ok(list.try_reserve(mut zs, 10)))
+    assert(list.len(clone(zs)) == 0)
+    for _ in 0u64 .. 5 {
+        list.push(mut zs, ())
+    }
+    let zs_copy = clone(zs)
+    assert(list.len(zs_copy) == 5)
+
+    // 4. Standalone native differential execution covering non-task grow_room, try_reserve, clone.
+    let native_prog =
+        #|fn compute() -> u64 {
+        #|    let mut b: Bytes = list.new()
+        #|    list.reserve(mut b, 64)
+        #|    let k = "Server"
+        #|    let v = "hirsel"
+        #|    bytebuf.write(mut b, "\(k): \(v)\r\n")
+        #|    list.reserve(mut b, 0)
+        #|    if b != b"Server: hirsel\r\n" { return 1 }
+        #|    let mut xs: List[u64] = []
+        #|    if result.is_err(list.try_reserve(mut xs, 0)) { return 2 }
+        #|    if result.is_err(list.try_reserve(mut xs, 8)) { return 3 }
+        #|    list.push(mut xs, 11)
+        #|    list.push(mut xs, 22)
+        #|    if result.is_err(list.try_reserve(mut xs, 6)) { return 4 }
+        #|    if result.is_ok(list.try_reserve(mut xs, int.U64_MAX)) { return 5 }
+        #|    if result.is_ok(list.try_reserve(mut xs, int.U64_MAX - 1)) { return 6 }
+        #|    if list.len(xs) != 2 || xs[0] != 11 || xs[1] != 22 { return 7 }
+        #|    let e: List[u64] = []
+        #|    let mut ec = clone(e)
+        #|    list.push(mut ec, 5)
+        #|    if list.len(e) != 0 || list.len(ec) != 1 || ec[0] != 5 { return 8 }
+        #|    let mut cp = clone(xs)
+        #|    cp[0] = 99
+        #|    if xs[0] != 11 || cp[0] != 99 || cp[1] != 22 { return 9 }
+        #|    let mut zs: List[()] = [(), (), ()]
+        #|    let zc = clone(zs)
+        #|    if list.len(zc) != 3 { return 10 }
+        #|    0
+        #|}
+    let out = do_verify_native(
+        "grow_room try_reserve and plain clone native law",
+        native_prog,
+        DoOk(0),
+        false,
+        false,
+        true,
+        false,
+        false,
+    )
+    assert(out == DoOk(0))
+}
