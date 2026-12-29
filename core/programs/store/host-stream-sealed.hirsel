@@ -125,81 +125,52 @@ fn sealed_range(
     stream_tail_range(mut client, key, lo, hi, mut into, deadline)
 }
 
-fn stream_sealed_tail_epoch(
+type SealedSlice = SliceRow(format.BatchRow) | SliceNone | SliceRetired(u64) | IncRetired
+
+type SealedRead = CutoffIndex | PlaceSlice
+
+// The cutoff must name X at st.epoch. Only reclaim can discard a tail
+// whose entire incarnation retired after capture.
+fn stream_sealed_cutoff(
     mut client: s3.Client,
     mut buffers: TailBuffers,
     root: String,
     st: format.SealedTail,
     store: store.StoreId,
-    reserve: u64,
+    authority_kind: u8,
+    reclaim: bool,
     deadline: u64,
-) -> Result[u64, store.Error] waits {
+) -> Result[bool, store.Error] waits {
     let dir = stream_key(root, stream_dir(st.tail.sid))
-    let mut cut_name = string.with_capacity(48)
-    format.stream_batch_key(mut cut_name, st.tail.inc, st.cutoff)
-    let cut_key = stream_key(dir, cut_name)
-    stream_at_root(
+    let mut name = string.with_capacity(48)
+    format.stream_batch_key(mut name, st.tail.inc, st.cutoff)
+    let key = stream_key(dir, name)
+    let found = stream_sealed_fetch_slice(
         mut client,
-        scoped fn(mut c: s3.Client) -> Result[u64, store.Error] waits {
-            if let None = sealed_range(
-                reserve,
-                mut c,
-                cut_key,
-                0,
-                format.STREAM_INDEX_PROBE,
-                mut buffers.index,
-                deadline,
-            )? {
-                return Error(format.disk_fault(cut_key, 0, Absent))
-            }
-            let mut batch_index = match manifest.stream_batch_head(
-                cut_key,
-                buffers.index,
-                st.tail.sid,
-                st.tail.inc,
-                st.cutoff,
-            )? {
-                Rows(take found) => take found,
-                Term(_, _) => return Error(format.disk_fault(cut_key, 72, Malformed)),
-            }
-            if list.len(buffers.index) < batch_index.byte_len {
-                if let None = sealed_range(
-                    reserve,
-                    mut c,
-                    cut_key,
-                    0,
-                    batch_index.byte_len,
-                    mut buffers.index,
-                    deadline,
-                )? {
-                    return Error(format.disk_fault(cut_key, 0, Absent))
-                }
-                batch_index = match manifest.stream_batch_head(
-                    cut_key,
-                    buffers.index,
-                    st.tail.sid,
-                    st.tail.inc,
-                    st.cutoff,
-                )? {
-                    Rows(take found) => take found,
-                    Term(_, _) => return Error(format.disk_fault(cut_key, 72, Malformed)),
-                }
-            }
-            // A tail is read at the epoch that wrote it (§12.11.5): X's row in
-            // the cutoff batch must carry `st.epoch`.
-            for row in batch_index.rows {
-                if types.same(row.store.hi, row.store.lo, store.hi, store.lo)
-                    && row.epoch == st.epoch {
-                    return Ok(st.epoch)
-                }
-            }
-            Error(format.disk_fault(cut_key, 0, Malformed))
+        mut buffers,
+        dir,
+        key,
+        authority_kind,
+        st.tail.sid,
+        st.tail.inc,
+        st.cutoff,
+        store,
+        st.epoch,
+        CutoffIndex,
+        if reclaim {
+            RECLAIM_RESERVE
+        } else {
+            0
         },
-    )
+        deadline,
+    )?
+    match found {
+        SliceRow(_) => Ok(true),
+        SliceNone => Error(format.disk_fault(key, 0, Malformed)),
+        IncRetired if reclaim => Ok(false),
+        IncRetired | SliceRetired(_) => Error(format.disk_fault(key, 0, Absent)),
+    }
 }
-
-// X's slice of one batch of a tail, or the `low` that retired the batch.
-type SealedSlice = SliceRow(format.BatchRow) | SliceNone | SliceRetired(u64)
 
 // A 404 inside a tail X's head holds (§12.11.8): a batch below `low` holds
 // nothing of X, so the walk goes on at `low`; any other is lost. The caller's
@@ -221,6 +192,9 @@ fn stream_sealed_absent(
         },
     )?
     stream_reg_read(mut lane, mut client, deadline)?
+    if lane.reg.low_inc > inc {
+        return Ok(IncRetired)
+    }
     if lane.reg.low_inc == inc && seq < lane.reg.low_seq {
         return Ok(SliceRetired(lane.reg.low_seq))
     }
@@ -238,62 +212,53 @@ fn stream_sealed_fetch_slice(
     seq: u64,
     store: store.StoreId,
     tail_epoch: u64,
+    part: SealedRead,
     reserve: u64,
     deadline: u64,
 ) -> Result[SealedSlice, store.Error] waits {
     stream_at_root(
         mut client,
         scoped fn(mut c: s3.Client) -> Result[SealedSlice, store.Error] waits {
-            if let None = sealed_range(
-                reserve,
-                mut c,
-                key,
-                0,
-                format.STREAM_INDEX_PROBE,
-                mut buffers.index,
-                deadline,
-            )? {
-                return stream_sealed_absent(
-                    mut c,
-                    dir,
-                    key,
-                    sid,
-                    authority_kind,
-                    inc,
-                    seq,
-                    deadline,
-                )
-            }
-            let mut batch_index = match manifest.stream_batch_head(
-                key,
-                buffers.index,
-                sid,
-                inc,
-                seq,
-            )? {
-                Rows(take found) => take found,
-                Term(_, _) => return Error(format.disk_fault(key, 72, Malformed)),
-            }
-            if list.len(buffers.index) < batch_index.byte_len {
+            let mut width = format.STREAM_INDEX_PROBE
+            let batch_index = loop forever {
                 if let None = sealed_range(
                     reserve,
                     mut c,
                     key,
                     0,
-                    batch_index.byte_len,
+                    width,
                     mut buffers.index,
                     deadline,
                 )? {
-                    return Error(format.disk_fault(key, 0, Absent))
+                    return stream_sealed_absent(
+                        mut c,
+                        dir,
+                        key,
+                        sid,
+                        authority_kind,
+                        inc,
+                        seq,
+                        deadline,
+                    )
                 }
-                batch_index = match manifest.stream_batch_head(key, buffers.index, sid, inc, seq)? {
+                let index = match manifest.stream_batch_head(key, buffers.index, sid, inc, seq)? {
                     Rows(take found) => take found,
                     Term(_, _) => return Error(format.disk_fault(key, 72, Malformed)),
                 }
+                if list.len(buffers.index) >= index.byte_len {
+                    break take index
+                }
+                if index.byte_len <= width || width != format.STREAM_INDEX_PROBE {
+                    return Error(format.disk_fault(key, 72, Truncated))
+                }
+                width = index.byte_len
             }
             for row in batch_index.rows {
                 if types.same(row.store.hi, row.store.lo, store.hi, store.lo)
                     && row.epoch == tail_epoch {
+                    if let CutoffIndex = part {
+                        return Ok(SliceRow(row))
+                    }
                     if row.len == 0 {
                         return Error(format.disk_fault(key, row.offset, Malformed))
                     }
@@ -343,13 +308,14 @@ pkg fn stream_settle_sealed_core(
         }
         let store = history.register_head(register).store
         let due_ep = s3.deadline_after_ms(client, op_ms)
-        let tail_epoch = stream_sealed_tail_epoch(
+        let _ = stream_sealed_cutoff(
             mut client,
             mut tail_bufs,
             root,
             st,
             store,
-            0,
+            history.register_head(register).authority_kind,
+            false,
             due_ep,
         )?
         let dir = stream_key(root, stream_dir(st.tail.sid))
@@ -373,10 +339,14 @@ pkg fn stream_settle_sealed_core(
                 st.tail.inc,
                 seq,
                 store,
-                tail_epoch,
+                st.epoch,
+                PlaceSlice,
                 0,
                 due,
             )?
+            if let IncRetired = fetched {
+                return Error(format.disk_fault(key, 0, Absent))
+            }
             if let SliceRetired(low) = fetched {
                 if low > st.cutoff {
                     return Error(format.disk_fault(key, 0, Absent))
@@ -398,7 +368,7 @@ pkg fn stream_settle_sealed_core(
                     if fidx >= skip {
                         if frame.kind == 0x0040 {
                             if frame.end - frame.payload != 24
-                                || format.read_le(tail_bufs.slice, frame.payload, 8) != tail_epoch {
+                                || format.read_le(tail_bufs.slice, frame.payload, 8) != st.epoch {
                                 return Error(format.disk_fault(key, row.offset + at, Malformed))
                             }
                         } else if format.journal_event_kind(frame.kind) {
@@ -514,7 +484,7 @@ pkg fn stream_settle_sealed_core(
 }
 
 // Collect only this Place's frames after its settlement cursor in the batch.
-// Returns the next batch to read: `low` when this one is retired.
+// Returns the next batch to read, or None past the entire incarnation.
 fn reclaim_batch_packs(
     mut client: s3.Client,
     mut buffers: TailBuffers,
@@ -526,7 +496,7 @@ fn reclaim_batch_packs(
     epoch: u64,
     mut keep: Map[String, ()],
     deadline: u64,
-) -> Result[u64, store.Error] waits {
+) -> Result[Option[u64], store.Error] waits {
     let dir = stream_key(root, stream_dir(tail.sid))
     let mut name = string.with_capacity(48)
     format.stream_batch_key(mut name, tail.inc, seq)
@@ -542,11 +512,15 @@ fn reclaim_batch_packs(
         seq,
         store,
         epoch,
+        PlaceSlice,
         RECLAIM_RESERVE,
         deadline,
     )?
+    if let IncRetired = row {
+        return Ok(None)
+    }
     if let SliceRetired(low) = row {
-        return Ok(low)
+        return Ok(Some(low))
     }
     if let SliceRow(found) = row {
         let skip: u64 = if seq == tail.from_seq {
@@ -587,7 +561,7 @@ fn reclaim_batch_packs(
             return Error(format.disk_fault(key, found.offset, Malformed))
         }
     }
-    Ok(seq + 1)
+    Ok(Some(seq + 1))
 }
 
 pkg fn reclaim_attached_packs(
@@ -605,26 +579,27 @@ pkg fn reclaim_attached_packs(
     }
     let mut buffers = stream_tail_buffers()?
     for st in attach.sealed {
-        let mut epoch = 0u64
+        let mut present = false
         visit(
             scoped fn(mut client: s3.Client, deadline: u64) -> Result[(), store.Error] waits {
-                epoch = stream_sealed_tail_epoch(
+                present = stream_sealed_cutoff(
                     mut client,
                     mut buffers,
                     root,
                     st,
                     head.store,
-                    RECLAIM_RESERVE,
+                    head.authority_kind,
+                    true,
                     deadline,
                 )?
                 Ok(())
             },
         )?
         let mut seq = st.tail.from_seq
-        while seq <= st.cutoff limit int.saturating_add(st.cutoff, 1) {
+        while present && seq <= st.cutoff limit int.saturating_add(st.cutoff, 1) {
             visit(
                 scoped fn(mut client: s3.Client, deadline: u64) -> Result[(), store.Error] waits {
-                    seq = reclaim_batch_packs(
+                    let next = reclaim_batch_packs(
                         mut client,
                         mut buffers,
                         root,
@@ -632,10 +607,15 @@ pkg fn reclaim_attached_packs(
                         seq,
                         head.store,
                         head.authority_kind,
-                        epoch,
+                        st.epoch,
                         mut keep,
                         deadline,
                     )?
+                    if let Some(low) = next {
+                        seq = low
+                    } else {
+                        present = false
+                    }
                     Ok(())
                 },
             )?
@@ -660,7 +640,7 @@ pkg fn reclaim_attached_packs(
                         mut keep,
                         deadline,
                     )?
-                    if next != position {
+                    if next != Some(position) {
                         return Error(format.disk_fault("batch", 0, Absent))
                     }
                     Ok(())

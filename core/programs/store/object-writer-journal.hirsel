@@ -281,6 +281,29 @@ type JournalTurns {
     warm_stored: u64
 }
 
+// A fence can decide a prefix of a group split across stream batches.
+// Only the whole group has a known byte count.
+fn stream_ack(
+    mut flight: Option[(u64, u64)],
+    mut written: u64,
+    through: u64,
+    fenced: bool,
+    entries: u64,
+) -> Option[ObjectAck] {
+    let Some((last, size)) = flight else {
+        return None
+    }
+    if through >= last {
+        flight = None
+        written += size
+        return Some(ObjectJournaled(last, written, entries))
+    }
+    if fenced && through != 0 {
+        return Some(ObjectJournaled(through, written, entries))
+    }
+    None
+}
+
 fn journal_dispatch(
     input: ObjectJournalTask,
     mut state: JournalTurns,
@@ -412,26 +435,21 @@ fn journal_dispatch(
                 SlotAcked(through, batch_seq) => {
                     object_journal_stream_advance_batch(mut lane, batch_seq, through > 0)?
                     state.is_stalled = false
-                    if let Some((in_seq, in_bytes)) = state.stream_in_flight {
-                        if through >= in_seq {
-                            state.stream_in_flight = None
-                            state.written += in_bytes
-                            if let Error(
-                                _,
-                            ) = channel.send(
-                                input.acks,
-                                ObjectJournaled(
-                                    in_seq,
-                                    state.written,
-                                    history.register_head(lane.core.register).entry.seq -
-                                        history.register_head(lane.core.register).checkpoint.seq,
-                                ),
-                            ) {
-                                return Ok(None)
-                            }
-                            // wake-only: a pending wake already wakes the receiver
-                            let _ = channel.try_send(input.synced, ())
+                    let head = history.register_head(lane.core.register)
+                    if let Some(
+                        take notice,
+                    ) = stream_ack(
+                        mut state.stream_in_flight,
+                        mut state.written,
+                        through,
+                        false,
+                        head.entry.seq - head.checkpoint.seq,
+                    ) {
+                        if let Error(_) = channel.send(input.acks, take notice) {
+                            return Ok(None)
                         }
+                        // wake-only: a pending wake already wakes the receiver
+                        let _ = channel.try_send(input.synced, ())
                     }
                     if !state.stream_awaiting_fence
                         && state.stream_in_flight == None
@@ -543,24 +561,22 @@ fn journal_dispatch(
                     }
                 },
                 SlotFenced(epoch, ok_through, missing) => {
-                    if !missing && ok_through > 0 {
-                        if let Some((_, in_bytes)) = state.stream_in_flight {
-                            state.written += in_bytes
-                        }
-                        let _ = channel.send(
-                            input.acks,
-                            ObjectJournaled(
-                                ok_through,
-                                state.written,
-                                history.register_head(lane.core.register).entry.seq -
-                                    history.register_head(lane.core.register).checkpoint.seq,
-                            ),
-                        )
-                        // wake-only: a pending wake already wakes the receiver
-                        let _ = channel.try_send(input.synced, ())
-                    }
                     if missing {
                         return Error(Undecided)
+                    }
+                    let head = history.register_head(lane.core.register)
+                    if let Some(
+                        take notice,
+                    ) = stream_ack(
+                        mut state.stream_in_flight,
+                        mut state.written,
+                        ok_through,
+                        true,
+                        head.entry.seq - head.checkpoint.seq,
+                    ) {
+                        let _ = channel.send(input.acks, take notice)
+                        // wake-only: a pending wake already wakes the receiver
+                        let _ = channel.try_send(input.synced, ())
                     }
                     return Error(Fenced(epoch))
                 },
@@ -625,7 +641,7 @@ fn journal_dispatch(
                             let ObjectSkipFence(take next) = take control else {
                                 fail("unreachable")
                             }
-                            if let Ok(()) = list.try_reserve(mut extra, list.len(extra) + 1u64) {
+                            if let Ok(()) = list.try_reserve(mut extra, 1) {
                                 list.push(mut extra, take next)
                             } else {
                                 state.deferred = Some(ObjectSkipFence(take next))
@@ -1143,6 +1159,9 @@ fn store_warm_hint(
     }
     match channel.try_receive(answer) {
         Ok(Some(take body)) => {
+            if list.len(body) != pager.WARM_HINT_BYTES {
+                return
+            }
             let sum = list.word_le(body, list.len(body) - 8)
             if sum != stored {
                 let due = s3.deadline_after_ms(lane.client, order.min(lane.core.op_ms, 250))

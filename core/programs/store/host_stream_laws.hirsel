@@ -1,3 +1,187 @@
+fn sealed_law_register(
+    mut client: s3.Client,
+    inc: u64,
+    seq: u64,
+    rev: u64,
+) -> Result[(), store.Error] waits {
+    let mut raw: Bytes = list.with_capacity(4096)
+    let reg = format.StreamRegister(
+        rev,
+        sid: hold_law_sid(),
+        inc: 2,
+        holder: store.HolderId(hi: 3134, lo: 3),
+        collecting: false,
+        low_inc: inc,
+        low_seq: seq,
+        index: None,
+        rows: list.new(),
+    )
+    format.stream_register_encode(mut raw, reg, 1)?
+    let due = s3.deadline_after_ms(client, 2000)
+    let (take saved, _) = s3.store(mut client, stream_key(hold_law_dir(), "reg"), take raw, due)
+    let _ = saved ?=> Remote
+    Ok(())
+}
+
+fn sealed_law_retire(
+    take endpoint: s3.sim.Endpoint,
+    c: Clock,
+    tasks: Tasks,
+    r: Random,
+    take key: String,
+) -> Result[(), store.Error] waits {
+    let mut client = report_law_open(endpoint, c, tasks, r, "")?
+    result.unwrap(s3.sim.requested(endpoint, "GET", key, 2))
+    sealed_law_register(mut client, 2, 1, 2)?
+    let due = s3.deadline_after_ms(client, 2000)
+    s3.erase(mut client, key, due) ?=> Remote
+    Ok(())
+}
+
+@test
+fn stream_sealed_retirement_at_each_index_range(
+    c: Clock,
+    tasks: Tasks,
+    r: Random,
+) -> Result[(), store.Error] waits {
+    let sid = hold_law_sid()
+    let mut name = string.with_capacity(48)
+    format.stream_batch_key(mut name, 1, 7)
+    let key = stream_key(hold_law_dir(), name)
+    let mut spec = s3.bucket.spec(51614)
+    spec.server_bytes = 4194304
+    list.push(
+        mut spec.holds,
+        s3.sim.Hold(
+            method: "GET",
+            key: clone(key),
+            from: 2,
+            count: 1,
+            until: Applied("DELETE", clone(key), 1),
+            then: Apply,
+        ),
+    )
+    let sim = s3.bucket.start(tasks, c, take spec)
+    let mut client = report_law_open(sim.endpoint, sim.time, tasks, r, "")?
+    let mut buffers = stream_tail_buffers()?
+    let st = format.SealedTail(
+        tail: format.StreamRef(sid, inc: 1, from_seq: 5, from_frame: 0),
+        epoch: 1,
+        cutoff: 7,
+        at: 9,
+    )
+    sealed_law_register(mut client, 1, 5, 1)?
+    let mut slices: List[format.BatchSlice] = list.new()
+    for lo in 1u64 .. 65 {
+        list.push(
+            mut slices,
+            format.BatchSlice(
+                store: store.StoreId(hi: 3134, lo),
+                epoch: 1,
+                frames: 1,
+                octets: [1u8],
+            ),
+        )
+    }
+    let mut raw: Bytes = list.with_capacity(format.stream_batch_size(slices) + format.BINDING_BYTES)
+    format.stream_batch_encode(mut raw, sid, 1, 7, 1, 1, slices)?
+    let due = s3.deadline_after_ms(client, 10000)
+    let (take saved, _) = s3.store(mut client, key, take raw, due)
+    let _ = saved ?=> Remote
+    let worker = task.spawn(
+        tasks,
+        bytes 16777216,
+        sim.endpoint,
+        sim.time,
+        tasks,
+        r,
+        clone(key),
+        sealed_law_retire,
+    )
+    let retired = stream_sealed_cutoff(
+        mut client,
+        mut buffers,
+        "streams/",
+        st,
+        HOLD_LAW_STORE,
+        1,
+        true,
+        due,
+    )
+    result.unwrap(task.join(take worker))?
+    assert(!retired?)
+    assert(
+        !stream_sealed_cutoff(
+            mut client,
+            mut buffers,
+            "streams/",
+            st,
+            HOLD_LAW_STORE,
+            1,
+            true,
+            due,
+        )?,
+    )
+    let Error(
+        Corrupt(Fault(file: lost, why: Absent, ..)),
+    ) = stream_sealed_cutoff(
+        mut client,
+        mut buffers,
+        "streams/",
+        st,
+        HOLD_LAW_STORE,
+        1,
+        false,
+        due,
+    ) else {
+        fail("settlement accepted a retired cutoff")
+    }
+    assert(lost == key)
+    sealed_law_register(mut client, 2, 5, 3)?
+    let mut keep: Map[String, ()] = map.new()
+    for inc in 1u64 .. 4 {
+        for seq in 4u64 .. 7 {
+            let tail = format.StreamRef(sid, inc, from_seq: 4, from_frame: 0)
+            let next = reclaim_batch_packs(
+                mut client,
+                mut buffers,
+                "streams/",
+                tail,
+                seq,
+                HOLD_LAW_STORE,
+                1,
+                1,
+                mut keep,
+                due,
+            )
+            if inc == 1 {
+                assert(option.is_none(next?))
+            } else if inc == 2 && seq == 4 {
+                assert(next? == Some(5))
+            } else if let Error(Corrupt(Fault(why: Absent, ..))) = next {
+                ()
+            } else {
+                fail("an unretired gap must stay a fault")
+            }
+        }
+    }
+    let _ = take client
+    let report = s3.bucket.finish(take sim)
+    let mut saw_probe = false
+    let mut saw_race = false
+    for request in report.requests {
+        if request.key == key && request.method == "GET" {
+            if request.status == 206 {
+                saw_probe = true
+            } else if saw_probe && request.status == 404 {
+                saw_race = true
+            }
+        }
+    }
+    assert(saw_race)
+    Ok(())
+}
+
 fn report_law_service(
     take client: s3.Client,
     take pool_client: s3.Client,

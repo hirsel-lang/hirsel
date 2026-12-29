@@ -593,6 +593,48 @@ fn l84_bucket_pager_values(model: s3.bucket.Bucket, tasks: Tasks) -> Result[(), 
             )
         }
     }
+    // Both paths end at key 2. Only a scan on the primary path can spend
+    // room on the sibling's three values, even when it aliases the same page.
+    for primary in [false, true] {
+        let edge: format.TieredTarget = TieredPage(page_layout.page_place(leaf))
+        let other = pager.TieredPath(
+            target: clone(edge),
+            key: types.key_word(2),
+            values: if primary {
+                ValuesNone
+            } else {
+                ValuesFrom
+            },
+        )
+        let demand = pager.TieredPointDemand(
+            target: clone(edge),
+            key: types.key_word(2),
+            values: if primary {
+                ValuesFrom
+            } else {
+                ValuesNone
+            },
+            room: 1048576,
+            descent: ScanDescent(ForwardScan, 3, None),
+            paths: [take other],
+            siblings: [take edge],
+            packs: std.omap.snapshot(packs),
+            next_stamp: 44,
+            deadline: 0,
+            grant: None,
+        )
+        let delivery = object_writer.tiered_pager_point(mut input, mut cache_state, owner, demand)?
+        assert(option.is_none(delivery.failure) && delivery.held == 3)
+        let mut order: List[u64] = list.new()
+        for item in delivery.frames {
+            list.push(mut order, item.identity.stamp)
+        }
+        if primary {
+            assert(order == [43u64, 41, 43, 43, 42, 40, 41, 42])
+        } else {
+            assert(order == [43u64, 43, 41, 43, 42])
+        }
+    }
     Ok(())
 }
 
@@ -848,6 +890,17 @@ fn doorbell_read(
     edge: format.TieredTarget,
     deadline: u64,
 ) -> Receiver[Result[Arc[format.TieredFrame], Error]] waits {
+    doorbell_read_at(port, item, pack, edge, deadline, 50)
+}
+
+fn doorbell_read_at(
+    port: pager.PagerPort,
+    item: pages.HistoryRef,
+    pack: pages.PagePack,
+    edge: format.TieredTarget,
+    deadline: u64,
+    next_stamp: u64,
+) -> Receiver[Result[Arc[format.TieredFrame], Error]] waits {
     let (
         answer,
         received,
@@ -860,7 +913,7 @@ fn doorbell_read(
         inventory: pack,
         object: Some(pages.own_pack_ref(StoreId(hi: 1, lo: 2), item)),
         direction: TieredPoint,
-        next_stamp: 50,
+        next_stamp,
         deadline,
     )
     result.unwrap(pager.send_pager(port, PagerRead(take target, take answer)))
@@ -929,11 +982,25 @@ fn test_doorbell_independent_frame_waiters(c: Clock, tasks: Tasks) -> Result[(),
         wrong.checksum ^= 1u64
         let bad = doorbell_read(port, slow, slab, TieredBlob(wrong), 0)
         let good = doorbell_read(port, slow, slab, jumbo[0], 0)
+        let stale = doorbell_read_at(port, slow, slab, jumbo[0], 0, 41)
+        let stale_hit = doorbell_read_at(port, fast, pack, small[0], 0, 40)
         let warm = doorbell_read(port, fast, pack, small[0], 0)
         let cold = doorbell_read(port, fast, pack, small[1], 0)
         let until: Until = At(model.time, s3.deadline_after_ms(client, 500))
         let hit = channel.receive_until(warm, until)
         let independent = channel.receive_until(cold, until)
+        for cached in [false, true] {
+            let waiter = if cached {
+                view stale_hit
+            } else {
+                view stale
+            }
+            let Ok(
+                Error(Corrupt(Fault(why: Malformed, ..))),
+            ) = channel.receive_until(waiter, until) else {
+                fail("an outdated stamp bound must be refused before sharing a flight or RAM hit")
+            }
+        }
         let expired = channel.receive_until(
             short,
             At(model.time, s3.deadline_after_ms(client, 1500)),
