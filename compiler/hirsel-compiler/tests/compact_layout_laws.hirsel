@@ -278,4 +278,226 @@ fn compact_builder_refuses_children_from_another_destination_with_bounds() {
     assert(rn_gave(source, 42, ""))
 }
 
+fn cl_normalized_bodies(code: String) -> List[Bytes] {
+    let mut m = inc_read_units([("app", clone(code))])
+    let c = match check.check(mut m) {
+        Ok(take checked) => take checked,
+        Error(r) => fail("closed check refused: \(r.message)"),
+    }
+    let Some(entry) = c.entry else {
+        fail("closed missing entry")
+    }
+    let groups = match closed.normalized_program(m, c, entry) {
+        Ok(take gs) => take gs,
+        Error(why) => fail("closed normalized_program failed: \(why)"),
+    }
+    let mut out: List[Bytes] = list.new()
+    for g in groups {
+        for item in g {
+            list.push(mut out, clone(item.body))
+        }
+    }
+    out
+}
+
+fn cl_verify_closed(code: String) {
+    match verify_destructure_recipe(code) {
+        Ok(_) => {},
+        Error(why) => fail("closed verify failed: \(why)"),
+    }
+}
+
+@test
+fn dest_put_accepts_out_of_order_labels_in_native_and_closed_eval() -> Result[(), ()] {
+    // Heterogeneous widths (u8, u32, u16) written out of order (including label shorthand):
+    // byte layout must stay in declaration order (a@0, b@1, c@5).
+    let record_layout =
+        #|@compact(u16) type Row { a: u8, b: u32, c: u16 }
+        #|pub fn main() -> i64 {
+        #|    region r {
+        #|        let Ok(take b) = build_in(r, bytes 10, fn(mut d: Dest[Row]) -> Result[Child[Row], BuildError] {
+        #|            let c = 0x0908u16
+        #|            dest.put(mut d, Row(c, a: 0x04u8, b: 0x07060504u32))
+        #|        }) else { return -1 }
+        #|        let row = finish(take b)
+        #|        if row.a == 0x04u8 && row.b == 0x07060504u32 && row.c == 0x0908u16 {
+        #|            42
+        #|        } else {
+        #|            -2
+        #|        }
+        #|    }
+        #|}
+        #|
+    // Row at offset 0 (1+4+2 = 7 bytes): a@0: [4], b@1: [4, 5, 6, 7], c@5: [8, 9]
+    let want_record: Bytes = [4u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8]
+    assert(cl_blob(record_layout, want_record))
+    cl_verify_closed(record_layout)
+
+    // Closed CoreIR parity: pure scalar fields written out of order lower to the exact same
+    // HIRBODY (same declared offsets, types, and stores) as declaration order.
+    let closed_in_order =
+        #|@compact(u16) type Row { a: u8, b: u32, c: u16 }
+        #|fn put_row(mut d: Dest[Row], a: u8, b: u32, c: u16) -> Result[Child[Row], BuildError] {
+        #|    dest.put(mut d, Row(a: a, b: b, c: c))
+        #|}
+        #|pub fn main() -> i64 {
+        #|    region r {
+        #|        let Ok(take b) = build_in(r, bytes 10, fn(mut d: Dest[Row]) -> Result[Child[Row], BuildError] {
+        #|            put_row(mut d, 0x04u8, 0x07060504u32, 0x0908u16)
+        #|        }) else { return -1 }
+        #|        let row = finish(take b)
+        #|        if row.a == 0x04u8 && row.b == 0x07060504u32 && row.c == 0x0908u16 { 42 } else { -2 }
+        #|    }
+        #|}
+        #|
+    let closed_reordered = swap(closed_in_order, "Row(a: a, b: b, c: c)", "Row(c: c, a: a, b: b)")
+    assert(cl_normalized_bodies(closed_in_order) == cl_normalized_bodies(closed_reordered))
+
+    // Labeled compact sum variant with out-of-order Link and scalar fields.
+    let sum_layout =
+        #|@compact(u16) type Node = Leaf(tag: u8, val: u16) | Pair(left: Link[Node], mark: u8, right: Link[Node])
+        #|pub fn main() -> i64 {
+        #|    region r {
+        #|        let Ok(take b) = build_in(r, bytes 16, fn(mut d: Dest[Node]) -> Result[Child[Node], BuildError] {
+        #|            let l = dest.put(mut d, Leaf(val: 3u16, tag: 1u8))?
+        #|            let ri = dest.put(mut d, Leaf(val: 5u16, tag: 2u8))?
+        #|            dest.put(mut d, Pair(right: ri, mark: 7u8, left: l))
+        #|        }) else { return -1 }
+        #|        let _ = finish(take b)
+        #|        42
+        #|    }
+        #|}
+        #|
+    // l@0: [0, 1, 3, 0] (4 bytes)
+    // ri@4: [0, 2, 5, 0] (4 bytes)
+    // Pair@8: [1] (tag) + left@9 (dist 9-0=9) [9, 0] + mark@11 [7] + right@12 (dist 12-4=8) [8, 0]
+    let want_sum: Bytes = [0u8, 1u8, 3u8, 0u8, 0u8, 2u8, 5u8, 0u8, 1u8, 9u8, 0u8, 7u8, 8u8, 0u8]
+    assert(cl_blob(sum_layout, want_sum))
+    cl_verify_closed(sum_layout)
+
+    // Written left-to-right evaluation order for side effects, owning temporaries, and `?` early exit.
+    let eval_order =
+        #|@compact(u32) type Triple { first: u64, second: u64, third: u64 }
+        #|fn bump(mut n: u64, label: String, fail_now: bool) -> Result[u64, BuildError] {
+        #|    let owned = clone(label)
+        #|    n = n * 10 + list.len(string.as_bytes(owned))
+        #|    if fail_now { return Error(Overflow()) }
+        #|    Ok(n)
+        #|}
+        #|pub fn main() -> i64 {
+        #|    region r {
+        #|        let mut n = 0u64
+        #|        let Ok(take b) = build_in(r, bytes 64, scoped fn(mut d: Dest[Triple]) -> Result[Child[Triple], BuildError] {
+        #|            dest.put(mut d, Triple(
+        #|                third: bump(mut n, "a", false)?,
+        #|                first: bump(mut n, "bb", false)?,
+        #|                second: bump(mut n, "ccc", false)?,
+        #|            ))
+        #|        }) else { return -1 }
+        #|        let t = finish(take b)
+        #|        // Written order: third=1 ("a"), first=12 ("bb"), second=123 ("ccc").
+        #|        if t.third != 1 || t.first != 12 || t.second != 123 || n != 123 { return -2 }
+        #|        let mut m = 0u64
+        #|        let res = build_in(r, bytes 64, scoped fn(mut d: Dest[Triple]) -> Result[Child[Triple], BuildError] {
+        #|            dest.put(mut d, Triple(
+        #|                second: bump(mut m, "xxxx", false)?,
+        #|                third: bump(mut m, "yyyyy", true)?,
+        #|                first: bump(mut m, "zzzzzz", false)?,
+        #|            ))
+        #|        })
+        #|        let Error(Overflow()) = res else { return -3 }
+        #|        // Short-circuited on `third`; `first` must not run.
+        #|        if m == 45 { 42 } else { -4 }
+        #|    }
+        #|}
+        #|
+    let ran = rn_run_object(eval_order)
+    assert(ran.result == Some([42]) && ran.leaked == 0)
+    cl_verify_closed(eval_order)
+
+    // Foreign child identity check still triggers Bounds in out-of-order labeled dest.put.
+    let foreign_child =
+        #|@compact(u32) type Leaf { val: u64 }
+        #|@compact(u32) type Boxed { tag: u8, child: Link[Leaf] }
+        #|fn other(r: Region) -> Child[Leaf] {
+        #|    let mut out: Option[Child[Leaf]] = None
+        #|    let _ = build_in(r, bytes 32, scoped fn(mut d: Dest[Leaf]) -> Result[Child[Leaf], BuildError] {
+        #|        let c = dest.put(mut d, Leaf(val: 9u64))?
+        #|        out = Some(c)
+        #|        Ok(c)
+        #|    })
+        #|    option.unwrap(out)
+        #|}
+        #|pub fn main() -> i64 {
+        #|    region r {
+        #|        let c = other(r)
+        #|        let Ok(Error(causes)) = isolate(scoped fn() {
+        #|            let _ = build_in(r, bytes 32, scoped fn(mut d: Dest[Boxed]) -> Result[Child[Boxed], BuildError] {
+        #|                dest.put(mut d, Boxed(child: c, tag: 1u8))
+        #|            })
+        #|        }) else { return 1 }
+        #|        let mut ok = false
+        #|        for x in causes { if let Bounds = x.kind { ok = true } }
+        #|        if ok { 42 } else { 2 }
+        #|    }
+        #|}
+        #|
+    assert(rn_gave(foreign_child, 42, ""))
+    cl_verify_closed(foreign_child)
+    Ok(())
+}
+
+@test
+fn dest_put_refuses_duplicate_unknown_and_missing_labels() {
+    let base =
+        #|@compact(u32) type Row { a: u8, b: u16, c: u32 }
+        #|fn f(r: Region) -> Result[Builder[Row, in r], BuildError] {
+        #|    build_in(r, bytes 32, fn(mut d: Dest[Row]) -> Result[Child[Row], BuildError] {
+        #|        dest.put(mut d, Row(c: 3u32, a: 1u8, b: 2u16))
+        #|    })
+        #|}
+        #|
+    assert(result.is_ok(checked(base)))
+    // Duplicate label (same arity and extra arity)
+    assert(
+        refused_rule(swap(base, "c: 3u32, a: 1u8, b: 2u16", "a: 1u8, a: 2u8, b: 3u16"))
+            == Some(("LANG-9", "a")),
+    )
+    assert(
+        refused_rule(swap(base, "c: 3u32, a: 1u8, b: 2u16", "c: 3u32, a: 1u8, b: 2u16, a: 4u8"))
+            == Some(("LANG-9", "a")),
+    )
+    // Unknown label (same arity and extra arity)
+    assert(
+        refused_rule(swap(base, "c: 3u32, a: 1u8, b: 2u16", "c: 3u32, bogus: 1u8, b: 2u16"))
+            == Some(("LANG-9", "bogus")),
+    )
+    assert(
+        refused_rule(swap(base, "c: 3u32, a: 1u8, b: 2u16", "c: 3u32, a: 1u8, b: 2u16, bogus: 4u8"))
+            == Some(("LANG-9", "bogus")),
+    )
+    // Missing required field
+    assert(
+        refused_rule(swap(base, "c: 3u32, a: 1u8, b: 2u16", "c: 3u32, a: 1u8"))
+            == Some(("LANG-9", "Row")),
+    )
+    assert(refused_rule(swap(base, "c: 3u32, a: 1u8, b: 2u16", "")) == Some(("LANG-9", "Row")))
+    // Unlabeled argument for named compact record
+    assert(
+        refused_rule(swap(base, "c: 3u32, a: 1u8, b: 2u16", "1u8, 2u16, 3u32"))
+            == Some(("LANG-9", "1u8")),
+    )
+    // Unexpected label on positional compact sum variant
+    let pos =
+        #|@compact(u32) type E = Num(u8) | Add(Link[E], Link[E])
+        #|fn f(r: Region) -> Result[Builder[E, in r], BuildError] {
+        #|    build_in(r, bytes 32, fn(mut d: Dest[E]) -> Result[Child[E], BuildError] {
+        #|        let x = dest.put(mut d, Num(1u8))?
+        #|        dest.put(mut d, Add(left: x, right: x))
+        #|    })
+        #|}
+        #|
+    assert(refused_rule(pos) == Some(("LANG-9", "left")))
+}
+
 // A tree of 450 calls, large enough that the image order leaves the walk's.
