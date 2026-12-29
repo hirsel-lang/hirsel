@@ -1,0 +1,1257 @@
+pub type Options: plain + cross {
+    numeric: bool,
+    reverse: bool,
+    unique: bool,
+    separator: Option[u8],
+    first: u64,
+    last: u64,
+}
+
+pub fn defaults() -> Options {
+    Options(numeric: false, reverse: false, unique: false, separator: None, first: 1, last: 0)
+}
+
+type Row[T: integer + cross]: plain + cross {
+    prefix: u64,
+    lo: T,
+    hi: T,
+}
+
+fn blank(b: u8) -> bool noalloc {
+    b == 32 || b == 9
+}
+
+fn field_end(b: Bytes, start: u64, sep: Option[u8]) -> u64 noalloc {
+    let n = list.len(b)
+    if let Some(delimiter) = sep {
+        return match list.find_byte(b, start, n, delimiter) {
+            Some(i) => i,
+            None => n
+        }
+    }
+    let mut i = start
+    while i < n && b[i] <= 32 && blank(b[i]) {
+        i += 1
+    }
+    while i < n && (b[i] > 32 || !blank(b[i])) {
+        i += 1
+    }
+    i
+}
+
+fn key_part(b: Bytes, o: Options) -> View[Bytes] in b noalloc {
+    let n = list.len(b)
+    let mut lo = 0u64
+    let mut field = 1u64
+    let skip = if option.is_some(o.separator) {
+        1u64
+    } else {
+        0u64
+    }
+    while field < o.first && lo < n {
+        lo = order.min(n, field_end(b, lo, o.separator) + skip)
+        field += 1
+    }
+    if o.last == 0 {
+        return list.slice(b, lo, n)
+    }
+    if o.last < o.first {
+        return list.slice(b, lo, lo)
+    }
+    let mut hi = field_end(b, lo, o.separator)
+    while field < o.last && hi < n {
+        hi = field_end(b, hi + skip, o.separator)
+        field += 1
+    }
+    list.slice(b, lo, hi)
+}
+
+fn digit(b: u8) -> bool noalloc {
+    b >= 48 && b <= 57
+}
+
+fn magnitude_start(b: Bytes) -> (bool, u64) noalloc {
+    let mut at = 0u64
+    while at < list.len(b) && blank(b[at]) {
+        at += 1
+    }
+    let negative = at < list.len(b) && b[at] == 45
+    if negative {
+        at += 1
+    }
+    while at < list.len(b) && b[at] == 48 {
+        at += 1
+    }
+    (negative, at)
+}
+
+const BIAS: u64 = 0x8000000000000000
+
+fn prefix(b: Bytes) -> u64 noalloc {
+    let n = list.len(b)
+    if n >= 8 {
+        return list.word_be(b, 0)
+    }
+    let mut p = 0u64
+    for i in 0u64 .. n {
+        p |= int.widen(b[i]) << (56 - 8 * i)
+    }
+    p
+}
+
+/// A number's first places decimals and all before them, never out of order:
+/// numbers that differ further on, or are too large, share a prefix. Also whether
+/// the prefix is all of the number.
+fn number_prefix(b: Bytes, places: u64) -> (u64, bool) noalloc {
+    let n = list.len(b)
+    let (neg, start) = magnitude_start(b)
+    let mut at = start
+    let mut v = 0u64
+    let mut large = false
+    let mut fraction = false
+    while at < n && digit(b[at]) {
+        if at - start == 18 - places {
+            large = true
+            break
+        }
+        v = v * 10 + int.widen(b[at] - 48)
+        at += 1
+    }
+    if large {
+        v = BIAS - 1
+    } else {
+        at += 1
+        fraction = at <= n && b[at - 1] == 46
+        for _ in 0u64 .. places {
+            fraction = fraction && at < n && digit(b[at])
+            v = v * 10
+                + if fraction {
+                    int.widen(b[at] - 48)
+                } else {
+                    0u64
+                }
+            at += 1
+        }
+    }
+    let mut exact = !large
+    while exact && at < n && fraction && digit(b[at]) {
+        exact = b[at] == 48
+        at += 1
+    }
+    (
+        if neg {
+            BIAS - v
+        } else {
+            BIAS + v
+        },
+        exact,
+    )
+}
+
+/// How many decimals prefixes hold: the most among the first keys, up to six.
+fn sampled_places(data: Bytes, o: Options) -> u64 noalloc {
+    let n = list.len(data)
+    let mut places = 0u64
+    let mut lo = 0u64
+    for _ in 0u64 .. 64 {
+        if lo >= n {
+            break
+        }
+        let hi = match list.find_byte(data, lo, n, 10) {
+            Some(pos) => pos,
+            None => n
+        }
+        let d = decimal(key_part(list.slice(data, lo, hi), o))
+        places = order.max(places, d.end - d.fraction)
+        lo = hi + 1
+    }
+    order.min(places, 6)
+}
+
+type Decimal: plain {
+    negative: bool,
+    start: u64,
+    point: u64,
+    fraction: u64,
+    end: u64,
+}
+
+fn decimal(b: Bytes) -> Decimal noalloc {
+    let (neg, start) = magnitude_start(b)
+    let mut point = start
+    while point < list.len(b) && digit(b[point]) {
+        point += 1
+    }
+    let mut fraction = point
+    if point < list.len(b) && b[point] == 46 {
+        fraction += 1
+    }
+    let mut end = fraction
+    while end < list.len(b) && digit(b[end]) {
+        end += 1
+    }
+    while end > fraction && b[end - 1] == 48 {
+        end -= 1
+    }
+    Decimal(negative: neg && (start != point || fraction != end), start, point, fraction, end)
+}
+
+fn compare_decimal(a: Bytes, b: Bytes) -> Order noalloc {
+    let x = decimal(a)
+    let y = decimal(b)
+    if x.negative != y.negative {
+        return if x.negative {
+            Less
+        } else {
+            Greater
+        }
+    }
+    let mut cmp = order.compare(x.point - x.start, y.point - y.start)
+    if cmp == Equal {
+        cmp = list.compare_bytes(list.slice(a, x.start, x.point), list.slice(b, y.start, y.point))
+    }
+    if cmp == Equal {
+        cmp = list.compare_bytes(list.slice(a, x.fraction, x.end), list.slice(b, y.fraction, y.end))
+    }
+    if x.negative {
+        order.reverse(cmp)
+    } else {
+        cmp
+    }
+}
+
+fn primary[T: integer + cross](data: Bytes, a: Row[T], b: Row[T], o: Options) -> Order noalloc {
+    if a.prefix != b.prefix {
+        return order.compare(a.prefix, b.prefix)
+    }
+    let sa = list.slice(data, int.narrow(a.lo), int.narrow(a.hi))
+    let sb = list.slice(data, int.narrow(b.lo), int.narrow(b.hi))
+    if o.first == 1 && o.last == 0 {
+        if o.numeric {
+            return compare_decimal(sa, sb)
+        }
+        return list.compare_bytes(sa, sb)
+    }
+    let x = key_part(sa, o)
+    let y = key_part(sb, o)
+    if o.numeric {
+        compare_decimal(x, y)
+    } else {
+        list.compare_bytes(x, y)
+    }
+}
+
+fn compare[T: integer + cross](data: Bytes, a: Row[T], b: Row[T], o: Options) -> Order noalloc {
+    let mut cmp = primary(data, a, b, o)
+    if cmp == Equal {
+        if o.unique {
+            return order.compare(a.lo, b.lo)
+        }
+        if o.numeric || o.first != 1 || o.last != 0 {
+            cmp = list.compare_bytes(
+                list.slice(data, int.narrow(a.lo), int.narrow(a.hi)),
+                list.slice(data, int.narrow(b.lo), int.narrow(b.hi)),
+            )
+        }
+    }
+    if o.reverse {
+        order.reverse(cmp)
+    } else {
+        cmp
+    }
+}
+
+fn compare_suffix[T: integer + cross](
+    data: Bytes,
+    a: Row[T],
+    b: Row[T],
+    skip: u64,
+    reverse: bool,
+) -> Order noalloc {
+    let cmp = list.compare_bytes(
+        list.slice(data, int.narrow(a.lo) + skip, int.narrow(a.hi)),
+        list.slice(data, int.narrow(b.lo) + skip, int.narrow(b.hi)),
+    )
+    if reverse {
+        order.reverse(cmp)
+    } else {
+        cmp
+    }
+}
+
+fn insertion_sort_rows[T: integer + cross](
+    mut rows: List[Row[T]],
+    lo: u64,
+    hi: u64,
+    before: scoped fn(Row[T], Row[T]) -> Order,
+) {
+    if hi - lo < 2 {
+        return
+    }
+    for i in lo + 1 .. hi {
+        let item = rows[i]
+        let mut j = i
+        while j > lo {
+            let prev = rows[j - 1]
+            if before(item, prev) != Less {
+                break
+            }
+            rows[j] = prev
+            j -= 1
+        }
+        if j != i {
+            rows[j] = item
+        }
+    }
+}
+
+fn partition_equal_rows[T: integer + cross](
+    mut rows: List[Row[T]],
+    a: u64,
+    hi: u64,
+    before: scoped fn(Row[T], Row[T]) -> Order,
+) -> u64 {
+    let pivot = rows[hi]
+    let mut store = a
+    for i in a .. hi {
+        if before(rows[i], pivot) == Equal {
+            list.swap(mut rows, i, store)
+            store += 1
+        }
+    }
+    list.swap(mut rows, store, hi)
+    store
+}
+
+fn partition_rows[T: integer + cross](
+    mut rows: List[Row[T]],
+    lo: u64,
+    a: u64,
+    b: u64,
+    before: scoped fn(Row[T], Row[T]) -> Order,
+) -> (u64, bool) {
+    let mid = a + (b - a) / 2
+    let hi = b - 1
+    if before(rows[mid], rows[a]) == Less {
+        list.swap(mut rows, mid, a)
+    }
+    if before(rows[hi], rows[a]) == Less {
+        list.swap(mut rows, hi, a)
+    }
+    if before(rows[mid], rows[hi]) == Less {
+        list.swap(mut rows, mid, hi)
+    }
+    if a > lo && before(rows[a - 1], rows[hi]) == Equal {
+        return (partition_equal_rows(mut rows, a, hi, before), true)
+    }
+    let pivot = rows[hi]
+    let mut store = a
+    for i in a .. hi {
+        if before(rows[i], pivot) == Less {
+            list.swap(mut rows, i, store)
+            store += 1
+        }
+    }
+    list.swap(mut rows, store, hi)
+    (store, false)
+}
+
+fn sort_range_rows[T: integer + cross](
+    mut rows: List[Row[T]],
+    lo: u64,
+    start: u64,
+    end: u64,
+    limit: u64,
+    before: scoped fn(Row[T], Row[T]) -> Order,
+) {
+    let mut a = start
+    let mut b = end
+    let mut depth = limit
+    while b - a > 16 {
+        if depth == 0 {
+            list.heap_sort_by_index(
+                mut rows,
+                a,
+                b,
+                scoped fn(items: List[Row[T]], i: u64, j: u64) -> Order {
+                    before(items[i], items[j])
+                },
+                fn(mut items: List[Row[T]], i: u64, j: u64) {
+                    list.swap(mut items, i, j)
+                },
+            )
+            return
+        }
+        depth -= 1
+        let (p, grouped_equals) = partition_rows(mut rows, lo, a, b, before)
+        if grouped_equals {
+            a = p + 1
+            continue
+        }
+        if p - a < b - p {
+            sort_range_rows(mut rows, lo, a, p, depth, before)
+            a = p + 1
+        } else {
+            sort_range_rows(mut rows, lo, p + 1, b, depth, before)
+            b = p
+        }
+    }
+    insertion_sort_rows(mut rows, a, b, before)
+}
+
+fn sort_slice[T: integer + cross](
+    mut rows: List[Row[T]],
+    lo: u64,
+    hi: u64,
+    before: scoped fn(Row[T], Row[T]) -> Order,
+) {
+    let n = hi - lo
+    if n <= 16 {
+        insertion_sort_rows(mut rows, lo, hi, before)
+        return
+    }
+    let descending = before(rows[lo + 1], rows[lo]) == Less
+    let mut run = lo + 2
+    while run < hi && (before(rows[run], rows[run - 1]) == Less) == descending {
+        run += 1
+    }
+    if run == hi {
+        if descending {
+            let mut a = lo
+            let mut b = hi
+            while a + 1 < b {
+                b -= 1
+                list.swap(mut rows, a, b)
+                a += 1
+            }
+        }
+        return
+    }
+    let mut limit = 0u64
+    let mut m = n
+    while m > 1 {
+        limit += 2
+        m /= 2
+    }
+    sort_range_rows(mut rows, lo, lo, hi, limit, before)
+}
+
+fn sort_run[T: integer + cross](data: Bytes, mut rows: List[Row[T]], lo: u64, hi: u64, o: Options) {
+    sort_slice(
+        mut rows,
+        lo,
+        hi,
+        scoped fn(a: Row[T], b: Row[T]) -> Order {
+            compare(data, a, b, o)
+        },
+    )
+}
+
+fn sort_suffix[T: integer + cross](
+    data: Bytes,
+    mut rows: List[Row[T]],
+    lo: u64,
+    hi: u64,
+    skip: u64,
+    reverse: bool,
+) {
+    sort_slice(
+        mut rows,
+        lo,
+        hi,
+        scoped fn(a: Row[T], b: Row[T]) -> Order {
+            compare_suffix(data, a, b, skip, reverse)
+        },
+    )
+}
+
+fn words_equal[T: integer + cross](
+    data: Bytes,
+    rows: List[Row[T]],
+    lo: u64,
+    hi: u64,
+    skip: u64,
+    base: u64,
+) -> bool noalloc {
+    let q = (hi - lo) >> 2
+    if list.word_be(data, int.narrow(rows[hi - 1].lo) + skip) != base
+        || list.word_be(data, int.narrow(rows[lo + q * 2].lo) + skip) != base
+        || list.word_be(data, int.narrow(rows[lo + q].lo) + skip) != base
+        || list.word_be(data, int.narrow(rows[lo + q * 3].lo) + skip) != base
+        || list.word_be(data, int.narrow(rows[lo + 1].lo) + skip) != base {
+        return false
+    }
+    let mut diff = 0u64
+    for i in lo + 2 .. hi - 1 {
+        diff |= base ^ list.word_be(data, int.narrow(rows[i].lo) + skip)
+    }
+    diff == 0
+}
+
+fn refine[T: integer + cross](
+    data: Bytes,
+    mut rows: List[Row[T]],
+    mut tmp: List[Row[T]],
+    lo: u64,
+    hi: u64,
+    start: u64,
+    known_min: u64,
+    o: Options,
+    depth: u64,
+) {
+    if hi - lo <= 12 {
+        for i in lo + 1 .. hi {
+            let item = rows[i]
+            let mut j = i
+            while j > lo {
+                let prev = rows[j - 1]
+                let cmp = list.compare_bytes(
+                    list.slice(data, int.narrow(prev.lo) + start, int.narrow(prev.hi)),
+                    list.slice(data, int.narrow(item.lo) + start, int.narrow(item.hi)),
+                )
+                if cmp == Equal || (cmp == Less) != o.reverse {
+                    break
+                }
+                rows[j] = prev
+                j -= 1
+            }
+            rows[j] = item
+        }
+        return
+    }
+    let mut skip = start
+    if depth < 16 {
+        let first = rows[lo]
+        let mut min_len = known_min
+        let mut computed_min = false
+        while true {
+            if skip + 8 > min_len {
+                if computed_min {
+                    break
+                }
+                computed_min = true
+                min_len = int.narrow(first.hi) - int.narrow(first.lo)
+                for i in lo + 1 .. hi {
+                    let r = rows[i]
+                    min_len = order.min(min_len, int.narrow(r.hi) - int.narrow(r.lo))
+                }
+                if skip + 8 > min_len {
+                    break
+                }
+            }
+            let base: u64 = list.word_be(data, int.narrow(first.lo) + skip)
+            if hi - lo >= 256 && words_equal(data, rows, lo, hi, skip, base) {
+                skip += 8
+                continue
+            }
+            let mut diff = 0u64
+            for i in lo .. hi {
+                let r = rows[i]
+                let w: u64 = list.word_be(data, int.narrow(r.lo) + skip)
+                diff |= base ^ w
+                rows[i].prefix = w
+            }
+            if diff == 0 {
+                skip += 8
+                continue
+            }
+            let shift: u64 = 56 - (int.widen(int.leading_zeros(diff)) & 56)
+            let mut offsets: Inline[u64, 256] = [0; 256]
+            let mut low = 255u64
+            let mut high = 0u64
+            for i in lo .. hi {
+                let k = (rows[i].prefix >> shift) & 255
+                offsets[k] += 1
+                low = order.min(low, k)
+                high = order.max(high, k)
+            }
+            let mut at = lo
+            for j in low .. high + 1 {
+                let k = if o.reverse {
+                    high + low - j
+                } else {
+                    j
+                }
+                let count = offsets[k]
+                offsets[k] = at
+                at += count
+            }
+            for i in lo .. hi {
+                let r = rows[i]
+                let k = (r.prefix >> shift) & 255
+                tmp[offsets[k]] = r
+                offsets[k] += 1
+            }
+            list.copy_from_slice(mut rows, lo, list.slice(tmp, lo, hi))
+            let next_skip = skip + 8 - shift / 8
+            at = lo
+            for j in low .. high + 1 {
+                let k = if o.reverse {
+                    high + low - j
+                } else {
+                    j
+                }
+                let end = offsets[k]
+                if end - at > 1 {
+                    refine(data, mut rows, mut tmp, at, end, next_skip, min_len, o, depth + 1)
+                }
+                at = end
+            }
+            return
+        }
+    }
+    sort_suffix(data, mut rows, lo, hi, skip, o.reverse)
+}
+
+fn radix_ties[T: integer + cross](
+    data: Bytes,
+    mut rows: List[Row[T]],
+    mut tmp: List[Row[T]],
+    o: Options,
+    skip: Option[u64],
+    shortest: u64,
+) {
+    let n = list.len(rows)
+    let mut lo = 0u64
+    while lo < n {
+        let mut hi = lo + 1
+        while hi < n && rows[hi].prefix == rows[lo].prefix {
+            hi += 1
+        }
+        if hi - lo > 1 {
+            if let Some(common) = skip {
+                if list.is_empty(tmp) {
+                    tmp = list.with_capacity(n)
+                    list.fill(mut tmp, n, rows[0])
+                }
+                for j in hi .. order.min(n, hi + hi - lo) {
+                    let key: u64 = int.narrow(rows[j].lo) + common
+                    list.prefetch(data, key)
+                    list.prefetch(data, key + 48)
+                }
+                refine(data, mut rows, mut tmp, lo, hi, common, shortest, o, 0)
+            } else {
+                sort_run(data, mut rows, lo, hi, o)
+            }
+        }
+        lo = hi
+    }
+}
+
+fn radix_8[T: integer + cross](
+    data: Bytes,
+    mut rows: List[Row[T]],
+    o: Options,
+    skip: Option[u64],
+    shortest: u64,
+) {
+    let n = list.len(rows)
+    let mut tmp: List[Row[T]] = list.with_capacity(n)
+    list.fill(mut tmp, n, rows[0])
+    let first = rows[0].prefix
+    let mut variation = 0u64
+    for r in rows {
+        variation |= r.prefix ^ first
+    }
+    while variation != 0 {
+        let shift: u64 = int.widen(int.trailing_zeros(variation))
+        variation &= ~(255u64 << shift)
+        let mut offsets: Inline[u64, 256] = [0; 256]
+        for r in rows {
+            offsets[(r.prefix >> shift) & 255] += 1
+        }
+        let mut at = 0u64
+        for j in 0u64 .. 256 {
+            let k = if o.reverse {
+                255 - j
+            } else {
+                j
+            }
+            let count = offsets[k]
+            offsets[k] = at
+            at += count
+        }
+        for r in rows {
+            let k = (r.prefix >> shift) & 255
+            tmp[offsets[k]] = r
+            offsets[k] += 1
+        }
+        tmp = replace(mut rows, take tmp)
+    }
+    radix_ties(data, mut rows, mut tmp, o, skip, shortest)
+}
+
+fn radix_12[T: integer + cross](
+    data: Bytes,
+    mut rows: List[Row[T]],
+    o: Options,
+    skip: Option[u64],
+    shortest: u64,
+) {
+    let n = list.len(rows)
+    let mut tmp: List[Row[T]] = list.with_capacity(n)
+    list.fill(mut tmp, n, rows[0])
+    let first = rows[0].prefix
+    let mut variation = 0u64
+    for r in rows {
+        variation |= r.prefix ^ first
+    }
+    while variation != 0 {
+        let shift: u64 = int.widen(int.trailing_zeros(variation))
+        if ((variation >> shift) & 3840) != 0 {
+            variation &= ~(4095u64 << shift)
+            let mut offsets: Inline[u64, 4096] = [0; 4096]
+            for r in rows {
+                offsets[(r.prefix >> shift) & 4095] += 1
+            }
+            let mut at = 0u64
+            for j in 0u64 .. 4096 {
+                let k = if o.reverse {
+                    4095 - j
+                } else {
+                    j
+                }
+                let count = offsets[k]
+                offsets[k] = at
+                at += count
+            }
+            for r in rows {
+                let k = (r.prefix >> shift) & 4095
+                tmp[offsets[k]] = r
+                offsets[k] += 1
+            }
+            tmp = replace(mut rows, take tmp)
+        } else {
+            variation &= ~(255u64 << shift)
+            let mut offsets: Inline[u64, 256] = [0; 256]
+            for r in rows {
+                offsets[(r.prefix >> shift) & 255] += 1
+            }
+            let mut at = 0u64
+            for j in 0u64 .. 256 {
+                let k = if o.reverse {
+                    255 - j
+                } else {
+                    j
+                }
+                let count = offsets[k]
+                offsets[k] = at
+                at += count
+            }
+            for r in rows {
+                let k = (r.prefix >> shift) & 255
+                tmp[offsets[k]] = r
+                offsets[k] += 1
+            }
+            tmp = replace(mut rows, take tmp)
+        }
+    }
+    radix_ties(data, mut rows, mut tmp, o, skip, shortest)
+}
+
+fn radix[T: integer + cross](
+    data: Bytes,
+    mut rows: List[Row[T]],
+    o: Options,
+    skip: Option[u64],
+    shortest: u64,
+) {
+    let n = list.len(rows)
+    if n < 128 {
+        sort_run(data, mut rows, 0, n, o);
+        return
+    }
+    if o.reverse {
+        let mut i = 1u64
+        while i < n && rows[i].prefix <= rows[i - 1].prefix {
+            i += 1
+        }
+        if i == n {
+            let mut tmp: List[Row[T]] = []
+            radix_ties(data, mut rows, mut tmp, o, skip, shortest)
+            return
+        }
+        if i == 1 {
+            let mut j = 2u64
+            while j < n && rows[j].prefix >= rows[j - 1].prefix {
+                j += 1
+            }
+            if j == n {
+                let mut a = 0u64
+                let mut b = n
+                while a + 1 < b {
+                    b -= 1
+                    list.swap(mut rows, a, b)
+                    a += 1
+                }
+                let mut lo = 0u64
+                while lo < n {
+                    let mut hi = lo + 1
+                    while hi < n && rows[hi].prefix == rows[lo].prefix {
+                        hi += 1
+                    }
+                    if hi - lo > 1 {
+                        let mut x = lo
+                        let mut y = hi
+                        while x + 1 < y {
+                            y -= 1
+                            list.swap(mut rows, x, y)
+                            x += 1
+                        }
+                    }
+                    lo = hi
+                }
+                let mut tmp: List[Row[T]] = []
+                radix_ties(data, mut rows, mut tmp, o, skip, shortest)
+                return
+            }
+        }
+    } else {
+        let mut i = 1u64
+        while i < n && rows[i].prefix >= rows[i - 1].prefix {
+            i += 1
+        }
+        if i == n {
+            let mut tmp: List[Row[T]] = []
+            radix_ties(data, mut rows, mut tmp, o, skip, shortest)
+            return
+        }
+        if i == 1 {
+            let mut j = 2u64
+            while j < n && rows[j].prefix <= rows[j - 1].prefix {
+                j += 1
+            }
+            if j == n {
+                let mut a = 0u64
+                let mut b = n
+                while a + 1 < b {
+                    b -= 1
+                    list.swap(mut rows, a, b)
+                    a += 1
+                }
+                let mut lo = 0u64
+                while lo < n {
+                    let mut hi = lo + 1
+                    while hi < n && rows[hi].prefix == rows[lo].prefix {
+                        hi += 1
+                    }
+                    if hi - lo > 1 {
+                        let mut x = lo
+                        let mut y = hi
+                        while x + 1 < y {
+                            y -= 1
+                            list.swap(mut rows, x, y)
+                            x += 1
+                        }
+                    }
+                    lo = hi
+                }
+                let mut tmp: List[Row[T]] = []
+                radix_ties(data, mut rows, mut tmp, o, skip, shortest)
+                return
+            }
+        }
+    }
+    if n < 16384 {
+        radix_8(data, mut rows, o, skip, shortest)
+    } else {
+        radix_12(data, mut rows, o, skip, shortest)
+    }
+}
+
+fn shared_prefix(data: Bytes, a: u64, b: u64, limit: u64) -> u64 noalloc {
+    let mut at = 0u64
+    while at + 8 <= limit {
+        let x: u64 = list.word_le(data, a + at)
+        let y: u64 = list.word_le(data, b + at)
+        if x != y {
+            return at + int.widen(int.trailing_zeros(x ^ y)) / 8
+        }
+        at += 8
+    }
+    if at < limit && limit >= 8 {
+        let x: u64 = list.word_le(data, a + limit - 8)
+        let y: u64 = list.word_le(data, b + limit - 8)
+        return limit - 8 + int.widen(int.trailing_zeros(x ^ y)) / 8
+    }
+    while at < limit && data[a + at] == data[b + at] {
+        at += 1
+    }
+    at
+}
+
+fn run[T: integer + cross](
+    data: Bytes,
+    start: u64,
+    end: u64,
+    count: u64,
+    o: Options,
+) -> List[Row[T]] {
+    let mut rows: List[Row[T]] = list.with_capacity(count)
+    let mut lo = start
+    let lexical = !o.numeric && o.first == 1 && o.last == 0
+    let places = if o.numeric {
+        sampled_places(data, o)
+    } else {
+        0u64
+    }
+    let mut common = if lexical && count >= 128 {
+        order.min(64u64, end - start)
+    } else {
+        0u64
+    }
+    let mut shortest = end - start
+    let mut stale = 0u64
+    let mut exact = o.numeric && !o.unique
+    while lo < end {
+        let hi = match list.find_byte(data, lo, end, 10) {
+            Some(pos) => pos,
+            None => end
+        }
+        shortest = order.min(shortest, hi - lo)
+        let key = if lexical {
+            if common > 0 {
+                let j = shared_prefix(data, start, lo, order.min(common, shortest))
+                if j != common {
+                    stale = list.len(rows)
+                    common = j
+                }
+            }
+            if hi - lo >= common + 8 {
+                list.word_be(data, lo + common)
+            } else {
+                prefix(list.slice(data, lo + common, hi))
+            }
+        } else {
+            let key = key_part(list.slice(data, lo, hi), o)
+            if o.numeric {
+                let (number, whole) = number_prefix(key, places)
+                exact = exact && whole
+                number
+            } else {
+                prefix(key)
+            }
+        }
+        list.push(mut rows, Row(prefix: key, lo: int.narrow(lo), hi: int.narrow(hi)))
+        lo = hi + 1
+    }
+    for i in 0u64 .. stale {
+        let row = rows[i]
+        rows[i].prefix = prefix(list.slice(data, int.narrow(row.lo) + common, int.narrow(row.hi)))
+    }
+    radix(
+        data,
+        mut rows,
+        o,
+        if lexical && shortest >= common + 8 {
+            Some(common + 8)
+        } else if exact {
+            Some(0u64)
+        } else {
+            None
+        },
+        shortest,
+    )
+    if lexical && (start != 0 || end != list.len(data) || o.unique) {
+        for i in 0u64 .. list.len(rows) {
+            let r = rows[i]
+            rows[i].prefix = prefix(list.slice(data, int.narrow(r.lo), int.narrow(r.hi)))
+        }
+    }
+    if exact && (start != 0 || end != list.len(data)) {
+        for i in 0u64 .. list.len(rows) {
+            let r = rows[i]
+            let line = list.slice(data, int.narrow(r.lo), int.narrow(r.hi))
+            let (number, _) = number_prefix(key_part(line, o), places)
+            rows[i].prefix = number
+        }
+    }
+    take rows
+}
+
+fn emit[T: integer + cross](
+    data: Bytes,
+    rows: List[Row[T]],
+    o: Options,
+    mut out: Bytes,
+    start: u64,
+    limit: u64,
+) -> u64 {
+    for i in start .. list.len(rows) {
+        if list.len(out) >= limit {
+            return i
+        }
+        let row = rows[i]
+        if i + 16 < list.len(rows) {
+            let next = rows[i + 16]
+            list.prefetch(data, int.narrow(next.lo))
+            list.prefetch(data, int.narrow(next.lo) + 64)
+        }
+        if o.unique && i > 0 && primary(data, rows[i - 1], row, o) == Equal {
+            continue
+        }
+        if int.narrow(row.hi) < list.len(data) {
+            let line = list.slice(data, int.narrow(row.lo), int.narrow(row.hi) + 1)
+            if !list.append_within(mut out, line) {
+                list.append(mut out, line)
+            }
+        } else {
+            list.append(mut out, list.slice(data, int.narrow(row.lo), int.narrow(row.hi)))
+            list.push(mut out, 10)
+        }
+    }
+    list.len(rows)
+}
+
+fn render[T: integer + cross](data: Bytes, rows: List[Row[T]], o: Options) -> Bytes {
+    let mut out: Bytes = list.with_capacity(list.len(data) + 1)
+    let _ = emit(data, rows, o, mut out, 0, int.U64_MAX)
+    take out
+}
+
+type Index {
+    data: Bytes,
+    rows: List[Row[u32]],
+    options: Options,
+    next: u64,
+}
+
+pub opaque type Batches = Indexed(Index) | Ready(Bytes)
+
+pub fn batches(take data: Bytes, o: Options) -> Batches {
+    let n = list.len(data)
+    if n > 4294967295 {
+        return Ready(sorted(data, o))
+    }
+    let count = list.count_byte(data, 0, n, 10) + 1
+    if let Some(take out) = short_lines(data, count, o) {
+        return Ready(take out)
+    }
+    let rows = run::[u32](data, 0, n, count, o)
+    Indexed(Index(data: take data, rows: take rows, options: o, next: 0))
+}
+
+pub fn read_batch(mut batches: Batches, mut out: Bytes) -> bool {
+    list.clear(mut out)
+    match batches {
+        Ready(mut data) => {
+            out = replace(mut data, [])
+        },
+        Indexed(mut b) => {
+            if list.capacity(out) < 524288 {
+                list.reserve(mut out, 524288)
+            }
+            b.next = emit(b.data, b.rows, b.options, mut out, b.next, 262144)
+        }
+    }
+    !list.is_empty(out)
+}
+
+fn sort_words(mut keys: List[u64]) {
+    let n = list.len(keys)
+    let mut tmp: List[u64] = list.with_capacity(n)
+    list.fill(mut tmp, n, 0)
+    let first = keys[0]
+    let mut variation = 0u64
+    for key in keys {
+        variation |= key ^ first
+    }
+    for i in 0u64 .. 8 {
+        let shift = i * 8
+        if (variation >> shift) & 255 == 0 {
+            continue
+        }
+        let mut offsets: Inline[u64, 256] = [0; 256]
+        for key in keys {
+            offsets[(key >> shift) & 255] += 1
+        }
+        let mut at = 0u64
+        for k in 0u64 .. 256 {
+            let count = offsets[k]
+            offsets[k] = at
+            at += count
+        }
+        for key in keys {
+            let k = (key >> shift) & 255
+            tmp[offsets[k]] = key
+            offsets[k] += 1
+        }
+        tmp = replace(mut keys, take tmp)
+    }
+}
+
+fn short_lines(data: Bytes, count: u64, o: Options) -> Option[Bytes] {
+    let n = list.len(data)
+    if count < 128 || n > count * 8 || o.first != 1 || o.last != 0 {
+        return None
+    }
+    let mut keys: List[u64] = list.with_capacity(count)
+    let mut lo = 0u64
+    while lo < n {
+        let hi = match list.find_byte(data, lo, order.min(n, lo + 8), 10) {
+            Some(pos) => pos,
+            None => n
+        }
+        let len = hi - lo
+        if len > 7 {
+            return None
+        }
+        let word = if n - lo >= 8 {
+            let raw: u64 = list.word_be(data, lo)
+            raw & ~(int.U64_MAX >> (8 * len))
+        } else {
+            prefix(list.slice(data, lo, hi))
+        }
+        let mut key = word | len
+        if o.numeric {
+            let negative = len > 0 && data[lo] == 45
+            let start = if negative {
+                lo + 1
+            } else {
+                lo
+            }
+            if start == hi || (data[start] == 48 && len > 1) {
+                return None
+            }
+            for i in start .. hi {
+                if !digit(data[i]) {
+                    return None
+                }
+            }
+            key = ((128 + len) << 56) | (word >> 8)
+            if negative {
+                key = ~key
+            }
+        }
+        list.push(mut keys, key)
+        lo = hi + 1
+    }
+    sort_words(mut keys)
+    let mut out: Bytes = list.with_capacity(n + 8)
+    list.fill(mut out, n + 8, 0)
+    let mut at = 0u64
+    let size = list.len(keys)
+    for i in 0u64 .. size {
+        let k = if o.reverse {
+            size - 1 - i
+        } else {
+            i
+        }
+        let key = keys[k]
+        if o.unique && k > 0 && keys[k - 1] == key {
+            continue
+        }
+        let mut len = key & 255
+        let mut word = key & ~255u64
+        if o.numeric {
+            let raw = if key < BIAS {
+                ~key
+            } else {
+                key
+            }
+            len = (raw >> 56) & 127
+            word = raw << 8
+        }
+        list.set_word_be(mut out, at, word | (10u64 << (56 - 8 * len)))
+        at += len + 1
+    }
+    list.truncate(mut out, at)
+    Some(take out)
+}
+
+pub fn sorted(data: Bytes, o: Options) -> Bytes {
+    let n = list.len(data)
+    let count = list.count_byte(data, 0, n, 10) + 1
+    if let Some(take out) = short_lines(data, count, o) {
+        return take out
+    }
+    if n <= 4294967295 {
+        let compact = run::[u32](data, 0, n, count, o)
+        return render(data, compact, o)
+    }
+    let rows = run::[u64](data, 0, n, count, o)
+    render(data, rows, o)
+}
+
+type Job: cross {
+    data: Shared[Bytes],
+    lo: u64,
+    hi: u64,
+    count: u64,
+    options: Options,
+}
+
+fn worker(take job: Job) -> List[Row[u64]] {
+    run(job.data, job.lo, job.hi, job.count, job.options)
+}
+
+fn merge(data: Bytes, a: List[Row[u64]], b: List[Row[u64]], o: Options) -> List[Row[u64]] {
+    let mut result: List[Row[u64]] = list.with_capacity(list.len(a) + list.len(b))
+    let mut i = 0u64
+    let mut j = 0u64
+    while i < list.len(a) && j < list.len(b) {
+        if compare(data, a[i], b[j], o) == Greater {
+            list.push(mut result, b[j])
+            j += 1
+        } else {
+            list.push(mut result, a[i])
+            i += 1
+        }
+    }
+    list.append(mut result, list.slice(a, i, list.len(a)))
+    list.append(mut result, list.slice(b, j, list.len(b)))
+    take result
+}
+
+pub fn parallel(
+    tasks: Tasks,
+    pool: Cores,
+    take input: Bytes,
+    o: Options,
+    requested: u64,
+) -> Result[Bytes, ()] waits {
+    let n = list.len(input)
+    let parts = order.min(requested, int.widen(cores.available(pool)) + 1u64)
+    if parts < 2 || n == 0 {
+        return Ok(sorted(input, o))
+    }
+    let data = shared.new(take input)
+    let mut jobs: List[Task[List[Row[u64]]]] = []
+    let mut lo = 0u64
+    for i in 1u64 .. parts {
+        let target = n / parts * i
+        if target < lo {
+            continue
+        }
+        let Some(pos) = list.find_byte(data, target, n, 10) else {
+            break
+        }
+        let hi = pos + 1
+        if hi >= n {
+            break
+        }
+        let count = list.count_byte(data, lo, hi, 10)
+        let job = Job(data: shared.share(data), lo, hi, count, options: o)
+        let handle = task.spawn_unit_on(tasks, pool, bytes 1048576 + count * 64, take job, worker)
+        list.push(mut jobs, take handle)
+        lo = hi
+    }
+    let mut runs: List[List[Row[u64]]] = []
+    list.push(mut runs, run(data, lo, n, list.count_byte(data, lo, n, 10) + 1, o))
+    while let Some(take handle) = list.pop(mut jobs) {
+        let rows = task.join(take handle) ?=> |_| ()
+        list.push(mut runs, take rows)
+    }
+    while list.len(runs) > 1 {
+        let mut next: List[List[Row[u64]]] = []
+        while let Some(take a) = list.pop(mut runs) {
+            if let Some(take b) = list.pop(mut runs) {
+                list.push(mut next, merge(data, a, b, o))
+            } else {
+                list.push(mut next, take a)
+            }
+        }
+        runs = take next
+    }
+    Ok(render(data, runs[0], o))
+}
