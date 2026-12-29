@@ -272,20 +272,20 @@ const INLINE_VERSION_SHIFT: u64 = 12u64
 
 const INLINE_VERSION_LIMIT: u64 = 4503599627370496u64
 
-fn legacy_floor[S](tx: store.Tx, tables: Tables[S]) -> Result[u64, Error] {
-    match store.fetch(tx, tables.next, 0u64) ?=> Store {
-        Some(n) => Ok(n),
-        None => Ok(0u64),
-    }
+fn legacy_floor[S](tx: store.Tx, tables: Tables[S]) -> Result[u64, store.Error] {
+    Ok(option.unwrap_or(store.fetch(tx, tables.next, 0u64)?, 0u64))
 }
 
-fn odd_base(legacy: u64, version: u64) -> Result[u64, Error] {
-    let offset = if legacy == 0 {
+fn odd_offset(legacy: u64) -> u64 {
+    if legacy == 0 {
         0u64
     } else {
         (legacy >> INLINE_VERSION_SHIFT) + 1
     }
-    let Some(base) = int.checked_add(offset, version) else {
+}
+
+fn odd_base(legacy: u64, version: u64) -> Result[u64, Error] {
+    let Some(base) = int.checked_add(odd_offset(legacy), version) else {
         return Error(IdLimit)
     }
     if base >= INLINE_VERSION_LIMIT - 1 {
@@ -296,13 +296,22 @@ fn odd_base(legacy: u64, version: u64) -> Result[u64, Error] {
 
 fn allocate[S](mut tx: store.Tx, tables: Tables[S]) -> Result[ParkId, Error] {
     let version = store.info(mut tx).id.version
-    let base = odd_base(legacy_floor(tx, tables)?, version)?
+    let base = odd_base(legacy_floor(tx, tables) ?=> Store, version)?
     let (_, collection) = store.table_identity(tables.states)
-    let slot = triggers.retired_next(tx, tables.triggers, collection, version) ?=> Store
+    let mut slot = triggers.retired_next(tx, tables.triggers, collection, version) ?=> Store
+    // Every live odd ID has a signal. Only a same-transaction deletion needs a floor.
+    let low = ParkId(number: base | 1)
+    let high = ParkId(number: base | (INLINE_INDEX_MASK << 1) | 1)
+    let mut rows = store.range_reverse(tx, tables.signals, Included(low), Included(high)) ?=> Store
+    while let Some((id, _)) = store.next_in(tx, mut rows) ?=> Store {
+        if (id.number & 1) == 1 {
+            slot = order.max(slot, ((id.number - base) >> 1) + 1)
+            break
+        }
+    }
     if slot >= INLINE_INDEX_LIMIT {
         return Error(IdLimit)
     }
-    triggers.retire_index(mut tx, tables.triggers, collection, version, slot) ?=> Store
     Ok(ParkId(number: base | (slot << 1) | 1))
 }
 
@@ -397,7 +406,7 @@ fn defer[S](
 ) -> Result[ParkId, Error] {
     if let TimerRequest(at) = requested {
         let info = store.info(mut tx)
-        let legacy = legacy_floor(tx, tables)?
+        let legacy = legacy_floor(tx, tables) ?=> Store
         let next_idx = triggers.next_tx_index(mut tx, tables.triggers) ?=> Trigger
         if info.id.branch == 0u32
             && info.id.version > 0u64
@@ -453,6 +462,15 @@ pub fn until[S](
 }
 
 fn drop_signal[S](mut tx: store.Tx, tables: Tables[S], id: ParkId) -> Result[(), store.Error] {
+    let version = store.info(mut tx).id.version
+    let base = id.number >> INLINE_VERSION_SHIFT
+    if (id.number & 1) == 1
+        && base >= version
+        && base - version == odd_offset(legacy_floor(tx, tables)?) {
+        let (_, collection) = store.table_identity(tables.states)
+        let slot = (id.number >> 1) & INLINE_INDEX_MASK
+        triggers.retire_index(mut tx, tables.triggers, collection, version, slot)?
+    }
     let _ = store.delete(mut tx, tables.states, id)?
     let _ = store.delete(mut tx, tables.signals, id)?
     Ok(())
