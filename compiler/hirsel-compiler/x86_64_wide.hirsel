@@ -64,6 +64,8 @@ type WideOp =
     | WidePack(machine.PackOp, Option[u64])
     // Swap the low and high 128-bit halves of `left`.
     | WideSwap
+    // Order four dwords in each half and exchange the halves.
+    | WidePermute(u64)
     // Lanes of `left` where `mask` is set, else of `right`.
     | WidePick
     // Lanes of `left` that are less than `right`'s, or greater, else of `right`: whether the lanes
@@ -147,8 +149,9 @@ type WideLoop {
     joined: u64,
     // Every pair is one half beside itself, so the loop runs in XMM registers.
     single: bool,
-    // Byte shuffles held in registers, by the constant each stands for.
+    // Shuffle tables held in registers, by the constant each stands for.
     tables: List[(u64, u8)],
+    save_rax: bool,
     pinned: u64,
     // Registers that hold the canonical NaN of f32 and of f64, and the byte lookup's bias.
     fixed: Inline[u8, 3],
@@ -653,6 +656,7 @@ fn wide_trace(p: machine.Plan, lo: u64, hi: u64) -> Option[WideLoop] {
         joined: 0,
         single: false,
         tables: [],
+        save_rax: true,
         pinned: 0,
         fixed: [machine.NO_REG; 3],
         quiet: [],
@@ -2476,7 +2480,12 @@ fn wide_push(mut w: WideLoop, op: WideOp, reads: Inline[u64, 3], lo: u64, hi: u6
 }
 
 // The step that makes a pair `wide_match` accepted, and the pairs it reads.
-fn wide_step(w: WideLoop, lo: u64, hi: u64) -> Option[(WideOp, Inline[(u64, u64), 3])] {
+fn wide_step(
+    w: WideLoop,
+    lo: u64,
+    hi: u64,
+    root: (u64, u64),
+) -> Option[(WideOp, Inline[(u64, u64), 3])] {
     let none = (NO_YMM, NO_YMM)
     if lo != hi && (map.contains(w.pairs, (hi, lo)) || wide_direction(w, lo, hi) < 0) {
         return Some((WideSwap, [(hi, lo), none, none]))
@@ -2508,7 +2517,24 @@ fn wide_step(w: WideLoop, lo: u64, hi: u64) -> Option[(WideOp, Inline[(u64, u64)
         }
         return Some((WideSpread(op), [(from, from), none, none]))
     }
-    wide_parts(w, lo, hi)
+    let (op, parts) = wide_parts(w, lo, hi)?
+    // Keep a loop-carried pair in the order its producer writes. A word shuffle
+    // can exchange the halves as it reads them, leaving no swap on the backedge.
+    if let WidePack(
+        machine.PackPickI8,
+        Some(n),
+    ) = op && n >= direct.PICK_WORDS && n < direct.PICK_WORDS + 256 {
+        let (l, h) = parts[0]
+        if l != h
+            && wide_head(w.halves[l])
+            && wide_head(w.halves[h])
+            && (wide_out(w, h), wide_out(w, l)) == root
+            && root.0 != root.1
+            && !map.contains(w.pairs, (l, h)) {
+            return Some((WidePermute(n), [(h, l), none, none]))
+        }
+    }
+    Some((op, parts))
 }
 
 // The step that holds halves `lo` and `hi`, which `wide_match` accepted. Loops can chain thousands
@@ -2519,7 +2545,7 @@ fn wide_pair(mut w: WideLoop, lo: u64, hi: u64) -> Option[u64] {
         if map.contains(w.pairs, (l, h)) {
             continue
         }
-        let (op, parts) = wide_step(w, l, h)?
+        let (op, parts) = wide_step(w, l, h, (lo, hi))?
         let mut reads: Inline[u64, 3] = [NO_YMM; 3]
         let mut ready = true
         for k in 0u64 .. 3 {
@@ -2799,6 +2825,7 @@ fn wide_items(w: WideLoop) -> (List[WideItem], List[u64]) {
                     | WideSpread(..)
                     | WidePack(..)
                     | WideSwap
+                    | WidePermute(..)
                     | WidePick
                     | WideBest(..) => 2 * step.at + 1,
             },
@@ -2855,6 +2882,9 @@ fn wide_size(w: WideLoop) -> u8 {
 // The constant of a shuffle that takes two instructions without a table of bytes: it orders the
 // words of both the low and the high eight bytes.
 fn wide_table(op: WideOp) -> Option[u64] {
+    if let WidePermute(n) = op {
+        return Some(n)
+    }
     let WidePack(machine.PackPickI8, Some(n)) = op else {
         return None
     }
@@ -3609,7 +3639,9 @@ fn wide_tables(mut a: Asm, w: WideLoop) -> Result[(), EncodeFault] {
             continue
         }
         if from == 0 {
-            insn(mut a, b"\x50")?
+            if w.save_rax {
+                insn(mut a, b"\x50")?
+            }
             ymm_table(mut a)?
         }
         start(mut a)
@@ -3618,14 +3650,21 @@ fn wide_tables(mut a: Asm, w: WideLoop) -> Result[(), EncodeFault] {
         byte(mut a, 0x6F)?
         byte(mut a, modrm(2, r, 0))?
         le32(mut a, ir.narrow(from))?
-        for _ in 0u64 .. 2 {
-            for b in wide_bytes(n) {
-                ir.push(mut a.data, b)
+        if n < direct.PICK_HALVES {
+            for lane in 0u64 .. 8 {
+                let pick = (n >> (2 * (lane & 3))) & 3
+                ir.put_word_le(mut a.data, ir.narrow::[u64, u32](pick | ((lane ^ 4) & 4)))
+            }
+        } else {
+            for _ in 0u64 .. 2 {
+                for b in wide_bytes(n) {
+                    ir.push(mut a.data, b)
+                }
             }
         }
         from += 32
     }
-    if from != 0 {
+    if from != 0 && w.save_rax {
         insn(mut a, b"\x58")?
     }
     Ok(())
@@ -3851,6 +3890,15 @@ fn wide_make(
             }
             ymm_memory(mut a, mm, opcode, d, 1 | size | ((~l & 15) << 3), x)
         }
+        WidePermute(n) => {
+            for (one, t) in view w.tables {
+                if one == n && t != machine.NO_REG {
+                    return vex_rr(mut a, 5, 2, false, 0x36, d, t, l, None)
+                }
+            }
+            pick_lanes_v3(mut a, 4, d, l, n)?
+            vex_rr(mut a, 5, 3, false, 0x46, d, d, d, Some(1))
+        }
         WideSwap => vex_rr(mut a, 5, 3, false, 0x46, d, l, l, Some(1)),
         WidePick => wide_blend(mut a, size, d, w.steps[step.mask].reg, l, r),
         WideBest(wide, greater) => {
@@ -3997,18 +4045,43 @@ fn wide_leave(
     w: WideLoop,
     exit: u64,
     heads: u64,
-) -> Result[bool, EncodeFault] {
+) -> Result[Option[u64], EncodeFault] {
     let (at, WideLeave(_, to, tail)) = view w.events[w.exits[exit].at] else {
-        return Ok(false)
+        return Ok(None)
     }
+    let before = list.len(a.insns)
     if let Some((take y, start)) = wide_results(p, w, exit, to) && list.is_empty(tail) {
         let _ = ymm_body(mut a, at, y, false)?
+        // The scalar return sequence runs on the original path too.
+        let cost = list.len(a.insns) - before
         for k in start .. list.len(p.blocks[to].ops) {
             if !silent(p.blocks[to].ops[k]) {
                 op(mut a, p, At(block: to, op: k), p.blocks[to].ops[k])?
             }
         }
-        return Ok(true)
+        return Ok(Some(cost))
+    }
+    if !wide_leave_halves(mut a, p, w, exit, heads)? {
+        return Ok(None)
+    }
+    Ok(Some(
+        if wide_is_refill(w, exit) {
+            0
+        } else {
+            list.len(a.insns) - before
+        },
+    ))
+}
+
+fn wide_leave_halves(
+    mut a: Asm,
+    p: machine.Plan,
+    w: WideLoop,
+    exit: u64,
+    heads: u64,
+) -> Result[bool, EncodeFault] {
+    let (at, WideLeave(_, to, tail)) = view w.events[w.exits[exit].at] else {
+        return Ok(false)
     }
     if !wide_restore(mut a, at, w, exit)? {
         return Ok(false)
@@ -4572,24 +4645,20 @@ fn wide_body(
         jump_back(mut a, top)?
     }
     let closed = list.len(a.insns)
+    let mut most = 0u64
     if let Some(exit) = end {
-        if !wide_leave(mut a, p, w, exit, heads)? {
+        let Some(cost) = wide_leave(mut a, p, w, exit, heads)? else {
             return Ok(None)
         }
-    }
-    let mut most = if let Some(exit) = end && wide_is_refill(w, exit) {
-        0u64
-    } else {
-        list.len(a.insns) - closed
+        most = cost
     }
     for (field, exit) in after {
         patch_stub(mut a, home, field, row)?
-        let from = list.len(a.insns)
-        if !wide_leave(mut a, p, w, exit, heads)? {
+        let Some(cost) = wide_leave(mut a, p, w, exit, heads)? else {
             return Ok(None)
         }
-        if !wide_is_refill(w, exit) && list.len(a.insns) - from > most {
-            most = list.len(a.insns) - from
+        if cost > most {
+            most = cost
         }
     }
     if let Some((field, exit)) = spent {
@@ -4976,6 +5045,7 @@ fn wide_dead_addrs(p: machine.Plan, mut w: WideLoop, ins: List[u64]) {
                     | WideSlots(..)
                     | WideSpread(..)
                     | WideSwap
+                    | WidePermute(..)
                     | WidePick
                     | WideBest(..) => {}
             }
@@ -5157,6 +5227,7 @@ fn wide_fold_adds(p: machine.Plan, mut w: WideLoop, ins: List[u64]) {
                         | WideSpread(..)
                         | WidePack(..)
                         | WideSwap
+                        | WidePermute(..)
                         | WidePick
                         | WideBest(..) => {}
                 }
@@ -5277,6 +5348,7 @@ fn wide_fold_adds(p: machine.Plan, mut w: WideLoop, ins: List[u64]) {
                     | WideSpread(..)
                     | WidePack(..)
                     | WideSwap
+                    | WidePermute(..)
                     | WidePick
                     | WideBest(..) => {}
             }
@@ -5437,6 +5509,7 @@ fn wide_plan(
         return Ok(None)
     }
     w = take done
+    w.save_rax = ins[w.entry] & reg_bit(machine.RAX) != 0
     wide_shift_ahead(mut w)
     let mut halves = assembler(p.frame, Cached, false)
     for (at, event) in view w.events {
