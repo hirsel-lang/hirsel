@@ -317,19 +317,19 @@ NATIVE_HELPERS = {
 }
 NATIVE_SEEDS = {
     ("linux", "x86_64"): {
-        "url": "https://github.com/hirsel-lang/hirsel/releases/download/bootstrap-06efdfa8/hirsel-seed-x86_64-unknown-linux-gnu.tar.gz",
-        "archive_sha256": "54de663e83a3da9653875764a8c0a6f3f2a17661b27c57430b8de356114b740a",
-        "executable_sha256": "e3f6f6f00e4aebc718a7ec26f4062c0c457f6a8b25d12b0dd193d197345e0151",
+        "url": "https://github.com/hirsel-lang/hirsel/releases/download/bootstrap-2472f731/hirsel-seed-x86_64-unknown-linux-gnu.tar.gz",
+        "archive_sha256": "ea821a12097d46e05ff64e6762716b9f5176e401cc15091ba8f303c0f0b4e108",
+        "executable_sha256": "d0f87afea217805143e08e4433bdb0bd35306cbc8302ae690c1749a897c41c16",
     },
     ("linux", "aarch64"): {
-        "url": "https://github.com/hirsel-lang/hirsel/releases/download/bootstrap-06efdfa8/hirsel-seed-aarch64-unknown-linux-gnu.tar.gz",
-        "archive_sha256": "810acc4b69ebe78fe68e4612f70866aad28412049ffb797908807010da3ae101",
-        "executable_sha256": "dfb5496d27ee0ca8e3674dcbac70d47f628aebfe24fccfb42bcb2fa542df66f0",
+        "url": "https://github.com/hirsel-lang/hirsel/releases/download/bootstrap-2472f731/hirsel-seed-aarch64-unknown-linux-gnu.tar.gz",
+        "archive_sha256": "3cc85d0cf71b164047016079d6f76b6c0a230ccad0aa533322b17410eacef2f4",
+        "executable_sha256": "30382a1851e4f94302c598bba3fec43bfc43cfffd6c8c42ba9bce1c0de95555a",
     },
     ("darwin", "arm64"): {
-        "url": "https://github.com/hirsel-lang/hirsel/releases/download/bootstrap-06efdfa8/hirsel-seed-aarch64-apple-darwin.tar.gz",
-        "archive_sha256": "f476a91946ebfa7cbb62e970878aea2efb51af337b8976f05b7f37311f8e3063",
-        "executable_sha256": "2a6240fda4f20092820adbfd7d99ce0aed1742ca7d701ee5ae82ca4c13457133",
+        "url": "https://github.com/hirsel-lang/hirsel/releases/download/bootstrap-2472f731/hirsel-seed-aarch64-apple-darwin.tar.gz",
+        "archive_sha256": "4e9c378ee11a14736c7dfc7f153fc0553530fa67792362aacd3c4d1df3e1f208",
+        "executable_sha256": "9c4de4e3fd147b2448bce1a11fa373fae76ad5281625c5b0eac38a8992e8bed7",
     },
 }
 
