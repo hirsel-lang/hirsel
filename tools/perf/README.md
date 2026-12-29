@@ -19,7 +19,10 @@ $HIRSEL build tools/perf/cli --frozen --package-store core/vendor --release \
   -o "$STAGE/bin/hirsel-perf"
 ```
 
-Merge the six tool profiles from `cli/mca.policy` into the installed policy for recurring MCA sweeps.
+`cli/exec.policy` holds the profiles of the MCA stage and the `git` commands of the
+miner, including those of `mine yield`. Merge them into the installed policy. The
+`data` directory of the MCA profiles is `$WORKSPACE`, the first `--dir` of the
+build, because the program names each tool's working directory below it.
 The build pins the digest of `exec.policy`, and the binary refuses any other
 policy, even one edited while a sweep runs. Install the two together. `$STAGE`
 is a copy of the installation directory with the new policy in it. Run one
