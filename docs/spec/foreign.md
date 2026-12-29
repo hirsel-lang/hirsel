@@ -1825,6 +1825,31 @@ Refuse missing, extra, reordered or stale objects before loading. The launch
 grant stays bound to the original module object. Host assembly compiles the
 pinned module for its target (FFI-15).
 
+**Contained release-call subset.** Contained release admission (`release_calls`)
+admits only a `Wasm` foreign leaf with zero guest imports whose reached foreign
+functions are all stateless, non-instance invocations (`WasmCall` with
+`WasmInvoke(instance: false, state: None, ..)`) taking scalar, loan or handle
+parameters and returning `()`, a scalar, a new handle, or `Bytes` with a
+matching `byte_results` declaration in the module binding. Every other shape is
+refused as `Unsupported` until the runtime implements the missing callback,
+lifetime, host-state and metering contracts, naming the foreign function `F`
+(or `SUBJECT`, the first reached foreign function or module path `P` if none is
+listed; or the first import `(MOD, NAME)` of `P` with JSON-quoted strings as in
+FFI-11) and the missing contract:
+
+| unsupported shape | refused with (`Unsupported`) |
+|---|---|
+| `Native` foreign leaf | `contained release refuses SUBJECT: native archive provider lacks the contained WebAssembly module contract` |
+| `System` foreign leaf | `contained release refuses SUBJECT: system provider lacks the contained WebAssembly module contract` |
+| non-empty guest import table (first row `(MOD, NAME)` of module `P`) | `contained release refuses P import (MOD, NAME): host callback binding and metering contract is not implemented` |
+| owned-instance factory (`WasmFactory`, `instantiate`) | `contained release refuses F: owned-instance factory lacks the owned-instance lifetime contract` |
+| owned-instance call without host state (`WasmInvoke(instance: true, state: None)`) | `contained release refuses F: owned-instance call lacks the owned-instance lifetime contract` |
+| non-instance call with borrowed host state `S` (`WasmInvoke(instance: false, state: Some(S))`) | `contained release refuses F: stateful call with host state S lacks the borrowed host-state contract` |
+| owned-instance call with borrowed host state `S` (`WasmInvoke(instance: true, state: Some(S))`) | `contained release refuses F: owned-instance call with host state S lacks the owned-instance lifetime and borrowed host-state contracts` |
+| non-contained native call header (`NativeCall`) | `contained release refuses F: native call header lacks the contained WebAssembly call contract` |
+| non-contained system call header (`SystemCall`) | `contained release refuses F: system call header lacks the contained WebAssembly call contract` |
+| `Bytes` result without a `byte_results` entry | `contained release refuses F: byte result lacks a byte_results layout and size-cap contract` |
+
 ### Contained laws
 
 [Contained verification](../../core/programs/wasm_laws/VERIFICATION.md) lists these cases, their expected values
