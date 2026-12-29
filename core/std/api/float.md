@@ -276,6 +276,54 @@ larger inputs it halves the operands before adding, except that a tiny
 operand stays unscaled to avoid intermediate underflow. It is too small
 to move the correctly rounded result in that branch.
 
+## Vector reductions
+
+`sum(xs: List[f64]) -> f64`, `sum_f32(xs: List[f32]) -> f32`,
+`dot(a: List[f64], b: List[f64]) -> f64` and `dot_f32(a: List[f32], b: List[f32]) -> f32`
+accumulate contiguous float slices with a fixed, architecture-independent
+multi-accumulator reduction order so they run at vector speed while returning
+identical IEEE-754 bits on x86-64 (with or without AVX2), ARM64 and Wasm32.
+All four declare `noalloc`. The implementation deliberately uses separate
+`simd.mul` then `simd.add` operations. Hirsel's lowering keeps those as separate
+rounded instructions on every target. Only an explicit `simd.mul_add` is fused,
+so FMA availability cannot change these results.
+
+- **Running totals.** `sum` and `dot` use `K = 16` independent binary64 totals
+  `acc[0 .. 16]` (four groups of `L = 4` lanes). `sum_f32` and `dot_f32` use
+  `K = 32` independent binary32 totals `acc[0 .. 32]` (four groups of `L = 8`
+  lanes). Every running total starts at `+0.0`. The count `K` is fixed and never
+  depends on the host CPU's vector width.
+- **Full blocks.** Let `end = n - (n % K)`. For each block starting at
+  `b = 0, K, 2*K, ...` while `b < end`, each total `k` in `0 .. K` updates in
+  index order:
+  - `sum` / `sum_f32`: `acc[k] = acc[k] + xs[b + k]`.
+  - `dot` / `dot_f32`: `acc[k] = acc[k] + (a[b + k] * b[b + k])`. Each product
+    rounds once to the element width before adding to `acc[k]` (separate
+    IEEE-754 multiply then add, matching [SEM-11](../../../docs/spec/semantics.md#sem-11-vectors)
+    `simd.dot`, rather than fused multiply-add, so non-FMA targets stay at full
+    vector speed with identical bits).
+- **Combining the running totals.** The four groups of `L` totals combine
+  lane-wise as `g[j] = (acc[j] + acc[j + L]) + (acc[j + 2*L] + acc[j + 3*L])`
+  for `j` in `0 .. L`. The `L` lanes of `g` then reduce by the SEM-11
+  adjacent-pair tree:
+  - `f64` (`L = 4`): `(g[0] + g[1]) + (g[2] + g[3])`.
+  - `f32` (`L = 8`): `((g[0] + g[1]) + (g[2] + g[3])) + ((g[4] + g[5]) + (g[6] + g[7]))`.
+- **Tail.** Any remaining elements `i` in `end .. n` fold into that scalar
+  `total` in rising index order: `total = total + xs[i]` for `sum`/`sum_f32`, or
+  `total = total + (a[i] * b[i])` for `dot`/`dot_f32`.
+- **Edge cases and rounding.**
+  - Empty lists return `+0.0`. Because every total starts at `+0.0`, summing or
+    dotting zeros (including all `-0.0`) yields `+0.0` under IEEE-754
+    round-to-nearest-even.
+  - NaN inputs and invalid operations (`+∞ + -∞`, `0.0 * ∞`) yield canonical NaN
+    per [SEM-2](../../../docs/spec/semantics.md#sem-2-floats).
+  - `dot` and `dot_f32` check `list.len(a) == list.len(b)` before reading any
+    elements and fail with `Fail` on unequal lengths rather than silently
+    truncating.
+  - Because elements accumulate across `K` totals before tree combination,
+    results can differ slightly from a plain left-to-right scalar loop. Scalar
+    SEM-2 evaluation order is unchanged.
+
 ## Constants
 
 The f64 names are `PI`, `TAU`, `E`, `FRAC_PI_2`, `FRAC_PI_4`, `SQRT_2`,
