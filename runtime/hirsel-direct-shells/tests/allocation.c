@@ -2198,10 +2198,40 @@ static uint8_t blocks_in_a_run(Context *ctx, const HirselCoreProcessConfig *conf
     return 0;
 }
 
+static void verify_retained_rows(Context *ctx, size_t count) {
+    uint64_t value[160][3] = {0}, rows[160][4] = {0};
+    uint64_t room = hirsel_core_frame_admit(ctx, UINT64_MAX, false).capacity.available;
+    for (size_t i = 0; i < count; ++i) {
+        rows[i][0] = i * sizeof *value;
+        rows[i][2] = rows[i][3] = 1;
+    }
+    value[count - 1][0] = (uintptr_t)allocate(ctx);
+    value[count - 1][1] = value[count - 1][2] = SIZE;
+    const uint64_t cross[5] = {count * sizeof *value, (uintptr_t)rows, count};
+    size_t size = 16 + count * sizeof *rows;
+    void *stale = hirsel_core_alloc_dirty(ctx, NULL, size, 8, 1, false, 0).pointer;
+    assert(stale);
+    memset(stale, 0xa6, size);
+    hirsel_core_free(stale, 1);
+    uint64_t *node = hirsel_core_shared_new(ctx, value, cross, cross[0]).node;
+    assert(node);
+    uint64_t *retained = (uint64_t *)node[-1];
+    assert(retained[0] == (uintptr_t)(retained + 2) && retained[1] == count);
+    assert(!memcmp(retained + 2, rows, count * sizeof *rows));
+    memset(rows, 0, sizeof rows);
+    memset(value, 0, sizeof value);
+    hirsel_core_shared_release(ctx, node);
+    hirsel_core_refunds_drain(ctx);
+    assert_room(ctx, room);
+}
+
 // Readers load a Shared node's payload while other cores count its shares, so no line that a
 // count is on may hold payload, of its own node or of a neighbour.
 static uint8_t counts_leave_payload_lines(Context *ctx, const HirselCoreProcessConfig *config, HirselCoreMainResult *out) {
     (void)config, (void)out;
+    verify_retained_rows(ctx, 1);
+    verify_retained_rows(ctx, 64);
+    verify_retained_rows(ctx, 160);
     enum { LINE = 64, EACH = 9 };
     static const uint64_t sizes[] = {8, 16, 24, 64, 72, 80, 88, 192, 200, 480, 488, 3000, 4096, 5000};
     enum { KINDS = sizeof sizes / sizeof *sizes };
