@@ -1,0 +1,337 @@
+const HEADER: u64 = 12
+
+const SYN: u16 = 1
+
+const FIN: u16 = 4
+
+fn word(argv: Args, at: u64) -> String {
+    match args.get(argv, at) {
+        Some(value) => clone(value),
+        None => "",
+    }
+}
+
+fn number(argv: Args, at: u64) -> Result[u64, String] {
+    let n: u64 = int.parse(word(argv, at)) ?=> |_| "bad number"
+    Ok(n)
+}
+
+fn load(d: Dir, path: String, limit: u64) -> Result[Bytes, String] waits {
+    let mut raw: Bytes = list.new()
+    std.file.read_bounded(d, mut raw, path, limit) ?=> |_| "cannot read (path)"
+    Ok(take raw)
+}
+
+fn mix(mut acc: u64, data: Bytes) -> u64 noalloc {
+    for b in data {
+        acc = int.wrapping_add(int.wrapping_mul(acc, 31), int.widen(b))
+    }
+    acc
+}
+
+fn perf(d: Dir, argv: Args, on: bool) -> Result[(), String] waits {
+    if word(argv, 2) != "--perf-fifo" {
+        return Ok(())
+    }
+    let path = word(argv, 3)
+    let mut ctl = std.file.open(d, "(path)/perf.ctl", Write) ?=> |_| "cannot open perf.ctl"
+    std.file.write_all(
+        mut ctl,
+        if on {
+            b"enable\n"
+        } else {
+            b"disable\n"
+        },
+    )
+        ?=> |_| "cannot write perf.ctl"
+    std.file.close(take ctl) ?=> |_| "cannot close perf.ctl"
+    let mut ack = std.file.open(d, "(path)/perf.ack", Read) ?=> |_| "cannot open perf.ack"
+    let mut got: Bytes = list.with_capacity(4)
+    while list.len(got) < 4 limit 4 {
+        let n = std.file.read_into(mut ack, mut got) ?=> |_| "cannot read perf.ack"
+        if n == 0 {
+            return Error("perf.ack closed")
+        }
+    }
+    std.file.close(take ack) ?=> |_| "cannot close perf.ack"
+    if got != b"ack\n" {
+        return Error("bad perf acknowledgement")
+    }
+    Ok(())
+}
+
+fn header_run(raw: Bytes, passes: u64) -> Result[(u64, u64), String] {
+    if list.len(raw) % HEADER != 0 {
+        return Error("header corpus is truncated")
+    }
+    let count = list.len(raw) / HEADER
+    let mut digest = 0u64
+    for _ in 0u64 .. passes {
+        for i in 0u64 .. count {
+            let input = list.slice(raw, i * HEADER, (i + 1) * HEADER)
+            let (kind, flags, id, value) = p2p.yamux.decode_header(input) ?=> |_| "header decode"
+            let output = p2p.yamux.encode_header(kind, flags, id, value)
+            if output != input {
+                return Error("header round trip changed bytes")
+            }
+            digest = mix(mut digest, output)
+        }
+    }
+    Ok((count * passes, digest))
+}
+
+fn frame_header(frame: Bytes) -> Result[(u8, u16, u32, u32), String] {
+    if list.len(frame) < HEADER {
+        return Error("frame header is truncated")
+    }
+    let decoded = p2p.yamux.decode_header(list.slice(frame, 0, HEADER)) ?=> |_| "frame decode"
+    Ok(decoded)
+}
+
+fn source_digest(mut digest: u64, frame: Bytes, id: u32, length: u32) -> u64 {
+    digest = int.rotate_left(int.wrapping_add(digest, int.widen(id)), 5u32) ^ int.widen(length)
+    mix(mut digest, list.slice(frame, HEADER, list.len(frame)))
+}
+
+fn receive_run(raw: Bytes, streams: u64, passes: u64) -> Result[(u64, u64), String] {
+    let budget = p2p.yamux.reservation(streams) ?=> |_| "stream reservation"
+    let pending = std.order.min(streams, 256)
+    let mut digest = 0u64
+    let mut frames = 0u64
+    for _ in 0u64 .. passes {
+        let mut c = p2p.yamux.new(false, budget, pending) ?=> |_| "connection allocation"
+        let mut at = 0u64
+        while at < list.len(raw) {
+            if list.len(raw) - at < 4 {
+                return Error("frame length is truncated")
+            }
+            let n: u64 = int.widen(list.word_le::[u32](raw, at))
+            at += 4
+            if n < HEADER || n > list.len(raw) - at {
+                return Error("frame length is invalid")
+            }
+            let frame = list.slice(raw, at, at + n)
+            at += n
+            let (kind, flags, id, length) = frame_header(frame)?
+            if int.widen(length) + HEADER != n {
+                return Error("frame body length disagrees")
+            }
+            let fed = p2p.yamux.feed(mut c, clone(frame))
+            match fed {
+                Ok(()) => (),
+                Error(
+                    Blocked,
+                ) => return Error(
+                    "feed blocked capacity=\(p2p.yamux.capacity(c)) pending=\(p2p.yamux.pending(c, true))",
+                ),
+                Error(Protocol) => return Error("feed protocol"),
+                Error(Closed) => return Error("feed closed"),
+                Error(Limit) => return Error("feed limit"),
+                Error(Truncated) => return Error("feed truncated"),
+                Error(..) => return Error("feed other"),
+            }
+            let syn = frame[3] == 1u8 || frame[3] == 3u8 || frame[3] == 5u8 || frame[3] == 7u8
+            if kind == 0 && syn && p2p.yamux.pending(c, true) > 0 {
+                let accepted = p2p.yamux.accept_stream(mut c)
+                match accepted {
+                    Ok(got) => {
+                        if got != id {
+                            return Error("accepted stream id changed")
+                        }
+                        let _ = p2p.yamux.poll_output(mut c)
+                    },
+                    Error(Blocked) => (),
+                    Error(..) => return Error("accept other"),
+                }
+            }
+            if kind == 0 && length > 0 {
+                let got = p2p.yamux.recv(mut c, id, int.widen(length) + 1) ?=> |_| "receive body"
+                if got != list.slice(frame, HEADER, n) {
+                    return Error("received body changed")
+                }
+            }
+            digest = source_digest(mut digest, frame, id, length)
+            frames += 1
+        }
+    }
+    Ok((frames, digest))
+}
+
+fn send_run(raw: Bytes, streams: u64, passes: u64) -> Result[(u64, u64), String] {
+    let budget = p2p.yamux.reservation(streams) ?=> |_| "stream reservation"
+    let pending = std.order.min(streams, 256)
+    let mut digest = 0u64
+    let mut frames = 0u64
+    for _ in 0u64 .. passes {
+        let mut a = p2p.yamux.new(true, budget, pending) ?=> |_| "sender allocation"
+        let mut b = p2p.yamux.new(false, budget, pending) ?=> |_| "receiver allocation"
+        let mut at = 0u64
+        while at < list.len(raw) {
+            let n: u64 = int.widen(list.word_le::[u32](raw, at))
+            at += 4
+            let frame = list.slice(raw, at, at + n)
+            at += n
+            let (kind, flags, id, length) = frame_header(frame)?
+            if kind == 0 && frame[3] & 1 != 0 {
+                let opened = p2p.yamux.open_stream(mut a) ?=> |_| "open"
+                if opened != id {
+                    return Error("opened stream id changed")
+                }
+                let syn = p2p.yamux.poll_output(mut a) ?=> |_| "missing SYN"
+                result.unwrap(p2p.yamux.feed(mut b, syn))
+                let accepted = p2p.yamux.accept_stream(mut b)
+                match accepted {
+                    Ok(got) => if got != id {
+                        return Error("accepted stream id changed")
+                    },
+                    Error(Blocked) => return Error("send accept blocked"),
+                    Error(Closed) => return Error("send accept closed"),
+                    Error(Protocol) => return Error("send accept protocol"),
+                    Error(Limit) => return Error("send accept limit"),
+                    Error(..) => return Error("send accept other"),
+                }
+                let ack = p2p.yamux.poll_output(mut b) ?=> |_| "missing ACK"
+                result.unwrap(p2p.yamux.feed(mut a, ack))
+            } else if kind == 0 {
+                let body = list.slice(frame, HEADER, list.len(frame))
+                let sent: u64 = p2p.yamux.send(mut a, id, body) ?=> |_| "send"
+                if sent != int.widen(length) {
+                    return Error("send accepted a different length")
+                }
+                let output = p2p.yamux.poll_output(mut a) ?=> |_| "missing data"
+                result.unwrap(p2p.yamux.feed(mut b, output))
+                let got = p2p.yamux.recv(mut b, id, int.widen(length) + 1)
+                    ?=> |_| "receive sent body"
+                if got != body {
+                    return Error("sent body changed")
+                }
+                if frame[3] & 4 != 0 {
+                    result.unwrap(p2p.yamux.close(mut a, id))
+                    let fin = p2p.yamux.poll_output(mut a) ?=> |_| "missing FIN"
+                    result.unwrap(p2p.yamux.feed(mut b, fin))
+                    let eof = p2p.yamux.recv(mut b, id, 1) ?=> |_| "receive FIN"
+                    if !list.is_empty(eof) {
+                        return Error("FIN returned data")
+                    }
+                }
+            }
+            digest = source_digest(mut digest, frame, id, length)
+            frames += 1
+        }
+    }
+    Ok((frames, digest))
+}
+
+fn row(raw: Bytes, name: String, passes: u64) -> Result[(u64, u64), String] {
+    if name == "headers" {
+        return header_run(raw, passes)
+    }
+    let streams: u64 = if name == "receive-16" {
+        16u64
+    } else if name == "send-16" {
+        16u64
+    } else if name == "receive-large" {
+        1u64
+    } else if name == "send-large" {
+        1u64
+    } else {
+        1024u64
+    }
+    if name == "send-16" || name == "send-1024" || name == "send-large" || name == "send-short" {
+        send_run(raw, streams, passes)
+    } else {
+        receive_run(raw, streams, passes)
+    }
+}
+
+fn row_file(name: String) -> String {
+    if name == "headers" {
+        "headers.bin"
+    } else if name == "receive-16" || name == "send-16" {
+        "frames-16.bin"
+    } else if name == "receive-1024" || name == "send-1024" {
+        "frames-1024.bin"
+    } else if name == "receive-64k" || name == "send-64k" {
+        "frames-64k.bin"
+    } else if name == "receive-large" || name == "send-large" {
+        "frames-large.bin"
+    } else {
+        "frames-short.bin"
+    }
+}
+
+fn check(d: Dir, out: Stdout) -> Result[(), String] waits {
+    for name in [
+        "headers",
+        "receive-16",
+        "receive-1024",
+        "receive-64k",
+        "receive-large",
+        "receive-short",
+        "send-16",
+        "send-1024",
+        "send-large",
+        "send-short",
+    ] {
+        let raw = load(d, row_file(name), 67108864)?
+        let (units, digest) = row(raw, name, 1)?
+        stdout.write(out, "\(name) \(units) \(hex(digest))\n") ?=> |_| "stdout"
+    }
+    Ok(())
+}
+
+fn hex(v: u64) -> String {
+    let mut out: Bytes = list.with_capacity(16)
+    for shift in [
+        60u64,
+        56u64,
+        52u64,
+        48u64,
+        44u64,
+        40u64,
+        36u64,
+        32u64,
+        28u64,
+        24u64,
+        20u64,
+        16u64,
+        12u64,
+        8u64,
+        4u64,
+        0u64,
+    ] {
+        let nib: u8 = int.truncate((v >> shift) & 15)
+        list.push(
+            mut out,
+            if nib < 10 {
+                b'0' + nib
+            } else {
+                b'a' + nib - 10
+            },
+        )
+    }
+    result.unwrap(string.from_utf8(take out))
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let mode = word(argv, 0)
+    if mode == "check" {
+        return check(d, out)
+    }
+    if mode != "run" {
+        return Error("usage: run ROW PASSES [--perf-fifo DIR]")
+    }
+    let name = word(argv, 1)
+    let passes = number(argv, 2)?
+    let raw = load(d, row_file(name), 67108864)?
+    perf(d, argv, true)?
+    let start = host.mono_ns(clock)
+    let (units, digest) = row(raw, name, passes)?
+    let elapsed = host.mono_ns(clock) - start
+    perf(d, argv, false)?
+    stdout.write(
+        out, "{\"row\":\"\(name)\",\"units\":\(units),\"digest\":\"\(hex(digest))\",\"kernel_ns\":\(elapsed)}\n",
+    )
+        ?=> |_| "stdout"
+    Ok(())
+}
