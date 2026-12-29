@@ -1,7 +1,7 @@
 # HTTP cookie and cookie-jar codec
 
 This workload measures the public `hirsel.ai/web` cookie API at commit
-`4f27ec746603130d387a6b41f1210fecdc1e3823` against `cookie` (cookie-rs)
+`e4a68da16cec41c2a7a40579bf40922695a81558` against `cookie` (cookie-rs)
 0.18.4 at `583059dead6d14ccbc31ce4941047a7bb8c7601e` and the real
 `cookie_store` client store 0.22.1 at `f29b1cf2cce8bd906ce4acec93d48dc9040b2b6d`.
 The Rust peer is built with rustc edition 2021, `-C opt-level=3 -C lto=fat
