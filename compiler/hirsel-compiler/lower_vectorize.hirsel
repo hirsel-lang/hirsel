@@ -1,12 +1,13 @@
 type LaneStream: plain + key {
     base: u64,
+    shift: u64,
     width: u64
 }
 
 type LaneInput: plain =
     BroadcastLane(u64)
-    | ReadLanes(u64)
-    | ReadLanes2(u64, u64)
+    | ReadLanes(LaneStream)
+    | ReadLanes2(LaneStream, LaneStream)
     | SameLanes
     | ShiftBy(u64)
 
@@ -25,7 +26,7 @@ type LaneWork: plain =
     FoldLanes(op: ir.BinaryOp, ty: ir.Int, input: FoldInput)
     | CountLanes(test: ir.CompareOp, signed: bool, limit: u64)
     | CountBytePair(first: u64, second: u64)
-    | FillLanes(value: u64, second: u64)
+    | FillLanes(value: u64, second: Option[LaneStream])
     | MapLanes(math: LaneMap, input: LaneInput)
 
 // Why a loop keeps its scalar body. Every way out of the lane planner has its own.
@@ -196,9 +197,35 @@ fn lane_stream(
     a: ir.AddressId,
 ) -> Option[LaneStream] {
     match lane_source(b, s, u, c, g, a) {
-        Ok(found) => Some(found),
-        Error(_) => None,
+        Ok(found) if found.shift == PR_NONE => Some(found),
+        Ok(_) | Error(_) => None,
     }
+}
+
+fn lane_index(
+    b: ir.Body,
+    s: Sums,
+    u: Turned,
+    c: Counted,
+    g: Front,
+    index: u64,
+    base: u64,
+    width: u64,
+) -> Result[LaneStream, LaneMiss] {
+    if index == c.count {
+        return Ok(LaneStream(base: base, shift: PR_NONE, width: width))
+    }
+    if let Some(
+        ir.Binary(op: ir.Add, ty: ir.I64 | ir.U64, left: x, right: y, ..),
+    ) = lane_def(b, u, index) {
+        for (i, offset) in [(x, y), (y, x)] {
+            let at = ir.value_name(offset)
+            if ir.value_name(i) == c.count && steady(b, s, u, g, at, LOOP_DEPTH) {
+                return Ok(LaneStream(base: base, shift: at, width: width))
+            }
+        }
+    }
+    Error(MissStride)
 }
 
 fn lane_source(
@@ -220,13 +247,13 @@ fn lane_source(
         return Error(MissElement)
     }
     if at.index != PR_NONE {
-        if at.index != c.count || at.width != 1 {
+        if at.width != 1 {
             return Error(MissStride)
         }
         if !steady(b, s, u, g, at.root, LOOP_DEPTH) {
             return Error(MissBase)
         }
-        return Ok(LaneStream(base: at.root, width: 1))
+        return lane_index(b, s, u, c, g, at.index, at.root, 1)
     }
     let Some(
         ir.Binary(op: ir.Add, ty: ir.I64 | ir.U64, left: l, right: r, ..),
@@ -241,17 +268,20 @@ fn lane_source(
         }
         miss = MissStride
         let index = ir.value_name(i)
-        if at.width == 1 && index == c.count {
-            return Ok(LaneStream(base: base, width: 1))
+        if at.width == 1 {
+            if let Ok(found) = lane_index(b, s, u, c, g, index, base, 1) {
+                return Ok(found)
+            }
         }
         let Some(
             ir.Binary(op: ir.Mul, ty: ir.I64 | ir.U64, left: x, right: y, ..),
         ) = lane_def(b, u, index) else {
             continue
         }
-        if ir.value_name(x) == c.count && word_is(words_of(s), ir.value_name(y), at.width)
-            || ir.value_name(y) == c.count && word_is(words_of(s), ir.value_name(x), at.width) {
-            return Ok(LaneStream(base: base, width: at.width))
+        for (elt, size) in [(x, y), (y, x)] {
+            if word_is(words_of(s), ir.value_name(size), at.width) {
+                return lane_index(b, s, u, c, g, ir.value_name(elt), base, at.width)
+            }
         }
     }
     Error(miss)
@@ -496,7 +526,7 @@ fn lane_input(
         if rhs != value {
             return Error(MissOperand)
         }
-        return Ok(ReadLanes(source.base))
+        return Ok(ReadLanes(source))
     }
     if !steady(b, s, u, g, rhs, LOOP_DEPTH) {
         return Error(MissMapInput)
@@ -518,7 +548,7 @@ fn lane_input_two(
     if rhs != value {
         return Error(MissOperand)
     }
-    Ok(ReadLanes2(read.base, source.base))
+    Ok(ReadLanes2(read, source))
 }
 
 fn numeric_limit(s: Sums, rhs: u64, wide: bool) -> bool {
@@ -1101,7 +1131,7 @@ fn lane_plan(
     let mut other: Option[(LaneStream, u64)] = None
     let mut first_read: Option[(LaneStream, u64)] = None
     let mut store = PR_NONE
-    let mut second = PR_NONE
+    let mut second: Option[LaneStream] = None
     for t in q.blocks {
         if !walked[t] {
             continue
@@ -1148,7 +1178,7 @@ fn lane_plan(
                 ir.Store(address: a, value: x) => {
                     let target = lane_source(b, s, u, c, g, a)?
                     if let Some(source_stream) = stream && store != PR_NONE {
-                        if read != PR_NONE || second != PR_NONE {
+                        if read != PR_NONE || second != None {
                             return Error(MissStreams)
                         }
                         if target.width != source_stream.width {
@@ -1160,7 +1190,7 @@ fn lane_plan(
                         if !equal_words(words_of(s), store, ir.value_name(x)) {
                             return Error(MissStoredValues)
                         }
-                        second = target.base
+                        second = Some(target)
                         continue
                     }
                     if let Some(source_stream) = stream && source_stream != target {
@@ -1575,6 +1605,33 @@ fn byte_tail(mut w: ir.Body, mut g: Front, at: u64, base: u64, first: LanePair, 
     close_block(mut w, mut g, ir.Branch(condition: value_of(more), yes: again, no: tail))
 }
 
+// Keep the checked scalar loop for an index or byte offset that could wrap.
+// Alias tests use the shifted base, just like the loads and stores.
+fn lane_base(
+    b: ir.Body,
+    s: Sums,
+    u: Turned,
+    stream: LaneStream,
+    stride: u64,
+    mut g: Front,
+    mut w: ir.Body,
+) -> u64 {
+    let base = carry(b, s, u, mut g, mut w, stream.base)
+    if stream.shift == PR_NONE {
+        return base
+    }
+    let at = carry(b, s, u, mut g, mut w, stream.shift)
+    let top = front_constant(mut w, mut g, PK_ONES / stream.width - 1)
+    let last = g.last
+    let room = front_word(mut w, mut g, ir.Sub, top, last)
+    let mut fits = PR_NONE
+    front_less(mut w, mut g, last, top, mut fits)
+    front_less(mut w, mut g, at, room, mut fits)
+    front_test(mut w, mut g, fits)
+    let scaled = front_word(mut w, mut g, ir.Mul, at, stride)
+    front_word(mut w, mut g, ir.Add, base, scaled)
+}
+
 fn vector_prefix(
     b: ir.Body,
     s: Sums,
@@ -1622,8 +1679,8 @@ fn vector_prefix(
     let mut batch_stop = stop
     let mut batch = PR_NONE
     let mut seed = PR_NONE
-    let base = carry(b, s, u, mut g, mut w, stream.base)
     let stride = front_constant(mut w, mut g, stream.width)
+    let base = lane_base(b, s, u, stream, stride, mut g, mut w)
     let mut start: List[ir.ValueId] = [value_of(count)]
     let mut params: List[ir.ValueId] = [fresh_value(mut w)]
     let mut running: List[LanePair] = ir.empty_list()
@@ -1636,18 +1693,13 @@ fn vector_prefix(
     let mut fold = ir.Add
     let mut kind = ir.U32
     let second = match work {
-        FillLanes(second: v, ..) | MapLanes(input: ReadLanes(v), ..) => v,
-        MapLanes(input: ReadLanes2(_, v), ..) => v,
-        FoldLanes(..) | CountLanes(..) | CountBytePair(..) => PR_NONE,
-        MapLanes(input: BroadcastLane(..) | SameLanes | ShiftBy(..), ..) => PR_NONE,
+        FillLanes(second: v, ..) => v,
+        MapLanes(input: ReadLanes(v) | ReadLanes2(_, v), ..) => Some(v),
+        FoldLanes(..) | CountLanes(..) | CountBytePair(..) => None,
+        MapLanes(input: BroadcastLane(..) | SameLanes | ShiftBy(..), ..) => None,
     }
-    let third = if let MapLanes(input: ReadLanes2(v, _), ..) = work {
-        v
-    } else {
-        PR_NONE
-    }
-    if second != PR_NONE {
-        other = carry(b, s, u, mut g, mut w, second)
+    if let Some(source) = second {
+        other = lane_base(b, s, u, source, stride, mut g, mut w)
         let largest = front_constant(mut w, mut g, PK_ONES / stream.width - 1)
         let extent = front_word(mut w, mut g, ir.Mul, last, stride)
         let span = front_word(mut w, mut g, ir.Add, extent, stride)
@@ -1659,8 +1711,8 @@ fn vector_prefix(
         front_less(mut w, mut g, span, backward, mut apart)
         front_test(mut w, mut g, apart)
     }
-    if third != PR_NONE {
-        first = carry(b, s, u, mut g, mut w, third)
+    if let MapLanes(input: ReadLanes2(source, _), ..) = work {
+        first = lane_base(b, s, u, source, stride, mut g, mut w)
         let largest = front_constant(mut w, mut g, PK_ONES / stream.width - 1)
         let extent = front_word(mut w, mut g, ir.Mul, last, stride)
         let span = front_word(mut w, mut g, ir.Add, extent, stride)
