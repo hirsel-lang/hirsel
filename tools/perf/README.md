@@ -71,12 +71,15 @@ have separate columns.
 ### Hosts and snapshots
 
 With explicit `--hosts`, `mine --dry-run` probes unreserved machines and prints the
-planned split. When none are idle it labels the split as a projection. A live sweep
-requires an idle P-core. It groups up to three machines by CPU signature, governor,
+planned split. A live sweep prefers idle machines and otherwise starts on the class of
+the least loaded one. It groups up to three machines by CPU signature, governor,
 cache line and resolved kits, stages one portable executable per machine and uses the
-previous measured durations or portfolio estimates to place long rows first. Only
-whole-box rows request a short reservation. The Process grant lets the miner release
-its own reservations on termination.
+previous measured durations or portfolio estimates to place long rows first.
+Each row asks for a reservation of its box before it is prepared, so the work already
+there ends meanwhile. When the pool has no reservation left, the row runs on the open
+box. A row timed beside other work is `LoadContaminated`: its cycles never rank. It
+gets one more run, then waits for the next sweep. The Process grant lets the miner
+release its own reservations on termination.
 
 The miner builds a sibling staging directory and checks each selected receipt before
 exchanging directories. `shards.json` records the planned and actual hosts, CPU class,
