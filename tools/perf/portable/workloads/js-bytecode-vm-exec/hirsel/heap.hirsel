@@ -57,7 +57,8 @@ pkg type Shape: send {
     alive: bool,
     mark: bool,
     props: List[ShapeProp],
-    // Where each property is in `props`, by key, once there are more than `SCANNED_PROPS`. Empty before.
+    // Where each property is in `props`, by key, once there are more than `SCANNED_PROPS`. Empty
+    // before, and for a builtin's members until a program changes them.
     index: Map[u32, u32],
     // (key, descriptor flags) -> next shape id for data props. The entries are weak: the collector
     // removes the entry of a shape it frees.
@@ -446,7 +447,8 @@ pkg type JsHeap: send {
     // %Array.prototype.values%, which an arguments object takes whatever the guest changes.
     array_values: u64,
     throw_type_error: u64,
-    error_prototypes: Map[String, u32],
+    // The prototypes of the native errors, in the order of `ERROR_KINDS`.
+    error_protos: Inline[u32, 7],
     sym_registry: Map[String, u32],
     reg_syms: List[u32],
     // Logical heap byte accounting
@@ -477,6 +479,31 @@ pkg type JsHeap: send {
     rng: std.rand.Pcg
 }
 
+/// The names of the native errors that have a prototype of their own.
+const ERROR_KINDS: Inline[
+    String,
+    7,
+] = [
+    "Error",
+    "TypeError",
+    "RangeError",
+    "SyntaxError",
+    "ReferenceError",
+    "URIError",
+    "AggregateError",
+]
+
+/// The prototype of the native errors called `kind`.
+pkg fn error_proto(h: JsHeap, kind: String) -> Option[u32] {
+    for at in 0u64 .. 7 {
+        if ERROR_KINDS[at] == kind {
+            return Some(h.error_protos[at])
+        }
+    }
+    None
+}
+
+/// A heap that holds only the empty shape and the well-known symbols.
 pkg fn new_heap(heap_limit: u64, seed: u64) -> JsHeap {
     let mut shapes: List[Shape] = list.with_capacity(64u64)
     // Shape 0: empty object
@@ -511,7 +538,7 @@ pkg fn new_heap(heap_limit: u64, seed: u64) -> JsHeap {
             JsSymbol(alive: true, mark: false, registered: false, desc: Some(string.from(name))),
         )
     }
-    let mut h = JsHeap(
+    JsHeap(
         strs: str_js.new_arena(),
         shapes: take shapes,
         objs: list.with_capacity(128u64),
@@ -576,7 +603,7 @@ pkg fn new_heap(heap_limit: u64, seed: u64) -> JsHeap {
         array_values: val.UNDEFINED,
         throw_type_error: val.UNDEFINED,
         proto_error: NO_HANDLE,
-        error_prototypes: map.new(),
+        error_protos: [NO_HANDLE; 7],
         sym_registry: map.new(),
         reg_syms: list.new(),
         heap_bytes: 0u64,
@@ -602,11 +629,259 @@ pkg fn new_heap(heap_limit: u64, seed: u64) -> JsHeap {
         gc_compact_slots: list.new(),
         rng: std.rand.new(seed ^ 0x9e3779b97f4a7c15u64, (seed ^ 0x517cc1b727220a95u64) | 1u64),
     )
+}
+
+/// Makes %Object.prototype% and %Error.prototype%, the first two objects of a heap.
+pkg fn first_objects(mut h: JsHeap) {
     let po = alloc_obj_raw(mut h, NO_HANDLE, SUB_PLAIN)
     h.proto_object = po
     let pe = alloc_obj_raw(mut h, po, SUB_ERROR)
     h.proto_error = pe
-    take h
+}
+
+type ImageObj {
+    proto: u32,
+    shape: u32,
+    boxed: u64,
+    slots: u32, // how many
+    sub_kind: u8
+}
+
+type ImageShape {
+    props: u32, // how many
+    slot_count: u32,
+    own: bool
+}
+
+/// The records of a heap that holds the builtins of every cell, as constant tables. The slots of
+/// the objects follow each other in `slots`, and the properties of the shapes in `props`.
+pkg type HeapImage {
+    objs: Inline[ImageObj, IMAGE_OBJS],
+    shapes: Inline[ImageShape, IMAGE_SHAPES],
+    props: Inline[ShapeProp, IMAGE_PROPS],
+    slots: Inline[u64, IMAGE_SLOTS],
+    natives: Inline[JsNative, IMAGE_NATIVES],
+    array_props: u32,
+    proto_string: u32,
+    proto_number: u32,
+    proto_boolean: u32,
+    proto_promise: u32,
+    proto_regex: u32,
+    proto_function: u32,
+    proto_bigint: u32,
+    proto_symbol: u32,
+    proto_generator: u32,
+    proto_gen_fn: u32,
+    proto_iterator: u32,
+    function_value: u64,
+    array_values: u64,
+    throw_type_error: u64,
+    error_protos: Inline[u32, 7],
+    bytes: u64
+}
+
+const IMAGE_OBJS: u64 = 37
+
+const IMAGE_SHAPES: u64 = 39
+
+const IMAGE_PROPS: u64 = 249
+
+const IMAGE_SLOTS: u64 = 248
+
+const IMAGE_NATIVES: u64 = 179
+
+fn image_size(what: String, found: u64, declared: u64) {
+    if found != declared {
+        fail("the builtins make \(found) \(what), not \(declared)")
+    }
+}
+
+/// The image of `h`, which holds nothing that `HeapImage` cannot say.
+pkg fn image_of(h: JsHeap) -> HeapImage {
+    image_size("objects", list.len(h.objs), IMAGE_OBJS)
+    image_size("shapes", list.len(h.shapes), IMAGE_SHAPES + 1)
+    image_size("natives", list.len(h.natives), IMAGE_NATIVES)
+    image_size("arrays", list.len(h.arrs), 1)
+    image_size("strings", list.len(h.strs.entries), str_js.BUILTIN_COUNT)
+    image_size("symbols", list.len(h.symbols), 6)
+    image_size("owed steps", h.owed, 0)
+    let mut objs: Inline[
+        ImageObj,
+        IMAGE_OBJS,
+    ] = [ImageObj(proto: 0, shape: 0, boxed: 0, slots: 0, sub_kind: 0); 37]
+    let mut slots: Inline[u64, IMAGE_SLOTS] = [0; 248]
+    let mut filled = 0u64
+    for at in 0u64 .. IMAGE_OBJS {
+        let obj = view h.objs[at]
+        if obj.integrity != OBJ_EXTENSIBLE || obj.aux_i64 != 0 || list.len(obj.aux_pairs) != 0 {
+            fail("builtin object \(at) has more than an image holds")
+        }
+        for slot in obj.slots {
+            if filled < IMAGE_SLOTS {
+                slots[filled] = slot
+            }
+            filled += 1
+        }
+        objs[
+            at
+        ] = ImageObj(
+            proto: obj.proto,
+            shape: obj.shape,
+            boxed: obj.boxed,
+            slots: int.narrow(list.len(obj.slots)),
+            sub_kind: obj.sub_kind,
+        )
+    }
+    image_size("slots", filled, IMAGE_SLOTS)
+    let mut shapes: Inline[
+        ImageShape,
+        IMAGE_SHAPES,
+    ] = [ImageShape(props: 0, slot_count: 0, own: false); 39]
+    let mut props: Inline[ShapeProp, IMAGE_PROPS] = [NO_PROP; 249]
+    filled = 0
+    for at in 0u64 .. IMAGE_SHAPES {
+        let shape = view h.shapes[at + 1]
+        if shape.parent != NO_HANDLE
+            || shape.ragged
+            || shape.dead != 0
+            || map.len(shape.transitions) != 0 {
+            fail("builtin shape \(at) has more than an image holds")
+        }
+        for prop in shape.props {
+            if filled < IMAGE_PROPS {
+                props[filled] = prop
+            }
+            filled += 1
+        }
+        shapes[
+            at
+        ] = ImageShape(
+            props: int.narrow(list.len(shape.props)),
+            slot_count: shape.slot_count,
+            own: shape.own,
+        )
+    }
+    image_size("properties", filled, IMAGE_PROPS)
+    let mut natives: Inline[JsNative, IMAGE_NATIVES] = [h.natives[0]; 179]
+    for at in 0u64 .. IMAGE_NATIVES {
+        natives[at] = h.natives[at]
+    }
+    HeapImage(
+        objs,
+        shapes,
+        props,
+        slots,
+        natives,
+        array_props: h.arrs[0].props,
+        proto_string: h.proto_string,
+        proto_number: h.proto_number,
+        proto_boolean: h.proto_boolean,
+        proto_promise: h.proto_promise,
+        proto_regex: h.proto_regex,
+        proto_function: h.proto_function,
+        proto_bigint: h.proto_bigint,
+        proto_symbol: h.proto_symbol,
+        proto_generator: h.proto_generator,
+        proto_gen_fn: h.proto_gen_fn,
+        proto_iterator: h.proto_iterator,
+        function_value: h.function_value,
+        array_values: h.array_values,
+        throw_type_error: h.throw_type_error,
+        error_protos: h.error_protos,
+        bytes: h.heap_bytes,
+    )
+}
+
+const NO_PROP: ShapeProp = ShapeProp(
+    key: 0,
+    slot: 0,
+    kind: PROP_DATA,
+    enumerable: false,
+    writable: false,
+    configurable: false,
+)
+
+/// Fills `h`, fresh from `new_heap`, with the records of `image`: what the installer did to the
+/// heap the image is of, in one go.
+pkg fn load_image(mut h: JsHeap, image: HeapImage) -> Result[(), String] {
+    charge(mut h, image.bytes)?
+    let mark = gc_new_mark(h)
+    list.append(mut h.natives, inline.as_list(image.natives))
+    let props = inline.as_list(image.props)
+    let mut at = 0u64
+    for row in inline.as_list(image.shapes) {
+        let end = at + int.widen(row.props)
+        list.push(
+            mut h.shapes,
+            Shape(
+                alive: true,
+                mark,
+                props: clone(list.slice(props, at, end)),
+                index: map.new(),
+                transitions: map.new(),
+                slot_count: row.slot_count,
+                parent: NO_HANDLE,
+                edge: 0,
+                own: row.own,
+                ragged: false,
+                dead: 0,
+                read: mark,
+            ),
+        )
+        at = end
+    }
+    let slots = inline.as_list(image.slots)
+    at = 0
+    for row in inline.as_list(image.objs) {
+        let end = at + int.widen(row.slots)
+        list.push(
+            mut h.objs,
+            JsObj(
+                alive: true,
+                mark,
+                shape: row.shape,
+                proto: row.proto,
+                slots: clone(list.slice(slots, at, end)),
+                integrity: OBJ_EXTENSIBLE,
+                sub_kind: row.sub_kind,
+                aux_i64: 0i64,
+                boxed: row.boxed,
+                aux_pairs: list.new(),
+                aux_charge: 0,
+            ),
+        )
+        at = end
+    }
+    list.push(
+        mut h.arrs,
+        JsArr(
+            alive: true,
+            mark,
+            indexed_descriptors: false,
+            fixed_length: false,
+            props: image.array_props,
+            elems: list.new(),
+        ),
+    )
+    h.proto_object = 0
+    h.proto_error = 1
+    h.proto_array = 0
+    h.proto_string = image.proto_string
+    h.proto_number = image.proto_number
+    h.proto_boolean = image.proto_boolean
+    h.proto_promise = image.proto_promise
+    h.proto_regex = image.proto_regex
+    h.proto_function = image.proto_function
+    h.proto_bigint = image.proto_bigint
+    h.proto_symbol = image.proto_symbol
+    h.proto_generator = image.proto_generator
+    h.proto_gen_fn = image.proto_gen_fn
+    h.proto_iterator = image.proto_iterator
+    h.function_value = image.function_value
+    h.array_values = image.array_values
+    h.throw_type_error = image.throw_type_error
+    h.error_protos = image.error_protos
+    Ok(())
 }
 
 pkg fn charge(mut h: JsHeap, delta: u64) -> Result[(), String] {
@@ -1095,14 +1370,14 @@ const SCANNED_PROPS: u64 = 8
 
 /// Where `key` is in the `props` of a shape or of an object being built, whose index is `index`.
 fn prop_place(props: List[ShapeProp], index: Map[u32, u32], key: u32) -> Option[u64] {
-    if list.len(props) > SCANNED_PROPS {
+    if map.len(index) != 0 {
         return match map.get(index, key) {
             Some(at) => Some(int.widen(at)),
             None => None,
         }
     }
-    // No property of so short a list is `PROP_GONE`: one stays in place only in a long list, and a
-    // list gets shorter only as it loses all of those.
+    // No property of a list without an index is `PROP_GONE`: one stays in place only in a list
+    // longer than any builtin's, and a list gets shorter only as it loses all of those.
     for at in 0u64 .. list.len(props) {
         if props[at].key == key {
             return Some(at)
@@ -1524,6 +1799,16 @@ pkg fn object_members() -> ObjectMembers {
     ObjectMembers(props: list.new(), index: map.new(), slots: list.new(), ragged: false)
 }
 
+/// Room for `count` members of a builtin, which `add_methods` and `add_member` fill.
+pkg fn builtin_members(count: u64) -> ObjectMembers {
+    ObjectMembers(
+        props: list.with_capacity(count),
+        index: map.new(),
+        slots: list.with_capacity(count),
+        ragged: false,
+    )
+}
+
 pkg fn object_member(
     mut h: JsHeap,
     mut obj: ObjectMembers,
@@ -1587,7 +1872,8 @@ pkg type Method {
 }
 
 /// Adds `methods`, whose names are new to `obj` and no array indices. Only the installer of
-/// builtins calls this, before any native is freed and while no collection runs.
+/// builtins calls this, before any native is freed and while no collection runs. The members get
+/// no index: a program looks few of them up, and the caches keep what it finds.
 pkg fn add_methods(
     mut h: JsHeap,
     mut obj: ObjectMembers,
@@ -1601,9 +1887,9 @@ pkg fn add_methods(
         shape_storage(count)
     }
     charge(mut h, shape_storage(count + more) - previous + more * (bytes[u64] + NATIVE_BYTES))?
-    // Most classes add a constructor and one more member.
-    list.reserve(mut obj.props, more + 2)
-    list.reserve(mut obj.slots, more + 2)
+    // Most classes add a constructor and up to three more members.
+    list.reserve(mut obj.props, more + 4)
+    list.reserve(mut obj.slots, more + 4)
     let mark = gc_new_mark(h)
     for method in methods {
         let native: u32 = int.narrow(list.len(h.natives))
@@ -1633,8 +1919,41 @@ pkg fn add_methods(
         )
         list.push(mut obj.slots, val.box_obj(val.KIND_NATIVE, native))
     }
-    index_props(obj.props, mut obj.index, count)
     Ok(())
+}
+
+/// Adds one member of a builtin, as `object_member_with` does for a program's object. Its name is
+/// no array index.
+pkg fn add_member(
+    mut h: JsHeap,
+    mut obj: ObjectMembers,
+    prop: ShapeProp,
+    value: u64,
+    setter: Option[u64],
+) -> Result[(), String] {
+    let cost = member_cost(list.len(obj.props), option.is_some(setter))
+    charge(mut h, cost)?
+    list.push(mut obj.props, prop)
+    list.push(mut obj.slots, value)
+    if let Some(second) = setter {
+        list.push(mut obj.slots, second)
+    }
+    Ok(())
+}
+
+/// The bytes that one more member takes after `count` others.
+fn member_cost(count: u64, pair: bool) -> u64 {
+    let previous = if count == 0 {
+        0u64
+    } else {
+        shape_storage(count)
+    }
+    let filled: u64 = if pair {
+        2
+    } else {
+        1
+    }
+    shape_storage(count + 1) - previous + filled * bytes[u64]
 }
 
 /// Adds a member that is not there yet: `prop` names the next slot, which `value` fills, and an
@@ -1647,17 +1966,7 @@ pkg fn object_member_with(
     setter: Option[u64],
 ) -> Result[u64, String] {
     let count = list.len(obj.props)
-    let previous = if count == 0 {
-        0u64
-    } else {
-        shape_storage(count)
-    }
-    let filled: u64 = if option.is_some(setter) {
-        2
-    } else {
-        1
-    }
-    let cost = shape_storage(count + 1) - previous + filled * bytes[u64]
+    let cost = member_cost(count, option.is_some(setter))
     charge(mut h, cost)?
     if count != 0 && !obj.ragged {
         if let Some(wanted) = key_array_index(h, prop.key) {
@@ -2595,21 +2904,8 @@ pkg fn gc_begin(mut h: JsHeap) {
     gc_shade(mut h, h.function_value)
     gc_shade(mut h, h.array_values)
     gc_shade(mut h, h.throw_type_error)
-    for name in [
-        "TypeError",
-        "RangeError",
-        "SyntaxError",
-        "ReferenceError",
-        "URIError",
-        "AggregateError",
-    ] {
-        let proto: u32 = match map.get(h.error_prototypes, name) {
-            Some(id) => id,
-            None => NO_HANDLE
-        }
-        if proto != NO_HANDLE {
-            gc_shade_obj(mut h, proto)
-        }
+    for at in 1u64 .. 7 {
+        gc_shade_obj(mut h, h.error_protos[at])
     }
 }
 

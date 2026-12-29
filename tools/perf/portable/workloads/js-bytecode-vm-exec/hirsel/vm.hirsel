@@ -47,6 +47,9 @@ pkg opaque type Vm: send {
     saved_frames: List[Option[heap.SavedFrame]],
     free_saved_frames: List[u32],
     ics: List[List[heap.IcSlot]],
+    // The string a program constant or property name last was, by `name_slot`: a guess, which
+    // `str_js.is_text` checks before it is used.
+    names: List[u32],
     // Name to index in `global_values`; `global_keys` holds the names in the same order.
     globals: Map[u32, u32],
     global_keys: List[u32],
@@ -155,7 +158,7 @@ fn allocate_error(
     kind: String,
     message: Option[String],
 ) -> Result[u64, String] {
-    let (proto, has_proto) = match map.get(state.error_prototypes, kind) {
+    let (proto, has_proto) = match heap.error_proto(state, kind) {
         Some(id) => (id, true),
         None => (state.proto_error, false),
     }
@@ -222,54 +225,28 @@ pkg fn is_callable(v: u64) -> bool {
     k == val.KIND_CLOSURE || k == val.KIND_NATIVE || k == val.KIND_BOUND
 }
 
-pkg fn start(
+/// A machine over the heap `h` before it has anything to run or any global.
+fn bare_vm(
     take prog: bc.CompiledProgram,
+    take h: heap.JsHeap,
     limits: js.CellLimits,
-    compile_steps: u64,
-    retained_bytes: u64,
-    compile_peak: u64,
-    seed: u64,
     now_ms: Option[u64],
-) -> Result[Vm, js.CellFailure] {
-    let mut heap_state = heap.new_heap(limits.charged_bytes, seed)
-    heap_state.heap_peak = compile_peak
-    let mut main_registers: u64 = int.widen(prog.protos[0].max_regs)
-    main_registers += 16
-    let mut startup_bytes = retained_bytes
-        + main_registers * bytes[u64]
-        + bytes[heap.JsObj] * 2
-        + bytes[heap.Shape]
-        + bytes[CallFrame]
-        + bytes[u64]
-    for pr in prog.protos {
-        startup_bytes += bytes[List[heap.IcSlot]] + list.len(pr.ics) * bytes[heap.IcSlot]
-    }
-    if let Error(_) = heap.charge(mut heap_state, startup_bytes) {
-        return Error(start_failure(compile_steps, heap_state.heap_peak))
-    }
-    let mut ics: List[List[heap.IcSlot]] = list.with_capacity(list.len(prog.protos))
-    for pr in prog.protos {
-        let n = list.len(pr.ics)
-        let mut row: List[heap.IcSlot] = list.with_capacity(n)
-        list.fill(mut row, n, heap.IcSlot(shape: 0xffffffffu32, slot: 0u32, kind: 0u8))
-        list.push(mut ics, take row)
-    }
-    let mut regs: List[u64] = list.with_capacity(main_registers)
-    list.fill(mut regs, main_registers, val.UNDEFINED)
-    let mut vm = Vm(
+) -> Vm {
+    Vm(
         prog: take prog,
-        h: take heap_state,
-        regs: take regs,
+        h: take h,
+        regs: list.new(),
         frames: list.new(),
         args: list.new(),
         saved_frames: list.new(),
         free_saved_frames: list.new(),
-        ics: take ics,
+        ics: list.new(),
+        names: list.filled(NAME_SLOTS, 0),
         globals: map.new(),
         global_keys: list.new(),
         global_values: list.new(),
         open_upvals: list.new(),
-        fuel: limits.steps - compile_steps,
+        fuel: limits.steps,
         fuel_low: limits.steps,
         work_exhausted: false,
         cell_limits: limits,
@@ -310,13 +287,53 @@ pkg fn start(
         issued_before: 1,
         root_prom: heap.NO_HANDLE,
         promise_ctor: val.UNDEFINED,
-        key_length: 0,
-        key_prototype: 0,
-        key_name: 0,
-        key_last_index: 0,
-        key_exec: 0,
+        key_length: heap.key_from_str(N_LENGTH),
+        key_prototype: heap.key_from_str(N_PROTOTYPE),
+        key_name: heap.key_from_str(N_NAME),
+        key_last_index: heap.key_from_str(N_LAST_INDEX),
+        key_exec: heap.key_from_str(N_EXEC),
         done: None,
     )
+}
+
+pkg fn start(
+    take prog: bc.CompiledProgram,
+    limits: js.CellLimits,
+    compile_steps: u64,
+    retained_bytes: u64,
+    compile_peak: u64,
+    seed: u64,
+    now_ms: Option[u64],
+) -> Result[Vm, js.CellFailure] {
+    let mut heap_state = heap.new_heap(limits.charged_bytes, seed)
+    heap_state.heap_peak = compile_peak
+    let mut main_registers: u64 = int.widen(prog.protos[0].max_regs)
+    main_registers += 16
+    let mut startup_bytes = retained_bytes
+        + main_registers * bytes[u64]
+        + bytes[heap.JsObj] * 2
+        + bytes[heap.Shape]
+        + bytes[CallFrame]
+        + bytes[u64]
+    for pr in prog.protos {
+        startup_bytes += bytes[List[heap.IcSlot]] + list.len(pr.ics) * bytes[heap.IcSlot]
+    }
+    if let Error(_) = heap.charge(mut heap_state, startup_bytes) {
+        return Error(start_failure(compile_steps, heap_state.heap_peak))
+    }
+    let mut ics: List[List[heap.IcSlot]] = list.with_capacity(list.len(prog.protos))
+    for pr in prog.protos {
+        let n = list.len(pr.ics)
+        let mut row: List[heap.IcSlot] = list.with_capacity(n)
+        list.fill(mut row, n, heap.IcSlot(shape: 0xffffffffu32, slot: 0u32, kind: 0u8))
+        list.push(mut ics, take row)
+    }
+    let mut regs: List[u64] = list.with_capacity(main_registers)
+    list.fill(mut regs, main_registers, val.UNDEFINED)
+    let mut vm = bare_vm(take prog, take heap_state, limits, now_ms)
+    vm.regs = take regs
+    vm.ics = take ics
+    vm.fuel = limits.steps - compile_steps
     if let Error(_) = install_builtins(mut vm) {
         return Error(start_failure(compile_steps, vm.h.heap_peak))
     }
@@ -2219,6 +2236,14 @@ fn run_driver(mut vm: Vm) -> Result[u64, u64] {
     }
 }
 
+const NAME_SLOTS: u64 = 256
+
+/// The place in `names` of the text `at` of a function: constant `n` is `n * 2`, and the name of
+/// inline cache `n` is `n * 2 + 1`.
+fn name_slot(p_idx: u64, at: u64) -> u64 {
+    (p_idx * 41 + at) & (NAME_SLOTS - 1)
+}
+
 fn load_const_val(mut vm: Vm, p_idx: u64, cid: u64) -> Result[u64, u64] {
     match vm.prog.protos[p_idx].consts[cid] {
         CF64(f) => return Ok(val.box_num(f)),
@@ -2241,6 +2266,14 @@ fn load_const_val(mut vm: Vm, p_idx: u64, cid: u64) -> Result[u64, u64] {
         return program_text(mut vm, p_idx, cid * 2)
     }
     take_text(mut vm, size)?
+    let slot = name_slot(p_idx, cid * 2)
+    let guess = vm.names[slot]
+    if let CStr(raw) = view vm.prog.protos[p_idx].consts[cid] {
+        if str_js.is_text(vm.h.strs, guess, raw) {
+            str_js.keep(mut vm.h.strs, guess)
+            return Ok(val.box_str(guess))
+        }
+    }
     let k: bc.Const = clone(vm.prog.protos[p_idx].consts[cid])
     match take k {
         CF64(f) => Ok(val.box_num(f)),
@@ -2250,6 +2283,7 @@ fn load_const_val(mut vm: Vm, p_idx: u64, cid: u64) -> Result[u64, u64] {
                 Ok(id) => id,
                 Error(take e) => return Err_range(mut vm, take e),
             }
+            vm.names[slot] = sid
             Ok(val.box_str(sid))
         },
         CBigInt(_) => {
@@ -3677,7 +3711,7 @@ fn dispatch_call(
     mut vm: Vm,
     fn_v: u64,
     this_v: u64,
-    take args: List[u64],
+    args: List[u64],
     is_new: bool,
     ret_reg: u64,
 ) -> Result[(), u64] {
@@ -3704,7 +3738,7 @@ fn dispatch_call(
             } else {
                 bound_this
             },
-            take merged,
+            merged,
             is_new,
             ret_reg,
         )
@@ -3763,7 +3797,7 @@ fn dispatch_call(
                     let gid = val.unbox_handle(args[slot])
                     let work = collect_start(
                         gid,
-                        CollectCall(fn_v, this_v, take args, slot, is_new),
+                        CollectCall(fn_v, this_v, clone(args), slot, is_new),
                     )
                     return queue_callback_op(mut vm, Collect(work), ret_reg)
                 }
@@ -3822,7 +3856,7 @@ fn dispatch_call(
                     let work = start_own_exec(mut vm, bid, target, args)?
                     return queue_callback_op(mut vm, OwnExec(box.new(take work)), ret_reg)
                 }
-                let mut work = start_args_work(vm, fn_v, this_v, target, bid, is_new, take args)
+                let mut work = start_args_work(vm, fn_v, this_v, target, bid, is_new, clone(args))
                 work.converting_receiver = true
                 work.convert = coerce_start(target, true)
                 return queue_callback_op(mut vm, Args(take work), ret_reg)
@@ -3854,7 +3888,7 @@ fn dispatch_call(
                 }
                 if bid == B_ARR_PUSH || bid == B_ARR_UNSHIFT {
                     charge_out(mut vm, mut work, list.len(args))?
-                    work.out = take args
+                    work.out = clone(args)
                 }
                 let reserved = work.reserved
                 let result = queue_callback_op(mut vm, Array(take work), ret_reg)
@@ -3884,7 +3918,7 @@ fn dispatch_call(
             }
             if bid != B_FN_CALL && bid != B_FN_APPLY {
                 if let Some(_) = next_conversion(mut vm, bid, target, args, 0)? {
-                    let work = start_args_work(vm, fn_v, this_v, target, bid, is_new, take args)
+                    let work = start_args_work(vm, fn_v, this_v, target, bid, is_new, clone(args))
                     return queue_callback_op(mut vm, Args(work), ret_reg)
                 }
             }
@@ -3924,7 +3958,7 @@ fn dispatch_call(
             },
             Some((bid, target)) if bid == B_FN_CALL => {
                 let (this_arg, forwarded) = forward_call(mut vm, args)?
-                return dispatch_call(mut vm, target, this_arg, take forwarded, false, ret_reg)
+                return dispatch_call(mut vm, target, this_arg, forwarded, false, ret_reg)
             },
             Some(
                 (bid, target),
@@ -3947,7 +3981,7 @@ fn dispatch_call(
             },
             None | Some(..) => (),
         }
-        let rv = invoke_native(mut vm, val.unbox_handle(fn_v), this_v, take args, is_new)?
+        let rv = invoke_native(mut vm, val.unbox_handle(fn_v), this_v, args, is_new)?
         vm.regs[ret_reg] = rv
         return Ok(())
     }
@@ -4943,7 +4977,7 @@ fn call_from_frame(
     mut vm: Vm,
     fn_v: u64,
     this_v: u64,
-    take args: List[u64],
+    args: List[u64],
     is_new: bool,
     base: u64,
     a: u64,
@@ -4983,7 +5017,7 @@ fn call_from_frame(
             return Ok(())
         }
     }
-    dispatch_call(mut vm, fn_v, this_v, take args, is_new, base + a)
+    dispatch_call(mut vm, fn_v, this_v, args, is_new, base + a)
 }
 
 fn exec_call_op(mut vm: Vm, op: u32, base: u64, a: u64, ins: u32) -> Result[Option[u64], u64] {
@@ -5001,13 +5035,24 @@ fn exec_call_op(mut vm: Vm, op: u32, base: u64, a: u64, ins: u32) -> Result[Opti
     } else {
         base + a + 1u64
     }
-    let mut args: List[u64] = list.with_capacity(argc)
-    let mut i: u64 = 0u64
-    while i < argc {
-        list.push(mut args, vm.regs[arg_start + i])
-        i += 1u64
+    // The usual argument counts need no list on the heap.
+    let first = if argc > 0 {
+        vm.regs[arg_start]
+    } else {
+        val.UNDEFINED
     }
-    call_from_frame(mut vm, fn_v, this_v, take args, is_new, base, a)?
+    match argc {
+        0 => call_from_frame(mut vm, fn_v, this_v, [], is_new, base, a)?,
+        1 => call_from_frame(mut vm, fn_v, this_v, [first], is_new, base, a)?,
+        2 => {
+            let second = vm.regs[arg_start + 1]
+            call_from_frame(mut vm, fn_v, this_v, [first, second], is_new, base, a)?
+        },
+        _ => {
+            let args: List[u64] = clone(list.slice(vm.regs, arg_start, arg_start + argc))
+            call_from_frame(mut vm, fn_v, this_v, args, is_new, base, a)?
+        },
+    }
     Ok(None)
 }
 
@@ -5031,6 +5076,6 @@ fn exec_call_spread_op(
         return Ok(None)
     }
     let args = collect_iterable(mut vm, arr_v)?
-    call_from_frame(mut vm, fn_v, this_v, take args, is_new, base, a)?
+    call_from_frame(mut vm, fn_v, this_v, args, is_new, base, a)?
     Ok(None)
 }
