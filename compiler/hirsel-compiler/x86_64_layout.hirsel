@@ -689,14 +689,16 @@ fn finish_operands(
     scratch.ins = take ins
 }
 
-type Sibling {
+type TailExit {
     call: u64,
-    restore: u64,
-    end: u64,
-    target: u32,
+    action: TailAction,
 }
 
-fn sibling(b: ir.Body, t: u64, ops: List[machine.Op]) -> Option[Sibling] {
+type TailAction =
+    ForwardCall(restore: u64, end: u64, target: u32)
+    | BoundedLookup(index: u8, dst: u8, to: Option[u64], shift: u8, entries: Bytes)
+
+fn sibling(b: ir.Body, t: u64, ops: List[machine.Op]) -> Option[TailExit] {
     let block = b.blocks[t]
     let ir.Return(ret) = block.term else {
         return None
@@ -762,7 +764,11 @@ fn sibling(b: ir.Body, t: u64, ops: List[machine.Op]) -> Option[Sibling] {
             machine.Call(
                 member.Function(id),
                 _,
-            ) if id == f => return Some(Sibling(call: j, restore: restore, end: end, target: f)),
+            ) if id
+                == f => return Some(TailExit(
+                call: j,
+                action: ForwardCall(restore: restore, end: end, target: f),
+            )),
             machine.Move(
                 dst: machine.Reg(d),
                 ..,
@@ -859,18 +865,28 @@ fn sibling(b: ir.Body, t: u64, ops: List[machine.Op]) -> Option[Sibling] {
 }
 
 type NativeExits {
-    siblings: List[Option[Sibling]],
+    siblings: List[Option[TailExit]],
     tables: List[Option[LookupExit]],
     omitted: List[bool],
 }
 
 fn sibling_calls(b: ir.Body, p: machine.Plan, enabled: bool) -> NativeExits {
-    let (take tables, take omitted) = table_exits(b, p)
-    NativeExits(tables: take tables, omitted: take omitted, siblings: tail_calls(b, p, enabled))
+    let mut tails = tail_calls(b, p, enabled)
+    let (take tables, take omitted) = table_exits(b, p, mut tails)
+    NativeExits(tables: take tables, omitted: take omitted, siblings: take tails)
 }
 
-fn tail_calls(b: ir.Body, p: machine.Plan, enabled: bool) -> List[Option[Sibling]] {
-    let mut out: List[Option[Sibling]] = []
+fn put_tail(mut tails: List[Option[TailExit]], count: u64, i: u64, take tail: TailExit) {
+    if list.is_empty(tails) {
+        for _ in 0u64 .. count {
+            ir.push(mut tails, None)
+        }
+    }
+    tails[i] = Some(take tail)
+}
+
+fn tail_calls(b: ir.Body, p: machine.Plan, enabled: bool) -> List[Option[TailExit]] {
+    let mut out: List[Option[TailExit]] = []
     if !enabled || b.task_base != 0 || list.is_empty(b.calls) {
         return out
     }
@@ -881,18 +897,126 @@ fn tail_calls(b: ir.Body, p: machine.Plan, enabled: bool) -> List[Option[Sibling
     }
     for t in 0u64 .. list.len(b.blocks) {
         let i = p.body[t]
-        if let Some(s) = sibling(b, t, p.blocks[i].ops) {
-            if list.is_empty(out) {
-                ir.fill(mut out, list.len(p.blocks), None)
-            }
-            out[i] = Some(s)
+        if let Some(take s) = sibling(b, t, p.blocks[i].ops) {
+            put_tail(mut out, list.len(p.blocks), i, take s)
         }
     }
     out
 }
 
-fn tail_jump(mut a: Asm, p: machine.Plan, i: u64, s: Sibling) -> Result[(), EncodeFault] {
-    for j in s.restore .. s.end {
+// A switch at the start of its block has no preceding load to fold. Its
+// first compare can supply the index without crossing any other operation.
+fn initial_compare(ops: List[machine.Op], at: u64, src: u8) -> Option[u64] {
+    let first = past(ops, 0)
+    if first < at || first + 1 >= list.len(ops) || !shift_gp(src) {
+        return None
+    }
+    if let machine.Test(r) | machine.CmpImm(left: r, ..) = ops[first] && r == src {
+        return Some(first)
+    }
+    None
+}
+
+fn bounded_index(
+    b: ir.Body,
+    t: u64,
+    ops: List[machine.Op],
+    exit: LookupExit,
+) -> Option[(u64, u8, u64)] {
+    let Some(last) = preceding_op(ops, exit.at) else {
+        return Some((
+            initial_compare(ops, exit.at, exit.src)?,
+            exit.src,
+            direct.joined_tag_top(b, t)?,
+        ))
+    }
+    let mut at = last
+    let mut index = exit.src
+    if let machine.Move(
+        dst: machine.Reg(d),
+        src: machine.Reg(r),
+    ) = ops[last] && d == machine.RAX && (index == d || index == r) {
+        index = r
+        at = preceding_op(ops, last)?
+    }
+    if let machine.ArithImm(
+        op: machine.And,
+        dst: made,
+        imm: mask,
+    ) = ops[at] && made == index && shift_gp(index) && mask >= 0 {
+        return Some((at, index, int.widen::[u32, u64](int.truncate(mask))))
+    }
+    None
+}
+
+// Fuse the index and lookup as one tail. If another rewrite consumes the index
+// first, the normal guarded table at the switch remains the exit.
+fn bounded_lookup(b: ir.Body, p: machine.Plan, t: u64, exit: LookupExit) -> Option[TailExit] {
+    let Results(dst: dst, to: to, values: values) = view exit.table else {
+        return None
+    }
+    if values.low != 0 {
+        return None
+    }
+    let (at, index, top) = bounded_index(b, t, p.blocks[exit.block].ops, exit)?
+    if top > values.span + 1 {
+        return None
+    }
+    let mut entries = clone(values.entries)
+    if top > values.span {
+        // A closed match often leaves its last variant on the default edge.
+        let width = 1u64 << int.widen::[u8, u64](values.shift)
+        if width < 8 && values.fallback >> (width * 8) != 0 {
+            return None
+        }
+        for j in 0u64 .. width {
+            ir.push(mut entries, int.truncate(values.fallback >> (8 * j)))
+        }
+    }
+    Some(TailExit(
+        call: at,
+        action: BoundedLookup(
+            index: index,
+            dst: dst,
+            to: to,
+            shift: values.shift,
+            entries: take entries,
+        ),
+    ))
+}
+
+fn tail_jump(mut a: Asm, p: machine.Plan, i: u64, s: TailExit) -> Result[(), EncodeFault] {
+    let (restore, end, target) = match view s.action {
+        ForwardCall(restore: restore, end: end, target: target) => (restore, end, target),
+        BoundedLookup(index: src, dst: dst, to: to, shift: shift, entries: entries) => {
+            let at = At(block: i, op: s.call)
+            if let machine.ArithImm(..) = p.blocks[i].ops[s.call] {
+                op(mut a, p, at, p.blocks[i].ops[s.call])?
+            }
+            let mut index = src
+            if index == machine.RAX {
+                index = machine.R10
+                op(mut a, p, at, machine.Move(dst: machine.Reg(index), src: machine.Reg(src)))?
+            }
+            insn(mut a, b"\x48\x8d\x05\x00\x00\x00\x00")?
+            let base = list.len(a.bytes)
+            // Reserve a full displacement from the indexed load to the table.
+            let x = machine.Sum(base: machine.RAX, index: index, shift: shift, offset: 128)
+            load_at_op(mut a, dst, x, 1u8 << shift, false)?
+            let end = list.len(a.bytes)
+            ir.push(mut a.records, (end - 4, list.len(a.data) + end - base))
+            ir.extend(mut a.data, entries)
+            if let Some(next) = to {
+                if next == i + 1 {
+                    return Ok(())
+                }
+                return op(mut a, p, at, machine.Jump(to: next))
+            }
+            insn(mut a, b"\x31\xd2")?
+            return op(mut a, p, at, machine.Ret)
+        }
+    }
+    for j in restore .. end {
         op(mut a, p, At(block: i, op: j), p.blocks[i].ops[j])?
     }
     if p.frame != 0 {
@@ -911,7 +1035,7 @@ fn tail_jump(mut a: Asm, p: machine.Plan, i: u64, s: Sibling) -> Result[(), Enco
             width: 4,
             addend: -4,
             pc: member.FieldStart,
-            target: member.Function(s.target),
+            target: member.Function(target),
         ),
     )
     le32(mut a, 0)
@@ -1147,15 +1271,31 @@ fn switch_tail(b: ir.Body, p: machine.Plan, t: u64) -> Option[(u64, u64, u8)] {
     None
 }
 
-fn result_exit(b: ir.Body, p: machine.Plan, t: u64) -> Option[LookupExit] {
-    let take table = direct.result_table(b, t)?
+fn result_exit(b: ir.Body, p: machine.Plan, t: u64, mut uses: List[u64]) -> Option[LookupExit] {
+    let take table = direct.result_table_with_uses(b, t, mut uses)?
+    let (block, at, src) = switch_tail(b, p, t)?
+    let ir.Switch(arms: arms, otherwise: e, ..) = b.blocks[t].term else {
+        return None
+    }
+    // A forwarded edge must reach the constant directly in the final plan.
+    // A save or reload left on a trampoline still has to execute.
+    if int.widen(b.edges[int.widen(e.id)].target.id) != table.other
+        && way_for(p, t, block, at, int.wrapping_add(table.low, table.span + 1))?
+            != p.body[table.other] {
+        return None
+    }
     let (dst, to) = arm_result(p.blocks[p.body[table.other]].ops)?
-    for arm in table.arms {
+    for i in 0u64 .. list.len(table.arms) {
+        let arm = table.arms[i]
+        let a = b.arms[int.widen(arms.start) + i]
+        if int.widen(b.edges[int.widen(a.edge.id)].target.id) != arm
+            && way_for(p, t, block, at, a.key)? != p.body[arm] {
+            return None
+        }
         if arm_result(p.blocks[p.body[arm]].ops) != Some((dst, to)) {
             return None
         }
     }
-    let (block, at, src) = switch_tail(b, p, t)?
     Some(LookupExit(
         block: block,
         at: at,
@@ -1222,6 +1362,15 @@ fn jump_exit(b: ir.Body, p: machine.Plan, t: u64, mut ins: List[u64]) -> Option[
             }
             if option.is_some(input) {
                 index = machine.R10
+            }
+        }
+    } else if table.low == 0 && span & (span + 1) == 0 {
+        // The indirect-jump checker also needs a bound in the bytes. A
+        // low-bit mask leaves every incoming tag intact and replaces the test.
+        if let Some(k) = initial_compare(p.blocks[block].ops, at, src) {
+            if let Some(top) = direct.joined_tag_top(b, t) && top <= span {
+                start = k + 1
+                input = Some((k, machine.ArithImm(op: machine.And, dst: src, imm: ir.narrow(span))))
             }
         }
     }
@@ -1362,20 +1511,25 @@ fn way_for(p: machine.Plan, t: u64, block: u64, at: u64, key: u64) -> Option[u64
     None
 }
 
-fn table_exits(b: ir.Body, p: machine.Plan) -> (List[Option[LookupExit]], List[bool]) {
+fn table_exits(
+    b: ir.Body,
+    p: machine.Plan,
+    mut tails: List[Option[TailExit]],
+) -> (List[Option[LookupExit]], List[bool]) {
     let mut tables: List[Option[LookupExit]] = ir.empty_list()
     let mut omitted: List[bool] = ir.empty_list()
-    if list.len(b.arms) < int.widen(direct.JUMPED) {
+    if list.len(b.arms) < int.widen(direct.LOOKED_UP) {
         return (take tables, take omitted)
     }
     let mut ins: List[u64] = ir.empty_list()
     let mut served: List[bool] = ir.empty_list()
+    let mut uses: List[u64] = []
     for t in 0u64 .. list.len(b.blocks) {
-        let mut found = result_exit(b, p, t)
+        let mut found = result_exit(b, p, t, mut uses)
         if option.is_none(view found) {
             found = jump_exit(b, p, t, mut ins)
         }
-        if let Some(take exit) = take found {
+        if let Some(take mut exit) = take found {
             if list.is_empty(tables) {
                 for _ in 0u64 .. list.len(p.blocks) {
                     ir.push(mut tables, None)
@@ -1384,6 +1538,10 @@ fn table_exits(b: ir.Body, p: machine.Plan) -> (List[Option[LookupExit]], List[b
                 ir.fill(mut served, list.len(b.blocks), false)
             }
             if let Results(values: values, ..) = view exit.table {
+                if let Some(take tail) = bounded_lookup(b, p, t, exit) {
+                    exit.at = order.max(exit.at, tail.call + 1)
+                    put_tail(mut tails, list.len(p.blocks), exit.block, take tail)
+                }
                 for arm in values.arms {
                     omitted[p.body[arm]] = true
                 }

@@ -260,29 +260,67 @@ pkg type ResultTable {
     entries: Bytes,
     arms: List[u64],
     other: u64,
+    fallback: u64,
     join: Option[u64],
 }
 
-fn constant_arm(b: ir.Body, t: u64) -> Option[(u64, Option[u64])] {
-    let block = b.blocks[t]
-    if block.params.len != 0 || block.insts.len != 1 {
-        return None
-    }
-    let ir.Const(result: v, bits: bits) = b.insts[int.widen(block.insts.start)] else {
-        return None
-    }
-    let (args, join): (ir.Range, Option[u64]) = match block.term {
-        ir.Return(r) => (r, None),
-        ir.Jump(e) => {
-            let edge = b.edges[int.widen(e.id)]
-            (edge.args, Some(int.widen::[u32, u64](edge.target.id)))
+// Return the block that makes the constant. Empty jumps on either side of it
+// can already have disappeared from the allocated plan.
+fn constant_arm(
+    b: ir.Body,
+    edge: ir.EdgeId,
+    mut uses: List[u64],
+) -> Option[(u64, u64, Option[u64])] {
+    let mut next = b.edges[int.widen(edge.id)]
+    let mut made: Option[u64] = None
+    for _ in 0u64 .. 5 {
+        let t: u64 = int.widen(next.target.id)
+        let block = b.blocks[t]
+        if next.args.len != 0 || block.params.len != 0 {
+            return None
         }
-        ir.Branch(..) | ir.Switch(..) | ir.Raise(..) | ir.Propagate | ir.Unreachable => return None,
+        if block.insts.len != 0 {
+            if made != None || block.insts.len != 1 {
+                return None
+            }
+            made = Some(t)
+        }
+        let (args, join): (ir.Range, Option[u64]) = match block.term {
+            ir.Return(r) => (r, None),
+            ir.Jump(e) => {
+                next = b.edges[int.widen(e.id)]
+                if next.args.len == 0 {
+                    continue
+                }
+                let to: u64 = int.widen(next.target.id)
+                if b.blocks[to].params.len != 1 {
+                    return None
+                }
+                (next.args, Some(to))
+            }
+            ir.Branch(..)
+                | ir.Switch(..)
+                | ir.Raise(..)
+                | ir.Propagate
+                | ir.Unreachable => return None,
+        }
+        let arm = made?
+        let ir.Const(result: v, bits: bits) = b.insts[int.widen(b.blocks[arm].insts.start)] else {
+            return None
+        }
+        if args.len != 1 || b.pool[int.widen(args.start)] != v {
+            return None
+        }
+        if list.is_empty(uses) {
+            let mut defs: List[u64] = []
+            uses = lower.word_uses(b, mut defs)
+        }
+        if uses[ir.value_name(v)] != 1 {
+            return None
+        }
+        return Some((arm, bits, join))
     }
-    if args.len != 1 || b.pool[int.widen(args.start)] != v {
-        return None
-    }
-    Some((bits, join))
+    None
 }
 
 // The lowest key and the distance to the highest of the arms that do not go where `skip` goes,
@@ -335,6 +373,41 @@ pkg fn fallback_arm(b: ir.Body, arms: ir.Range, index: u64, other: ir.EdgeId) ->
 // The fewest keys that leave the other edge for a switch to jump through a table.
 pkg const JUMPED: u32 = 5
 
+pkg const LOOKED_UP: u32 = 4
+
+// A tag at a join is closed only if every edge supplies a known constant.
+// In particular the keys of a switch say nothing about its input parameter.
+pkg fn joined_tag_top(b: ir.Body, t: u64) -> Option[u64] {
+    let ir.Switch(value: key, ..) = b.blocks[t].term else {
+        return None
+    }
+    if t == 0 {
+        return None
+    }
+    let mut found: Option[u64] = None
+    for i in 0u64 .. int.widen(b.blocks[t].params.len) {
+        if ir.param(b, t, i) == key {
+            found = Some(i)
+            break
+        }
+    }
+    let slot = found?
+    let constants = body_consts(b)
+    let mut top: Option[u64] = None
+    for edge in b.edges {
+        if int.widen(edge.target.id) != t {
+            continue
+        }
+        if slot >= int.widen(edge.args.len) {
+            return None
+        }
+        let arg = b.pool[int.widen(edge.args.start) + slot]
+        let bits = const_of(constants, ir.value_name(arg))?
+        top = Some(order.max(option.unwrap_or(top, 0), bits))
+    }
+    top
+}
+
 fn jump_density(keys: u64, span: u64) -> bool {
     span < 1024 && span < 2 * keys || keys >= 12 && span < 256 && span < 4 * keys
 }
@@ -386,18 +459,22 @@ pkg fn jump_table(b: ir.Body, t: u64) -> Option[machine.JumpTable] {
 
 // No arm can read memory, fail, or leave any other value at the join.
 pkg fn result_table(b: ir.Body, t: u64) -> Option[ResultTable] {
+    let mut uses: List[u64] = []
+    result_table_with_uses(b, t, mut uses)
+}
+
+pkg fn result_table_with_uses(b: ir.Body, t: u64, mut uses: List[u64]) -> Option[ResultTable] {
     let ir.Switch(arms: arms, otherwise: e, ..) = b.blocks[t].term else {
         return None
     }
-    if arms.len < 6 || string.contains(b.spelling, "secret") {
+    if arms.len < LOOKED_UP || string.contains(b.spelling, "secret") {
         return None
     }
-    let other: u64 = int.widen(b.edges[int.widen(e.id)].target.id)
-    let (fallback, join) = constant_arm(b, other)?
     let (lo, span) = key_span(b, arms, None)?
     if span >= 4096 || span >= 2 * int.widen::[u32, u64](arms.len) {
         return None
     }
+    let (other, fallback, join) = constant_arm(b, e, mut uses)?
     let mut seen: List[bool] = ir.empty_list()
     let mut values: List[u64] = ir.empty_list()
     let mut blocks: List[u64] = ir.empty_list()
@@ -406,8 +483,7 @@ pkg fn result_table(b: ir.Body, t: u64) -> Option[ResultTable] {
     let mut count = 0u64
     for i in int.widen(arms.start) .. ir.end(arms) {
         let a = b.arms[i]
-        let target: u64 = int.widen(b.edges[int.widen(a.edge.id)].target.id)
-        let (bits, to) = constant_arm(b, target)?
+        let (target, bits, to) = constant_arm(b, a.edge, mut uses)?
         if to != join {
             return None
         }
@@ -419,12 +495,15 @@ pkg fn result_table(b: ir.Body, t: u64) -> Option[ResultTable] {
             values[slot] = bits
         }
     }
-    if count < 6 || span >= count * 2 {
+    if count < int.widen(LOOKED_UP) || span >= count * 2 {
         return None
     }
     let mut largest = 0u64
     for v in values {
         largest = order.max(largest, v)
+    }
+    if count < 6 && largest >= 65536 {
+        return None
     }
     let shift: u8 = if largest < 256 {
         0
@@ -449,6 +528,7 @@ pkg fn result_table(b: ir.Body, t: u64) -> Option[ResultTable] {
         entries: take data,
         arms: take blocks,
         other: other,
+        fallback: fallback,
         join: join,
     ))
 }

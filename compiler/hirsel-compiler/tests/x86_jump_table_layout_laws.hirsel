@@ -154,3 +154,279 @@ fn x86_failure_dispatch_preserves_distinct_messages() {
         assert(count == 1)
     }
 }
+
+fn lut_chain(n: u64, hops: u64, after: bool) -> ir.Body {
+    let mut arms = clone("")
+    let mut blocks = clone("")
+    let join = 1 + (n + 1) * (hops + 1)
+    for i in 0u64 .. n + 1 {
+        let start = 1 + i * (hops + 1)
+        if i < n {
+            if i != 0 {
+                string.push(mut arms, ", ")
+            }
+            string.push(mut arms, "\(i) -> b\(start)")
+        }
+        let bits = if i == n {
+            99u64
+        } else {
+            13 + 19 * i
+        }
+        for j in 0u64 .. hops + 1 {
+            string.push(mut blocks, "b\(start + j):\n")
+            if j
+                == (
+                    if after {
+                        0u64
+                    } else {
+                        hops
+                    }
+                ) {
+                string.push(mut blocks, "  v\(i + 1) = const \(bits)\n")
+            }
+            if j < hops {
+                string.push(mut blocks, "  jump b\(start + j + 1)\n")
+            } else {
+                string.push(mut blocks, "  jump b\(join)(v\(i + 1))\n")
+            }
+        }
+    }
+    load(
+        "graph v1\nvalues \(n + 3)\nb0(v0):\n  switch v0 [\(arms)] else b\(join - hops - 1)\n\(blocks)b\(join)(v\(n + 2)):\n  return v\(n + 2)\n",
+    )
+}
+
+fn lut_guards(m: member.Member) -> u64 {
+    let mut count = 0u64
+    for op in decoded(code_of(m)) {
+        if op.opcode == 0x77 || op.opcode == 0x0F87 {
+            count += 1
+        }
+    }
+    count
+}
+
+@test
+fn x86_result_tables_follow_empty_jumps_and_guard_unbounded_words() {
+    for n in [4u64, 8u64, 16u64] {
+        for after in [true, false] {
+            for hops in [0u64, 1u64, 4u64] {
+                let b = lut_chain(n, hops, after)
+                let table = option.unwrap(direct.result_table(b, 0))
+                assert(table.low == 0 && table.span == n - 1)
+                let width = if n == 16 {
+                    2u64
+                } else {
+                    1u64
+                }
+                for v3 in [true, false] {
+                    let m = tier_member(b, v3)
+                    assert(
+                        list.len(m.sections) == 2
+                            && m.sections[1].len
+                                == n * width, "size \(n), hops \(hops), after \(after)",
+                    )
+                    assert(lut_guards(m) == 1)
+                    for key in 0u64 .. n {
+                        assert(byte_run(m, 0x40_0000, [key]) == (13 + key * 19, 0, 0))
+                    }
+                    for key in [n, n + 1, 1u64 << 63, int.U64_MAX] {
+                        assert(byte_run(m, 0x40_0000, [key]) == (99, 0, 0))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@test
+fn x86_result_tables_reject_secret_sparse_and_repeated_keys() {
+    let mut b = lut_chain(8, 1, false)
+    assert(option.is_some(direct.result_table(b, 0)))
+    assert(option.is_some(direct.jump_table(b, 0)))
+    b.spelling = "secret_pick"
+    assert(option.is_none(direct.result_table(b, 0)))
+    assert(option.is_none(direct.jump_table(b, 0)))
+    assert(list.len(tier_member(b, false).sections) == 1)
+    for n in [3u64, 8u64] {
+        let mut sparse = lut_chain(n, 1, false)
+        sparse.arms[1].key = 1000
+        sparse.arms[2].key = 1u64 << 63
+        assert(option.is_none(direct.result_table(sparse, 0)))
+        assert(option.is_none(direct.jump_table(sparse, 0)))
+        assert(list.len(tier_member(sparse, false).sections) == 1)
+    }
+    let mut repeated = lut_chain(4, 1, false)
+    repeated.arms[3].key = 0
+    assert(option.is_none(direct.result_table(repeated, 0)))
+    repeated.arms[3].key = 8
+    assert(option.is_none(direct.result_table(repeated, 0)))
+}
+
+@test
+fn x86_result_tables_require_a_single_use_constant_and_a_common_exit() {
+    assert(option.is_none(direct.result_table(lut_chain(8, 5, false), 0)))
+    let text =
+        #|graph v1
+        #|values 5
+        #|b0(v0):
+        #|  switch v0 [0 -> b1, 1 -> b1, 2 -> b1, 3 -> b1] else b1
+        #|b1:
+        #|  jump b2
+        #|b2:
+        #|  v1 = const 7
+        #|  jump b3(v1)
+        #|b3(v2):
+        #|  return v2
+        #|
+    assert(option.is_some(direct.result_table(load(text), 0)))
+    let effect = swap(text, "jump b2", "v4 = call f0 (v0)\n  jump b2")
+    let live = swap(text, "return v2", "v3 = add v2, v1\n  return v3")
+    for s in [effect, live] {
+        assert(option.is_none(direct.result_table(load(s), 0)))
+    }
+    let mut b = lut_chain(4, 1, false)
+    let ir.Jump(e) = b.blocks[2].term else {
+        fail("missing arm exit")
+    }
+    b.blocks[2].term = ir.Return(b.edges[int.widen(e.id)].args)
+    assert(option.is_none(direct.result_table(b, 0)))
+}
+
+fn masked_lut(mask: u64, n: u64) -> ir.Body {
+    let b = lut_chain(n, 1, false)
+    let s = swap(graph.print(b), "values \(n + 3)", "values \(n + 5)")
+    load(swap(
+        s,
+        "switch v0", "v\(n + 3) = const \(mask)\n  v\(n + 4) = bitand v0, v\(n + 3)\n  switch v\(n + 4)",
+    ))
+}
+
+@test
+fn x86_result_guards_follow_the_index_mask_and_the_final_slot() {
+    for (
+        mask,
+        n,
+        guards,
+    ) in [
+        (3u64, 4u64, 0u64),
+        (7u64, 7u64, 0u64),
+        (7u64, 8u64, 0u64),
+        (15u64, 16u64, 0u64),
+        (15u64, 8u64, 1u64),
+        (int.U64_MAX, 8u64, 1u64),
+    ] {
+        let b = masked_lut(mask, n)
+        for v3 in [false, true] {
+            let m = tier_member(b, v3)
+            assert(list.len(m.sections) == 2)
+            assert(lut_guards(m) == guards, "mask \(mask), n \(n)")
+            for i in 0u64 .. 32 {
+                for key in [i, int.U64_MAX - i] {
+                    let k = key & mask
+                    let want = if k < n {
+                        13 + 19 * k
+                    } else {
+                        99u64
+                    }
+                    assert(byte_run(m, 0x7F31_2345_6000, [key]) == (want, 0, 0))
+                }
+            }
+        }
+    }
+    let mut shifted = masked_lut(7, 8)
+    for i in 0u64 .. 8 {
+        shifted.arms[i].key += 1
+    }
+    let m = tier_member(shifted, false)
+    assert(lut_guards(m) == 1)
+    assert(byte_run(m, 0x40_0000, [0]) == (99, 0, 0))
+    let wide = load(swap(graph.print(masked_lut(7, 7)), "const 99", "const 65537"))
+    let guarded = tier_member(wide, false)
+    assert(lut_guards(guarded) == 1)
+    assert(byte_run(guarded, 0x40_0000, [7]) == (65537, 0, 0))
+}
+
+fn joined_tag_switch(second: String, constants: bool) -> ir.Body {
+    let text =
+        #|graph v1
+        #|values 15
+        #|b0(v0):
+        #|  v1 = const 5
+        #|  v2 = lt u64 v0, v1
+        #|  branch v2, b1, b2
+        #|b1:
+        #|  v3 = const 0
+        #|  jump b3(v3)
+        #|b2:
+        #|  v4 = const 7
+        #|  jump b3(v4)
+        #|b3(v5):
+        #|  switch v5 [0 -> b4, 1 -> b5, 2 -> b6, 3 -> b7, 4 -> b8, 5 -> b9, 6 -> b10, 7 -> b11] else b12
+        #|b4:
+        #|  v6 = const 13
+        #|  return v6
+        #|b5:
+        #|  v7 = const 27
+        #|  return v7
+        #|b6:
+        #|  v8 = const 39
+        #|  return v8
+        #|b7:
+        #|  v9 = const 45
+        #|  return v9
+        #|b8:
+        #|  v10 = const 58
+        #|  return v10
+        #|b9:
+        #|  v11 = const 64
+        #|  return v11
+        #|b10:
+        #|  v12 = const 77
+        #|  return v12
+        #|b11:
+        #|  v13 = const 81
+        #|  return v13
+        #|b12:
+        #|  v14 = const 99
+        #|  return v14
+        #|
+    let src = swap(text, "jump b3(v4)", "jump b3(\(second))")
+    if constants {
+        return load(src)
+    }
+    load(swap(src, "v6 = const 13", "v6 = add v0, v0"))
+}
+
+@test
+fn x86_joined_tags_need_a_bound_on_every_incoming_edge() {
+    for constants in [true, false] {
+        for second in ["v4", "v0"] {
+            let b = joined_tag_switch(second, constants)
+            let m = tier_member(b, false)
+            let bounded = second == "v4"
+            let guards = if bounded {
+                0u64
+            } else {
+                1u64
+            }
+            assert(lut_guards(m) == guards, "constants \(constants), second \(second)")
+            for x in [2u64, 7u64, 8u64, int.U64_MAX] {
+                let (value, status, jumps) = byte_run(m, 0x40_0000, [x])
+                let want = if x == 2 {
+                    if constants {
+                        13u64
+                    } else {
+                        4u64
+                    }
+                } else if bounded || x == 7 {
+                    81u64
+                } else {
+                    99u64
+                }
+                assert(status == 0 && value == want)
+                assert((jumps == 1) == (!constants && want != 99))
+            }
+        }
+    }
+}
