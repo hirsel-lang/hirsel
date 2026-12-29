@@ -1305,29 +1305,125 @@ fn append(mut l: Lower, ptr: ir.ValueId, from: ir.ValueId, layout: ListLayout) {
 }
 
 // A valid UTF-8 string has exactly one non-continuation byte per scalar.
+// In signed i8, continuation bytes (0x80..0xbf) are -128..-65, so (b as i8) > -65 matches leads.
 fn scalar_count(mut l: Lower, ptr: ir.ValueId) -> ir.ValueId {
     let data = read_word(mut l, ptr, 0)
     let len = read_word(mut l, ptr, 1)
     let zero = constant(mut l, 0)
     let unit = constant(mut l, 1)
+    let five = constant(mut l, 5)
+    let sixteen = constant(mut l, 16)
+    let thirty_two = constant(mut l, 32)
+    let max_batch = constant(mut l, 255)
     let mask = constant(mut l, 0xc0)
     let continuation = constant(mut l, 0x80)
-    let head = block(mut l, 2)
-    let body = block(mut l, 0)
+    let repeat = lane_repeat(8)
+    let v_limit = constant(mut l, 0xbfu64 * repeat)
+
+    let ge16 = compare(mut l, ir.Ge, types.U64, len, sixteen)
+    let batch_head = block(mut l, 2)
+    let batch_setup = block(mut l, 0)
+    let inner_head = block(mut l, 5)
+    let inner_body = block(mut l, 0)
+    let batch_reduce = block(mut l, 0)
+    let rem16_check = block(mut l, 2)
+    let rem16_body = block(mut l, 0)
+    let tail_head = block(mut l, 2)
+    let tail_body = block(mut l, 0)
     let done = block(mut l, 0)
-    jump2(mut l, head, zero, zero)
-    l.cur = Some(head)
-    let pair = params_of(l, head)
+
+    let yes_vec = edge(mut l, batch_head, [zero, zero])
+    let no_vec = edge(mut l, tail_head, [zero, zero])
+    close(mut l, ir.Branch(condition: ge16, yes: yes_vec, no: no_vec))
+
+    // Outer batch loop: each batch processes 1..255 * 32 bytes (<= 8160B) with zero u8 wrap.
+    l.cur = Some(batch_head)
+    let bp = params_of(l, batch_head)
+    let b_pos = bp[0]
+    let b_total = bp[1]
+    let b_rem = wrap(mut l, ir.Sub, len, b_pos)
+    let has32 = compare(mut l, ir.Ge, types.U64, b_rem, thirty_two)
+    let yes32 = edge(mut l, batch_setup, ir.empty_list())
+    let no32 = edge(mut l, rem16_check, [b_pos, b_total])
+    close(mut l, ir.Branch(condition: has32, yes: yes32, no: no32))
+
+    l.cur = Some(batch_setup)
+    let chunks = unchecked_shift(mut l, ir.Shr, types.U64, b_rem, five)
+    let over = compare(mut l, ir.Gt, types.U64, chunks, max_batch)
+    let batch = select(mut l, over, max_batch, chunks)
+    let batch_bytes = unchecked_shift(mut l, ir.Shl, types.U64, batch, five)
+    let batch_end = wrap(mut l, ir.Add, b_pos, batch_bytes)
+    jump(mut l, inner_head, [b_pos, zero, zero, zero, zero])
+
+    // Inner 32-byte unrolled loop: 2 independent 16B accumulators (acc0, acc1).
+    l.cur = Some(inner_head)
+    let ip = params_of(l, inner_head)
+    let at = ip[0]
+    let a0_lo = ip[1]
+    let a0_hi = ip[2]
+    let a1_lo = ip[3]
+    let a1_hi = ip[4]
+    let more32 = compare(mut l, ir.Lt, types.U64, at, batch_end)
+    branch(mut l, more32, inner_body, batch_reduce)
+
+    l.cur = Some(inner_body)
+    let p = wrap(mut l, ir.Add, data, at)
+    let w0 = read_word(mut l, p, 0)
+    let w1 = read_word(mut l, p, 1)
+    let w2 = read_word(mut l, p, 2)
+    let w3 = read_word(mut l, p, 3)
+    let m0 = vector_call(mut l, "gt_i8", [w0, w1, v_limit, v_limit], 2)
+    let m1 = vector_call(mut l, "gt_i8", [w2, w3, v_limit, v_limit], 2)
+    let next_a0 = vector_call(mut l, "sub_i8", [a0_lo, a0_hi, m0[0], m0[1]], 2)
+    let next_a1 = vector_call(mut l, "sub_i8", [a1_lo, a1_hi, m1[0], m1[1]], 2)
+    let next_at = wrap(mut l, ir.Add, at, thirty_two)
+    jump(mut l, inner_head, [next_at, next_a0[0], next_a0[1], next_a1[0], next_a1[1]])
+
+    // Single horizontal reduction per batch of up to 8160 bytes.
+    l.cur = Some(batch_reduce)
+    let s0 = vector_call(mut l, "sad_i8", [a0_lo, a0_hi, zero, zero], 2)
+    let s1 = vector_call(mut l, "sad_i8", [a1_lo, a1_hi, zero, zero], 2)
+    let sum = vector_call(mut l, "add_i64", [s0[0], s0[1], s1[0], s1[1]], 2)
+    let pair_sum = wrap(mut l, ir.Add, sum[0], sum[1])
+    let new_total = wrap(mut l, ir.Add, b_total, pair_sum)
+    jump2(mut l, batch_head, batch_end, new_total)
+
+    // Optional single 16-byte chunk for 16..31 remaining bytes.
+    l.cur = Some(rem16_check)
+    let rp = params_of(l, rem16_check)
+    let r_pos = rp[0]
+    let r_total = rp[1]
+    let r_rem = wrap(mut l, ir.Sub, len, r_pos)
+    let has16 = compare(mut l, ir.Ge, types.U64, r_rem, sixteen)
+    let yes16 = edge(mut l, rem16_body, ir.empty_list())
+    let no16 = edge(mut l, tail_head, [r_pos, r_total])
+    close(mut l, ir.Branch(condition: has16, yes: yes16, no: no16))
+
+    l.cur = Some(rem16_body)
+    let p16 = wrap(mut l, ir.Add, data, r_pos)
+    let lo = read_word(mut l, p16, 0)
+    let hi = read_word(mut l, p16, 1)
+    let m16 = vector_call(mut l, "gt_i8", [lo, hi, v_limit, v_limit], 2)
+    let c16 = vector_call(mut l, "sub_i8", [zero, zero, m16[0], m16[1]], 2)
+    let s16 = vector_call(mut l, "sad_i8", [c16[0], c16[1], zero, zero], 2)
+    let sum16 = wrap(mut l, ir.Add, s16[0], s16[1])
+    let after16 = wrap(mut l, ir.Add, r_pos, sixteen)
+    let total16 = wrap(mut l, ir.Add, r_total, sum16)
+    jump2(mut l, tail_head, after16, total16)
+
+    // Scalar tail for 0..15 bytes (and entry point for strings shorter than 16 bytes).
+    l.cur = Some(tail_head)
+    let pair = params_of(l, tail_head)
     let more = compare(mut l, ir.Lt, types.U64, pair[0], len)
-    branch(mut l, more, body, done)
-    l.cur = Some(body)
+    branch(mut l, more, tail_body, done)
+    l.cur = Some(tail_body)
     let addr = address(mut l, ir.ValueBase(data), [ir.Byte(pair[0])])
     let byte = load(mut l, addr)
     let top = wrap(mut l, ir.BitAnd, byte, mask)
     let lead = compare(mut l, ir.Ne, types.U64, top, continuation)
     let next = wrap(mut l, ir.Add, pair[0], unit)
     let count = wrap(mut l, ir.Add, pair[1], lead)
-    jump2(mut l, head, next, count)
+    jump2(mut l, tail_head, next, count)
     l.cur = Some(done)
     pair[1]
 }
