@@ -1880,6 +1880,115 @@ fn front_sessions_keep_credit_and_writes_with_their_exchange(
     Ok(())
 }
 
+type RepeatedFrontWrite: send {
+    stream: Socket,
+    clock: Clock,
+    first: Bytes,
+    again: Bytes,
+    timed_out: Sender[()],
+    resume: Receiver[()],
+}
+
+fn write_front_again_after_a_timeout(take job: RepeatedFrontWrite) -> Result[(), NetError] waits {
+    let RepeatedFrontWrite(
+        stream: take stream,
+        clock,
+        first: take first,
+        again: take again,
+        timed_out: take timed_out,
+        resume: take resume,
+    ) = take job
+    let (take held, take sink) = net.split(take stream)
+    let mut output = take sink
+    let soon = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 20u64))
+    let Error(TimedOut) = host.send_pair(mut output, first, b"", soon) else {
+        fail("a write ended with no receipt")
+    }
+    result.unwrap(channel.send(timed_out, ()))
+    result.unwrap(channel.receive(resume))
+    let mut at = 0u64
+    while at < list.len(again) {
+        at += host.send_pair(mut output, list.slice(again, at, list.len(again)), b"", Never)?
+    }
+    let _ = take held
+    Ok(())
+}
+
+// A writer that checks its reply again while it waits repeats a write the Front has taken.
+@test
+fn front_takes_a_repeated_write_once(tasks: Tasks, clock: Clock) waits {
+    let reply = b"0123456789ab"
+    for (same, receipt_first) in [(true, true), (true, false), (false, true), (false, false)] {
+        let again = if same {
+            clone(reply)
+        } else {
+            b"ba9876543210"
+        }
+        let LawFrontService(
+            network,
+            service: take service,
+            deliverer: take control,
+            events,
+            ..,
+        ) = law_front_service(tasks, 8u64, 0u64, 1u64)
+        let mut control_input = take control
+        open_law_front(mut control_input, 1u64, list.new())
+        let (timed_out, waited): (Sender[()], Receiver[()]) = channel.new(1u64)
+        let (resume, resumed): (Sender[()], Receiver[()]) = channel.new(1u64)
+        let writer = task.spawn(
+            tasks,
+            bytes 65536u64,
+            RepeatedFrontWrite(
+                stream: result.unwrap(front_virtual_socket(network)),
+                clock,
+                first: clone(reply),
+                again: clone(again),
+                timed_out: take timed_out,
+                resume: take resumed,
+            ),
+            write_front_again_after_a_timeout,
+        )
+        let Frames(_, take client) = result.unwrap(channel.receive(events)) else {
+            fail("the first write never reached the Front")
+        }
+        let mut seen = take client
+        assert(seen == b"01234567")
+        result.unwrap(channel.receive(waited))
+        if receipt_first {
+            send_law_front_frame(mut control_input, Written(1u64, 8u64))
+        }
+        result.unwrap(channel.send(resume, ()))
+        if !same {
+            // The client holds bytes this reply does not begin with.
+            let Close(1u64, _) = result.unwrap(channel.receive(events)) else {
+                fail("another reply continued the first one")
+            }
+            let Ok(Error(Reset)) = task.join(take writer) else {
+                fail("another reply was confirmed by the first one's receipt")
+            }
+        } else {
+            if !receipt_first {
+                let soon = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 50u64))
+                let Error(Empty) = channel.receive_until(events, soon) else {
+                    fail("a repeated write ended its reply or reached the Front twice")
+                }
+                send_law_front_frame(mut control_input, Written(1u64, 8u64))
+            }
+            let Frames(_, rest) = result.unwrap(channel.receive(events)) else {
+                fail("the reply stopped after its first write")
+            }
+            list.append(mut seen, rest)
+            assert(seen == reply)
+            send_law_front_frame(mut control_input, Written(1u64, list.len(rest)))
+            let Ok(Ok(())) = task.join(take writer) else {
+                fail("the writer never learned that its reply was taken")
+            }
+        }
+        let _ = take control_input
+        result.unwrap(task.join(take service))
+    }
+}
+
 fn probe_then_read_front_twice(take stream: Socket) -> Result[Bytes, NetError] waits {
     let (take source, take held) = net.split(take stream)
     let mut input = take source

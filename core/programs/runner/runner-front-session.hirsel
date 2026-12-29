@@ -1202,7 +1202,19 @@ type ExchangeRole: key = ExchangeOpening | WriteLegOpening | ExchangeActive
 
 type ExchangeRead = ReadIdle | ReadWaiting(Option[u64], Call[NetOp]) | ReadReleased
 
-type ExchangeWrite = WriteIdle | WriteWaiting(u64, Call[NetOp]) | WriteReleased
+// The bytes the Front holds of a write, by their count and checksum.
+type FrontOffer: key {
+    count: u64,
+    sum: u32,
+}
+
+// The Front keeps the bytes of a write whose caller stops waiting for them, so that caller's
+// next write must repeat them. WriteTaken holds a receipt that came between the two.
+type ExchangeWrite =
+    WriteIdle
+    | WriteWaiting(FrontOffer, Call[NetOp])
+    | WriteTaken(FrontOffer, u64)
+    | WriteReleased
 
 fn exchange_read_closed(row: FrontExchange) -> bool noalloc {
     if let ReadReleased = view row.reading {
@@ -1221,11 +1233,31 @@ fn exchange_write_closed(row: FrontExchange) -> bool noalloc {
 }
 
 fn exchange_writing(row: FrontExchange) -> bool noalloc {
-    if let WriteWaiting(..) = view row.writing {
-        true
-    } else {
-        false
+    match view row.writing {
+        WriteWaiting(..) | WriteTaken(..) => true,
+        WriteIdle | WriteReleased => false,
     }
+}
+
+fn front_write_bytes(request: Call[NetOp], wanted: u64) -> Bytes {
+    let mut data: Bytes = list.with_capacity(wanted)
+    let _ = provide.payload_prefix(request, 1u64, wanted, mut data)
+    let _ = provide.payload_prefix(request, 2u64, wanted - list.len(data), mut data)
+    take data
+}
+
+fn front_offer(data: Bytes) -> FrontOffer noalloc {
+    FrontOffer(count: list.len(data), sum: std.crc32.hash(data))
+}
+
+// Whether this write begins with the bytes the Front already holds of the last one.
+fn front_repeats(row: FrontExchange, request: Call[NetOp], whole: u64) -> bool {
+    let offer = match view row.writing {
+        WriteWaiting(offer, _) => offer,
+        WriteTaken(offer, _) => offer,
+        WriteIdle | WriteReleased => return false,
+    }
+    whole >= offer.count && front_offer(front_write_bytes(request, offer.count)) == offer
 }
 
 type FrontExchange {
@@ -1406,6 +1438,20 @@ fn front_write(
         let _ = front_net_reply(mut port, take request, Count(0u64))
         return true
     }
+    if !row.disconnected && front_repeats(row, request, whole) {
+        match replace(mut row.writing, WriteIdle) {
+            WriteWaiting(offer, _) => {
+                row.writing = WriteWaiting(offer, take request)
+            },
+            WriteTaken(offer, count) => {
+                if !front_net_reply(mut port, take request, Count(count)) {
+                    row.writing = WriteTaken(offer, count)
+                }
+            },
+            WriteIdle | WriteReleased => fail("a repeated write has a first one"),
+        }
+        return true
+    }
     if row.disconnected || exchange_write_closed(row) || exchange_writing(row) {
         let _ = front_net_reply(mut port, take request, Failed(Reset))
         if !row.disconnected && exchange_writing(row) {
@@ -1421,30 +1467,30 @@ fn front_write(
         }
         let mut credential: Bytes = list.with_capacity(tail)
         provide.payload(request, 2u64, mut credential)
+        let offer = front_offer(front_write_bytes(request, whole))
         if !queue_front_output(output, WriteLegCredential(id, take credential)) {
             return false
         }
         row.role = ExchangeActive
-        row.writing = WriteWaiting(1u64 + tail, take request)
+        row.writing = WriteWaiting(offer, take request)
         return true
     }
     let extra = order.min(wide, int.saturating_sub(order.min(widest, whole), maximum))
     wide -= extra
     row.wide = extra
     let wanted = order.min(maximum, whole) + extra
-    let mut data: Bytes = list.with_capacity(wanted)
-    let _ = provide.payload_prefix(request, 1u64, wanted, mut data)
-    let _ = provide.payload_prefix(request, 2u64, wanted - list.len(data), mut data)
+    let data = front_write_bytes(request, wanted)
     let count = list.len(data)
     if count == 0u64 {
         return false
     }
+    let offer = front_offer(data)
     let mut spans: List[(u64, u64)] = list.with_capacity(1u64)
     list.push(mut spans, (id, count))
     if !queue_front_output(output, Frames(take spans, take data)) {
         return false
     }
-    row.writing = WriteWaiting(count, take request)
+    row.writing = WriteWaiting(offer, take request)
     true
 }
 
@@ -1580,10 +1626,12 @@ fn front_incoming(
                 return true
             }
             if let WriteWaiting(offered, take writer) = replace(mut row.writing, WriteIdle) {
-                if count == 0u64 || count > offered {
+                if count == 0u64 || count > offered.count {
                     return false
                 }
-                let _ = front_net_reply(mut port, take writer, Count(count))
+                if !front_net_reply(mut port, take writer, Count(count)) {
+                    row.writing = WriteTaken(offered, count)
+                }
             } else if row.role == ExchangeOpening && !row.disconnected {
                 let Some(to) = view sessions.wire else {
                     return false
