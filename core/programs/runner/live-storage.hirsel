@@ -1,0 +1,484 @@
+pub opaque type Installation: send {
+    directory: Dir,
+    place: Bytes,
+    caller: store.Caller,
+}
+
+pub fn persist(mut access: Access, directory: Dir, place: Bytes, caller: store.Caller) {
+    access.storage = CrashDurable
+    access.installation = Some(Installation(directory, place: clone(place), caller: clone(caller)))
+}
+
+type SavedQueue: codec + send {
+    token: Bytes,
+    stream: store.StreamId,
+    epoch: u64,
+    genesis: bool,
+    allocated: Option[u64],
+    settled: Option[u64],
+    deadline: Option[u32],
+}
+
+type Delivery: codec + send {
+    byte_count: u64,
+    page: u64,
+    fates: List[Fate],
+}
+
+type Saved: codec + send {
+    format: u32,
+    place: Bytes,
+    caller: store.Caller,
+    history: Option[wire_client.Deployment],
+    entries: List[Bytes],
+    generation: Bytes,
+    default_queue: Bytes,
+    high: u64,
+    order: u64,
+    queues: List[SavedQueue],
+    items: List[StoredFlight],
+    deliveries: List[Delivery],
+    wall: u64,
+    mono: u64,
+}
+
+type Owner: send {
+    handle: u64,
+    send_id: Option[u64],
+}
+
+type Journal: send {
+    directory: Dir,
+    lock: std.file.Lock,
+    maximum: u64,
+    state: Saved,
+    images: Images,
+    authorized: bool,
+    claiming: Option[u64],
+    owners: Map[u64, Owner],
+    handles: Map[u64, u64],
+    failed: bool,
+    outstanding: Map[u64, ()],
+    starts: u64,
+}
+
+fn random_token(random: Random) -> Bytes {
+    let mut token: Bytes = list.with_capacity(16)
+    host.random(random, mut token)
+    take token
+}
+
+fn valid_saved(
+    state: Saved,
+    scope: Installation,
+    entries: List[EntryMeta],
+    limits: Limits,
+) -> bool {
+    if state.format != 1
+        || state.place != scope.place
+        || state.caller != scope.caller
+        || list.len(state.default_queue) != 16
+        || list.len(state.generation) != 16
+        || list.len(state.queues) > limits.queue_intents_max
+        || list.len(state.items) > limits.queue_intents_max {
+        return false
+    }
+    if list.len(state.entries) != list.len(entries) {
+        return false
+    }
+    for i in 0 .. list.len(entries) {
+        if entries[i].key != state.entries[i] {
+            return false
+        }
+    }
+    let mut total = budget_zero()
+    let mut seen: Map[u64, ()] = map.new()
+    for d in state.deliveries {
+        total = budget_add(total, delivery_cost(d))
+        for fate in d.fates {
+            if fate.intent.id == 0
+                || fate.intent.id > state.high
+                || map.contains(seen, fate.intent.id) {
+                return false
+            }
+            map.insert(mut seen, fate.intent.id, ())
+        }
+    }
+    if !budget_fits(total, usable_budget(limits))
+        || list.len(state.deliveries) >= limits.page_slots {
+        return false
+    }
+    let mut size = 0u64
+    let mut ids: Map[u64, ()] = map.new()
+    let mut order = 0u64
+    for f in state.items {
+        let i: u64 = int.widen(f.slot)
+        if i >= list.len(entries)
+            || entries[i].kind != Transact
+            || entries[i].key != f.entry_key
+            || list.len(f.queue) != 16
+            || f.order <= order
+            || f.order > state.order
+            || f.intent.id == 0
+            || f.intent.id > state.high
+            || map.contains(ids, f.intent.id)
+            || list.len(f.arg) > limits.queue_bytes_max - size {
+            return false
+        }
+        let Some(caller) = flight_caller(f.state) else {
+            return false
+        }
+        if caller != state.caller {
+            return false
+        }
+        let numbered = entries[i].recovery == Some(Recovered)
+        if let FlightQueued(route, _, _) = f.state {
+            if route
+                != (
+                    if numbered {
+                        KeyedFlightRoute(FlightTransaction)
+                    } else {
+                        LocalFlightRoute
+                    }
+                ) {
+                return false
+            }
+        }
+        if let FlightLocalSent(..) = f.state {
+            if numbered || saved_queue(state, f.queue) == None {
+                return false
+            }
+        }
+        if let Some(call) = keyed_in_flight(f.state) {
+            let Some(at) = saved_queue(state, f.queue) else {
+                return false
+            }
+            let q = view state.queues[at]
+            if q.stream != call.stream
+                || q.allocated != Some(call.p)
+                || q.deadline == None
+                || q.genesis
+                || !numbered
+                || call.kind != FlightTransaction {
+                return false
+            }
+        }
+        order = f.order
+        size += list.len(f.arg)
+        map.insert(mut ids, f.intent.id, ())
+    }
+    let mut tokens: Map[Bytes, ()] = map.new()
+    let mut streams: Map[(u64, u64), ()] = map.new()
+    for q in state.queues {
+        if list.len(q.token) != 16 || map.contains(tokens, q.token) || state.history == None {
+            return false
+        }
+        if map.contains(streams, (q.stream.t, q.stream.n)) {
+            return false
+        }
+        map.insert(mut streams, (q.stream.t, q.stream.n), ())
+        if q.epoch == 0 || (q.genesis && q.allocated != None) {
+            return false
+        }
+        if q.allocated != q.settled {
+            let Some(pos) = q.allocated else {
+                return false
+            }
+            if q.deadline == None
+                || (
+                    if let Some(prev) = q.settled {
+                        prev >= pos || pos - prev != 1
+                    } else {
+                        pos != 0
+                    }
+                ) {
+                return false
+            }
+            let mut found = false
+            for f in state.items {
+                if f.queue == q.token && option.is_some(keyed_in_flight(f.state)) {
+                    if found {
+                        return false
+                    }
+                    found = true
+                }
+            }
+            if !found {
+                return false
+            }
+        } else if q.deadline != None {
+            return false
+        }
+        map.insert(mut tokens, clone(q.token), ())
+    }
+    true
+}
+
+fn store_journal(mut j: Journal, clock: Clock) -> bool waits {
+    j.state.wall = host.wall_ms(clock)
+    j.state.mono = host.mono_ns(clock)
+    let Ok(size) = std.codec.encoded_len(std.codec.of(), j.state) else {
+        return false
+    }
+    if size > j.maximum {
+        return false
+    }
+    let mut payload: Bytes = list.with_capacity(size)
+    if let Error(_) = std.codec.encode_bounded(std.codec.of(), mut payload, j.state, size) {
+        return false
+    }
+    result.is_ok(std.file.replace(j.directory, "live.state", payload))
+}
+
+fn open_journal(
+    access: Access,
+    entries: List[EntryMeta],
+    limits: Limits,
+    clock: Clock,
+    random: Random,
+) -> Result[Option[Journal], OpenError] waits {
+    if access.storage == SessionMemory {
+        return Ok(None)
+    }
+    let Some(scope) = view access.installation else {
+        return Error(CapabilityUnavailable(CrashDurable))
+    }
+    if list.is_empty(scope.place) || !runner.managed_caller(scope.caller) {
+        return Error(InvalidLimits("durable storage requires a Place and a named Caller"))
+    }
+    let dir = scope.directory
+    let f = std.file.open(dir, "live.lock", ReadWrite) ?=> |_| CapabilityUnavailable(CrashDurable)
+    let lock = std.file.try_lock(take f) ?=> |_| CapabilityUnavailable(CrashDurable)
+    let max = int.saturating_add(
+        limits.queue_bytes_max,
+        int.saturating_add(
+            limits.hard.byte_count,
+            int.saturating_mul(1024u64, limits.queue_intents_max),
+        ),
+    )
+    let mut raw: Bytes = list.new()
+    let mut keys: List[Bytes] = list.new()
+    for entry in entries {
+        list.push(mut keys, clone(entry.key))
+    }
+    let state: Saved = match std.file.read_bounded(dir, mut raw, "live.state", max) {
+        Ok(()) => {
+            let loaded: Saved = std.codec.decode(std.codec.of(), raw)
+                ?=> |_| CapabilityUnavailable(CrashDurable)
+            if !valid_saved(loaded, scope, entries, limits) {
+                return Error(CapabilityUnavailable(CrashDurable))
+            }
+            take loaded
+        },
+        Error(
+            ReadError(Io(NotFound)),
+        ) => Saved(
+            format: 1,
+            place: clone(scope.place),
+            caller: clone(scope.caller),
+            history: None,
+            entries: take keys,
+            generation: random_token(random),
+            default_queue: random_token(random),
+            high: 0,
+            order: 0,
+            queues: [],
+            items: [],
+            deliveries: [],
+            wall: 0,
+            mono: 0,
+        ),
+        Error(
+            ReadError(Io(Denied | Exists | Closed | Other(_) | NoSpace) | NotUtf8) | TooLarge(_),
+        ) => return Error(CapabilityUnavailable(CrashDurable)),
+    }
+    let images = load_images(dir, state, limits.hard.byte_count)
+    let mut j = Journal(
+        images: take images,
+        directory: dir,
+        lock: take lock,
+        maximum: max,
+        state: take state,
+        authorized: false,
+        claiming: None,
+        owners: map.new(),
+        handles: map.new(),
+        failed: false,
+        outstanding: map.new(),
+        starts: 0,
+    )
+    if list.is_empty(raw) && !store_journal(mut j, clock) {
+        return Error(CapabilityUnavailable(CrashDurable))
+    }
+    Ok(Some(take j))
+}
+
+fn restore_calls[B: shareable + send, P: send](mut a: ActorState[B, P]) {
+    if let Some(mut j) = a.journal {
+        a.calls.active_caller = Some(clone(j.state.caller))
+        a.calls.default_queue = clone(j.state.default_queue)
+        a.calls.next_order = j.state.order
+        let now = host.mono_ns(a.clock)
+        let elapsed = int.saturating_mul(
+            int.saturating_sub(host.wall_ms(a.clock), j.state.wall),
+            1000000u64,
+        )
+        for i in 0 .. list.len(j.state.deliveries) {
+            j.state.deliveries[i].page = 0
+        }
+        let saved = replace(mut j.state.items, list.new())
+        for take f in take saved {
+            let mut item = take f
+            let age = int.saturating_add(
+                elapsed,
+                int.saturating_sub(j.state.mono, item.submitted_mono_ns),
+            )
+            item.prior_age_ms = int.saturating_add(item.prior_age_ms, age / 1000000u64)
+            item.submitted_mono_ns = now
+            if let Some(end) = item.deadline_mono_ns {
+                let left = int.saturating_sub(int.saturating_sub(end, j.state.mono), elapsed)
+                item.deadline_mono_ns = Some(int.saturating_add(now, left))
+            }
+            let old = replace(mut item.state, FlightRetained(None, FateLocallyUnknown))
+            item.state = match take old {
+                FlightKeyedSent(take call)
+                    | FlightKeyedReady(
+                        take call,
+                        _,
+                    ) => FlightKeyedReady(take call, NeedsFlightCredit),
+                FlightQueued(
+                    route,
+                    take caller,
+                    _,
+                ) => FlightQueued(route, take caller, NeedsFlightCredit),
+                FlightRetained(
+                    take caller,
+                    take outcome,
+                ) => FlightRetained(take caller, take outcome),
+                FlightLocalSent(take caller, id) => FlightLocalSent(take caller, id),
+            }
+            if flight_transaction(item.state) {
+                map.insert(mut j.outstanding, item.intent.id, ())
+            }
+            list.push(mut a.calls.intents, take item)
+        }
+    }
+}
+
+fn save_calls[B: shareable + send, P: send](mut a: ActorState[B, P]) -> bool waits {
+    if let Some(mut j) = a.journal {
+        if j.failed {
+            return false
+        }
+        j.state.order = a.calls.next_order
+        for item in a.calls.intents {
+            if a.entries[item.slot].kind == Transact {
+                j.state.high = order.max(j.state.high, item.intent.id)
+                list.push(mut j.state.items, clone(item))
+            }
+        }
+        let saved = store_journal(mut j, a.clock)
+        j.state.items = list.new()
+        j.failed = !saved
+        saved
+    } else {
+        true
+    }
+}
+
+fn authorize_journal[B: shareable + send, P: send](
+    mut a: ActorState[B, P],
+    caller: store.Caller,
+) -> Result[(), EndReason] waits {
+    if let Some(mut j) = a.journal {
+        let Some(domain) = client.client_deployment(a.connection.client) else {
+            return Error(SessionFenced)
+        }
+        if j.state.caller != caller {
+            j.images.records = []
+            let _ = std.file.remove(j.directory, "live.images")
+            return Error(SessionFenced)
+        }
+        if let Some(prior) = view j.state.history {
+            if prior != domain {
+                return Error(SessionFenced)
+            }
+        }
+        j.state.history = Some(clone(domain))
+        j.authorized = true
+    }
+    if !save_calls(mut a) {
+        return Error(StorageFailed)
+    }
+    Ok(())
+}
+
+fn receipt(mut journal: Option[Journal], page: u64) -> bool {
+    if let Some(mut j) = journal {
+        for i in 0 .. list.len(j.state.deliveries) {
+            if j.state.deliveries[i].page == page {
+                let _ = std.list.remove(mut j.state.deliveries, i)
+                return true
+            }
+        }
+        false
+    } else {
+        false
+    }
+}
+
+fn delivery_cost(d: Delivery) -> Budget noalloc {
+    Budget(byte_count: d.byte_count, work: list.len(d.fates))
+}
+
+fn stage_delivery[B: shareable + send, P: send](
+    mut a: ActorState[B, P],
+    fates: List[Fate],
+    byte_count: u64,
+) -> bool waits {
+    if let Some(mut j) = a.journal {
+        let mut durable: List[Fate] = list.new()
+        for f in fates {
+            if let Some(_) = map.remove(mut j.outstanding, f.intent.id) {
+                list.push(mut durable, clone(f))
+            }
+        }
+        if list.is_empty(durable) {
+            return true
+        }
+        list.push(
+            mut j.state.deliveries,
+            Delivery(byte_count, page: a.output.next_page_id + 1u64, fates: take durable),
+        )
+    }
+    if !save_calls(mut a) {
+        enter_terminal(mut a, StorageFailed)
+        return false
+    }
+    true
+}
+
+fn replay_receipts[B: shareable + send, P: send](mut a: ActorState[B, P]) -> bool waits {
+    let deliveries = match view a.journal {
+        Some(j) => clone(j.state.deliveries),
+        None => return true,
+    }
+    for i in 0 .. list.len(deliveries) {
+        if deliveries[i].page == 0 {
+            let unit: Unit = UnitGap(None, [], [], clone(deliveries[i].fates))
+            let cost = delivery_cost(deliveries[i])
+            if !can_admit_frame(a, cost) {
+                emit_capacity_end(mut a, cost, [])
+                return false
+            }
+            if let Some(mut current) = a.journal {
+                current.state.deliveries[i].page = a.output.next_page_id + 1u64
+            }
+            if let Error(take why) = publish_unit(mut a, take unit, cost, false) {
+                enter_terminal(mut a, ProtocolMalformed(take why))
+                return false
+            }
+        }
+    }
+    true
+}

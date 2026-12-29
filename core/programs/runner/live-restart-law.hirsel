@@ -1,0 +1,414 @@
+fn live_balance(
+    tx: store.Tx,
+    h: AllowanceHandles,
+    take key: u64,
+) -> Result[runner.Answer[u64], Capacity] {
+    let row = option.unwrap(result.unwrap(store.fetch(tx, h.allowance, key)))
+    Ok(runner.Answer(value: row.remaining, covers: runner.covers()))
+}
+
+fn probe_once(
+    mut tx: store.Tx,
+    h: AllowanceHandles,
+    author: runner.Caller,
+    take key: u64,
+) -> Result[u64, u32] {
+    probe_remaining(mut tx, h, author, key)
+}
+
+type RestartClient = live.Session[Option[u64], live.Unit]
+
+fn restart_binding() -> live.Binding[Option[u64], live.Unit] {
+    let read = client.query_entry(live_balance, runner.slots())
+    let entries: List[
+        live.EntryMeta,
+    ] = [
+        live.query_entry_meta(read, []),
+        live.transact_entry_meta(client.transact_entry(probe_remaining), Recovered),
+        live.transact_entry_meta(client.transact_entry(reserve_allowance), Recovered),
+        live.transact_entry_meta(client.transact_entry(probe_once), Unrecovered),
+    ]
+    live.make_binding(
+        take entries,
+        None,
+        fn(
+            prev: Option[u64],
+            take unit: live.Unit,
+            _pending: List[live.PendingIntent],
+        ) -> Result[(Option[u64], live.Unit), std.codec.DecodeError] {
+            let mut next = prev
+            if let UnitBatch(_, updates, _, _) = view unit {
+                for u in updates {
+                    if let Some(raw) = u.value {
+                        let n: u64 = std.codec.decode(std.codec.of(), raw)?
+                        next = Some(n)
+                    }
+                }
+            }
+            if let UnitGap(..) = view unit {
+                next = None
+            }
+            Ok((next, take unit))
+        },
+    )
+}
+
+fn restart_open(
+    tasks: Tasks,
+    c: Clock,
+    r: Random,
+    net: Net,
+    address: Addr,
+    dir: Dir,
+    subject: Bytes,
+    supplied: Bytes,
+    note: Sender[u64],
+) -> Result[RestartClient, live.OpenError] waits {
+    let cred = credential.fixed(fixture.token(supplied))
+    let limits = live.default_limits(cred)
+    let mut access = live.default_access(TcpRoute(net, address, b"127.0.0.1", "/hirsel"), take cred)
+    let principal = result.unwrap(ingress_fixture.named_caller(subject))
+    live.persist(mut access, dir, b"allowance", principal.caller)
+    live.open_notifying(
+        tasks,
+        c,
+        r,
+        take access,
+        limits,
+        restart_binding(),
+        note,
+        1,
+        fn() -> live.WakeStatus {
+            Posted
+        },
+    )
+}
+
+fn restart_next(mut s: RestartClient, rx: Receiver[u64], c: Clock) -> live.Pull[live.Unit] waits {
+    let deadline = std.clock.deadline_after_ms(host.mono_ns(c), 8000)
+    loop {
+        let pulled = live.pull(mut s, live.Budget(byte_count: 2097152, work: 4096))
+        if let Empty = view pulled {
+            if let Error(_) = channel.receive_until(rx, At(c, deadline)) {
+                fail("missing Live publication")
+            }
+            continue
+        }
+        if let NeedBudget(_) = view pulled {
+            fail("unexpected budget")
+        }
+        if let Notice(CommandRefused(..)) = view pulled {
+            fail("unexpected command refusal")
+        }
+        if let Notice(ConnectionChanged(StateClosed(StorageFailed), _)) = view pulled {
+            fail("storage failure")
+        }
+        return take pulled
+    }
+}
+
+fn restart_ready(mut s: RestartClient, rx: Receiver[u64], c: Clock) waits {
+    loop {
+        let pulled = restart_next(mut s, rx, c)
+        if let Notice(ConnectionChanged(StateReady, _)) = view pulled {
+            return
+        }
+        if let Notice(ConnectionChanged(StateClosed(_), _)) = view pulled {
+            fail("open refused")
+        }
+    }
+}
+
+fn restart_arg[T: codec](v: T) -> Bytes {
+    let mut out: Bytes = []
+    result.unwrap(std.codec.encode(std.codec.of(), mut out, v))
+    take out
+}
+
+@test
+fn live_restart_after_a_committed_call(
+    parent: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    net: Net,
+    trace_sink: Telemetry,
+) -> Result[(), ()] waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let dir = result.unwrap(host.mkdtemp(parent, mut name))
+    let mut second = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let local = result.unwrap(host.mkdtemp(parent, mut second))
+    let id = seed_allowance(dir, clock, random, tasks, None)
+    let (effects, inbox): (Sender[ExternalEffect], Receiver[ExternalEffect]) = channel.new(8)
+    let (parked, _holds): (Sender[steps.StepId], Receiver[steps.StepId]) = channel.new(4)
+    let place = start_allowance_place(
+        dir,
+        clock,
+        random,
+        tasks,
+        net,
+        Control(effects: take effects, parked: take parked),
+        trace_sink,
+    )
+    let proxy = result.unwrap(fixture.relay(tasks, net, place.address, clock, random))
+    let user = ingress_fixture.credential(random)
+    let other = ingress_fixture.credential(random)
+    let (tx, rx): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let mut first = result
+        .unwrap(restart_open(
+        tasks,
+        clock,
+        random,
+        net,
+        fixture.relay_address(proxy),
+        local,
+        user,
+        user,
+        tx,
+    ))
+    restart_ready(mut first, rx, clock)
+    assert(
+        !result
+            .is_ok(restart_open(tasks, clock, random, net, place.address, local, user, user, tx)),
+    )
+    let _ = result.unwrap(live.submit_subscribe(mut first, 9, 0, restart_arg(0u64)))
+    let (_, probe) = result.unwrap(live.submit_call(mut first, 1, restart_arg(0u64), None, None))
+    let mut warm = false
+    let mut token: Bytes = []
+    while !warm
+        || live.book(first) != Some(1u64)
+        || live.evidence(first, 9, token).proof != Through(Some(0)) {
+        let event = restart_next(mut first, rx, clock)
+        if let Notice(Admitted(_, Some(i))) = view event {
+            assert(i == probe)
+            token = clone(live.pending(first)[0].queue)
+        }
+        if let Page(p) = view event {
+            if let UnitBatch(_, _, _, fates) = live.publication(p) {
+                for f in fates {
+                    assert(f.intent == probe)
+                    let FateRunner(Returned(_), _) = f.outcome else {
+                        fail("warmup failed")
+                    }
+                    warm = true
+                }
+            }
+        }
+        if let Notice(ConnectionChanged(StateClosed(_), _)) = view event {
+            fail("warmup closed")
+        }
+    }
+    fixture.relay_cut(proxy)
+    let args = restart_arg(spend_request(31, 42, id))
+    let (_, intent) = result.unwrap(live.submit_call(mut first, 2, clone(args), None, None))
+    let Some(effect) = ingress_fixture.receive_within(inbox, clock, 5000) else {
+        fail("transaction not committed")
+    }
+    assert(effect.request_id == 31 && effect.target == 42)
+    let lost = live.close(take first)
+    assert(list.len(lost.owed) == 1 && lost.owed[0].intent == intent && lost.owed[0].p == 1)
+    fixture.relay_end(take proxy)
+    assert(
+        !result
+            .is_ok(restart_open(tasks, clock, random, net, place.address, local, other, other, tx)),
+    )
+    let mut wrong = result
+        .unwrap(restart_open(tasks, clock, random, net, place.address, local, user, other, tx))
+    loop {
+        let step = restart_next(mut wrong, rx, clock)
+        assert(option.is_none(live.pending_arguments_authorized(wrong, intent)))
+        if let Notice(ConnectionChanged(StateReady, _)) = view step {
+            fail("wrong caller accepted")
+        }
+        if let Notice(ConnectionChanged(StateClosed(SessionFenced), _)) = view step {
+            assert(list.is_empty(live.pending(wrong)) && live.book(wrong) == None)
+            break
+        }
+    }
+    let _ = live.close(take wrong)
+    let mut resumed = result
+        .unwrap(restart_open(tasks, clock, random, net, place.address, local, user, user, tx))
+    restart_ready(mut resumed, rx, clock)
+    assert(list.len(live.pending(resumed)) == 1)
+    assert(live.pending(resumed)[0].intent == intent && live.pending(resumed)[0].queue == token)
+    let PhasePersisted(1) = live.pending(resumed)[0].phase else {
+        fail("missing sent position")
+    }
+    let Some(saved) = live.pending_arguments_authorized(resumed, intent) else {
+        fail("missing arguments")
+    }
+    assert(saved == args && live.book(resumed) == None)
+    assert(live.evidence(resumed, 9, token).proof == Unattested)
+    let mut held: Option[live.Held[live.Unit]] = None
+    let mut version = 0u64
+    while option.is_none(held) {
+        let event = restart_next(mut resumed, rx, clock)
+        if let Page(take p) = take event {
+            let mut found = false
+            if let UnitBatch(_, _, _, fates) = live.publication(p) {
+                for f in fates {
+                    assert(f.intent == intent)
+                    let FateRunner(Returned(raw), delivered) = f.outcome else {
+                        fail("replay refused")
+                    }
+                    let result: Result[
+                        SpendOutcome,
+                        u32,
+                    ] = result.unwrap(std.codec.decode(std.codec.of(), raw))
+                    let Ok(Reserved(_)) = result else {
+                        fail("re-executed instead of replaying the recorded outcome")
+                    }
+                    version = delivered
+                    found = true
+                }
+            }
+            if found {
+                held = Some(take p)
+            }
+        }
+    }
+    assert(list.is_empty(live.pending(resumed)) && live.book(resumed) == None)
+    let _ = result.unwrap(live.submit_subscribe(mut resumed, 9, 0, restart_arg(0u64)))
+    while live.book(resumed) != Some(0u64)
+        || live.evidence(resumed, 9, token).proof != Through(Some(1)) {
+        let _ = restart_next(mut resumed, rx, clock)
+    }
+    assert(live.close(take resumed).held_pages_at_close >= 1)
+    live.release(option.unwrap(take held))
+    let mut replay = result
+        .unwrap(restart_open(tasks, clock, random, net, place.address, local, user, user, tx))
+    loop {
+        let event = restart_next(mut replay, rx, clock)
+        if let Notice(ConnectionChanged(StateReady, _)) = view event {
+            fail("lost unreleased delivery")
+        }
+        if let Page(take p) = take event {
+            let UnitGap(None, _, _, fates) = live.publication(p) else {
+                fail("expected recovery gap")
+            }
+            assert(list.len(fates) == 1 && fates[0].intent == intent)
+            let FateRunner(Returned(raw), delivered) = fates[0].outcome else {
+                fail("lost answer")
+            }
+            let answer: Result[
+                SpendOutcome,
+                u32,
+            ] = result.unwrap(std.codec.decode(std.codec.of(), raw))
+            let Ok(Reserved(_)) = answer else {
+                fail("incorrect replay")
+            }
+            assert(delivered == version && list.is_empty(live.pending(replay)))
+            assert(live.book(replay) == None && live.evidence(replay, 9, token).proof == Unattested)
+            live.release(take p)
+            break
+        }
+    }
+    restart_ready(mut replay, rx, clock)
+    let _ = live.close(take replay)
+    let mixed = result.unwrap(fixture.relay(tasks, net, place.address, clock, random))
+    let mut clean = result
+        .unwrap(restart_open(
+        tasks,
+        clock,
+        random,
+        net,
+        fixture.relay_address(mixed),
+        local,
+        user,
+        user,
+        tx,
+    ))
+    loop {
+        let event = restart_next(mut clean, rx, clock)
+        if let Notice(ConnectionChanged(StateReady, _)) = view event {
+            break
+        }
+        if let Page(_) = view event {
+            fail("repeated acknowledged delivery")
+        }
+    }
+    let _ = result.unwrap(live.submit_subscribe(mut clean, 9, 0, restart_arg(0u64)))
+    let mut restored = false
+    while live.book(clean) != Some(0u64)
+        || live.evidence(clean, 9, token).proof != Through(Some(1)) {
+        let event = restart_next(mut clean, rx, clock)
+        if let Page(p) = view event {
+            if let UnitBatch(None, updates, events, fates) = live.publication(p) {
+                assert(
+                    list.len(updates) == 1 && updates[0].currency == Restored && updates[0].replace,
+                )
+                assert(
+                    list.is_empty(events) && list.is_empty(fates) && live.book(clean) == Some(0u64),
+                )
+                assert(live.evidence(clean, 9, token).proof == Unattested)
+                restored = true
+            }
+        }
+    }
+    assert(restored)
+    fixture.relay_cut(mixed)
+    let (_, once) = result.unwrap(live.submit_call(mut clean, 3, restart_arg(0u64), None, None))
+    assert(once.id > intent.id)
+    loop {
+        let event = restart_next(mut clean, rx, clock)
+        if let Notice(ConnectionChanged(StateReconnecting, _)) = view event {
+            break
+        }
+        if let Page(p) = view event {
+            if let UnitGap(_, _, _, fates) | UnitBatch(_, _, _, fates) = live.publication(p) {
+                assert(list.is_empty(fates))
+            }
+        }
+    }
+    let _ = live.close(take clean)
+    fixture.relay_end(take mixed)
+    let mut owner = result
+        .unwrap(restart_open(tasks, clock, random, net, place.address, local, user, user, tx))
+    restart_ready(mut owner, rx, clock)
+    assert(list.len(live.pending(owner)) == 1 && live.pending(owner)[0].intent == once)
+    let PhaseUnnumbered = live.pending(owner)[0].phase else {
+        fail("unexpected numbered position")
+    }
+    loop {
+        let event = restart_next(mut owner, rx, clock)
+        if let Page(p) = view event {
+            if let UnitBatch(_, _, _, fates) = live.publication(p) {
+                if list.is_empty(fates) {
+                    continue
+                }
+                assert(list.len(fates) == 1 && fates[0].intent == once)
+                let FateLocallyUnknown = fates[0].outcome else {
+                    fail("unrecovered call replayed")
+                }
+                break
+            }
+        }
+    }
+    let PhaseRetained(FateLocallyUnknown) = live.pending(owner)[0].phase else {
+        fail("unknown outcome discarded")
+    }
+    let _ = result.unwrap(live.submit_acknowledge(mut owner, once))
+    let _ = result.unwrap(live.submit_subscribe(mut owner, 9, 0, restart_arg(0u64)))
+    let (_, next) = result.unwrap(live.submit_call(mut owner, 1, restart_arg(0u64), None, None))
+    let mut advanced = false
+    while !advanced || live.evidence(owner, 9, token).proof != Through(Some(2)) {
+        let event = restart_next(mut owner, rx, clock)
+        if let Page(p) = view event {
+            if let UnitBatch(_, _, _, fates) = live.publication(p) {
+                for f in fates {
+                    assert(f.intent == next)
+                    let FateRunner(Returned(_), _) = f.outcome else {
+                        fail("numbered successor refused")
+                    }
+                    advanced = true
+                }
+            }
+        }
+    }
+    assert(list.is_empty(live.pending(owner)) && live.book(owner) == Some(0u64))
+    let _ = live.close(take owner)
+    assert(!result.is_ok(channel.try_receive(inbox)))
+    let _ = take effect
+    stop_allowance_place(take place)
+    Ok(())
+}

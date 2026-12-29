@@ -1,0 +1,440 @@
+fn saved_queue(state: Saved, token: Bytes) -> Option[u64] {
+    for at in 0 .. list.len(state.queues) {
+        if state.queues[at].token == token {
+            return Some(at)
+        }
+    }
+    None
+}
+
+fn drop_claims(mut journal: Option[Journal]) {
+    if let Some(mut j) = journal {
+        j.authorized = false
+        j.claiming = None
+        j.owners = map.new()
+        j.handles = map.new()
+        j.starts = 0
+    }
+}
+
+fn token_part(data: Bytes) -> Inline[u8, 16] {
+    let mut part: Inline[u8, 16] = [0u8; 16]
+    for i in 0 .. 16u64 {
+        part[i] = data[i]
+    }
+    part
+}
+
+fn ordered_amount(f: StoredFlight) -> u64 noalloc {
+    runner.QUEUE_ITEM_HEADER_BYTES + list.len(f.entry_key) + list.len(f.arg)
+}
+
+fn room_for_queue(j: Journal, intents: List[StoredFlight], token: Bytes, bound: u64) -> bool {
+    if saved_queue(j.state, token) != None {
+        return true
+    }
+    let mut tokens: Map[Bytes, ()] = map.new()
+    for q in j.state.queues {
+        map.insert(mut tokens, clone(q.token), ())
+    }
+    for f in intents {
+        if flight_transaction(f.state) {
+            map.insert(mut tokens, clone(f.queue), ())
+        }
+    }
+    map.contains(tokens, token) || map.len(tokens) < bound
+}
+
+fn claim_frame(mut j: Journal, at: u64, intents: List[StoredFlight]) -> Option[runner.Frame] {
+    let Some(domain) = view j.state.history else {
+        return None
+    }
+    if j.state.queues[at].epoch == int.U64_MAX {
+        return None
+    }
+    j.state.queues[at].epoch += 1
+    j.claiming = Some(at)
+    let q = view j.state.queues[at]
+    let mut pending: List[runner.QueuePendingSize] = list.new()
+    if q.allocated != q.settled {
+        for f in intents {
+            if f.queue == q.token && option.is_some(keyed_in_flight(f.state)) {
+                list.push(
+                    mut pending,
+                    runner.QueuePendingSize(
+                        slot: f.slot,
+                        argument_bytes: int.narrow(list.len(f.arg)),
+                        request_bytes: ordered_amount(f),
+                    ),
+                )
+            }
+        }
+        if list.len(pending) != 1 {
+            return None
+        }
+    }
+    Some(QueueResume(runner.ResumeQueue(
+        history: domain.store,
+        branch: domain.branch,
+        stream: q.stream,
+        epoch: q.epoch,
+        binding: store.QueueBinding(
+            generation: token_part(j.state.generation),
+            token: token_part(q.token),
+        ),
+        genesis: q.genesis,
+        allocated: q.allocated,
+        settled: q.settled,
+        pending: take pending,
+    )))
+}
+
+fn owned[B: shareable + send, P: send](mut a: ActorState[B, P], next: Option[u64]) -> bool waits {
+    let frame = if let Some(mut j) = a.journal {
+        if !j.authorized {
+            return false
+        }
+        let mut missing: Option[u64] = None
+        if let Some(i) = next {
+            let token = view a.calls.intents[i].queue
+            if let Some(at) = saved_queue(j.state, token) {
+                if map.contains(j.owners, at) {
+                    return true
+                }
+                missing = Some(at)
+            } else {
+                if j.claiming != None {
+                    return false
+                }
+                let n = list.len(j.state.queues)
+                if n >= a.limits.queue_intents_max {
+                    return false
+                }
+                list.push(
+                    mut j.state.queues,
+                    SavedQueue(
+                        token: clone(token),
+                        stream: client.client_mint_stream(a.connection.client),
+                        epoch: 0,
+                        genesis: true,
+                        allocated: None,
+                        settled: None,
+                        deadline: None,
+                    ),
+                )
+                missing = Some(n)
+            }
+        } else {
+            for at in 0 .. list.len(j.state.queues) {
+                if !map.contains(j.owners, at) {
+                    missing = Some(at)
+                    break
+                }
+            }
+        }
+        let Some(at) = missing else {
+            return true
+        }
+        if j.claiming != None {
+            return false
+        }
+        claim_frame(mut j, at, a.calls.intents)
+    } else {
+        return true
+    }
+    let Some(take request) = take frame else {
+        enter_terminal(mut a, SessionFenced)
+        return false
+    }
+    if !save_calls(mut a) {
+        enter_terminal(mut a, StorageFailed)
+    } else if let Error(_) = client.client_write_frame(mut a.connection.client, take request) {
+        handle_disconnect(mut a)
+    }
+    false
+}
+
+fn accept_claim(
+    mut j: Journal,
+    stream: store.StreamId,
+    epoch: u64,
+    status: runner.QueuePlacementStatus,
+) -> Result[Option[Bytes], EndReason] {
+    let Some(at) = j.claiming else {
+        return Error(ProtocolMalformed("unexpected QueueReady"))
+    }
+    j.claiming = None
+    if stream != j.state.queues[at].stream || epoch != j.state.queues[at].epoch {
+        return Error(ProtocolMalformed("wrong queue owner"))
+    }
+    let Owned(handle, cursor, prefix) = status else {
+        return Error(SessionFenced)
+    }
+    if map.contains(j.handles, handle) {
+        return Error(ProtocolMalformed("duplicate queue handle"))
+    }
+    if cursor != j.state.queues[at].settled
+        || (prefix != cursor && prefix != j.state.queues[at].allocated) {
+        return Error(ProtocolMalformed("invalid queue prefix"))
+    }
+    j.state.queues[at].genesis = false
+    map.insert(mut j.handles, handle, at)
+    map.insert(mut j.owners, at, Owner(handle, send_id: None))
+    if prefix == None {
+        return Ok(Some(clone(j.state.queues[at].token)))
+    }
+    Ok(None)
+}
+
+fn queue_ready[B: shareable + send, P: send](
+    mut a: ActorState[B, P],
+    stream: store.StreamId,
+    epoch: u64,
+    status: runner.QueuePlacementStatus,
+) waits {
+    if let Some(j) = view a.journal {
+        if let Some(at) = j.claiming {
+            let q = view j.state.queues[at]
+            if q.stream == stream && q.epoch == epoch {
+                if let QueueFull | TooEarly(_) = status {
+                    handle_disconnect(mut a)
+                    if let TooEarly(time) = status {
+                        if let Backoff(at) = a.connection.work {
+                            let wait = int.saturating_sub(time, host.wall_ms(a.clock))
+                            let until = std.clock.deadline_after_ms(host.mono_ns(a.clock), wait)
+                            a.connection.work = Backoff(order.max(at, until))
+                        }
+                    }
+                    return
+                }
+            }
+        }
+    }
+    let result = if let Some(mut j) = a.journal {
+        accept_claim(mut j, stream, epoch, status)
+    } else {
+        Error(ProtocolMalformed("unclaimed queue"))
+    }
+    match take result {
+        Error(take why) => enter_terminal(mut a, take why),
+        Ok(take seed) => {
+            let mut lost: List[Fate] = list.new()
+            if let Some(j) = view a.journal {
+                for q in j.state.queues {
+                    if q.stream == stream {
+                        for i in 0 .. list.len(a.calls.intents) {
+                            if a.calls.intents[i].queue == q.token {
+                                if let FlightLocalSent(..) = a.calls.intents[i].state {
+                                    list.push(
+                                        mut lost,
+                                        Fate(
+                                            intent: a.calls.intents[i].intent,
+                                            outcome: FateLocallyUnknown,
+                                        ),
+                                    )
+                                    retain_flight(mut a.calls.intents[i].state, FateLocallyUnknown)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !list.is_empty(lost) {
+                if !stage_delivery(mut a, lost, 0) {
+                    return
+                }
+                let unit = UnitBatch(None, [], [], take lost)
+                let cost = local_unit_cost(unit)
+                if let Error(take why) = publish_unit(mut a, take unit, cost, false) {
+                    enter_terminal(mut a, ProtocolMalformed(take why))
+                    return
+                }
+            } else if !save_calls(mut a) {
+                enter_terminal(mut a, StorageFailed)
+                return
+            }
+            if let Some(take token) = take seed {
+                deque.push_back(mut a.output.pending_out, EnvSeed(take token))
+                flush_out(mut a)
+            }
+        },
+    }
+}
+
+fn prepare_ordered(
+    mut j: Journal,
+    mut f: StoredFlight,
+    once: bool,
+    deadline_ms: u32,
+) -> Option[runner.Frame] {
+    let at = option.unwrap(saved_queue(j.state, f.queue))
+    if j.starts == int.U64_MAX || (!once && j.state.queues[at].settled == Some(int.U64_MAX)) {
+        return None
+    }
+    let owner = option.unwrap(map.remove(mut j.owners, at))
+    let id = j.starts
+    j.starts += 1
+    let pos = if once {
+        id
+    } else if let Some(call) = keyed_in_flight(f.state) {
+        call.p
+    } else if let Some(last) = j.state.queues[at].settled {
+        last + 1u64
+    } else {
+        0u64
+    }
+    if once {
+        f.state = FlightLocalSent(clone(j.state.caller), id)
+    } else {
+        j.state.queues[at].allocated = Some(pos)
+        if j.state.queues[at].deadline == None {
+            j.state.queues[at].deadline = Some(deadline_ms)
+        }
+        f
+            .state = FlightKeyedSent(KeyedFlightCall(
+            kind: FlightTransaction,
+            caller: clone(j.state.caller),
+            stream: j.state.queues[at].stream,
+            p: pos,
+        ))
+    }
+    map.insert(mut j.owners, at, Owner(handle: owner.handle, send_id: Some(id)))
+    let q = view j.state.queues[at]
+    let n: u32 = int.narrow(list.len(f.arg))
+    let item = runner.QueueCallItem(
+        handle: owner.handle,
+        epoch: q.epoch,
+        key: clone(f.entry_key),
+        position: pos,
+        slot: f.slot,
+        deadline_ms: if once {
+            deadline_ms
+        } else {
+            option.unwrap(q.deadline)
+        },
+        arg: clone(f.arg),
+        trace: None,
+    )
+    if once {
+        Some(Call([OnceStart(n, take item)], []))
+    } else {
+        Some(Call([NumberedStart(n, take item)], []))
+    }
+}
+
+fn ordered_replies(
+    j: Journal,
+    rows: List[runner.QueueReply],
+    mut done: List[runner.Done],
+    mut local: List[runner.LocalDone],
+) -> Result[(), EndReason] {
+    if !list.is_empty(local) {
+        return Error(ProtocolMalformed("unqueued local outcome"))
+    }
+    for d in done {
+        for q in j.state.queues {
+            if q.stream == d.stream {
+                return Error(ProtocolMalformed("unqueued outcome"))
+            }
+        }
+    }
+    let mut seen: Map[u64, ()] = map.new()
+    for row in rows {
+        let Some(at) = map.get(j.handles, row.handle) else {
+            return Error(ProtocolMalformed("unclaimed queue"))
+        }
+        let Some(owner) = map.get(j.owners, at) else {
+            return Error(SessionFenced)
+        }
+        let q = view j.state.queues[at]
+        if owner.send_id != Some(row.send_id)
+            || row.epoch != q.epoch
+            || map.contains(seen, row.send_id) {
+            return Error(ProtocolMalformed("unmatched queue send"))
+        }
+        map.insert(mut seen, row.send_id, ())
+        if q.allocated != q.settled {
+            if q.allocated != Some(row.position) {
+                return Error(ProtocolMalformed("wrong numbered position"))
+            }
+            if let RetryNumbered(Refused(RequestMismatch)) = row.result {
+                return Error(SessionFenced)
+            }
+            if let RetryNumbered(_) = row.result {
+                continue
+            }
+            if let Decided(Abandoned | InDoubt) = row.result {
+                return Error(ProtocolMalformed("invalid numbered decision"))
+            }
+            let Decided(outcome) = row.result else {
+                return Error(ProtocolMalformed("invalid numbered reply"))
+            }
+            list.push(
+                mut done,
+                runner.Done(stream: q.stream, p: row.position, outcome: clone(outcome)),
+            )
+        } else {
+            if row.position != row.send_id {
+                return Error(ProtocolMalformed("wrong unnumbered position"))
+            }
+            if let RetryOnce(_) | OnceDecided(Abandoned | InDoubt) = row.result {
+                continue
+            }
+            let OnceDecided(outcome) = row.result else {
+                return Error(ProtocolMalformed("invalid unnumbered reply"))
+            }
+            list.push(mut local, runner.LocalDone(id: row.send_id, outcome: clone(outcome)))
+        }
+    }
+    Ok(())
+}
+
+fn apply_rows(mut journal: Option[Journal], rows: List[runner.QueueReply]) {
+    if let Some(mut j) = journal {
+        for row in rows {
+            let Some(at) = map.get(j.handles, row.handle) else {
+                fail("unchecked queue reply")
+            }
+            if let Decided(_) = row.result {
+                j.state.queues[at].settled = Some(row.position)
+                j.state.queues[at].deadline = None
+            }
+            map.insert(mut j.owners, at, Owner(handle: row.handle, send_id: None))
+        }
+    }
+}
+
+fn acknowledge_rows[B: shareable + send, P: send](
+    mut a: ActorState[B, P],
+    rows: List[runner.QueueReply],
+) waits {
+    let mut retry = false
+    for row in rows {
+        if let RetryNumbered(_) | RetryOnce(_) | OnceDecided(Abandoned | InDoubt) = row.result {
+            retry = true
+        }
+        if let Decided(_) = row.result {
+            let cursor = runner.SettledCursor(
+                handle: row.handle,
+                epoch: row.epoch,
+                through: row.position,
+            )
+            let mut w = client.client_window(a.connection.client)
+            let want = w.reported
+            let _ = wire_client.report_window(mut w, want, want)
+            client.client_set_window(mut a.connection.client, w)
+            if let Error(
+                _,
+            ) = client.client_write_frame(
+                mut a.connection.client,
+                Window(w.epoch, want, w.spent_calls, w.spent_bytes, [take cursor]),
+            ) {
+                handle_disconnect(mut a)
+                return
+            }
+        }
+    }
+    if retry {
+        handle_disconnect(mut a)
+    }
+}

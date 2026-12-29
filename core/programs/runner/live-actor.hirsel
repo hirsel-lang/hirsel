@@ -33,29 +33,31 @@ type LiveSub {
     arg: Bytes,
     wire: SubWire,
     is_event: bool,
+    restored: bool,
+    restore: bool,
 }
 
-type FlightKind: key = FlightOneShot | FlightTransaction
+type FlightKind: codec + key + send = FlightOneShot | FlightTransaction
 
-type FlightRoute: key = KeyedFlightRoute(FlightKind) | LocalFlightRoute
+type FlightRoute: codec + key + send = KeyedFlightRoute(FlightKind) | LocalFlightRoute
 
-type FlightCredit: key = NeedsFlightCredit | AskedFlightCredit
+type FlightCredit: codec + key + send = NeedsFlightCredit | AskedFlightCredit
 
-type KeyedFlightCall {
+type KeyedFlightCall: codec + send {
     kind: FlightKind,
     caller: store.Caller,
     stream: store.StreamId,
     p: u64,
 }
 
-type FlightState =
+type FlightState: codec + send =
     FlightQueued(FlightRoute, Option[store.Caller], FlightCredit)
     | FlightKeyedReady(KeyedFlightCall, FlightCredit)
     | FlightKeyedSent(KeyedFlightCall)
     | FlightLocalSent(store.Caller, u64)
     | FlightRetained(Option[store.Caller], FateOutcome)
 
-type StoredFlight {
+type StoredFlight: codec + send {
     intent: IntentId,
     queue: Bytes,
     order: u64,
@@ -63,6 +65,7 @@ type StoredFlight {
     entry_key: Bytes,
     arg: Bytes,
     submitted_mono_ns: u64,
+    prior_age_ms: u64,
     deadline_mono_ns: Option[u64],
     state: FlightState,
 }
@@ -163,6 +166,7 @@ type ActorSeed[B: shareable + send, P: send]: send {
     actor_wake_tx: Sender[u64],
     actor_wake_rx: Receiver[u64],
     ready_tx: Sender[Result[(), OpenError]],
+    journal: Option[Journal],
 }
 
 type ActorConnection {
@@ -215,6 +219,7 @@ type ActorCalls {
 
 type ActorState[B: shareable + send, P: send] {
     calls: ActorCalls,
+    journal: Option[Journal],
     ui: ActorWake,
     output: ActorOutput[B, P],
     subscriptions: SubBook,
@@ -380,6 +385,11 @@ fn usable_budget(limits: Limits) -> Budget noalloc {
 
 fn visible_pending[B: shareable + send, P: send](a: ActorState[B, P]) -> List[PendingIntent] {
     let mut out: List[PendingIntent] = list.new()
+    if let Some(j) = view a.journal {
+        if actor_closed(a.connection.conn_state) && !j.authorized {
+            return take out
+        }
+    }
     for f in a.calls.intents {
         let visible = match (flight_caller(f.state), view a.calls.active_caller) {
             (None, _) => true,
@@ -395,7 +405,7 @@ fn visible_pending[B: shareable + send, P: send](a: ActorState[B, P]) -> List[Pe
                     order: f.order,
                     slot: f.slot,
                     entry_key: clone(f.entry_key),
-                    phase: flight_phase(f.state),
+                    phase: flight_phase(f.state, option.is_some(a.journal)),
                 ),
             )
         }
@@ -405,6 +415,11 @@ fn visible_pending[B: shareable + send, P: send](a: ActorState[B, P]) -> List[Pe
 
 fn visible_pending_args[B: shareable + send, P: send](a: ActorState[B, P]) -> Map[u64, Bytes] {
     let mut out: Map[u64, Bytes] = map.new()
+    if let Some(j) = view a.journal {
+        if !j.authorized {
+            return take out
+        }
+    }
     for f in a.calls.intents {
         let visible = match (flight_caller(f.state), view a.calls.active_caller) {
             (None, _) => true,
@@ -452,12 +467,16 @@ fn retain_flight(mut state: FlightState, take outcome: FateOutcome) {
     state = FlightRetained(take_flight_caller(take old), take outcome)
 }
 
-fn flight_phase(state: FlightState) -> IntentPhase {
+fn flight_phase(state: FlightState, ordered: bool) -> IntentPhase {
     match state {
         FlightQueued(..) => PhaseQueued,
         FlightKeyedReady(call, _) => PhasePersisted(call.p),
         FlightKeyedSent(call) => PhaseSent(call.p),
-        FlightLocalSent(..) => PhaseSent(0u64),
+        FlightLocalSent(..) => if ordered {
+            PhaseUnnumbered
+        } else {
+            PhaseSent(0u64)
+        },
         FlightRetained(_, outcome) => PhaseRetained(clone_fate_outcome(outcome)),
     }
 }
@@ -550,7 +569,7 @@ fn collect_retained_intents[B: shareable + send, P: send](
                     order: f.order,
                     slot: f.slot,
                     entry_key: clone(f.entry_key),
-                    phase: flight_phase(f.state),
+                    phase: flight_phase(f.state, option.is_some(a.journal)),
                 ),
             )
         }
@@ -564,6 +583,7 @@ fn make_release_guard[B: shareable + send, P: send](
     cost: Budget,
 ) -> Result[ReleaseGuard, Capacity] {
     match ReleaseGuard(
+        pulled: false,
         page_id,
         cost,
         to: channel.sender(a.output.release_tx),
@@ -594,7 +614,7 @@ fn publish_with_round[B: shareable + send, P: send](
         UnitBatch(_, updates, _, _) => {
             let mut completes: List[u32] = list.new()
             for u in updates {
-                if u.replace {
+                if u.replace && u.currency == Current {
                     list.push(mut completes, u.handle)
                 }
             }
@@ -606,13 +626,13 @@ fn publish_with_round[B: shareable + send, P: send](
     }
     let pending_now = visible_pending(a)
     let pending_args = visible_pending_args(a)
+    a.output.next_page_id += 1u64
     let current_b = arc.share(a.book)
     let (
         take next_b,
         take payload,
     ) = (a.project)(current_b, take unit, clone(pending_now))
         ?=> |_| string.from("projection decode failed")
-    a.output.next_page_id += 1u64
     let page_id = a.output.next_page_id
     let guard = make_release_guard(a, page_id, cost)
         ?=> |_| string.from("release guard capacity exhausted")
@@ -646,6 +666,7 @@ fn emit_capacity_end[B: shareable + send, P: send](
     if actor_closed(a.connection.conn_state) {
         return
     }
+    drop_claims(mut a.journal)
     cancel_connect(mut a)
     let _ = client.client_disconnect(mut a.connection.client)
     let owed = collect_owed_recoveries(a.calls.intents)
@@ -704,9 +725,20 @@ fn enter_terminal[B: shareable + send, P: send](
     if actor_closed(a.connection.conn_state) {
         return
     }
+    drop_claims(mut a.journal)
     cancel_connect(mut a)
     let _ = client.client_disconnect(mut a.connection.client)
-    let fates = disconnect_flights(mut a.calls.intents, TerminalDisconnect)
+    if let Revoked | Denied | UnboundSession(_) = reason {
+        if let Some(mut j) = a.journal {
+            j.images.records = []
+            let _ = std.file.remove(j.directory, "live.images")
+        }
+    }
+    let fates = disconnect_session(
+        mut a.calls.intents,
+        TerminalDisconnect,
+        option.is_some(a.journal),
+    )
     let reserve = a.limits.reserve
     let close_code = client.last_close_code(a.connection.client)
     a.connection.conn_state = StateClosed(clone_end_reason(reason))
@@ -829,16 +861,25 @@ fn schedule_reconnect[B: shareable + send, P: send](mut a: ActorState[B, P]) {
     a.connection.backoff_ms = order.min(a.connection.backoff_ms * 2u64, 5000u64)
 }
 
-fn drain_releases[B: shareable + send, P: send](mut a: ActorState[B, P]) {
+fn drain_releases[B: shareable + send, P: send](mut a: ActorState[B, P]) waits {
+    let mut dirty = false
     while let Ok(credit) = channel.try_receive(a.output.release_rx) {
         if let Some(cost) = map.remove(mut a.output.held_pages, credit.page_id) {
             a.output.charged = budget_sub(a.output.charged, cost)
+            dirty = receipt(mut a.journal, credit.page_id) || dirty
         }
+    }
+    if dirty && !save_calls(mut a) {
+        enter_terminal(mut a, StorageFailed)
     }
     check_live_credit_conservation(a)
 }
 
-fn disconnect_flights(mut intents: List[StoredFlight], path: DisconnectPath) -> List[Fate] {
+fn disconnect_session(
+    mut intents: List[StoredFlight],
+    path: DisconnectPath,
+    durable: bool,
+) -> List[Fate] {
     let recover = match path {
         RecoverableDisconnect => true,
         TerminalDisconnect => false,
@@ -871,6 +912,7 @@ fn disconnect_flights(mut intents: List[StoredFlight], path: DisconnectPath) -> 
                 list.push(mut fates, Fate(intent: item.intent, outcome: FateLocallyUnknown))
                 continue
             },
+            RetainUnknown if durable => (),
             RetainUnknown => {
                 list.push(mut fates, Fate(intent: item.intent, outcome: FateLocallyUnknown))
                 retain_flight(mut item.state, FateLocallyUnknown)
@@ -890,12 +932,14 @@ fn detach_subscriptions(mut book: SubBook) -> (List[u32], List[u32]) {
     for h in sub_handles {
         if let Some(take sub) = map.remove(mut book.subs, h) {
             let mut updated = take sub
-            if sub_established(updated.wire) {
+            if sub_established(updated.wire) || updated.restored {
                 list.push(mut gap_handles, h)
                 if updated.is_event {
                     list.push(mut gap_events, h)
                 }
             }
+            updated.restore = false
+            updated.restored = false
             updated.wire = SubDetached
             map.insert(mut book.subs, h, take updated)
         }
@@ -905,6 +949,7 @@ fn detach_subscriptions(mut book: SubBook) -> (List[u32], List[u32]) {
 }
 
 fn handle_disconnect[B: shareable + send, P: send](mut a: ActorState[B, P]) waits {
+    drop_claims(mut a.journal)
     let code = client.client_disconnect(mut a.connection.client)
     retire_attempt(mut a.connection.attempts)
     a.output.stalled_frame = None
@@ -912,7 +957,11 @@ fn handle_disconnect[B: shareable + send, P: send](mut a: ActorState[B, P]) wait
         a.calls.latest = LatestPending(stream)
     }
     let (take gap_handles, take gap_events) = detach_subscriptions(mut a.subscriptions)
-    let fates = disconnect_flights(mut a.calls.intents, RecoverableDisconnect)
+    let fates = disconnect_session(
+        mut a.calls.intents,
+        RecoverableDisconnect,
+        option.is_some(a.journal),
+    )
     let prev_ver = if a.published_version > 0u64 {
         Some(a.published_version)
     } else {
@@ -957,6 +1006,10 @@ fn resubscribe_all[B: shareable + send, P: send](mut a: ActorState[B, P]) waits 
         let arg: Bytes = clone(updated.arg)
         map.insert(mut a.subscriptions.wire_to_handle, wire_id, h)
         map.insert(mut a.subscriptions.subs, h, take updated)
+        restore_image(mut a, h)
+        if actor_closed(a.connection.conn_state) {
+            return
+        }
         if let Error(
             _,
         ) = client.client_write_frame(
@@ -1048,7 +1101,14 @@ fn drain_completions[B: shareable + send, P: send](mut a: ActorState[B, P]) wait
                         a.connection.backoff_ms = 100u64
                         let code_now = client.last_close_code(a.connection.client)
                         let caller = client.bound_caller(a.connection.client)
+                        if let Error(take why) = authorize_journal(mut a, caller) {
+                            enter_terminal(mut a, take why)
+                            return
+                        }
                         adopt_welcome_caller(mut a, caller)
+                        if !replay_receipts(mut a) {
+                            return
+                        }
                         a.connection.conn_state = StateReady
                         emit_notice(mut a, ConnectionChanged(StateReady, code_now), true)
                         resubscribe_all(mut a)
@@ -1162,6 +1222,7 @@ fn actor_main[B: shareable + send, P: send](take seed: ActorSeed[B, P]) -> Close
         actor_wake_tx: take actor_wake_tx,
         actor_wake_rx: take actor_wake_rx,
         ready_tx: take ready_tx,
+        journal: take journal,
     ) = take seed
     let Access(
         route: take access_route,
@@ -1235,6 +1296,7 @@ fn actor_main[B: shareable + send, P: send](take seed: ActorSeed[B, P]) -> Close
     host.random(random, mut default_queue)
     let (take ctx, take crx): (Sender[ConnectResult], Receiver[ConnectResult]) = channel.new(8u64)
     let mut a = ActorState(
+        journal: take journal,
         calls: ActorCalls(
             intents: list.new(),
             next_order: 0u64,
@@ -1292,6 +1354,7 @@ fn actor_main[B: shareable + send, P: send](take seed: ActorSeed[B, P]) -> Close
         actor_wake_tx: take actor_wake_tx,
         actor_wake_rx: take actor_wake_rx,
     )
+    restore_calls(mut a)
     let mut commands: List[Command] = list.with_capacity(command_batch_size(a.limits))
     let mut credits: List[u64] = list.with_capacity(list.capacity(commands))
     emit_notice(mut a, ConnectionChanged(StateOpen, None), true)
@@ -1337,6 +1400,7 @@ fn actor_main[B: shareable + send, P: send](take seed: ActorSeed[B, P]) -> Close
             Error(Closed) => break,
         }
     }
+    drain_releases(mut a)
     cancel_connect(mut a)
     let owed = collect_owed_recoveries(a.calls.intents)
     let retained = collect_retained_intents(a)
@@ -1406,10 +1470,12 @@ fn open_impl[B: shareable + send, P: send](
     take wake: Wake,
     take wake_channel: Option[(Sender[u64], u64)],
 ) -> Result[Session[B, P], OpenError] waits {
-    if access.storage == CrashDurable {
-        return Error(CapabilityUnavailable(CrashDurable))
-    }
     validate_limits(limits) ?=> InvalidLimits
+    let journal = open_journal(access, binding.entries, limits, clock, random)?
+    let next_intent = match view journal {
+        Some(j) => j.state.high,
+        None => 0u64,
+    }
     let actor_limit = admit_live_workers(limits, access.credential) ?=> Underfunded
     let needed = live_worker_cost(limits.actor_bytes, access.credential)
     let initial_book = arc.new(clone_binding_initial(binding.initial))
@@ -1455,6 +1521,7 @@ fn open_impl[B: shareable + send, P: send](
         actor_wake_tx: channel.sender(actor_wake_tx),
         actor_wake_rx: take actor_wake_rx,
         ready_tx: take ready_tx,
+        journal: take journal,
     )
     let actor = match task.try_spawn(tasks, bytes actor_limit, take seed, actor_main) {
         Ok(take h) => take h,
@@ -1487,7 +1554,7 @@ fn open_impl[B: shareable + send, P: send](
             actor_wake: take actor_wake_tx,
             actor: take actor,
             next_ticket: 0u64,
-            next_intent: 0u64,
+            next_intent,
             closed: false,
         )),
         Ok(Error(take err)) => {
@@ -1507,10 +1574,21 @@ fn clone_binding_initial[B: shareable + send](b: B) -> B {
 
 pub fn pull[B: shareable + send, P: send](mut s: Session[B, P], budget: Budget) -> Pull[P] {
     drain_cmd_completions(mut s)
-    if let None = s.staged_head {
+    while option.is_none(s.staged_head) {
         match channel.try_receive(s.out_rx) {
             Ok(take env) => {
-                s.staged_head = Some(take env)
+                if let EnvSeed(token) = view env {
+                    std.progress.undecided(mut s.progress, token)
+                } else if let EnvSent(intent, phase) = view env {
+                    for i in 0 .. list.len(s.current_pending) {
+                        if s.current_pending[i].intent == intent {
+                            s.current_pending[i].phase = clone(phase)
+                            break
+                        }
+                    }
+                } else {
+                    s.staged_head = Some(take env)
+                }
             },
             Error(_) => return Empty,
         }
@@ -1519,7 +1597,11 @@ pub fn pull[B: shareable + send, P: send](mut s: Session[B, P], budget: Budget) 
         return Empty
     }
     match take head {
+        EnvSeed(_) | EnvSent(..) => fail("internal envelope cannot be staged"),
         EnvNotice(take ctrl, forget, take maybe_pending) => {
+            if let ConnectionChanged(StateReconnecting | StateClosed(_), _) = view ctrl {
+                s.progress = std.progress.new()
+            }
             if let Some(h) = forget {
                 std.progress.forget(mut s.progress, h)
             }
@@ -1556,7 +1638,9 @@ pub fn pull[B: shareable + send, P: send](mut s: Session[B, P], budget: Budget) 
             s.current_book = take next_book
             s.current_pending = take next_pending
             s.current_pending_args = take next_pending_args
-            Page(Held(page_id, cost, payload: take payload, guard: take guard))
+            let mut released = take guard
+            released.pulled = true
+            Page(Held(page_id, cost, payload: take payload, guard: take released))
         },
     }
 }
@@ -1715,6 +1799,9 @@ pub fn submit_call[B: shareable + send, P: send](
     let arg_bytes = list.len(arg)
     check_submit(mut s, arg_bytes)?
     let ticket = Ticket(id: s.next_ticket + 1u64)
+    if s.next_intent == int.U64_MAX {
+        return Error(SubmitInvalid("intent identities exhausted"))
+    }
     let intent = client.IntentId(id: s.next_intent + 1u64)
     send_command(
         mut s,

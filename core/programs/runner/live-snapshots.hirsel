@@ -1,0 +1,199 @@
+type ImageKey: codec + key + send {
+    entry: Bytes,
+    digest: Inline[u8, 32],
+}
+
+type Snapshot: codec + send {
+    key: ImageKey,
+    handle: u32,
+    value: Bytes,
+    rows: List[runner.Row],
+}
+
+type Images: codec + send {
+    format: u32,
+    generation: Bytes,
+    records: List[Snapshot],
+}
+
+fn load_images(dir: Dir, state: Saved, limit: u64) -> Images waits {
+    let mut raw: Bytes = []
+    if let Ok(()) = std.file.read_bounded(dir, mut raw, "live.images", limit) {
+        let decoded: Result[Images, std.codec.DecodeError] = std.codec.decode(std.codec.of(), raw)
+        if let Ok(take images) = take decoded {
+            if images.format == state.format && images.generation == state.generation {
+                return take images
+            }
+        }
+    }
+    Images(format: state.format, generation: clone(state.generation), records: [])
+}
+
+fn snapshot_key(sub: LiveSub, meta: EntryMeta) -> ImageKey {
+    ImageKey(entry: clone(meta.key), digest: std.sha256.hash(sub.arg))
+}
+
+fn find_snapshot(images: Images, key: ImageKey) -> Option[u64] {
+    for i in 0 .. list.len(images.records) {
+        if images.records[i].key == key {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn cache_updates[B: shareable + send, P: send](
+    mut a: ActorState[B, P],
+    updates: List[ImageUpdate],
+) -> bool {
+    let mut dirty = false
+    if list.is_empty(updates) {
+        return false
+    }
+    if let Some(mut j) = a.journal {
+        let empty = Images(
+            format: j.images.format,
+            generation: clone(j.images.generation),
+            records: [],
+        )
+        let Ok(header) = std.codec.encoded_len(std.codec.of(), empty) else {
+            return false
+        }
+        for u in updates {
+            let Some(sub) = map.get(a.subscriptions.subs, u.handle) else {
+                continue
+            }
+            let meta = view a.entries[sub.slot]
+            if meta.kind != Query {
+                continue
+            }
+            let key = snapshot_key(sub, meta)
+            let at = find_snapshot(j.images, key)
+            let mut next = if u.replace {
+                let Some(value) = u.value else {
+                    continue
+                }
+                if let Some(i) = at {
+                    let _ = std.list.remove(mut j.images.records, i)
+                }
+                Snapshot(key: take key, handle: u.handle, value: clone(value), rows: [])
+            } else {
+                let Some(i) = at else {
+                    continue
+                }
+                if j.images.records[i].handle != u.handle {
+                    continue
+                }
+                std.list.remove(mut j.images.records, i)
+            }
+            if !u.replace {
+                if let Some(value) = u.value {
+                    next.value = clone(value)
+                }
+            }
+            client.patch_snapshot(mut next.rows, u.rows)
+            dirty = true
+            let Ok(size) = std.codec.encoded_len(std.codec.of(), next) else {
+                continue
+            }
+            if size <= int.saturating_sub(a.limits.hard.byte_count, header) {
+                list.push(mut j.images.records, take next)
+            }
+        }
+    }
+    dirty
+}
+
+fn write_images(mut journal: Option[Journal], limit: u64) waits {
+    if let Some(mut j) = journal {
+        let Ok(total) = std.codec.encoded_len(std.codec.of(), j.images) else {
+            return
+        }
+        let mut size = total
+        let mut evict = 0u64
+        while size > limit && evict < list.len(j.images.records) {
+            let Ok(n) = std.codec.encoded_len(std.codec.of(), j.images.records[evict]) else {
+                return
+            }
+            size -= n
+            evict += 1
+        }
+        if evict > 0 {
+            let old = replace(mut j.images.records, [])
+            let mut i = 0u64
+            for take item in take old {
+                if i >= evict {
+                    list.push(mut j.images.records, take item)
+                }
+                i += 1
+            }
+        }
+        if size > limit {
+            return
+        }
+        let mut raw: Bytes = list.with_capacity(size)
+        if let Ok(()) = std.codec.encode_bounded(std.codec.of(), mut raw, j.images, limit) {
+            let _ = std.file.replace(j.directory, "live.images", raw)
+        }
+    }
+}
+
+fn restored_update[B: shareable + send, P: send](
+    a: ActorState[B, P],
+    handle: u32,
+) -> Option[(ImageUpdate, Budget)] {
+    let Some(j) = view a.journal else {
+        return None
+    }
+    let Some(sub) = map.get(a.subscriptions.subs, handle) else {
+        return None
+    }
+    if !j.authorized || !sub.restore || a.entries[sub.slot].kind != Query {
+        return None
+    }
+    let meta = view a.entries[sub.slot]
+    let Some(at) = find_snapshot(j.images, snapshot_key(sub, meta)) else {
+        return None
+    }
+    let snapshot = view j.images.records[at]
+    if let Error(_) = (meta.validate_reply)(snapshot.value) {
+        return None
+    }
+    if let Error(_) = validate_meta_rows(meta.row_checks, snapshot.rows) {
+        return None
+    }
+    let Ok(n) = std.codec.encoded_len(std.codec.of(), snapshot) else {
+        return None
+    }
+    let cost = Budget(byte_count: n, work: list.len(snapshot.rows) + 1u64)
+    if !can_admit_frame(a, cost) {
+        return None
+    }
+    Some((
+        ImageUpdate(
+            handle,
+            slot: sub.slot,
+            replace: true,
+            currency: Restored,
+            value: Some(clone(snapshot.value)),
+            rows: clone(snapshot.rows),
+        ),
+        cost,
+    ))
+}
+
+fn restore_image[B: shareable + send, P: send](mut a: ActorState[B, P], h: u32) waits {
+    let Some((take u, cost)) = restored_update(a, h) else {
+        return
+    }
+    let _ = map.update(
+        mut a.subscriptions.subs,
+        h,
+        scoped fn(mut sub: LiveSub) -> () {
+            sub.restored = true
+        },
+    )
+    if let Error(take why) = publish_unit(mut a, UnitBatch(None, [take u], [], []), cost, false) {
+        enter_terminal(mut a, ProtocolMalformed(take why))
+    }
+}

@@ -345,7 +345,11 @@ fn process_credit_grant[B: shareable + send, P: send](
     }
 }
 
-fn live_round(subs: SubBook, round: Option[runner.Round]) -> Option[std.progress.Round] {
+fn live_round(
+    subs: SubBook,
+    journal: Option[Journal],
+    round: Option[runner.Round],
+) -> Option[std.progress.Round] {
     let Some(r) = round else {
         return None
     }
@@ -355,8 +359,15 @@ fn live_round(subs: SubBook, round: Option[runner.Round]) -> Option[std.progress
             list.push(mut due, h)
         }
     }
-    // Ordinary Live has no QueueReady handle. Local stream positions cannot attest an image.
-    Some(std.progress.Round(advances: list.new(), due: take due))
+    let mut advances: List[(Bytes, Option[u64])] = list.new()
+    if let Some(j) = view journal {
+        for (h, terminal) in r.advances {
+            if let Some(at) = map.get(j.handles, h) {
+                list.push(mut advances, (clone(j.state.queues[at].token), terminal))
+            }
+        }
+    }
+    Some(std.progress.Round(advances: take advances, due: take due))
 }
 
 fn process_frame[B: shareable + send, P: send](
@@ -364,8 +375,18 @@ fn process_frame[B: shareable + send, P: send](
     take frame: runner.Frame,
     encoded_len: u64,
 ) waits {
+    if let QueueReady(stream, epoch, status) = view frame {
+        queue_ready(mut a, stream, epoch, status)
+        return
+    }
+    if let Revoked(_) = view frame {
+        if option.is_some(a.journal) {
+            enter_terminal(mut a, SessionFenced)
+        }
+        return
+    }
     if let Batch(_, _, _, _, _, _, queued, _, _) | Reset(_, _, _, _, _, queued) = view frame {
-        if !list.is_empty(queued) {
+        if !list.is_empty(queued) && option.is_none(a.journal) {
             enter_terminal(mut a, ProtocolMalformed(string.from("reply for unclaimed queue")))
             return
         }
@@ -420,6 +441,10 @@ fn process_frame[B: shareable + send, P: send](
     let cost = frame_cost(frame, encoded_len)
     let usable = usable_budget(a.limits)
     if !budget_fits(cost, usable) {
+        if option.is_some(a.journal) {
+            emit_capacity_end(mut a, cost, [])
+            return
+        }
         let mut extra_fates: List[Fate] = list.new()
         match take frame {
             Batch(version, _, _, _, take done, take local, _, _, _) => {
@@ -469,8 +494,21 @@ fn process_frame[B: shareable + send, P: send](
         a.output.stalled_frame = Some((take frame, encoded_len))
         return
     }
-    match take frame {
-        Batch(version, _, _, take groups, take done, take local, _, _, round) => {
+    let mut prepared = take frame
+    if let Batch(_, _, _, _, mut done, mut local, queued, _, _)
+        | Reset(_, _, _, mut done, mut local, queued) = prepared {
+        let checked = if let Some(j) = view a.journal {
+            ordered_replies(j, queued, mut done, mut local)
+        } else {
+            Ok(())
+        }
+        if let Error(take why) = take checked {
+            enter_terminal(mut a, take why)
+            return
+        }
+    }
+    match take prepared {
+        Batch(version, _, _, take groups, take done, take local, queued, _, round) => {
             if version < a.published_version {
                 enter_terminal(mut a, ProtocolMalformed(string.from("batch version decreased")))
                 return
@@ -495,17 +533,24 @@ fn process_frame[B: shareable + send, P: send](
                         let mut s = take sub
                         if let SubAttaching(id) = s.wire {
                             s.wire = SubEstablished(id)
+                            s.restored = false
+                            s.restore = false
                         }
                         map.insert(mut a.subscriptions.subs, u.handle, take s)
                     }
                 }
             }
+            apply_rows(mut a.journal, queued)
             let fates = settle_matched_replies(mut a, take matched)
+            if !stage_delivery(mut a, fates, encoded_len) {
+                return
+            }
             a.published_version = version
             if let Some(pos) = client.client_position_for(a.connection.client, version) {
                 client.client_set_bookmark(mut a.connection.client, Some(pos))
             }
-            let mapped = live_round(a.subscriptions, round)
+            let mapped = live_round(a.subscriptions, a.journal, round)
+            let snapshot = cache_updates(mut a, updates)
             if let Error(
                 take why,
             ) = publish_with_round(
@@ -516,9 +561,15 @@ fn process_frame[B: shareable + send, P: send](
                 take mapped,
             ) {
                 enter_terminal(mut a, ProtocolMalformed(take why))
+                return
+            }
+            acknowledge_rows(mut a, queued)
+            if snapshot {
+                ring_ui(mut a)
+                write_images(mut a.journal, a.limits.hard.byte_count)
             }
         },
-        Reset(version, _, _, take done, take local, _) => {
+        Reset(version, _, _, take done, take local, queued) => {
             if version < a.published_version {
                 enter_terminal(mut a, ProtocolMalformed(string.from("reset version decreased")))
                 return
@@ -530,7 +581,11 @@ fn process_frame[B: shareable + send, P: send](
                     return
                 },
             }
+            apply_rows(mut a.journal, queued)
             let fates = settle_matched_replies(mut a, take matched)
+            if !stage_delivery(mut a, fates, encoded_len) {
+                return
+            }
             let prev_ver = if a.published_version > 0u64 {
                 Some(a.published_version)
             } else {
@@ -552,6 +607,7 @@ fn process_frame[B: shareable + send, P: send](
                 enter_terminal(mut a, ProtocolMalformed(take why))
                 return
             }
+            acknowledge_rows(mut a, queued)
             resubscribe_all(mut a)
         },
         Ended(wire_id, take outcome) => {
@@ -691,21 +747,32 @@ fn fail_asking_flight[B: shareable + send, P: send](
     mut a: ActorState[B, P],
     size: u32,
     take why: String,
-) {
+) waits {
     let mut fates: List[Fate] = list.new()
     let mut kept: List[StoredFlight] = list.new()
     let old = replace(mut a.calls.intents, list.new())
     let mut matched_one = false
+    let mut blocked = false
     for take f in take old {
         let mut item = take f
         let matches = match dispatch_route(item.state) {
-            Some(
-                route,
-            ) => wire_client.one_call(flight_call_bytes(route, item.arg)).head_bytes == size,
+            Some(route) => {
+                let amount = if option.is_some(a.journal) && flight_transaction(item.state) {
+                    ordered_amount(item)
+                } else {
+                    flight_call_bytes(route, item.arg)
+                }
+                wire_client.one_call(amount).head_bytes == size
+            },
             None => false,
         }
         if !matched_one && flight_asking(item.state) && matches {
             matched_one = true
+            if option.is_some(a.journal) && option.is_some(keyed_in_flight(item.state)) {
+                blocked = true
+                list.push(mut kept, take item)
+                continue
+            }
             let outcome = FateLocalRefusal(clone(why))
             list.push(mut fates, Fate(intent: item.intent, outcome: clone_fate_outcome(outcome)))
             if flight_transaction(item.state) {
@@ -717,7 +784,14 @@ fn fail_asking_flight[B: shareable + send, P: send](
         }
     }
     a.calls.intents = take kept
+    if blocked {
+        enter_terminal(mut a, SessionFenced)
+        return
+    }
     if list.len(fates) > 0u64 {
+        if !stage_delivery(mut a, fates, 0) {
+            return
+        }
         let unit = UnitBatch(None, list.new(), list.new(), take fates)
         let cost = local_unit_cost(unit)
         let _ = publish_unit(mut a, take unit, cost, false)
@@ -861,10 +935,19 @@ fn handle_commands[B: shareable + send, P: send](
                 map.insert(
                     mut a.subscriptions.subs,
                     handle,
-                    LiveSub(handle, slot, arg: take arg, wire, is_event),
+                    LiveSub(
+                        handle,
+                        slot,
+                        arg: take arg,
+                        wire,
+                        is_event,
+                        restored: false,
+                        restore: true,
+                    ),
                 )
                 list.push(mut a.subscriptions.sub_order, handle)
                 emit_notice(mut a, Admitted(ticket, None), false)
+                restore_image(mut a, handle)
             },
             CmdUnsubscribe(ticket, handle) => {
                 if let Some(take sub) = map.remove(mut a.subscriptions.subs, handle) {
@@ -940,6 +1023,27 @@ fn handle_commands[B: shareable + send, P: send](
                         list.new()
                     },
                 }
+                let full = match view a.journal {
+                    Some(
+                        j,
+                    ) => entry_kind == Transact
+                        && !room_for_queue(
+                            j,
+                            a.calls.intents,
+                            queue_token,
+                            a.limits.queue_intents_max,
+                        ),
+                    None => false,
+                }
+                if full {
+                    let needed = int.saturating_add(a.limits.queue_intents_max, 1u64)
+                    emit_notice(
+                        mut a,
+                        CommandRefused(ticket, RefusedQueueFull(needed, list.len(arg))),
+                        false,
+                    )
+                    continue
+                }
                 let local = match entry_recovery {
                     Some(Recovered) => false,
                     Some(runner.Unrecovered | runner.Participating) => entry_kind == Transact,
@@ -958,6 +1062,10 @@ fn handle_commands[B: shareable + send, P: send](
                     Some(ms) => Some(std.clock.deadline_after_ms(now_mono, int.widen(ms))),
                     None => None,
                 }
+                if a.calls.next_order == int.U64_MAX {
+                    enter_terminal(mut a, SessionFenced)
+                    return
+                }
                 a.calls.next_order += 1u64
                 let order = a.calls.next_order
                 let caller_snap = clone_caller_opt(a.calls.active_caller)
@@ -971,6 +1079,7 @@ fn handle_commands[B: shareable + send, P: send](
                         entry_key: take entry_key,
                         arg: take arg,
                         submitted_mono_ns: now_mono,
+                        prior_age_ms: 0,
                         deadline_mono_ns,
                         state: FlightQueued(
                             if local {
@@ -985,6 +1094,15 @@ fn handle_commands[B: shareable + send, P: send](
                         ),
                     ),
                 )
+                if entry_kind == Transact {
+                    if let Some(mut j) = a.journal {
+                        map.insert(mut j.outstanding, intent.id, ())
+                    }
+                    if !save_calls(mut a) {
+                        enter_terminal(mut a, StorageFailed)
+                        return
+                    }
+                }
                 emit_notice(mut a, Admitted(ticket, Some(intent)), true)
             },
             CmdAcknowledge(ticket, intent) => {
@@ -1019,6 +1137,10 @@ fn handle_commands[B: shareable + send, P: send](
                     i += 1u64
                 }
                 a.calls.intents = take rebuilt
+                if !save_calls(mut a) {
+                    enter_terminal(mut a, StorageFailed)
+                    return
+                }
                 emit_notice(mut a, Admitted(ticket, Some(intent)), true)
             },
             CmdLatest(ticket, stream) => {
@@ -1074,7 +1196,10 @@ fn command_ticket(cmd: Command) -> Ticket noalloc {
     }
 }
 
-fn sweep_expiries[B: shareable + send, P: send](mut a: ActorState[B, P]) {
+fn sweep_expiries[B: shareable + send, P: send](mut a: ActorState[B, P]) waits {
+    if actor_closed(a.connection.conn_state) {
+        return
+    }
     let now = host.mono_ns(a.clock)
     let mut fates: List[Fate] = list.new()
     let mut kept: List[StoredFlight] = list.new()
@@ -1092,7 +1217,7 @@ fn sweep_expiries[B: shareable + send, P: send](mut a: ActorState[B, P]) {
                 if flight_transaction(item.state) {
                     let age_until = std.clock.deadline_after_ms(
                         item.submitted_mono_ns,
-                        a.limits.queue_age_ms,
+                        int.saturating_sub(a.limits.queue_age_ms, item.prior_age_ms),
                     )
                     if now >= age_until {
                         expired_reason = Some(string.from("QueueAge"))
@@ -1116,6 +1241,9 @@ fn sweep_expiries[B: shareable + send, P: send](mut a: ActorState[B, P]) {
     }
     a.calls.intents = take kept
     if list.len(fates) > 0u64 {
+        if !stage_delivery(mut a, fates, 0) {
+            return
+        }
         let unit = UnitBatch(None, list.new(), list.new(), take fates)
         let cost = local_unit_cost(unit)
         let _ = publish_unit(mut a, take unit, cost, false)
@@ -1127,6 +1255,9 @@ fn dispatch_queues[B: shareable + send, P: send](mut a: ActorState[B, P]) waits 
         return
     }
     let Some(active) = clone_caller_opt(a.calls.active_caller) else {
+        return
+    }
+    if !owned(mut a, None) {
         return
     }
     let mut busy_queues: Map[Bytes, ()] = map.new()
@@ -1180,12 +1311,36 @@ fn dispatch_queues[B: shareable + send, P: send](mut a: ActorState[B, P]) waits 
             }
             map.insert(mut seen_queues, take q, ())
         }
-        let amount = flight_call_bytes(route, a.calls.intents[i].arg)
+        let ordered = is_tx && option.is_some(a.journal)
+        let amount = if ordered {
+            ordered_amount(a.calls.intents[i])
+        } else {
+            flight_call_bytes(route, a.calls.intents[i].arg)
+        }
         let mut w = client.client_window(a.connection.client)
         let maximum: u64 = int.widen(w.frame_max)
-        if amount + runner.CALL_FRAME_HEADER_BYTES > maximum {
+        let unavailable = ordered
+            && route != LocalFlightRoute
+            && w.positions == 0
+            && option.is_none(keyed_in_flight(a.calls.intents[i].state))
+        let too_large = ordered
+            && (
+                amount > int.widen(w.item_max)
+                    || list.len(a.calls.intents[i].arg) > int.widen(w.argument_max)
+            )
+        if unavailable || too_large || amount + runner.CALL_FRAME_HEADER_BYTES > maximum {
+            if ordered && option.is_some(keyed_in_flight(a.calls.intents[i].state)) {
+                enter_terminal(mut a, SessionFenced)
+                return
+            }
             let intent_id = a.calls.intents[i].intent
-            let outcome = FateLocalRefusal(string.from("WindowRefused"))
+            let outcome = FateLocalRefusal(
+                if unavailable {
+                    string.from("SavedCallUnavailable")
+                } else {
+                    string.from("WindowRefused")
+                },
+            )
             if is_tx {
                 retain_flight(mut a.calls.intents[i].state, clone_fate_outcome(outcome))
             } else {
@@ -1193,6 +1348,9 @@ fn dispatch_queues[B: shareable + send, P: send](mut a: ActorState[B, P]) waits 
             }
             let mut fates: List[Fate] = list.new()
             list.push(mut fates, Fate(intent: intent_id, outcome: take outcome))
+            if !stage_delivery(mut a, fates, 0) {
+                return
+            }
             let unit = UnitBatch(None, list.new(), list.new(), take fates)
             let cost = local_unit_cost(unit)
             let _ = publish_unit(mut a, take unit, cost, false)
@@ -1200,6 +1358,9 @@ fn dispatch_queues[B: shareable + send, P: send](mut a: ActorState[B, P]) waits 
                 i += 1u64
             }
             continue
+        }
+        if ordered && !owned(mut a, Some(i)) {
+            return
         }
         let want = wire_client.one_call(amount)
         if !wire_client.can_send(w, amount) {
@@ -1220,7 +1381,11 @@ fn dispatch_queues[B: shareable + send, P: send](mut a: ActorState[B, P]) waits 
         for j in (i + 1u64) .. list.len(a.calls.intents) {
             let fj = view a.calls.intents[j]
             if let Some(route) = dispatch_route(fj.state) {
-                let sz = flight_call_bytes(route, fj.arg)
+                let sz = if option.is_some(a.journal) && flight_transaction(fj.state) {
+                    ordered_amount(fj)
+                } else {
+                    flight_call_bytes(route, fj.arg)
+                }
                 rem_calls += 1u64
                 rem_bytes = int.saturating_add(rem_bytes, sz)
                 if rem_head == 0u64 {
@@ -1265,6 +1430,41 @@ fn dispatch_queues[B: shareable + send, P: send](mut a: ActorState[B, P]) waits 
                 }
             },
             None => a.limits.default_call_deadline_ms,
+        }
+        if ordered {
+            let frame = if let Some(mut j) = a.journal {
+                prepare_ordered(
+                    mut j,
+                    mut a.calls.intents[i],
+                    route == LocalFlightRoute,
+                    wire_deadline_ms,
+                )
+            } else {
+                fail("ordered call without journal")
+            }
+            let Some(take request) = take frame else {
+                enter_terminal(mut a, SessionFenced)
+                return
+            }
+            if !save_calls(mut a) {
+                enter_terminal(mut a, StorageFailed)
+                return
+            }
+            if let Error(_) = client.client_write_frame(mut a.connection.client, take request) {
+                handle_disconnect(mut a)
+                return
+            }
+            let sent = view a.calls.intents[i]
+            deque.push_back(
+                mut a.output.pending_out,
+                EnvSent(sent.intent, flight_phase(sent.state, true)),
+            )
+            map.insert(mut busy_queues, clone(sent.queue), ())
+            i += 1
+            continue
+        }
+        if let Some(mut j) = a.journal {
+            j.starts += 1
         }
         let slot = a.calls.intents[i].slot
         let arg_bytes: Bytes = clone(a.calls.intents[i].arg)
@@ -1391,7 +1591,10 @@ fn next_timer_deadline[B: shareable + send, P: send](a: ActorState[B, P]) -> Opt
                 }
             }
             if flight_transaction(f.state) {
-                let age_at = std.clock.deadline_after_ms(f.submitted_mono_ns, a.limits.queue_age_ms)
+                let age_at = std.clock.deadline_after_ms(
+                    f.submitted_mono_ns,
+                    int.saturating_sub(a.limits.queue_age_ms, f.prior_age_ms),
+                )
                 earliest = match earliest {
                     Some(cur) => Some(order.min(cur, age_at)),
                     None => Some(age_at),

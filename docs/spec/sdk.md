@@ -107,6 +107,37 @@ Complete. A restored image has no proof. Session-memory Live uses ordinary
 stream and local calls, so it reports due images but no queue attestation.
 See [CLIENT-SPEC §2](CLIENT-SPEC.md#2-ordered-publication).
 
+### Native Live recovery
+
+Before opening a native Live session, call
+`runner.live.persist(mut access, directory, place, caller)` with a dedicated
+writable `Dir`, stable nonempty Place key and named `runner.Caller`. For an
+App permission identity, use `runner.permission_caller_for(issuer, subject)`.
+Use the same directory and bindings on restart. The session takes an
+exclusive lock there. Selecting `CrashDurable` without storage, opening a
+busy directory or loading incompatible state fails at open. The first
+authenticated Welcome binds the deployment, Store and branch. A change to
+that identity or Caller fences recovery before the client replays a call.
+
+An admitted transaction has a durable intent ID, queue token and arguments.
+Live claims a fresh owner epoch and persists the numbered position before
+sending a recovered call. A lost reply retries that position with the
+original entry, deadline and argument bytes. An unrecovered or participating
+call uses a single unnumbered send. After loss the next owner reports
+`LocallyUnknown`. Other entry kinds stay in memory. This profile sends one
+transaction at a time per queue and retains up to `queue_intents_max`
+distinct queue bindings in its installation.
+
+Release a pulled page after consuming it. An interruption before receipt
+can repeat the same Fate under a Gap on reopen, with its intent ID and
+original delivery version. Acknowledging a retained failure is independent
+of releasing the page. A stored result can arrive before any subscription.
+Read the image's currency and proof independently. Live caches query values
+and rows separately up to the hard byte budget, evicting the oldest first.
+A matching image can appear as `Restored` with no proof after authentication.
+Only a fresh Complete can make it current. Events and Room state are never
+restored.
+
 ## Rust remote
 
 Run `hirsel sdk rust-remote <program> --output remote_place` with a native Place or its
