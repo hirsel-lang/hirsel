@@ -1,0 +1,186 @@
+@test
+fn bare_variant_lists_keep_the_highest_tag_at_each_width() {
+    let program =
+        #|fn high(xs: List[V], i: u64) -> bool { if let LAST = xs[i] { true } else { false } }
+        #|fn put(mut x: V) { x = LAST }
+        #|pub fn main() -> u64 {
+        #|    let mut xs: List[V] = [V0, V1, V0, LAST, V0]
+        #|    put(mut xs[2])
+        #|    if !high(xs, 2) || !high(xs, 3) { return 1 }
+        #|    let V1 = xs[1] else { return 2 }
+        #|    let V0 = xs[4] else { return 3 }
+        #|    xs[3] = V0
+        #|    let Some(V0) = list.pop(mut xs) else { return 4 }
+        #|    if high(xs, 3) || !high(xs, 2) { return 5 }
+        #|    42
+        #|}
+    let boundaries: List[
+        (u64, u32, u64),
+    ] = [(256, types.U8, 1), (257, types.U16, 2), (65536, types.U16, 2), (65537, types.U32, 4)]
+    for (count, scalar, width) in boundaries {
+        let mut text = ci_enum("V", count)
+        string.push_replaced(mut text, program, "LAST", "V\(count - 1)")
+        let (m, c, bodies) = wf_lower(text)
+        let t = c.signatures[0].params[0]
+        let el = option.unwrap(types.element(c.tys, t))
+        let row = option.unwrap(data_schema.list_packing(m, c, el))
+        assert(row.stride == width && row.align == width && row.fields == [0])
+        assert(list.len(row.lanes) == 1 && row.lanes[0].ty == scalar)
+        assert(row.lanes[0].offset == 0 && row.lanes[0].width == width)
+        assert(types.logical_size(m, c.tys, c.field_ty, el) == Some(8))
+        let ran = rn_start(c, bodies)
+        assert(ran.result == Some([42]) && ran.leaked == 0, "\(count) cases: \(ci_code(ran))")
+    }
+}
+
+@test
+fn bare_variant_decode_nodes_describe_packed_tags_and_logical_words() {
+    let text =
+        #|type Flag = Off | On
+        #|type Payload = Empty | Wrapped(())
+        #|fn inspect(a: List[Flag], b: List[Wide], c: List[Payload], d: List[Option[Flag]]) {}
+    let mut m = read_single("\(ci_enum("Wide", 257))\(text)")
+    let c = result.unwrap(check.check(mut m))
+    let lists = view c.signatures[0].params
+    for (i, width, count) in [(0u64, 1u64, 2u64), (1u64, 2u64, 257u64)] {
+        let (nodes, root) = option.unwrap(data_schema.decode_nodes(m, c, lists[i]))
+        let Boxed(seq) = view nodes[int.widen(root)].body else {
+            fail("missing list")
+        }
+        let Sequence(item: id, graph: false) = view nodes[int.widen(seq)].body else {
+            fail("expected a plain sequence")
+        }
+        let item = view nodes[int.widen(id)]
+        assert(item.size == width && item.align == width && item.logical == 8)
+        let Sum(tag: Some(tag), cases: cases) = view item.body else {
+            fail("missing tag")
+        }
+        assert(tag.width == width && tag.offset == 0 && tag.niche == None)
+        assert(list.len(cases) == count)
+        assert(
+            cases[count - 1].name
+                == if i == 0 {
+                    "On"
+                } else {
+                    "Wide256"
+                },
+        )
+    }
+    for i in 2u64 .. 4 {
+        let el = option.unwrap(types.element(c.tys, lists[i]))
+        assert(option.is_none(data_schema.list_packing(m, c, el)))
+    }
+}
+
+type VpSwitch: plain + key = VpOn | VpOff
+
+fn vp_reserve(room: u64) -> Result[u64, Capacity] {
+    bound bytes room {
+        let mut xs: List[VpSwitch] = list.with_capacity(1000000)
+        list.push(mut xs, VpOff)
+        list.len(xs)
+    }
+}
+
+@test
+fn bare_variant_lists_charge_a_logical_word_per_element() {
+    assert(bytes[VpSwitch] == 8)
+    let Ok(1) = vp_reserve(8000000) else {
+        fail("exact reservation refused")
+    }
+    let short = isolate(
+        fn() -> Result[u64, Capacity] {
+            vp_reserve(7999999)
+        },
+    )
+    let Ok(Error(causes)) = take short else {
+        fail("short reservation accepted")
+    }
+    let mut count = 0u64
+    for cause in causes {
+        let Capacity(cap) = cause.kind else {
+            fail("wrong refusal")
+        }
+        assert(cap.requested == 8000000 && cap.available == 7999999)
+        count += 1
+    }
+    assert(count == 1)
+}
+
+@test
+fn bare_variant_lists_agree_in_guest_comptime_and_native_code() {
+    let body =
+        #|type Switch: plain + key = On | Off
+        #|fn flip(mut xs: List[Switch], i: u64) {
+        #|    let v = match xs[i] { On => Off, Off => On }
+        #|    let _ = list.set(mut xs, i, v)
+        #|}
+        #|fn second(xs: View[List[Switch]]) -> Switch {
+        #|    let s = view xs[1]
+        #|    copy s
+        #|}
+        #|fn compute() -> u64 {
+        #|    let mut xs: List[Switch] = list.new()
+        #|    for i in 0u64 .. 33 { list.push(mut xs, if i % 2 == 0 { On } else { Off }) }
+        #|    list.reserve(mut xs, 40)
+        #|    let mut ys: List[Switch] = list.with_capacity(1)
+        #|    list.append(mut ys, list.slice(xs, 1, 32))
+        #|    flip(mut ys, 1)
+        #|    if second(view ys) != Off || xs[2] != On { return 1 }
+        #|    if list.set(mut ys, 1, On) != Off { return 2 }
+        #|    let mut twin = clone(list.slice(xs, 1, 32))
+        #|    if twin != ys || list.pop(mut ys) != Some(Off) { return 3 }
+        #|    if twin == ys { return 4 }
+        #|    list.push(mut ys, Off)
+        #|    if twin != ys { return 5 }
+        #|    let _ = list.set(mut twin, 30, On)
+        #|    if twin == ys { return 6 }
+        #|    42
+        #|}
+    assert(do_verify_program("bare tags", body, false, true, true, false, false) == DoOk(42))
+}
+
+@test
+fn bare_variant_lists_keep_distinct_keys_after_fill_and_move() {
+    let xs = list.filled(259, VpOff)
+    let mut ys: List[VpSwitch] = list.new()
+    list.fill(mut ys, 259, VpOff)
+    let mut keys: Map[List[VpSwitch], u64] = map.new()
+    map.insert(mut keys, take xs, 1)
+    assert(map.get(keys, ys) == Some(1))
+    ys[258] = VpOn
+    map.insert(mut keys, clone(ys), 2)
+    assert(map.len(keys) == 2 && map.get(keys, ys) == Some(2))
+    ys[258] = VpOff
+    assert(map.get(keys, ys) == Some(1))
+    drop(take keys)
+}
+
+@test
+fn bare_variant_lists_round_trip_through_a_place_reference() {
+    let source =
+        #|type Switch: codec + key = On | Off
+        #|fn echo(r: places.Ref[List[Switch], List[Switch]]) -> u64 waits {
+        #|    let xs: List[Switch] = [Off, On, Off, Off, On]
+        #|    let Ok(take ys) = places.call(r, places.Wake, take xs, 100) else { return 1 }
+        #|    let want: List[Switch] = [Off, On, Off, Off, On]
+        #|    if ys == want { 42 } else { 2 }
+        #|}
+        #|pub fn main(r: places.Ref[List[Switch], List[Switch]]) -> Result[(), Exit] waits {
+        #|    let _ = echo(r)
+        #|    Ok(())
+        #|}
+    let mut m = inc_read_units([("std.head", ""), ("app", source)])
+    let c = match check.check(mut m) {
+        Ok(take c) => take c,
+        Error(r) => fail(r.message),
+    }
+    let bodies = match native.bodies(m, c, member.X86_64Linux) {
+        Ok(take bs) => take bs,
+        Error(why) => fail(why),
+    }
+    let mut vm = rn_vm()
+    rn_statics(mut vm, c)
+    assert(rn_body(mut vm, bodies, wf_fn_index(m, "echo"), [42]) == Some([42]))
+    assert(map.len(vm.live) == 0)
+}
