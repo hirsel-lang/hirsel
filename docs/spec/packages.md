@@ -1255,7 +1255,7 @@ Every string uses the `.hdata` canonical escapes (`\"`, `\\`, and `\u{...}` for 
 bidirectional-formatting code points). Absent optional fields (`exact_root`, `tested`, `Git.dir`)
 are omitted rather than written as `None`, and lines end with a line feed alone.
 
-**Inert inventory.** [`std.lock.inventory`](../../core/std/api/lock.md) reads
+**Inert inventory.** `hirsel.ai/source` (`lock_inventory.inventory`) reads
 supplied bytes within the caller's data limits. It checks row validity, canonical
 identities, unique directories and roots, edges, binders, tested overrides and
 acyclic reachability from members. It returns the workspace directory once,

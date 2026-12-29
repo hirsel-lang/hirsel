@@ -347,10 +347,10 @@ reports a cap, the queue or the host is never cached:
 
 ### Compiler workspaces
 
-[`std.lock.inventory(input, limits)`](../../core/std/api/lock.md) lists the
+`lock_inventory.inventory(input, limits)` in `hirsel.ai/source` lists the
 local directories and published pins required by a supplied lock even when
 the compiler is unavailable. Supply the actual files and canonical pin bytes
-separately. `std.lock.require_coverage` compares member results with that
+separately. `lock_inventory.require_coverage` compares member results with that
 inventory and refuses masked, incomplete or mismatched evidence.
 
 `hirsel inspect DIR --dependents NAME` searches the selected workspace,
@@ -399,7 +399,7 @@ bytes are individually bounded by the raw limit. The framed request,
 package and manifest count, and reply use the Compiler total, package
 and output limits. The call grants no consent, writes no files and
 fetches no missing input. The caller decides whether to apply a proposal.
-Lock inspection remains available through `std.lock` without Compiler.
+Lock inspection remains available through `hirsel.ai/source` (`lock_inventory`) without Compiler.
 
 For a frozen read, call `compiler.effective_lock(c, request, include_tests)`
 with no edits. It resolves the supplied graph and applies the
@@ -408,7 +408,7 @@ and any member declares test dependencies, it requires `hirsel.test.lock`.
 Otherwise it requires `hirsel.lock` and ignores any leftover test lock.
 A missing or stale required lock or missing selected pin refuses the read.
 The result gives the selected path, byte-exact lock content and bare hex
-published roots in package order. Use `std.lock.inventory` on those bytes
+published roots in package order. Use `lock_inventory.inventory` on those bytes
 for the local directories and pin identities. Planning intentional edits
 does not require a matching prior lock.
 
