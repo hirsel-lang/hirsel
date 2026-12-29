@@ -11,16 +11,14 @@ import hdata
 
 ROOT = Path(__file__).resolve().parents[2]
 NATIVE = ROOT / 'tools/native-toolchain'
-sys.path.insert(0, str(NATIVE))
-from apple_records import AppleRecords, SOURCE  # noqa: E402
-import link_kit  # noqa: E402
 from tools.lib.hashutil import fetch_verified  # noqa: E402
 
-APPLE = AppleRecords((ROOT / SOURCE).read_text()).rows['macos']
+APPLE = json.loads((NATIVE / 'apple-targets.json').read_text())['targets']['macos']
 TARGET = APPLE['triple']
 FLOOR = APPLE['floor']
-REGISTRY = json.loads((ROOT / 'tools/native-toolchain/system-libraries.json').read_text())
-DARWIN = link_kit.darwin_libraries(REGISTRY)
+REGISTRY = json.loads((NATIVE / 'system-libraries.json').read_text())
+DARWIN = {name: row['install_name'] for section in ('darwin', 'darwin_runtime_only')
+          for name, row in REGISTRY[section].items()}
 SYSTEM = {name: DARWIN[name] for name in REGISTRY['apple_runtime']}
 
 
@@ -59,16 +57,20 @@ def check_machos(root, images, *, witness=False):
           flush=True)
 
 
-def link_kit_tree(work):
+def link_kit_tree(work, compiler=None):
     kit = work / 'kit'
     kit.mkdir()
-    allowlists = {library: ROOT / f'tools/native-toolchain/darwin/{library}.symbols'
-                  for library in DARWIN}
     pin = json.loads((NATIVE / 'native.lock.json').read_text())['link_kit']['libSystem-tbd']
-    stub = fetch_verified(pin['url'], work / 'libSystem.tbd', sha256=pin['sha256'],
-                          size=pin['size']).read_text()
-    row = link_kit.darwin_kit(kit, allowlists, stub, APPLE, REGISTRY)
-    link_kit.write_manifest(kit, {'targets': {TARGET: row}})
+    fetch_verified(pin['url'], work / 'libSystem.tbd', sha256=pin['sha256'], size=pin['size'])
+    hirsel = compiler or hdata.compiler()
+    run([
+        hirsel, 'run', NATIVE / 'link-kit', '--frozen',
+        '--package-store', ROOT / 'core/vendor',
+        '--grant', 'Stdout', '--grant', 'Stderr',
+        '--grant', f'ReadOnlyDir={NATIVE.resolve()}',
+        '--grant', f'Dir={work.resolve()}',
+        '--', 'darwin-kit', '--zig-tbd', 'libSystem.tbd', '--output', 'kit',
+    ])
     return kit
 
 
@@ -84,7 +86,7 @@ def build(output, work, archives):
     profiler_image = helpers / 'prof'
     for binary in (compiler, helper_image, retain, profiler_image):
         run(['/usr/bin/codesign', '--verify', '--strict', binary])
-    kit = link_kit_tree(work)
+    kit = link_kit_tree(work, compiler)
     scratch = work / 'install'
     scratch.mkdir(mode=0o700)
     jobs = os.environ.get('HIRSEL_JOBS') or str(os.cpu_count() or 1)

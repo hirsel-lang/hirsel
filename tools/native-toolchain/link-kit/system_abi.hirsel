@@ -1,0 +1,682 @@
+// Desktop system ABI catalog checker, replacing link_kit.py --check-system-abi.
+
+type LoadedMap {
+    // symbol_name -> (kind, optional_size)
+    // For glibc: keyed as "<target>\0<symbol>"
+    // For kernel32: keyed as "<target>\0<symbol>"
+    // For others: keyed as "<symbol>"
+    exports: Map[String, (Option[String], Option[u64])],
+}
+
+fn platform_base(platform: String) -> Result[String, String] {
+    if platform == "linux" {
+        Ok("glibc")
+    } else if platform == "windows" {
+        Ok("kernel32")
+    } else if platform == "darwin" {
+        Ok("libSystem")
+    } else {
+        Error("unknown platform \(platform)")
+    }
+}
+
+fn expected_providers() -> List[String] {
+    [
+        "gfx/vulkan@0",
+        "gfx/win32@1",
+        "gfx/metal@1",
+        "miniaudio/coreaudio@1",
+        "miniaudio/pipewire@1",
+        "miniaudio/wasapi@1",
+        "ui/darwin@1",
+    ]
+}
+
+fn load_symbol_map_entries(
+    doc: std.json.Json,
+    platform: String,
+    stem: String,
+    path: String,
+) -> Result[LoadedMap, String] {
+    let Obj(top) = doc else {
+        return Error("\(path): symbol map must be an object")
+    }
+    let mut exports: Map[String, (Option[String], Option[u64])] = map.new()
+    if stem == "glibc" || stem == "kernel32" {
+        let dll = if stem == "glibc" {
+            "libc.so.6"
+        } else {
+            "KERNEL32.dll"
+        }
+        let Some(Obj(targets_ms)) = std.json.find(top, "targets") else {
+            return Error("\(path): missing targets")
+        }
+        for tm in targets_ms {
+            let target = clone(text.as_string(tm.key))
+            let Obj(t_obj) = tm.value else {
+                return Error("\(path): target \(target) must be an object")
+            }
+            let Some(Obj(lib_ms)) = std.json.find(t_obj, dll) else {
+                return Error("\(path): target \(target) missing \(dll)")
+            }
+            for sm in lib_ms {
+                let sname = clone(text.as_string(sm.key))
+                let kind: Option[String] = match std.json.field(sm.value, "kind") {
+                    Some(Str(t)) => Some(clone(text.as_string(t))),
+                    Some(Null) => None,
+                    None | Some(False | True | Num(_) | Arr(_) | Obj(_)) => {
+                        return Error("\(path): \(sname): invalid kind")
+                    },
+                }
+                let size = std.json.opt_u64_field(sm.value, "size")
+                    ?=> |_| "\(path): \(sname): invalid size"
+                map.insert(mut exports, "\(target)\0\(sname)", (take kind, size))
+            }
+        }
+    } else {
+        let Some(Obj(syms_ms)) = std.json.find(top, "symbols") else {
+            return Error("\(path): missing symbols")
+        }
+        let mut prev: Option[String] = None
+        for sm in syms_ms {
+            let sname = clone(text.as_string(sm.key))
+            if platform == "linux" {
+                if let Some(p) = prev {
+                    if list.compare_bytes(string.as_bytes(sname), string.as_bytes(p)) != Greater {
+                        return Error("\(path): unsorted symbols")
+                    }
+                }
+                prev = Some(clone(sname))
+            }
+            let kind: Option[String] = match std.json.field(sm.value, "kind") {
+                Some(Str(t)) => Some(clone(text.as_string(t))),
+                Some(Null) => None,
+                None | Some(False | True | Num(_) | Arr(_) | Obj(_)) => {
+                    return Error("\(path): \(sname): invalid kind")
+                },
+            }
+            let size = std.json.opt_u64_field(sm.value, "size")
+                ?=> |_| "\(path): \(sname): invalid size"
+            map.insert(mut exports, take sname, (take kind, size))
+        }
+    }
+    Ok(LoadedMap(exports: take exports))
+}
+
+fn load_system_maps(
+    toolchain: Dir,
+    reg: LibraryRegistry,
+    abi_doc: std.json.Json,
+    staged: Option[Dir],
+) -> Result[Map[String, LoadedMap], String] waits {
+    let Obj(abi_top) = abi_doc else {
+        return Error("system-abi.json: root must be an object")
+    }
+    let Some(Obj(floors_ms)) = std.json.find(abi_top, "floors") else {
+        return Error("system-abi.json: missing floors")
+    }
+    let darwin_libs = darwin_libraries(reg)
+    let abi_bytes = read_bytes_file(toolchain, "system-abi.json")?
+    let reg_bytes = read_bytes_file(toolchain, "system-libraries.json")?
+    let abi_sha = std.sha256.hex(abi_bytes)
+    let reg_sha = std.sha256.hex(reg_bytes)
+
+    let mut maps: Map[String, LoadedMap] = map.new()
+    for (platform, directory, base) in [
+        ("linux", "linux", "glibc"),
+        ("windows", "targets/x86_64-pc-windows-msvc/system", "kernel32"),
+        ("darwin", "targets/aarch64-apple-darwin/system", "libSystem"),
+    ] {
+        let mut found: List[String] = list.new()
+        std.dir.glob(toolchain, mut found, "\(platform)/*.symbols")
+            ?=> |_| "cannot list \(platform)/*.symbols"
+        list.sort_ordered(mut found)
+        let mut paths: List[String] = list.new()
+        let mut stems: Map[String, ()] = map.new()
+        for p in found {
+            let fname = std.path.name(p)
+            if fname == "Security.symbols" {
+                continue
+            }
+            list.push(mut paths, clone(p))
+            map.insert(mut stems, clone(std.path.stem(p)), ())
+        }
+
+        // Check stems == set(registry[platform]) | {base}
+        let mut expected_stems: Map[String, ()] = map.new()
+        map.insert(mut expected_stems, clone(base), ())
+        if platform == "linux" {
+            for lib in reg.linux {
+                map.insert(mut expected_stems, clone(lib), ())
+            }
+        } else if platform == "windows" {
+            for lib in reg.windows {
+                map.insert(mut expected_stems, clone(lib), ())
+            }
+        } else {
+            for (lib, _) in reg.darwin {
+                map.insert(mut expected_stems, clone(lib), ())
+            }
+        }
+        if map.len(stems) != map.len(expected_stems) {
+            return Error("\(platform): symbol maps disagree with system-libraries.json")
+        }
+        for (st, _) in expected_stems {
+            if !map.contains(stems, st) {
+                return Error("\(platform): symbol maps disagree with system-libraries.json")
+            }
+        }
+
+        // Optional staged toolchain verification
+        if let Some(staged_dir) = staged {
+            let mut digests: List[(String, String)] = list.new()
+            let mut index = string.new()
+            for p in paths {
+                let raw = read_bytes_file(toolchain, p)?
+                let d = std.sha256.hex(raw)
+                let name = clone(std.path.name(p))
+                string.push(mut index, "\(d)  \(name)\n")
+                list.push(mut digests, (take name, take d))
+            }
+            string.push(mut index, "\(abi_sha)  system-abi.json\n")
+            list.push(mut digests, ("system-abi.json", clone(abi_sha)))
+            string.push(mut index, "\(reg_sha)  system-libraries.json\n")
+            list.push(mut digests, ("system-libraries.json", clone(reg_sha)))
+
+            let staged_index = read_text_file(staged_dir, "\(directory)/lists.sha256")
+                ?=> |_| "\(directory): missing lists.sha256"
+            if staged_index != index || file_exists(staged_dir, "\(directory)/Security.symbols") {
+                return Error("\(directory): wrong system list index or runtime-only list")
+            }
+            for (name, digest) in digests {
+                let staged_raw = read_bytes_file(staged_dir, "\(directory)/\(name)")
+                    ?=> |_| "\(directory): missing staged \(name)"
+                if std.sha256.hex(staged_raw) != digest {
+                    return Error("\(directory): staged \(name) differs from source")
+                }
+            }
+        }
+
+        for p in paths {
+            let stem = clone(std.path.stem(p))
+            let raw_text = read_text_file(toolchain, p)?
+            region r {
+                let doc = std.json.parse(r, raw_text) ?=> |_| "\(p): invalid JSON"
+                check_unique_json(doc)?
+                if platform == "darwin" {
+                    let inst = std.json.text_field(doc, "install_name")
+                        ?=> |_| "\(p): wrong Darwin identity"
+                    let fl = std.json.text_field(doc, "floor") ?=> |_| "\(p): wrong Darwin identity"
+                    let Some(want_inst) = map.get(darwin_libs, stem) else {
+                        return Error("\(p): wrong Darwin identity")
+                    }
+                    let Some(darwin_fl_v) = std.json.find(floors_ms, "darwin") else {
+                        return Error("\(p): wrong Darwin identity")
+                    }
+                    let Some(want_fl) = std.json.as_text(darwin_fl_v) else {
+                        return Error("\(p): wrong Darwin identity")
+                    }
+                    if inst != want_inst || fl != want_fl {
+                        return Error("\(p): wrong Darwin identity")
+                    }
+                } else if platform == "windows" {
+                    let fl = std.json.text_field(doc, "floor")
+                        ?=> |_| "\(p): wrong Windows floor"
+                    let Some(win_fl_v) = std.json.find(floors_ms, "windows") else {
+                        return Error("\(p): wrong Windows floor")
+                    }
+                    let Some(want_fl) = std.json.as_text(win_fl_v) else {
+                        return Error("\(p): wrong Windows floor")
+                    }
+                    if fl != want_fl && stem != "vulkan" {
+                        return Error("\(p): wrong Windows floor")
+                    }
+                } else {
+                    let fl = std.json.text_field(doc, "floor") ?=> |_| "\(p): wrong Linux floor"
+                    let Some(Obj(linux_fl_ms)) = std.json.find(floors_ms, "linux") else {
+                        return Error("\(p): wrong Linux floor")
+                    }
+                    let Some(want_fl_v) = std.json.find(linux_fl_ms, stem) else {
+                        return Error("\(p): wrong Linux floor")
+                    }
+                    let Some(want_fl) = std.json.as_text(want_fl_v) else {
+                        return Error("\(p): wrong Linux floor")
+                    }
+                    if fl != want_fl {
+                        return Error("\(p): wrong Linux floor")
+                    }
+                }
+                let loaded = load_symbol_map_entries(doc, platform, stem, p)?
+                map.insert(mut maps, "\(platform)\0\(stem)", take loaded)
+            }
+        }
+    }
+    Ok(take maps)
+}
+
+fn count_byte_in_str(s: String, ch: u8) -> u64 noalloc {
+    let b = string.as_bytes(s)
+    list.count_byte(b, 0, list.len(b), ch)
+}
+
+fn check_abi_entry(
+    plan: std.json.Json,
+    platform: String,
+    entries_ms: IndexedSpan[std.json.Member],
+    targets: List[String],
+    maps: Map[String, LoadedMap],
+    name: String,
+    entry: std.json.Json,
+) -> Result[(), String] {
+    let Obj(entry_ms) = entry else {
+        return Error("\(name): entry must be an object")
+    }
+    let kind = std.json.text_field(entry, "kind") ?=> |_| "\(name): missing kind"
+    let prototype_sig: Option[String] = match std.json.opt_text_field(entry, "entry") {
+        Ok(Some(ref_name)) => {
+            if ref_name != "" {
+                let Some(ref_val) = std.json.find(entries_ms, ref_name) else {
+                    return Error("\(name): missing referenced entry \(ref_name)")
+                }
+                std.json.opt_text_field(ref_val, "signature") ?=> |_| "\(name): invalid signature"
+            } else {
+                std.json.opt_text_field(entry, "signature") ?=> |_| "\(name): invalid signature"
+            }
+        },
+        Ok(None) => std.json.opt_text_field(entry, "signature") ?=> |_| "\(name): invalid signature",
+        Error(_) => return Error("\(name): invalid entry reference"),
+    }
+    if (kind == "Direct" || kind == "Vulkan" || kind == "ObjC") && name != "objc_msgSend" {
+        let missing = match view prototype_sig {
+            Some(s) => s == "",
+            None => true,
+        }
+        if missing {
+            return Error("\(name): missing native signature")
+        }
+    }
+    if kind == "Vulkan" {
+        let scope = std.json.text_field(entry, "scope") ?=> |_| "\(name): wrong Vulkan resolver"
+        let want_resolver = if scope == "instance" {
+            "vkGetInstanceProcAddr"
+        } else if scope == "device" {
+            "vkGetDeviceProcAddr"
+        } else {
+            return Error("\(name): wrong Vulkan resolver")
+        }
+        let got_resolver = std.json.text_field(entry, "resolver")
+            ?=> |_| "\(name): wrong Vulkan resolver"
+        if got_resolver != want_resolver {
+            return Error("\(name): wrong Vulkan resolver")
+        }
+        let Some(res_entry) = std.json.find(entries_ms, want_resolver) else {
+            return Error("\(name): wrong Vulkan resolver")
+        }
+        let res_kind = std.json.text_field(res_entry, "kind")
+            ?=> |_| "\(name): wrong Vulkan resolver"
+        if res_kind != "Direct" && res_kind != "Loaded" {
+            return Error("\(name): wrong Vulkan resolver")
+        }
+    } else if kind == "ObjC" {
+        let selector = match std.json.opt_text_field(entry, "selector") {
+            Ok(Some(s)) => take s,
+            Ok(None) => clone(name),
+            Error(_) => return Error("\(name): invalid Objective-C prototype"),
+        }
+        let sig = std.json.text_field(entry, "signature")
+            ?=> |_| "\(name): invalid Objective-C prototype"
+        let has_receivers = match std.json.find(entry_ms, "receivers") {
+            Some(Arr(rs)) => seq.len(rs) > 0,
+            Some(Obj(rs)) => seq.len(rs) > 0,
+            None | Some(Null | False | True | Num(_) | Str(_)) => false,
+        }
+        if !has_receivers
+            || count_byte_in_str(selector, b':') + 1u64 != count_byte_in_str(sig, b',') {
+            return Error("\(name): invalid Objective-C prototype")
+        }
+        if let Some(Obj(disp_ms)) = std.json.field(plan, "dispatch") {
+            let Some(m_val) = std.json.find(disp_ms, "messenger") else {
+                return Error("\(name): invalid Objective-C prototype")
+            }
+            let Some(messenger) = std.json.as_text(m_val) else {
+                return Error("\(name): invalid Objective-C prototype")
+            }
+            let Some(m_entry) = std.json.find(entries_ms, messenger) else {
+                return Error("\(name): invalid Objective-C prototype")
+            }
+            let pf = std.json.text_field(m_entry, "prototypeFrom")
+                ?=> |_| "\(name): invalid Objective-C prototype"
+            if pf != kind {
+                return Error("\(name): invalid Objective-C prototype")
+            }
+        }
+    } else if kind == "Direct" || kind == "FixedData" || kind == "Loaded" {
+        let lib = std.json.text_field(entry, "library") ?=> |_| "\(name): missing library"
+        let Some(sym_val) = std.json.find(entry_ms, "symbol") else {
+            return Error("\(name): missing symbol")
+        }
+        let Some(loaded) = map.get(maps, "\(platform)\0\(lib)") else {
+            return Error("\(name): missing symbol map for \(platform)/\(lib)")
+        }
+        let wanted = if kind == "FixedData" {
+            "object"
+        } else {
+            "function"
+        }
+        if kind == "FixedData" {
+            let access = std.json.text_field(entry, "access")
+                ?=> |_| "\(name): unknown data projection"
+            if access != "address" && access != "load" {
+                return Error("\(name): unknown data projection")
+            }
+        }
+        for target in targets {
+            let lookup_key = if lib == "glibc" {
+                let Obj(sym_map) = sym_val else {
+                    return Error("\(target): missing \(lib) \(wanted)")
+                }
+                let Some(tsym_v) = std.json.find(sym_map, target) else {
+                    return Error("\(target): missing \(lib) \(wanted)")
+                }
+                let Some(tsym) = std.json.as_text(tsym_v) else {
+                    return Error("\(target): missing \(lib) \(wanted)")
+                }
+                "\(target)\0\(tsym)"
+            } else if lib == "kernel32" {
+                let Some(s) = std.json.as_text(sym_val) else {
+                    return Error("\(target): missing \(lib) \(wanted)")
+                }
+                "\(target)\0\(s)"
+            } else {
+                let Some(s) = std.json.as_text(sym_val) else {
+                    return Error("\(target): missing \(lib) \(wanted)")
+                }
+                clone(s)
+            }
+            let Some((ekind, esize)) = map.get(loaded.exports, lookup_key) else {
+                return Error("\(target): missing \(lib) \(wanted) \(name)")
+            }
+            let kind_ok = match ekind {
+                Some(k) => k == wanted,
+                None => platform == "darwin",
+            }
+            if !kind_ok {
+                return Error("\(target): missing \(lib) \(wanted) \(name)")
+            }
+            if lib == "wayland-client" && kind == "FixedData" {
+                let Some(Obj(layouts_ms)) = std.json.field(plan, "layouts") else {
+                    return Error("\(name): wrong interface size")
+                }
+                let Some(Arr(wl_arr)) = std.json.find(layouts_ms, "wl_interface") else {
+                    return Error("\(name): wrong interface size")
+                }
+                let Some(sz0_v) = indexed.get(wl_arr, 0) else {
+                    return Error("\(name): wrong interface size")
+                }
+                let Some(want_sz) = std.json.as_u64(sz0_v) else {
+                    return Error("\(name): wrong interface size")
+                }
+                if esize != Some(want_sz) {
+                    return Error("\(name): wrong interface size")
+                }
+            }
+        }
+    } else if kind != "InterfaceMethod" && kind != "CallbackOrOwner" {
+        return Error("\(name): unknown system entry kind \(kind)")
+    }
+    Ok(())
+}
+
+fn check_system_abi(toolchain: Dir, staged: Option[Dir]) -> Result[(), String] waits {
+    let abi_raw = read_text_file(toolchain, "system-abi.json")?
+    let reg = load_registry(toolchain)?
+    region r {
+        let abi = std.json.parse(r, abi_raw) ?=> |_| "system-abi.json: invalid JSON"
+        check_unique_json(abi)?
+        let Obj(abi_top) = abi else {
+            return Error("incomplete system ABI catalog")
+        }
+        let ver = std.json.u64_field(abi, "version") ?=> |_| "incomplete system ABI catalog"
+        let Some(Obj(providers_ms)) = std.json.find(abi_top, "providers") else {
+            return Error("incomplete system ABI catalog")
+        }
+        let want_provs = expected_providers()
+        if ver != 1u64 || seq.len(providers_ms) != list.len(want_provs) {
+            return Error("incomplete system ABI catalog")
+        }
+        for wp in want_provs {
+            if option.is_none(std.json.find(providers_ms, wp)) {
+                return Error("incomplete system ABI catalog")
+            }
+        }
+
+        let maps = load_system_maps(toolchain, reg, abi, staged)?
+        let Some(Obj(targets_ms)) = std.json.find(abi_top, "targets") else {
+            return Error("system-abi.json: missing targets")
+        }
+
+        // Collect Direct imports per linux library for the line-format check at the end.
+        let mut direct_imports: Map[String, Map[String, ()]] = map.new()
+
+        for pm in providers_ms {
+            let provider = clone(text.as_string(pm.key))
+            let plan = pm.value
+            let Obj(plan_ms) = plan else {
+                return Error("\(provider): plan must be an object")
+            }
+            let platform = std.json.text_field(plan, "platform")
+                ?=> |_| "\(provider): missing platform"
+            let Some(Obj(entries_ms)) = std.json.find(plan_ms, "entries") else {
+                return Error("\(provider): missing entries")
+            }
+            let Some(Obj(bindings_ms)) = std.json.find(plan_ms, "bindings") else {
+                return Error("\(provider): missing bindings")
+            }
+            let mut targets: List[String] = list.new()
+            for tm in targets_ms {
+                let tname = clone(text.as_string(tm.key))
+                let tp = std.json.text_field(tm.value, "platform")
+                    ?=> |_| "system-abi.json: target \(tname) missing platform"
+                if tp == platform {
+                    list.push(mut targets, take tname)
+                }
+            }
+            let base = platform_base(platform)?
+            let mut used_set: Map[String, ()] = map.new()
+            for em in entries_ms {
+                if let Ok(Some(lib)) = std.json.opt_text_field(em.value, "library") {
+                    if lib != base {
+                        map.insert(mut used_set, clone(lib), ())
+                    }
+                    if let Ok(k) = std.json.text_field(em.value, "kind") {
+                        if k == "Direct" {
+                            if let Ok(Some(sym)) = std.json.opt_text_field(em.value, "symbol") {
+                                let mut set = match map.get(direct_imports, lib) {
+                                    Some(existing) => clone(existing),
+                                    None => map.new(),
+                                }
+                                map.insert(mut set, take sym, ())
+                                map.insert(mut direct_imports, clone(lib), take set)
+                            }
+                        }
+                    }
+                }
+            }
+            let mut used_sorted: List[String] = list.with_capacity(map.len(used_set))
+            for (u, _) in used_set {
+                list.push(mut used_sorted, clone(u))
+            }
+            list.sort_ordered(mut used_sorted)
+            let Some(sys_val) = std.json.find(plan_ms, "system") else {
+                return Error("\(provider): wrong system library set")
+            }
+            let plan_system = json_str_list(sys_val, provider)?
+            let mut allowed_ok = true
+            for u in used_sorted {
+                let in_reg = if platform == "linux" {
+                    list.contains(reg.linux, u)
+                } else if platform == "windows" {
+                    list.contains(reg.windows, u)
+                } else {
+                    map.contains(reg.darwin, u)
+                }
+                if !in_reg {
+                    allowed_ok = false
+                }
+            }
+            if list.is_empty(targets) || used_sorted != plan_system || !allowed_ok {
+                return Error("\(provider): wrong system library set")
+            }
+
+            // Check direct entry references in both bindings and entries
+            for bm in bindings_ms {
+                let key = clone(text.as_string(bm.key))
+                if let Ok(Some(ref_name)) = std.json.opt_text_field(bm.value, "entry") {
+                    if ref_name != "" {
+                        let Some(ref_val) = std.json.find(entries_ms, ref_name) else {
+                            return Error("\(provider): unresolved direct entry for \(key)")
+                        }
+                        if std.json.text_field(ref_val, "kind") != Ok("Direct") {
+                            return Error("\(provider): unresolved direct entry for \(key)")
+                        }
+                    }
+                }
+            }
+            for em in entries_ms {
+                let key = clone(text.as_string(em.key))
+                if let Ok(Some(ref_name)) = std.json.opt_text_field(em.value, "entry") {
+                    if ref_name != "" {
+                        let Some(ref_val) = std.json.find(entries_ms, ref_name) else {
+                            return Error("\(provider): unresolved direct entry for \(key)")
+                        }
+                        if std.json.text_field(ref_val, "kind") != Ok("Direct") {
+                            return Error("\(provider): unresolved direct entry for \(key)")
+                        }
+                    }
+                }
+            }
+
+            // Collect packet IDs and verify gfx/metal@1 uniqueness
+            let mut id_count = 0u64
+            let mut id_set: Map[u64, ()] = map.new()
+            let mut metal_shapes: Map[String, ()] = map.new()
+            for em in entries_ms {
+                let ename = clone(text.as_string(em.key))
+                if let Some(id_v) = std.json.field(em.value, "id") {
+                    let Some(id) = std.json.as_u64(id_v) else {
+                        return Error("\(provider): invalid packet id on \(ename)")
+                    }
+                    id_count += 1
+                    map.insert(mut id_set, id, ())
+                    if provider == "gfx/metal@1" {
+                        let tgt = std.json.text_field(em.value, "target")
+                            ?=> |_| "\(provider): incomplete or duplicate Objective-C call shape"
+                        let sel = match std.json.opt_text_field(em.value, "selector") {
+                            Ok(Some(s)) => take s,
+                            Ok(None) => clone(ename),
+                            Error(_) => {
+                                return Error(
+                                    "\(provider): incomplete or duplicate Objective-C call shape",
+                                )
+                            },
+                        }
+                        let ret = std.json.text_field(em.value, "returns")
+                            ?=> |_| "\(provider): incomplete or duplicate Objective-C call shape"
+                        map.insert(mut metal_shapes, "\(tgt)\0\(sel)\0\(ret)", ())
+                    }
+                }
+            }
+            if provider == "gfx/metal@1" {
+                if map.len(metal_shapes) != id_count || map.len(metal_shapes) != 233u64 {
+                    return Error("\(provider): incomplete or duplicate Objective-C call shape")
+                }
+            }
+
+            // Check packet.cases spans cover exact set of IDs and keys <= bindings
+            let mut expected_ids: Map[u64, ()] = map.new()
+            if let Some(Obj(pkt_ms)) = std.json.find(plan_ms, "packet") {
+                if let Some(Obj(cases_ms)) = std.json.find(pkt_ms, "cases") {
+                    for cm in cases_ms {
+                        let ckey = clone(text.as_string(cm.key))
+                        if option.is_none(std.json.find(bindings_ms, ckey)) {
+                            return Error("\(provider): duplicate or missing packet case")
+                        }
+                        let Arr(spans) = cm.value else {
+                            return Error("\(provider): duplicate or missing packet case")
+                        }
+                        for sp in spans {
+                            let Arr(pair) = sp else {
+                                return Error("\(provider): duplicate or missing packet case")
+                            }
+                            if seq.len(pair) != 2u64 {
+                                return Error("\(provider): duplicate or missing packet case")
+                            }
+                            let (Some(lo_v), Some(hi_v)) = (indexed.get(pair, 0), indexed.get(pair, 1)) else {
+                                return Error("\(provider): duplicate or missing packet case")
+                            }
+                            let (Some(lo), Some(hi)) = (std.json.as_u64(lo_v), std.json.as_u64(hi_v)) else {
+                                return Error("\(provider): duplicate or missing packet case")
+                            }
+                            let mut cur = lo
+                            while cur <= hi {
+                                map.insert(mut expected_ids, cur, ())
+                                cur += 1
+                            }
+                        }
+                    }
+                }
+            }
+            if map.len(id_set) != id_count || map.len(id_set) != map.len(expected_ids) {
+                return Error("\(provider): duplicate or missing packet case")
+            }
+            for (id, _) in expected_ids {
+                if !map.contains(id_set, id) {
+                    return Error("\(provider): duplicate or missing packet case")
+                }
+            }
+
+            for em in entries_ms {
+                let ename = clone(text.as_string(em.key))
+                check_abi_entry(plan, platform, entries_ms, targets, maps, ename, em.value)?
+            }
+        }
+
+        // Exact line-format check for key Linux symbols
+        let linux_checks: List[(String, List[String])] = [
+            ("wayland-client", ["wl_proxy_add_dispatcher"]),
+            ("xkbcommon", ["xkb_keymap_new_from_buffer@@V_0.5.0"]),
+            (
+                "pipewire-0.3",
+                [
+                    "pw_stream_new",
+                    "pw_stream_add_listener",
+                    "pw_stream_disconnect",
+                    "pw_properties_new_dict",
+                ],
+            ),
+        ]
+        for (lib, names) in linux_checks {
+            let sym_text = read_text_file(toolchain, "linux/\(lib).symbols")?
+            let mut lines: List[String] = list.new()
+            let mut at = 0u64
+            let n = string.byte_len(sym_text)
+            while at < n {
+                let Some((ln, next)) = string.next_line(sym_text, at) else {
+                    break
+                }
+                at = next
+                list.push(mut lines, clone(ln))
+            }
+            let Some(imports) = map.get(direct_imports, lib) else {
+                return Error("\(lib): missing Direct imports")
+            }
+            for name in names {
+                let want_line = "    \"\(name)\": {\"kind\":\"function\"},"
+                if !map.contains(imports, name) || !list.contains(lines, want_line) {
+                    return Error("\(lib): missing or malformed function \(name)")
+                }
+            }
+        }
+        Ok(())
+    }
+}

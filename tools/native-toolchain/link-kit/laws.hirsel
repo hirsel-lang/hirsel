@@ -1,0 +1,396 @@
+// Laws for the Apple link-kit and system-ABI catalog tooling.
+
+fn write_test_file(d: Dir, rel: String, text: String) -> Result[(), String] waits {
+    if let Some((parent, _)) = string.rsplit_once(rel, "/") {
+        let _ = std.dir.create_dir_all(d, parent) ?=> |_| "cannot create directory \(parent)"
+    }
+    std.file.write(d, rel, string.as_bytes(text)) ?=> |_| "cannot write \(rel)"
+    Ok(())
+}
+
+fn stub_tbd_v4(install_name: String, extra: String) -> String {
+    "--- !tapi-tbd\ntbd-version: 4\ntargets: [arm64-macos, arm64e-macos, arm64-ios]\ninstall-name: '\(install_name)'\n\(extra)"
+}
+
+fn sdk_tbd_rel(install_name: String) -> String {
+    let trimmed = if string.starts_with(install_name, "/") {
+        string.slice(install_name, 1, string.byte_len(install_name))
+    } else {
+        install_name
+    }
+    let stem = match string.rsplit_once(trimmed, ".") {
+        Some((before, after)) => {
+            if string.contains(after, "/") {
+                trimmed
+            } else {
+                before
+            }
+        },
+        None => trimmed,
+    }
+    "\(stem).tbd"
+}
+
+fn expect_entry(
+    m: Map[String, SymbolEntry],
+    name: String,
+    want_kind: Option[String],
+    want_binding: Option[String],
+) -> Result[(), String] {
+    let Some(got) = map.get(m, name) else {
+        return Error("missing expected symbol \(name)")
+    }
+    let want = SymbolEntry(kind: clone(want_kind), binding: clone(want_binding))
+    if !symbol_entry_eq(got, want) {
+        return Error("unexpected symbol metadata for \(name)")
+    }
+    Ok(())
+}
+
+@test
+fn apple_records_validate_real_toolchain_catalog(kit: Dir) -> Result[(), String] waits {
+    let recs = load_apple_records(kit)?
+    let Some(macos) = map.get(recs.rows, "macos") else {
+        return Error("missing macos record")
+    }
+    let Some(ios) = map.get(recs.rows, "ios") else {
+        return Error("missing ios record")
+    }
+    let Some(ios_sim) = map.get(recs.rows, "ios-simulator") else {
+        return Error("missing ios-simulator record")
+    }
+    assert(macos.triple == "aarch64-apple-darwin")
+    assert(macos.floor == "26.0")
+    assert(macos.platform_version_name == "macos")
+    assert(ios.triple == "aarch64-apple-ios")
+    assert(ios.floor == "26.0")
+    assert(ios.platform_version_name == "ios")
+    assert(ios_sim.triple == "aarch64-apple-ios-sim")
+    assert(ios_sim.floor == "26.0")
+    assert(ios_sim.platform_version_name == "ios-simulator")
+    Ok(())
+}
+
+@test
+fn apple_records_reject_malformed_floors_and_tables() -> Result[(), String] {
+    assert(result.is_ok(validate_apple_floor("macos", "26.0")))
+    assert(result.is_ok(validate_apple_floor("macos", "65535.255")))
+    assert(result.is_ok(validate_apple_floor("macos", "0.0")))
+
+    let bad_floors: List[String] = [
+        "01.0",
+        "26",
+        "26.0.1",
+        "26.00",
+        "26.a",
+        "65536.0",
+        "26.256",
+        "-1.0",
+        "",
+    ]
+    for bad in bad_floors {
+        assert(result.is_err(validate_apple_floor("macos", bad)))
+    }
+
+    // Duplicate JSON keys rejected
+    let dup = "{\"targets\": {\"macos\": {\"family\": \"macos\", \"family\": \"macos\"}}}"
+    assert(result.is_err(parse_apple_records(dup)))
+
+    // Missing required target record rejected
+    let empty_targets = "{\"targets\": {}}"
+    assert(result.is_err(parse_apple_records(empty_targets)))
+
+    Ok(())
+}
+
+@test
+fn tbd_v4_and_v5_parsing_covers_multiline_lists_quotes_and_objc() -> Result[(), String] {
+    let v4 = "--- !tapi-tbd\ntbd-version: 4\ntargets: [ arm64-macos, arm64e-macos ]\ninstall-name: '/usr/lib/libSample.dylib'\nexports:\n  - targets: [ arm64-macos ]\n    symbols: [ '_sym_a', \"_sym_b\",\n               _sym_c ] # comment\n    weak-symbols: [ _weak_x ]\n    thread-local-symbols: [ _tls_y ]\n    objc-classes: [ NSFoo ]\n    objc-ivars: [ NSFoo.bar ]\n...\n"
+    let docs = parse_tbd_documents(v4, "sample.tbd")?
+    assert(list.len(docs) == 1)
+    assert(docs[0].install_name == "/usr/lib/libSample.dylib")
+    expect_entry(docs[0].defined, "_sym_a", None, None)?
+    expect_entry(docs[0].defined, "_sym_b", None, None)?
+    expect_entry(docs[0].defined, "_sym_c", None, None)?
+    expect_entry(docs[0].defined, "_weak_x", None, Some("weak"))?
+    expect_entry(docs[0].defined, "_tls_y", Some("object"), Some("thread_local"))?
+    expect_entry(docs[0].defined, "_OBJC_CLASS_$_NSFoo", Some("object"), None)?
+    expect_entry(docs[0].defined, "_OBJC_METACLASS_$_NSFoo", Some("object"), None)?
+    expect_entry(docs[0].defined, "_OBJC_IVAR_$_NSFoo.bar", Some("object"), None)?
+
+    let exports = tbd_exports(v4, "macos")?
+    assert(map.contains(exports, "_sym_a"))
+    assert(map.contains(exports, "_sym_b"))
+    assert(map.contains(exports, "_sym_c"))
+    assert(map.contains(exports, "_weak_x"))
+    assert(map.contains(exports, "_tls_y"))
+    assert(map.contains(exports, "_OBJC_CLASS_$_NSFoo"))
+    assert(map.contains(exports, "_OBJC_METACLASS_$_NSFoo"))
+
+    let v5 = "{\"tapi_tbd_version\": 5, \"main_library\": {\"target_info\": [{\"target\": \"arm64-macos\"}], \"install_names\": [{\"name\": \"/System/Library/Frameworks/Demo.framework/Demo\"}], \"exported_symbols\": [{\"data\": {\"global\": [\"_data_sym\"], \"objc_class\": [\"DemoObj\"], \"weak\": [\"_weak_sym\"], \"thread_local\": [\"_tls_sym\"]}}]}}"
+    let docs5 = parse_tbd_documents(v5, "demo.tbd")?
+    assert(list.len(docs5) == 1)
+    expect_entry(docs5[0].defined, "_data_sym", Some("object"), None)?
+    expect_entry(docs5[0].defined, "_OBJC_CLASS_$_DemoObj", Some("object"), None)?
+    expect_entry(docs5[0].defined, "_OBJC_METACLASS_$_DemoObj", Some("object"), None)?
+    expect_entry(docs5[0].defined, "_weak_sym", Some("object"), Some("weak"))?
+    expect_entry(docs5[0].defined, "_tls_sym", Some("object"), Some("thread_local"))?
+    Ok(())
+}
+
+@test
+fn darwin_refused_symbols_and_owner_rules_are_enforced() -> Result[(), String] {
+    assert(refused_darwin_symbol("_fsync"))
+    assert(refused_darwin_symbol("_fdatasync"))
+    assert(refused_darwin_symbol("_dlopen"))
+    assert(refused_darwin_symbol("_objc_setHook_getClass"))
+    assert(refused_darwin_symbol("_method_exchangeImplementations"))
+    assert(!refused_darwin_symbol("_strlen"))
+
+    let mut owners: Map[String, (String, SymbolEntry)] = map.new()
+    let strong = SymbolEntry(kind: None, binding: None)
+    let weak = SymbolEntry(kind: None, binding: Some("weak"))
+
+    check_darwin_owner(mut owners, "LibA", "_sym1", clone(strong))?
+    // Conflicting strong owner refused
+    assert(result.is_err(check_darwin_owner(mut owners, "LibB", "_sym1", clone(strong))))
+
+    check_darwin_owner(mut owners, "LibA", "_weak1", clone(weak))?
+    // Identical weak owner allowed
+    check_darwin_owner(mut owners, "LibB", "_weak1", clone(weak))?
+    // Weak vs strong conflict refused
+    assert(result.is_err(check_darwin_owner(mut owners, "LibC", "_weak1", clone(strong))))
+    Ok(())
+}
+
+@test
+fn system_abi_check_passes_on_repo_and_rejects_corruption(kit: Dir, d: Dir) -> Result[(), String] waits {
+    check_system_abi(kit, None)?
+
+    let mut tmp_name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let tmp = std.dir.create_temp(d, mut tmp_name) ?=> |_| "cannot create temp dir"
+    let res = check_staged_abi_rejection(kit, tmp)
+    let _ = std.dir.remove_all(d, tmp_name)
+    res
+}
+
+fn check_staged_abi_rejection(tc: Dir, tmp: Dir) -> Result[(), String] waits {
+    let abi_raw = read_bytes_file(tc, "system-abi.json")?
+    let libs_raw = read_bytes_file(tc, "system-libraries.json")?
+    let abi_sha = std.sha256.hex(abi_raw)
+    let libs_sha = std.sha256.hex(libs_raw)
+
+    let specs: List[(String, String)] = [
+        ("linux", "linux"),
+        ("windows", "targets/x86_64-pc-windows-msvc/system"),
+        ("darwin", "targets/aarch64-apple-darwin/system"),
+    ]
+    let mut darwin_index = string.new()
+    for (platform, staged_sub) in specs {
+        let _ = std.dir.create_dir_all(tmp, staged_sub) ?=> |_| "cannot create \(staged_sub)"
+        let sub = std.dir.narrow(tc, platform) ?=> |_| "missing \(platform)"
+        let mut entries: List[std.dir.Entry] = list.new()
+        std.dir.list(sub, mut entries, None) ?=> |_| "cannot list \(platform)"
+        let mut names: List[String] = list.new()
+        for entry in entries {
+            if string.ends_with(entry.name, ".symbols") && entry.name != "Security.symbols" {
+                list.push(mut names, clone(entry.name))
+            }
+        }
+        list.sort_ordered(mut names)
+        let mut index = string.new()
+        for name in names {
+            let raw = read_bytes_file(sub, name)?
+            let d = std.sha256.hex(raw)
+            string.push(mut index, "\(d)  \(name)\n")
+            std.file.write(tmp, "\(staged_sub)/\(name)", raw) ?=> |_| "cannot write \(name)"
+        }
+        string.push(mut index, "\(abi_sha)  system-abi.json\n")
+        string.push(mut index, "\(libs_sha)  system-libraries.json\n")
+        std.file.write(tmp, "\(staged_sub)/system-abi.json", abi_raw) ?=> |_| "cannot write abi"
+        std.file.write(tmp, "\(staged_sub)/system-libraries.json", libs_raw) ?=> |_| "cannot write libs"
+        std.file.write(tmp, "\(staged_sub)/lists.sha256", string.as_bytes(index))
+            ?=> |_| "cannot write lists.sha256"
+        if platform == "darwin" {
+            darwin_index = take index
+        }
+    }
+
+    check_system_abi(tc, Some(tmp))?
+
+    // Tampered lists.sha256 is refused
+    write_test_file(tmp, "targets/aarch64-apple-darwin/system/lists.sha256", "\(darwin_index)tampered\n")?
+    assert(result.is_err(check_system_abi(tc, Some(tmp))))
+    write_test_file(tmp, "targets/aarch64-apple-darwin/system/lists.sha256", darwin_index)?
+
+    // Stray Security.symbols in staged darwin system dir is refused
+    write_test_file(tmp, "targets/aarch64-apple-darwin/system/Security.symbols", "{}\n")?
+    assert(result.is_err(check_system_abi(tc, Some(tmp))))
+    Ok(())
+}
+
+@test
+fn ios_kit_builds_deterministic_manifest_and_digest(kit: Dir, d: Dir) -> Result[(), String] waits {
+    let mut tmp_name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let tmp = std.dir.create_temp(d, mut tmp_name) ?=> |_| "cannot create temp dir"
+    let res = verify_ios_kit_build(kit, tmp)
+    let _ = std.dir.remove_all(d, tmp_name)
+    res
+}
+
+fn verify_ios_kit_build(tc: Dir, tmp: Dir) -> Result[(), String] waits {
+    build_ios_kit(tc, tmp, ".")?
+    let digest1 = read_text_file(tmp, "digest")?
+    let raw_manifest1 = read_text_file(tmp, "manifest.json")?
+    let ref_tbd = read_text_file(tmp, "aarch64-apple-ios/libSystem.tbd")?
+    let ref_list = read_text_file(tmp, "aarch64-apple-ios.references")?
+
+    assert(string.ends_with(digest1, "\n"))
+    assert(string.byte_len(digest1) == 65)
+    assert(string.contains(raw_manifest1, "\"aarch64-apple-ios\": {"))
+    assert(string.contains(raw_manifest1, "\"aarch64-apple-ios-sim\": {"))
+    assert(string.contains(raw_manifest1, "\"floor\": \"26.0\""))
+    assert(string.contains(ref_tbd, "targets: [ arm64-ios ]"))
+    assert(string.contains(ref_tbd, "install-name: '/usr/lib/libSystem.B.dylib'"))
+    assert(string.contains(ref_list, "-u _CCRandomGenerateBytes\n"))
+
+    // Rebuilding into the same output produces byte-identical digest
+    build_ios_kit(tc, tmp, ".")?
+    let digest2 = read_text_file(tmp, "digest")?
+    assert(digest1 == digest2)
+    Ok(())
+}
+
+@test
+fn darwin_symbols_extracts_floor_sdk_and_refuses_drift(kit: Dir, d: Dir) -> Result[(), String] waits {
+    let mut tmp_name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES)
+    let tmp = std.dir.create_temp(d, mut tmp_name) ?=> |_| "cannot create temp dir"
+    let res = verify_darwin_symbols_extraction(kit, tmp)
+    let _ = std.dir.remove_all(d, tmp_name)
+    res
+}
+
+fn verify_darwin_symbols_extraction(tc: Dir, tmp: Dir) -> Result[(), String] waits {
+    std.dir.create_dir(tmp, "sdk") ?=> |_| "cannot create sdk dir"
+    let sdk = std.dir.narrow(tmp, "sdk") ?=> |_| "cannot narrow sdk dir"
+    let registry = load_registry(tc)?
+
+    for (_, install_name) in registry.darwin {
+        write_test_file(sdk, sdk_tbd_rel(install_name), stub_tbd_v4(install_name, ""))?
+    }
+
+    let Some(foundation) = map.get(registry.darwin, "Foundation") else {
+        return Error("missing Foundation in registry")
+    }
+    let Some(audio) = map.get(registry.darwin, "AudioToolbox") else {
+        return Error("missing AudioToolbox in registry")
+    }
+    let Some(cf) = map.get(registry.darwin, "CoreFoundation") else {
+        return Error("missing CoreFoundation in registry")
+    }
+    let Some(sys_inst) = map.get(registry.darwin_runtime_only, "libSystem") else {
+        return Error("missing libSystem in registry")
+    }
+
+    let Some((audio_dir, _)) = string.rsplit_once(audio, "/") else {
+        return Error("invalid AudioToolbox install_name")
+    }
+    let child = "\(audio_dir)/Frameworks/Sub.framework/Sub"
+    let private_fw = "/System/Library/PrivateFrameworks/AudioImpl.framework/AudioImpl"
+
+    write_test_file(
+        sdk,
+        sdk_tbd_rel(audio),
+        stub_tbd_v4(
+            audio,
+            "reexported-libraries:\n  - targets: [arm64-macos]\n    libraries: [\(child), \(cf)]\n",
+        ),
+    )?
+    let child_tbd = stub_tbd_v4(
+        child,
+        "exports:\n  - targets: [arm64-macos]\n    symbols: [_NSMetadataItemContentTypeKey]\nreexported-libraries:\n  - targets: [arm64-macos]\n    libraries: [\(private_fw)]\n",
+    )
+    let priv_tbd = stub_tbd_v4(
+        private_fw,
+        "exports:\n  - targets: [arm64-macos]\n    symbols: [_AudioUnitRender]\nreexported-libraries:\n  - targets: [arm64-macos]\n    libraries: [\(child)]\n",
+    )
+    write_test_file(sdk, sdk_tbd_rel(child), "\(child_tbd)\(priv_tbd)")?
+
+    write_test_file(
+        sdk,
+        sdk_tbd_rel(foundation),
+        stub_tbd_v4(
+            foundation,
+            "exports:\n  - targets: [arm64-macos]\n    objc-classes: [NSMutableData]\n    objc-ivars: [Class.field]\n    weak-symbols: [_weak]\n    thread-local-symbols: [_tls]\n    symbols: [_NSMetadataItemContentTypeKey, _dlopen, _fsync, _objc_setHook_getClass, _method_exchangeImplementations]\n  - targets: [arm64e-macos, arm64-ios]\n    symbols: [_wrong]\nreexports:\n  - targets: [arm64-macos]\n    symbols: [_NSRunLoopCommonModes]\nundefineds:\n  - targets: [arm64-macos]\n    symbols: [_undefined]\n",
+        ),
+    )?
+
+    let mut cf_json = string.new()
+    string.push(mut cf_json, "{\"tapi_tbd_version\": 5, \"main_library\": {\"target_info\": [{\"target\": \"arm64-macos\"}], \"install_names\": [{\"name\": ")
+    push_json_str(mut cf_json, cf)
+    string.push(mut cf_json, "}], \"exported_symbols\": [{\"data\": {\"global\": [\"_NSRunLoopCommonModes\"]}}]}}")
+    write_test_file(sdk, sdk_tbd_rel(cf), cf_json)?
+
+    write_test_file(
+        sdk,
+        sdk_tbd_rel(sys_inst),
+        stub_tbd_v4(
+            sys_inst,
+            "exports:\n  - targets: [arm64-macos]\n    symbols: [_realpath, _realpath$DARWIN_EXTSN, _umask]\n",
+        ),
+    )?
+
+    // Wrong SDK version refused
+    write_test_file(sdk, "SDKSettings.json", "{\"Version\": \"26.1\"}")?
+    match extract_darwin_symbols(sdk, registry, "26.0") {
+        Ok(_) => return Error("accepted wrong SDK floor"),
+        Error(err) => assert(string.contains(err, "expected macOS 26.0")),
+    }
+
+    // Matching SDK floor succeeds with exact expected symbols
+    write_test_file(sdk, "SDKSettings.json", "{\"Version\": \"26.0\"}")?
+    let extracted = extract_darwin_symbols(sdk, registry, "26.0")?
+    let Some(f_list) = map.get(extracted.libraries, "Foundation") else {
+        return Error("missing Foundation output")
+    }
+    assert(map.len(f_list.symbols) == 6)
+    expect_entry(f_list.symbols, "_NSMetadataItemContentTypeKey", None, None)?
+    expect_entry(f_list.symbols, "_OBJC_CLASS_$_NSMutableData", Some("object"), None)?
+    expect_entry(f_list.symbols, "_OBJC_METACLASS_$_NSMutableData", Some("object"), None)?
+    expect_entry(f_list.symbols, "_OBJC_IVAR_$_Class.field", Some("object"), None)?
+    expect_entry(f_list.symbols, "_weak", None, Some("weak"))?
+    expect_entry(f_list.symbols, "_tls", Some("object"), Some("thread_local"))?
+
+    let Some(a_list) = map.get(extracted.libraries, "AudioToolbox") else {
+        return Error("missing AudioToolbox output")
+    }
+    assert(map.len(a_list.symbols) == 1)
+    expect_entry(a_list.symbols, "_AudioUnitRender", None, None)?
+
+    let Some(c_list) = map.get(extracted.libraries, "CoreFoundation") else {
+        return Error("missing CoreFoundation output")
+    }
+    assert(map.len(c_list.symbols) == 1)
+    expect_entry(c_list.symbols, "_NSRunLoopCommonModes", Some("object"), None)?
+
+    // Write generated files, verify --check passes, and verify drift is refused
+    std.dir.create_dir(tmp, "generated") ?=> |_| "cannot create generated dir"
+    let out = std.dir.narrow(tmp, "generated") ?=> |_| "cannot narrow generated dir"
+    let summary = run_darwin_symbols(tc, sdk, out, ".", false)?
+    assert(summary == "_OBJC_CLASS_$_NSMutableData: owned by Foundation\n")
+
+    let mut entries: List[std.dir.Entry] = list.new()
+    std.dir.list(out, mut entries, None) ?=> |_| "cannot list generated dir"
+    assert(list.len(entries) == map.len(registry.darwin))
+
+    let _ = run_darwin_symbols(tc, sdk, out, ".", true)?
+
+    // Drift on Foundation.symbols is refused by --check
+    let drifted = read_text_file(out, "Foundation.symbols")?
+    write_test_file(out, "Foundation.symbols", "\(drifted) ")?
+    match run_darwin_symbols(tc, sdk, out, ".", true) {
+        Ok(_) => return Error("accepted drifted symbol list"),
+        Error(err) => assert(string.contains(err, "differs from")),
+    }
+    Ok(())
+}

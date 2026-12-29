@@ -1,0 +1,949 @@
+// TBD v4 (YAML multi-document) and TBD v5 (JSON) parsing plus TBD v4 export scanning.
+
+type SymbolEntry {
+    // None represents JSON null (TBD v4 ordinary symbols); Some("function" | "object").
+    kind: Option[String],
+    // None represents strong binding; Some("weak" | "thread_local").
+    binding: Option[String],
+}
+
+fn symbol_entry_eq(a: SymbolEntry, b: SymbolEntry) -> bool {
+    a.kind == b.kind && a.binding == b.binding
+}
+
+type TbdDoc {
+    install_name: String,
+    defined: Map[String, SymbolEntry],
+    forwarded: Map[String, SymbolEntry],
+    reexports: List[String],
+}
+
+fn mac_target(targets: List[String]) -> Option[String] {
+    // SDK dylibs (unlike relocatable objects) may ship only the arm64e subtype.
+    // Never union arm64e-only symbols into an existing arm64 slice.
+    for want in ["arm64-macos", "arm64e-macos"] {
+        if list.contains(targets, want) {
+            return Some(clone(want))
+        }
+    }
+    None
+}
+
+fn add_tbd_group(
+    mut exports: Map[String, SymbolEntry],
+    group: String,
+    names: List[String],
+    kind: Option[String],
+) -> Result[(), String] {
+    let mut prefixes: List[String] = list.new()
+    if group == "objc_class" {
+        list.push(mut prefixes, "_OBJC_CLASS_$_")
+        list.push(mut prefixes, "_OBJC_METACLASS_$_")
+    } else if group == "objc_eh_type" {
+        list.push(mut prefixes, "_OBJC_EHTYPE_$_")
+    } else if group == "objc_ivar" {
+        list.push(mut prefixes, "_OBJC_IVAR_$_")
+    } else if group == "global" || group == "weak" || group == "thread_local" {
+        list.push(mut prefixes, "")
+    } else {
+        return Error("unknown TBD symbol group: \(group)")
+    }
+    let binding: Option[String] = if group == "weak" || group == "thread_local" {
+        Some(clone(group))
+    } else {
+        None
+    }
+    for prefix in prefixes {
+        let is_prefixed = prefix != ""
+        let entry_kind = if is_prefixed || group == "thread_local" {
+            Some("object")
+        } else {
+            clone(kind)
+        }
+        for name in names {
+            let symbol = "\(prefix)\(name)"
+            if refused_darwin_symbol(symbol) {
+                continue
+            }
+            map.insert(
+                mut exports,
+                take symbol,
+                SymbolEntry(kind: clone(entry_kind), binding: clone(binding)),
+            )
+        }
+    }
+    Ok(())
+}
+
+// --- TBD v5 (JSON) ---
+
+fn json_row_has_target(row: std.json.Json, target: String) -> bool {
+    let Obj(ms) = row else {
+        return false
+    }
+    let Some(tval) = std.json.find(ms, "targets") else {
+        return true
+    }
+    let Arr(ts) = tval else {
+        return false
+    }
+    for item in ts {
+        if let Some(s) = std.json.as_text(item) {
+            if s == target {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn json_str_list(val: std.json.Json, ctx: String) -> Result[List[String], String] {
+    let Arr(items) = val else {
+        return Error("\(ctx): expected JSON array")
+    }
+    let mut out: List[String] = list.with_capacity(seq.len(items))
+    for item in items {
+        let Some(s) = std.json.as_text(item) else {
+            return Error("\(ctx): expected string element")
+        }
+        list.push(mut out, clone(s))
+    }
+    Ok(take out)
+}
+
+fn parse_tbd_v5_library(doc: std.json.Json, path: String) -> Result[Option[TbdDoc], String] {
+    let Obj(ms) = doc else {
+        return Error("\(path): TBD v5 library must be an object")
+    }
+    let Some(Arr(target_info)) = std.json.find(ms, "target_info") else {
+        return Error("\(path): TBD v5 library missing target_info")
+    }
+    let mut targets: List[String] = list.new()
+    for row in target_info {
+        let t = std.json.text_field(row, "target")
+            ?=> |_| "\(path): TBD v5 target_info row missing target"
+        list.push(mut targets, take t)
+    }
+    let Some(target) = mac_target(targets) else {
+        return Ok(None)
+    }
+    let Some(Arr(install_names)) = std.json.find(ms, "install_names") else {
+        return Error("\(path): TBD v5 library missing install_names")
+    }
+    let mut matched_names: List[String] = list.new()
+    for row in install_names {
+        if json_row_has_target(row, target) {
+            let n = std.json.text_field(row, "name")
+                ?=> |_| "\(path): TBD v5 install_names row missing name"
+            list.push(mut matched_names, take n)
+        }
+    }
+    if list.len(matched_names) != 1u64 {
+        return Error("\(path): expected single install_name for \(target)")
+    }
+    let install_name = clone(matched_names[0])
+    let mut defined: Map[String, SymbolEntry] = map.new()
+    let mut forwarded: Map[String, SymbolEntry] = map.new()
+    for key_idx in 0u64 .. 2u64 {
+        let key = if key_idx == 0u64 {
+            "exported_symbols"
+        } else {
+            "reexported_symbols"
+        }
+        if let Some(Arr(rows)) = std.json.find(ms, key) {
+            for row in rows {
+                if !json_row_has_target(row, target) {
+                    continue
+                }
+                let Obj(row_ms) = row else {
+                    continue
+                }
+                for (seg, kind) in [("data", "object"), ("text", "function")] {
+                    if let Some(Obj(seg_ms)) = std.json.find(row_ms, seg) {
+                        for m in seg_ms {
+                            let group = clone(text.as_string(m.key))
+                            let names = json_str_list(m.value, path)?
+                            if key_idx == 0u64 {
+                                add_tbd_group(mut defined, group, names, Some(clone(kind)))?
+                            } else {
+                                add_tbd_group(mut forwarded, group, names, Some(clone(kind)))?
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut reexports: List[String] = list.new()
+    let mut seen_edges: Map[String, ()] = map.new()
+    if let Some(Arr(rows)) = std.json.find(ms, "reexported_libraries") {
+        for row in rows {
+            if !json_row_has_target(row, target) {
+                continue
+            }
+            let Obj(row_ms) = row else {
+                continue
+            }
+            let Some(names_val) = std.json.find(row_ms, "names") else {
+                return Error("\(path): TBD v5 reexported_libraries missing names")
+            }
+            for n in json_str_list(names_val, path)? {
+                if !map.contains(seen_edges, n) {
+                    map.insert(mut seen_edges, clone(n), ())
+                    list.push(mut reexports, clone(n))
+                }
+            }
+        }
+    }
+    list.sort_ordered(mut reexports)
+    Ok(Some(TbdDoc(
+        install_name: take install_name,
+        defined: take defined,
+        forwarded: take forwarded,
+        reexports: take reexports,
+    )))
+}
+
+fn parse_tbd_v5(text: String, path: String) -> Result[List[TbdDoc], String] {
+    region r {
+        let doc = std.json.parse(r, text) ?=> |_| "\(path): invalid TBD v5 JSON"
+        let Obj(top) = doc else {
+            return Error("\(path): expected TBD v5 object")
+        }
+        let ver = std.json.u64_field(doc, "tapi_tbd_version")
+            ?=> |_| "\(path): expected TBD v5"
+        if ver != 5u64 {
+            return Error("\(path): expected TBD v5")
+        }
+        let Some(main_lib) = std.json.find(top, "main_library") else {
+            return Error("\(path): TBD v5 missing main_library")
+        }
+        let mut out: List[TbdDoc] = list.new()
+        if let Some(take parsed) = parse_tbd_v5_library(main_lib, path)? {
+            list.push(mut out, take parsed)
+        }
+        if let Some(Arr(libs)) = std.json.find(top, "libraries") {
+            for lib in libs {
+                if let Some(take parsed) = parse_tbd_v5_library(lib, path)? {
+                    list.push(mut out, take parsed)
+                }
+            }
+        }
+        Ok(take out)
+    }
+}
+
+// --- TBD v4 (YAML multi-document) ---
+// Supports the full TAPI TBD v4 YAML syntax: multi-doc `---` / `...`, single-quoted
+// (`''` escape), double-quoted (standard YAML escapes), unquoted scalars, comments,
+// multiline flow sequences `[a, b, ...]`, and block sequences (`- item`).
+
+fn is_ws(c: u8) -> bool noalloc {
+    c == b' ' || c == b'\t' || c == b'\r' || c == b'\n'
+}
+
+fn is_hws(c: u8) -> bool noalloc {
+    c == b' ' || c == b'\t'
+}
+
+fn parse_yaml_single_quoted(b: Bytes, start: u64, end: u64) -> Result[(String, u64), String] {
+    if start >= end || b[start] != b'\'' {
+        return Error("expected single-quoted YAML string")
+    }
+    let mut out: Bytes = list.new()
+    let mut i = start + 1
+    while i < end {
+        if b[i] == b'\'' {
+            if i + 1 < end && b[i + 1] == b'\'' {
+                list.push(mut out, b'\'')
+                i += 2
+            } else {
+                let s = string.from_utf8(take out) ?=> |_| "invalid UTF-8 in YAML string"
+                return Ok((take s, i + 1))
+            }
+        } else {
+            list.push(mut out, b[i])
+            i += 1
+        }
+    }
+    Error("unterminated single-quoted YAML string")
+}
+
+fn hex_val(c: u8) -> Option[u32] noalloc {
+    if c >= b'0' && c <= b'9' {
+        Some(int.widen(c - b'0'))
+    } else if c >= b'a' && c <= b'f' {
+        Some(int.widen(c - b'a' + 10u8))
+    } else if c >= b'A' && c <= b'F' {
+        Some(int.widen(c - b'A' + 10u8))
+    } else {
+        None
+    }
+}
+
+fn parse_yaml_double_quoted(b: Bytes, start: u64, end: u64) -> Result[(String, u64), String] {
+    if start >= end || b[start] != b'"' {
+        return Error("expected double-quoted YAML string")
+    }
+    let mut out = string.new()
+    let mut i = start + 1
+    while i < end {
+        let c = b[i]
+        if c == b'"' {
+            return Ok((take out, i + 1))
+        }
+        if c == b'\\' {
+            i += 1
+            if i >= end {
+                return Error("unterminated YAML escape")
+            }
+            let esc = b[i]
+            i += 1
+            if esc == b'"' {
+                string.push_char(mut out, '"')
+            } else if esc == b'\\' {
+                string.push_char(mut out, '\\')
+            } else if esc == b'/' {
+                string.push_char(mut out, '/')
+            } else if esc == b'n' {
+                string.push_char(mut out, '\n')
+            } else if esc == b'r' {
+                string.push_char(mut out, '\r')
+            } else if esc == b't' {
+                string.push_char(mut out, '\t')
+            } else if esc == b'b' {
+                string.push_char(mut out, option.unwrap(char.from_u32(8u32)))
+            } else if esc == b'f' {
+                string.push_char(mut out, option.unwrap(char.from_u32(12u32)))
+            } else if esc == b'0' {
+                string.push_char(mut out, option.unwrap(char.from_u32(0u32)))
+            } else if esc == b'x' && i + 2 <= end {
+                let (Some(h1), Some(h2)) = (hex_val(b[i]), hex_val(b[i + 1])) else {
+                    return Error("invalid \\x escape in YAML string")
+                }
+                string.push_char(mut out, option.unwrap(char.from_u32((h1 << 4u32) | h2)))
+                i += 2
+            } else if esc == b'u' && i + 4 <= end {
+                let mut code = 0u32
+                for k in 0u64 .. 4u64 {
+                    let Some(h) = hex_val(b[i + k]) else {
+                        return Error("invalid \\u escape in YAML string")
+                    }
+                    code = (code << 4u32) | h
+                }
+                i += 4
+                let Some(ch) = char.from_u32(code) else {
+                    return Error("invalid unicode scalar in YAML string")
+                }
+                string.push_char(mut out, ch)
+            } else {
+                string.push_char(mut out, option.unwrap(char.from_u32(int.widen(esc))))
+            }
+        } else {
+            // Preserve UTF-8 bytes directly.
+            let mut chunk: Bytes = list.new()
+            while i < end && b[i] != b'"' && b[i] != b'\\' {
+                list.push(mut chunk, b[i])
+                i += 1
+            }
+            let s = string.from_utf8(take chunk) ?=> |_| "invalid UTF-8 in YAML string"
+            string.push(mut out, s)
+        }
+    }
+    Error("unterminated double-quoted YAML string")
+}
+
+fn strip_yaml_comment(raw: String) -> String {
+    let b = string.as_bytes(raw)
+    let n = list.len(b)
+    let mut i = 0u64
+    let mut in_sq = false
+    let mut in_dq = false
+    while i < n {
+        let c = b[i]
+        if in_sq {
+            if c == b'\'' {
+                if i + 1 < n && b[i + 1] == b'\'' {
+                    i += 2
+                    continue
+                }
+                in_sq = false
+            }
+        } else if in_dq {
+            if c == b'\\' {
+                i += 2
+                continue
+            }
+            if c == b'"' {
+                in_dq = false
+            }
+        } else if c == b'\'' {
+            in_sq = true
+        } else if c == b'"' {
+            in_dq = true
+        } else if c == b'#' && (i == 0 || b[i - 1] == b' ' || b[i - 1] == b'\t') {
+            return clone(string.slice(raw, 0, i))
+        }
+        i += 1
+    }
+    clone(raw)
+}
+
+fn parse_yaml_scalar(raw: String) -> Result[String, String] {
+    let trimmed = clone(string.trim(strip_yaml_comment(raw)))
+    let b = string.as_bytes(trimmed)
+    let n = list.len(b)
+    if n == 0 {
+        return Ok("")
+    }
+    if b[0] == b'\'' {
+        let (s, _) = parse_yaml_single_quoted(b, 0, n)?
+        return Ok(take s)
+    }
+    if b[0] == b'"' {
+        let (s, _) = parse_yaml_double_quoted(b, 0, n)?
+        return Ok(take s)
+    }
+    Ok(take trimmed)
+}
+
+// Parses a YAML flow sequence starting at `[` inside `text` at byte offset `start`.
+// Returns `(items, next_offset_after_closing_bracket)`.
+fn parse_yaml_flow_list(text: String, start: u64) -> Result[(List[String], u64), String] {
+    let b = string.as_bytes(text)
+    let n = list.len(b)
+    if start >= n || b[start] != b'[' {
+        return Error("expected '[' for YAML flow sequence")
+    }
+    let mut items: List[String] = list.new()
+    let mut i = start + 1
+    loop {
+        while i < n {
+            if is_ws(b[i]) {
+                i += 1
+            } else if b[i] == b'#' {
+                while i < n && b[i] != b'\n' {
+                    i += 1
+                }
+            } else {
+                break
+            }
+        }
+        if i >= n {
+            return Error("unterminated YAML flow sequence")
+        }
+        if b[i] == b']' {
+            return Ok((take items, i + 1))
+        }
+        if b[i] == b'\'' {
+            let (s, next) = parse_yaml_single_quoted(b, i, n)?
+            list.push(mut items, take s)
+            i = next
+        } else if b[i] == b'"' {
+            let (s, next) = parse_yaml_double_quoted(b, i, n)?
+            list.push(mut items, take s)
+            i = next
+        } else {
+            let sstart = i
+            while i < n && b[i] != b',' && b[i] != b']' && b[i] != b'\n' && b[i] != b'\r' {
+                if b[i] == b'#' && i > sstart && is_hws(b[i - 1]) {
+                    break
+                }
+                i += 1
+            }
+            let raw = clone(string.trim(clone(string.slice(text, sstart, i))))
+            if raw != "" {
+                list.push(mut items, take raw)
+            }
+        }
+        while i < n {
+            if is_ws(b[i]) {
+                i += 1
+            } else if b[i] == b'#' {
+                while i < n && b[i] != b'\n' {
+                    i += 1
+                }
+            } else {
+                break
+            }
+        }
+        if i < n && b[i] == b',' {
+            i += 1
+        } else if i < n && b[i] == b']' {
+            return Ok((take items, i + 1))
+        } else {
+            return Error("expected ',' or ']' in YAML flow sequence")
+        }
+    }
+}
+
+type TbdV4Row {
+    targets: Option[List[String]],
+    groups: List[(String, List[String])],
+}
+
+fn split_yaml_docs(text: String) -> List[String] {
+    let mut docs: List[String] = list.new()
+    let mut cur = string.new()
+    let mut has_content = false
+    let mut at = 0u64
+    let n = string.byte_len(text)
+    while at < n {
+        let Some((line, next)) = string.next_line(text, at) else {
+            break
+        }
+        at = next
+        let trimmed = string.trim(line)
+        if trimmed == "---" || string.starts_with(trimmed, "--- ") || string.starts_with(trimmed, "---\t") {
+            if has_content {
+                list.push(mut docs, take cur)
+                cur = string.new()
+                has_content = false
+            }
+            continue
+        }
+        if trimmed == "..." {
+            if has_content {
+                list.push(mut docs, take cur)
+                cur = string.new()
+                has_content = false
+            }
+            continue
+        }
+        if trimmed != "" && !string.starts_with(trimmed, "#") {
+            has_content = true
+        }
+        string.push(mut cur, line)
+        string.push_char(mut cur, '\n')
+    }
+    if has_content {
+        list.push(mut docs, take cur)
+    }
+    take docs
+}
+
+fn line_indent(line: String) -> u64 noalloc {
+    let b = string.as_bytes(line)
+    let mut i = 0u64
+    while i < list.len(b) && b[i] == b' ' {
+        i += 1
+    }
+    i
+}
+
+// Finds the byte offset of the first `:` outside quotes that is followed by whitespace or end-of-line.
+fn find_yaml_colon(line: String, from: u64) -> Option[u64] noalloc {
+    let b = string.as_bytes(line)
+    let n = list.len(b)
+    let mut i = from
+    let mut in_sq = false
+    let mut in_dq = false
+    while i < n {
+        let c = b[i]
+        if in_sq {
+            if c == b'\'' {
+                if i + 1 < n && b[i + 1] == b'\'' {
+                    i += 2
+                    continue
+                }
+                in_sq = false
+            }
+        } else if in_dq {
+            if c == b'\\' {
+                i += 2
+                continue
+            }
+            if c == b'"' {
+                in_dq = false
+            }
+        } else if c == b'\'' {
+            in_sq = true
+        } else if c == b'"' {
+            in_dq = true
+        } else if c == b':' && (i + 1 == n || is_ws(b[i + 1])) {
+            return Some(i)
+        } else if c == b'#' && (i == from || is_hws(b[i - 1])) {
+            return None
+        }
+        i += 1
+    }
+    None
+}
+
+fn flow_list_closed(line: String, mut in_sq: bool, mut in_dq: bool) -> (bool, bool, bool) noalloc {
+    let b = string.as_bytes(line)
+    let n = list.len(b)
+    let mut i = 0u64
+    while i < n {
+        let c = b[i]
+        if in_sq {
+            if c == b'\'' {
+                if i + 1 < n && b[i + 1] == b'\'' {
+                    i += 2
+                    continue
+                }
+                in_sq = false
+            }
+        } else if in_dq {
+            if c == b'\\' {
+                i += 2
+                continue
+            }
+            if c == b'"' {
+                in_dq = false
+            }
+        } else if c == b'\'' {
+            in_sq = true
+        } else if c == b'"' {
+            in_dq = true
+        } else if c == b'#' && (i == 0 || is_hws(b[i - 1])) {
+            break
+        } else if c == b']' {
+            return (true, in_sq, in_dq)
+        }
+        i += 1
+    }
+    (false, in_sq, in_dq)
+}
+
+// Collects lines starting at line index `idx` into a string until `]` closes the flow sequence
+// that starts on `lines[idx]` at `val_start` (or on a subsequent line).
+fn read_yaml_list_value(
+    lines: List[String],
+    idx: u64,
+    after_colon: String,
+    key_indent: u64,
+) -> Result[(List[String], u64), String] {
+    let trimmed = clone(string.trim(strip_yaml_comment(after_colon)))
+    if string.starts_with(trimmed, "[") {
+        let mut combined = clone(trimmed)
+        let mut start_sq = false
+        let mut start_dq = false
+        let (mut closed, mut in_sq, mut in_dq) = flow_list_closed(trimmed, mut start_sq, mut start_dq)
+        let mut next_idx = idx + 1
+        while !closed {
+            if next_idx >= list.len(lines) {
+                return Error("unterminated YAML flow list")
+            }
+            let ln = lines[next_idx]
+            string.push_char(mut combined, '\n')
+            string.push(mut combined, ln)
+            let (c, sq, dq) = flow_list_closed(ln, mut in_sq, mut in_dq)
+            closed = c
+            in_sq = sq
+            in_dq = dq
+            next_idx += 1
+        }
+        let (items, _) = parse_yaml_flow_list(combined, 0)?
+        return Ok((take items, next_idx))
+    }
+    // Block sequence under key (lines starting with `- ` at indent >= key_indent).
+    let mut items: List[String] = list.new()
+    let mut cur_idx = idx + 1
+    while cur_idx < list.len(lines) {
+        let ln = lines[cur_idx]
+        let t = string.trim(ln)
+        if t == "" || string.starts_with(t, "#") {
+            cur_idx += 1
+            continue
+        }
+        let ind = line_indent(ln)
+        if ind < key_indent {
+            break
+        }
+        if ind == key_indent && !string.starts_with(t, "- ") && t != "-" {
+            break
+        }
+        if let Some(rest) = string.strip_prefix(t, "- ") {
+            list.push(mut items, parse_yaml_scalar(string.from(rest))?)
+            cur_idx += 1
+        } else {
+            break
+        }
+    }
+    Ok((take items, cur_idx))
+}
+
+fn parse_yaml_section_rows(
+    lines: List[String],
+    start_idx: u64,
+) -> Result[(List[TbdV4Row], u64), String] {
+    let mut rows: List[TbdV4Row] = list.new()
+    let mut idx = start_idx
+    let mut have_row = false
+    let mut cur_targets: Option[List[String]] = None
+    let mut cur_groups: List[(String, List[String])] = list.new()
+    while idx < list.len(lines) {
+        let ln = lines[idx]
+        let t = string.trim(ln)
+        if t == "" || string.starts_with(t, "#") {
+            idx += 1
+            continue
+        }
+        let ind = line_indent(ln)
+        if ind == 0 {
+            break
+        }
+        let is_dash = string.starts_with(t, "- ") || t == "-"
+        let mut field_indent = ind
+        let mut field_text = clone(t)
+        if is_dash {
+            if have_row {
+                list.push(mut rows, TbdV4Row(targets: take cur_targets, groups: take cur_groups))
+                cur_targets = None
+                cur_groups = list.new()
+            }
+            have_row = true
+            if t == "-" {
+                idx += 1
+                continue
+            }
+            let after_dash = clone(string.slice(t, 1, string.byte_len(t)))
+            let after_b = string.as_bytes(after_dash)
+            let mut sp = 0u64
+            while sp < list.len(after_b) && after_b[sp] == b' ' {
+                sp += 1
+            }
+            field_indent = ind + 1 + sp
+            field_text = clone(string.slice(after_dash, sp, list.len(after_b)))
+        }
+        let Some(cpos) = find_yaml_colon(field_text, 0) else {
+            idx += 1
+            continue
+        }
+        let key = parse_yaml_scalar(clone(string.slice(field_text, 0, cpos)))?
+        let val = clone(string.slice(field_text, cpos + 1, string.byte_len(field_text)))
+        let (items, next_idx) = read_yaml_list_value(lines, idx, val, field_indent)?
+        if key == "targets" {
+            cur_targets = Some(take items)
+        } else {
+            list.push(mut cur_groups, (take key, take items))
+        }
+        idx = next_idx
+    }
+    if have_row {
+        list.push(mut rows, TbdV4Row(targets: take cur_targets, groups: take cur_groups))
+    }
+    Ok((take rows, idx))
+}
+
+fn tbd_v4_group_name(key: String) -> Result[String, String] {
+    if key == "symbols" {
+        Ok("global")
+    } else if key == "weak-symbols" {
+        Ok("weak")
+    } else if key == "thread-local-symbols" {
+        Ok("thread_local")
+    } else if key == "objc-classes" {
+        Ok("objc_class")
+    } else if key == "objc-eh-types" {
+        Ok("objc_eh_type")
+    } else if key == "objc-ivars" {
+        Ok("objc_ivar")
+    } else {
+        Error("unknown TBD v4 export group: \(key)")
+    }
+}
+
+fn parse_tbd_v4_doc(doc_text: String, path: String) -> Result[Option[TbdDoc], String] {
+    let mut lines: List[String] = list.new()
+    let mut at = 0u64
+    let n = string.byte_len(doc_text)
+    while at < n {
+        let Some((line, next)) = string.next_line(doc_text, at) else {
+            break
+        }
+        at = next
+        list.push(mut lines, clone(line))
+    }
+    let mut version = ""
+    let mut install_name = ""
+    let mut targets: List[String] = list.new()
+    let mut export_rows: List[TbdV4Row] = list.new()
+    let mut reexport_rows: List[TbdV4Row] = list.new()
+    let mut reexported_lib_rows: List[TbdV4Row] = list.new()
+    let mut idx = 0u64
+    while idx < list.len(lines) {
+        let ln = lines[idx]
+        let t = string.trim(ln)
+        if t == "" || string.starts_with(t, "#") {
+            idx += 1
+            continue
+        }
+        let ind = line_indent(ln)
+        if ind > 0 {
+            idx += 1
+            continue
+        }
+        let Some(cpos) = find_yaml_colon(ln, 0) else {
+            idx += 1
+            continue
+        }
+        let key = parse_yaml_scalar(clone(string.slice(ln, 0, cpos)))?
+        let val = clone(string.slice(ln, cpos + 1, string.byte_len(ln)))
+        if key == "tbd-version" {
+            version = parse_yaml_scalar(val)?
+            idx += 1
+        } else if key == "install-name" {
+            install_name = parse_yaml_scalar(val)?
+            idx += 1
+        } else if key == "targets" {
+            let (ts, next_idx) = read_yaml_list_value(lines, idx, val, 0)?
+            targets = take ts
+            idx = next_idx
+        } else if key == "exports" {
+            let (rs, next_idx) = parse_yaml_section_rows(lines, idx + 1)?
+            export_rows = take rs
+            idx = next_idx
+        } else if key == "reexports" {
+            let (rs, next_idx) = parse_yaml_section_rows(lines, idx + 1)?
+            reexport_rows = take rs
+            idx = next_idx
+        } else if key == "reexported-libraries" {
+            let (rs, next_idx) = parse_yaml_section_rows(lines, idx + 1)?
+            reexported_lib_rows = take rs
+            idx = next_idx
+        } else {
+            // Skip any other top-level section (undefineds, parent-umbrella, flags, etc.).
+            idx += 1
+            while idx < list.len(lines) {
+                let nln = lines[idx]
+                let nt = string.trim(nln)
+                if nt != "" && !string.starts_with(nt, "#") && line_indent(nln) == 0 {
+                    break
+                }
+                idx += 1
+            }
+        }
+    }
+    if version != "4" {
+        return Error("\(path): expected TBD v4")
+    }
+    let Some(target) = mac_target(targets) else {
+        return Ok(None)
+    }
+    let mut defined: Map[String, SymbolEntry] = map.new()
+    for row in export_rows {
+        let matched = match view row.targets {
+            Some(ts) => list.contains(ts, target),
+            None => true,
+        }
+        if !matched {
+            continue
+        }
+        for (gkey, names) in row.groups {
+            let group = tbd_v4_group_name(gkey)?
+            add_tbd_group(mut defined, group, names, None)?
+        }
+    }
+    let mut forwarded: Map[String, SymbolEntry] = map.new()
+    for row in reexport_rows {
+        let matched = match view row.targets {
+            Some(ts) => list.contains(ts, target),
+            None => true,
+        }
+        if !matched {
+            continue
+        }
+        for (gkey, names) in row.groups {
+            let group = tbd_v4_group_name(gkey)?
+            add_tbd_group(mut forwarded, group, names, None)?
+        }
+    }
+    let mut reexports: List[String] = list.new()
+    let mut seen_edges: Map[String, ()] = map.new()
+    for row in reexported_lib_rows {
+        let matched = match view row.targets {
+            Some(ts) => list.contains(ts, target),
+            None => true,
+        }
+        if !matched {
+            continue
+        }
+        for (gkey, names) in row.groups {
+            if gkey == "libraries" {
+                for lib in names {
+                    if !map.contains(seen_edges, lib) {
+                        map.insert(mut seen_edges, clone(lib), ())
+                        list.push(mut reexports, clone(lib))
+                    }
+                }
+            }
+        }
+    }
+    list.sort_ordered(mut reexports)
+    Ok(Some(TbdDoc(
+        install_name: take install_name,
+        defined: take defined,
+        forwarded: take forwarded,
+        reexports: take reexports,
+    )))
+}
+
+fn parse_tbd_documents(text: String, path: String) -> Result[List[TbdDoc], String] {
+    let trimmed = string.trim(text)
+    if string.starts_with(trimmed, "{") {
+        return parse_tbd_v5(text, path)
+    }
+    let mut out: List[TbdDoc] = list.new()
+    for doc_text in split_yaml_docs(text) {
+        if let Some(take parsed) = parse_tbd_v4_doc(doc_text, path)? {
+            list.push(mut out, take parsed)
+        }
+    }
+    Ok(take out)
+}
+
+/// Every symbol a TBD v4 file exports for the arm64 or arm64e platform (matching link_kit.tbd_exports).
+fn tbd_exports(text: String, platform: String) -> Result[Map[String, ()], String] {
+    let mut found: Map[String, ()] = map.new()
+    // Parse single- or multi-document YAML TBD v4 (including generated single-line JSON arrays
+    // and LLVM/Zig multiline flow lists).
+    let want1 = "arm64-\(platform)"
+    let want2 = "arm64e-\(platform)"
+    for doc_text in split_yaml_docs(text) {
+        let mut lines: List[String] = list.new()
+        let mut at = 0u64
+        let n = string.byte_len(doc_text)
+        while at < n {
+            let Some((line, next)) = string.next_line(doc_text, at) else {
+                break
+            }
+            at = next
+            list.push(mut lines, clone(line))
+        }
+        let mut idx = 0u64
+        while idx < list.len(lines) {
+            let ln = lines[idx]
+            let t = string.trim(ln)
+            if (t == "exports:" || t == "reexports:") && line_indent(ln) == 0 {
+                let (rows, next_idx) = parse_yaml_section_rows(lines, idx + 1)?
+                for row in rows {
+                    let matched = match view row.targets {
+                        Some(ts) => list.contains(ts, want1) || list.contains(ts, want2),
+                        None => false,
+                    }
+                    if !matched {
+                        continue
+                    }
+                    for (kind, names) in row.groups {
+                        if kind == "symbols" || kind == "weak-symbols" || kind == "thread-local-symbols" {
+                            for name in names {
+                                map.insert(mut found, clone(name), ())
+                            }
+                        } else if kind == "objc-classes" {
+                            for name in names {
+                                map.insert(mut found, "_OBJC_CLASS_$_\(name)", ())
+                                map.insert(mut found, "_OBJC_METACLASS_$_\(name)", ())
+                            }
+                        }
+                    }
+                }
+                idx = next_idx
+            } else {
+                idx += 1
+            }
+        }
+    }
+    Ok(take found)
+}

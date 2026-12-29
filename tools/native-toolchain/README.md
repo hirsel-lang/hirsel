@@ -55,9 +55,17 @@ Each kit carries both JSON files beside the maps in `toolchain/linux`,
 `tools/compiler-cycle` builds it from `runtime/hirsel-direct-shells/windows`.
 `tools/windows_gfx` runs it on a Windows desktop in the `windows-smoke` job. Each directory's
 `lists.sha256` binds both files into the existing foreign input identity.
-Run `python3 -B tools/native-toolchain/link_kit.py --check-system-abi` to
-check the catalog against source maps. Append a staged `toolchain` directory
-to verify the packed bytes and both indexes as well.
+Run:
+
+```sh
+hirsel run tools/native-toolchain/link-kit --frozen --package-store core/vendor \
+  --grant Stdout --grant Stderr \
+  --grant ReadOnlyDir=tools/native-toolchain --grant ReadOnlyDir=tools/native-toolchain \
+  -- check-system-abi
+```
+
+to check the catalog against source maps. Pass `--grant ReadOnlyDir=<staged>/toolchain`
+as the second directory and append `--staged` to verify the packed bytes and both indexes as well.
 
 The six added ELF functions were checked with `readelf --dyn-syms -W` on
 Debian bookworm amd64 and arm64 packages `libwayland-client0 1.21.0-1`,
@@ -153,10 +161,10 @@ for older commits.
 ## Link kit
 
 The `link_kit` section of `native.lock.json` pins Zig's
-`lib/libc/darwin/libSystem.tbd` at `bff490a2`. `link_kit.py` checks the macOS
-libSystem names against it.
+`lib/libc/darwin/libSystem.tbd` at `bff490a2`. `tools/native-toolchain/link-kit`
+checks the macOS libSystem names against it.
 
-`link_kit.py` generates the Apple stubs without a compiler or linker.
+`tools/native-toolchain/link-kit` generates the Apple stubs without a compiler or linker.
 `manifest.json` records each stub's SHA-256, source and symbol count. `digest`
 is the manifest's SHA-256.
 
@@ -172,18 +180,21 @@ The [Security list](darwin/Security.symbols) is reserved for the runtime's
 
 The [registry](system-libraries.json) supplies the desktop admission names and
 install names. The Zig pin checks the curated libSystem list. On the Mac with
-Xcode's **26.0** SDK selected, run this from the checkout root (uv supplies PyYAML):
+Xcode's **26.0** SDK selected, run this from the checkout root:
 
 ```sh
-uv run --script tools/native-toolchain/darwin_symbols.py --sdk "$(xcrun --sdk macosx26.0 --show-sdk-path)"
+hirsel run tools/native-toolchain/link-kit --frozen --package-store core/vendor \
+  --grant Stdout --grant Stderr \
+  --grant Dir=tools/native-toolchain \
+  --grant "ReadOnlyDir=$(xcrun --sdk macosx26.0 --show-sdk-path)" \
+  -- darwin-symbols
 ```
 
 This regenerates only declarable libraries. The generator checks the SDK version,
 follows private and umbrella reexports, and gives direct exports of an admitted
 library priority over copies found through another umbrella. It reports the unique
-owner of `NSMutableData` and looks up `_realpath`, `_realpath$DARWIN_EXTSN` and
-`_umask` in the running libSystem, so it needs an Apple Silicon Mac. Use `--check` to
-verify the committed files byte for byte. Commit only the generated `.symbols`.
+owner of `NSMutableData`. Use `--check` to verify the committed files byte for byte.
+Commit only the generated `.symbols`.
 
 The iOS rows (`aarch64-apple-ios`, `aarch64-apple-ios-sim`) each hold `libSystem.tbd`,
 `CoreFoundation.tbd` and `Security.tbd` from `ios/<library>.symbols` (EMB-6). Both rows
@@ -192,7 +203,10 @@ symbols for operations excluded by EMB-7. The frameworks cover the iOS SecTrust 
 Generate both rows with:
 
 ```sh
-python3 tools/native-toolchain/link_kit.py "$KIT"
+hirsel run tools/native-toolchain/link-kit --frozen --package-store core/vendor \
+  --grant Stdout --grant Stderr \
+  --grant ReadOnlyDir=tools/native-toolchain --grant "Dir=$KIT" \
+  -- ios-kit
 ```
 
 `$KIT/$TRIPLE.references` is a linker response file that requires every stub

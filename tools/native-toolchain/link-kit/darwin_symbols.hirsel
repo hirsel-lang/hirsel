@@ -1,0 +1,364 @@
+// Extract Hirsel's Mach-O import lists from the floor macOS SDK, replacing darwin_symbols.py.
+
+type SdkCache {
+    loaded: Map[String, TbdDoc],
+}
+
+fn tbd_doc_eq(a: TbdDoc, b: TbdDoc) -> bool {
+    if a.install_name != b.install_name || a.reexports != b.reexports {
+        return false
+    }
+    if map.len(a.defined) != map.len(b.defined) || map.len(a.forwarded) != map.len(b.forwarded) {
+        return false
+    }
+    for (k, v) in a.defined {
+        let Some(other) = map.get(b.defined, k) else {
+            return false
+        }
+        if !symbol_entry_eq(v, other) {
+            return false
+        }
+    }
+    for (k, v) in a.forwarded {
+        let Some(other) = map.get(b.forwarded, k) else {
+            return false
+        }
+        if !symbol_entry_eq(v, other) {
+            return false
+        }
+    }
+    true
+}
+
+fn with_tbd_suffix(install_name: String) -> String {
+    let rel = match string.strip_prefix(install_name, "/") {
+        Some(rest) => string.from(rest),
+        None => clone(install_name),
+    }
+    match string.rsplit_once(rel, "/") {
+        Some((dir, leaf)) => match string.rsplit_once(leaf, ".") {
+            Some((stem, _)) => if stem == "" {
+                "\(dir)/\(leaf).tbd"
+            } else {
+                "\(dir)/\(stem).tbd"
+            },
+            None => "\(rel).tbd",
+        },
+        None => match string.rsplit_once(rel, ".") {
+            Some((stem, _)) => if stem == "" {
+                "\(rel).tbd"
+            } else {
+                "\(stem).tbd"
+            },
+            None => "\(rel).tbd",
+        },
+    }
+}
+
+fn posix_parent(path: String) -> String {
+    match string.rsplit_once(path, "/") {
+        Some((parent, _)) => if parent == "" {
+            "/"
+        } else {
+            string.from(parent)
+        },
+        None => ".",
+    }
+}
+
+fn sdk_load(sdk: Dir, mut cache: SdkCache, name: String) -> Result[TbdDoc, String] waits {
+    if !map.contains(cache.loaded, name) {
+        let path = with_tbd_suffix(name)
+        let text = read_text_file(sdk, path)?
+        let docs = parse_tbd_documents(text, path)?
+        for doc in docs {
+            let install = clone(doc.install_name)
+            if let Some(existing) = map.get(cache.loaded, install) {
+                if !tbd_doc_eq(existing, doc) {
+                    return Error("\(path): conflicting stubs for \(install)")
+                }
+            } else {
+                map.insert(mut cache.loaded, take install, clone(doc))
+            }
+        }
+    }
+    let Some(doc) = map.get(cache.loaded, name) else {
+        return Error("\(name): no arm64 macOS install name in floor SDK")
+    }
+    Ok(clone(doc))
+}
+
+fn sdk_exports(
+    sdk: Dir,
+    mut cache: SdkCache,
+    owner: String,
+    libsystem: bool,
+) -> Result[(Map[String, SymbolEntry], Map[String, SymbolEntry]), String] waits {
+    let mut defined: Map[String, SymbolEntry] = map.new()
+    let mut forwarded: Map[String, SymbolEntry] = map.new()
+    let mut seen: Map[String, ()] = map.new()
+    let mut pending: List[String] = [clone(owner)]
+    let umbrella = "\(posix_parent(owner))/Frameworks/"
+
+    while let Some(take name) = list.pop(mut pending) {
+        if map.contains(seen, name) {
+            continue
+        }
+        map.insert(mut seen, clone(name), ())
+        let doc = sdk_load(sdk, mut cache, name)?
+        for (symbol, entry) in doc.defined {
+            if let Some(existing) = map.get(defined, symbol) {
+                if !symbol_entry_eq(existing, entry) {
+                    return Error("\(owner): inconsistent reexport of \(symbol) through \(name)")
+                }
+            } else {
+                map.insert(mut defined, clone(symbol), clone(entry))
+            }
+        }
+        for (symbol, entry) in doc.forwarded {
+            if let Some(existing) = map.get(forwarded, symbol) {
+                if !symbol_entry_eq(existing, entry) {
+                    return Error("\(owner): inconsistent reexport of \(symbol) through \(name)")
+                }
+            } else {
+                map.insert(mut forwarded, clone(symbol), clone(entry))
+            }
+        }
+        let mut next_children: List[String] = list.new()
+        for child in doc.reexports {
+            if string.starts_with(child, umbrella)
+                || string.starts_with(child, "/System/Library/PrivateFrameworks/")
+                || (libsystem && string.starts_with(child, "/usr/lib/system/")) {
+                list.push(mut next_children, clone(child))
+            }
+        }
+        list.sort_ordered(mut next_children)
+        for child in next_children {
+            list.push(mut pending, clone(child))
+        }
+    }
+    Ok((take defined, take forwarded))
+}
+
+type ExtractedLibrary {
+    install_name: String,
+    floor: String,
+    symbols: Map[String, SymbolEntry],
+}
+
+type ExtractedSdk {
+    libraries: Map[String, ExtractedLibrary],
+    mutable_data_owner: String,
+}
+
+fn extract_darwin_symbols(
+    sdk: Dir,
+    reg: LibraryRegistry,
+    floor: String,
+) -> Result[ExtractedSdk, String] waits {
+    let settings_raw = read_text_file(sdk, "SDKSettings.json")?
+    region r {
+        let doc = std.json.parse(r, settings_raw) ?=> |_| "SDKSettings.json: invalid JSON"
+        let version = std.json.text_field(doc, "Version") ?=> |_| "SDKSettings.json: missing Version"
+        if version != floor {
+            return Error("expected macOS \(floor) SDK, got \(version)")
+        }
+    }
+
+    let mut cache = SdkCache(loaded: map.new())
+    let mut library_exports: Map[String, (Map[String, SymbolEntry], Map[String, SymbolEntry])] =
+        map.new()
+    for (lib, inst) in reg.darwin {
+        let pair = sdk_exports(sdk, mut cache, inst, false)?
+        map.insert(mut library_exports, clone(lib), take pair)
+    }
+
+    let Some(sys_inst) = map.get(reg.darwin_runtime_only, "libSystem") else {
+        return Error("system-libraries.json: missing darwin_runtime_only.libSystem")
+    }
+    let (sys_direct, sys_forwarded) = sdk_exports(sdk, mut cache, sys_inst, true)?
+    let mut base: Map[String, ()] = map.new()
+    for (s, _) in sys_direct {
+        map.insert(mut base, clone(s), ())
+    }
+    for (s, _) in sys_forwarded {
+        map.insert(mut base, clone(s), ())
+    }
+
+    let mut top_level: Map[String, Map[String, SymbolEntry]] = map.new()
+    let mut top_level_names: Map[String, ()] = map.new()
+    for (lib, inst) in reg.darwin {
+        let doc = sdk_load(sdk, mut cache, inst)?
+        for (s, _) in doc.defined {
+            map.insert(mut top_level_names, clone(s), ())
+        }
+        map.insert(mut top_level, clone(lib), clone(doc.defined))
+    }
+
+    let mut definitions: Map[String, ()] = clone(base)
+    for (_, (direct, _)) in library_exports {
+        for (s, _) in direct {
+            map.insert(mut definitions, clone(s), ())
+        }
+    }
+
+    let mut lib_names: List[String] = list.with_capacity(map.len(reg.darwin))
+    for (lib, _) in reg.darwin {
+        list.push(mut lib_names, clone(lib))
+    }
+    list.sort_ordered(mut lib_names)
+
+    let mut output: Map[String, ExtractedLibrary] = map.new()
+    let mut owners_by_symbol: Map[String, (String, SymbolEntry)] = map.new()
+    for lib in lib_names {
+        let Some(inst) = map.get(reg.darwin, lib) else {
+            continue
+        }
+        let Some((direct, forwarded)) = map.get(library_exports, lib) else {
+            continue
+        }
+        let Some(top_syms) = map.get(top_level, lib) else {
+            continue
+        }
+        let mut symbols: Map[String, SymbolEntry] = clone(top_syms)
+        for (s, row) in direct {
+            if !map.contains(top_level_names, s) {
+                map.insert(mut symbols, clone(s), clone(row))
+            }
+        }
+        for (s, row) in forwarded {
+            if !map.contains(definitions, s) {
+                map.insert(mut symbols, clone(s), clone(row))
+            }
+        }
+        for (symbol, entry) in symbols {
+            check_darwin_owner(mut owners_by_symbol, lib, symbol, entry)?
+        }
+        map.insert(
+            mut output,
+            clone(lib),
+            ExtractedLibrary(install_name: clone(inst), floor: clone(floor), symbols: take symbols),
+        )
+    }
+
+    let mutable_data = "_OBJC_CLASS_$_NSMutableData"
+    let mut md_owners: List[String] = list.new()
+    for (lib, row) in output {
+        if map.contains(row.symbols, mutable_data) {
+            list.push(mut md_owners, clone(lib))
+        }
+    }
+    if md_owners != ["Foundation"] && md_owners != ["CoreFoundation"] {
+        return Error(
+            "\(mutable_data): expected one Foundation or CoreFoundation owner, found \(list.len(md_owners))",
+        )
+    }
+    let mutable_data_owner = clone(md_owners[0])
+
+    for (want_lib, sym) in [
+        ("AudioToolbox", "_AudioUnitRender"),
+        ("CoreFoundation", "_NSRunLoopCommonModes"),
+    ] {
+        let mut found_owners: List[String] = list.new()
+        for (owner, row) in output {
+            if map.contains(row.symbols, sym) {
+                list.push(mut found_owners, clone(owner))
+            }
+        }
+        if found_owners != [clone(want_lib)] {
+            return Error("\(sym): expected sole owner \(want_lib)")
+        }
+    }
+
+    for required in ["_realpath", "_realpath$DARWIN_EXTSN", "_umask"] {
+        if !map.contains(base, required) {
+            return Error("\(required): missing exact libSystem export at \(floor)")
+        }
+    }
+
+    Ok(ExtractedSdk(libraries: take output, mutable_data_owner: take mutable_data_owner))
+}
+
+/// Formats an extracted library matching `json.dumps(row, indent=2, ensure_ascii=True) + "\n"`.
+fn format_extracted_symbols(lib: ExtractedLibrary) -> String {
+    let mut out = string.new()
+    string.push(mut out, "{\n  \"install_name\": ")
+    push_json_str(mut out, lib.install_name)
+    string.push(mut out, ",\n  \"floor\": ")
+    push_json_str(mut out, lib.floor)
+    string.push(mut out, ",\n  \"symbols\": ")
+    let mut skeys: List[String] = list.with_capacity(map.len(lib.symbols))
+    for (k, _) in lib.symbols {
+        list.push(mut skeys, clone(k))
+    }
+    list.sort_ordered(mut skeys)
+    if list.is_empty(skeys) {
+        string.push(mut out, "{}\n}\n")
+        return take out
+    }
+    string.push(mut out, "{\n")
+    for i in 0u64 .. list.len(skeys) {
+        let sym = skeys[i]
+        let Some(entry) = map.get(lib.symbols, sym) else {
+            continue
+        }
+        push_indent(mut out, 2)
+        push_json_str(mut out, sym)
+        string.push(mut out, ": {\n")
+        push_indent(mut out, 3)
+        string.push(mut out, "\"kind\": ")
+        match view entry.kind {
+            None => string.push(mut out, "null"),
+            Some(k) => push_json_str(mut out, k),
+        }
+        if let Some(b) = view entry.binding {
+            string.push(mut out, ",\n")
+            push_indent(mut out, 3)
+            string.push(mut out, "\"binding\": ")
+            push_json_str(mut out, b)
+        }
+        string.push_char(mut out, '\n')
+        push_indent(mut out, 2)
+        string.push_char(mut out, '}')
+        if i + 1 < list.len(skeys) {
+            string.push_char(mut out, ',')
+        }
+        string.push_char(mut out, '\n')
+    }
+    string.push(mut out, "  }\n}\n")
+    take out
+}
+
+fn run_darwin_symbols(
+    toolchain: Dir,
+    sdk: Dir,
+    out_dir: Dir,
+    output_rel: String,
+    check_only: bool,
+) -> Result[String, String] waits {
+    let reg = load_registry(toolchain)?
+    let records = load_apple_records(toolchain)?
+    let Some(macos) = map.get(records.rows, "macos") else {
+        return Error("\(APPLE_RECORDS_SOURCE): missing macos target")
+    }
+    let floor = clone(macos.floor)
+    let extracted = extract_darwin_symbols(sdk, reg, floor)?
+    if !check_only && output_rel != "" && output_rel != "." {
+        let _ = std.dir.create_dir_all(out_dir, output_rel)
+            ?=> |_| "cannot create \(output_rel)"
+    }
+    for (lib, row) in extracted.libraries {
+        let path = join_rel(output_rel, "\(lib).symbols")
+        let encoded = format_extracted_symbols(row)
+        let raw = string.as_bytes(encoded)
+        if check_only {
+            let existing = read_bytes_file(out_dir, path)?
+            if existing != raw {
+                return Error("\(path): differs from macOS \(floor) SDK")
+            }
+        } else {
+            std.file.write(out_dir, path, raw) ?=> |_| "cannot write \(path)"
+        }
+    }
+    Ok("_OBJC_CLASS_$_NSMutableData: owned by \(extracted.mutable_data_owner)\n")
+}
