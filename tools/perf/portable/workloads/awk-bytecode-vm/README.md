@@ -1,6 +1,6 @@
 # awk-bytecode-vm
 
-Compares Hirsel's POSIX AWK parser, typed bytecode compiler, and VM (adapted from `hirsel.ai/awk` in `hirsel-lang/htools`) against `mawk` 1.3.4-20261228 (`ThomasDickey/mawk-snapshots@58adc6c13ebb37ca9cc7e3f934b705b2ae12acbb`, compiled with `cc -O3 -DNDEBUG -march=x86-64-v3`).
+Compares Hirsel's POSIX AWK parser, typed bytecode compiler, and VM (vendored from `hirsel.ai/awk` and `hirsel.ai/sd` in `hirsel-lang/htools@dd9972757ac2381f8862655c838b092a93cb63f9`) against `mawk` 1.3.4-20261228 (`ThomasDickey/mawk-snapshots@58adc6c13ebb37ca9cc7e3f934b705b2ae12acbb`, compiled with `cc -O3 -DNDEBUG -march=x86-64-v3`).
 
 ## Corpus
 

@@ -1,3 +1,7 @@
+pub fn version() -> String {
+    "0.1.0"
+}
+
 const NR: u64 = 0
 
 const FNR: u64 = 1
@@ -10,78 +14,161 @@ const OFS: u64 = 4
 
 const ORS: u64 = 5
 
-const SUBSEP: u64 = 6
+const RSTART: u64 = 6
+
+const RLENGTH: u64 = 7
+
+const SUBSEP: u64 = 8
 
 type Span: key {
     lo: u64,
-    hi: u64,
+    hi: u64
 }
 
-type Separator = Whitespace | Single(String) | Scalars | Expression(sd.Matcher)
+/// ASCII bytes, one bit each.
+type ByteSet: plain {
+    low: u64,
+    high: u64
+}
 
-type Operand = Immediate(Value) | Variable(u64) | Cell(u64, String) | ColumnRef(u64) | Regex(u64)
+/// Class is a bracket expression of plain characters, taking runs when repeated.
+type Separator =
+    Whitespace
+    | Single(String)
+    | Scalars
+    | Class(ByteSet, bool)
+    | Expression(sd.Matcher)
+
+/// A value on the stack, or where it is. Part is a range of the record.
+type Operand =
+    Immediate(Value)
+    | Variable(u64)
+    | Cell(u64, String)
+    | ColumnRef(u64)
+    | Part(Span)
+    | Regex(u64)
 
 type Iter {
     keys: List[String],
-    pos: u64,
+    pos: u64
 }
 
-type SavedVar {
-    slot: u64,
-    val: Value,
-}
-
-type Frame {
-    ret_pc: u64,
-    ret_stop: u64,
-    loop_base: u64,
-    saved: List[SavedVar],
-}
-
-type FuncDef {
-    defined: bool,
-    start: u64,
+/// A call under way: where it returns to, and how many loops over keys were open before it.
+type Frame: plain {
+    function: u64,
+    resume: u64,
     stop: u64,
-    params: List[u64],
+    loops: u64
+}
+
+/// The array a parameter named before a call, and whether the call made one of its own.
+type Binding: plain {
+    table: u64,
+    owned: bool
 }
 
 type Machine {
     vars: List[Value],
     arrays: List[Map[String, Value]],
-    patterns: List[sd.Matcher],
+    // The array each variable names.
+    tables: List[u64],
+    // The arrays that no variable names.
+    unnamed: List[u64],
+    frames: List[Frame],
+    // The values and arrays that parameters had before the calls under way.
+    saved: List[Value],
+    bindings: List[Binding],
+    exited: bool,
+    status: f64,
     stack: List[Operand],
     loops: List[Iter],
-    frames: List[Frame],
     line: String,
     fields: List[Span],
+    spare_line: String,
+    spare_fields: List[Span],
+    spare_key: String,
+    // What the last substitution put in, and its source.
+    replacement: sd.Replacement,
+    replacement_source: String,
     field_limit: u64,
     sep: Separator,
+    // The last text split at, and what it separates unless it is an expression.
+    delimiter: String,
+    parting: Option[Separator],
+    spare_text: String,
+    parts: List[Span],
+    computed: Map[String, u64],
+    ordinals: List[String],
 }
 
 pub opaque type Program {
     code: List[Op],
     rules: List[Rule],
-    funcs: List[FuncDef],
+    functions: List[Function],
     names: Map[String, u64],
     vm: Machine,
+    patterns: List[sd.Matcher],
     reduction: Option[Reduction],
+    rows: Option[Rows],
+}
+
+fn holds_byte(set: ByteSet, c: u8) -> bool {
+    let n: u64 = int.widen(c)
+    if n < 64 {
+        (set.low >> n) & 1 == 1
+    } else {
+        n < 128 && (set.high >> (n - 64)) & 1 == 1
+    }
+}
+
+fn class(s: String) -> Option[Separator] {
+    let b = string.as_bytes(s)
+    let repeated = string.ends_with(s, "]+")
+    let end = list.len(b) -
+        1 -
+        if repeated {
+            1u64
+        } else {
+            0u64
+        }
+    if b[0] != b'[' || b[end] != b']' || end < 2 || b[1] == b'^' {
+        return None
+    }
+    let mut set = ByteSet(low: 0, high: 0)
+    for i in 1 .. end {
+        let c = b[i]
+        if c >= 0x80 || c == b'[' || c == b']' || c == b'-' || c == b'\\' {
+            return None
+        }
+        let n: u64 = int.widen(c)
+        if n < 64 {
+            set.low |= 1 << n
+        } else {
+            set.high |= 1 << (n - 64)
+        }
+    }
+    Some(Class(set, repeated))
+}
+
+/// The separators that need no regular expression.
+fn plain_separator(s: String) -> Option[Separator] {
+    if s == " " {
+        return Some(Whitespace)
+    }
+    if s == "" {
+        return Some(Scalars)
+    }
+    if string.scalar_count(s) == 1 {
+        return Some(Single(string.from(s)))
+    }
+    class(s)
 }
 
 fn separator(s: String) -> Result[Separator, String] {
-    if s == " " {
-        return Ok(Whitespace)
+    if let Some(take plain) = plain_separator(s) {
+        return Ok(take plain)
     }
-    if s == "" {
-        return Ok(Scalars)
-    }
-    if string.scalar_count(s) == 1 {
-        return Ok(Single(string.from(s)))
-    }
-    Ok(Expression(sd.compile(s, Extended, false)?))
-}
-
-fn space(b: u8) -> bool {
-    b == b' ' || b == b'\t' || b == b'\n'
+    Ok(Expression(sd.compile(posix(s), Extended, false)?))
 }
 
 fn split_regex(s: String, mut m: sd.Matcher, mut fields: List[Span], limit: u64) {
@@ -117,17 +204,34 @@ fn split_fields(s: String, mut sep: Separator, mut fields: List[Span], limit: u6
     let mut i = 0u64
     match sep {
         Whitespace => {
-            while i < size && list.len(fields) < limit {
-                while i < size && space(b[i]) {
-                    i += 1
+            let mut lo = 0u64
+            // Whether the byte before is a space, as a bit.
+            let mut gap = 1u64
+            while i < size {
+                let end = order.min(size, i + 64)
+                let gaps = list.byte_mask4(b, i, end, b' ', b'\t', b'\n', b'\n')
+                // Fields begin and end where a space and another byte meet.
+                let mut edges = gaps ^ (gaps << 1 | gap)
+                if end - i < 64 {
+                    edges &= (1 << (end - i)) - 1
                 }
-                let lo = i
-                while i < size && !space(b[i]) {
-                    i += 1
+                while edges != 0 {
+                    let at = i + int.widen(int.trailing_zeros(edges))
+                    edges &= edges - 1
+                    if gap == 1 {
+                        lo = at
+                    } else {
+                        list.push(mut fields, Span(lo, hi: at))
+                        if list.len(fields) == limit {
+                            return
+                        }
+                    }
+                    gap ^= 1
                 }
-                if i > lo {
-                    list.push(mut fields, Span(lo, hi: i))
-                }
+                i = end
+            }
+            if gap == 0 {
+                list.push(mut fields, Span(lo, hi: size))
             }
         },
         Single(delim) => {
@@ -150,6 +254,25 @@ fn split_fields(s: String, mut sep: Separator, mut fields: List[Span], limit: u6
                 i = end
             }
         },
+        Class(set, repeated) => {
+            let mut lo = 0u64
+            while i < size {
+                if !holds_byte(set, b[i]) {
+                    i += 1
+                    continue
+                }
+                list.push(mut fields, Span(lo, hi: i))
+                if list.len(fields) == limit {
+                    return
+                }
+                i += 1
+                while repeated && i < size && holds_byte(set, b[i]) {
+                    i += 1
+                }
+                lo = i
+            }
+            list.push(mut fields, Span(lo, hi: size))
+        },
         Expression(mut m) => split_regex(s, mut m, mut fields, limit),
     }
 }
@@ -157,28 +280,44 @@ fn split_fields(s: String, mut sep: Separator, mut fields: List[Span], limit: u6
 fn set_record(mut v: Machine, s: String) {
     string.clear(mut v.line)
     string.push(mut v.line, s)
-    split_fields(s, mut v.sep, mut v.fields, v.field_limit)
+    split_record(mut v)
+}
+
+fn split_record(mut v: Machine) {
+    split_fields(v.line, mut v.sep, mut v.fields, v.field_limit)
     v.vars[NF] = scalar(list.len(v.fields))
 }
 
-fn column(v: Machine, i: u64) -> Value {
+fn column(v: Machine, i: u64) -> View[String] in v {
     if i == 0 {
-        return input_value(v.line)
+        return v.line
     }
     if i > list.len(v.fields) {
-        return Missing
+        return ""
     }
     let f = v.fields[i - 1]
-    input_value(string.slice(v.line, f.lo, f.hi))
+    string.slice(v.line, f.lo, f.hi)
+}
+
+/// Where in the record a field is.
+fn column_span(v: Machine, i: u64) -> Span {
+    if i == 0 {
+        return Span(lo: 0, hi: string.byte_len(v.line))
+    }
+    if i > list.len(v.fields) {
+        return Span(lo: 0, hi: 0)
+    }
+    v.fields[i - 1]
 }
 
 fn edit_fields(mut v: Machine, count: u64, index: u64, text: String) {
-    let sep = display(v.vars[OFS])
-    let mut line = string.new()
-    let mut fields: List[Span] = list.new()
+    let mut line = replace(mut v.spare_line, "")
+    let mut fields = replace(mut v.spare_fields, list.new())
+    string.clear(mut line)
+    list.clear(mut fields)
     for j in 0u64 .. count {
         if j != 0 {
-            string.push(mut line, sep)
+            push_value(mut line, v.vars[OFS])
         }
         let lo = string.byte_len(line)
         if j + 1 == index {
@@ -189,8 +328,8 @@ fn edit_fields(mut v: Machine, count: u64, index: u64, text: String) {
         }
         list.push(mut fields, Span(lo, hi: string.byte_len(line)))
     }
-    v.line = take line
-    v.fields = take fields
+    v.spare_line = replace(mut v.line, take line)
+    v.spare_fields = replace(mut v.fields, take fields)
     v.vars[NF] = scalar(count)
 }
 
@@ -221,36 +360,15 @@ fn assign(mut v: Machine, dest: Operand, take x: Value) -> Result[(), String] {
                 display(x),
             )
         },
-        Immediate(..) | Regex(..) => return Error("expected an assignable expression"),
+        Immediate(_) | Part(_) | Regex(_) => return Error("expected an assignable expression"),
     }
     Ok(())
-}
-
-fn value(mut v: Machine, x: Operand) -> Value {
-    match x {
-        Immediate(a) => clone(a),
-        Variable(i) => clone(v.vars[i]),
-        Cell(i, key) => match map.get(v.arrays[i], key) {
-            Some(a) => clone(a),
-            None => Missing,
-        },
-        ColumnRef(i) => column(v, i),
-        Regex(i) => boolean(sd.matches(mut v.patterns[i], v.line)),
-    }
 }
 
 fn pop(mut v: Machine) -> Operand {
     match list.pop(mut v.stack) {
         Some(take x) => take x,
-        None => fail("invalid bytecode stack"),
-    }
-}
-
-fn evaluate(mut v: Machine) -> Value {
-    let x = pop(mut v)
-    match x {
-        Immediate(take a) => take a,
-        Variable(..) | Cell(..) | ColumnRef(..) | Regex(..) => value(mut v, x),
+        None => fail("invalid bytecode stack")
     }
 }
 
@@ -258,52 +376,268 @@ fn push(mut v: Machine, take a: Value) {
     list.push(mut v.stack, Immediate(take a))
 }
 
+/// Replaces the top n operands with a value.
+fn reply(mut v: Machine, n: u64, take a: Value) {
+    let size = list.len(v.stack)
+    if n == 0 {
+        push(mut v, take a)
+        return
+    }
+    list.truncate(mut v.stack, size - n + 1)
+    v.stack[size - n] = Immediate(take a)
+}
+
+/// Reads an operand: a regular expression is whether it matches the record, and an element
+/// that is missing comes to be.
+fn settle(mut v: Machine, mut patterns: List[sd.Matcher], k: u64) {
+    if let Regex(i) = v.stack[k] {
+        v.stack[k] = Immediate(boolean(sd.matches(mut patterns[i], v.line)))
+    } else if let Cell(i, key) = v.stack[k] {
+        if !std.map.contains(v.arrays[i], key) {
+            map.insert(mut v.arrays[i], string.from(key), Missing)
+        }
+    }
+}
+
+/// The position of the pattern compiled from a computed text. The source's own
+/// patterns come first; the computed ones are forgotten when there are many.
+fn computed(
+    mut v: Machine,
+    mut patterns: List[sd.Matcher],
+    take source: String,
+) -> Result[u64, String] {
+    if let Some(i) = map.get(v.computed, source) {
+        return Ok(i)
+    }
+    let m = sd.compile(posix(source), Extended, false)?
+    let count = map.len(v.computed)
+    if count == 64 {
+        list.truncate(mut patterns, list.len(patterns) - count)
+        v.computed = map.new()
+    }
+    let i = list.len(patterns)
+    list.push(mut patterns, take m)
+    map.insert(mut v.computed, take source, i)
+    Ok(i)
+}
+
+/// The value an operand stands for, when it stands for one already kept.
+fn held(v: Machine, k: u64) -> Option[View[Value]] in v {
+    match v.stack[k] {
+        Immediate(a) => Some(a),
+        Variable(i) => Some(v.vars[i]),
+        Cell(i, key) => map.get(v.arrays[i], key),
+        ColumnRef(_) | Part(_) | Regex(_) => None,
+    }
+}
+
+/// Drops the top operands from k on, keeping the text of an element's key for the next one.
+fn drop_from(mut v: Machine, k: u64) {
+    if let Cell(_, mut key) = v.stack[k] {
+        v.spare_key = replace(mut key, "")
+    }
+    list.truncate(mut v.stack, k)
+}
+
+/// Settles an operand and reads its number.
+fn settled_number(mut v: Machine, mut patterns: List[sd.Matcher], k: u64) -> f64 {
+    if let Some(a) = held(v, k) {
+        return numeric(a)
+    }
+    settle(mut v, mut patterns, k)
+    number_at(v, k)
+}
+
+fn number_at(v: Machine, k: u64) -> f64 {
+    match v.stack[k] {
+        Immediate(a) => numeric(a),
+        Variable(i) => numeric(v.vars[i]),
+        Cell(i, key) => match map.get(v.arrays[i], key) {
+            Some(a) => numeric(a),
+            None => 0.0
+        },
+        ColumnRef(i) => input_number(column(v, i)),
+        Part(s) => numeric_prefix(string.slice(v.line, s.lo, s.hi)),
+        Regex(_) => fail("unsettled pattern"),
+    }
+}
+
+/// The number an operand compares as, or None when it compares as text.
+fn comparable_at(v: Machine, k: u64) -> Option[f64] {
+    match v.stack[k] {
+        Immediate(a) => comparable(a),
+        Variable(i) => comparable(v.vars[i]),
+        Cell(i, key) => match map.get(v.arrays[i], key) {
+            Some(a) => comparable(a),
+            None => Some(0.0)
+        },
+        ColumnRef(i) => parse_number(column(v, i)),
+        Part(_) => None,
+        Regex(_) => fail("unsettled pattern"),
+    }
+}
+
+/// The text of an operand, or None for a number that needs formatting.
+fn text_at(v: Machine, k: u64) -> Option[View[String]] in v {
+    match v.stack[k] {
+        Immediate(a) => text(a),
+        Variable(i) => text(v.vars[i]),
+        Cell(i, key) => match map.get(v.arrays[i], key) {
+            Some(a) => text(a),
+            None => Some("")
+        },
+        ColumnRef(i) => Some(column(v, i)),
+        Part(s) => Some(string.slice(v.line, s.lo, s.hi)),
+        Regex(_) => fail("unsettled pattern"),
+    }
+}
+
+fn truth_at(v: Machine, k: u64) -> bool {
+    match comparable_at(v, k) {
+        Some(x) => !float.eq(x, 0.0),
+        None => match text_at(v, k) {
+            Some(s) => !string.is_empty(s),
+            None => true
+        },
+    }
+}
+
+fn push_at(mut out: String, v: Machine, k: u64) {
+    match text_at(v, k) {
+        Some(s) => string.push(mut out, s),
+        None => push_number(mut out, number_at(v, k))
+    }
+}
+
+fn display_at(v: Machine, k: u64) -> String {
+    let mut out = string.new()
+    push_at(mut out, v, k)
+    take out
+}
+
+fn compare_at(v: Machine, a: u64, b: u64) -> Order {
+    if let Some(x) = comparable_at(v, a) {
+        if let Some(y) = comparable_at(v, b) {
+            return compare_numbers(x, y)
+        }
+    }
+    if let Some(s) = text_at(v, a) {
+        if let Some(t) = text_at(v, b) {
+            return order.compare(s, t)
+        }
+    }
+    order.compare(display_at(v, a), display_at(v, b))
+}
+
+fn evaluate(mut v: Machine, mut patterns: List[sd.Matcher]) -> Value {
+    let top = list.len(v.stack) - 1
+    if let Cell(_, _) = v.stack[top] {
+        let mut known: Option[Value] = None
+        if let Some(a) = held(v, top) {
+            known = Some(clone(a))
+        }
+        if let Some(take a) = known {
+            drop_from(mut v, top)
+            return take a
+        }
+    }
+    settle(mut v, mut patterns, top)
+    let x = pop(mut v)
+    match x {
+        Immediate(take a) => take a,
+        Variable(i) => clone(v.vars[i]),
+        Cell(i, key) => match map.get(v.arrays[i], key) {
+            Some(a) => clone(a),
+            None => Missing
+        },
+        ColumnRef(i) => Input(string.from(column(v, i))),
+        Part(s) => Str(string.from(string.slice(v.line, s.lo, s.hi))),
+        Regex(_) => fail("unsettled pattern"),
+    }
+}
+
 pub fn compile(source: String) -> Result[Program, String] {
     let c = parse(source)?
     let mut vars: List[
         Value,
-    ] = [Numeric(0.0), Numeric(0.0), Numeric(0.0), Str(" "), Str(" "), Str("\n"), Str("\u{1c}")]
+    ] = [
+        Numeric(0.0),
+        Numeric(0.0),
+        Numeric(0.0),
+        Str(" "),
+        Str(" "),
+        Str("\n"),
+        Numeric(0.0),
+        Numeric(0.0),
+        Str("\u{1c}"),
+    ]
     let mut arrays: List[Map[String, Value]] = list.new()
+    let mut tables: List[u64] = list.new()
     for i in 0u64 .. map.len(c.names) {
         if i >= list.len(vars) {
             list.push(mut vars, Missing)
         }
         list.push(mut arrays, map.new())
+        list.push(mut tables, i)
     }
     let Compiler(
         patterns: take patterns,
         names: take names,
-        code: take code,
-        rules: take rules,
-        func_defs: take funcs,
+        code: mut code,
+        rules: mut rules,
+        sources: take sources,
+        functions: mut functions,
+        edits,
         ..,
     ) = take c
+    let reduction = plan_reduction(code, rules)
+    let limit = field_limit(code, edits)
+    keep_texts(mut code, mut vars)
     let vm = Machine(
         vars: take vars,
         arrays: take arrays,
-        patterns: take patterns,
+        tables: take tables,
+        unnamed: list.new(),
+        frames: list.new(),
+        saved: list.new(),
+        bindings: list.new(),
+        exited: false,
+        status: 0.0,
         stack: list.new(),
         loops: list.new(),
-        frames: list.new(),
         line: "",
         fields: list.new(),
-        field_limit: field_limit(code),
+        spare_line: "",
+        spare_fields: list.new(),
+        spare_key: "",
+        replacement: sd.replacement("", Extended),
+        replacement_source: "",
+        field_limit: limit,
         sep: Whitespace,
+        delimiter: " ",
+        parting: Some(Whitespace),
+        spare_text: "",
+        parts: list.new(),
+        computed: map.new(),
+        ordinals: list.new(),
     )
-    let reduction = plan_reduction(code, rules)
+    let fused = fuse(take code, mut rules, mut functions)
+    let rows = plan_rows(fused, rules, sources)
     Ok(Program(
-        code: take code,
+        code: take fused,
         rules: take rules,
-        funcs: take funcs,
+        functions: take functions,
         names: take names,
         vm: take vm,
+        patterns: take patterns,
         reduction,
+        rows: take rows,
     ))
 }
 
 pub fn set(mut p: Program, name: String, s: String) -> Result[(), String] {
     if let Some(i) = map.get(p.names, name) {
-        assign(mut p.vm, Variable(i), input_value(s))?
+        assign(mut p.vm, Variable(i), Input(string.from(s)))?
     }
     Ok(())
 }
