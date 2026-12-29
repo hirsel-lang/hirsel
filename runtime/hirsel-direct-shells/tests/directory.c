@@ -2060,6 +2060,10 @@ static Outcome creates(Word ctx, Word dir, const char *name, Word mode) {
     return hirsel_core_host_dir_entry(ctx, 90, dir, &(Buffer){(char *)name, strlen(name), 0}, (Buffer *)mode, 0);
 }
 
+static Outcome mkdir_mode(Word ctx, Word dir, const char *path, Word mode) {
+    return hirsel_core_host_dir_entry(ctx, 97, dir, &(Buffer){(char *)path, strlen(path), 0}, (Buffer *)mode, 0);
+}
+
 static Outcome sets(Word ctx, Word file, Word mode) {
     return hirsel_core_host_dir_entry(ctx, 91, file, NULL, (Buffer *)mode, 0);
 }
@@ -2124,11 +2128,31 @@ static uint8_t chosen_modes(Word ctx, Word cfg, Word out) {
     Word without[] = {programs, none, plain, dirs[2], dirs[3], dirs[4], dir | ro, dirs[5] | ro};
     for (unsigned i = 0; i < sizeof without / sizeof *without; ++i) {
         denied(creates(ctx, without[i], "new", 0600));
+        denied(mkdir_mode(ctx, without[i], "a/chosen", 0700));
         denied(hirsel_core_host_dir_restrict(ctx, without[i], 256, 0));
     }
     denied(hirsel_core_host_dir_restrict(ctx, dir, 512, 0));
     denied(hirsel_core_host_dir_restrict(ctx, modes_only, 260, 0));
     assert(access("root/new", F_OK) && errno == ENOENT);
+    denied(mkdir_mode(ctx, modes_only, "a/chosen", 04000));
+    denied(mkdir_mode(ctx, modes_only, "a/chosen", 04755));
+    denied(mkdir_mode(ctx, modes_only, "alias/chosen", 0700));
+    assert(mkdir_mode(ctx, modes_only, "dangling", 0700).error == 3);
+    assert(mkdir_mode(ctx, modes_only, "f", 0700).error == 3);
+    has_mode("root/f", 0600);
+    assert(access("root/a/chosen", F_OK) && errno == ENOENT);
+    static const mode_t masks[] = {0022, 0077}, requested[] = {02775, 0700, 03777, 0};
+    for (unsigned i = 0; i < sizeof masks / sizeof *masks; ++i) {
+        umask(masks[i]);
+        for (unsigned j = 0; j < sizeof requested / sizeof *requested; ++j) {
+            assert(!ok(mkdir_mode(ctx, modes_only, "a/chosen", requested[j])));
+            assert(mkdir_mode(ctx, modes_only, "a/chosen", 0755).error == 3);
+            struct stat st;
+            assert(!lstat("root/a/chosen", &st) && st.st_mode == (S_IFDIR | requested[j]));
+            assert(!rmdir("root/a/chosen"));
+        }
+    }
+    umask(0027);
     Word narrow[] = {modes_only, dirs[5]};
     for (unsigned i = 0; i < 2; ++i) {
         denied(creates(ctx, narrow[i], "new", 0700));

@@ -120,6 +120,7 @@ fails with `Other(38)`.
 | 89 | 128 | Dir | Null name and null data | The effective user ID, from one `geteuid` |
 | 90 | 256, and 4 for an execute bit | Dir | Single component, and the mode in place of the data pointer | A HostFile open for writing. The creation is exclusive and gives it the mode less the umask |
 | 91 | 256, and 4 for an execute bit | HostFile | Null name, and the mode in place of the data pointer | 0 after `fchmod` and an `fstat` that shows exactly that mode. `Other(5)` if it differs. The rights are those that its directory held at the creation |
+| 97 | 256 | Dir | Relative path and mode through 03777 in place of the data pointer | 0 after exclusive creation and descriptor mode verification. An existing name gives `Exists`. A mismatch gives `Other(5)` and the host attempts to remove the empty directory |
 | 247, 248 | none | Dir, HostDir respectively | Relative path and null data | HostDir pinned without following any link, with the parent's rights below the root |
 | 249 | none | HostDir | Single component and null data | Read-only HostFile as for 81 |
 | 250 | none | HostDir | Optional relative path and null data | Independent HostEntries on the pinned directory or a descendant |

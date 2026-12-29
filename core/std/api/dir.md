@@ -169,6 +169,23 @@ a caller-narrowed Dir). It matches Rust cap-std's `Dir::open_dir` and WASI's
   checked and supplied through that ordinal. A cancellation observed at delivery leaves
   nothing on the host to undo.
 
+### Creating one directory with exact permissions
+
+```hirsel
+pub fn host.mkdir_mode(d: Dir, name: RawPath, mode: u16) -> Result[(), IoError] waits
+```
+
+With a writable `Dir` holding `host.SetMode`, this creates the last component
+of `name` with exactly `mode`, independent of the umask. The parents must
+exist. Use `0o2775` for group writes and setgid or `0o700` for a private
+directory. Directory search bits need no `CreateExecutable` right.
+
+An occupied name returns `Exists` and keeps its mode. A missing right or a mode
+above `0o3777` (including setuid) returns `Denied`. Windows grants lack
+`SetMode`. If the system drops a bit such as setgid, the call returns
+`Other(5)` and tries to remove the new directory. A concurrent addition
+prevents removal and leaves the original error intact.
+
 ### Creating parents
 
 ```

@@ -918,7 +918,13 @@ Outcome: success.
   `host.open_regular(d, path)` opens a regular file read-only without following a symbolic
   link in any component. Only the file stays open. It gives `Denied` for a link, a parent
   that is not a directory or a final entry that is not a regular file, and `NotFound`
-  for a missing component. `read_link`, `create_link`, `create_mode` and `create_executable`
+  for a missing component. `host.mkdir_mode(d, name, mode)` requires a writable
+  directory with `SetMode`. It accepts modes through `0o3777`, including search
+  bits without `CreateExecutable`. An existing name returns `Exists` unchanged.
+  The host creates with `0o700`, sets and checks the exact mode through the new
+  directory descriptor and returns `Other(5)` for a mismatch. On failure after
+  creation it attempts to remove the empty directory and retains the original error.
+  `read_link`, `create_link`, `mkdir_mode`, `create_mode` and `create_executable`
   accept the same nested paths and refuse parent links. A link target is separate byte data.
   `host.open_scoped(d, p)` (`std.dir.open_dir`) and `host.open_scoped_raw(d, name)`
   pin an existing directory beneath a live local `Dir`. The resulting `HostDir`
