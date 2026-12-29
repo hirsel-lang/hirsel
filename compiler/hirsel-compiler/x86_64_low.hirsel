@@ -2051,6 +2051,24 @@ fn chain_question(ops: List[machine.Op], j: u64, limit: u64) -> Option[machine.C
     } else {
         false
     }
+    if let machine.Imm(dst: d, bits: 0) = ops[j] {
+        let cmp = past(ops, j + 1)
+        if cmp >= limit {
+            return None
+        }
+        if let machine.Cmp(..) = ops[cmp] {
+            let bit = past(ops, cmp + 1)
+            if bit < limit {
+                if let machine.SetBit(
+                    cond: c,
+                    dst: r,
+                ) = ops[bit] && r == d && (c == machine.Below || c == machine.Above) {
+                    return Some(c)
+                }
+            }
+        }
+        return None
+    }
     if !copied && !opens_chain(ops[j]) {
         return None
     }
@@ -2326,6 +2344,159 @@ fn chain_word(w: ChainWalk, o: machine.Op) -> bool {
     true
 }
 
+// The comparison's answer must occupy a whole word. A SetBit alone leaves the
+// rest of the register unchanged.
+fn ordered_bit(
+    p: machine.Plan,
+    ops: List[machine.Op],
+    mut cursor: u64,
+) -> Option[(u8, machine.Cond)] {
+    let at = next_op(ops, mut cursor)?
+    let machine.SetBit(cond: cond, dst: d) = ops[at] else {
+        return None
+    }
+    if d >= 16 || (cond != machine.Below && cond != machine.Above) {
+        return None
+    }
+    let next = past(ops, cursor)
+    if next < list.len(ops) {
+        if let machine.Extend(
+            dst: to,
+            src: s,
+            width: 1,
+            signed: false,
+        ) = ops[next] && to == d && s == d {
+            cursor = next + 1
+            return Some((d, cond))
+        }
+    }
+    if d == machine.R10 || !bits_clear(p, ops, at, d, ~255u64) {
+        return None
+    }
+    Some((d, cond))
+}
+
+fn ordered_answer(ops: List[machine.Op], start: u64, d: u8, limit: u64) -> Option[(u8, u64)] {
+    let mut cursor = start
+    let zero = next_op(ops, mut cursor)?
+    let test = next_op(ops, mut cursor)?
+    let bit = next_op(ops, mut cursor)?
+    if cursor > limit {
+        return None
+    }
+    let machine.Imm(dst: out, bits: 0) = ops[zero] else {
+        return None
+    }
+    let machine.Test(t) = ops[test] else {
+        return None
+    }
+    let machine.SetBit(cond: machine.NonZero, dst: u) = ops[bit] else {
+        return None
+    }
+    if out != d && t == d && u == out && out < 16 {
+        Some((out, cursor))
+    } else {
+        None
+    }
+}
+
+// A lexicographic unsigned comparison chooses the low answer only on a high
+// tie. Borrowing from the low comparison into the high difference does both.
+fn limb_order(
+    p: machine.Plan,
+    ins: List[u64],
+    mut tail: LiveTail,
+    at: At,
+    limit: u64,
+) -> Option[Chain] {
+    let ops = view p.blocks[at.block].ops
+    let mut cursor = at.op
+    let clear = if let machine.Imm(dst: r, bits: 0) = ops[at.op] {
+        cursor += 1
+        Some(r)
+    } else {
+        None
+    }
+    let cmp = next_op(ops, mut cursor)?
+    let machine.Cmp(left: a, right: b) = ops[cmp] else {
+        return None
+    }
+    let (high, hc) = ordered_bit(p, ops, mut cursor)?
+    if let Some(r) = clear && r != high {
+        return None
+    }
+    let low_compare = next_op(ops, mut cursor)?
+    let machine.Cmp(left: x, right: y) = ops[low_compare] else {
+        return None
+    }
+    if high == x || high == y {
+        return None
+    }
+    let (low, lc) = ordered_bit(p, ops, mut cursor)?
+    let mut changed = reg_bit(high) | reg_bit(low)
+    if high == low || changed & (reg_bit(a) | reg_bit(b)) != 0 {
+        return None
+    }
+    let tie = next_op(ops, mut cursor)?
+    let machine.Cmp(left: l, right: r) = ops[tie] else {
+        return None
+    }
+    if !(l == a && r == b || l == b && r == a) {
+        return None
+    }
+    let mut select = next_op(ops, mut cursor)?
+    let mut base = high
+    if let Some((to, from)) = word_move(ops, select) {
+        if from != high || to == low {
+            return None
+        }
+        base = to
+        select = next_op(ops, mut cursor)?
+    }
+    let machine.Select(cond: machine.Equal, dst: d, src: s) = ops[select] else {
+        return None
+    }
+    if d != base || s != low || d >= 16 {
+        return None
+    }
+    changed = changed | reg_bit(d)
+    let mut answer = d
+    if let Some((out, end)) = ordered_answer(ops, cursor, d, limit) {
+        answer = out
+        cursor = end
+    }
+    if cursor > limit || !flags_dead(ops, cursor - 1) {
+        return None
+    }
+    let live = live_at(p, ins, mut tail, at.block, cursor) & ~reg_bit(answer)
+    if changed & live != 0 {
+        return None
+    }
+    let (h, k) = if hc == machine.Below {
+        (a, b)
+    } else {
+        (b, a)
+    }
+    let (lo, other) = if lc == machine.Below {
+        (x, y)
+    } else {
+        (y, x)
+    }
+    let temp = if live & reg_bit(h) == 0 && h != machine.RSP && h != machine.RBP {
+        h
+    } else {
+        free_reg(live | reg_bit(k))?
+    }
+    Some(Chain(
+        end: cursor,
+        steps: [
+            Ask(x: InRegister(lo), y: InRegister(other)),
+            Limb(sub: true, from: FlagIn, dst: temp, x: InRegister(h), y: InRegister(k)),
+            Flag(dst: answer),
+        ],
+    ))
+}
+
 // The chain of limbs that begins at op `j` and takes every carry but the first from the flag,
 // when that is shorter than the plan's own words for the carries.
 fn carry_chain(
@@ -2337,6 +2508,9 @@ fn carry_chain(
     asked: machine.Cond,
 ) -> Option[Chain] {
     let ops = view p.blocks[at.block].ops
+    if let Some(take chain) = limb_order(p, ins, mut tail, at, limit) {
+        return Some(take chain)
+    }
     for late in [false, true] {
         // A carry that starts out in a word goes to the flag right before the first limb.
         if asked == machine.NonZero && !late {
