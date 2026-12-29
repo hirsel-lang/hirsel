@@ -182,6 +182,7 @@ Workloads outside the catalog, such as your own, stay in `results/`.
 | [`simdjson`](workloads/simdjson/README.md) | Parsing, walking and writing three JSON documents with `std.json`, against simdjson |
 | [`std-argon2id-kdf`](workloads/std-argon2id-kdf/README.md) | Argon2id v19 derivation at 19 and 64 MiB with one or four lanes against phc-winner-argon2, with raw tag, PHC and verification checks |
 | [`std-base64`](workloads/std-base64/README.md) | RFC 4648 standard padded and URL-safe unpadded Base64 encode and strict decode with `std.base64` on 1 KiB, 64 KiB and 16 MiB payloads against `simdutf 7.3.0` (`haswell` / `x86-64-v3`) |
+| [`decimal-fixed128-arith`](workloads/decimal-fixed128-arith/README.md) | Parsing, printing, exact arithmetic, rounding and comparison against rust-decimal 1.43.0, with a separate signed 128-bit oracle |
 | [`intx-u256-arith`](workloads/intx-u256-arith/README.md) | Fixed-width 128-bit and 256-bit multiplication, division, rounded products and decimal conversion against chfast/intx 0.16.1 |
 | [`ip-cidr-lpm-trie`](workloads/ip-cidr-lpm-trie/README.md) | Build, remove and query IPv4 and IPv6 routes against Rust `prefix-trie` 0.10.2, and parse and format literals against `std::net` |
 | [`wide-arith`](workloads/wide-arith/README.md) | Saturating `u64` arithmetic and wide multiply with constant `1e9`/`1e18` divisors, against C |

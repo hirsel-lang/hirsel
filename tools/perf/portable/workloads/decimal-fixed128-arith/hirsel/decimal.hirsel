@@ -1,0 +1,488 @@
+//! Exact fixed-point decimal arithmetic over a signed 128-bit coefficient.
+//!
+//! Parses and formats canonical decimal text (`parse`, `print`), performs exact
+//! `add`, `sub`, and `mul`, and provides explicit-scale `div` and `rescale` with
+//! selectable `Rounding` modes and typed overflow/division-by-zero errors.
+
+const MAX_SCALE: u32 = 38
+
+const POSITIVE_HI: u64 = 9223372036854775807
+
+const NEGATIVE_HI: u64 = 9223372036854775808
+
+const U64_MAX: u64 = 18446744073709551615
+
+const CHUNK: u64 = 10000000000000000000
+
+pub type ParseError: key = ParseEmpty | ParseInvalid(u64) | ParseOutOfRange
+
+pub type DecimalError: key = Overflow | DivisionByZero
+
+pub type Rounding: key = HalfEven | HalfUp | HalfDown | Up | Down | Ceiling | Floor
+
+type Word128 {
+    hi: u64,
+    lo: u64,
+}
+
+pub opaque type Decimal: codec via String(to: decimal_text, from: parse) {
+    negative: bool,
+    hi: u64,
+    lo: u64,
+    scale: u32,
+    text: String,
+}
+
+fn decimal_text(d: Decimal) -> View[String] in d {
+    view d.text
+}
+
+/// The maximum fraction scale this fixed-point representation holds.
+pub fn max_scale() -> u32 {
+    MAX_SCALE
+}
+
+/// The sign and magnitude limbs of the signed coefficient. Zero is never negative.
+pub fn coefficient_parts(d: Decimal) -> (bool, u64, u64) {
+    (d.negative, d.hi, d.lo)
+}
+
+/// The decimal scale: value = coefficient × 10^-scale.
+pub fn scale(d: Decimal) -> u32 {
+    d.scale
+}
+
+/// A copy of the canonical text. It keeps the scale, so 0.10 prints 0.10.
+pub fn print(d: Decimal) -> String {
+    string.from(d.text)
+}
+
+/// Whether coefficient, sign and scale are identical. Numeric equality is numeric_eq.
+pub fn same_representation(a: Decimal, b: Decimal) -> bool {
+    a.negative == b.negative && a.hi == b.hi && a.lo == b.lo && a.scale == b.scale
+}
+
+fn zero_word() -> Word128 {
+    Word128(hi: 0, lo: 0)
+}
+
+fn nonzero(w: Word128) -> bool {
+    w.hi != 0 || w.lo != 0
+}
+
+fn fits_coefficient(w: Word128, negative: bool) -> bool {
+    if negative {
+        w.hi < NEGATIVE_HI || (w.hi == NEGATIVE_HI && w.lo == 0)
+    } else {
+        w.hi <= POSITIVE_HI
+    }
+}
+
+/// Parses exact decimal text: sign, digits with an optional fraction and exponent.
+/// Leading zeroes are canonicalized away; the fraction scale is kept. There is no
+/// locale, separator, NaN or infinity. A value outside the coefficient or scale
+/// range is ParseOutOfRange, never rounded.
+pub fn parse(take input: String) -> Result[Decimal, ParseError] {
+    let b = string.as_bytes(input)
+    let n = list.len(b)
+    if n == 0 {
+        return Error(ParseEmpty)
+    }
+    let mut at: u64 = 0
+    let negative = b[0] == b'-'
+    if negative || b[0] == b'+' {
+        at = 1
+    }
+    let start = at
+    let mut point = n
+    let mut w = zero_word()
+    let mut overflow = false
+    while at < n {
+        let c = b[at]
+        if c == b'.' && point == n {
+            point = at
+        } else if c < b'0' || c > b'9' {
+            break
+        } else if !overflow {
+            let digit: u64 = int.widen(c - b'0')
+            if w.hi == 0 && w.lo < CHUNK / 10 {
+                w.lo = w.lo * 10 + digit
+            } else {
+                let (top, next) = mul_add(w, 10, digit)
+                overflow = top != 0
+                w = next
+            }
+        }
+        at += 1
+    }
+    let whole = order.min(at, point) - start
+    let fraction_digits = int.saturating_sub(at, point + 1)
+    if whole == 0 && fraction_digits == 0 {
+        return Error(ParseInvalid(at))
+    }
+    let plain = at == n
+        && b[0] != b'+'
+        && whole != 0
+        && (whole == 1 || b[start] != b'0')
+        && (point == n || fraction_digits != 0)
+    let mut exponent_negative = false
+    let mut exponent: u64 = 0
+    if at < n && (b[at] == b'e' || b[at] == b'E') {
+        at += 1
+        if at < n && (b[at] == b'-' || b[at] == b'+') {
+            exponent_negative = b[at] == b'-'
+            at += 1
+        }
+        let exponent_start = at
+        while at < n && int.is_ascii_digit(b[at]) {
+            exponent = int.saturating_add(int.saturating_mul(exponent, 10), int.widen(b[at] - b'0'))
+            at += 1
+        }
+        if at == exponent_start {
+            return Error(ParseInvalid(at))
+        }
+    }
+    if at != n {
+        return Error(ParseInvalid(at))
+    }
+    let parsed_scale = if exponent_negative {
+        int.saturating_add(fraction_digits, exponent)
+    } else {
+        int.saturating_sub(fraction_digits, exponent)
+    }
+    if overflow || parsed_scale > int.widen(MAX_SCALE) {
+        return Error(ParseOutOfRange)
+    }
+    if !exponent_negative && exponent > fraction_digits && nonzero(w) {
+        let zeros = exponent - fraction_digits
+        if zeros > 38 {
+            return Error(ParseOutOfRange)
+        }
+        let Some(scaled) = scale_up(w, int.narrow(zeros)) else {
+            return Error(ParseOutOfRange)
+        }
+        w = scaled
+    }
+    if !fits_coefficient(w, negative) {
+        return Error(ParseOutOfRange)
+    }
+    let sign = negative && nonzero(w)
+    let out_scale: u32 = int.narrow(parsed_scale)
+    let text = if plain && sign == negative {
+        take input
+    } else {
+        canonical(sign, w, out_scale)
+    }
+    Ok(Decimal(negative: sign, hi: w.hi, lo: w.lo, scale: out_scale, text: take text))
+}
+
+fn magnitude(d: Decimal) -> Word128 {
+    Word128(hi: d.hi, lo: d.lo)
+}
+
+// A coefficient of one word: its digits are made at once, then copied around the point.
+fn canonical_word(negative: bool, n: u64, fraction: u64) -> String {
+    let mut digits: Inline[u8, 64] = [b'0'; 64]
+    let point = 64 - fraction
+    let start = order.min(int.radix_digits(n, 10, mut digits), point - 1)
+    let mut raw: Bytes = list.with_capacity(66 - start)
+    if negative {
+        list.push(mut raw, b'-')
+    }
+    let _ = bytebuf.append_inline(mut raw, digits, start, point)
+    if fraction != 0 {
+        list.push(mut raw, b'.')
+        let _ = bytebuf.append_inline(mut raw, digits, point, 64)
+    }
+    result.unwrap(string.from_utf8(take raw))
+}
+
+fn canonical(negative: bool, w: Word128, scale_digits: u32) -> String {
+    let fraction: u64 = int.widen(scale_digits)
+    if w.hi == 0 {
+        return canonical_word(negative, w.lo, fraction)
+    }
+    let mut out = string.with_capacity(41)
+    if negative {
+        string.push_char(mut out, '-')
+    }
+    let (upper, lower) = option.unwrap(int.div_wide(w.hi, w.lo, CHUNK))
+    string.push_radix(mut out, upper, 10, int.saturating_sub(fraction + 1, 19), '0')
+    string.push_radix(mut out, lower, 10, 19, '0')
+    if fraction == 0 {
+        return take out
+    }
+    let mut raw = string.into_bytes(take out)
+    let point = list.len(raw) - fraction
+    list.push(mut raw, b'0')
+    list.copy_within(mut raw, point, point + 1, fraction)
+    raw[point] = b'.'
+    result.unwrap(string.from_utf8(take raw))
+}
+
+fn finish(negative: bool, w: Word128, out_scale: u32) -> Result[Decimal, DecimalError] {
+    if !fits_coefficient(w, negative) {
+        return Error(Overflow)
+    }
+    let sign = negative && nonzero(w)
+    Ok(Decimal(
+        negative: sign,
+        hi: w.hi,
+        lo: w.lo,
+        scale: out_scale,
+        text: canonical(sign, w, out_scale),
+    ))
+}
+
+fn mul_add(w: Word128, factor: u64, addend: u64) -> (u64, Word128) {
+    let (middle, bottom) = int.mul_wide(w.lo, factor)
+    let (lo, carry) = int.add_carry(bottom, addend, false)
+    let (top, upper) = int.mul_wide(w.hi, factor)
+    let (hi, extra) = int.add_carry(upper, middle, carry)
+    let (high, _) = int.add_carry(top, 0, extra)
+    (high, Word128(hi, lo))
+}
+
+fn chunk_factor(width: u32) -> u64 {
+    if width == 19 {
+        CHUNK
+    } else {
+        int.pow(10u64, width)
+    }
+}
+
+fn scale_up(w: Word128, places: u32) -> Option[Word128] {
+    let mut value = w
+    let mut left = places
+    while left != 0 {
+        let width = order.min(left, 19)
+        let (top, next) = mul_add(value, chunk_factor(width), 0)
+        if top != 0 {
+            return None
+        }
+        value = next
+        left -= width
+    }
+    Some(value)
+}
+
+fn aligned(a: Decimal, b: Decimal, target: u32) -> Option[(Word128, Word128)] {
+    let Some(aa) = scale_up(magnitude(a), target - a.scale) else {
+        return None
+    }
+    let Some(bb) = scale_up(magnitude(b), target - b.scale) else {
+        return None
+    }
+    Some((aa, bb))
+}
+
+fn compare_mag(a: Word128, b: Word128) -> Order {
+    order.compare((a.hi, a.lo), (b.hi, b.lo))
+}
+
+fn sub_mag(a: Word128, b: Word128) -> Word128 {
+    let (lo, borrow) = int.sub_borrow(a.lo, b.lo, false)
+    let (hi, _) = int.sub_borrow(a.hi, b.hi, borrow)
+    Word128(hi, lo)
+}
+
+fn add_signed(a: Decimal, b: Decimal, subtract: bool) -> Result[Decimal, DecimalError] {
+    let target = order.max(a.scale, b.scale)
+    let Some((aa, bb)) = aligned(a, b, target) else {
+        return Error(Overflow)
+    }
+    let b_negative = b.negative != subtract
+    if a.negative == b_negative {
+        let (lo, carry) = int.add_carry(aa.lo, bb.lo, false)
+        let (hi, overflow) = int.add_carry(aa.hi, bb.hi, carry)
+        if overflow {
+            return Error(Overflow)
+        }
+        return finish(a.negative, Word128(hi, lo), target)
+    }
+    if compare_mag(aa, bb) == Less {
+        finish(b_negative, sub_mag(bb, aa), target)
+    } else {
+        finish(a.negative, sub_mag(aa, bb), target)
+    }
+}
+
+/// Exact addition. The result scale is the greater input scale.
+pub fn add(a: Decimal, b: Decimal) -> Result[Decimal, DecimalError] {
+    add_signed(a, b, false)
+}
+
+/// Exact subtraction. The result scale is the greater input scale.
+pub fn sub(a: Decimal, b: Decimal) -> Result[Decimal, DecimalError] {
+    add_signed(a, b, true)
+}
+
+/// Exact multiplication. The result scale is the sum of the input scales; a sum
+/// beyond max_scale is Overflow.
+pub fn mul(a: Decimal, b: Decimal) -> Result[Decimal, DecimalError] {
+    let out_scale = a.scale + b.scale
+    if out_scale > MAX_SCALE || (a.hi != 0 && b.hi != 0) {
+        return Error(Overflow)
+    }
+    let (top, product) = if b.hi == 0 {
+        mul_add(magnitude(a), b.lo, 0)
+    } else {
+        mul_add(magnitude(b), a.lo, 0)
+    }
+    if top != 0 {
+        return Error(Overflow)
+    }
+    finish(a.negative != b.negative, product, out_scale)
+}
+
+/// Numeric comparison, with the scale ignored.
+pub fn compare(a: Decimal, b: Decimal) -> Order {
+    if a.negative != b.negative {
+        return order.compare(b.negative, a.negative)
+    }
+    let result = match aligned(a, b, order.max(a.scale, b.scale)) {
+        Some((aa, bb)) => compare_mag(aa, bb),
+        None => order.compare(b.scale, a.scale),
+    }
+    if a.negative {
+        order.reverse(result)
+    } else {
+        result
+    }
+}
+
+/// Numeric equality, with the scale ignored.
+pub fn numeric_eq(a: Decimal, b: Decimal) -> bool {
+    compare(a, b) == Equal
+}
+
+fn div_step(top: u64, n: Word128, d: Word128) -> (u64, Word128) {
+    if d.hi == 0 {
+        let (q, r) = option.unwrap(int.div_wide(n.hi, n.lo, d.lo))
+        return (q, Word128(hi: 0, lo: r))
+    }
+    if top == 0 && compare_mag(n, d) == Less {
+        return (0, n)
+    }
+    let shift: u64 = int.widen(int.leading_zeros(d.hi))
+    let mut high = top
+    let mut middle = n.hi
+    let mut divisor = d.hi
+    if shift != 0 {
+        high = (top << shift) | (n.hi >> (64 - shift))
+        middle = (n.hi << shift) | (n.lo >> (64 - shift))
+        divisor = (d.hi << shift) | (d.lo >> (64 - shift))
+    }
+    let mut q = match int.div_wide(high, middle, divisor) {
+        Some((estimate, _)) => estimate,
+        None => U64_MAX,
+    }
+    loop {
+        let (carry, product) = mul_add(d, q, 0)
+        if carry < top || (carry == top && compare_mag(product, n) != Greater) {
+            return (q, sub_mag(n, product))
+        }
+        q -= 1
+    }
+}
+
+fn rounded(
+    negative: bool,
+    q: Word128,
+    half: Order,
+    out_scale: u32,
+    mode: Rounding,
+) -> Result[Decimal, DecimalError] {
+    let increment = match mode {
+        Down => false,
+        Up => true,
+        Ceiling => !negative,
+        Floor => negative,
+        HalfUp => half != Less,
+        HalfDown => half == Greater,
+        HalfEven => half == Greater || (half == Equal && q.lo % 2 == 1),
+    }
+    if increment {
+        let (top, next) = mul_add(q, 1, 1)
+        if top != 0 {
+            return Error(Overflow)
+        }
+        return finish(negative, next, out_scale)
+    }
+    finish(negative, q, out_scale)
+}
+
+fn divide(
+    a: Decimal,
+    divisor: Word128,
+    negative: bool,
+    places: u32,
+    out_scale: u32,
+    mode: Rounding,
+) -> Result[Decimal, DecimalError] {
+    if a.hi == 0 && a.lo == 0 {
+        return finish(false, zero_word(), out_scale)
+    }
+    let mut n = magnitude(a)
+    let mut high = 0u64
+    let mut left = int.saturating_sub(places, a.scale)
+    let Some(d) = scale_up(divisor, int.saturating_sub(a.scale, places)) else {
+        return rounded(negative, zero_word(), Less, out_scale, mode)
+    }
+    if d.hi == 0 && n.hi >= d.lo {
+        high = n.hi / d.lo
+        n.hi %= d.lo
+    }
+    let (low, rem) = div_step(0, n, d)
+    let mut q = Word128(hi: high, lo: low)
+    let mut r = rem
+    while left != 0 {
+        let width = order.min(left, 19)
+        let factor = chunk_factor(width)
+        let (top, bottom) = mul_add(r, factor, 0)
+        let (digits, remainder) = div_step(top, bottom, d)
+        let (overflow, next) = mul_add(q, factor, digits)
+        if overflow != 0 {
+            return Error(Overflow)
+        }
+        q = next
+        r = remainder
+        left -= width
+    }
+    if !nonzero(r) {
+        return finish(negative, q, out_scale)
+    }
+    rounded(negative, q, compare_mag(r, sub_mag(d, r)), out_scale, mode)
+}
+
+/// Divides at an explicit target scale and rounding mode. Division by zero is
+/// DivisionByZero; a coefficient outside the signed 128-bit boundary is Overflow.
+pub fn div(
+    a: Decimal,
+    b: Decimal,
+    target_scale: u32,
+    mode: Rounding,
+) -> Result[Decimal, DecimalError] {
+    if target_scale > MAX_SCALE {
+        return Error(Overflow)
+    }
+    if b.hi == 0 && b.lo == 0 {
+        return Error(DivisionByZero)
+    }
+    divide(a, magnitude(b), a.negative != b.negative, target_scale + b.scale, target_scale, mode)
+}
+
+/// Rescales with an explicit rounding mode. Increasing scale is exact; decreasing
+/// scale rounds the coefficient by the caller's mode.
+pub fn rescale(d: Decimal, target_scale: u32, mode: Rounding) -> Result[Decimal, DecimalError] {
+    if target_scale > MAX_SCALE {
+        return Error(Overflow)
+    }
+    if target_scale >= d.scale {
+        let Some(w) = scale_up(magnitude(d), target_scale - d.scale) else {
+            return Error(Overflow)
+        }
+        return finish(d.negative, w, target_scale)
+    }
+    divide(d, Word128(hi: 0, lo: 1), d.negative, target_scale, target_scale, mode)
+}
