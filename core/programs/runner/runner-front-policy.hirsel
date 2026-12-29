@@ -265,6 +265,7 @@ type EdgeRequestPolicy: send {
     // The client-address headers that the dialed site and the destination group trust.
     peer_headers: List[String],
     response: EdgeResponsePolicy,
+    claim: Option[EdgeQuotaRequest],
     guard: Option[EdgeGuard],
 }
 
@@ -336,7 +337,6 @@ fn edge_request_policy(
                     head,
                     peer,
                     clock,
-                    routing,
                     key,
                     p,
                     relayed,
@@ -347,7 +347,7 @@ fn edge_request_policy(
             }
         }
     }
-    edge_admit(binding, raw, head, peer, clock, routing, key, p, key, p, take headers, take born)
+    edge_admit(binding, raw, head, peer, clock, key, p, key, p, take headers, take born)
 }
 
 fn edge_trusted_headers(
@@ -409,7 +409,6 @@ fn edge_admit(
     head: std.http1.Head,
     peer: Addr,
     clock: Clock,
-    routing: Option[FrontRouting],
     key: Bytes,
     site: CompiledEdgePolicy,
     counted: Bytes,
@@ -447,9 +446,23 @@ fn edge_admit(
         }
     }
     let source = edge_client(raw, head, peer, site.trusted_peer)?
-    let client = edge_client(raw, head, peer, limits.trusted_peer)?
+    let client = if edge_same_trust(site.trusted_peer, limits.trusted_peer) {
+        source
+    } else {
+        edge_client(raw, head, peer, limits.trusted_peer)?
+    }
     let now = host.mono_ns(clock)
-    let guard = edge_request_slot(routing, counted, limits, client.ip, now)?
+    let claim = if option.is_some(limits.rate) || option.is_some(limits.concurrent_max) {
+        Some(EdgeQuotaRequest(
+            key: arc.new(EdgeQuotaKey(group: clone(counted), prefix: clone(limits.prefix))),
+            client: client.ip,
+            now,
+            rate: clone(limits.rate),
+            concurrent: limits.concurrent_max,
+        ))
+    } else {
+        None
+    }
     let attached = binding.attached && binding.owner == key
     let target: EdgeTarget = if let Some(take child) = take born {
         EdgeBirth(take child)
@@ -480,7 +493,8 @@ fn edge_admit(
             no_store: authenticated,
             strip_cookie: site.strip_cookie,
         ),
-        guard: take guard,
+        claim: take claim,
+        guard: None,
     ))
 }
 
@@ -495,7 +509,6 @@ type EdgeQuotaRequest: send {
     now: u64,
     rate: Option[EdgeRate],
     concurrent: Option[u64],
-    reply: Sender[Result[Option[EdgeGuard], u16]],
 }
 
 resource type EdgeGuard: send {
@@ -543,42 +556,25 @@ fn edge_counters() -> EdgeCounters {
     EdgeCounters(now: 0u64, quotas: map.new(), sweep: deque.new())
 }
 
+fn edge_same_trust(a: Option[CompiledEdgePeer], b: Option[CompiledEdgePeer]) -> bool noalloc {
+    match (a, b) {
+        (None, None) => true,
+        (Some(left), Some(right)) => left.header == right.header && left.prefixes == right.prefixes,
+        _ => false,
+    }
+}
+
+// The transport holds the parsed request under its lookup deadline. Only the directory
+// mutates counters, and a late or undeliverable answer drops its guard.
 fn edge_request_slot(
     routing: Option[FrontRouting],
-    group: Bytes,
-    p: CompiledEdgePolicy,
-    ip: Ip,
-    now: u64,
-) -> Result[Option[EdgeGuard], u16] waits {
-    if option.is_none(p.rate) && option.is_none(p.concurrent_max) {
-        return Ok(None)
-    }
+    take request: EdgeQuotaRequest,
+    take reply: PlaceReply,
+) -> bool {
     let Some(directory) = view routing else {
-        return Error(503u16)
+        return false
     }
-    let (
-        to,
-        from,
-    ): (
-        Sender[Result[Option[EdgeGuard], u16]],
-        Receiver[Result[Option[EdgeGuard], u16]],
-    ) = channel.new(1u64)
-    let key = EdgeQuotaKey(group: clone(group), prefix: clone(p.prefix))
-    let request = EdgeQuotaRequest(
-        key: arc.new(take key),
-        client: ip,
-        now,
-        rate: clone(p.rate),
-        concurrent: p.concurrent_max,
-        reply: take to,
-    )
-    if let Error(_) = channel.try_send(directory.orders, AdmitEdge(take request)) {
-        return Error(503u16)
-    }
-    match channel.receive(from) {
-        Ok(take answer) => take answer,
-        Error(_) => Error(503u16),
-    }
+    result.is_ok(channel.try_send(directory.orders, AdmitEdge(take request, take reply)))
 }
 
 fn edge_reclaim(mut quota: EdgeQuota, now: u64) {
@@ -806,7 +802,12 @@ fn front_filter_request_opt(
 
 // The one birth-label target refusal every protocol (H1, H2, H3) runs before
 // admitting a PlaceTarget: unprotected requests targeting a birth label always get 403.
-fn front_target_refused(target: FrontTarget) -> Option[u16] noalloc {
+fn front_target_refused(target: FrontTarget, method: Bytes) -> Option[u16] noalloc {
+    if let ChallengeTarget(_) = target {
+        if !acme_http_method(method) {
+            return Some(405u16)
+        }
+    }
     if let PlaceTarget(key, _) = target {
         if birth_label(key) {
             return Some(403u16)

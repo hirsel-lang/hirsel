@@ -711,3 +711,175 @@ fn front_h1_full_inbox_keeps_framed_pieces_before_their_end(
     h1_law_stop(take home)
     Ok(())
 }
+
+fn front_law_head(
+    mut group: EdgeTransportLoop,
+    n: Net,
+    id: u64,
+    take binding: Option[EdgeBinding],
+    idle: bool,
+    until: Until,
+) -> (ReadHalf, WriteHalf) waits {
+    let peer = protected_law_socket(mut group, n, id, until)
+    let held = option.unwrap(map.remove(mut group.clients.h1_readers, id))
+    let mut conn = take held
+    conn.edge = Some(box.new((None, take binding)))
+    conn.legs = if idle {
+        1u64
+    } else {
+        0u64
+    }
+    conn
+        .phase = H1Head(box
+        .new(H1HeadState(
+        progress: ReadingHead,
+        cursor: std.http1.cursor(),
+        head: std.http1.head(),
+        deadline: std.clock.deadline_after_ms(host.mono_ns(group.clock), 5000u64),
+        idle,
+    )))
+    map.insert(mut group.clients.h1_readers, id, take conn)
+    take peer
+}
+
+@test
+fn front_h1_empty_eof_is_silent_and_partial_heads_are_refused(
+    tasks: Tasks,
+    n: Net,
+    clock: Clock,
+) -> Result[(), String] waits {
+    let (notes, _noted): (Sender[u64], Receiver[u64]) = channel.new(16u64)
+    let shared = result.unwrap(host.shared_receive(notes, 0u64))
+    let (events, _inbox): (Sender[FrontEvent], Receiver[FrontEvent]) = channel.new(16u64)
+    let mut group = front_law_transport(tasks, clock, take events, None, Some(take shared))
+    let mut dest = ThroughLanes
+    let until = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 5000u64))
+    for id in 1u64 .. 5u64 {
+        let (take from, take _to) = front_law_head(mut group, n, id, None, id % 2u64 == 0u64, until)
+        let mut reader = take from
+        if id > 2u64 {
+            assert(h1_on_shared_piece(mut group, id, b"GET / HT", false, mut dest))
+        }
+        assert(h1_on_shared_piece(mut group, id, b"", true, mut dest))
+        assert(front_writer_pump(mut group, mut dest))
+        let mut got: Bytes = list.with_capacity(128u64)
+        if id <= 2u64 {
+            assert(result.unwrap(host.recv_bounded(mut reader, mut got, 128u64, until)) == 0u64)
+        } else {
+            assert(read_exact(mut reader, mut got, 12u64, until) && got == b"HTTP/1.1 400")
+        }
+    }
+    Ok(())
+}
+
+@test
+fn front_admission_yields_the_loop_and_resumes_only_the_waiter(
+    tasks: Tasks,
+    n: Net,
+    clock: Clock,
+) -> Result[(), String] waits {
+    let (orders, held): (Sender[DirectoryOrder], Receiver[DirectoryOrder]) = channel.new(1u64)
+    let dir = FrontDirectory(origins: empty_front_origins(), orders: take orders)
+    let (notes, _noted): (Sender[u64], Receiver[u64]) = channel.new(16u64)
+    let shared = result.unwrap(host.shared_receive(notes, 0u64))
+    let (events, inbox): (Sender[FrontEvent], Receiver[FrontEvent]) = channel.new(16u64)
+    let mut group = front_law_transport(
+        tasks,
+        clock,
+        take events,
+        front_routing(dir, 1u64, None, HolderRoute),
+        Some(take shared),
+    )
+    let mut policy = edge_default_policy()
+    policy.concurrent_max = Some(1u64)
+    let table = option
+        .unwrap(compile_edge_routes([edge_law_http_row("web", "web.test", [take policy])]))
+    let routes = indexed_edge_routes(0u64, arc.new(take table))
+    let mut dest = ThroughLanes
+    let until = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 5000u64))
+    let request = b"GET /place HTTP/1.1\r\nHost: web.test\r\n\r\n"
+    let mut peers: List[(ReadHalf, WriteHalf)] = list.new()
+    for id in 1u64 .. 4u64 {
+        let binding = if id == 2u64 {
+            None
+        } else {
+            Some(EdgeBinding(
+                routes: arc.share(routes),
+                security: HostTls("web.test"),
+                owner: b"web",
+                attached: false,
+            ))
+        }
+        list.push(mut peers, front_law_head(mut group, n, id, take binding, false, until))
+        assert(h1_on_shared_piece(mut group, id, request, false, mut dest))
+    }
+    assert(channel.depth(held) == 1u64)
+    assert(front_writer_pump(mut group, mut dest))
+    for (i, status) in [(1u64, b"HTTP/1.1 404"), (2u64, b"HTTP/1.1 503")] {
+        let mut got: Bytes = list.with_capacity(12u64)
+        assert(read_exact(mut peers[i].0, mut got, 12u64, until) && got == status)
+    }
+    let Ok(AdmitEdge(_, take reply)) = channel.try_receive(held) else {
+        return Error("missing quota request")
+    }
+    answer_place(reply, EdgeAdmitted(Error(429u16)))
+    let Ok(take event) = channel.try_receive(inbox) else {
+        return Error("missing quota reply")
+    }
+    assert(on_front_transport(mut group, take event, mut dest))
+    assert(front_writer_pump(mut group, mut dest))
+    let mut got: Bytes = list.with_capacity(12u64)
+    assert(read_exact(mut peers[0u64].0, mut got, 12u64, until) && got == b"HTTP/1.1 429")
+    Ok(())
+}
+
+@test
+fn front_h1_fragmented_handoff_retains_the_selected_origin(
+    tasks: Tasks,
+    n: Net,
+    clock: Clock,
+) -> Result[(), String] waits {
+    let (notes, _noted): (Sender[u64], Receiver[u64]) = channel.new(16u64)
+    let shared = result.unwrap(host.shared_receive(notes, 0u64))
+    let (events, _inbox): (Sender[FrontEvent], Receiver[FrontEvent]) = channel.new(16u64)
+    let mut group = front_law_transport(tasks, clock, take events, None, Some(take shared))
+    let table = option.unwrap(compile_edge_routes(origin_law_routes("wire.test")))
+    let routes = indexed_edge_routes(0u64, arc.new(take table))
+    let mut dest = ThroughLanes
+    let until = At(clock, std.clock.deadline_after_ms(host.mono_ns(clock), 5000u64))
+    let head = "POST /hirsel/handoff HTTP/1.1\r\nHost: \(REVIEW_HOST)\r\nOrigin: https://wire.test\r\nContent-Length: 69\r\nContent-Type: application/x-www-form-urlencoded\r\n\r\n"
+    let body = b"code=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    for width in [1u64, 2u64, 17u64, 68u64, 69u64] {
+        let id = INGRESS_H2_ID_BASE + width
+        let binding = EdgeBinding(
+            routes: arc.share(routes),
+            security: HostTls(REVIEW_HOST),
+            owner: b"hub",
+            attached: false,
+        )
+        let _peer = front_law_head(mut group, n, id, Some(take binding), false, until)
+        assert(h1_on_shared_piece(mut group, id, string.as_bytes(head), false, mut dest))
+        let mut at = 0u64
+        while at < list.len(body) {
+            let conn = option.unwrap(map.get(group.clients.h1_readers, id))
+            let H1Head(parsed) = view conn.phase else {
+                return Error("lost handoff")
+            }
+            let ReadingHandoff(_, end, _) = view parsed.progress else {
+                return Error("restarted head")
+            }
+            assert(end == string.byte_len(head) + 69u64 && deque.len(group.notices) == 0u64)
+            let next = order.min(list.len(body), at + width)
+            assert(h1_on_shared_piece(mut group, id, list.slice(body, at, next), false, mut dest))
+            at = next
+        }
+        let notice = option.unwrap(front_next_notice(mut group))
+        assert(notice.kind == INGRESS_OPENING && notice.id == id && notice.serial == 1u64)
+        let packet = list.slice(notice.body, 41u64, list.len(notice.body))
+        let request = result
+            .unwrap(browser_request(packet, REVIEW_HOST, "/", ["https://wire.test"]))
+        assert(request.method == HandoffPost && request.credential == list.slice(body, 5u64, 69u64))
+        assert(deque.len(group.notices) == 0u64)
+    }
+    Ok(())
+}

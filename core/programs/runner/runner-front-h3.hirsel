@@ -358,6 +358,7 @@ type H3PlaceRequest {
 }
 
 type H3PendingPlace {
+    target: Option[FrontTarget],
     serial: u64,
     opening: FrontHead,
     request: H3PlaceRequest,
@@ -382,7 +383,7 @@ type H3Stream {
     gzip: Option[Box[FrontGzip]],
     send_buf: Bytes,
     pending_chunk: Option[(quic.PayloadSlice, bool)],
-    pending_written: Option[(u64, u64)],
+    pending_written: Deque[(u64, u64)],
 }
 
 type H3Conn {
@@ -779,6 +780,7 @@ fn h3_release_stream_credit(mut conn: H3Conn, mut ep: quic.Endpoint, mut s: H3St
 
 fn h3_drop_stream(mut conn: H3Conn, mut ep: quic.Endpoint, take s: Box[H3Stream]) {
     let mut held = take s
+    let _ = map.remove(mut conn.head_deadlines, h3_stream_key(held.id))
     let _ = map.remove(mut conn.body_deadlines, h3_stream_key(held.id))
     front_mux_drop_gzip(mut held.gzip, mut conn.active_gzip)
     h3_release_stream_credit(mut conn, mut ep, mut held)
@@ -787,6 +789,22 @@ fn h3_drop_stream(mut conn: H3Conn, mut ep: quic.Endpoint, take s: Box[H3Stream]
 fn h3_retire_stream(mut conn: H3Conn, mut ep: quic.Endpoint, sid: u64) {
     if let Some(take held) = map.remove(mut conn.streams, sid) {
         h3_drop_stream(mut conn, mut ep, take held)
+    }
+}
+
+fn h3_record_written(mut lanes: FrontLanes, mut s: H3Stream, session: u64, count: u64) {
+    if list.len(s.send_buf) <= H3_STREAM_OUT_MAX && deque.len(s.pending_written) == 0u64 {
+        h3_notify_written(mut lanes, s.state, session, count)
+    } else {
+        deque.push_back(mut s.pending_written, (session, count))
+    }
+}
+
+fn h3_flush_written(mut lanes: FrontLanes, mut s: H3Stream) {
+    if list.len(s.send_buf) <= H3_STREAM_OUT_MAX {
+        while let Some((session, count)) = deque.pop_front(mut s.pending_written) {
+            h3_notify_written(mut lanes, s.state, session, count)
+        }
     }
 }
 
@@ -840,11 +858,7 @@ fn h3_pump_stream(
                 if fin {
                     s.resp = H3FinSent
                 }
-                if list.len(s.send_buf) <= H3_STREAM_OUT_MAX {
-                    if let Some((session, count)) = replace(mut s.pending_written, None) {
-                        h3_notify_written(mut lanes, s.state, session, count)
-                    }
-                }
+                h3_flush_written(mut lanes, mut s)
             },
             Error(State) => {
                 s.pending_chunk = Some((take slice, fin))
@@ -990,7 +1004,7 @@ fn h3_new_stream(
         gzip: None,
         send_buf: list.new(),
         pending_chunk: None,
-        pending_written: None,
+        pending_written: deque.new(),
     )
 }
 
@@ -1007,7 +1021,7 @@ fn h3_start_resolving(
     take req_head: Bytes,
     take opening: FrontHead,
     take coding: FrontCoding,
-    take key: Bytes,
+    take target: FrontTarget,
     inert: bool,
 ) waits {
     let EdgeRequestPolicy(
@@ -1017,6 +1031,7 @@ fn h3_start_resolving(
         body_until,
         peer_headers: _,
         response: take response,
+        claim: take claim,
         guard: take guard,
     ) = take policy
     let request = H3PlaceRequest(
@@ -1028,7 +1043,13 @@ fn h3_start_resolving(
         req_body: list.new(),
         coding: take coding,
     )
-    let pending = H3PendingPlace(serial, opening: take opening, request: take request, inert)
+    let pending = H3PendingPlace(
+        serial,
+        opening: take opening,
+        request: take request,
+        inert,
+        target: Some(take target),
+    )
     let s = h3_new_stream(id, is_head, H3StreamResolving(take pending), take guard)
     h3_insert_stream(mut conn, take s)
     if !end_stream {
@@ -1037,22 +1058,83 @@ fn h3_start_resolving(
             m.next_field_deadline = order.min(m.next_field_deadline, at)
         }
     }
-    match view m.routing {
-        Some(route) => {
-            if request_place(
-                route,
-                take key,
-                PlaceReplyH3(serial, conn.id, sid, route.origin, channel.sender(m.inbox)),
-            ) {
-                let at = std.clock.deadline_after_ms(host.mono_ns(m.clock), 5000u64)
-                map.insert(mut conn.head_deadlines, sid, at)
-                m.next_field_deadline = order.min(m.next_field_deadline, at)
-                return
-            }
+    let at = std.clock.deadline_after_ms(host.mono_ns(m.clock), 5000u64)
+    map.insert(mut conn.head_deadlines, sid, at)
+    m.next_field_deadline = order.min(m.next_field_deadline, at)
+    if let Some(take quota) = take claim {
+        let reply = PlaceReplyH3(serial, conn.id, sid, 0u64, channel.sender(m.inbox))
+        if !edge_request_slot(m.routing, take quota, take reply) {
             h3_send_leg_answer(mut conn, mut m.ep, sid, MuxLegBusy)
-        },
-        None => h3_send_leg_answer(mut conn, mut m.ep, sid, MuxLegUnknown),
+        }
+        return
     }
+    h3_dispatch(mut m, mut conn, sid, serial, Ok(None))
+}
+
+fn h3_dispatch(
+    mut m: H3FrontMachine,
+    mut conn: H3Conn,
+    sid: u64,
+    serial: u64,
+    take admission: Result[Option[EdgeGuard], u16],
+) waits {
+    let Some(take held) = map.remove(mut conn.streams, sid) else {
+        return
+    }
+    let mut s = take held
+    let target = match s.state {
+        H3StreamResolving(
+            mut pending,
+        ) if pending.serial == serial => replace(mut pending.target, None),
+        runner.H3StreamResolving(..)
+            | runner.H3StreamActive(..)
+            | runner.H3StreamDraining(..)
+            | runner.H3StreamAborted
+            | runner.H3StreamDirect => None,
+    }
+    let Some(take target) = take target else {
+        map.insert(mut conn.streams, sid, take s)
+        return
+    }
+    let result = match take admission {
+        Error(status) => front_status_reply(status),
+        Ok(take guard) => {
+            s.guard = take guard
+            let key = match take target {
+                ChallengeTarget(take token) => {
+                    let reply = front_mux_resolve_challenge(m.routing, take token, m.clock)
+                    map.insert(mut conn.streams, sid, take s)
+                    h3_send_direct_reply(mut conn, mut m.ep, sid, reply)
+                    return
+                },
+                NoPlaceTarget => {
+                    map.insert(mut conn.streams, sid, take s)
+                    h3_send_direct_reply(mut conn, mut m.ep, sid, front_place_reply(RefusedUnknown))
+                    return
+                },
+                OwnTarget => clone(conn.default_key),
+                PlaceTarget(take key, _) => take key,
+            }
+            if let Some(route) = view m.routing {
+                let reply = PlaceReplyH3(
+                    serial,
+                    conn.id,
+                    sid,
+                    route.origin,
+                    channel.sender(m.inbox),
+                )
+                if request_place(route, take key, take reply) {
+                    map.insert(mut conn.streams, sid, take s)
+                    return
+                }
+                front_mux_leg_reply(MuxLegBusy)
+            } else {
+                front_mux_leg_reply(MuxLegUnknown)
+            }
+        },
+    }
+    map.insert(mut conn.streams, sid, take s)
+    h3_send_direct_reply(mut conn, mut m.ep, sid, result)
 }
 
 fn h3_unsafe_early_request(req: h3.message.Request, early: bool) -> bool {
@@ -1132,7 +1214,7 @@ fn h3_open_stream(
     let accepted = host.mono_ns(m.clock)
     let policy: Option[EdgeRequestPolicy] = Some(take accepted_policy)
     let target = edge_front_target(policy, path)
-    if let Some(status) = front_target_refused(target) {
+    if let Some(status) = front_target_refused(target, method) {
         let Some(EdgeRequestPolicy(guard: take guard, ..)) = take policy else {
             return
         }
@@ -1155,76 +1237,41 @@ fn h3_open_stream(
     let Some(take accepted_policy) = take policy else {
         return
     }
-    match take target {
-        ChallengeTarget(take token) => {
-            let EdgeRequestPolicy(guard: take guard, ..) = take accepted_policy
-            let s = h3_new_stream(id, is_head, H3StreamDirect, take guard)
-            h3_insert_stream(mut conn, take s)
-            let reply = front_mux_resolve_challenge(m.routing, take token, m.clock)
-            h3_send_direct_reply(mut conn, mut m.ep, sid, reply)
-        },
-        NoPlaceTarget => {
-            let EdgeRequestPolicy(guard: take guard, ..) = take accepted_policy
-            let s = h3_new_stream(id, is_head, H3StreamDirect, take guard)
-            h3_insert_stream(mut conn, take s)
-            h3_send_direct_reply(mut conn, mut m.ep, sid, front_place_reply(RefusedUnknown))
-        },
-        OwnTarget => {
-            let opening = front_mux_opening(
-                source_peer,
-                take method,
-                take path,
-                accepted,
-                trace,
-                mut http1_head,
-            )
-            let default_key: Bytes = clone(conn.default_key)
-            h3_start_resolving(
-                mut m,
-                mut conn,
-                id,
-                sid,
-                serial,
-                take accepted_policy,
-                is_head,
-                chunked_req,
-                end_stream,
-                take http1_head,
-                take opening,
-                take coding,
-                take default_key,
-                false,
-            )
-        },
-        PlaceTarget(take key, prefix) => {
-            let mut stripped_head = front_mux_strip_head_prefix(method, take http1_head, prefix)
-            let stripped_uri: Bytes = clone(list.slice(path, prefix, list.len(path)))
-            let opening = front_mux_opening(
-                source_peer,
-                take method,
-                take stripped_uri,
-                accepted,
-                trace,
-                mut stripped_head,
-            )
-            h3_start_resolving(
-                mut m,
-                mut conn,
-                id,
-                sid,
-                serial,
-                take accepted_policy,
-                is_head,
-                chunked_req,
-                end_stream,
-                take stripped_head,
-                take opening,
-                take coding,
-                take key,
-                inert,
-            )
-        },
+    let prefix = if let PlaceTarget(_, n) = target {
+        n
+    } else {
+        0u64
     }
+    let mut stripped_head = front_mux_strip_head_prefix(method, take http1_head, prefix)
+    let uri = if prefix == 0u64 {
+        take path
+    } else {
+        clone(list.slice(path, prefix, list.len(path)))
+    }
+    let opening = front_mux_opening(
+        source_peer,
+        take method,
+        take uri,
+        accepted,
+        trace,
+        mut stripped_head,
+    )
+    h3_start_resolving(
+        mut m,
+        mut conn,
+        id,
+        sid,
+        serial,
+        take accepted_policy,
+        is_head,
+        chunked_req,
+        end_stream,
+        take stripped_head,
+        take opening,
+        take coding,
+        take target,
+        inert,
+    )
 }
 
 fn h3_on_wire_cancel(
@@ -1235,6 +1282,7 @@ fn h3_on_wire_cancel(
     id: quic.StreamId,
 ) {
     let sid = h3_stream_key(id)
+    let _ = map.remove(mut conn.head_deadlines, sid)
     let _ = map.remove(mut conn.body_deadlines, sid)
     let Some(take held) = map.remove(mut conn.streams, sid) else {
         return
@@ -1259,6 +1307,7 @@ fn h3_on_wire_cancel(
     s.pending_chunk = None
     s.resp_buf = list.new()
     s.send_buf = list.new()
+    s.pending_written = deque.new()
     map.insert(mut conn.streams, sid, take s)
     h3_abort_leg(mut conn, mut ep, mut lanes, inbox, sid, leg_id, take port)
 }
@@ -1743,6 +1792,14 @@ fn h3_on_command(mut m: H3FrontMachine, take cmd: H3FrontInbox) -> bool waits {
                 return true
             }
             let mut conn = take held
+            if let EdgeAdmitted(_) = view answer {
+                let EdgeAdmitted(take result) = take answer else {
+                    fail("missing admission")
+                }
+                h3_dispatch(mut m, mut conn, sid, serial, take result)
+                h3_keep_conn(mut m, take conn)
+                return true
+            }
             let current = match map.get(conn.streams, sid) {
                 Some(s) => if let H3StreamResolving(pending) = view s.state {
                     pending.serial == serial
@@ -1841,12 +1898,8 @@ fn h3_on_command(mut m: H3FrontMachine, take cmd: H3FrontInbox) -> bool waits {
                                     take port,
                                 )
                             } else {
-                                if list.len(s.send_buf) <= H3_STREAM_OUT_MAX {
-                                    mux_send_written(mut m.lanes, leg.id, leg.port, session, count)
-                                } else {
-                                    s.pending_written = Some((session, count))
-                                }
                                 s.state = H3StreamActive(take leg, take request)
+                                h3_record_written(mut m.lanes, mut s, session, count)
                                 map.insert(mut conn.streams, sid, take s)
                                 h3_pump_place(mut conn, mut m.ep, mut m.lanes, m.inbox, sid)
                             }

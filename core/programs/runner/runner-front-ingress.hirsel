@@ -528,6 +528,7 @@ type FrontNotice {
 type StagedFrontOut: send = StagedUnit(u64, u64, FrontRelease, Bytes) | StagedClose(u64, u16)
 
 type FrontWriterPool {
+    active_gzip: u32,
     h1_writers: List[Option[FrontConnWriter]],
     h1_writer_free: List[u64],
     write_ready: List[u64],
@@ -557,6 +558,8 @@ type FrontSessionTable {
     // The largest sizes of the messages that hold scratch.
     assembling: u64,
     unit_left: u64,
+    holders: std.omap.OMap[FrontUnitHolder, u64],
+    holder_stamps: u64,
 }
 
 type FrontReceive {
@@ -676,6 +679,7 @@ fn edge_transport_loop(
 ) -> EdgeTransportLoop {
     EdgeTransportLoop(
         writers: FrontWriterPool(
+            active_gzip: 0u32,
             h1_writers: list.new(),
             h1_writer_free: list.new(),
             write_ready: list.new(),
@@ -733,6 +737,8 @@ fn place_front_loop(group: EdgeTransportLoop, take out: Sender[FrontIn]) -> Plac
             scratch_left: limits.scratch,
             assembling: 0u64,
             unit_left: front_unit_room(sockets, limits.frame),
+            holders: std.omap.new(),
+            holder_stamps: 0u64,
         ),
         flow: FrontFlow(
             staged: deque.new(),
@@ -1123,6 +1129,20 @@ fn stop_front_client_notify(
     id: u64,
     notify_h2: bool,
 ) -> Option[(u64, Option[FrontIn])] waits {
+    let (session, take report) = stop_front_client_keep_staged(mut group, mut site, id, notify_h2)?
+    if map.contains(site.flow.staged_sessions, session) {
+        front_drop_staged(mut site, Some(session), false)
+    }
+    Some((session, take report))
+}
+
+// A batch of slow clients shares one pass over the staged queue after teardown.
+fn stop_front_client_keep_staged(
+    mut group: EdgeTransportLoop,
+    mut site: PlaceFrontLoop,
+    id: u64,
+    notify_h2: bool,
+) -> Option[(u64, Option[FrontIn])] waits {
     let Some(take held) = remove_front_transport(mut group, id, notify_h2) else {
         return None
     }
@@ -1189,10 +1209,7 @@ fn stop_front_client_notify(
             if row.lent {
                 site.table.assembling -= row.maximum
             }
-            site.table.unit_left += row.unit_held
-            if map.contains(site.flow.staged_sessions, s) {
-                front_drop_staged(mut site, s, false)
-            }
+            front_unhold_unit(mut site.table, s, row.unit_held)
             front_drop_slots(mut site, mut row)
             let FrontRow(phase: take phase, ..) = box.unbox(take row)
             match take phase {
@@ -1231,7 +1248,7 @@ fn front_send(mut group: EdgeTransportLoop, mut site: PlaceFrontLoop, take item:
                 }
             },
         )
-        site.table.unit_left += freed
+        front_unhold_unit(mut site.table, session, freed)
     }
     front_flush(mut group, mut site) && send_front_input(mut group, mut site, take item)
 }
@@ -1551,11 +1568,7 @@ fn on_place_output(
             Credit(session, grant) => return front_grant(mut group, mut site, session, grant),
             Frames(take spans, take data) => front_write_frames(mut group, mut site, spans, data),
             Unit(session, release, take data) => {
-                let (
-                    id,
-                    close_ms,
-                    dismissed,
-                ) = match front_hold_unit(mut group, mut site, session, data) {
+                let (id, close_ms) = match front_hold_unit(mut group, mut site, session, data) {
                     Ok(found) => found,
                     Error(healthy) => return FrontContinue(healthy),
                 }
@@ -1574,7 +1587,6 @@ fn on_place_output(
                         session,
                         id,
                         close_ms,
-                        dismissed,
                         release,
                         take data,
                     )

@@ -135,7 +135,10 @@ fn edge_refused_row_is_reported_and_keeps_serving(tasks: Tasks) -> Result[(), St
     let mut held = edge_proven()
     let mut ready = false
     let first = EdgeSnapshot(
-        certificates: [edge_law_cert_row(kek, issuer, v, 2u64, 1u32)],
+        certificates: [
+            edge_law_cert_row(kek, issuer, v, 2u64, 1u32),
+            edge_law_cert_row(kek, issuer, v, 3u64, 2u32),
+        ],
         challenges: list.new(),
         tickets: list.new(),
     )
@@ -149,9 +152,14 @@ fn edge_refused_row_is_reported_and_keeps_serving(tasks: Tasks) -> Result[(), St
     let Ok(IngressRowsReady) = channel.try_receive(from) else {
         return Error("the first answer did not report the rows ready")
     }
+    assert(map.len(held.refused) == 0u64 && map.len(held.certificates) == 1u64)
     let served = std.https.version(certs)
     let second = EdgeSnapshot(
-        certificates: [edge_law_cert_row(kek, issuer, v, 3u64, 2u32)],
+        certificates: [
+            edge_law_cert_row(kek, issuer, v, 3u64, 2u32),
+            edge_law_cert_row(kek, issuer, v, 4u64, 2u32),
+            edge_law_cert_row(kek, issuer, v, 5u64, 1u32),
+        ],
         challenges: list.new(),
         tickets: list.new(),
     )
@@ -400,6 +408,9 @@ fn edge_https_relays_turn_beside_http(
     assert(edge_law_has(response, b"200 OK") && edge_law_has(response, b"\r\n\r\nok"))
     assert(edge_law_send_all(mut turn_out, list.slice(allocate, 8, list.len(allocate)), until))
     assert(read_exact(mut received, mut body, list.len(allocate), until) && body == allocate)
+    drop(take turn_out)
+    let mut eof: Bytes = list.with_capacity(1u64)
+    assert(result.unwrap(host.recv_bounded(mut received, mut eof, 1u64, until)) == 0u64)
     let answer = b"\x01\x13\x00\x08\x21\x12\xa4\x42abcdefghijkl\x00\x09\x00\x04\x00\x00\x04\x01"
     assert(edge_law_send_all(mut reply, answer, until))
     let mut returned: Bytes = list.with_capacity(list.len(answer))
@@ -479,7 +490,7 @@ fn edge_law_forward(
         let mut head = std.http1.head()
         assert(std.http1.request(string.as_bytes(raw), mut head) == Complete)
         let policy = edge_request_policy(binding, string.as_bytes(raw), head, peer, clock, routing)?
-        return edge_law_filtered(take policy, clone(string.as_bytes(raw)), head)
+        return edge_law_filtered(routing, take policy, clone(string.as_bytes(raw)), head)
     }
     let mut fields: List[
         (String, String),
@@ -507,16 +518,28 @@ fn edge_law_forward(
         h3_build_http1_request(result.unwrap(h3.message.request(block)), length == 0)?
     }
     let policy = front_mux_select_request(binding, peer, clock, routing, parsed)?
-    edge_law_filtered(take policy, clone(parsed.http1_head), parsed.fields)
+    edge_law_filtered(routing, take policy, clone(parsed.http1_head), parsed.fields)
 }
 
 fn edge_law_filtered(
+    routing: Option[FrontRouting],
     take policy: EdgeRequestPolicy,
     take raw: Bytes,
     head: std.http1.Head,
-) -> Result[(EdgeRequestPolicy, Bytes), u16] {
+) -> Result[(EdgeRequestPolicy, Bytes), u16] waits {
+    let mut selected = take policy
+    if let Some(take request) = replace(mut selected.claim, None) {
+        let (to, from): (Sender[PlaceAnswer], Receiver[PlaceAnswer]) = channel.new(1u64)
+        if !edge_request_slot(routing, take request, PlaceReplyChannel(take to)) {
+            return Error(503u16)
+        }
+        let Ok(EdgeAdmitted(take result)) = channel.receive(from) else {
+            return Error(503u16)
+        }
+        selected.guard = result?
+    }
     let mut sent = take raw
-    let held = Some(take policy)
+    let held = Some(take selected)
     if front_filter_request_opt(mut sent, head, held, true) == HeadRefused {
         return Error(400u16)
     }
@@ -2696,8 +2719,16 @@ fn edge_tls_alpn01_accepts_acme_among_multiple_offers(
     let (take e, roots) = edge_law_setup(r)
     let (take directory, take dir_task) = result.unwrap(front_directory(tasks, None))
     let digest: Bytes = clone(b"0123456789abcdef0123456789abcdef")
-    register_alpn_challenge(directory, "acme.test", clone(digest))
-    register_alpn_challenge(directory, "web.test", take digest)
+    let mut held = edge_proven()
+    for name in ["ACME.test", "acme.test"] {
+        let snapshot = EdgeSnapshot(
+            certificates: list.new(),
+            challenges: [("tls-alpn-01/\(name)", clone(digest))],
+            tickets: list.new(),
+        )
+        apply_edge_rows(e, directory, mut held, 1u64, take snapshot, clock, r)
+    }
+    register_alpn_challenge(directory, "WeB.TeSt", take digest)
     let (take listener, addr) = result.unwrap(host.listen(n, std.net.localhost(443u16), 16u16))
     let (handoff, arrivals): (Sender[EdgeHandoff], Receiver[EdgeHandoff]) = channel.new(8u64)
     let limits = EdgeLimits(connections_max: 16u64, handshakes_max: 8u64)
@@ -2725,7 +2756,7 @@ fn edge_tls_alpn01_accepts_acme_among_multiple_offers(
     ) = tls.connect(
         n,
         take sock1,
-        string.from("acme.test"),
+        string.from("AcMe.TeSt"),
         Roots(clone(roots)),
         alpn1,
         Never,
@@ -2887,6 +2918,10 @@ fn edge_port80_redirect_strips_port_80_and_trailing_dot(tasks: Tasks) -> Result[
         }
     }
     let mut bad_reqs = edge_law_bad_heads(std.http1.HEAD_MAX)
+    for method in ["POST", "PUT", "DELETE", "OPTIONS"] {
+        let request = "\(method) /.well-known/acme-challenge/tok_q HTTP/1.1\r\nHost: web.test\r\n\r\n"
+        list.push(mut bad_reqs, (clone(string.as_bytes(request)), clone(b"HTTP/1.1 405 ")))
+    }
     for host_name in [".", ".:80"] {
         let request = "GET / HTTP/1.1\r\nHost: \(host_name)\r\n\r\n"
         list.push(mut bad_reqs, (clone(string.as_bytes(request)), clone(b"HTTP/1.1 400 ")))
@@ -3897,5 +3932,42 @@ fn a_busy_launcher_costs_no_idle_session(tasks: Tasks, r: Random) -> Result[(), 
     let _ = task.cancel_join(take supervisor)
     let _ = task.cancel_join(take dir_task)
     let _ = task.cancel_join(take sim_driver)
+    Ok(())
+}
+
+@test
+fn edge_deadlines_saturate_before_stop_clamping() {
+    let stop = Some(EdgeStop(deadline: latest.new(arc.new(Some(FRONT_NEVER_NS - 5u64)))))
+    for duration in [EDGE_IDLE_NS, EDGE_HANDSHAKE_NS, EDGE_DIAL_NS, FRONT_NEVER_NS] {
+        assert(edge_deadline(None, FRONT_NEVER_NS - 1000u64, duration) == FRONT_NEVER_NS)
+        assert(edge_deadline(stop, FRONT_NEVER_NS - 1000u64, duration) == FRONT_NEVER_NS - 5u64)
+    }
+    assert(edge_deadline(stop, 13u64, 7u64) == 20u64)
+}
+
+// The resumption law supplies the provisioned ticket KEK. Exercise a rotation
+// without changing the issue time, then withdraw every key before its handshake.
+fn edge_law_ticket_rotation(
+    kek: Secret[Bytes],
+    e: Edge,
+    directory: FrontDirectory,
+    v: Random,
+) -> Result[(), String] waits {
+    let (clock, _hand) = provide.clock(1000000u64, 1700000000000u64)
+    let mut cache = EdgeHandshakeTickets(rows: arc.new(list.new()), keys: list.new())
+    let empty = edge_handshake_tickets(e, mut cache)
+    assert(list.len(empty.keys) == 0u64)
+    h3_law_install_ticket_key(kek, e, directory, clock, v)?
+    let first = edge_handshake_tickets(e, mut cache)
+    let reused = edge_handshake_tickets(e, mut cache)
+    assert(list.len(first.keys) == 1u64 && list.len(reused.keys) == 1u64)
+    assert(edge_tickets_equal(first.rows, reused.rows))
+    h3_law_install_ticket_key(kek, e, directory, clock, v)?
+    let rotated = edge_handshake_tickets(e, mut cache)
+    assert(list.len(rotated.keys) == 1u64 && !edge_tickets_equal(first.rows, rotated.rows))
+    assert(edge_tickets_equal(cache.rows, rotated.rows))
+    latest.publish(e.tickets, arc.new(list.new()))
+    let removed = edge_handshake_tickets(e, mut cache)
+    assert(list.len(removed.keys) == 0u64 && list.len(cache.keys) == 0u64)
     Ok(())
 }

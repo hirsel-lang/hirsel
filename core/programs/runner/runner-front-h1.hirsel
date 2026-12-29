@@ -7,7 +7,13 @@ type H1Exchange {
     close_after: bool,
 }
 
+type H1HeadProgress =
+    ReadingHead
+    | AdmittingHead(Box[EdgeRequestPolicy])
+    | ReadingHandoff(Bytes, u64, Option[EdgeGuard])
+
 type H1HeadState {
+    progress: H1HeadProgress,
     cursor: std.http1.Cursor,
     head: std.http1.Head,
     deadline: u64,
@@ -270,6 +276,7 @@ fn h1_start_client(
             head: std.http1.head(),
             deadline,
             idle: false,
+            progress: ReadingHead,
         ))),
     )
     h1_step_head(mut group, id, take conn, mut dest)
@@ -337,16 +344,11 @@ fn h1_step_head(
             return true
         },
     }
-    let deadline = head_box.deadline
     let head = view head_box.head
     h1_set_credit(mut group, id, 0u64)
     if head.count > group.cfg.fields_max {
         return h1_refuse(mut group, id, take conn, 431u16, true, mut dest)
     }
-    let mut source_peer = conn.peer
-    // The Place enforces its route and `body_max` limits; only an edge policy caps a body here.
-    let mut maximum = 0xffffffffffffffffu64
-    let mut policy: Option[EdgeRequestPolicy] = None
     let binding_result: Result[Option[EdgeRequestPolicy], u16] = {
         match view conn.edge {
             Some(edge_box) => match view edge_box.1 {
@@ -368,104 +370,108 @@ fn h1_step_head(
             None => Ok(None),
         }
     }
-    match take binding_result {
-        Ok(Some(take accepted_policy)) => {
-            source_peer = accepted_policy.peer
-            if let Some(n) = accepted_policy.body_max {
-                maximum = n
-            }
-            if let EdgeBirth(key) = view accepted_policy.target {
-                if birth_label(key) {
-                    if front_attached(dest)
-                        || id <= INGRESS_H2_ID_BASE
-                        || conn.legs != 0u64
-                        || !front_writer_is_shared_stream(group, id) {
-                        return h1_refuse(mut group, id, take conn, 403u16, true, mut dest)
-                    }
-                    let proxied = match view conn.edge {
-                        Some(held) => match view held.1 {
-                            Some(b) => match b.security {
-                                HostTls(_) => Some(false),
-                                ProxyTls(_) => Some(true),
-                                NoTls => None,
-                            },
-                            None => None,
+    let mut selected = match take binding_result {
+        Ok(take held) => take held,
+        Error(status) => return h1_refuse(mut group, id, take conn, status, true, mut dest),
+    }
+    let claim = match selected {
+        Some(mut p) => replace(mut p.claim, None),
+        None => None,
+    }
+    if let Some(take claim) = take claim {
+        let reply = PlaceReplyH1(id, conn.legs, 0u64, channel.sender(group.events))
+        if !edge_request_slot(group.routing, take claim, take reply) {
+            return h1_refuse(mut group, id, take conn, 503u16, true, mut dest)
+        }
+        head_box.progress = AdmittingHead(box.new(option.unwrap(take selected)))
+        conn.phase = H1Head(take head_box)
+        map.insert(mut group.clients.h1_readers, id, take conn)
+        return true
+    }
+    h1_admitted(mut group, id, take conn, take head_box, take selected, mut dest)
+}
+
+fn h1_admitted(
+    mut group: EdgeTransportLoop,
+    id: u64,
+    take owned: FrontH1Conn,
+    take parsed: Box[H1HeadState],
+    take selected: Option[EdgeRequestPolicy],
+    mut dest: FrontDestination,
+) -> bool waits {
+    let mut conn = take owned
+    let mut head_box = take parsed
+    let deadline = head_box.deadline
+    let head = view head_box.head
+    let mut source_peer = conn.peer
+    // The Place enforces its route and `body_max` limits; only an edge policy caps a body here.
+    let mut maximum = 0xffffffffffffffffu64
+    let mut policy: Option[EdgeRequestPolicy] = None
+    if let Some(take accepted_policy) = take selected {
+        source_peer = accepted_policy.peer
+        if let Some(n) = accepted_policy.body_max {
+            maximum = n
+        }
+        if let EdgeBirth(key) = view accepted_policy.target {
+            if birth_label(key) {
+                if front_attached(dest)
+                    || id <= INGRESS_H2_ID_BASE
+                    || conn.legs != 0u64
+                    || !front_writer_is_shared_stream(group, id) {
+                    return h1_refuse(mut group, id, take conn, 403u16, true, mut dest)
+                }
+                let proxied = match view conn.edge {
+                    Some(held) => match view held.1 {
+                        Some(b) => match b.security {
+                            HostTls(_) => Some(false),
+                            ProxyTls(_) => Some(true),
+                            NoTls => None,
                         },
                         None => None,
-                    }
-                    let Some(proxied) = proxied else {
-                        return h1_refuse(mut group, id, take conn, 403u16, true, mut dest)
-                    }
-                    let (carrier, end) = match protected_opening(conn.buffered, head) {
-                        Ok(parsed) => parsed,
+                    },
+                    None => None,
+                }
+                let Some(proxied) = proxied else {
+                    return h1_refuse(mut group, id, take conn, 403u16, true, mut dest)
+                }
+                let (carrier, end) = match protected_opening(conn.buffered, head) {
+                    Ok(parsed) => parsed,
+                    Error(
+                        status,
+                    ) => return h1_refuse(mut group, id, take conn, status, true, mut dest),
+                }
+                if proxied {
+                    let named = match edge_authority(conn.buffered, head) {
+                        Ok(take found) => take found,
                         Error(
                             status,
                         ) => return h1_refuse(mut group, id, take conn, status, true, mut dest),
                     }
-                    if list.len(conn.buffered) < end {
-                        let remaining = end - list.len(conn.buffered)
-                        conn
-                            .phase = H1Head(box
-                            .new(H1HeadState(
-                            cursor: std.http1.cursor(),
-                            head: std.http1.head(),
-                            deadline,
-                            idle: false,
-                        )))
-                        map.insert(mut group.clients.h1_readers, id, take conn)
-                        h1_set_credit(mut group, id, remaining)
-                        return true
-                    }
-                    if proxied {
-                        let named = match edge_authority(conn.buffered, head) {
-                            Ok(take found) => take found,
-                            Error(
-                                status,
-                            ) => return h1_refuse(mut group, id, take conn, status, true, mut dest),
-                        }
-                        name_proxied_connection(mut group, id, named.name)
-                    }
-                    let mut data = clone(key)
-                    if carrier == Http {
-                        let (
-                            Some(manifest),
-                            Some(origin),
-                        ) = (
-                            manifest_ask(conn.buffered, head),
-                            std.http_origin.canonical_origin(conn.buffered, view head),
-                        ) else {
-                            return h1_refuse(mut group, id, take conn, 400u16, true, mut dest)
-                        }
-                        let ask = PageAsk(manifest, clone(origin))
-                        list.append(mut data, conn.buffered)
-                        conn.phase = H1Browser(1u64, deadline, take ask, false)
-                    } else if carrier == DirectWire {
-                        list.append(mut data, conn.buffered)
-                        conn.phase = H1ProtectedHead(1u64, deadline, Unopened)
-                    } else {
-                        let request = match browser_parse(conn.buffered, head, carrier) {
-                            Ok(take value) => take value,
-                            Error(
-                                status,
-                            ) => return h1_refuse(mut group, id, take conn, status, true, mut dest),
-                        }
-                        let Ok(packet) = browser_packet(request) else {
-                            return h1_refuse(mut group, id, take conn, 413u16, true, mut dest)
-                        }
-                        list.append(mut data, packet)
-                        conn.phase = H1Browser(1u64, deadline, SiteAsk(request.method), false)
-                    }
-                    conn.buffered = list.new()
-                    conn.legs = 1u64
-                    tell_launcher(mut group, INGRESS_OPENING, id, 1u64, take data)
+                    name_proxied_connection(mut group, id, named.name)
+                }
+                let data = clone(key)
+                if list.len(conn.buffered) < end {
+                    let remaining = end - list.len(conn.buffered)
+                    let EdgeRequestPolicy(guard: take guard, ..) = take accepted_policy
+                    head_box.progress = ReadingHandoff(take data, end, take guard)
+                    conn.phase = H1Head(take head_box)
                     map.insert(mut group.clients.h1_readers, id, take conn)
+                    h1_set_credit(mut group, id, remaining)
                     return true
                 }
+                return h1_open_protected(
+                    mut group,
+                    id,
+                    take conn,
+                    head,
+                    deadline,
+                    carrier,
+                    take data,
+                    mut dest,
+                )
             }
-            policy = Some(take accepted_policy)
-        },
-        Ok(None) => {},
-        Error(status) => return h1_refuse(mut group, id, take conn, status, true, mut dest),
+        }
+        policy = Some(take accepted_policy)
     }
     let req = match http_front.request(
         conn.buffered,
@@ -516,7 +522,7 @@ fn h1_step_head(
             return h1_refuse(mut group, id, take conn, 503u16, true, mut dest)
         }
     }
-    if let Some(status) = front_target_refused(target) {
+    if let Some(status) = front_target_refused(target, method) {
         return h1_refuse(mut group, id, take conn, status, true, mut dest)
     }
     let inert = place_relay_inert(target)
@@ -640,6 +646,60 @@ fn h1_step_head(
     }
 }
 
+fn h1_open_protected(
+    mut group: EdgeTransportLoop,
+    id: u64,
+    take owned: FrontH1Conn,
+    head: std.http1.Head,
+    deadline: u64,
+    carrier: WirePath,
+    take key: Bytes,
+    mut dest: FrontDestination,
+) -> bool waits {
+    let mut conn = take owned
+    let mut data = take key
+    if carrier == Http {
+        let (
+            Some(manifest),
+            Some(origin),
+        ) = (
+            manifest_ask(conn.buffered, head),
+            std.http_origin.canonical_origin(conn.buffered, view head),
+        ) else {
+            return h1_refuse(mut group, id, take conn, 400u16, true, mut dest)
+        }
+        let ask = PageAsk(manifest, clone(origin))
+        list.append(mut data, conn.buffered)
+        conn.phase = H1Browser(1u64, deadline, take ask, false)
+    } else if carrier == DirectWire {
+        list.append(mut data, conn.buffered)
+        conn.phase = H1ProtectedHead(1u64, deadline, Unopened)
+    } else {
+        let request = match browser_parse(conn.buffered, head, carrier) {
+            Ok(take value) => take value,
+            Error(status) => return h1_refuse(mut group, id, take conn, status, true, mut dest),
+        }
+        let Ok(packet) = browser_packet(request) else {
+            return h1_refuse(mut group, id, take conn, 413u16, true, mut dest)
+        }
+        list.append(mut data, packet)
+        conn.phase = H1Browser(1u64, deadline, SiteAsk(request.method), false)
+    }
+    conn.buffered = list.new()
+    conn.legs = 1u64
+    tell_launcher(mut group, INGRESS_OPENING, id, 1u64, take data)
+    map.insert(mut group.clients.h1_readers, id, take conn)
+    true
+}
+
+fn h1_admitting(progress: H1HeadProgress) -> bool noalloc {
+    if let AdmittingHead(_) = view progress {
+        true
+    } else {
+        false
+    }
+}
+
 fn h1_on_place_found(
     mut group: EdgeTransportLoop,
     id: u64,
@@ -649,6 +709,37 @@ fn h1_on_place_found(
     mut dest: FrontDestination,
 ) -> bool waits {
     let Some(take held) = map.remove(mut group.clients.h1_readers, id) else {
+        return true
+    }
+    if let EdgeAdmitted(_) = view answer {
+        if held.legs != serial {
+            map.insert(mut group.clients.h1_readers, id, take held)
+            return true
+        }
+        let mut conn = take held
+        if let H1Head(h) = view conn.phase {
+            if !h1_admitting(h.progress) {
+                map.insert(mut group.clients.h1_readers, id, take conn)
+                return true
+            }
+            let H1Head(take state) = replace(mut conn.phase, H1Ending) else {
+                return false
+            }
+            let mut parsed = take state
+            let AdmittingHead(take selected) = replace(mut parsed.progress, ReadingHead) else {
+                return false
+            }
+            let EdgeAdmitted(take result) = take answer else {
+                return false
+            }
+            let mut p = box.unbox(take selected)
+            p.guard = match take result {
+                Ok(take guard) => take guard,
+                Error(status) => return h1_refuse(mut group, id, take conn, status, true, mut dest),
+            }
+            return h1_admitted(mut group, id, take conn, take parsed, Some(take p), mut dest)
+        }
+        map.insert(mut group.clients.h1_readers, id, take conn)
         return true
     }
     match view held.phase {
@@ -675,7 +766,8 @@ fn h1_on_place_found(
     let H1ResolvingState(opening: take opening, ex: take ex, ..) = box.unbox(take res_box)
     let port = match take answer {
         PlaceLive(take live, _) => take live,
-        PlaceBusy => return h1_answer_close(
+        EdgeAdmitted(_)
+            | PlaceBusy => return h1_answer_close(
             mut group,
             id,
             take conn,
@@ -941,7 +1033,13 @@ fn h1_start_next_head(
     let deadline = clock.deadline_after_ms(host.mono_ns(group.clock), wait_ms)
     conn
         .phase = H1Head(box
-        .new(H1HeadState(cursor: std.http1.cursor(), head: std.http1.head(), deadline, idle)))
+        .new(H1HeadState(
+        cursor: std.http1.cursor(),
+        head: std.http1.head(),
+        deadline,
+        idle,
+        progress: ReadingHead,
+    )))
     h1_step_head(mut group, id, take conn, mut dest)
 }
 
@@ -1590,9 +1688,49 @@ fn h1_on_shared_piece(
         },
         H1Head(take head_box) => {
             if is_eof {
+                if list.len(conn.buffered) == 0u64 {
+                    map.insert(mut group.clients.h1_readers, id, take conn)
+                    return h1_finish(mut group, id, mut dest)
+                }
                 return h1_refuse(mut group, id, take conn, 400u16, true, mut dest)
             }
             list.append(mut conn.buffered, piece)
+            if let ReadingHandoff(_, end, _) = view head_box.progress {
+                if list.len(conn.buffered) < end {
+                    let remaining = end - list.len(conn.buffered)
+                    conn.phase = H1Head(take head_box)
+                    map.insert(mut group.clients.h1_readers, id, take conn)
+                    h1_set_credit(mut group, id, remaining)
+                    return true
+                }
+                h1_set_credit(mut group, id, 0u64)
+                if list.len(conn.buffered) != end {
+                    return h1_refuse(mut group, id, take conn, 400u16, true, mut dest)
+                }
+                let H1HeadState(
+                    progress: ReadingHandoff(take key, _, _),
+                    head: take head,
+                    deadline,
+                    ..,
+                ) = box.unbox(take head_box) else {
+                    return false
+                }
+                return h1_open_protected(
+                    mut group,
+                    id,
+                    take conn,
+                    head,
+                    deadline,
+                    BrowserHandoff,
+                    take key,
+                    mut dest,
+                )
+            }
+            if let AdmittingHead(_) = view head_box.progress {
+                conn.phase = H1Head(take head_box)
+                map.insert(mut group.clients.h1_readers, id, take conn)
+                return true
+            }
             let mut state = take head_box
             if state.idle {
                 state.idle = false

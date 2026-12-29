@@ -4,6 +4,48 @@ fn front_unit_room(connections: u64, frame: u64) -> u64 noalloc {
     frame + front_opening_window(connections) * 512u64
 }
 
+type FrontUnitHolder: ordered + shareable + send {
+    held: u64,
+    session: u64,
+}
+
+fn front_unhold_unit(mut table: FrontSessionTable, session: u64, held: u64) {
+    if held != 0u64 {
+        table
+            .holders = std.omap.remove(
+            mut table.holder_stamps,
+            table.holders,
+            FrontUnitHolder(held, session),
+        )
+        table.unit_left += held
+    }
+}
+
+fn front_set_unit_hold(mut table: FrontSessionTable, session: u64, id: u64, held: u64) {
+    let before = option
+        .unwrap(map.update(
+        mut table.rows,
+        session,
+        scoped fn(mut row: Box[FrontRow]) -> u64 {
+            replace(mut row.unit_held, held)
+        },
+    ))
+    front_unhold_unit(mut table, session, before)
+    if held != 0u64 {
+        let (
+            take index,
+            _,
+        ) = std.omap.insert(
+            mut table.holder_stamps,
+            table.holders,
+            FrontUnitHolder(held, session),
+            id,
+        )
+        table.holders = take index
+        table.unit_left -= held
+    }
+}
+
 // A unit stays charged to the link reader until its client's socket takes it. When the room
 // for them runs out, the client holding the most is cut, so slow clients never end the reader.
 // Error says the unit is not to be written, and whether the group can go on.
@@ -12,47 +54,49 @@ fn front_hold_unit(
     mut site: PlaceFrontLoop,
     session: u64,
     data: Bytes,
-) -> Result[(u64, u64, bool), bool] waits {
+) -> Result[(u64, u64), bool] waits {
     if session == 0u64 || session > site.table.last_session || list.len(data) == 0u64 {
         return Error(false)
     }
+    let Some(row) = map.get(site.table.rows, session) else {
+        return Error(true)
+    }
+    if row_state(row) == Dismissed {
+        return Error(true)
+    }
+    let id = row.connection
+    let close_ms = row.close_ms
     let size = option.unwrap(charge.seq(bytes[u8], list.len(data)))
-    loop {
-        if size <= site.table.unit_left {
-            let Some(
-                found,
-            ) = map.update(
-                mut site.table.rows,
-                session,
-                scoped fn(mut row: Box[FrontRow]) -> (u64, u64, bool) {
-                    row.unit_held += size
-                    (row.connection, row.close_ms, row_state(row) == Dismissed)
-                },
-            ) else {
-                return Error(true)
-            }
-            site.table.unit_left -= size
-            return Ok(found)
+    let held = row.unit_held + size
+    let mut prune = false
+    while size > site.table.unit_left {
+        let connection = match std.omap.last(site.table.holders) {
+            Some((_, holder)) => holder + 0u64,
+            None => id,
         }
-        if !map.contains(site.table.rows, session) {
-            return Error(true)
-        }
-        let mut most = 0u64
-        let mut holder = session
-        for (id, row) in site.table.rows {
-            if row.unit_held > most {
-                most = row.unit_held
-                holder = id
-            }
-        }
-        let connection = match map.get(site.table.rows, holder) {
-            Some(row) => row.connection,
-            None => return Error(false),
-        }
-        if !finish_front_client(mut group, mut site, connection) {
+        let Some(
+            (cut, take report),
+        ) = stop_front_client_keep_staged(mut group, mut site, connection, true) else {
             return Error(false)
         }
+        prune = prune || map.contains(site.flow.staged_sessions, cut)
+        if let Some(take item) = take report {
+            if !front_send(mut group, mut site, take item) {
+                return Error(false)
+            }
+        }
+        if cut == session {
+            break
+        }
     }
+    if prune {
+        front_drop_staged(mut site, None, false)
+    }
+    if !map.contains(site.table.rows, session) {
+        return Error(true)
+    }
+    front_set_unit_hold(mut site.table, session, id, held)
+    Ok((id, close_ms))
 }
 
 fn front_write_unit_to(
@@ -61,13 +105,9 @@ fn front_write_unit_to(
     session: u64,
     id: u64,
     close_ms: u64,
-    dismissed: bool,
     release: FrontRelease,
     take data: Bytes,
 ) -> bool waits {
-    if dismissed {
-        return true
-    }
     let queued = front_conn_write(mut group, id, WriteUnit(session, release, take data, close_ms))
     if !queued {
         return finish_front_client(mut group, mut site, id)
@@ -85,11 +125,17 @@ fn front_write_unit(
     if session == 0u64 || session > site.table.last_session || list.len(data) == 0u64 {
         return false
     }
-    let (id, close_ms, dismissed) = {
-        let Some(row) = map.get(site.table.rows, session) else {
-            return true
-        }
-        (row.connection, row.close_ms, row_state(row) == Dismissed)
+    let Some(row) = map.get(site.table.rows, session) else {
+        return true
     }
-    front_write_unit_to(mut group, mut site, session, id, close_ms, dismissed, release, take data)
+    let id = row.connection
+    let close_ms = row.close_ms
+    if row_state(row) == Dismissed {
+        // The row was live at staging time. No writer will issue a receipt for this unit.
+        let size = option.unwrap(charge.seq(bytes[u8], list.len(data)))
+        let held = row.unit_held - order.min(size, row.unit_held)
+        front_set_unit_hold(mut site.table, session, id, held)
+        return true
+    }
+    front_write_unit_to(mut group, mut site, session, id, close_ms, release, take data)
 }

@@ -3349,7 +3349,7 @@ fn full_inbox_offered(asking: Option[FrontRouting], c: Clock, busy: bool) -> boo
         let met = match take answer {
             PlaceBusy => busy,
             PlaceLive(..) => !busy,
-            runner.PlaceStopped | runner.PlaceUnknown => false,
+            runner.PlaceStopped | runner.PlaceUnknown | runner.EdgeAdmitted(..) => false,
         }
         if met {
             return true
@@ -3682,4 +3682,141 @@ fn front_h2_reset_reaches_a_place_with_a_full_inbox(tasks: Tasks) -> Result[(), 
     let _ = take cli_r
     h2_law_target_stop(take world, take group, take place, take dir, take dir_task)
     Ok(())
+}
+
+// With no Content-Length, the Place receives chunked framing. Keep bytes queued at
+// both ends while crossing the initial stream window in small, non-aligned reads.
+@test
+fn front_h2_chunked_upload_replenishes_before_the_queue_empties(
+    tasks: Tasks,
+) -> Result[(), String] waits {
+    let H2LawTarget(
+        world: take world,
+        dir: take dir,
+        dir_task: take dir_task,
+        place: take place,
+        group: take group,
+        control: take control,
+        listener: take listener,
+        target_tx: take target_tx,
+        target_rx: take target_rx,
+        cli_r: take cli_r0,
+        cli_w: take cli_w0,
+        until,
+        conn_window: _,
+    ) = h2_law_target(tasks, 30491u64, 64u64)?
+    let mut cli_r = take cli_r0
+    let mut cli_w = take cli_w0
+    let mut block = h2_law_block(b"/place/target/upload", b"localhost")
+    block[0u64] = 0x83u8
+    let mut flight: Bytes = list.new()
+    h2_law_headers(mut flight, 1u32, false, block)
+    let data = h2_backpressure_pattern(10000u64, 37u64)
+    for _ in 0u64 .. 6u64 {
+        list.append(mut flight, h2_law_raw_frame(0u8, 0u8, 1u32, data))
+    }
+    list.append(mut flight, h2_law_raw_frame(6u8, 0u8, 0u32, b"received"))
+    assert(h2_law_send(mut cli_w, flight))
+    let Ok(MuxLegOpen(take opened)) = channel.receive_until(target_rx, until) else {
+        return Error("missing chunked upload")
+    }
+    let RouteLeg(
+        opening: FrontHead(early: take early, ..),
+        writes: take peer,
+        ..,
+    ) = box.unbox(take opened)
+    let H2Write(conn_id, sid, take owner) = take peer else {
+        return Error("not an H2 leg")
+    }
+    loop {
+        let Ok(frame) = h2_law_read_frame(mut cli_r, until) else {
+            return Error("no PING acknowledgement")
+        }
+        assert(frame.kind != 8u8 || frame.stream != sid)
+        if frame.kind == 6u8 && frame.flags == 1u8 && frame.payload == b"received" {
+            break
+        }
+    }
+    for _ in 0u64 .. 10u64 {
+        if let Error(
+            _,
+        ) = channel.send(owner, H2Cmd(conn_id, H2ReadOrder(sid, ReadCredit(1u64, 4500u64)))) {
+            return Error("could not grant partial credit")
+        }
+    }
+    let mut credited = 0u64
+    while credited < 32768u64 {
+        let Ok(frame) = h2_law_read_frame(mut cli_r, until) else {
+            return Error("stream stalled with more than half its window delivered")
+        }
+        if frame.kind == 8u8 && frame.stream == sid {
+            credited += int.widen(h2_law_get_u32(frame.payload, 0u64))
+        }
+    }
+    // Engine events can split a DATA frame. Read the actual chunk boundaries on the
+    // Place link and count complete payloads only, excluding every framing byte.
+    let mut delivered = take early
+    let expected = list.len(delivered) + 45000u64
+    while list.len(delivered) < expected {
+        let Ok(ReadPart(1u64, take part)) = channel.receive_until(target_rx, until) else {
+            return Error("missing chunked bytes")
+        }
+        list.append(mut delivered, part)
+    }
+    let mut pos = option.unwrap(h2_find_header_end(delivered))
+    let mut payload = 0u64
+    while let Some(end) = list.find_byte(delivered, pos, list.len(delivered), b'\r') {
+        let digits = result.unwrap(string.from_utf8(clone(list.slice(delivered, pos, end))))
+        let size = result.unwrap(int.parse_uint(digits, 16u32))
+        pos = end + 2u64 + size + 2u64
+        if pos > list.len(delivered) {
+            break
+        }
+        payload += size
+    }
+    assert(credited <= payload && payload < 45000u64)
+    let mut last = h2_law_raw_frame(0u8, 1u8, 1u32, data)
+    list.append(mut last, h2_law_raw_frame(6u8, 0u8, 0u32, b"finished"))
+    assert(h2_law_send(mut cli_w, last))
+    loop {
+        let Ok(frame) = h2_law_read_frame(mut cli_r, until) else {
+            return Error("upload could not cross the initial stream window")
+        }
+        assert(frame.kind != 3u8 && frame.kind != 7u8)
+        if frame.kind == 6u8 && frame.flags == 1u8 && frame.payload == b"finished" {
+            break
+        }
+    }
+    h2_law_target_stop(take world, take group, take place, take dir, take dir_task)
+    Ok(())
+}
+
+@test
+fn front_h2_chunk_credit_excludes_framing_at_every_cut() {
+    for width in [1u64, 3u64, 16u64, 259u64, 1024u64, 8192u64] {
+        let mut req = h2_request(None, list.new(), mux_law_gzip_coding(std.http1.SecretFree))
+        let mut boundaries: List[(u64, u64)] = list.new()
+        let mut payload = 0u64
+        for n in [1u64, 15u64, 16u64, 255u64, 256u64, 4095u64, 4096u64] {
+            h2_queue_chunk(mut req, h2_backpressure_pattern(n, n))
+            payload += n
+            list.push(mut boundaries, (list.len(req.req_body), payload))
+        }
+        list.append(mut req.req_body, b"0\r\n\r\n")
+        let mut at = 0u64
+        let mut credited = 0u64
+        while at < list.len(req.req_body) {
+            let n = order.min(width, list.len(req.req_body) - at)
+            at += n
+            credited += h2_chunk_credit(mut req, n)
+            let mut expected = 0u64
+            for (end, raw) in boundaries {
+                if end <= at {
+                    expected = raw
+                }
+            }
+            assert(credited == expected)
+        }
+        assert(credited == payload && deque.len(req.chunks) == 0u64)
+    }
 }

@@ -175,7 +175,26 @@ fn watch_edge_stop(
     }
 }
 
+type EdgeHandshakeTickets: send {
+    rows: Arc[List[EdgeTicket]],
+    keys: List[tls.TicketKey],
+}
+
+fn edge_handshake_tickets(e: Edge, mut cached: EdgeHandshakeTickets) -> EdgeHandshakeTickets {
+    let rows = latest.read(e.tickets)
+    if !edge_tickets_equal(cached.rows, rows) || list.len(cached.keys) != list.len(rows) {
+        cached.keys = edge_unwrap_ticket_keys(e, clone(rows))
+        cached.rows = arc.share(rows)
+    }
+    let mut keys: List[tls.TicketKey] = list.with_capacity(list.len(cached.keys))
+    for k in cached.keys {
+        list.push(mut keys, tls.TicketKey(key: secret.share(k.key), issued_at: k.issued_at))
+    }
+    EdgeHandshakeTickets(rows: take rows, keys: take keys)
+}
+
 type EdgeHttpsHandshake: send {
+    tickets: EdgeHandshakeTickets,
     id: u64,
     socket: Socket,
     peer: Addr,
@@ -190,6 +209,7 @@ type EdgeHttpsHandshake: send {
 
 fn serve_https_handshake(take job: EdgeHttpsHandshake) waits {
     let EdgeHttpsHandshake(
+        tickets: take tickets,
         id,
         socket: take socket,
         peer,
@@ -205,13 +225,14 @@ fn serve_https_handshake(take job: EdgeHttpsHandshake) waits {
         let _ = channel.send(events, EdgeWorkEnded(id))
         return
     }
-    let until = At(clock, clamp_edge_deadline(stop, host.mono_ns(clock) + EDGE_HANDSHAKE_NS))
+    let until = At(clock, edge_deadline(stop, host.mono_ns(clock), EDGE_HANDSHAKE_NS))
     let Ok(take hello) = tls.hello(take socket, until) else {
         let _ = channel.send(events, EdgeWorkEnded(id))
         return
     }
     let mut name = string.from(tls.server_name(hello))
     if acme_tls_offer(tls.alpn_offers(hello)) {
+        string.make_ascii_lower(mut name)
         answer_alpn_challenge(take hello, name, routing, r, clock, until)
         let _ = channel.send(events, EdgeWorkEnded(id))
         return
@@ -232,7 +253,12 @@ fn serve_https_handshake(take job: EdgeHttpsHandshake) waits {
         }
         list.push(mut alpn, string.from("http/1.1"))
     }
-    let Ok((take reader, take writer, selected)) = edge_accept(take hello, e, alpn, until) else {
+    let result = if edge_tickets_equal(tickets.rows, latest.read(e.tickets)) {
+        std.https.accept_with_tickets(take hello, e.certs, alpn, tickets.keys, until)
+    } else {
+        edge_accept(take hello, e, alpn, until)
+    }
+    let Ok((take reader, take writer, selected)) = take result else {
         let _ = channel.send(events, EdgeWorkEnded(id))
         return
     }
@@ -288,7 +314,7 @@ fn wait_edge_idle(take job: EdgeIdle) waits {
     let mut reader = take r
     let mut writer = take w
     let own = if let Some((_, EdgeHttp2)) = route {
-        host.mono_ns(clock) + EDGE_IDLE_NS
+        int.saturating_add(host.mono_ns(clock), EDGE_IDLE_NS)
     } else {
         std.clock.deadline_after_ms(accepted, first_head_ms)
     }
@@ -539,6 +565,7 @@ fn serve_edge_listener(take job: EdgeListenerJob) waits {
         },
         HttpRedirect(_) => (None, None),
     }
+    let mut tickets = EdgeHandshakeTickets(rows: arc.new(list.new()), keys: list.new())
     let work_cap = edge_effective_handshakes(limits)
     let (to, events): (Sender[EdgeEvent], Receiver[EdgeEvent]) = channel.new(edge_event_cap(limits))
     let (
@@ -589,6 +616,7 @@ fn serve_edge_listener(take job: EdgeListenerJob) waits {
                     if let HttpsListener(e, directory, _, _, r) = view mode {
                         if map.len(active) < work_cap {
                             let job = EdgeHttpsHandshake(
+                                tickets: edge_handshake_tickets(e, mut tickets),
                                 id,
                                 socket: take socket,
                                 peer,

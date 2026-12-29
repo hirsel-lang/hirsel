@@ -145,7 +145,7 @@ fn h2_status_fields(
 }
 
 type H2StreamState =
-    StreamResolving(Box[FrontHead], u64, bool, Option[Box[H2StreamReq]])
+    StreamResolving(Box[FrontHead], u64, bool, Option[Box[H2StreamReq]], Option[FrontTarget])
     | StreamActive(MuxStreamLeg, Option[Box[H2StreamReq]])
     | StreamDraining(u64)
     | StreamAborted
@@ -177,7 +177,7 @@ fn h2_finished(state: H2StreamState) -> bool noalloc {
 
 fn h2_take_req(mut s: H2Stream) -> Option[Box[H2StreamReq]] {
     match s.state {
-        StreamResolving(_, _, _, mut req) => replace(mut req, None),
+        StreamResolving(_, _, _, mut req, _) => replace(mut req, None),
         StreamActive(_, mut req) => replace(mut req, None),
         runner.StreamDraining(..) | runner.StreamAborted | runner.StreamDirect => None,
     }
@@ -185,7 +185,7 @@ fn h2_take_req(mut s: H2Stream) -> Option[Box[H2StreamReq]] {
 
 fn h2_put_req(mut s: H2Stream, take r: Box[H2StreamReq]) {
     match s.state {
-        StreamResolving(_, _, _, mut req) => {
+        StreamResolving(_, _, _, mut req, _) => {
             let _ = replace(mut req, Some(take r))
         },
         StreamActive(_, mut req) => {
@@ -212,6 +212,8 @@ type H2StreamReq {
     req_body: Bytes,
     req_pos: u64,
     req_unconsumed: u64,
+    chunks: Deque[(u64, u64)],
+    chunk_sent: u64,
     pending_credit: u64,
 }
 
@@ -275,6 +277,28 @@ fn h2_compact_req_body(mut r: H2StreamReq) noalloc {
         list.drop_prefix(mut r.req_body, r.req_pos)
         r.req_pos = 0u64
     }
+}
+
+fn h2_queue_chunk(mut r: H2StreamReq, data: Bytes) {
+    let before = list.len(r.req_body)
+    front_mux_append_chunked_piece(mut r.req_body, data)
+    deque.push_back(mut r.chunks, (list.len(r.req_body) - before, list.len(data)))
+}
+
+// Return only DATA payload credit. The chunk prefix, trailing CRLF and final zero chunk
+// exist only on the Place link and never consume the HTTP/2 receive window.
+fn h2_chunk_credit(mut r: H2StreamReq, sent: u64) -> u64 {
+    r.chunk_sent += sent
+    let mut consumed = 0u64
+    while let Some((encoded, payload)) = deque.front(r.chunks) {
+        if r.chunk_sent < encoded {
+            break
+        }
+        r.chunk_sent -= encoded
+        consumed += payload
+        let _ = deque.pop_front(mut r.chunks)
+    }
+    consumed
 }
 
 fn h2_pop_req_body(mut r: H2StreamReq, mut credit: u64) -> Option[(Bytes, u64)] {
@@ -639,10 +663,8 @@ fn h2_flush_req_bytes(
                 0u64
             } else if !s.chunked_req {
                 order.min(n, r.req_unconsumed)
-            } else if h2_req_body_len(r) == 0u64 {
-                r.req_unconsumed
             } else {
-                0u64
+                h2_chunk_credit(mut r, n)
             }
             if lanes_leg_waits(group.lanes, leg.id) {
                 r.pending_credit = consumed
@@ -729,6 +751,8 @@ fn h2_request(
         req_body: list.new(),
         req_pos: 0u64,
         req_unconsumed: 0u64,
+        chunks: deque.new(),
+        chunk_sent: 0u64,
         pending_credit: 0u64,
     ))
 }
@@ -833,7 +857,7 @@ fn h2_open_stream(
     let chunked_req = !end_stream && !has_content_length
     let accepted = host.mono_ns(clock)
     let target = edge_front_target(policy, path)
-    if let Some(status) = front_target_refused(target) {
+    if let Some(status) = front_target_refused(target, method) {
         h2_send_direct_reply(mut conn, mut pool, mut scratch, stream_id, front_status_reply(status))
         return
     }
@@ -843,102 +867,143 @@ fn h2_open_stream(
         h2_send_direct_reply(mut conn, mut pool, mut scratch, stream_id, front_status_reply(400u16))
         return
     }
-    match take target {
-        ChallengeTarget(take token) => {
-            let dummy = h2_new_stream(stream_id, StreamDirect, is_head, chunked_req, end_stream)
-            h2_insert_stream(mut conn, take dummy)
-            let reply = front_mux_resolve_challenge(routing, take token, clock)
-            h2_send_direct_reply(mut conn, mut pool, mut scratch, stream_id, reply)
-        },
-        NoPlaceTarget => {
-            let dummy = h2_new_stream(stream_id, StreamDirect, is_head, chunked_req, end_stream)
-            h2_insert_stream(mut conn, take dummy)
-            h2_send_direct_reply(
-                mut conn,
-                mut pool,
-                mut scratch,
-                stream_id,
-                front_place_reply(RefusedUnknown),
-            )
-        },
-        OwnTarget => {
-            let opening = front_mux_opening(
-                source_peer,
-                take method,
-                take path,
-                accepted,
-                trace,
-                mut http1_head,
-            )
-            let id: LegId = (0u64, conn.connection_id, int.widen(stream_id))
-            let answer = PlaceLive(channel.sender(group_events), None)
-            let writes = H2Write(conn.connection_id, stream_id, channel.sender(group_events))
-            match mux_open_leg(id, take answer, take opening, take writes, true, false) {
-                Ok(take leg) => {
-                    let req = h2_request(take policy, take http1_head, take coding)
-                    let state = StreamActive(take leg, Some(take req))
-                    h2_insert_stream(
-                        mut conn,
-                        h2_new_stream(stream_id, take state, is_head, chunked_req, end_stream),
-                    )
-                },
-                Error(end) => {
-                    h2_insert_stream(
-                        mut conn,
-                        h2_new_stream(stream_id, StreamDirect, is_head, chunked_req, end_stream),
-                    )
-                    h2_send_leg_answer(mut conn, mut pool, mut scratch, stream_id, end)
-                },
+    let prefix = if let PlaceTarget(_, n) = target {
+        n
+    } else {
+        0u64
+    }
+    let mut stripped_head = front_mux_strip_head_prefix(method, take http1_head, prefix)
+    let uri = if prefix == 0u64 {
+        take path
+    } else {
+        clone(list.slice(path, prefix, list.len(path)))
+    }
+    let opening = front_mux_opening(
+        source_peer,
+        take method,
+        take uri,
+        accepted,
+        trace,
+        mut stripped_head,
+    )
+    let claim = match policy {
+        Some(mut p) => replace(mut p.claim, None),
+        None => None,
+    }
+    let req = h2_request(take policy, take stripped_head, take coding)
+    let at = std.clock.deadline_after_ms(accepted, 5000u64)
+    let pending = StreamResolving(
+        box.new(take opening),
+        at,
+        inert,
+        Some(take req),
+        Some(take target),
+    )
+    let stream = h2_new_stream(stream_id, take pending, is_head, chunked_req, end_stream)
+    if let Some(take request) = take claim {
+        let reply = PlaceReplyH2(conn.connection_id, stream_id, 0u64, channel.sender(group_events))
+        h2_insert_stream(mut conn, take stream)
+        if !edge_request_slot(routing, take request, take reply) {
+            h2_send_leg_answer(mut conn, mut pool, mut scratch, stream_id, MuxLegBusy)
+        }
+        return
+    }
+    h2_dispatch(
+        mut conn,
+        mut pool,
+        mut scratch,
+        group_events,
+        routing,
+        clock,
+        take stream,
+        Ok(None),
+    )
+}
+
+fn h2_dispatch(
+    mut conn: H2FrontConn,
+    mut pool: h2.engine.StreamPool,
+    mut scratch: h2.engine.Scratch,
+    events: Sender[FrontEvent],
+    routing: Option[FrontRouting],
+    clock: Clock,
+    take held: Box[H2Stream],
+    take admission: Result[Option[EdgeGuard], u16],
+) waits {
+    let mut s = take held
+    let sid = s.id
+    let StreamResolving(
+        take head,
+        at,
+        inert,
+        Some(take req),
+        Some(take target),
+    ) = replace(mut s.state, StreamDirect) else {
+        fail("missing H2 opening")
+    }
+    let mut request = take req
+    let direct = match take admission {
+        Error(status) => front_status_reply(status),
+        Ok(take guard) => {
+            if let Some(mut p) = request.policy {
+                p.guard = take guard
             }
-        },
-        PlaceTarget(take key, prefix) => {
-            let stripped_uri: Bytes = clone(list.slice(path, prefix, list.len(path)))
-            let mut stripped_head = front_mux_strip_head_prefix(method, take http1_head, prefix)
-            let opening = front_mux_opening(
-                source_peer,
-                take method,
-                take stripped_uri,
-                accepted,
-                trace,
-                mut stripped_head,
-            )
-            let at = std.clock.deadline_after_ms(host.mono_ns(clock), 5000u64)
-            let pending = StreamResolving(
-                box.new(take opening),
-                at,
-                inert,
-                Some(h2_request(take policy, take stripped_head, take coding)),
-            )
-            h2_insert_stream(
-                mut conn,
-                h2_new_stream(stream_id, take pending, is_head, chunked_req, end_stream),
-            )
-            match view routing {
-                Some(route) => {
-                    if request_place(
-                        route,
-                        take key,
-                        PlaceReplyH2(
-                            conn.connection_id,
-                            stream_id,
-                            route.origin,
-                            channel.sender(group_events),
-                        ),
+            match take target {
+                ChallengeTarget(
+                    take token,
+                ) => front_mux_resolve_challenge(routing, take token, clock),
+                NoPlaceTarget => front_place_reply(RefusedUnknown),
+                OwnTarget => {
+                    let id: LegId = (0u64, conn.connection_id, int.widen(sid))
+                    let writes = H2Write(conn.connection_id, sid, channel.sender(events))
+                    let answer = PlaceLive(channel.sender(events), None)
+                    match mux_open_leg(
+                        id,
+                        take answer,
+                        box.unbox(take head),
+                        take writes,
+                        true,
+                        false,
                     ) {
-                        return
+                        Ok(take leg) => {
+                            s.state = StreamActive(take leg, Some(take request))
+                            h2_insert_stream(mut conn, take s)
+                            return
+                        },
+                        Error(end) => front_mux_leg_reply(end),
                     }
-                    h2_send_leg_answer(mut conn, mut pool, mut scratch, stream_id, MuxLegBusy)
                 },
-                None => h2_send_leg_answer(
-                    mut conn,
-                    mut pool,
-                    mut scratch,
-                    stream_id,
-                    MuxLegUnknown,
-                ),
+                PlaceTarget(take key, _) => {
+                    if let Some(route) = view routing {
+                        let reply = PlaceReplyH2(
+                            conn.connection_id,
+                            sid,
+                            route.origin,
+                            channel.sender(events),
+                        )
+                        if request_place(route, take key, take reply) {
+                            s
+                                .state = StreamResolving(
+                                take head,
+                                at,
+                                inert,
+                                Some(take request),
+                                None,
+                            )
+                            h2_insert_stream(mut conn, take s)
+                            return
+                        }
+                        front_mux_leg_reply(MuxLegBusy)
+                    } else {
+                        front_mux_leg_reply(MuxLegUnknown)
+                    }
+                },
             }
         },
     }
+    h2_release_request(mut conn, mut pool, sid, Some(take request))
+    h2_insert_stream(mut conn, take s)
+    h2_send_direct_reply(mut conn, mut pool, mut scratch, sid, direct)
 }
 
 fn h2_send_leg_answer(
@@ -1085,7 +1150,7 @@ fn h2_on_engine_event(
                 let slice = list.slice(chunk, lo, hi)
                 h2_compact_req_body(mut r)
                 if s.chunked_req {
-                    front_mux_append_chunked_piece(mut r.req_body, slice)
+                    h2_queue_chunk(mut r, slice)
                 } else {
                     list.append(mut r.req_body, slice)
                 }
@@ -1513,7 +1578,7 @@ fn h2_owes_reply(group: EdgeTransportLoop) -> bool {
 
 fn h2_body_deadline(s: H2Stream) -> u64 noalloc {
     if !s.req_ended {
-        if let StreamResolving(_, _, _, Some(r)) | StreamActive(_, Some(r)) = view s.state {
+        if let StreamResolving(_, _, _, Some(r), _) | StreamActive(_, Some(r)) = view s.state {
             if let Some(p) = view r.policy {
                 if let At(_, d) = p.body_until {
                     return d
@@ -1882,7 +1947,7 @@ fn h2_finish_lookup(
     let mut s = take held
     let previous = replace(mut s.state, StreamDirect)
     if let StreamResolving(..) = view previous {
-        let StreamResolving(take head, _, inert, take req) = take previous else {
+        let StreamResolving(take head, _, inert, take req, _) = take previous else {
             fail("unreachable")
         }
         let id: LegId = (origin, conn.connection_id, int.widen(sid))
@@ -1937,7 +2002,7 @@ fn h2_on_cmd(
     id: u64,
     take cmd: H2FrontCmd,
     mut dest: FrontDestination,
-) {
+) waits {
     let Some(take h2_box) = replace(mut group.h2, None) else {
         return
     }
@@ -1952,7 +2017,29 @@ fn h2_on_cmd(
     let mut finish: Option[(u32, MuxLegEnd)] = None
     match take cmd {
         H2PlaceFound(sid, origin, take answer) => {
-            h2_finish_lookup(mut conn, mut h2p, events, sid, origin, take answer)
+            if let EdgeAdmitted(_) = view answer {
+                let EdgeAdmitted(take result) = take answer else {
+                    fail("missing admission")
+                }
+                if let Some(take stream) = map.remove(mut conn.streams, sid) {
+                    if let StreamResolving(_, _, _, Some(_), Some(_)) = view stream.state {
+                        h2_dispatch(
+                            mut conn,
+                            mut h2p.pool,
+                            mut h2p.scratch,
+                            events,
+                            group.routing,
+                            group.clock,
+                            take stream,
+                            take result,
+                        )
+                    } else {
+                        map.insert(mut conn.streams, sid, take stream)
+                    }
+                }
+            } else {
+                h2_finish_lookup(mut conn, mut h2p, events, sid, origin, take answer)
+            }
         },
         H2ReadOrder(sid, take ord) => {
             if let ReadCredit(session, grant) = take ord {

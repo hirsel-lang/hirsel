@@ -14,7 +14,9 @@ pub fn clear_alpn_challenge(directory: FrontDirectory, name: String) waits {
 // The '/' keeps these keys apart from HTTP-01 tokens, which are base64url.
 fn alpn_challenge_key(name: String) -> Bytes {
     let mut key: Bytes = clone(b"tls-alpn-01/")
-    list.append(mut key, string.as_bytes(name))
+    let mut lower = string.from(name)
+    string.make_ascii_lower(mut lower)
+    list.append(mut key, string.as_bytes(lower))
     take key
 }
 
@@ -227,22 +229,28 @@ type RelayHalf: send {
     clock: Clock,
 }
 
-fn relay_half(take job: RelayHalf) waits {
+fn edge_deadline(stop: Option[EdgeStop], now: u64, duration: u64) -> u64 {
+    clamp_edge_deadline(stop, int.saturating_add(now, duration))
+}
+
+fn relay_half(take job: RelayHalf) -> bool waits {
     let RelayHalf(from: take source, to: take sink, idle_ns, stop: take stop, clock) = take job
     let mut input = take source
     let mut output = take sink
+    let mut chunk: Bytes = list.with_capacity(EDGE_RELAY_CHUNK)
     loop {
-        let until = At(clock, clamp_edge_deadline(stop, host.mono_ns(clock) + idle_ns))
+        let until = At(clock, edge_deadline(stop, host.mono_ns(clock), idle_ns))
         if let Error(_) = host.recv_ready(mut input, until) {
-            return
+            return false
         }
-        let mut chunk: Bytes = list.with_capacity(EDGE_RELAY_CHUNK)
+        list.clear(mut chunk)
         match host.recv_bounded(mut input, mut chunk, EDGE_RELAY_CHUNK, until) {
-            Ok(n) if n > 0u64 => (),
-            Ok(..) | Error(..) => return,
+            Ok(0u64) => return true,
+            Ok(_) => (),
+            Error(_) => return false,
         }
         if !send_edge_bytes(mut output, chunk, until) {
-            return
+            return false
         }
     }
 }
@@ -276,7 +284,7 @@ fn relay_edge_stream(
     let Some(header) = proxy_v2_header(peer, local) else {
         return
     }
-    let dial_until = At(clock, clamp_edge_deadline(stop, host.mono_ns(clock) + EDGE_DIAL_NS))
+    let dial_until = At(clock, edge_deadline(stop, host.mono_ns(clock), EDGE_DIAL_NS))
     let Ok(take upstream) = host.connect(n, target, dial_until) else {
         return
     }
@@ -285,7 +293,7 @@ fn relay_edge_stream(
     if !send_edge_bytes(
         mut sink,
         header,
-        At(clock, clamp_edge_deadline(stop, host.mono_ns(clock) + EDGE_DIAL_NS)),
+        At(clock, edge_deadline(stop, host.mono_ns(clock), EDGE_DIAL_NS)),
     ) {
         return
     }
@@ -305,21 +313,26 @@ fn relay_edge_stream(
     ) else {
         return
     }
-    relay_half(RelayHalf(
+    let eof = relay_half(RelayHalf(
         from: take reader,
         to: take sink,
         idle_ns,
         stop: share_opt_edge_stop(stop),
         clock,
     ))
-    let _ = task.cancel_join(take back)
+    if eof {
+        // Dropping the forward WriteHalf signals EOF upstream. Its reply can still be in flight.
+        let _ = task.join(take back)
+    } else {
+        let _ = task.cancel_join(take back)
+    }
 }
 
 fn refuse_head(mut output: WriteHalf, status: u16, stop: Option[EdgeStop], clock: Clock) waits {
     if edge_draining(stop) {
         return
     }
-    let end = clamp_edge_deadline(stop, host.mono_ns(clock) + EDGE_DIAL_NS)
+    let end = edge_deadline(stop, host.mono_ns(clock), EDGE_DIAL_NS)
     let _ = std.http_writer.reply_error_until(mut output, status, Some(1), clock, end, None)
 }
 
@@ -358,15 +371,16 @@ fn serve_http_request(take job: EdgeHttpWork) waits {
     let mut head = std.http1.head()
     loop {
         let until = At(clock, clamp_edge_deadline(stop, head_end))
+        if list.len(buffer) == std.http1.HEAD_MAX {
+            refuse_head(mut output, head_overflow_status(cursor), stop, clock)
+            let _ = channel.send(events, EdgeWorkEnded(id))
+            return
+        }
         let spare = list.capacity(buffer) - list.len(buffer)
         let want = if spare > 0u64 {
             order.min(spare, std.http1.HEAD_MAX - list.len(buffer))
         } else {
             let add = order.min(EDGE_HTTP_INIT_BUF, std.http1.HEAD_MAX - list.len(buffer))
-            if add == 0u64 {
-                let _ = channel.send(events, EdgeWorkEnded(id))
-                return
-            }
             if let Error(_) = list.try_reserve(mut buffer, add) {
                 let _ = channel.send(events, EdgeWorkEnded(id))
                 return
@@ -450,7 +464,7 @@ fn serve_http_request(take job: EdgeHttpWork) waits {
                 clamp_edge_deadline(
                     stop,
                     order.min(
-                        accepted + EDGE_HANDSHAKE_NS,
+                        int.saturating_add(accepted, EDGE_HANDSHAKE_NS),
                         int.saturating_add(host.mono_ns(clock), EDGE_CHALLENGE_NS),
                     ),
                 ),
@@ -463,13 +477,17 @@ fn serve_http_request(take job: EdgeHttpWork) waits {
         clamp_edge_deadline(
             stop,
             order.max(
-                accepted + EDGE_HANDSHAKE_NS,
+                int.saturating_add(accepted, EDGE_HANDSHAKE_NS),
                 int.saturating_add(host.mono_ns(clock), EDGE_DIAL_NS),
             ),
         ),
     )
     let _ = send_edge_bytes(mut output, reply, write_until)
     let _ = channel.send(events, EdgeWorkEnded(id))
+}
+
+fn acme_http_method(method: Bytes) -> bool noalloc {
+    method == b"GET" || method == b"HEAD"
 }
 
 fn http_edge_reply(
@@ -480,7 +498,11 @@ fn http_edge_reply(
 ) -> Bytes waits {
     let target = list.slice(buffer, head.target.start, head.target.end)
     if let Some(take token) = acme_http01_token(target) {
-        let head_only = list.slice(buffer, head.method.start, head.method.end) == b"HEAD"
+        let method = list.slice(buffer, head.method.start, head.method.end)
+        if !acme_http_method(method) {
+            return b"HTTP/1.1 405 Method Not Allowed\r\nAllow: GET, HEAD\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+        }
+        let head_only = method == b"HEAD"
         return front_direct_answer(
             front_direct_reply_http1(front_challenge_reply(resolve_challenge(
                 routing,

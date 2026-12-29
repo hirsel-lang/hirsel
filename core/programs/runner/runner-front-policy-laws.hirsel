@@ -4,21 +4,13 @@ fn edge_law_key(group: Bytes, prefix: Option[String]) -> Arc[EdgeQuotaKey] {
 
 fn edge_law_claim(
     mut counters: EdgeCounters,
-    reply_tx: Sender[Result[Option[EdgeGuard], u16]],
     key: Arc[EdgeQuotaKey],
     client: Ip,
     now: u64,
     rate: Option[EdgeRate],
     concurrent: Option[u64],
 ) -> Result[Option[EdgeGuard], u16] {
-    let request = EdgeQuotaRequest(
-        key: arc.share(key),
-        client,
-        now,
-        rate,
-        concurrent,
-        reply: channel.sender(reply_tx),
-    )
+    let request = EdgeQuotaRequest(key: arc.share(key), client, now, rate, concurrent)
     claim_edge_slot(mut counters, request)
 }
 
@@ -28,13 +20,6 @@ fn edge_law_bucket(c: EdgeCounters, key: EdgeQuotaKey, client: Ip) -> View[EdgeB
 
 @test
 fn edge_noisy_tenant_isolated() -> Result[(), String] {
-    let (
-        to,
-        _rx,
-    ): (
-        Sender[Result[Option[EdgeGuard], u16]],
-        Receiver[Result[Option[EdgeGuard], u16]],
-    ) = channel.new(1u64)
     let mut counters = edge_counters()
     let loud = edge_law_key(b"loud", None)
     let quiet = edge_law_key(b"quiet", None)
@@ -51,7 +36,6 @@ fn edge_noisy_tenant_isolated() -> Result[(), String] {
             Some(take guard),
         ) = edge_law_claim(
             mut counters,
-            to,
             loud,
             client,
             0u64,
@@ -63,17 +47,15 @@ fn edge_noisy_tenant_isolated() -> Result[(), String] {
         list.push(mut guards, take guard)
     }
     let ip = V4(10u8, 1u8, 0u8, 0u8)
-    let Error(429u16) = edge_law_claim(mut counters, to, loud, ip, 0u64, Some(rate), None) else {
+    let Error(429u16) = edge_law_claim(mut counters, loud, ip, 0u64, Some(rate), None) else {
         return Error("missing per-tenant client cap")
     }
     let Error(
         503u16,
-    ) = edge_law_claim(mut counters, to, loud, ip, 0u64, None, Some(EDGE_QUOTA_MAX)) else {
+    ) = edge_law_claim(mut counters, loud, ip, 0u64, None, Some(EDGE_QUOTA_MAX)) else {
         return Error("missing per-tenant concurrency cap")
     }
-    let Ok(
-        Some(_),
-    ) = edge_law_claim(mut counters, to, quiet, ip, 0u64, Some(rate), Some(1u64)) else {
+    let Ok(Some(_)) = edge_law_claim(mut counters, quiet, ip, 0u64, Some(rate), Some(1u64)) else {
         return Error("other tenant could not claim a slot")
     }
     drop(take guards)
@@ -258,13 +240,6 @@ fn edge_ref_show_op(op: EdgeRefOp, mut out: String) {
 }
 
 fn edge_ref_trial(ops: List[EdgeRefOp]) -> Result[(), String] {
-    let (
-        take reply_tx,
-        _reply_rx,
-    ): (
-        Sender[Result[Option[EdgeGuard], u16]],
-        Receiver[Result[Option[EdgeGuard], u16]],
-    ) = channel.new(1u64)
     let mut counters = edge_counters()
     let mut guards: List[EdgeGuard] = list.new()
     let mut ref_buckets: List[EdgeRefBucket] = list.new()
@@ -321,7 +296,6 @@ fn edge_ref_trial(ops: List[EdgeRefOp]) -> Result[(), String] {
         let ref_res = edge_ref_step(mut ref_buckets, mut ref_active_keys, op, call_now)
         let prod_res = edge_law_claim(
             mut counters,
-            reply_tx,
             edge_ref_key(op.key_id),
             edge_ref_ip(op.client_id),
             call_now,
@@ -447,4 +421,118 @@ fn front_inert_policy_preserves_intermediate_limits() {
         let result = front_response_headers(mut raw, mut head, policy, true)
         assert(option.is_some(result) == (count == 61u64))
     }
+}
+
+@test
+fn edge_trust_never_admits_a_zero_width_network() {
+    for name in ["x-forwarded-for", "fly-client-ip", "x-source"] {
+        let mut policy = edge_default_policy()
+        for cidr in ["0.0.0.0/0", "::/0", "::ffff:0.0.0.0/96"] {
+            let cases: List[
+                List[String],
+            ] = [[clone(cidr)], ["10.0.0.0/8", clone(cidr)], [clone(cidr), "::1/128"]]
+            for cidrs in cases {
+                policy.trusted_peer = Some(EdgePeer(cidrs: clone(cidrs), header: clone(name)))
+                assert(!is_compilable_policy(policy))
+            }
+        }
+        for cidr in ["0.0.0.0/1", "::/1", "::ffff:0.0.0.0/97", "127.0.0.1/32", "::1/128"] {
+            policy.trusted_peer = Some(EdgePeer(cidrs: [clone(cidr)], header: clone(name)))
+            assert(is_compilable_policy(policy))
+        }
+    }
+}
+
+fn front_law_transport(
+    tasks: Tasks,
+    clock: Clock,
+    take events: Sender[FrontEvent],
+    take routing: Option[FrontRouting],
+    take shared: Option[SharedReceive],
+) -> EdgeTransportLoop {
+    let mut cfg = std.http.defaults()
+    cfg.sockets_max = 64u64
+    edge_transport_loop(
+        tasks,
+        clock,
+        take cfg,
+        GroupLimits(
+            generation: 1u64,
+            frame: 16384u64,
+            reader_bytes: 262144u64,
+            writer_bytes: 131072u64,
+            scratch: 16384u64,
+            wire_wants_max: 64u64,
+            calls_max: 256u32,
+        ),
+        result.unwrap(std.router.published_index(list.new())),
+        take routing,
+        take shared,
+        take events,
+    )
+}
+
+@test
+fn front_unit_room_tracks_only_outstanding_writes(
+    tasks: Tasks,
+    clock: Clock,
+) -> Result[(), String] waits {
+    let (events, _inbox): (Sender[FrontEvent], Receiver[FrontEvent]) = channel.new(256u64)
+    let mut group = front_law_transport(tasks, clock, take events, None, None)
+    let (out, _input): (Sender[FrontIn], Receiver[FrontIn]) = channel.new(256u64)
+    let mut site = place_front_loop(group, take out)
+    let (peer, _reader): (Sender[FrontEvent], Receiver[FrontEvent]) = channel.new(256u64)
+    let room = site.table.unit_left
+    let release = FrontRelease(auth_end: None, guarded: false, starts_frame: true)
+    for id in 1u64 .. 34u64 {
+        site.table.last_session = id
+        let client = relayed_front_connection(
+            id,
+            H1Read(id, 1u64, channel.sender(peer)),
+            H1Write(id, 1u64, channel.sender(peer)),
+            (1u64, id, 1u64),
+        )
+        map.insert(mut group.clients.connections, id, take client)
+        map.insert(mut site.table.sessions, id, id)
+        assert(front_framed(mut group, mut site, id, 1024u64, 500u64, 500u64))
+    }
+    assert(front_gate_unit(mut group, mut site, 1u64, 1u64, 1u64, release, b"staged"))
+    assert(site.table.unit_left < room)
+    assert(front_binding_ended(mut group, mut site, 1u64, Slow))
+    site.watermark = 1u64
+    assert(front_release_staged(mut group, mut site))
+    assert(site.table.unit_left == room && std.omap.len(site.table.holders) == 0u64)
+    for id in 2u64 .. 34u64 {
+        let body = h2_backpressure_pattern(id * 8u64, id)
+        let _ = result.unwrap(front_hold_unit(mut group, mut site, id, body))
+        if id == 33u64 {
+            let _ = result.unwrap(front_hold_unit(mut group, mut site, id, body))
+        } else {
+            assert(front_gate_unit(mut group, mut site, 1u64, id, 2u64, release, take body))
+        }
+    }
+    let left = site.table.unit_left
+    let large = h2_backpressure_pattern(room, 7u64)
+    for dep in [0u64, 1u64, FRONT_NEVER_NS] {
+        assert(front_gate_unit(mut group, mut site, 1u64, 1u64, dep, release, clone(large)))
+        assert(site.table.unit_left == left && deque.len(site.flow.staged) == 31u64)
+        assert(map.len(site.table.rows) == 33u64)
+    }
+    assert(front_send(mut group, mut site, Sent(33u64)))
+    assert(std.omap.len(site.table.holders) == 31u64)
+    let need = h2_backpressure_pattern(room - 200u64, 1u64)
+    let _ = result.unwrap(front_hold_unit(mut group, mut site, 33u64, need))
+    assert(!map.contains(site.table.rows, 32u64))
+    assert(deque.len(site.flow.staged) == map.len(site.table.rows) - 2u64)
+    assert(map.len(site.flow.staged_sessions) == deque.len(site.flow.staged))
+    let mut held = 0u64
+    for (_, row) in site.table.rows {
+        held += row.unit_held
+    }
+    assert(site.table.unit_left + held == room)
+    for id in 1u64 .. 34u64 {
+        assert(finish_front_client(mut group, mut site, id))
+    }
+    assert(site.table.unit_left == room && std.omap.len(site.table.holders) == 0u64)
+    Ok(())
 }
