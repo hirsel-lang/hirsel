@@ -58,9 +58,12 @@ type State {
     failing_tests: List[String],
     last_checked_at: i64,
     infra_fault: String,
+    infra_last_alert_at: i64,
 }
 
 const INFRA_PREFIX: String = "GUARD3_INFRA:"
+
+const INFRA_REPAGE_SECONDS: i64 = 3600
 
 fn load(root: Dir) -> Result[State, String] waits {
     let mut raw = string.new()
@@ -73,6 +76,7 @@ fn load(root: Dir) -> Result[State, String] waits {
             failing_tests: [],
             last_checked_at: 0,
             infra_fault: "",
+            infra_last_alert_at: 0,
         )),
         Error(
             std.file.Io(NotFound | Denied | Exists | Closed | Other(..) | NoSpace)
@@ -279,21 +283,51 @@ fn is_infra_error(msg: String) -> bool {
         || is_infra_text(msg)
 }
 
+fn command_detail(code: u64, raw: String, err: String, diagnostic: String) -> String {
+    let mut detail = "exit status \(code)"
+    if string.trim(diagnostic) != "" {
+        string.push(mut detail, " diagnostic: \(excerpt(diagnostic))")
+    }
+    if string.trim(err) != "" {
+        string.push(mut detail, " stderr: \(excerpt(err))")
+    }
+    if string.trim(raw) != "" {
+        string.push(mut detail, " stdout: \(excerpt(raw))")
+    }
+    excerpt(detail)
+}
+
 fn infra_fault(pkg: String, selected: u64, executed: u64, detail: String) -> String {
     "\(INFRA_PREFIX)\(pkg) executed \(executed)/\(selected): \(excerpt(detail))"
 }
 
-fn held_state(take sha: String, take failing: List[String], now: i64, fault: String) -> State {
+fn incomplete_batch_fault(pkg: String, selected: u64, executed: u64, detail: String) -> String {
+    infra_fault(pkg, selected, executed, "incomplete batch execution: \(detail)")
+}
+
+fn held_state(
+    take sha: String,
+    take failing: List[String],
+    now: i64,
+    fault: String,
+    alert_at: i64,
+) -> State {
     State(
         last_checked_sha: sha,
         failing_tests: failing,
         last_checked_at: now,
         infra_fault: clone(fault),
+        infra_last_alert_at: alert_at,
     )
 }
 
-fn should_page_fault(old_fault: String, fault: String) -> bool {
-    old_fault != fault
+fn should_repage_fault(old_fault: String, fault: String, last_alert_at: i64, now: i64) -> bool {
+    fault != ""
+        && (
+            old_fault != fault
+                || last_alert_at == 0
+                || now >= last_alert_at && now - last_alert_at >= INFRA_REPAGE_SECONDS
+        )
 }
 
 fn is_infra_marker(id: String) -> bool {
@@ -363,19 +397,32 @@ fn parse(
     err: String,
 ) -> Result[Report, String] {
     if code == 75 || (code != 0 && is_infra_text(err)) {
-        return Error(infra_fault(pkg, list.len(expected), 0, "\(excerpt(err)) \(excerpt(raw))"))
+        return Error(infra_fault(pkg, list.len(expected), 0, command_detail(code, raw, err, "")))
     }
     let mut errors: List[(String, String)] = []
     let mut seen: List[String] = []
     region r {
         let Ok(doc) = std.json.parse(r, raw) else {
             if code != 0 && is_infra_text(raw) {
-                return Error(infra_fault(pkg, list.len(expected), 0, excerpt(raw)))
+                return Error(infra_fault(
+                    pkg,
+                    list.len(expected),
+                    0,
+                    command_detail(code, raw, err, ""),
+                ))
             }
             if code != 0 && string.trim(err) != "" {
-                return Ok(Report(ran: 0, errors: [(marker(pkg, err), excerpt(err))]))
+                return Ok(Report(
+                    ran: 0,
+                    errors: [(marker(pkg, err), command_detail(code, raw, err, err))],
+                ))
             }
-            return Error(infra_fault(pkg, list.len(expected), 0, "invalid test JSON"))
+            return Error(infra_fault(
+                pkg,
+                list.len(expected),
+                0,
+                command_detail(code, raw, err, "invalid test JSON"),
+            ))
         }
         let mut transport_diag = false
         if let Ok(Arr(diags)) = std.json.array_field(doc, "diagnostics") {
@@ -391,15 +438,33 @@ fn parse(
             let blocked = std.json.text_field(error, "exit_class") == Ok("blocked")
                 || std.json.text_field(error, "code") == Ok("unavailable")
             if transport_diag || blocked || is_infra_text(message) {
-                return Error(infra_fault(pkg, list.len(expected), 0, excerpt(message)))
+                return Error(infra_fault(
+                    pkg,
+                    list.len(expected),
+                    0,
+                    command_detail(code, raw, err, message),
+                ))
             }
             if code == 0 {
-                return Error(infra_fault(pkg, list.len(expected), 0, "missing results for \(pkg)"))
+                return Error(infra_fault(
+                    pkg,
+                    list.len(expected),
+                    0,
+                    command_detail(code, raw, err, "missing results for \(pkg)"),
+                ))
             }
-            return Ok(Report(ran: 0, errors: [(marker(pkg, message), excerpt(message))]))
+            return Ok(Report(
+                ran: 0,
+                errors: [(marker(pkg, message), command_detail(code, raw, err, message))],
+            ))
         }
         let Ok(Arr(rows)) = std.json.array_field(payload, "tests") else {
-            return Error(infra_fault(pkg, list.len(expected), 0, "missing test rows"))
+            return Error(infra_fault(
+                pkg,
+                list.len(expected),
+                0,
+                command_detail(code, raw, err, "missing test rows"),
+            ))
         }
         for row in rows {
             let id = std.json.text_field(row, "definition") ?=> |_| "missing definition"
@@ -433,17 +498,25 @@ fn parse(
                 let e = std.json.object_field(doc, "error") ?=> |_| "unexplained nonzero test exit"
                 let msg = std.json.text_field(e, "message") ?=> |_| "missing diagnostic"
                 if !is_infra_text(msg) {
-                    return Ok(Report(ran: 0, errors: [(marker(pkg, msg), excerpt(msg))]))
+                    return Ok(Report(
+                        ran: 0,
+                        errors: [(marker(pkg, msg), command_detail(code, raw, err, msg))],
+                    ))
                 }
             }
-            let detail = if let Ok(e) = std.json.object_field(doc, "error") {
+            let diagnostic = if let Ok(e) = std.json.object_field(doc, "error") {
                 result.unwrap_or(std.json.text_field(e, "message"), "incomplete execution")
             } else if string.trim(err) != "" {
                 clone(err)
             } else {
                 "incomplete execution"
             }
-            return Error(infra_fault(pkg, list.len(expected), list.len(seen), detail))
+            return Error(infra_fault(
+                pkg,
+                list.len(expected),
+                list.len(seen),
+                command_detail(code, raw, err, diagnostic),
+            ))
         }
         if code != 0 && list.is_empty(errors) {
             let e = std.json.object_field(doc, "error") ?=> |_| "unexplained nonzero test exit"
@@ -451,9 +524,14 @@ fn parse(
             let blocked = std.json.text_field(e, "exit_class") == Ok("blocked")
                 || std.json.text_field(e, "code") == Ok("unavailable")
             if transport_diag || blocked || is_infra_text(msg) {
-                return Error(infra_fault(pkg, list.len(expected), list.len(seen), excerpt(msg)))
+                return Error(infra_fault(
+                    pkg,
+                    list.len(expected),
+                    list.len(seen),
+                    command_detail(code, raw, err, msg),
+                ))
             }
-            list.push(mut errors, (marker(pkg, msg), excerpt(msg)))
+            list.push(mut errors, (marker(pkg, msg), command_detail(code, raw, err, msg)))
         } else if list.is_empty(seen) || list.len(seen) != list.len(expected) {
             return Error("\(pkg) incomplete run \(list.len(seen))/\(list.len(expected))")
         }
@@ -839,7 +917,21 @@ fn report_needs_fs(report: Report) -> bool {
     false
 }
 
+fn report_detail(report: Report) -> String {
+    for (name, detail) in report.errors {
+        let mut out = string.new()
+        string.push(mut out, name)
+        string.push(mut out, ": ")
+        string.push(mut out, detail)
+        return take out
+    }
+    "no test diagnostic was returned"
+}
+
 fn tests(h: Host, pkg: String, ids: List[String]) -> Result[Report, String] waits {
+    if list.is_empty(ids) {
+        return Error(incomplete_batch_fault(pkg, 0, 0, "no tests selected"))
+    }
     let batches = chunk_ids(ids, MAX_REMOTE_BATCH)
     let mut total = Report(ran: 0, errors: [])
     let mut fault = string.new()
@@ -863,8 +955,11 @@ fn tests(h: Host, pkg: String, ids: List[String]) -> Result[Report, String] wait
     if fault != "" {
         return Error(clone(fault))
     }
+    if total.ran == 0 {
+        return Error(incomplete_batch_fault(pkg, list.len(ids), 0, report_detail(total)))
+    }
     if total.ran != list.len(ids) {
-        return Error(infra_fault(pkg, list.len(ids), total.ran, "incomplete batch execution"))
+        return Error(incomplete_batch_fault(pkg, list.len(ids), total.ran, report_detail(total)))
     }
     Ok(take total)
 }
@@ -1046,6 +1141,40 @@ fn notify(h: Host, targets: List[String], message: String) -> Result[(), String]
     Ok(())
 }
 
+fn hold_infra_fault(
+    h: Host,
+    take old_sha: String,
+    take old_failing: List[String],
+    old_fault: String,
+    old_alert_at: i64,
+    now: i64,
+    fault: String,
+) -> Result[(), String] waits {
+    let page = should_repage_fault(clone(old_fault), clone(fault), old_alert_at, now)
+    let alert_at = if page {
+        now
+    } else {
+        old_alert_at
+    }
+    let held = held_state(clone(old_sha), clone(old_failing), now, clone(fault), alert_at)
+    let message = "Guard 3 infrastructure fault\n\(held.infra_fault)\nheld last_checked_sha \(held.last_checked_sha)"
+    if page {
+        notify_guard(h, message)?
+    } else {
+        log(
+            h,
+            "persistent Guard 3 fault remains active; next alert is bounded to the hourly re-page window",
+        )
+    }
+    if h.dry {
+        log(h, "dry-run state held at \(held.last_checked_sha)")
+    } else {
+        std.file.replace(h.root, "state.json", string.as_bytes(encode(held)))
+            ?=> |_| "cannot replace state.json"
+    }
+    Error(clone(fault))
+}
+
 fn alert(
     h: Host,
     base: String,
@@ -1123,57 +1252,49 @@ fn tick_locked(h: Host, now: i64, force: bool) -> Result[(), String] waits {
         last_checked_at: now,
         failing_tests: clone(old.failing_tests),
         infra_fault: "",
+        infra_last_alert_at: 0,
     )
     if !force && ancestor && list.is_empty(history(h, base, head, false)?) {
+        if old.infra_fault != "" {
+            return hold_infra_fault(
+                h,
+                clone(old.last_checked_sha),
+                clone(old.failing_tests),
+                clone(old.infra_fault),
+                old.infra_last_alert_at,
+                now,
+                clone(old.infra_fault),
+            )
+        }
         log(h, "no-op \(head) no relevant changes")
     } else {
         let std_ran = match std_ready(h, head) {
             Ok(ran) => ran,
             Error(fault) if is_infra_error(fault) => {
-                let held = held_state(
+                return hold_infra_fault(
+                    h,
                     clone(old.last_checked_sha),
                     clone(old.failing_tests),
+                    clone(old.infra_fault),
+                    old.infra_last_alert_at,
                     now,
-                    fault,
+                    clone(fault),
                 )
-                if should_page_fault(clone(old.infra_fault), clone(held.infra_fault)) {
-                    let message = "Guard 3 infrastructure fault\n\(held.infra_fault)\nheld last_checked_sha \(held.last_checked_sha)"
-                    notify_guard(h, message)?
-                } else {
-                    log(h, "suppressed repeated Guard 3 fault \(held.infra_fault)")
-                }
-                if h.dry {
-                    log(h, "dry-run state held at \(held.last_checked_sha)")
-                } else {
-                    std.file.replace(h.root, "state.json", string.as_bytes(encode(held)))
-                        ?=> |_| "cannot replace state.json"
-                }
-                return Ok(())
             },
             Error(e) => return Error(e),
         }
         let report = match all(h, std_ran) {
             Ok(report) => report,
             Error(fault) if is_infra_error(fault) => {
-                let held = held_state(
+                return hold_infra_fault(
+                    h,
                     clone(old.last_checked_sha),
                     clone(old.failing_tests),
+                    clone(old.infra_fault),
+                    old.infra_last_alert_at,
                     now,
-                    fault,
+                    clone(fault),
                 )
-                if should_page_fault(clone(old.infra_fault), clone(held.infra_fault)) {
-                    let message = "Guard 3 infrastructure fault\n\(held.infra_fault)\nheld last_checked_sha \(held.last_checked_sha)"
-                    notify_guard(h, message)?
-                } else {
-                    log(h, "suppressed repeated Guard 3 fault \(held.infra_fault)")
-                }
-                if h.dry {
-                    log(h, "dry-run state held at \(held.last_checked_sha)")
-                } else {
-                    std.file.replace(h.root, "state.json", string.as_bytes(encode(held)))
-                        ?=> |_| "cannot replace state.json"
-                }
-                return Ok(())
             },
             Error(e) => return Error(e),
         }
@@ -1199,25 +1320,15 @@ fn tick_locked(h: Host, now: i64, force: bool) -> Result[(), String] waits {
             ) {
                 Ok(()) => (),
                 Error(fault) if is_infra_error(fault) => {
-                    let held = held_state(
+                    return hold_infra_fault(
+                        h,
                         clone(old.last_checked_sha),
                         clone(old.failing_tests),
+                        clone(old.infra_fault),
+                        old.infra_last_alert_at,
                         now,
-                        fault,
+                        clone(fault),
                     )
-                    if should_page_fault(clone(old.infra_fault), clone(held.infra_fault)) {
-                        let message = "Guard 3 infrastructure fault\n\(held.infra_fault)\nheld last_checked_sha \(held.last_checked_sha)"
-                        notify_guard(h, message)?
-                    } else {
-                        log(h, "suppressed repeated Guard 3 fault \(held.infra_fault)")
-                    }
-                    if h.dry {
-                        log(h, "dry-run state held at \(held.last_checked_sha)")
-                    } else {
-                        std.file.replace(h.root, "state.json", string.as_bytes(encode(held)))
-                            ?=> |_| "cannot replace state.json"
-                    }
-                    return Ok(())
                 },
                 Error(e) => return Error(e),
             }
@@ -1285,6 +1396,7 @@ fn encode(state: State) -> String {
     std.json.builder_field_i64(mut b, "last_checked_at", state.last_checked_at)
     if state.infra_fault != "" {
         std.json.builder_field_str(mut b, "infra_fault", state.infra_fault)
+        std.json.builder_field_i64(mut b, "infra_last_alert_at", state.infra_last_alert_at)
     }
     std.json.end_object(mut b)
     std.json.finish_builder(take b)
@@ -1314,11 +1426,13 @@ fn decode(raw: String) -> Result[State, String] {
             }
         }
         let fault = result.unwrap_or(std.json.text_field(doc, "infra_fault"), "")
+        let last_alert = result.unwrap_or(std.json.i64_field(doc, "infra_last_alert_at"), 0)
         Ok(State(
             last_checked_sha: sha,
             last_checked_at: at,
             failing_tests: difference(ids, []),
             infra_fault: fault,
+            infra_last_alert_at: last_alert,
         ))
     }
 }
