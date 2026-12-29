@@ -70,7 +70,9 @@ Copy `tools/perf/mine` to `$WORKSPACE/tools/perf/mine` when the portfolio change
 
 The portable runner and its workloads are staged at the revision of the kit on the measuring box, so
 the `git` profile has to admit any revision for those paths. A workload that landed after that
-revision is unavailable until the box gets a later kit.
+revision is unavailable until the box gets a later kit. The compiler kit has no profiler and no
+product programs: profiles and the product rows (`place-*`, `fleet-deploy`, `actor-churn`,
+`cold-deploy`) use the box's `~/.cache/hirsel/self-host`.
 
 An `entry` of `hirsel-public-benchmarks/<suite>/workload.json` names a portable workload kept in
 the `hirsel-public-benchmarks` repository beside this one. The miner stages those suites from
