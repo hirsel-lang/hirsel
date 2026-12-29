@@ -1,0 +1,909 @@
+const LLC_LOAD_MISS_CYCLES: f64 = 180.0
+
+const DEAD_SOURCE_CLONE_CYCLES: f64 = 45.0
+
+const NON_ESCAPING_HEAP_ALLOC_CYCLES: f64 = 95.0
+
+const UNIQUE_RC_COW_CHECK_CYCLES: f64 = 12.0
+
+const HIDDEN_SRET_COPY_CYCLES: f64 = 24.0
+
+const GPR_XMM_TRANSITION_CYCLES: f64 = 8.0
+
+const SMALL_SCOPED_INLINE_REFUSAL_CYCLES: f64 = 18.0
+
+const CALLEE_SAVED_SPILL_CYCLES: f64 = 6.0
+
+const FROZEN_PLAN_DYNAMIC_LOOP_CYCLES: f64 = 35.0
+
+const FROZEN_PLAN_DYNAMIC_DISPATCH_CYCLES: f64 = 28.0
+
+const LAYOUT_RSS_HOT_SHARE: f64 = 0.5
+
+const HEAP_ALLOC_HEADER_BYTES: u64 = 64u64
+
+const RSS_BYTE_TO_CYCLE_WEIGHT: f64 = 0.25
+
+const PARITY_DEFICIT_CYCLE_BASE: f64 = 1000000.0
+
+const PADDING_PCT_TOLERANCE: f64 = 0.5
+
+type LayoutCounters: codec + readable + buildable {
+    sizeof_bytes: u64,
+    live_field_bits: u64,
+    padding_pct: f64,
+    list_option_bloat_bytes: u64,
+    llc_load_misses: u64,
+    vm_rss_bytes: u64,
+}
+
+type OwnershipCounters: codec + readable + buildable {
+    dead_source_clones: u64,
+    non_escaping_heap_allocs: u64,
+    unique_rc_cow_checks: u64,
+}
+
+type AbiCounters: codec + readable + buildable {
+    hidden_sret_copies: u64,
+    gpr_xmm_transitions: u64,
+    small_scoped_inline_refusals: u64,
+    callee_saved_spills: u64,
+}
+
+type ComptimePlanCounters: codec + readable + buildable {
+    frozen_plan_dynamic_loops: u64,
+    frozen_plan_dynamic_dispatches: u64,
+    frozen_plan_modules: List[String],
+}
+
+type StructuralCounters: codec + readable + buildable {
+    layout: LayoutCounters,
+    ownership: OwnershipCounters,
+    abi: AbiCounters,
+    comptime_plan: ComptimePlanCounters,
+}
+
+type StructuralUpside: codec + readable + buildable {
+    layout_cycles: f64,
+    ownership_cycles: f64,
+    abi_cycles: f64,
+    comptime_plan_cycles: f64,
+    estimated_cycle_upside: f64,
+    estimated_rss_upside_bytes: u64,
+    upside_score: f64,
+    dominant_category: String,
+}
+
+type StructuralCounterSample: codec + readable + buildable {
+    id: String,
+    lead_id: Option[String],
+    suite: String,
+    workload: String,
+    consumer: String,
+    owner: String,
+    hirsel_sha: String,
+    driver_digest: String,
+    measured_epoch: f64,
+    counters: StructuralCounters,
+    upside: StructuralUpside,
+    evidence: String,
+}
+
+type StructuralCounterAggregate: codec + readable {
+    key: String,
+    lead_id: Option[String],
+    consumers: List[String],
+    workloads: List[String],
+    sample_count: u64,
+    counters: StructuralCounters,
+    upside: StructuralUpside,
+}
+
+type SuperParityOpportunity: codec + readable {
+    id: String,
+    source_kind: String,
+    owner: String,
+    consumer: String,
+    title: String,
+    dominant_category: String,
+    estimated_cycle_upside: f64,
+    estimated_rss_upside_bytes: u64,
+    parity_factor: Option[f64],
+    upside_score: f64,
+    qualification_state: String,
+    refresh_needed: bool,
+    next: String,
+}
+
+fn empty_layout_counters() -> LayoutCounters {
+    LayoutCounters(
+        sizeof_bytes: 0u64,
+        live_field_bits: 0u64,
+        padding_pct: 0.0,
+        list_option_bloat_bytes: 0u64,
+        llc_load_misses: 0u64,
+        vm_rss_bytes: 0u64,
+    )
+}
+
+fn empty_ownership_counters() -> OwnershipCounters {
+    OwnershipCounters(
+        dead_source_clones: 0u64,
+        non_escaping_heap_allocs: 0u64,
+        unique_rc_cow_checks: 0u64,
+    )
+}
+
+fn empty_abi_counters() -> AbiCounters {
+    AbiCounters(
+        hidden_sret_copies: 0u64,
+        gpr_xmm_transitions: 0u64,
+        small_scoped_inline_refusals: 0u64,
+        callee_saved_spills: 0u64,
+    )
+}
+
+fn empty_comptime_plan_counters() -> ComptimePlanCounters {
+    ComptimePlanCounters(
+        frozen_plan_dynamic_loops: 0u64,
+        frozen_plan_dynamic_dispatches: 0u64,
+        frozen_plan_modules: [],
+    )
+}
+
+fn empty_structural_counters() -> StructuralCounters {
+    StructuralCounters(
+        layout: empty_layout_counters(),
+        ownership: empty_ownership_counters(),
+        abi: empty_abi_counters(),
+        comptime_plan: empty_comptime_plan_counters(),
+    )
+}
+
+fn compute_padding_pct(sizeof_bytes: u64, live_field_bits: u64) -> Result[f64, String] {
+    if sizeof_bytes == 0u64 {
+        if live_field_bits > 0u64 {
+            return Error("live_field_bits exceeds sizeof_bytes * 8")
+        }
+        return Ok(0.0)
+    }
+    let total_bits = int.saturating_mul(sizeof_bytes, 8u64)
+    if live_field_bits > total_bits {
+        return Error("live_field_bits exceeds sizeof_bytes * 8")
+    }
+    let wasted_bits = total_bits - live_field_bits
+    Ok((float.from_int(wasted_bits) / float.from_int(total_bits)) * 100.0)
+}
+
+fn compute_structural_upside(c: StructuralCounters) -> StructuralUpside {
+    let layout = view c.layout
+    let ownership = view c.ownership
+    let abi = view c.abi
+    let cp = view c.comptime_plan
+
+    let layout_cycles = float.from_int(layout.llc_load_misses) * LLC_LOAD_MISS_CYCLES
+    let ownership_cycles = float.from_int(ownership.dead_source_clones) * DEAD_SOURCE_CLONE_CYCLES
+        + float.from_int(ownership.non_escaping_heap_allocs) * NON_ESCAPING_HEAP_ALLOC_CYCLES
+        + float.from_int(ownership.unique_rc_cow_checks) * UNIQUE_RC_COW_CHECK_CYCLES
+    let abi_cycles = float.from_int(abi.hidden_sret_copies) * HIDDEN_SRET_COPY_CYCLES
+        + float.from_int(abi.gpr_xmm_transitions) * GPR_XMM_TRANSITION_CYCLES
+        + float.from_int(abi.small_scoped_inline_refusals) * SMALL_SCOPED_INLINE_REFUSAL_CYCLES
+        + float.from_int(abi.callee_saved_spills) * CALLEE_SAVED_SPILL_CYCLES
+    let comptime_plan_cycles = float.from_int(cp.frozen_plan_dynamic_loops)
+        * FROZEN_PLAN_DYNAMIC_LOOP_CYCLES
+        + float.from_int(cp.frozen_plan_dynamic_dispatches) * FROZEN_PLAN_DYNAMIC_DISPATCH_CYCLES
+    let estimated_cycle_upside = layout_cycles
+        + ownership_cycles
+        + abi_cycles
+        + comptime_plan_cycles
+
+    let layout_padding_rss_bytes = if layout.vm_rss_bytes > 0u64 && layout.padding_pct > 0.0 {
+        let est = float.from_int(layout.vm_rss_bytes)
+            * (layout.padding_pct / 100.0)
+            * LAYOUT_RSS_HOT_SHARE
+        let est_u64: Result[u64, FloatError] = float.to_int(est)
+        result.unwrap_or(est_u64, 0u64)
+    } else if layout.sizeof_bytes > 0u64 {
+        let total_bits = int.saturating_mul(layout.sizeof_bytes, 8u64)
+        if total_bits > layout.live_field_bits {
+            (total_bits - layout.live_field_bits) / 8u64
+        } else {
+            0u64
+        }
+    } else {
+        0u64
+    }
+    let layout_rss_bytes = int.saturating_add(
+        layout_padding_rss_bytes,
+        layout.list_option_bloat_bytes,
+    )
+    let alloc_rss_bytes = int.saturating_mul(
+        ownership.non_escaping_heap_allocs,
+        HEAP_ALLOC_HEADER_BYTES,
+    )
+    let estimated_rss_upside_bytes = int.saturating_add(layout_rss_bytes, alloc_rss_bytes)
+    let upside_score = estimated_cycle_upside
+        + float.from_int(estimated_rss_upside_bytes) * RSS_BYTE_TO_CYCLE_WEIGHT
+
+    let layout_weight = layout_cycles + float.from_int(layout_rss_bytes) * RSS_BYTE_TO_CYCLE_WEIGHT
+    let ownership_weight = ownership_cycles
+        + float.from_int(alloc_rss_bytes) * RSS_BYTE_TO_CYCLE_WEIGHT
+    let abi_weight = abi_cycles
+    let comptime_weight = comptime_plan_cycles
+
+    let mut dominant = "none"
+    let mut best: f64 = 0.0
+    if layout_weight > best {
+        best = layout_weight
+        dominant = "layout_cache"
+    }
+    if ownership_weight > best {
+        best = ownership_weight
+        dominant = "ownership_alloc"
+    }
+    if abi_weight > best {
+        best = abi_weight
+        dominant = "closed_world_abi"
+    }
+    if comptime_weight > best {
+        dominant = "comptime_frozen_plan"
+    }
+    StructuralUpside(
+        layout_cycles,
+        ownership_cycles,
+        abi_cycles,
+        comptime_plan_cycles,
+        estimated_cycle_upside,
+        estimated_rss_upside_bytes,
+        upside_score,
+        dominant_category: dominant,
+    )
+}
+
+fn optional_u64_counter(doc: std.json.Json, name: String) -> Result[u64, String] {
+    if !model.live.present(doc, name) {
+        return Ok(0u64)
+    }
+    let v = std.json.u64_field(doc, name) ?=> |_| "invalid \(name)"
+    Ok(v)
+}
+
+fn parse_layout_counters(doc: std.json.Json) -> Result[LayoutCounters, String] {
+    if !model.live.valid_object(doc) {
+        return Error("layout counters must be an object with unique keys")
+    }
+    let sizeof_bytes = optional_u64_counter(doc, "sizeof_bytes")?
+    let live_field_bits = optional_u64_counter(doc, "live_field_bits")?
+    let computed_pct = compute_padding_pct(sizeof_bytes, live_field_bits)?
+    let padding_pct = if model.live.present(doc, "padding_pct") {
+        let given = std.json.f64_field(doc, "padding_pct") ?=> |_| "invalid padding_pct"
+        if !nonneg_finite(given) || given > 100.0 {
+            return Error("padding_pct must be between 0 and 100")
+        }
+        if sizeof_bytes > 0u64 && abs_f64(given - computed_pct) > PADDING_PCT_TOLERANCE {
+            return Error(
+                "padding_pct \(number(given)) disagrees with sizeof_bytes/live_field_bits \(number(computed_pct))",
+            )
+        }
+        given
+    } else {
+        computed_pct
+    }
+    let list_option_bloat_bytes = optional_u64_counter(doc, "list_option_bloat_bytes")?
+    let llc_load_misses = optional_u64_counter(doc, "llc_load_misses")?
+    let vm_rss_bytes = if model.live.present(doc, "vm_rss_bytes") {
+        optional_u64_counter(doc, "vm_rss_bytes")?
+    } else if model.live.present(doc, "vm_rss_kb") {
+        int.saturating_mul(optional_u64_counter(doc, "vm_rss_kb")?, 1024u64)
+    } else {
+        0u64
+    }
+    Ok(LayoutCounters(
+        sizeof_bytes,
+        live_field_bits,
+        padding_pct,
+        list_option_bloat_bytes,
+        llc_load_misses,
+        vm_rss_bytes,
+    ))
+}
+
+fn parse_ownership_counters(doc: std.json.Json) -> Result[OwnershipCounters, String] {
+    if !model.live.valid_object(doc) {
+        return Error("ownership counters must be an object with unique keys")
+    }
+    Ok(OwnershipCounters(
+        dead_source_clones: optional_u64_counter(doc, "dead_source_clones")?,
+        non_escaping_heap_allocs: optional_u64_counter(doc, "non_escaping_heap_allocs")?,
+        unique_rc_cow_checks: optional_u64_counter(doc, "unique_rc_cow_checks")?,
+    ))
+}
+
+fn parse_abi_counters(doc: std.json.Json) -> Result[AbiCounters, String] {
+    if !model.live.valid_object(doc) {
+        return Error("abi counters must be an object with unique keys")
+    }
+    Ok(AbiCounters(
+        hidden_sret_copies: optional_u64_counter(doc, "hidden_sret_copies")?,
+        gpr_xmm_transitions: optional_u64_counter(doc, "gpr_xmm_transitions")?,
+        small_scoped_inline_refusals: optional_u64_counter(doc, "small_scoped_inline_refusals")?,
+        callee_saved_spills: optional_u64_counter(doc, "callee_saved_spills")?,
+    ))
+}
+
+fn parse_comptime_plan_counters(doc: std.json.Json) -> Result[ComptimePlanCounters, String] {
+    if !model.live.valid_object(doc) {
+        return Error("comptime_plan counters must be an object with unique keys")
+    }
+    let frozen_plan_dynamic_loops = optional_u64_counter(doc, "frozen_plan_dynamic_loops")?
+    let frozen_plan_dynamic_dispatches = optional_u64_counter(
+        doc,
+        "frozen_plan_dynamic_dispatches",
+    )?
+    let mut modules = option.unwrap_or(parse_string_list(doc, "frozen_plan_modules")?, [])
+    list.sort_ordered(mut modules)
+    Ok(ComptimePlanCounters(
+        frozen_plan_dynamic_loops,
+        frozen_plan_dynamic_dispatches,
+        frozen_plan_modules: take modules,
+    ))
+}
+
+fn parse_structural_counters(doc: std.json.Json) -> Result[StructuralCounters, String] {
+    if !model.live.valid_object(doc) {
+        return Error("structural_counters must be an object with unique keys")
+    }
+    let layout = match std.json.field(doc, "layout") {
+        Some(obj) => parse_layout_counters(obj)?,
+        None => empty_layout_counters(),
+    }
+    let ownership = match std.json.field(doc, "ownership") {
+        Some(obj) => parse_ownership_counters(obj)?,
+        None => empty_ownership_counters(),
+    }
+    let abi = match std.json.field(doc, "abi") {
+        Some(obj) => parse_abi_counters(obj)?,
+        None => empty_abi_counters(),
+    }
+    let comptime_plan = match std.json.field(doc, "comptime_plan") {
+        Some(obj) => parse_comptime_plan_counters(obj)?,
+        None => empty_comptime_plan_counters(),
+    }
+    Ok(StructuralCounters(layout, ownership, abi, comptime_plan))
+}
+
+fn make_structural_sample(
+    id: String,
+    lead_id: Option[String],
+    suite: String,
+    workload: String,
+    consumer: String,
+    own: String,
+    hirsel_sha: String,
+    driver_digest: String,
+    measured_epoch: f64,
+    counters: StructuralCounters,
+    evidence: String,
+) -> StructuralCounterSample {
+    let upside = compute_structural_upside(clone(counters))
+    StructuralCounterSample(
+        id: clone(id),
+        lead_id: clone(lead_id),
+        suite: clone(suite),
+        workload: clone(workload),
+        consumer: clone(consumer),
+        owner: clone(own),
+        hirsel_sha: clone(hirsel_sha),
+        driver_digest: clone(driver_digest),
+        measured_epoch,
+        counters: clone(counters),
+        upside,
+        evidence: clone(evidence),
+    )
+}
+
+fn parse_structural_sample_doc(mut r: Report, path: String, doc: std.json.Json) {
+    if !model.live.valid_object(doc) {
+        note(mut r.quarantine, path, "structural_counters", "expected object with unique keys")
+        return
+    }
+    let Ok(id) = model.live.required(doc, "id") else {
+        note(
+            mut r.quarantine,
+            path,
+            "structural_counters",
+            "missing or invalid structural counter sample id",
+        )
+        return
+    }
+    let lead_id = match std.json.opt_text_field(doc, "lead_id") {
+        Ok(Some(v)) if !string.is_empty(string.trim(v)) => Some(v),
+        Ok(None | Some(..)) => None,
+        Error(_) => {
+            note(mut r.quarantine, path, id, "invalid lead_id")
+            return
+        },
+    }
+    let suite = if model.live.present(doc, "suite") {
+        model.live.field(doc, "suite")
+    } else {
+        "structural"
+    }
+    let workload = if model.live.present(doc, "workload") {
+        model.live.field(doc, "workload")
+    } else {
+        clone(id)
+    }
+    let consumer = string.from(string.trim(model.live.field(doc, "consumer")))
+    if consumer == "" {
+        note(mut r.quarantine, path, id, "missing consumer for structural counter sample")
+        return
+    }
+    let own = if model.live.present(doc, "owner")
+        && !string.is_empty(string.trim(model.live.field(doc, "owner"))) {
+        model.live.field(doc, "owner")
+    } else {
+        owner(suite)
+    }
+    let hirsel_sha = model.live.field(doc, "hirsel_sha")
+    if is_retired_dec27_sha(hirsel_sha) {
+        note(
+            mut r.quarantine,
+            path,
+            id, "rejected stale Dec-27 structural counter sample (\(hirsel_sha))",
+        )
+        return
+    }
+    let driver_digest = model.live.field(doc, "driver_digest")
+    let measured_epoch = match std.json.f64_field(doc, "measured_epoch") {
+        Ok(v) if nonneg_finite(v) => v,
+        Ok(..) | Error(..) => 0.0,
+    }
+    let parsed_counters = if let Some(obj) = std.json.field(doc, "counters") {
+        parse_structural_counters(obj)
+    } else if let Some(obj) = std.json.field(doc, "structural_counters") {
+        parse_structural_counters(obj)
+    } else {
+        parse_structural_counters(doc)
+    }
+    let counters = match parsed_counters {
+        Ok(c) => c,
+        Error(why) => {
+            note(mut r.quarantine, path, id, why)
+            return
+        },
+    }
+    let evidence = if model.live.present(doc, "evidence")
+        && !string.is_empty(string.trim(model.live.field(doc, "evidence"))) {
+        model.live.field(doc, "evidence")
+    } else {
+        clone(path)
+    }
+    list.push(
+        mut r.structural_counters,
+        make_structural_sample(
+            id,
+            lead_id,
+            suite,
+            workload,
+            consumer,
+            own,
+            hirsel_sha,
+            driver_digest,
+            measured_epoch,
+            counters,
+            evidence,
+        ),
+    )
+}
+
+fn structural_counter_file(mut r: Report, path: String, raw: String) {
+    region g {
+        let Ok(doc) = std.json.parse(g, raw) else {
+            note(mut r.quarantine, path, "structural_counters", "invalid JSON")
+            return
+        }
+        if !model.live.valid_object(doc) {
+            note(mut r.quarantine, path, "structural_counters", "expected object with unique keys")
+            return
+        }
+        if let Ok(items) = std.json.array_field(doc, "samples") {
+            let len = option.unwrap_or(std.json.array_len(items), 0u64)
+            if len == 0u64 {
+                note(mut r.quarantine, path, "structural_counters", "empty samples array")
+                return
+            }
+            for i in 0u64 .. len {
+                let Some(item) = std.json.array_get(items, i) else {
+                    break
+                }
+                parse_structural_sample_doc(mut r, "\(path)#\(i + 1)", item)
+            }
+            return
+        }
+        parse_structural_sample_doc(mut r, path, doc)
+    }
+}
+
+fn structural_counter_bytes(mut r: Report, path: String, raw: Bytes) {
+    let mut at = 0u64
+    let mut line = 0u64
+    while at < list.len(raw) {
+        let end = option.unwrap_or(list.find_byte(raw, at, list.len(raw), b'\n'), list.len(raw))
+        let part = list.slice(raw, at, end)
+        at = end + 1
+        line += 1
+        let Some(text) = string.view_utf8(part) else {
+            note(mut r.quarantine, path, "line \(line)", "invalid UTF-8 structural counter")
+            continue
+        }
+        if string.is_empty(string.trim(text)) {
+            continue
+        }
+        region g {
+            let Ok(doc) = std.json.parse(g, text) else {
+                note(mut r.quarantine, path, "line \(line)", "invalid JSON structural counter")
+                continue
+            }
+            parse_structural_sample_doc(mut r, "\(path):\(line)", doc)
+        }
+    }
+}
+
+fn merge_structural_counters(a: StructuralCounters, b: StructuralCounters) -> StructuralCounters {
+    let sizeof_bytes = int.saturating_add(a.layout.sizeof_bytes, b.layout.sizeof_bytes)
+    let live_field_bits = int.saturating_add(a.layout.live_field_bits, b.layout.live_field_bits)
+    let padding_pct = if sizeof_bytes > 0u64 {
+        result.unwrap_or(compute_padding_pct(sizeof_bytes, live_field_bits), 0.0)
+    } else if b.layout.padding_pct > a.layout.padding_pct {
+        b.layout.padding_pct
+    } else {
+        a.layout.padding_pct
+    }
+    let layout = LayoutCounters(
+        sizeof_bytes,
+        live_field_bits,
+        padding_pct,
+        list_option_bloat_bytes: int.saturating_add(
+            a.layout.list_option_bloat_bytes,
+            b.layout.list_option_bloat_bytes,
+        ),
+        llc_load_misses: int.saturating_add(a.layout.llc_load_misses, b.layout.llc_load_misses),
+        vm_rss_bytes: int.saturating_add(a.layout.vm_rss_bytes, b.layout.vm_rss_bytes),
+    )
+    let ownership = OwnershipCounters(
+        dead_source_clones: int.saturating_add(
+            a.ownership.dead_source_clones,
+            b.ownership.dead_source_clones,
+        ),
+        non_escaping_heap_allocs: int.saturating_add(
+            a.ownership.non_escaping_heap_allocs,
+            b.ownership.non_escaping_heap_allocs,
+        ),
+        unique_rc_cow_checks: int.saturating_add(
+            a.ownership.unique_rc_cow_checks,
+            b.ownership.unique_rc_cow_checks,
+        ),
+    )
+    let abi = AbiCounters(
+        hidden_sret_copies: int.saturating_add(a.abi.hidden_sret_copies, b.abi.hidden_sret_copies),
+        gpr_xmm_transitions: int.saturating_add(
+            a.abi.gpr_xmm_transitions,
+            b.abi.gpr_xmm_transitions,
+        ),
+        small_scoped_inline_refusals: int.saturating_add(
+            a.abi.small_scoped_inline_refusals,
+            b.abi.small_scoped_inline_refusals,
+        ),
+        callee_saved_spills: int.saturating_add(
+            a.abi.callee_saved_spills,
+            b.abi.callee_saved_spills,
+        ),
+    )
+    let mut modules = clone(a.comptime_plan.frozen_plan_modules)
+    for m in b.comptime_plan.frozen_plan_modules {
+        if !list.contains(modules, m) {
+            list.push(mut modules, clone(m))
+        }
+    }
+    list.sort_ordered(mut modules)
+    let comptime_plan = ComptimePlanCounters(
+        frozen_plan_dynamic_loops: int.saturating_add(
+            a.comptime_plan.frozen_plan_dynamic_loops,
+            b.comptime_plan.frozen_plan_dynamic_loops,
+        ),
+        frozen_plan_dynamic_dispatches: int.saturating_add(
+            a.comptime_plan.frozen_plan_dynamic_dispatches,
+            b.comptime_plan.frozen_plan_dynamic_dispatches,
+        ),
+        frozen_plan_modules: take modules,
+    )
+    StructuralCounters(layout, ownership, abi, comptime_plan)
+}
+
+fn structural_sample_binding_key(s: StructuralCounterSample) -> String {
+    match view s.lead_id {
+        Some(lid) if lid != "" => clone(lid),
+        None | Some(..) => "\(s.suite)/\(s.workload)",
+    }
+}
+
+fn structural_sample_matches_kit(kit: Option[ActiveKit], s: StructuralCounterSample) -> bool {
+    let Some(k) = view kit else {
+        return true
+    }
+    if s.hirsel_sha == "" {
+        return false
+    }
+    sha_prefix_match(s.hirsel_sha, k.revision)
+}
+
+fn structural_sample_order(a: StructuralCounterSample, b: StructuralCounterSample) -> Order {
+    if !float.eq(a.upside.upside_score, b.upside.upside_score) {
+        return float.total_order(b.upside.upside_score, a.upside.upside_score)
+    }
+    if !float.eq(a.upside.estimated_cycle_upside, b.upside.estimated_cycle_upside) {
+        return float.total_order(b.upside.estimated_cycle_upside, a.upside.estimated_cycle_upside)
+    }
+    if a.upside.estimated_rss_upside_bytes != b.upside.estimated_rss_upside_bytes {
+        return order.compare(
+            b.upside.estimated_rss_upside_bytes,
+            a.upside.estimated_rss_upside_bytes,
+        )
+    }
+    order.compare(a.id, b.id)
+}
+
+fn structural_aggregate_order(
+    a: StructuralCounterAggregate,
+    b: StructuralCounterAggregate,
+) -> Order {
+    if !float.eq(a.upside.upside_score, b.upside.upside_score) {
+        return float.total_order(b.upside.upside_score, a.upside.upside_score)
+    }
+    if !float.eq(a.upside.estimated_cycle_upside, b.upside.estimated_cycle_upside) {
+        return float.total_order(b.upside.estimated_cycle_upside, a.upside.estimated_cycle_upside)
+    }
+    if a.upside.estimated_rss_upside_bytes != b.upside.estimated_rss_upside_bytes {
+        return order.compare(
+            b.upside.estimated_rss_upside_bytes,
+            a.upside.estimated_rss_upside_bytes,
+        )
+    }
+    order.compare(a.key, b.key)
+}
+
+fn aggregate_structural_counters(mut r: Report) {
+    let mut kept: List[StructuralCounterSample] = []
+    for s in r.structural_counters {
+        if is_retired_dec27_sha(s.hirsel_sha) {
+            note(
+                mut r.quarantine,
+                s.evidence,
+                s.id, "rejected stale Dec-27 structural counter sample (\(s.hirsel_sha))",
+            )
+            continue
+        }
+        list.push(mut kept, clone(s))
+    }
+    list.sort(mut kept, structural_sample_order)
+    r.structural_counters = clone(kept)
+
+    // Deduplicate by (binding_key, consumer, workload), preferring current-kit and newest sample.
+    let mut dedup: Map[(String, String, String), StructuralCounterSample] = map.new()
+    for s in r.structural_counters {
+        let key = (structural_sample_binding_key(s), clone(s.consumer), clone(s.workload))
+        let replace = match map.get(dedup, key) {
+            None => true,
+            Some(prev) => {
+                let s_cur = structural_sample_matches_kit(r.active_kit, s)
+                let p_cur = structural_sample_matches_kit(r.active_kit, prev)
+                if s_cur != p_cur {
+                    s_cur
+                } else if !float.eq(s.measured_epoch, prev.measured_epoch) {
+                    s.measured_epoch > prev.measured_epoch
+                } else {
+                    s.upside.upside_score > prev.upside.upside_score
+                }
+            },
+        }
+        if replace {
+            map.insert(mut dedup, take key, clone(s))
+        }
+    }
+
+    let mut groups: Map[String, StructuralCounterAggregate] = map.new()
+    for (_, s) in dedup {
+        let bind = structural_sample_binding_key(s)
+        let mut agg = match map.remove(mut groups, bind) {
+            Some(take existing) => take existing,
+            None => StructuralCounterAggregate(
+                key: clone(bind),
+                lead_id: clone(s.lead_id),
+                consumers: [],
+                workloads: [],
+                sample_count: 0u64,
+                counters: empty_structural_counters(),
+                upside: compute_structural_upside(empty_structural_counters()),
+            ),
+        }
+        if !list.contains(agg.consumers, s.consumer) {
+            list.push(mut agg.consumers, clone(s.consumer))
+        }
+        if !list.contains(agg.workloads, s.workload) {
+            list.push(mut agg.workloads, clone(s.workload))
+        }
+        agg.sample_count += 1u64
+        agg.counters = merge_structural_counters(agg.counters, s.counters)
+        agg.upside = compute_structural_upside(clone(agg.counters))
+        map.insert(mut groups, take bind, take agg)
+    }
+
+    let mut aggs: List[StructuralCounterAggregate] = []
+    for (_, g) in groups {
+        let mut item = clone(g)
+        list.sort_ordered(mut item.consumers)
+        list.sort_ordered(mut item.workloads)
+        list.push(mut aggs, take item)
+    }
+    list.sort(mut aggs, structural_aggregate_order)
+    r.structural_counter_aggregates = take aggs
+}
+
+fn find_structural_aggregate_for_lead(
+    aggs: List[StructuralCounterAggregate],
+    lead: HirselLead,
+) -> Option[StructuralCounterAggregate] {
+    for agg in aggs {
+        if agg.lead_id == Some(clone(lead.id)) || agg.key == lead.id {
+            return Some(clone(agg))
+        }
+    }
+    let mut matched: Option[StructuralCounterAggregate] = None
+    for agg in aggs {
+        if option.is_some(agg.lead_id) {
+            continue
+        }
+        let mut shares_consumer = false
+        for c in agg.consumers {
+            if list.contains(lead.consumers, c) {
+                shares_consumer = true
+                break
+            }
+        }
+        if !shares_consumer {
+            continue
+        }
+        matched = match matched {
+            None => Some(clone(agg)),
+            Some(prev) => {
+                let mut combined = clone(prev)
+                for c in agg.consumers {
+                    if !list.contains(combined.consumers, c) {
+                        list.push(mut combined.consumers, clone(c))
+                    }
+                }
+                for w in agg.workloads {
+                    if !list.contains(combined.workloads, w) {
+                        list.push(mut combined.workloads, clone(w))
+                    }
+                }
+                combined.sample_count += agg.sample_count
+                combined.counters = merge_structural_counters(combined.counters, agg.counters)
+                combined.upside = compute_structural_upside(clone(combined.counters))
+                Some(take combined)
+            },
+        }
+    }
+    matched
+}
+
+fn find_structural_aggregate_for_gap(
+    aggs: List[StructuralCounterAggregate],
+    gap: Gap,
+) -> Option[StructuralCounterAggregate] {
+    let exact = "\(gap.series.suite)/\(gap.series.workload)"
+    for agg in aggs {
+        if agg.key == exact {
+            return Some(clone(agg))
+        }
+    }
+    None
+}
+
+fn super_parity_order(a: SuperParityOpportunity, b: SuperParityOpportunity) -> Order {
+    if !float.eq(a.upside_score, b.upside_score) {
+        return float.total_order(b.upside_score, a.upside_score)
+    }
+    if !float.eq(a.estimated_cycle_upside, b.estimated_cycle_upside) {
+        return float.total_order(b.estimated_cycle_upside, a.estimated_cycle_upside)
+    }
+    if a.estimated_rss_upside_bytes != b.estimated_rss_upside_bytes {
+        return order.compare(b.estimated_rss_upside_bytes, a.estimated_rss_upside_bytes)
+    }
+    if a.source_kind != b.source_kind {
+        return order.compare(a.source_kind, b.source_kind)
+    }
+    order.compare(a.id, b.id)
+}
+
+fn build_super_parity_ranking(mut r: Report) {
+    let mut out: List[SuperParityOpportunity] = []
+    for lead in r.hirsel_leads {
+        if !hirsel_lead_is_active(lead) {
+            continue
+        }
+        let cat = option.unwrap_or(clone(lead.dominant_category), "hirsel_lead")
+        let next = if lead.refresh_required {
+            "Refresh quiet-host current-kit ABBA receipt (load1 < 0.25) and execute \(lead.prototype)"
+        } else {
+            clone(lead.prototype)
+        }
+        list.push(
+            mut out,
+            SuperParityOpportunity(
+                id: clone(lead.id),
+                source_kind: "hirsel_native",
+                owner: clone(lead.owner),
+                consumer: clone(lead.consumer),
+                title: clone(lead.title),
+                dominant_category: cat,
+                estimated_cycle_upside: lead.estimated_cycle_upside,
+                estimated_rss_upside_bytes: lead.estimated_rss_upside_bytes,
+                parity_factor: None,
+                upside_score: lead.upside_score,
+                qualification_state: clone(lead.qualification_state),
+                refresh_needed: lead.refresh_required,
+                next,
+            ),
+        )
+    }
+    for gap in r.peer_gaps {
+        let excess = if gap.factor > 1.0 {
+            gap.factor - 1.0
+        } else {
+            0.0
+        }
+        let base_score = excess * PARITY_DEFICIT_CYCLE_BASE
+        let (
+            cyc,
+            rss,
+            extra,
+            cat,
+        ) = match find_structural_aggregate_for_gap(r.structural_counter_aggregates, gap) {
+            Some(
+                agg,
+            ) => (
+                agg.upside.estimated_cycle_upside,
+                agg.upside.estimated_rss_upside_bytes,
+                agg.upside.upside_score,
+                if agg.upside.dominant_category == "none" {
+                    "parity_gap"
+                } else {
+                    clone(agg.upside.dominant_category)
+                },
+            ),
+            None => (0.0, 0u64, 0.0, "parity_gap"),
+        }
+        list.push(
+            mut out,
+            SuperParityOpportunity(
+                id: clone(gap.id),
+                source_kind: "parity_deficit",
+                owner: clone(gap.owner),
+                consumer: "\(gap.series.suite)/\(gap.series.workload)",
+                title: "\(gap.series.suite)/\(gap.series.workload) (\(gap.series.metric) vs \(gap.series.peer_name))",
+                dominant_category: cat,
+                estimated_cycle_upside: cyc,
+                estimated_rss_upside_bytes: rss,
+                parity_factor: Some(gap.factor),
+                upside_score: base_score + extra,
+                qualification_state: clone(gap.status),
+                refresh_needed: false,
+                next: clone(gap.next),
+            ),
+        )
+    }
+    list.sort(mut out, super_parity_order)
+    r.super_parity_ranking = take out
+}

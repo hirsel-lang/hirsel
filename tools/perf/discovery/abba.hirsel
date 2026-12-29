@@ -1,3 +1,5 @@
+const DEFAULT_MAX_LOAD1: f64 = 0.25
+
 const DEFAULT_MAX_NOISE_PCT: f64 = 2.0
 
 const DEFAULT_MAX_DRIFT_PCT: f64 = 2.0
@@ -58,8 +60,33 @@ type AbbaReceipt: codec + readable {
     retired_reason: Option[String],
     qualification_state: String,
     qualification_reason: String,
+    kit_status: String,
+    stale_reason: Option[String],
     evidence: String,
     refusal_telemetry: Option[RefusalTelemetry],
+    structural_counters: Option[StructuralCounters],
+}
+
+fn sha_prefix_match(a: String, b: String) -> bool {
+    let na = model.live.lower(string.trim(a))
+    let nb = model.live.lower(string.trim(b))
+    if string.byte_len(na) < 7u64 || string.byte_len(nb) < 7u64 {
+        return false
+    }
+    string.starts_with(na, nb) || string.starts_with(nb, na)
+}
+
+fn is_retired_dec27_sha(sha: String) -> bool {
+    sha_prefix_match(sha, "a862dead866")
+        || sha_prefix_match(sha, "515eeaaf86d")
+        || sha_prefix_match(sha, "c1773188dbf")
+}
+
+fn text_contains_retired_dec27_sha(text: String) -> bool {
+    let low = model.live.lower(text)
+    string.contains(low, "a862dead866")
+        || string.contains(low, "515eeaaf86d")
+        || string.contains(low, "c1773188dbf")
 }
 
 fn nonneg_finite(v: f64) -> bool {
@@ -372,6 +399,17 @@ fn parse_abba_doc(
     } else {
         None
     }
+    let structural_counters = if let Some(sc_obj) = std.json.field(doc, "structural_counters") {
+        match parse_structural_counters(sc_obj) {
+            Ok(sc) => Some(take sc),
+            Error(why) => {
+                note(mut r.quarantine, path, id, why)
+                None
+            },
+        }
+    } else {
+        None
+    }
 
     let mut failures: List[String] = []
     if consumer == "" {
@@ -380,12 +418,20 @@ fn parse_abba_doc(
     if hirsel_sha == "" || driver_digest == "" {
         list.push(mut failures, "missing hirsel_sha or driver_digest")
     }
+    let retired_dec27 = is_retired_dec27_sha(hirsel_sha)
+    if retired_dec27 {
+        note(
+            mut r.quarantine,
+            path,
+            id, "stale Dec-27 ABBA receipt (\(hirsel_sha)) rejected; requires quiet-host current-kit refresh",
+        )
+    }
     if !oracle_ok {
         list.push(mut failures, "failed or missing oracle_ok")
     }
     if load1 < 0.0 {
         list.push(mut failures, "missing or invalid load1")
-    } else if load1 >= 0.25 {
+    } else if load1 >= DEFAULT_MAX_LOAD1 {
         list.push(mut failures, "noisy host (load1 \(number(load1)) >= 0.25)")
     }
     if !model.live.positive(measured_epoch) || measured_epoch > clock_s {
@@ -424,7 +470,7 @@ fn parse_abba_doc(
         None => false,
     }
     let is_retired = retired_flag || option.is_some(retired_reason) || stage_retires
-    let (qualification_state, qualification_reason) = if is_retired {
+    let (qualification_state, qualification_reason, kit_status, stale_reason) = if is_retired {
         let why = match view retired_reason {
             Some(reason) => clone(reason),
             None => match view lifecycle_stage {
@@ -432,23 +478,61 @@ fn parse_abba_doc(
                 None | Some(..) => "retired: closed or no longer reproducing",
             },
         }
-        ("retired", why)
+        (
+            "retired",
+            why,
+            if retired_dec27 {
+                "stale_kit"
+            } else {
+                "unverified_kit"
+            },
+            if retired_dec27 {
+                Some("retired Dec-27 kit SHA \(hirsel_sha)")
+            } else {
+                None
+            },
+        )
+    } else if retired_dec27 {
+        let why = "stale Dec-27 kit SHA \(hirsel_sha); auto-refresh required on quiet host (load1 < 0.25)"
+        ("stale", clone(why), "stale_kit", Some(why))
     } else if stage_receipt_gated {
-        ("receipt_gated", "receipt-gated tie-breaker; \(PARKED_LEAD_NOTE)")
+        ("receipt_gated", "receipt-gated tie-breaker; \(PARKED_LEAD_NOTE)", "unverified_kit", None)
     } else if list.is_empty(failures) {
         (
             "qualified", "verified ABBA receipt (insns \(number(instructions.ratio))x, wall \(number(wall.ratio))x, rss \(number(rss.ratio))x; negative_control \(negative_control.name) clean at \(number(negative_control.drift_pct))% drift)",
+            "unverified_kit",
+            None,
         )
     } else {
         let mut joined = string.new()
         string.join(mut joined, failures, "; ")
-        ("pending", take joined)
+        ("pending", take joined, "unverified_kit", None)
     }
     let evidence = if model.live.present(doc, "evidence")
         && !string.is_empty(string.trim(model.live.field(doc, "evidence"))) {
         model.live.field(doc, "evidence")
     } else {
         clone(path)
+    }
+    if let Some(sc) = view structural_counters {
+        if !retired_dec27 && consumer != "" {
+            list.push(
+                mut r.structural_counters,
+                make_structural_sample(
+                    "abba/\(id)",
+                    clone(lead_id),
+                    clone(suite),
+                    clone(workload),
+                    clone(consumer),
+                    clone(own),
+                    clone(hirsel_sha),
+                    clone(driver_digest),
+                    measured_epoch,
+                    clone(sc),
+                    clone(evidence),
+                ),
+            )
+        }
     }
     list.push(
         mut receipts,
@@ -474,8 +558,11 @@ fn parse_abba_doc(
             retired_reason,
             qualification_state,
             qualification_reason,
+            kit_status,
+            stale_reason,
             evidence,
             refusal_telemetry,
+            structural_counters,
         ),
     )
 }
@@ -542,13 +629,72 @@ fn refusal_bytes(mut r: Report, path: String, raw: Bytes) {
     }
 }
 
+fn evaluate_abba_kit_freshness(mut r: Report) {
+    let active_kit = clone(r.active_kit)
+    for i in 0u64 .. list.len(r.abba_receipts) {
+        let mut rec = clone(r.abba_receipts[i])
+        if is_retired_dec27_sha(rec.hirsel_sha) {
+            let why = "stale Dec-27 kit SHA \(rec.hirsel_sha); auto-refresh required on quiet host (load1 < 0.25)"
+            rec.kit_status = "stale_kit"
+            rec.stale_reason = Some(clone(why))
+            if rec.qualification_state != "retired" {
+                rec.qualification_state = "stale"
+                rec.qualification_reason = why
+            }
+            r.abba_receipts[i] = rec
+            continue
+        }
+        let Some(kit) = view active_kit else {
+            rec.kit_status = "unverified_kit"
+            rec.stale_reason = None
+            r.abba_receipts[i] = rec
+            continue
+        }
+        if !sha_prefix_match(rec.hirsel_sha, kit.revision) {
+            let why = "stale kit SHA \(rec.hirsel_sha) != active kit \(kit.revision); auto-refresh required on quiet host (load1 < 0.25)"
+            rec.kit_status = "stale_kit"
+            rec.stale_reason = Some(clone(why))
+            if rec.qualification_state != "retired" {
+                rec.qualification_state = "stale"
+                rec.qualification_reason = why
+            }
+            r.abba_receipts[i] = rec
+            continue
+        }
+        let digest_mismatch = match view kit.driver_digest {
+            Some(
+                dd,
+            ) if dd != ""
+                && rec.driver_digest != ""
+                && rec.driver_digest != dd
+                && (kit.digest == "" || rec.driver_digest != kit.digest) => Some(clone(dd)),
+            None | Some(..) => None,
+        }
+        if let Some(expected_dd) = digest_mismatch {
+            let why = "stale driver_digest \(rec.driver_digest) != active kit \(expected_dd); auto-refresh required on quiet host (load1 < 0.25)"
+            rec.kit_status = "stale_kit"
+            rec.stale_reason = Some(clone(why))
+            if rec.qualification_state != "retired" {
+                rec.qualification_state = "stale"
+                rec.qualification_reason = why
+            }
+            r.abba_receipts[i] = rec
+            continue
+        }
+        rec.kit_status = "current"
+        rec.stale_reason = None
+        r.abba_receipts[i] = rec
+    }
+}
+
 fn abba_order(a: AbbaReceipt, b: AbbaReceipt) -> Order {
     let rank = fn(state: String) -> u64 {
         match state {
             "qualified" => 0u64,
             "pending" => 1u64,
-            "retired" => 2u64,
-            _ => 3u64,
+            "stale" => 2u64,
+            "retired" => 3u64,
+            _ => 4u64,
         }
     }
     let ra = rank(a.qualification_state)
@@ -569,6 +715,18 @@ fn abba_target_id(rec: AbbaReceipt) -> String {
     }
 }
 
+fn abba_receipt_rank_for_lead(rec: AbbaReceipt) -> u64 {
+    if rec.kit_status == "stale_kit" {
+        return 3u64
+    }
+    match rec.qualification_state {
+        "qualified" => 0u64,
+        "retired" | "receipt_gated" => 1u64,
+        "pending" => 2u64,
+        _ => 3u64,
+    }
+}
+
 fn find_abba_for_lead(receipts: List[AbbaReceipt], id: String) -> Option[AbbaReceipt] {
     let mut best: Option[AbbaReceipt] = None
     for rec in receipts {
@@ -576,15 +734,28 @@ fn find_abba_for_lead(receipts: List[AbbaReceipt], id: String) -> Option[AbbaRec
             best = match best {
                 None => Some(clone(rec)),
                 Some(prev) => {
-                    if rec.measured_epoch > prev.measured_epoch
-                        || (
-                            float.eq(rec.measured_epoch, prev.measured_epoch)
-                                && rec.qualification_state == "qualified"
-                                && prev.qualification_state != "qualified"
-                        ) {
-                        Some(clone(rec))
+                    let cur_stale = rec.kit_status == "stale_kit"
+                    let prev_stale = prev.kit_status == "stale_kit"
+                    if cur_stale != prev_stale {
+                        if !cur_stale {
+                            Some(clone(rec))
+                        } else {
+                            Some(clone(prev))
+                        }
                     } else {
-                        Some(clone(prev))
+                        let cur_rank = abba_receipt_rank_for_lead(rec)
+                        let prev_rank = abba_receipt_rank_for_lead(prev)
+                        if cur_rank != prev_rank {
+                            if cur_rank < prev_rank {
+                                Some(clone(rec))
+                            } else {
+                                Some(clone(prev))
+                            }
+                        } else if rec.measured_epoch > prev.measured_epoch {
+                            Some(clone(rec))
+                        } else {
+                            Some(clone(prev))
+                        }
                     }
                 },
             }

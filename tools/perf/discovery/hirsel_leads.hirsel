@@ -1,10 +1,29 @@
-const STALE_ABBA_RECEIPTS_NOTE: String =
-    "ABBA receipts a862dead866 and 515eeaaf86d are STALE. The audit ran on c1773188dbf. The current baseline is origin/main >= f50f818cd6e. Every active lead requires a fresh qualified current-main ABBA receipt first."
+const CURRENT_KIT_ABBA_NOTE: String =
+    "Requires a qualified quiet-host current-kit ABBA receipt (load1 < 0.25, noise <= 2%, clean negative control)."
 
 const PARKED_LEAD_NOTE: String =
     "Keep parked unless a fresh qualified current-main ABBA receipt proves a real gap."
 
 const DROPPED_LEAD_NOTE: String = "Dropped. Do not actively pitch this lead."
+
+type AbbaRefreshRequest: codec + readable {
+    lead_id: String,
+    family: String,
+    owner: String,
+    consumer: String,
+    evidence_path: String,
+    expected_metric: String,
+    reason: String,
+    stale_receipt_id: Option[String],
+    stale_hirsel_sha: Option[String],
+    target_kit_revision: Option[String],
+    target_kit_digest: Option[String],
+    max_load1: f64,
+    max_noise_pct: f64,
+    max_drift_pct: f64,
+    require_quiet_host: bool,
+    priority_upside_score: f64,
+}
 
 type HirselLead: codec + readable {
     id: String,
@@ -23,12 +42,18 @@ type HirselLead: codec + readable {
     promoted_from: Option[String],
     qualification_state: String,
     qualification_reason: String,
+    refresh_required: bool,
     evidence_path: String,
     abba_receipt_id: Option[String],
     excess_cost: f64,
     frequency: f64,
     consumer_count: u64,
     score: f64,
+    structural_counters: Option[StructuralCounters],
+    dominant_category: Option[String],
+    estimated_cycle_upside: f64,
+    estimated_rss_upside_bytes: u64,
+    upside_score: f64,
 }
 
 fn product_score(excess_cost: f64, frequency: f64, consumers: u64) -> Option[f64] {
@@ -67,7 +92,7 @@ fn build_now_lead(id: String) -> bool {
 
 fn lead_metadata(id: String, status: String) -> String {
     if parked_status(status) {
-        return "\(PARKED_LEAD_NOTE) \(STALE_ABBA_RECEIPTS_NOTE)"
+        return "\(PARKED_LEAD_NOTE) \(CURRENT_KIT_ABBA_NOTE)"
     }
     if status == "dropped" {
         return DROPPED_LEAD_NOTE
@@ -76,9 +101,9 @@ fn lead_metadata(id: String, status: String) -> String {
         return "Landed."
     }
     if build_now_lead(id) {
-        return "Build-now high-confidence. \(STALE_ABBA_RECEIPTS_NOTE)"
+        return "Build-now high-confidence. \(CURRENT_KIT_ABBA_NOTE)"
     }
-    STALE_ABBA_RECEIPTS_NOTE
+    CURRENT_KIT_ABBA_NOTE
 }
 
 fn lead_qualification(status: String) -> (String, String) {
@@ -88,7 +113,7 @@ fn lead_qualification(status: String) -> (String, String) {
     if parked_status(status) {
         return ("receipt_gated", PARKED_LEAD_NOTE)
     }
-    ("pending", "Awaiting a qualified current-main ABBA receipt.")
+    ("pending", "Awaiting a qualified quiet-host current-kit ABBA receipt.")
 }
 
 fn make_hirsel_lead(
@@ -115,6 +140,7 @@ fn make_hirsel_lead(
     let count = list.len(consumers)
     let sc = option.unwrap_or(product_score(excess_cost, frequency, count), 0.0)
     let (qstate, qreason) = lead_qualification(status)
+    let active = !terminal_status(status) && !parked_status(status)
     HirselLead(
         id: clone(id),
         family: clone(family),
@@ -132,12 +158,18 @@ fn make_hirsel_lead(
         promoted_from: None,
         qualification_state: qstate,
         qualification_reason: qreason,
+        refresh_required: active,
         evidence_path: clone(evidence_path),
         abba_receipt_id: None,
         excess_cost: excess_cost,
         frequency: frequency,
         consumer_count: count,
         score: sc,
+        structural_counters: None,
+        dominant_category: None,
+        estimated_cycle_upside: 0.0,
+        estimated_rss_upside_bytes: 0u64,
+        upside_score: sc,
     )
 }
 
@@ -375,7 +407,7 @@ fn parse_string_list(doc: std.json.Json, name: String) -> Result[Option[List[Str
     Ok(Some(out))
 }
 
-fn parse_hirsel_lead_doc(doc: std.json.Json) -> Result[HirselLead, String] {
+fn parse_hirsel_lead_doc(mut r: Report, doc: std.json.Json) -> Result[HirselLead, String] {
     let status = model.live.required(doc, "status")?
     if option.is_none(lifecycle_stage_rank(status)) {
         return Error("invalid hirsel lead status \(status)")
@@ -392,6 +424,21 @@ fn parse_hirsel_lead_doc(doc: std.json.Json) -> Result[HirselLead, String] {
         model.live.required(doc, "metadata")?
     } else {
         lead_metadata(id, status)
+    }
+    if text_contains_retired_dec27_sha(metadata) {
+        return Error("stale Dec-27 receipt reference in metadata is forbidden")
+    }
+    if model.live.present(doc, "abba_receipt_id") {
+        let rid = model.live.field(doc, "abba_receipt_id")
+        if text_contains_retired_dec27_sha(rid) {
+            return Error("stale Dec-27 abba_receipt_id \(rid) is forbidden")
+        }
+    }
+    if model.live.present(doc, "hirsel_sha") {
+        let sha = model.live.field(doc, "hirsel_sha")
+        if is_retired_dec27_sha(sha) {
+            return Error("stale Dec-27 hirsel_sha \(sha) is forbidden")
+        }
     }
     let own = model.live.required(doc, "owner")?
     let primary_consumer = model.live.required(doc, "consumer")?
@@ -437,11 +484,44 @@ fn parse_hirsel_lead_doc(doc: std.json.Json) -> Result[HirselLead, String] {
         frequency,
     )
     lead.metadata = metadata
+    if let Some(sc_obj) = std.json.field(doc, "structural_counters") {
+        let sc = parse_structural_counters(sc_obj)?
+        let upside = compute_structural_upside(clone(sc))
+        lead.structural_counters = Some(clone(sc))
+        lead.dominant_category = if upside.dominant_category == "none" {
+            None
+        } else {
+            Some(clone(upside.dominant_category))
+        }
+        lead.estimated_cycle_upside = upside.estimated_cycle_upside
+        lead.estimated_rss_upside_bytes = upside.estimated_rss_upside_bytes
+        lead.upside_score = lead.score + upside.upside_score
+        list.push(
+            mut r.structural_counters,
+            make_structural_sample(
+                "lead/\(lead.id)",
+                Some(clone(lead.id)),
+                "hirsel_specific",
+                clone(lead.family),
+                clone(lead.consumer),
+                clone(lead.owner),
+                model.live.field(doc, "hirsel_sha"),
+                model.live.field(doc, "driver_digest"),
+                0.0,
+                sc,
+                clone(lead.evidence_path),
+            ),
+        )
+    }
     Ok(lead)
 }
 
 fn hirsel_lead_is_active(l: HirselLead) -> bool {
     !terminal_status(l.status) && !parked_status(l.status) && l.qualification_state != "retired"
+}
+
+fn hirsel_lead_has_structural_upside(l: HirselLead) -> bool {
+    l.estimated_cycle_upside > 0.0 || l.estimated_rss_upside_bytes > 0u64
 }
 
 fn hirsel_lead_priority(id: String) -> u64 {
@@ -471,6 +551,17 @@ fn hirsel_lead_order(a: HirselLead, b: HirselLead) -> Order {
             order.compare(1u64, 0u64)
         }
     }
+    if hirsel_lead_has_structural_upside(a) || hirsel_lead_has_structural_upside(b) {
+        if !float.eq(a.upside_score, b.upside_score) {
+            return float.total_order(b.upside_score, a.upside_score)
+        }
+        if !float.eq(a.estimated_cycle_upside, b.estimated_cycle_upside) {
+            return float.total_order(b.estimated_cycle_upside, a.estimated_cycle_upside)
+        }
+        if a.estimated_rss_upside_bytes != b.estimated_rss_upside_bytes {
+            return order.compare(b.estimated_rss_upside_bytes, a.estimated_rss_upside_bytes)
+        }
+    }
     let a_priority = hirsel_lead_priority(a.id)
     let b_priority = hirsel_lead_priority(b.id)
     if a_priority != b_priority {
@@ -488,11 +579,133 @@ fn hirsel_lead_order(a: HirselLead, b: HirselLead) -> Order {
     order.compare(a.id, b.id)
 }
 
+fn abba_refresh_order(a: AbbaRefreshRequest, b: AbbaRefreshRequest) -> Order {
+    let a_stale = option.is_some(a.stale_receipt_id)
+    let b_stale = option.is_some(b.stale_receipt_id)
+    if a_stale != b_stale {
+        return if a_stale {
+            order.compare(0u64, 1u64)
+        } else {
+            order.compare(1u64, 0u64)
+        }
+    }
+    if !float.eq(a.priority_upside_score, b.priority_upside_score) {
+        return float.total_order(b.priority_upside_score, a.priority_upside_score)
+    }
+    order.compare(a.lead_id, b.lead_id)
+}
+
+fn queue_abba_refresh(
+    mut r: Report,
+    lead: HirselLead,
+    reason: String,
+    stale_receipt_id: Option[String],
+    stale_hirsel_sha: Option[String],
+) {
+    let (target_rev, target_dig) = match view r.active_kit {
+        Some(kit) => (
+            Some(clone(kit.revision)),
+            if kit.digest != "" {
+                Some(clone(kit.digest))
+            } else {
+                clone(kit.driver_digest)
+            },
+        ),
+        None => (None, None),
+    }
+    list.push(
+        mut r.abba_refresh_queue,
+        AbbaRefreshRequest(
+            lead_id: clone(lead.id),
+            family: clone(lead.family),
+            owner: clone(lead.owner),
+            consumer: clone(lead.consumer),
+            evidence_path: clone(lead.evidence_path),
+            expected_metric: clone(lead.expected_metric),
+            reason: clone(reason),
+            stale_receipt_id: clone(stale_receipt_id),
+            stale_hirsel_sha: clone(stale_hirsel_sha),
+            target_kit_revision: target_rev,
+            target_kit_digest: target_dig,
+            max_load1: DEFAULT_MAX_LOAD1,
+            max_noise_pct: DEFAULT_MAX_NOISE_PCT,
+            max_drift_pct: DEFAULT_MAX_DRIFT_PCT,
+            require_quiet_host: true,
+            priority_upside_score: lead.upside_score,
+        ),
+    )
+}
+
+fn apply_lead_structural_upside(mut lead: HirselLead, aggs: List[StructuralCounterAggregate]) {
+    if let Some(agg) = find_structural_aggregate_for_lead(aggs, lead) {
+        lead.structural_counters = Some(clone(agg.counters))
+        lead.dominant_category = if agg.upside.dominant_category == "none" {
+            None
+        } else {
+            Some(clone(agg.upside.dominant_category))
+        }
+        lead.estimated_cycle_upside = agg.upside.estimated_cycle_upside
+        lead.estimated_rss_upside_bytes = agg.upside.estimated_rss_upside_bytes
+        lead.upside_score = lead.score + agg.upside.upside_score
+    } else if let Some(sc) = view lead.structural_counters {
+        let upside = compute_structural_upside(clone(sc))
+        lead.dominant_category = if upside.dominant_category == "none" {
+            None
+        } else {
+            Some(clone(upside.dominant_category))
+        }
+        lead.estimated_cycle_upside = upside.estimated_cycle_upside
+        lead.estimated_rss_upside_bytes = upside.estimated_rss_upside_bytes
+        lead.upside_score = lead.score + upside.upside_score
+    } else {
+        lead.upside_score = lead.score
+    }
+}
+
 fn reconcile_hirsel_leads(mut r: Report) {
     // Producer ingestion has already applied overrides to the seeded rows.
+    r.abba_refresh_queue = []
     for i in 0u64 .. list.len(r.hirsel_leads) {
         let mut lead = clone(r.hirsel_leads[i])
-        let Some(rec) = find_abba_for_lead(r.abba_receipts, lead.id) else {
+        apply_lead_structural_upside(mut lead, r.structural_counter_aggregates)
+        let matched = find_abba_for_lead(r.abba_receipts, lead.id)
+        let Some(rec) = matched else {
+            if hirsel_lead_is_active(lead) {
+                lead.refresh_required = true
+                queue_abba_refresh(
+                    mut r,
+                    lead,
+                    "awaiting quiet-host current-kit ABBA receipt",
+                    None,
+                    None,
+                )
+            } else {
+                lead.refresh_required = false
+            }
+            r.hirsel_leads[i] = lead
+            continue
+        }
+        if rec.kit_status == "stale_kit" {
+            lead.abba_receipt_id = None
+            if hirsel_lead_is_active(lead) {
+                let reason = match view rec.stale_reason {
+                    Some(why) => "stale-kit receipt \(rec.id) rejected: \(why)",
+                    None => "stale-kit receipt \(rec.id) (\(rec.hirsel_sha)) rejected; quiet-host current-kit ABBA refresh required",
+                }
+                lead.qualification_state = "pending"
+                lead.qualification_reason = clone(reason)
+                lead.refresh_required = true
+                queue_abba_refresh(
+                    mut r,
+                    lead,
+                    reason,
+                    Some(clone(rec.id)),
+                    Some(clone(rec.hirsel_sha)),
+                )
+            } else {
+                lead.refresh_required = false
+            }
+            r.hirsel_leads[i] = lead
             continue
         }
         let before = clone(lead.status)
@@ -507,10 +720,12 @@ fn reconcile_hirsel_leads(mut r: Report) {
                 rec.evidence,
                 lead.id, "invalid ABBA lifecycle promotion \(before) -> \(stage)",
             )
+            r.hirsel_leads[i] = lead
             continue
         }
         lead.abba_receipt_id = Some(clone(rec.id))
         if terminal_status(before) || parked_status(before) {
+            lead.refresh_required = false
             r.hirsel_leads[i] = lead
             continue
         }
@@ -531,8 +746,21 @@ fn reconcile_hirsel_leads(mut r: Report) {
                 product_score(lead.excess_cost, lead.frequency, lead.consumer_count),
                 0.0,
             )
+            apply_lead_structural_upside(mut lead, r.structural_counter_aggregates)
+        }
+        if hirsel_lead_is_active(lead) && lead.qualification_state != "qualified" {
+            lead.refresh_required = true
+            queue_abba_refresh(
+                mut r,
+                lead, "current ABBA receipt \(rec.id) unqualified: \(rec.qualification_reason)",
+                Some(clone(rec.id)),
+                Some(clone(rec.hirsel_sha)),
+            )
+        } else {
+            lead.refresh_required = false
         }
         r.hirsel_leads[i] = lead
     }
     list.sort(mut r.hirsel_leads, hirsel_lead_order)
+    list.sort(mut r.abba_refresh_queue, abba_refresh_order)
 }
