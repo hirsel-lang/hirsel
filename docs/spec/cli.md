@@ -231,11 +231,11 @@ echo 'Front ready'
 cd site
 cat >app.hirsel <<'APP'
 pub fn compose() -> List[app.Decl] {
-    let place = app.place("app", ".")
+    let place = app.program("app", ".")
     [
-        app.host(place, app.Process),
+        app.host(place),
         app.memory(place, 3221225472u64),
-        app.place_assets(place, "web", "web"),
+        app.assets(place, "web", "web"),
         http.publish(http.site("front.local.test", place)),
     ]
 }
@@ -1231,7 +1231,7 @@ inputs give the same desired and decision digests across stores. Standalone mani
 and `--source` do not accept this option.
 
 When `DIR` holds an `app.hirsel` composition, deploy checks it once for the deploy selection (every hosted member; it takes no `--group`) and plans from that checked plan. Each hosted root and Pinned template is a required recipe slot. `--recipe MEMBER=HASH` repeats over that one namespace; a bare `--recipe HASH` binds the only slot of a one-slot release. Deploy refuses a duplicate, unknown or ambiguous binding and a malformed hash. A bound slot is reported `unverified recipe KEY` and an unbound one `missing required recipe KEY` in `unresolved`; neither is verified until its object is checked. The operator's `--set` assignments form the reviewed inputs of `operator_decision_digest`; they leave `desired_state_digest` unchanged. Immediately before any effect deploy reopens the reviewed inputs and refuses with `APP-STALE` if the composition, a package, its lock or an asset changed. An offline result is the checked plan with `mode: "offline"`; `ship.artifact_digest` stays empty because an offline plan builds nothing. A live deploy checks each bound recipe object against the selected host's target, then refuses while any slot is still unresolved; it saves the App release as a deployment revision named by the release key.
-Pass `--plan --offline` (optionally with `--code-store DIR` and `--plan-out FILE`) to lower and validate a declaration locally with no host context or network calls. A Place may declare several distinct `app.placement` regions. Each one is an eligible location for that Place's one writer, and the offline plan lists them in the root's `create.spread` and `topology` `regions`. Stating the same region twice, or giving an invalid region, fails the plan. A deploy to a host refuses a Place with more than one eligible region before it contacts the host, because the host seats each Place on itself. An offline plan also applies the [hosted release limits](app.md#app-1-one-value-in-ordinary-hirsel) and exits 1 when a declaration breaks one, without writing `--plan-out`. A Pinned class template with no bound recipe does not fail the plan: its root lists it in `unbound_templates`, the root is reported in `unresolved` and the release in `app.unresolved`, and a live deploy refuses it.
+Pass `--plan --offline` (optionally with `--code-store DIR` and `--plan-out FILE`) to lower and validate a declaration locally with no host context or network calls. An offline plan applies the [hosted release limits](app.md#app-1-one-value-in-ordinary-hirsel) and exits 1 when a declaration breaks one, without writing `--plan-out`. A Pinned class template with no bound recipe does not fail the plan: its root lists it in `unbound_templates`, the root is reported in `unresolved` and the release in `app.unresolved`, and a live deploy refuses it.
 Every plan reports `result.topology`. It has `policy_digest`, `snapshot_revision`, `sample_age_seconds`, `reasons` and `failure_scenarios`, plus one entry per root in `roots`. Each root entry lists `required_capabilities`, eligible `regions`, the evaluated `target`, `profile`, `carrier`, `dependencies`, `headroom`, the state of each fact in `facts` and the facts not yet `Verified` in `missing_evidence`. A fact is `Verified`, `Declared` or `Unknown`. A declaration or a supplied digest whose object is not local is `Declared`, never `Verified`. An offline plan reads no snapshot and measures nothing. It reports `catalog`, `contact`, `store` and `headroom` as `Unknown`, and leaves `policy_digest`, `snapshot_revision` and `sample_age_seconds` null. The text output adds one `blocker` line: the first actionable local blocker, or `no local blocker` followed by how to plan against the Catalog. An offline plan opens no socket, starts no process and saves no operation receipt.
 An app release plan with `--offline --request-id D` also reads the parent operation this machine recorded for `D` and writes nothing. If no parent was recorded, `operation.recorded` is `false`. Otherwise `operation` carries the recorded `review_digest` and `children`, and `dispatch` is `none` before the first child could have been sent or `possible` after. When `dispatch` is `possible`, the `blocker` line is `OutcomeUnknown`, and a new plan never replaces the recorded children. If a child could have been sent but the recovery record is missing, the plan refuses with `OutcomeUnknown` and recreates nothing. A standalone package has no parent operation, so `--offline --request-id` refuses it.
 A refusal whose message starts with a typed reason gets the same `blocker REASON: next action (BOUNDARY)` line in the text output. When known, BOUNDARY names each `catalog/AUTHORITY` the operation touches (or the target authority) and the `--request-id` to resume with. The typed reasons are `NoContact`, `NoPermittedPath`, `ProfileTooLarge`, `TransitExhausted`, `OperatorRequired`, `CatalogChanged`, `AdmissionHeld`, `StoreUnreachable`, `NoIndependentWitness`, `NoEligibleTarget`, `OriginUnapproved`, `StalePlan` and `OutcomeUnknown`. The exit status and refusal code stay those of the owning command. A release deploy also prints `review DIGEST` and one `child ROLE GROUP catalog/AUTHORITY request ID (OPERATION)` line for each entry in `operation.children`.
@@ -1260,7 +1260,7 @@ then ends the input. For source it sends only the manifest blobs the host reques
 The host checks the received bytes against their declared hashes before a release
 can reach confirmation. A mismatch or incomplete closure leaves the installed
 release in place and the request records an Invalid failure. When a Place declares
-`app.place_assets(place, to, from)`, the CLI hashes that local tree
+`app.assets(place, to, from)`, the CLI hashes that local tree
 (preserving dotfiles such as `.svelte-kit/`, decoupled from `source_bytes`, and
 refusing symlinks). A registration saved before the app release keeps the
 `LibraryAssets` its desired row names; the CLI reads those selected files from
@@ -2824,13 +2824,12 @@ shows one row for each of these grants, after the App has narrowed them:
 | `Exec` | Always, with a row for each profile: image, `argv0`, argument forms, environment names, directories and whether the program may give it a terminal, which is a new one and never the caller's. A profile that takes arguments its policy does not fix is marked `full access as you`. |
 | `HostExec` | Always. Such a command has full access as the caller and may use the caller's own terminal, and the row says so. A warning below the rows says that the program gets the caller's full access and that its other grants do not limit it. |
 | `Foreign` | Always, with the archive's SHA-256 and its system libraries. |
-| `Exec` of a [bundled helper](app.md#app-5-files-and-private-executables) | Never by itself. What the helper may do asks in rows of its own, headed `PROGRAM helper SLOT`, by the same rules as a program's grants. |
 | `Clock`, `Random`, `Tasks`, `Telemetry`, `Cores`, `Process`, `Args`, `InstalledDir` and the standard streams | Never. |
 | Any other grant, loopback `Net` included | Always. |
 
 At a terminal the command shows the rows and asks `[once / remember / deny]`. `once` allows this
 invocation. `remember` also records the rows, so that later commands ask only for what the record
-does not cover. A narrower grant and an edit to source, a helper's included, ask nothing. Denial, end of input and an
+does not cover. A narrower grant and an edit to source ask nothing. Denial, end of input and an
 interruption start nothing and record nothing.
 
 For a package outside an App, `run` and `build` use the same review rules with these differences.

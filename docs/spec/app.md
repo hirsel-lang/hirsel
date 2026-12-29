@@ -15,26 +15,25 @@ The owning `hirsel.hdata` supplies the App key under the [manifest rules](packag
 
 ### Reference compositions
 
-A mixed application with a desktop editor, a CLI importer, a private indexer helper, and a hosted sync Place:
+A mixed application with a desktop editor, a CLI importer, and a hosted sync Place:
 
 ```hirsel unbuilt
 pub fn compose() -> List[app.Decl] {
     let editor = app.program("editor", "desktop")
     let importer = app.program("import", "tools/importer")
-    let sync = app.place("sync", "services/sync")
+    let sync = app.program("sync", "services/sync")
     let api = http.site("sync.example", sync)
 
     [
         app.entry(editor),
         app.entry(importer),
         app.default(editor),
-        app.host(sync, app.Process),
+        app.host(sync),
         http.publish(api),
 
         app.assets(editor, "themes", "art/themes"),
-        app.bundle(editor, "index", "tools/indexer"),
-        app.optional(editor, "NOTES_SYNC", api),
-        app.require(importer, "NOTES_SYNC", api),
+        app.connect(editor, "NOTES_SYNC", app.SiteTarget(api)),
+        app.connect(importer, "NOTES_SYNC", app.SiteTarget(api)),
     ]
 }
 ```
@@ -55,22 +54,21 @@ pub fn compose() -> List[app.Decl] {
 
 The composition libraries (`std.app`, the App-site constructors in `std.http`, `std.stream`, and `std.turn`) are pure. Their constructors borrow arguments and return inert values. No constructor starts a process, acquires a credential, binds a port, or writes a file.
 
-All items in the list returned by `compose` share one opaque declaration type `app.Decl`. Reference constructors return distinct opaque types (`app.ProgramRef`, `app.PlaceRef`, `app.SiteRef`, `app.Endpoint`, `turn.SiteRef`), preserving static checks without heterogeneous lists or mutable builders.
+All items in the list returned by `compose` share one opaque declaration type `app.Decl`. Reference constructors return distinct opaque types (`app.ProgramRef`, `app.SiteRef`, `app.Endpoint`, `turn.SiteRef`), preserving static checks without heterogeneous lists or mutable builders.
 
 | Library | Constructor | Result and validation |
 |---|---|---|
-| `std.app` | `app.program(key, package)`, `app.program_entry(key, package, function)`, `app.place(key, package)`, `app.place_entry(key, package, function)`, `app.configuration(key)` | Distinct opaque reference types carrying a stable key and workspace-relative package selector (with an explicit entry function for `program_entry` / `place_entry`). No registration effect; one package may back multiple named instances. `app.configuration` names a [configuration without a package](#configurations-without-a-package). |
-| `std.app` | `app.origin(key)`, `app.suffix(key)`, `app.site_region(key)` | Distinct opaque operator-binding slot references (`Origin`, `SuffixSlot`, `Region`) bound at deploy time via `--set deploy.origin.*`, `--set deploy.suffix.*`, or `--set deploy.region.*`. |
-| `std.app` | `app.entry(program)`, `app.host(place, room)`, `app.host_program(program)`, `app.local(place)`, `app.local_program(program)` | Register a runnable entry, hosted Place in `app.Process` or `app.Packed`, hosted standalone Program, local-only Place, or local-only background program. A duplicate key fails even for identical code. |
+| `std.app` | `app.program(key, package)`, `app.program_entry(key, package, function)`, `app.configuration(key)` | Each returns an opaque `app.ProgramRef`. A package may back several keys. Select its default entry with `program` or name a function with `program_entry`. A configuration without a package receives code through publication. |
+| `std.app` | `app.origin(key)`, `app.suffix(key)` | Distinct opaque operator-binding slot references (`Origin`, `SuffixSlot`) bound at deploy time via `--set deploy.origin.*` or `--set deploy.suffix.*`. |
+| `std.app` | `app.entry(program)`, `app.host(program)`, `app.local(program)` | Register a command, a hosted service, or a development-only service. A duplicate key fails even for identical code. Hosted roots use a process. Room choices apply only to created Places. |
 | `std.app` | `app.default(program)` | At most one declaration, naming a registered `entry`. |
-| `std.app` | `app.assets(program, slot, directory)`, `app.place_assets(place, slot, directory)`, `app.bundle(program, slot, package)` | Bind a read-only asset directory slot, or ship a private helper program that its owner starts by the name `slot`. One declaration per owner and destination; private paths never enter the member namespace. |
-| `std.app` | `app.optional(program, name, site)`, `app.require(program, name, site)` | Bind a published HTTP site to a consumer input name. Duplicate assignments to one destination fail even if one is optional. |
-| `std.app` | `app.endpoint(place, name, protocol)`, `app.program_endpoint(program, name, protocol)`, `app.fixed(endpoint, address)`, `app.expose(endpoint)` | Name, optionally pin a fixed address on, and export a typed service endpoint (`Protocol`: `Http \| Stream \| Datagram \| Runner \| Turn`). Private endpoints require no publication. |
-| `std.app` | `app.argument(place, name, endpoint)`, `app.program_argument(program, name, endpoint)`, `app.program_input(program, name, endpoint, required)`, `app.private_env(place, name, endpoint, required)` | Deliver an exported endpoint to a Place argument, program argument/input, or private Env binding. |
-| `std.app` | `app.sdk(place, language, output)`, `app.sdk_from(place, source, language, output)`, `app.sdk_protocol(output)`, `app.workdir(place, directory)` | Declare workspace-relative SDK output directories (optionally from an explicit source package) and an explicit member working directory. Overlapping SDK outputs fail. |
+| `std.app` | `app.assets(program, slot, directory)` | Bind a read-only asset directory slot. One declaration per owner and destination; private paths never enter the member namespace. |
+| `std.app` | `app.connect(consumer, name, target)` | Use `app.SiteTarget(site)` for a published HTTP site or `app.EndpointTarget(endpoint)` for an exposed endpoint. Every connection is required. Each destination can be assigned once. |
+| `std.app` | `app.endpoint(program, name, protocol)`, `app.fixed(endpoint, address)`, `app.expose(endpoint)` | Name, optionally pin a fixed address on, and export a typed service endpoint (`Protocol`: `Http \| Stream \| Datagram \| Runner \| Turn`). Private endpoints require no publication. |
+| `std.app` | `app.sdk(place, language, output)`, `app.workdir(place, directory)` | Declare workspace-relative SDK output directories and an explicit member working directory. Overlapping SDK outputs fail. |
 | `std.app` | `app.create(holder, configuration, limit)`, `app.manage(holder, configuration, rights)`, `app.publish(holder, configuration, limit)`, `app.publication(configuration, source)` | Give a program of the App, named by its `ProgramRef`, the capability to create Places from one configuration, to operate on them and to publish their code. `publication` takes the first published version from a captured Local Place. |
-| `std.app` | `app.rooms(place, allowed)`, `app.network(place, allowances)`, `app.surface(place, name, serving, path, origins, wake)`, `app.asset_bytes(place, bytes)` | Configure created Places: the rooms a birth may select, extra network resources, the one surface browsers may reach (`origins`: a list of `SurfaceOrigin`, `Fixed("https://…") \| Slot(app.origin(key))`) and the staged asset ceiling. |
-| `std.app` | `app.placement(place, location)`, `app.region_placement(place, region)`, `app.memory(place, bytes)`, `app.grants(place, allow)`, `app.program_grants(program, allow)`, `app.root_limit(place, bytes)`, `app.program_root_limit(program, bytes)`, `app.retention(place, seconds)`, `app.policy(place, name, enabled)` | Declare hosted placement (fixed or operator-bound `Region`), memory limits, narrowed grant ceilings, per-member root limits, retention and policy flags. |
+| `std.app` | `app.rooms(place, allowed)`, `app.surface(place, name, serving, path, origins, wake)`, `app.asset_bytes(place, bytes)` | Configure created Places: the rooms a birth may select, the one surface browsers may reach (`origins`: a list of `SurfaceOrigin`, `Fixed("https://…") \| Slot(app.origin(key))`) and the staged asset ceiling. |
+| `std.app` | `app.memory(place, bytes)`, `app.grants(program, allow)`, `app.root_limit(program, bytes)`, `app.policy(place, name, enabled)` | Declare memory limits, narrowed grant ceilings, per-member root limits, and policy flags. |
 | `std.app` | `app.group(decls)`, `app.located(decl, site)`, `app.project(key, decls, sel)`, `app.project_site(key, decls, sel, values)` | Group nested declarations, attach compiler diagnostic locations, or project checked declarations (with optional bound site slots). Nested groups flatten at construction with no name, scope, order, or identity effect. |
 | `std.http` | `http.site(host, owner)`, `http.origin_site(origin, owner)`, `http.suffix_site(suffix, owner)`, `http.site_path(host, path, owner)`, `http.origin_site_path(origin, path, owner)`, `http.suffix_site_path(suffix, path, owner)`, `http.publish(site)`, `http.private_path(host, path, owner)`, `http.origin_private_path(origin, path, owner)` | Construct a fixed or operator-bound HTTP site reference, publish its route claim, or mark a path prefix private. The Front answers 404 under that prefix on the site, and on `/place/<key>` requests for the owner through any site. |
 | `std.stream` | `stream.publish(host, owner)` | Reserve the entire normalized SNI hostname for a hosted stream listener. It cannot overlap an HTTP or TURN publication. |
@@ -80,21 +78,20 @@ Names resolve globally across the flattened declaration list before relationship
 
 ### Created Places
 
-Any hosted program of the App, a Place or not, can hold a capability to create Places, and so can [a command](#places-of-a-command). `app.create` names the holder, the configuration and the most Places that can exist from it. The holder is an `app.program` reference. A Place is named by the reference with its own key and package. The configuration is an ordinary `app.place` reference that is not itself an App member. The holder receives the capability through the parameter it declares as `Places(parameter: "kids", class: "site")`, where the class is the configuration's key. A hosted program can also grant a bare `Places`, which binds each parameter to the configuration with its name. A created Place that creates Places of its own must name the class: the host refuses its code while a `Places` parameter is unbound, and names that parameter.
+Any hosted program of the App, a Place or not, can hold a capability to create Places, and so can [a command](#places-of-a-command). `app.create` names the holder, the configuration and the most Places that can exist from it. The holder is an `app.program` reference. A Place is named by the reference with its own key and package. The configuration is an ordinary `app.program` reference that is not itself an App member. The holder receives the capability through the parameter it declares as `Places(parameter: "kids", class: "site")`, where the class is the configuration's key. A hosted program can also grant a bare `Places`, which binds each parameter to the configuration with its name. A created Place that creates Places of its own must name the class: the host refuses its code while a `Places` parameter is unbound, and names that parameter.
 
 ```hirsel unbuilt
 pub fn compose() -> List[app.Decl] {
-    let hub = app.place("hub", "hub")
-    let creator = app.program("hub", "hub")
-    let site = app.place("site", "site")
+    let hub = app.program("hub", "hub")
+    let site = app.program("site", "site")
     [
-        app.host(hub, app.Process),
-        app.create(creator, site, 8),
-        app.manage(creator, site, [
+        app.host(hub),
+        app.create(hub, site, 8),
+        app.manage(hub, site, [
             app.List, app.Remove, app.Upgrade, app.Grant, app.End,
             app.Status, app.Control, app.Link, app.Refer,
         ]),
-        app.publish(creator, site, 4),
+        app.publish(hub, site, 4),
         app.rooms(site, [app.Process]),
         app.memory(site, 268435456),
         app.asset_bytes(site, 1048576),
@@ -105,7 +102,7 @@ pub fn compose() -> List[app.Decl] {
 
 Each authority is separate. `app.create` permits ensuring alone, and a repeated ensure returns its own result. Listing, inspecting and every other operation need `app.manage`, which gives only the named rights. They must be nonempty and distinct. `app.publish` permits at most that many published versions. Without a publisher the configuration's code is pinned and a release needs its attested recipe.
 
-A created Place gets its files with its published version. Set the byte limit with `app.asset_bytes` and allow a grant such as `ReadOnlyDir("reference")` for the program's `reference: Dir` parameter. A holder with `app.publish` starts the upload with `places.begin_assets` and puts the result of `places.finish_assets` in `Tree.assets`. For an App archive, declare `app.place_assets` on the Local source Place and use `app.publication(configuration, source)`. Declaring `app.place_assets` directly on the configuration is an error.
+A created Place gets its files with its published version. Set the byte limit with `app.asset_bytes` and allow a grant such as `ReadOnlyDir("reference")` for the program's `reference: Dir` parameter. A holder with `app.publish` starts the upload with `places.begin_assets` and puts the result of `places.finish_assets` in `Tree.assets`. For an App archive, declare `app.assets` on the Local source Place and use `app.publication(configuration, source)`. Declaring `app.assets` directly on the configuration is an error.
 
 - Holders of one configuration share one namespace and must state the same limit.
 - A created Place requires a positive `app.memory` ceiling. In a packed class, that is one cgroup ceiling for all of the class's Places on an installed host. In a dedicated class, it is the ceiling of each instance. Its key is a lowercase identifier of at most 64 bytes, starting with a letter.
@@ -114,7 +111,6 @@ A created Place gets its files with its published version. Set the byte limit wi
 - A wildcard site gives each birth its own browser origin in either room. The name is canonical lowercase with at least two suffix labels and space for the birth label. A configuration takes one wildcard.
 - `app.surface` lets the listed HTTPS origins reach one surface. It needs the wildcard site. An origin is `app.Fixed("https://studio.example")`, or `app.Slot(app.origin("web"))` for the HTTPS origin of the host name that the operator binds to `web`. A plan that leaves the slot unbound is refused and names it. `app.Assets` serves one immutable directory at a prefix ending in `/`, and `app.Wire` serves direct Wire. The creating Place admits each connection with its Place entry of the same name.
 - `app.asset_bytes` permits staged data files and does not require a site. The release inventory binds each destination to the length and digest of the bytes read during checking.
-- `app.network` reserves kernel bytes, busy polling and hardware timestamps. Positive `busy_poll_us` or enabled hardware timestamps require `app.rooms(place, [app.Process])`. The configuration's reviewed grants still determine network destinations.
 
 A configuration can itself hold `app.create` over another configuration. A chain must start at a hosted program.
 
@@ -125,9 +121,9 @@ A configuration can itself hold `app.create` over another configuration. A chain
 ```hirsel unbuilt
 let site = app.configuration("site")
 [
-    app.host(hub, app.Process),
-    app.create(app.program("hub", "hub"), site, 8),
-    app.publish(app.program("hub", "hub"), site, 4),
+    app.host(hub),
+    app.create(hub, site, 8),
+    app.publish(hub, site, 4),
     app.memory(site, 268435456),
     app.grants(site, ["Clock", "Random"]),
 ]
@@ -135,7 +131,7 @@ let site = app.configuration("site")
 
 - A publisher and one `app.grants` declaration are required. An explicit empty list allows nothing.
 - Each grant must name a program grant. An unknown name is refused at its declaration.
-- The configuration has no SDK, and `app.place` cannot name the same key with a package.
+- The configuration has no SDK, and `app.program` cannot name the same key with a package.
 - The plan records the declared list as the requested and permitted grants, and as the creation ceiling without the store `Dir` that each birth binds. The configuration is resolved without package evidence. `Exec` and `Foreign` still await operator approval, with the composition file as their origin.
 
 **Hosted release limits.** The checker accepts every form above. `hirsel deploy` refuses the forms the host cannot enforce, before it submits a revision. `hirsel deploy --plan --offline` refuses them too, with exit 1 and the declaration's source location:
@@ -145,7 +141,6 @@ let site = app.configuration("site")
 | `app.rooms` absent or naming both rooms | `host cannot let a birth select its room` |
 | `app.surface` serving `app.Assets` on a configuration without `app.publish` | `host cannot serve browser assets from a created Place without app.publish` |
 | Two `app.surface` declarations on one configuration | `host serves one surface of a created Place` |
-| `app.host(place, app.Packed)` | `host requires the Process room for a hosted Place` |
 
 A child class can grant the same authority to bundled code, a member named by `app.publication` or code the hub publishes while running. The package or `app.grants` sets the ceiling. The host checks the built program against the bindings the operator approved, including each `Env` name, each `Exec` profile under its policy and each `Foreign` interface. A publication carries its manifest and pinned foreign files. The publisher can omit rights or ask for fewer names or profiles. A different policy, extra profile or undeclared interface is refused.
 
@@ -214,7 +209,7 @@ File selection and member selection are independent.
 
 **Deterministic selection.**
 - `run` selects one `entry`: explicit `--member`, then declared `default`, then the sole `entry`. If multiple entries remain, the command lists them and stops.
-- `dev` uses the same rule when entries exist, and also starts each `app.local_program` that exports nothing, since no consumer can select it. With no entries, it serves all declared service members (`Host`, `Local` and `LocalProgram`). Explicit `dev` selection may name several services and at most one foreground entry, resolving their dependencies once.
+- `dev` uses the same rule when entries exist, and also starts each `app.local` that exports nothing, since no consumer can select it. With no entries, it serves all declared service members (`Host` and `Local`). Explicit `dev` selection may name several services and at most one foreground entry, resolving their dependencies once.
 - `build` without `--member` builds all non-local members (`Entry` and `Host`).
 - `deploy` acts on the entire declared hosted set (`Host`). A local-only App has no hosted release. Partial `--member` selection is refused on `deploy` so a partial flag can never drop durable groups.
 - `--member` always names an App key on App commands. Package workspace membership remains a set of directories; [`--workspace`](cli.md#workspace-commands) stays separate for bulk package checks, builds, and tests, and `--target` stays reserved for compilation.
@@ -230,9 +225,9 @@ Global structural validity is checked even when a command selects one member. Ho
 
 The pure checker takes the manifest key, the evaluated `List[app.Decl]` and a `Selection` (`command`: `Run | Dev | Build | Deploy | Inspect`, `members`, `attached`, `disconnected`, `offline`) and produces one `CheckedPlan` with four independent projections:
 
-1. **Ship.** Follows package, artifact, asset, and explicit `bundle` dependencies and stops at service interfaces. Shared libraries are included; conflicting destinations, circular executable pins, and unexpected files are refused. The delivered inventory is hashed per owner so editing a bundled helper changes its owner's bundle without altering an unrelated hosted release.
-2. **Connect.** Resolves endpoints against exports and consumer requirements (`External`, `Session`, `Absent`, `Contract`). Enforces unique bindings per destination, permitted rights, and protocol compatibility. Private endpoints stay private; possessing an address grants no network or data authority. Ordinary endpoint cycles are legal.
-3. **Own.** Separates process custody (`Foreground`, `Provider`, `DeveloperTool`, `Attached`). A `run` owns its foreground process and spawned tasks or `Proc` children. A `dev` session owns providers and tools it starts. An attached service belongs to its existing operator and is never stopped when a client exits.
+1. **Ship.** Follows package, artifact, and asset dependencies and stops at service interfaces. Shared libraries are included; conflicting destinations, circular executable pins, and unexpected files are refused. The delivered inventory is hashed per owner so editing one owner's files does not alter an unrelated hosted release.
+2. **Connect.** Resolves endpoints against exports and consumer requirements (`External`, `Session`, `Contract`). Enforces unique bindings per destination, permitted rights, and protocol compatibility. Private endpoints stay private; possessing an address grants no network or data authority. Ordinary endpoint cycles are legal.
+3. **Own.** Separates process custody (`Foreground`, `Provider`, `Attached`). A `run` owns its foreground process and spawned tasks or `Proc` children. A `dev` session owns providers it starts. An attached service belongs to its existing operator and is never stopped when a client exits.
 4. **Release.** Selects hosted roots (`Hosted`), created Place configurations (`Recipe` or `OptionalRecipe`), policy (`Configuration`), and route claims (`Route`). Preserves approved ceilings of created Places, immutable recipe pins, operator approvals, and partial recovery.
 
 **Invariant.** For identical captured inputs, settings, and `Selection`, `hirsel inspect` and every command executor consume the same `CheckedPlan`. No consumer may reinterpret `app.hirsel` or rediscover members independently.
@@ -253,7 +248,7 @@ Source inspection returns the checked plan in `result`. Local offline deployment
 
 Each member has separate grant evidence.
 
-- `requested_grants` comes from the package manifest, or from `app.grants` for a configuration without a package. Each `Net` entry shows its rule with its whole reach, as in `Net(Connect(cidr: "10.0.0.0/8", first_port: 443, last_port: 443))`, and `app.program_grants` keeps a rule by naming that same text. A recipe may have no rule outside the member's effective grants. An absent key in `app_ceilings` inherits that request. An explicit empty list allows nothing. Widening or conflicting ceilings are errors.
+- `requested_grants` comes from the package manifest, or from `app.grants` for a configuration without a package. Each `Net` entry shows its rule with its whole reach, as in `Net(Connect(cidr: "10.0.0.0/8", first_port: 443, last_port: 443))`, and `app.grants` keeps a rule by naming that same text. A recipe may have no rule outside the member's effective grants. An absent key in `app_ceilings` inherits that request. An explicit empty list allows nothing. Widening or conflicting ceilings are errors.
 - `permitted_grants` is the narrowed set. A configuration's ceiling also constrains its created Places. A ceiling by itself grants no authority.
 - `grant_resolution` records `["Resolved"]` or `["Pending", reason, origin]`. Only resolved members have an `effective_grants` entry. An empty entry positively records zero rights. Missing evidence and required operator approval remain pending. A recipe or final publication requires resolved rights within both applicable ceilings.
 
@@ -261,83 +256,53 @@ Beside the grants, `root_limits` gives the bytes the App sets for a member and `
 
 `build_values` lists, for each member, the grants that [build options](cli.md#fixing-hosts-ports-and-directories-in-a-build) fixed, with their final values. `requested_grants` still shows them as the manifest writes them. The values are part of the `desired_state_digest`.
 
-`helpers` lists each [bundled helper](#app-5-files-and-private-executables): the program that starts it (`key`), its `slot` and `package`, the directories it may write (`writes`), and the variables it may receive (`env`, or every one that is not reserved with `any_env`).
-
 The `capture_digest` binds original inputs for stale review detection. The `desired_state_digest` binds canonical release facts, normalized package inputs, configuration and grant ceilings. The `operation_digest` covers the serialized plan up to the final digest field, including source sites, selection, decisions, approval evidence and unresolved work. Review clients preserve the original plan bytes for verification. Offline recipe pins remain unverified until their contents can be checked.
 
 ## APP-4: Invocation, capability checks, and input binding
 
 **Terminal, signals, and desktop.** App execution preserves [structured execution](cli.md#structured-execution): normal exit status, process-group signal delivery (foreground `SIGINT` and `SIGQUIT` reach the entry directly; `SIGHUP` and `SIGTERM` directed at the CLI forward to the entry; parent-death cleanup terminates orphans), terminal ownership, and GUI initial-thread placement. Developer logs never corrupt guest stdout or terminal interaction. `dev` watches and rebuilds foreground code without silently rerunning a side-effecting command or closing a window with unsaved edits, while preserving warm Place swaps, last-good releases, stable endpoints, Stores, and edit receipts.
 
-**Permissions.** Entry parameters are checked against `Program.grants` and actual recipe slots ([CAP-1](capabilities.md#cap-1-authority-is-explicit)). Entry types determine required capabilities; `Program.grants` declares requested rights; `app.hirsel` may satisfy or narrow them and never widens authority. `build`, `run` and `dev` compile each program with only the grants the App permits, and the App's narrowed list is part of the program's identity. They refuse a program whose entry takes a grant the App leaves out, and name that grant. Neither an endpoint binding nor a tool declaration grants extra authority. `check` applies the same rules to each program the App makes of a package it checks, and refuses a manifest grant that all of them leave out ([Checking packages](cli.md#checking-packages)). Use `--plan` to see [what a program asks for beyond the workspace](cli.md#approving-what-an-app-asks-for) or `--review` to ask before starting it. Local directory overrides follow the [directory rebinding rules](cli.md#rebinding-a-local-directory). `build` can also [fix a member's hosts, ports and directories](cli.md#fixing-hosts-ports-and-directories-in-a-build). `app.program_grants` names such a rule as the manifest writes it, with the setting's name in it.
+**Permissions.** Entry parameters are checked against `Program.grants` and actual recipe slots ([CAP-1](capabilities.md#cap-1-authority-is-explicit)). Entry types determine required capabilities; `Program.grants` declares requested rights; `app.hirsel` may satisfy or narrow them and never widens authority. `build`, `run` and `dev` compile each program with only the grants the App permits, and the App's narrowed list is part of the program's identity. They refuse a program whose entry takes a grant the App leaves out, and name that grant. Neither an endpoint binding nor a tool declaration grants extra authority. `check` applies the same rules to each program the App makes of a package it checks, and refuses a manifest grant that all of them leave out ([Checking packages](cli.md#checking-packages)). Use `--plan` to see [what a program asks for beyond the workspace](cli.md#approving-what-an-app-asks-for) or `--review` to ask before starting it. Local directory overrides follow the [directory rebinding rules](cli.md#rebinding-a-local-directory). `build` can also [fix a member's hosts, ports and directories](cli.md#fixing-hosts-ports-and-directories-in-a-build). `app.grants` names such a rule as the manifest writes it, with the setting's name in it.
 
 An App keeps or leaves out a manifest grant as a whole. A package whose programs read different variables therefore lists one `Env` grant for each group, here with `program: Some(Program(grants: Some([Stdout, Env(["API_URL"]), Env(["PAGER", "COLUMNS"])])))` in its manifest:
 
 ```hirsel unbuilt
-app.program_grants(fetch, ["Stdout", "Env([\"API_URL\"])"]),
-app.program_grants(show, ["Stdout", "Env([\"PAGER\", \"COLUMNS\"])"]),
+app.grants(fetch, ["Stdout", "Env([\"API_URL\"])"]),
+app.grants(show, ["Stdout", "Env([\"PAGER\", \"COLUMNS\"])"]),
 ```
 
 `fetch` can then read only `API_URL`, and `show` only the other two.
 
-**Endpoint delivery.** Each selected, permitted `Env` binding uses a reserved per-invocation binding that overrides or explicitly clears the variable so an absent optional link never inherits an unrelated shell value. Program `Args` remain intact. Because `Env` forces a dedicated process ([launch.md](launch.md)), packed members receive endpoints through service arguments (`app.argument`) or typed `places.Ref` inputs; an unsupported binding is diagnosed before launch. `Net` rules are checked independently at bind and runtime, and a dynamic loopback port never implicitly widens a `Net` grant. Runner clients retain Describe, SDK, and entry fingerprint checks.
+**Endpoint delivery.** A service declared by `app.host` or `app.local` receives the address as a positional argument in connection order. A command declared by `app.entry` receives it through the named `Env` variable, overriding the caller's value for that invocation. Its command-line arguments remain intact. A created Place cannot declare a connection. Its creator can pass the address in the seed to `places.ensure`. The created Place reads it with `places.seed_bytes`. Binding an address never widens the consumer's `Net` grant. Runner clients retain Describe, SDK and entry fingerprint checks.
 
 | Situation | Required behavior |
 |---|---|
 | Explicit attachment | Validate export, transport, destination, and rights. Use the attached endpoint without starting or stopping a provider. |
-| `dev` with an eligible in-app provider | Allocate one stable local endpoint for all consumers of that export (including optional links unless deliberately disconnected) before starting peers. |
-| `run` without an explicit value, or disconnected `dev` | Leave an optional input absent and clear its reserved name. Refuse an unbound required input before invoking the consumer. |
-| Explicit value is invalid or conflicts | Refuse even for an optional input; never substitute silently. |
+| `dev` with an eligible in-app provider | Allocate one stable local endpoint for all consumers of that export before starting peers. |
+| `run` without an explicit value, or disconnected `dev` | Refuse an unbound input before invoking the consumer. |
+| Explicit value is invalid or conflicts | Refuse before launching the consumer. |
 | Valid value but unreachable peer | Deliver the value. The peer may be down when the value is delivered. |
 
 Invocation-specific overrides use typed settings scoped to selected keys and inputs. Unknown keys, overrides of undeclared inputs, authority escalation, and ambiguous stream arrangements fail before spawning.
 
-## APP-5: Files and private executables
+## APP-5: Files and movable bundles
 
-`app.bundle(program, slot, package)` ships the program of `package` beside `program`, which starts it with `exec.spawn` under the name `slot`. `hirsel build` builds each helper first, for the same target, and writes its place and SHA-256 into the installation's `exec.hdata` ([bundled helpers](exec.md#bundled-helpers)). Every start of a helper [runs the recorded bytes or nothing](exec.md#bundled-helpers).
+The build writes an installation that only its owner can change, whatever the umask. No one may write the assets that `exec.hdata` records, because a [start](exec.md#exec-2-launch-profiles-and-narrowing) refuses a recorded file that anyone can.
 
-**What a helper may do.** The helper's manifest fixes its grants. The [review](cli.md#approving-what-an-app-asks-for) lists them separately under the program and slot. The build compares delegated grants with what the owner keeps after `app.program_grants`. It refuses an unavailable right by slot and grant kind.
-
-- A `ScopedDir` must have the same kind and application. A writable `DirView` or `InstalledDirView` needs a writable view of the same root with at least the requested rights.
-- An `Exec` or `InstalledExec` profile must belong to the owner's policy and selection. The helper checks its own policy file at startup. A relative `Exec` path resolves from the helper's working directory. `HostExec` requires the owner's `HostExec`.
-- Each `Secret` or `Cred` must match an entry parameter of the owner by name, kind, source and policy. At `exec.spawn` the runtime selects just those entry handles for this slot. A missing or dropped handle refuses the start. Only a direct start can pass the [rights pipe](launch.md#secret-rights-for-bundled-helpers). The helper cannot reopen the source or substitute one of its own.
-- For `Cred` the owner can pass a sealed credential document. Live IMDS and STS providers and the synthetic issuer have no document to pass at startup. A start that needs one of these providers fails.
-- No helper may declare an `Env` name starting with `HIRSEL_`, `LISTEN_`, `LD_` or `DYLD_`. A launcher chooses the working directory, so a helper behind one must use absolute directory paths.
-
-**Who may start it.** The program takes the `Exec` capability. If its manifest declares no `Exec` grant, it may start each of its helpers and nothing else. If the manifest declares `Exec(policy: ..., profiles: [...])`, the program may start exactly the names listed, and each is a profile of the policy file or a helper's slot. `exec.hdata` then holds the policy's profiles as they are written, with the installation record added. The build reads the policy file and never changes it. It refuses, by name:
-
-- a listed name that is neither a profile nor a slot;
-- a slot that has the name of a profile in the policy;
-- a slot that is not listed and that no listed launcher profile starts with `Bundled("slot")`;
-- a launcher profile that starts a slot the App does not ship;
-- a program whose `Exec` the App leaves out.
-
-`hirsel run` and `hirsel dev` build the helpers in the same way and start the program with them from [a directory of the run's own](exec.md#bundled-helpers). `hirsel test` does not read `app.hirsel`, so a tested program gets no helper.
-
-#### Behind a launcher
-
-A helper in its own process is not sandboxed. A policy profile can start it through an outside launcher that confines it, with `Bundled("slot")` in the profile's arguments. The review shows the launcher, its fixed arguments and the slot. Hirsel does not know what access the launcher leaves, so the review says that too. What still holds is the helper's own grants, which are fixed in its image. The launcher must:
-
-- start the file at the path it is given. With `BundledSha256("prefix", "slot")` it also gets the recorded SHA-256 and can check the bytes it starts;
-- exit without starting the helper when it cannot set up the confinement;
-- pass on no variable, descriptor or option of its caller that its profile does not fix.
-
-**System libraries.** A helper that uses `Foreign` loads libraries of the host. For [`hirsel-confine`](../../runtime/hirsel-confine/README.md), the profile names each one as a fixed argument, such as `Lit("--system=libc.so.6")`. If the profile names any and has no `--read`<!-- doc-ref: external --> argument, the build refuses it when the helper needs one that is missing, and prints the arguments to add. With `--read`<!-- doc-ref: external -->, the helper may find a library in a path it can read, so the build does not check. The review lists the names and the system's loader as host libraries that nothing pins. A new version of one asks nothing.
-
-The build writes an installation that only its owner can change, whatever the umask, because a launcher may refuse a helper that others can write to. No one may write the helpers and assets, which `exec.hdata` records, because a [start](exec.md#exec-2-launch-profiles-and-narrowing) refuses a recorded file that anyone can.
+The bundle manifest names an entry’s role `Program` and a hosted member’s role `Hosted`. Before building any image, the compiler checks the selected entries against their Place-only declarations.
 
 Movable bundles extend [EXEC-2](exec.md#exec-2-launch-profiles-and-narrowing) with install-root-relative images and working directories resolved against a fixed root supplied by the verified installation:
 - Reject absolute path substitutions, parent traversal (`..`), symlink escapes, digest drift, target mismatches, duplicate destinations, and missing files.
-- Resolve each `app.assets` and `app.place_assets` declaration against an existing read-only directory slot; mutable application data stays in granted or scoped directories and is never packaged as an asset.
-- A built program reads asset slot `<s>` at `assets/<s>` beneath its installation root, so a moved bundle started from any working directory reads its assets: the image binds the slot's `Dir` parameter to `InstalledDir("assets/<s>")` in place of the manifest's `ReadOnlyDir`, which names the slot's source beside the package. A slot bound to an `InstalledDir` of another path refuses the build. A hosted Place has no installation and keeps its `ReadOnlyDir`.
-- Retain the [optional review](cli.md#approving-what-an-app-asks-for) of the App that starts the helper, native signing, platform restrictions (including refusal on platforms that forbid `Exec`), and [EXEC-6](exec.md#exec-6-releasing-a-proc-kills-its-childs-process-group) cleanup guarantees. Packaging a helper neither sandboxes it nor authorizes its launch.
+- Resolve each `app.assets` declaration against an existing read-only directory slot; mutable application data stays in granted or scoped directories and is never packaged as an asset.
+- A built program reads asset slot `<s>` at `assets/<s>` beneath its installation root, so a moved bundle started from any working directory reads its assets: the image binds the slot's `Dir` parameter to `InstalledDir("assets/<s>")` in place of the manifest's `ReadOnlyDir`, which names the slot's source beside the package. A slot bound to an `InstalledDir` of another path refuses the build. A hosted member has no installation and keeps its `ReadOnlyDir`.
 
 ## APP-6: Local execution and tools
 
-`hirsel dev` generalizes the single-Place local Catalog across selected App members while keeping plain standalone servers supported. Local-only services and background helpers enter explicitly through `app.local` and `app.local_program`.
+`hirsel dev` generalizes the single-Place local Catalog across selected App members while keeping plain standalone servers supported. Local-only services and background helpers enter explicitly through `app.local`.
 
+- **Service launch.** For a service without a Place-only declaration, `dev` reuses a saved check of the selected entry or checks it once. It keeps that choice of launcher throughout the session. Restart `hirsel dev` to switch a service between a plain program and a Place.
 - **Session planning and isolation.** The selected set is planned together, validating workdirs, SDK outputs, and conflicts before binding stable loopback listeners. Address cycles are legal. Services with no exported endpoint allocate no synthetic listener. Local discovery and state are scoped by workspace, App key, and member key so concurrent checkouts coexist.
-- **Place assets.** In `hirsel dev`, `app.place_assets(site, "static", "assets/static")` supplies the checked contents of the workspace's `assets/static` directory to the Place's `static: Dir` parameter with grant `ReadOnlyDir("static")`. The session keeps a read-only snapshot, including an empty slot, separate from the member's workdir and writable Store. Restart the session to pick up asset changes. A Place can include its own [browser SDK](launch.md#the-dev-loop) in that snapshot by declaring `app.sdk(site, "ts", "assets/static/sdk/main")`. Dev refreshes the declared output and its sibling `client` directory when the served interface changes. Deployment stages the files already in the asset directory.
+- **Place assets.** In `hirsel dev`, `app.assets(site, "static", "assets/static")` supplies the checked contents of the workspace's `assets/static` directory to the Place's `static: Dir` parameter with grant `ReadOnlyDir("static")`. The session keeps a read-only snapshot, including an empty slot, separate from the member's workdir and writable Store. Restart the session to pick up asset changes. A Place can include its own [browser SDK](launch.md#the-dev-loop) in that snapshot by declaring `app.sdk(site, "ts", "assets/static/sdk/main")`. Dev refreshes the declared output and its sibling `client` directory when the served interface changes. Deployment stages the files already in the asset directory.
 - **Edits and per-output SDK state.** A failed compile or schema migration leaves the last serving instance, Store, and matching client description active while independent members may advance. Each SDK output derives from the active Describe, publishes atomically, tracks its own successful identity, and surfaces failures until reconciled. If an edit from A to B writes one output and fails another, returning to A restores every output to A.
 - **Programs that read generated SDKs.** A selected foreground or local Program depends on each selected Place SDK whose output directory overlaps a `Dir` or `ReadOnlyDir` in the Program's manifest. Paths match by directory component, including equality and containment in either direction. Resolve Program grants from the invocation working directory and SDK outputs from the App workspace. For example, declare `app.sdk(api, "ts", "public/sdk")` and a Program named `site` that takes `ReadOnlyDir("public")` and indexes filenames with `assets.from_dir`. Run `hirsel dev app.hirsel --member api --member site` from the workspace root. Only a Place’s own browser SDK may be nested inside its asset directory. A directory grant alone does not select a Place. The Program waits for successful publication of its inputs for the active releases. Existing files cannot satisfy the wait. Publication failure refuses dependent startup. A later successful generation reports `restart_needed` for the running consumer without rerunning it.
 - **Sealed bindings.** [Provision the dev Catalog](cli.md#host-sealed-secrets) with `hirsel secret init|set|status|rotate --app PATH` before first boot or while stopped. The canonical workspace and exact App key select one private Catalog independent of member selection. Each holds an exclusive `flock` on the App's private state directory, so provisioning refuses while the App is served. Under that lock, provisioning and boot check its ownership record against that workspace, key and directory identity. A missing or mismatched record on an existing Catalog refuses access. A fresh session discards the seal and values with the Catalog.
@@ -357,7 +322,7 @@ HTTP policy, routes, TURN, and stream rules live in their transport libraries. A
 
 ## APP-8: Hosted release and durable identity
 
-A hosted App release uses the App key as the custom revision name. Hosted `Host` keys retain their exact host group names. A `Host` declared by `app.host_program` carries `program: true` in the checked plan: it is a standalone Program with only its package's Program grants, its `app.program_*` arguments, inputs, grant ceilings and endpoints. It can hold creation capabilities, and it owns no site publications, Place assets or private Env. Deploy refuses an App that declares no `Host` of either form. Created Places enter a release only through `app.create`. Each `Places` parameter and `places.Ref` is validated against its declared configuration before launch, including direct package launches.
+A hosted release uses the App key as the custom revision name. Every `app.host` key keeps its exact host group name. The plan describes the member as hosted. Its built recipe records whether the entry serves a Place. `hirsel check` checks a Place-only declaration such as `app.memory`, an SDK output or a published site against the selected entry's typed call to `runner.launch_factory`. A refusal points at the declaration in the App. A program that starts its own listener can hold creation capabilities. Deploy requires at least one hosted member. Created Places enter a release only through `app.create`. Each `Places` parameter and `places.Ref` is validated against its declared configuration before launch, including direct package launches.
 
 | Selected release input | Required evidence |
 |---|---|
@@ -376,8 +341,7 @@ message. Where the member's source does not parse, the message is the first synt
 does not list, a function that its module does not declare and a private function are reported at the
 App file, which names them. `--json` carries the same message and place.
 
-**Local root limits.** `hirsel build` and `hirsel run` bind each member's `app.root_limit` or
-`app.program_root_limit`. An explicit [`build.root_limit`](../launch-settings.md#build-root-limit),
+**Local root limits.** `hirsel build` and `hirsel run` bind each member's `app.root_limit`. An explicit [`build.root_limit`](../launch-settings.md#build-root-limit),
 from `run`'s command line or else the package's manifest, must equal the App's. They refuse a
 different one with `APP-ROOT`. Without an explicit one, `build` takes the App's limit as it is, and
 `run` refuses one above the development default. `hirsel dev` refuses a Place's `app.root_limit`
@@ -385,7 +349,7 @@ unless the package's manifest sets the same limit. A Place's root must also fit 
 before compilation. When a new generation replaces a serving one, their combined roots must fit that release allowance. None of these declarations grants compiler or
 publication resources.
 
-**Hosted root limits.** A hosted `Host` or created Place takes its root limit from `build.root_limit` in its own package's `hirsel.hdata`, and the App declares no `app.root_limit` or `app.program_root_limit` for it. Declaration and deploy differ here:
+**Hosted root limits.** A hosted `Host` or created Place takes its root limit from `build.root_limit` in its own package's `hirsel.hdata`, and the App declares no `app.root_limit` for it. Declaration and deploy differ here:
 
 - Planning accepts both declarations. `hirsel inspect` and `hirsel deploy --plan` check each limit against the [`build.root_limit`](../launch-settings.md#build-root-limit) range and record it in the plan.
 - Hosted deploy lowering reads only the configuration facts keyed to a hosted `Host` and carries no `RootLimit`. A `RootLimit` fact among them refuses the deploy as `<key>: RootLimit is not supported by this host`, so a plan that passes `inspect` can still be refused at deploy.
@@ -398,9 +362,9 @@ publication resources.
 
 | Authoring concern | Current surface |
 |---|---|
-| Local multi-member development, sites, working directories, SDK outputs, and typed endpoints | `app.hirsel` member, site, `workdir`, `sdk`, and typed endpoint declarations (`app.endpoint`, `app.expose`, `app.argument`, `app.program_input`, `app.private_env`). |
+| Local multi-member development, sites, working directories, SDK outputs, and typed endpoints | `app.hirsel` member, site, `workdir`, `sdk`, and typed endpoint declarations (`app.endpoint`, `app.expose`, `app.connect`). |
 | Hosted roots and created Places | `app.host`, `app.create`, `app.manage` and `app.publish` declarations in `app.hirsel`. |
-| Hosted placement, memory limits, retention, created Place configuration, staged assets and public sites | App-owned declarations in `app.hirsel` (with minimal standalone defaults for a single Place). |
+| Hosted memory limits, created Place configuration, staged assets, and public sites | App-owned declarations in `app.hirsel` (with minimal standalone defaults for a single Place). |
 | Release artifact binding | Direct build output consumption and repeatable `--recipe MEMBER=HASH` on `hirsel deploy`. |
 | Requested authority and operator settings | `Program.grants` in `hirsel.hdata` for requested authority; operator settings for sealed secret names, tenancy, trusted publisher approval, and target selection. |
 
@@ -412,7 +376,7 @@ publication resources.
 
 An archive opens only with the Hirsel version that packed it. The archive records the digest of its packer's standard library. If that differs, `inspect` and `deploy` say that another Hirsel version packed the archive and give the start of both digests; pack the App again from its source. If it is the same and the content does not match its record, the refusal is `App closure or declaration mismatch`.
 
-Use `http.origin_site(app.origin("web"), owner)` for a named host and `app.region_placement(owner, app.site_region("home"))` for a named placement. A created Place's wildcard uses `http.suffix_site(app.suffix("children"), configuration)`, and a page at a named host opens that Place's surface with `app.Slot(app.origin("web"))`. Bind with `--set deploy.origin.web=one.example`, `--set deploy.region.home=local` or `--set 'deploy.suffix.children=*.one.example'`. These are operator inputs. Unknown, duplicate and incompatible bindings fail. The checker validates the resulting publications together. Unbound sites remain unresolved.
+Use `http.origin_site(app.origin("web"), owner)` for a named host. A created Place's wildcard uses `http.suffix_site(app.suffix("children"), configuration)`, and a page at a named host opens that Place's surface with `app.Slot(app.origin("web"))`. Bind with `--set deploy.origin.web=one.example` or `--set 'deploy.suffix.children=*.one.example'`. These are operator inputs. Unknown, duplicate and incompatible bindings fail. The checker validates the resulting publications together. Unbound sites remain unresolved.
 
 For an unsigned file, verify the full portable root independently. A pinned Git source also requires a full lowercase commit ID. Neither source establishes a publisher or an update channel.
 
@@ -508,6 +472,8 @@ Counts, lengths and numbers are minimal unsigned LEB128, text and bytes carry a 
 Rows are in strictly increasing order of kind and key, and the bodies follow in the same order. Kind 6 is a library in one Zstandard frame, keyed by its library root. Kind 12 is the App record and occurs once. Kind 13 is a file, keyed by its SHA-256 digest. The root is the digest of the App record under the domain `hirsel.app-root.v1`. The signature and the compressed library frames stay outside it. An App archive isn't a [closure bundle](launch.md#content-addressed-publications), and a file that opens with that envelope's magic is refused as an App.
 
 The proof signs 32 bytes: the digest, under the domain `hirsel.app-release-proof.v1`, of the statement's own digest under `hirsel.app-release.v1`, the subject as text and the generation. A reader takes a signed archive only when the user's registry route and that registry's verified log agree with it. The statement names the route's origin, the archive's root, and the scope's enrollment by the SHA-256 digest of the intent that first bound the scope. The generation is the scope's current one, and the subject's grant allows publishing the App. Anything else is refused, and so is a scope whose log the reader can't verify. Reviewing an App archive and `hirsel update --instance --offline` read the log this user last verified, and `hirsel publish` fetches the current one.
+
+In each fact, the byte following the required flag is reserved. Writers emit zero and readers refuse every other value. The recipe records whether a hosted member serves a Place.
 
 The record carries the declaration digest, taken under the domain `hirsel.app-declaration.v2` over the App key and then the sites, facts, manifests, permission offers and publications. Each of these five is a count followed by its rows in increasing byte order. A manifest row is the member selector and the SHA-256 digest of its normalized manifest. A publication row is:
 

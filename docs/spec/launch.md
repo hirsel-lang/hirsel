@@ -262,7 +262,7 @@ read-only, like `ReadOnlyDir`, and binds the next `Dir` parameter in slot order.
   form is told from a path by its tag. Displays write `InstalledDir=path`.
 - **Scope.** A plain `Dir` or `ReadOnlyDir` path keeps its working-directory meaning
   ("Working directory"), except that a built App program's asset slot is bound to its
-  delivered `InstalledDir` ([APP-5](app.md#app-5-files-and-private-executables)). A start the launcher runs for a group (one it hands a launch image,
+  delivered `InstalledDir` ([APP-5](app.md#app-5-files-and-movable-bundles)). A start the launcher runs for a group (one it hands a launch image,
   a Store, a staged asset tree, a work directory or the application's XDG home) and an
   in-process execution have no installation, and refuse an `InstalledDir` slot before
   `main`. The [law gate](#the-law-gate-and-the-settler) denies the grant.
@@ -1577,7 +1577,7 @@ socket has a frame or closes, when the active release changes, and when the prox
 down. It forwards ready frames in both directions. Each public listener admits up to 64 concurrent
 connections. It closes excess sockets and admits new connections as workers finish. An
 [`app.hirsel`](app.md#app-1-one-value-in-ordinary-hirsel) composition can declare TS/ESM and
-Swift SDK outputs (`app.sdk`, `app.sdk_from`) for each serving Place or created Place
+Swift SDK outputs (`app.sdk`) for each serving Place or created Place
 configuration.
 
 | Form | Does |
@@ -1654,21 +1654,20 @@ hirsel call --url "$URL" --set cli.call_timeout_ms=60000 -- "$ENTRY"
 
 At a project or workspace root, [`app.hirsel`](app.md#app-2-discovery-and-selection) declares
 the App's runnable entries (`app.entry`, `app.default`), hosted and local services (`app.host`,
-`app.host_program`, `app.local`, `app.local_program`), endpoints, and
+`app.local`), endpoints, and
 HTTP sites (`http.site`, `http.site_path`, `http.publish`).
 
 Selection follows [APP-2](app.md#app-2-discovery-and-selection) and the checked App plan
 ([APP-3](app.md#app-3-one-checker-four-independent-decisions)): when entries exist, `hirsel dev`
 selects the explicit `--member`, the declared `app.default`, or the sole entry and starts its
-required local providers. With no entries, it serves the declared service members (`app.host`,
-`app.host_program` and `app.local`). Repeat `--member NAME` to select App keys (several services and at most one
+required local providers. With no entries, it serves the declared service members (`app.host` and `app.local`). Repeat `--member NAME` to select App keys (several services and at most one
 foreground entry). A serving member with a valid Place key is reachable on its public listener
 at `/place/<key>/hirsel`. Dev edges (lowered from published HTTP sites) also route
 `/place/<key>/` to selected Places unless the site declares a route at that prefix.
 A more specific site route takes precedence.
 
 For an App, dev starts one development host beside itself and publishes the selected
-Places to it as one release. Dev starts each selected `app.host_program` as a separate
+Places to it as one release. Dev starts each selected standalone service as a separate
 process and holds its HTTP listener across edits and restarts. A selected program that creates
 or manages Places runs on the development host instead, with the review and the class builds of a
 deploy. An edit rebuilds the affected programs and republishes any changed Places. A failed check
@@ -1695,7 +1694,7 @@ it. A release carries the policy file with the Place. Its recipe binds the exact
 path and selected profiles. A change to the file changes the release, and a cached assembly or
 a restart uses the policy of that release. A Packed room cannot supply `Exec`.
 
-An App session refuses a selected `app.local_program`, a site or a policy before it starts the host. A foreground program starts in the App's workspace directory,
+An App session refuses an unsupported site or policy before it starts the host. A foreground program starts in the App's workspace directory,
 as under `hirsel run`. Both foreground and hosted programs can take the HTTP origins of
 several selected members.
 It refuses an entry function other than `main.main`, and an `app.root_limit` that the Place's own
@@ -1781,11 +1780,10 @@ ends its connection, so the browser's next request is routed again. Dev reports 
 - **Dev state and status.** The `addresses` object of every member an edge routes to
   carries `"edges":{NAME:ADDRESS}`. A member with no edge has `"edges":{}`.
 
-Dev binds all selected listeners before starting a member. Each `app.argument` for a Place
-and `app.program_argument` for a program delivers the provider's HTTP origin in declaration
-order. A program can also receive an origin in its Env through `app.program_input`.
-The same addresses apply after an edit. Dev refuses an unserved required endpoint by
-name before launch. It still refuses `app.private_env` for Places.
+Dev binds all selected listeners before starting a member. For each `app.connect`, a
+service receives the provider's HTTP origin as an argument in declaration order.
+A foreground entry receives the origin through the named environment variable.
+The same addresses apply after an edit. Dev refuses an unserved endpoint by name before launch.
 Program arguments after `--` require one selected Place and follow its member arguments.
 Among them, an argument that is exactly `{listen}` becomes the Place's own public address
 and one that is exactly `{origin}` becomes `http://` followed by it. In an App session with a
@@ -3491,7 +3489,7 @@ A release that stops withholding a grant always waits for a Decision, which show
   the member's `withheld` grants. What it accepts for a held member is in
   [FLT-6](fleet.md#unattended-releases).
 - **Library release files.** For `LibraryAssets` carried by a saved pre-cutover desired row
-  (fresh releases stage immutable files with [`app.place_assets`](app.md#app-1-one-value-in-ordinary-hirsel)),
+  (fresh releases stage immutable files with [`app.assets`](app.md#app-1-one-value-in-ordinary-hirsel)),
   the operator binds the
   declaring package's direct alias to its published name, major and pinned root.
   A selection must agree. For source input the captured lock must identify the
@@ -5256,7 +5254,7 @@ read it from the same serving record. Fleet's claim protocol is specified in
      standard error, and the host's next interval starts a fresh collection.
 
   The same collection removes generations of immutable release files: each staged release asset
-  set (`app.place_assets`, [APP-5](app.md#app-5-files-and-private-executables),
+  set (`app.assets`, [APP-5](app.md#app-5-files-and-movable-bundles),
   [hdata](hdata.md#deployment-declarations)) is an immutable generation
   `STATE/assets/generations/<digest>`, copied
   from content-addressed blobs in `STATE/assets/blobs`. `Collect(roots)` names the generation each root release was staged with:
@@ -6023,7 +6021,7 @@ executable these services:
 | compiler worker | `HIRSEL_COMPILER` (the decimal number of an inherited descriptor, a connected Unix stream to the launcher's worker supervisor) | a `Compiler` parameter |
 | places | `HIRSEL_PLACES` (`FD:GENERATION`: the decimal number of an inherited descriptor, a connected Unix stream to the platform host, and the nonzero namespace generation its grants are bound to; `FD` alone serves links only) | `Places`, `places.Seed` or `places.Ref[A, R]` |
 | Store | `HIRSEL_STORE` (the decimal number of an inherited descriptor, the group's directory) | the first `Dir` grant of a deployed Place's install or seatless serving start ("Group directories") |
-| staged assets | `HIRSEL_ASSETS` (the decimal number of an inherited descriptor, the read-only `tree` directory of the asset generation), with the generation's digest in `--hirsel-asset-generation`<!-- doc-ref: external -->. A serving start takes both or neither, and reports that digest as part of its release | a read-only `Dir` grant over a staged [`app.place_assets`](app.md#app-5-files-and-private-executables) root ([hdata](hdata.md#deployment-declarations)) |
+| staged assets | `HIRSEL_ASSETS` (the decimal number of an inherited descriptor, the read-only `tree` directory of the asset generation), with the generation's digest in `--hirsel-asset-generation`<!-- doc-ref: external -->. A serving start takes both or neither, and reports that digest as part of its release | a read-only `Dir` grant over a staged [`app.assets`](app.md#app-5-files-and-movable-bundles) root ([hdata](hdata.md#deployment-declarations)) |
 
 `hirsel run`, `hirsel dev`, `hirsel test`, `hirsel launcher run` and the serving launcher
 supply each service the executable's grants need, except `places`: only a host gives it.
@@ -6590,7 +6588,7 @@ purpose and atomically installs a machine seal for the replacement host.
 
 #### Secret rights for bundled helpers
 
-A [bundled helper](app.md#app-5-files-and-private-executables) with entry rights receives
+A bundled helper with entry rights receives
 a separate pipe alongside the working-directory descriptor over the private Exec channel.
 The supervisor passes the read end as descriptor 4 only for the pinned helper image.
 The owner writes the descriptor below from its live bindings, with the sealed `Cred`

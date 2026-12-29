@@ -801,7 +801,7 @@ rather than in `hirsel.hdata` ([APP-9](app.md#app-9-single-authoring-surface)).
 authority, and operator settings supply sealed secret names, tenancy, trusted
 publisher approval, and target selection.
 
-When a hosted root stages immutable release files (`app.place_assets`),
+When a hosted root stages immutable release files (`app.assets`),
 the CLI captures local trees (preserving dotfiles such as `.well-known/` and
 `.svelte-kit/` and refusing symbolic links) and streams content-addressed blobs
 independently of `host.operator.source_bytes`. Targets cannot shadow one

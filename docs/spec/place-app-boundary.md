@@ -29,9 +29,9 @@ Here is the complete composition for an HTTP-only counter package named `local/c
 
 ```hirsel unbuilt
 pub fn compose() -> List[app.Decl] {
-    let counter = app.place("counter", "services/counter")
+    let counter = app.program("counter", "services/counter")
     [
-        app.host(counter, app.Process),
+        app.host(counter),
         http.publish(http.site("counter.example", counter)),
     ]
 }
@@ -94,13 +94,14 @@ moves as one unit. The host checks it and supplies the declared capabilities.
 
 These [composition declarations](app.md#app-1-one-value-in-ordinary-hirsel) remain.
 
-- Programs, Places, jobs, tools, bundles, SDK outputs, readiness and assets
-  remain composition facts. Placement, room choices, memory, retention, root,
-  network, asset and capability ceilings bound deployment.
-- `app.endpoint` and `app.program_endpoint` remain typed references for wiring.
-  Keep `app.fixed`, `app.expose`, arguments, inputs and private environment
-  bindings. Preserve stream, datagram and TURN features. This change adds no
-  created-Place transports beyond HTTP and Wire.
+- `app.program` and `app.program_entry` name any program, including a Place.
+  `app.host(program)` runs a service in a process. Only created Places have
+  a choice of rooms. SDK outputs, assets, memory and capability ceilings
+  remain composition facts.
+- `app.endpoint`, `app.fixed` and `app.expose` describe the provider.
+  `app.connect` takes an `app.EndpointTarget` or `app.SiteTarget`. Services
+  receive arguments and commands receive environment variables.
+  A created Place cannot declare a connection.
 - `app.create`, `app.manage` and `app.publish` declare ceilings on the `Places`
   handle the host gives a holder. The holder exercises that capability at
   runtime. A permission offer describes what a consumer can request. Only

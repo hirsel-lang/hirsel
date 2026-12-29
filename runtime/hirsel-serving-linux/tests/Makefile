@@ -750,7 +750,7 @@ sealed-start:
 	cd "$$root"
 	mkdir state config operator
 	export XDG_CONFIG_HOME=$$root/config XDG_STATE_HOME=$$root/operator
-	echo 'pub fn compose() -> List[app.Decl] { let p = app.place("ledger", "ledger"); [app.host(p, app.Process), app.memory(p, 3221225472u64), app.host_program(app.program("beat", "beat"))] }' > app.hirsel
+	echo 'pub fn compose() -> List[app.Decl] { let p = app.program("ledger", "ledger"); [app.host(p), app.memory(p, 3221225472u64), app.host(app.program("beat", "beat"))] }' > app.hirsel
 	"$$cli" lock . --offline
 	seal() { "$$cli" secret "$$@" --state state; }
 	seal init --recovery-recipient de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f
@@ -830,9 +830,9 @@ certs:
 	sed -i 's/pkg_v1.Package(/pkg_v1.Package(apps: [("app.hirsel", "site")],/' app/hirsel.hdata
 	cat > app/app.hirsel <<-'END'
 	pub fn compose() -> List[app.Decl] {
-	    let place = app.place("site", ".")
-	    [app.host(place, app.Process), app.memory(place, 3221225472u64),
-	        app.place_assets(place, "web", "web"),
+	    let place = app.program("site", ".")
+	    [app.host(place), app.memory(place, 3221225472u64),
+	        app.assets(place, "web", "web"),
 	        http.publish(http.site("www.test", place)), http.publish(http.site("*.wild.test", place))]
 	}
 	END

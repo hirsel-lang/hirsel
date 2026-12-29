@@ -17,7 +17,7 @@ hirsel inspect native-build.hpkg --json
 | depot | hirsel-depot-server | 0.0.0.0:17443 |
 
 In the inspection result, check the App key `native-build`, the `depot`
-root under `release.roots`, its `HostedProgram` declaration in `provenance`,
+root under `release.roots`, its `Host` declaration in `provenance`,
 and the listener under `connect.exports`.
 The [Depot manifest](../../compiler/hirsel-depot-server/hirsel.hdata)
 declares the Program's grants. Run `hirsel check compiler` to check the App

@@ -23,12 +23,12 @@ Edit the generated `app.hirsel` file in the `notes` directory (created by `hirse
 
 ```text
 pub fn compose() -> List[app.Decl] {
-    let notes = app.place("notes", ".")
+    let notes = app.program("notes", ".")
     let web = http.site("notes.example.com", notes)
     [
-        app.host(notes, app.Process),
+        app.host(notes),
         app.memory(notes, 3221225472),
-        app.place_assets(notes, "web", "web"),
+        app.assets(notes, "web", "web"),
         app.sdk(notes, "ts", "web/dist/sdk/main"),
         http.publish(web),
     ]
