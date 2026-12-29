@@ -151,7 +151,7 @@ pub type Refusal =
 
 // Open a stream on which the launcher's compiler worker serves one operation:
 // 1 limits, 2 check, 4 archive, 5 evaluate, 6 native compile, 7 compute compile,
-// or 8 module admission.
+// 8 module admission, or 9 hold a closure.
 fn open_call(c: Compiler, operation: u64) -> Result[Socket, ()] waits
 
 // Open the producer stream and the call stream of one staged admission.
@@ -875,7 +875,10 @@ fn work_steps(code: u64, units: u64) noalloc
 /// designation that made it, so guest operations take no separate grant.
 pub opaque resource type Closure {
     compiler: Compiler,
-    archive: Bytes
+    root: Bytes,
+    size: u64,
+    input: ReadHalf,
+    output: WriteHalf,
 }
 
 /// Hold `held`, a declared guest archive or a verified archive file, for guest
@@ -885,7 +888,30 @@ pub fn closure(c: Compiler, held: Bytes) -> Result[Closure, CompileError] waits 
     if list.len(held) > configured.raw_bytes {
         return Error(Refused(Limit(Input)))
     }
-    match Closure(compiler: c, archive: clone(held)) {
+    let Ok(take call) = compiler.open_call(c, 9) else {
+        return Error(Refused(Unavailable("compiler closure service unavailable")))
+    }
+    let (take reading, take writing) = net.split(take call)
+    let mut input = take reading
+    let mut output = take writing
+    let mut reply: Bytes = []
+    let tag = exchange_open(mut input, mut output, b"", held, mut reply)
+    if tag == 11 {
+        return Error(Diagnostics(compiler_reply.read_report(reply)))
+    }
+    if tag != 0 {
+        return Error(Refused(refusal(tag, take reply)))
+    }
+    if list.len(reply) != 32 {
+        return Error(Refused(Internal("malformed closure digest")))
+    }
+    match Closure(
+        compiler: c,
+        root: take reply,
+        size: list.len(held),
+        input: take input,
+        output: take output,
+    ) {
         Ok(take made) => Ok(take made),
         Error(_) => Error(Refused(Limit(Memory))),
     }
@@ -1048,7 +1074,7 @@ pub fn admit_module[F](
 }
 
 /// Frame a guest request: the pinned signature and its spelling, the module and
-/// export, the sources, then the held archive.
+/// export, the sources, then the held archive root.
 fn guest_request[F](k: Closure, guest: Guest, abi: ExportAbi[F]) -> Result[Bytes, Refusal] waits {
     let configured = limits(k.compiler) ?=> |s| Unavailable(take s)
     let cap = configured.raw_bytes
@@ -1062,10 +1088,10 @@ fn guest_request[F](k: Closure, guest: Guest, abi: ExportAbi[F]) -> Result[Bytes
         size = size + n
     }
     // Each text carries an eight-byte length; the source count is one word.
-    if cap < 32 || list.len(k.archive) > cap - 32 {
+    if cap < 32 || k.size > cap - 32 {
         return Error(Limit(Input))
     }
-    let mut total: u64 = 32 + list.len(k.archive)
+    let mut total: u64 = 32 + k.size
     for n in [
         string.byte_len(abi.spelling),
         string.byte_len(guest.module),
@@ -1088,7 +1114,7 @@ fn guest_request[F](k: Closure, guest: Guest, abi: ExportAbi[F]) -> Result[Bytes
             total = total + n + 8
         }
     }
-    let mut input: Bytes = list.with_capacity(total)
+    let mut input: Bytes = list.with_capacity(total - k.size + 32)
     for i in 0u64 .. 32 {
         work_steps(0, 1)
         list.push(mut input, abi.signature[i])
@@ -1102,7 +1128,7 @@ fn guest_request[F](k: Closure, guest: Guest, abi: ExportAbi[F]) -> Result[Bytes
         put_text(mut input, s.path)
         put_text(mut input, s.text)
     }
-    list.append(mut input, k.archive)
+    list.append(mut input, k.root)
     Ok(take input)
 }
 
@@ -1151,7 +1177,7 @@ pub fn compile_compute[F](
 
 // The SHA-256 of a framed evaluate request. The supervisor finds a kept reply or a running
 // worker by it, so it covers every byte: both limits, the input, the pinned signature, the
-// guest's names and sources in the order submitted, and the archive.
+// guest's names and sources in the order submitted, and the archive root.
 fn request_key(request: Bytes) -> Bytes {
     let mut h: Inline[
         u32,
@@ -1248,7 +1274,7 @@ pub fn evaluate[F](
     }
     let request = guest_request(k, guest, abi) ?=> |r| Refused(take r)
     let n = list.len(input)
-    if n > configured.raw_bytes || list.len(request) + 24 > configured.raw_bytes - n {
+    if n > configured.raw_bytes || list.len(request) - 32 + k.size + 24 > configured.raw_bytes - n {
         return Error(Refused(Limit(Input)))
     }
     let mut framed: Bytes = list.with_capacity(24 + n + list.len(request))

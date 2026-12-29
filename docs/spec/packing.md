@@ -465,7 +465,7 @@ The archive carries every member of the verified closure, so all published
 dependency bytes come from it, and the handoff gives the guest compiler no
 filesystem or registry authority. The designation verifies the archive, checks its
 packages once and holds the result under the returned `Closure`. A `Closure`
-belongs to the designation that made it and carries that designation, so the two
+belongs to the designation that made it and carries that designation, so the three
 operations take no separate Compiler grant. Its **closure digest** is the archive's
 content root. The held bytes count against the designation's
 [`host.registry.check.output_bytes`](../operator-settings.md#host-registry-check-output-bytes);
@@ -485,12 +485,11 @@ form is a function of the toolchain and the archive and of no guest, so requests
 that share it learn nothing about each other from it. Workers read it and cannot
 write it.
 
-*The held form is not yet built.* `compiler.closure` keeps a copy of the
-archive in the program and checks only that its length is within `raw_bytes`. Each
-request that starts a worker sends the whole archive, and that worker verifies it and
-checks its packages again. A corrupt archive is therefore reported by the first request
-made under the `Closure`, and the held bytes count against the program, not against
-`output_bytes`.
+The supervisor holds the verified library bytes and the checker's saved bodies.
+Each request carries the archive root. The supervisor supplies the corresponding
+record on the worker's input pipe. The worker resumes the check against the
+overlaid sources. The stream returned by the hold operation lives as long as
+the Closure, and closing it releases the record after its last reader finishes.
 
 **Guest.** `sources` gives Hirsel source members of the archive's head package by
 relative path. A path that names an existing Hirsel member takes that member's
@@ -622,7 +621,7 @@ digest of the whole request under the designation's toolchain identity, target a
 policy bits: the operation, the closure digest, each source path and text in the order
 submitted, `module`, `export`, the pinned signature, and for `evaluate` the encoded
 input and both limits. Each part of variable length is preceded by its length, except
-the archive, which comes last. Two different requests therefore never digest the same
+the archive root, which comes last. Two different requests therefore never digest the same
 bytes. The order counts because a report can point at the first source. Identical
 requests under one key yield the same reference, value, report or stop.
 

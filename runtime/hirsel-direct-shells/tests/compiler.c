@@ -50,7 +50,7 @@ extern Outcome hirsel_core_provide_clock(Word, Word, Word, Word);
 extern Outcome hirsel_core_clock_idle(Word, Word, Word);
 extern Outcome hirsel_core_clock_advance_to(Word, Word, Word, Word);
 
-enum { LIMITS = 1, CHECK, LIBRARY, ARCHIVE, EVALUATE, COMPILE, COMPUTE, ADMIT };
+enum { LIMITS = 1, CHECK, LIBRARY, ARCHIVE, EVALUATE, COMPILE, COMPUTE, ADMIT, HOLD };
 enum { INPUT = 3, CPU, WALL, MEMORY, OUTPUT, BUSY, UNAVAILABLE, INTERNAL };
 enum { RAW, TOTAL, PACKAGES, HISTORY, CPU_SECONDS, MEMORY_BYTES, WALL_MS, OUTPUT_BYTES, DIAGNOSTICS, WORKERS, QUEUE };
 static const Word base[13] = {
@@ -347,6 +347,34 @@ static pid_t fresh(Word ctx, Guest g) {
     return pid;
 }
 
+static void held_closure(Word ctx) {
+    Word size = limits[OUTPUT_BYTES] / 2 + 100, held = ok(begin(ctx, HOLD));
+    unsigned char *data = malloc(size + 9), head[41];
+    memset(data, 'e', size + 9);
+    request(ctx, held, data, size);
+    take(ctx, held, head, sizeof head);
+    Word count;
+    memcpy(&count, head + 1, 8);
+    assert(!head[0] && count == 32 && !memcmp(head + 9, data, 32));
+    Word call = ok(begin(ctx, HOLD));
+    request(ctx, call, data, size);
+    reply(ctx, call, OUTPUT, "", 0);
+
+    // The guest sends only a root. Its worker also gets the held bytes.
+    call = ok(begin(ctx, EVALUATE));
+    claim(ctx, call, data, data, 33);
+    memcpy(data + 33, &(Word){size - 32}, 8);
+    reply(ctx, call, 0, data, size + 9);
+    finish(ctx, held);
+    settle(ctx);
+    call = ok(begin(ctx, HOLD));
+    request(ctx, call, data, size);
+    take(ctx, call, head, sizeof head);
+    assert(!head[0] && !memcmp(head + 9, data, 32));
+    finish(ctx, call);
+    free(data);
+}
+
 static void module_store(Word ctx) {
     Guest g = guest_of(70, 0, limits[OUTPUT_BYTES] / 2 - 100);
     unsigned char *p = body(g.salt, g.size);
@@ -597,6 +625,7 @@ static uint8_t shared(Word ctx, Word cfg, Word out) {
     pid = fresh(ctx, late);
     assert(pid != other);
     answered_by(ctx, ask(ctx, late), late, pid);
+    held_closure(ctx);
     module_store(ctx);
     return 0;
 }
@@ -701,7 +730,7 @@ static uint8_t alone(Word ctx, Word cfg, Word out) {
     (void)cfg, (void)out;
     ++runs;
     static const struct { Word handle, operand; uint8_t mode; } wrong[] = {
-        {16, 0, 0}, {16, 0, ADMIT + 1}, {16, 1, CHECK}, {0, 0, CHECK}, {15, 0, CHECK}, {UINTPTR_MAX, 0, CHECK},
+        {16, 0, 0}, {16, 0, HOLD + 1}, {16, 1, CHECK}, {0, 0, CHECK}, {15, 0, CHECK}, {UINTPTR_MAX, 0, CHECK},
     };
     for (unsigned i = 0; i < sizeof wrong / sizeof *wrong; ++i) {
         Outcome r = hirsel_core_host_io(ctx, 252, wrong[i].handle, wrong[i].operand, wrong[i].mode, 7);

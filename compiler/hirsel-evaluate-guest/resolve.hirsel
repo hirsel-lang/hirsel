@@ -320,6 +320,18 @@ pub fn prepare(s: Submission, installation: Installation, limit: u64) -> Result[
             return Error(Rejected(row("PACK-3", take at, take why)))
         }
     }
+    resolve(s, installation, limit, a)
+}
+
+type Sources {
+    graph: Graph,
+    files: List[hcompiler.closed.GuestSource],
+    index: List[List[hcompiler.closed.StdBody]],
+    head: u32,
+    environment: hcompiler.closed.GuestEnvironment,
+}
+
+fn sources(a: source.library.Closure, installation: Installation) -> Result[Sources, ResolveIssue] {
     let Some(i) = source.library.lookup(a.entries, a.head) else {
         fail("verified archive has no head")
     }
@@ -363,6 +375,32 @@ pub fn prepare(s: Submission, installation: Installation, limit: u64) -> Result[
     let Some(head_row) = package_row(graph, id) else {
         fail("missing head package")
     }
+    let mut env = clone(installation.environment)
+    env.manifests = std.sha256.finish(roots)
+    env.published_sources = published(head)
+    Ok(Sources(
+        graph: take graph,
+        files: take files,
+        index: take index,
+        head: head_row,
+        environment: take env,
+    ))
+}
+
+fn resolve(
+    s: Submission,
+    installation: Installation,
+    limit: u64,
+    a: source.library.Closure,
+) -> Result[Job, ResolveIssue] {
+    let Sources(
+        graph: take graph,
+        files: take files,
+        index: take index,
+        head: head_row,
+        environment: take env,
+    ) = sources(a, installation)?
+    let id = clone(graph.packages[int.widen(head_row)].id)
     let mut unit = hcompiler.check.NONE
     let mut adapter = hcompiler.check.NONE
     let mut modules: List[String] = list.new()
@@ -390,9 +428,6 @@ pub fn prepare(s: Submission, installation: Installation, limit: u64) -> Result[
         let why = "the request names no export of module `\(s.module)`"
         return Error(Rejected(absent(first_source(s), s.spelling, take why)))
     }
-    let mut env = clone(installation.environment)
-    env.manifests = std.sha256.finish(roots)
-    env.published_sources = published(head)
     let Graph(packages: take packages, bounds: take bounds, ..) = take graph
     let mut job = capture(s, env, take files, take packages, take bounds, id, unit, adapter, limit)
         ?=> |take e| Capture(take e)
@@ -436,7 +471,16 @@ pub fn serve(
     accepted: Bytes,
     image_limit: u64,
 ) -> Result[Response, WorkerIssue] {
-    serve_operation(take input, raw_limit, diagnostic_limit, installation, accepted, image_limit, 5)
+    serve_operation(
+        take input,
+        raw_limit,
+        diagnostic_limit,
+        installation,
+        accepted,
+        image_limit,
+        5,
+        None,
+    )
 }
 
 pub fn serve_operation(
@@ -447,13 +491,22 @@ pub fn serve_operation(
     accepted: Bytes,
     image_limit: u64,
     operation: u64,
+    held: Option[Bytes],
 ) -> Result[Response, WorkerIssue] {
+    if operation == 9 {
+        return hold(input, installation, raw_limit, diagnostic_limit)
+    }
     let submission = match submission(take input, raw_limit, operation == 5) {
         Ok(take s) => take s,
         Error(Input) => return Ok(stopped(4, "")),
         Error(Unsupported(take why)) => return Ok(stopped(2, take why)),
     }
-    let job = match prepare(submission, installation, raw_limit) {
+    let prepared = if let Some(record) = view held {
+        resume(submission, installation, raw_limit, record)
+    } else {
+        prepare(submission, installation, raw_limit)
+    }
+    let job = match prepared {
         Ok(take j) => take j,
         Error(Rejected(refused)) => return Ok(rejected(refused, diagnostic_limit)),
         Error(Service(why)) => return Ok(stopped(3, "\(why)\n")),
@@ -484,4 +537,127 @@ pub fn serve_operation(
     }
     let GuestCall(staged: staged, ..) = take call
     Ok(Response(status: 0, output: take output, diagnostics: "", staged: take staged))
+}
+
+type CheckedArchive: codec {
+    entries: List[(Bytes, Bytes)],
+    bodies: List[hcompiler.check.CachedBody],
+    expanded: u64,
+}
+
+fn archive_issue(take why: String) -> compiler.Diagnostic {
+    row("PACK-3", evaluator.submission.unlocated_site(""), take why)
+}
+
+fn hold(
+    data: Bytes,
+    installation: Installation,
+    limit: u64,
+    diagnostics: u64,
+) -> Result[Response, WorkerIssue] {
+    let a = match verified(data, installation.running, limit) {
+        Ok(take archive) => take archive,
+        Error((_, take why)) => return Ok(rejected(archive_issue(take why), diagnostics)),
+    }
+    let Sources(
+        graph: take graph,
+        files: take files,
+        head: head,
+        ..,
+    ) = sources(a, installation) ?=> |take issue| Resolve(take issue)
+    let mut text: Bytes = []
+    let mut names: List[String] = []
+    let mut owners: List[source.syntax.Owner] = []
+    let mut ends: List[u64] = []
+    for file in files {
+        list.append(mut text, file.text)
+        list.push(mut names, clone(file.module))
+        list.push(mut owners, clone(file.owner))
+        list.push(mut ends, list.len(text))
+    }
+    let Graph(packages: take packages, bounds: take bounds, ..) = take graph
+    let mut m = match hcompiler.check.read_graph(
+        take text,
+        names,
+        owners,
+        ends,
+        take packages,
+        limit,
+    ) {
+        Ok(take m) => take m,
+        Error(
+            source.syntax.Lexical(e),
+        ) => return Ok(rejected(archive_issue(source.lex.refusal_text(e.code)), diagnostics)),
+        Error(
+            source.syntax.Syntax(code: code, ..),
+        ) => return Ok(rejected(archive_issue(source.syntax.fault_text(code)), diagnostics)),
+    }
+    let mut session = hcompiler.check.session()
+    let entry = hcompiler.check.bounded_library(head, bounds)
+    if let Error(e) = hcompiler.check.check_session_entry(mut session, mut m, entry) {
+        return Ok(rejected(archive_issue(clone(e.message)), diagnostics))
+    }
+    let mut entries: List[(Bytes, Bytes)] = []
+    let mut expanded = 0u64
+    for lib in a.entries {
+        expanded += list.len(lib.encoded)
+        list.push(mut entries, (clone(lib.root), clone(lib.encoded)))
+    }
+    let saved = CheckedArchive(
+        entries: take entries,
+        bodies: replace(mut session.entries, []),
+        expanded: expanded,
+    )
+    let mut output = clone(a.head)
+    let Ok(()) = std.codec.encode(std.codec.of::[CheckedArchive](), mut output, saved) else {
+        return Ok(stopped(5, ""))
+    }
+    Ok(Response(status: 0, output: take output, diagnostics: "", staged: None))
+}
+
+fn resume(
+    s: Submission,
+    installation: Installation,
+    limit: u64,
+    record: Bytes,
+) -> Result[Job, ResolveIssue] {
+    if list.len(s.data) - s.archive != 32 {
+        return Error(Service("missing archive root"))
+    }
+    let Ok(
+        CheckedArchive(entries: take entries, bodies: take bodies, expanded: expanded),
+    ) = std.codec.decode(std.codec.of::[CheckedArchive](), record) else {
+        return Error(Service("damaged checked archive"))
+    }
+    if expanded > s.archive_limit {
+        return Error(Rejected(archive_issue("expanded archive exceeds the request limit")))
+    }
+    let mut a = source.library.Closure(
+        head: clone(list.slice(s.data, s.archive, list.len(s.data))),
+        entries: [],
+    )
+    for (root, encoded) in entries {
+        let content = source.content.decode_verified(
+            encoded,
+            source.content.policy(installation.running),
+            "",
+        )
+            ?=> |take why| Service(take why)
+        list.push(
+            mut a.entries,
+            source.library.Library(
+                root: clone(root),
+                encoded: clone(encoded),
+                content: take content,
+            ),
+        )
+    }
+    let updated = overlay(s, take a)
+        ?=> |(
+            take path,
+            take why,
+        )| Rejected(row("PACK-3", evaluator.submission.unlocated_site(take path), take why))
+    let mut job = resolve(s, installation, limit, updated)?
+    hcompiler.closed.use_archive(mut job.request, take bodies)
+    Ok(take job)
 }
