@@ -1,0 +1,202 @@
+type Input {
+    source: String,
+    context: value.Value,
+    partials: template.Partials,
+}
+
+fn prepare(take source: String, data: String, partials: String) -> Result[Input, String] {
+    let context = value.from_json(data, 1048576) ?=> |_| "invalid context"
+    let parts = value.from_json(partials, 1048576) ?=> |_| "invalid partials"
+    let Map(entries) = parts else {
+        return Error("expected partials object")
+    }
+    let mut p = template.partials()
+    for (name, body) in entries {
+        let Text(text) = body else {
+            return Error("expected partial text")
+        }
+        template.compile_partial(mut p, name, text, template.compile_limits())
+            ?=> |_| "invalid partial \(name)"
+    }
+    Ok(Input(source: take source, context: take context, partials: take p))
+}
+
+fn read(d: Dir, path: String) -> Result[String, String] waits {
+    let mut s = string.new()
+    std.file.read_string(d, mut s, path) ?=> |_| "cannot read \(path)"
+    Ok(take s)
+}
+
+fn load(d: Dir, name: String) -> Result[Input, String] waits {
+    let source = read(d, "inputs/\(name).tmpl")?
+    let data = read(d, "inputs/\(name).json")?
+    let partials = read(d, "inputs/\(name).partials")?
+    Ok(prepare(take source, data, partials) ?=> |why| "\(name): \(why)")
+}
+
+fn render(
+    t: template.Template,
+    e: Input,
+    html: bool,
+    take buffer: String,
+) -> Result[String, String] {
+    let mut buffer = take buffer
+    string.truncate(mut buffer, 0)
+    if html {
+        Ok(
+            template.render_html(t, e.context, e.partials, template.render_limits(), take buffer)
+                ?=> |_| "HTML rendering failed",
+        )
+    } else {
+        Ok(
+            template.render_text(t, e.context, e.partials, template.render_limits(), take buffer)
+                ?=> |_| "text rendering failed",
+        )
+    }
+}
+
+fn check(d: Dir) -> Result[(), String] waits {
+    let names = read(d, "inputs/cases")?
+    let mut at = 0u64
+    while let Some((name, next)) = string.next_line(names, at) {
+        at = next
+        let e = load(d, name)?
+        let t = template.compile(e.source, template.compile_limits())
+        if string.starts_with(name, "bad-") {
+            if result.is_ok(t) {
+                return Error("accepted \(name)")
+            }
+            write(d, "subject/\(name).reject", "reject\n")?
+            continue
+        }
+        let t = t ?=> |_| "rejected \(name)"
+        write(d, "subject/\(name).html", render(t, e, true, string.new())?)?
+        write(d, "subject/\(name).text", render(t, e, false, string.new())?)?
+    }
+    Ok(())
+}
+
+fn compile_pages(inputs: List[Input], mut trees: List[template.Template]) -> Result[(), String] {
+    list.clear(mut trees)
+    for page in inputs {
+        let t = template.compile(page.source, template.compile_limits()) ?=> |_| "compile failed"
+        list.push(mut trees, take t)
+    }
+    Ok(())
+}
+
+fn render_pages(
+    inputs: List[Input],
+    trees: List[template.Template],
+    html: bool,
+    mut outputs: List[String],
+) -> Result[(), String] {
+    for i in 0u64 .. list.len(inputs) {
+        let buffer = replace(mut outputs[i], string.new())
+        outputs[i] = render(trees[i], inputs[i], html, take buffer)?
+    }
+    Ok(())
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let mode = word_at(argv, 0)
+    match mode {
+        "generate" => return generate(d),
+        "check" => return check(d),
+        "compile" | "render_html" | "render_text" => {},
+        _ => return Error("expected generate, check, compile, render_html or render_text"),
+    }
+    let rounds = number(argv, 1)?
+    if rounds == 0 {
+        return Error("expected positive rounds")
+    }
+    let compiling = mode == "compile"
+    let html = mode != "render_text"
+    let mut inputs: List[Input] = list.with_capacity(PAGES)
+    let mut trees: List[template.Template] = list.with_capacity(PAGES)
+    let mut outputs: List[String] = list.with_capacity(PAGES)
+    for i in 0u64 .. PAGES {
+        list.push(mut inputs, load(d, "page-\(i)")?)
+        list.push(mut outputs, string.with_capacity(262144))
+    }
+    if !compiling {
+        compile_pages(inputs, mut trees)?
+    }
+    let dir = counted(d, argv, 2)
+    count(d, dir, "enable\n")?
+    let start = host.mono_ns(clock)
+    for _ in 0u64 .. rounds {
+        if compiling {
+            compile_pages(inputs, mut trees)?
+        } else {
+            render_pages(inputs, trees, html, mut outputs)?
+        }
+    }
+    let ns = host.mono_ns(clock) - start
+    count(d, dir, "disable\n")?
+    if compiling {
+        render_pages(inputs, trees, html, mut outputs)?
+    }
+    let mut hash = std.sha256.start()
+    let mut total = 0u64
+    for i in 0u64 .. PAGES {
+        let raw = string.as_bytes(outputs[i])
+        std.sha256.add(mut hash, raw, 0, list.len(raw))
+        total += if compiling {
+            string.byte_len(inputs[i].source)
+        } else {
+            list.len(raw)
+        }
+    }
+    let digest = std.sha256.hex_of(std.sha256.finish(hash))
+    stdout.write_line(
+        out, "{\"pages\":\(PAGES * rounds),\"bytes\":\(total * rounds),\"digest\":\"\(digest)\",\"kernel_ns\":\(ns)}",
+    )
+        ?=> |_| "stdout"
+    Ok(())
+}
+
+fn count(d: Dir, dir: Option[String], command: String) -> Result[(), String] waits {
+    let Some(at) = dir else {
+        return Ok(())
+    }
+    let mut ctl = std.file.open(d, "\(at)/perf.ctl", Write) ?=> |_| "cannot open perf.ctl"
+    std.file.write_all(mut ctl, string.as_bytes(command)) ?=> |_| "cannot write perf.ctl"
+    std.file.close(take ctl) ?=> |_| "cannot close perf.ctl"
+    let mut ack = std.file.open(d, "\(at)/perf.ack", Read) ?=> |_| "cannot open perf.ack"
+    let mut got: Bytes = list.with_capacity(5)
+    while list.len(got) < 5 limit 5 {
+        let n = std.file.read_into(mut ack, mut got) ?=> |_| "cannot read perf.ack"
+        if n == 0 {
+            return Error("perf.ack closed")
+        }
+    }
+    std.file.close(take ack) ?=> |_| "cannot close perf.ack"
+    if got != b"ack\n\x00" {
+        return Error("perf did not acknowledge")
+    }
+    Ok(())
+}
+
+fn counted(d: Dir, argv: Args, at: u64) -> Option[String] waits {
+    let Some(dir) = args.get(argv, at) else {
+        return None
+    }
+    if result.is_ok(std.dir.stat(d, "\(dir)/perf.ctl")) {
+        Some(clone(dir))
+    } else {
+        None
+    }
+}
+
+fn word_at(argv: Args, at: u64) -> String {
+    match args.get(argv, at) {
+        Some(text) => clone(text),
+        None => "",
+    }
+}
+
+fn number(argv: Args, at: u64) -> Result[u64, String] {
+    let n: u64 = int.parse(word_at(argv, at)) ?=> |_| "argument \(at) is not a number"
+    Ok(n)
+}

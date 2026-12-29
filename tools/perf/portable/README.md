@@ -196,6 +196,7 @@ Workloads outside the catalog, such as your own, stay in `results/`.
 | `wasm-interp` | Scalar WebAssembly execution and translation of the same modules with Hirsel and wasm3 |
 | [`awk-bytecode-vm`](workloads/awk-bytecode-vm/README.md) | Six frozen POSIX AWK programs compiled and run by the `hirsel.ai/awk` bytecode VM on 16 MiB inputs against `mawk 1.3.4-20261228` |
 | [Audio PCM](workloads/audio-pcm/) | Resampling, biquads and PCM16 conversion with the `audio_pcm` package against SciPy's loops in C, built for AVX2 and for SSE2 |
+| [Mustache templates](workloads/mustache-template-render/) | Compile 128 reports and render 1,000-row tables as HTML and text with `hirsel.ai/template` and kainjow/Mustache 4.1 |
 | [Mesh vertex order](workloads/mesh-fetch/) | Vertex deduplication and vertex-fetch order with the `gfx` package against meshoptimizer |
 | [Sound](workloads/sound/) | Stereo mixer and graph against miniaudio, and spatial FIR and reverb against scalar and AVX2 references |
 | [`odiff`](workloads/odiff/) | RGBA comparison, antialiasing and complete PNG and JPEG file jobs against odiff |
