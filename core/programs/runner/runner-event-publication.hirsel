@@ -7,9 +7,25 @@ type FeedLink {
 type EventTopics {
     capacity: u64,
     topic_bytes: u64,
-    links: Map[u64, FeedLink],
     numbers: Map[Bytes, u32],
+    feeds: core.Cell[FeedIndex],
+}
+
+type FeedIndex {
+    links: Map[u64, FeedLink],
     members: Map[(u32, Bytes), u64],
+}
+
+fn empty_feed_index() -> FeedIndex {
+    FeedIndex(links: map.new(), members: map.new())
+}
+
+// The publisher lends a view for a round. A reset during that round also retires membership.
+fn with_feed_index[R](topics: EventTopics, f: scoped fn(mut FeedIndex) -> R) -> R {
+    let mut feeds = cell.replace(topics.feeds, empty_feed_index())
+    let result = f(mut feeds)
+    cell.set(topics.feeds, take feeds)
+    take result
 }
 
 fn event_sequence_room[G: send, H: shareable + inert + send](reg: Registry[G, H]) -> u64 {
@@ -17,7 +33,8 @@ fn event_sequence_room[G: send, H: shareable + inert + send](reg: Registry[G, H]
     let count: u64 = int.widen(reg.emission_limits.count)
     arena
         + option.unwrap(charge.seq(bytes[Arc[Emission]], order.max(4u64, count * 2u64)))
-        + option.unwrap(charge.seq(bytes[EmittedEvent], count))
+        + option.unwrap(charge.seq(bytes[Arc[Bytes]], order.max(4u64, count * 2u64)))
+        + option.unwrap(charge.boxed(bytes[FeedIndex]))
         + count * option.unwrap(charge.shared(bytes[Bytes]))
         + event_bytes_charge(reg.emission_limits.topic_bytes)
 }
@@ -30,9 +47,8 @@ fn publication_topics[G: send, H: shareable + inert + send](
         capacity: int.saturating_sub(allowance, event_sequence_room(reg))
             / feed_instance_bytes_for(reg.emission_limits.topic_bytes),
         topic_bytes: reg.emission_limits.topic_bytes,
-        links: map.new(),
         numbers: map.new(),
-        members: map.new(),
+        feeds: cell.new(empty_feed_index()),
     )
     for row in reg.t.exported {
         if row.described.kind == Event {
@@ -74,13 +90,28 @@ fn add_feed_member(
     let Some(number) = feed_number(index.numbers, entry.key) else {
         return Ok(())
     }
-    if map.len(index.links) >= index.capacity {
-        return Error(Capacity(
-            requested: feed_instance_bytes_for(index.topic_bytes),
-            available: 0u64,
-        ))
+    let room = index.capacity
+    let size = index.topic_bytes
+    with_feed_index(
+        index,
+        scoped fn(mut feeds: FeedIndex) -> Result[(), Capacity] {
+            link_feed(mut feeds, number, entry.arg, id, room, size)
+        },
+    )
+}
+
+fn link_feed(
+    mut index: FeedIndex,
+    number: u32,
+    topic: Bytes,
+    id: SubId,
+    capacity: u64,
+    topic_bytes: u64,
+) -> Result[(), Capacity] {
+    if map.len(index.links) >= capacity {
+        return Error(Capacity(requested: feed_instance_bytes_for(topic_bytes), available: 0u64))
     }
-    let key: (u32, Bytes) = (number, clone(entry.arg))
+    let key: (u32, Bytes) = (number, clone(topic))
     let next: u64 = match map.get(index.members, key) {
         Some(serial) => serial,
         None => 0u64
@@ -102,12 +133,21 @@ fn add_feed_member(
     Ok(())
 }
 
-fn remove_feed_member(mut index: EventTopics, entry: Sub) {
+fn remove_feed_member(topics: EventTopics, entry: Sub) {
+    with_feed_index(
+        topics,
+        scoped fn(mut index: FeedIndex) {
+            unlink_feed(mut index, topics.numbers, entry)
+        },
+    )
+}
+
+fn unlink_feed(mut index: FeedIndex, numbers: Map[Bytes, u32], entry: Sub) {
     let Some(link) = map.remove(mut index.links, entry.serial) else {
         return
     }
     if link.previous == 0u64 {
-        let number = option.unwrap(feed_number(index.numbers, entry.input.key))
+        let number = option.unwrap(feed_number(numbers, entry.input.key))
         let key: (u32, Bytes) = (number, clone(entry.input.arg))
         if link.next == 0u64 {
             let _ = map.remove(mut index.members, key)
@@ -145,13 +185,27 @@ pub type EmittedEvent {
     payload: Arc[Bytes],
 }
 
-fn event_sequence(take tail: Arc[Emission]) -> List[EmittedEvent] {
+fn reverse_emissions(take tail: Arc[Emission]) -> List[Arc[Emission]] {
     let mut reverse: List[Arc[Emission]] = list.new()
     let mut next = Some(take tail)
     while let Some(take record) = replace(mut next, None) {
-        next = clone(record.prior)
-        list.push(mut reverse, take record)
+        let mut current = take record
+        next = match arc.with_unique(
+            mut current,
+            scoped fn(mut e: Emission) -> EventTail {
+                replace(mut e.prior, None)
+            },
+        ) {
+            Some(take previous) => take previous,
+            None => clone(current.prior),
+        }
+        list.push(mut reverse, take current)
     }
+    take reverse
+}
+
+fn event_sequence(take tail: Arc[Emission]) -> List[EmittedEvent] {
+    let mut reverse = reverse_emissions(take tail)
     let mut ordered: List[EmittedEvent] = list.with_capacity(list.len(reverse))
     while let Some(take record) = list.pop(mut reverse) {
         list.push(
@@ -167,18 +221,33 @@ fn event_sequence(take tail: Arc[Emission]) -> List[EmittedEvent] {
 }
 
 fn match_events(
-    index: EventTopics,
+    index: FeedIndex,
     subs: Subscriptions,
-    ordered: List[EmittedEvent],
-) -> Map[u64, EventAudience] {
+    take tail: Arc[Emission],
+) -> (List[Arc[Bytes]], Map[u64, EventAudience]) {
     let mut audience: Map[u64, EventAudience] = map.new()
-    for position in 0 .. list.len(ordered) {
-        let record = view ordered[position]
-        let key: (u32, Bytes) = (record.feed_id, clone(record.topic))
+    let mut ordered: List[Arc[Bytes]] = list.new()
+    if map.len(index.links) == 0u64 {
+        return (take ordered, take audience)
+    }
+    let mut reverse = reverse_emissions(take tail)
+    while let Some(take next) = list.pop(mut reverse) {
+        let mut record = take next
+        let topic = match arc.with_unique(
+            mut record,
+            scoped fn(mut e: Emission) -> Bytes {
+                replace(mut e.topic, list.new())
+            },
+        ) {
+            Some(take topic) => take topic,
+            None => clone(record.topic),
+        }
+        let key: (u32, Bytes) = (record.feed_id, take topic)
         let Some(first) = map.get(index.members, key) else {
             continue
         }
-        let bit = 1u64 << position
+        let bit = 1u64 << list.len(ordered)
+        let mut matched = false
         let mut serial: u64 = first
         while serial != 0u64 {
             let link = option.unwrap(map.get(index.links, serial))
@@ -187,6 +256,7 @@ fn match_events(
             if option.is_none(live_instance(subs, id)) {
                 continue
             }
+            matched = true
             let _ = map.update_or_insert(
                 mut audience,
                 id.who,
@@ -204,28 +274,33 @@ fn match_events(
                 },
             )
         }
+        if matched {
+            let payload = match arc.try_unwrap(take record) {
+                Ok(Emission(payload: take body, ..)) => take body,
+                Error(take shared) => clone(shared.payload),
+            }
+            list.push(mut ordered, arc.new(take payload))
+        }
     }
-    take audience
+    (take ordered, take audience)
 }
 
 fn selected_occurrences(
-    ordered: List[EmittedEvent],
+    ordered: List[Arc[Bytes]],
     mask: u64,
     visible: u64,
-) -> List[OrderedEvent] {
-    let mut result: List[OrderedEvent] = list.with_capacity(int.widen(int.count_ones(mask)))
+) -> Result[List[OrderedEvent], Capacity] {
+    let mut result: List[OrderedEvent] = list.new()
+    list.try_reserve(mut result, int.widen(int.count_ones(mask)))?
     let mut remaining = mask
     while remaining != 0u64 {
         let position: u64 = int.widen(int.trailing_zeros(remaining))
         let bit = 1u64 << position
         let ordinal = int.count_ones(visible & (bit - 1u64))
-        list.push(
-            mut result,
-            OrderedEvent(order: ordinal, payload: arc.share(ordered[position].payload)),
-        )
+        list.push(mut result, OrderedEvent(order: ordinal, payload: arc.share(ordered[position])))
         remaining = remaining & (remaining - 1u64)
     }
-    take result
+    Ok(take result)
 }
 
 // Occurrences join the sub's newest delta in this content. After a complete, or with no group
@@ -267,6 +342,16 @@ fn add_event_group(
     if required > owed.frame_limit {
         return false
     }
+    if !extending {
+        if let Error(_) = list.try_reserve(mut owed.groups, 1u64) {
+            return false
+        }
+        if fresh
+            && generation != 0u64
+            && result.is_err(list.try_reserve(mut owed.generations, 1u64)) {
+            return false
+        }
+    }
     let packed = if extending {
         extend_delta(owed.groups[index].payload, records, requested)
     } else {
@@ -298,17 +383,16 @@ fn apply_event_audience(
     staging: u64,
 ) -> Map[u64, ()] {
     let mut exact: Map[u64, ()] = map.new()
-    if map.len(index.links) == 0u64 {
-        return take exact
-    }
-    let ordered = event_sequence(take tail)
-    let audience = match_events(index, subs, ordered)
+    let mut feeds = cell.replace(index.feeds, empty_feed_index())
+    let (take ordered, take audience) = match_events(feeds, subs, take tail)
+    cell.set(index.feeds, take feeds)
     for (who, session) in audience {
-        let k = owe(mut owes, who, version)
         let Some(owner) = joiner(joined, who) else {
             continue
         }
+        let k = owe(mut owes, who, version)
         if joined[owner].due {
+            forget_feed_members(index, subs, who)
             reset_session(mut subs, mut owes, who, version)
             if let Reset(mut reset) = owes.rows[k].body {
                 reset.reasons = reset.reasons | GAP_RESET
@@ -323,8 +407,12 @@ fn apply_event_audience(
             let ok = if let Content(mut content) = owes.rows[k].body {
                 let room = publisher_staging_room(staging)
                 let built = bound bytes room {
-                    let records = selected_occurrences(ordered, mask, session.visible)
-                    add_event_group(mut content, sub, generation, limit, records)
+                    match selected_occurrences(ordered, mask, session.visible) {
+                        Ok(
+                            take records,
+                        ) => add_event_group(mut content, sub, generation, limit, records),
+                        Error(_) => false,
+                    }
                 }
                 match built {
                     Ok(completed) => completed,
@@ -334,6 +422,7 @@ fn apply_event_audience(
                 break
             }
             if !ok {
+                forget_feed_members(index, subs, who)
                 reset_session(mut subs, mut owes, who, version)
                 break
             }

@@ -1374,7 +1374,7 @@ fn place_wedge_serve(
     while let Ok(take ctrl) = conn.receive(control) {
         match take ctrl {
             CtrlHistoryOpen(2u64, ..) => fail("session task stopped during history open"),
-            CtrlHistoryOpen(..) | CtrlCheckIdle => {
+            CtrlHistoryOpen(..) | CtrlCheckIdle | CtrlResumeAccept => {
                 // try_send-drop-ok: one outstanding request at a time
                 let _ = channel.try_send(asked, ())
             },
@@ -1391,7 +1391,6 @@ fn place_wedge_serve(
                 }
             },
             runner.CtrlLease(..)
-                | runner.CtrlResumeAccept
                 | runner.CtrlReplacementFront(..)
                 | runner.CtrlStatusSnapshot(..)
                 | runner.CtrlStopWorkers
@@ -1584,6 +1583,7 @@ fn place_wedge_run(take run: PlaceWedgeRun) -> () waits {
             Ok(Forced(_)) => mode <= 1u8,
             Ok(Unstarted) => mode == 4u8,
             Error(StopLost) => mode == 5u8,
+            Error(Missing(which)) => mode == 6u8 && which == "serving background task",
             Error(Open(Store(Full(Workspace(cap))))) => {
                 (mode == 2u8 && cap.requested == 34820060u64 && cap.available == 4096u64)
                     || (mode == 3u8 && cap.requested == 35932060u64 && cap.available == 0u64)
@@ -1682,7 +1682,6 @@ fn place_wedge_run(take run: PlaceWedgeRun) -> () waits {
                             | runner.NewStore(..),
                     )
                         | runner.Listen(..)
-                        | runner.Missing(..)
                         | runner.DuplicateSetting(..)
                         | runner.InapplicableSetting(..)
                         | runner.Exceeds(..)
@@ -2313,4 +2312,93 @@ fn workspace_loop_cases(c: Clock, tasks: Tasks) -> Result[(), ()] waits {
     wedge_returns(c, tasks, 4u8, [], [35932060u64])
     wedge_returns(c, tasks, 5u8, [], [35932060u64])
     Ok(())
+}
+
+@test
+fn http_front_transport_outcomes_retire_session_and_admission_owners(tasks: Tasks, c: Clock) waits {
+    let plan = result.unwrap(admission_plan(2u64, None))
+    for shared in [true, false] {
+        for failed in [false, true] {
+            let (head, inbox): (Sender[HeadInput], Receiver[HeadInput]) = channel.new(1u64)
+            let (limits, asks): (Sender[AdmissionAsk], Receiver[AdmissionAsk]) = channel.new(1u64)
+            let admission: HttpAdmission = if shared {
+                SharedAdmission(channel.sender(limits), plan.live)
+            } else {
+                OwnAdmission(plan)
+            }
+            let (
+                take sessions,
+                take limiter,
+            ) = start_http_place_owners(tasks, c, head, Some(take admission), None)
+            assert(option.is_some(sessions) && option.is_some(limiter) != shared)
+            drop(take head)
+            drop(take limits)
+            let served: Result[(), std.http.ServeError] = if failed {
+                Error(Network(Reset))
+            } else {
+                Ok(())
+            }
+            let finished = finish_http_place_front(take served, take sessions, take limiter)
+            if failed {
+                if let Error(Transport(Network(Reset))) = finished {} else {
+                    fail("lost transport error")
+                }
+            } else {
+                result.unwrap(take finished)
+            }
+            if let Error(Closed) = channel.try_receive(inbox) {} else {
+                fail("session owner retained head")
+            }
+            if let Error(Closed) = channel.try_receive(asks) {} else {
+                fail("session owner retained admission")
+            }
+        }
+    }
+}
+
+@test
+fn place_loop_worker_loss_survives_serve_failure_and_forced_drain(c: Clock, tasks: Tasks) waits {
+    for late in [true, false] {
+        let (log, _seen): (Sender[u64], Receiver[u64]) = channel.new(4u64)
+        let rig = place_wedge_with_loan(c, tasks, None, 4u64, None, Some((take log, 6u8)))
+        result.unwrap(channel.send(rig.to, StopRequested(WorkerLost)))
+        if late {
+            result.unwrap(channel.send(rig.to, ServeEnded(Error(StopLost))))
+        }
+        result.unwrap(channel.send(rig.to, DrainExpired))
+        assert(place_wedge_ends(c, take rig))
+    }
+}
+
+@test
+fn place_loop_retiring_during_idle_vote_releases_accept_and_history(c: Clock, tasks: Tasks) waits {
+    let rig = place_wedge_rig(c, tasks, Some(1u64), 4u64, None)
+    let (
+        pub_to,
+        _held,
+    ): (Sender[PublisherMessage[Never]], Receiver[PublisherMessage[Never]]) = channel.new(1u64)
+    result.unwrap(channel.send(rig.to, Published(PlainPost(take pub_to))))
+    result.unwrap(channel.send(rig.to, ServePrepared))
+    result.unwrap(channel.send(rig.to, HeadIdle(true)))
+    result.unwrap(channel.send(rig.to, ServeIdle(true)))
+    assert(place_wedge_receive_serve(c, rig.serve_asked))
+    let (permit, released): (Sender[()], Receiver[()]) = channel.new(1u64)
+    result.unwrap(channel.send(rig.to, ServeIdleChecked(Ok(take permit))))
+    assert(place_wedge_receive_head(c, rig.head_held))
+    let (first, original): (Sender[bool], Receiver[bool]) = channel.new(1u64)
+    result.unwrap(channel.send(rig.to, HistoryOpen(1u64, 4096u64, None, take first)))
+    assert(place_wedge_receive_serve(c, rig.serve_asked))
+    let (second, overlap): (Sender[bool], Receiver[bool]) = channel.new(1u64)
+    result.unwrap(channel.send(rig.to, HistoryOpen(3u64, 4096u64, None, take second)))
+    result.unwrap(channel.send(rig.to, HistoryReady(1u64, true)))
+    let until = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 10000u64))
+    assert(!result.unwrap(channel.receive_until(overlap, until)))
+    assert(result.unwrap(channel.receive_until(original, until)))
+    result.unwrap(channel.send(rig.to, RetirePlace))
+    assert(place_wedge_receive_serve(c, rig.serve_asked))
+    if let Error(Closed) = channel.receive_until(released, until) {} else {
+        fail("retirement kept the idle permit")
+    }
+    result.unwrap(channel.send(rig.to, StopRequested(RequestedStop)))
+    assert(place_wedge_ends(c, take rig))
 }

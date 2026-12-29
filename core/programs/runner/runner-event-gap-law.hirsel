@@ -1,3 +1,12 @@
+fn gap_law_members(topics: EventTopics) -> (u64, u64) {
+    with_feed_index(
+        topics,
+        scoped fn(mut feeds: FeedIndex) -> (u64, u64) {
+            (map.len(feeds.links), map.len(feeds.members))
+        },
+    )
+}
+
 fn gap_law_input(key: Bytes, who: u64, topic: u8) -> SubscriptionInput {
     let mut encoded_topic: Bytes = list.new()
     list.push(mut encoded_topic, topic)
@@ -272,11 +281,151 @@ fn event_index_capacity(clock: Clock, random: Random) -> Result[(), String] wait
         return Error("missing refund lease")
     }
     let charged: u64 = lease.debit
-    if map.len(topics.links) + map.len(topics.members) != 0u64
+    if gap_law_members(topics) != (0u64, 0u64)
         || list.len(quota.debits) != 1u64
         || quota.held != charged {
         return Error("retirement retained index members or subscription charges")
     }
     result.unwrap(store.close(take db))
     Ok(())
+}
+
+fn gap_law_refuse_grants() -> RoomHooks {
+    let mut hooks = room_hooks()
+    hooks.reserve = fn(take _grants: RoomGrants) -> Result[Box[RoomGrantPublisher], Capacity] {
+        Error(Capacity(requested: 1u64, available: 0u64))
+    }
+    take hooks
+}
+
+@test
+fn event_join_and_reset_preserve_other_subscriptions(clock: Clock, random: Random) waits {
+    let mut db = result
+        .unwrap(store.memory(
+        clock,
+        random,
+        store.writer_opening(Memory, 67108864u64, store.default_settings()),
+    ))
+    let h = result.unwrap(install_subs_data(mut db))
+    set(mut db, h.t, 0u64, 1u64)
+    let mut reg = result.unwrap(placed(board_place, 1048576u64))
+    result.unwrap(bind_query_slots(mut reg, h))
+    let key: Bytes = clone(reg.t.rows[0u64].key)
+    let mut topics = publication_topics(
+        reg,
+        event_sequence_room(reg) + 2u64 * feed_instance_bytes(),
+    )
+    let mut board = Board(
+        r: take reg,
+        h: arc.new(store.copy_env(h)),
+        read_handle: result.unwrap(store.reader(db)),
+        reads: publisher_reads(),
+        base: RowsAt(store.snapshot(db)),
+        newest: None,
+        subs: subscriptions(),
+    )
+    let Mailbox(rounds: take reserve, ..) = result.unwrap(mailbox(8u64, RowsOnly))
+    let mut rounds = take reserve
+    let mut joined: List[Joiner] = list.new()
+    let _first = failed_read_owner(mut joined, mut rounds, 1u64)
+    let _second = failed_read_owner(mut joined, mut rounds, 2u64)
+    let mut owes = owes_new()
+    for who in 1u64 .. 3u64 {
+        event_join(
+            mut topics,
+            mut board,
+            mut joined,
+            mut owes,
+            who,
+            1u32,
+            1u64,
+            gap_law_input(key, 1u64, 7u8),
+        )
+    }
+    for generation in 2u64 .. 6u64 {
+        event_join(
+            mut topics,
+            mut board,
+            mut joined,
+            mut owes,
+            1u64,
+            2u32,
+            generation,
+            gap_law_input(key, 1u64, 7u8),
+        )
+        assert(list.len(owes.rows) == 2u64)
+        let first = owe_content_view(owes.rows[0u64])
+        let second = owe_content_view(owes.rows[1u64])
+        assert(owe_completes(first) == [1u32] && owe_completes(second) == [1u32])
+        assert(list.len(first.ended) == generation - 1u64 && list.len(second.ended) == 0u64)
+        let last = view first.ended[generation - 2u64]
+        assert(last.sub == 2u32 && last.generation == generation)
+        if let Refused(Budget(_)) = last.outcome {} else {
+            fail("missing feed budget refusal")
+        }
+        assert(option.is_none(sub_at(board.subs, 1u64, 2u32)))
+        assert(gap_law_members(topics) == (2u64, 1u64))
+    }
+    let mut refused = gap_law_input(key, 1u64, 7u8)
+    refused
+        .grants = Some(RoomGrants(
+        remote: None,
+        members: 1u64,
+        root: latest.new(arc.new(empty_room_grants(1u64))),
+        hooks: gap_law_refuse_grants,
+    ))
+    event_join(mut topics, mut board, mut joined, mut owes, 1u64, 1u32, 6u64, take refused)
+    assert(option.is_none(sub_at(board.subs, 1u64, 1u32)))
+    assert(gap_law_members(topics) == (1u64, 1u64))
+    if let Refused(Overloaded) = owe_content_view(owes.rows[0u64]).ended[4u64].outcome {} else {
+        fail("missing replacement refusal")
+    }
+    let at = published_version(board.base)
+    for staging in [1048576u64, 0u64, 1u64, 64u64, 128u64, 192u64, 1048576u64] {
+        let due = staging == 1048576u64
+        let mut initial = owes_new()
+        event_join(
+            mut topics,
+            mut board,
+            mut joined,
+            mut initial,
+            1u64,
+            1u32,
+            7u64,
+            gap_law_input(key, 1u64, 7u8),
+        )
+        assert(owe_completes(owe_content_view(initial.rows[0u64])) == [1u32])
+        assert(gap_law_members(topics) == (2u64, 1u64))
+        joined[0u64].due = due
+        let mut batch = owes_new()
+        let peer = option.unwrap(list.pop(mut joined))
+        let _ = apply_event_audience(
+            topics,
+            mut board.subs,
+            mut batch,
+            joined,
+            gap_law_tail(65u8),
+            at,
+            staging,
+        )
+        assert(list.len(batch.rows) == 1u64 && batch.rows[0u64].session == 1u64)
+        assert(owe_is_reset(batch.rows[0u64]) && gap_owe(batch.rows[0u64]) == due)
+        assert(gap_law_members(topics) == (1u64, 1u64))
+        list.push(mut joined, take peer)
+    }
+    let _ = list.pop(mut joined)
+    let mut gone = owes_new()
+    event_join(
+        mut topics,
+        mut board,
+        mut joined,
+        mut gone,
+        2u64,
+        1u32,
+        8u64,
+        gap_law_input(key, 1u64, 7u8),
+    )
+    assert(list.len(gone.rows) == 0u64 && gap_law_members(topics) == (0u64, 0u64))
+    assert(option.is_none(sub_at(board.subs, 2u64, 1u32)))
+    result.unwrap(store.close(take db))
 }

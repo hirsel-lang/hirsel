@@ -6,8 +6,7 @@ type DeskJob: send = DeliveryJob(FrontJob) | RelayJob(CallRelay, u64)
 type DeskWork: send =
 // The first channel closes once the job and its payload are gone. The second leads back here.
     DeskStart(Box[DeskJob], Sender[()], Sender[DeskWork])
-    // A delivery that turned out to be slow and gave its room back to wait its turn.
-    | DeskWait(DeskWaiting)
+    | DeskReturned
     | DeskTurn(LiveTurn)
     | DeskWake
     | DeskClose
@@ -228,7 +227,7 @@ type DeskTask: send {
     job: Box[DeskJob],
     ended: Sender[()],
     // Where a slow delivery goes to wait its turn. None once it has it.
-    back: Option[Sender[DeskWork]],
+    back: Option[(Sender[DeskWork], Sender[DeskWaiting])],
 }
 
 fn run_desk_work(take work: DeskTask) waits {
@@ -237,9 +236,9 @@ fn run_desk_work(take work: DeskTask) waits {
         DeliveryJob(delivery) => Some(front_request(delivery)),
         RelayJob(..) => None,
     }
-    if let Some(desk) = back {
+    if let Some((desk, returns)) = back {
         if let Some(lane) = delivery_lane(job, request) {
-            queue_slow(desk, DeskWaiting(job: take job, ended: take ended, lane))
+            queue_slow(desk, returns, DeskWaiting(job: take job, ended: take ended, lane))
             return
         }
     }
@@ -254,20 +253,11 @@ fn run_desk_work(take work: DeskTask) waits {
 
 // Hands a slow delivery back to the desk without waiting, since this task still has a delivery's
 // room. The control reader allocated the job, so none of that room goes with it.
-fn queue_slow(desk: Sender[DeskWork], take waiting: DeskWaiting) waits {
-    let (
-        take work,
-        why,
-    ): (DeskWork, places.CallError) = match channel.try_send(desk, DeskWait(take waiting)) {
-        Ok(()) => return,
-        Error(Full(take work)) => (take work, Busy),
-        Error(Closed(take work)) => (take work, Unavailable),
-    }
-    if let DeskWait(held) = work {
-        if let DeliveryJob(delivery) = view held.job {
-            let _ = refuse_call(delivery.answer, Ticketed(delivery.ticket), why)
-        }
-    }
+fn queue_slow(desk: Sender[DeskWork], returns: Sender[DeskWaiting], take waiting: DeskWaiting) {
+    // The desk keeps the receiver through the last join. Each non-live flight returns at most once.
+    result.unwrap(channel.try_send(returns, take waiting))
+    // try_send-drop-ok: a full inbox already wakes the desk, which drains returns before sleeping.
+    let _ = channel.try_send(desk, DeskReturned)
 }
 
 type DeskRun {
@@ -464,7 +454,7 @@ fn desk_start(
     mut run: DeskRun,
     take job: Box[DeskJob],
     take ended: Sender[()],
-    take back: Option[Sender[DeskWork]],
+    take back: Option[(Sender[DeskWork], Sender[DeskWaiting])],
     lane: Option[DeskLane],
 ) waits {
     let need = desk_need(job, lane)
@@ -542,6 +532,10 @@ fn desk_turn(desk: CallDesk, mut run: DeskRun, take turn: LiveTurn) waits {
 // at a time, since its body cannot be cancelled, and Granted calls share the room that the Place
 // sets aside for them.
 fn serve_call_desk(take desk: CallDesk) waits {
+    let (
+        returns,
+        returned,
+    ): (Sender[DeskWaiting], Receiver[DeskWaiting]) = channel.new(DESK_WAITING + DESK_RUNNING)
     let mut run = DeskRun(
         tasks: result.unwrap(task.set(DESK_RUNNING + desk.live)),
         deliveries: list.new(),
@@ -549,6 +543,10 @@ fn serve_call_desk(take desk: CallDesk) waits {
     )
     loop {
         desk_start_waiting(desk, mut run)
+        while let Ok(take slow) = channel.try_receive(returned) {
+            desk_queue_slow(desk, mut run, take slow)
+            desk_start_waiting(desk, mut run)
+        }
         // Nothing tells the desk that a task ended, so a waiting delivery looks for it.
         let until = if list.len(run.waiting) == 0u64 {
             Never
@@ -565,8 +563,15 @@ fn serve_call_desk(take desk: CallDesk) waits {
                 take job,
                 take ended,
                 take back,
-            ) => desk_start(desk, mut run, take job, take ended, Some(take back), None),
-            DeskWait(take slow) => desk_queue_slow(desk, mut run, take slow),
+            ) => desk_start(
+                desk,
+                mut run,
+                take job,
+                take ended,
+                Some((take back, channel.sender(returns))),
+                None,
+            ),
+            DeskReturned => (),
             DeskTurn(take turn) => desk_turn(desk, mut run, take turn),
             DeskWake => latest.publish(desk.rung, arc.new(false)),
             DeskClose => break,
@@ -574,12 +579,23 @@ fn serve_call_desk(take desk: CallDesk) waits {
     }
     desk_end_stopped(desk, mut run)
     while let Done(..) = task.next(mut run.tasks, Never) {}
-    for row in run.waiting {
+    refuse_desk_backlog(desk, run.waiting, returned)
+}
+
+fn refuse_desk_backlog(
+    desk: CallDesk,
+    waiting: List[DeskWaiting],
+    returned: Receiver[DeskWaiting],
+) waits {
+    for row in waiting {
         let _ = refuse_call(desk.answer, desk_job_id(row.job), Unavailable)
     }
+    while let Ok(take slow) = channel.try_receive(returned) {
+        let _ = refuse_call(desk.answer, desk_job_id(slow.job), Unavailable)
+    }
     while let Ok(take late) = channel.try_receive(desk.waiting) {
-        if let DeskWait(slow) = late {
-            let _ = refuse_call(desk.answer, desk_job_id(slow.job), Unavailable)
+        if let DeskStart(job, ..) = late {
+            let _ = refuse_call(desk.answer, desk_job_id(job), Unavailable)
         }
     }
 }
@@ -713,14 +729,16 @@ fn cancel_call(intake: CallIntake, id: CallId) {
 }
 
 fn reap_calls(mut intake: CallIntake) {
-    let mut kept: List[CallFlight] = list.new()
-    let old = replace(mut intake.active, list.new())
-    for take flight in take old {
-        if let Error(Empty) = channel.try_receive(flight.ended) {
-            list.push(mut kept, take flight)
-        }
-    }
-    intake.active = take kept
+    list.retain(
+        mut intake.active,
+        scoped fn(flight: CallFlight) -> bool {
+            if let Error(Empty) = channel.try_receive(flight.ended) {
+                true
+            } else {
+                false
+            }
+        },
+    )
 }
 
 type CallBound: shareable + send {
@@ -953,7 +971,7 @@ fn record_call(
         head: version,
         returned,
         outcome,
-        duration_ms: (host.mono_ns(clock) - kept.started_ns) / 1000000u64,
+        duration_ms: int.saturating_sub(host.mono_ns(clock), kept.started_ns) / 1000000u64,
         args: take args,
         result: take body,
     )
