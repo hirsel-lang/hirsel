@@ -244,40 +244,111 @@ fn unroll_leaf_exits(b: ir.Body, f: PrFlow, q: Turning) -> (List[u64], List[bool
     (take exits, take mask)
 }
 
-fn unroll_leaves_alone(b: ir.Body, f: PrFlow, q: Turning, u: Turned, skip: List[bool]) -> bool {
-    let n = list.len(b.blocks)
-    let mut seen: List[bool] = ir.empty_list()
-    ir.fill(mut seen, n, false)
-    let mut pending: List[u64] = ir.empty_list()
+fn unroll_exit_uses(
+    b: ir.Body,
+    f: PrFlow,
+    q: Turning,
+    u: Turned,
+    skip: List[bool],
+) -> List[(u64, u64)] {
+    let mut pending: List[u64] = []
     for t in q.blocks {
         for x in f.succs[t] {
             if !q.inside[x] && !skip[x] && t != q.head {
-                ir.push(mut pending, x)
+                list.push(mut pending, x)
             }
         }
     }
-    let mut uses: List[u64] = ir.empty_list()
-    let mut defs: List[u64] = ir.empty_list()
-    while let Some(t) = ir.pop(mut pending) {
-        if q.inside[t] || skip[t] || seen[t] {
+    let mut seen: List[bool] = []
+    ir.fill(mut seen, list.len(b.blocks), false)
+    let mut uses: List[u64] = []
+    let mut needed: List[(u64, u64)] = []
+    while let Some(t) = list.pop(mut pending) {
+        if q.inside[t] || seen[t] {
             continue
         }
         seen[t] = true
-        ir.clear(mut uses)
-        for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
-            ir.operands(b, b.insts[i], mut uses, mut defs)
-        }
-        ir.terminator_uses(b, t, mut uses)
-        for x in uses {
-            if u.within[x] {
-                return false
+        block_uses(b, t, mut uses)
+        for v in uses {
+            if u.within[v] {
+                list.push(mut needed, (t, v))
             }
         }
         for x in f.succs[t] {
-            ir.push(mut pending, x)
+            list.push(mut pending, x)
         }
     }
-    true
+    take needed
+}
+
+// The later vector pass copies a loop without preparing its exits.
+fn unroll_leaves_alone(b: ir.Body, f: PrFlow, q: Turning, u: Turned, skip: List[bool]) -> bool {
+    list.is_empty(unroll_exit_uses(b, f, q, u, skip))
+}
+
+// A use after a break needs a parameter at the first block on its dominator
+// path outside the loop. Where exits meet, the incoming paths need it too.
+fn unroll_exits(
+    b: ir.Body,
+    f: PrFlow,
+    q: Turning,
+    u: Turned,
+    skip: List[bool],
+) -> Option[List[(u64, u64)]] {
+    let mut needed = unroll_exit_uses(b, f, q, u, skip)
+    let mut merges: List[(u64, u64)] = []
+    while let Some((t, v)) = list.pop(mut needed) {
+        let mut x = t
+        while x != 0 && !q.inside[f.idom[x]] {
+            x = f.idom[x]
+        }
+        // Failure and cleanup transfers carry no arguments. A place is not a word.
+        if x == 0 || f.exc[x] || v >= int.widen(b.values) {
+            return None
+        }
+        if list.contains(merges, (x, v)) {
+            continue
+        }
+        list.push(mut merges, (x, v))
+        for p in f.preds[x] {
+            if !q.inside[p] {
+                list.push(mut needed, (p, v))
+            }
+        }
+    }
+    Some(take merges)
+}
+
+// Install every argument before renaming: an exit may itself feed another
+// merge, and a later loop may read the value passed by an earlier one.
+fn unroll_bind_exits(b: ir.Body, f: PrFlow, merges: List[(u64, u64)]) -> ir.Body {
+    let mut w = ir.dup(b)
+    let mut added: List[List[u64]] = []
+    reset_neighbors(mut added, list.len(b.blocks))
+    for (x, v) in merges {
+        list.push(mut added[x], v)
+    }
+    for e in 0u64 .. list.len(b.edges) {
+        let edge = b.edges[e]
+        let x = int.widen::[u32, u64](edge.target.id)
+        if !list.is_empty(added[x]) {
+            let args = retain_append_pool(mut w, edge.args, added[x])
+            w.edges[e].args = args
+        }
+    }
+    let mut names: List[u64] = []
+    for (x, v) in merges {
+        let param = fresh_value(mut w)
+        let old = w.blocks[x].params
+        let params = pr_append(mut w, old, Some(param))
+        w.blocks[x].params = params
+        for t in f.order {
+            if pr_dominates(f.idom, x, t) {
+                pr_rename_in(mut w, mut names, t, value_of(v), param)
+            }
+        }
+    }
+    take w
 }
 
 fn unroll_body_cost(
@@ -758,11 +829,15 @@ fn unroll_loops(b: ir.Body, mut known: Known) -> Option[ir.Body] {
         }
     }
     follow_sums(b, f, mut s)
+    let loops = turning_loops(b, f, s, true, false)
+    let mut selected: List[(u64, UnrollPlan, List[u64])] = []
+    let mut merges: List[(u64, u64)] = []
     let mut owned: Option[ir.Body] = None
-    for q in turning_loops(b, f, s, true, false) {
-        let u = turned(b, s, q)
+    for i in 0u64 .. list.len(loops) {
+        let q = view loops[i]
+        let u = turn_defs(b, q, None)
         let Some(plan) = unroll_plan(b, s, q, u, mut notes) else {
-            if option.is_none(view owned) {
+            if list.is_empty(selected) {
                 owned = unswitch_flag(b, f, q, u)
                 if option.is_some(view owned) {
                     break
@@ -771,7 +846,7 @@ fn unroll_loops(b: ir.Body, mut known: Known) -> Option[ir.Body] {
             continue
         }
         let (leaf_exits, leaf_mask) = unroll_leaf_exits(b, f, q)
-        if !unroll_leaves_alone(b, f, q, u, leaf_mask) {
+        let Some(exits) = unroll_exits(b, f, q, u, leaf_mask) else {
             if option.is_some(view notes) {
                 note_decision(
                     mut notes,
@@ -781,11 +856,11 @@ fn unroll_loops(b: ir.Body, mut known: Known) -> Option[ir.Body] {
                     "loops",
                     "unroll_early_exit",
                     SafetyLimit,
-                    evidence_detail("result_used_after_early_exit"),
+                    evidence_detail("exit_cannot_pass_value"),
                     0,
                     0,
                     0,
-                    "avoid using loop-defined values across early exits to allow unroll",
+                    "an escaping place or exceptional transfer cannot take a block argument",
                     "loops.unroll_early_exit",
                     "full_unroll",
                 )
@@ -821,12 +896,8 @@ fn unroll_loops(b: ir.Body, mut known: Known) -> Option[ir.Body] {
             }
             continue
         }
-        if option.is_none(view owned) {
-            owned = Some(ir.dup(b))
-        }
-        if let Some(mut w) = owned {
-            unroll_one(b, q, u, leaf_exits, plan, mut w)
-        }
+        ir.extend(mut merges, exits)
+        list.push(mut selected, (i, plan, take leaf_exits))
         if option.is_some(view notes) {
             note_decision(
                 mut notes,
@@ -845,6 +916,23 @@ fn unroll_loops(b: ir.Body, mut known: Known) -> Option[ir.Body] {
                 "full_unroll",
             )
         }
+    }
+    if !list.is_empty(selected) {
+        let closed = if list.is_empty(merges) {
+            None
+        } else {
+            Some(unroll_bind_exits(b, f, merges))
+        }
+        let source = match view closed {
+            Some(body) => body,
+            None => view b,
+        }
+        let mut w = ir.dup(source)
+        for (i, plan, leaf_exits) in view selected {
+            let q = view loops[i]
+            unroll_one(source, q, turn_defs(source, q, None), leaf_exits, plan, mut w)
+        }
+        owned = Some(take w)
     }
     known.notes = take notes
     let Some(take w) = take owned else {
