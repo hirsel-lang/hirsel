@@ -23,7 +23,7 @@ type FleetWork: send =
     | ReadPage(Bytes, u64, List[PlaceLine])
     | FindPlace(Bytes)
     | TakeStart(Inline[u8, 41])
-    | KeepRecord(String, Option[u64])
+    | KeepRecord(PlacesOwner, Option[(String, u64)])
     | EndClass(u64)
 
 type FleetAsk: send {
@@ -64,8 +64,8 @@ type FleetPlaces {
     sent: Map[AskSeq, SentAsk],
     endings: List[OwedEnding],
     starts: Map[String, HeldStart],
-    records: Map[String, RecordedPlaces],
-    settled: Map[String, u64],
+    records: Map[PlacesOwner, RecordedPlaces],
+    settled: Map[String, SettledMember],
     waiting: List[WaitingChange],
     /// `false` until this process has looked for the Apps whose Places it records.
     records_read: bool
@@ -87,7 +87,7 @@ type NextAsk: send {
 
 /// Whose Place a request is sent as. A retirement names the birth and its configuration.
 type Asker: send =
-    RegisteringGroup
+    SettlingMember(String)
     | AskingCaller(launcher.Group)
     | AnyMember
     | EndingBirth(Inline[u8, 41], String)
@@ -173,7 +173,7 @@ fn ask_fleet(
     take work: FleetWork,
     c: launcher.Child,
     n: u64,
-) -> Result[Option[Bytes], PlaceStop] {
+) -> Result[Option[Bytes], PlaceStop] waits {
     if map.len(h.fleet_places.asks) >= FLEET_ASKS {
         return Error(PlaceBusy)
     }
@@ -384,7 +384,7 @@ fn ask_for_place(
     ask: EnsureAsk,
     c: launcher.Child,
     n: u64,
-) -> Result[Option[Bytes], PlaceStop] {
+) -> Result[Option[Bytes], PlaceStop] waits {
     let action: operator.PlacesAction = EnsurePlace(operator.PlaceCreate(
         key: fleet_place_key(ask.id.param, ask.key)?,
         room: asked_room(ask.packed),
@@ -466,7 +466,7 @@ fn ask_for_one(
     named: Option[Inline[u8, 41]],
     c: launcher.Child,
     n: u64,
-) -> Result[Option[Bytes], PlaceStop] {
+) -> Result[Option[Bytes], PlaceStop] waits {
     let action: operator.PlacesAction = InspectPlace(fleet_place_key(id.param, key)?, named)
     let operation = fresh_operation(h)
     ask_fleet(mut h, id, operation, take action, FindPlace(clone(key)), c, n)
@@ -557,8 +557,7 @@ fn following_ask(h: Host, after: Option[AskSeq]) -> Result[Option[NextAsk], Refu
     let mut found: Option[u64] = None
     for (sequence, held) in h.fleet_places.asks {
         if let EnsurePlace(..) = view held.action {
-            if settled_root(h, held.id.root)
-                || !places_recorded(h, held.id.root) && !registrar_gone(h, held.id)? {
+            if settled_root(h, held.id.root) || !places_recorded(h, held.id.root) {
                 continue
             }
         }
@@ -579,9 +578,10 @@ fn following_ask(h: Host, after: Option[AskSeq]) -> Result[Option[NextAsk], Refu
         action: clone(held.action),
         asker: match view held.waiter {
             Some(waiter) => AskingCaller(clone(waiter.child.group)),
-            None => match held.work {
-                KeepRecord(..) => RegisteringGroup,
-                TakeStart(_)
+            None => match view held.work {
+                KeepRecord(_, Some((member, _))) => SettlingMember(clone(member)),
+                KeepRecord(_, None)
+                    | TakeStart(_)
                     | EndClass(_)
                     | MakePlace(_)
                     | MakeFork(_)
@@ -590,17 +590,6 @@ fn following_ask(h: Host, after: Option[AskSeq]) -> Result[Option[NextAsk], Refu
             },
         },
     )))
-}
-
-/// Whether the group whose Place keeps the record of these Places has left for good. Then there is
-/// no record for a creation to wait for.
-fn registrar_gone(h: Host, id: PlacesId) -> Result[bool, Refused] waits {
-    Ok(
-        match group_row(h, id.root)? {
-            Some(g) => g.generation != id.generation || option.is_some(g.retiring),
-            None => true,
-        },
-    )
 }
 
 /// The number this host's seat of `name` has, when it is the group's own.
@@ -660,15 +649,21 @@ fn removing_groups(tx: store.Tx, t: Tables, id: PlacesId) -> Result[List[String]
     Ok(take out)
 }
 
-/// The number of any member of the App that is seated here, the registering group first.
+/// The number of any member of the App that is seated here. A member that leaves asks only when no
+/// other is left, because the controller denies it once its removal is on record.
 fn member_number(h: Host, root: launcher.Group) -> Result[Option[u64], Refused] waits {
-    if let Some(place) = seated_number(h, root.name, Some(root.incarnation))? {
-        return Ok(Some(place))
-    }
     let reader = st(store.reader(h.db))?
     let snap = store.snapshot(h.db)
+    let own = seated_number(h, root.name, Some(root.incarnation))?
+    let leaves = match st(store.get(reader, snap, h.t.groups, root.name))? {
+        Some(g) => option.is_some(g.retiring),
+        None => true,
+    }
+    if option.is_some(own) && !leaves {
+        return Ok(own)
+    }
     let Some(app) = st(store.get(reader, snap, h.t.deployment_groups, root.name))? else {
-        return Ok(None)
+        return Ok(own)
     }
     let mut rows = st(store.scan(reader, snap, h.t.deployment_groups, Unbounded, Unbounded))?
     while let Some((name, of)) = st(store.next(reader, mut rows))? {
@@ -685,7 +680,7 @@ fn member_number(h: Host, root: launcher.Group) -> Result[Option[u64], Refused] 
             return Ok(Some(place))
         }
     }
-    Ok(None)
+    Ok(own)
 }
 
 /// The number of the Place that sends a request. The host that seats a birth ends it as that birth.
@@ -695,7 +690,7 @@ fn asking_number(
     space: PlaceNamespace,
 ) -> Result[Option[u64], Refused] waits {
     match view next.asker {
-        RegisteringGroup => seated_number(h, space.root.name, Some(space.root.incarnation)),
+        SettlingMember(name) => seated_number(h, name, None),
         // The namespace is the App's, whichever member asks for it.
         AskingCaller(caller) => if option.is_none(space.fleet) {
             member_number(h, space.root)
@@ -1268,8 +1263,8 @@ fn fleet_decided(
         }
         return Ok(FleetReply(list.new()))
     }
-    if let KeepRecord(root, attempt) = view held.work {
-        record_named(mut h, root, attempt, answer == PlacesKept)
+    if let KeepRecord(owner, settled) = view held.work {
+        record_named(mut h, owner, settled, answer == PlacesKept)
         return Ok(FleetReply(list.new()))
     }
     if let PlacesRefused(why) = answer {
@@ -1383,8 +1378,8 @@ fn expire_fleet_asks(mut h: Host, mut out: List[launcher.Request]) {
         let Some(held) = map.remove(mut h.fleet_places.asks, sequence) else {
             continue
         }
-        if let KeepRecord(root, attempt) = view held.work {
-            record_named(mut h, root, attempt, false)
+        if let KeepRecord(owner, settled) = view held.work {
+            record_named(mut h, owner, settled, false)
         }
         if let Some(waiter) = view held.waiter {
             list.push(

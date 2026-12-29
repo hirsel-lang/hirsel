@@ -23,17 +23,44 @@ type TemplateBuild {
 fn read_places_record(
     raw: Bytes,
     digest: Inline[u8, 32],
-    root: String,
+    name: String,
 ) -> Result[PlacesRecord, operator.PrepareWhy] {
     if std.sha256.hash(raw) != digest {
         return Error(ObjectDamaged("the Places record"))
     }
     let codec: std.codec.Codec[PlacesRecord] = std.codec.of()
     let record = std.codec.decode(codec, raw) ?=> |_| RecordInvalid("invalid Places record")
-    if record.format != PLACES_FORMAT || record.root != root || record.generation == 0u64 {
+    // A member can be newer than the record. The controller named the App's record for it.
+    let named = match view record.owner {
+        AppPlaces(_) => true,
+        GroupPlaces(group) => group == name && option.is_some(recorded_member(record, name)),
+    }
+    if record.format != PLACES_FORMAT
+        || !named
+        || list.any(
+            record.members,
+            fn(m: RecordedMember) -> bool {
+                m.generation == 0u64
+            },
+        )
+        || list.any(
+            record.spaces,
+            fn(space: RecordedSpace) -> bool {
+                space.generation == 0u64
+            },
+        ) {
         return Error(RecordInvalid("the Places record has another format or App"))
     }
     Ok(take record)
+}
+
+fn recorded_member(record: PlacesRecord, name: String) -> Option[RecordedMember] {
+    for member in record.members {
+        if member.name == name {
+            return Some(clone(member))
+        }
+    }
+    None
 }
 
 fn recorded_builds(
@@ -44,8 +71,19 @@ fn recorded_builds(
     let Some(record) = view places else {
         return Ok(take builds)
     }
+    for space in record.spaces {
+        space_builds(space, app, mut builds)?
+    }
+    Ok(take builds)
+}
+
+fn space_builds(
+    space: RecordedSpace,
+    app: operator.Registration,
+    mut builds: List[RecordedBuild],
+) -> Result[(), operator.PrepareWhy] {
     let mut params: Map[String, ()] = map.new()
-    for (param, row) in record.configs {
+    for (param, row) in space.configs {
         if map.contains(params, param) {
             return Error(RecordInvalid("two configurations of the same Places parameter"))
         }
@@ -55,8 +93,8 @@ fn recorded_builds(
             return Error(take why)
         }
         let class = PlacesId(
-            root: clone(app.name),
-            generation: record.generation,
+            root: clone(space.root),
+            generation: space.generation,
             param: clone(param),
         )
         let mut recipes: List[Bytes] = list.new()
@@ -93,7 +131,7 @@ fn recorded_builds(
             )
         }
     }
-    Ok(take builds)
+    Ok(())
 }
 
 /// Whether the imported rows still wait for this host's own build of a recorded template.
@@ -484,38 +522,207 @@ fn own_templates(mut row: PlacesRow, local: Option[PlacesRow], installed: bool) 
     }
 }
 
-/// A retry replaces the same rows and charges. The App remembers this generation, so even
-/// a host that has never seen it must use the number in the record. `installed` says that the App
-/// already has the ordered release here.
+/// A member's group, when it is one that can carry or register Places here.
+fn present_member(tx: store.Tx, t: Tables, name: String) -> Result[Option[GroupRow], Refused] {
+    Ok(
+        match st(store.fetch(tx, t.groups, name))? {
+            Some(g) => if group_is_place(g) || option.is_some(g.retiring) {
+                None
+            } else {
+                Some(g)
+            },
+            None => None,
+        },
+    )
+}
+
+/// Every namespace here that belongs to the App of `name`, or to that group alone.
+fn app_spaces(
+    tx: store.Tx,
+    t: Tables,
+    name: String,
+) -> Result[List[(u64, PlaceNamespace)], Refused] {
+    let app = st(store.fetch(tx, t.deployment_groups, name))?
+    let mut out: List[(u64, PlaceNamespace)] = list.new()
+    let mut rows = store.range(tx, t.places.namespaces, Unbounded, Unbounded) ?=> |e| Store(take e)
+    while let Some((generation, space)) = st(store.next_in(tx, mut rows))? {
+        let root = view space.root.name
+        if root == name
+            || option.is_some(app) && st(store.fetch(tx, t.deployment_groups, root))? == app {
+            list.push(mut out, (generation, clone(space)))
+        }
+    }
+    Ok(take out)
+}
+
+/// The recorded names of members become the groups that carry them here. The incarnation 0 stands
+/// for one that is not here, until it comes.
+fn local_member(
+    tx: store.Tx,
+    t: Tables,
+    name: String,
+    g: GroupRow,
+    member: String,
+) -> Result[launcher.Group, Refused] {
+    if member == name {
+        return Ok(group_of(name, g.incarnation))
+    }
+    Ok(
+        match present_member(tx, t, member)? {
+            Some(row) => group_of(member, row.incarnation),
+            None => group_of(member, 0),
+        },
+    )
+}
+
+/// A retry replaces the same rows and charges. The App remembers these generations, so even
+/// a host that has never seen it must use the numbers in the record. `installed` says that the App
+/// already has the ordered release here, and `joins` that another member of it is served here: what
+/// this host holds is then newer than the record, and only the member itself is added.
 fn import_places(
     mut tx: store.Tx,
     t: Tables,
+    name: String,
     mut g: GroupRow,
     record: PlacesRecord,
     prior: List[FormerBirth],
     installed: bool,
+    joins: bool,
 ) -> Result[(), Refused] {
-    let name = view record.root
-    let generation = record.generation
-    if g.generation != 0 && g.generation != generation {
-        return Error(Denied("the App has another Places namespace"))
+    if let AppPlaces(app) = view record.owner {
+        st(store.put(mut tx, t.deployment_groups, name, clone(app)))?
+    }
+    let mine = recorded_member(record, name)
+    if let Some(own) = view mine {
+        if g.generation != 0 && g.generation != own.generation {
+            return Error(Denied("the App has another Places namespace"))
+        }
+        g.generation = own.generation
+        take_namespace(
+            mut tx,
+            t,
+            own.generation,
+            group_of(name, g.incarnation),
+            g,
+            own.birth,
+            0u64,
+        )?
+    }
+    st(store.put(mut tx, t.groups, name, g))?
+    for space in record.spaces {
+        let held = option.is_some(st(store.fetch(tx, t.places.namespaces, space.generation))?)
+        let own = match view mine {
+            Some(member) => member.generation == space.generation,
+            None => false,
+        }
+        let present = own && !list.is_empty(root_places(tx, t, space.root, space.generation)?)
+            || held && !own
+        if joins && present {
+            for (id, row) in root_places(tx, t, space.root, space.generation)? {
+                if let Some(hub) = view row.hub {
+                    if hub.name == name && hub.incarnation != g.incarnation {
+                        let mut next = clone(row)
+                        next.hub = Some(group_of(name, g.incarnation))
+                        st(store.put(mut tx, t.place_configs, id, next))?
+                    }
+                }
+            }
+        } else {
+            import_space(mut tx, t, name, g, record.owner, space, prior, installed)?
+        }
+    }
+    Ok(())
+}
+
+/// Opens a recorded namespace here, or gives the one that stayed here to its present root.
+fn take_namespace(
+    mut tx: store.Tx,
+    t: Tables,
+    generation: u64,
+    root: launcher.Group,
+    g: GroupRow,
+    birth: Inline[u8, 41],
+    tenure: u64,
+) -> Result[(), Refused] {
+    let floor = tenure << 32
+    let Some(mut space) = st(store.fetch(tx, t.places.namespaces, generation))? else {
+        return st(store.put(
+            mut tx,
+            t.places.namespaces,
+            generation,
+            PlaceNamespace(
+                fleet: None,
+                root: clone(root),
+                tenant: string.from(g.tenant),
+                birth,
+                calls: floor,
+                calls_held: 0u64,
+                withdrawals: floor,
+                operations: 0u64,
+                parameters: None,
+                revision: 1u64,
+            ),
+        ))
+    }
+    if space.root.name != root.name {
+        return Error(Denied("another App has the Places namespace"))
+    }
+    if space.root.incarnation != root.incarnation {
+        st(drop_place_calls(mut tx, t, space.birth, root.name, Some(space.root.incarnation)))?
+        // The deletion counted the calls down in the row.
+        space = st(store.fetch(tx, t.places.namespaces, generation))? ?=> |_| Unknown
+    }
+    space.root = clone(root)
+    space.tenant = clone(g.tenant)
+    space.birth = birth
+    space.calls = std.order.max(space.calls, floor)
+    space.withdrawals = std.order.max(space.withdrawals, floor)
+    st(store.put(mut tx, t.places.namespaces, generation, space))
+}
+
+fn import_space(
+    mut tx: store.Tx,
+    t: Tables,
+    name: String,
+    g: GroupRow,
+    owner: PlacesOwner,
+    space: RecordedSpace,
+    all: List[FormerBirth],
+    installed: bool,
+) -> Result[(), Refused] {
+    let root = view space.root
+    let generation = space.generation
+    if let AppPlaces(app) = view owner {
+        // The namespace stays the App's, also when its first member is not here.
+        st(store.put(mut tx, t.deployment_groups, root, clone(app)))?
+    }
+    let mut prior: List[FormerBirth] = list.new()
+    for local in all {
+        if local.generation == generation {
+            list.push(mut prior, clone(local))
+        }
+    }
+    let mut at = local_member(tx, t, name, g, root)?
+    if root != name {
+        if let Some(row) = present_member(tx, t, root)? {
+            if row.generation != generation {
+                at.incarnation = 0
+            }
+        }
     }
     let mut locals: Map[String, PlacesRow] = map.new()
     let mut serials: List[(PlacesId, u64)] = list.new()
-    for (id, _) in root_places(tx, t, name, generation)? {
+    for (id, _) in root_places(tx, t, root, generation)? {
         list.push(mut serials, (clone(id), service_serial(tx, t, id)?))
     }
     if let Some(previous) = st(store.fetch(tx, t.places.namespaces, generation))? {
-        if previous.root.name != name {
+        if previous.root.name != root {
             return Error(Denied("another App has the Places namespace"))
         }
         for local in prior {
             if !local.kept {
                 remove_former_group(mut tx, t, local)?
             }
-        }
-        if previous.root.incarnation != g.incarnation {
-            st(drop_place_calls(mut tx, t, previous.birth, name, Some(previous.root.incarnation)))?
         }
         clear_imported_templates(mut tx, t, generation, false)?
         let mut serving: Map[String, ()] = map.new()
@@ -528,7 +735,7 @@ fn import_places(
             drop_services(mut tx, t, id, serving)?
             let _ = st(store.delete(mut tx, t.place_serials, id))?
         }
-        for (id, row) in root_places(tx, t, name, generation)? {
+        for (id, row) in root_places(tx, t, root, generation)? {
             template_release_bytes(mut tx, t, id, previous.tenant, row.published)?
             let _ = st(store.delete(mut tx, t.followed_classes, id))?
             let _ = st(store.delete(mut tx, t.place_configs, id))?
@@ -536,17 +743,9 @@ fn import_places(
             map.insert(mut locals, clone(id.param), clone(row))
         }
         forget_former_births(mut tx, t, generation, prior)?
-        g.generation = generation
-        let mut space = st(store.fetch(tx, t.places.namespaces, generation))? ?=> |_| Unknown
-        space.root = group_of(name, g.incarnation)
-        space.tenant = clone(g.tenant)
-        space.birth = record.birth
-        st(store.put(mut tx, t.places.namespaces, generation, space))?
-    } else {
-        open_namespace(mut tx, t, name, mut g, generation, record.birth)?
     }
-    st(store.put(mut tx, t.groups, name, g))?
-    for (birth, selector) in record.templates {
+    take_namespace(mut tx, t, generation, at, g, space.birth, space.tenure)?
+    for (birth, selector) in space.templates {
         st(store.put(
             mut tx,
             t.place_templates,
@@ -554,10 +753,15 @@ fn import_places(
             clone(selector),
         ))?
     }
-    for (param, c) in record.configs {
-        let id = PlacesId(root: clone(name), generation, param: clone(param))
+    for (param, c) in space.configs {
+        let id = PlacesId(root: clone(root), generation, param: clone(param))
         let mut row = recorded_config(c)
-        own_templates(mut row, map.remove(mut locals, param), installed)
+        if let Some(hub) = clone(row.hub) {
+            row.hub = Some(local_member(tx, t, name, g, hub.name)?)
+        }
+        // Another member's release did not change with this order.
+        let same = installed || hub_of(id, row) != name
+        own_templates(mut row, map.remove(mut locals, param), same)
         for (previous, serial) in serials {
             if previous.param == param {
                 st(store.put(mut tx, t.place_serials, id, serial))?
@@ -574,9 +778,52 @@ fn import_places(
         }
         st(store.put(mut tx, t.place_configs, id, row))?
         st(store.put(mut tx, t.followed_classes, id, ()))?
-        let _ = register_config(mut tx, t, name, generation, param)?
+        if let AppPlaces(app) = view owner {
+            if row.open {
+                st(store.put(
+                    mut tx,
+                    t.place_registrations,
+                    (clone(app), clone(param)),
+                    PlacesRegistration(root: clone(root), generation),
+                ))?
+            }
+        }
     }
-    restore_kept_births(mut tx, t, generation, name, prior)
+    restore_kept_births(mut tx, t, generation, root, prior)
+}
+
+/// Call grants of the host an App left are gone, but the App may still hold their numbers. A
+/// member's seat raises those of its own namespace and of one whose first member has left.
+fn raise_app_calls(
+    mut tx: store.Tx,
+    t: Tables,
+    name: String,
+    g: GroupRow,
+    seat: u64,
+) -> Result[(), Refused] {
+    for (generation, space) in app_spaces(tx, t, name)? {
+        let own = generation == g.generation
+        if !own {
+            if space.root.name == name {
+                continue
+            }
+            if let Some(root) = present_member(tx, t, space.root.name)? {
+                if root.generation == generation {
+                    continue
+                }
+            }
+        }
+        // Each host that takes the App adds its members' seats to what the record says. Those rise
+        // with each move, so two hosts never give out the same number.
+        let tenure = std.order.max(space.calls, space.withdrawals) >> 32
+        let next = if own && seat > tenure {
+            seat
+        } else {
+            tenure + seat
+        }
+        raise_call_numbers(mut tx, t, generation, next)?
+    }
+    Ok(())
 }
 
 fn clear_imported_templates(
@@ -612,6 +859,7 @@ fn clear_imported_templates(
 /// A return keeps the births the controller still seats here. Include retiring and
 /// retired rows, which the live class index does not enumerate.
 type FormerBirth {
+    generation: u64,
     birth: Inline[u8, 41],
     record: PlaceRecord,
     group: Option[GroupRow],
@@ -626,6 +874,9 @@ fn former_births(
     let (Some(named), Some(places)) = (view order.places, view record) else {
         return Ok([])
     }
+    if named.joins {
+        return Ok([])
+    }
     Ok(local_births(h, named, places) ?=> |e| host_refused(refused_text(e)))
 }
 
@@ -634,20 +885,32 @@ fn local_births(
     named: operator.PreparePlaces,
     places: PlacesRecord,
 ) -> Result[List[FormerBirth], Refused] waits {
-    let reader = st(store.reader(h.db))?
-    let snap = store.snapshot(h.db)
-    let generation = places.generation
-    let Some(space) = st(store.get(reader, snap, h.t.places.namespaces, generation))? else {
-        return Ok([])
-    }
-    if space.root.name != places.root {
-        return Error(Denied("another App has the Places namespace"))
-    }
     let mut kept: Map[Inline[u8, 41], ()] = map.new()
     for birth in named.kept {
         map.insert(mut kept, birth, ())
     }
     let mut prior: List[FormerBirth] = list.new()
+    for space in places.spaces {
+        births_of_space(h, space, kept, mut prior)?
+    }
+    Ok(take prior)
+}
+
+fn births_of_space(
+    h: Host,
+    recorded: RecordedSpace,
+    kept: Map[Inline[u8, 41], ()],
+    mut prior: List[FormerBirth],
+) -> Result[(), Refused] waits {
+    let reader = st(store.reader(h.db))?
+    let snap = store.snapshot(h.db)
+    let generation = recorded.generation
+    let Some(space) = st(store.get(reader, snap, h.t.places.namespaces, generation))? else {
+        return Ok(())
+    }
+    if space.root.name != recorded.root {
+        return Error(Denied("another App has the Places namespace"))
+    }
     let mut rows = st(store.scan(
         reader,
         snap,
@@ -663,7 +926,7 @@ fn local_births(
         if let Some(g) = view group {
             let config = group_config(g) ?=> |_| Denied("another group has the birth's name")
             if config.generation != generation
-                || config.root != places.root
+                || config.root != recorded.root
                 || config.param != row.param {
                 return Error(Denied("another class has the birth's name"))
             }
@@ -671,6 +934,7 @@ fn local_births(
         list.push(
             mut prior,
             FormerBirth(
+                generation,
                 birth: at.birth,
                 record: clone(row),
                 group: take group,
@@ -678,7 +942,7 @@ fn local_births(
             ),
         )
     }
-    Ok(take prior)
+    Ok(())
 }
 
 /// A live deposed group still pays for its dirty wake and its group. A retiring

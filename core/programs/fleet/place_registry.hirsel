@@ -111,7 +111,8 @@ pub type PlacesReceipt: codec + key + send {
 
 /// Whom an approval belongs to. An App goes by its deployment name, which for an installed App
 /// carries the ID of the installation. A `SavedHolder` is the Place number of an approval saved
-/// before Apps held them. It allows nothing until that Place registers its App.
+/// before Apps held them. It allows nothing until that Place registers its App. The record of an
+/// App's Places has the same owner, and a Place without an App keeps its own.
 pub type PlacesOwner: codec + key + send = AppOwner(String) | SavedHolder(u64)
 
 /// A member of the App by its group, or every created Place of one configuration.
@@ -344,7 +345,7 @@ fn seed_root_scope(
     )
 }
 
-fn owner_key(owner: PlacesOwner) -> (String, u64) {
+pkg fn owner_key(owner: PlacesOwner) -> (String, u64) {
     match owner {
         AppOwner(app) => (clone(app), 0),
         SavedHolder(place) => ("", place),
@@ -1559,6 +1560,99 @@ fn adopt_approval(
     store.put(mut tx, t.approvals, request, next)
 }
 
+/// Whose record of created Places the Place serves.
+pkg fn places_owner(row: PlaceRow) -> PlacesOwner {
+    match view row.app {
+        Some(app) => AppOwner(clone(app)),
+        None => SavedHolder(row.kernel.place_id),
+    }
+}
+
+/// Gives the Places record kept under a Place's number to the App that this Place belongs to. One
+/// that the App has already stays.
+fn adopt_places_record(
+    mut tx: store.Tx,
+    t: ControlTables,
+    place: u64,
+    app: String,
+) -> Result[(), store.Error] {
+    let saved = owner_key(SavedHolder(place))
+    let owner = owner_key(AppOwner(clone(app)))
+    let held = option.is_some(store.fetch(tx, t.places_records, owner)?)
+        || option.is_some(store.fetch(tx, t.places_too_large, owner)?)
+    if let Some(kept) = store.fetch(tx, t.places_records, saved)? {
+        if !held {
+            store.put(mut tx, t.places_records, owner, kept)?
+        }
+        let _ = store.delete(mut tx, t.places_records, saved)?
+    }
+    if let Some(()) = store.fetch(tx, t.places_too_large, saved)? {
+        if !held {
+            store.put(mut tx, t.places_too_large, owner, ())?
+        }
+        let _ = store.delete(mut tx, t.places_too_large, saved)?
+    }
+    Ok(())
+}
+
+/// Gives each record kept under a Place's number to the App of that Place.
+pub fn adopt_places_records(c: Control, mut db: store.Db) -> Result[(), MoveError] waits {
+    let mut saved: List[u64] = list.new()
+    let reader = store.reader(db) ?=> |_| Storage
+    let snap = store.snapshot(db)
+    // The rows of Places come before those of Apps.
+    let end = ("", 18446744073709551615u64)
+    let mut kept = store.scan(
+        reader,
+        snap,
+        c.tables.places_records,
+        Unbounded,
+        Included(clone(end)),
+    )
+        ?=> |_| Storage
+    while let Some((owner, _)) = store.next(reader, mut kept) ?=> |_| Storage {
+        list.push(mut saved, owner.1)
+    }
+    let mut large = store.scan(
+        reader,
+        snap,
+        c.tables.places_too_large,
+        Unbounded,
+        Included(take end),
+    )
+        ?=> |_| Storage
+    while let Some((owner, _)) = store.next(reader, mut large) ?=> |_| Storage {
+        list.push(mut saved, owner.1)
+    }
+    let mut owned: List[(u64, String)] = list.new()
+    for place in saved {
+        if let Some(row) = live_place_row(c, db, place)? {
+            if let Some(app) = view row.app {
+                list.push(mut owned, (place, clone(app)))
+            }
+        }
+    }
+    if list.is_empty(owned) {
+        return Ok(())
+    }
+    let ran = store.run(
+        mut db,
+        None,
+        (store.copy_env(c.tables), take owned),
+        fn(mut tx, e) -> Result[(), store.Error] {
+            for (place, app) in e.1 {
+                adopt_places_record(mut tx, e.0, place, app)?
+            }
+            Ok(())
+        },
+    )
+        ?=> |_| Storage
+    let Committed(_) = ran else {
+        return Error(Storage)
+    }
+    Ok(())
+}
+
 /// The approval that a new one of the same App replaces. It may still be saved under the number of
 /// a Place whose App is known already.
 fn replaced_approval(
@@ -1890,53 +1984,83 @@ fn decide_authority(
     Ok(done.value)
 }
 
-/// Keeps the digest of the record its host uploaded for the calling App. A host's requests come
-/// one at a time and in order, so the last one names its latest record.
+/// Keeps the digest of the record that the calling host uploaded for the App of `place`. A host's
+/// requests come one at a time and in order, so the last one names its latest record. Any member
+/// may bring it, but only the host of the whole App replaces what is kept: after a move that ended
+/// early, neither host does until the members are together again.
 fn keep_places(
     mut c: Control,
     mut db: store.Db,
-    place: u64,
+    ask: platform.operator.PlacesAsk,
     named: platform.operator.PlacesKeep,
     settled: Option[u64],
 ) -> Result[platform.operator.PlacesResult, MoveError] waits {
+    let place = ask.place
+    let Some(row) = live_place_row(c, db, place)? else {
+        return Ok(PlacesRefused(PlacesDenied))
+    }
+    let mut members: List[u64] = [place]
+    let mut whole = true
+    for sibling in app_siblings(c, db, row.app, place)? {
+        list.push(mut members, sibling.kernel.place_id)
+        whole = whole
+            && (sibling.kernel.incumbent_node == ask.node || permitted_to(sibling, ask.node))
+    }
+    if !whole && settled == None {
+        return Ok(PlacesRefused(PlacesDenied))
+    }
     let ran = store.run(
         mut db,
         None,
         (
-            store.copy_env(c.tables.removals),
-            store.copy_env(c.tables.places_records),
-            place,
+            store.copy_env(c.tables),
+            clone(members),
+            owner_key(places_owner(row)),
             clone(named),
-            store.copy_env(c.tables.places_too_large),
-            store.copy_env(c.tables.settlements),
+            whole,
             settled,
         ),
         fn(mut tx, e) -> Result[(bool, bool), store.Error] {
-            if option.is_some(store.fetch(tx, e.0, e.2)?) {
+            let place = e.1[0]
+            if option.is_some(store.fetch(tx, e.0.removals, place)?) {
                 return Ok((false, false))
             }
             let mut first = false
-            match e.3 {
-                platform.operator.Kept(digest, behind) => {
-                    let next = KeptPlaces(digest, behind)
-                    let old = store.fetch(tx, e.1, e.2)?
-                    first = option.is_none(old)
-                    if old != Some(clone(next)) {
-                        store.put(mut tx, e.1, e.2, next)?
-                    }
-                    let _ = store.delete(mut tx, e.4, e.2)?
-                },
-                TooLarge => store.put(mut tx, e.4, e.2, ())?,
+            let mut changed = false
+            if e.4 {
+                match e.3 {
+                    platform.operator.Kept(digest, behind) => {
+                        let next = KeptPlaces(digest, behind)
+                        let old = store.fetch(tx, e.0.places_records, e.2)?
+                        first = option.is_none(old)
+                        changed = match old {
+                            Some(kept) => kept.digest != digest,
+                            None => true,
+                        }
+                        if old != Some(clone(next)) {
+                            store.put(mut tx, e.0.places_records, e.2, next)?
+                        }
+                        let _ = store.delete(mut tx, e.0.places_too_large, e.2)?
+                    },
+                    TooLarge => store.put(mut tx, e.0.places_too_large, e.2, ())?,
+                }
             }
             // The acknowledgement and the digest it covers must survive together.
-            if let Some(mut wanted) = store.fetch(tx, e.5, e.2)? {
-                let answered = match e.3 {
-                    Kept(_, 0) => e.6 == Some(wanted.order.attempt),
-                    Kept(..) | TooLarge => false,
+            for member in e.1 {
+                let Some(mut wanted) = store.fetch(tx, e.0.settlements, member)? else {
+                    continue
+                }
+                let answered = if member != place {
+                    wanted.answered && !changed
+                } else {
+                    match e.3 {
+                        Kept(_, 0) => e.5 == Some(wanted.order.attempt),
+                        Kept(..) | TooLarge => false,
+                    }
                 }
                 if answered != wanted.answered {
                     wanted.answered = answered
-                    store.put(mut tx, e.5, e.2, wanted)?
+                    store.put(mut tx, e.0.settlements, member, wanted)?
                 }
             }
             Ok((true, first))
@@ -1950,8 +2074,10 @@ fn keep_places(
     let (kept, first) = done.value
     if first {
         // Until now no host could prepare the App, whatever it holds.
-        if let Some(row) = live_place_row(c, db, place)? {
-            forget_place_refusals(mut c, mut db, place, clone(row))?
+        for member in members {
+            if let Some(held) = live_place_row(c, db, member)? {
+                forget_place_refusals(mut c, mut db, member, clone(held))?
+            }
         }
     }
     Ok(
@@ -2103,7 +2229,7 @@ pkg fn decide_places(
         },
         RetirePlace(..) => Ok(PlacesRefused(PlacesMalformed)),
         HeldPlaces => held_places(c, mut db, ask.place, tenure),
-        KeepPlaces(named, settled) => keep_places(mut c, mut db, ask.place, named, settled),
+        KeepPlaces(named, settled) => keep_places(mut c, mut db, ask, named, settled),
         AskPlaceStart(birth) => {
             if let Some(why) = decide_authority(c, d, mut db, ask, tenure)? {
                 return Ok(PlacesRefused(why))

@@ -534,8 +534,9 @@ move.
   digest of the release's admission record and an attempt. Attempts of a Place only grow.
   The order carries nothing else of the release: the host reads the record from the Fleet
   bucket and checks it against that digest. For an App that created Places it also names the
-  digest of the newest Places record the controller keeps, and the births of the App that the
-  host holds already or has a Permit for. The Fleet key signs the order ("The signed order
+  digest of the newest Places record the controller keeps, the births of the App that the
+  host holds already or has a Permit for, and whether the host serves another member of the App
+  already. The Fleet key signs the order ("The signed order
   names the Place", FLT-10).
 - **`PrepareAsk(order, signature)`** starts the attempt and answers at once with
   `PrepareAnswer(Some(report))`. The report names the order it speaks for and its state:
@@ -614,8 +615,19 @@ move.
   the previous release (record digest and activation), the highest attempt and the open
   Prepare. The open Prepare always names the current release: recording a new release starts
   a new attempt on the same host. The row goes in the transaction that removes the Place.
-- **An App with Places.** A move to another host needs the App's recorded namespace. The
-  target checks the Places record against the signed digest and the App name. Before changing
+- **Who keeps the Places record.** The controller keeps one record per App: the namespaces of its
+  members with their configurations, published templates and the template each Place selected. A
+  Place outside any App has a record of its own. The host that serves the App's members writes it
+  after every change, and any member seated there brings the digest with a signed request as its
+  own Place. No member is special: the record goes on when the one that registered the Places
+  leaves the App, and it ends with the last member. The controller refuses a record from a host
+  that does not hold, or have a Permit for, every member of the App. A host that lost the App
+  therefore cannot replace what its new holder recorded, and while an ended move leaves an App
+  on two hosts, neither replaces the record and new Places wait until the members are together
+  again.
+- **An App with Places.** A move to another host needs the App's recorded namespaces. The
+  target checks the Places record against the signed digest. The record of a Place outside any
+  App must also name that Place. Before changing
   its Catalog it refuses a class with template site files by name, including a closed class
   with live births. It imports the namespace, configurations and selected templates, keeps
   the births named by the order and refuses to discard a running birth. Before answering
