@@ -51,7 +51,9 @@ pub opaque type Text: send {
     // By leaf handle: LEAF records of 40 bytes, the records in use and the live UTF-8.
     runs: Bytes,
     counts: List[u32],
-    texts: List[Bytes],
+    texts: List[String],
+    // Holds the end of a leaf's text while an edit moves it. Empty between edits.
+    held: String,
     // Leaf handles in document order, and the inverse.
     order: List[u32],
     places: List[u32],
@@ -77,7 +79,7 @@ type Index: send {
 // The runs and the text of a whole `Text`, each in document order.
 type Flat {
     runs: Bytes,
-    text: Bytes
+    text: String
 }
 
 pub type Author {
@@ -133,7 +135,7 @@ const PAGE: u64 = 128
 
 const PAGE_FILL: u64 = 120
 
-const NOT_ASCII: u64 = 0x8080_8080_8080_8080
+const LOW_BITS: u64 = 0x0101_0101_0101_0101
 
 const NO_SITE: u32 = 0xFFFF_FFFF
 
@@ -232,6 +234,7 @@ pub fn new(at_epoch: u64) -> Text {
         runs: list.new(),
         counts: list.new(),
         texts: list.new(),
+        held: string.new(),
         order: list.new(),
         places: list.new(),
         weights: list.new(),
@@ -285,7 +288,7 @@ pub fn save(t: Text, mut out: Bytes, pack: Pack) {
     put_block(mut out, mut deflater, c.counters, quick)
     put_block(mut out, mut deflater, c.lefts, quick)
     put_block(mut out, mut deflater, rights, quick)
-    put_block(mut out, mut deflater, flat_text(t), quick)
+    put_block(mut out, mut deflater, string.as_bytes(flat_text(t)), quick)
     put_block(
         mut out,
         mut deflater,
@@ -507,7 +510,10 @@ pub fn load(b: Bytes, limit: u64) -> Result[Text, LoadError] {
     let text = take_block(body, mut at, room, TooLarge)?
     room -= list.len(text)
     let pieces = take_block(body, mut at, room, TooLarge)?
-    if at != end || !string.is_utf8(text) {
+    let Some(text) = string.view_utf8(text) else {
+        return Error(Damaged)
+    }
+    if at != end {
         return Error(Damaged)
     }
     let mut t = new(at_epoch)
@@ -531,7 +537,7 @@ fn load_runs(
     counters: Bytes,
     lefts: Bytes,
     rights: Bytes,
-    text: Bytes,
+    text: String,
 ) -> Result[(), LoadError] {
     let nr = list.len(tokens)
     let mut w = open_layout(mut t, nr)
@@ -556,8 +562,8 @@ fn load_runs(
     let mut owner_i: u64 = 0
     let mut octet: u64 = 0
     // Live scalars not yet given to a run, so that `walk` stays inside the text.
-    let mut spare = measure(text).scalars
-    let ascii = spare == list.len(text)
+    let mut spare = string.scalar_count(text)
+    let ascii = spare == string.byte_len(text)
     let mut k: u64 = 0
     while k < nr {
         let token: u64 = int.widen(tokens[k])
@@ -672,7 +678,7 @@ fn load_runs(
             let (wb, wu) = if ascii {
                 (ids, ids)
             } else {
-                walk(text, octet, ids)
+                walk(string.as_bytes(text), octet, ids)
             }
             octets = wb
             units = wu
@@ -764,7 +770,7 @@ fn load_runs(
         || counter_at != list.len(counters)
         || left_at != list.len(lefts)
         || right_at != list.len(rights)
-        || octet != list.len(text)
+        || octet != string.byte_len(text)
         || !close_layout(mut t, take w) {
         return Error(Damaged)
     }
@@ -928,10 +934,14 @@ fn extends(a: Bytes, i: u64, b: Bytes, j: u64) -> bool noalloc {
         || (long(b, j + 24) + ROW == long(b, j) && long(a, i + 32) == long(b, j + 32))
 }
 
-fn flat_text(t: Text) -> Bytes {
-    let mut out: Bytes = list.new()
+fn flat_text(t: Text) -> String {
+    let mut size: u64 = 0
     for h in t.order {
-        list.append(mut out, t.texts[widen(h)])
+        size += string.byte_len(t.texts[widen(h)])
+    }
+    let mut out = string.with_capacity(size)
+    for h in t.order {
+        string.push(mut out, t.texts[widen(h)])
     }
     out
 }
@@ -1254,8 +1264,7 @@ pub fn insert(
     if at > len(t) {
         return Error(Range)
     }
-    let b = string.as_bytes(text)
-    let size = measure(b)
+    let size = measure(string.as_bytes(text))
     if size.scalars == 0 {
         return Ok(())
     }
@@ -1263,7 +1272,7 @@ pub fn insert(
     if a.site == NO_SITE || first + size.scalars > LAST_COUNTER {
         return Error(Counter)
     }
-    let (left, right) = insert_at(mut t, a.site, first, at, size, b)?
+    let (left, right) = insert_at(mut t, a.site, first, at, size, text)?
     list.push(
         mut out,
         Insert(Insert(
@@ -1284,11 +1293,11 @@ fn insert_at(
     first: u64,
     at: u64,
     size: Cum,
-    b: Bytes,
+    text: String,
 ) -> Result[(Option[Id], Option[Id]), EditError] {
     if at == t.edge.scalars && list.len(t.marks) == 0 {
         if let Some((rec, left, right)) = continuation(t, site, first, size) {
-            extend_recent(mut t, rec, size, b)
+            extend_recent(mut t, rec, size, text)
             return Ok((Some(left), right))
         }
     }
@@ -1357,12 +1366,12 @@ fn insert_at(
         counter: first,
         ids: size.scalars,
         units: size.units,
-        octets: list.len(b),
+        octets: size.octets,
         flags: 0,
         left,
         right,
     )
-    let _ = put_insert(mut t, into, k, c, x, b)
+    let _ = put_insert(mut t, into, k, c, x, text)
     Ok((left, right))
 }
 
@@ -1489,8 +1498,7 @@ fn apply_insert(mut t: Text, mut out: List[Edit], op: Insert) -> Result[(), Appl
     if op.epoch != t.epoch {
         return Error(Stale(t.epoch))
     }
-    let b = string.as_bytes(op.text)
-    let size = measure(b)
+    let size = measure(string.as_bytes(op.text))
     if size.scalars == 0 || op.id.site == NO_SITE {
         return Error(Malformed)
     }
@@ -1505,7 +1513,7 @@ fn apply_insert(mut t: Text, mut out: List[Edit], op: Insert) -> Result[(), Appl
         if same(op.left, Some(left)) && same(op.right, right) {
             let at = t.edge.scalars
             let at16 = t.edge.units
-            extend_recent(mut t, rec, size, b)
+            extend_recent(mut t, rec, size, op.text)
             list.push(mut out, Inserted(at, at16, text: string.from(op.text)))
             return Ok(())
         }
@@ -1522,13 +1530,13 @@ fn apply_insert(mut t: Text, mut out: List[Edit], op: Insert) -> Result[(), Appl
         counter: first,
         ids: size.scalars,
         units: size.units,
-        octets: list.len(b),
+        octets: size.octets,
         flags: 0,
         left: op.left,
         right: op.right,
     )
     let c = before(t, r)
-    let (at, at16) = put_insert(mut t, r, k, c, x, b)
+    let (at, at16) = put_insert(mut t, r, k, c, x, op.text)
     list.push(mut out, Inserted(at, at16, text: string.from(op.text)))
     Ok(())
 }
@@ -1728,12 +1736,9 @@ pub fn read(t: Text, mut out: String, from: u64, to: u64) -> bool {
         let b = if p == p1 {
             hi
         } else {
-            list.len(t.texts[h])
+            string.byte_len(t.texts[h])
         }
-        match string.view_utf8(list.slice(t.texts[h], a, b)) {
-            Some(s) => string.push(mut out, s),
-            None => return false,
-        }
+        string.push(mut out, string.slice(t.texts[h], a, b))
         p += 1
     }
     true
@@ -1843,7 +1848,7 @@ pub fn from16(t: Text, at16: u64) -> Result[u64, EditError] {
         return Ok(len(t))
     }
     let (p, sum) = descend(t, at16, 0)
-    let text = t.texts[widen(t.order[p])]
+    let text = string.as_bytes(t.texts[widen(t.order[p])])
     let mut c = Cum(scalars: sum / ROW, units: sum % ROW, octets: 0)
     let mut r = p * LEAF
     loop {
@@ -3234,7 +3239,7 @@ pub fn split(
     while p < list.len(t.order) && p < r / LEAF {
         let h = widen(t.order[p])
         at += widen(t.counts[h])
-        octets += list.len(t.texts[h])
+        octets += string.byte_len(t.texts[h])
         p += 1
     }
     at += r % LEAF
@@ -3257,10 +3262,10 @@ pub fn split(
     list.append(mut rruns, list.slice(flat.runs, at * RUN, list.len(flat.runs)))
     let mut right = new(right_epoch)
     right.clock = t.clock
-    let size = list.len(flat.text)
-    let _ = rebuild(mut right, settled(rruns), list.slice(flat.text, octets, size))
+    let size = string.byte_len(flat.text)
+    let _ = rebuild(mut right, settled(rruns), string.slice(flat.text, octets, size))
     right.marks = canonical(right, rp, false, false)
-    let _ = rebuild(mut t, settled(lruns), list.slice(flat.text, 0, octets))
+    let _ = rebuild(mut t, settled(lruns), string.slice(flat.text, 0, octets))
     t.marks = canonical(t, lp, false, false)
     t.epoch = left_epoch
     Ok(right)
@@ -3369,7 +3374,7 @@ pub fn join(mut t: Text, take right: Text, at_epoch: u64) -> Result[(), Structur
     let mut whole = flatten(t)
     let more = flatten(right)
     list.append(mut whole.runs, more.runs)
-    list.append(mut whole.text, more.text)
+    string.push(mut whole.text, more.text)
     let _ = rebuild(mut t, settled(whole.runs), whole.text)
     if right.clock > t.clock {
         t.clock = right.clock
@@ -3439,11 +3444,7 @@ fn rebase_insert(mut t: Text, mut out: List[Op], from: Text, x: Insert) {
                     None => first_element(t),
                 }
                 let (octets, _units) = walk(b, at, n)
-                let mut text = string.new()
-                match string.view_utf8(list.slice(b, at, at + octets)) {
-                    Some(v) => string.push(mut text, v),
-                    None => {},
-                }
+                let text = string.from(string.slice(x.text, at, at + octets))
                 let moved = Insert(epoch: t.epoch, id: x0, left, right, text)
                 let mut edits: List[Edit] = list.new()
                 match apply_insert(mut t, mut edits, moved) {
@@ -3761,7 +3762,7 @@ type Layout {
 }
 
 // Lays out the runs and the text of a whole `Text`; false when two runs share an ID.
-fn rebuild(mut t: Text, runs: Bytes, text: Bytes) -> bool {
+fn rebuild(mut t: Text, runs: Bytes, text: String) -> bool {
     let mut w = open_layout(mut t, list.len(runs) / RUN)
     // Runs from `kept` to `at` are in the open leaf but not yet copied to it.
     let mut kept: u64 = 0
@@ -3818,7 +3819,7 @@ fn open_layout(mut t: Text, nr: u64) -> Layout {
 fn lay(
     mut t: Text,
     mut w: Layout,
-    text: Bytes,
+    text: String,
     id: u64,
     size: u64,
     rest: u64,
@@ -3866,7 +3867,7 @@ fn count_run(mut w: Layout, id: u64, size: u64, rest: u64, h: u64) {
 fn lay_long(
     mut t: Text,
     mut w: Layout,
-    text: Bytes,
+    text: String,
     id: u64,
     size: u64,
     rest: u64,
@@ -3886,7 +3887,7 @@ fn lay_long(
         } else if m == ids - k {
             (octets, units)
         } else {
-            walk(text, w.at, m)
+            walk(string.as_bytes(text), w.at, m)
         }
         let origin = if k == 0 {
             left
@@ -3907,11 +3908,11 @@ fn lay_long(
 }
 
 // Ends the open leaf. `sums` holds plain weights until `roll`.
-fn close_leaf(mut t: Text, mut w: Layout, text: Bytes) {
+fn close_leaf(mut t: Text, mut w: Layout, text: String) {
     let h: u32 = int.narrow(list.len(t.counts))
     list.fill(mut t.runs, (LEAF - w.n) * RUN, 0)
     list.push(mut t.counts, int.narrow(w.n))
-    list.push(mut t.texts, clone(list.slice(text, w.from, w.at)))
+    list.push(mut t.texts, string.from(string.slice(text, w.from, w.at)))
     list.push(mut t.order, h)
     list.push(mut t.places, h)
     list.push(mut t.weights, w.sum)
@@ -4673,8 +4674,8 @@ pub fn verify(t: Text) -> bool {
             return false
         }
         let n = widen(t.counts[h])
-        let text = t.texts[h]
-        if n == 0 || n > FULL || list.len(text) > LEAF_TEXT || !string.is_utf8(text) {
+        let text = string.as_bytes(t.texts[h])
+        if n == 0 || n > FULL || list.len(text) > LEAF_TEXT {
             return false
         }
         let mut octets: u64 = 0
@@ -4938,7 +4939,7 @@ fn continuation(t: Text, site: u32, first: u64, size: Cum) -> Option[(u64, Id, O
     if long(t.runs, at) + (n << 32) != pair(widen(site), first)
         || word(t.runs, at + 20) != 0
         || n + size.scalars > LONGEST
-        || list.len(t.texts[h]) + size.octets > LEAF_TEXT {
+        || string.byte_len(t.texts[h]) + size.octets > LEAF_TEXT {
         return None
     }
     let after = next(t, r)
@@ -4959,7 +4960,7 @@ fn continuation(t: Text, site: u32, first: u64, size: Cum) -> Option[(u64, Id, O
     Some((rec, make_id(site, first - 1), right))
 }
 
-fn extend_recent(mut t: Text, rec: u64, size: Cum, b: Bytes) {
+fn extend_recent(mut t: Text, rec: u64, size: Cum, text: String) {
     let r = t.recent
     let p = r / LEAF
     let h = widen(t.order[p])
@@ -4970,7 +4971,7 @@ fn extend_recent(mut t: Text, rec: u64, size: Cum, b: Bytes) {
     list.set_word_le(mut t.runs, at + 8, both)
     put_word(mut t.runs, at + 16, octets)
     put_word(mut t.index.records, rec + 8, n)
-    insert_bytes(mut t.texts[h], t.edge.octets, b)
+    splice(mut t, h, t.edge.octets, t.edge.octets, text)
     add_weight(mut t, p, pair(size.units, size.scalars))
     t.scalars += size.scalars
     t.units += size.units
@@ -4981,7 +4982,7 @@ fn extend_recent(mut t: Text, rec: u64, size: Cum, b: Bytes) {
 
 // Inserts live run `x` before element k of the run at place r, which may be the end of a leaf;
 // `c` is the totals before r. Returns its visible index and UTF-16 index.
-fn put_insert(mut t: Text, r: u64, k: u64, c: Cum, x: Run, b: Bytes) -> (u64, u64) {
+fn put_insert(mut t: Text, r: u64, k: u64, c: Cum, x: Run, text: String) -> (u64, u64) {
     if list.len(t.order) == 0 {
         open_leaf(mut t, 0)
     }
@@ -4992,7 +4993,7 @@ fn put_insert(mut t: Text, r: u64, k: u64, c: Cum, x: Run, b: Bytes) -> (u64, u6
     if k > 0 {
         let y = run(t, r)
         let (kb, ku) = offset(t, r, octets, k)
-        make_room(mut t, mut at, mut octets, 2, order.min(list.len(b), LONGEST * 4), true)
+        make_room(mut t, mut at, mut octets, 2, order.min(string.byte_len(text), LONGEST * 4), true)
         divide_run(mut t, at, y, k, kb, ku)
         at += 1
         octets += kb
@@ -5003,18 +5004,18 @@ fn put_insert(mut t: Text, r: u64, k: u64, c: Cum, x: Run, b: Bytes) -> (u64, u6
     } else if r > 0 && r % LEAF == 0 {
         // The end of the leaf before, where a typed run may go on.
         at = prev(t, r) + 1
-        octets = list.len(t.texts[widen(t.order[at / LEAF])])
+        octets = string.byte_len(t.texts[widen(t.order[at / LEAF])])
     }
     if x.ids <= LONGEST {
-        put_piece(mut t, mut at, mut octets, x, b)
+        put_piece(mut t, mut at, mut octets, x, text)
     } else {
         let mut done: u64 = 0
         let mut from: u64 = 0
         while done < x.ids {
             let m = order.min(x.ids - done, LONGEST)
-            let (wb, wu) = walk(b, from, m)
+            let (wb, wu) = walk(string.as_bytes(text), from, m)
             let y = piece(x, done, done + m, wb, wu)
-            put_piece(mut t, mut at, mut octets, y, list.slice(b, from, from + wb))
+            put_piece(mut t, mut at, mut octets, y, string.slice(text, from, from + wb))
             done += m
             from += wb
         }
@@ -5026,18 +5027,20 @@ fn put_insert(mut t: Text, r: u64, k: u64, c: Cum, x: Run, b: Bytes) -> (u64, u6
 
 // Inserts live run `x`, of at most LONGEST scalars, at place `at` with `octets` of its leaf's
 // text before it, and moves both past it. It goes on from the run before when it can.
-fn put_piece(mut t: Text, mut at: u64, mut octets: u64, x: Run, b: Bytes) {
-    let n = list.len(b)
+fn put_piece(mut t: Text, mut at: u64, mut octets: u64, x: Run, text: String) {
+    let n = string.byte_len(text)
     if at % LEAF > 0 {
         let p = at / LEAF
         let h = widen(t.order[p])
         let j = h * LEAF + at % LEAF - 1
         let y = run_at(t.runs, j)
-        if y.ids + x.ids <= LONGEST && list.len(t.texts[h]) + n <= LEAF_TEXT && mergeable(y, x) {
+        if y.ids + x.ids <= LONGEST
+            && string.byte_len(t.texts[h]) + n <= LEAF_TEXT
+            && mergeable(y, x) {
             put_word(mut t.runs, j * RUN + 8, y.ids + x.ids)
             put_word(mut t.runs, j * RUN + 12, y.units + x.units)
             put_word(mut t.runs, j * RUN + 16, y.octets + x.octets)
-            insert_bytes(mut t.texts[h], octets, b)
+            splice(mut t, h, octets, octets, text)
             index_add(mut t.index, key_of(x.site, x.counter), x.ids, h)
             tally(mut t, p, x)
             octets += n
@@ -5049,7 +5052,7 @@ fn put_piece(mut t: Text, mut at: u64, mut octets: u64, x: Run, b: Bytes) {
     let h = widen(t.order[p])
     make_records(mut t, h, at % LEAF, 0, 1)
     set_run(mut t.runs, h * LEAF + at % LEAF, x)
-    insert_bytes(mut t.texts[h], octets, b)
+    splice(mut t, h, octets, octets, text)
     index_add(mut t.index, key_of(x.site, x.counter), x.ids, h)
     tally(mut t, p, x)
     at += 1
@@ -5109,9 +5112,7 @@ fn kill(mut t: Text, r: u64, k0: u64, k1: u64, c: Cum) -> (u64, u64, u64) {
     if k1 < y.ids {
         set_run(mut t.runs, i + 1, piece(y, k1, y.ids, y.octets - b1, y.units - u1))
     }
-    let size = list.len(t.texts[h])
-    list.copy_within(mut t.texts[h], octets + b1, octets + b0, size - octets - b1)
-    list.truncate(mut t.texts[h], size - (b1 - b0))
+    splice(mut t, h, octets + b0, octets + b1, "")
     let lost = ((k1 - k0) << 32) + u1 - u0
     add_weight(mut t, p, int.wrapping_neg(lost))
     t.scalars -= k1 - k0
@@ -5222,13 +5223,13 @@ fn make_room(mut t: Text, mut at: u64, mut octets: u64, records: u64, text: u64,
 
 fn fits(t: Text, p: u64, records: u64, text: u64) -> bool {
     let h = widen(t.order[p])
-    widen(t.counts[h]) + records <= FULL && list.len(t.texts[h]) + text <= LEAF_TEXT
+    widen(t.counts[h]) + records <= FULL && string.byte_len(t.texts[h]) + text <= LEAF_TEXT
 }
 
 // The first record of leaf h, not its first of all, with half of the leaf's text before it.
 fn text_middle(t: Text, h: u64) -> u64 {
     let n = widen(t.counts[h])
-    let half = list.len(t.texts[h]) / 2
+    let half = string.byte_len(t.texts[h]) / 2
     let mut octets = word(t.runs, h * LEAF * RUN + 16)
     let mut i: u64 = 1
     while i + 1 < n && octets < half {
@@ -5248,10 +5249,10 @@ fn divide_leaf(mut t: Text, p: u64, cut: u64) -> u64 {
     list.copy_within(mut t.runs, (h * LEAF + cut) * RUN, to * LEAF * RUN, (n - cut) * RUN)
     let _ = list.set(mut t.counts, h, int.narrow(cut))
     let _ = list.set(mut t.counts, to, int.narrow(n - cut))
-    let size = list.len(t.texts[h])
-    let tail = clone(list.slice(t.texts[h], kept.octets, size))
+    let text = t.texts[h]
+    let tail = string.from(string.slice(text, kept.octets, string.byte_len(text)))
     let _ = list.set(mut t.texts, to, tail)
-    list.truncate(mut t.texts[h], kept.octets)
+    string.truncate(mut t.texts[h], kept.octets)
     let mut moved: u64 = 0
     let mut i: u64 = 0
     while i < n - cut {
@@ -5271,7 +5272,7 @@ fn open_leaf(mut t: Text, p: u64) {
     let h: u32 = int.narrow(n)
     list.fill(mut t.runs, LEAF * RUN, 0)
     list.push(mut t.counts, 0)
-    list.push(mut t.texts, list.new())
+    list.push(mut t.texts, string.new())
     if p == n {
         list.push(mut t.places, int.narrow(p))
         list.push(mut t.order, h)
@@ -5634,13 +5635,18 @@ fn index_move(mut ix: Index, key0: u64, n: u64, h: u64) {
     }
 }
 
-fn insert_bytes(mut b: Bytes, at: u64, add: Bytes) {
-    let old = list.len(b)
-    list.append(mut b, add)
-    if at < old {
-        list.copy_within(mut b, at, at + list.len(add), old - at)
-        list.copy_from_slice(mut b, at, add)
+// Puts `text` in place of the octets from..to of leaf h's text.
+fn splice(mut t: Text, h: u64, from: u64, to: u64, text: String) {
+    let size = string.byte_len(t.texts[h])
+    if from == size {
+        string.push(mut t.texts[h], text)
+        return
     }
+    string.push(mut t.held, string.slice(t.texts[h], to, size))
+    string.truncate(mut t.texts[h], from)
+    string.push(mut t.texts[h], text)
+    string.push(mut t.texts[h], t.held)
+    string.truncate(mut t.held, 0)
 }
 
 // The place after the last run.
@@ -5757,7 +5763,7 @@ fn seek(t: Text, at: u64) -> (u64, u64, Cum) {
 fn byte_of(t: Text, at: u64) -> (u64, u64) {
     if at == t.scalars {
         let p = list.len(t.order) - 1
-        return (p, list.len(t.texts[widen(t.order[p])]))
+        return (p, string.byte_len(t.texts[widen(t.order[p])]))
     }
     let (r, k, c) = seek(t, at)
     let (b, _u) = offset(t, r, c.octets, k)
@@ -5778,7 +5784,7 @@ fn offset(t: Text, r: u64, from: u64, k: u64) -> (u64, u64) {
     } else if k == ids {
         (octets, word(t.runs, at + 12))
     } else {
-        walk(t.texts[h], from, k)
+        walk(string.as_bytes(t.texts[h]), from, k)
     }
 }
 
@@ -5931,29 +5937,58 @@ fn width(b: u8) -> u64 {
     }
 }
 
+// The low bit of each byte of the word that starts a scalar.
+fn heads(w: u64) -> u64 noalloc {
+    (((w >> 7) ^ LOW_BITS) | (w >> 6)) & LOW_BITS
+}
+
+// The low bit of each byte of the word that starts a scalar of two UTF-16 units.
+fn wide_heads(w: u64) -> u64 noalloc {
+    (w >> 7) & (w >> 6) & (w >> 5) & (w >> 4) & LOW_BITS
+}
+
+fn ones(w: u64) -> u64 noalloc {
+    int.widen(int.count_ones(w))
+}
+
 // Bytes and UTF-16 units of the n scalars at byte `from`.
 fn walk(text: Bytes, from: u64, n: u64) -> (u64, u64) {
     let mut at = from
     let mut u: u64 = 0
-    let mut i: u64 = 0
-    while i < n {
-        if list.len(text) - at >= 8 {
-            let m = std.order.min(n - i, 8)
-            if (long(text, at) & NOT_ASCII) << (64 - 8 * m) == 0 {
-                at += m
-                u += m
-                i += m
-                continue
+    // The scalars still to start. The walk ends where the one after them does.
+    let mut rest = n
+    while list.len(text) - at >= 8 {
+        let w = long(text, at)
+        let mut head = heads(w)
+        let count = ones(head)
+        if count > rest {
+            u += rest
+            while rest > 0 {
+                head = head & (head - 1)
+                rest -= 1
+            }
+            let end: u64 = int.widen(int.trailing_zeros(head))
+            u += ones(wide_heads(w) & ((1 << end) - 1))
+            return (at + end / 8 - from, u)
+        }
+        rest -= count
+        u += count + ones(wide_heads(w))
+        at += 8
+    }
+    while at < list.len(text) {
+        let x = text[at]
+        if x < 0x80 || x >= 0xC0 {
+            if rest == 0 {
+                break
+            }
+            rest -= 1
+            u += if x >= 0xF0 {
+                2
+            } else {
+                1
             }
         }
-        let w = width(text[at])
-        at += w
-        u += if w == 4 {
-            2
-        } else {
-            1
-        }
-        i += 1
+        at += 1
     }
     (at - from, u)
 }
@@ -5963,15 +5998,15 @@ fn measure(b: Bytes) -> Cum {
     let mut s: u64 = 0
     let mut u: u64 = 0
     let mut at: u64 = 0
+    while list.len(b) - at >= 8 {
+        let w = long(b, at)
+        let count = ones(heads(w))
+        s += count
+        u += count + ones(wide_heads(w))
+        at += 8
+    }
     while at < list.len(b) {
-        if list.len(b) - at >= 8 && long(b, at) & NOT_ASCII == 0 {
-            s += 8
-            u += 8
-            at += 8
-            continue
-        }
         let x = b[at]
-        at += 1
         if x < 0x80 || x >= 0xC0 {
             s += 1
             u += if x >= 0xF0 {
@@ -5980,6 +6015,7 @@ fn measure(b: Bytes) -> Cum {
                 1
             }
         }
+        at += 1
     }
     Cum(scalars: s, units: u, octets: list.len(b))
 }
