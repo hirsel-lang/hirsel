@@ -421,6 +421,7 @@ call it on another host. A call that was given `--request-id` also
 saves its answer, and repeating it prints that answer. A changed intent or
 a session whose binding has changed is refused. If the App was updated after the
 call was sent, the call says that its outcome can no longer be read, and exits with 1.
+If the host never got the call, the repeat is sent to the release that serves now.
 The direct call ends its session after a reply.
 
 `hirsel mcp --instance` opens one session and ends it when its input ends.
