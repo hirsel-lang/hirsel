@@ -47,6 +47,14 @@ fn arm_inst_place(b: ir.Body, k: u64) -> u32 {
 }
 
 // The constants that every instruction using them holds, which need no register.
+fn sub_zero_kept(inst: ir.Inst, name: u64, uses: List[u64]) -> bool {
+    if let ir.Binary(op: ir.Sub, left: l, ..) = inst {
+        ir.value_name(l) == name && uses[name] >= 4
+    } else {
+        false
+    }
+}
+
 fn folded_constants_noted(
     b: ir.Body,
     consts: List[Option[u64]],
@@ -67,7 +75,9 @@ fn folded_constants_noted(
             }
         }
         if let Some((name, _)) = embedded(inst, consts) {
-            held[name] += 1
+            if !sub_zero_kept(inst, name, uses) {
+                held[name] += 1
+            }
         } else if option.is_some(view notes) {
             let has_const_operand = match inst {
                 ir.Compare(right: r, ..) => constant_in(consts, ir.value_name(r)) != None,
@@ -148,17 +158,160 @@ fn immediate_op(mut ops: List[Op], s: Sel, inst: ir.Inst, k: u64, cname: u64, n:
         result_to(mut ops, s, ir.value_name(r), dst)
         return
     }
-    let other = if ir.value_name(l) == cname {
+    let other = if ir.value_name(l) == cname && ir.value_name(r_arg) != cname {
         r_arg
     } else {
         l
     }
+    if op == ir.Mul && f == None && direct.width_of(ty) == 64 {
+        if n == 0 {
+            emit(
+                mut ops,
+                aarch64.MoveWide(op: aarch64.Movz, width: aarch64.X64, rd: dst, imm: 0, shift: 0),
+            )
+            result_to(mut ops, s, ir.value_name(r), dst)
+            return
+        }
+        let lhs = operand(mut ops, s, T0, ir.value_name(other))
+        if n == 1 {
+            if dst != lhs {
+                emit(mut ops, aarch64.mov(dst, lhs))
+            }
+        } else if n == int.U64_MAX {
+            emit(mut ops, reg3(aarch64.Sub, dst, aarch64.ZR, lhs))
+        } else if (n & (n - 1)) == 0 {
+            let sh: u64 = int.widen(int.trailing_zeros(n))
+            emit(
+                mut ops,
+                aarch64.Bitfield(
+                    op: aarch64.Ubfm,
+                    width: aarch64.X64,
+                    rd: dst,
+                    rn: lhs,
+                    immr: 64 - sh,
+                    imms: 63 - sh,
+                ),
+            )
+        } else {
+            let neg = int.wrapping_add(~n, 1)
+            if neg != 0 && (neg & (neg - 1)) == 0 {
+                let sh: u64 = int.widen(int.trailing_zeros(neg))
+                emit(
+                    mut ops,
+                    aarch64.ArithReg(
+                        op: aarch64.Sub,
+                        width: aarch64.X64,
+                        rd: dst,
+                        rn: aarch64.ZR,
+                        rm: lhs,
+                        shift: aarch64.Lsl,
+                        amount: sh,
+                    ),
+                )
+            } else {
+                let sh: u64 = int.widen(int.trailing_zeros(n - 1))
+                emit(
+                    mut ops,
+                    aarch64.ArithReg(
+                        op: aarch64.Add,
+                        width: aarch64.X64,
+                        rd: dst,
+                        rn: lhs,
+                        rm: lhs,
+                        shift: aarch64.Lsl,
+                        amount: sh,
+                    ),
+                )
+            }
+        }
+        result_to(mut ops, s, ir.value_name(r), dst)
+        return
+    }
     let lhs = operand(mut ops, s, T0, ir.value_name(other))
+    if op == ir.Min || op == ir.Max {
+        let cmp_op = if op == ir.Max {
+            ir.Gt
+        } else {
+            ir.Lt
+        }
+        let cond = compare_cond(cmp_op, direct.signed(ty))
+        if n == 0 {
+            emit(mut ops, cmp_imm(lhs, 0))
+            emit(
+                mut ops,
+                aarch64.Select(
+                    op: aarch64.Csel,
+                    width: aarch64.X64,
+                    cond: cond,
+                    rd: dst,
+                    rn: lhs,
+                    rm: aarch64.ZR,
+                ),
+            )
+        } else if n == 1 {
+            emit(mut ops, cmp_imm(lhs, 1))
+            emit(
+                mut ops,
+                aarch64.Select(
+                    op: aarch64.Csinc,
+                    width: aarch64.X64,
+                    cond: cond,
+                    rd: dst,
+                    rn: lhs,
+                    rm: aarch64.ZR,
+                ),
+            )
+        } else {
+            emit(
+                mut ops,
+                aarch64.ArithImm(
+                    op: aarch64.Adds,
+                    width: aarch64.X64,
+                    rd: aarch64.ZR,
+                    rn: lhs,
+                    imm: 1,
+                ),
+            )
+            emit(
+                mut ops,
+                aarch64.Select(
+                    op: aarch64.Csinv,
+                    width: aarch64.X64,
+                    cond: cond,
+                    rd: dst,
+                    rn: lhs,
+                    rm: aarch64.ZR,
+                ),
+            )
+        }
+        result_to(mut ops, s, ir.value_name(r), dst)
+        return
+    }
     if (op == ir.Add || op == ir.Sub) && f != None {
-        emit(
-            mut ops,
-            aarch64.ArithImm(op: sum_kind(op), width: sum_width(ty), rd: dst, rn: lhs, imm: n),
-        )
+        if op == ir.Sub && ir.value_name(r_arg) != cname {
+            emit(mut ops, reg3_w(aarch64.Subs, sum_width(ty), dst, aarch64.ZR, lhs))
+        } else if valid_add_imm(n) {
+            emit(
+                mut ops,
+                aarch64.ArithImm(op: sum_kind(op), width: sum_width(ty), rd: dst, rn: lhs, imm: n),
+            )
+        } else {
+            let flipped = if op == ir.Add {
+                aarch64.Subs
+            } else {
+                aarch64.Adds
+            }
+            emit(
+                mut ops,
+                aarch64.ArithImm(
+                    op: flipped,
+                    width: sum_width(ty),
+                    rd: dst,
+                    rn: lhs,
+                    imm: int.wrapping_add(~n, 1),
+                ),
+            )
+        }
         check_sum(mut ops, op, ty, dst, s.fail_mb[k])
         result_to(mut ops, s, ir.value_name(r), dst)
         return
@@ -178,16 +331,49 @@ fn immediate_op(mut ops: List[Op], s: Sel, inst: ir.Inst, k: u64, cname: u64, n:
             }
             aarch64.Bitfield(op: field, width: aarch64.X64, rd: dst, rn: lhs, immr: rot, imms: end)
         }
-        ir.Add | ir.Sub => aarch64.ArithImm(
-            op: if op == ir.Add {
-                aarch64.Add
+        ir.Add | ir.Sub => if op == ir.Sub && ir.value_name(r_arg) != cname {
+            reg3_w(aarch64.Sub, sum_width(ty), dst, aarch64.ZR, lhs)
+        } else if valid_add_imm(n) {
+            aarch64.ArithImm(
+                op: if op == ir.Add {
+                    aarch64.Add
+                } else {
+                    aarch64.Sub
+                },
+                width: sum_width(ty),
+                rd: dst,
+                rn: lhs,
+                imm: n,
+            )
+        } else {
+            aarch64.ArithImm(
+                op: if op == ir.Add {
+                    aarch64.Sub
+                } else {
+                    aarch64.Add
+                },
+                width: sum_width(ty),
+                rd: dst,
+                rn: lhs,
+                imm: int.wrapping_add(~n, 1),
+            )
+        },
+        ir.BitXor if is_not_imm(
+            ty,
+            n,
+        ) => aarch64.LogicReg(
+            op: aarch64.Orr,
+            invert: true,
+            width: if ty == ir.U32 {
+                aarch64.W32
             } else {
-                aarch64.Sub
+                aarch64.X64
             },
-            width: sum_width(ty),
             rd: dst,
-            rn: lhs,
-            imm: n,
+            rn: aarch64.ZR,
+            rm: lhs,
+            shift: aarch64.Lsl,
+            amount: 0,
         ),
         ir.Mul | ir.Div | ir.Rem | ir.BitAnd | ir.BitOr | ir.BitXor | ir.Min | ir.Max => {
             let mask = logic_mask(ty, n)
@@ -259,34 +445,40 @@ fn skip_copy(p: Plan, to: u64) -> u64 {
     to
 }
 
-// Only adjacent resolved transfers are paired. Never cross a cycle
-// breaker, and keep the original mapping for descending stack slots.
+// Only adjacent resolved transfers are paired (both 64-bit Double and 32-bit Word).
+// Never cross a cycle breaker, and keep the original mapping for descending stack slots.
 fn paired_moves(a: Op, b: Op) -> Option[Op] {
-    let Do(aarch64.Scaled(access: x, size: aarch64.Double, rt: r, rn: base, offset: i)) = a else {
+    let Do(aarch64.Scaled(access: x, size: sa, rt: r, rn: base, offset: i)) = a else {
         return None
     }
-    let Do(aarch64.Scaled(access: y, size: aarch64.Double, rt: t, rn: other, offset: j)) = b else {
+    let Do(aarch64.Scaled(access: y, size: sb, rt: t, rn: other, offset: j)) = b else {
         return None
     }
-    if other != base
+    if sa != sb
+        || other != base
         || x != y
         || (x != aarch64.Load && x != aarch64.Store)
         || (x == aarch64.Load && (r == t || r == base)) {
         return None
     }
-    let (rt, rt2, off) = if i + 8 == j {
+    let (width, step, limit) = match sa {
+        aarch64.Double => (aarch64.X64, 8u64, 504u64),
+        aarch64.Word => (aarch64.W32, 4u64, 252u64),
+        aarch64.Byte | aarch64.Half => return None,
+    }
+    let (rt, rt2, off) = if i + step == j {
         (r, t, i)
-    } else if j + 8 == i {
+    } else if j + step == i {
         (t, r, j)
     } else {
         return None
     }
-    if off > 504 {
+    if off > limit {
         return None
     }
     Some(Do(aarch64.Pair(
         load: x == aarch64.Load,
-        width: aarch64.X64,
+        width: width,
         index: aarch64.Offset,
         rt: rt,
         rt2: rt2,
@@ -663,6 +855,10 @@ fn next_zero_test(
 }
 
 // Single-bit `(x & (1 << bit)) == 0 / != 0` branch -> `tbz`/`tbnz`.
+type BitBranch =
+    TestOne(next: u64, reg: u8, bit: u64, nz: bool)
+    | TestMask(next: u64, reg: u8, mask: u64, eq: bool)
+
 fn test_bit_branch(
     mut out: List[Op],
     b: ir.Body,
@@ -672,19 +868,84 @@ fn test_bit_branch(
     flags: Option[(u64, aarch64.Cond)],
     k: u64,
     end: u64,
-) -> Option[(u64, u8, u64)] {
-    let Some((x, v, mask)) = bit_mask_const(s, b.insts[k]) else {
+) -> Option[BitBranch] {
+    if let Some(
+        (x, v, mask),
+    ) = bit_mask_const(
+        s,
+        b.insts[k],
+    ) && uses[ir.value_name(v)] == 1 && mask != 0 && (mask & (mask - 1)) == 0 {
+        let (k_cmp, cond, _) = next_zero_test(b, s, uses, folded, k, end, v)?
+        if next_unfolded(b, uses, folded, k_cmp + 1, end) != end || flags != Some((k_cmp, cond)) {
+            return None
+        }
+        let reg = operand(mut out, s, T0, ir.value_name(x))
+        return Some(TestOne(
+            next: k_cmp + 1,
+            reg: reg,
+            bit: int.widen(int.trailing_zeros(mask)),
+            nz: cond == aarch64.Ne,
+        ))
+    }
+    // `((x >> n) & mask) == 0 / != 0` branch -> `TBZ`/`TBNZ x, #(n+b)` or `TST x, #(mask << n)`.
+    let ir.Binary(
+        op: ir.Shr,
+        ty: ty,
+        left: x,
+        right: count,
+        result: shifted,
+        ..,
+    ) = b.insts[k] else {
         return None
     }
-    if uses[ir.value_name(v)] != 1 || mask == 0 || (mask & (mask - 1)) != 0 {
+    if (ty != ir.U64 && ty != ir.U32 && ty != ir.I64) || uses[ir.value_name(shifted)] != 1 {
         return None
     }
-    let (k_cmp, cond, _) = next_zero_test(b, s, uses, folded, k, end, v)?
-    if k_cmp + 1 != end || flags != Some((k_cmp, cond)) {
+    let n = constant_of(s, ir.value_name(count))?
+    let wbits = direct.width_of(ty)
+    if n >= wbits {
         return None
     }
-    let reg = operand(mut out, s, T0, ir.value_name(x))
-    Some((k_cmp + 1, reg, int.widen(int.trailing_zeros(mask))))
+    let at = next_unfolded(b, uses, folded, k + 1, end)
+    if at >= end {
+        return None
+    }
+    let (word, masked, mask) = bit_mask_const(s, b.insts[at])?
+    if word != shifted
+        || uses[ir.value_name(masked)] != 1
+        || embedded(b.insts[at], s.consts) == None
+        || mask == 0 {
+        return None
+    }
+    let (k_cmp, cond, _) = next_zero_test(b, s, uses, folded, at, end, masked)?
+    if next_unfolded(b, uses, folded, k_cmp + 1, end) != end || flags != Some((k_cmp, cond)) {
+        return None
+    }
+    if (mask & (mask - 1)) == 0 {
+        let bit_low: u64 = int.widen(int.trailing_zeros(mask))
+        let bit = if ty == ir.I64 {
+            if n + bit_low >= 63 {
+                63u64
+            } else {
+                n + bit_low
+            }
+        } else {
+            if n + bit_low >= wbits {
+                return None
+            }
+            n + bit_low
+        }
+        let reg = operand(mut out, s, T0, ir.value_name(x))
+        return Some(TestOne(next: k_cmp + 1, reg: reg, bit: bit, nz: cond == aarch64.Ne))
+    }
+    if ty == ir.U64 {
+        let bits = mask << n
+        if (bits >> n) == mask && aarch64.bitmask(bits, aarch64.X64) != Error(aarch64.Bitmask) {
+            let reg = operand(mut out, s, T0, ir.value_name(x))
+            return Some(TestMask(next: k_cmp + 1, reg: reg, mask: bits, eq: cond == aarch64.Eq))
+        }
+    }
+    None
 }
 
 fn shifted_select_test(
@@ -786,7 +1047,7 @@ fn flag_setting_zero_cmp(
         aarch64.Subs
     }
     let insn = if let Some((cname, n)) = embedded(b.insts[k], s.consts) {
-        let other = if ir.value_name(l) == cname {
+        let other = if ir.value_name(l) == cname && ir.value_name(r) != cname {
             r
         } else {
             l
@@ -794,8 +1055,23 @@ fn flag_setting_zero_cmp(
         let lhs = operand(mut out, s, T0, ir.value_name(other))
         if op == ir.BitAnd {
             aarch64.LogicImm(op: aarch64.Ands, width: width, rd: dst, rn: lhs, mask: n)
-        } else {
+        } else if op == ir.Sub && ir.value_name(r) != cname {
+            reg3_w(aarch64.Subs, width, dst, aarch64.ZR, lhs)
+        } else if valid_add_imm(n) {
             aarch64.ArithImm(op: set, width: width, rd: dst, rn: lhs, imm: n)
+        } else {
+            let flipped = if op == ir.Add {
+                aarch64.Subs
+            } else {
+                aarch64.Adds
+            }
+            aarch64.ArithImm(
+                op: flipped,
+                width: width,
+                rd: dst,
+                rn: lhs,
+                imm: int.wrapping_add(~n, 1),
+            )
         }
     } else {
         let lhs = operand(mut out, s, T0, ir.value_name(l))
@@ -811,8 +1087,13 @@ fn flag_setting_zero_cmp(
         result_to(mut out, s, vn, dst)
     }
     if !branch {
-        if select_product(mut out, b, s, uses, k_cmp, stop, cv, cond) {
-            return k_cmp + 2 - k
+        if let Some(after) = select_product(mut out, b, s, uses, folded, k_cmp, stop, cv, cond) {
+            return after - k
+        }
+        if let Some(
+            after,
+        ) = select_fused_unary(mut out, b, s, uses, folded, k_cmp, stop, cv, cond) {
+            return after - k
         }
         if let Some(at) = select_inline_target(b, s, uses, k_cmp, stop, cv) {
             pending_select = Some((at, cond))
@@ -946,9 +1227,30 @@ fn integer_ops(b: ir.Body, s: Sel, uses: List[u64], mut p: Plan) -> Result[(), E
             folded[name] += 1
         }
         if let Some((name, _)) = embedded(inst, s.consts) {
-            folded[name] += 1
+            if !sub_zero_kept(inst, name, uses) {
+                folded[name] += 1
+            }
             if let ir.Binary(op: op, fail: Some(_), ..) = inst && (op == ir.Shl || op == ir.Shr) {
                 p.blocks[s.fail_mb[k]].ops = []
+            }
+        }
+        if machine.inline_select(b, k) {
+            if let ir.Call(call: c) = inst {
+                let row = b.calls[int.widen(c.id)]
+                let i: u64 = int.widen(row.args.start)
+                if let (
+                    ir.ByValue(_),
+                    ir.ByValue(y),
+                    ir.ByValue(n),
+                ) = (b.args[i], b.args[i + 1], b.args[i + 2]) {
+                    let (fy, fn_) = select_const_folded(s, ir.value_name(y), ir.value_name(n))
+                    if fy {
+                        folded[ir.value_name(y)] += 1
+                    }
+                    if fn_ {
+                        folded[ir.value_name(n)] += 1
+                    }
+                }
             }
         }
     }
@@ -962,13 +1264,18 @@ fn integer_ops(b: ir.Body, s: Sel, uses: List[u64], mut p: Plan) -> Result[(), E
         let start: u64 = int.widen(b.blocks[t].insts.start)
         let end = ir.end(b.blocks[t].insts)
         let (skip_scale, fused_scale) = nonadj_scale_plan(b, s, t, uses, mut folded, start, end)
+        let (
+            skip_madd,
+            fused_madd,
+        ) = nonadj_madd_plan(b, s, t, uses, folded, skip_scale, fused_scale, start, end)
         let (skip_mask, take bypass_src) = elided_mask_plan(b, s, uses, start, end)
         let mut bypass_src = take bypass_src
         let mut resume = 0u64
         let mut stop = start
         let mut keep = true
-        let mut zero: Option[u8] = None
-        let mut test_bit: Option[(u8, u64)] = None
+        let mut zero: Option[(u8, bool)] = None
+        let mut test_bit: Option[(u8, u64, bool)] = None
+        let mut tst_eq: Option[bool] = None
         let mut pending_select: Option[(u64, aarch64.Cond)] = None
         for op in view ops {
             match op {
@@ -981,7 +1288,9 @@ fn integer_ops(b: ir.Body, s: Sel, uses: List[u64], mut p: Plan) -> Result[(), E
                         }
                         continue
                     }
-                    if skip_scale[k - start] || skip_mask[k - start] != None {
+                    if skip_scale[k - start]
+                        || skip_madd[k - start]
+                        || skip_mask[k - start] != None {
                         continue
                     }
                     // The marker carries the source line.
@@ -990,13 +1299,19 @@ fn integer_ops(b: ir.Body, s: Sel, uses: List[u64], mut p: Plan) -> Result[(), E
                         resume = scaled_ops(mut out, s, bypass_src, start, m)
                         continue
                     }
-                    // No other fold takes an instruction that a planned access holds.
+                    if let Some(m) = fused_madd[k - start] {
+                        emit_madd_plan(mut out, s, m)
+                        continue
+                    }
+                    // No other fold takes an instruction that a planned access or MADD holds.
                     while stop < end
                         && (
                             stop <= k
                                 || (
                                     !skip_scale[stop - start]
                                         && option.is_none(fused_scale[stop - start])
+                                        && !skip_madd[stop - start]
+                                        && option.is_none(fused_madd[stop - start])
                                 )
                         ) {
                         stop += 1
@@ -1007,54 +1322,25 @@ fn integer_ops(b: ir.Body, s: Sel, uses: List[u64], mut p: Plan) -> Result[(), E
                         emit_select_inline(mut out, b, s, k, sel_cond)
                         continue
                     }
+                    if machine.inline_select(b, k) {
+                        if let ir.Call(call: c) = inst {
+                            let row = b.calls[int.widen(c.id)]
+                            let i: u64 = int.widen(row.args.start)
+                            if let ir.ByValue(cv) = b.args[i] {
+                                let test = operand(mut out, s, T0, ir.value_name(cv))
+                                emit(mut out, cmp_imm(test, 0))
+                                emit_select_inline(mut out, b, s, k, aarch64.Ne)
+                                continue
+                            }
+                        }
+                    }
                     if high_product(mut out, b, s, uses, k) {
                         continue
                     }
-                    if let Some((base, off, v)) = word_lane_read(b, uses, k, stop) {
-                        let rn = operand(mut out, s, T1, base)
-                        let rt = destination(s, v)
-                        if let Some(
-                            (other, next, w),
-                        ) = word_lane_read(
-                            b,
-                            uses,
-                            k + 2,
-                            stop,
-                        ) && off <= 252
-                            && rt != rn
-                            && other == base
-                            && next == off + 4
-                            && destination(s, w) != rt {
-                            let rt2 = destination(s, w)
-                            emit(
-                                mut out,
-                                aarch64.Pair(
-                                    load: true,
-                                    width: aarch64.W32,
-                                    index: aarch64.Offset,
-                                    rt: rt,
-                                    rt2: rt2,
-                                    rn: rn,
-                                    offset: int.narrow(off),
-                                ),
-                            )
-                            result_to(mut out, s, v, rt)
-                            result_to(mut out, s, w, rt2)
-                            resume = k + 4
-                            continue
-                        }
-                        emit(
-                            mut out,
-                            aarch64.Scaled(
-                                access: aarch64.Load,
-                                size: aarch64.Word,
-                                rt: rt,
-                                rn: rn,
-                                offset: off,
-                            ),
-                        )
-                        result_to(mut out, s, v, rt)
-                        resume = k + 2
+                    if let Some(
+                        next,
+                    ) = direct_mem_access(mut out, b, s, uses, folded, bypass_src, start, k, stop) {
+                        resume = next
                         continue
                     }
                     if let Some(t) = rotation(b, s, uses, folded, start, k, stop) {
@@ -1183,27 +1469,48 @@ fn integer_ops(b: ir.Body, s: Sel, uses: List[u64], mut p: Plan) -> Result[(), E
                     }
                     if let ir.Compare(left: l, right: r, op: test, ty: ty, result: v) = inst {
                         let a = operand(mut out, s, T0, ir.value_name(l))
-                        let cond = compare_cond(test, direct.signed(ty))
+                        let mut cond = compare_cond(test, direct.signed(ty))
                         let branch = flags == Some((k, cond))
+                        let at_end = branch && next_unfolded(b, uses, folded, k + 1, end) == end
                         if let Some((_, n)) = embedded(inst, s.consts) {
-                            // A later constant may overwrite the tested register.
-                            if branch
-                                && k + 1 == end
-                                && n == 0
-                                && (cond == aarch64.Eq || cond == aarch64.Ne) {
-                                zero = Some(a)
-                                continue
-                            }
-                            if branch
-                                && k + 1 == end
-                                && n == 0
-                                && (cond == aarch64.Ge || cond == aarch64.Lt) {
-                                test_bit = Some((a, 63))
-                                continue
+                            if at_end {
+                                // Single-instruction CBZ / CBNZ forms.
+                                if (n == 0 && (cond == aarch64.Eq || cond == aarch64.Ne))
+                                    || (n == 0 && (cond == aarch64.Ls || cond == aarch64.Hi))
+                                    || (n == 1 && (cond == aarch64.Lo || cond == aarch64.Hs)) {
+                                    let nz = cond == aarch64.Ne
+                                        || cond == aarch64.Hi
+                                        || cond == aarch64.Hs
+                                    zero = Some((a, nz))
+                                    continue
+                                }
+                                // Single-instruction TBZ / TBNZ #63 forms.
+                                if (n == 0 && (cond == aarch64.Ge || cond == aarch64.Lt))
+                                    || (
+                                        n == int.U64_MAX
+                                            && (cond == aarch64.Le || cond == aarch64.Gt)
+                                    )
+                                    || (
+                                        n == (1u64 << 63)
+                                            && (cond == aarch64.Lo || cond == aarch64.Hs)
+                                    )
+                                    || (
+                                        n == 0x7FFFFFFFFFFFFFFF
+                                            && (cond == aarch64.Ls || cond == aarch64.Hi)
+                                    ) {
+                                    let nz = cond == aarch64.Lt
+                                        || cond == aarch64.Le
+                                        || cond == aarch64.Hs
+                                        || cond == aarch64.Hi
+                                    test_bit = Some((a, 63, nz))
+                                    continue
+                                }
                             }
                             if valid_add_imm(n) {
                                 emit(mut out, cmp_imm(a, n))
-                            } else {
+                            } else if n != 0
+                                && (test == ir.Eq || test == ir.Ne)
+                                && valid_add_imm(int.wrapping_add(~n, 1)) {
                                 emit(
                                     mut out,
                                     aarch64.ArithImm(
@@ -1211,17 +1518,49 @@ fn integer_ops(b: ir.Body, s: Sel, uses: List[u64], mut p: Plan) -> Result[(), E
                                         width: aarch64.X64,
                                         rd: aarch64.ZR,
                                         rn: a,
-                                        imm: ~n + 1,
+                                        imm: int.wrapping_add(~n, 1),
                                     ),
                                 )
+                            } else if let Some(
+                                (mask, eq),
+                            ) = cmp_pow2_mask(test, direct.signed(ty), n) {
+                                emit(
+                                    mut out,
+                                    aarch64.LogicImm(
+                                        op: aarch64.Ands,
+                                        width: aarch64.X64,
+                                        rd: aarch64.ZR,
+                                        rn: a,
+                                        mask: mask,
+                                    ),
+                                )
+                                cond = if eq {
+                                    aarch64.Eq
+                                } else {
+                                    aarch64.Ne
+                                }
+                                if branch {
+                                    tst_eq = Some(eq)
+                                }
+                            } else {
+                                let c = operand(mut out, s, T1, ir.value_name(r))
+                                emit(mut out, reg3(aarch64.Subs, aarch64.ZR, a, c))
                             }
                         } else {
                             let c = operand(mut out, s, T1, ir.value_name(r))
                             emit(mut out, reg3(aarch64.Subs, aarch64.ZR, a, c))
                         }
                         if !branch {
-                            if select_product(mut out, b, s, uses, k, stop, v, cond) {
-                                resume = k + 2
+                            if let Some(
+                                after,
+                            ) = select_product(mut out, b, s, uses, folded, k, stop, v, cond) {
+                                resume = after
+                                continue
+                            }
+                            if let Some(
+                                after,
+                            ) = select_fused_unary(mut out, b, s, uses, folded, k, stop, v, cond) {
+                                resume = after
                                 continue
                             }
                             if let Some(at) = select_inline_target(b, s, uses, k, stop, v) {
@@ -1234,11 +1573,27 @@ fn integer_ops(b: ir.Body, s: Sel, uses: List[u64], mut p: Plan) -> Result[(), E
                         }
                         continue
                     }
-                    if let Some(
-                        (next, reg, bit),
-                    ) = test_bit_branch(mut out, b, s, uses, folded, flags, k, end) {
-                        test_bit = Some((reg, bit))
-                        resume = next
+                    if let Some(bb) = test_bit_branch(mut out, b, s, uses, folded, flags, k, end) {
+                        match bb {
+                            TestOne(next: next, reg: reg, bit: bit, nz: nz) => {
+                                test_bit = Some((reg, bit, nz))
+                                resume = next
+                            }
+                            TestMask(next: next, reg: reg, mask: mask, eq: eq) => {
+                                emit(
+                                    mut out,
+                                    aarch64.LogicImm(
+                                        op: aarch64.Ands,
+                                        width: aarch64.X64,
+                                        rd: aarch64.ZR,
+                                        rn: reg,
+                                        mask: mask,
+                                    ),
+                                )
+                                tst_eq = Some(eq)
+                                resume = next
+                            }
+                        }
                         continue
                     }
                     if let Some(
@@ -1308,12 +1663,28 @@ fn integer_ops(b: ir.Body, s: Sel, uses: List[u64], mut p: Plan) -> Result[(), E
                         resume = k + summed
                         continue
                     }
-                    if let Some(next) = unsigned_field(mut out, b, s, uses, folded, k, stop) {
+                    if let Some(next) = inverted_logic(mut out, b, s, uses, folded, k, stop) {
                         resume = next
                         continue
                     }
-                    if shifted_logic(mut out, b, s, uses, k, stop) {
-                        resume = k + 2
+                    if let Some(next) = bitfield_op(mut out, b, s, uses, folded, k, stop) {
+                        resume = next
+                        continue
+                    }
+                    if let Some(
+                        next,
+                    ) = shifted_op(
+                        mut out,
+                        b,
+                        s,
+                        uses,
+                        folded,
+                        flags,
+                        k,
+                        stop,
+                        mut pending_select,
+                    ) {
+                        resume = next
                         continue
                     }
                     if let Some((cname, n)) = embedded(inst, s.consts) {
@@ -1331,7 +1702,8 @@ fn integer_ops(b: ir.Body, s: Sel, uses: List[u64], mut p: Plan) -> Result[(), E
                         if let ir.Branch(yes: y, no: n, ..) = b.blocks[t].term {
                             let yes = skip_copy(p, edge_target(b, s, y))
                             let no = skip_copy(p, edge_target(b, s, n))
-                            let (cc, target) = if yes == at + 1 {
+                            let flip = yes == at + 1
+                            let (cc, target) = if flip {
                                 (invert(cond), no)
                             } else {
                                 (cond, yes)
@@ -1340,18 +1712,40 @@ fn integer_ops(b: ir.Body, s: Sel, uses: List[u64], mut p: Plan) -> Result[(), E
                                 mut out,
                                 match test_bit {
                                     Some(
-                                        (reg, bit),
+                                        (reg, bit, nz),
                                     ) => Goto(
                                         toward: aarch64.IfBit(
-                                            nonzero: cc == aarch64.Ne || cc == aarch64.Lt,
+                                            nonzero: if flip {
+                                                !nz
+                                            } else {
+                                                nz
+                                            },
                                             rt: reg,
                                             bit: bit,
                                         ),
                                         to: target,
                                     ),
                                     None => match zero {
-                                        Some(reg) => zero_branch(reg, cc == aarch64.Ne, target),
-                                        None => if_cond(cc, target),
+                                        Some((reg, nz)) => zero_branch(
+                                            reg,
+                                            if flip {
+                                                !nz
+                                            } else {
+                                                nz
+                                            },
+                                            target,
+                                        ),
+                                        None => match tst_eq {
+                                            Some(eq) => {
+                                                let c = if eq != flip {
+                                                    aarch64.Eq
+                                                } else {
+                                                    aarch64.Ne
+                                                }
+                                                if_cond(c, target)
+                                            }
+                                            None => if_cond(cc, target),
+                                        },
                                     },
                                 },
                             )

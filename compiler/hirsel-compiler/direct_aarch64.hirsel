@@ -1062,7 +1062,7 @@ fn parts_for(
                         } else {
                             (aarch64.IP1, site)
                         }
-                        let Ok(bits) = aarch64.constant(rd, word) else {
+                        let Ok(bits) = aarch64.constant_compact(rd, word) else {
                             return Error(Shape(block: i, op: j))
                         }
                         for insn in bits {
@@ -1265,7 +1265,7 @@ fn parts_for(
                     }
                     match sbits {
                         Some(bits) => {
-                            let Ok(insns) = aarch64.constant(arg_reg(0), bits) else {
+                            let Ok(insns) = aarch64.constant_compact(arg_reg(0), bits) else {
                                 return Error(Shape(block: i, op: j))
                             }
                             for insn in insns {
@@ -1776,56 +1776,288 @@ pub fn float_arity(kind: FloatKind) -> (u64, u64) {
     }
 }
 
-// The adjacent multiply consumes the comparison's only result. A spill
-// reload uses non-flag-setting address arithmetic, so NZCV survives it.
+// The next unfolded op consumes the comparison's only result:
+// - `bit * word` -> `CSEL dst, word, ZR, cond` (or `MOVZ`/`CSET`/`CSETM` for 0/1/-1)
+// - `word + bit` -> `CSINC dst, word, word, invert(cond)`
+// - `0 - bit` -> `CSETM dst, cond` (`CSINV dst, ZR, ZR, invert(cond)`)
+// - `bit ^ 1` -> `CSET dst, invert(cond)`
+// A spill reload uses non-flag-setting address arithmetic, so NZCV survives it.
 fn select_product(
     mut ops: List[Op],
     b: ir.Body,
     s: Sel,
     uses: List[u64],
+    folded: List[u64],
     k: u64,
     end: u64,
     bit: ir.ValueId,
     cond: aarch64.Cond,
-) -> bool {
-    if k + 1 >= end || uses[ir.value_name(bit)] != 1 {
-        return false
+) -> Option[u64] {
+    if uses[ir.value_name(bit)] != 1 {
+        return None
+    }
+    let k_next = next_unfolded(b, uses, folded, k + 1, end)
+    if k_next >= end {
+        return None
     }
     let ir.Binary(
-        op: ir.Mul,
-        ty: ir.I64,
+        op: op,
+        ty: ir.I64 | ir.U64,
         left: x,
         right: y,
         result: v,
         fail: None,
-    ) = b.insts[k + 1] else {
-        return false
+    ) = b.insts[k_next] else {
+        return None
     }
-    let word = if x == bit {
-        y
-    } else if y == bit {
-        x
-    } else {
-        return false
-    }
-    if arm_exit_canon(s, ir.value_name(word)) != direct.CANON_NONE {
-        return false
-    }
-    let src = operand(mut ops, s, T0, ir.value_name(word))
     let dst = destination(s, ir.value_name(v))
+    match op {
+        ir.Mul => {
+            let word = if x == bit {
+                y
+            } else if y == bit {
+                x
+            } else {
+                return None
+            }
+            if arm_exit_canon(s, ir.value_name(word)) != direct.CANON_NONE {
+                return None
+            }
+            match constant_of(s, ir.value_name(word)) {
+                Some(
+                    0,
+                ) => emit(
+                    mut ops,
+                    aarch64.MoveWide(
+                        op: aarch64.Movz,
+                        width: aarch64.X64,
+                        rd: dst,
+                        imm: 0,
+                        shift: 0,
+                    ),
+                ),
+                Some(1) => emit(mut ops, cset(dst, cond)),
+                Some(
+                    0xFFFFFFFFFFFFFFFF,
+                ) => emit(
+                    mut ops,
+                    aarch64.Select(
+                        op: aarch64.Csinv,
+                        width: aarch64.X64,
+                        cond: invert(cond),
+                        rd: dst,
+                        rn: aarch64.ZR,
+                        rm: aarch64.ZR,
+                    ),
+                ),
+                None | Some(_) => {
+                    let src = operand(mut ops, s, T0, ir.value_name(word))
+                    emit(
+                        mut ops,
+                        aarch64.Select(
+                            op: aarch64.Csel,
+                            width: aarch64.X64,
+                            cond: cond,
+                            rd: dst,
+                            rn: src,
+                            rm: aarch64.ZR,
+                        ),
+                    )
+                }
+            }
+        }
+        ir.Add => {
+            let word = if x == bit {
+                y
+            } else if y == bit {
+                x
+            } else {
+                return None
+            }
+            if arm_exit_canon(s, ir.value_name(word)) != direct.CANON_NONE {
+                return None
+            }
+            let src = operand(mut ops, s, T0, ir.value_name(word))
+            emit(
+                mut ops,
+                aarch64.Select(
+                    op: aarch64.Csinc,
+                    width: aarch64.X64,
+                    cond: invert(cond),
+                    rd: dst,
+                    rn: src,
+                    rm: src,
+                ),
+            )
+        }
+        ir.Sub => {
+            if y != bit || constant_of(s, ir.value_name(x)) != Some(0) {
+                return None
+            }
+            emit(
+                mut ops,
+                aarch64.Select(
+                    op: aarch64.Csinv,
+                    width: aarch64.X64,
+                    cond: invert(cond),
+                    rd: dst,
+                    rn: aarch64.ZR,
+                    rm: aarch64.ZR,
+                ),
+            )
+        }
+        ir.BitXor => {
+            let other = if x == bit {
+                y
+            } else if y == bit {
+                x
+            } else {
+                return None
+            }
+            if constant_of(s, ir.value_name(other)) != Some(1) {
+                return None
+            }
+            emit(mut ops, cset(dst, invert(cond)))
+        }
+        ir.Div | ir.Rem | ir.Shl | ir.Shr | ir.BitAnd | ir.BitOr | ir.Min | ir.Max => {
+            return None
+        }
+    }
+    result_to(mut ops, s, ir.value_name(v), dst)
+    Some(k_next + 1)
+}
+
+// Which arms of `inline_select(cond, y, n)` fold into ZR/CSINC/CSINV without loading a constant.
+fn select_const_folded(s: Sel, y: u64, n: u64) -> (bool, bool) {
+    match (constant_of(s, y), constant_of(s, n)) {
+        (Some(0), Some(0))
+            | (Some(1), Some(0))
+            | (Some(0), Some(1))
+            | (Some(0xFFFFFFFFFFFFFFFF), Some(0))
+            | (Some(0), Some(0xFFFFFFFFFFFFFFFF)) => (true, true),
+        (_, Some(0)) | (_, Some(1)) | (_, Some(0xFFFFFFFFFFFFFFFF)) => (false, true),
+        (Some(0), _) | (Some(1), _) | (Some(0xFFFFFFFFFFFFFFFF), _) => (true, false),
+        (None | Some(_), None | Some(_)) => (false, false),
+    }
+}
+
+// Fuse `Compare` + single-use `(a + 1 | -a | ~a)` + `inline_select` into one
+// `CSINC` / `CSNEG` / `CSINV` (e.g. `abs(x)` = `cmp x, #0; csneg dst, x, x, ge`).
+fn select_fused_unary(
+    mut ops: List[Op],
+    b: ir.Body,
+    s: Sel,
+    uses: List[u64],
+    folded: List[u64],
+    k_cmp: u64,
+    stop: u64,
+    bit: ir.ValueId,
+    cond: aarch64.Cond,
+) -> Option[u64] {
+    if uses[ir.value_name(bit)] != 1 {
+        return None
+    }
+    let k_op = next_unfolded(b, uses, folded, k_cmp + 1, stop)
+    if k_op >= stop {
+        return None
+    }
+    let k_sel = next_unfolded(b, uses, folded, k_op + 1, stop)
+    if k_sel >= stop || !machine.inline_select(b, k_sel) {
+        return None
+    }
+    let ir.Call(call: c) = b.insts[k_sel] else {
+        return None
+    }
+    let row = b.calls[int.widen(c.id)]
+    let i: u64 = int.widen(row.args.start)
+    let (
+        ir.ByValue(cond_val),
+        ir.ByValue(y),
+        ir.ByValue(n),
+    ) = (b.args[i], b.args[i + 1], b.args[i + 2]) else {
+        return None
+    }
+    if cond_val != bit
+        || arm_exit_canon(s, ir.value_name(y)) != direct.CANON_NONE
+        || arm_exit_canon(s, ir.value_name(n)) != direct.CANON_NONE {
+        return None
+    }
+    let (sel_op, var, v) = match b.insts[k_op] {
+        ir.Binary(op: ir.Add, ty: ir.I64 | ir.U64, left: l, right: r, result: v, fail: None) => {
+            if constant_of(s, ir.value_name(r)) == Some(1) {
+                (aarch64.Csinc, l, v)
+            } else if constant_of(s, ir.value_name(l)) == Some(1) {
+                (aarch64.Csinc, r, v)
+            } else {
+                return None
+            }
+        }
+        ir.Binary(op: ir.Sub, ty: ir.I64 | ir.U64, left: l, right: r, result: v, fail: None) => {
+            if constant_of(s, ir.value_name(l)) == Some(0) {
+                (aarch64.Csneg, r, v)
+            } else {
+                return None
+            }
+        }
+        ir.Binary(op: ir.BitXor, ty: ir.I64 | ir.U64, left: l, right: r, result: v, fail: None) => {
+            if constant_of(s, ir.value_name(r)) == Some(int.U64_MAX) {
+                (aarch64.Csinv, l, v)
+            } else if constant_of(s, ir.value_name(l)) == Some(int.U64_MAX) {
+                (aarch64.Csinv, r, v)
+            } else {
+                return None
+            }
+        }
+        ir.Const(..)
+            | ir.Literal(..)
+            | ir.Binary(..)
+            | ir.Compare(..)
+            | ir.Place(..)
+            | ir.Read(..)
+            | ir.Locate(..)
+            | ir.Store(..)
+            | ir.Drop(..)
+            | ir.Tick(..)
+            | ir.Call(..) => return None,
+    }
+    if uses[ir.value_name(v)] != 1 || arm_exit_canon(s, ir.value_name(var)) != direct.CANON_NONE {
+        return None
+    }
+    let (other, sel_cond) = if y == v {
+        (n, invert(cond))
+    } else if n == v {
+        (y, cond)
+    } else {
+        return None
+    }
+    let (fy, fn_) = select_const_folded(s, ir.value_name(y), ir.value_name(n))
+    let other_folded = if y == v {
+        fn_
+    } else {
+        fy
+    }
+    let other_const = constant_of(s, ir.value_name(other))
+    if other_folded && other_const != Some(0) {
+        return None
+    }
+    let rn = if other_const == Some(0) {
+        aarch64.ZR
+    } else {
+        operand(mut ops, s, T1, ir.value_name(other))
+    }
+    let rm = if other == var && other_const != Some(0) {
+        rn
+    } else {
+        operand(mut ops, s, T2, ir.value_name(var))
+    }
+    let res = ir.value_name(b.pool[int.widen(row.results.start)])
+    let dst = destination(s, res)
     emit(
         mut ops,
-        aarch64.Select(
-            op: aarch64.Csel,
-            width: aarch64.X64,
-            cond: cond,
-            rd: dst,
-            rn: src,
-            rm: aarch64.ZR,
-        ),
+        aarch64.Select(op: sel_op, width: aarch64.X64, cond: sel_cond, rd: dst, rn: rn, rm: rm),
     )
-    result_to(mut ops, s, ir.value_name(v), dst)
-    true
+    result_to(mut ops, s, res, dst)
+    Some(k_sel + 1)
 }
 
 fn select_inline_target(
@@ -1841,11 +2073,16 @@ fn select_inline_target(
     }
     let mut at = k + 1
     while at < end {
-        // An unchecked word add or subtract preserves NZCV. No intervening
+        // An unchecked word add, subtract, or xor preserves NZCV. No intervening
         // comparison can consume it while we scan for this select.
         if let ir.Const(..)
             | ir.Literal(..)
-            | ir.Binary(op: ir.Add | ir.Sub, ty: ir.I64 | ir.U64, fail: None, ..) = b.insts[at] {
+            | ir.Binary(
+                op: ir.Add | ir.Sub | ir.BitXor,
+                ty: ir.I64 | ir.U64,
+                fail: None,
+                ..,
+            ) = b.insts[at] {
             at += 1
             continue
         } else {
@@ -1889,14 +2126,147 @@ fn emit_select_inline(mut ops: List[Op], b: ir.Body, s: Sel, k: u64, cond: aarch
     ) = (b.args[i], b.args[i + 1], b.args[i + 2]) else {
         return
     }
-    let yes = operand(mut ops, s, T1, ir.value_name(y))
-    let no = operand(mut ops, s, T2, ir.value_name(n))
+    let yn = ir.value_name(y)
+    let nn = ir.value_name(n)
     let res = ir.value_name(b.pool[int.widen(row.results.start)])
     let dst = destination(s, res)
-    emit(
-        mut ops,
-        aarch64.Select(op: aarch64.Csel, width: aarch64.X64, cond: cond, rd: dst, rn: yes, rm: no),
-    )
+    match (constant_of(s, yn), constant_of(s, nn)) {
+        (Some(0), Some(0)) => {
+            emit(
+                mut ops,
+                aarch64.MoveWide(op: aarch64.Movz, width: aarch64.X64, rd: dst, imm: 0, shift: 0),
+            )
+        }
+        (Some(1), Some(0)) => emit(mut ops, cset(dst, cond)),
+        (Some(0), Some(1)) => emit(mut ops, cset(dst, invert(cond))),
+        (
+            Some(0xFFFFFFFFFFFFFFFF),
+            Some(0)
+        ) => emit(
+            mut ops,
+            aarch64.Select(
+                op: aarch64.Csinv,
+                width: aarch64.X64,
+                cond: invert(cond),
+                rd: dst,
+                rn: aarch64.ZR,
+                rm: aarch64.ZR,
+            ),
+        ),
+        (
+            Some(0),
+            Some(0xFFFFFFFFFFFFFFFF)
+        ) => emit(
+            mut ops,
+            aarch64.Select(
+                op: aarch64.Csinv,
+                width: aarch64.X64,
+                cond: cond,
+                rd: dst,
+                rn: aarch64.ZR,
+                rm: aarch64.ZR,
+            ),
+        ),
+        (_, Some(0)) => {
+            let yes = operand(mut ops, s, T1, yn)
+            emit(
+                mut ops,
+                aarch64.Select(
+                    op: aarch64.Csel,
+                    width: aarch64.X64,
+                    cond: cond,
+                    rd: dst,
+                    rn: yes,
+                    rm: aarch64.ZR,
+                ),
+            )
+        }
+        (_, Some(1)) => {
+            let yes = operand(mut ops, s, T1, yn)
+            emit(
+                mut ops,
+                aarch64.Select(
+                    op: aarch64.Csinc,
+                    width: aarch64.X64,
+                    cond: cond,
+                    rd: dst,
+                    rn: yes,
+                    rm: aarch64.ZR,
+                ),
+            )
+        }
+        (_, Some(0xFFFFFFFFFFFFFFFF)) => {
+            let yes = operand(mut ops, s, T1, yn)
+            emit(
+                mut ops,
+                aarch64.Select(
+                    op: aarch64.Csinv,
+                    width: aarch64.X64,
+                    cond: cond,
+                    rd: dst,
+                    rn: yes,
+                    rm: aarch64.ZR,
+                ),
+            )
+        }
+        (Some(0), _) => {
+            let no = operand(mut ops, s, T2, nn)
+            emit(
+                mut ops,
+                aarch64.Select(
+                    op: aarch64.Csel,
+                    width: aarch64.X64,
+                    cond: invert(cond),
+                    rd: dst,
+                    rn: no,
+                    rm: aarch64.ZR,
+                ),
+            )
+        }
+        (Some(1), _) => {
+            let no = operand(mut ops, s, T2, nn)
+            emit(
+                mut ops,
+                aarch64.Select(
+                    op: aarch64.Csinc,
+                    width: aarch64.X64,
+                    cond: invert(cond),
+                    rd: dst,
+                    rn: no,
+                    rm: aarch64.ZR,
+                ),
+            )
+        }
+        (Some(0xFFFFFFFFFFFFFFFF), _) => {
+            let no = operand(mut ops, s, T2, nn)
+            emit(
+                mut ops,
+                aarch64.Select(
+                    op: aarch64.Csinv,
+                    width: aarch64.X64,
+                    cond: invert(cond),
+                    rd: dst,
+                    rn: no,
+                    rm: aarch64.ZR,
+                ),
+            )
+        }
+        (None | Some(_), None | Some(_)) => {
+            let yes = operand(mut ops, s, T1, yn)
+            let no = operand(mut ops, s, T2, nn)
+            emit(
+                mut ops,
+                aarch64.Select(
+                    op: aarch64.Csel,
+                    width: aarch64.X64,
+                    cond: cond,
+                    rd: dst,
+                    rn: yes,
+                    rm: no,
+                ),
+            )
+        }
+    }
     result_to(mut ops, s, res, dst)
 }
 
