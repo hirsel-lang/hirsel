@@ -4,6 +4,8 @@
 type OperatorListener: send {
     socket: UdpSocket,
     requests: Receiver[Socket],
+    tasks: Tasks,
+    signals: ListenerSignals,
     catalog: operator.CatalogStore,
     identity: pairing.Identity,
     clock: Clock,
@@ -11,12 +13,76 @@ type OperatorListener: send {
     to: Sender[platform.Input],
 }
 
-fn accept_invitations(take listener: UnixListener, take to: Sender[Socket]) waits {
+type ListenerSignals: send {
+    send: Sender[platform.OperatorSignal],
+    receive: Receiver[platform.OperatorSignal],
+}
+
+fn listener_signals() -> ListenerSignals {
+    let (
+        tx,
+        rx,
+    ): (Sender[platform.OperatorSignal], Receiver[platform.OperatorSignal]) = channel.new(16)
+    ListenerSignals(send: take tx, receive: take rx)
+}
+
+fn wake_listener(
+    c: Clock,
+    take hand: ClockHand,
+    take incoming: Receiver[platform.OperatorSignal],
+) waits {
+    let mut interrupt = take hand
+    let mut tick = 0u64
+    let mut until: Until = Never
+    loop {
+        match channel.receive_until(incoming, until) {
+            Ok(ArmOperator(next)) => {
+                until = match next {
+                    Some(due) => At(c, due),
+                    None => Never,
+                }
+                continue
+            },
+            Ok(OperatorReady) | Error(Empty) => (),
+            Error(Closed) => return,
+        }
+        until = Never
+        tick += 1
+        clock.advance_to(mut interrupt, tick)
+    }
+}
+
+fn send_frame(
+    output: platform.OperatorOutput,
+    take frame: Bytes,
+) -> Result[(), SendError[Bytes]] waits {
+    channel.try_send(output.frames, take frame)?
+    if let Some(wake) = view output.wake {
+        let _ = channel.send(wake, OperatorReady)
+    }
+    Ok(())
+}
+
+fn close_frames(take output: Option[platform.OperatorOutput]) waits {
+    if let Some(platform.OperatorOutput(frames: take frames, wake: take wake)) = take output {
+        drop(take frames)
+        if let Some(signal) = wake {
+            let _ = channel.send(signal, OperatorReady)
+        }
+    }
+}
+
+fn accept_invitations(
+    take listener: UnixListener,
+    take to: Sender[Socket],
+    take wake: Sender[platform.OperatorSignal],
+) waits {
     let mut l = take listener
     while let Ok(take s) = host.accept_unix(mut l, Never) {
         if let Error(_) = channel.send(to, take s) {
             return
         }
+        let _ = channel.send(wake, OperatorReady)
     }
 }
 
@@ -42,13 +108,23 @@ fn start_operator_listener(
         }
     let l = listen_private(n, err, "launcher-pair.sock")?
     let (tx, rx): (Sender[Socket], Receiver[Socket]) = channel.new(16)
-    let issuing = task.spawn(tasks, bytes 1048576, take l, take tx, accept_invitations)
+    let signals = listener_signals()
+    let issuing = task.spawn(
+        tasks,
+        bytes 1048576,
+        take l,
+        take tx,
+        channel.sender(signals.send),
+        accept_invitations,
+    )
     let listening = task.spawn(
         tasks,
         bytes 536870912,
         OperatorListener(
             socket: take socket,
             requests: take rx,
+            tasks,
+            signals: take signals,
             catalog: catalog,
             identity: identity,
             clock: c,
@@ -306,6 +382,7 @@ fn join_operator(
     alpn: String,
     id: u64,
     to: Sender[platform.Input],
+    wake: Sender[platform.OperatorSignal],
 ) -> Option[WireSession] waits {
     let point = quic.peer_raw_key(ep, conn)?
     let phase: WirePhase = if alpn == pairing.PAIR {
@@ -315,7 +392,8 @@ fn join_operator(
             return None
         }
         let (tx, rx): (Sender[Bytes], Receiver[Bytes]) = channel.new(OPERATOR_PIPELINE)
-        let _ = result.ok(channel.send(to, WireJoined(id, clone(point), take tx)))?
+        let output = platform.OperatorOutput(frames: take tx, wake: Some(channel.sender(wake)))
+        let _ = result.ok(channel.send(to, WireJoined(id, clone(point), take output)))?
         Serving(take rx)
     }
     Some(WireSession(
@@ -342,6 +420,8 @@ fn drive_operator_listener(take server: OperatorListener) waits {
     let OperatorListener(
         socket: take socket,
         requests: take requests,
+        tasks,
+        signals: ListenerSignals(send: take signal, receive: take incoming),
         catalog,
         identity: take keys,
         clock: c,
@@ -362,28 +442,39 @@ fn drive_operator_listener(take server: OperatorListener) waits {
     let mut slots: Slots = map.new()
     let mut sessions: Map[quic.ConnectionHandle, WireSession] = map.new()
     let mut id = 9223372036854775808u64
+    let (interrupt, take hand) = provide.clock(0, 0)
+    let waking = task.spawn(tasks, bytes 0, c, take hand, take incoming, wake_listener)
+    let mut tick = 0u64
     loop {
         if let Ok(take socket) = channel.try_receive(requests) {
             issue_invitation(mut slots, take socket, keys, catalog, r, c)
         }
         let mut events: List[quic.Event] = list.new()
-        let deadline = std.clock.deadline_after_ms(
-            host.mono_ns(c),
-            if map.len(sessions) == 0 {
-                50
-            } else {
-                5
+        let driven = quic.drive_with_wait(
+            mut ep,
+            c,
+            mut sock,
+            mut events,
+            scoped fn(next: Option[u64]) -> Until waits {
+                if channel.depth(requests) != 0 {
+                    return At(interrupt, tick)
+                }
+                let _ = channel.send(signal, ArmOperator(next))
+                At(interrupt, tick + 1)
             },
         )
-        if let Error(_) = quic.drive(mut ep, c, mut sock, mut events, deadline) {
+        if let Error(_) = driven {
+            let _ = task.cancel_join(take waking)
             let _ = channel.send(to, Lost)
             return
         }
+        // A notification after this snapshot must end the next wait, even if it beats the arm.
+        tick = host.mono_ns(interrupt)
         for event in events {
             match event {
                 Connected(c: conn, alpn: protocol) => {
                     id += 1
-                    if let Some(take open) = join_operator(ep, conn, protocol, id, to) {
+                    if let Some(take open) = join_operator(ep, conn, protocol, id, to, signal) {
                         map.insert(mut sessions, conn, take open)
                     } else {
                         quic.close(mut ep, conn, 1, b"")

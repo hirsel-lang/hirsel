@@ -276,7 +276,7 @@ fn operator_revoke_between_parts(c: Clock, rnd: Random, tasks: Tasks) -> Result[
                 disclosure: Some(clone(digest)),
                 guest: false,
                 reading: None,
-                frames: Some(take tx),
+                frames: Some(platform.OperatorOutput(frames: take tx, wake: None)),
                 writing: Some(task.spawn(tasks, bytes 65536, 1u64, delegate_writer)),
                 queued_bytes: 0,
                 busy: false,
@@ -316,7 +316,7 @@ fn operator_revoke_between_parts(c: Clock, rnd: Random, tasks: Tasks) -> Result[
 }
 
 fn answer_and_end(take from: Receiver[platform.Input]) waits {
-    let mut open: Map[u64, Sender[Bytes]] = map.new()
+    let mut open: Map[u64, platform.OperatorOutput] = map.new()
     while let Ok(take said) = channel.receive(from) {
         if let WireJoined(..) = view said {
             let WireJoined(id, _, take frames) = take said else {
@@ -333,7 +333,8 @@ fn answer_and_end(take from: Receiver[platform.Input]) waits {
                 operator.MAX_FRAME,
             ))
             // The sender ends here, as it does once the Catalog has given its whole answer.
-            result.unwrap(channel.send(frames, take body))
+            result.unwrap(send_frame(frames, take body))
+            close_frames(Some(take frames))
         }
     }
 }
@@ -400,6 +401,8 @@ fn a_remote_operator_gets_the_answer_its_connection_ends_with(
         OperatorListener(
             socket: take socket,
             requests: take requests,
+            tasks,
+            signals: listener_signals(),
             catalog: catalog,
             identity: pairing.Identity(signing: signing, transport: transport),
             clock: c,
@@ -422,10 +425,104 @@ fn a_remote_operator_gets_the_answer_its_connection_ends_with(
     let _ = task.cancel_join(take answering)
 }
 
+fn ask_once(n: Net, c: Clock, r: Random, addr: Addr, take keys: WireKeys) -> bool waits {
+    let client = result
+        .unwrap(operator.wire_client(
+        n,
+        r,
+        addr,
+        keys.host_key,
+        keys.user_key,
+        keys.user,
+        operator.CatalogStore(hi: 15, lo: 22),
+        1024,
+    ))
+    let status = result
+        .unwrap(operator.revision_status(client, RevisionDigest(b"d"), At(c, 60000000000)))
+    status.current && status.digest == b"d"
+}
+
+@test
+fn an_idle_operator_wakes_only_for_its_answer(tasks: Tasks, r: Random) waits {
+    let (take world, _) = std.sim.world.new(1, 1000000000, 1700000000000)
+    let (c, take hand) = provide.clock(1000000000, 1700000000000)
+    let mut time = take hand
+    let (
+        n,
+        take network,
+    ) = std.sim.udp.start(
+        tasks,
+        std.sim.udp.defaults(),
+        std.sim.world.plan(1),
+        take world,
+        c,
+        list.new(),
+        4194304,
+    )
+    let keys = wire_keys()
+    let (
+        take socket,
+        addr,
+    ) = result.unwrap(host.udp_bind(n, std.net.localhost(0), net.udp_defaults()))
+    let (_, take requests): (Sender[Socket], Receiver[Socket]) = channel.new(1)
+    let (take to, from): (Sender[platform.Input], Receiver[platform.Input]) = channel.new(64)
+    let listening = task.spawn(
+        tasks,
+        bytes 25165824,
+        OperatorListener(
+            socket: take socket,
+            requests: take requests,
+            tasks,
+            signals: listener_signals(),
+            catalog: operator.CatalogStore(hi: 15, lo: 22),
+            identity: pairing.Identity(
+                signing: secret.share(keys.signing),
+                transport: secret.share(keys.transport),
+            ),
+            clock: c,
+            random: r,
+            to: take to,
+        ),
+        drive_operator_listener,
+    )
+    let asking = task.spawn(tasks, bytes 16777216, n, c, r, addr, take keys, ask_once)
+    // Run the handshake and its acknowledgement timers in deadline order.
+    while let Some(due) = clock.idle(mut time) {
+        if due > 6000000000 {
+            break
+        }
+        clock.advance_to(mut time, due)
+    }
+    let WireJoined(id, _, take frames) = result.unwrap(channel.try_receive(from)) else {
+        fail("no operator joined")
+    }
+    let Asked(conn, _, _) = result.unwrap(channel.try_receive(from)) else {
+        fail("the operator did not ask")
+    }
+    assert(id == conn)
+    clock.advance_to(mut time, 6000000000)
+    let mut turns = 0u64
+    while let Some(due) = clock.idle(mut time) {
+        if due > 7000000000 {
+            break
+        }
+        turns += 1
+        clock.advance_to(mut time, due)
+    }
+    assert(turns == 0)
+    result.unwrap(send_frame(frames, places_answer(DeploymentStatusAnswer(b"d", true, list.new()))))
+    let _ = clock.idle(mut time)
+    let Ok(Ok(true)) = task.try_join(take asking) else {
+        fail("the answer needed a timer")
+    }
+    let _ = task.cancel_join(take listening)
+    let _ = task.cancel_join(take network)
+}
+
 /// What the host's Catalog hears and says on one operator connection.
 type PlacesPeer: send {
     from: Receiver[platform.Input],
-    joined: Sender[Sender[Bytes]],
+    joined: Sender[platform.OperatorOutput],
     heard: Sender[Bytes],
 }
 
@@ -531,7 +628,10 @@ fn a_remote_command_moves_its_places_frames_as_they_come(
     ) = result.unwrap(host.udp_bind(n, std.net.localhost(0), net.udp_defaults()))
     let (_, take requests): (Sender[Socket], Receiver[Socket]) = channel.new(1)
     let (take to, take from): (Sender[platform.Input], Receiver[platform.Input]) = channel.new(64)
-    let (take joined, joins): (Sender[Sender[Bytes]], Receiver[Sender[Bytes]]) = channel.new(1)
+    let (
+        take joined,
+        joins,
+    ): (Sender[platform.OperatorOutput], Receiver[platform.OperatorOutput]) = channel.new(1)
     let (take heard, asks): (Sender[Bytes], Receiver[Bytes]) = channel.new(64)
     let hearing = task.spawn(
         tasks,
@@ -545,6 +645,8 @@ fn a_remote_command_moves_its_places_frames_as_they_come(
         OperatorListener(
             socket: take socket,
             requests: take requests,
+            tasks,
+            signals: listener_signals(),
             catalog: catalog,
             identity: pairing.Identity(signing, transport),
             clock: c,
@@ -580,7 +682,7 @@ fn a_remote_command_moves_its_places_frames_as_they_come(
     )
     let frames = result.unwrap(channel.receive_until(joins, until))
     assert(!list.is_empty(result.unwrap(channel.receive_until(asks, until))))
-    result.unwrap(channel.send(frames, places_answer(PlacesFrameAnswer(b""))))
+    result.unwrap(send_frame(frames, places_answer(PlacesFrameAnswer(b""))))
 
     // The host is quiet and the command speaks, then the other way round.
     for i in 0u8 .. 5 {
@@ -590,7 +692,7 @@ fn a_remote_command_moves_its_places_frames_as_they_come(
         assert(result.unwrap(channel.receive_until(asks, until)) == [i, 1])
     }
     for i in 0u8 .. 5 {
-        result.unwrap(channel.send(frames, places_answer(PlacesFrameAnswer([i, 2]))))
+        result.unwrap(send_frame(frames, places_answer(PlacesFrameAnswer([i, 2]))))
     }
     for i in 0u8 .. 5 {
         assert(command_reads(mut rd, until) == [i, 2])
@@ -609,10 +711,10 @@ fn a_remote_command_moves_its_places_frames_as_they_come(
     assert(result.unwrap(channel.receive_until(asks, until)) == b"late")
 
     // The host's last words come after its last frame, and end the command's stream.
-    result.unwrap(channel.send(frames, places_answer(PlacesFrameAnswer(b"last"))))
+    result.unwrap(send_frame(frames, places_answer(PlacesFrameAnswer(b"last"))))
     let end: operator.Answer = ErrorAnswer(DeniedClass, "operator key is not enrolled")
-    result.unwrap(channel.send(frames, places_answer(end)))
-    drop(take frames)
+    result.unwrap(send_frame(frames, places_answer(end)))
+    close_frames(Some(take frames))
     assert(command_reads(mut rd, until) == b"last")
     let mut rest: Bytes = list.with_capacity(1)
     assert(result.unwrap(host.recv_bounded(mut rd, mut rest, 1, until)) == 0)
