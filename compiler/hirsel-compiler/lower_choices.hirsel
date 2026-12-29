@@ -20,6 +20,10 @@ fn choice_defs(b: ir.Body, mut def: List[u64]) {
 
 fn choice_shift(b: ir.Body, mut def: List[u64], by: ir.ValueId, ty: ir.Int) -> bool {
     choice_defs(b, mut def)
+    choice_shift_known(b, def, by, ty)
+}
+
+fn choice_shift_known(b: ir.Body, def: List[u64], by: ir.ValueId, ty: ir.Int) -> bool {
     let k = def[ir.value_name(by)]
     if k == PR_NONE {
         return false
@@ -1314,7 +1318,6 @@ fn fork_places(
     t: u64,
     tests: List[ForkTest],
     joins: List[u64],
-    defer_tag: bool,
 ) -> List[u64] {
     let r = b.blocks[t].insts
     let start: u64 = int.widen(r.start)
@@ -1327,7 +1330,7 @@ fn fork_places(
     let mut used: List[u64] = ir.empty_list()
     let mut made: List[u64] = ir.empty_list()
     let mut k = ir.end(r)
-    let mut reads_can_wait = defer_tag
+    let mut reads_can_wait = true
     while k > start {
         k -= 1
         if place[k - start] == FORK_NO {
@@ -1342,7 +1345,17 @@ fn fork_places(
                 at = i
             }
         }
-        let pure = guard_pure_head_inst(b.insts[k])
+        let pure = if let ir.Binary(
+            op: ir.Shl | ir.Shr,
+            ty: ty,
+            right: by,
+            fail: None,
+            ..,
+        ) = b.insts[k] {
+            choice_shift_known(b, u.def, by, ty)
+        } else {
+            guard_pure_head_inst(b.insts[k])
+        }
         if reads_can_wait && !pure {
             reads_can_wait = if let ir.Read(..) | ir.Place(fail: None, ..) = b.insts[k] {
                 true
@@ -1409,6 +1422,56 @@ fn fork_edge(mut w: ir.Body, mut way: ForkWay) -> ir.EdgeId {
     fresh_edge(mut w, to, ir.empty_list())
 }
 
+type ForkBranch: plain {
+    subject: ir.ValueId,
+    yes: ir.EdgeId,
+    no: ir.EdgeId,
+    wrapper: u64,
+    zero: u64
+}
+
+fn fork_branch(b: ir.Body, u: ForkNames, t: u64) -> Option[ForkBranch] {
+    let ir.Branch(condition: v, yes: y, no: n) = b.blocks[t].term else {
+        return None
+    }
+    let r = b.blocks[t].insts
+    let k = u.def[ir.value_name(v)]
+    if k < int.widen(r.start) || k >= ir.end(r) || u.uses[ir.value_name(v)] != 1 {
+        return None
+    }
+    if let ir.Binary(op: ir.BitAnd | ir.BitOr, fail: None, ..) = b.insts[k] {
+        return Some(ForkBranch(subject: v, yes: y, no: n, wrapper: PR_NONE, zero: PR_NONE))
+    }
+    let ir.Compare(op: op, ty: ir.I64 | ir.U64, left: a, right: d, ..) = b.insts[k] else {
+        return None
+    }
+    if op != ir.Eq && op != ir.Ne {
+        return None
+    }
+    let (subject, zero) = if word_const(b, u.def, d) == Some(0) {
+        (a, d)
+    } else if word_const(b, u.def, a) == Some(0) {
+        (d, a)
+    } else {
+        return None
+    }
+    let at = u.def[ir.value_name(zero)]
+    if at < int.widen(r.start) || at >= ir.end(r) {
+        return None
+    }
+    let (yes, no) = if op == ir.Eq {
+        (n, y)
+    } else {
+        (y, n)
+    }
+    let omit = if u.uses[ir.value_name(zero)] == 1 {
+        at
+    } else {
+        PR_NONE
+    }
+    Some(ForkBranch(subject, yes, no, wrapper: k, zero: omit))
+}
+
 /// Branch from comparison flags when an early exit is likely. For a pair of
 /// equalities needed as a value, materialize just the final answer.
 pkg fn short_circuits(b: ir.Body, mut known: Known) -> Option[ir.Body] {
@@ -1416,10 +1479,18 @@ pkg fn short_circuits(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     let mut pairs: List[(u64, u64)] = ir.empty_list()
     for t in 0u64 .. list.len(b.blocks) {
         let r = b.blocks[t].insts
+        let mut has_join = false
         for k in int.widen(r.start) + 2 .. ir.end(r) {
             let ir.Binary(op: ir.BitAnd | ir.BitOr, result: x, fail: None, ..) = b.insts[k] else {
+                if let (
+                    ir.Branch(condition: v, ..),
+                    ir.Compare(op: ir.Eq | ir.Ne, result: c, ..),
+                ) = (b.blocks[t].term, b.insts[k]) && has_join && c == v {
+                    ir.push(mut joined, t)
+                }
                 continue
             }
+            has_join = true
             if let ir.Branch(condition: v, ..) = b.blocks[t].term && x == v {
                 ir.push(mut joined, t)
             }
@@ -1454,30 +1525,33 @@ pkg fn short_circuits(b: ir.Body, mut known: Known) -> Option[ir.Body] {
     if !list.is_empty(f.headers) {
         idom = pr_idoms(f, list.len(b.blocks))
     }
-    let mut found: List[bool] = ir.empty_list()
-    ir.fill(mut found, list.len(b.blocks), false)
+    let mut branches: List[ForkBranch] = ir.empty_list()
+    let mut found: List[u64] = ir.empty_list()
+    ir.fill(mut found, list.len(b.blocks), PR_NONE)
     let mut flip: List[bool] = ir.empty_list()
     ir.fill(mut flip, list.len(b.blocks), false)
     let mut any = false
     for t in joined {
-        let ir.Branch(condition: v, yes: y, no: n) = b.blocks[t].term else {
+        let Some(branch) = fork_branch(b, u, t) else {
             continue
         }
-        let yes: u64 = int.widen(b.edges[int.widen(y.id)].target.id)
-        let no: u64 = int.widen(b.edges[int.widen(n.id)].target.id)
-        if !f.reach[t] || fork_leaves(b, u, t, v, FORK_DEPTH) == 0 {
+        let yes = lane_target(b, branch.yes)
+        let no = lane_target(b, branch.no)
+        let v = branch.subject
+        if !f.reach[t] || fork_leaves(b, u, t, v, FORK_DEPTH) < 2 {
             continue
         }
         let k = u.def[ir.value_name(v)]
         flip[t] = yes != no && equality_pair(b, k) == Some(v) && payload_first(b, u, k)
         if flip[t] || fork_settles(b, f, idom, t, yes, no) {
-            found[t] = true
+            found[t] = list.len(branches)
+            ir.push(mut branches, branch)
             any = true
         }
     }
     let mut combine: List[bool] = ir.empty_list()
     for (t, k) in pairs {
-        if !found[t]
+        if found[t] == PR_NONE
             && f.reach[t]
             && u.uses[word_result(b, b.insts[k - 2])] == 1
             && u.uses[word_result(b, b.insts[k - 1])] == 1 {
@@ -1500,7 +1574,7 @@ pkg fn short_circuits(b: ir.Body, mut known: Known) -> Option[ir.Body] {
         let r = b.blocks[t].insts
         let from: u64 = int.widen(r.start)
         let start = list.len(w.insts)
-        if !found[t] {
+        if found[t] == PR_NONE {
             let mut k = from
             while k < ir.end(r) {
                 if !list.is_empty(combine) && combine[k] {
@@ -1514,20 +1588,24 @@ pkg fn short_circuits(b: ir.Body, mut known: Known) -> Option[ir.Body] {
             w.blocks[t].insts = pk_range(start, list.len(w.insts))
             continue
         }
-        let ir.Branch(condition: v, yes: y, no: n) = b.blocks[t].term else {
-            continue
-        }
+        let branch = branches[found[t]]
         let mut tests: List[ForkTest] = ir.empty_list()
         let mut joins: List[u64] = ir.empty_list()
-        fork_tests(b, u, t, v, FORK_YES, FORK_NO, mut tests, mut joins)
+        if branch.wrapper != PR_NONE {
+            ir.push(mut joins, branch.wrapper)
+        }
+        if branch.zero != PR_NONE {
+            ir.push(mut joins, branch.zero)
+        }
+        fork_tests(b, u, t, branch.subject, FORK_YES, FORK_NO, mut tests, mut joins)
         if flip[t] {
             let first = tests[0].inst
             tests[0].inst = tests[1].inst
             tests[1].inst = first
         }
-        let place = fork_places(b, u, t, tests, joins, flip[t])
-        let mut yes = fork_way(mut w, y, tests, FORK_YES)
-        let mut no = fork_way(mut w, n, tests, FORK_NO)
+        let place = fork_places(b, u, t, tests, joins)
+        let mut yes = fork_way(mut w, branch.yes, tests, FORK_YES)
+        let mut no = fork_way(mut w, branch.no, tests, FORK_NO)
         // Test `i` past the first gets block `base + i`.
         let base = list.len(w.blocks) - 1
         for i in 0u64 .. list.len(tests) {
@@ -1593,10 +1671,8 @@ pkg fn short_circuits(b: ir.Body, mut known: Known) -> Option[ir.Body] {
         if !flip[t] {
             continue
         }
-        let ir.Branch(yes: y, no: n, ..) = b.blocks[t].term else {
-            continue
-        }
-        if choice_update(mut w, f, u, lane_target(b, y), lane_target(b, n)) {
+        let branch = branches[found[t]]
+        if choice_update(mut w, f, u, lane_target(b, branch.yes), lane_target(b, branch.no)) {
             updated = true
         }
     }
