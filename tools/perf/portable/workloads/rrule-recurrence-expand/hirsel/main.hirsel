@@ -1,0 +1,202 @@
+fn perf_ctl(d: Dir, dir: Option[String], command: String) -> Result[(), String] waits {
+    let Some(at) = dir else {
+        return Ok(())
+    }
+    let mut ctl = std.file.open(d, "\(at)/perf.ctl", Write) ?=> |_| "cannot open perf.ctl"
+    std.file.write_all(mut ctl, string.as_bytes(command)) ?=> |_| "cannot write perf.ctl"
+    std.file.close(take ctl) ?=> |_| "cannot close perf.ctl"
+    let mut ack = std.file.open(d, "\(at)/perf.ack", Read) ?=> |_| "cannot open perf.ack"
+    let mut got: Bytes = list.with_capacity(5)
+    while list.len(got) < 5 limit 5 {
+        let n = std.file.read_into(mut ack, mut got) ?=> |_| "cannot read perf.ack"
+        if n == 0 {
+            return Error("perf.ack closed")
+        }
+    }
+    std.file.close(take ack) ?=> |_| "cannot close perf.ack"
+    if got != b"ack\n\x00" {
+        return Error("perf did not acknowledge")
+    }
+    Ok(())
+}
+
+fn counted(d: Dir, argv: Args, at: u64) -> Option[String] waits {
+    let Some(dir) = args.get(argv, at) else {
+        return None
+    }
+    if result.is_ok(std.dir.stat(d, "\(dir)/perf.ctl")) {
+        Some(clone(dir))
+    } else {
+        None
+    }
+}
+
+fn word_at(argv: Args, at: u64) -> String {
+    match args.get(argv, at) {
+        Some(text) => clone(text),
+        None => "",
+    }
+}
+
+type Window {
+    stop: String,
+    times: List[i64],
+}
+
+fn stamps(dates: List[std.time.Date]) -> List[i64] {
+    let mut times: List[i64] = list.with_capacity(list.len(dates))
+    for date in dates {
+        list.push(mut times, std.time.days(date) * 86400)
+    }
+    take times
+}
+
+fn series(row: Input, rule: Rule) -> Window {
+    let dates = result.unwrap(occurrences(row.start, rule, 4096))
+    assert(list.len(dates) <= 4096)
+    Window(stop: "exhausted", times: stamps(dates))
+}
+
+fn slice(row: Input, full: List[i64]) -> Window {
+    let mut times: List[i64] = []
+    for t in full {
+        if t < row.lo {
+            continue
+        }
+        if t >= row.hi {
+            return Window(stop: "end", times: take times)
+        }
+        if list.len(times) == row.cap {
+            return Window(stop: "limit", times: take times)
+        }
+        list.push(mut times, t)
+    }
+    Window(stop: "exhausted", times: take times)
+}
+
+fn append(mut text: String, values: Window) {
+    string.push(mut text, values.stop)
+    for t in values.times {
+        string.push(mut text, "\t\(t)")
+    }
+    string.push_char(mut text, '\n')
+}
+
+fn oracle(rows: List[Input]) -> String {
+    let mut text = string.new()
+    for row in rows {
+        match parse(row.text) {
+            Error(_) => string.push(mut text, "invalid\n"),
+            Ok(rule) => {
+                let full = series(row, rule)
+                let dates = result.unwrap(expand(row.start, row.text, [], [], 4096))
+                assert(full.times == stamps(dates))
+                append(mut text, full)
+                append(mut text, slice(row, full.times))
+            },
+        }
+    }
+    take text
+}
+
+fn parse_token(text: String) -> u64 {
+    match parse(text) {
+        Error(_) => 0,
+        Ok(rule) => {
+            let interval: u64 = int.narrow(rule.interval)
+            (interval << 32) | rule.count
+        },
+    }
+}
+
+fn run(
+    d: Dir,
+    clock: Clock,
+    out: Stdout,
+    op: String,
+    passes: u64,
+    rows: List[Input],
+    dir: Option[String],
+) -> Result[(), String] waits {
+    let mut text = string.new()
+    let mut ns = 0u64
+    let mut units = list.len(rows) * passes
+    if op == "parse" {
+        let mut tokens: List[u64] = list.with_capacity(units)
+        perf_ctl(d, dir, "enable\n")?
+        let begin = host.mono_ns(clock)
+        for _ in 0u64 .. passes {
+            for row in rows {
+                list.push(mut tokens, parse_token(row.text))
+            }
+        }
+        ns = host.mono_ns(clock) - begin
+        perf_ctl(d, dir, "disable\n")?
+        for token in tokens {
+            string.push(mut text, "\(token)\n")
+        }
+    } else {
+        let mut inputs: List[(Input, Rule)] = []
+        for row in rows {
+            if let Ok(rule) = parse(row.text) {
+                list.push(mut inputs, (clone(row), take rule))
+            }
+        }
+        units = list.len(inputs) * passes
+        let mut output: List[Window] = list.with_capacity(units)
+        if op == "expand" {
+            perf_ctl(d, dir, "enable\n")?
+            let begin = host.mono_ns(clock)
+            for _ in 0u64 .. passes {
+                for (row, rule) in inputs {
+                    list.push(mut output, series(row, rule))
+                }
+            }
+            ns = host.mono_ns(clock) - begin
+            perf_ctl(d, dir, "disable\n")?
+        } else if op == "window" {
+            let mut ready: List[(Input, Window)] = []
+            for (row, rule) in inputs {
+                list.push(mut ready, (clone(row), series(row, rule)))
+            }
+            perf_ctl(d, dir, "enable\n")?
+            let begin = host.mono_ns(clock)
+            for _ in 0u64 .. passes {
+                for (row, full) in ready {
+                    list.push(mut output, slice(row, full.times))
+                }
+            }
+            ns = host.mono_ns(clock) - begin
+            perf_ctl(d, dir, "disable\n")?
+        } else {
+            return Error("unknown row")
+        }
+        for part in output {
+            append(mut text, part)
+        }
+    }
+    let digest = std.sha256.hex(string.as_bytes(text))
+    stdout.write(
+        out, "{\"op\":\"\(op)\",\"passes\":\(passes),\"units\":\(units),\"digest\":\"\(digest)\",\"kernel_ns\":\(ns)}\n",
+    )
+        ?=> |_| "stdout"
+    Ok(())
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let op = word_at(argv, 0)
+    let rows = corpus()
+    if op == "generate" {
+        std.file.write(d, "rules.tsv", string.as_bytes(serialized(rows))) ?=> |_| "write inputs"
+        return Ok(())
+    }
+    if op == "oracle" {
+        std.file.write(d, "oracle.hirsel", string.as_bytes(oracle(rows))) ?=> |_| "write oracle"
+        return Ok(())
+    }
+    let passes: u64 = int.parse(word_at(argv, 1)) ?=> |_| "pass count"
+    if passes == 0 || passes > 64 {
+        return Error("expected 1 to 64 passes")
+    }
+    run(d, clock, out, op, passes, rows, counted(d, argv, 2))
+}
