@@ -5757,6 +5757,7 @@ type FusedPlan: plain + key =
     | SingleCmp(op: ir.CompareOp, ty: ir.Int, rhs: u64)
     | SubCmp(op: ir.CompareOp, sub: u64, rhs: u64)
     | OrCmp(op: ir.CompareOp, mask: u64, rhs: u64)
+    | BitMaskCmp(op: ir.CompareOp, base: u64, span: u64, mask: u64)
 
 type FuseSite: plain =
     FuseBranch(
@@ -5768,6 +5769,16 @@ type FuseSite: plain =
         shared: ir.EdgeId,
     )
     | FuseValue(p: u64, mid: u64, x: ir.ValueId, plan: FusedPlan, shared: ir.EdgeId, slot: u64)
+    | FuseSparse(
+        p: u64,
+        last: u64,
+        mids: Inline[u64, 8],
+        count: u64,
+        x: ir.ValueId,
+        plan: FusedPlan,
+        other: ir.EdgeId,
+        shared: ir.EdgeId,
+    )
     | FuseRange(
         p: u64,
         mid: u64,
@@ -5832,6 +5843,9 @@ fn fuse_negate(plan: FusedPlan) -> FusedPlan {
         SingleCmp(op: op, ty: ty, rhs: rhs) => SingleCmp(op: ir.opposite(op), ty: ty, rhs: rhs),
         SubCmp(op: op, sub: sub, rhs: rhs) => SubCmp(op: ir.opposite(op), sub: sub, rhs: rhs),
         OrCmp(op: op, mask: mask, rhs: rhs) => OrCmp(op: ir.opposite(op), mask: mask, rhs: rhs),
+        BitMaskCmp(op: op, base: base, span: span, mask: mask) => {
+            BitMaskCmp(op: ir.opposite(op), base: base, span: span, mask: mask)
+        }
     }
 }
 
@@ -6167,6 +6181,112 @@ fn fuse_match_arm(
     }
 }
 
+// Match the common scalar form of three or more byte/word equality guards. Every
+// successful comparison must take the same edge and every failed comparison must
+// continue to the next single-pred block. The range check in the emitted plan is
+// required because the x86 shift instruction masks counts modulo 64.
+fn fuse_sparse_chain(
+    b: ir.Body,
+    f: PrFlow,
+    def_inst: List[u64],
+    const_val: List[Option[u64]],
+    consumed: List[bool],
+    p: u64,
+    cmp1: FuseCmp,
+    e_to_b: ir.EdgeId,
+    e_shared: ir.EdgeId,
+) -> Option[FuseSite] {
+    if cmp1.op != ir.Eq || cmp1.ty != ir.U8 {
+        return None
+    }
+    let mut next: u64 = int.widen(b.edges[int.widen(e_to_b.id)].target.id)
+    let mut mids: Inline[u64, 8] = [0u64; 8]
+    let mut values: Inline[u64, 8] = [0u64; 8]
+    values[0] = cmp1.c
+    let mut count = 1u64
+    let mut low = cmp1.c
+    let mut high = cmp1.c
+    let mut mask = 1u64
+    while count < 8 {
+        if next == 0 || next == p || f.exc[next] || consumed[next] || list.len(f.preds[next]) != 1 {
+            return None
+        }
+        let blk = b.blocks[next]
+        if blk.params.len != 0 || blk.insts.len != 0 {
+            // Comparison definitions are in the predecessor block. A small
+            // pure block is allowed between guards, matching fuse_match_arm.
+            if !fuse_pure_block(b, next) {
+                break
+            }
+        }
+        let ir.Branch(condition: cond, yes: ey, no: en) = blk.term else {
+            break
+        }
+        let Some(cmp) = fuse_extract_cmp(b, def_inst, const_val, cond) else {
+            break
+        }
+        if cmp.x != cmp1.x || cmp.ty != cmp1.ty || cmp.op != ir.Eq {
+            break
+        }
+        let match_yes = fuse_same_edge(b, ey, e_shared)
+        let match_no = fuse_same_edge(b, en, e_shared)
+        if match_yes == match_no {
+            return None
+        }
+        mids[count - 1] = next
+        values[count] = cmp.c
+        count += 1
+        if cmp.c < low {
+            low = cmp.c
+        }
+        if cmp.c > high {
+            high = cmp.c
+        }
+        mask = 0
+        let mut j = 0u64
+        while j < count {
+            let delta = int.wrapping_sub(values[j], low)
+            if delta >= 64 {
+                return None
+            }
+            mask |= 1u64 << delta
+            j += 1
+        }
+        if high - low >= 64 {
+            return None
+        }
+        let other = if match_yes {
+            en
+        } else {
+            ey
+        }
+        let candidate: u64 = int.widen(b.edges[int.widen(other.id)].target.id)
+        if candidate == 0 || candidate == next {
+            return None
+        }
+        next = candidate
+        if next < list.len(b.blocks) && list.len(f.preds[next]) == 1 {
+            if let ir.Branch(..) = b.blocks[next].term {
+                continue
+            }
+        }
+        if count < 3 {
+            return None
+        }
+        return Some(FuseSparse(
+            p: p,
+            last: mids[count - 2],
+            mids: mids,
+            count: count - 1,
+            x: cmp1.x,
+            plan: BitMaskCmp(op: ir.Eq, base: low, span: high - low, mask: mask),
+            other: other,
+            shared: e_shared,
+        ))
+    }
+    None
+}
+
 fn fuse_fresh_val(mut w: ir.Body) -> ir.ValueId {
     let id = w.values
     w.values += 1
@@ -6266,11 +6386,128 @@ fn fuse_emit_val(
             )
             r
         }
+        BitMaskCmp(op: op, base: base, span: span, mask: mask) => {
+            let c_base = fuse_fresh_val(mut w)
+            let delta = fuse_fresh_val(mut w)
+            let c_limit = fuse_fresh_val(mut w)
+            let c_shift = fuse_fresh_val(mut w)
+            let in_range = fuse_fresh_val(mut w)
+            let c_mask = fuse_fresh_val(mut w)
+            let safe_delta = fuse_fresh_val(mut w)
+            let bit = fuse_fresh_val(mut w)
+            let c_one = fuse_fresh_val(mut w)
+            let c_zero = fuse_fresh_val(mut w)
+            let masked_bit = fuse_fresh_val(mut w)
+            let hit = fuse_fresh_val(mut w)
+            let r = fuse_fresh_val(mut w)
+            fuse_push_inst(mut w, ir.Const(result: c_base, bits: base), origin, has_origins)
+            fuse_push_inst(
+                mut w,
+                ir.Binary(
+                    op: ir.Sub,
+                    ty: ir.I64,
+                    result: delta,
+                    left: x,
+                    right: c_base,
+                    fail: None,
+                ),
+                origin,
+                has_origins,
+            )
+            fuse_push_inst(mut w, ir.Const(result: c_limit, bits: span), origin, has_origins)
+            fuse_push_inst(
+                mut w,
+                ir.Compare(op: ir.Le, ty: ir.U64, result: in_range, left: delta, right: c_limit),
+                origin,
+                has_origins,
+            )
+            fuse_push_inst(mut w, ir.Const(result: c_mask, bits: mask), origin, has_origins)
+            fuse_push_inst(mut w, ir.Const(result: c_shift, bits: 63), origin, has_origins)
+            // Masking the shift count makes the plan valid on targets whose
+            // scalar shift instruction masks counts modulo the word width.
+            fuse_push_inst(
+                mut w,
+                ir.Binary(
+                    op: ir.BitAnd,
+                    ty: ir.I64,
+                    result: safe_delta,
+                    left: delta,
+                    right: c_shift,
+                    fail: None,
+                ),
+                origin,
+                has_origins,
+            )
+            fuse_push_inst(
+                mut w,
+                ir.Binary(
+                    op: ir.Shr,
+                    ty: ir.I64,
+                    result: bit,
+                    left: c_mask,
+                    right: safe_delta,
+                    fail: None,
+                ),
+                origin,
+                has_origins,
+            )
+            fuse_push_inst(mut w, ir.Const(result: c_one, bits: 1), origin, has_origins)
+            fuse_push_inst(mut w, ir.Const(result: c_zero, bits: 0), origin, has_origins)
+            fuse_push_inst(
+                mut w,
+                ir.Binary(
+                    op: ir.BitAnd,
+                    ty: ir.U64,
+                    result: masked_bit,
+                    left: bit,
+                    right: c_one,
+                    fail: None,
+                ),
+                origin,
+                has_origins,
+            )
+            fuse_push_inst(
+                mut w,
+                ir.Compare(op: ir.Ne, ty: ir.U64, result: hit, left: masked_bit, right: c_zero),
+                origin,
+                has_origins,
+            )
+            fuse_push_inst(
+                mut w,
+                ir.Binary(
+                    op: ir.BitAnd,
+                    ty: ir.U64,
+                    result: r,
+                    left: in_range,
+                    right: hit,
+                    fail: None,
+                ),
+                origin,
+                has_origins,
+            )
+            if op == ir.Ne {
+                let c = fuse_fresh_val(mut w)
+                let out = fuse_fresh_val(mut w)
+                fuse_push_inst(mut w, ir.Const(result: c, bits: 1), origin, has_origins)
+                fuse_push_inst(
+                    mut w,
+                    ir.Compare(op: ir.Ne, ty: ir.U64, result: out, left: r, right: c),
+                    origin,
+                    has_origins,
+                )
+                out
+            } else {
+                r
+            }
+        }
     }
 }
 
 fn fuse_plan_negated(plan: FusedPlan) -> bool {
-    if let SingleCmp(op: ir.Ne | ir.Gt, ..) | SubCmp(op: ir.Gt, ..) | OrCmp(op: ir.Ne, ..) = plan {
+    if let SingleCmp(op: ir.Ne | ir.Gt, ..)
+        | SubCmp(op: ir.Gt, ..)
+        | OrCmp(op: ir.Ne, ..)
+        | BitMaskCmp(op: ir.Ne, ..) = plan {
         true
     } else {
         false
@@ -6764,6 +7001,9 @@ fn fuse_comparisons_with(
             ),
         }
         if option.is_none(site) {
+            site = fuse_sparse_chain(b, f, def_inst, const_val, consumed, p, cmp1, e_p_no, e_p_yes)
+        }
+        if option.is_none(site) {
             site = match fuse_match_range_arm(
                 b,
                 f,
@@ -6798,8 +7038,18 @@ fn fuse_comparisons_with(
         if let Some(matched) = site {
             let mid = match matched {
                 FuseBranch(mid: m, ..) | FuseValue(mid: m, ..) | FuseRange(mid: m, ..) => m,
+                FuseSparse(last: m, ..) => m,
             }
-            consumed[mid] = true
+            match matched {
+                FuseSparse(mids: mids, count: count, ..) => {
+                    for j in 0u64 .. count {
+                        consumed[mids[j]] = true
+                    }
+                }
+                FuseBranch(..) | FuseValue(..) | FuseRange(..) => {
+                    consumed[mid] = true
+                }
+            }
             ir.push(mut found, matched)
         }
     }
@@ -6821,10 +7071,23 @@ fn fuse_comparisons_with(
             FuseBranch(p: p, mid: mid, ..)
                 | FuseValue(p: p, mid: mid, ..)
                 | FuseRange(p: p, mid: mid, ..) => (p, mid),
+            FuseSparse(p: p, last: mid, ..) => (p, mid),
         }
         let start = list.len(w.insts)
         let mut origin = ir.origin(0, false, 0)
-        for blk_id in [p, mid] {
+        let mut blocks: Inline[u64, 9] = [0u64; 9]
+        let mut block_count = 2u64
+        blocks[0] = p
+        blocks[1] = mid
+        if let FuseSparse(mids: mids, count: count, ..) = site {
+            block_count = count + 1
+            blocks[0] = p
+            for j in 0u64 .. count {
+                blocks[j + 1] = mids[j]
+            }
+        }
+        for j in 0u64 .. block_count {
+            let blk_id = blocks[j]
             let r = b.blocks[blk_id].insts
             for k in int.widen(r.start) .. ir.end(r) {
                 if has_origins && k < list.len(b.origins) {
@@ -6866,6 +7129,11 @@ fn fuse_comparisons_with(
                 }
                 let e = fresh_edge(mut w, int.widen(r_shared.target.id), args)
                 w.blocks[p].term = ir.Jump(e)
+            }
+            FuseSparse(x: x, plan: plan, other: other, shared: shared, ..) => {
+                let cond = fuse_emit_val(mut w, x, plan, origin, has_origins)
+                w.blocks[p].insts = pk_range(start, list.len(w.insts))
+                w.blocks[p].term = ir.Branch(condition: cond, yes: shared, no: other)
             }
             FuseRange(at: at, n: n, count: count, op: op, fine: fine, bad: bad, ..) => {
                 let cond = match const_val[ir.value_name(at)] {
