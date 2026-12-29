@@ -1,0 +1,187 @@
+type Signal {
+    re: List[f64],
+    im: List[f64],
+}
+
+fn empty(n: u64) -> Signal {
+    Signal(re: list.filled(n, 0.0), im: list.filled(n, 0.0))
+}
+
+fn read_samples(raw: Bytes, offset: u64, n: u64) -> List[f64] {
+    let mut xs: List[f64] = list.with_capacity_aligned(n, 64)
+    for j in 0u64 .. n {
+        list.push(mut xs, float.from_bits64(list.word_le(raw, 8 * (offset + j))))
+    }
+    take xs
+}
+
+type Op = Forward | Inverse | Real | Synthesis
+
+fn execute(mut plan: math.fft.Plan, op: Op, input: Signal, mut buffer: Signal, mut output: Signal) {
+    match op {
+        Real => {
+            list.copy_from_slice(mut buffer.re, 0, input.re)
+            math.fft.rfft(mut plan, buffer.re, mut output.re, mut output.im)
+        },
+        Synthesis => {
+            list.copy_from_slice(mut buffer.re, 0, input.re)
+            list.copy_from_slice(mut buffer.im, 0, input.im)
+            math.fft.irfft(mut plan, buffer.re, buffer.im, mut output.re)
+        },
+        Forward | Inverse => {
+            list.copy_from_slice(mut output.re, 0, input.re)
+            list.copy_from_slice(mut output.im, 0, input.im)
+            if let Forward = op {
+                math.fft.forward(mut plan, mut output.re, mut output.im)
+            } else {
+                math.fft.inverse(mut plan, mut output.re, mut output.im)
+            }
+        },
+    }
+}
+
+fn check_round_trip(
+    mut plan: math.fft.Plan,
+    op: Op,
+    input: Signal,
+    output: Signal,
+) -> Result[(), String] {
+    let n = math.fft.len(plan)
+    let mut restored = empty(n)
+    if let Real = op {
+        math.fft.irfft(mut plan, output.re, output.im, mut restored.re)
+    } else if let Forward = op {
+        list.copy_from_slice(mut restored.re, 0, output.re)
+        list.copy_from_slice(mut restored.im, 0, output.im)
+        math.fft.inverse(mut plan, mut restored.re, mut restored.im)
+    } else {
+        return Ok(())
+    }
+    let mut sum: f64 = 0.0
+    let mut energy: f64 = 0.0
+    for j in 0u64 .. n {
+        let dr = restored.re[j] - input.re[j]
+        sum += dr * dr
+        energy += input.re[j] * input.re[j]
+        if let Forward = op {
+            let di = restored.im[j] - input.im[j]
+            sum += di * di
+            energy += input.im[j] * input.im[j]
+        }
+    }
+    if !float.le(sum, 2.5e-27 * energy) {
+        return Error("round trip error")
+    }
+    Ok(())
+}
+
+fn run(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let (Some(row), Some(count)) = (args.get(argv, 0), args.get(argv, 1)) else {
+        return Error("usage: ROW ROUNDS [--perf-fifo CTL ACK]")
+    }
+    let rounds: u64 = int.parse(count) ?=> |_| "invalid rounds"
+    let mut fifo: Option[(String, String)] = None
+    if let (
+        Some("--perf-fifo"),
+        Some(ctl),
+        Some(ack),
+    ) = (args.get(argv, 2), args.get(argv, 3), args.get(argv, 4)) {
+        fifo = perf_fifo_ready(d, Some((clone(ctl), clone(ack))))
+    }
+    let Some((name, size)) = string.split_once(row, "-") else {
+        return Error("missing length")
+    }
+    let n: u64 = int.parse(size) ?=> |_| "invalid length"
+    let op = match name {
+        "forward" => Forward,
+        "inverse" => Inverse,
+        "rfft" => Real,
+        "irfft" => Synthesis,
+        _ => return Error("unknown transform"),
+    }
+    let mut raw: Bytes = list.new()
+    std.file.read(d, mut raw, "\(size).bin") ?=> |_| "missing input"
+    if n == 0 || list.len(raw) != 8 * 16 * n {
+        return Error("invalid corpus")
+    }
+    let half = n / 2 + 1
+    let count = if name == "rfft" {
+        half
+    } else {
+        n
+    }
+    let source = if name == "irfft" {
+        half
+    } else {
+        n
+    }
+    let mut signals: List[Signal] = list.with_capacity(8)
+    let mut buffers: List[Signal] = list.with_capacity(8)
+    let mut outputs: List[Signal] = list.with_capacity(8)
+    for b in 0u64 .. 8 {
+        let re = read_samples(raw, 2 * b * n, source)
+        let mut im = read_samples(raw, (2 * b + 1) * n, source)
+        if name == "irfft" {
+            im[0] = 0.0
+            if n % 2 == 0 {
+                im[n / 2] = 0.0
+            }
+        }
+        list.push(mut signals, Signal(re: take re, im: take im))
+        list.push(mut outputs, empty(count))
+        list.push(mut buffers, empty(source))
+    }
+    let before = host.mono_ns(clock)
+    let mut plan = math.fft.plan(n) ?=> |_| "cannot plan"
+    let plan_ns = host.mono_ns(clock) - before
+    let reps = order.max(rounds, 1)
+    let units = n * 8 * reps
+    prof.memory_point("start", units)
+    toggle(d, fifo, "enable\n")?
+    let start = host.mono_ns(clock)
+    for _ in 0u64 .. reps {
+        for b in 0u64 .. 8 {
+            execute(mut plan, op, signals[b], mut buffers[b], mut outputs[b])
+        }
+    }
+    let kernel_ns = host.mono_ns(clock) - start
+    toggle(d, fifo, "disable\n")?
+    prof.memory_point("done", units)
+    let quant: f64 = if name == "irfft" || name == "inverse" {
+        65536.0
+    } else {
+        65536.0 * (1.0 / float.from_int(n))
+    }
+    let mut guard = 0u64
+    let mut answer: Bytes = list.with_capacity(8 * count * 16)
+    for b in 0u64 .. 8 {
+        if rounds == 0 {
+            check_round_trip(mut plan, op, signals[b], outputs[b])?
+        }
+        for j in 0u64 .. count {
+            for x in [outputs[b].re[j], outputs[b].im[j]] {
+                let v: u64 = float.to_int(float.trunc(x * quant + 1048576.375))
+                    ?=> |_| "invalid bin"
+                guard = int.wrapping_add(int.wrapping_mul(guard, 31), v)
+                list.put_word_le(mut answer, float.to_bits64(x))
+            }
+        }
+    }
+    if rounds == 0 {
+        std.file.write(d, "hirsel.out", answer) ?=> |_| "cannot write output"
+    }
+    let plan_bytes = option.unwrap(math.fft.plan_bytes(n))
+    stdout.write(
+        out, "{\"units\":\(units),\"bytes\":\(list.len(answer)),\"guard\":\"\(guard:016x)\",\"kernel_ns\":\(kernel_ns),\"plan_ns\":\(plan_ns),\"plan_bytes\":\(plan_bytes)}\n",
+    )
+        ?=> |_| "stdout"
+    Ok(())
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), Exit] waits {
+    if let Error(why) = run(argv, d, clock, out) {
+        stdout.write(out, "\(why)\n") ?=> |_| Exit(status: 1)
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}
