@@ -1,0 +1,198 @@
+fn run_probe(d: Dir, argv: Args, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let fifo = counted(d, argv, 1)
+    let passes = if word_at(argv, 1) == "profile" {
+        256u64
+    } else {
+        64u64
+    }
+    let mut clips: List[Bytes] = list.with_capacity(VOD_COUNT)
+    for i in 0u64 .. VOD_COUNT {
+        list.push(mut clips, read_bytes(d, "clip\(VOD_START + i).webm")?)
+    }
+    let limits = probe_limits()
+    let mut scratch: Bytes = list.with_capacity(64)
+    let mut crc = 0u32
+    let mut total_cues = 0u64
+
+    perf_ctl(d, fifo, "enable\n")?
+    let begin = host.mono_ns(clock)
+    for _ in 0u64 .. passes {
+        let mut pass_crc = 0u32
+        for clip in clips {
+            let probe = result
+                .unwrap(media_container.webm.video_probe(
+                list.len(clip),
+                limits,
+                scoped fn(at: u64, n: u64) -> Result[Bytes, media_container.webm.ProbeError] waits {
+                    slice_reader(clip, at, n)
+                },
+            ))
+            let info = media_container.webm.probe_info(probe)
+            pass_crc = crc_u64(pass_crc, info.timestamp_scale, mut scratch)
+            let dur_ns = match info.duration_ticks {
+                Some(ticks) => {
+                    let t_u64: u64 = result.unwrap(float.to_int(ticks))
+                    t_u64 * info.timestamp_scale
+                },
+                None => 0xffffffffffffffff,
+            }
+            pass_crc = crc_u64(pass_crc, dur_ns, mut scratch)
+            let nt = media_container.webm.probe_tracks(probe)
+            pass_crc = crc_u64(pass_crc, nt, mut scratch)
+            for ti in 0u64 .. nt {
+                result
+                    .unwrap(media_container.webm.probe_track(
+                    probe,
+                    ti,
+                    scoped fn(t: media_container.webm.TrackInfo, _c: Bytes, _p: Bytes) {
+                        pass_crc = crc_u64(pass_crc, t.number, mut scratch)
+                        let k = match t.kind {
+                            Video(..) => 1u64,
+                            Audio(..) => 2u64,
+                            Other(v) => v,
+                        }
+                        pass_crc = crc_u64(pass_crc, k, mut scratch)
+                    },
+                ))
+            }
+            media_container.webm.probe_cues(
+                probe,
+                scoped fn(c: media_container.webm.Cue) {
+                    list.clear(mut scratch)
+                    list.put_word_le(mut scratch, c.time)
+                    list.put_word_le(mut scratch, c.track)
+                    list.put_word_le(mut scratch, c.cluster_start)
+                    pass_crc = std.crc32.update(pass_crc, scratch, 0, 24)
+                    total_cues += 1
+                },
+            )
+        }
+        crc = pass_crc
+    }
+    let ns = host.mono_ns(clock) - begin
+    perf_ctl(d, fifo, "disable\n")?
+
+    stdout.write(
+        out, "{\"op\":\"probe\",\"units\":\(total_cues),\"crc\":\(crc),\"kernel_ns\":\(ns)}\n",
+    )
+        ?=> |_| "stdout"
+    Ok(())
+}
+
+fn run_demux(d: Dir, argv: Args, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let fifo = counted(d, argv, 1)
+    let passes = if word_at(argv, 1) == "profile" {
+        8u64
+    } else {
+        1u64
+    }
+    let mut clips: List[Bytes] = list.with_capacity(VALID)
+    let mut corpus_bytes = 0u64
+    for i in 0u64 .. VALID {
+        let b = read_bytes(d, "clip\(i).webm")?
+        corpus_bytes += list.len(b)
+        list.push(mut clips, take b)
+    }
+    let mut scratch: Bytes = list.with_capacity(64)
+    let mut crc = 0u32
+
+    perf_ctl(d, fifo, "enable\n")?
+    let begin = host.mono_ns(clock)
+    for _ in 0u64 .. passes {
+        let mut pass_crc = 0u32
+        for clip in clips {
+            let total = list.len(clip)
+            let init = result
+                .unwrap(media_container.webm.read_init(
+                clip,
+                0,
+                scoped fn(_t: media_container.webm.TrackInfo, _c: Bytes, _p: Bytes) {},
+            ))
+            let limit = option.unwrap_or(init.declared_end, total)
+            let mut at = init.next_element
+            while at < limit {
+                let e = result.unwrap(media_container.webm.read_element(clip, at, limit))
+                if media_container.webm.element_id(e) == CLUSTER_ID {
+                    at = result
+                        .unwrap(media_container.webm.read_cluster(
+                        clip,
+                        at,
+                        limit,
+                        true,
+                        scoped fn(frame: media_container.webm.Frame, payload: Bytes) {
+                            pass_crc = crc_frame_meta(pass_crc, frame, payload, mut scratch)
+                        },
+                    ))
+                } else {
+                    at = option.unwrap(media_container.webm.element_next(e))
+                }
+            }
+        }
+        crc = pass_crc
+    }
+    let ns = host.mono_ns(clock) - begin
+    perf_ctl(d, fifo, "disable\n")?
+
+    stdout.write(
+        out, "{\"op\":\"demux\",\"units\":\(corpus_bytes * passes),\"crc\":\(crc),\"kernel_ns\":\(ns)}\n",
+    )
+        ?=> |_| "stdout"
+    Ok(())
+}
+
+fn run_mux(d: Dir, argv: Args, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let fifo = counted(d, argv, 1)
+    let passes = if word_at(argv, 1) == "profile" {
+        8u64
+    } else {
+        1u64
+    }
+    let corpus = load_mux_corpus(d)?
+    let nclips = list.len(corpus.clips)
+    let mut outputs: List[Bytes] = list.with_capacity(nclips)
+    for _ in 0u64 .. nclips {
+        list.push(mut outputs, list.with_capacity(2097152))
+    }
+    let mut prefix: Bytes = list.with_capacity(64)
+
+    perf_ctl(d, fifo, "enable\n")?
+    let begin = host.mono_ns(clock)
+    for _ in 0u64 .. passes {
+        for i in 0u64 .. nclips {
+            result.unwrap(mux_one_clip(corpus.raw, corpus.clips[i], mut outputs[i], mut prefix))
+        }
+    }
+    let ns = host.mono_ns(clock) - begin
+    perf_ctl(d, fifo, "disable\n")?
+
+    let mut crc = 0u32
+    for i in 0u64 .. nclips {
+        let (_, _, _, next_crc) = demux_muxed_summary(outputs[i], crc, true)?
+        crc = next_crc
+    }
+    stdout.write(
+        out, "{\"op\":\"mux\",\"units\":\(corpus.total_payload_bytes * passes),\"crc\":\(crc),\"kernel_ns\":\(ns)}\n",
+    )
+        ?=> |_| "stdout"
+    Ok(())
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let op = word_at(argv, 0)
+    if op == "verify" {
+        return verify(d)
+    }
+    if op == "cross" {
+        return cross(d)
+    }
+    if op == "probe" {
+        return run_probe(d, argv, clock, out)
+    }
+    if op == "demux" {
+        return run_demux(d, argv, clock, out)
+    }
+    if op == "mux" {
+        return run_mux(d, argv, clock, out)
+    }
+    Error("expected verify, cross, probe, demux or mux")
+}

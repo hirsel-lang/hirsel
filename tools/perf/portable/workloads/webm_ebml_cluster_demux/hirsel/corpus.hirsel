@@ -1,0 +1,597 @@
+const VALID: u64 = 64
+
+const BAD: u64 = 128
+
+const VOD_START: u64 = 44
+
+const VOD_COUNT: u64 = 20
+
+const MUX_CLIPS: u64 = 20
+
+const CLUSTER_ID: u32 = 0x1f43b675
+
+type MuxTrackSpec {
+    number: u64,
+    codec_tag: u8,
+    channels: u8,
+    param_a: u16,
+    param_b: u16,
+    private_data: Bytes
+}
+
+type MuxFrameSpec {
+    track: u64,
+    ts: u64,
+    key: u8,
+    offset: u64,
+    len: u64
+}
+
+type MuxClipSpec {
+    scale: u64,
+    tracks: List[MuxTrackSpec],
+    frames: List[MuxFrameSpec]
+}
+
+type MuxCorpus {
+    raw: Bytes,
+    clips: List[MuxClipSpec],
+    total_payload_bytes: u64
+}
+
+fn read_bytes(d: Dir, path: String) -> Result[Bytes, String] waits {
+    let mut b: Bytes = list.new()
+    std.file.read_bounded(d, mut b, path, 67108864) ?=> |_| "cannot read \(path)"
+    Ok(take b)
+}
+
+fn sha_add_u64_le(mut s: std.sha256.Sha256, v: u64) {
+    let mut tmp: Bytes = list.with_capacity(8)
+    list.put_word_le(mut tmp, v)
+    std.sha256.add(mut s, tmp, 0, 8)
+}
+
+fn crc_u64(crc: u32, v: u64, mut scratch: Bytes) -> u32 {
+    list.clear(mut scratch)
+    list.put_word_le(mut scratch, v)
+    std.crc32.update(crc, scratch, 0, 8)
+}
+
+fn crc_frame_meta(
+    crc: u32,
+    frame: media_container.webm.Frame,
+    payload: Bytes,
+    mut scratch: Bytes,
+) -> u32 {
+    list.clear(mut scratch)
+    list.put_word_le(mut scratch, frame.track)
+    let ts_bits: u64 = int.truncate(frame.timestamp)
+    list.put_word_le(mut scratch, ts_bits)
+    let mut flags = 0u64
+    if frame.key {
+        flags |= 1
+    }
+    if frame.invisible {
+        flags |= 2
+    }
+    if frame.discardable {
+        flags |= 4
+    }
+    list.put_word_le(mut scratch, flags)
+    let pad_bits: u64 = int.truncate(frame.discard_padding)
+    list.put_word_le(mut scratch, pad_bits)
+    let n = list.len(payload)
+    list.put_word_le(mut scratch, n)
+    if n > 0 {
+        list.push(mut scratch, payload[0])
+        list.push(mut scratch, payload[n - 1])
+    }
+    std.crc32.update(crc, scratch, 0, list.len(scratch))
+}
+
+fn hash_frame_record(mut s: std.sha256.Sha256, frame: media_container.webm.Frame, payload: Bytes) {
+    sha_add_u64_le(mut s, frame.track)
+    let ts_bits: u64 = int.truncate(frame.timestamp)
+    sha_add_u64_le(mut s, ts_bits)
+    let mut flags = 0u8
+    if frame.key {
+        flags |= 1
+    }
+    if frame.invisible {
+        flags |= 2
+    }
+    if frame.discardable {
+        flags |= 4
+    }
+    let dur = match frame.duration {
+        Some(d) => {
+            flags |= 8
+            d
+        },
+        None => 0u64,
+    }
+    std.sha256.add_byte(mut s, flags)
+    sha_add_u64_le(mut s, dur)
+    let pad_bits: u64 = int.truncate(frame.discard_padding)
+    sha_add_u64_le(mut s, pad_bits)
+    let n = list.len(payload)
+    sha_add_u64_le(mut s, n)
+    std.sha256.add(mut s, payload, 0, n)
+}
+
+fn probe_limits() -> media_container.webm.ProbeLimits {
+    media_container.webm.ProbeLimits(metadata_bytes: 4194304, top_elements: 65536, tracks: 64)
+}
+
+fn slice_reader(buf: Bytes, at: u64, n: u64) -> Result[Bytes, media_container.webm.ProbeError] {
+    let total = list.len(buf)
+    if at > total || n > total - at {
+        return Error(ProbeReadFailed)
+    }
+    let mut out: Bytes = list.with_capacity(n)
+    list.append(mut out, list.slice(buf, at, at + n))
+    Ok(take out)
+}
+
+fn ascii_string(raw: Bytes) -> String {
+    match string.from_utf8(clone(raw)) {
+        Ok(take s) => take s,
+        Error(_) => string.from("?"),
+    }
+}
+
+fn verify_one_clip(clip_id: u64, buf: Bytes) -> Result[String, String] waits {
+    let total = list.len(buf)
+    let probe = media_container.webm.video_probe(
+        total,
+        probe_limits(),
+        scoped fn(at: u64, n: u64) -> Result[Bytes, media_container.webm.ProbeError] waits {
+            slice_reader(buf, at, n)
+        },
+    )
+        ?=> |_| "video_probe failed on clip\(clip_id)"
+
+    let info = media_container.webm.probe_info(probe)
+    let mut line = "clip \(clip_id) scale=\(info.timestamp_scale) dur="
+    match info.duration_ticks {
+        Some(ticks) => {
+            let tick_u64: u64 = float.to_int(ticks) ?=> |_| "bad duration on clip\(clip_id)"
+            let dur_ns = tick_u64 * info.timestamp_scale
+            string.push(mut line, "\(dur_ns)")
+        },
+        None => string.push(mut line, "none"),
+    }
+    let ntracks = media_container.webm.probe_tracks(probe)
+    string.push(mut line, " tracks=\(ntracks)")
+    for ti in 0u64 .. ntracks {
+        media_container.webm.probe_track(
+            probe,
+            ti,
+            scoped fn(t: media_container.webm.TrackInfo, codec: Bytes, priv_data: Bytes) {
+                let cname = ascii_string(codec)
+                let phex = std.digest.sha256_hex(priv_data)
+                let pshort = string.slice(phex, 0, 16)
+                match t.kind {
+                    Video(width, height, ..) => {
+                        string.push(
+                            mut line, " [n=\(t.number) k=1 c=\(cname) w=\(width) h=\(height) dd=\(t.default_duration) cd=\(t.codec_delay) sp=\(t.seek_preroll) priv=\(pshort)]",
+                        )
+                    },
+                    Audio(channels, sample_rate) => {
+                        let sr = option.unwrap_or(sample_rate, 0.0)
+                        let sr_bits = float.to_bits64(sr)
+                        string.push(
+                            mut line, " [n=\(t.number) k=2 c=\(cname) ch=\(channels) sr=\(sr_bits:x) dd=\(t.default_duration) cd=\(t.codec_delay) sp=\(t.seek_preroll) priv=\(pshort)]",
+                        )
+                    },
+                    Other(k) => {
+                        string.push(
+                            mut line, " [n=\(t.number) k=\(k) c=\(cname) dd=\(t.default_duration) cd=\(t.codec_delay) sp=\(t.seek_preroll) priv=\(pshort)]",
+                        )
+                    },
+                }
+            },
+        )
+            ?=> |_| "probe_track failed on clip\(clip_id)"
+    }
+
+    let mut cues: List[media_container.webm.Cue] = list.new()
+    media_container.webm.probe_cues(
+        probe,
+        scoped fn(c: media_container.webm.Cue) {
+            list.push(mut cues, c)
+        },
+    )
+    let mut cue_sha = std.sha256.start()
+    for c in cues {
+        let kf = media_container.webm.read_cue(
+            c,
+            16777216,
+            scoped fn(at: u64, n: u64) -> Result[Bytes, media_container.webm.ProbeError] waits {
+                slice_reader(buf, at, n)
+            },
+        )
+            ?=> |_| "read_cue failed on clip\(clip_id)"
+        sha_add_u64_le(mut cue_sha, c.time)
+        sha_add_u64_le(mut cue_sha, c.track)
+        sha_add_u64_le(mut cue_sha, c.cluster_start)
+        sha_add_u64_le(mut cue_sha, list.len(kf))
+        std.sha256.add(mut cue_sha, kf, 0, list.len(kf))
+    }
+
+    let init = media_container.webm.read_init(
+        buf,
+        0,
+        scoped fn(_t: media_container.webm.TrackInfo, _c: Bytes, _p: Bytes) {},
+    )
+        ?=> |_| "read_init failed on clip\(clip_id)"
+
+    let limit = match init.declared_end {
+        Some(end) => {
+            if end > total {
+                return Error("declared_end past EOF on clip\(clip_id)")
+            }
+            end
+        },
+        None => total,
+    }
+    let mut frame_sha = std.sha256.start()
+    let mut frame_count = 0u64
+    let mut at = init.next_element
+    while at < limit {
+        let e = media_container.webm.read_element(buf, at, limit)
+            ?=> |_| "read_element failed on clip\(clip_id)"
+        if media_container.webm.element_id(e) == CLUSTER_ID {
+            at = media_container.webm.read_cluster(
+                buf,
+                at,
+                limit,
+                true,
+                scoped fn(frame: media_container.webm.Frame, payload: Bytes) {
+                    hash_frame_record(mut frame_sha, frame, payload)
+                    frame_count += 1
+                },
+            )
+                ?=> |_| "read_cluster failed on clip\(clip_id)"
+        } else {
+            let Some(next_at) = media_container.webm.element_next(e) else {
+                return Error("unknown-size non-cluster element on clip\(clip_id)")
+            }
+            at = next_at
+        }
+    }
+
+    let c_hex = std.digest.to_hex(std.sha256.finish(cue_sha))
+    let f_hex = std.digest.to_hex(std.sha256.finish(frame_sha))
+    string.push(
+        mut line, " cues=\(list.len(cues)) cue_sha=\(c_hex) frames=\(frame_count) frame_sha=\(f_hex)\n",
+    )
+    Ok(take line)
+}
+
+fn try_demux_strict(buf: Bytes) -> Result[(), String] {
+    let total = list.len(buf)
+    let mut track_count = 0u64
+    let init = media_container.webm.read_init(
+        buf,
+        0,
+        scoped fn(_t: media_container.webm.TrackInfo, _c: Bytes, _p: Bytes) {
+            track_count += 1
+        },
+    )
+        ?=> |_| "init"
+    if track_count == 0 {
+        return Error("no tracks")
+    }
+    let limit = match init.declared_end {
+        Some(end) => {
+            if end > total {
+                return Error("truncated segment")
+            }
+            end
+        },
+        None => total,
+    }
+    let mut cluster_count = 0u64
+    let mut frame_count = 0u64
+    let mut at = init.next_element
+    while at < limit {
+        let e = media_container.webm.read_element(buf, at, limit) ?=> |_| "element"
+        if media_container.webm.element_id(e) == CLUSTER_ID {
+            cluster_count += 1
+            at = media_container.webm.read_cluster(
+                buf,
+                at,
+                limit,
+                true,
+                scoped fn(_f: media_container.webm.Frame, _p: Bytes) {
+                    frame_count += 1
+                },
+            )
+                ?=> |_| "cluster"
+        } else {
+            let Some(next_at) = media_container.webm.element_next(e) else {
+                return Error("unknown-size element")
+            }
+            at = next_at
+        }
+    }
+    if cluster_count == 0 || frame_count == 0 {
+        return Error("no frames")
+    }
+    Ok(())
+}
+
+fn load_mux_corpus(d: Dir) -> Result[MuxCorpus, String] waits {
+    let raw = read_bytes(d, "mux_queue.bin")?
+    let total = list.len(raw)
+    let mut pos = 0u64
+    if pos + 4 > total {
+        return Error("truncated mux_queue.bin")
+    }
+    let nclips_u32: u32 = list.word_le(raw, pos)
+    pos += 4
+    let nclips: u64 = int.widen(nclips_u32)
+    let mut clips: List[MuxClipSpec] = list.with_capacity(nclips)
+    let mut total_payload = 0u64
+
+    for _ in 0u64 .. nclips {
+        if pos + 12 > total {
+            return Error("truncated clip header")
+        }
+        let scale: u64 = list.word_le(raw, pos)
+        pos += 8
+        let nt_u32: u32 = list.word_le(raw, pos)
+        pos += 4
+        let ntracks: u64 = int.widen(nt_u32)
+        let mut tracks: List[MuxTrackSpec] = list.with_capacity(ntracks)
+        for _ in 0u64 .. ntracks {
+            if pos + 16 > total {
+                return Error("truncated track")
+            }
+            let num: u64 = list.word_le(raw, pos)
+            pos += 8
+            let codec_tag = raw[pos]
+            let channels = raw[pos + 1]
+            let param_a: u16 = list.word_le(raw, pos + 2)
+            let param_b: u16 = list.word_le(raw, pos + 4)
+            let plen_u16: u16 = list.word_le(raw, pos + 6)
+            pos += 8
+            let plen: u64 = int.widen(plen_u16)
+            if pos + plen > total {
+                return Error("truncated private_data")
+            }
+            let mut priv_data: Bytes = list.with_capacity(plen)
+            list.append(mut priv_data, list.slice(raw, pos, pos + plen))
+            pos += plen
+            list.push(
+                mut tracks,
+                MuxTrackSpec(
+                    number: num,
+                    codec_tag: codec_tag,
+                    channels: channels,
+                    param_a: param_a,
+                    param_b: param_b,
+                    private_data: take priv_data,
+                ),
+            )
+        }
+        if pos + 4 > total {
+            return Error("truncated frame count")
+        }
+        let nf_u32: u32 = list.word_le(raw, pos)
+        pos += 4
+        let nframes: u64 = int.widen(nf_u32)
+        let mut frames: List[MuxFrameSpec] = list.with_capacity(nframes)
+        for _ in 0u64 .. nframes {
+            if pos + 21 > total {
+                return Error("truncated frame header")
+            }
+            let tr: u64 = list.word_le(raw, pos)
+            pos += 8
+            let ts: u64 = list.word_le(raw, pos)
+            pos += 8
+            let key = raw[pos]
+            pos += 1
+            let flen_u32: u32 = list.word_le(raw, pos)
+            pos += 4
+            let flen: u64 = int.widen(flen_u32)
+            if pos + flen > total {
+                return Error("truncated frame payload")
+            }
+            let off = pos
+            pos += flen
+            total_payload += flen
+            list.push(mut frames, MuxFrameSpec(track: tr, ts: ts, key: key, offset: off, len: flen))
+        }
+        list.push(mut clips, MuxClipSpec(scale: scale, tracks: take tracks, frames: take frames))
+    }
+    if pos != total {
+        return Error("trailing bytes in mux_queue.bin")
+    }
+    Ok(MuxCorpus(raw: take raw, clips: take clips, total_payload_bytes: total_payload))
+}
+
+fn mux_one_clip(
+    raw: Bytes,
+    clip: MuxClipSpec,
+    mut out: Bytes,
+    mut prefix: Bytes,
+) -> Result[(), String] {
+    let mut tracks: List[media_container.webm.Track] = list.with_capacity(list.len(clip.tracks))
+    let mut track_ids: List[u64] = list.with_capacity(list.len(clip.tracks))
+    for t in clip.tracks {
+        let codec: media_container.webm.Codec = if t.codec_tag == 0 {
+            Opus(t.channels, t.param_a)
+        } else if t.codec_tag == 1 {
+            Vp8(t.param_a, t.param_b)
+        } else if t.codec_tag == 2 {
+            Vp9(t.param_a, t.param_b)
+        } else {
+            Av1(t.param_a, t.param_b)
+        }
+        list.push(
+            mut tracks,
+            media_container.webm.Track(
+                number: t.number,
+                codec: codec,
+                private_data: clone(t.private_data),
+            ),
+        )
+        list.push(mut track_ids, t.number)
+    }
+    media_container.webm.write_init(mut out, clip.scale, tracks) ?=> |_| "write_init failed"
+    let mut q = media_container.webm.interleave(take track_ids, 64)
+    for f in clip.frames {
+        let mut payload: Bytes = list.with_capacity(f.len)
+        list.append(mut payload, list.slice(raw, f.offset, f.offset + f.len))
+        media_container.webm.queue(
+            mut q,
+            media_container.webm.Queued(
+                track: f.track,
+                timestamp: f.ts,
+                key: f.key != 0,
+                data: take payload,
+            ),
+        )
+            ?=> |_| "queue failed"
+        while let Some(take ready) = media_container.webm.next(mut q) {
+            media_container.webm.write_frame(
+                mut prefix,
+                ready.track,
+                ready.timestamp,
+                ready.key,
+                list.len(ready.data),
+            )
+                ?=> |_| "write_frame failed"
+            list.append(mut out, prefix)
+            list.append(mut out, ready.data)
+        }
+    }
+    for t in clip.tracks {
+        media_container.webm.close(mut q, t.number)
+    }
+    while let Some(take ready) = media_container.webm.next(mut q) {
+        media_container.webm.write_frame(
+            mut prefix,
+            ready.track,
+            ready.timestamp,
+            ready.key,
+            list.len(ready.data),
+        )
+            ?=> |_| "write_frame failed"
+        list.append(mut out, prefix)
+        list.append(mut out, ready.data)
+    }
+    Ok(())
+}
+
+fn demux_muxed_summary(
+    buf: Bytes,
+    crc_in: u32,
+    compute_crc: bool,
+) -> Result[(u64, u64, String, u32), String] {
+    let mut crc = crc_in
+    let total = list.len(buf)
+    let mut tcnt = 0u64
+    let init = media_container.webm.read_init(
+        buf,
+        0,
+        scoped fn(_t: media_container.webm.TrackInfo, _c: Bytes, _p: Bytes) {
+            tcnt += 1
+        },
+    )
+        ?=> |_| "remux read_init failed"
+    let limit = option.unwrap_or(init.declared_end, total)
+    let mut fcnt = 0u64
+    let mut sha = std.sha256.start()
+    let mut scratch: Bytes = list.with_capacity(32)
+    let mut at = init.next_element
+    while at < limit {
+        let e = media_container.webm.read_element(buf, at, limit)
+            ?=> |_| "remux read_element failed"
+        if media_container.webm.element_id(e) == CLUSTER_ID {
+            at = media_container.webm.read_cluster(
+                buf,
+                at,
+                limit,
+                true,
+                scoped fn(frame: media_container.webm.Frame, payload: Bytes) {
+                    let ts_u64: u64 = int.truncate(frame.timestamp)
+                    let key_u8: u8 = if frame.key {
+                        1
+                    } else {
+                        0
+                    }
+                    let n = list.len(payload)
+                    sha_add_u64_le(mut sha, frame.track)
+                    sha_add_u64_le(mut sha, ts_u64)
+                    std.sha256.add_byte(mut sha, key_u8)
+                    sha_add_u64_le(mut sha, n)
+                    std.sha256.add(mut sha, payload, 0, n)
+                    if compute_crc {
+                        list.clear(mut scratch)
+                        list.put_word_le(mut scratch, frame.track)
+                        list.put_word_le(mut scratch, ts_u64)
+                        list.push(mut scratch, key_u8)
+                        list.put_word_le(mut scratch, n)
+                        crc = std.crc32.update(crc, scratch, 0, 25)
+                        crc = std.crc32.update(crc, payload, 0, n)
+                    }
+                    fcnt += 1
+                },
+            )
+                ?=> |_| "remux read_cluster failed"
+        } else {
+            let Some(next_at) = media_container.webm.element_next(e) else {
+                return Error("remux unknown element")
+            }
+            at = next_at
+        }
+    }
+    Ok((tcnt, fcnt, std.digest.to_hex(std.sha256.finish(sha)), crc))
+}
+
+fn verify(d: Dir) -> Result[(), String] waits {
+    let mut verdicts = ""
+    for i in 0u64 .. VALID {
+        let buf = read_bytes(d, "clip\(i).webm")?
+        let line = verify_one_clip(i, buf)?
+        string.push(mut verdicts, line)
+    }
+    for i in 0u64 .. BAD {
+        let buf = read_bytes(d, "bad\(i).webm")?
+        if result.is_ok(try_demux_strict(buf)) {
+            return Error("hirsel accepted malformed bad\(i).webm")
+        }
+        string.push(mut verdicts, "bad \(i) refused_demux\n")
+    }
+    std.file.write(d, "hirsel.verdicts", string.as_bytes(verdicts))
+        ?=> |_| "cannot write hirsel.verdicts"
+
+    let corpus = load_mux_corpus(d)?
+    let mut self_mux = ""
+    let mut out: Bytes = list.with_capacity(2097152)
+    let mut prefix: Bytes = list.with_capacity(64)
+    for i in 0u64 .. list.len(corpus.clips) {
+        mux_one_clip(corpus.raw, corpus.clips[i], mut out, mut prefix)?
+        std.file.write(d, "hirsel_mux_\(i).webm", out) ?=> |_| "cannot write hirsel_mux_\(i).webm"
+        let (tcnt, fcnt, hex, _) = demux_muxed_summary(out, 0, false)?
+        string.push(mut self_mux, "mux \(i) tracks=\(tcnt) frames=\(fcnt) sha=\(hex)\n")
+    }
+    std.file.write(d, "hirsel_self_mux.verdicts", string.as_bytes(self_mux))
+        ?=> |_| "cannot write hirsel_self_mux.verdicts"
+    Ok(())
+}
+
+fn cross(d: Dir) -> Result[(), String] waits {
+    let mut out = ""
+    for i in 0u64 .. MUX_CLIPS {
+        let buf = read_bytes(d, "peer_mux_\(i).webm")?
+        let (tcnt, fcnt, hex, _) = demux_muxed_summary(buf, 0, false)?
+        string.push(mut out, "mux \(i) tracks=\(tcnt) frames=\(fcnt) sha=\(hex)\n")
+    }
+    std.file.write(d, "hirsel_cross.verdicts", string.as_bytes(out))
+        ?=> |_| "cannot write hirsel_cross.verdicts"
+    Ok(())
+}
