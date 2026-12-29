@@ -1091,6 +1091,7 @@ pub fn frame_census_with(
     } else {
         let mut jobs: List[CensusJob] = ir.empty_list()
         let mut costs: List[u64] = ir.empty_list()
+        let mut missing = 0u64
         for k in 0u64 .. list.len(link.members) {
             let mem = view link.members[k]
             let Some(cs) = member.code_section(mem) else {
@@ -1123,6 +1124,7 @@ pub fn frame_census_with(
                     id,
                 ) = sym && option.is_some(placed) && !map.contains(found.moves, id) {
                     if let Some(slot) = ir.map_get(s.inputs.index, id) {
+                        missing += 1
                         list.len(native.input_body(s.inputs.rows[slot]).insts)
                             + list.len(mem.exec.insns)
                             + 1
@@ -1137,8 +1139,8 @@ pub fn frame_census_with(
             }
         }
         let n = list.len(jobs)
-        let workers = if n >= 4 && option.is_some(placed) {
-            native.par_width(n, None)
+        let workers = if n >= 4 && missing > 1 {
+            native.par_width(missing, None)
         } else {
             1u64
         }
@@ -1807,17 +1809,37 @@ fn remark_job_rows(
         }
         None => None,
     }
+    let no_facts: Option[List[(String, u64)]] = None
+    let providers = if let Some(
+        (digest, _),
+    ) = map.get(
+        s.inputs.slots,
+        job.id,
+    ) && map.contains(native.whole_stack_cache(s).entries, digest) {
+        view no_facts
+    } else {
+        view wants.facts
+    }
     let Some(src) = view job.src else {
-        let census = match (file_offset, names) {
-            (
-                Some(start),
-                Some(names),
-            ) => Some(
-                evidence.fast_traffic_json(b, mem, image, start, sec.len, names, mut sel_scratch)?,
-            ),
-            (None | Some(..), None) | (None, Some(..)) => None,
+        let (census, facts) = if let (Some(start), Some(names)) = (file_offset, view names) {
+            let (
+                take text,
+                take facts,
+            ) = evidence.traffic_and_facts(
+                b,
+                mem,
+                image,
+                start,
+                sec.len,
+                names,
+                mut sel_scratch,
+                providers,
+            )?
+            (Some(take text), take facts)
+        } else {
+            (None, None)
         }
-        return Ok(RemarkRows(definitions: [], costs: [], census: take census, facts: None))
+        return Ok(RemarkRows(definitions: [], costs: [], census: take census, facts: take facts))
     }
     let evidence.BodyReport(
         compiled: take compiled,
@@ -1836,7 +1858,7 @@ fn remark_job_rows(
         target,
         s.x86_v3,
         names,
-        view wants.facts,
+        providers,
         mut enc_scratch,
     )?
     let body_placed = match placed {
@@ -2627,12 +2649,36 @@ fn remark_keys(
     wants: RemarkWants,
     workers: u64,
 ) -> List[Option[Digest]] {
+    // Only units referenced by put_written contribute bytes to a body key.
+    let mut used: List[bool] = []
+    ir.fill(mut used, list.len(m.units), false)
+    for j in 0u64 .. list.len(jobs) {
+        if option.is_none(named[j].digest) {
+            continue
+        }
+        if option.is_some(view jobs[j].src) {
+            if let Some(at) = written_at(m, c, int.widen(jobs[j].id)) {
+                used[check.source_file(m, at)] = true
+            }
+        }
+        for number in named[j].sources {
+            if let Some(i) = check.numbered_source(c, number) {
+                if let Some(at) = written_at(m, c, i) {
+                    used[check.source_file(m, at)] = true
+                }
+            }
+        }
+    }
     let units = striped(
         workers,
         scoped fn(from: u64, step: u64) -> Bytes {
             let mut out: Bytes = []
             for i in 0u64 .. list.len(m.units) {
                 if i % step == from {
+                    if !used[i] {
+                        put_digest(mut out, [0u32; 8])
+                        continue
+                    }
                     let mut framed: Bytes = []
                     put_unit(mut framed, m, i, generated[i])
                     put_digest(mut out, check.digest_bytes(framed))
@@ -2644,6 +2690,9 @@ fn remark_keys(
     let mut place: Map[u32, u64] = map.new()
     let mut ids: List[u32] = []
     for row in named {
+        if option.is_none(row.digest) {
+            continue
+        }
         for id in row.functions {
             if !ir.map_contains(place, id) {
                 ir.map_insert(mut place, id, list.len(ids))
@@ -2694,6 +2743,10 @@ fn remark_keys(
             let mut out: Bytes = []
             for j in 0u64 .. list.len(jobs) {
                 if j % step != from {
+                    continue
+                }
+                if option.is_none(named[j].digest) {
+                    put_digest(mut out, [0u32; 8])
                     continue
                 }
                 let job = view jobs[j]
@@ -2875,6 +2928,7 @@ fn fast_source_remarks(
         Some(take index) => take index,
         None => RemarkIndex(packs: [], rows: [], groups: map.new()),
     }
+    let keeps = keeps && (s.write_cache || !list.is_empty(held.rows))
     let sums = summaries(s, earlier, held.groups)
     let mut named: List[NamedInBody] = list.with_capacity(n)
     for job in view jobs {
@@ -3211,7 +3265,7 @@ fn fast_source_remarks(
             ir.push(mut cost_spans, (row.part, row.costs.0, row.costs.1))
         }
     }
-    let plan = if keeps && total_used < KEPT_BUDGET {
+    let plan = if keeps && s.write_cache && total_used < KEPT_BUDGET {
         Some(remark_plan(held, rows, live, keys, at, now, sums))
     } else {
         None

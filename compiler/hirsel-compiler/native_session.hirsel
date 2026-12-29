@@ -917,11 +917,11 @@ pub fn warm_whole_stack_cache_with(
     let Some(link) = checked_link(s) else {
         return Error("whole-stack rows need a checked link")
     }
-    let mut active_keys: List[Digest] = ir.empty_list()
+    let mut active: Map[Digest, bool] = map.new()
     let mut next_entries: Map[Digest, WholeStackBodyFacts] = map.new()
     let mut miss_keys: List[Digest] = ir.empty_list()
     let mut miss_jobs: List[(u64, bool)] = ir.empty_list()
-    let mut queued: Map[Digest, bool] = map.new()
+    let mut local: Map[u64, WholeStackBodyFacts] = map.new()
     for slot in 0u64 .. list.len(s.inputs.rows) {
         if slot + 1 >= list.len(link.members) {
             return Error("whole-stack rows: a compiled member is missing from the link")
@@ -939,11 +939,16 @@ pub fn warm_whole_stack_cache_with(
             return Error("whole-stack rows: a body was not kept")
         }
         let Some((digest, _)) = map.get(s.inputs.slots, number) else {
+            if let Some(found) = map.get(known, slot) {
+                ir.map_insert(mut local, slot, ir.dup(found))
+            }
             continue
         }
-        ir.push(mut active_keys, digest)
-        if !map.contains(s.whole_stack_cache.entries, digest) && !map.contains(queued, digest) {
-            ir.map_insert(mut queued, digest, true)
+        if map.contains(active, digest) {
+            continue
+        }
+        ir.map_insert(mut active, digest, true)
+        if !map.contains(s.whole_stack_cache.entries, digest) {
             if let Some(found) = map.get(known, slot) {
                 ir.map_insert(mut next_entries, digest, ir.dup(found))
                 continue
@@ -952,22 +957,29 @@ pub fn warm_whole_stack_cache_with(
             ir.push(mut miss_jobs, (slot, member.is_arm64(item.header.target)))
         }
     }
-    let providers = direct.provider_ops()
-    let computed = compute_whole_stack_facts(s, miss_jobs, providers)?
-    for k in 0u64 .. list.len(miss_keys) {
-        ir.map_insert(mut next_entries, miss_keys[k], ir.dup(computed[k]))
+    if map.is_empty(next_entries)
+        && list.is_empty(miss_jobs)
+        && map.len(active) == map.len(s.whole_stack_cache.entries) {
+        s.link_facts = take local
+        s.whole_stack_dirty = false
+        return Ok(())
     }
-    for key in active_keys {
-        if !map.contains(next_entries, key) {
-            if let Some(found) = map.get(s.whole_stack_cache.entries, key) {
-                ir.map_insert(mut next_entries, key, ir.dup(found))
-            }
+    if !list.is_empty(miss_jobs) {
+        let computed = compute_whole_stack_facts(s, miss_jobs, direct.provider_ops())?
+        let mut i = 0u64
+        for take facts in take computed {
+            map.insert(mut next_entries, miss_keys[i], take facts)
+            i += 1
         }
     }
-    let changed = map.len(queued) != 0
-        || map.len(next_entries) != map.len(s.whole_stack_cache.entries)
+    for (key, _) in active {
+        if let Some(take facts) = map.remove(mut s.whole_stack_cache.entries, key) {
+            map.insert(mut next_entries, key, take facts)
+        }
+    }
+    s.link_facts = take local
     s.whole_stack_cache.entries = take next_entries
-    s.whole_stack_dirty = changed
+    s.whole_stack_dirty = true
     Ok(())
 }
 
@@ -986,7 +998,6 @@ pub fn whole_stack_rows(
     let Some(link) = checked_link(s) else {
         return Error("whole-stack rows need a checked link")
     }
-    let providers = direct.provider_ops()
     let declared = list.len(m.functions)
     let mut active: List[(u64, u32, u64, Option[Digest])] = ir.empty_list()
     let mut sites: List[(u64, u64)] = ir.empty_list()
@@ -1014,7 +1025,7 @@ pub fn whole_stack_rows(
         }
         let hit = match key {
             Some(d) => map.contains(s.whole_stack_cache.entries, d),
-            None => false,
+            None => map.contains(s.link_facts, slot),
         }
         let pos = list.len(active)
         ir.push(mut active, (slot, number, cs, key))
@@ -1024,7 +1035,11 @@ pub fn whole_stack_rows(
             ir.push(mut miss_jobs, (slot, member.is_arm64(item.header.target)))
         }
     }
-    let computed = compute_whole_stack_facts(s, miss_jobs, providers)?
+    let computed = if list.is_empty(miss_jobs) {
+        []
+    } else {
+        compute_whole_stack_facts(s, miss_jobs, direct.provider_ops())?
+    }
     let mut miss_at: Map[u64, u64] = map.new()
     for k in 0u64 .. list.len(miss_pos) {
         ir.map_insert(mut miss_at, miss_pos[k], k)
@@ -1048,7 +1063,10 @@ pub fn whole_stack_rows(
                 Some(cached) => ir.dup(cached),
                 None => ir.dup(computed[option.unwrap(map.get(miss_at, k))]),
             },
-            None => ir.dup(computed[option.unwrap(map.get(miss_at, k))]),
+            None => match map.get(s.link_facts, slot) {
+                Some(known) => ir.dup(known),
+                None => ir.dup(computed[option.unwrap(map.get(miss_at, k))]),
+            },
         }
         ir.push(
             mut out,
@@ -1722,6 +1740,8 @@ pub type Session {
     spans: Spans,
     link_ends: List[(String, u64)],
     store_reason: Option[ReuseReason],
+    // Rows without a persistent member digest are valid for this link alone.
+    link_facts: Map[u64, WholeStackBodyFacts],
     whole_stack_cache: WholeStackCache,
     whole_stack_dirty: bool
 }
@@ -1874,6 +1894,7 @@ pub fn session() -> Session {
         spans: no_spans(),
         link_ends: [],
         store_reason: None,
+        link_facts: map.new(),
         whole_stack_cache: empty_whole_stack_cache(),
         whole_stack_dirty: false,
     )
@@ -3588,6 +3609,7 @@ fn publish(
         }
     }
     s.inputs = take ready
+    s.link_facts = map.new()
     if let Some((_, take members)) = take prior {
         keep_pages_index(mut s.inputs, take members, wanted, take known, s.backing)
     }
