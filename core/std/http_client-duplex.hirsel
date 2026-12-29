@@ -107,12 +107,11 @@ fn forward_upload[S: send](take job: UploadJob[S]) -> Option[WriteHalf] waits {
 }
 
 fn watch_response(
-    take input: Receiver[ReadHalf],
+    take input: Receiver[(ReadHalf, u64)],
     clock: Clock,
-    deadline: u64,
     take events: Sender[DuplexEvent],
 ) waits {
-    while let Ok(take half) = channel.receive(input) {
+    while let Ok((take half, deadline)) = channel.receive(input) {
         let mut reader_half = take half
         let ready = match host.recv_ready(mut reader_half, At(clock, deadline)) {
             Ok(()) => Ok(()),
@@ -204,6 +203,7 @@ pub fn duplex[S: send](
         authority: take authority,
         clock: c,
         deadline,
+        silence_ns,
         heads: take conn_heads,
         secure,
         authenticated_end,
@@ -215,18 +215,11 @@ pub fn duplex[S: send](
     let notice = UploadStatus(events: channel.sender(events), outcome: Error(Upstream(Cancelled)))
         ?=> |(cap, _)| Reservation(cap)
     let mut response = take wire
-    let (listen, requests): (Sender[ReadHalf], Receiver[ReadHalf]) = channel.new(1)
-    let reading = task.try_spawn(
-        tasks,
-        bytes 0u64,
-        take requests,
-        c,
-        deadline,
-        take events,
-        watch_response,
-    )
+    let (listen, requests): (Sender[(ReadHalf, u64)], Receiver[(ReadHalf, u64)]) = channel.new(1)
+    let reading = task.try_spawn(tasks, bytes 0u64, take requests, c, take events, watch_response)
         ?=> |(cap, _)| Reservation(cap)
-    result.unwrap(channel.try_send(listen, take input))
+    let mut until = receive_deadline(c, deadline, silence_ns)
+    result.unwrap(channel.try_send(listen, (take input, until)))
     let job = UploadJob(
         writer: take writer,
         status: take notice,
@@ -244,7 +237,7 @@ pub fn duplex[S: send](
         ?=> |(cap, _)| Reservation(cap)
     let mut write_failure: Option[Error] = None
     let received: Result[(ReadHalf, ParsedFinal), RelayError] = loop {
-        match channel.receive_until(inbox, At(c, deadline)) {
+        match channel.receive_until(inbox, At(c, until)) {
             Ok(Wrote(Ok(()))) => {},
             Ok(Wrote(Error(Upstream(Write(e))))) => {
                 write_failure = Some(Write(e))
@@ -254,9 +247,7 @@ pub fn duplex[S: send](
                 let mut input_half = take ready
                 let arrived = match readiness {
                     Error(e) => Error(e),
-                    Ok(
-                        (),
-                    ) => receive_wire(mut input_half, mut response, http1.HEAD_MAX, c, deadline),
+                    Ok(()) => receive_wire(mut input_half, mut response, http1.HEAD_MAX, c, until),
                 }
                 if let Error(e) = arrived {
                     break Error(Upstream(
@@ -271,10 +262,10 @@ pub fn duplex[S: send](
                 }
                 match scan_head(mut response, mut heads, head_request, body_max, Ordinary) {
                     Ok(GotFinal(info)) => break Ok((take input_half, info)),
-                    Ok(NoHead)
-                        | Ok(
-                            GotContinue,
-                        ) => result.unwrap(channel.try_send(listen, take input_half)),
+                    Ok(NoHead) | Ok(GotContinue) => {
+                        until = receive_deadline(c, deadline, silence_ns)
+                        result.unwrap(channel.try_send(listen, (take input_half, until)))
+                    },
                     Error(e) => break Error(Upstream(
                         match write_failure {
                             Some(first) => first,
@@ -347,7 +338,7 @@ pub fn duplex[S: send](
         authority: take authority,
         clock: c,
         deadline,
-        silence_ns: None,
+        silence_ns,
         heads: take heads,
         state: Download(DownloadState(
             decoder: take decoder,

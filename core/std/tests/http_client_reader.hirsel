@@ -157,6 +157,23 @@ fn trailer_reader_captures_only_at_framed_end() {
     assert(std.http_client.status(std.http_client.response_head(r)) == 204 && first == b"one")
 }
 
+@test
+fn chunk_prefix_errors_preserve_output() {
+    let mut out: Bytes = list.with_capacity(3)
+    result.unwrap(std.http_client.encode_chunk_prefix(mut out, 15))
+    assert(out == b"f\r\n")
+    let Error(InvalidRequest) = std.http_client.encode_chunk_prefix(mut out, 0) else {
+        fail("zero is the terminal chunk")
+    }
+    assert(out == b"f\r\n")
+    let Error(TooLarge) = std.http_client.encode_chunk_prefix(mut out, 0xffffffffffffffff) else {
+        fail("oversized prefix")
+    }
+    assert(out == b"f\r\n")
+    result.unwrap(std.http_client.encode_chunk_prefix(mut out, 1))
+    assert(out == b"1\r\n")
+}
+
 fn digest_names() -> List[Bytes] {
     let mut names: List[Bytes] = list.new()
     list.push(mut names, std.http.copy_bytes(b"Digest-Example"))
@@ -3063,4 +3080,75 @@ fn http_client_authority_tunnel(n: Net, c: Clock) waits {
     result.unwrap(std.net.send_all(mut writer, b"ok", b"", until))
     list.clear(mut wire)
     assert(result.unwrap(std.net.read_exact(mut rx, mut wire, 2, until)) && wire == b"ok")
+}
+
+const SILENCE_NS: u64 = 100000000
+
+fn duplex_silent_peer(take listener: Listener, c: Clock, end: u64, send_head: bool) waits {
+    let mut site = take listener
+    let until = At(c, end)
+    let (take sock, _) = result.unwrap(host.accept(mut site, until))
+    let (take r, take w) = net.split(take sock)
+    let mut input = take r
+    let mut output = take w
+    let _ = http_fetch_proxy.read_head(mut input, until)
+    if send_head {
+        let start = host.mono_ns(c)
+        host.sleep_until(c, start + SILENCE_NS * 3 / 4)
+        result.unwrap(net.send_all(mut output, b"HTTP/1.1 200 OK\r\n", b"", until))
+        host.sleep_until(c, start + SILENCE_NS * 3 / 2)
+        result.unwrap(net.send_all(mut output, b"Content-Length: 1\r\n\r\n", b"", until))
+    }
+    host.sleep_until(c, end)
+}
+
+fn duplex_silence(n: Net, c: Clock, tasks: Tasks) -> bool waits {
+    let req = std.http_client.Request(method: "POST", target: "/", headers: [], body: Chunked)
+    for send_head in [false, true] {
+        let (take site, addr) = result.unwrap(host.listen(n, net.localhost(0), 1))
+        let end = host.mono_ns(c) + 10 * SILENCE_NS
+        let peer = task.spawn(tasks, bytes 65536, take site, c, end, send_head, duplex_silent_peer)
+        let mut conn = result.unwrap(std.http_client.dial(n, addr, "example.test", c, req, end))
+        std.http_client.set_silence(mut conn, Some(SILENCE_NS))
+        let source = DuplexPullSource(
+            chunks: [],
+            at: 0,
+            hold_after: false,
+            clock: c,
+            hold_until: end,
+        )
+        let start = host.mono_ns(c)
+        let reply = std.http_client.duplex(
+            take conn,
+            tasks,
+            take source,
+            pull_duplex_chunks,
+            list.with_capacity(64),
+            4096,
+            65536,
+            std.http_client.UploadTiming(deadline: end, write_ms: 1000),
+        )
+        if send_head {
+            let mut download = result.unwrap(take reply)
+            assert(std.http_client.status(std.http_client.head(download)) == 200)
+            let mut out: Bytes = list.with_capacity(1)
+            let before = host.mono_ns(c)
+            let Error(Deadline) = std.http_client.read(mut download, mut out) else {
+                return false
+            }
+            assert(host.mono_ns(c) == before + SILENCE_NS)
+        } else {
+            let Error(Upstream(Deadline)) = reply else {
+                return false
+            }
+            assert(host.mono_ns(c) == start + SILENCE_NS)
+        }
+        result.unwrap(task.join(take peer))
+    }
+    true
+}
+
+@test
+fn duplex_renews_head_silence_and_preserves_it_for_body(tasks: Tasks) waits {
+    network.simulated_uncut(tasks, duplex_silence)
 }
