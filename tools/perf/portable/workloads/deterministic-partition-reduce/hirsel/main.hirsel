@@ -1,0 +1,230 @@
+type Columns: shareable + cross {
+    key: Bytes,
+    micros: List[u32],
+    weight: List[f64],
+}
+
+type Report: plain + cross {
+    count: Inline[u64, 256],
+    sum: Inline[u64, 256],
+    weight: f64,
+}
+
+type Piece = collections.reduce.Partial[Report, ()]
+
+fn columns(n: u64, hot: bool) -> Shared[Columns] {
+    let mut key: Bytes = list.with_capacity(n)
+    let mut micros: List[u32] = list.with_capacity(n)
+    let mut weight: List[f64] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        let k: u8 = if hot && i & 15 != 0 {
+            7u8
+        } else {
+            int.truncate((i * 2654435761 + 12345) >> 24)
+        }
+        let v = (i * 48271 + (i >> 7) * 97 + 17) % 1000003
+        list.push(mut key, k)
+        list.push(mut micros, int.narrow(v))
+        let x: f64 = float.from_int(v)
+        list.push(mut weight, x / 10.0)
+    }
+    shared.new(Columns(key: take key, micros: take micros, weight: take weight))
+}
+
+fn empty() -> Report {
+    Report(count: [0; 256], sum: [0; 256], weight: 0.0)
+}
+
+fn fold(take data: Shared[Columns], lo: u64, hi: u64, fp: bool) -> Piece {
+    let mut r = empty()
+    let mut weight = 0.0f64
+    let keys = list.slice(data.key, lo, hi)
+    let values = list.slice(data.micros, lo, hi)
+    if fp {
+        let weights = list.slice(data.weight, lo, hi)
+        for i in 0u64 .. list.len(keys) {
+            let k: u64 = int.widen(keys[i])
+            r.count[k] = int.wrapping_add(r.count[k], 1)
+            r.sum[k] = int.wrapping_add(r.sum[k], int.widen(values[i]))
+            weight += weights[i]
+        }
+    } else {
+        for i in 0u64 .. list.len(keys) {
+            let k: u64 = int.widen(keys[i])
+            r.count[k] = int.wrapping_add(r.count[k], 1)
+            r.sum[k] = int.wrapping_add(r.sum[k], int.widen(values[i]))
+        }
+    }
+    r.weight = weight
+    Ready(r)
+}
+
+fn merge(mut r: Report, take part: Report) {
+    for k in 0u64 .. 256 {
+        r.count[k] += part.count[k]
+        r.sum[k] += part.sum[k]
+    }
+    r.weight += part.weight
+}
+
+fn reduce_batch(t: Tasks, c: Cores, data: Shared[Columns], workers: u64, fp: bool) -> Report waits {
+    let plan = collections.reduce.Plan(block_rows: 4096, max_partials: 4, workers)
+    let Ok(
+        result,
+    ) = collections.reduce.partition(
+        list.len(data.key),
+        plan,
+        empty(),
+        scoped fn(lo: u64, hi: u64) -> Piece {
+            fold(shared.share(data), lo, hi, fp)
+        },
+        scoped fn(lo: u64, hi: u64) -> Result[Task[Piece], Capacity] {
+            match task.try_spawn_unit_on(t, c, bytes 262144, shared.share(data), lo, hi, fp, fold) {
+                Ok(take h) => Ok(take h),
+                Error((cap, _)) => Error(cap),
+            }
+        },
+        fn(take h: Task[Piece]) -> Result[Piece, JoinError] waits {
+            task.join(take h)
+        },
+        merge,
+    ) else {
+        fail("reduction refused or worker failed")
+    }
+    result
+}
+
+fn serial(data: Columns, fp: bool) -> Report {
+    let n = list.len(data.key)
+    let stride = if n == 4194304 {
+        1048576u64
+    } else {
+        4096u64
+    }
+    let mut r = empty()
+    let mut lo = 0u64
+    while lo < n {
+        let hi = order.min(n, lo + stride)
+        let mut weight = 0.0f64
+        for i in lo .. hi {
+            let k: u64 = int.widen(data.key[i])
+            r.count[k] += 1
+            r.sum[k] += int.widen(data.micros[i])
+            if fp {
+                weight += data.weight[i]
+            }
+        }
+        r.weight += weight
+        lo = hi
+    }
+    r
+}
+
+fn toggle(d: Dir, dir: String, command: String) -> Result[(), String] waits {
+    let mut ctl = std.file.open(d, "\(dir)/perf.ctl", Write) ?=> |_| "cannot open perf.ctl"
+    std.file.write_all(mut ctl, string.as_bytes(command)) ?=> |_| "cannot write perf.ctl"
+    std.file.close(take ctl) ?=> |_| "cannot close perf.ctl"
+    let mut ack = std.file.open(d, "\(dir)/perf.ack", Read) ?=> |_| "cannot open perf.ack"
+    let mut got: Bytes = list.with_capacity(5)
+    while list.len(got) < 5 limit 5 {
+        let n = std.file.read_into(mut ack, mut got) ?=> |_| "cannot read perf.ack"
+        if n == 0 {
+            return Error("perf.ack closed")
+        }
+    }
+    std.file.close(take ack) ?=> |_| "cannot close perf.ack"
+    if got != b"ack\n\x00" {
+        return Error("perf did not acknowledge")
+    }
+    Ok(())
+}
+
+fn number(argv: Args, at: u64) -> Result[u64, String] {
+    let Some(text) = args.get(argv, at) else {
+        return Error("missing argument")
+    }
+    let n: u64 = int.parse(text) ?=> |_| "number"
+    Ok(n)
+}
+
+fn run(
+    argv: Args,
+    t: Tasks,
+    c: Cores,
+    d: Dir,
+    clock: Clock,
+    out: Stdout,
+) -> Result[(), String] waits {
+    let Some(mode) = args.get(argv, 0) else {
+        return Error("missing mode")
+    }
+    if mode == "oracle" {
+        return oracle(t, c, out)
+    }
+    let n = number(argv, 1)?
+    if n > 4194304 {
+        return Error("row bound")
+    }
+    let data = columns(n, args.get(argv, 2) == Some("hot"))
+    if mode == "corpus" {
+        return corpus(out, data)
+    }
+    let workers = number(argv, 3)?
+    let calls = number(argv, 4)?
+    let fp = mode == "fixed" || mode == "serial-fixed"
+    let plain = mode == "serial-integer" || mode == "serial-fixed"
+    if (!plain && !fp && mode != "integer") || workers < 1 || workers > 4 || calls == 0 {
+        return Error("mode, workers or calls")
+    }
+    let mut last = if plain {
+        serial(data, fp)
+    } else {
+        reduce_batch(t, c, data, workers, fp)
+    }
+    let mut gate: Option[String] = None
+    if let Some(at) = args.get(argv, 5) {
+        if result.is_ok(std.dir.stat(d, "\(at)/perf.ctl")) {
+            gate = Some(clone(at))
+        }
+    }
+    let mut token = 0u64
+    if let Some(at) = gate {
+        toggle(d, at, "enable\n")?
+    }
+    let start = host.mono_ns(clock)
+    for i in 0u64 .. calls {
+        last = if plain {
+            serial(data, fp)
+        } else {
+            reduce_batch(t, c, data, workers, fp)
+        }
+        token += last.count[i & 255] + last.sum[i & 255]
+    }
+    let ns = host.mono_ns(clock) - start
+    if let Some(at) = gate {
+        toggle(d, at, "disable\n")?
+    }
+    verify(last, serial(data, fp))
+    let bits = float.to_bits64(last.weight)
+    stdout.write(
+        out, "{\"calls\":\(calls),\"rows\":\(calls * n),\"kernel_ns\":\(ns),\"token\":\"\(token)\",\"bits\":\"\(bits)\"}\n",
+    )
+        ?=> |_| "stdout"
+    Ok(())
+}
+
+pub fn main(
+    argv: Args,
+    t: Tasks,
+    c: Cores,
+    d: Dir,
+    clock: Clock,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), Exit] waits {
+    if let Error(why) = run(argv, t, c, d, clock, out) {
+        let _ = stderr.write(err, "\(why)\n")
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}
