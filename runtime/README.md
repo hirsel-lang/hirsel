@@ -41,8 +41,10 @@ pool handle, packed HIRMOD bytes and length, the trusted 32-byte module
 digest and writable space for the 32-byte key. Success returns zero.
 The host checks target, ABI, zero policy, authenticated blocks, imported
 rows and relocations before publishing the entry. A pool limits installed
-images to 64 MiB and retired images to 256 MiB. Eviction removes key lookup
-while outstanding handles, dispatches and PC pins keep their image live.
+images to 64 MiB and retired images to 256 MiB. An admission that needs room
+first evicts loaded images that nothing names, least recently loaded first.
+Eviction removes key lookup while outstanding handles, dispatches and PC pins
+keep their image live.
 
 Run the [native test driver](hirsel-native-tests/README.md) with all three
 archives in the tools directory. The `native-archive` mode builds the

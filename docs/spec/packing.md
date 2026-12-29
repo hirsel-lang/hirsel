@@ -910,8 +910,10 @@ entry whose `signature` digest equals the digest of `F`.
    Publish consumes the reservation and the loader charges any newly retired image until its
    cohort is recycled. Starting with an empty slot and reusing the same image require no
    retirement bytes. There is no limit on how many generations are alive or for how long.
-6. **Installed code.** A pool has an **installed-code byte budget**. A load that would
-   exceed it fails with `Capacity`.
+6. **Installed code.** A pool has an **installed-code byte budget**. A load or an
+   admission that needs room reclaims images that were loaded and that nothing names,
+   least recently loaded first. When reclaiming all of them would not make room, it
+   reclaims none and fails with `Capacity`.
 7. **Unload.** When an image's count reaches zero it is handed to the loader, which
    retires it at its next reclaim and recycles its cohort when the cohort is dead
    (PACK-4 step 5). Until that reclaim, a load of the same digest installs a new image.

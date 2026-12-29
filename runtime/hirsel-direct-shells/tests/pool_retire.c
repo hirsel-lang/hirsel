@@ -10,7 +10,7 @@
 
 typedef uintptr_t Word;
 typedef struct { const char *name; size_t len; } Name;
-typedef struct { Word size; uint8_t digest[32], key[32], raw[73728]; } Frame;
+typedef struct { Word size; uint8_t digest[32], key[32], raw[262144]; } Frame;
 extern Word hirsel_pack_open_pool(Name);
 extern long hirsel_core_pool_admit(Word, const void *, size_t, const void *, void *);
 extern long hirsel_core_pool_evict(Word, const void *);
@@ -18,13 +18,15 @@ extern uint8_t hirsel_core_code_load(Word, const void *, const void *, const voi
 extern void hirsel_core_code_drop(Word);
 extern Word hirsel_core_pool_pin_pc(Word, void *, Word *);
 extern void hirsel_core_pool_unpin(Word);
+// A pool's words: next, name length, images, resolver, installed bytes, retired bytes.
+enum { POOL_INSTALLED = 4, POOL_LIMIT = 64 << 20 };
 // The registry's own lock and head, then the generation directory's lock and head.
 extern volatile Word registry[4];
 void hirsel_data_decode_component(void *call, void *out) { (void)call; (void)out; assert(0); }
 
 static Word pool, pins[1 << 16];
 static unsigned held;
-static Frame frame;
+static Frame frame, next;
 
 static Word admit(void) {
     static const uint8_t member[32] = {4}, signature[32] = {5};
@@ -84,6 +86,39 @@ static unsigned fill(void) {
     return held;
 }
 
+static uint8_t load(const Frame *f, Word *handle) {
+    static const uint8_t member[32] = {4}, signature[32] = {5};
+    *handle = 0;
+    return hirsel_core_code_load(pool, f->key, member, signature, 0, handle, NULL, NULL);
+}
+
+// The pool is one byte too full for `next` beside `frame`. Only an image that was loaded and
+// that nothing names makes way.
+static void reclaim(void) {
+    uint8_t key[32];
+    Word handle, *installed = (Word *)pool + POOL_INSTALLED;
+    assert(!hirsel_core_pool_admit(pool, next.raw, next.size, next.digest, key));
+    Word incoming = *installed;
+    assert(incoming && !hirsel_core_pool_evict(pool, next.key) && !*installed);
+    assert(!hirsel_core_pool_admit(pool, frame.raw, frame.size, frame.digest, key));
+    Word others = POOL_LIMIT - incoming - *installed + 1;
+    *installed += others;
+    assert(hirsel_core_pool_admit(pool, next.raw, next.size, next.digest, key) == -ENOMEM);
+    assert(!load(&frame, &handle) && handle);
+    assert(hirsel_core_pool_admit(pool, next.raw, next.size, next.digest, key) == -ENOMEM);
+    hirsel_core_code_drop(handle);
+    *installed += POOL_LIMIT;
+    assert(hirsel_core_pool_admit(pool, next.raw, next.size, next.digest, key) == -ENOMEM);
+    assert(!load(&frame, &handle) && handle);
+    hirsel_core_code_drop(handle);
+    *installed -= POOL_LIMIT;
+    assert(!hirsel_core_pool_admit(pool, next.raw, next.size, next.digest, key));
+    assert(*installed == others + incoming);
+    assert(load(&frame, &handle) == 1 && !handle);
+    assert(!load(&next, &handle) && handle);
+    hirsel_core_code_drop(handle);
+}
+
 int main(void) {
     struct sigaction action = {.sa_sigaction = stepped, .sa_flags = SA_SIGINFO};
     assert(!sigaction(SIGTRAP, &action, NULL));
@@ -104,5 +139,8 @@ int main(void) {
     while (held) hirsel_core_pool_unpin(pins[--held]);
     Word pc = admit();
     assert(!hirsel_core_pool_evict(pool, frame.key) && !pin(pc));
-    puts("Pool retirement counts every pinned generation");
+    assert(fread(&next, 1, 72, stdin) == 72 && next.size <= sizeof next.raw);
+    assert(fread(next.raw, 1, next.size, stdin) == next.size);
+    reclaim();
+    puts("Pool retirement counts every pinned generation, and admission reclaims only idle ones");
 }
