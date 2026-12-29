@@ -370,6 +370,50 @@ fn test_cursor_short_suffix_widths(c: Clock) -> Result[(), Error] waits {
                 fail("Table[Bytes, u64] scan must match changing-width keys in both directions")
             }
         }
+        for stop in 0 .. n {
+            let Seen(
+                Seen(value: Ok(()), reads: take reads, ..),
+            ) = look_scoped(
+                r,
+                snap,
+                None,
+                scoped fn(tx: Tx) -> Result[(), Error] {
+                    let mut pos = 0u64
+                    let visit = scoped fn(_row: RowView[Bytes, u64]) -> Result[Visit, Error] {
+                        pos += 1
+                        if pos == stop + 1 {
+                            Ok(Stop)
+                        } else {
+                            Ok(Continue)
+                        }
+                    }
+                    if reverse {
+                        visit_range_reverse(tx, t, Unbounded, Unbounded, visit)??
+                    } else {
+                        visit_range(tx, t, Unbounded, Unbounded, visit)??
+                    }
+                    Ok(())
+                },
+            )? else {
+                fail("changing-width visitor failed")
+            }
+            let idx = if reverse {
+                n - 1 - stop
+            } else {
+                stop
+            }
+            let mut end = catalog.prefix(t.id)?
+            list.append(mut end, table_rows[idx].key)
+            let expected = if reverse {
+                Span(take end, lower_bytes(t.id, Unbounded, true)?)
+            } else {
+                list.push(mut end, 0u8)
+                Span(catalog.prefix(t.id)?, take end)
+            }
+            if !cursor_same_reads(reads, [take expected]) {
+                fail("changing-width visitor must publish exactly the stopped key")
+            }
+        }
         if next(r, mut iter)? != None {
             fail("Table[Bytes, u64] scan must exhaust cleanly")
         }
@@ -726,9 +770,39 @@ fn visitor_tx_staged(mut tx: Tx, t: Table[u64, u64]) -> Result[(), Error] {
     Ok(())
 }
 
+@test
+fn shared_visitor_spans(d: Dir, c: Clock, rng: Random, tasks: Tasks) -> Result[(), Error] waits {
+    let dir = disk_test_directory(d)
+    let mut db = open_funded(tasks, dir, c, rng, lookahead_plan())?
+    let _ = law_table(mut db, "visitor", std.codec.key_u64(), std.codec.of_u64())?
+    let t = table(mut db, "visitor", std.codec.key_u64(), std.codec.of_u64())?
+    let Committed(done) = run(
+        mut db,
+        None,
+        t,
+        fn(mut tx, rows) -> Result[(), Error] {
+            for i in 0u64 .. 512 {
+                put(mut tx, rows, 2 * i, 2 * i + 1)?
+            }
+            Ok(())
+        },
+    )? else {
+        fail("shared visitor fixture refused")
+    }
+    durable(mut db, done.ticket)?
+    let cut = checkpoint(mut db)?
+    durable(mut db, cut)?
+    close(take db)?
+    let cap = open_shared(dir, c, read_only_opening(dir)?)?
+    let ro = shared_read_only(cap)?
+    let r = read_only_reader(ro, 0)?
+    let s = read_only_snapshot(ro)
+    visitor_tx_spans(r, s, t)
+}
+
 fn visitor_tx_spans(r: Reader, s: Snapshot, t: Table[u64, u64]) -> Result[(), Error] waits {
     for reverse in [false, true] {
-        for limit in [1u64, 112u64, 491u64] {
+        for limit in [1u64, 7u64, 112u64, 491u64] {
             let Seen(
                 Seen(value: Ok(count), reads: take visited, ..),
             ) = look(r, s, None, (copy_env(t), reverse, limit), visitor_tx_walk)? else {
@@ -778,7 +852,7 @@ fn visitor_tx_walk(tx: Tx, env: (Table[u64, u64], bool, u64)) -> Result[u64, Err
             if limit == 112 && seen == limit {
                 return Error(seen)
             }
-            if limit == 1 {
+            if seen == limit && limit != 491 {
                 Ok(Stop)
             } else {
                 Ok(Continue)
@@ -908,6 +982,118 @@ fn i8_entries_body(
     Ok(seen)
 }
 
+fn entry_visit_end(k: u64, end: ReadSetEnd) -> Result[Visit, u64] {
+    if k != 18 {
+        return Ok(Continue)
+    }
+    match end {
+        Halt => Ok(Stop),
+        Refuse => Error(k),
+        Raise => fail("entry visitor"),
+        OverBudget => {
+            let excess: Bytes = list.with_capacity(1048576)
+            Error(list.capacity(excess))
+        },
+    }
+}
+
+fn entry_visit_spans(
+    s: Snapshot,
+    id: u32,
+    primary: Option[u64],
+    walk: scoped[view] fn(Tx, ReadSetEnd) -> Result[Result[(), u64], Error],
+) -> Result[(), Error] waits {
+    let r = law_reader(s)
+    let mut through = law_read_key(id, 18, primary)
+    list.push(mut through, 0u8)
+    let expected: List[Read] = [Span(catalog.prefix(id)?, take through)]
+    for end in [Halt, Refuse, Raise, OverBudget] {
+        let Ok(Ok(take outcome)) = (
+            bound bytes 131072u64 {
+                look_scoped(
+                    r,
+                    s,
+                    None,
+                    scoped fn(tx: Tx) -> Result[Result[(), u64], Error] {
+                        walk(tx, end)
+                    },
+                )
+            }
+        ) else {
+            fail("entry scan escaped isolation")
+        }
+        let reads = match end {
+            Halt => {
+                let Seen(Seen(value: Ok(Ok(())), reads: take logs, ..)) = take outcome else {
+                    fail("expected a clean stop from entry scan")
+                }
+                take logs
+            },
+            Refuse => {
+                let Seen(Seen(value: Ok(Error(18)), reads: take logs, ..)) = take outcome else {
+                    fail("expected a visitor error from entry scan")
+                }
+                take logs
+            },
+            Raise => {
+                let Failed(_, take logs) = take outcome else {
+                    fail("expected a panic from entry scan")
+                }
+                take logs
+            },
+            OverBudget => {
+                let Refused(Allocation(_), take logs) = take outcome else {
+                    fail("expected allocation refusal from entry scan")
+                }
+                take logs
+            },
+        }
+        if !cursor_same_reads(reads, expected) {
+            fail("an entry visitor must record exactly through its seventh key")
+        }
+    }
+    // Interrupt the two-part index key at every step. A half-updated suffix
+    // would pair one row's index value with another row's primary key.
+    if let Some(_) = primary {
+        for steps in 1u64 .. 65536 {
+            let outcome = look_scoped(
+                r,
+                s,
+                Some(steps),
+                scoped fn(tx: Tx) -> Result[Result[(), u64], Error] {
+                    walk(tx, Halt)
+                },
+            )?
+            if let Seen(Seen(value: Ok(Ok(())), reads, ..)) = view outcome {
+                if !cursor_same_reads(reads, expected) {
+                    fail("step-bounded scan lost its stopping key")
+                }
+                return Ok(())
+            }
+            let Stopped(_, reads) = view outcome else {
+                fail("step-bounded scan must stop or finish")
+            }
+            if list.is_empty(reads) {
+                continue
+            }
+            let mut whole = false
+            for i in 0u64 .. 7 {
+                let mut high = law_read_key(id, 3 * i, Some(3 * i))
+                list.push(mut high, 0u8)
+                if cursor_same_reads(reads, [Span(catalog.prefix(id)?, take high)]) {
+                    whole = true
+                    break
+                }
+            }
+            if !whole {
+                fail("a step interruption exposed a partial index key")
+            }
+        }
+        fail("step-bounded scan did not reach its stopping key")
+    }
+    Ok(())
+}
+
 // The visitor and the stepped scan match one model across leaves, and read the same keys.
 @test
 fn i8_entry_scans(c: Clock) -> Result[(), Error] waits {
@@ -948,6 +1134,20 @@ fn i8_entry_scans(c: Clock) -> Result[(), Error] waits {
     )? else {
         fail("the code fixture did not commit")
     }
+    entry_visit_spans(
+        snapshot(db),
+        ix.id,
+        None,
+        scoped fn(tx: Tx, end: ReadSetEnd) -> Result[Result[(), u64], Error] {
+            visit_i8_entries(
+                tx,
+                ix,
+                scoped fn(take k: u64, _v: I8Code) -> Result[Visit, u64] {
+                    entry_visit_end(k, end)
+                },
+            )
+        },
+    )?
     for limit in [1u64, 700u64, 5000u64] {
         for visitor in [true, false] {
             let Committed(
@@ -1123,6 +1323,22 @@ fn bytes_entry_scans(c: Clock) -> Result[(), Error] waits {
     )? else {
         fail("the bytes fixture did not commit")
     }
+    entry_visit_spans(
+        snapshot(db),
+        ix.id,
+        Some(18),
+        scoped fn(tx: Tx, end: ReadSetEnd) -> Result[Result[(), u64], Error] {
+            visit_bytes_entries(
+                tx,
+                ix,
+                Unbounded,
+                Unbounded,
+                scoped fn(take _j: u64, take k: u64, _v: BytesEntry) -> Result[Visit, u64] {
+                    entry_visit_end(k, end)
+                },
+            )
+        },
+    )?
     let ub: Bound[u64] = Unbounded
     for limit in [1u64, 700u64, 5000u64] {
         for visitor in [true, false] {
@@ -1362,6 +1578,22 @@ fn string_entry_scans(c: Clock) -> Result[(), Error] waits {
     )? else {
         fail("the string fixture did not commit")
     }
+    entry_visit_spans(
+        snapshot(db),
+        ix.id,
+        Some(18),
+        scoped fn(tx: Tx, end: ReadSetEnd) -> Result[Result[(), u64], Error] {
+            visit_string_entries(
+                tx,
+                ix,
+                Unbounded,
+                Unbounded,
+                scoped fn(take _j: u64, take k: u64, _v: StringEntry) -> Result[Visit, u64] {
+                    entry_visit_end(k, end)
+                },
+            )
+        },
+    )?
     let mut spans: List[List[Read]] = list.new()
     for visitor in [true, false] {
         let Committed(
@@ -1716,32 +1948,23 @@ fn entry_lending_fallback_laws(c: Clock) -> Result[(), Error] waits {
     ]
     for case_idx in 0u64 .. list.len(bad_payloads) {
         let payload = bad_payloads[case_idx]
-        // Install one row into each of the three indexes.
-        let mut kb: Bytes = list.new()
-        std.codec.encode_key(ix_mb.key, mut kb, 7u64)
-        std.codec.encode_key(ix_mb.primary, mut kb, 7u64)
-        let row_b = page_layout.Row(
-            key: clone(kb),
-            value: clone(payload),
-            charge: txn.entry(kb, payload),
-        )
-        install_cursor_law_rows(mut db2, ix_mb.id, [take row_b])?
-
-        let row_s = page_layout.Row(
-            key: clone(kb),
-            value: clone(payload),
-            charge: txn.entry(kb, payload),
-        )
-        install_cursor_law_rows(mut db2, ix_ms.id, [take row_s])?
-
-        let mut ki: Bytes = list.new()
-        std.codec.encode_key(ix_mi.primary, mut ki, 7u64)
-        let row_i = page_layout.Row(
-            key: clone(ki),
-            value: clone(payload),
-            charge: txn.entry(ki, payload),
-        )
-        install_cursor_law_rows(mut db2, ix_mi.id, [take row_i])?
+        let mut pairs: List[page_layout.Row] = list.new()
+        let mut codes: List[page_layout.Row] = list.new()
+        for k in 6u64 .. 9 {
+            let raw = if k == 7 {
+                clone(payload)
+            } else {
+                clone(b"\x00\x00\x02\x00\x00\x00ab")
+            }
+            let mut kb: Bytes = list.new()
+            std.codec.encode_key(ix_mb.key, mut kb, k)
+            std.codec.encode_key(ix_mb.primary, mut kb, k)
+            list.push(mut pairs, make_raw_row(take kb, clone(raw)))
+            list.push(mut codes, make_raw_row(types.key_word(k), take raw))
+        }
+        install_cursor_law_rows(mut db2, ix_mb.id, pairs)?
+        install_cursor_law_rows(mut db2, ix_ms.id, pairs)?
+        install_cursor_law_rows(mut db2, ix_mi.id, codes)?
 
         let snap = snapshot(db2)
         let rdr = law_reader(snap)
@@ -1756,6 +1979,9 @@ fn entry_lending_fallback_laws(c: Clock) -> Result[(), Error] waits {
             copy_env(ix_ms),
             fn(tx: Tx, index: Index[u64, u64, String, String]) -> Result[(), Error] {
                 let mut rows = entries(tx, index, Unbounded, Unbounded)?
+                let Some(_) = next_entry(mut rows)? else {
+                    fail("missing valid entry")
+                }
                 let _ = next_entry(mut rows)?
                 Ok(())
             },
@@ -1771,10 +1997,12 @@ fn entry_lending_fallback_laws(c: Clock) -> Result[(), Error] waits {
             copy_env(ix_ms),
             fn(tx: Tx, index: Index[u64, u64, String, String]) -> Result[(), Error] {
                 let mut rows = entries(tx, index, Unbounded, Unbounded)?
-                let _ = next_string_entry(
-                    mut rows,
-                    fn(take _j: u64, take _k: u64, _v: StringEntry) -> () {},
-                )?
+                for _ in 0u64 .. 2 {
+                    let _ = next_string_entry(
+                        mut rows,
+                        fn(take _j: u64, take _k: u64, _v: StringEntry) -> () {},
+                    )?
+                }
                 Ok(())
             },
         )? else {
@@ -1808,7 +2036,9 @@ fn entry_lending_fallback_laws(c: Clock) -> Result[(), Error] waits {
         if encode_decode_error_tag(es_ref) != encode_decode_error_tag(es_step)
             || encode_decode_error_tag(es_ref) != encode_decode_error_tag(es_vis)
             || !cursor_same_reads(ref_s_reads, step_s_reads)
-            || !cursor_same_reads(ref_s_reads, vis_s_reads) {
+            || !cursor_same_reads(ref_s_reads, vis_s_reads)
+            || !any_read_covers(vis_s_reads, law_read_key(ix_ms.id, 7, Some(7)))
+            || any_read_covers(vis_s_reads, law_read_key(ix_ms.id, 8, Some(8))) {
             fail("string lending scans must match next_entry error and read spans exactly")
         }
 
@@ -1823,6 +2053,9 @@ fn entry_lending_fallback_laws(c: Clock) -> Result[(), Error] waits {
                 copy_env(ix_mb),
                 fn(tx: Tx, index: Index[u64, u64, Bytes, Bytes]) -> Result[(), Error] {
                     let mut rows = entries(tx, index, Unbounded, Unbounded)?
+                    let Some(_) = next_entry(mut rows)? else {
+                        fail("missing valid entry")
+                    }
                     let _ = next_entry(mut rows)?
                     Ok(())
                 },
@@ -1838,10 +2071,12 @@ fn entry_lending_fallback_laws(c: Clock) -> Result[(), Error] waits {
                 copy_env(ix_mb),
                 fn(tx: Tx, index: Index[u64, u64, Bytes, Bytes]) -> Result[(), Error] {
                     let mut rows = entries(tx, index, Unbounded, Unbounded)?
-                    let _ = next_bytes_entry(
-                        mut rows,
-                        fn(take _j: u64, take _k: u64, _v: BytesEntry) -> () {},
-                    )?
+                    for _ in 0u64 .. 2 {
+                        let _ = next_bytes_entry(
+                            mut rows,
+                            fn(take _j: u64, take _k: u64, _v: BytesEntry) -> () {},
+                        )?
+                    }
                     Ok(())
                 },
             )? else {
@@ -1875,7 +2110,9 @@ fn entry_lending_fallback_laws(c: Clock) -> Result[(), Error] waits {
             if encode_decode_error_tag(eb_ref) != encode_decode_error_tag(eb_step)
                 || encode_decode_error_tag(eb_ref) != encode_decode_error_tag(eb_vis)
                 || !cursor_same_reads(ref_b_reads, step_b_reads)
-                || !cursor_same_reads(ref_b_reads, vis_b_reads) {
+                || !cursor_same_reads(ref_b_reads, vis_b_reads)
+                || !any_read_covers(vis_b_reads, law_read_key(ix_mb.id, 7, Some(7)))
+                || any_read_covers(vis_b_reads, law_read_key(ix_mb.id, 8, Some(8))) {
                 fail("bytes lending scans must match next_entry error and read spans exactly")
             }
 
@@ -1888,6 +2125,9 @@ fn entry_lending_fallback_laws(c: Clock) -> Result[(), Error] waits {
                 copy_env(ix_mi),
                 fn(tx: Tx, index: Index[(), u64, List[i8], List[i8]]) -> Result[(), Error] {
                     let mut rows = entries(tx, index, Unbounded, Unbounded)?
+                    let Some(_) = next_entry(mut rows)? else {
+                        fail("missing valid entry")
+                    }
                     let _ = next_entry(mut rows)?
                     Ok(())
                 },
@@ -1903,7 +2143,9 @@ fn entry_lending_fallback_laws(c: Clock) -> Result[(), Error] waits {
                 copy_env(ix_mi),
                 fn(tx: Tx, index: Index[(), u64, List[i8], List[i8]]) -> Result[(), Error] {
                     let mut rows = entries(tx, index, Unbounded, Unbounded)?
-                    let _ = next_i8_entry(mut rows, fn(take _k: u64, _v: I8Code) -> () {})?
+                    for _ in 0u64 .. 2 {
+                        let _ = next_i8_entry(mut rows, fn(take _k: u64, _v: I8Code) -> () {})?
+                    }
                     Ok(())
                 },
             )? else {
@@ -1935,7 +2177,9 @@ fn entry_lending_fallback_laws(c: Clock) -> Result[(), Error] waits {
             if encode_decode_error_tag(ei_ref) != encode_decode_error_tag(ei_step)
                 || encode_decode_error_tag(ei_ref) != encode_decode_error_tag(ei_vis)
                 || !cursor_same_reads(ref_i_reads, step_i_reads)
-                || !cursor_same_reads(ref_i_reads, vis_i_reads) {
+                || !cursor_same_reads(ref_i_reads, vis_i_reads)
+                || !any_read_covers(vis_i_reads, law_read_key(ix_mi.id, 7, None))
+                || any_read_covers(vis_i_reads, law_read_key(ix_mi.id, 8, None)) {
                 fail("i8 lending scans must match next_entry error and read spans exactly")
             }
         }
