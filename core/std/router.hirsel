@@ -98,6 +98,7 @@ pub opaque type Builder[S: send]: send {
 }
 
 type TrieNode: shareable + send {
+    first: Option[(String, u64)],
     literals: Map[String, u64],
     capture: Option[u64],
     exact: Option[u64],
@@ -143,7 +144,8 @@ pub fn response_field[S: send](routes: Router[S]) -> Option[View[ResponseField]]
 }
 
 pub opaque type RouteIndex: shareable + send {
-    methods: Map[Bytes, MethodRoutes],
+    methods: Map[Bytes, u64],
+    tables: List[MethodRoutes],
     method_order: List[String],
 }
 
@@ -502,7 +504,18 @@ fn literal_path(p: Pattern) -> Option[List[String]] {
 }
 
 fn empty_node() -> TrieNode noalloc {
-    TrieNode(literals: map.new(), capture: None, exact: None, tail: None)
+    TrieNode(first: None, literals: map.new(), capture: None, exact: None, tail: None)
+}
+
+fn literal_child(node: TrieNode, name: String) -> Option[u64] noalloc {
+    let Some((first, key)) = view node.first else {
+        return None
+    }
+    if name == first {
+        return Some(key)
+    }
+    let child = map.get(node.literals, name)?
+    Some(child)
 }
 
 fn empty_method_routes() -> MethodRoutes {
@@ -534,11 +547,11 @@ fn trie_has_conflict(
         if p.tail == None {
             return node.exact != None && left == right
         }
-        return left && (!map.is_empty(node.literals) || node.capture != None)
+        return left && (option.is_some(node.first) || node.capture != None)
     }
     match p.pieces[depth] {
         Literal(s) => {
-            if let Some(child) = map.get(node.literals, s) {
+            if let Some(child) = literal_child(node, s) {
                 if trie_has_conflict(nodes, child, p, depth + 1, left, right) {
                     return true
                 }
@@ -558,6 +571,11 @@ fn trie_has_conflict(
                     return true
                 }
             }
+            if let Some((k, child)) = view node.first {
+                if k != "" && trie_has_conflict(nodes, child, p, depth + 1, left, true) {
+                    return true
+                }
+            }
             for (k, child) in node.literals {
                 if k != "" && trie_has_conflict(nodes, child, p, depth + 1, left, true) {
                     return true
@@ -573,12 +591,16 @@ fn trie_insert(mut routes: MethodRoutes, pattern: Pattern, key: u64) {
     for piece in pattern.pieces {
         match piece {
             Literal(s) => {
-                if let Some(child) = map.get(routes.nodes[idx].literals, s) {
+                if let Some(child) = literal_child(routes.nodes[idx], s) {
                     idx = child
                 } else {
                     let next = list.len(routes.nodes)
                     list.push(mut routes.nodes, empty_node())
-                    map.insert(mut routes.nodes[idx].literals, string.from(s), next)
+                    if option.is_none(routes.nodes[idx].first) {
+                        routes.nodes[idx].first = Some((string.from(s), next))
+                    } else {
+                        map.insert(mut routes.nodes[idx].literals, string.from(s), next)
+                    }
                     idx = next
                 }
             },
@@ -603,11 +625,11 @@ fn trie_insert(mut routes: MethodRoutes, pattern: Pattern, key: u64) {
 
 pub fn build[S: send](take b: Builder[S]) -> Result[Router[S], RouteConflict] {
     let Builder(entries: take entries) = take b
-    let mut index = RouteIndex(methods: map.new(), method_order: list.new())
+    let mut index = RouteIndex(methods: map.new(), tables: list.new(), method_order: list.new())
     let mut direct: Map[Bytes, List[u64]] = map.new()
     let mut direct_by_entry: List[Option[DirectPath]] = list.with_capacity(list.len(entries))
     for i in 0 .. list.len(entries) {
-        if !index_route_checked(mut index, entries[i].name.method, entries[i].pattern, i) {
+        if !index_route(mut index, entries[i].name.method, entries[i].pattern, i, true) {
             return Error(RouteConflict())
         }
         let direct_entry = if let Direct(..) = entries[i].route.handler {
@@ -626,40 +648,40 @@ pub fn build[S: send](take b: Builder[S]) -> Result[Router[S], RouteConflict] {
     ))
 }
 
-fn index_route_checked(mut index: RouteIndex, method: String, pattern: Pattern, key: u64) -> bool {
-    let method_bytes = string.as_bytes(method)
-    if let Some(routes) = map.get(index.methods, method_bytes) {
-        if trie_has_conflict(routes.nodes, 0, pattern, 0, false, false) {
-            return false
+fn method_slot(index: RouteIndex, method: Bytes) -> Option[u64] noalloc {
+    if list.len(index.method_order) <= 8 {
+        for i in 0u64 .. list.len(index.method_order) {
+            if string.as_bytes(index.method_order[i]) == method {
+                return Some(i)
+            }
         }
-    } else {
-        list.push(mut index.method_order, string.from(method))
+        return None
     }
-    let first = empty_method_routes()
-    map.update_or_insert(
-        mut index.methods,
-        string.into_bytes(string.from(method)),
-        take first,
-        scoped fn(mut routes: MethodRoutes) {
-            trie_insert(mut routes, pattern, key)
-        },
-    )
-    true
+    let slot = map.get(index.methods, method)?
+    Some(slot)
 }
 
-fn index_route(mut index: RouteIndex, method: String, pattern: Pattern, key: u64) {
-    if !map.contains(index.methods, string.as_bytes(method)) {
+fn index_route(
+    mut index: RouteIndex,
+    method: String,
+    pattern: Pattern,
+    key: u64,
+    check: bool,
+) -> bool {
+    let slot = if let Some(i) = method_slot(index, string.as_bytes(method)) {
+        if check && trie_has_conflict(index.tables[i].nodes, 0, pattern, 0, false, false) {
+            return false
+        }
+        i
+    } else {
+        let next = list.len(index.tables)
         list.push(mut index.method_order, string.from(method))
+        list.push(mut index.tables, empty_method_routes())
+        map.insert(mut index.methods, string.into_bytes(string.from(method)), next)
+        next
     }
-    let first = empty_method_routes()
-    map.update_or_insert(
-        mut index.methods,
-        string.into_bytes(string.from(method)),
-        take first,
-        scoped fn(mut routes: MethodRoutes) {
-            trie_insert(mut routes, pattern, key)
-        },
-    )
+    trie_insert(mut index.tables[slot], pattern, key)
+    true
 }
 
 fn index_direct(
@@ -733,11 +755,11 @@ pkg fn select_direct[S: send](
 }
 
 pub fn published_index(table: List[(String, String)]) -> Result[RouteIndex, AddError] {
-    let mut index = RouteIndex(methods: map.new(), method_order: list.new())
+    let mut index = RouteIndex(methods: map.new(), tables: list.new(), method_order: list.new())
     for i in 0 .. list.len(table) {
         let (method, text) = view table[i]
         let pattern = method_pattern(method, text)?
-        index_route(mut index, method, pattern, i)
+        let _ = index_route(mut index, method, pattern, i, false)
     }
     Ok(take index)
 }
@@ -757,15 +779,20 @@ pub fn select[S: send](
 
 pub fn route_key(index: RouteIndex, method: Bytes, path: List[String]) -> Option[u64] noalloc {
     if method == b"CONNECT" {
-        let routes = map.get(index.methods, method)?
+        let routes = view index.tables[method_slot(index, method)?]
         let root = view routes.nodes[0]
         if list.len(path) == 1 {
             let authority = string.as_bytes(path[0])
             if http_connection_fields.authority_port(authority) == None {
                 return None
             }
-            if let Some(child) = map.get(root.literals, path[0]) {
+            if let Some(child) = literal_child(root, path[0]) {
                 return routes.nodes[child].exact
+            }
+            if let Some((name, child)) = view root.first {
+                if http1.equal_ascii(string.as_bytes(name), authority) {
+                    return routes.nodes[child].exact
+                }
             }
             for (name, child) in root.literals {
                 if http1.equal_ascii(string.as_bytes(name), authority) {
@@ -792,31 +819,45 @@ fn trie_match(
     path: List[String],
     depth: u64,
 ) -> Option[u64] noalloc {
-    let node = view nodes[idx]
-    let len = list.len(path)
-    if depth == len {
-        if let Some(key) = node.exact {
-            return Some(key)
-        }
-        if depth == 0 {
-            return node.tail
-        }
-        return None
-    }
-    let seg = view path[depth]
-    if let Some(child) = map.get(node.literals, seg) {
-        if let Some(key) = trie_match(nodes, child, path, depth + 1) {
-            return Some(key)
-        }
-    }
-    if seg != "" {
-        if let Some(cap_child) = node.capture {
-            if let Some(key) = trie_match(nodes, cap_child, path, depth + 1) {
+    let mut at = idx
+    let mut pos = depth
+    let mut fallback: Option[u64] = None
+    loop {
+        let node = view nodes[at]
+        if pos == list.len(path) {
+            if let Some(key) = node.exact {
                 return Some(key)
             }
+            return if pos == 0 {
+                node.tail
+            } else {
+                fallback
+            }
         }
+        let seg = view path[pos]
+        if let Some(key) = node.tail {
+            fallback = Some(key)
+        }
+        if let Some(child) = literal_child(node, seg) {
+            if option.is_some(node.capture) && seg != "" {
+                if let Some(key) = trie_match(nodes, child, path, pos + 1) {
+                    return Some(key)
+                }
+            } else {
+                at = child
+                pos += 1
+                continue
+            }
+        }
+        if let Some(cap) = node.capture {
+            if seg != "" {
+                at = cap
+                pos += 1
+                continue
+            }
+        }
+        return fallback
     }
-    node.tail
 }
 
 fn min_opt(a: Option[u64], b: Option[u64]) -> Option[u64] noalloc {
@@ -845,7 +886,7 @@ fn trie_min_key(
     }
     let mut best = node.tail
     let seg = view path[depth]
-    if let Some(child) = map.get(node.literals, seg) {
+    if let Some(child) = literal_child(node, seg) {
         best = min_opt(best, trie_min_key(nodes, child, path, depth + 1))
     }
     if seg != "" {
@@ -857,7 +898,7 @@ fn trie_min_key(
 }
 
 fn method_key(index: RouteIndex, method: Bytes, path: List[String]) -> Option[u64] noalloc {
-    let routes = map.get(index.methods, method)?
+    let routes = view index.tables[method_slot(index, method)?]
     trie_match(routes.nodes, 0, path, 0)
 }
 
@@ -894,10 +935,8 @@ pub fn allow[S: send](r: Router[S], mut out: Bytes, path: List[String], all: boo
         if method == "CONNECT" {
             continue
         }
-        if let Some(routes) = map.get(r.index.methods, string.as_bytes(method)) {
-            if let Some(first_key) = trie_min_key(routes.nodes, 0, path, 0) {
-                list.push(mut matched, (first_key, i))
-            }
+        if let Some(first_key) = trie_min_key(r.index.tables[i].nodes, 0, path, 0) {
+            list.push(mut matched, (first_key, i))
         }
     }
     list.sort_ordered(mut matched)
