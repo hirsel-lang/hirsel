@@ -1239,6 +1239,105 @@ fn exact_powers10_32() -> Inline[f32, 11] noalloc {
     powers
 }
 
+// Single packed constant table for 16-digit SIMD formatting and byte-swizzle alignment
+// so push_f64 and push_json_f64 hold only one rodata base pointer in a register:
+//   [  0.. 16): i16x8 splat(5243)
+//   [ 16.. 32): i16x8 splat(100)
+//   [ 32.. 48): i16x8 splat(6554)
+//   [ 48.. 64): i16x8 splat(2559)
+//   [ 64.. 80): u8x16 splat(b'0')
+//   [ 80..208): F64_SHUF (8 x 16 bytes, indexed by neg*3 + skip)
+//   [208..336): JSON_SHUF (8 x 16 bytes, indexed by neg*3 + skip)
+const FMT_TABLES: Inline[u8, 336] = make_fmt_tables()
+
+fn make_fmt_tables() -> Inline[u8, 336] noalloc {
+    let mut out: Inline[u8, 336] = [255; 336]
+    let mut i = 0u64
+    while i < 16 {
+        // 5243 = 0x147b
+        out[i] = 0x7b
+        out[i + 1] = 0x14
+        // 100 = 0x0064
+        out[16 + i] = 0x64
+        out[17 + i] = 0x00
+        // 6554 = 0x199a
+        out[32 + i] = 0x9a
+        out[33 + i] = 0x19
+        // 2559 = 0x09ff
+        out[48 + i] = 0xff
+        out[49 + i] = 0x09
+        i += 2
+    }
+    for j in 0u64 .. 16 {
+        out[64 + j] = b'0'
+    }
+    // F64_SHUF at 80: idx = neg * 3 + skip
+    // idx 0 (neg=0, skip=0): [_, v0..v14]
+    for j in 1u64 .. 16 {
+        out[80 + j] = int.truncate(j - 1)
+    }
+    // idx 1 (neg=0, skip=1): [v0..v15]
+    for j in 0u64 .. 16 {
+        out[96 + j] = int.truncate(j)
+    }
+    // idx 2 (neg=0, skip=2): [v1..v15, _]
+    for j in 0u64 .. 15 {
+        out[112 + j] = int.truncate(j + 1)
+    }
+    // idx 3 (neg=1, skip=0): [_, _, v0..v13]
+    for j in 2u64 .. 16 {
+        out[128 + j] = int.truncate(j - 2)
+    }
+    // idx 4 (neg=1, skip=1): [_, v0..v14]
+    for j in 1u64 .. 16 {
+        out[144 + j] = int.truncate(j - 1)
+    }
+    // idx 5 (neg=1, skip=2): [_, v1..v15]
+    for j in 1u64 .. 16 {
+        out[160 + j] = int.truncate(j)
+    }
+    // JSON_SHUF at 208: idx = neg * 3 + skip
+    // idx 0 (neg=0, skip=0): [_, _, v0..v13]
+    for j in 2u64 .. 16 {
+        out[208 + j] = int.truncate(j - 2)
+    }
+    // idx 1 (neg=0, skip=1): [v0, _, v1..v14]
+    out[224] = 0
+    for j in 2u64 .. 16 {
+        out[224 + j] = int.truncate(j - 1)
+    }
+    // idx 2 (neg=0, skip=2): [v1, _, v2..v15]
+    out[240] = 1
+    for j in 2u64 .. 16 {
+        out[240 + j] = int.truncate(j)
+    }
+    // idx 3 (neg=1, skip=0): [_, _, _, v0..v12]
+    for j in 3u64 .. 16 {
+        out[256 + j] = int.truncate(j - 3)
+    }
+    // idx 4 (neg=1, skip=1): [_, v0, _, v1..v13]
+    out[273] = 0
+    for j in 3u64 .. 16 {
+        out[272 + j] = int.truncate(j - 2)
+    }
+    // idx 5 (neg=1, skip=2): [_, v1, _, v2..v14]
+    out[289] = 1
+    for j in 3u64 .. 16 {
+        out[288 + j] = int.truncate(j - 1)
+    }
+    out
+}
+
+fn format_eight_digits(chunk: u64) -> u64 noalloc {
+    let hi4 = int.wrapping_mul(chunk, 109951163) >> 40
+    let lo4 = int.wrapping_sub(chunk, int.wrapping_mul(hi4, 10000))
+    let halves = hi4 | (lo4 << 32)
+    let upper = (int.wrapping_mul(halves, 10486) >> 20) & 0x0000007F0000007F
+    let pairs = int.wrapping_sub(halves << 16, int.wrapping_mul(upper, 6553599))
+    let tens = (int.wrapping_mul(pairs, 103) >> 10) & 0x000F000F000F000F
+    int.wrapping_sub(pairs << 8, int.wrapping_mul(tens, 2559)) | ASCII_ZERO_WORD
+}
+
 /// Appends x as Rust's `{}` prints an f64: the shortest decimal that parses back to x
 /// (`shortest64`), never in exponent form: "0.1", "1", "-0", "1000000000000000000000",
 /// "0.000001"; "NaN", "inf", "-inf". Fails: Error(c); s then holds a prefix of the text.
@@ -1246,107 +1345,267 @@ fn exact_powers10_32() -> Inline[f32, 11] noalloc {
 /// Ex: `float.push_f64(mut line, 0.1)` appends "0.1"
 pub fn push_f64(mut s: String, x: f64) {
     let bits = float.to_bits64(x)
-    if (bits & 0x7ff0000000000000) == 0x7ff0000000000000 {
-        return string.push(mut s, special(bits))
-    }
-    let negative = (bits >> 63) != 0
-    if (bits & 0x7fffffffffffffff) == 0 {
-        return string.push(
-            mut s,
-            if negative {
-                "-0"
-            } else {
-                "0"
-            },
-        )
+    let abs_bits = bits & 0x7fffffffffffffff
+    if int.wrapping_sub(abs_bits, 1) >= 0x7fefffffffffffff {
+        return push_f64_special(mut s, bits)
     }
     let (c, p) = core_ryu.shortest64(bits)
-    let mut buf: Inline[u8, 40] = [0; 40]
-    let len = if c >= 100000000 {
-        let (q, _) = int.mul_wide(c, 0xabcc77118461cefd)
-        let hi = q >> 26
-        let lo = int.wrapping_sub(c, int.wrapping_mul(hi, 100000000))
-        if hi >= 100000000 {
-            let d0 = int.wrapping_mul(hi, 1441151881) >> 57
-            let mid = int.wrapping_sub(hi, int.wrapping_mul(d0, 100000000))
-            buf[2] = int.wrapping_add(b'0', int.truncate(d0))
-            inline.set_word_le(mut buf, 3, format_eight_digits(mid))
-            inline.set_word_le(mut buf, 11, format_eight_digits(lo))
-            17u64
-        } else if hi >= 10000000 {
-            inline.set_word_le(mut buf, 2, format_eight_digits(hi))
-            inline.set_word_le(mut buf, 10, format_eight_digits(lo))
-            16u64
+    let neg = bits >> 63
+    if c < 100000000000000 {
+        return push_f64_short(mut s, c, p, neg)
+    }
+    let (q, _) = int.mul_wide(c, 0xabcc77118461cefd)
+    let hi9 = q >> 26
+    let lo8 = int.wrapping_sub(c, int.wrapping_mul(hi9, 100000000))
+    let skip = int.wrapping_add(
+        if hi9 < 100000000 {
+            1u64
         } else {
-            let d = digits_len_8(hi)
-            let shift = int.wrapping_sub(8, d) << 3
-            inline.set_word_le(mut buf, 2, format_eight_digits(hi) >> (shift & 63))
-            inline.set_word_le(mut buf, int.wrapping_add(2, d), format_eight_digits(lo))
-            int.wrapping_add(d, 8)
+            0u64
+        },
+        if hi9 < 10000000 {
+            1u64
+        } else {
+            0u64
+        },
+    )
+    let len = int.wrapping_sub(17, skip)
+    let width: i64 = int.truncate(len)
+    let point = int.wrapping_add(width, p)
+    let d0_raw = int.wrapping_mul(hi9, 1441151881) >> 57
+    let d0 = int.wrapping_add(0x30u64, d0_raw)
+    let hi8 = int.wrapping_sub(hi9, int.wrapping_mul(d0_raw, 100000000))
+    let h0 = int.wrapping_mul(hi8, 109951163) >> 40
+    let h1 = int.wrapping_sub(hi8, int.wrapping_mul(h0, 10000))
+    let l0 = int.wrapping_mul(lo8, 109951163) >> 40
+    let l1 = int.wrapping_sub(lo8, int.wrapping_mul(l0, 10000))
+    let sv: Simd[i16, 8] = simd.cast(simd.from([h0 | (h1 << 32), l0 | (l1 << 32)]))
+    let k100_b: Simd[u8, 16] = inline.lanes(FMT_TABLES, 0)
+    let c100_b: Simd[u8, 16] = inline.lanes(FMT_TABLES, 16)
+    let k10_b: Simd[u8, 16] = inline.lanes(FMT_TABLES, 32)
+    let c2559_b: Simd[u8, 16] = inline.lanes(FMT_TABLES, 48)
+    let k100: Simd[i16, 8] = simd.cast(k100_b)
+    let c100: Simd[i16, 8] = simd.cast(c100_b)
+    let k10: Simd[i16, 8] = simd.cast(k10_b)
+    let c2559: Simd[i16, 8] = simd.cast(c2559_b)
+    let zero16: Simd[u8, 16] = inline.lanes(FMT_TABLES, 64)
+    let q100 = simd.mulhi_i16(sv, k100) >> 3
+    let r100 = simd.wrapping_sub(sv, simd.wrapping_mul(q100, c100))
+    let r32: Simd[u32, 4] = simd.cast(r100)
+    let q32: Simd[u32, 4] = simd.cast(q100)
+    let spairs: Simd[i16, 8] = simd.cast((r32 << 16) | q32)
+    let stens = simd.mulhi_i16(spairs, k10)
+    let sdigits = simd.wrapping_sub(spairs << 8, simd.wrapping_mul(stens, c2559))
+    let sout: Simd[u8, 16] = simd.cast(sdigits)
+    let v16 = sout | zero16
+    let v64: Simd[u64, 2] = simd.cast(v16)
+    let w_lo = simd.extract(v64, 1)
+    if point <= -13 {
+        let zeros: u64 = int.truncate(int.wrapping_neg(point))
+        let shuf: Simd[u8, 16] = inline.lanes(FMT_TABLES, int.wrapping_add(80, (skip & 7) << 4))
+        let d0_or_0 = if skip == 0 {
+            d0
+        } else {
+            0u64
         }
+        let pre_vec: Simd[u8, 16] = simd.cast(simd.from([d0_or_0, 0u64]))
+        let lo16 = simd.swizzle(v16, shuf) | pre_vec
+        let o2 = if skip == 0 {
+            w_lo >> 56
+        } else {
+            0u64
+        }
+        let mut buf: Inline[u8, 24] = [0; 24]
+        inline.set_lanes(mut buf, 0, lo16)
+        inline.set_word_le(mut buf, 16, o2)
+        string.push(
+            mut s,
+            string.slice(NEG_ZERO_DOT_ZEROS, int.wrapping_sub(1, neg), int.wrapping_add(3, zeros)),
+        )
+        return push_digits(mut s, bytebuf.view_inline(buf, 0, len))
+    }
+    if point > 31 {
+        let zeros: u64 = int.truncate(p)
+        let idx = int.wrapping_add(int.wrapping_mul(neg, 3), skip)
+        let shuf: Simd[u8, 16] = inline.lanes(FMT_TABLES, int.wrapping_add(80, (idx & 7) << 4))
+        let d0_or_0 = if skip == 0 {
+            d0
+        } else {
+            0u64
+        }
+        let pre = if neg != 0 {
+            0x2du64 | (d0_or_0 << 8)
+        } else {
+            d0_or_0
+        }
+        let pre_vec: Simd[u8, 16] = simd.cast(simd.from([pre, 0u64]))
+        let lo16 = simd.swizzle(v16, shuf) | pre_vec
+        let delta: i64 = int.truncate(int.wrapping_sub(int.wrapping_add(1, neg), skip))
+        let o2 = if delta > 0 {
+            w_lo >> ((int.wrapping_sub(64, int.truncate::[i64, u64](delta) << 3)) & 63)
+        } else {
+            0u64
+        }
+        let mut buf: Inline[u8, 24] = [0; 24]
+        inline.set_lanes(mut buf, 0, lo16)
+        inline.set_word_le(mut buf, 16, o2)
+        push_digits(mut s, bytebuf.view_inline(buf, 0, int.wrapping_add(len, neg)))
+        return string.push(mut s, string.slice(NEG_ZERO_DOT_ZEROS, 3, int.wrapping_add(3, zeros)))
+    }
+    let w_hi = simd.extract(v64, 0)
+    push_f64_medium_long(mut s, w_hi, w_lo, d0 | (skip << 8) | (neg << 16), p)
+}
+
+fn push_f64_medium_long(mut s: String, w_hi: u64, w_lo: u64, meta: u64, p: i64) {
+    let d0 = meta & 0xff
+    let skip = (meta >> 8) & 0xff
+    let neg = meta >> 16
+    let len = int.wrapping_sub(17, skip)
+    let (d0_7, d8_15, d16) = if skip == 0 {
+        (d0 | (w_hi << 8), (w_hi >> 56) | (w_lo << 8), w_lo >> 56)
+    } else if skip == 1 {
+        (w_hi, w_lo, 0u64)
     } else {
-        let d = digits_len_8(c)
-        let shift = int.wrapping_sub(8, d) << 3
-        inline.set_word_le(mut buf, 2, format_eight_digits(c) >> (shift & 63))
-        d
+        ((w_hi >> 8) | (w_lo << 56), w_lo >> 8, 0u64)
+    }
+    push_f64_medium(mut s, d0_7, d8_15, d16 | (len << 8) | (neg << 16), p)
+}
+
+fn push_f64_short(mut s: String, c: u64, p: i64, neg: u64) {
+    let mut d0_7 = 0u64
+    let mut d8_15 = 0u64
+    let mut len = 0u64
+    if c >= 100000000 {
+        let (q, _) = int.mul_wide(c, 0xabcc77118461cefd)
+        let hi8 = q >> 26
+        let lo8 = int.wrapping_sub(c, int.wrapping_mul(hi8, 100000000))
+        let w_hi = format_eight_digits(hi8)
+        let w_lo = format_eight_digits(lo8)
+        let lz_hi: u64 = int.widen(int.trailing_zeros(w_hi ^ ASCII_ZERO_WORD) >> 3)
+        let sh = lz_hi << 3
+        let rsh = int.wrapping_sub(64, sh)
+        d0_7 = (w_hi >> (sh & 63)) | (w_lo << (rsh & 63))
+        d8_15 = w_lo >> (sh & 63)
+        len = int.wrapping_sub(16, lz_hi)
+    } else {
+        let w_lo = format_eight_digits(c)
+        let lz: u64 = int.widen(int.trailing_zeros(w_lo ^ ASCII_ZERO_WORD) >> 3)
+        d0_7 = w_lo >> ((lz << 3) & 63)
+        len = int.wrapping_sub(8, lz)
     }
     let width: i64 = int.truncate(len)
     let point = int.wrapping_add(width, p)
-    let mut first = 2u64
-    let mut end = int.wrapping_add(2, len)
+    if point <= -13 {
+        let zeros: u64 = int.truncate(int.wrapping_neg(point))
+        let mut buf: Inline[u8, 16] = [0; 16]
+        let lo16: Simd[u8, 16] = simd.cast(simd.from([d0_7, d8_15]))
+        inline.set_lanes(mut buf, 0, lo16)
+        string.push(
+            mut s,
+            string.slice(NEG_ZERO_DOT_ZEROS, int.wrapping_sub(1, neg), int.wrapping_add(3, zeros)),
+        )
+        return push_digits(mut s, bytebuf.view_inline(buf, 0, len))
+    }
+    if point > 31 {
+        let zeros: u64 = int.truncate(p)
+        let nsh = neg << 3
+        let nmask = int.wrapping_sub(0, neg)
+        let o0 = (d0_7 << (nsh & 63)) | (nmask & 0x2du64)
+        let o1 = (d8_15 << (nsh & 63)) | (nmask & (d0_7 >> 56))
+        let mut buf: Inline[u8, 16] = [0; 16]
+        let lo16: Simd[u8, 16] = simd.cast(simd.from([o0, o1]))
+        inline.set_lanes(mut buf, 0, lo16)
+        push_digits(mut s, bytebuf.view_inline(buf, 0, int.wrapping_add(len, neg)))
+        return string.push(mut s, string.slice(NEG_ZERO_DOT_ZEROS, 3, int.wrapping_add(3, zeros)))
+    }
+    push_f64_medium(mut s, d0_7, d8_15, (len << 8) | (neg << 16), p)
+}
+
+fn push_f64_medium(mut s: String, d0_7: u64, d8_15: u64, meta: u64, p: i64) {
+    let d16 = meta & 0xff
+    let len = (meta >> 8) & 0xff
+    let neg = meta >> 16
+    let width: i64 = int.truncate(len)
+    let point = int.wrapping_add(width, p)
+    let mut s0 = d0_7
+    let mut s1 = d8_15
+    let mut s2 = d16
+    let mut s3 = 0u64
+    let mut raw_len = len
     if point <= 0 {
         let zeros: u64 = int.truncate(int.wrapping_neg(point))
-        if zeros > 16 {
-            let prefix_start = if negative {
-                0u64
-            } else {
-                1u64
-            }
-            string.push(
-                mut s,
-                string.slice(NEG_ZERO_DOT_ZEROS, prefix_start, int.wrapping_add(3, zeros)),
-            )
-            return push_digits(mut s, bytebuf.view_inline(buf, 2, end))
+        let dst = int.wrapping_add(2, zeros)
+        if dst < 8 {
+            let sh = dst << 3
+            let rsh = int.wrapping_sub(64, sh)
+            s0 = (0x3030303030302e30u64 & int.wrapping_sub(1u64 << (sh & 63), 1))
+                | (d0_7 << (sh & 63))
+            s1 = (d0_7 >> (rsh & 63)) | (d8_15 << (sh & 63))
+            s2 = (d8_15 >> (rsh & 63)) | (d16 << (sh & 63))
+        } else if dst == 8 {
+            s0 = 0x3030303030302e30u64
+            s1 = d0_7
+            s2 = d8_15
+            s3 = d16
+        } else {
+            let sh = int.wrapping_sub(dst, 8) << 3
+            let rsh = int.wrapping_sub(64, sh)
+            s0 = 0x3030303030302e30u64
+            s1 = (ASCII_ZERO_WORD & int.wrapping_sub(1u64 << (sh & 63), 1)) | (d0_7 << (sh & 63))
+            s2 = (d0_7 >> (rsh & 63)) | (d8_15 << (sh & 63))
+            s3 = (d8_15 >> (rsh & 63)) | (d16 << (sh & 63))
         }
-        let w0: u64 = inline.word_le(buf, 2)
-        let w1: u64 = inline.word_le(buf, 10)
-        let b16 = buf[18]
-        inline.set_word_le(mut buf, 1, 0x3030303030303030u64)
-        inline.set_word_le(mut buf, 9, 0x3030303030303030u64)
-        inline.set_word_le(mut buf, 17, 0x3030303030303030u64)
-        buf[2] = b'.'
-        let dst = int.wrapping_add(3, zeros)
-        inline.set_word_le(mut buf, dst, w0)
-        inline.set_word_le(mut buf, int.wrapping_add(dst, 8), w1)
-        buf[int.wrapping_add(dst, 16)] = b16
-        first = 1
-        end = int.wrapping_add(dst, len)
+        raw_len = int.wrapping_add(dst, len)
     } else if p < 0 {
-        insert_decimal_point(mut buf, int.truncate(point))
-        first = 1
-    } else if p > 0 {
-        let zeros: u64 = int.truncate(p)
-        if point > 21 {
-            if negative {
-                first = 1
-                buf[1] = b'-'
-            }
-            push_digits(mut s, bytebuf.view_inline(buf, first, end))
-            return string.push(
-                mut s,
-                string.slice(NEG_ZERO_DOT_ZEROS, 3, int.wrapping_add(3, zeros)),
-            )
+        let whole: u64 = int.truncate(point)
+        if whole < 8 {
+            let sh = whole << 3
+            let lo_mask = int.wrapping_sub(1u64 << (sh & 63), 1)
+            s0 = (d0_7 & lo_mask) | (0x2eu64 << (sh & 63)) | ((d0_7 & ~lo_mask) << 8)
+            s1 = (d0_7 >> 56) | (d8_15 << 8)
+            s2 = (d8_15 >> 56) | (d16 << 8)
+        } else if whole < 16 {
+            let sh = int.wrapping_sub(whole, 8) << 3
+            let lo_mask = int.wrapping_sub(1u64 << (sh & 63), 1)
+            s1 = (d8_15 & lo_mask) | (0x2eu64 << (sh & 63)) | ((d8_15 & ~lo_mask) << 8)
+            s2 = (d8_15 >> 56) | (d16 << 8)
+        } else {
+            s2 = 0x2eu64 | (d16 << 8)
         }
-        inline.set_word_le(mut buf, end, 0x3030303030303030u64)
-        inline.set_word_le(mut buf, int.wrapping_add(end, 8), 0x3030303030303030u64)
-        inline.set_word_le(mut buf, int.wrapping_add(end, 13), 0x3030303030303030u64)
-        end = int.wrapping_add(2, int.truncate(point))
+        raw_len = int.wrapping_add(len, 1)
+    } else if p > 0 {
+        s0 = d0_7 | ASCII_ZERO_WORD
+        s1 = d8_15 | ASCII_ZERO_WORD
+        s2 = d16 | ASCII_ZERO_WORD
+        s3 = ASCII_ZERO_WORD
+        raw_len = int.truncate(point)
     }
-    if negative {
-        first = int.wrapping_sub(first, 1)
-        buf[first] = b'-'
+    let nsh = neg << 3
+    let nmask = int.wrapping_sub(0, neg)
+    let o0 = (s0 << (nsh & 63)) | (nmask & 0x2du64)
+    let o1 = (s1 << (nsh & 63)) | (nmask & (s0 >> 56))
+    let o2 = (s2 << (nsh & 63)) | (nmask & (s1 >> 56))
+    let o3 = (s3 << (nsh & 63)) | (nmask & (s2 >> 56))
+    let mut buf: Inline[u8, 32] = [0; 32]
+    let lo16: Simd[u8, 16] = simd.cast(simd.from([o0, o1]))
+    let hi16: Simd[u8, 16] = simd.cast(simd.from([o2, o3]))
+    inline.set_lanes(mut buf, 0, lo16)
+    inline.set_lanes(mut buf, 16, hi16)
+    push_digits(mut s, bytebuf.view_inline(buf, 0, int.wrapping_add(raw_len, neg)))
+}
+
+fn push_f64_special(mut s: String, bits: u64) {
+    if (bits & 0x7ff0000000000000) == 0x7ff0000000000000 {
+        return string.push(mut s, special(bits))
     }
-    push_digits(mut s, bytebuf.view_inline(buf, first, end))
+    string.push(
+        mut s,
+        if (bits >> 63) != 0 {
+            "-0"
+        } else {
+            "0"
+        },
+    )
 }
 
 /// Appends the shortest round-trip number with serde_json's spelling. Finite
@@ -1356,124 +1615,373 @@ pub fn push_f64(mut s: String, x: f64) {
 /// Cost: O(digits).
 pub fn push_json_f64(mut s: String, x: f64) {
     let bits = float.to_bits64(x)
-    if (bits & 0x7ff0000000000000) == 0x7ff0000000000000 {
-        return string.push(mut s, "null")
-    }
-    let negative = (bits >> 63) != 0
-    if (bits & 0x7fffffffffffffff) == 0 {
-        return string.push(
-            mut s,
-            if negative {
-                "-0.0"
-            } else {
-                "0.0"
-            },
-        )
+    let abs_bits = bits & 0x7fffffffffffffff
+    if int.wrapping_sub(abs_bits, 1) >= 0x7fefffffffffffff {
+        return push_json_special(mut s, bits)
     }
     let (c, p) = core_ryu.shortest64(bits)
-    let mut buf: Inline[u8, 40] = [0; 40]
-    let len = if c >= 100000000 {
-        let (q, _) = int.mul_wide(c, 0xabcc77118461cefd)
-        let hi = q >> 26
-        let lo = int.wrapping_sub(c, int.wrapping_mul(hi, 100000000))
-        if hi >= 100000000 {
-            let d0 = int.wrapping_mul(hi, 1441151881) >> 57
-            let mid = int.wrapping_sub(hi, int.wrapping_mul(d0, 100000000))
-            buf[2] = int.wrapping_add(b'0', int.truncate(d0))
-            inline.set_word_le(mut buf, 3, format_eight_digits(mid))
-            inline.set_word_le(mut buf, 11, format_eight_digits(lo))
-            17u64
-        } else if hi >= 10000000 {
-            inline.set_word_le(mut buf, 2, format_eight_digits(hi))
-            inline.set_word_le(mut buf, 10, format_eight_digits(lo))
-            16u64
+    let neg = bits >> 63
+    if c < 100000000000000 {
+        return push_json_f64_short(mut s, c, p, neg)
+    }
+    let (q, _) = int.mul_wide(c, 0xabcc77118461cefd)
+    let hi9 = q >> 26
+    let lo8 = int.wrapping_sub(c, int.wrapping_mul(hi9, 100000000))
+    let skip = int.wrapping_add(
+        if hi9 < 100000000 {
+            1u64
         } else {
-            let d = digits_len_8(hi)
-            let shift = int.wrapping_sub(8, d) << 3
-            inline.set_word_le(mut buf, 2, format_eight_digits(hi) >> (shift & 63))
-            inline.set_word_le(mut buf, int.wrapping_add(2, d), format_eight_digits(lo))
-            int.wrapping_add(d, 8)
+            0u64
+        },
+        if hi9 < 10000000 {
+            1u64
+        } else {
+            0u64
+        },
+    )
+    let len = int.wrapping_sub(17, skip)
+    let width: i64 = int.truncate(len)
+    let point = int.wrapping_add(width, p)
+    let d0_raw = int.wrapping_mul(hi9, 1441151881) >> 57
+    let d0 = int.wrapping_add(0x30u64, d0_raw)
+    let hi8 = int.wrapping_sub(hi9, int.wrapping_mul(d0_raw, 100000000))
+    let h0 = int.wrapping_mul(hi8, 109951163) >> 40
+    let h1 = int.wrapping_sub(hi8, int.wrapping_mul(h0, 10000))
+    let l0 = int.wrapping_mul(lo8, 109951163) >> 40
+    let l1 = int.wrapping_sub(lo8, int.wrapping_mul(l0, 10000))
+    let sv: Simd[i16, 8] = simd.cast(simd.from([h0 | (h1 << 32), l0 | (l1 << 32)]))
+    let k100_b: Simd[u8, 16] = inline.lanes(FMT_TABLES, 0)
+    let c100_b: Simd[u8, 16] = inline.lanes(FMT_TABLES, 16)
+    let k10_b: Simd[u8, 16] = inline.lanes(FMT_TABLES, 32)
+    let c2559_b: Simd[u8, 16] = inline.lanes(FMT_TABLES, 48)
+    let k100: Simd[i16, 8] = simd.cast(k100_b)
+    let c100: Simd[i16, 8] = simd.cast(c100_b)
+    let k10: Simd[i16, 8] = simd.cast(k10_b)
+    let c2559: Simd[i16, 8] = simd.cast(c2559_b)
+    let zero16: Simd[u8, 16] = inline.lanes(FMT_TABLES, 64)
+    let q100 = simd.mulhi_i16(sv, k100) >> 3
+    let r100 = simd.wrapping_sub(sv, simd.wrapping_mul(q100, c100))
+    let r32: Simd[u32, 4] = simd.cast(r100)
+    let q32: Simd[u32, 4] = simd.cast(q100)
+    let spairs: Simd[i16, 8] = simd.cast((r32 << 16) | q32)
+    let stens = simd.mulhi_i16(spairs, k10)
+    let sdigits = simd.wrapping_sub(spairs << 8, simd.wrapping_mul(stens, c2559))
+    let sout: Simd[u8, 16] = simd.cast(sdigits)
+    let v16 = sout | zero16
+    let v64: Simd[u64, 2] = simd.cast(v16)
+    let w_lo = simd.extract(v64, 1)
+    if int.wrapping_add(int.truncate::[i64, u64](point), 4) > 20 {
+        let exp = int.wrapping_sub(point, 1)
+        let sign_mask: u64 = int.truncate(exp >> 63)
+        let mag = int.wrapping_sub(int.truncate::[i64, u64](exp) ^ sign_mask, sign_mask)
+        let packed = EXP_MAG[mag & 511]
+        let exp_len = packed & 7
+        let exp_word = int.wrapping_add(packed >> 8, sign_mask & 0x0200u64)
+        let idx = int.wrapping_add(int.wrapping_mul(neg, 3), skip)
+        let shuf: Simd[u8, 16] = inline.lanes(FMT_TABLES, int.wrapping_add(208, (idx & 7) << 4))
+        let d0_or_0 = if skip == 0 {
+            d0
+        } else {
+            0u64
         }
+        let pre = if neg != 0 {
+            0x2e002du64 | (d0_or_0 << 8)
+        } else {
+            0x2e00u64 | d0_or_0
+        }
+        let pre_vec: Simd[u8, 16] = simd.cast(simd.from([pre, 0u64]))
+        let lo16 = simd.swizzle(v16, shuf) | pre_vec
+        let delta = int.wrapping_sub(int.wrapping_add(2, neg), skip)
+        let lsh = delta << 3
+        let rsh1 = int.wrapping_sub(63, lsh)
+        let o2 = ((w_lo >> 1) >> (rsh1 & 63)) | (exp_word << (lsh & 63))
+        let total = int.wrapping_add(int.wrapping_add(16, delta), exp_len)
+        let mut buf: Inline[u8, 24] = [0; 24]
+        inline.set_lanes(mut buf, 0, lo16)
+        inline.set_word_le(mut buf, 16, o2)
+        return push_digits(mut s, bytebuf.view_inline(buf, 0, total))
+    }
+    let w_hi = simd.extract(v64, 0)
+    push_json_f64_fixed_long(mut s, w_hi, w_lo, d0 | (skip << 8) | (neg << 16), p)
+}
+
+fn push_json_f64_fixed_long(mut s: String, w_hi: u64, w_lo: u64, meta: u64, p: i64) {
+    let d0 = meta & 0xff
+    let skip = (meta >> 8) & 0xff
+    let neg = meta >> 16
+    let len = int.wrapping_sub(17, skip)
+    let (d0_7, d8_15, d16) = if skip == 0 {
+        (d0 | (w_hi << 8), (w_hi >> 56) | (w_lo << 8), w_lo >> 56)
+    } else if skip == 1 {
+        (w_hi, w_lo, 0u64)
     } else {
-        let d = digits_len_8(c)
-        let shift = int.wrapping_sub(8, d) << 3
-        inline.set_word_le(mut buf, 2, format_eight_digits(c) >> (shift & 63))
-        d
+        ((w_hi >> 8) | (w_lo << 56), w_lo >> 8, 0u64)
+    }
+    push_json_f64_fixed(mut s, d0_7, d8_15, d16 | (len << 8) | (neg << 16), p)
+}
+
+fn push_json_f64_short(mut s: String, c: u64, p: i64, neg: u64) {
+    let mut d0_7 = 0u64
+    let mut d8_15 = 0u64
+    let mut len = 0u64
+    if c >= 100000000 {
+        let (q, _) = int.mul_wide(c, 0xabcc77118461cefd)
+        let hi8 = q >> 26
+        let lo8 = int.wrapping_sub(c, int.wrapping_mul(hi8, 100000000))
+        let w_hi = format_eight_digits(hi8)
+        let w_lo = format_eight_digits(lo8)
+        let lz_hi: u64 = int.widen(int.trailing_zeros(w_hi ^ ASCII_ZERO_WORD) >> 3)
+        let sh = lz_hi << 3
+        let rsh = int.wrapping_sub(64, sh)
+        d0_7 = (w_hi >> (sh & 63)) | (w_lo << (rsh & 63))
+        d8_15 = w_lo >> (sh & 63)
+        len = int.wrapping_sub(16, lz_hi)
+    } else {
+        let w_lo = format_eight_digits(c)
+        let lz: u64 = int.widen(int.trailing_zeros(w_lo ^ ASCII_ZERO_WORD) >> 3)
+        d0_7 = w_lo >> ((lz << 3) & 63)
+        len = int.wrapping_sub(8, lz)
     }
     let width: i64 = int.truncate(len)
     let point = int.wrapping_add(width, p)
-    let mut first = 2u64
-    let mut end = int.wrapping_add(2, len)
-    if point <= -5 || point > 16 {
-        buf[1] = buf[2]
-        let pos = if len > 1 {
-            buf[2] = b'.'
-            end
-        } else {
-            2u64
-        }
-        first = 1
+    if int.wrapping_add(int.truncate::[i64, u64](point), 4) > 20 {
         let exp = int.wrapping_sub(point, 1)
-        let (es, mag) = if exp < 0 {
-            (0x2d65u16, int.truncate::[i64, u64](int.wrapping_neg(exp)))
+        let sign_mask: u64 = int.truncate(exp >> 63)
+        let mag = int.wrapping_sub(int.truncate::[i64, u64](exp) ^ sign_mask, sign_mask)
+        let packed = EXP_MAG[mag & 511]
+        let exp_len = packed & 7
+        let exp_word = int.wrapping_add(packed >> 8, sign_mask & 0x0200u64)
+        let (pos, b0, b1) = if len > 1 {
+            (
+                int.wrapping_add(len, 1),
+                (d0_7 & 0xff) | 0x2e00u64 | ((d0_7 >> 8) << 16),
+                (d0_7 >> 56) | (d8_15 << 8),
+            )
         } else {
-            (0x2b65u16, int.truncate::[i64, u64](exp))
+            (1u64, d0_7, 0u64)
         }
-        inline.set_word_le(mut buf, pos, es)
-        let at = int.wrapping_add(pos, 2)
-        if mag >= 100 {
-            let q = int.wrapping_mul(mag, 656) >> 16
-            let rem = int.wrapping_sub(mag, int.wrapping_mul(q, 100))
-            buf[at] = int.wrapping_add(b'0', int.truncate(q))
-            inline.set_word_le(mut buf, int.wrapping_add(at, 1), DIGITS2[rem])
-            end = int.wrapping_add(at, 3)
-        } else if mag >= 10 {
-            inline.set_word_le(mut buf, at, DIGITS2[mag])
-            end = int.wrapping_add(at, 2)
+        let mut s0 = 0u64
+        let mut s1 = 0u64
+        let mut s2 = 0u64
+        if pos < 8 {
+            let sh = pos << 3
+            s0 = b0 | (exp_word << (sh & 63))
+            s1 = exp_word >> (int.wrapping_sub(64, sh) & 63)
         } else {
-            buf[at] = int.wrapping_add(b'0', int.truncate(mag))
-            end = int.wrapping_add(at, 1)
+            let sh = int.wrapping_sub(pos, 8) << 3
+            s0 = b0
+            s1 = b1 | (exp_word << (sh & 63))
+            s2 = (exp_word >> 1) >> (int.wrapping_sub(63, sh) & 63)
         }
-    } else if point <= 0 {
-        let zeros: u64 = int.truncate(int.wrapping_neg(point))
-        let w0: u64 = inline.word_le(buf, 2)
-        let w1: u64 = inline.word_le(buf, 10)
-        let b16 = buf[18]
-        inline.set_word_le(mut buf, 1, 0x3030303030303030u64)
-        buf[2] = b'.'
-        let dst = int.wrapping_add(3, zeros)
-        inline.set_word_le(mut buf, dst, w0)
-        inline.set_word_le(mut buf, int.wrapping_add(dst, 8), w1)
-        buf[int.wrapping_add(dst, 16)] = b16
-        first = 1
-        end = int.wrapping_add(dst, len)
+        let nsh = neg << 3
+        let nmask = int.wrapping_sub(0, neg)
+        let o0 = (s0 << (nsh & 63)) | (nmask & 0x2du64)
+        let o1 = (s1 << (nsh & 63)) | (nmask & (s0 >> 56))
+        let o2 = (s2 << (nsh & 63)) | (nmask & (s1 >> 56))
+        let mut buf: Inline[u8, 24] = [0; 24]
+        let lo16: Simd[u8, 16] = simd.cast(simd.from([o0, o1]))
+        inline.set_lanes(mut buf, 0, lo16)
+        inline.set_word_le(mut buf, 16, o2)
+        return push_digits(
+            mut s,
+            bytebuf.view_inline(buf, 0, int.wrapping_add(int.wrapping_add(pos, exp_len), neg)),
+        )
+    }
+    push_json_f64_fixed(mut s, d0_7, d8_15, (len << 8) | (neg << 16), p)
+}
+
+fn push_json_f64_fixed(mut s: String, d0_7: u64, d8_15: u64, meta: u64, p: i64) {
+    let d16 = meta & 0xff
+    let len = (meta >> 8) & 0xff
+    let neg = meta >> 16
+    let width: i64 = int.truncate(len)
+    let point = int.wrapping_add(width, p)
+    let mut s0 = 0u64
+    let mut s1 = 0u64
+    let mut s2 = 0u64
+    let mut raw_len = 0u64
+    if point <= 0 {
+        let dst = int.wrapping_sub(2, int.truncate::[i64, u64](point))
+        let sh = dst << 3
+        let rsh = int.wrapping_sub(64, sh)
+        s0 = (0x3030303030302e30u64 & int.wrapping_sub(1u64 << (sh & 63), 1)) | (d0_7 << (sh & 63))
+        s1 = (d0_7 >> (rsh & 63)) | (d8_15 << (sh & 63))
+        s2 = (d8_15 >> (rsh & 63)) | (d16 << (sh & 63))
+        raw_len = int.wrapping_add(dst, len)
     } else if p < 0 {
-        insert_decimal_point(mut buf, int.truncate(point))
-        first = 1
+        let whole: u64 = int.truncate(point)
+        if whole < 8 {
+            let sh = whole << 3
+            let lo_mask = int.wrapping_sub(1u64 << (sh & 63), 1)
+            s0 = (d0_7 & lo_mask) | (0x2eu64 << (sh & 63)) | ((d0_7 & ~lo_mask) << 8)
+            s1 = (d0_7 >> 56) | (d8_15 << 8)
+            s2 = (d8_15 >> 56) | (d16 << 8)
+        } else if whole < 16 {
+            let sh = int.wrapping_sub(whole, 8) << 3
+            let lo_mask = int.wrapping_sub(1u64 << (sh & 63), 1)
+            s0 = d0_7
+            s1 = (d8_15 & lo_mask) | (0x2eu64 << (sh & 63)) | ((d8_15 & ~lo_mask) << 8)
+            s2 = (d8_15 >> 56) | (d16 << 8)
+        } else {
+            s0 = d0_7
+            s1 = d8_15
+            s2 = 0x2eu64 | (d16 << 8)
+        }
+        raw_len = int.wrapping_add(len, 1)
     } else {
-        inline.set_word_le(mut buf, end, 0x3030303030303030u64)
-        inline.set_word_le(mut buf, int.wrapping_add(end, 8), 0x3030303030303030u64)
-        end = int.wrapping_add(2, int.truncate(point))
-        inline.set_word_le(mut buf, end, 0x302eu16)
-        end = int.wrapping_add(end, 2)
+        let z0 = d0_7 | ASCII_ZERO_WORD
+        let z1 = d8_15 | ASCII_ZERO_WORD
+        let pt: u64 = int.truncate(point)
+        if pt < 8 {
+            let sh = pt << 3
+            let lo_mask = int.wrapping_sub(1u64 << (sh & 63), 1)
+            s0 = (z0 & lo_mask) | (0x302eu64 << (sh & 63))
+            s1 = 0x302eu64 >> (int.wrapping_sub(64, sh) & 63)
+        } else if pt < 16 {
+            let sh = int.wrapping_sub(pt, 8) << 3
+            let lo_mask = int.wrapping_sub(1u64 << (sh & 63), 1)
+            s0 = z0
+            s1 = (z1 & lo_mask) | (0x302eu64 << (sh & 63))
+            if pt > 8 {
+                s2 = 0x302eu64 >> (int.wrapping_sub(64, sh) & 63)
+            }
+        } else {
+            s0 = z0
+            s1 = z1
+            s2 = 0x302eu64
+        }
+        raw_len = int.wrapping_add(pt, 2)
     }
-    if negative {
-        first = int.wrapping_sub(first, 1)
-        buf[first] = b'-'
+    let nsh = neg << 3
+    let nmask = int.wrapping_sub(0, neg)
+    let o0 = (s0 << (nsh & 63)) | (nmask & 0x2du64)
+    let o1 = (s1 << (nsh & 63)) | (nmask & (s0 >> 56))
+    let o2 = (s2 << (nsh & 63)) | (nmask & (s1 >> 56))
+    let mut buf: Inline[u8, 24] = [0; 24]
+    let lo16: Simd[u8, 16] = simd.cast(simd.from([o0, o1]))
+    inline.set_lanes(mut buf, 0, lo16)
+    inline.set_word_le(mut buf, 16, o2)
+    push_digits(mut s, bytebuf.view_inline(buf, 0, int.wrapping_add(raw_len, neg)))
+}
+
+fn push_json_special(mut s: String, bits: u64) {
+    if (bits & 0x7ff0000000000000) == 0x7ff0000000000000 {
+        return string.push(mut s, "null")
     }
-    push_digits(mut s, bytebuf.view_inline(buf, first, end))
+    string.push(
+        mut s,
+        if (bits >> 63) != 0 {
+            "-0.0"
+        } else {
+            "0.0"
+        },
+    )
 }
 
 // The canonical JSON writer has already checked that x is finite.
 pkg fn push_canonical_f64(mut s: String, x: f64) {
     let bits = float.to_bits64(x)
-    if (bits & 0x7ff0000000000000) == 0x7ff0000000000000 {
-        return string.push(mut s, "null")
+    let abs_bits = bits & 0x7fffffffffffffff
+    if int.wrapping_sub(abs_bits, 1) >= 0x7fefffffffffffff {
+        return string.push(
+            mut s,
+            if (bits & 0x7ff0000000000000) == 0x7ff0000000000000 {
+                "null"
+            } else {
+                "0"
+            },
+        )
     }
-    if (bits & 0x7fffffffffffffff) == 0 {
-        return string.push(mut s, "0")
+    let (c, p) = core_ryu.shortest64(bits)
+    let (d0_7, d8_15, d16, len) = sig_digits_words(c)
+    let neg = bits >> 63
+    let width: i64 = int.truncate(len)
+    let point = int.wrapping_add(width, p)
+    let mut s0 = 0u64
+    let mut s1 = 0u64
+    let mut s2 = 0u64
+    let mut s3 = 0u64
+    let mut raw_len = 0u64
+    if point <= -6 || point > 21 {
+        let exp = int.wrapping_sub(point, 1)
+        let sign_mask: u64 = int.truncate(exp >> 63)
+        let mag = int.wrapping_sub(int.truncate::[i64, u64](exp) ^ sign_mask, sign_mask)
+        let packed = EXP_MAG[mag & 511]
+        let exp_len = packed & 7
+        let exp_word = int.wrapping_add(packed >> 8, sign_mask & 0x0200u64)
+        if len >= 15 {
+            s0 = (d0_7 & 0xff) | 0x2e00u64 | ((d0_7 >> 8) << 16)
+            s1 = (d0_7 >> 56) | (d8_15 << 8)
+            s2 = (d8_15 >> 56) | (d16 << 8) | (exp_word << ((int.wrapping_sub(len, 15) << 3) & 63))
+            raw_len = int.wrapping_add(int.wrapping_add(len, 1), exp_len)
+        } else {
+            let (pos, b0, b1) = if len > 1 {
+                (
+                    int.wrapping_add(len, 1),
+                    (d0_7 & 0xff) | 0x2e00u64 | ((d0_7 >> 8) << 16),
+                    (d0_7 >> 56) | (d8_15 << 8),
+                )
+            } else {
+                (1u64, d0_7, 0u64)
+            }
+            if pos < 8 {
+                let sh = pos << 3
+                s0 = b0 | (exp_word << (sh & 63))
+                s1 = exp_word >> (int.wrapping_sub(64, sh) & 63)
+            } else {
+                let sh = int.wrapping_sub(pos, 8) << 3
+                s0 = b0
+                s1 = b1 | (exp_word << (sh & 63))
+                s2 = (exp_word >> 1) >> (int.wrapping_sub(63, sh) & 63)
+            }
+            raw_len = int.wrapping_add(pos, exp_len)
+        }
+    } else if point <= 0 {
+        let dst = int.wrapping_sub(2, int.truncate::[i64, u64](point))
+        let sh = dst << 3
+        let rsh = int.wrapping_sub(64, sh)
+        s0 = (0x3030303030302e30u64 & int.wrapping_sub(1u64 << (sh & 63), 1)) | (d0_7 << (sh & 63))
+        s1 = (d0_7 >> (rsh & 63)) | (d8_15 << (sh & 63))
+        s2 = (d8_15 >> (rsh & 63)) | (d16 << (sh & 63))
+        raw_len = int.wrapping_add(dst, len)
+    } else if p < 0 {
+        let whole: u64 = int.truncate(point)
+        if whole < 8 {
+            let sh = whole << 3
+            let lo_mask = int.wrapping_sub(1u64 << (sh & 63), 1)
+            s0 = (d0_7 & lo_mask) | (0x2eu64 << (sh & 63)) | ((d0_7 & ~lo_mask) << 8)
+            s1 = (d0_7 >> 56) | (d8_15 << 8)
+            s2 = (d8_15 >> 56) | (d16 << 8)
+        } else if whole < 16 {
+            let sh = int.wrapping_sub(whole, 8) << 3
+            let lo_mask = int.wrapping_sub(1u64 << (sh & 63), 1)
+            s0 = d0_7
+            s1 = (d8_15 & lo_mask) | (0x2eu64 << (sh & 63)) | ((d8_15 & ~lo_mask) << 8)
+            s2 = (d8_15 >> 56) | (d16 << 8)
+        } else {
+            s0 = d0_7
+            s1 = d8_15
+            s2 = 0x2eu64 | (d16 << 8)
+        }
+        raw_len = int.wrapping_add(len, 1)
+    } else {
+        s0 = d0_7 | ASCII_ZERO_WORD
+        s1 = d8_15 | ASCII_ZERO_WORD
+        s2 = d16 | ASCII_ZERO_WORD
+        raw_len = int.truncate(point)
     }
-    push_json_finite(mut s, bits, (bits >> 63) != 0, false)
+    let nsh = neg << 3
+    let nmask = int.wrapping_sub(0, neg)
+    let o0 = (s0 << (nsh & 63)) | (nmask & 0x2du64)
+    let o1 = (s1 << (nsh & 63)) | (nmask & (s0 >> 56))
+    let o2 = (s2 << (nsh & 63)) | (nmask & (s1 >> 56))
+    let o3 = (s3 << (nsh & 63)) | (nmask & (s2 >> 56))
+    let mut buf: Inline[u8, 32] = [0; 32]
+    let lo16: Simd[u8, 16] = simd.cast(simd.from([o0, o1]))
+    let hi16: Simd[u8, 16] = simd.cast(simd.from([o2, o3]))
+    inline.set_lanes(mut buf, 0, lo16)
+    inline.set_lanes(mut buf, 16, hi16)
+    push_digits(mut s, bytebuf.view_inline(buf, 0, int.wrapping_add(raw_len, neg)))
 }
 
 type ShortestStyle: key = PlainDecimal | SerdeJson | CanonicalJson
@@ -1481,163 +1989,63 @@ type ShortestStyle: key = PlainDecimal | SerdeJson | CanonicalJson
 const NEG_ZERO_DOT_ZEROS: String =
     "-0.000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
 
-const DIGITS2: Inline[u16, 100] = make_digits2()
+// Packed exponent suffix for |exp| in 0..=324:
+//   bits 0..=7:  byte length (3, 4, or 5)
+//   bits 8..=47: "e+" followed by 1..3 ASCII digits (add 0x0200 after >> 8 for "e-")
+const EXP_MAG: Inline[u64, 512] = make_exp_mag()
 
-fn make_digits2() -> Inline[u16, 100] noalloc {
-    let mut out: Inline[u16, 100] = [0; 100]
-    for i in 0u64 .. 100 {
-        let hi: u16 = int.truncate(48u64 + i / 10)
-        let lo: u16 = int.truncate(48u64 + i % 10)
-        out[i] = hi | (lo << 8)
+fn make_exp_mag() -> Inline[u64, 512] noalloc {
+    let mut out: Inline[u64, 512] = [0; 512]
+    for i in 0u64 .. 512 {
+        let (word, len) = if i >= 100 {
+            let d2 = 0x30u64 + i / 100
+            let rem = i % 100
+            let d1 = 0x30u64 + rem / 10
+            let d0 = 0x30u64 + rem % 10
+            (0x2b65u64 | (d2 << 16) | (d1 << 24) | (d0 << 32), 5u64)
+        } else if i >= 10 {
+            let d1 = 0x30u64 + i / 10
+            let d0 = 0x30u64 + i % 10
+            (0x2b65u64 | (d1 << 16) | (d0 << 24), 4u64)
+        } else {
+            let d0 = 0x30u64 + i
+            (0x2b65u64 | (d0 << 16), 3u64)
+        }
+        out[i] = (word << 8) | len
     }
     out
 }
 
-const POW10_BOUND: Inline[
-    u64,
-    10,
-] = [1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000]
-
-fn format_eight_digits(chunk: u64) -> u64 noalloc {
-    let hi4 = int.wrapping_mul(chunk, 109951163) >> 40
-    let lo4 = int.wrapping_sub(chunk, int.wrapping_mul(hi4, 10000))
-    let halves = hi4 | (lo4 << 32)
-    let upper = (int.wrapping_mul(halves, 10486) >> 20) & 0x0000007F0000007F
-    let pairs = int.wrapping_sub(halves << 16, int.wrapping_mul(upper, 6553599))
-    let tens = (int.wrapping_mul(pairs, 103) >> 10) & 0x000F000F000F000F
-    int.wrapping_sub(pairs << 8, int.wrapping_mul(tens, 2559)) | 0x3030303030303030
-}
-
-fn digits_len_8(v: u64) -> u64 noalloc {
-    let bits: u64 = int.wrapping_sub(64, int.widen(int.leading_zeros(v)))
-    let est = int.wrapping_mul(bits, 1233) >> 12
-    int.wrapping_add(
-        est,
-        if v >= POW10_BOUND[est] {
-            1
-        } else {
-            0
-        },
-    )
-}
-
-// Writes the decimal digits of c (1 <= c < 10^17) into buf[2..] and returns the digit count.
-fn write_sig_digits(c: u64, mut buf: Inline[u8, 40]) -> u64 noalloc {
+fn sig_digits_words(c: u64) -> (u64, u64, u64, u64) noalloc {
     if c >= 100000000 {
         let (q, _) = int.mul_wide(c, 0xabcc77118461cefd)
-        let hi = q >> 26
-        let lo = int.wrapping_sub(c, int.wrapping_mul(hi, 100000000))
-        if hi >= 100000000 {
-            let d0 = int.wrapping_mul(hi, 1441151881) >> 57
-            let mid = int.wrapping_sub(hi, int.wrapping_mul(d0, 100000000))
-            buf[2] = int.wrapping_add(b'0', int.truncate(d0))
-            inline.set_word_le(mut buf, 3, format_eight_digits(mid))
-            inline.set_word_le(mut buf, 11, format_eight_digits(lo))
-            return 17
+        let hi9 = q >> 26
+        let lo8 = int.wrapping_sub(c, int.wrapping_mul(hi9, 100000000))
+        let d0 = int.wrapping_mul(hi9, 1441151881) >> 57
+        let hi8 = int.wrapping_sub(hi9, int.wrapping_mul(d0, 100000000))
+        let w_hi = format_eight_digits(hi8)
+        let w_lo = format_eight_digits(lo8)
+        if d0 != 0 {
+            return (
+                int.wrapping_add(0x30u64, d0) | (w_hi << 8),
+                (w_hi >> 56) | (w_lo << 8),
+                w_lo >> 56,
+                17u64,
+            )
         }
-        let d = digits_len_8(hi)
-        let shift = int.wrapping_sub(8, d) << 3
-        inline.set_word_le(mut buf, 2, format_eight_digits(hi) >> (shift & 63))
-        inline.set_word_le(mut buf, int.wrapping_add(2, d), format_eight_digits(lo))
-        return int.wrapping_add(d, 8)
-    }
-    let d = digits_len_8(c)
-    let shift = int.wrapping_sub(8, d) << 3
-    inline.set_word_le(mut buf, 2, format_eight_digits(c) >> (shift & 63))
-    d
-}
-
-fn insert_decimal_point(mut buf: Inline[u8, 40], whole: u64) noalloc {
-    let frac_at = int.wrapping_add(2, whole)
-    let w_frac0: u64 = inline.word_le(buf, frac_at)
-    let w_frac1: u64 = inline.word_le(buf, int.wrapping_add(frac_at, 8))
-    let w_int0: u64 = inline.word_le(buf, 2)
-    let w_int1: u64 = inline.word_le(buf, 10)
-    inline.set_word_le(mut buf, 1, w_int0)
-    inline.set_word_le(mut buf, 9, w_int1)
-    buf[int.wrapping_add(1, whole)] = b'.'
-    inline.set_word_le(mut buf, frac_at, w_frac0)
-    inline.set_word_le(mut buf, int.wrapping_add(frac_at, 8), w_frac1)
-}
-
-fn write_exponent(mut buf: Inline[u8, 40], pos: u64, exponent: i64) -> u64 noalloc {
-    let (es, mag) = if exponent < 0 {
-        (0x2d65u16, int.truncate::[i64, u64](int.wrapping_neg(exponent)))
-    } else {
-        (0x2b65u16, int.truncate::[i64, u64](exponent))
-    }
-    inline.set_word_le(mut buf, pos, es)
-    let at = int.wrapping_add(pos, 2)
-    if mag >= 100 {
-        let q = int.wrapping_mul(mag, 656) >> 16
-        let rem = int.wrapping_sub(mag, int.wrapping_mul(q, 100))
-        buf[at] = int.wrapping_add(b'0', int.truncate(q))
-        inline.set_word_le(mut buf, int.wrapping_add(at, 1), DIGITS2[rem])
-        return int.wrapping_add(at, 3)
-    }
-    if mag >= 10 {
-        inline.set_word_le(mut buf, at, DIGITS2[mag])
-        return int.wrapping_add(at, 2)
-    }
-    buf[at] = int.wrapping_add(b'0', int.truncate(mag))
-    int.wrapping_add(at, 1)
-}
-
-fn push_json_finite(mut s: String, bits: u64, negative: bool, serde: bool) {
-    let (c, p) = core_ryu.shortest64(bits)
-    let mut buf: Inline[u8, 40] = [0; 40]
-    let len = write_sig_digits(c, mut buf)
-    let width: i64 = int.truncate(len)
-    let point = int.wrapping_add(width, p)
-    let mut first = 2u64
-    let mut end = int.wrapping_add(2, len)
-    let scientific = if serde {
-        point <= -5 || point > 16
-    } else {
-        point <= -6 || point > 21
-    }
-    if scientific {
-        buf[1] = buf[2]
-        let digits_end = if len > 1 {
-            buf[2] = b'.'
-            end
+        let lz_hi: u64 = int.widen(int.trailing_zeros(w_hi ^ ASCII_ZERO_WORD) >> 3)
+        let sh = lz_hi << 3
+        let d0_7 = if lz_hi == 0 {
+            w_hi
         } else {
-            2u64
+            (w_hi >> (sh & 63)) | (w_lo << (int.wrapping_sub(64, sh) & 63))
         }
-        first = 1
-        end = write_exponent(mut buf, digits_end, int.wrapping_sub(point, 1))
-    } else if point <= 0 {
-        let zeros: u64 = int.truncate(int.wrapping_neg(point))
-        let w0: u64 = inline.word_le(buf, 2)
-        let w1: u64 = inline.word_le(buf, 10)
-        let b16 = buf[18]
-        inline.set_word_le(mut buf, 1, 0x3030303030303030u64)
-        buf[2] = b'.'
-        let dst = int.wrapping_add(3, zeros)
-        inline.set_word_le(mut buf, dst, w0)
-        inline.set_word_le(mut buf, int.wrapping_add(dst, 8), w1)
-        buf[int.wrapping_add(dst, 16)] = b16
-        first = 1
-        end = int.wrapping_add(dst, len)
-    } else if p < 0 {
-        insert_decimal_point(mut buf, int.truncate(point))
-        first = 1
-    } else {
-        inline.set_word_le(mut buf, end, 0x3030303030303030u64)
-        inline.set_word_le(mut buf, int.wrapping_add(end, 8), 0x3030303030303030u64)
-        inline.set_word_le(mut buf, int.wrapping_add(end, 13), 0x3030303030303030u64)
-        end = int.wrapping_add(2, int.truncate(point))
-        if serde {
-            buf[end] = b'.'
-            buf[int.wrapping_add(end, 1)] = b'0'
-            end = int.wrapping_add(end, 2)
-        }
+        let d8_15 = w_lo >> (sh & 63)
+        return (d0_7, d8_15, 0u64, int.wrapping_sub(16, lz_hi))
     }
-    if negative {
-        first = int.wrapping_sub(first, 1)
-        buf[first] = b'-'
-    }
-    push_digits(mut s, bytebuf.view_inline(buf, first, end))
+    let w_lo = format_eight_digits(c)
+    let lz: u64 = int.widen(int.trailing_zeros(w_lo ^ ASCII_ZERO_WORD) >> 3)
+    (w_lo >> ((lz << 3) & 63), 0u64, 0u64, int.wrapping_sub(8, lz))
 }
 
 fn push_digits(mut s: String, raw: Bytes) {
