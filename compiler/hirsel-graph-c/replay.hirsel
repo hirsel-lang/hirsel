@@ -16,12 +16,8 @@ pub type Report: codec {
     rungs: List[Measurement],
 }
 
-type Ran {
-    stdout: String,
-    stderr: String
-}
-
-fn read_all(mut pipe: ReadHalf, until: Until) -> Result[String, String] waits {
+fn read_all(take half: ReadHalf, take until: Until) -> Result[String, String] waits {
+    let mut pipe = take half
     let mut data: Bytes = []
     loop {
         let mut chunk: Bytes = list.with_capacity(65536)
@@ -36,12 +32,13 @@ fn read_all(mut pipe: ReadHalf, until: Until) -> Result[String, String] waits {
 }
 
 fn command(
+    tasks: Tasks,
     run: HostExec,
     clock: Clock,
     path: String,
     program: String,
     argv: List[String],
-) -> Result[Ran, String] waits {
+) -> Result[String, String] waits {
     let mut words: List[Bytes] = []
     for arg in argv {
         list.push(mut words, clone(string.as_bytes(arg)))
@@ -70,16 +67,17 @@ fn command(
     ) = started ?=> |_| "cannot start \(program)" else {
         return Error("missing output pipes")
     }
-    let until = At(clock, host.mono_ns(clock) + 60000000000u64)
+    let until = At(clock, int.saturating_add(host.mono_ns(clock), 60000000000u64))
     let mut proc = take child
-    let mut out_pipe = take output
-    let mut err_pipe = take errors
-    let stdout = read_all(mut out_pipe, until)?
-    let stderr = read_all(mut err_pipe, until)?
-    let Ok(Exited(0)) = exec.wait(mut proc, until) else {
+    let diagnostics = task.spawn(tasks, bytes 4194304, take errors, until, read_all)
+    let stdout = read_all(take output, until)
+    let status = exec.wait(mut proc, until)
+    drop(take proc)
+    let stderr = (task.join(take diagnostics) ?=> |_| "stderr reader stopped")?
+    let Ok(Exited(0)) = status else {
         return Error("\(program) failed: \(stderr)")
     }
-    Ok(Ran(stdout: take stdout, stderr: take stderr))
+    stdout
 }
 
 fn load(root: Dir, path: String) -> Result[graph_c.Capture, String] waits {
@@ -97,30 +95,39 @@ fn load(root: Dir, path: String) -> Result[graph_c.Capture, String] waits {
     graph_c.capture(meta, graph, take inputs, take expected)
 }
 
-fn driver(c: graph_c.Capture, rung: graph_c.Rung, path: String) -> Result[String, String] {
+fn driver(c: graph_c.Capture, rung: graph_c.Rung) -> Result[String, String] {
     let b = graph_c.capture_body(c)
     let buffers = graph_c.capture_buffers(c)
     let n = graph_c.return_arity(b)
     let ty = graph_c.result_type(n)?
     let count = graph_c.capture_meta(c).capture_count
-    let mut out = string.from("#include <stdio.h>\n#include <stdlib.h>\n#include <time.h>\n")
+    let mut out = string.from(
+        "#define _POSIX_C_SOURCE 200809L\n#include <stdio.h>\n#include <stdlib.h>\n#include <time.h>\n",
+    )
     string.push(mut out, graph_c.emit_rung(b, 0, rung, buffers)?)
     string.push(
         mut out,
-        "static unsigned long long now(void) { struct timespec t; timespec_get(&t, TIME_UTC); return (unsigned long long)t.tv_sec*1000000000ull+t.tv_nsec; }\n",
+        #|static unsigned long long now(void) {
+        #|    struct timespec t;
+        #|    if (clock_gettime(CLOCK_MONOTONIC, &t) != 0) { perror("clock_gettime"); exit(5); }
+        #|    return (unsigned long long)t.tv_sec * 1000000000ull + t.tv_nsec;
+        #|}
+        #|int main(void) {
+        #|    FILE *in=fopen("inputs.bin","rb"), *out=fopen("actual.bin","wb");
+        #|    if(!in||!out) return 2;
+        #|    unsigned long long paths=0, elapsed=0;
+        #|
+        ,
     )
     string.push(
-        mut out,
-        "int main(void) { FILE *in=fopen(\"inputs.bin\",\"rb\"), *out=fopen(\"actual.bin\",\"wb\"); if(!in||!out) return 2; unsigned long long paths=0, elapsed=0;\n",
-    )
-    string.push(
-        mut out, "for(unsigned long long i=0;i<\(count);++i) { unsigned long long frame, steps, payload=8; if(fread(&frame,8,1,in)!=1||fread(&steps,8,1,in)!=1) return 3; hg_context ctx={.steps=steps};",
+        mut out, "for(unsigned long long i=0;i<\(count)ull;++i) { unsigned long long remaining, steps; if(fread(&remaining,8,1,in)!=1||remaining<8||fread(&steps,8,1,in)!=1) return 3; remaining-=8; hg_context ctx={.steps=steps};",
     )
     let mut args = string.new()
     for i in 0u64 .. list.len(buffers) {
+        string.push(mut out, "if(remaining<8) return 3; remaining-=8;")
         if buffers[i] {
             string.push(
-                mut out, "unsigned long long n\(i); if(fread(&n\(i),8,1,in)!=1) return 3; payload += 8 + n\(i); unsigned char *p\(i)=malloc(n\(i)?n\(i):1); if(!p\(i)||fread(p\(i),1,n\(i),in)!=n\(i)) return 3;",
+                mut out, "unsigned long long n\(i); if(fread(&n\(i),8,1,in)!=1||n\(i)>remaining) return 3; remaining-=n\(i); unsigned char *p\(i)=malloc(n\(i)?n\(i):1); if(!p\(i)||fread(p\(i),1,n\(i),in)!=n\(i)) return 3;",
             )
             let ptr = if rung == V3RegTicks {
                 "(uintptr_t)p"
@@ -129,13 +136,11 @@ fn driver(c: graph_c.Capture, rung: graph_c.Rung, path: String) -> Result[String
             }
             string.push(mut args, ", \(ptr)\(i)")
         } else {
-            string.push(
-                mut out, "unsigned long long x\(i); if(fread(&x\(i),8,1,in)!=1) return 3; payload += 8;",
-            )
+            string.push(mut out, "unsigned long long x\(i); if(fread(&x\(i),8,1,in)!=1) return 3;")
             string.push(mut args, ", x\(i)")
         }
     }
-    string.push(mut out, "if(frame != payload) return 3; ")
+    string.push(mut out, "if(remaining != 0) return 3; ")
     string.push(
         mut out, "unsigned long long t=now(); \(ty) r=hg_f0(&ctx\(args)); elapsed+=now()-t; ++paths; if(fwrite(&r.status,8,1,out)!=1) return 4;",
     )
@@ -182,7 +187,7 @@ fn measure(
     c: graph_c.Capture,
     rung: graph_c.Rung,
 ) -> Result[Measurement, String] waits {
-    let source = driver(c, rung, temp)?
+    let source = driver(c, rung)?
     std.file.write(root, "\(temp)/kernel.c", string.as_bytes(source))
         ?=> |_| "cannot write kernel.c"
     let flags = graph_c.flags()
@@ -191,12 +196,19 @@ fn measure(
         list.push(mut command_flags, clone(arg))
     }
     let start = host.mono_ns(clock)
-    let _ = command(run, clock, temp, "clang", command_flags)?
+    let _ = command(tasks, run, clock, temp, "clang", command_flags)?
     let build_ns = host.mono_ns(clock) - start
-    let obj = command(run, clock, temp, "objdump", ["-d", "-w", "--disassemble=hg_f0", "kernel"])?
-    let (instructions, code_bytes) = metrics(obj.stdout)
-    let timed = command(run, clock, temp, "./kernel", [])?
-    let Some((count_text, time_text)) = string.split_once(string.trim(timed.stdout), " ") else {
+    let obj = command(
+        tasks,
+        run,
+        clock,
+        temp,
+        "objdump",
+        ["-d", "-w", "--disassemble=hg_f0", "kernel"],
+    )?
+    let (instructions, code_bytes) = metrics(obj)
+    let timed = command(tasks, run, clock, temp, "./kernel", [])?
+    let Some((count_text, time_text)) = string.split_once(string.trim(timed), " ") else {
         return Error("missing replay metrics")
     }
     let path_count = int.parse::[u64](count_text) ?=> |_| "invalid path count"
@@ -217,6 +229,37 @@ fn measure(
     ))
 }
 
+resource type ReplayDir {
+    root: Dir,
+    name: String,
+} drop(temp) {
+    let _ = std.dir.remove_all(temp.root, temp.name)
+}
+
+fn replay_capture(
+    root: Dir,
+    c: graph_c.Capture,
+    run_rung: scoped fn(String, graph_c.Rung) -> Result[Measurement, String] waits,
+) -> Result[Report, String] waits {
+    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES + 16)
+    string.push(mut name, "graph-c-replay-")
+    let dir = std.dir.create_temp(root, mut name) ?=> |_| "cannot create replay directory"
+    let temp = match ReplayDir(root, name: take name) {
+        Ok(take owner) => owner,
+        Error((_, (parent, take path))) => {
+            let _ = std.dir.remove_all(parent, path)
+            return Error("cannot reserve replay directory cleanup")
+        },
+    }
+    std.file.write(dir, "inputs.bin", graph_c.capture_inputs(c)) ?=> |_| "cannot write inputs.bin"
+    let mut rows: List[Measurement] = []
+    for rung in graph_c.generated() {
+        let row = run_rung(temp.name, rung) ?=> |why| "\(graph_c.name(rung)): \(why)"
+        list.push(mut rows, take row)
+    }
+    Ok(Report(capture: graph_c.capture_meta(c), rungs: take rows))
+}
+
 pub fn replay_run(
     root: Dir,
     path: String,
@@ -225,17 +268,11 @@ pub fn replay_run(
     run: HostExec,
 ) -> Result[Report, String] waits {
     let c = load(root, path)?
-    let mut name = string.with_capacity(host.TEMP_NAME_SPARE_BYTES + 16)
-    string.push(mut name, "graph-c-replay-")
-    let temp_dir = std.dir.create_temp(root, mut name) ?=> |_| "cannot create replay directory"
-    std.file.write(root, "\(name)/inputs.bin", graph_c.capture_inputs(c))
-        ?=> |_| "cannot write inputs.bin"
-    let mut rows: List[Measurement] = []
-    for rung in graph_c.generated() {
-        let row = measure(root, name, tasks, clock, run, c, rung)
-            ?=> |why| "\(graph_c.name(rung)): \(why)"
-        list.push(mut rows, take row)
-    }
-    let _ = std.dir.remove_all(root, name)
-    Ok(Report(capture: graph_c.capture_meta(c), rungs: take rows))
+    replay_capture(
+        root,
+        c,
+        scoped fn(name: String, rung: graph_c.Rung) -> Result[Measurement, String] waits {
+            measure(root, name, tasks, clock, run, c, rung)
+        },
+    )
 }

@@ -134,7 +134,8 @@ fn format_secs3(ms: u64) -> String {
     }
 }
 
-fn read_all_pipe(mut r: ReadHalf) -> Result[String, String] waits {
+fn read_all_pipe(take half: ReadHalf) -> Result[String, String] waits {
+    let mut r = take half
     let mut all: Bytes = []
     loop {
         let mut chunk: Bytes = list.with_capacity(65536)
@@ -147,6 +148,17 @@ fn read_all_pipe(mut r: ReadHalf) -> Result[String, String] waits {
         list.append(mut all, chunk)
     }
     Ok(string.from_utf8(take all) ?=> |_| "child output was not UTF-8")
+}
+
+fn join_pipe(
+    take worker: Task[Result[String, String]],
+    label: String,
+) -> Result[String, String] waits {
+    match task.join(take worker) {
+        Ok(Ok(take text)) => Ok(take text),
+        Ok(Error(take why)) => Error("\(label): \(why)"),
+        Error(_) => Error("\(label): reader task stopped"),
+    }
 }
 
 fn spawn_cmd(
@@ -183,6 +195,7 @@ fn spawn_cmd(
 }
 
 fn run_capture(
+    tasks: Tasks,
     run: HostExec,
     program: String,
     args: List[String],
@@ -194,16 +207,17 @@ fn run_capture(
         return Error("missing stdout pipe for \(program)")
     }
     let mut proc = take child
-    let mut r_out = take out_r
-    let stdout_text = read_all_pipe(mut r_out)?
-    let stderr_text = match take err_opt {
-        Some(take er) => {
-            let mut r_err = take er
-            read_all_pipe(mut r_err)?
-        },
+    let stderr_job = match take err_opt {
+        Some(take er) => Some(task.spawn(tasks, bytes 4194304, take er, read_all_pipe)),
+        None => None,
+    }
+    let stdout_text = read_all_pipe(take out_r)?
+    let status = exec.wait(mut proc, Never)
+    let stderr_text = match take stderr_job {
+        Some(take job) => join_pipe(take job, "\(program) stderr")?,
         None => string.new(),
     }
-    match exec.wait(mut proc, Never) {
+    match status {
         Ok(Exited(0)) => Ok(take stdout_text),
         Ok(Exited(code)) => Error("\(program) exited \(code):\n\(stdout_text)\n\(stderr_text)"),
         Ok(Signalled(_)) => Error("\(program) terminated abnormally:\n\(stderr_text)"),
@@ -272,8 +286,7 @@ fn run_with_stdin_file(
         return Error("failed to run \(program) with input \(in_path)")
     }
     let mut proc = take child
-    let mut r_out = take out_r
-    let stdout_text = read_all_pipe(mut r_out)?
+    let stdout_text = read_all_pipe(take out_r)?
     match exec.wait(mut proc, Never) {
         Ok(Exited(0)) => Ok(take stdout_text),
         Ok(Exited(code)) => Error("\(program) exited \(code)"),
@@ -558,6 +571,7 @@ fn decode_hex_into(mut out: Bytes, hex: String) -> Result[(), String] {
 }
 
 fn disassemble_target_dump(
+    tasks: Tasks,
     run: HostExec,
     tmp_abs: String,
     dump_text: String,
@@ -586,6 +600,7 @@ fn disassemble_target_dump(
     }
     write_abs_bytes(run, "\(tmp_abs)/hirsel_target.bin", blob)?
     let obj_out = run_capture(
+        tasks,
         run,
         "objdump",
         [
@@ -1122,8 +1137,7 @@ fn resolve_hirsel(run: HostExec, take explicit: String) -> Result[String, String
         return Error("failed resolving hirsel binary")
     }
     let mut proc = take child
-    let mut r_out = take out_r
-    let found = string.from(std.string.trim(read_all_pipe(mut r_out)?))
+    let found = string.from(std.string.trim(read_all_pipe(take out_r)?))
     match exec.wait(mut proc, Never) {
         Ok(Exited(0)) if string.byte_len(found) > 0u64 => Ok(take found),
         Ok(Exited(_) | Signalled(_))
@@ -1132,6 +1146,7 @@ fn resolve_hirsel(run: HostExec, take explicit: String) -> Result[String, String
 }
 
 fn execute_matrix(
+    tasks: Tasks,
     cfg: Config,
     clock: Clock,
     cwd: Dir,
@@ -1176,22 +1191,20 @@ fn execute_matrix(
     }
     let mut mp = take m_child
     let mut gp = take g_child
-    let mut mr_out = take m_out_r
-    let mut mr_err = take m_err_r
-    let mut gr_out = take g_out_r
-    let mut gr_err = take g_err_r
-    let m_out = read_all_pipe(mut mr_out)?
-    let m_err = read_all_pipe(mut mr_err)?
-    let g_out = read_all_pipe(mut gr_out)?
-    let g_err = read_all_pipe(mut gr_err)?
-    if let Ok(Exited(0)) = exec.wait(mut mp, Never) {
-
-    } else {
+    let m_out_job = task.spawn(tasks, bytes 4194304, take m_out_r, read_all_pipe)
+    let m_err_job = task.spawn(tasks, bytes 4194304, take m_err_r, read_all_pipe)
+    let g_out_job = task.spawn(tasks, bytes 4194304, take g_out_r, read_all_pipe)
+    let g_err_job = task.spawn(tasks, bytes 4194304, take g_err_r, read_all_pipe)
+    let m_status = exec.wait(mut mp, Never)
+    let g_status = exec.wait(mut gp, Never)
+    let m_out = join_pipe(take m_out_job, "hirsel matrix stdout")?
+    let m_err = join_pipe(take m_err_job, "hirsel matrix stderr")?
+    let g_out = join_pipe(take g_out_job, "hirsel graph-c stdout")?
+    let g_err = join_pipe(take g_err_job, "hirsel graph-c stderr")?
+    if let Ok(Exited(0)) = m_status {} else {
         return Error("hirsel build matrix failed:\n\(m_out)\n\(m_err)")
     }
-    if let Ok(Exited(0)) = exec.wait(mut gp, Never) {
-
-    } else {
+    if let Ok(Exited(0)) = g_status {} else {
         return Error("hirsel build graph-c failed:\n\(g_out)\n\(g_err)")
     }
     let builds_ms = (host.mono_ns(clock) - t_build) / 1000000u64
@@ -1251,12 +1264,12 @@ fn execute_matrix(
     list.push(mut clang_args, "-lm")
     list.push(mut clang_args, "-o")
     list.push(mut clang_args, clone(clang_bin))
-    let _ = run_capture(run, clone(cfg.clang), clang_args, [], true)?
+    let _ = run_capture(tasks, run, clone(cfg.clang), clang_args, [], true)?
     let clang_ms = (host.mono_ns(clock) - t_clang) / 1000000u64
 
     let t_run = host.mono_ns(clock)
-    let h_out = run_capture(run, clone(hirsel_bin), [], [], true)?
-    let c_out = run_capture(run, clone(clang_bin), [], [], true)?
+    let h_out = run_capture(tasks, run, clone(hirsel_bin), [], [], true)?
+    let c_out = run_capture(tasks, run, clone(clang_bin), [], [], true)?
     let h_vals = parse_cell_outputs(h_out)
     let c_vals = parse_cell_outputs(c_out)
     let run_ms = (host.mono_ns(clock) - t_run) / 1000000u64
@@ -1280,9 +1293,10 @@ fn execute_matrix(
 
     let t_dis = host.mono_ns(clock)
     let h_dis = if use_head_disasm {
-        disassemble_target_dump(run, clone(tmp_abs), target_dump)?
+        disassemble_target_dump(tasks, run, clone(tmp_abs), target_dump)?
     } else {
         let dwarf_text = run_capture(
+            tasks,
             run,
             "readelf",
             ["--debug-dump=info", clone(hirsel_bin)],
@@ -1291,6 +1305,7 @@ fn execute_matrix(
         )?
         let ranges = parse_dwarf_ranges(dwarf_text)?
         let obj_text = run_capture(
+            tasks,
             run,
             "objdump",
             ["-d", "--no-show-raw-insn", "-M", "intel", "-j", ".text.hirsel", clone(hirsel_bin)],
@@ -1300,6 +1315,7 @@ fn execute_matrix(
         slice_insns_by_ranges(parse_objdump_insns(obj_text), ranges)
     }
     let clang_obj = run_capture(
+        tasks,
         run,
         "objdump",
         ["-d", "--no-show-raw-insn", "-M", "intel", clone(clang_bin)],
@@ -1372,6 +1388,7 @@ pub fn main(
     argv: Args,
     out: Stdout,
     err: Stderr,
+    tasks: Tasks,
     clock: Clock,
     cwd: Dir,
     run: HostExec,
@@ -1383,15 +1400,22 @@ pub fn main(
             return Error(Exit(status: 2))
         },
     }
-    let tmp_abs = match run_capture(run, "mktemp", ["-d", "/tmp/hirsel-matrix-XXXXXX"], [], true) {
+    let tmp_abs = match run_capture(
+        tasks,
+        run,
+        "mktemp",
+        ["-d", "/tmp/hirsel-matrix-XXXXXX"],
+        [],
+        true,
+    ) {
         Ok(take path) => string.from(std.string.trim(path)),
         Error(why) => {
             let _ = stderr.write_line(err, "matrix-runner: \(why)")
             return Error(Exit(status: 2))
         },
     }
-    let outcome = execute_matrix(cfg, clock, cwd, clone(tmp_abs), run)
-    let _ = run_capture(run, "rm", ["-rf", tmp_abs], [], false)
+    let outcome = execute_matrix(tasks, cfg, clock, cwd, clone(tmp_abs), run)
+    let _ = run_capture(tasks, run, "rm", ["-rf", tmp_abs], [], false)
     match take outcome {
         Ok((take report, strict_fail)) => {
             let _ = stdout.write(out, report)
