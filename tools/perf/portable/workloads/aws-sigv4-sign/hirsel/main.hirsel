@@ -1,0 +1,947 @@
+type PackHeader {
+    name: String,
+    value: String,
+}
+
+type PackReq {
+    timestamp_ms: u64,
+    expires: u64,
+    payload_mode: u8,
+    flags: u8,
+    payload_sha256: Inline[u8, 32],
+    method: String,
+    origin: String,
+    uri: String,
+    query: String,
+    aws_region: String,
+    service: String,
+    access_key: String,
+    secret_key: String,
+    token: String,
+    headers: List[PackHeader],
+}
+
+type Window {
+    rounds: u64,
+    fifo: Option[(String, String)],
+}
+
+fn derive_key(
+    key: Secret[Bytes],
+    prefix: Bytes,
+    data: Bytes,
+    uses: String,
+) -> Result[Secret[Bytes], SecretError] {
+    secret.derive_hmac_sha256(key, prefix, data, uses)
+}
+
+fn share_key(key: Secret[Bytes]) -> Secret[Bytes] noalloc {
+    secret.share(key)
+}
+
+fn hmac_op(key: Secret[Bytes], data: Bytes) -> Result[Inline[u8, 32], MacError] noalloc {
+    secret.hmac_sha256(key, data)
+}
+
+fn verify_mac_op(key: Secret[Bytes], data: Bytes, tag: Bytes) -> Result[bool, MacError] noalloc {
+    secret.verify_hmac_sha256(key, data, tag)
+}
+
+fn key_ops() -> aws_sigv4.KeyOps noalloc {
+    aws_sigv4.KeyOps(derive: derive_key, share: share_key, hmac: hmac_op)
+}
+
+fn start(d: Dir, clock: Clock, w: Window) -> Result[u64, String] waits {
+    toggle(d, w.fifo, "enable\n")?
+    Ok(host.mono_ns(clock))
+}
+
+fn stop(d: Dir, clock: Clock, w: Window, begin: u64) -> Result[u64, String] waits {
+    let elapsed = host.mono_ns(clock) - begin
+    toggle(d, w.fifo, "disable\n")?
+    Ok(elapsed)
+}
+
+fn read_u16(raw: Bytes, mut at: u64) -> Result[u64, String] {
+    if at + 2 > list.len(raw) {
+        return Error(string.from("truncated pack u16"))
+    }
+    let lo: u64 = int.widen(raw[at])
+    let hi: u64 = int.widen(raw[at + 1])
+    at += 2
+    Ok(lo | (hi << 8))
+}
+
+fn read_u32(raw: Bytes, mut at: u64) -> Result[u64, String] {
+    if at + 4 > list.len(raw) {
+        return Error(string.from("truncated pack u32"))
+    }
+    let v: u64 = int.widen(list.word_le::[u32](raw, at))
+    at += 4
+    Ok(v)
+}
+
+fn read_u64(raw: Bytes, mut at: u64) -> Result[u64, String] {
+    if at + 8 > list.len(raw) {
+        return Error(string.from("truncated pack u64"))
+    }
+    let v = list.word_le::[u64](raw, at)
+    at += 8
+    Ok(v)
+}
+
+fn read_str(raw: Bytes, mut at: u64) -> Result[String, String] {
+    let n = read_u16(raw, mut at)?
+    if at + n > list.len(raw) {
+        return Error(string.from("truncated pack str"))
+    }
+    let mut b: Bytes = list.with_capacity(n)
+    list.append(mut b, list.slice(raw, at, at + n))
+    at += n
+    let s = string.from_utf8(take b) ?=> |_| string.from("non-utf8 string in pack")
+    Ok(s)
+}
+
+fn load_pack(d: Dir, path: String) -> Result[List[PackReq], String] waits {
+    let mut raw: Bytes = list.new()
+    std.file.read_bounded(d, mut raw, path, 67108864) ?=> |_| string.from("cannot read pack")
+    if list.len(raw) < 20 || list.slice(raw, 0, 8) != b"SIG4PACK" {
+        return Error(string.from("bad pack magic"))
+    }
+    let mut at = 8u64
+    let version = read_u32(raw, mut at)?
+    if version != 1 {
+        return Error(string.from("unsupported pack version"))
+    }
+    let _kind = read_u32(raw, mut at)?
+    let count = read_u32(raw, mut at)?
+    let mut out: List[PackReq] = list.with_capacity(count)
+    for _ in 0u64 .. count {
+        let timestamp_ms = read_u64(raw, mut at)?
+        let expires = read_u64(raw, mut at)?
+        if at + 34 > list.len(raw) {
+            return Error(string.from("truncated pack req"))
+        }
+        let payload_mode = raw[at]
+        let flags = raw[at + 1]
+        at += 2
+        let mut sha: Inline[u8, 32] = [0; 32]
+        for i in 0u64 .. 32 {
+            sha[i] = raw[at + i]
+        }
+        at += 32
+        let method = read_str(raw, mut at)?
+        let origin = read_str(raw, mut at)?
+        let uri = read_str(raw, mut at)?
+        let query = read_str(raw, mut at)?
+        let aws_region = read_str(raw, mut at)?
+        let service = read_str(raw, mut at)?
+        let access_key = read_str(raw, mut at)?
+        let secret_key = read_str(raw, mut at)?
+        let token = read_str(raw, mut at)?
+        let hc = read_u16(raw, mut at)?
+        let mut headers: List[PackHeader] = list.with_capacity(hc)
+        for _ in 0u64 .. hc {
+            let name = read_str(raw, mut at)?
+            let value = read_str(raw, mut at)?
+            list.push(mut headers, PackHeader(name: take name, value: take value))
+        }
+        list.push(
+            mut out,
+            PackReq(
+                timestamp_ms,
+                expires,
+                payload_mode,
+                flags,
+                payload_sha256: sha,
+                method: take method,
+                origin: take origin,
+                uri: take uri,
+                query: take query,
+                aws_region: take aws_region,
+                service: take service,
+                access_key: take access_key,
+                secret_key: take secret_key,
+                token: take token,
+                headers: take headers,
+            ),
+        )
+    }
+    Ok(out)
+}
+
+fn compare_ascii_ci(a: Bytes, b: Bytes) -> Order noalloc {
+    let n = order.min(list.len(a), list.len(b))
+    for i in 0u64 .. n {
+        let cmp = order.compare(int.to_ascii_lower(a[i]), int.to_ascii_lower(b[i]))
+        if cmp != Equal {
+            return cmp
+        }
+    }
+    order.compare(list.len(a), list.len(b))
+}
+
+fn compare_header_names(a: std.http_client.Header, b: std.http_client.Header) -> Order noalloc {
+    compare_ascii_ci(string.as_bytes(a.name), string.as_bytes(b.name))
+}
+
+fn append_hex32(mut out: Bytes, digest: Inline[u8, 32]) {
+    for i in 0u64 .. 32 {
+        let (hi, lo) = std.hex.encode_byte(digest[i], false)
+        list.push(mut out, hi)
+        list.push(mut out, lo)
+    }
+}
+
+fn payload_of(r: PackReq) -> aws_sigv4.Payload noalloc {
+    if r.payload_mode == 0 {
+        Sha256(r.payload_sha256)
+    } else if r.payload_mode == 2 {
+        Plaintext
+    } else {
+        Tls
+    }
+}
+
+fn build_request_headers(r: PackReq, sorted: bool) -> Result[List[std.http_client.Header], String] {
+    let mut headers: List[std.http_client.Header] = list.with_capacity(list.len(r.headers) + 3)
+    for h in r.headers {
+        list.push(
+            mut headers,
+            std.http_client.Header(
+                name: clone(h.name),
+                value: Public(string.into_bytes(clone(h.value))),
+            ),
+        )
+    }
+    if (r.flags & 4) != 0 {
+        let mut hval: Bytes = list.with_capacity(64)
+        if r.payload_mode == 0 {
+            append_hex32(mut hval, r.payload_sha256)
+        } else {
+            list.append(mut hval, b"UNSIGNED-PAYLOAD")
+        }
+        list.push(
+            mut headers,
+            std.http_client.Header(
+                name: string.from("x-amz-content-sha256"),
+                value: Public(take hval),
+            ),
+        )
+    }
+    let mut date_buf: Bytes = list.with_capacity(16)
+    aws_sigv4.write_date(mut date_buf, r.timestamp_ms) ?=> |_| string.from("write_date failed")
+    list.push(
+        mut headers,
+        std.http_client.Header(name: string.from("x-amz-date"), value: Public(take date_buf)),
+    )
+    if r.token != "" {
+        list.push(
+            mut headers,
+            std.http_client.Header(
+                name: string.from("x-amz-security-token"),
+                value: Public(string.into_bytes(clone(r.token))),
+            ),
+        )
+    }
+    if sorted {
+        list.sort(mut headers, compare_header_names)
+    }
+    Ok(headers)
+}
+
+type PreparedCanon {
+    req: aws_sigv4.Request,
+    timestamp_ms: u64,
+    unsorted: bool,
+    scope_suffix: Bytes,
+}
+
+fn prepare_canon(packs: List[PackReq]) -> Result[List[PreparedCanon], String] {
+    let mut out: List[PreparedCanon] = list.with_capacity(list.len(packs))
+    for r in packs {
+        let unsorted = (r.flags & 1) != 0
+        let headers = build_request_headers(r, !unsorted)?
+        let req = aws_sigv4.Request(
+            method: clone(r.method),
+            uri: clone(r.uri),
+            query: clone(r.query),
+            headers: take headers,
+            payload: payload_of(r),
+        )
+        let mut suffix: Bytes = list.with_capacity(64)
+        list.push(mut suffix, b'/')
+        list.append(mut suffix, string.as_bytes(r.aws_region))
+        list.push(mut suffix, b'/')
+        list.append(mut suffix, string.as_bytes(r.service))
+        list.append(mut suffix, b"/aws4_request")
+        list.push(
+            mut out,
+            PreparedCanon(
+                req: take req,
+                timestamp_ms: r.timestamp_ms,
+                unsorted,
+                scope_suffix: take suffix,
+            ),
+        )
+    }
+    Ok(out)
+}
+
+fn clone_header(h: std.http_client.Header) -> Result[std.http_client.Header, String] {
+    let Public(v) = h.value else {
+        return Error(string.from("non-public header"))
+    }
+    Ok(std.http_client.Header(name: clone(h.name), value: Public(clone(v))))
+}
+
+fn clone_headers(
+    src: List[std.http_client.Header],
+) -> Result[List[std.http_client.Header], String] {
+    let mut dst: List[std.http_client.Header] = list.with_capacity(list.len(src))
+    for h in src {
+        list.push(mut dst, clone_header(h)?)
+    }
+    Ok(dst)
+}
+
+fn format_sts(
+    mut out: Bytes,
+    mut date_buf: Bytes,
+    timestamp_ms: u64,
+    scope_suffix: Bytes,
+    canon_req: Bytes,
+) -> Result[(), String] {
+    aws_sigv4.write_date(mut date_buf, timestamp_ms) ?=> |_| string.from("write_date failed")
+    let digest = sha256.hash(canon_req)
+    list.clear(mut out)
+    list.append(mut out, b"AWS4-HMAC-SHA256\n")
+    list.append(mut out, date_buf)
+    list.push(mut out, b'\n')
+    list.append(mut out, list.slice(date_buf, 0, 8))
+    list.append(mut out, scope_suffix)
+    list.push(mut out, b'\n')
+    append_hex32(mut out, digest)
+    Ok(())
+}
+
+fn penultimate_line(b: Bytes) -> Bytes {
+    let n = list.len(b)
+    let mut last_nl = n
+    let mut prev_nl = n
+    let mut i = n
+    while i > 0 {
+        i -= 1
+        if b[i] == b'\n' {
+            if last_nl == n {
+                last_nl = i
+            } else {
+                prev_nl = i
+                break
+            }
+        }
+    }
+    let mut res: Bytes = list.new()
+    if prev_nl < last_nl {
+        list.append(mut res, list.slice(b, prev_nl + 1, last_nl))
+    }
+    res
+}
+
+fn dump_canon(packs: List[PackReq], out: Stdout) -> Result[(), String] waits {
+    let preps = prepare_canon(packs)?
+    let mut scratch: Bytes = list.with_capacity(16384)
+    let mut sts: Bytes = list.with_capacity(512)
+    let mut date_buf: Bytes = list.with_capacity(16)
+    for p in preps {
+        list.clear(mut scratch)
+        if p.unsorted {
+            let mut work_headers = clone_headers(p.req.headers)?
+            list.sort(mut work_headers, compare_header_names)
+            aws_sigv4.canonical_request(
+                mut scratch,
+                p.req.method,
+                p.req.uri,
+                string.as_bytes(p.req.query),
+                work_headers,
+                p.req.payload,
+                None,
+            )
+                ?=> |_| string.from("canonical_request failed")
+        } else {
+            aws_sigv4.canonical_request(
+                mut scratch,
+                p.req.method,
+                p.req.uri,
+                string.as_bytes(p.req.query),
+                p.req.headers,
+                p.req.payload,
+                None,
+            )
+                ?=> |_| string.from("canonical_request failed")
+        }
+        format_sts(mut sts, mut date_buf, p.timestamp_ms, p.scope_suffix, scratch)?
+        let sh = penultimate_line(scratch)
+        let mut line: Bytes = list.with_capacity(
+            list.len(scratch) + list.len(sh) + list.len(sts) + 64,
+        )
+        list.append(mut line, b"===CR===\n")
+        list.append(mut line, scratch)
+        list.append(mut line, b"\n===SH===\n")
+        list.append(mut line, sh)
+        list.append(mut line, b"\n===STS===\n")
+        list.append(mut line, sts)
+        list.push(mut line, b'\n')
+        let s = string.from_utf8(take line) ?=> |_| string.from("utf8")
+        stdout.write(out, s) ?=> |_| string.from("stdout")
+    }
+    Ok(())
+}
+
+type PreparedSign {
+    req: aws_sigv4.Request,
+    timestamp_ms: u64,
+    aws_region: String,
+    service: String,
+    access_key: String,
+    root: Secret[Bytes],
+}
+
+fn seal_root(secret_key: String) -> Result[Secret[Bytes], String] {
+    match secret.seal(string.into_bytes(clone(secret_key)), "kdf") {
+        Ok(take s) => Ok(take s),
+        Error(_) => Error(string.from("seal failed")),
+    }
+}
+
+fn prepare_sign(packs: List[PackReq]) -> Result[List[PreparedSign], String] {
+    let mut out: List[PreparedSign] = list.with_capacity(list.len(packs))
+    for r in packs {
+        let headers = build_request_headers(r, true)?
+        let req = aws_sigv4.Request(
+            method: clone(r.method),
+            uri: clone(r.uri),
+            query: clone(r.query),
+            headers: take headers,
+            payload: payload_of(r),
+        )
+        let root = seal_root(r.secret_key)?
+        list.push(
+            mut out,
+            PreparedSign(
+                req: take req,
+                timestamp_ms: r.timestamp_ms,
+                aws_region: clone(r.aws_region),
+                service: clone(r.service),
+                access_key: clone(r.access_key),
+                root: take root,
+            ),
+        )
+    }
+    Ok(out)
+}
+
+type PreparedPresign {
+    p: aws_sigv4.Presign,
+    timestamp_ms: u64,
+    aws_region: String,
+    service: String,
+    access_key: String,
+    root: Secret[Bytes],
+}
+
+fn prepare_presign(packs: List[PackReq]) -> Result[List[PreparedPresign], String] {
+    let mut out: List[PreparedPresign] = list.with_capacity(list.len(packs))
+    for r in packs {
+        let mut headers: List[std.http_client.Header] = list.with_capacity(list.len(r.headers))
+        for h in r.headers {
+            list.push(
+                mut headers,
+                std.http_client.Header(
+                    name: clone(h.name),
+                    value: Public(string.into_bytes(clone(h.value))),
+                ),
+            )
+        }
+        let um: aws_sigv4.UrlMethod = if r.method == "PUT" {
+            Put
+        } else {
+            Get
+        }
+        let p = aws_sigv4.Presign(
+            method: um,
+            origin: clone(r.origin),
+            uri: clone(r.uri),
+            query: clone(r.query),
+            expires: r.expires,
+            token: clone(r.token),
+            headers: take headers,
+        )
+        let root = seal_root(r.secret_key)?
+        list.push(
+            mut out,
+            PreparedPresign(
+                p: take p,
+                timestamp_ms: r.timestamp_ms,
+                aws_region: clone(r.aws_region),
+                service: clone(r.service),
+                access_key: clone(r.access_key),
+                root: take root,
+            ),
+        )
+    }
+    Ok(out)
+}
+
+fn dump_sign_cold(packs: List[PackReq], out: Stdout) -> Result[(), String] waits {
+    let preps = prepare_sign(packs)?
+    let ops = key_ops()
+    let mut scratch: Bytes = list.with_capacity(16384)
+    let mut auth: Bytes = list.with_capacity(4096)
+    for p in preps {
+        let signer = aws_sigv4.open(
+            p.timestamp_ms,
+            secret.share(p.root),
+            clone(p.aws_region),
+            clone(p.service),
+            aws_sigv4.KeyOps(derive: ops.derive, share: ops.share, hmac: ops.hmac),
+        )
+            ?=> |_| string.from("open failed")
+        let keys = aws_sigv4.share_keys(signer)
+        aws_sigv4.authorize(
+            keys,
+            mut auth,
+            mut scratch,
+            p.timestamp_ms,
+            p.timestamp_ms,
+            p.access_key,
+            p.req,
+        )
+            ?=> |_| string.from("authorize failed")
+        let mut line: Bytes = list.with_capacity(list.len(auth) + 1)
+        list.append(mut line, auth)
+        list.push(mut line, b'\n')
+        let s = string.from_utf8(take line) ?=> |_| string.from("utf8")
+        stdout.write(out, s) ?=> |_| string.from("stdout")
+    }
+    Ok(())
+}
+
+fn dump_presign_cold(packs: List[PackReq], out: Stdout) -> Result[(), String] waits {
+    let preps = prepare_presign(packs)?
+    let ops = key_ops()
+    let mut scratch: Bytes = list.with_capacity(16384)
+    let mut url: Bytes = list.with_capacity(8192)
+    for p in preps {
+        let signer = aws_sigv4.open(
+            p.timestamp_ms,
+            secret.share(p.root),
+            clone(p.aws_region),
+            clone(p.service),
+            aws_sigv4.KeyOps(derive: ops.derive, share: ops.share, hmac: ops.hmac),
+        )
+            ?=> |_| string.from("open failed")
+        let keys = aws_sigv4.share_keys(signer)
+        aws_sigv4.presign(keys, mut url, mut scratch, p.timestamp_ms, p.access_key, p.p)
+            ?=> |_| string.from("presign failed")
+        let mut line: Bytes = list.with_capacity(list.len(url) + 1)
+        list.append(mut line, url)
+        list.push(mut line, b'\n')
+        let s = string.from_utf8(take line) ?=> |_| string.from("utf8")
+        stdout.write(out, s) ?=> |_| string.from("stdout")
+    }
+    Ok(())
+}
+
+type VerifyCase {
+    credential_scope: String,
+    signing_key: Secret[Bytes],
+    method: String,
+    raw_target: String,
+    fields: Map[String, String],
+    body: Bytes,
+    expect_valid: bool,
+}
+
+fn prepare_verify(packs: List[PackReq]) -> Result[List[VerifyCase], String] {
+    let preps = prepare_sign(packs)?
+    let ops = key_ops()
+    let mut scratch: Bytes = list.with_capacity(8192)
+    let mut auth: Bytes = list.with_capacity(4096)
+    let mut date_buf: Bytes = list.with_capacity(16)
+    let mut cases: List[VerifyCase] = list.with_capacity(list.len(packs))
+    for i in 0u64 .. list.len(packs) {
+        let r = packs[i]
+        let p = preps[i]
+        let signer = aws_sigv4.open(
+            p.timestamp_ms,
+            secret.share(p.root),
+            clone(p.aws_region),
+            clone(p.service),
+            aws_sigv4.KeyOps(derive: ops.derive, share: ops.share, hmac: ops.hmac),
+        )
+            ?=> |_| string.from("open failed")
+        let keys = aws_sigv4.share_keys(signer)
+        aws_sigv4.authorize(
+            keys,
+            mut auth,
+            mut scratch,
+            p.timestamp_ms,
+            p.timestamp_ms,
+            p.access_key,
+            p.req,
+        )
+            ?=> |_| string.from("authorize failed")
+        aws_sigv4.write_date(mut date_buf, p.timestamp_ms) ?=> |_| string.from("write_date failed")
+        let day_str = string.from_utf8(clone(list.slice(date_buf, 0, 8)))
+            ?=> |_| string.from("utf8")
+        let signing_key = aws_sigv4.scope_signing_key(
+            secret.share(p.root),
+            clone(day_str),
+            clone(p.aws_region),
+            clone(p.service),
+            derive_key,
+        )
+            ?=> |_| string.from("scope_signing_key failed")
+        let cred_scope = "\(p.access_key)/\(day_str)/\(p.aws_region)/\(p.service)/aws4_request"
+        let raw_target = if r.query != "" {
+            "\(r.uri)?\(r.query)"
+        } else {
+            clone(r.uri)
+        }
+        let mut fields: Map[String, String] = map.new()
+        for h in p.req.headers {
+            let Public(vbytes) = h.value else {
+                return Error(string.from("non-public header"))
+            }
+            let vstr = string.from_utf8(clone(vbytes)) ?=> |_| string.from("utf8")
+            map.insert(mut fields, clone(h.name), take vstr)
+        }
+        let mut auth_bytes = clone(auth)
+        let expect_valid = (r.flags & 2) != 0
+        if !expect_valid {
+            let tamper = (i / 2) % 4
+            if tamper == 0 {
+                // Tampered last hex character of signature
+                let last = list.len(auth_bytes) - 1
+                auth_bytes[last] = if auth_bytes[last] == b'0' {
+                    b'1'
+                } else {
+                    b'0'
+                }
+            } else if tamper == 1 {
+                // Tampered x-amz-date (wrong second)
+                if let Some(dval) = map.get(fields, "x-amz-date") {
+                    let mut db = string.into_bytes(clone(dval))
+                    db[14] = if db[14] == b'0' {
+                        b'1'
+                    } else {
+                        b'0'
+                    }
+                    let ns = string.from_utf8(take db) ?=> |_| string.from("utf8")
+                    map.insert(mut fields, string.from("x-amz-date"), take ns)
+                }
+            } else if tamper == 2 {
+                // Missing required x-amz-* header in SignedHeaders (add unsigned x-amz-extra)
+                map.insert(mut fields, string.from("x-amz-extra"), string.from("unsigned"))
+            } else {
+                // Tampered scope in Authorization header (wrong region)
+                let mut auth_s = string.from_utf8(take auth_bytes) ?=> |_| string.from("utf8")
+                if let Some((a, b)) = string.split_once(auth_s, "/us-east-1/") {
+                    auth_s = "\(a)/eu-west-1/\(b)"
+                }
+                auth_bytes = string.into_bytes(take auth_s)
+            }
+        }
+        let auth_str = string.from_utf8(take auth_bytes) ?=> |_| string.from("utf8")
+        map.insert(mut fields, string.from("authorization"), take auth_str)
+        list.push(
+            mut cases,
+            VerifyCase(
+                credential_scope: take cred_scope,
+                signing_key: take signing_key,
+                method: clone(r.method),
+                raw_target: take raw_target,
+                fields: take fields,
+                body: [],
+                expect_valid,
+            ),
+        )
+    }
+    Ok(cases)
+}
+
+fn digest_slots(slots: List[Bytes]) -> (u64, String) {
+    let mut total = 0u64
+    for s in slots {
+        total += list.len(s)
+    }
+    let mut all: Bytes = list.with_capacity(total)
+    for s in slots {
+        list.append(mut all, s)
+    }
+    (total, std.sha256.hex(all))
+}
+
+fn run_mode(
+    mode: String,
+    packs: List[PackReq],
+    w: Window,
+    d: Dir,
+    clock: Clock,
+    out: Stdout,
+) -> Result[(), String] waits {
+    let n = list.len(packs)
+    let mut slots: List[Bytes] = list.with_capacity(n)
+    for _ in 0u64 .. n {
+        list.push(mut slots, list.with_capacity(4096))
+    }
+    let mut sink = 0u64
+    let mut ns = 0u64
+    if mode == "canon" {
+        let preps = prepare_canon(packs)?
+        let mut any_unsorted = false
+        for p in preps {
+            if p.unsorted {
+                any_unsorted = true
+            }
+        }
+        let mut unsorted_rounds: List[List[std.http_client.Header]] = list.new()
+        if any_unsorted {
+            unsorted_rounds = list.with_capacity(w.rounds * n)
+            for _ in 0u64 .. w.rounds {
+                for p in preps {
+                    list.push(mut unsorted_rounds, clone_headers(p.req.headers)?)
+                }
+            }
+        }
+        let mut scratch: Bytes = list.with_capacity(16384)
+        let mut date_buf: Bytes = list.with_capacity(16)
+        let begin = start(d, clock, w)?
+        for r in 0u64 .. w.rounds {
+            for i in 0u64 .. n {
+                let p = preps[i]
+                list.clear(mut scratch)
+                if p.unsorted {
+                    let idx = r * n + i
+                    list.sort(mut unsorted_rounds[idx], compare_header_names)
+                    aws_sigv4.canonical_request(
+                        mut scratch,
+                        p.req.method,
+                        p.req.uri,
+                        string.as_bytes(p.req.query),
+                        unsorted_rounds[idx],
+                        p.req.payload,
+                        None,
+                    )
+                        ?=> |_| string.from("canonical_request failed")
+                } else {
+                    aws_sigv4.canonical_request(
+                        mut scratch,
+                        p.req.method,
+                        p.req.uri,
+                        string.as_bytes(p.req.query),
+                        p.req.headers,
+                        p.req.payload,
+                        None,
+                    )
+                        ?=> |_| string.from("canonical_request failed")
+                }
+                format_sts(mut slots[i], mut date_buf, p.timestamp_ms, p.scope_suffix, scratch)?
+                let slen = list.len(slots[i])
+                sink += slen + int.widen(slots[i][slen - 1])
+            }
+        }
+        ns = stop(d, clock, w, begin)?
+    } else if mode == "sign-cold" {
+        let preps = prepare_sign(packs)?
+        let ops = key_ops()
+        let mut scratch: Bytes = list.with_capacity(16384)
+        let begin = start(d, clock, w)?
+        for _ in 0u64 .. w.rounds {
+            for i in 0u64 .. n {
+                let p = preps[i]
+                let signer = aws_sigv4.open(
+                    p.timestamp_ms,
+                    secret.share(p.root),
+                    clone(p.aws_region),
+                    clone(p.service),
+                    aws_sigv4.KeyOps(derive: ops.derive, share: ops.share, hmac: ops.hmac),
+                )
+                    ?=> |_| string.from("open failed")
+                let keys = aws_sigv4.share_keys(signer)
+                aws_sigv4.authorize(
+                    keys,
+                    mut slots[i],
+                    mut scratch,
+                    p.timestamp_ms,
+                    p.timestamp_ms,
+                    p.access_key,
+                    p.req,
+                )
+                    ?=> |_| string.from("authorize failed")
+                let slen = list.len(slots[i])
+                sink += slen + int.widen(slots[i][slen - 1])
+            }
+        }
+        ns = stop(d, clock, w, begin)?
+    } else if mode == "presign-cold" {
+        let preps = prepare_presign(packs)?
+        let ops = key_ops()
+        let mut scratch: Bytes = list.with_capacity(16384)
+        let begin = start(d, clock, w)?
+        for _ in 0u64 .. w.rounds {
+            for i in 0u64 .. n {
+                let p = preps[i]
+                let signer = aws_sigv4.open(
+                    p.timestamp_ms,
+                    secret.share(p.root),
+                    clone(p.aws_region),
+                    clone(p.service),
+                    aws_sigv4.KeyOps(derive: ops.derive, share: ops.share, hmac: ops.hmac),
+                )
+                    ?=> |_| string.from("open failed")
+                let keys = aws_sigv4.share_keys(signer)
+                aws_sigv4.presign(
+                    keys,
+                    mut slots[i],
+                    mut scratch,
+                    p.timestamp_ms,
+                    p.access_key,
+                    p.p,
+                )
+                    ?=> |_| string.from("presign failed")
+                let slen = list.len(slots[i])
+                sink += slen + int.widen(slots[i][slen - 1])
+            }
+        }
+        ns = stop(d, clock, w, begin)?
+    } else if mode == "sign-cached" {
+        let preps = prepare_sign(packs)?
+        let ops = key_ops()
+        let first = preps[0]
+        let signer = aws_sigv4.open(
+            first.timestamp_ms,
+            secret.share(first.root),
+            clone(first.aws_region),
+            clone(first.service),
+            aws_sigv4.KeyOps(derive: ops.derive, share: ops.share, hmac: ops.hmac),
+        )
+            ?=> |_| string.from("open failed")
+        let keys = aws_sigv4.share_keys(signer)
+        let mut scratch: Bytes = list.with_capacity(16384)
+        let begin = start(d, clock, w)?
+        for _ in 0u64 .. w.rounds {
+            for i in 0u64 .. n {
+                let p = preps[i]
+                aws_sigv4.authorize(
+                    keys,
+                    mut slots[i],
+                    mut scratch,
+                    p.timestamp_ms,
+                    p.timestamp_ms,
+                    p.access_key,
+                    p.req,
+                )
+                    ?=> |_| string.from("authorize failed")
+                let slen = list.len(slots[i])
+                sink += slen + int.widen(slots[i][slen - 1])
+            }
+        }
+        ns = stop(d, clock, w, begin)?
+    } else if mode == "verify" {
+        let cases = prepare_verify(packs)?
+        let begin = start(d, clock, w)?
+        for _ in 0u64 .. w.rounds {
+            for i in 0u64 .. n {
+                let c = cases[i]
+                let ok = aws_sigv4.verify(
+                    c.credential_scope,
+                    c.signing_key,
+                    c.method,
+                    c.raw_target,
+                    c.fields,
+                    c.body,
+                    verify_mac_op,
+                )
+                if ok != c.expect_valid {
+                    return Error("verify mismatch at case \(i)")
+                }
+                list.clear(mut slots[i])
+                list.push(
+                    mut slots[i],
+                    if ok {
+                        b'1'
+                    } else {
+                        b'0'
+                    },
+                )
+                sink += if ok {
+                    1u64
+                } else {
+                    2u64
+                }
+            }
+        }
+        ns = stop(d, clock, w, begin)?
+    } else {
+        return Error("unknown mode: \(mode)")
+    }
+    let (total_out, digest) = digest_slots(slots)
+    let units = w.rounds * n
+    if sink == 0 {
+        return Error(string.from("empty work"))
+    }
+    stdout.write(
+        out, "{\"mode\":\"\(mode)\",\"requests\":\(n),\"rounds\":\(w.rounds),\"units\":\(units),\"output_bytes\":\(total_out),\"digest\":\"\(digest)\",\"kernel_ns\":\(ns)}\n",
+    )
+        ?=> |_| string.from("stdout")
+    Ok(())
+}
+
+fn benchmark(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let Some(cmd) = args.get(argv, 0) else {
+        return Error(string.from("usage: run|dump MODE PACK [ROUNDS] [--perf-fifo CTL ACK]"))
+    }
+    let (Some(mode), Some(pack_path)) = (args.get(argv, 1), args.get(argv, 2)) else {
+        return Error(string.from("usage: run|dump MODE PACK [ROUNDS] [--perf-fifo CTL ACK]"))
+    }
+    let packs = load_pack(d, pack_path)?
+    if cmd == "dump" {
+        if mode == "canon" {
+            return dump_canon(packs, out)
+        } else if mode == "sign-cold" {
+            return dump_sign_cold(packs, out)
+        } else if mode == "presign-cold" {
+            return dump_presign_cold(packs, out)
+        }
+        return Error("unsupported dump mode: \(mode)")
+    }
+    if cmd != "run" {
+        return Error(string.from("unknown cmd"))
+    }
+    let Some(rounds_text) = args.get(argv, 3) else {
+        return Error(string.from("missing rounds"))
+    }
+    let rounds: u64 = int.parse(rounds_text) ?=> |_| string.from("invalid rounds")
+    if rounds == 0 {
+        return Error(string.from("rounds must be positive"))
+    }
+    let mut fifo: Option[(String, String)] = None
+    if let (
+        Some("--perf-fifo"),
+        Some(ctl),
+        Some(ack),
+    ) = (args.get(argv, 4), args.get(argv, 5), args.get(argv, 6)) {
+        fifo = perf_fifo_ready(d, Some((clone(ctl), clone(ack))))
+    }
+    run_mode(mode, packs, Window(rounds, fifo: take fifo), d, clock, out)
+}
+
+pub fn main(argv: Args, d: Dir, c: Clock, out: Stdout) -> Result[(), Exit] waits {
+    if let Error(why) = benchmark(argv, d, c, out) {
+        stdout.write(out, "\(why)\n") ?=> |_| Exit(status: 1)
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}

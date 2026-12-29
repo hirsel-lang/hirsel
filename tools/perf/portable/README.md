@@ -214,6 +214,7 @@ Workloads outside the catalog, such as your own, stay in `results/`.
 | [`length-prefixed-scan`](workloads/length-prefixed-scan/README.md) | Compact length-prefixed byte-buffer scanning over valid 16B/64B and truncated 16B inputs, against C |
 | [`spatial-rtree`](workloads/spatial-rtree/README.md) | Nearest-point and radius searches of `hirsel.ai/spatial_rtree` in two and three dimensions, against nanoflann |
 | [Flex layout](workloads/flex-layout/) | Full layout and root width changes at two nesting depths against Yoga |
+| [`aws-sigv4-sign`](workloads/aws-sigv4-sign/README.md) | AWS Signature Version 4 canonicalization, cold/cached signing, presigned URLs and verification with `hirsel.ai/aws_sigv4` against `aws-c-auth` 1.2.1 |
 | [`git-line-diff`](workloads/git-line-diff/README.md) | Myers and Histogram line comparison with `hirsel.ai/git` on short, source-like, large and repeat-heavy inputs against a C twin |
 | [`git-pack-delta`](workloads/git-pack-delta/README.md) | Git pack delta application on small and large objects and 16-hop chains against gitoxide 0.62.0 |
 | [`hbat-syntax-render-startup`](workloads/hbat-syntax-render-startup/README.md) | 501 fresh numbered CLI launches and 12 MiB of seven-language ANSI rendering with `hbat` and bat 0.27.0 |
