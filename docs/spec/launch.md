@@ -276,7 +276,8 @@ read-only, like `ReadOnlyDir`, and binds the next `Dir` parameter in slot order.
 
 The describe branch runs the supplied `place(mut Registry[G, H])` under
 `bound bytes n_place`, using the launch's fixed allowance, without opening a
-store or listener. It encodes this record with the ordinary value codec:
+store or listener. Describe and Preview bind no grant, so either starts whether or not the
+launcher supplied the services its grants need. It encodes this record with the ordinary value codec:
 
 ```hirsel
 type Kind: codec + send = Compute | Transact | Query | Granted

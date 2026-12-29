@@ -5,7 +5,9 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -24,7 +26,7 @@ static const char **suffix;
 static const char invalid[] = "not started: invalid private launch option\n";
 static const char target[] = "linux";
 static uint8_t image[32];
-static Word params[32], granted;
+static Word params[32], granted, supplied;
 typedef struct { void *data; Word len, cap; } Buffer;
 typedef struct { Outcome outcome; Word input, output, err; } Process;
 extern Process hirsel_core_exec_spawn(Word, Word, Buffer *, Buffer *, Buffer *, Buffer *, Buffer *,
@@ -86,7 +88,7 @@ static uint8_t entry(Word ctx, Word cfg, Word out) {
     assert(!WORD(35, 0) && !WORD(UINTPTR_MAX, UINTPTR_MAX));
     assert(WORD(1, 0) == 32 && !WORD(2, 32) && !WORD(27, 0) && !WORD(28, 0));
     for (Word i = 0; i < 32; i++) assert(WORD(2, i) == image[i]);
-    assert(!WORD(29, 0) && !WORD(30, 0) && !WORD(31, 0) && !WORD(32, 0));
+    assert(WORD(29, 0) == supplied && !WORD(30, 0) && !WORD(31, 0) && !WORD(32, 0));
     assert(WORD(5, 0) == (current == Describe || current == Preview));
     assert(WORD(16, 0) == (current == Describe || current == Ordinary || current == Preview));
     if (current == Describe || current == Preview) {
@@ -275,6 +277,17 @@ static void described_without_assets(void) {
     granted = 0;
 }
 
+// The launcher supplies the services a Place's grants need whatever the start does.
+static void supply(int services[2]) {
+    char fd[16];
+    assert(!socketpair(AF_UNIX, SOCK_STREAM, 0, services));
+    for (int i = 0; i < 2; i++) {
+        snprintf(fd, sizeof fd, "%d", services[i]);
+        assert(!setenv(i ? "HIRSEL_PLACES" : "HIRSEL_COMPILER", fd, 1));
+    }
+    supplied = 1;
+}
+
 static void preview(enum Case scenario, const char *limit) {
     int fds[2], saved = dup(0);
     assert(saved >= 0 && !pipe(fds) && dup2(fds[0], 0) == 0);
@@ -318,9 +331,12 @@ int main(int argc, char **argv) {
     memset(params, 0, sizeof(params));
     for (Word i = 0; i < granted; ++i) params[2 * i] = needs[i];
     writes = 0;
+    int services[2];
+    supply(services);
     RUN(Describe, 2, "--hirsel-n-place=16777216", "--hirsel-describe");
+    supply(services);
     preview(Preview, "--hirsel-n-place=5");
-    granted = 0;
+    granted = supplied = 0;
     RUN(Verify, 0, "--hirsel-store-verify", "/granted");
     RUN(Refuse, 0, "--hirsel-store-verify", "/other");
     cwd_grants();
