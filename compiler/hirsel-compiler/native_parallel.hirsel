@@ -532,8 +532,8 @@ fn collect_needed_for_lower(
 // of a checked function, or this bit with the kind and type of a helper.
 const HELPER_JOB: u64 = 9223372036854775808
 
-// Work, as `job_work` counts it, below which a body never waits for cheaper ones.
-const HEAVY_WORK: u64 = 768
+// Work past which a worker drops its scratch buffers so giant bodies do not pin peak memory.
+const SCRATCH_RESET_WORK: u64 = 8192
 
 // The least work worth another worker.
 const WORKER_WORK: u64 = 192
@@ -542,7 +542,7 @@ const WORKER_WORK: u64 = 192
 const SQUARE_COST: u64 = 1024
 
 // About what one unit of source cost holds while its body compiles and until the walk takes it.
-const COST_BYTES: u64 = 1024
+const COST_BYTES: u64 = 128
 
 // Bytes of prepared and running bodies the walk may be behind by.
 const BACKLOG_BYTES: u64 = 268435456
@@ -585,6 +585,8 @@ type Frontier {
     queue: List[(u64, u64)],
     // Queued bodies whose checked callees were not asked for yet.
     unopened: List[u64],
+    // Inline-candidate bodies traversed for callees without speculative compilation.
+    skipped: Map[u64, bool],
     // Prepared bodies as `put_attempt` writes them, until the walk takes each.
     made: Map[u64, Bytes],
     scanned: u64,
@@ -605,6 +607,7 @@ fn frontier(seed: Option[u64]) -> Frontier {
         asked: map.new(),
         queue: [],
         unopened: [],
+        skipped: map.new(),
         made: map.new(),
         scanned: 0,
         look: FIRST_LOOK,
@@ -697,7 +700,7 @@ fn prepare_body(
             mut scratch,
         ) {
             Ok(take made) => {
-                item = Some(ir.dup(made))
+                item = Some(take made)
             }
             Error(take why) => return Refused(take why),
         }
@@ -946,7 +949,7 @@ fn prepare_shared(
                     mut timed,
                     mut scratch,
                 )
-                if costs[q] >= HEAVY_WORK {
+                if costs[q] >= SCRATCH_RESET_WORK {
                     scratch = backend_scratch()
                 }
                 let mut at = clock_ns()
@@ -1143,57 +1146,68 @@ fn ask(
 }
 
 // Takes the next bodies to prepare from the queue, with the workers to prepare them on. Heavy
-// bodies wait while lighter ones can still ask for more, so that they run together. `first` is
-// the body the walk waits for. It always fits.
+// bodies launch first alongside light backfill so the longest body sets the wave floor rather than
+// a late straggler wave. `first` is the body the walk waits for. It always fits.
 fn next_jobs(mut work: Frontier, first: u64, mut load: Load) -> (List[u64], u64) {
+    let serial = work.width < 2
     let mut total = 0u64
-    let mut least = int.U64_MAX
     for (_, cost) in work.queue {
         total += cost
-        if job_work(cost) < least {
-            least = job_work(cost)
-        }
     }
-    let heavy = if least < HEAVY_WORK {
-        HEAVY_WORK
-    } else {
-        int.U64_MAX
-    }
-    let serial = work.width < 2
     let mut room = 0u64
     if work.backlog < work.budget {
         room = work.budget - work.backlog
     }
-    let tight = !serial && total > room / COST_BYTES
+    let limit = room / COST_BYTES
+    let tight = !serial && total > limit
     let mut names: List[u64] = []
     let mut rest: List[(u64, u64)] = []
     let mut cost = 0u64
     let mut effort = 0u64
-    if tight || serial {
+    if serial || (tight && limit == 0) {
         list.push(mut names, first)
         for (name, size) in work.queue {
             if name == first {
                 cost = size
                 effort = job_work(size)
+            } else {
+                if tight {
+                    load.refused += 1
+                }
+                list.push(mut rest, (name, size))
             }
         }
-    }
-    for (name, size) in work.queue {
-        if (tight || serial) && name == first {
-            continue
+    } else if !tight {
+        names = list.with_capacity(list.len(work.queue))
+        for (name, size) in work.queue {
+            cost += size
+            effort += job_work(size)
+            list.push(mut names, name)
         }
-        if serial || job_work(size) >= heavy {
-            list.push(mut rest, (name, size))
-            continue
+    } else {
+        list.push(mut names, first)
+        let mut order: List[(u64, u64)] = list.with_capacity(list.len(work.queue))
+        for k in 0u64 .. list.len(work.queue) {
+            let (name, size) = work.queue[k]
+            if name == first {
+                cost = size
+                effort = job_work(size)
+            } else {
+                ir.push(mut order, (int.U64_MAX - job_work(size), k))
+            }
         }
-        if tight && cost + size > room / COST_BYTES {
-            load.refused += 1
-            list.push(mut rest, (name, size))
-            continue
+        list.sort_ordered(mut order)
+        for (_, k) in order {
+            let (name, size) = work.queue[k]
+            if cost + size > limit {
+                load.refused += 1
+                list.push(mut rest, (name, size))
+                continue
+            }
+            cost += size
+            effort += job_work(size)
+            list.push(mut names, name)
         }
-        cost += size
-        effort += job_work(size)
-        list.push(mut names, name)
     }
     work.queue = take rest
     load.prepared += list.len(names)
@@ -1295,6 +1309,14 @@ fn prepare_through(
                     if option.is_none(view s.inputs.fn_proofs[slot]) {
                         continue
                     }
+                }
+                if check.body_own_embeds(lower.planned_calls(batch.next.probes), callee) {
+                    if !ir.map_contains(work.asked, callee)
+                        && !ir.map_contains(work.skipped, callee) {
+                        ir.map_insert(mut work.skipped, callee, true)
+                        list.push(mut work.unopened, callee)
+                    }
+                    continue
                 }
                 ask(
                     s,
@@ -1643,7 +1665,7 @@ fn compile_selected_row(
     for f in core.functions {
         enqueue(mut seen, mut pending, f)?
     }
-    ir.push(mut members, ir.dup(item))
+    ir.push(mut members, take item)
     Ok(())
 }
 
