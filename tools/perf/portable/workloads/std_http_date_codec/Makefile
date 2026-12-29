@@ -27,7 +27,7 @@ peer: $(root)peer.rs $(root)Makefile $(root)sources.sha256
 	fi
 	rm -rf "httpdate-$(rev)" build && mkdir -p build
 	tar -xzf "httpdate-$(rev).tar.gz"
-	rustc --edition 2021 --crate-name httpdate --crate-type rlib --cap-lints allow \
+	rustc --edition 2021 $(opt) -C embed-bitcode=yes --crate-name httpdate --crate-type rlib --cap-lints allow \
 	    "httpdate-$(rev)/src/lib.rs" -o build/libhttpdate.rlib
 	rustc --edition 2021 $(opt) -C lto=fat -L dependency=build \
 	    --extern httpdate=build/libhttpdate.rlib "$(root)peer.rs" -o peer

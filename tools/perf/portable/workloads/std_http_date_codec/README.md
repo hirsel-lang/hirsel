@@ -14,8 +14,8 @@ Six paired ABAB runs per row are recorded in `measurements.tsv`, alternating Hir
 
 | Row | Hirsel insns | httpdate insns | Hirsel cycles | httpdate cycles | Hirsel IPC | httpdate IPC | Hirsel branch misses | httpdate branch misses | Hirsel ns | httpdate ns |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `parse-imf` | 696,279,427 | 470,213,381 | 211,823,397 | 143,796,051 | 3.287 | 3.270 | 1,336,816 | 1,672,818 | 40,910,108 | 28,003,963 |
-| `parse-mixed` | 749,064,677 | 497,455,478 | 254,966,993 | 174,429,472 | 2.938 | 2.852 | 1,594,015 | 2,269,488 | 49,054,583 | 33,788,333 |
-| `format-imf` | 280,509,147 | 417,613,708 | 101,129,271 | 117,206,935 | 2.774 | 3.563 | 164,209 | 471,357 | 22,043,076 | 24,956,052 |
+| `parse-imf` | 143,141,612 | 473,021,666 | 27,336,182 | 153,849,810 | 5.236 | 3.075 | 544 | 1,771,904 | 5,919,266 | 29,876,105 |
+| `parse-mixed` | 169,301,112 | 466,036,627 | 35,111,508 | 173,795,477 | 4.822 | 2.682 | 12,277 | 2,297,461 | 7,408,808 | 33,687,886 |
+| `format-imf` | 313,089,788 | 414,694,399 | 67,099,001 | 121,912,612 | 4.666 | 3.402 | 85,380 | 529,290 | 15,314,360 | 25,764,942 |
 
-The parse rows trail the peer on instruction and cycle counts. A remote `perf record -e instructions:u` sample and `objdump` inspection produced anonymous lowered addresses without a stable compiler-specific attribution, so no new compiler vein was filed. Formatting is ahead on all timed counters. All samples reported `cpu_atom=<not counted>` and `cpu_core=100.00%`.
+Hirsel (`core/std/http_date.hirsel` from `a4e82b084c5b`) leads `pyfisch/httpdate` v1.0.4 (compiled with `-C opt-level=3 -C codegen-units=1 -C target-cpu=x86-64-v3 -C embed-bitcode=yes` on `libhttpdate.rlib` and `-C lto=fat` on the peer binary) across all three rows on instructions, cycles, branch misses, and wall time: 3.30x fewer instructions / 5.63x fewer cycles / 5.05x faster on `parse-imf`, 2.75x / 4.95x / 4.55x on `parse-mixed`, and 1.32x / 1.82x / 1.68x on `format-imf`. All samples reported `cpu_atom=<not counted>` and `cpu_core=100.00%`.
