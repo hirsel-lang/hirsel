@@ -182,6 +182,7 @@ Workloads outside the catalog, such as your own, stay in `results/`.
 | [`jsonschema-2020-validate`](workloads/jsonschema-2020-validate/README.md) | Compile, check, traverse deep references and drop validators with the extended draft 2020-12 keyword set against Rust jsonschema 0.68.0. |
 | [`jsonschema-validate`](workloads/jsonschema-validate/README.md) | Checking and refusing instances and compiling and dropping schemas with `hirsel.ai/jsonschema` against the Rust jsonschema crate 0.68.0. |
 | [`ssh-openssh-sig-verify`](workloads/ssh-openssh-sig-verify/README.md) | OpenSSH key lines and blobs, fingerprints and detached SSHSIG verification with `hirsel.ai/ssh` against the Rust ssh-key crate 0.7.1. |
+| [`ristretto255-msm-sr25519`](workloads/ristretto255-msm-sr25519/README.md) | Ristretto255 encoding, products and multi-scalar sums, and sr25519 verification, with `hirsel.ai/public_crypto` against curve25519-dalek 4.2.0 and schnorrkel 0.11.5. |
 | [`mime-multipart`](workloads/mime-multipart/README.md) | Flat multipart and streaming, nested messages and transfer decoding against mail-parser 0.11.1. |
 | [`unicode-grapheme-width-scan`](workloads/unicode-grapheme-width-scan/README.md) | Unicode 18 grapheme iteration, byte-offset recovery and terminal cell widths against Rust unicode-segmentation 1.14.0 and a UCD width oracle. |
 | [`semver-req-resolve`](workloads/semver-req-resolve/README.md) | Strict SemVer parsing, sorting and package resolution against dtolnay/semver 1.0.28. |

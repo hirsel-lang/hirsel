@@ -1,0 +1,327 @@
+fn perf_ctl(d: Dir, dir: Option[String], command: String) -> Result[(), String] waits {
+    let Some(at) = dir else {
+        return Ok(())
+    }
+    let mut ctl = std.file.open(d, "\(at)/perf.ctl", Write) ?=> |_| "cannot open perf.ctl"
+    std.file.write_all(mut ctl, string.as_bytes(command)) ?=> |_| "cannot write perf.ctl"
+    std.file.close(take ctl) ?=> |_| "cannot close perf.ctl"
+    let mut ack = std.file.open(d, "\(at)/perf.ack", Read) ?=> |_| "cannot open perf.ack"
+    let mut got: Bytes = list.with_capacity(5)
+    while list.len(got) < 5 limit 5 {
+        let n = std.file.read_into(mut ack, mut got) ?=> |_| "cannot read perf.ack"
+        if n == 0 {
+            return Error("perf.ack closed")
+        }
+    }
+    std.file.close(take ack) ?=> |_| "cannot close perf.ack"
+    if got != b"ack\n\x00" {
+        return Error("perf did not acknowledge")
+    }
+    Ok(())
+}
+
+fn counted(d: Dir, argv: Args, at: u64) -> Option[String] waits {
+    let Some(dir) = args.get(argv, at) else {
+        return None
+    }
+    if result.is_ok(std.dir.stat(d, "\(dir)/perf.ctl")) {
+        Some(clone(dir))
+    } else {
+        None
+    }
+}
+
+const POINTS: u64 = 4096
+
+const PRODUCTS: u64 = 2048
+
+const SUMS: u64 = 16
+
+// One input: a point encoding in `public` alone (0) or a signature check (1).
+type Case {
+    what: u32,
+    public: Bytes,
+    context: Bytes,
+    message: Bytes,
+    signature: Bytes
+}
+
+type Sum {
+    scalars: List[public_crypto.scalar25519.Scalar],
+    points: List[public_crypto.ristretto255.Point]
+}
+
+fn word(data: Bytes, mut at: u64) -> Result[u32, String] {
+    if list.len(data) - at < 4 {
+        return Error("short word")
+    }
+    let value: u32 = list.word_le(data, at)
+    at += 4
+    Ok(value)
+}
+
+fn frame(data: Bytes, mut at: u64) -> Result[Bytes, String] {
+    let size: u64 = int.widen(word(data, mut at)?)
+    if list.len(data) - at < size {
+        return Error("short frame")
+    }
+    let start = at
+    at += size
+    Ok(clone(list.slice(data, start, at)))
+}
+
+fn read(d: Dir, path: String) -> Result[Bytes, String] waits {
+    let mut data: Bytes = []
+    std.file.read(d, mut data, path) ?=> |_| "cannot read \(path)"
+    Ok(take data)
+}
+
+fn load(d: Dir, path: String) -> Result[List[Case], String] waits {
+    let data = read(d, path)?
+    let mut cases: List[Case] = []
+    let mut at = 0u64
+    while at < list.len(data) {
+        list.push(
+            mut cases,
+            Case(
+                what: word(data, mut at)?,
+                public: frame(data, mut at)?,
+                context: frame(data, mut at)?,
+                message: frame(data, mut at)?,
+                signature: frame(data, mut at)?,
+            ),
+        )
+    }
+    Ok(take cases)
+}
+
+fn decode_points(data: Bytes) -> Result[List[public_crypto.ristretto255.Point], String] {
+    let n = list.len(data) / 32
+    let mut points: List[public_crypto.ristretto255.Point] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        match public_crypto.ristretto255.decode(list.slice(data, 32 * i, 32 * i + 32)) {
+            Some(point) => list.push(mut points, point),
+            None => return Error("refused point \(i)"),
+        }
+    }
+    Ok(take points)
+}
+
+fn decode_scalars(data: Bytes) -> Result[List[public_crypto.scalar25519.Scalar], String] {
+    let n = list.len(data) / 32
+    let mut scalars: List[public_crypto.scalar25519.Scalar] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        match public_crypto.scalar25519.from_canonical(list.slice(data, 32 * i, 32 * i + 32)) {
+            Some(scalar) => list.push(mut scalars, scalar),
+            None => return Error("refused scalar \(i)"),
+        }
+    }
+    Ok(take scalars)
+}
+
+fn load_products(d: Dir) -> Result[Sum, String] waits {
+    let points = read(d, "points.bin")?
+    let scalars = read(d, "scalars.bin")?
+    if list.len(points) != 32 * POINTS || list.len(scalars) != 32 * PRODUCTS {
+        return Error("wrong number of products")
+    }
+    Ok(Sum(
+        scalars: decode_scalars(scalars)?,
+        points: decode_points(list.slice(points, 0, 32 * PRODUCTS))?,
+    ))
+}
+
+fn load_sums(d: Dir, only: Option[u64]) -> Result[List[Sum], String] waits {
+    let data = read(d, "sums.bin")?
+    let mut sums: List[Sum] = []
+    let mut at = 0u64
+    while at < list.len(data) {
+        let n: u64 = int.widen(word(data, mut at)?)
+        let middle = at + 32 * n
+        let end = middle + 32 * n
+        if end > list.len(data) {
+            return Error("short sum")
+        }
+        if only == None || only == Some(n) {
+            list.push(
+                mut sums,
+                Sum(
+                    scalars: decode_scalars(list.slice(data, at, middle))?,
+                    points: decode_points(list.slice(data, middle, end))?,
+                ),
+            )
+        }
+        at = end
+    }
+    Ok(take sums)
+}
+
+fn put(mut out: Bytes, point: public_crypto.ristretto255.Point) {
+    list.append(mut out, inline.as_list(public_crypto.ristretto255.encode(point)))
+}
+
+fn accepts(case: Case) -> bool {
+    if case.what == 0 {
+        option.is_some(public_crypto.ristretto255.decode(case.public))
+    } else {
+        public_crypto.sr25519.verify(case.public, case.context, case.message, case.signature)
+    }
+}
+
+fn recode(data: Bytes, mut out: Bytes) -> bool {
+    for i in 0u64 .. list.len(data) / 32 {
+        match public_crypto.ristretto255.decode(list.slice(data, 32 * i, 32 * i + 32)) {
+            Some(point) => put(mut out, point),
+            None => return false,
+        }
+    }
+    true
+}
+
+fn check(d: Dir) -> Result[(), String] waits {
+    let mut out: Bytes = []
+    let uniform = read(d, "uniform.bin")?
+    for i in 0u64 .. list.len(uniform) / 64 {
+        match public_crypto
+            .ristretto255
+            .from_uniform_bytes(list.slice(uniform, 64 * i, 64 * i + 64)) {
+            Some(point) => put(mut out, point),
+            None => return Error("refused uniform bytes"),
+        }
+    }
+    std.file.write(d, "hirsel.uniform", out) ?=> |_| "cannot write uniform"
+    list.clear(mut out)
+    if !recode(read(d, "points.bin")?, mut out) {
+        return Error("refused a good point")
+    }
+    std.file.write(d, "hirsel.encoded", out) ?=> |_| "cannot write encoded"
+    list.clear(mut out)
+    let products = load_products(d)?
+    for i in 0u64 .. PRODUCTS {
+        put(mut out, public_crypto.ristretto255.mul(products.scalars[i], products.points[i]))
+        put(mut out, public_crypto.ristretto255.mul_base(products.scalars[i]))
+    }
+    std.file.write(d, "hirsel.products", out) ?=> |_| "cannot write products"
+    list.clear(mut out)
+    for sum in load_sums(d, None)? {
+        put(mut out, public_crypto.ristretto255.multiscalar_mul(sum.scalars, sum.points))
+    }
+    std.file.write(d, "hirsel.sums", out) ?=> |_| "cannot write sums"
+    let mut text = string.new()
+    for name in ["signatures.bin", "damaged.bin"] {
+        let mut i = 0u64
+        for case in load(d, name)? {
+            let verdict = if accepts(case) {
+                1
+            } else {
+                0
+            }
+            string.push(mut text, "\(name) \(i) \(case.what) \(verdict)\n")
+            i += 1
+        }
+    }
+    std.file.write(d, "hirsel.verdicts", string.as_bytes(text)) ?=> |_| "cannot write verdicts"
+    Ok(())
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let op = match args.get(argv, 0) {
+        Some(text) => clone(text),
+        None => "",
+    }
+    if op == "check" {
+        return check(d)
+    }
+    let dir = counted(d, argv, 1)
+    let mut answer: Bytes = []
+    let mut results: List[public_crypto.ristretto255.Point] = []
+    let mut units = 0u64
+    let mut begin = 0u64
+    let mut end = 0u64
+    if op == "decode-encode" {
+        let data = read(d, "points.bin")?
+        units = list.len(data) / 32
+        list.reserve(mut answer, 32 * units)
+        perf_ctl(d, dir, "enable\n")?
+        begin = host.mono_ns(clock)
+        let good = recode(data, mut answer)
+        end = host.mono_ns(clock)
+        if !good {
+            return Error("refused a good point")
+        }
+    } else if op == "mul-base" || op == "mul-base-ct" {
+        // The library has one function for both rows: the peer's two differ, ours do not.
+        let products = load_products(d)?
+        units = PRODUCTS
+        list.reserve(mut results, units)
+        perf_ctl(d, dir, "enable\n")?
+        begin = host.mono_ns(clock)
+        for scalar in products.scalars {
+            list.push(mut results, public_crypto.ristretto255.mul_base(scalar))
+        }
+        end = host.mono_ns(clock)
+    } else if op == "mul" || op == "mul-ct" {
+        let products = load_products(d)?
+        units = PRODUCTS
+        list.reserve(mut results, units)
+        perf_ctl(d, dir, "enable\n")?
+        begin = host.mono_ns(clock)
+        for i in 0u64 .. PRODUCTS {
+            list.push(
+                mut results,
+                public_crypto.ristretto255.mul(products.scalars[i], products.points[i]),
+            )
+        }
+        end = host.mono_ns(clock)
+    } else if op == "verify" {
+        let cases = load(d, "signatures.bin")?
+        units = list.len(cases)
+        list.reserve(mut answer, units)
+        perf_ctl(d, dir, "enable\n")?
+        begin = host.mono_ns(clock)
+        for case in cases {
+            let verdict: u8 = if accepts(case) {
+                1
+            } else {
+                0
+            }
+            list.push(mut answer, verdict)
+        }
+        end = host.mono_ns(clock)
+    } else {
+        let size = if op == "msm-32" {
+            32u64
+        } else if op == "msm-128" {
+            128
+        } else if op == "msm-512" {
+            512
+        } else {
+            return Error("unknown row")
+        }
+        let sums = load_sums(d, Some(size))?
+        if list.len(sums) != SUMS {
+            return Error("wrong number of sums")
+        }
+        units = SUMS * size
+        list.reserve(mut results, SUMS)
+        perf_ctl(d, dir, "enable\n")?
+        begin = host.mono_ns(clock)
+        for sum in sums {
+            list.push(
+                mut results,
+                public_crypto.ristretto255.multiscalar_mul(sum.scalars, sum.points),
+            )
+        }
+        end = host.mono_ns(clock)
+    }
+    perf_ctl(d, dir, "disable\n")?
+    for point in results {
+        put(mut answer, point)
+    }
+    let digest = std.sha256.hex(answer)
+    stdout.write(
+        out, "{\"op\":\"\(op)\",\"units\":\(units),\"digest\":\"\(digest)\",\"kernel_ns\":\(end - begin)}\n",
+    )
+        ?=> |_| "stdout"
+    Ok(())
+}
