@@ -1343,6 +1343,57 @@ type Batch {
     helper_synced: u64
 }
 
+/// Disjoint sub-stage durations (ns) recorded inside `lowering_codegen` (or split `lower` /
+/// `codegen` on a delta walk) when `Marks.timed` is true.
+pub type LowerStages: plain + key {
+    // True once a timed walk recorded sub-stages here.
+    active: bool,
+    // True for `compile_waves` (wall-clock `lower_compile` wraps worker sub-stages).
+    waves: bool,
+    // Main-thread wall-clock accumulators (ns):
+    plan_ns: u64,
+    bounds_ns: u64,
+    discover_ns: u64,
+    replay_ns: u64,
+    compile_wall_ns: u64,
+    compile_queue_ns: u64,
+    assemble_ns: u64,
+    // Per-body stages (main-thread wall-clock on serial/delta walks; worker-summed under
+    // `lower_compile` on `compile_waves`):
+    hir_lower_ns: u64,
+    ir_optimize_ns: u64,
+    direct_select_ns: u64,
+    direct_verify_ns: u64,
+    direct_encode_ns: u64,
+    facts_ns: u64,
+    compiled_bodies: u64,
+    replayed_bodies: u64,
+    encoded_bytes: u64,
+}
+
+pub fn no_lower_stages() -> LowerStages {
+    LowerStages(
+        active: false,
+        waves: false,
+        plan_ns: 0,
+        bounds_ns: 0,
+        discover_ns: 0,
+        replay_ns: 0,
+        compile_wall_ns: 0,
+        compile_queue_ns: 0,
+        assemble_ns: 0,
+        hir_lower_ns: 0,
+        ir_optimize_ns: 0,
+        direct_select_ns: 0,
+        direct_verify_ns: 0,
+        direct_encode_ns: 0,
+        facts_ns: 0,
+        compiled_bodies: 0,
+        replayed_bodies: 0,
+        encoded_bytes: 0,
+    )
+}
+
 // Monotonic instants (`clock_ns`) at which a walk finished lowering and encoding its bodies. A
 // walk that interleaved them measures only `encoded`.
 pub type Marks: key {
@@ -1355,7 +1406,8 @@ pub type Marks: key {
     lowered_rss: (u64, u64),
     encoded_rss: (u64, u64),
     // Whether the walk timed its work by kind.
-    attributed: bool
+    attributed: bool,
+    stages: LowerStages,
 }
 
 pub fn unmarked() -> Marks {
@@ -1368,6 +1420,7 @@ pub fn unmarked() -> Marks {
         lowered_rss: (0, 0),
         encoded_rss: (0, 0),
         attributed: false,
+        stages: no_lower_stages(),
     )
 }
 
@@ -1446,6 +1499,11 @@ pub type Spans: key {
     lower: u64,
     // Native selection and encoding.
     compile: u64,
+    // Sub-stage breakdown of `compile` (IR optimization, selection, plan verify, machine encode).
+    optimize: u64,
+    select: u64,
+    verify: u64,
+    encode: u64,
     // Runtime members, reference checks and placement.
     layout: u64,
     relink: u64,
@@ -1476,6 +1534,10 @@ pub fn no_spans() -> Spans {
         identity: 0,
         lower: 0,
         compile: 0,
+        optimize: 0,
+        select: 0,
+        verify: 0,
+        encode: 0,
         layout: 0,
         relink: 0,
         facts: 0,
@@ -1491,6 +1553,21 @@ pub fn lap(mut at: u64, mut total: u64) {
         total += now - at
     }
     at = now
+}
+
+fn stage_lap(timed: bool, mut at: u64, mut total: u64) {
+    if timed {
+        lap(mut at, mut total)
+    }
+}
+
+fn encode_pass_totals(passes: lower.Passes) -> (u64, u64) {
+    for row in lower.pass_rows(passes) {
+        if row.name == "encode" {
+            return (row.bodies, option.unwrap_or(row.code_bytes, 0))
+        }
+    }
+    (0, 0)
 }
 
 /// The spans in report order, or none for a walk that did not time its work.
@@ -2478,6 +2555,12 @@ fn emit_restored(
     take moved: Option[ir.Body],
     take row: Input,
 ) -> Result[member.Member, String] {
+    let timed = batch.marks.timed
+    let mut at = if timed {
+        clock_ns()
+    } else {
+        0u64
+    }
     let mut row = take row
     let built = {
         let body = match view moved {
@@ -2491,18 +2574,29 @@ fn emit_restored(
         match take found {
             Some(take item) => {
                 row.reused = true
+                if timed {
+                    batch.marks.stages.replayed_bodies += 1
+                    lap(mut at, mut batch.marks.stages.replay_ns)
+                }
                 take item
             },
             None => {
                 row.reused = false
-                compile_counted(
+                stage_lap(timed, mut at, mut batch.marks.stages.replay_ns)
+                let item = compile_counted_spans(
                     body,
                     id,
                     batch.target,
                     false,
                     codegen(batch),
-                    mut batch.spans.passes,
+                    mut batch.spans,
                 )?
+                if timed {
+                    batch.marks.stages.compiled_bodies += 1
+                    batch.marks.stages.encoded_bytes += list.len(item.bytes)
+                    at = clock_ns()
+                }
+                take item
             },
         }
     }
@@ -2514,6 +2608,7 @@ fn emit_restored(
     }
     ir.map_insert(mut batch.next.index, id, list.len(batch.next.rows))
     ir.push(mut batch.next.rows, take row)
+    stage_lap(timed, mut at, mut batch.marks.stages.assemble_ns)
     Ok(take built)
 }
 
@@ -2569,26 +2664,50 @@ fn emit_member(
     id: u32,
     take row: Input,
 ) -> Result[member.Member, String] {
+    let timed = batch.marks.timed
+    let mut at = if timed {
+        clock_ns()
+    } else {
+        0u64
+    }
     if let Some(old) = previous(s, batch.target, batch.next.object, id, row.definition) {
         if s.inputs.rows[old].core.body == row.core.body
             && s.inputs.rows[old].core.queries == row.core.queries {
-            return Ok(share(s, mut batch, id, old, take row))
+            let shared = share(s, mut batch, id, old, take row)
+            if timed {
+                batch.marks.stages.replayed_bodies += 1
+                lap(mut at, mut batch.marks.stages.replay_ns)
+            }
+            return Ok(take shared)
         }
     }
     let mut row = take row
     let built = match cached_member(mut batch, m, c, id, row.core.body, row.core.queries) {
         Some(take item) => {
             row.reused = true
+            if timed {
+                batch.marks.stages.replayed_bodies += 1
+                lap(mut at, mut batch.marks.stages.replay_ns)
+            }
             take item
         },
-        None => compile_counted(
-            row.core.body,
-            id,
-            batch.target,
-            false,
-            codegen(batch),
-            mut batch.spans.passes,
-        )?,
+        None => {
+            stage_lap(timed, mut at, mut batch.marks.stages.replay_ns)
+            let item = compile_counted_spans(
+                row.core.body,
+                id,
+                batch.target,
+                false,
+                codegen(batch),
+                mut batch.spans,
+            )?
+            if timed {
+                batch.marks.stages.compiled_bodies += 1
+                batch.marks.stages.encoded_bytes += list.len(item.bytes)
+                at = clock_ns()
+            }
+            take item
+        },
     }
     ir.map_insert(mut batch.next.index, id, list.len(batch.next.rows))
     if s.retain_ir {
@@ -2602,6 +2721,7 @@ fn emit_member(
         bare.reused = reused
         ir.push(mut batch.next.rows, take bare)
     }
+    stage_lap(timed, mut at, mut batch.marks.stages.assemble_ns)
     Ok(take built)
 }
 
@@ -2890,6 +3010,12 @@ fn reachable_member(
     instances: Map[u32, String],
     allow_hooks: bool,
 ) -> Result[member.Member, String] {
+    let timed = batch.marks.timed
+    let mut at = if timed {
+        clock_ns()
+    } else {
+        0u64
+    }
     batch.next.replayed_from = id
     let i: u64 = int.widen(id)
     let n = list.len(c.signatures)
@@ -2915,7 +3041,12 @@ fn reachable_member(
                     id,
                     name,
                 ) && list.is_empty(s.inputs.rows[old].core.body.blocks) {
-                    return Ok(share(s, mut batch, id, old, take row))
+                    let shared = share(s, mut batch, id, old, take row)
+                    if timed {
+                        batch.marks.stages.replayed_bodies += 1
+                        lap(mut at, mut batch.marks.stages.replay_ns)
+                    }
+                    return Ok(take shared)
                 }
             }
             let item = parallel_hook_member(m, id, hook)?
@@ -2926,6 +3057,7 @@ fn reachable_member(
             }
             ir.map_insert(mut batch.next.index, id, list.len(batch.next.rows))
             ir.push(mut batch.next.rows, take row)
+            stage_lap(timed, mut at, mut batch.marks.stages.assemble_ns)
             return Ok(take item)
         }
     }
@@ -3013,8 +3145,14 @@ fn reachable_member(
                                     coded: None,
                                 )
                                 if linked != None {
-                                    return Ok(share(s, mut batch, id, old, take row))
+                                    let shared = share(s, mut batch, id, old, take row)
+                                    if timed {
+                                        batch.marks.stages.replayed_bodies += 1
+                                        lap(mut at, mut batch.marks.stages.replay_ns)
+                                    }
+                                    return Ok(take shared)
                                 }
+                                stage_lap(timed, mut at, mut batch.marks.stages.replay_ns)
                                 return match emit_restored(
                                     s,
                                     mut batch,
@@ -3037,6 +3175,7 @@ fn reachable_member(
             }
         }
     }
+    stage_lap(timed, mut at, mut batch.marks.stages.replay_ns)
     batch.next.lowered += 1
     if p.forward.trace && !list.is_empty(p.noted) {
         lower.keep_notes(mut p)
@@ -3045,6 +3184,7 @@ fn reachable_member(
     if p.forward.trace {
         lower.body_notes(mut p, id)
     }
+    stage_lap(timed, mut at, mut batch.marks.stages.hir_lower_ns)
     let outside = replace(mut core.outside, [])
     let mut row = input(take name, take core)
     if i < n {
@@ -3089,6 +3229,7 @@ fn reachable_member(
             }
         }
     }
+    stage_lap(timed, mut at, mut batch.marks.stages.facts_ns)
     match emit_member(s, mut batch, m, c, id, take row) {
         Ok(take item) => Ok(take item),
         Error(why) => Error(compile_error(m, c, i, why)),

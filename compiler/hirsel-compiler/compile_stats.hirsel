@@ -192,6 +192,8 @@ pub type CheckStats: key {
     // The size of the proofs made, and the digest of all the check has.
     packed: Option[u64],
     proof_digest: Option[Inline[u32, 8]],
+    // Sub-stages of the native walk, and whether `lower` and `codegen` were marked separately.
+    lower_stages: Option[(bool, native.LowerStages)],
 }
 
 /// A row of the report. The laps are read against the counter samples and not reported.
@@ -464,7 +466,20 @@ pub fn no_check_stats() -> CheckStats {
         unsaved: None,
         packed: None,
         proof_digest: None,
+        lower_stages: None,
     )
+}
+
+/// Records the native walk's boundary samples and sub-stage timings onto `s`.
+pub fn attach_native_marks(mut s: CheckStats, marks: native.Marks) {
+    if !s.enabled {
+        return
+    }
+    sampled(mut s.sections, marks.lowered, marks.lowered_cpu, marks.lowered_rss)
+    sampled(mut s.sections, marks.encoded, marks.encoded_cpu, marks.encoded_rss)
+    if marks.stages.active {
+        s.lower_stages = Some((marks.lowered != 0, marks.stages))
+    }
 }
 
 pub fn check_stats(on: bool) -> CheckStats {
@@ -855,6 +870,9 @@ pub fn join(mut s: CheckStats, take other: CheckStats, name: String) {
     }
     if let Some((work, queue)) = other.ownership {
         add_section(mut s.ownership, work, queue)
+    }
+    if other.lower_stages != None {
+        s.lower_stages = other.lower_stages
     }
 }
 
@@ -1300,6 +1318,290 @@ fn check_rows(
     held + section_rows(mut out, spans, laps, within, s.sections, clocks)
 }
 
+fn wall_stage_row(
+    name: String,
+    within: String,
+    elapsed_ns: u64,
+    count: Option[u64],
+    byte_count: Option[u64],
+) -> StageRow {
+    let mut r = row(name, Some(ir.dup(within)))
+    r.elapsed_ns = Some(elapsed_ns)
+    r.self_ns = Some(elapsed_ns)
+    r.count = count
+    r.byte_count = byte_count
+    take r
+}
+
+fn worker_stage_row(
+    name: String,
+    within: String,
+    worker_work_ns: u64,
+    count: Option[u64],
+    byte_count: Option[u64],
+) -> StageRow {
+    let mut r = row(name, Some(ir.dup(within)))
+    r.worker_work_ns = Some(worker_work_ns)
+    r.count = count
+    r.byte_count = byte_count
+    take r
+}
+
+/// Adds the native lowering/codegen sub-stages recorded for `stage_name`, and returns the
+/// wall-clock nanoseconds they account for directly under `stage_name`.
+fn native_stage_rows(mut out: List[StageRow], stage_name: String, s: CheckStats) -> u64 {
+    let Some((split, st)) = s.lower_stages else {
+        return 0
+    }
+    if !st.active {
+        return 0
+    }
+    if !split && stage_name == "lowering_codegen" {
+        if st.waves {
+            ir.push(
+                mut out,
+                wall_stage_row("lower_plan", "lowering_codegen", st.plan_ns, None, None),
+            )
+            ir.push(
+                mut out,
+                wall_stage_row("lower_bounds", "lowering_codegen", st.bounds_ns, None, None),
+            )
+            ir.push(
+                mut out,
+                wall_stage_row(
+                    "lower_discover",
+                    "lowering_codegen",
+                    st.discover_ns,
+                    Some(st.replayed_bodies),
+                    None,
+                ),
+            )
+            let worker_total = st.hir_lower_ns
+                + st.ir_optimize_ns
+                + st.direct_select_ns
+                + st.direct_verify_ns
+                + st.direct_encode_ns
+                + st.facts_ns
+            let mut compile = row("lower_compile", Some("lowering_codegen"))
+            compile.elapsed_ns = Some(st.compile_wall_ns)
+            compile.worker_work_ns = Some(worker_total)
+            compile.queue_ns = Some(st.compile_queue_ns)
+            compile.count = Some(st.compiled_bodies)
+            compile.byte_count = Some(st.encoded_bytes)
+            let compile_place = list.len(out)
+            ir.push(mut out, take compile)
+            ir.push(
+                mut out,
+                worker_stage_row(
+                    "hir_lower",
+                    "lower_compile",
+                    st.hir_lower_ns,
+                    Some(st.compiled_bodies),
+                    None,
+                ),
+            )
+            ir.push(
+                mut out,
+                worker_stage_row(
+                    "ir_optimize",
+                    "lower_compile",
+                    st.ir_optimize_ns,
+                    Some(st.compiled_bodies),
+                    None,
+                ),
+            )
+            ir.push(
+                mut out,
+                worker_stage_row(
+                    "direct_select",
+                    "lower_compile",
+                    st.direct_select_ns,
+                    Some(st.compiled_bodies),
+                    None,
+                ),
+            )
+            ir.push(
+                mut out,
+                worker_stage_row(
+                    "direct_verify",
+                    "lower_compile",
+                    st.direct_verify_ns,
+                    Some(st.compiled_bodies),
+                    None,
+                ),
+            )
+            ir.push(
+                mut out,
+                worker_stage_row(
+                    "direct_encode",
+                    "lower_compile",
+                    st.direct_encode_ns,
+                    Some(st.compiled_bodies),
+                    Some(st.encoded_bytes),
+                ),
+            )
+            ir.push(
+                mut out,
+                worker_stage_row("worker_facts", "lower_compile", st.facts_ns, None, None),
+            )
+            close_parts(mut out, compile_place)
+            ir.push(
+                mut out,
+                wall_stage_row("lower_assemble", "lowering_codegen", st.assemble_ns, None, None),
+            )
+            return st.plan_ns + st.bounds_ns + st.discover_ns + st.compile_wall_ns + st.assemble_ns
+        }
+        ir.push(mut out, wall_stage_row("lower_plan", "lowering_codegen", st.plan_ns, None, None))
+        ir.push(
+            mut out,
+            wall_stage_row("lower_bounds", "lowering_codegen", st.bounds_ns, None, None),
+        )
+        ir.push(
+            mut out,
+            wall_stage_row(
+                "lower_replay",
+                "lowering_codegen",
+                st.replay_ns,
+                Some(st.replayed_bodies),
+                None,
+            ),
+        )
+        ir.push(
+            mut out,
+            wall_stage_row(
+                "hir_lower",
+                "lowering_codegen",
+                st.hir_lower_ns,
+                Some(st.compiled_bodies),
+                None,
+            ),
+        )
+        ir.push(
+            mut out,
+            wall_stage_row(
+                "ir_optimize",
+                "lowering_codegen",
+                st.ir_optimize_ns,
+                Some(st.compiled_bodies),
+                None,
+            ),
+        )
+        ir.push(
+            mut out,
+            wall_stage_row(
+                "direct_select",
+                "lowering_codegen",
+                st.direct_select_ns,
+                Some(st.compiled_bodies),
+                None,
+            ),
+        )
+        ir.push(
+            mut out,
+            wall_stage_row(
+                "direct_verify",
+                "lowering_codegen",
+                st.direct_verify_ns,
+                Some(st.compiled_bodies),
+                None,
+            ),
+        )
+        ir.push(
+            mut out,
+            wall_stage_row(
+                "direct_encode",
+                "lowering_codegen",
+                st.direct_encode_ns,
+                Some(st.compiled_bodies),
+                Some(st.encoded_bytes),
+            ),
+        )
+        ir.push(mut out, wall_stage_row("lower_facts", "lowering_codegen", st.facts_ns, None, None))
+        ir.push(
+            mut out,
+            wall_stage_row("lower_assemble", "lowering_codegen", st.assemble_ns, None, None),
+        )
+        return st.plan_ns
+            + st.bounds_ns
+            + st.replay_ns
+            + st.hir_lower_ns
+            + st.ir_optimize_ns
+            + st.direct_select_ns
+            + st.direct_verify_ns
+            + st.direct_encode_ns
+            + st.facts_ns
+            + st.assemble_ns
+    }
+    if split && stage_name == "lowering_passes" {
+        ir.push(mut out, wall_stage_row("lower_plan", "lowering_passes", st.plan_ns, None, None))
+        ir.push(
+            mut out,
+            wall_stage_row("lower_discover", "lowering_passes", st.discover_ns, None, None),
+        )
+        ir.push(
+            mut out,
+            wall_stage_row("hir_lower", "lowering_passes", st.hir_lower_ns, None, None),
+        )
+        return st.plan_ns + st.discover_ns + st.hir_lower_ns
+    }
+    if split && stage_name == "codegen" {
+        ir.push(
+            mut out,
+            wall_stage_row("lower_replay", "codegen", st.replay_ns, Some(st.replayed_bodies), None),
+        )
+        ir.push(
+            mut out,
+            wall_stage_row(
+                "ir_optimize",
+                "codegen",
+                st.ir_optimize_ns,
+                Some(st.compiled_bodies),
+                None,
+            ),
+        )
+        ir.push(
+            mut out,
+            wall_stage_row(
+                "direct_select",
+                "codegen",
+                st.direct_select_ns,
+                Some(st.compiled_bodies),
+                None,
+            ),
+        )
+        ir.push(
+            mut out,
+            wall_stage_row(
+                "direct_verify",
+                "codegen",
+                st.direct_verify_ns,
+                Some(st.compiled_bodies),
+                None,
+            ),
+        )
+        ir.push(
+            mut out,
+            wall_stage_row(
+                "direct_encode",
+                "codegen",
+                st.direct_encode_ns,
+                Some(st.compiled_bodies),
+                Some(st.encoded_bytes),
+            ),
+        )
+        ir.push(mut out, wall_stage_row("lower_facts", "codegen", st.facts_ns, None, None))
+        ir.push(mut out, wall_stage_row("lower_assemble", "codegen", st.assemble_ns, None, None))
+        return st.replay_ns
+            + st.ir_optimize_ns
+            + st.direct_select_ns
+            + st.direct_verify_ns
+            + st.direct_encode_ns
+            + st.facts_ns
+            + st.assemble_ns
+    }
+    0
+}
+
 /// The stages of a compile that began at `started`. Each phase is a stage, and a phase met
 /// again adds to its first row. A check stage is within the phase it ran during, whatever that
 /// phase is called, and is no part of the phase's own time.
@@ -1340,7 +1642,8 @@ pub fn stage_rows(
         ir.push(mut out, ir.dup(r))
         measure_laps(mut out[place], clocks)
         let held = check_rows(mut out, r.laps, Some(ir.dup(r.name)), s, clocks)
-        out[place].self_ns = Some(option.unwrap_or(r.elapsed_ns, 0u64) - held)
+            + native_stage_rows(mut out, r.name, s)
+        out[place].self_ns = Some(int.saturating_sub(option.unwrap_or(r.elapsed_ns, 0u64), held))
         close_parts(mut out, place)
     }
     check_rows(mut out, [(0, started), (at, int.U64_MAX)], None, s, clocks)

@@ -218,10 +218,10 @@ fn compile_body_job(
     target: member.Target,
     profile: Codegen,
     launcher: bool,
-    mut work: lower.Passes,
+    mut spans: Spans,
     mut scratch: BackendScratch,
 ) -> Result[member.Member, String] {
-    match compile_with_scratch(body, id, target, false, profile, mut work, mut scratch) {
+    match compile_with_scratch_spans(body, id, target, false, profile, mut spans, mut scratch) {
         Ok(take item) => Ok(take item),
         Error(why) => Error(
             if launcher {
@@ -234,10 +234,18 @@ fn compile_body_job(
 }
 
 // Each worker reply ends with the time its jobs took and what each pass did.
-const SPANS_BYTES: u64 = 24 + 8 * lower.PASS_WORDS
+const SPANS_BYTES: u64 = 56 + 8 * lower.PASS_WORDS
 
 fn put_spans(mut buf: Bytes, spans: Spans) {
-    for ns in [spans.lower, spans.compile, spans.facts] {
+    for ns in [
+        spans.lower,
+        spans.compile,
+        spans.facts,
+        spans.optimize,
+        spans.select,
+        spans.verify,
+        spans.encode,
+    ] {
         ir.put_word_le(mut buf, ns)
     }
     for i in 0u64 .. lower.PASS_WORDS {
@@ -260,6 +268,10 @@ fn take_spans(buf: Bytes, mut spans: Spans) -> Option[u64] {
     spans.lower += rd64(buf, mut pos, mut ok)
     spans.compile += rd64(buf, mut pos, mut ok)
     spans.facts += rd64(buf, mut pos, mut ok)
+    spans.optimize += rd64(buf, mut pos, mut ok)
+    spans.select += rd64(buf, mut pos, mut ok)
+    spans.verify += rd64(buf, mut pos, mut ok)
+    spans.encode += rd64(buf, mut pos, mut ok)
     for i in 0u64 .. lower.PASS_WORDS {
         spans.passes.words[i] += rd64(buf, mut pos, mut ok)
     }
@@ -681,7 +693,7 @@ fn prepare_body(
             rules.target,
             rules.profile,
             rules.launcher,
-            mut spans.passes,
+            mut spans,
             mut scratch,
         ) {
             Ok(take made) => {
@@ -878,6 +890,10 @@ fn read_attempt(buf: Bytes, id: u32, target: member.Target) -> Option[Attempt] {
 fn add_work(mut to: Spans, from: Spans) {
     to.lower += from.lower
     to.compile += from.compile
+    to.optimize += from.optimize
+    to.select += from.select
+    to.verify += from.verify
+    to.encode += from.encode
     to.facts += from.facts
     lower.add_passes(mut to.passes, from.passes)
     to.dropped_waves += from.dropped_waves
@@ -1213,6 +1229,12 @@ fn prepare_through(
 ) -> Result[Attempt, String] {
     let n = list.len(c.signatures)
     let nf = list.len(m.functions)
+    let timed = batch.marks.timed
+    let mut st_at = if timed {
+        clock_ns()
+    } else {
+        0u64
+    }
     if ir.map_get(work.asked, name) != Some(true) {
         queue_job(m, c, batch.next.probes, mut p, mut work, name)
     }
@@ -1309,10 +1331,14 @@ fn prepare_through(
         }
         if workers > 1 {
             lower.prepare_all_locals(m, c, mut p)
+            stage_lap(timed, mut st_at, mut batch.marks.stages.discover_ns)
             packed = prepare_shared(m, c, p, names, workers, rules, saved, put_off, mut spans)?
+            stage_lap(timed, mut st_at, mut batch.marks.stages.compile_wall_ns)
             if option.is_none(view packed) {
                 work.width = 1
             }
+        } else {
+            stage_lap(timed, mut st_at, mut batch.marks.stages.discover_ns)
         }
         match take packed {
             Some(take rows) => {
@@ -1327,6 +1353,7 @@ fn prepare_through(
                     q += 1
                 }
                 found = take_prepared(mut work, name, n, rules.target)?
+                stage_lap(timed, mut st_at, mut batch.marks.stages.assemble_ns)
             }
             None => {
                 for one in names {
@@ -1351,10 +1378,17 @@ fn prepare_through(
                     ir.map_insert(mut work.made, one, take row)
                 }
                 worklog.end()
+                stage_lap(timed, mut st_at, mut batch.marks.stages.compile_wall_ns)
             }
         }
         if work.backlog > batch.spans.load.held {
             batch.spans.load.held = work.backlog
+        }
+        if timed {
+            batch.marks.stages.facts_ns += spans.facts
+            for wave in spans.waves {
+                batch.marks.stages.compile_queue_ns += wave.skew_ns + wave.merge_ns
+            }
         }
         add_work(mut batch.spans, spans)
         for asked in wants {
@@ -1385,6 +1419,7 @@ fn prepare_through(
                 )
             }
         }
+        stage_lap(timed, mut st_at, mut batch.marks.stages.discover_ns)
     }
     if lower.has_needed_bodies(p.needed_bodies) {
         return Error("unsettled body in the lowering queue")
@@ -1600,7 +1635,7 @@ fn compile_selected_row(
         batch.target,
         codegen(batch),
         launcher,
-        mut batch.spans.passes,
+        mut batch.spans,
         mut scratch,
     )?
     worklog.end()
@@ -1644,15 +1679,23 @@ fn compile_waves(
             None => None,
         },
     )
-    if batch.marks.timed {
+    let timed = batch.marks.timed
+    if timed {
         lower.observe_passes(mut batch.spans.passes)
         batch.spans.schedule = "walk"
+        batch.marks.stages.active = true
+        batch.marks.stages.waves = true
     }
     let mut work = frontier(m.visits)
     let mut scratch = backend_scratch()
     let mut next = 0u64
     while next < list.len(pending) {
         let mut at = clock_ns()
+        let mut st_at = if timed {
+            at
+        } else {
+            0u64
+        }
         let id = pending[next]
         let i: u64 = int.widen(id)
         next += 1
@@ -1671,6 +1714,7 @@ fn compile_waves(
                     push_bare(mut batch, m, n, p, id)
                 }
                 ir.push(mut members, take item)
+                stage_lap(timed, mut st_at, mut batch.marks.stages.assemble_ns)
                 continue
             }
         }
@@ -1687,6 +1731,7 @@ fn compile_waves(
                 launcher,
                 id,
             )?
+            stage_lap(timed, mut st_at, mut batch.marks.stages.compile_wall_ns)
             continue
         }
         let Some(name) = job_name(id, n, p.helpers) else {
@@ -1717,8 +1762,10 @@ fn compile_waves(
                     ir.push(mut members, take hit)
                     let from = at
                     lap(mut at, mut batch.spans.discover)
-                    if batch.marks.timed {
+                    if timed {
                         batch.spans.replay_ns += int.saturating_sub(at, from)
+                        batch.marks.stages.replayed_bodies += 1
+                        batch.marks.stages.discover_ns += int.saturating_sub(at, st_at)
                     }
                     continue
                 }
@@ -1727,6 +1774,9 @@ fn compile_waves(
                 }
             }
             lap(mut at, mut batch.spans.discover)
+            if timed {
+                batch.marks.stages.discover_ns += int.saturating_sub(at, st_at)
+            }
             attempt = Some(
                 prepare_through(
                     s,
@@ -1748,6 +1798,13 @@ fn compile_waves(
                 )?,
             )
             at = clock_ns()
+            st_at = if timed {
+                at
+            } else {
+                0u64
+            }
+        } else {
+            stage_lap(timed, mut st_at, mut batch.marks.stages.discover_ns)
         }
         loop {
             let row = match take attempt {
@@ -1774,8 +1831,11 @@ fn compile_waves(
                 take row,
                 replace(mut miss, None),
             )? {
+                stage_lap(timed, mut st_at, mut batch.marks.stages.assemble_ns)
                 break
             }
+            stage_lap(timed, mut st_at, mut batch.marks.stages.assemble_ns)
+            let facts_before = batch.spans.facts
             attempt = Some(prepare_body(
                 m,
                 c,
@@ -1786,11 +1846,23 @@ fn compile_waves(
                 mut batch.spans,
                 mut scratch,
             ))
+            if timed {
+                batch.marks.stages.facts_ns += int.saturating_sub(batch.spans.facts, facts_before)
+            }
+            stage_lap(timed, mut st_at, mut batch.marks.stages.compile_wall_ns)
         }
         lap(mut at, mut batch.spans.facts)
     }
-    if batch.marks.timed {
+    if timed {
         lower.inline_time(mut batch.spans.passes, p.inline_ns)
+        batch.marks.stages.hir_lower_ns = batch.spans.lower
+        batch.marks.stages.ir_optimize_ns = batch.spans.optimize
+        batch.marks.stages.direct_select_ns = batch.spans.select
+        batch.marks.stages.direct_verify_ns = batch.spans.verify
+        batch.marks.stages.direct_encode_ns = batch.spans.encode
+        let (compiled_bodies, encoded_bytes) = encode_pass_totals(batch.spans.passes)
+        batch.marks.stages.compiled_bodies = compiled_bodies
+        batch.marks.stages.encoded_bytes = encoded_bytes
     }
     mark_encoded(mut batch.marks)
     batch.marks.attributed = true

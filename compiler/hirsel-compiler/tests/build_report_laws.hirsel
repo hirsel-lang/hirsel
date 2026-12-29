@@ -2262,6 +2262,226 @@ fn detailed_pass_rows_partition_selection_and_optimization() -> Result[(), ()] {
     Ok(())
 }
 
+fn br_stage_row(
+    rows: List[compile_stats.StageRow],
+    within: Option[String],
+    name: String,
+) -> Option[compile_stats.StageRow] {
+    for row in rows {
+        if row.within == within && row.name == name {
+            return Some(clone(row))
+        }
+    }
+    None
+}
+
+@test
+fn lowering_codegen_substages_cover_serial_and_wave_walks_without_double_counting() -> Result[
+    (),
+    (),
+] {
+    let shell = sd_noted_shell(member.X86_64Linux)
+    let Ok(read) = standalone.read_shell(member.X86_64Linux, shell) else {
+        return Error(())
+    }
+    let pin = st_pin_for(read, None, 67108864)
+    let raw: Bytes = clone(string.as_bytes(BR_EQUIV_SOURCE))
+    let end = list.len(raw)
+    let Ok(
+        take read_m,
+    ) = check.read_units(take raw, ["std.float", "guest"], [0, end], 1048576) else {
+        return Error(())
+    }
+    let mut m = take read_m
+    let Ok(take c) = check.check(mut m) else {
+        return Error(())
+    }
+
+    // Untimed walks keep sub-stage recording completely inactive.
+    let mut quiet = native.one_shot()
+    quiet.marks = native.fresh_marks(false)
+    let Ok(_) = standalone.compile_standalone(mut quiet, m, c, [], shell, pin) else {
+        return Error(())
+    }
+    assert(!quiet.marks.stages.active)
+    assert(quiet.marks.stages.plan_ns == 0 && quiet.marks.stages.hir_lower_ns == 0)
+
+    // Serial (`!one_shot_walk`, e.g. `--report-frames` / `--emit-evidence`) walk.
+    let mut serial = native.session()
+    serial.marks = native.fresh_marks(true)
+    let serial_start = native.boundary()
+    let Ok(_) = standalone.compile_standalone(mut serial, m, c, [], shell, pin) else {
+        return Error(())
+    }
+    assert(serial.marks.stages.active && !serial.marks.stages.waves)
+    assert(serial.marks.stages.compiled_bodies > 0 && serial.marks.stages.encoded_bytes > 0)
+    assert(serial.marks.attributed)
+    let serial_passes = native.pass_rows(serial.marks, serial.spans)
+    for pname in ["select", "plan_verify", "encode"] {
+        let mut hit = false
+        for pr in serial_passes {
+            if pr.name == pname && pr.bodies > 0 {
+                hit = true
+            }
+        }
+        assert(hit)
+    }
+    let serial_wall = int.saturating_sub(serial.marks.encoded, serial_start)
+    let mut serial_stats = compile_stats.check_stats(true)
+    compile_stats.attach_native_marks(mut serial_stats, serial.marks)
+    let serial_rows = compile_stats.stage_rows(
+        serial_start,
+        [("lower_codegen", serial_wall)],
+        serial_stats,
+        [],
+    )
+    let serial_expected: List[
+        String,
+    ] = [
+        "lower_plan",
+        "lower_bounds",
+        "lower_replay",
+        "hir_lower",
+        "ir_optimize",
+        "direct_select",
+        "direct_verify",
+        "direct_encode",
+        "lower_facts",
+        "lower_assemble",
+    ]
+    let mut serial_parts = 0u64
+    for name in serial_expected {
+        let Some(row) = br_stage_row(serial_rows, Some("lowering_codegen"), clone(name)) else {
+            fail("missing serial lowering_codegen sub-stage \(name)")
+        }
+        let Some(ns) = row.elapsed_ns else {
+            fail("serial sub-stage \(name) missing elapsed_ns")
+        }
+        assert(row.self_ns == Some(ns))
+        serial_parts += ns
+    }
+    let Some(
+        serial_rest,
+    ) = br_stage_row(serial_rows, Some("lowering_codegen"), compile_stats.UNACCOUNTED) else {
+        fail("missing serial unaccounted row")
+    }
+    let Some(serial_unaccounted) = serial_rest.elapsed_ns else {
+        fail("serial unaccounted missing elapsed_ns")
+    }
+    assert(serial_parts + serial_unaccounted == serial_wall)
+    if serial_wall > 0 {
+        assert(serial_parts > 0)
+        assert(serial_unaccounted * 4 <= serial_wall)
+    }
+
+    // Wave (`one_shot_walk`, `compile_waves`) walk.
+    let mut wave = native.one_shot()
+    wave.marks = native.fresh_marks(true)
+    let wave_start = native.boundary()
+    let Ok(_) = standalone.compile_standalone(mut wave, m, c, [], shell, pin) else {
+        return Error(())
+    }
+    assert(wave.marks.stages.active && wave.marks.stages.waves)
+    assert(wave.marks.stages.compiled_bodies > 0 && wave.marks.stages.encoded_bytes > 0)
+    let wave_wall = int.saturating_sub(wave.marks.encoded, wave_start)
+    let mut wave_stats = compile_stats.check_stats(true)
+    compile_stats.attach_native_marks(mut wave_stats, wave.marks)
+    let wave_rows = compile_stats.stage_rows(
+        wave_start,
+        [("lower_codegen", wave_wall)],
+        wave_stats,
+        [],
+    )
+    let mut wave_parts = 0u64
+    for name in [
+        "lower_plan",
+        "lower_bounds",
+        "lower_discover",
+        "lower_compile",
+        "lower_assemble",
+    ] {
+        let Some(row) = br_stage_row(wave_rows, Some("lowering_codegen"), clone(name)) else {
+            fail("missing wave lowering_codegen sub-stage \(name)")
+        }
+        let Some(ns) = row.elapsed_ns else {
+            fail("wave sub-stage \(name) missing elapsed_ns")
+        }
+        wave_parts += ns
+    }
+    let Some(
+        compile_row,
+    ) = br_stage_row(wave_rows, Some("lowering_codegen"), "lower_compile") else {
+        fail("missing lower_compile row")
+    }
+    let mut worker_sum = 0u64
+    for name in [
+        "hir_lower",
+        "ir_optimize",
+        "direct_select",
+        "direct_verify",
+        "direct_encode",
+        "worker_facts",
+    ] {
+        let Some(row) = br_stage_row(wave_rows, Some("lower_compile"), clone(name)) else {
+            fail("missing lower_compile worker sub-stage \(name)")
+        }
+        assert(option.is_none(row.elapsed_ns))
+        let Some(ns) = row.worker_work_ns else {
+            fail("worker sub-stage \(name) missing worker_work_ns")
+        }
+        worker_sum += ns
+    }
+    assert(compile_row.worker_work_ns == Some(worker_sum))
+    let Some(
+        wave_rest,
+    ) = br_stage_row(wave_rows, Some("lowering_codegen"), compile_stats.UNACCOUNTED) else {
+        fail("missing wave unaccounted row")
+    }
+    let Some(wave_unaccounted) = wave_rest.elapsed_ns else {
+        fail("wave unaccounted missing elapsed_ns")
+    }
+    assert(wave_parts + wave_unaccounted == wave_wall)
+    if wave_wall > 0 {
+        assert(wave_parts > 0)
+        assert(wave_unaccounted * 4 <= wave_wall)
+    }
+
+    // Split `lowering_passes` + `codegen` (`compile_delta`) accounting.
+    let mut delta_marks = native.fresh_marks(true)
+    delta_marks.lowered = 1400
+    delta_marks.encoded = 2000
+    delta_marks.stages.active = true
+    delta_marks.stages.plan_ns = 100
+    delta_marks.stages.discover_ns = 50
+    delta_marks.stages.hir_lower_ns = 220
+    delta_marks.stages.replay_ns = 40
+    delta_marks.stages.ir_optimize_ns = 180
+    delta_marks.stages.direct_select_ns = 160
+    delta_marks.stages.direct_verify_ns = 30
+    delta_marks.stages.direct_encode_ns = 120
+    delta_marks.stages.facts_ns = 25
+    delta_marks.stages.assemble_ns = 15
+    delta_marks.stages.compiled_bodies = 3
+    delta_marks.stages.replayed_bodies = 9
+    delta_marks.stages.encoded_bytes = 512
+    let mut delta_stats = compile_stats.check_stats(true)
+    compile_stats.attach_native_marks(mut delta_stats, delta_marks)
+    let delta_rows = compile_stats.stage_rows(
+        1000,
+        [("lower", 400), ("codegen", 600)],
+        delta_stats,
+        [],
+    )
+    assert(within(delta_rows, Some("lowering_passes")) == 400)
+    assert(own(delta_rows, "lowering_passes") == Some(30))
+    assert(within(delta_rows, Some("codegen")) == 600)
+    assert(own(delta_rows, "codegen") == Some(30))
+    let json = compile_stats.report_json(delta_rows, None)
+    assert(string.contains(json, "\"name\":\"direct_select\",\"within\":\"codegen\""))
+    assert(string.contains(json, "\"name\":\"hir_lower\",\"within\":\"lowering_passes\""))
+    Ok(())
+}
+
 const BR_EQUIV_SOURCE: String =
     #|fn leaf_mix(x: u64) -> u64 {
     #|    (x * 3 + 7) ^ (x >> 2)
