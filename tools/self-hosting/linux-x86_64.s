@@ -766,39 +766,6 @@
     syscall
 .endm
 .macro stream mode, parent, child, input
-.ifdef PREPARED_RUN
-    mov edi, (\mode - 32) / 8
-.if \mode == 32
-    mov rax, [rbp-16]
-    mov rax, [rax + 32]
-    test rax, rax
-    jz .Lcopy_stream\@
-    mov rdi, rax
-.Lcopy_stream\@:
-.else
-    # Tests need independently drained output even when both streams exceed pipe capacity.
-    mov rax, [rbp-16]
-    cmp qword ptr [rax + \mode], 0
-    je .Lcopy_stream\@
-    mov dword ptr [rbp-128], 0x74756f
-    lea rdi, [rbp-128]
-    mov esi, 9                     # MFD_CLOEXEC | MFD_NOEXEC_SEAL
-    mov eax, 319
-    syscall
-    test rax, rax
-    js .Lsetup_failed
-    mov [rbp-\parent], rax
-    mov rdi, rax
-.Lcopy_stream\@:
-.endif
-    mov esi, 1030                  # F_DUPFD_CLOEXEC
-    mov edx, 3
-    mov eax, 72
-    syscall
-    test rax, rax
-    js .Lsetup_failed
-    mov [rbp-\child], rax
-.else
     mov rax, [rbp-16]
     add rax, \mode
     mov rax, [rax]
@@ -837,7 +804,6 @@
     js .Lsetup_failed
     mov [rbp-\child], rax
 .Lstream_done\@:
-.endif
 .endm
 .macro deliver offset
     mov rax, [rbp-\offset]
@@ -888,10 +854,6 @@
     sub rsp, 256
     mov [rbp-8], rsi
     mov [rbp-16], rdi
-.ifdef PREPARED_RUN
-    mov rax, [rdi + 56]
-    mov [rbp-176], rax
-.endif
     mov rax, [rdi]
     mov [rbp-152], rax
     add rdi, 8
@@ -1084,50 +1046,6 @@
     syscall
     test rax, rax
     js .Lchild_failure
-.ifdef PREPARED_RUN
-    mov rax, [rbp-176]
-    test rax, rax
-    jz .Lno_fixture
-    cmp dword ptr [rbp-152], 8
-    jne .Lfx_check_err
-    mov edi, 8
-    mov esi, 1030
-    mov edx, 9
-    mov eax, 72
-    syscall
-    test rax, rax
-    js .Lchild_failure
-    mov [rbp-152], rax
-.Lfx_check_err:
-    cmp dword ptr [rbp-68], 8
-    jne .Lfx_install
-    mov edi, 8
-    mov esi, 1030
-    mov edx, 9
-    mov eax, 72
-    syscall
-    test rax, rax
-    js .Lchild_failure
-    mov [rbp-68], rax
-.Lfx_install:
-    mov edi, [rbp-176]
-    cmp edi, 8
-    je .Lfx_uncloexec
-    mov esi, 8
-    mov eax, 33
-    syscall
-    cmp rax, 8
-    jne .Lchild_failure
-.Lfx_uncloexec:
-    mov edi, 8
-    mov esi, 2
-    xor edx, edx
-    mov eax, 72
-    syscall
-    test rax, rax
-    js .Lchild_failure
-.Lno_fixture:
-.endif
     xor eax, eax
     mov [rbp-256], rax
     mov [rbp-248], rax
@@ -4582,7 +4500,6 @@
     xor eax, eax
 1:  finish
 
-.ifndef PREPARED_RUN
 # HIRSEL_UNITS_V01 multi-core worker dispatch (Tasks + Cores via launcher-shell).
 .section .text.parallel_borrow_ptr,"ax"
     mov rax, rdi
@@ -5225,7 +5142,6 @@
     pop rbx
     leave
     ret
-.endif
 
 # Proc owns a pid and pidfd. Neither is a terminal master. Both admission
 # paths accept Streams only, for which resize returns Other(ENOTTY).
