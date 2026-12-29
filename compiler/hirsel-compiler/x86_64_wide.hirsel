@@ -3109,6 +3109,55 @@ fn wide_fit(mut w: WideLoop) -> bool {
     true
 }
 
+// Postpone consecutive vector stores together, in their original order, so
+// independent results can share the check before the first store. No read
+// from memory, change of address or exit may move ahead of a store.
+fn wide_batch_stores(mut w: WideLoop) -> List[(u64, u64)] {
+    let mut moved: List[(u64, u64)] = []
+    let mut i = 0u64
+    while i < list.len(w.sinks) {
+        let start = i
+        let first = w.drains[i].0
+        i += 1
+        let WideStore(..) = w.sinks[start].1 else {
+            continue
+        }
+        if !wide_mends(w, first) {
+            continue
+        }
+        while i < list.len(w.sinks) && i - start < 5 {
+            let WideStore(..) = w.sinks[i].1 else {
+                break
+            }
+            let step = w.drains[i].0
+            if !wide_mends(w, step) || wide_op(w, first) != wide_op(w, step) {
+                break
+            }
+            let mut clear = true
+            for e in w.sinks[i - 1].0 + 1 .. w.sinks[i].0 + 1 {
+                if let WideRun(
+                    machine.Pack(..)
+                        | machine.MovePack(dst: machine.Reg(_), src: machine.Reg(_))
+                        | machine.StoreAt(width: 16, ..),
+                ) = w.events[e].1 {
+                    continue
+                }
+                clear = false
+                break
+            }
+            if !clear {
+                break
+            }
+            i += 1
+        }
+        for k in start .. i - 1 {
+            list.push(mut moved, (k, w.sinks[k].0))
+            w.sinks[k].0 = w.sinks[i - 1].0
+        }
+    }
+    take moved
+}
+
 // Give each pair a register for as long as it is read, an invariant one for the whole loop. Tables
 // of bytes get the registers left over. Without one a shuffle takes two instructions.
 fn wide_color(mut w: WideLoop) -> bool {
@@ -3118,6 +3167,17 @@ fn wide_color(mut w: WideLoop) -> bool {
         if let Some(n) = wide_table(step.op) && !wide_listed(w.tables, n) {
             list.push(mut w.tables, (n, machine.NO_REG))
         }
+    }
+    let moved = wide_batch_stores(mut w)
+    if !list.is_empty(w.tables) && wide_paint(mut w, true) || wide_paint(mut w, false) {
+        return true
+    }
+    if list.is_empty(moved) {
+        return false
+    }
+    // A longer live range need not cost the loop its wide implementation.
+    for (i, at) in moved {
+        w.sinks[i].0 = at
     }
     !list.is_empty(w.tables) && wide_paint(mut w, true) || wide_paint(mut w, false)
 }
@@ -3138,7 +3198,12 @@ fn wide_paint(mut w: WideLoop, tables: bool) -> bool {
     }
     let folded = wide_folded(mut w)
     let mut fixed = 0u64
-    for step in view w.steps {
+    for i in 0u64 .. list.len(w.steps) {
+        // The slow path for a YMM pair can build its own constant in ymm0.
+        if !w.single && wide_mends(w, i) {
+            continue
+        }
+        let step = w.steps[i]
         if let WidePack(op, _) = step.op {
             if let Some(k) = wide_fixed(op) {
                 fixed = fixed | 1u64 << k
@@ -3325,6 +3390,17 @@ fn wide_moves(mut a: Asm, size: u8, moves: List[(u8, u8, u8)]) -> Result[bool, E
     Ok(true)
 }
 
+fn wide_constant(mut a: Asm, size: u8, r: u8, k: u64) -> Result[(), EncodeFault] {
+    let (bits, drop, up) = [(32u64, 23u64, 22u64), (64u64, 52u64, 51u64), (16u64, 13u64, 4u64)][k]
+    vex_rr(mut a, 1 | size, 1, false, 0x76, r, r, r, None)?
+    vex_lane_shift(mut a, 1 | size, bits, 2, r, r, drop)?
+    vex_lane_shift(mut a, 1 | size, bits, 6, r, r, up)?
+    if k == 2 {
+        vex_rr(mut a, 1 | size, 1, false, 0x67, r, r, r, None)?
+    }
+    Ok(())
+}
+
 // Build the head pairs from the halves the entering block left.
 fn wide_heads(mut a: Asm, at: At, w: WideLoop) -> Result[bool, EncodeFault] {
     let size = wide_size(w)
@@ -3395,17 +3471,7 @@ fn wide_heads(mut a: Asm, at: At, w: WideLoop) -> Result[bool, EncodeFault] {
         if r == machine.NO_REG {
             continue
         }
-        let (
-            bits,
-            drop,
-            up,
-        ) = [(32u64, 23u64, 22u64), (64u64, 52u64, 51u64), (16u64, 13u64, 4u64)][k]
-        vex_rr(mut a, 1 | size, 1, false, 0x76, r, r, r, None)?
-        vex_lane_shift(mut a, 1 | size, bits, 2, r, r, drop)?
-        vex_lane_shift(mut a, 1 | size, bits, 6, r, r, up)?
-        if k == 2 {
-            vex_rr(mut a, 1 | size, 1, false, 0x67, r, r, r, None)?
-        }
+        wide_constant(mut a, size, r, k)?
     }
     wide_tables(mut a, w)?
     for (head, step) in view w.ahead {
@@ -3808,7 +3874,7 @@ fn wide_make(
             if let Some(k) = wide_fixed(op) {
                 held = w.fixed[k]
             }
-            if held == machine.NO_REG {
+            if held == machine.NO_REG && (w.single || !wide_mends(w, i)) {
                 return pack_insns_v3(mut a, at, op, n, d + 16, l + 16, r + 16, size)
             }
             if op == machine.PackLookI8 {
@@ -4450,9 +4516,17 @@ fn wide_body(
     }
     for m in mends {
         patch_stub(mut a, home, m.field, row)?
+        let held = if m.held == machine.NO_REG {
+            // The test is finished. ymm1 takes each lane mask and the three-operand
+            // blend leaves the replacement in ymm0 intact for the rest of the group.
+            wide_constant(mut a, size, 0, int.widen(m.pp))?
+            0u8
+        } else {
+            m.held
+        }
         for r in m.pairs {
             vex_rr(mut a, size | m.pp, 1, false, 0xC2, 1, r, r, Some(3))?
-            wide_blend(mut a, size, r, 1, m.held, r)?
+            wide_blend(mut a, size, r, 1, held, r)?
         }
         jump_back(mut a, m.field + 4)?
     }
