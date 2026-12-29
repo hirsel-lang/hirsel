@@ -1,0 +1,217 @@
+fn region_save(r: u8, slot: u64) -> machine.Op {
+    machine.Move(dst: machine.Slot(slot), src: machine.Reg(r))
+}
+
+fn region_restore(r: u8, slot: u64) -> machine.Op {
+    machine.Move(dst: machine.Reg(r), src: machine.Slot(slot))
+}
+
+fn region_rbx_saved(op: machine.Op) -> bool {
+    if let machine.Move(dst: machine.Slot(16), src: machine.Reg(r)) = op {
+        r == machine.RBX
+    } else {
+        false
+    }
+}
+
+fn region_rbx_restored(op: machine.Op) -> bool {
+    if let machine.Move(dst: machine.Reg(r), src: machine.Slot(16)) = op {
+        r == machine.RBX
+    } else {
+        false
+    }
+}
+
+fn region_plan(slow: List[List[machine.Op]]) -> machine.Plan {
+    let mut p = frame_plan(32, 8)
+    p.blocks[0]
+        .ops = [
+        machine.Enter(bytes: 32),
+        region_save(machine.RBX, 16),
+        region_save(machine.R12, 24),
+        machine.Test(machine.RDI),
+        machine.Branch(cond: machine.NonZero, to: 2),
+        machine.Jump(to: 1),
+    ]
+    p.blocks[1]
+        .ops = [
+        machine.Imm(dst: machine.RAX, bits: 41),
+        region_restore(machine.RBX, 16),
+        region_restore(machine.R12, 24),
+        machine.Imm(dst: machine.RDX, bits: 0),
+        machine.Ret,
+    ]
+    for ops in slow {
+        let t = list.len(p.body)
+        ir.push(mut p.body, list.len(p.blocks))
+        list.push(mut p.blocks, machine.MBlock(kind: machine.Body(block: t), ops: clone(ops)))
+    }
+    take p
+}
+
+fn region_clean(p: machine.Plan, i: u64) -> bool {
+    for o in view p.blocks[i].ops {
+        if let machine.Move(dst: machine.Slot(16 | 24), ..)
+            | machine.Move(src: machine.Slot(16 | 24), ..) = o {
+            return false
+        }
+    }
+    true
+}
+
+@test
+fn x86_region_early_return_avoids_both_halves_of_a_cross_block_save() {
+    let mut p = region_plan([
+        [machine.Imm(dst: machine.RBX, bits: 57), machine.Jump(to: 3)],
+        [
+            machine.Move(dst: machine.Reg(machine.RAX), src: machine.Reg(machine.RBX)),
+            region_restore(machine.RBX, 16),
+            region_restore(machine.R12, 24),
+            machine.Imm(dst: machine.RDX, bits: 0),
+            machine.Ret,
+        ],
+    ])
+    let mut hot = clone(p)
+    x86_64.place_saves(mut hot, [100, 100, 1], 100)
+    assert(has_entry_save(hot, machine.RBX, 16))
+    x86_64.place_saves(mut p, [100, 1, 1], 100)
+    assert(region_clean(p, 0) && region_clean(p, 1))
+    assert(region_rbx_saved(p.blocks[2].ops[0]))
+    assert(region_rbx_restored(p.blocks[3].ops[1]))
+    assert(x86_run(p, [0]) == (41, 0))
+    assert(x86_run(p, [1]) == (57, 0))
+    x86_64.lay_out(mut p, [100, 1, 1])
+    assert(x86_64.verify_kept_saves(p) == Ok(()))
+    assert(x86_run(p, [0]) == (41, 0) && x86_run(p, [1]) == (57, 0))
+}
+
+@test
+fn x86_region_call_failure_and_trap_restore_the_caller_and_keep_status() {
+    let mut p = region_plan([
+        [
+            machine.Imm(dst: machine.RBX, bits: 19),
+            machine.Imm(dst: machine.R12, bits: 23),
+            machine.Jump(to: 3),
+        ],
+        [
+            machine.Call(member.Function(0), machine.passes(1)),
+            machine.Test(machine.RDX),
+            machine.Branch(cond: machine.NonZero, to: 4),
+            machine.Test(machine.RAX),
+            machine.Branch(cond: machine.Equal, to: 5),
+            machine.Move(dst: machine.Reg(machine.RAX), src: machine.Reg(machine.RBX)),
+            machine.Arith(op: machine.Add, dst: machine.RAX, src: machine.R12),
+            region_restore(machine.RBX, 16),
+            region_restore(machine.R12, 24),
+            machine.Ret,
+        ],
+        [region_restore(machine.RBX, 16), region_restore(machine.R12, 24), machine.Ret],
+        [machine.Trap],
+    ])
+    p.blocks[4].kind = machine.Fail(inst: 0)
+    x86_64.place_saves(mut p, [100, 5, 5, 1, 1], 100)
+    assert(region_clean(p, 0) && region_clean(p, 1))
+    assert(x86_64.verify_kept_saves(p) == Ok(()))
+    assert(x86_run(p, [1]) == (42, 0))
+    assert(x86_run(p, [13]) == (0, 5))
+    let trap = view p.blocks[5].ops
+    assert(list.len(trap) == 3)
+    let machine.Trap = trap[2] else {
+        fail("lost the trap")
+    }
+    for i in [4u64, 5u64] {
+        for j in 0u64 .. 2 {
+            let mut lost = clone(p)
+            lost.blocks[i].ops[2] = machine.Ret
+            lost.blocks[i].ops[j] = machine.Term
+            assert(x86_64.verify_kept_saves(lost) != Ok(()))
+        }
+    }
+    // Probe the state at the trap with a return. 3*x+1 wraps to zero.
+    p.blocks[5].ops[2] = machine.Ret
+    assert(x86_run(p, [6148914691236517205]) == (0, 0))
+}
+
+@test
+fn x86_region_loop_backedges_never_repeat_frame_moves_even_with_cold_weights() {
+    let mut p = region_plan([
+        [machine.Jump(to: 3)],
+        [
+            machine.Move(dst: machine.Reg(machine.RBX), src: machine.Reg(machine.RDI)),
+            machine.Jump(to: 4),
+        ],
+        [
+            machine.ArithImm(op: machine.Sub, dst: machine.RBX, imm: 1),
+            machine.Branch(cond: machine.NonZero, to: 4),
+            machine.Jump(to: 5),
+        ],
+        [
+            machine.ArithImm(op: machine.Sub, dst: machine.RSI, imm: 1),
+            machine.Branch(cond: machine.NonZero, to: 3),
+            machine.Jump(to: 6),
+        ],
+        [
+            machine.Move(dst: machine.Reg(machine.RAX), src: machine.Reg(machine.RBX)),
+            region_restore(machine.RBX, 16),
+            region_restore(machine.R12, 24),
+            machine.Imm(dst: machine.RDX, bits: 0),
+            machine.Ret,
+        ],
+    ])
+    x86_64.place_saves(mut p, [100, 2, 1, 1, 1, 2], 100)
+    assert(region_clean(p, 0) && region_clean(p, 1))
+    assert(region_rbx_saved(p.blocks[2].ops[0]))
+    for i in 3u64 .. 6 {
+        assert(region_clean(p, i))
+    }
+    assert(region_rbx_restored(p.blocks[6].ops[1]))
+    assert(x86_run(p, [4, 3]) == (0, 0))
+    assert(x86_run(p, [0, 3]) == (41, 0))
+}
+
+@test
+fn x86_region_diamond_keeps_the_call_arm_clean_and_forwards_a_recursive_tail() {
+    let mut p = region_plan([
+        [
+            machine.Test(machine.RSI),
+            machine.Branch(cond: machine.Equal, to: 5),
+            machine.Jump(to: 3),
+        ],
+        [machine.Imm(dst: machine.RBX, bits: 11)],
+        [
+            machine.Move(dst: machine.Reg(machine.RAX), src: machine.Reg(machine.RBX)),
+            machine.Imm(dst: machine.RDX, bits: 0),
+            machine.Jump(to: 6),
+        ],
+        [machine.Call(member.Function(1), machine.passes(1)), machine.Jump(to: 6)],
+        [region_restore(machine.RBX, 16), region_restore(machine.R12, 24), machine.Ret],
+    ])
+    x86_64.place_saves(mut p, [100, 50, 1, 1, 49, 50], 100)
+    assert(region_clean(p, 0) && region_clean(p, 2) && region_clean(p, 5) && region_clean(p, 6))
+    assert(x86_run(p, [7, 1]) == (11, 0))
+    assert(x86_run(p, [7, 0]) == (22, 0))
+    assert(x86_run(p, [13, 0]) == (0, 5))
+    let b = rv_finish(load(
+        #|graph v1
+        #|values 5
+        #|b0(v0):
+        #|  branch v0, b1, b2
+        #|b1:
+        #|  v1 = call f0 (v0) fail b3
+        #|  v2 = bitxor v1, v0
+        #|  v3 = call f0 (v2) fail b3
+        #|  return v3
+        #|b2:
+        #|  v4 = const 9
+        #|  return v4
+        #|b3:
+        #|  propagate
+        #|
+        ,
+    ))
+    let member_code = tier_member(b, false)
+    assert(direct_check.object_references([clone(b)], [clone(member_code)]) == Ok(0))
+    assert(list.len(member_code.refs) == 2)
+    assert(member_code.refs[0].kind == member.CallRel32)
+    assert(member_code.refs[1].kind == member.JumpRel32)
+}

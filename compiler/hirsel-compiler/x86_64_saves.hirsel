@@ -3,12 +3,39 @@
 
 const KEPT: Inline[u8, 5] = [machine.RBX, machine.R12, machine.R13, machine.R14, machine.R15]
 
-// Operations `from ..= to` of block `block` change one register, no control leaves between
-// them, and nothing reads the word they leave after them.
-type Stretch {
+// A straight run of operations [start, end) and the transfer that follows it. A
+// conditional transfer also reaches the next run, even in the middle of a block.
+type Stretch: plain {
     block: u64,
-    from: u64,
-    to: u64
+    start: u64,
+    end: u64,
+    target: u64,
+    falls: bool,
+    first: u64,
+    after: u64,
+    restored: bool,
+}
+
+type SaveRegion: plain {
+    past: bool,
+    future: bool,
+    enter: bool,
+    leave: bool,
+    pred: u64,
+    link: u64,
+}
+
+fn save_stretch(block: u64, start: u64, end: u64, target: u64) -> Stretch {
+    Stretch(
+        block: block,
+        start: start,
+        end: end,
+        target: target,
+        falls: false,
+        first: int.U64_MAX,
+        after: start,
+        restored: false,
+    )
 }
 
 fn saved_slot(ops: List[machine.Op], r: u8) -> Option[u64] {
@@ -26,11 +53,11 @@ fn kept_effect(p: machine.Plan, ops: List[machine.Op], j: u64, r: u8) -> (bool, 
     match ops[j] {
         // The caller takes the callback's address in rax and jumps over its body.
         machine.TaskEntry(..) => (false, false),
-        machine.Call(member.Function(_) | member.Runtime(_), _) => {
+        machine.Call(member.Function(_) | member.Runtime(_), passed) => {
             if r == machine.R14 || r == machine.R15 {
                 (true, true)
             } else {
-                (false, false)
+                (passed & reg_bit(r) != 0, false)
             }
         }
         machine.Call(..) => (r == machine.R14 || r == machine.R15, true),
@@ -269,133 +296,229 @@ fn only_loads_slot(p: machine.Plan, o: machine.Op, slot: u64) -> bool {
     }
 }
 
-// The stretches of the plan that change `r`, or None when one reads a word another left.
+// Number the runs before following edges: an exception branch can precede
+// several more uses in the same machine block.
 fn stretches(p: machine.Plan, r: u8, slot: u64) -> Option[List[Stretch]] {
-    let mut out: List[Stretch] = ir.empty_list()
-    for i in 0u64 .. list.len(p.blocks) {
+    let n = list.len(p.blocks)
+    let mut out: List[Stretch] = list.with_capacity(n)
+    let mut starts: List[u64] = list.with_capacity(n + 1)
+    for i in 0u64 .. n {
+        ir.push(mut starts, list.len(out))
         let ops = view p.blocks[i].ops
-        let mut open = false
-        // An address in `r` is read by the access that uses it, whatever comes between.
+        let mut s = save_stretch(i, 0, list.len(ops), i + 1)
         let mut waits = false
+        let mut ended = false
         for j in 0u64 .. list.len(ops) {
-            match view ops[j] {
-                machine.Origin(..)
-                    | machine.Term
-                    | machine.Expect(..)
-                    | machine.Define(..) => continue,
-                machine.Move(
-                    dst: machine.Slot(at),
-                    src: machine.Reg(s),
-                ) if i == 0 && at == slot && s == r => continue,
-                machine.Move(
-                    dst: machine.Reg(d),
-                    src: machine.Slot(at),
-                ) if at == slot && d == r => {
-                    open = false
-                    continue
-                }
-                machine.Branch(..) | machine.Jump(..) | machine.Ret | machine.Trap => {
-                    if waits {
-                        return None
-                    }
-                    open = false
-                    continue
-                }
-                machine.Invoke | machine.StepOut(..) | machine.TaskGuard(..) => return None,
-                machine.Call(..) if r == machine.R14 || r == machine.R15 => return None,
-                machine.Charge if r == machine.R14 => return None,
-                machine.Enter(..)
-                    | machine.Move(
-                        dst: machine.Reg(..) | machine.Slot(..),
-                        src: machine.Reg(..) | machine.Slot(..),
-                    )
-                    | machine.Imm(..)
-                    | machine.Literal(..)
-                    | machine.Status(..)
-                    | machine.KeepStatus
-                    | machine.Site(..)
-                    | machine.TaskSite(..)
-                    | machine.Lea(..)
-                    | machine.Field(..)
-                    | machine.Arith(..)
-                    | machine.ArithImm(..)
-                    | machine.BitCount(..)
-                    | machine.Prefetch(..)
-                    | machine.Wide(..)
-                    | machine.Shift(..)
-                    | machine.ShiftImm(..)
-                    | machine.Float(..)
-                    | machine.CanonFloat(..)
-                    | machine.FloatAt(..)
-                    | machine.FloatFlags(..)
-                    | machine.Pack(..)
-                    | machine.MovePack(..)
-                    | machine.LoadPack(..)
-                    | machine.StorePack(..)
-                    | machine.Cmp(..)
-                    | machine.CmpImm(..)
-                    | machine.CmpLiteral(..)
-                    | machine.TestBit(..)
-                    | machine.Select(..)
-                    | machine.SetBit(..)
-                    | machine.Address(..)
-                    | machine.LoadAt(..)
-                    | machine.StoreAt(..)
-                    | machine.Extend(..)
-                    | machine.ArithSlot(..)
-                    | machine.CmpSlot(..)
-                    | machine.CmpSlotImm(..)
-                    | machine.Load(..)
-                    | machine.Store(..)
-                    | machine.LoadNarrow(..)
-                    | machine.StoreNarrow(..)
-                    | machine.Charge
-                    | machine.StepOut(..)
-                    | machine.TaskGuard(..)
-                    | machine.Call(..)
-                    | machine.Count(..)
-                    | machine.Invoke
-                    | machine.SymbolAddress(..)
-                    | machine.FrameAddress(..)
-                    | machine.TaskEntry(..)
-                    | machine.Test(..)
-                    | machine.Branch(..)
-                    | machine.Jump(..)
-                    | machine.Ret
-                    | machine.Trap
-                    | machine.Origin(..)
-                    | machine.Term
-                    | machine.Expect(..)
-                    | machine.Define(..) => {}
-            }
-            // Past the start of a stretch the slot holds the caller's word again, as it did
-            // from entry. Anywhere else a load would find it unsaved.
-            if touches_slot(p, ops[j], slot) && !(open && only_loads_slot(p, ops[j], slot)) {
-                return None
-            }
-            let (names, writes) = kept_effect(p, ops, j, r)
-            let reads = names || waits && accesses(ops, j)
-            if let machine.Field(base: b, ..) = ops[j] {
-                waits = b == r
-            } else {
-                waits = waits && !accesses(ops, j)
-            }
-            if !reads && !writes {
+            let op = ops[j]
+            if silent(op) {
                 continue
             }
-            if open {
-                let last = list.len(out) - 1
-                out[last].to = j
-            } else {
-                if reads {
+            if ended {
+                return None
+            }
+            if let machine.Move(
+                dst: machine.Slot(at),
+                src: machine.Reg(src),
+            ) = op && i == 0 && at == slot && src == r {
+                continue
+            }
+            if let machine.Move(
+                dst: machine.Reg(d),
+                src: machine.Slot(at),
+            ) = op && d == r && at == slot {
+                s.restored = true
+                continue
+            }
+            if let machine.Invoke = op {
+                return None
+            }
+            if let machine.Call(..)
+                | machine.StepOut(..)
+                | machine.TaskGuard(..) = op && (r == machine.R14 || r == machine.R15) {
+                return None
+            }
+            if let machine.Charge = op && r == machine.R14 {
+                return None
+            }
+            if let machine.TaskGuard(
+                site: loc,
+                ..,
+            ) = op && (loc == machine.Reg(r) || loc == machine.Slot(slot)) {
+                return None
+            }
+            if let machine.Branch(to: t, ..)
+                | machine.TaskGuard(to: t, ..)
+                | machine.Jump(to: t) = op {
+                if waits || t >= n {
                     return None
                 }
-                ir.push(mut out, Stretch(block: i, from: j, to: j))
-                open = true
+                s.end = j
+                s.target = t
+                if let machine.Jump(..) = op {
+                    ended = true
+                } else {
+                    s.falls = true
+                    ir.push(mut out, s)
+                    s = save_stretch(i, j + 1, list.len(ops), i + 1)
+                }
+                continue
+            }
+            if let machine.Ret | machine.Trap = op {
+                s.end = j
+                s.target = n
+                ended = true
+                continue
+            }
+            if touches_slot(p, op, slot)
+                && (s.first == int.U64_MAX || s.restored || !only_loads_slot(p, op, slot)) {
+                return None
+            }
+            let (reads, writes) = kept_effect(p, ops, j, r)
+            let access = waits && accesses(ops, j)
+            if let machine.Field(base: b, ..) = op {
+                waits = b == r
+            } else if access {
+                waits = false
+            }
+            if reads || writes || access {
+                if s.restored {
+                    return None
+                }
+                if s.first == int.U64_MAX {
+                    s.first = j
+                    while s.first > s.start
+                        && (addresses(ops[s.first - 1]) || silent(ops[s.first - 1])) {
+                        s.first -= 1
+                    }
+                }
+                s.after = j + 1
+            }
+        }
+        if waits {
+            return None
+        }
+        ir.push(mut out, s)
+    }
+    ir.push(mut starts, list.len(out))
+    for j in 0u64 .. list.len(out) {
+        out[j].target = starts[out[j].target]
+    }
+    Some(take out)
+}
+
+// Close the region in both directions. Every path from one use to another
+// stays saved, including every backedge of a loop containing even a single use.
+fn save_regions(found: List[Stretch]) -> List[SaveRegion] {
+    let n = list.len(found)
+    let mut state: List[SaveRegion] = []
+    ir.fill(
+        mut state,
+        n + 1,
+        SaveRegion(past: false, future: false, enter: false, leave: false, pred: n, link: n),
+    )
+    let mut work: List[u64] = []
+    for i in 0u64 .. n {
+        let t = found[i].target
+        state[i].link = state[t].pred
+        state[t].pred = i
+        if found[i].first != int.U64_MAX {
+            state[i].past = true
+            state[i].future = true
+            ir.push(mut work, i)
+        }
+    }
+    let mut at = 0u64
+    while at < list.len(work) {
+        let i = work[at]
+        at += 1
+        let t = found[i].target
+        if t < n && !state[t].past {
+            state[t].past = true
+            ir.push(mut work, t)
+        }
+        if found[i].falls && !state[i + 1].past {
+            state[i + 1].past = true
+            ir.push(mut work, i + 1)
+        }
+    }
+    ir.clear(mut work)
+    for i in 0u64 .. n {
+        if state[i].future {
+            ir.push(mut work, i)
+        }
+    }
+    while let Some(i) = list.pop(mut work) {
+        let mut j = state[i].pred
+        while j < n {
+            if !state[j].future {
+                state[j].future = true
+                ir.push(mut work, j)
+            }
+            j = state[j].link
+        }
+        if i > 0 && found[i - 1].falls && !state[i - 1].future {
+            state[i - 1].future = true
+            ir.push(mut work, i - 1)
+        }
+    }
+    for i in 0u64 .. n {
+        let t = found[i].target
+        if state[i].past && (state[t].future || found[i].falls && state[i + 1].future) {
+            state[i].leave = true
+            state[t].enter = true
+            if found[i].falls {
+                state[i + 1].enter = true
             }
         }
     }
-    Some(take out)
+    take state
+}
+
+// One state at each join. An unsaved predecessor of a live join saves on its
+// incoming edge. Decline a critical edge if doing so would also affect a bypass.
+fn place_region(mut found: List[Stretch], runs: List[u64], entered: u64) -> bool {
+    let state = save_regions(found)
+    if state[0].enter {
+        return false
+    }
+    let mut cost = 0u64
+    for i in 0u64 .. list.len(found) {
+        let s = found[i]
+        let t = s.target
+        let mut leave = state[i].leave
+        let mut save = int.U64_MAX
+        let mut restore = int.U64_MAX
+        if s.restored && (state[t].future || s.falls && state[i + 1].future) {
+            return false
+        }
+        if !state[i].enter && s.first != int.U64_MAX {
+            save = s.first
+        }
+        if !leave && state[t].enter {
+            if s.falls {
+                return false
+            }
+            if !state[i].enter && save == int.U64_MAX {
+                if !state[t].future {
+                    return false
+                }
+                save = s.end
+            }
+            leave = true
+        }
+        if !leave && (state[i].enter || save != int.U64_MAX) {
+            restore = s.after
+        }
+        if save != int.U64_MAX {
+            cost = int.saturating_add(cost, runs[s.block])
+            if cost >= entered {
+                return false
+            }
+        }
+        found[i].first = save
+        found[i].after = restore
+    }
+    cost < entered
 }
 
 // A frame or field address is encoded with the access after it.
@@ -472,109 +595,44 @@ fn silent(o: machine.Op) -> bool {
     }
 }
 
-// `ops` with `r` saved before each stretch in this block and restored after it.
 fn save_around(
     ops: List[machine.Op],
     found: List[Stretch],
-    i: u64,
+    mut at: u64,
     r: u8,
     slot: u64,
 ) -> List[machine.Op] {
-    let mut before: List[bool] = ir.empty_list()
-    let mut after: List[bool] = ir.empty_list()
-    ir.fill(mut before, list.len(ops), false)
-    ir.fill(mut after, list.len(ops), false)
-    for s in found {
-        if s.block != i {
-            continue
-        }
-        let mut from = s.from
-        while from > 0 && (addresses(ops[from - 1]) || silent(ops[from - 1])) {
-            from -= 1
-        }
-        before[from] = true
-        after[s.to] = true
-    }
+    let block = found[at].block
     let mut out: List[machine.Op] = list.with_capacity(list.len(ops) + 2)
-    for j in 0u64 .. list.len(ops) {
-        if before[j] {
+    for j in 0u64 .. list.len(ops) + 1 {
+        if j == found[at].first {
             ir.push(mut out, machine.Move(dst: machine.Slot(slot), src: machine.Reg(r)))
         }
-        let restores = match ops[j] {
-            machine.Move(dst: machine.Reg(d), src: machine.Slot(at)) => d == r && at == slot,
-            machine.Move(
-                dst: machine.Slot(at),
-                src: machine.Reg(s),
-            ) => i == 0 && s == r && at == slot,
-            machine.Enter(..)
-                | machine.Move(..)
-                | machine.Imm(..)
-                | machine.Literal(..)
-                | machine.Status(..)
-                | machine.KeepStatus
-                | machine.Site(..)
-                | machine.TaskSite(..)
-                | machine.Lea(..)
-                | machine.Field(..)
-                | machine.Arith(..)
-                | machine.ArithImm(..)
-                | machine.BitCount(..)
-                | machine.Prefetch(..)
-                | machine.Wide(..)
-                | machine.Shift(..)
-                | machine.ShiftImm(..)
-                | machine.Float(..)
-                | machine.CanonFloat(..)
-                | machine.FloatAt(..)
-                | machine.FloatFlags(..)
-                | machine.Pack(..)
-                | machine.MovePack(..)
-                | machine.LoadPack(..)
-                | machine.StorePack(..)
-                | machine.Cmp(..)
-                | machine.CmpImm(..)
-                | machine.CmpLiteral(..)
-                | machine.TestBit(..)
-                | machine.Select(..)
-                | machine.SetBit(..)
-                | machine.Address(..)
-                | machine.LoadAt(..)
-                | machine.StoreAt(..)
-                | machine.Extend(..)
-                | machine.ArithSlot(..)
-                | machine.CmpSlot(..)
-                | machine.CmpSlotImm(..)
-                | machine.Load(..)
-                | machine.Store(..)
-                | machine.LoadNarrow(..)
-                | machine.StoreNarrow(..)
-                | machine.Charge
-                | machine.StepOut(..)
-                | machine.TaskGuard(..)
-                | machine.Call(..)
-                | machine.Count(..)
-                | machine.Invoke
-                | machine.SymbolAddress(..)
-                | machine.FrameAddress(..)
-                | machine.TaskEntry(..)
-                | machine.Test(..)
-                | machine.Branch(..)
-                | machine.Jump(..)
-                | machine.Ret
-                | machine.Trap
-                | machine.Origin(..)
-                | machine.Term
-                | machine.Expect(..)
-                | machine.Define(..) => false,
-        }
-        if !restores {
-            ir.push(mut out, ops[j])
-        }
-        if after[j] {
+        if j == found[at].after {
             ir.push(mut out, machine.Move(dst: machine.Reg(r), src: machine.Slot(slot)))
         }
+        if j == found[at].end && found[at].falls {
+            at += 1
+        }
+        if j == list.len(ops) {
+            break
+        }
+        if let machine.Move(
+            dst: machine.Reg(d),
+            src: machine.Slot(s),
+        ) = ops[j] && d == r && s == slot {
+            continue
+        }
+        if let machine.Move(
+            dst: machine.Slot(s),
+            src: machine.Reg(src),
+        ) = ops[j] && block == 0 && s == slot && src == r {
+            continue
+        }
+        ir.push(mut out, ops[j])
     }
-    out
+    at += 1
+    take out
 }
 
 fn verify_rewrite_for(
@@ -629,7 +687,12 @@ fn verify_rewrite_for(
                     reg = true
                     continue
                 }
-                machine.Branch(to: to, ..) => {
+                machine.Branch(to: to, ..) | machine.TaskGuard(to: to, ..) => {
+                    if let machine.TaskGuard(
+                        ..,
+                    ) = ops[j] && (r == machine.R14 || strict_calls && r == machine.R15) && !reg {
+                        return false
+                    }
                     if to < n {
                         if !seen[to] {
                             seen[to] = true
@@ -701,7 +764,7 @@ fn verify_rewrite_for(
                     }
                     continue
                 }
-                machine.StepOut(..) | machine.TaskGuard(..) => {
+                machine.StepOut(..) => {
                     if (r == machine.R14 || strict_calls && r == machine.R15) && !reg {
                         return false
                     }
@@ -829,27 +892,27 @@ pkg fn verify_kept_saves(p: machine.Plan) -> Result[(), String] {
 // Save each kept register where that runs less often than the frame opens, `entered`, given
 // how often each body block runs.
 pkg fn place_saves(mut p: machine.Plan, weight: List[u64], entered: u64) {
+    if list.is_empty(p.blocks) || entered == 0 {
+        return
+    }
     let mut runs: List[u64] = []
     for r in KEPT {
         let Some(slot) = saved_slot(p.blocks[0].ops, r) else {
             continue
         }
-        let Some(found) = stretches(p, r, slot) else {
+        let Some(mut found) = stretches(p, r, slot) else {
             continue
         }
         if list.is_empty(runs) {
             runs = plan_weights(p, weight)
         }
-        let mut cost = 0u64
-        for s in found {
-            cost += runs[s.block]
-        }
-        if cost >= entered {
+        if !place_region(mut found, runs, entered) {
             continue
         }
         let mut next_blocks: List[machine.MBlock] = list.with_capacity(list.len(p.blocks))
+        let mut at = 0u64
         for i in 0u64 .. list.len(p.blocks) {
-            let ops = save_around(p.blocks[i].ops, found, i, r, slot)
+            let ops = save_around(p.blocks[i].ops, found, mut at, r, slot)
             ir.push(mut next_blocks, machine.MBlock(kind: p.blocks[i].kind, ops: take ops))
         }
         if verify_rewrite_for(p, next_blocks, r, Some(slot), true, true) {
