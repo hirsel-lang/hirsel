@@ -3,8 +3,9 @@
 //! Each does what `exec_op` does for the ordinary case of its instruction, at the same cost in
 //! steps and bytes. The collector is idle and the driver has just found nothing else to do. An
 //! instruction is taken only if that still holds after it: it fits in the steps left of the
-//! slice, throws nothing, fills no heap and wakes no native continuation. Every other case is
-//! left untouched for the driver.
+//! slice, throws nothing and fills no heap. Of the native continuations it wakes only that of an
+//! array method, and only to call the callback again. Every other case is left untouched for the
+//! driver.
 
 /// Runs the instruction at `pc` of the top frame if it is an ordinary case that costs at most
 /// `left` steps, and returns its cost. Zero leaves it to the driver.
@@ -16,6 +17,152 @@ fn run_direct(mut vm: Vm, fidx: u64, p_idx: u64, pc: u64, left: u64) -> u64 {
     let base = vm.frames[fidx].base
     let a = bc.dec_a(ins)
     match bc.dec_op(ins) {
+        1u32 => {
+            let cid = bc.dec_bx(ins)
+            let guess = vm.names[name_slot(p_idx, cid * 2)]
+            let CStr(raw) = view vm.prog.protos[p_idx].consts[cid] else {
+                return 0
+            }
+            let cost = 1 + int.saturating_sub(list.len(raw), 1) / TEXT_STEP
+            if cost > left || !str_js.is_text(vm.h.strs, guess, raw) {
+                return 0
+            }
+            vm.regs[base + a] = val.box_str(guess)
+            vm.frames[fidx].pc = pc + 1
+            cost
+        },
+        13u32 => {
+            let x = vm.regs[base + bc.dec_b(ins)]
+            let y = vm.regs[base + bc.dec_c(ins)]
+            let cost = direct_join(mut vm, base + a, x, y, left)
+            if cost != 0 {
+                vm.frames[fidx].pc = pc + 1
+            }
+            cost
+        },
+        47u32 => {
+            // The driver collects first when a new object has less room than this.
+            if !heap.has_quiet_room(vm.h, order.max(bytes[heap.JsObj], 128)) {
+                return 0
+            }
+            let Ok(oid) = heap.alloc_obj(mut vm.h, vm.h.proto_object) else {
+                fail("an object that fits was refused")
+            }
+            vm.regs[base + a] = val.box_obj(val.KIND_OBJ, oid)
+            vm.frames[fidx].pc = pc + 1
+            1
+        },
+        48u32 => {
+            if !heap.has_quiet_room(vm.h, order.max(bytes[heap.JsArr], 128)) {
+                return 0
+            }
+            let Ok(aid) = heap.alloc_arr(mut vm.h, list.new()) else {
+                fail("an array that fits was refused")
+            }
+            vm.regs[base + a] = val.box_obj(val.KIND_ARR, aid)
+            vm.frames[fidx].pc = pc + 1
+            1
+        },
+        49u32 => {
+            if !heap.has_quiet_room(vm.h, bytes[u64]) {
+                return 0
+            }
+            let id: u64 = int.widen(val.unbox_handle(vm.regs[base + a]))
+            let _ = heap.charge(mut vm.h, bytes[u64])
+            list.push(mut vm.h.arrs[id].elems, vm.regs[base + bc.dec_b(ins)])
+            vm.frames[fidx].pc = pc + 1
+            1
+        },
+        54u32 | 108u32 => {
+            let target = vm.regs[base + bc.dec_b(ins)]
+            let at = bc.dec_c(ins)
+            let guess = vm.names[name_slot(p_idx, at * 2 + 1)]
+            let cost = {
+                let name = view vm.prog.protos[p_idx].ics[at].prop_name
+                if !str_js.is_text(vm.h.strs, guess, name) {
+                    return 0
+                }
+                1 + int.saturating_sub(list.len(name), 1) / TEXT_STEP
+            }
+            if cost > left {
+                return 0
+            }
+            let Some((value, slot)) = direct_read(vm, target, heap.key_from_str(guess)) else {
+                return 0
+            }
+            if slot != heap.NO_HANDLE {
+                let shape = vm.h.objs[int.widen(val.unbox_handle(target))].shape
+                vm.ics[p_idx][at] = heap.IcSlot(shape: shape, slot: slot, kind: heap.PROP_DATA)
+            }
+            vm.regs[base + a] = value
+            vm.frames[fidx].pc = pc + 1
+            cost
+        },
+        56u32 => {
+            let target = vm.regs[base + bc.dec_b(ins)]
+            let index = vm.regs[base + bc.dec_c(ins)]
+            if !val.is_kind(target, val.KIND_OBJ)
+                || !val.is_str(index)
+                || !vm.h.strs.entries[int.widen(val.unbox_str(index))].interned {
+                return 0
+            }
+            let key = heap.key_from_str(val.unbox_str(index))
+            let Some((value, _)) = direct_read(vm, target, key) else {
+                return 0
+            }
+            vm.regs[base + a] = value
+            vm.frames[fidx].pc = pc + 1
+            1
+        },
+        69u32 => {
+            let it = vm.regs[base + bc.dec_b(ins)]
+            if bc.dec_c(ins) == 2 || !steps_quietly(vm, it) {
+                return 0
+            }
+            let Ok((value, done)) = step_iterator(mut vm, it) else {
+                fail("a cursor that has a value was refused")
+            }
+            vm.regs[base + a] = value
+            vm.regs[base + a + 1] = val.box_bool(done)
+            vm.frames[fidx].pc = pc + 1
+            1
+        },
+        85u32 => {
+            let slot = base + bc.dec_b(ins)
+            let it = vm.regs[slot]
+            if val.is_kind(it, val.KIND_GEN)
+                || (
+                    val.is_kind(it, val.KIND_OBJ)
+                        && vm.h.objs[int.widen(val.unbox_handle(it))].sub_kind
+                            == heap.SUB_GUEST_ITER
+                ) {
+                return 0
+            }
+            vm.regs[slot] = val.UNDEFINED
+            vm.frames[fidx].pc = pc + 1
+            1
+        },
+        90u32 => {
+            let target = vm.regs[base + a]
+            let name = vm.regs[base + bc.dec_b(ins)]
+            if !val.is_kind(target, val.KIND_OBJ)
+                || !val.is_str(name)
+                || !vm.h.strs.entries[int.widen(val.unbox_str(name))].interned {
+                return 0
+            }
+            let key = heap.key_from_str(val.unbox_str(name))
+            let oid = val.unbox_handle(target)
+            if !heap.adds_quietly(vm.h, oid, key) {
+                return 0
+            }
+            let Ok(
+                true,
+            ) = heap.create_data(mut vm.h, oid, key, vm.regs[base + bc.dec_c(ins)]) else {
+                fail("a property that fits was refused")
+            }
+            vm.frames[fidx].pc = pc + 1
+            1
+        },
         12u32 => {
             close_upvals_from(mut vm, base + a)
             vm.frames[fidx].pc = pc + 1
@@ -69,10 +216,131 @@ fn run_direct(mut vm: Vm, fidx: u64, p_idx: u64, pc: u64, left: u64) -> u64 {
             if bc.dec_b(ins) == 1 {
                 return 0
             }
-            direct_return(mut vm, fidx, base, vm.regs[base + a])
+            direct_return(mut vm, fidx, base, vm.regs[base + a], left)
         },
         _ => 0,
     }
+}
+
+/// Adds two strings, or a string and a whole number.
+fn direct_join(mut vm: Vm, to: u64, x: u64, y: u64, left: u64) -> u64 {
+    if !((val.is_str(x) && (val.is_str(y) || val.is_i32(y))) || (val.is_i32(x) && val.is_str(y))) {
+        return 0
+    }
+    let before = joined_len(vm, x)
+    let after = joined_len(vm, y)
+    let total = before + after
+    if total > str_js.SHORT_TEXT {
+        return 0
+    }
+    let cost = if before == 0 || after == 0 {
+        1
+    } else {
+        1 + (total - 1) / TEXT_STEP
+    }
+    // The digits of a number are a string of their own.
+    let most = str_js.entry_bytes(total, true) + str_js.entry_bytes(DIGITS, true)
+    if cost > left || !heap.has_quiet_room(vm.h, most) {
+        return 0
+    }
+    let first = direct_text(mut vm, x)
+    let second = direct_text(mut vm, y)
+    let made = if before == 0 {
+        second
+    } else if after == 0 {
+        first
+    } else {
+        let used = vm.h.strs.bytes_used
+        let id = str_js.concat(mut vm.h.strs, first, 0, second)
+        let _ = heap.charge_strs(mut vm.h, used)
+        id
+    }
+    vm.regs[to] = val.box_str(made)
+    cost
+}
+
+/// The most text a small whole number has.
+const DIGITS: u64 = 11
+
+fn joined_len(vm: Vm, v: u64) -> u64 {
+    if val.is_str(v) {
+        str_js.byte_len(vm.h.strs, val.unbox_str(v))
+    } else {
+        str_js.digits_len(val.unbox_i32(v))
+    }
+}
+
+fn direct_text(mut vm: Vm, v: u64) -> u32 {
+    if val.is_str(v) {
+        return val.unbox_str(v)
+    }
+    let Ok(id) = heap.intern_digits(mut vm.h, val.unbox_i32(v)) else {
+        fail("digits that fit were refused")
+    }
+    id
+}
+
+/// What reading `key` of `target` gives if that is a stored value or nothing, and the slot of an
+/// own property of an object.
+fn direct_read(vm: Vm, target: u64, key: u32) -> Option[(u64, u32)] {
+    let object = val.is_kind(target, val.KIND_OBJ)
+    if nullish(target) || target == val.HOLE || is_callable(target) {
+        return None
+    }
+    let start = chain_start(vm, target)
+    let step = heap.obj_find(vm.h, start, key, CHAIN_FREE)
+    if let Held(owner, prop) = step {
+        if object && owner == start {
+            if prop.kind != heap.PROP_DATA
+                || vm.h.objs[int.widen(owner)].sub_kind == heap.SUB_STRING_PROTO {
+                return None
+            }
+            return Some((vm.h.objs[int.widen(owner)].slots[int.widen(prop.slot)], prop.slot))
+        }
+    }
+    if virtual_key(vm, key) {
+        return None
+    }
+    match step {
+        Held(owner, prop) => if prop.kind == heap.PROP_DATA {
+            Some((vm.h.objs[int.widen(owner)].slots[int.widen(prop.slot)], heap.NO_HANDLE))
+        } else {
+            None
+        },
+        heap.Missing => Some((val.UNDEFINED, heap.NO_HANDLE)),
+        heap.Onward(_) => None,
+    }
+}
+
+/// Whether the next step of the cursor `it` only reads an array, a map or a set.
+fn steps_quietly(vm: Vm, it: u64) -> bool {
+    if !val.is_kind(it, val.KIND_OBJ) {
+        return false
+    }
+    let id: u64 = int.widen(val.unbox_handle(it))
+    if vm.h.objs[id].sub_kind != heap.SUB_ITER {
+        return false
+    }
+    let src = vm.h.objs[id].boxed
+    if val.is_kind(src, val.KIND_ARR) {
+        return true
+    }
+    let map = val.is_kind(src, val.KIND_MAP)
+    if !map && !val.is_kind(src, val.KIND_SET) {
+        return false
+    }
+    let of: u64 = int.widen(val.unbox_handle(src))
+    let at: u64 = int.narrow(vm.h.objs[id].aux_i64)
+    if map {
+        let i = int.saturating_sub(at, vm.h.maps[of].cleared)
+        return i >= list.len(vm.h.maps[of].entries)
+            || (
+                vm.h.maps[of].entries[i].present
+                    && heap.has_quiet_room(vm.h, bytes[heap.JsArr] + 2 * bytes[u64])
+            )
+    }
+    let i = int.saturating_sub(at, vm.h.sets[of].cleared)
+    i >= list.len(vm.h.sets[of].entries) || vm.h.sets[of].entries[i].present
 }
 
 /// Stores into a slot that an ordinary array has, or into the one just past its end.
@@ -204,7 +472,7 @@ fn result_returned(vm: Vm, p_idx: u64, next: u64, a: u64) -> bool {
 }
 
 /// Returns `value` from an ordinary call to the guest frame below.
-fn direct_return(mut vm: Vm, fidx: u64, base: u64, value: u64) -> u64 {
+fn direct_return(mut vm: Vm, fidx: u64, base: u64, value: u64, left: u64) -> u64 {
     if fidx == 0
         || vm.frames[fidx].is_ctor
         || vm.frames[fidx].async_prom != heap.NO_HANDLE
@@ -213,13 +481,125 @@ fn direct_return(mut vm: Vm, fidx: u64, base: u64, value: u64) -> u64 {
     }
     let pending = list.len(vm.callback_work)
     if pending != 0 && vm.callback_work[pending - 1].depth == fidx {
-        return 0
+        return direct_reply(mut vm, fidx, base, pending - 1, value, left)
     }
     close_upvals_from(mut vm, base)
     let to = vm.frames[fidx].ret_reg
     let _ = list.pop(mut vm.frames)
     vm.regs[to] = value
     1
+}
+
+/// Returns `value` from the callback of an array method to the continuation `at`, and calls the
+/// callback for the next element in the frame it leaves.
+fn direct_reply(mut vm: Vm, fidx: u64, base: u64, at: u64, value: u64, left: u64) -> u64 {
+    let (bid, recv, callback, this_arg, i) = {
+        let Array(work) = view vm.callback_work[at].op else {
+            return 0
+        }
+        let CallbackReply = work.phase else {
+            return 0
+        }
+        if option.is_some(work.flatten) || work.bid == B_ARR_FLAT_MAP {
+            return 0
+        }
+        let next = if !reverse_walk(work.bid) {
+            work.index + 1
+        } else if work.index != 0 {
+            work.index - 1
+        } else {
+            return 0
+        }
+        if next >= work.size {
+            return 0
+        }
+        (work.bid, work.recv, work.callback, work.this_arg, next)
+    }
+    if !val.is_kind(recv, val.KIND_ARR) || !val.is_kind(callback, val.KIND_CLOSURE) {
+        return 0
+    }
+    let kept = if bid == B_ARR_MAP {
+        true
+    } else if bid == B_ARR_REDUCE || bid == B_ARR_REDUCE_RIGHT || bid == B_ARR_FOR_EACH {
+        false
+    } else {
+        // Each of these ends the walk on one of the two answers, except a filter.
+        let truth = to_bool(vm, value)
+        if bid != B_ARR_FILTER && truth != (bid == B_ARR_EVERY) {
+            return 0
+        }
+        truth && bid == B_ARR_FILTER
+    }
+    let id: u64 = int.widen(val.unbox_handle(recv))
+    if array_special(vm, id) || i >= list.len(vm.h.arrs[id].elems) {
+        return 0
+    }
+    let item = vm.h.arrs[id].elems[i]
+    if item == val.HOLE || (kept && !heap.has_quiet_room(vm.h, bytes[u64])) {
+        return 0
+    }
+    // A callback whose frame returned here is no class, generator or async function.
+    let cid = val.unbox_handle(callback)
+    let closure: u64 = int.widen(cid)
+    let proto = vm.h.closures[closure].proto_idx
+    let p: u64 = int.widen(proto)
+    let params: u64 = int.widen(vm.prog.protos[p].param_count)
+    // The return, the step of the continuation and the call.
+    let cost = 2 + params + list.len(vm.h.closures[closure].upvals)
+    if cost > left || base + int.widen(vm.prog.protos[p].max_regs) + 16 > list.len(vm.regs) {
+        return 0
+    }
+    close_upvals_from(mut vm, base)
+    vm.regs[vm.frames[fidx].ret_reg] = value
+    if kept {
+        let _ = heap.charge(mut vm.h, bytes[u64])
+    }
+    let mut args: Inline[u64, 4] = [val.UNDEFINED; 4]
+    let mut argc = 0u64
+    if let Array(mut work) = vm.callback_work[at].op {
+        if kept {
+            work.reserved += bytes[u64]
+            let made = if bid == B_ARR_MAP {
+                value
+            } else {
+                work.current
+            }
+            list.push(mut work.out, made)
+        } else if bid == B_ARR_REDUCE || bid == B_ARR_REDUCE_RIGHT {
+            work.acc = value
+            args[0] = value
+            argc = 1
+        }
+        work.index = i
+        work.current = item
+    }
+    args[argc] = item
+    args[argc + 1] = array_index(i)
+    args[argc + 2] = recv
+    argc += 3
+    for n in 0u64 .. params {
+        vm.regs[base + n] = if n < argc {
+            args[n]
+        } else {
+            val.UNDEFINED
+        }
+    }
+    let this_val = if vm.prog.protos[p].is_arrow {
+        vm.h.closures[closure].bound_this
+    } else {
+        this_arg
+    }
+    let args_at = vm.frames[fidx].args_at
+    list.truncate(mut vm.args, args_at)
+    for n in 0u64 .. argc {
+        list.push(mut vm.args, args[n])
+    }
+    vm.frames[fidx].closure = cid
+    vm.frames[fidx].proto_idx = proto
+    vm.frames[fidx].pc = 0
+    vm.frames[fidx].this_val = this_val
+    vm.frames[fidx].argc = argc
+    cost
 }
 
 /// Where the arguments of the next frame go in `vm.args`: past those of the top frame.
