@@ -2,7 +2,7 @@
 
 This CPU workload uses the public graph, differentiation, planning, training and
 checkpoint APIs of `hirsel.ai/tensor` at
-[`8fa126705a6e93e6929395389fc5b462cd378d8e`](https://github.com/hirsel-lang/math/tree/8fa126705a6e93e6929395389fc5b462cd378d8e/tensor).
+[`42f480dae8dddd77c56b5ab6b4c03c9639614d28`](https://github.com/hirsel-lang/math/tree/42f480dae8dddd77c56b5ab6b4c03c9639614d28/tensor).
 Its local workspace locks the matching math root independently of GPT-2.
 
 ## Engines and rows
