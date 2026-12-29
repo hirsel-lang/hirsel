@@ -310,6 +310,11 @@ shuffle and increment at 432 and 448. All loads use fixed offsets.
   to eight transposed 64-bit planes after the portable S-box.
 * `rt.chacha20(initial, output)` performs ten double rounds and feed-forward
   on a 64-byte state. Both kernels require only SSE2 or Advanced SIMD.
+* `rt.chacha20_xor(state, src, dst, blocks, mode)` XORs whole blocks and advances the
+  counter in the state. `src` and `dst` are equal or do not overlap.
+* `rt.poly1305_blocks(state, src, blocks, mode)` adds whole blocks to the authenticator in
+  `state`: r0, r1, 5 × (r1 >> 2), then the three words of h. In both, mode 1 is the result of
+  `rt.avx2_supported()` and lets x86-64 take wider steps. Arm64 ignores it.
 * `rt.reverse64(x)` reverses byte order.
 * `rt.add25519(dst, a, b)` and `rt.sub25519(dst, a, b)` operate limbwise
   on five radix-2⁵¹ limbs. Subtraction adds 3p before subtracting.
