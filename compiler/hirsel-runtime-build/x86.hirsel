@@ -1140,8 +1140,21 @@ fn x86_cc_store_row(mut code: Bytes, r0: u8, row_off: u32) {
     }
 }
 
-// One or two pairs of blocks, a row of the state to a register and a block to each half.
-fn x86_chacha_pairs(mut code: Bytes, pairs: u8) {
+// The rows a, c and d turn between the column and diagonal rounds, because b is ready last.
+fn x86_chacha_turn(mut code: Bytes, wide: bool, a: u8, diagonal: bool) {
+    let (first, third) = if diagonal {
+        (0x93u8, 0x39u8)
+    } else {
+        (0x39u8, 0x93u8)
+    }
+    for (row, order) in [(a, first), (a + 2, third), (a + 3, 0x4eu8)] {
+        vex_reg(mut code, wide, vpshufd, row, 0, row)
+        list.push(mut code, order)
+    }
+}
+
+// Four blocks, a row of the state to a register and a block to each half.
+fn x86_chacha_four(mut code: Bytes) {
     for row in 0u8 .. 4u8 {
         vex_mem(mut code, true, vbroadcasti128, 8 + row, 0, rdi, int.widen(row) * 16)
     }
@@ -1149,51 +1162,34 @@ fn x86_chacha_pairs(mut code: Bytes, pairs: u8) {
     vex_reg(mut code, false, vmovd, 12, 0, 0)
     vex_imm(mut code, vperm2i128, 12, 12, 12, 8)
     vex_reg(mut code, true, vpaddd, 11, 11, 12)
-    if pairs == 2 {
-        list.append(mut code, b"\xb8\x02\x00\x00\x00") // mov eax,2
-        vex_reg(mut code, false, vmovd, 13, 0, 0)
-        vex_imm(mut code, vinserti128, 13, 13, 13, 1)
-        vex_reg(mut code, true, vpaddd, 13, 11, 13)
-    }
-    for pair in 0u8 .. pairs {
+    list.append(mut code, b"\xb8\x02\x00\x00\x00") // mov eax,2
+    vex_reg(mut code, false, vmovd, 13, 0, 0)
+    vex_imm(mut code, vinserti128, 13, 13, 13, 1)
+    vex_reg(mut code, true, vpaddd, 13, 11, 13)
+    for pair in 0u8 .. 2u8 {
         for row in 0u8 .. 4u8 {
             vex_reg(mut code, true, vload, pair * 4 + row, 0, x86_chacha_base(pair, row))
         }
     }
     list.append(mut code, b"\x41\xb9\x0a\x00\x00\x00") // mov r9d,10
     let top = list.len(code)
-    for turn in [0x39u8, 0x93u8] {
-        for pair in 0u8 .. pairs {
+    for diagonal in [true, false] {
+        for pair in 0u8 .. 2u8 {
             let a = pair * 4
             x86_cc_qr(mut code, a, a + 1, a + 2, a + 3, 12 + pair * 2)
-            vex_imm(mut code, vpshufd, a + 1, 0, a + 1, turn)
-            vex_imm(mut code, vpshufd, a + 2, 0, a + 2, 0x4e)
-            vex_imm(mut code, vpshufd, a + 3, 0, a + 3, 0xcc - turn)
+            x86_chacha_turn(mut code, true, a, diagonal)
         }
     }
     list.append(mut code, b"\x41\xff\xc9") // dec r9d
     x86_again(mut code, top)
-    for pair in 0u8 .. pairs {
-        let a = pair * 4
+    for pair in 0u8 .. 2u8 {
         for row in 0u8 .. 4u8 {
-            vex_reg(mut code, true, vpaddd, a + row, a + row, x86_chacha_base(pair, row))
+            let at = pair * 4 + row
+            vex_reg(mut code, true, vpaddd, at, at, x86_chacha_base(pair, row))
         }
-        for part in 0u8 .. 4u8 {
-            let rows = a + part % 2 * 2
-            let at = int.widen::[u8, u64](pair) * 128 + int.widen::[u8, u64](part) * 32
-            vex_imm(mut code, vperm2i128, 12, rows, rows + 1, 0x20 + part / 2 * 0x11)
-            vex_mem(mut code, true, vpxor, 12, 12, rsi, at)
-            vex_mem(mut code, true, vstore, 12, 0, rdx, at)
-        }
+        x86_chacha_split(mut code, pair * 4, int.widen::[u8, u64](pair) * 128)
     }
-    list.append(mut code, b"\x83\x47\x30") // add dword [rdi+48],blocks
-    list.push(mut code, pairs * 2)
-    list.append(mut code, b"\x48\x81\xc6") // add rsi,bytes
-    list.put_word_le(mut code, int.widen::[u8, u32](pairs) * 128)
-    list.append(mut code, b"\x48\x81\xc2") // add rdx,bytes
-    list.put_word_le(mut code, int.widen::[u8, u32](pairs) * 128)
-    list.append(mut code, b"\x48\x83\xe9") // sub rcx,blocks
-    list.push(mut code, pairs * 2)
+    x86_chacha_advance(mut code, 4)
 }
 
 fn x86_chacha_base(pair: u8, row: u8) -> u8 {
@@ -1204,15 +1200,126 @@ fn x86_chacha_base(pair: u8, row: u8) -> u8 {
     }
 }
 
-// ChaCha20 XOR stream of 8, 4 and 2 blocks on AVX2, and of one block on SSE2.
+// XOR the two blocks in the halves of rows a to a + 3 with the text at rsi + offset.
+fn x86_chacha_split(mut code: Bytes, a: u8, offset: u64) {
+    for part in 0u8 .. 4u8 {
+        let rows = a + part % 2 * 2
+        let at = offset + int.widen::[u8, u64](part) * 32
+        vex_imm(mut code, vperm2i128, 12, rows, rows + 1, 0x20 + part / 2 * 0x11)
+        vex_mem(mut code, true, vpxor, 12, 12, rsi, at)
+        vex_mem(mut code, true, vstore, 12, 0, rdx, at)
+    }
+}
+
+// Leaves the zero flag set when no block is left.
+fn x86_chacha_advance(mut code: Bytes, blocks: u8) {
+    list.append(mut code, b"\x83\x47\x30") // add dword [rdi+48],blocks
+    list.push(mut code, blocks)
+    list.append(mut code, b"\x48\x81\xc6") // add rsi,bytes
+    list.put_word_le(mut code, int.widen::[u8, u32](blocks) * 64)
+    list.append(mut code, b"\x48\x81\xc2") // add rdx,bytes
+    list.put_word_le(mut code, int.widen::[u8, u32](blocks) * 64)
+    list.append(mut code, b"\x48\x83\xe9") // sub rcx,blocks
+    list.push(mut code, blocks)
+}
+
+// One block, or two when wide, without a frame. The state is read in the 64-bit words its
+// caller has just written, so every load forwards. xmm4 and xmm5 turn words by 16 and 8 bits.
+fn x86_chacha_short(mut code: Bytes, wide: bool) {
+    for (
+        low,
+        high,
+        load,
+        insert,
+    ) in [
+        (
+            0x0504070601000302u64,
+            0x0d0c0f0e09080b0au64,
+            b"\xc4\xe1\xf9\x6e\xe0",
+            b"\xc4\xe3\xd9\x22\xe0\x01",
+        ),
+        (
+            0x0605040702010003u64,
+            0x0e0d0c0f0a09080bu64,
+            b"\xc4\xe1\xf9\x6e\xe8",
+            b"\xc4\xe3\xd1\x22\xe8\x01",
+        ),
+    ] {
+        list.append(mut code, b"\x48\xb8") // mov rax,low
+        list.put_word_le(mut code, low)
+        list.append(mut code, load) // vmovq xmm,rax
+        list.append(mut code, b"\x48\xb8") // mov rax,high
+        list.put_word_le(mut code, high)
+        list.append(mut code, insert) // vpinsrq xmm,xmm,rax,1
+    }
+    for row in 0u8 .. 4u8 {
+        let at = int.widen::[u8, u64](row) * 16
+        vex_mem(mut code, false, vmovq_load, 8 + row, 0, rdi, at)
+        vex_mem(mut code, false, vmovhps_load, 8 + row, 8 + row, rdi, at + 8)
+    }
+    if wide {
+        for reg in [4u8, 5u8, 8u8, 9u8, 10u8, 11u8] {
+            vex_imm(mut code, vinserti128, reg, reg, reg, 1)
+        }
+        list.append(mut code, b"\xb8\x01\x00\x00\x00") // mov eax,1
+        vex_reg(mut code, false, vmovd, 12, 0, 0)
+        vex_imm(mut code, vperm2i128, 12, 12, 12, 8)
+        vex_reg(mut code, true, vpaddd, 11, 11, 12)
+    }
+    for row in 0u8 .. 4u8 {
+        vex_reg(mut code, wide, vload, row, 0, 8 + row)
+    }
+    list.append(mut code, b"\x41\xb9\x0a\x00\x00\x00") // mov r9d,10
+    let top = list.len(code)
+    for diagonal in [true, false] {
+        for (turn, left) in [(4u8, 12u8), (5u8, 7u8)] {
+            vex_reg(mut code, wide, vpaddd, 0, 0, 1)
+            vex_reg(mut code, wide, vpxor, 3, 3, 0)
+            vex_reg(mut code, wide, vpshufb, 3, 3, turn)
+            vex_reg(mut code, wide, vpaddd, 2, 2, 3)
+            vex_reg(mut code, wide, vpxor, 1, 1, 2)
+            vex_reg(mut code, wide, vshiftd, 6, 12, 1)
+            list.push(mut code, left)
+            vex_reg(mut code, wide, vshiftd, 2, 1, 1)
+            list.push(mut code, 32 - left)
+            vex_reg(mut code, wide, vpor, 1, 1, 12)
+        }
+        x86_chacha_turn(mut code, wide, 0, diagonal)
+    }
+    list.append(mut code, b"\x41\xff\xc9") // dec r9d
+    x86_again(mut code, top)
+    for row in 0u8 .. 4u8 {
+        vex_reg(mut code, wide, vpaddd, row, row, 8 + row)
+    }
+    if wide {
+        x86_chacha_split(mut code, 0, 0)
+    } else {
+        for row in 0u8 .. 4u8 {
+            let at = int.widen::[u8, u64](row) * 16
+            vex_mem(mut code, false, vpxor, row, row, rsi, at)
+            vex_mem(mut code, false, vstore, row, 0, rdx, at)
+        }
+    }
+    for reg in [0u8, 1u8, 2u8, 3u8, 8u8, 9u8, 10u8, 11u8, 12u8] {
+        vex_reg(mut code, false, vpxor, reg, reg, reg)
+    }
+    if wide {
+        list.append(mut code, b"\xc5\xf8\x77") // vzeroupper
+        x86_chacha_advance(mut code, 2)
+    } else {
+        x86_chacha_advance(mut code, 1)
+    }
+}
+
+// ChaCha20 XOR stream of 8, 4, 2 and 1 blocks on AVX2, and of one block at a time on SSE2.
 // rdi=state64, rsi=src, rdx=dst, rcx=blocks, r8=mode (1=AVX2, 0=SSE2).
 fn x86_chacha20_xor(mut code: Bytes) {
     list.append(mut code, b"\x48\x85\xc9\x0f\x84") // test rcx,rcx; jz ret
     let ret1 = hole(mut code)
     list.append(mut code, b"\x4d\x85\xc0\x0f\x84") // test r8,r8; jz sse
     let sse1 = hole(mut code)
-    list.append(mut code, b"\x48\x83\xf9\x02\x0f\x82") // cmp rcx,2; jb sse
-    let sse2 = hole(mut code)
+    list.append(mut code, b"\x48\x83\xf9\x04") // cmp rcx,4
+    let short = branch(mut code, jb)
 
     list.append(mut code, b"\x55\x48\x89\xe5\x48\x83\xe4\xe0\x48\x81\xec\x80\x01\x00\x00")
     list.append(mut code, b"\x48\xb8")
@@ -1296,23 +1403,30 @@ fn x86_chacha20_xor(mut code: Bytes) {
         b"\xc5\xfd\xef\xc0\x4c\x8d\x4c\x24\x60\x41\xba\x09\x00\x00\x00\xc4\xc1\x7d\x7f\x01\x49\x83\xc1\x20\x41\xff\xca\x75\xf2",
     )
     patch_forward(mut code, few)
-    for pairs in [2u8, 1u8] {
-        list.append(mut code, b"\x48\x83\xf9") // cmp rcx,blocks
-        list.push(mut code, pairs * 2)
-        let fewer = branch(mut code, jb)
-        x86_chacha_pairs(mut code, pairs)
-        patch_forward(mut code, fewer)
-    }
+    list.append(mut code, b"\x48\x83\xf9\x04") // cmp rcx,4
+    let fewer = branch(mut code, jb)
+    x86_chacha_four(mut code)
+    patch_forward(mut code, fewer)
     // Clear all YMM registers and exit AVX state cleanly.
     list.append(mut code, b"\xc5\xfc\x77\x48\x89\xec\x5d\x48\x85\xc9\x0f\x84")
     let ret2 = hole(mut code)
 
+    patch_forward(mut code, short)
+    list.append(mut code, b"\x48\x83\xf9\x02") // cmp rcx,2
+    let one = branch(mut code, jb)
+    x86_chacha_short(mut code, true)
+    let ret3 = branch(mut code, je)
+    patch_forward(mut code, one)
+    x86_chacha_short(mut code, false)
+    list.push(mut code, 0xe9)
+    let ret4 = hole(mut code)
+
     patch_forward(mut code, sse1)
-    patch_forward(mut code, sse2)
     list.append(
         mut code,
         b"\xf3\x44\x0f\x6f\x07\xf3\x44\x0f\x6f\x4f\x10\xf3\x44\x0f\x6f\x57\x20\xf3\x44\x0f\x6f\x5f\x30\xb8\x01\x00\x00\x00\x66\x0f\x6e\xf8\x66\x41\x0f\x6f\xc0\x66\x41\x0f\x6f\xc9\x66\x41\x0f\x6f\xd2\x66\x41\x0f\x6f\xdb\x41\xb9\x0a\x00\x00\x00\x66\x0f\xfe\xc1\x66\x0f\xef\xd8\xf2\x0f\x70\xdb\xb1\xf3\x0f\x70\xdb\xb1\x66\x0f\xfe\xd3\x66\x0f\xef\xca\x66\x0f\x6f\xe1\x66\x0f\x72\xf1\x0c\x66\x0f\x72\xd4\x14\x66\x0f\xeb\xcc\x66\x0f\xfe\xc1\x66\x0f\xef\xd8\x66\x0f\x6f\xe3\x66\x0f\x72\xf3\x08\x66\x0f\x72\xd4\x18\x66\x0f\xeb\xdc\x66\x0f\xfe\xd3\x66\x0f\xef\xca\x66\x0f\x6f\xe1\x66\x0f\x72\xf1\x07\x66\x0f\x72\xd4\x19\x66\x0f\xeb\xcc\x66\x0f\x70\xc9\x39\x66\x0f\x70\xd2\x4e\x66\x0f\x70\xdb\x93\x66\x0f\xfe\xc1\x66\x0f\xef\xd8\xf2\x0f\x70\xdb\xb1\xf3\x0f\x70\xdb\xb1\x66\x0f\xfe\xd3\x66\x0f\xef\xca\x66\x0f\x6f\xe1\x66\x0f\x72\xf1\x0c\x66\x0f\x72\xd4\x14\x66\x0f\xeb\xcc\x66\x0f\xfe\xc1\x66\x0f\xef\xd8\x66\x0f\x6f\xe3\x66\x0f\x72\xf3\x08\x66\x0f\x72\xd4\x18\x66\x0f\xeb\xdc\x66\x0f\xfe\xd3\x66\x0f\xef\xca\x66\x0f\x6f\xe1\x66\x0f\x72\xf1\x07\x66\x0f\x72\xd4\x19\x66\x0f\xeb\xcc\x66\x0f\x70\xc9\x93\x66\x0f\x70\xd2\x4e\x66\x0f\x70\xdb\x39\x41\xff\xc9\x0f\x85\x19\xff\xff\xff\x66\x41\x0f\xfe\xc0\x66\x41\x0f\xfe\xc9\x66\x41\x0f\xfe\xd2\x66\x41\x0f\xfe\xdb\xf3\x0f\x6f\x26\x66\x0f\xef\xc4\xf3\x0f\x7f\x02\xf3\x0f\x6f\x66\x10\x66\x0f\xef\xcc\xf3\x0f\x7f\x4a\x10\xf3\x0f\x6f\x66\x20\x66\x0f\xef\xd4\xf3\x0f\x7f\x52\x20\xf3\x0f\x6f\x66\x30\x66\x0f\xef\xdc\xf3\x0f\x7f\x5a\x30\x66\x44\x0f\xfe\xdf\x48\x83\xc6\x40\x48\x83\xc2\x40\x48\xff\xc9\x0f\x85\x9f\xfe\xff\xff\xf3\x44\x0f\x7f\x5f\x30\x66\x0f\xef\xc0\x66\x0f\xef\xc9\x66\x0f\xef\xd2\x66\x0f\xef\xdb\x66\x0f\xef\xe4\x66\x45\x0f\xef\xc0\x66\x45\x0f\xef\xc9\x66\x45\x0f\xef\xd2\x66\x45\x0f\xef\xdb",
     )
-    patch_forward(mut code, ret1)
-    patch_forward(mut code, ret2)
+    for ret in [ret1, ret2, ret3, ret4] {
+        patch_forward(mut code, ret)
+    }
 }
