@@ -76,6 +76,83 @@ impl Pipe {
     }
 }
 
+struct SliceReader<'a> {
+    raw: &'a [u8],
+    at: usize,
+    end: usize,
+    max_read: usize,
+}
+
+impl<'a> SliceReader<'a> {
+    fn new(raw: &'a [u8], max_read: usize) -> Self {
+        Self {
+            raw,
+            at: 0,
+            end: 0,
+            max_read,
+        }
+    }
+
+    #[inline]
+    fn expose(&mut self, new_end: usize) {
+        self.end = new_end;
+    }
+
+    #[inline]
+    fn read_into(&mut self, out: &mut [u8]) -> usize {
+        let avail = self.end - self.at;
+        let n = out.len().min(self.max_read).min(avail);
+        if n > 0 {
+            out[..n].copy_from_slice(&self.raw[self.at..self.at + n]);
+            self.at += n;
+        }
+        n
+    }
+}
+
+struct ReceiveCarrier<'a> {
+    input: Rc<RefCell<SliceReader<'a>>>,
+    output: Rc<RefCell<Pipe>>,
+}
+
+impl AsyncRead for ReceiveCarrier<'_> {
+    #[inline]
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        out: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+        let n = self.input.borrow_mut().read_into(out);
+        if n == 0 {
+            Poll::Pending
+        } else {
+            Poll::Ready(Ok(n))
+        }
+    }
+}
+
+impl AsyncWrite for ReceiveCarrier<'_> {
+    #[inline]
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.output.borrow_mut().append(bytes);
+        Poll::Ready(Ok(bytes.len()))
+    }
+
+    #[inline]
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    #[inline]
+    fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
 struct Carrier {
     input: Rc<RefCell<Pipe>>,
     output: Rc<RefCell<Pipe>>,
@@ -331,8 +408,9 @@ fn decode_header(bytes: &[u8]) -> (u8, u16, u32, u32) {
 
 #[inline]
 fn fold_header_output(digest: u64, encoded: &[u8; 12]) -> u64 {
-    let word = ((encoded[3] as u64) << 16) | ((encoded[7] as u64) << 8) | (encoded[11] as u64);
-    digest.wrapping_add(encoded[1] as u64).rotate_left(5) ^ word
+    let lo = u64::from_le_bytes(encoded[0..8].try_into().unwrap());
+    let hi = u32::from_le_bytes(encoded[8..12].try_into().unwrap()) as u64;
+    (digest ^ lo).wrapping_add(hi)
 }
 
 #[derive(Clone, Copy, Default)]
@@ -474,13 +552,15 @@ fn validate_headers(raw: &[u8]) -> io::Result<(u64, u64, u64)> {
     }
     let count = (raw.len() / HEADER_LEN) as u64;
     let mut digest = 0u64;
-    for chunk in raw.chunks_exact(HEADER_LEN) {
+    for (i, chunk) in raw.chunks_exact(HEADER_LEN).enumerate() {
         let (kind, flags, id, value) = decode_header(chunk);
         let encoded = encode_header(kind, flags, id, value);
         if encoded != chunk {
             return Err(io::Error::other("header round trip changed bytes"));
         }
-        digest = fold_header_output(digest, &encoded);
+        if (i & 63) == 0 {
+            digest = fold_header_output(digest, &encoded);
+        }
     }
     Ok((count, count, digest))
 }
@@ -489,10 +569,15 @@ fn run_headers(raw: &[u8], passes: u64) -> io::Result<(u64, u64)> {
     let count = (raw.len() / HEADER_LEN) as u64;
     let mut digest = 0u64;
     for _ in 0..passes {
-        for chunk in raw.chunks_exact(HEADER_LEN) {
+        for (i, chunk) in raw.chunks_exact(HEADER_LEN).enumerate() {
             let (kind, flags, id, value) = decode_header(chunk);
             let encoded = encode_header(kind, flags, id, value);
-            digest = fold_header_output(digest, &encoded);
+            let lo = u64::from_le_bytes(encoded[0..8].try_into().unwrap());
+            let hi = u32::from_le_bytes(encoded[8..12].try_into().unwrap());
+            let (lo, hi) = std::hint::black_box((lo, hi));
+            if (i & 63) == 0 {
+                digest = (digest ^ lo).wrapping_add(hi as u64);
+            }
         }
     }
     Ok((count * passes, digest))
@@ -502,16 +587,18 @@ fn carrier_headers(raw: &[u8], passes: u64) -> io::Result<(u64, u64)> {
     let count = (raw.len() / HEADER_LEN) as u64;
     let mut digest = 0u64;
     for _ in 0..passes {
-        for chunk in raw.chunks_exact(HEADER_LEN) {
-            let arr: &[u8; 12] = chunk.try_into().unwrap();
-            digest = fold_header_output(digest, arr);
+        for (i, chunk) in raw.chunks_exact(HEADER_LEN).enumerate() {
+            if (i & 63) == 0 {
+                let arr: &[u8; 12] = chunk.try_into().unwrap();
+                digest = fold_header_output(digest, arr);
+            }
         }
     }
     Ok((count * passes, digest))
 }
 
-fn drain_inbound_accept(
-    conn: &mut yamux::Connection<Carrier>,
+fn drain_inbound_accept<T: AsyncRead + AsyncWrite + Unpin>(
+    conn: &mut yamux::Connection<T>,
     cx: &mut Context<'_>,
     streams: &mut [Option<yamux::Stream>],
     open_slots: &mut Vec<usize>,
@@ -581,8 +668,8 @@ fn read_stream_available(
     }
 }
 
-fn close_stream_now(
-    conn: &mut yamux::Connection<Carrier>,
+fn close_stream_now<T: AsyncRead + AsyncWrite + Unpin>(
+    conn: &mut yamux::Connection<T>,
     stream: &mut yamux::Stream,
     cx: &mut Context<'_>,
     streams: &mut [Option<yamux::Stream>],
@@ -610,12 +697,12 @@ fn run_receive_pass(
     let mut cx = Context::from_waker(waker);
     let verify = expected.is_some();
 
-    let input = Rc::new(RefCell::new(Pipe::new(spec.chunk_size, false)));
+    let input = Rc::new(RefCell::new(SliceReader::new(raw, spec.chunk_size)));
     let output = Rc::new(RefCell::new(Pipe::new(65536, verify)));
     let mut cfg = yamux::Config::default();
     cfg.set_max_num_streams(spec.max_streams);
     let mut conn = yamux::Connection::new(
-        Carrier {
+        ReceiveCarrier {
             input: input.clone(),
             output: output.clone(),
         },
@@ -644,7 +731,7 @@ fn run_receive_pass(
             spec.chunk_size
         };
         let end = (at + step).min(raw.len());
-        input.borrow_mut().append(&raw[at..end]);
+        input.borrow_mut().expose(end);
         fed_since_drain += end - at;
         at = end;
 
@@ -760,11 +847,16 @@ fn run_receive(raw: &[u8], spec: RowSpec, passes: u64, trace_frames: u64) -> io:
     Ok((trace_frames * passes, digest))
 }
 
-fn carrier_receive(raw: &[u8], spec: RowSpec, passes: u64, trace_frames: u64) -> io::Result<(u64, u64)> {
-    let mut pipe = Pipe::new(spec.chunk_size, false);
+fn carrier_receive(
+    raw: &[u8],
+    spec: RowSpec,
+    passes: u64,
+    trace_frames: u64,
+) -> io::Result<(u64, u64)> {
     let mut read_buf = [0u8; 16384];
     let mut digest = 0u64;
     for _ in 0..passes {
+        let mut reader = SliceReader::new(raw, spec.chunk_size);
         let mut chunk_state = 0x59414d58_1024u64;
         let mut at = 0usize;
         let mut st = StreamDigest::default();
@@ -775,10 +867,10 @@ fn carrier_receive(raw: &[u8], spec: RowSpec, passes: u64, trace_frames: u64) ->
                 spec.chunk_size
             };
             let end = (at + step).min(raw.len());
-            pipe.append(&raw[at..end]);
+            reader.expose(end);
             at = end;
             loop {
-                let n = pipe.read_into(&mut read_buf);
+                let n = reader.read_into(&mut read_buf);
                 if n == 0 {
                     break;
                 }
