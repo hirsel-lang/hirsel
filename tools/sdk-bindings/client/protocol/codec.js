@@ -6,6 +6,7 @@ export class Malformed extends Error {
 const utf8 = new TextDecoder('utf-8', {fatal: true, ignoreBOM: true});
 const text = new TextEncoder();
 const bad = m => { throw new TypeError(m); }, oor = m => { throw new RangeError(m); }, mf = m => { throw new Malformed(m); };
+const op21 = t => t[1] === undefined ? bad('missing operand for codec opcode 21') : t[1];
 function writeString(v, w, key) {
   if (typeof v !== 'string') bad('expected String');
   w.fit?.(v.length + 4);
@@ -252,12 +253,7 @@ function compileReader(root, defs, key, bounded = false) {
       case 17: { const ok = compile(t[1]), err = compile(t[2]); return r => { const tg = r.count(); if (tg > 1) mf('tag'); return tg ? {tag: 'Error', value: err(r)} : {tag: 'Ok', value: ok(r)}; }; }
       case 18: { const ps = t[1].map(compile); return r => readParts(ps, r); }
       case 20: return () => mf('Never');
-      case 21: {
-        if (t[1] === undefined) bad('missing operand for codec opcode 21');
-        if (!key) return def(t[1]);
-        const inner = compile(t[1]);
-        return r => { r.inverted = !r.inverted; try { return {value: inner(r)}; } finally { r.inverted = !r.inverted; } };
-      }
+      case 21: { const u = op21(t); if (!key) return def(u); const i = compile(u); return r => { r.inverted = !r.inverted; try { return {value: i(r)}; } finally { r.inverted = !r.inverted; } }; }
       default: return def(t[1]);
     }
   }
@@ -359,12 +355,7 @@ function compileWriter(root, defs, key, bounded = false) {
         };
       }
       case 20: return writeNever;
-      case 21: {
-        if (t[1] === undefined) bad('missing operand for codec opcode 21');
-        if (!key) return def(t[1]);
-        const inner = compile(t[1]);
-        return (v, w) => { w.inverted = !w.inverted; try { inner(v.value, w); } finally { w.inverted = !w.inverted; } };
-      }
+      case 21: { const u = op21(t); if (!key) return def(u); const i = compile(u); return (v, w) => { w.inverted = !w.inverted; try { i(v.value, w); } finally { w.inverted = !w.inverted; } }; }
       default: return def(t[1]);
     }
   }
