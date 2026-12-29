@@ -352,18 +352,41 @@ type CostSpan {
     // The furthest end of this span and every one before it.
     reach: u64,
     row: u64,
+    caller: bool,
+    tier: u8,
+}
+
+fn add_spans(mut out: List[CostSpan], sites: List[CostSiteRow], row: u64, caller: bool, tier: u64) {
+    for site in sites {
+        if let Some(ranges) = site.emitted {
+            for (start, end) in ranges {
+                list.push(
+                    mut out,
+                    CostSpan(
+                        start: start,
+                        end: end,
+                        reach: 0,
+                        row: row,
+                        caller: caller,
+                        tier: int.narrow(tier),
+                    ),
+                )
+            }
+        }
+    }
 }
 
 fn cost_spans(rows: List[CostRow]) -> List[CostSpan] {
     let mut out: List[CostSpan] = list.new()
     for i in 0u64 .. list.len(rows) {
-        for site in rows[i].sites {
-            if let Some(ranges) = site.emitted {
-                for (start, end) in ranges {
-                    list.push(mut out, CostSpan(start: start, end: end, reach: 0, row: i))
-                }
-            }
-        }
+        let r = view rows[i]
+        add_spans(
+            mut out,
+            r.sites,
+            i,
+            answers_for_callees(r.kind, r.cost.mechanism),
+            shared_tier(r),
+        )
     }
     index_spans(mut out)
     take out
@@ -411,12 +434,14 @@ type CostHits {
 }
 
 // Without its cost, a call that was not inlined or resolved would still run its callee.
-fn answers_for_callees(kind: String) -> bool {
-    kind != "direct_inlining" && kind != "direct_specialization" && !part_of_other_work(kind)
+fn answers_for_callees(kind: String, mechanism: String) -> bool {
+    kind != "direct_inlining"
+        && kind != "direct_specialization"
+        && !part_of_other_work(kind, mechanism)
 }
 
 // Tests, updates and moves are a few of their expression's instructions, and none of its calls.
-fn part_of_other_work(kind: String) -> bool {
+fn part_of_other_work(kind: String, mechanism: String) -> bool {
     kind == "direct_check"
         || kind == "direct_store"
         || kind == "direct_spill"
@@ -430,10 +455,11 @@ fn part_of_other_work(kind: String) -> bool {
         || kind == "direct_vectorize"
         || kind == "direct_mul_wide"
         || kind == "direct_forwarding"
+        || (kind == "direct_cost" && (mechanism == "forwarding" || mechanism == "inline_mul_wide"))
 }
 
 fn shared_tier(r: CostRow) -> u64 {
-    let part = if part_of_other_work(r.kind) {
+    let part = if part_of_other_work(r.kind, r.cost.mechanism) {
         4u64
     } else {
         0
@@ -443,16 +469,10 @@ fn shared_tier(r: CostRow) -> u64 {
 
 // The row that one frame's samples belong to: the narrowest span, then a cost that is all of
 // it, then work the program could do without, then the first in the build's order.
-fn claimant(
-    rows: List[CostRow],
-    spans: List[CostSpan],
-    found: List[u64],
-    leaf: bool,
-) -> Option[u64] {
+fn claimant(spans: List[CostSpan], found: List[u64], leaf: bool) -> Option[u64] {
     let mut best: Option[u64] = None
     for i in found {
-        let row = view rows[spans[i].row]
-        if !leaf && !answers_for_callees(row.kind) {
+        if !leaf && !spans[i].caller {
             continue
         }
         let Some(j) = best else {
@@ -462,7 +482,7 @@ fn claimant(
         let o = std.order.then(
             order.compare(spans[i].end - spans[i].start, spans[j].end - spans[j].start),
             std.order.then(
-                order.compare(shared_tier(row), shared_tier(rows[spans[j].row])),
+                order.compare(spans[i].tier, spans[j].tier),
                 order.compare(spans[i].row, spans[j].row),
             ),
         )
@@ -522,16 +542,14 @@ fn join_stacks(
     for (first, (count, weight)) in weights {
         walk += 1
         let mut next = Some(first)
-        let mut leaf = true
         let mut owner: Option[u64] = None
         let mut intact = true
         let mut function: Option[u64] = None
-        let mut steps = 0u64
-        while steps < 4096 {
+        for depth in 0u64 .. 4096 {
             let Some(id) = next else {
                 break
             }
-            steps += 1
+            let leaf = depth == 0
             let Some(site) = prof_export.callsite_row(p, id) else {
                 break
             }
@@ -548,7 +566,7 @@ fn join_stacks(
                     let mut found: List[u64] = []
                     rows_at(spans, int.wrapping_add(base, rel), mut found)
                     if option.is_none(owner) {
-                        if let Some(row) = claimant(rows, spans, found, leaf) {
+                        if let Some(row) = claimant(spans, found, leaf) {
                             owner = Some(row)
                             add_hit(mut hits.exclusive, row, count, weight)
                         }
@@ -566,7 +584,6 @@ fn join_stacks(
                     }
                 }
             }
-            leaf = false
         }
         if !intact || option.is_some(next) {
             continue
@@ -1524,6 +1541,26 @@ type DecisionLine: key {
     line: u32,
 }
 
+type LineDecisions {
+    leaf: u64,
+    caller: Option[u64],
+}
+
+fn decision_at_line(
+    lines: Map[DecisionLine, LineDecisions],
+    key: DecisionLine,
+    leaf: bool,
+) -> Option[u64] {
+    let Some(found) = map.get(lines, key) else {
+        return None
+    }
+    if leaf {
+        Some(found.leaf)
+    } else {
+        found.caller
+    }
+}
+
 fn credit_decision(
     mut rows: List[Decision],
     at: Option[u64],
@@ -1545,25 +1582,25 @@ fn measure_decisions(
     mut rows: List[Decision],
 ) -> Result[(), String] {
     let mut spans: List[CostSpan] = []
-    let mut lines: Map[DecisionLine, u64] = map.new()
+    let mut lines: Map[DecisionLine, LineDecisions] = map.new()
     let mut bases: Map[u64, u64] = map.new()
     for base in p.code.bases {
         map.insert(mut bases, base.mapping_id, base.address)
     }
     for i in 0u64 .. list.len(rows) {
         let r = view rows[i]
-        for site in r.sites {
-            if let Some(ranges) = site.emitted {
-                for (start, end) in ranges {
-                    list.push(mut spans, CostSpan(start: start, end: end, reach: 0, row: i))
-                }
-            }
+        let caller = match r.details.cost {
+            Some(c) => answers_for_callees(r.kind, c.mechanism),
+            None => answers_for_callees(r.kind, ""),
         }
+        add_spans(mut spans, r.sites, i, caller, 0)
         if r.line > 0 {
             let key = DecisionLine(owner: r.owner, file: clone(r.file), line: r.line)
-            if !map.contains(lines, key) {
-                map.insert(mut lines, take key, i)
+            let mut found = map.get_or(lines, key, LineDecisions(leaf: i, caller: None))
+            if option.is_none(found.caller) && caller {
+                found.caller = Some(i)
             }
+            map.insert(mut lines, take key, found)
         }
     }
     index_spans(mut spans)
@@ -1579,7 +1616,7 @@ fn measure_decisions(
                 let key = DecisionLine(owner: s.function_id, file: clone(s.file), line: s.line)
                 credit_decision(
                     mut rows,
-                    option.copied(map.get(lines, key)),
+                    decision_at_line(lines, key, true),
                     s.sample_count,
                     s.self_total,
                 )?
@@ -1590,7 +1627,7 @@ fn measure_decisions(
     for (first, (count, period)) in weights {
         let mut next = Some(first)
         let mut winner: Option[u64] = None
-        for _ in 0u64 .. 4096 {
+        for depth in 0u64 .. 4096 {
             let Some(id) = next else {
                 break
             }
@@ -1601,23 +1638,13 @@ fn measure_decisions(
             let Some(f) = prof_export.frame_row(p, site.frame_id) else {
                 continue
             }
+            let leaf = depth == 0
             if let (Some(mapping), Some(rel)) = (f.mapping_id, f.rel_pc) {
                 if let Some(base) = map.get(bases, mapping) {
                     let mut found: List[u64] = []
                     rows_at(spans, int.wrapping_add(base, rel), mut found)
-                    let mut best: Option[u64] = None
-                    for i in found {
-                        if let Some(j) = best {
-                            let a = spans[i].end - spans[i].start
-                            let b = spans[j].end - spans[j].start
-                            if a > b || (a == b && spans[i].row >= spans[j].row) {
-                                continue
-                            }
-                        }
-                        best = Some(i)
-                    }
-                    if let Some(i) = best {
-                        winner = Some(spans[i].row)
+                    if let Some(row) = claimant(spans, found, leaf) {
+                        winner = Some(row)
                         break
                     }
                 }
@@ -1629,7 +1656,7 @@ fn measure_decisions(
                     Some(line),
                 ) = (f.function_id, clone(f.file), f.line) {
                     let key = DecisionLine(owner: owner, file: clone(file), line: line)
-                    winner = option.copied(map.get(lines, key))
+                    winner = decision_at_line(lines, key, leaf)
                 }
             }
         }
