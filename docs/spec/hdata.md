@@ -38,7 +38,7 @@ The reader also refuses when a decoding limit is exceeded. Limits cover input
 bytes, syntax nodes, nesting, collection length, decoded bytes, key comparisons,
 and diagnostics. A rejected document returns a bounded report. Issues carry schema paths and byte origins. Duplicate keys identify both spellings. An omitted field points to the enclosing record's closing delimiter. [UTF-8 and parser checks][input], [reader][data-reader], and [limits and diagnostics][data-limits].
 
-## HDATA-VALIDATE-1. Witnessed document validation
+## HDATA-VALIDATE-1: Witnessed document validation
 
 A structural nominal declaration may attach one `@validate(function)` in its
 declaring module. The witness binds the concrete type, its document alias,

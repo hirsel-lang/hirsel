@@ -504,7 +504,9 @@ subscriptions stay open.
 
 ## MOQ-10 to MOQ-14: Records, bounds and relay requests
 
-**MOQ-10. Cached group ends.** A scoped track may retain one final
+### MOQ-10: Cached group ends
+
+A scoped track may retain one final
 object ID per cached group, charged with that group to `cache_groups`,
 `per_track_cache_bytes` and `cache_bytes`. A repeated end consumes no
 additional record. MOQ-6 eviction refunds the end record with the group.
@@ -512,7 +514,9 @@ If the group cannot be admitted, the cache keeps no separate end record.
 A FETCH covering an evicted group reports End of Unknown Range. Law
 `cache_group_ends_follow_eviction`.
 
-**MOQ-11. Session track records.** Each session admits at most
+### MOQ-11: Session track records
+
+Each session admits at most
 `Limits.tracks` distinct tracks in its receive guards and at most
 `Limits.tracks` in its publisher records. A guard keeps MOQ-3 evidence
 across requests for that track until session close. A publisher record
@@ -528,7 +532,9 @@ REQUEST_ERROR(UNAVAILABLE). A local publication requiring a new record
 returns `Limit`. Existing tracks continue at capacity. Law
 `session_track_record_lifetimes`.
 
-**MOQ-12. Object-header bounds.** After the stream header,
+### MOQ-12: Object-header bounds
+
+After the stream header,
 the largest legal subgroup object header is `MAX_PROPERTIES + 4 × 9`
 (65,571 bytes). Figure 27 permits four vi64 fields for the object ID delta,
 properties length, payload length and, for an empty payload, status.
@@ -541,7 +547,9 @@ header is still incomplete at that bound, it closes the session with
 MALFORMED_OBJECT (§12.2) without waiting for more bytes or FIN. Law
 `stream_headers_fit_or_refuse_at_bound`.
 
-**MOQ-13. Relay registration and object time.** The owner calls
+### MOQ-13: Relay registration and object time
+
+The owner calls
 `relay_add(mut r: Relay, take s: Session) -> u32` after a successful MOQ-2
 SETUP decision. That decision supplies the relay scope
 (`one_upstream_per_track`). The session emits
@@ -554,7 +562,9 @@ For a datagram it is the datagram arrival time. The relay measures each
 downstream object timeout from that stamp through transport handoff (§5.2).
 Law `relay_object_timeout_from_header`.
 
-**MOQ-14. Relay request decisions.** The relay serves all seven
+### MOQ-14: Relay request decisions
+
+The relay serves all seven
 request openers (§1.6). The following variants of `Event` carry the four
 additional decisions. `RelayEvent` has the same four variants with
 `session: u32` and `scope: Scope` prepended to their fields. The application

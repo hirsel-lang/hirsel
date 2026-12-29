@@ -15,6 +15,10 @@ carries `diagnostics` in its `payload`; the terminal `end` record carries the
 ordinary envelope. Compiler-site rules below apply to compiler diagnostics,
 not to errors such as an invalid command-line option.
 
+The [Store commands](cli-tools.md#store-commands) document migration codes
+`SE101` through `SE304` and their remedies. These codes describe rehearsal
+outcomes and fall outside the specification rules indexed by `hirsel explain`.
+
 ### PROG-7: One rule, one site
 
 Each refusal, other than a resource refusal ([PROG-6](programs.md#prog-6-one-meaning)),
@@ -56,10 +60,14 @@ use the one-based terminal convention below. The line text excludes its
 line ending. Incomplete and resource diagnostics use these same sites.
 
 Each element of `secondary` has a `site`, a `role` and an optional `label`. The role is one of
-`declared_here`, `conflicts_here`, `moved_here`, `viewed_here`,
-`lent_mut_here`, `reserved_here`, `opened_here`, `derived_here`, `stopped_here`,
-`called_here` or `read_here`. The last three trace the run of a refused constant
-([LANG-20](language.md#lang-20-constants)).
+`declared_here`, `conflicts_here`, `moved_here`, `viewed_here`, `lent_mut_here`,
+`reserved_here`, `opened_here`, `derived_here`, `authority_hop`, `manifest_entry`,
+`budget_knob`, `related_value`, `related_field`, `related_key`, `omitted_field`,
+`declared_default`, `schema_rule`, `stopped_here`, `called_here`, `read_here`,
+`whole_loan`, `narrow_loan`, `result_anchor`, `borrow_here`, `later_use` or
+`borrow_contract`. The run roles `stopped_here`, `called_here` and `read_here`
+trace a refused constant ([LANG-20](language.md#lang-20-constants)). The loan
+roles identify the causal spans of a borrow-contract refusal.
 
 A failed call fit can include a `comparison` with its `kind`, the resolved `call`,
 `provided` and `expected` leaves and paths, and an `origin`. Indices in paths and

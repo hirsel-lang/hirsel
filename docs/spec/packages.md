@@ -1987,7 +1987,9 @@ files. Before replacing any of them, `add`, `update` and `remove` durably record
 edit at the workspace root. The next invocation of any of those commands finishes an interrupted
 edit under the workspace lock before planning its own request, even when that request is a preview.
 
-**PKG-UX-1. Member dependency delta.** Both `add` and `update` compare the identities
+### PKG-UX-1: Member dependency delta
+
+Both `add` and `update` compare the identities
 reachable from the selected member through effective bindings before and after the
 proposed edit. An identity is its name and major. A change of root alone contributes
 no addition or removal. An identity already used by a sibling still counts when this
