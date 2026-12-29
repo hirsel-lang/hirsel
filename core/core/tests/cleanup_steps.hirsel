@@ -1,0 +1,196 @@
+// Steps in cleanup are counted and never stop it (MEM-30). A `Meter` spends `rounds` loop steps
+// in its finalizer and then reports them, so one that a bound stops reports nothing.
+resource type Meter: send {
+    done: Sender[u64],
+    rounds: u64
+} drop(m) {
+    let _ = channel.try_send(m.done, turn(m.rounds))
+}
+
+// Runs the finalizer of `inner` inside a bound of its own that it has used up.
+resource type Nest: send {
+    done: Sender[u64],
+    inner: Option[Meter],
+    rounds: u64
+} drop(n) {
+    let inner = replace(mut n.inner, None)
+    let short = bound steps 40 {
+        let _held = take inner
+        turn(1000000)
+    }
+    let _ = channel.try_send(
+        n.done,
+        turn(n.rounds)
+            + match short {
+                Ok(_) => 7,
+                Error(e) => e.steps
+            },
+    )
+}
+
+// Waits while a task that shares the bound runs.
+resource type Waiter: send {
+    open: Sender[()],
+    done: Receiver[u64],
+    log: Sender[u64],
+    rounds: u64
+} drop(w) {
+    let _ = turn(w.rounds)
+    let _ = channel.try_send(w.open, ())
+    let _ = channel.try_send(w.log, result.unwrap(channel.receive(w.done)))
+}
+
+fn turn(rounds: u64) -> u64 {
+    let mut n = 0u64
+    while n < rounds {
+        n += 1
+    }
+    n
+}
+
+fn meter(done: Sender[u64], rounds: u64) -> Meter {
+    result.unwrap(Meter(done: channel.sender(done), rounds: rounds))
+}
+
+fn reports(log: Receiver[u64]) -> List[u64] {
+    let mut seen: List[u64] = []
+    while let Ok(n) = channel.try_receive(log) {
+        list.push(mut seen, n)
+    }
+    seen
+}
+
+// What the current bound has left.
+fn left() -> u64 {
+    let rest = bound steps <= 1000000000 {
+        turn(1000000000)
+    }
+    match rest {
+        Ok(_) => fail("no bound is current"),
+        Error(e) => e.steps
+    }
+}
+
+@test
+fn a_finalizer_passes_its_bound_and_the_next_step_raises() {
+    let (done, log): (Sender[u64], Receiver[u64]) = channel.new(8)
+    // No step follows the cleanup.
+    let quiet = bound steps 100 {
+        let held = meter(done, 200000)
+        let _ = take held
+    }
+    assert(result.is_ok(quiet))
+    assert(reports(log) == [200000])
+    // One does.
+    let stopped = bound steps 100 {
+        let held = meter(done, 200000)
+        let _ = take held
+        turn(3)
+    }
+    let Error(e) = stopped else {
+        fail("cleanup's steps were not counted")
+    }
+    assert(e.steps == 100 && reports(log) == [200000])
+    // The bound has run out before the finalizer starts.
+    let spent = bound steps 100 {
+        let held = meter(done, 200000)
+        turn(1000)
+    }
+    let Error(e) = spent else {
+        fail("the bound did not end")
+    }
+    assert(e.steps == 100 && reports(log) == [200000])
+}
+
+// The bounds around a finalizer pay for it once each: the inner one up to what it had, the
+// outer one for all of it.
+@test
+fn enclosing_bounds_pay_for_cleanup() {
+    let (done, log): (Sender[u64], Receiver[u64]) = channel.new(8)
+    let ran = bound steps 1000000 {
+        let inner = bound steps 1000 {
+            let held = meter(done, 200000)
+            let _ = take held
+        }
+        assert(result.is_ok(inner))
+        let nested = bound steps 1000 {
+            let held = result
+                .unwrap(Nest(
+                done: channel.sender(done),
+                inner: Some(meter(done, 100000)),
+                rounds: 50000,
+            ))
+            turn(5000)
+        }
+        assert(!result.is_ok(nested))
+        left()
+    }
+    let Ok(rest) = ran else {
+        fail("cleanup used up the outer bound")
+    }
+    let used = 1000000 - rest
+    assert(reports(log) == [200000, 100000, 50040])
+    assert(used >= 350000 && used < 353000)
+}
+
+fn answer(take open: Receiver[()], take done: Sender[u64], rounds: u64) waits {
+    let _ = channel.receive(open)
+    let _ = channel.try_send(done, turn(rounds))
+}
+
+fn waits_in_cleanup(tasks: Tasks, log: Sender[u64], steps: u64) -> Result[u64, OutOfTime] waits {
+    bound steps steps {
+        let (open, gate): (Sender[()], Receiver[()]) = channel.new(1)
+        let (done, answers): (Sender[u64], Receiver[u64]) = channel.new(1)
+        let child = task.spawn(tasks, bytes 4096, take gate, take done, 40000u64, answer)
+        let held = result
+            .unwrap(Waiter(
+            open: take open,
+            done: take answers,
+            log: channel.sender(log),
+            rounds: 100000,
+        ))
+        let _ = take held
+        assert(result.is_ok(task.join(take child)))
+        left()
+    }
+}
+
+// Accounts stay balanced when a finalizer waits for a task that shares its bound, and when the
+// task that runs the finalizer is cancelled meanwhile.
+@test
+fn a_waiting_finalizer_leaves_the_bound_balanced(tasks: Tasks) waits {
+    let (log, seen): (Sender[u64], Receiver[u64]) = channel.new(8)
+    let Ok(rest) = waits_in_cleanup(tasks, log, 1000000) else {
+        fail("the bound ran out")
+    }
+    let used = 1000000 - rest
+    assert(used >= 140000 && used < 142000 && reports(seen) == [40000])
+
+    let ran = bound steps 1000000 {
+        let (open, gate): (Sender[()], Receiver[()]) = channel.new(1)
+        let (done, answers): (Sender[u64], Receiver[u64]) = channel.new(1)
+        let held = result
+            .unwrap(Waiter(
+            open: take open,
+            done: take answers,
+            log: channel.sender(log),
+            rounds: 100000,
+        ))
+        let mut owner = task.spawn(tasks, bytes 4096, take held, drops)
+        let _ = channel.receive(gate)
+        task.cancel(mut owner)
+        let _ = channel.try_send(done, 9)
+        let _ = task.join(take owner)
+        left()
+    }
+    let Ok(rest) = ran else {
+        fail("the bound ran out")
+    }
+    let used = 1000000 - rest
+    assert(used >= 100000 && used < 102000 && reports(seen) == [9])
+}
+
+fn drops(take held: Waiter) waits {
+    let _ = take held
+}

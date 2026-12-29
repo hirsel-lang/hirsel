@@ -604,14 +604,19 @@ is core's record `{ steps: u64, site: Site }`: the original budget and the site 
   the loop. It propagates as every failure does, cleaning each scope it leaves (FAIL-8), and
   no `isolate` it passes while the bound that ran out is current catches it
   ([FAIL-16](failure.md#fail-16-isolation)). The bound stays
-  current and exhausted during that cleanup, so a finalizer it would run fails on entry
-  with `OutOfTime` ([FAIL-12](failure.md#fail-12-finalizer-failure)): it is abandoned, its
-  resource's fields are still cleaned mechanically, and cleanup goes on, so it ends. When the failure reaches the scope
+  current and exhausted during that cleanup, and the finalizers it runs still run whole. When the failure reaches the scope
   whose bound ran out and every cause in its chain is that bound's `OutOfTime`, the scope
   catches it: their cells are refunded and it returns `Error(OutOfTime(steps: n, site: primary_site))`. If
   cleanup added any other cause, the failure goes on past the scope, as a failure in its
   place would: from there that bound is not current, the failure is an ordinary one, and an
   `isolate` it reaches catches it, `OutOfTime` first among its causes.
+- **Cleanup.** Steps in a finalizer are counted and never stop it. They use the current bound
+  and, past what it has left, every bound around it, down to zero. When they pass a bound,
+  `OutOfTime` is raised at the first step after the outermost running finalizer returns, its
+  site that step's. At the bound's own exit there is no such step, so nothing is raised. A
+  finalizer's steps are charged when it returns, or, when a task it spawned outlives it, when
+  that task ends. A `bound steps` scope opened inside a finalizer limits its own body as
+  anywhere.
 - **Places outside.** The body is checked as `isolate`'s argument is (FAIL-16): it is
   refused when it assigns, replaces or lends `mut` a place declared outside it, or invokes a
   scoped callback whose descriptor it cannot see. A place it moves from is maybe moved after

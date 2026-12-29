@@ -167,7 +167,7 @@ static void verify_grant_refunds(void) {
     const uint64_t remaining = ROOM - DEPTH * (GRANT + 8 + 32);
     hirsel_core_task_bind(receiver);
     for (int i = 0; i <= DEPTH; ++i) {
-        if (i) hirsel_core_finalizer_begin(receiver, resources[i - 1]);
+        if (i) hirsel_core_finalizer_begin(receiver, resources[i - 1], NULL);
         assert(hirsel_core_frame_admit(receiver, FRAME, false).pointer);
         pending[i] = allocate(receiver);
     }

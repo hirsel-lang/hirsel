@@ -229,7 +229,7 @@ static void causes(void) {
     hirsel_core_context_free(ctx);
 }
 
-extern void hirsel_core_finalizer_begin(W,W), hirsel_core_finalizer_end(W,W), hirsel_core_resource_free(W,W);
+extern void hirsel_core_finalizer_begin(W,W,W), hirsel_core_finalizer_end(W,W), hirsel_core_resource_free(W,W);
 extern void hirsel_core_reached(W,W);
 extern Allocation hirsel_core_resource_alloc(W,W,W,W,W);
 static W resource(W ctx) {
@@ -251,11 +251,11 @@ static void reached(void) {
     for (W i = 0; i < 4; i++) all[i] = resource(ctx);
     failed(ctx,1);
     hirsel_core_raise_builtin(ctx,1,0);
-    hirsel_core_finalizer_begin(ctx,all[0]);
+    hirsel_core_finalizer_begin(ctx,all[0],0);
     failed(ctx,3);
     hirsel_core_raise_builtin(ctx,1,0);
-    hirsel_core_finalizer_begin(ctx,all[1]);
-    hirsel_core_finalizer_begin(ctx,all[2]);
+    hirsel_core_finalizer_begin(ctx,all[1],0);
+    hirsel_core_finalizer_begin(ctx,all[2],0);
     assert(hirsel_core_isolate_enter(ctx,inner).entered);
     failed(ctx,20);
     caught(ctx,20,20);
@@ -265,7 +265,7 @@ static void reached(void) {
     hirsel_core_finalizer_end(ctx,all[1]);
     hirsel_core_raise_builtin(ctx,1,7);
     hirsel_core_reached(ctx,4);
-    hirsel_core_finalizer_begin(ctx,all[3]);
+    hirsel_core_finalizer_begin(ctx,all[3],0);
     failed(ctx,8);
     hirsel_core_finalizer_end(ctx,all[3]);
     hirsel_core_finalizer_end(ctx,all[0]);

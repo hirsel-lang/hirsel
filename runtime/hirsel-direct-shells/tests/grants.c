@@ -67,7 +67,7 @@ typedef struct { Word ptr, requested, available; } Allocation;
 extern Allocation hirsel_core_limit_enter(Word, Word);
 extern void hirsel_core_limit_exit(Word);
 extern Allocation hirsel_core_resource_alloc(Word, Word, Word, Word, Word);
-extern void hirsel_core_finalizer_begin(Word, Word);
+extern void hirsel_core_finalizer_begin(Word, Word, Word);
 extern void hirsel_core_finalizer_end(Word, Word);
 extern void hirsel_core_resource_free(Word, Word);
 extern Outcome hirsel_core_provide_dir(Word, Word, Word);
@@ -356,7 +356,7 @@ static uint8_t abort_wait(Word ctx, Word *result, Word *input) {
     assert(!r.status && r.error == 7 && hirsel_core_cancel_visible(ctx));
     Allocation a = hirsel_core_resource_alloc(ctx, 8, 8, 8, 0);
     assert(a.ptr);
-    hirsel_core_finalizer_begin(ctx, a.ptr);
+    hirsel_core_finalizer_begin(ctx, a.ptr, 0);
     r = hirsel_core_host_wait_until(ctx, *input, 0, 18);
     assert(!r.status && !r.error && !hirsel_core_cancel_visible(ctx));
     hirsel_core_finalizer_end(ctx, a.ptr);

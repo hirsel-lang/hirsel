@@ -402,7 +402,7 @@ static void packed_stop_tests(void) {
         hirsel_core_task_bind(ctx);
         W owned = resource(ctx);
         atomic_store(stop_byte(ctx), 1);
-        if (i % 2) hirsel_core_finalizer_begin(ctx, owned);
+        if (i % 2) hirsel_core_finalizer_begin(ctx, owned, 0);
         assert(hirsel_core_step_enter_at(ctx, (W)limit, 1ULL << 40, UINT64_MAX));
         atomic_store(stop_byte(ctx), 2);
         if (i < 2) {

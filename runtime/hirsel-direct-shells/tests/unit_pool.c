@@ -38,7 +38,7 @@ typedef struct { uint8_t kind; Word causes; } TryJoin;
 typedef struct { bool caught; Word site; } Catch;
 extern Allocation hirsel_core_alloc(Word, Word, Word, Word, Word, bool, uint8_t);
 extern void hirsel_core_free_value(Word, Word, Word);
-extern void hirsel_core_finalizer_begin(Word, Word);
+extern void hirsel_core_finalizer_begin(Word, Word, Word);
 extern void hirsel_core_finalizer_end(Word, Word);
 extern void hirsel_core_refunds_drain(Word);
 typedef struct { Word kind, limit; } Grant;
@@ -359,7 +359,7 @@ static void trade(Word ctx, Word i) {
 static uint8_t finalize(Word ctx, Word *result, Word *input) {
     Word i = *input, before = budget(ctx);
     meet();
-    hirsel_core_finalizer_begin(ctx, owned[i]);
+    hirsel_core_finalizer_begin(ctx, owned[i], 0);
     assert(budget(ctx) == 256);
     trade(ctx, i);
     hirsel_core_free_value(ctx, traded[!i], 64);

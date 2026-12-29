@@ -31,6 +31,17 @@ fn unit_flag() -> u64 noalloc {
     0x4000000000000000
 }
 
+// Marks the account that a finalizer runs under while a bound is current.
+@private_kernel
+fn cleanup_flag() -> u64 noalloc {
+    0x2000000000000000
+}
+
+@private_kernel
+fn cleanup_steps() -> u64 noalloc {
+    0x8000000000000000
+}
+
 @private_kernel
 fn apart_tail() -> u64 noalloc {
     0x4000000000000000
@@ -47,7 +58,9 @@ fn stop_state(ctx: u64) -> u64 noalloc {
 
 // For runtime calls that repeat work by a count. They ask between repeats and raise once.
 @private_kernel
-pub fn hirsel_core_run_ended(ctx: u64) -> bool noalloc { stop_state(ctx) >= 2 }
+pub fn hirsel_core_run_ended(ctx: u64) -> bool noalloc {
+    stop_state(ctx) >= 2
+}
 
 @private_kernel
 fn stopped(ctx: u64, site: u64) -> bool noalloc {
@@ -187,13 +200,60 @@ fn release_account(root: u64) noalloc {
     while b != 0 && hirsel_core_arc_decrement_for_replay(b + rt.offset_of(StepAccount, refs)) {
         let current = rt.borrow(StepAccount, b)
         let parent = current.parent
-        if parent != 0 && !is_apart(b) {
-            let outer = rt.borrow_mut(StepAccount, parent)
-            outer.balance = outer.balance + current.balance
-        }
+        return_steps(b)
         discard(b)
         b = parent
     }
+}
+
+// Takes `count` steps from the bound at `root`. What it cannot pay, the bounds around it pay
+// as far as they can, so none is overdrawn.
+@private_kernel
+fn charge_steps(root: u64, count: u64) noalloc {
+    let mut b = root
+    let mut left = count
+    while b != 0 && left != 0 {
+        let entry = rt.borrow_mut(StepAccount, b)
+        let paid = if left > entry.balance {
+            entry.balance
+        } else {
+            left
+        }
+        entry.balance = entry.balance - paid
+        left = left - paid
+        b = if (entry.id & (apart_flag() | unit_flag())) != 0 {
+            0
+        } else {
+            entry.parent
+        }
+    }
+}
+
+// Settles an account that ends with the one around it. A bound gives back what it reserved
+// and did not spend. A finalizer's account reserved nothing, so it charges what it spent.
+@private_kernel
+fn return_steps(b: u64) noalloc {
+    let current = rt.borrow(StepAccount, b)
+    let parent = current.parent
+    if parent != 0 && !is_apart(b) {
+        if (current.id & cleanup_flag()) != 0 {
+            charge_steps(parent, current.limit - current.balance)
+        } else {
+            let outer = rt.borrow_mut(StepAccount, parent)
+            outer.balance = outer.balance + current.balance
+        }
+    }
+}
+
+// Steps in cleanup are counted and never stop it (MEM-30). `slot` lives as long as the
+// finalizer's call.
+@private_kernel
+fn enter_cleanup(ctx: u64, slot: u64) noalloc {
+    flush_steps(ctx)
+    let cx = rt.borrow_mut(Context, ctx)
+    init_account(slot, cx.step_account, cleanup_steps(), 0, 0, cleanup_flag())
+    cx.step_account = slot
+    draw_steps(ctx)
 }
 
 @private_kernel
@@ -343,14 +403,11 @@ pub fn hirsel_core_step_leave(ctx: u64) noalloc {
     cx.step_account = parent
     if is_apart(b) {
         cx.step_tail = rt.borrow(ApartStepAccount, b).saved_tail
-        if current.refs != 0 {
-            release_account(b)
-        }
-    } else if current.refs != 0 {
+    }
+    if current.refs != 0 {
         release_account(b)
-    } else if parent != 0 {
-        let outer = rt.borrow_mut(StepAccount, parent)
-        outer.balance = outer.balance + current.balance
+    } else {
+        return_steps(b)
     }
     draw_steps(ctx)
 }
@@ -400,7 +457,8 @@ pub fn hirsel_core_step_out(ctx: u64, site: u64) -> u8 noalloc {
 @private_kernel
 fn step_catch_account(ctx: u64) -> Pair noalloc {
     let cx = rt.borrow(Context, ctx)
-    let mut p = cx.causes
+    let own = own_causes(ctx, cx.finalizer_state)
+    let mut p = rt.load64(own)
     let mut caught = 0
     let mut site = 0
     if p != 0 {
@@ -416,7 +474,7 @@ fn step_catch_account(ctx: u64) -> Pair noalloc {
         }
     }
     if caught != 0 {
-        hirsel_core_causes_drop(hirsel_core_causes_take(ctx))
+        hirsel_core_causes_drop(cut_causes(ctx, own))
     }
     hirsel_core_step_leave(ctx)
     Pair(first: caught, second: site)
