@@ -357,3 +357,268 @@ fn journal_test_live_replay_versions(
     close(take db)?
     replay_law_lower_resident(d, c, r, tasks)
 }
+
+fn replay_matrix_base() -> Result[pager.JournalReplay, Error] {
+    let mut replay = journal_initial()
+    for id in 1u32 .. 6u32 {
+        catalog.define_store_collection(
+            mut replay.state.tips[0].roots.collections,
+            id,
+            int.truncate(id),
+            mut replay.next_node,
+        )?
+    }
+    Ok(take replay)
+}
+
+fn replay_matrix_commit(broken: u64) -> Result[format.JournalCommit, Error] {
+    let mut data: List[format.JournalOp] = list.new()
+    for i in 0u64 .. 5 {
+        let id: u32 = int.truncate(i + 1)
+        let key = if i == 2 {
+            catalog.prefix(id)?
+        } else {
+            pager.log_key(id, 0)?
+        }
+        let prior = if broken == i {
+            1u32
+        } else {
+            0u32
+        }
+        list.push(mut data, format.journal_row(take key, prior, JournalPut(types.key_word(80 + i))))
+    }
+    let mut streams: List[
+        format.JournalStream,
+    ] = [format.JournalStream(key: clone(b"stream"), edit: JournalPut(types.key_word(1)))]
+    if broken == 5 {
+        let mut owner: Bytes = list.new()
+        list.fill(mut owner, 18, 0u8)
+        list.push(
+            mut streams,
+            format.JournalStream(key: format.stream_entry_key(owner, 0, 0), edit: JournalDelete),
+        )
+    }
+    Ok(format.JournalCommit(
+        branch: 0,
+        version: 1,
+        at: 123,
+        data: take data,
+        streams: take streams,
+        control: None,
+        keyed: [format.KeyedEdit(tree: 0, key: types.key_word(7), value: Some(types.key_word(9)))],
+        payload: 0,
+    ))
+}
+
+fn replay_matrix_apply(
+    mut replay: pager.JournalReplay,
+    commit: format.JournalCommit,
+    inplace: bool,
+    mut cursor: u64,
+) -> Result[(), Error] {
+    if !inplace {
+        return txn.journal_apply_commit("j-1", mut replay, commit)
+    }
+    let slot: core.Cell[Option[pages.Roots]] = cell.new(None)
+    txn.journal_apply_commit_in_place(
+        "j-1",
+        mut replay,
+        commit,
+        false,
+        mut cursor,
+        slot,
+        scoped fn(_ptr: page_layout.PagePtr) -> Result[Arc[page_layout.Page], page_layout.Error] {
+            Error(MalformedPage)
+        },
+    )
+}
+
+@test
+fn recovery_replay_refusal_matrix() -> Result[(), Error] {
+    let base = replay_matrix_base()?
+    let good = replay_matrix_commit(99)?
+    let mut clean = replay_matrix_base()?
+    txn.journal_apply_commit("j-1", mut clean, good)?
+    assert(clean.next_node > base.next_node && clean.record_bytes > base.record_bytes)
+    for inplace in [false, true] {
+        for broken in 0u64 .. 8 {
+            let mut replay = replay_matrix_base()?
+            if broken == 6 {
+                replay.limits.meta = base.record_bytes
+            } else if broken == 7 {
+                replay.record_bytes = 18446744073709551615u64
+            }
+            let bytes_before = replay.record_bytes
+            let mut cursor = 0u64
+            let bad = replay_matrix_commit(broken)?
+            let Error(Corrupt(_)) = replay_matrix_apply(mut replay, bad, inplace, mut cursor) else {
+                fail("replay accepted invalid stage \(broken)")
+            }
+            replay_law_compare(base.state.tips[0], replay.state.tips[0])
+            assert(
+                cursor == 0
+                    && replay.next_node == base.next_node
+                    && replay.record_bytes == bytes_before,
+            )
+            replay.limits.meta = base.limits.meta
+            replay.record_bytes = base.record_bytes
+            replay_matrix_apply(mut replay, good, inplace, mut cursor)?
+            replay_law_compare(clean.state.tips[0], replay.state.tips[0])
+            assert(replay.next_node == clean.next_node && replay.record_bytes == clean.record_bytes)
+            for version in [0u64, 1u64, 3u64, 18446744073709551615u64] {
+                let mut gap = clone(good)
+                gap.version = version
+                cursor = 0
+                let Error(
+                    Corrupt(Fault(why: Gap(v), ..)),
+                ) = replay_matrix_apply(mut replay, gap, inplace, mut cursor) else {
+                    fail("wrong rejection for version \(version)")
+                }
+                assert(v == version && cursor == 0 && replay.next_node == clean.next_node)
+                replay_law_compare(clean.state.tips[0], replay.state.tips[0])
+            }
+        }
+        let mut replay = l68_replay_base()?
+        let Commit(mut commit) = l68_replay_put(0, 1, 0, "stored")? else {
+            fail("expected a commit")
+        }
+        list.push(mut commit.data, format.journal_row(pager.log_key(10, 0)?, 0, JournalDelete))
+        let mut cursor = 0u64
+        assert(result.is_err(replay_matrix_apply(mut replay, commit, inplace, mut cursor)))
+        assert(cursor == 0 && replay.tiered.total == 172 && replay.next_node == 100)
+        assert(option.is_none(replay.state.tips[0].roots.collections.replay))
+    }
+    Ok(())
+}
+
+@test
+fn recovery_replay_activation_catalog_matrix(c: Clock) -> Result[(), Error] waits {
+    let mut db = test_db(c, 1073741824)
+    law_stage_seq_pair(mut db)?
+    let snapshot = catalog_snapshot(db, 1)?
+    assert(list.len(snapshot.entries) == 1 && snapshot.next_table == 3)
+    let ctx = format.DiskContext(store: StoreId(hi: 1, lo: 2), role: 2, seq: 1)
+    for fault in 0u64 .. 8 {
+        let mut collections: List[format.JournalActivationCollection] = list.new()
+        for id in 1u32 .. 4u32 {
+            if (id == 3 && fault != 4) || (id == 2 && fault == 3) {
+                continue
+            }
+            let mut kind = if id == 1 {
+                1u8
+            } else {
+                3u8
+            }
+            if (id == 1 && fault == 1) || (id == 2 && fault == 2) {
+                kind = 2
+            }
+            let key = if fault == 5 && id == 2 {
+                3u32
+            } else {
+                id
+            }
+            list.push(
+                mut collections,
+                format.JournalActivationCollection(
+                    key: catalog.prefix(key)?,
+                    kind,
+                    compress: false,
+                    log_first: 0,
+                    log_next: 0,
+                    cell_inline: None,
+                    rows: list.new(),
+                ),
+            )
+        }
+        let mut entries: List[
+            (Bytes, Bytes),
+        ] = [(clone(snapshot.entries[0].key), clone(snapshot.entries[0].record))]
+        if fault == 6 {
+            list.clear(mut entries)
+        }
+        let act = format.JournalActivation(
+            at: 2,
+            next_table: if fault == 7 {
+                2u32
+            } else {
+                4u32
+            },
+            fence: 1,
+            catalog: take entries,
+            collections: take collections,
+            payload: 0,
+        )
+        let wire = types.capacity(format.encode_activation_frame(ctx, 72, act))?
+        let mut replay = journal_initial()
+        let decoded = format.journal_decode_activation("j-1", list.slice(wire, 16, list.len(wire)))
+        if fault == 7 {
+            assert(result.is_err(decoded))
+            continue
+        }
+        let checked = txn.journal_apply_activation("j-1", mut replay, (take decoded)?)
+        if fault == 0 {
+            checked?
+            let tip = view replay.state.tips[0]
+            assert(
+                tip.head == 1
+                    && replay.record_bytes == manifest.branch_root_bytes(tip.name, tip.roots),
+            )
+        } else {
+            let Error(Corrupt(Fault(why: Malformed, ..))) = checked else {
+                fail("accepted inconsistent activation \(fault)")
+            }
+            assert(replay.next_node == 0 && replay.next_table == 1 && replay.fence == 0)
+            replay_law_compare(journal_initial().state.tips[0], replay.state.tips[0])
+        }
+    }
+    Ok(())
+}
+
+// With no Cold prefix, the exact charge of every discarded row is known.
+// A transaction may trim its own appends before they reach the journal.
+@test
+fn recovery_replay_trim_matrix() -> Result[(), Error] {
+    for n in 0u64 .. 6 {
+        let mut original = pager.empty_replay_overlay(Some(0u64))
+        for seq in 0u64 .. n {
+            pager.replay_overlay_edit(
+                mut original,
+                "j-1",
+                72,
+                pager.log_key(9, seq)?,
+                0,
+                ReplayPut(arc.new(clone(b"stored"))),
+            )?
+        }
+        let head = pager.ReplayLogHead(first: 0, next: n, cold_next: 0, row_bytes: n * 86)
+        for floor in 0u64 .. n + 2 {
+            let removed = order.min(floor, n)
+            let exact = removed * 86
+            for dropped in [exact, exact + 1, order.max(exact, 1) - 1] {
+                let mut overlay = arc.share(original)
+                let applied = replay_overlay_trim(
+                    mut overlay,
+                    "j-1",
+                    72,
+                    9,
+                    head,
+                    format.JournalTrim(floor, dropped),
+                )
+                if dropped == exact {
+                    let after = (take applied)?
+                    assert(after.next == order.max(floor, n) && after.first == floor)
+                    assert(after.row_bytes == (n - removed) * 86)
+                    assert(overlay.charged == (n - removed) * 42 + 24)
+                    assert(std.omap.len(overlay.entries) == n - removed)
+                } else {
+                    let Error(Corrupt(Fault(why: Malformed, ..))) = applied else {
+                        fail("accepted a false trim charge")
+                    }
+                    assert(overlay.charged == original.charged && option.is_none(overlay.floor))
+                    assert(std.omap.len(overlay.entries) == n && std.omap.len(overlay.trims) == 0)
+                }
+            }
+        }
+    }
+    Ok(())
+}

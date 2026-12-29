@@ -19,51 +19,29 @@ pkg fn journal_apply_commit_resolved(
     load: scoped[view] fn(page_layout.PagePtr) -> Result[Arc[page_layout.Page], page_layout.Error],
 ) -> Result[(), store.Error] {
     let mut op_start = 0u64
-    let unused_slot: core.Cell[Option[pages.Roots]] = cell.new(None)
-    journal_apply_commit_mode(
-        file,
-        mut replay,
-        commit,
-        false,
-        false,
-        mut op_start,
-        unused_slot,
-        load,
-    )
+    journal_apply_commit_mode(file, mut replay, commit, false, mut op_start, load)
 }
 
-/// Applies a decoded commit in-place when `!replay.immutable` (taking ownership
-/// of the branch roots via `replace` so `arc.with_unique` edits pages without
-/// deep copying) and defers `canonical_tree` to the end of replay.
+/// A raw chunk can hand off a prefix of this commit. Stage the remainder
+/// from that exact cursor so a refused edit can be retried on the same roots.
 pkg fn journal_apply_commit_in_place(
     file: String,
     mut replay: pager.JournalReplay,
     commit: format.JournalCommit,
     defer_canonical: bool,
     mut op_start: u64,
-    roots_slot: core.Cell[Option[pages.Roots]],
+    _roots_slot: core.Cell[Option[pages.Roots]],
     load: scoped[view] fn(page_layout.PagePtr) -> Result[Arc[page_layout.Page], page_layout.Error],
 ) -> Result[(), store.Error] {
-    journal_apply_commit_mode(
-        file,
-        mut replay,
-        commit,
-        !replay.immutable,
-        defer_canonical,
-        mut op_start,
-        roots_slot,
-        load,
-    )
+    journal_apply_commit_mode(file, mut replay, commit, defer_canonical, mut op_start, load)
 }
 
 fn journal_apply_commit_mode(
     file: String,
     mut replay: pager.JournalReplay,
     commit: format.JournalCommit,
-    in_place: bool,
     defer_canonical: bool,
     mut op_start: u64,
-    roots_slot: core.Cell[Option[pages.Roots]],
     load: scoped[view] fn(page_layout.PagePtr) -> Result[Arc[page_layout.Page], page_layout.Error],
 ) -> Result[(), store.Error] {
     // Section 3.4 step 6: the branch must exist, and the version is its head + 1.
@@ -79,52 +57,10 @@ fn journal_apply_commit_mode(
         return Error(format.disk_fault(file, 0, Gap(commit.version)))
     }
     format.replay_within_limits(file, replay.limits, commit)?
-    if in_place {
-        let taken = replace(mut replay.state.tips[i].roots, pages.empty_roots())
-        let _ = cell.replace(roots_slot, Some(take taken))
-        let state_cell: core.Cell[
-            (u64, u64, u64, u64),
-        ] = cell.new((replay.next_node, replay.tiered.total, replay.record_bytes, op_start))
-        let tiered_exact = replay.tiered.exact
-        let applied = manifest.disk_allocation(
-            scoped fn() -> Result[(), store.Error] {
-                let mut owned_roots = option.unwrap(cell.replace(roots_slot, None))
-                let (init_node, init_tiered, init_record, init_ops) = cell.get(state_cell)
-                let mut next_node = init_node
-                let mut tiered = pager.ReplayTieredAccount(total: init_tiered, exact: tiered_exact)
-                let mut record_bytes = init_record
-                let mut done_ops = init_ops
-                let res = apply_commit_edits(
-                    file,
-                    commit,
-                    mut owned_roots,
-                    mut next_node,
-                    mut tiered,
-                    mut record_bytes,
-                    mut done_ops,
-                    replay.immutable,
-                    defer_canonical,
-                    replay.limits.meta,
-                    load,
-                )
-                let _ = cell.replace(roots_slot, Some(take owned_roots))
-                cell.set(state_cell, (next_node, tiered.total, record_bytes, done_ops))
-                res
-            },
-        )
-        if let Some(take restored) = cell.replace(roots_slot, None) {
-            replay.state.tips[i].roots = take restored
-        }
-        let (final_node, final_tiered, final_record, final_ops) = cell.get(state_cell)
-        replay.next_node = final_node
-        replay.tiered.total = final_tiered
-        op_start = final_ops
-        applied?
-        replay.record_bytes = final_record
-        replay.state.tips[i].head = commit.version
-        replay.state.tips[i].at = commit.at
-        return Ok(())
+    if op_start > list.len(commit.data) {
+        return Error(format.disk_fault(file, 0, Malformed))
     }
+    let start = op_start
     // Page edits raise Capacity where they are refused. The commit is applied
     // to roots shared from the branch and installed whole, so a refusal is
     // returned with the replay state as it was before the commit.
@@ -142,7 +78,7 @@ fn journal_apply_commit_mode(
                 exact: replay.tiered.exact,
             )
             let mut record_bytes = replay.record_bytes
-            let mut done_ops = 0u64
+            let mut done_ops = start
             apply_commit_edits(
                 file,
                 commit,
@@ -160,6 +96,7 @@ fn journal_apply_commit_mode(
         },
     )?
     replay.state.tips[i].roots = take roots
+    op_start = list.len(commit.data)
     replay.next_node = next_node
     replay.tiered.total = tiered_total
     replay.record_bytes = record_bytes
@@ -207,7 +144,15 @@ fn apply_commit_edits(
             pages.canonical_roots(mut roots)?
         }
         next_node = draw - 1
-        record_bytes = record_bytes - before + manifest.keyed_root_record_bytes(roots.keyed)
+        let Some(base) = int.checked_sub(record_bytes, before) else {
+            return Error(format.disk_fault(file, 0, Malformed))
+        }
+        let Some(
+            updated,
+        ) = int.checked_add(base, manifest.keyed_root_record_bytes(roots.keyed)) else {
+            return Error(format.disk_fault(file, 0, Malformed))
+        }
+        record_bytes = updated
         if record_bytes > meta_limit {
             return Error(format.disk_fault(file, 0, Malformed))
         }
@@ -273,8 +218,6 @@ fn replay_log_trim(
     }
 }
 
-type ReplayRowCursor: key = DecodedRow | KeepOffset | RewindOnError
-
 fn replay_data_row(
     file: String,
     mut tree: pages.PageTree,
@@ -282,7 +225,7 @@ fn replay_data_row(
     value: Option[View[Bytes]],
     prior: u32,
     kind: Option[page_descriptor.CollectionKind],
-    mut cursor: ReplayRowCursor,
+    raw_row: bool,
     mut next_stamp: u64,
     load: scoped fn(page_layout.PagePtr) -> Result[Arc[page_layout.Page], page_layout.Error],
 ) -> Result[(), store.Error] {
@@ -300,7 +243,6 @@ fn replay_data_row(
         if seq != limits.next || seq == 18446744073709551615u64 {
             return Error(format.disk_fault(file, 0, Malformed))
         }
-        cursor = RewindOnError
         if lazy {
             return journal.apply_log_append_resolved(
                 mut tree,
@@ -319,11 +261,8 @@ fn replay_data_row(
             match pages.row_prior_resolved(tree, key, load) {
                 Ok(p) => p,
                 Error(problem) => {
-                    if cursor == KeepOffset {
-                        cursor = RewindOnError
-                        if problem == MalformedPage {
-                            return Error(format.disk_fault(file, 0, Malformed))
-                        }
+                    if raw_row && problem == MalformedPage {
+                        return Error(format.disk_fault(file, 0, Malformed))
                     }
                     return Error(pages.page_error(problem))
                 },
@@ -346,7 +285,6 @@ fn replay_data_row(
     } else {
         None
     }
-    cursor = RewindOnError
     let applied = match value {
         Some(
             stored,
@@ -391,43 +329,38 @@ fn apply_raw_data_ops(
     let domain = pages.tree_domain(tree)
     while cur_op < op_count limit op_count {
         let op_at = cur_at
-        let kind = format.disk_number(file, raw, mut cur_at, 1)?
+        let mut pos = op_at
+        let kind = format.disk_number(file, raw, mut pos, 1)?
         if kind == 4 {
-            cur_at = op_at
             fell_back = true
             return Ok(())
         }
         if kind == 3 {
-            if list.len(raw) - cur_at < 20 {
+            if list.len(raw) - pos < 20 {
                 return Error(format.disk_fault(file, op_at, Malformed))
             }
-            let collection: u32 = list.word_be(raw, cur_at)
-            let floor = (list.word_be(raw, cur_at + 4) : u64)
-            let dropped = (list.word_be(raw, cur_at + 12) : u64)
-            cur_at += 20
+            let collection: u32 = list.word_be(raw, pos)
+            let floor = (list.word_be(raw, pos + 4) : u64)
+            let dropped = (list.word_be(raw, pos + 12) : u64)
+            pos += 20
             if domain != CollectionMap {
                 return Error(format.disk_fault(file, 0, Malformed))
             }
             let trim_key = catalog.prefix(collection)?
             let (_, tiered, _) = replay_collection(file, tree, trim_key)?
             if option.is_some(tiered) {
-                cur_at = op_at
                 fell_back = true
                 return Ok(())
             }
-            if let Error(
-                take problem,
-            ) = replay_log_trim(
+            replay_log_trim(
                 file,
                 mut tree,
                 trim_key,
                 format.JournalTrim(floor, dropped),
                 mut next_stamp,
                 load,
-            ) {
-                cur_at = op_at
-                return Error(take problem)
-            }
+            )?
+            cur_at = pos
             cur_op += 1
             next_node = next_stamp - 1
             continue
@@ -435,14 +368,14 @@ fn apply_raw_data_ops(
         if kind != 1 && kind != 2 {
             return Error(format.disk_fault(file, op_at, Malformed))
         }
-        let (key_lo, key_hi) = format.skip_disk_blob(file, raw, mut cur_at, 4096)?
-        let prior_u64 = format.disk_number(file, raw, mut cur_at, 4)?
+        let (key_lo, key_hi) = format.skip_disk_blob(file, raw, mut pos, 4096)?
+        let prior_u64 = format.disk_number(file, raw, mut pos, 4)?
         if prior_u64 > types.FORMAT_VALUE_MAX + 1 {
             return Error(format.disk_fault(file, op_at, Malformed))
         }
         let prior: u32 = int.truncate(prior_u64)
         let (val_lo, val_hi) = if kind == 1 {
-            let (vlo, vhi) = format.skip_disk_blob(file, raw, mut cur_at, types.FORMAT_VALUE_MAX)?
+            let (vlo, vhi) = format.skip_disk_blob(file, raw, mut pos, types.FORMAT_VALUE_MAX)?
             if vhi - vlo > value_limit {
                 return Error(format.disk_fault(file, 0, Malformed))
             }
@@ -454,7 +387,6 @@ fn apply_raw_data_ops(
         let collection = if domain == CollectionMap {
             let (coll_kind, tiered, _) = replay_collection(file, tree, key)?
             if option.is_some(tiered) {
-                cur_at = op_at
                 fell_back = true
                 return Ok(())
             }
@@ -467,25 +399,8 @@ fn apply_raw_data_ops(
         } else {
             None
         }
-        let mut cursor = KeepOffset
-        if let Error(
-            take problem,
-        ) = replay_data_row(
-            file,
-            mut tree,
-            key,
-            value,
-            prior,
-            collection,
-            mut cursor,
-            mut next_stamp,
-            load,
-        ) {
-            if cursor == RewindOnError {
-                cur_at = op_at
-            }
-            return Error(take problem)
-        }
+        replay_data_row(file, mut tree, key, value, prior, collection, true, mut next_stamp, load)?
+        cur_at = pos
         cur_op += 1
         next_node = next_stamp - 1
     }
@@ -524,15 +439,32 @@ pkg fn journal_apply_activation(
             let mut roots = pages.share_roots(replay.state.tips[0u64].roots)
             let mut next_stamp = catalog.stamp_after(replay.next_node)?
             let private_from = next_stamp
-            for (cat_key, cat_val) in act.catalog {
-                if list.len(cat_val) > value_limit {
+            let mut kinds: Map[u32, u8] = map.new()
+            types.capacity(map.try_reserve(mut kinds, list.len(act.collections)))?
+            for i in 0 .. list.len(act.catalog) {
+                let (cat_key, cat_val) = act.catalog[i]
+                if list.len(cat_val) > value_limit || (i != 0 && act.catalog[i - 1].0 >= cat_key) {
                     return Error(format.disk_fault(file, 0, Malformed))
                 }
                 let decoded = match indexes.decode_catalog_row(cat_key, cat_val) {
                     Ok(take row) => take row,
                     Error(_) => return Error(format.disk_fault(file, 0, Malformed)),
                 }
-                if decoded.id == 0u32 || decoded.id >= act.next_table {
+                if decoded.id >= act.next_table || map.contains(kinds, decoded.id) {
+                    return Error(format.disk_fault(file, 0, Malformed))
+                }
+                map.insert(
+                    mut kinds,
+                    decoded.id,
+                    pages.descriptor_kind_byte(indexes.catalog_kind(decoded.record)),
+                )
+                if let CatalogSeqTable(counter) = decoded.record {
+                    if counter >= act.next_table || map.contains(kinds, counter) {
+                        return Error(format.disk_fault(file, 0, Malformed))
+                    }
+                    map.insert(mut kinds, counter, pages.descriptor_kind_byte(CellCollection))
+                }
+                if map.len(kinds) > list.len(act.collections) {
                     return Error(format.disk_fault(file, 0, Malformed))
                 }
                 pages
@@ -551,6 +483,13 @@ pkg fn journal_apply_activation(
             }
             let coll_inline = roots.collections.inline
             for col in act.collections {
+                if list.len(col.key) != 4 || col.log_first > col.log_next {
+                    return Error(format.disk_fault(file, 0, Malformed))
+                }
+                let id: u32 = list.word_be(col.key, 0)
+                if map.remove(mut kinds, id) != Some(col.kind) {
+                    return Error(format.disk_fault(file, 0, Malformed))
+                }
                 let mut child = arc.share(empty_coll)
                 for (rk, rv) in col.rows {
                     if list.len(rv) > value_limit {
@@ -599,6 +538,9 @@ pkg fn journal_apply_activation(
                     private_from,
                     mut next_stamp,
                 ))?
+            }
+            if map.len(kinds) != 0 {
+                return Error(format.disk_fault(file, 0, Malformed))
             }
             if !replay.immutable {
                 pages.canonical_roots(mut roots)?
@@ -761,7 +703,6 @@ fn journal_apply_ops_mode(
                     JournalPut(stored) => Some(stored),
                     JournalDelete => None,
                 }
-                let mut cursor = DecodedRow
                 replay_data_row(
                     file,
                     mut tree,
@@ -769,7 +710,7 @@ fn journal_apply_ops_mode(
                     value,
                     row.prior,
                     collection,
-                    mut cursor,
+                    false,
                     mut next_stamp,
                     load,
                 )?
@@ -915,7 +856,12 @@ pkg fn replay_overlay_trim(
                 take trims,
                 _,
             ) = std.omap.insert(mut ids, overlay.trims, std.omap.len(overlay.trims), proof)
-            let charged = overlay.charged - removed + 24
+            let Some(left) = int.checked_sub(overlay.charged, removed) else {
+                return Error(format.disk_fault(path, at, Malformed))
+            }
+            let Some(charged) = int.checked_add(left, 24) else {
+                return Error(format.disk_fault(path, at, Malformed))
+            }
             Ok(arc
                 .new(pages.ReplayOverlay(
                 entries: take overlay_entries,
@@ -1041,7 +987,12 @@ fn replay_tiered_edit(
                 seq_bounds,
                 mut stamp,
             ))?
-            let charged = previous.charged - previous_charge + overlay.charged
+            let Some(left) = int.checked_sub(previous.charged, previous_charge) else {
+                return Error(format.disk_fault(file, 0, Malformed))
+            }
+            let Some(charged) = int.checked_add(left, overlay.charged) else {
+                return Error(format.disk_fault(file, 0, Malformed))
+            }
             let mut ids = previous.ids
             let (
                 take collections,
@@ -1126,7 +1077,10 @@ fn replay_trim_edit(
     let start = pager.ReplayLogHead(
         first: window.first,
         next: window.next,
-        cold_next: option.unwrap(overlay.cold_next),
+        cold_next: match overlay.cold_next {
+            Some(next) => next,
+            None => return Error(format.disk_fault(file, 0, Malformed)),
+        },
         row_bytes: before.row_bytes,
     )
     let revised = replay_overlay_trim(mut overlay, file, 0, collection, start, trim)?

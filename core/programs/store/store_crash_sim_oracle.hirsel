@@ -22,9 +22,10 @@ type CsimEvidence {
     // The most commits one journal write takes (OpenPlan.group_commits).
     group: u64,
     // The pack files (by leaf) a scrub tour reported on a Memory store and
-    // a published cut then repaired (§11.17), less any a later fault
-    // receipt names again. A Corrupt naming one is not excused.
-    repaired: Map[String, ()]
+    // a published cut then repaired (§11.17), less any damaged again.
+    // A Corrupt naming one is not excused.
+    repaired: Map[String, ()],
+    withdrawn_repair: Option[(u64, u64, String)]
 }
 
 // A damaging journal write or rot, with the number of worlds the history
@@ -44,6 +45,7 @@ fn csim_evidence(group: u64) -> CsimEvidence {
         crashes: 0,
         group: group,
         repaired: map.new(),
+        withdrawn_repair: None,
     )
 }
 
@@ -78,7 +80,7 @@ fn csim_journal_end(p: String) -> bool {
 fn csim_without_writes(rs: List[CsimWrite], mount: u64, site: u64) -> List[CsimWrite] {
     let mut kept: List[CsimWrite] = list.new()
     for w in rs {
-        if w.receipt.mount != mount || w.receipt.site != site {
+        if w.receipt.mount != mount || w.receipt.site != site || w.receipt.op == "rot" {
             list.push(
                 mut kept,
                 CsimWrite(worlds: w.worlds, crashes: w.crashes, receipt: clone(w.receipt)),
@@ -95,7 +97,7 @@ fn csim_without(
 ) -> List[std.sim.world.Receipt] {
     let mut kept: List[std.sim.world.Receipt] = list.new()
     for r in rs {
-        if r.mount != mount || r.site != site {
+        if r.mount != mount || r.site != site || r.op == "rot" {
             list.push(mut kept, clone(r))
         }
     }
@@ -106,20 +108,26 @@ fn csim_without(
 // Undelivered one withdraws its site's receipts: the reply that would have
 // shown the fault never reached the store.
 fn csim_note(mut ev: CsimEvidence, take r: std.sim.world.Receipt, worlds: u64) {
-    match r.outcome {
-        Undelivered => (),
-        DamagedRead => (),
-        std.sim.world.Refused
-            | std.sim.world.Barrier(..)
-            | std.sim.world.Acknowledged
-            | std.sim.world.Persisted
-            | std.sim.world.Torn(..)
-            | std.sim.world.Rotted => {
-            let _ = map.remove(mut ev.repaired, csim_leaf(r.path))
-        },
+    // The tap emits a site's withdrawal before serving its next request.
+    // Rot occurs before the request and survives even an undelivered reply.
+    if let Some((mount, site, _)) = view ev.withdrawn_repair {
+        if mount != r.mount || site != r.site {
+            ev.withdrawn_repair = None
+        }
+    }
+    if let Acknowledged | Rotted | Torn(..) = r.outcome {
+        let leaf = csim_leaf(r.path)
+        if let Some(_) = map.remove(mut ev.repaired, leaf) {
+            if let Acknowledged = r.outcome {
+                ev.withdrawn_repair = Some((r.mount, r.site, take leaf))
+            }
+        }
     }
     match r.outcome {
         Undelivered => {
+            if let Some((_, _, take leaf)) = replace(mut ev.withdrawn_repair, None) {
+                map.insert(mut ev.repaired, take leaf, ())
+            }
             ev.seen = csim_without(ev.seen, r.mount, r.site)
             ev.persisted = csim_without(ev.persisted, r.mount, r.site)
             ev.journal = csim_without_writes(ev.journal, r.mount, r.site)
@@ -189,96 +197,42 @@ fn csim_record_d6(
     }
 }
 
-// An Io or Poisoned error is excused only by a refusal or a failed barrier
-// the server delivered on this mount, or by a damaged read on it.
+// The simulator delivers EIO on a fault or failed barrier and ENOSPC
+// on a short write. Io and Poisoned carry the errno but no filename.
 fn csim_io_excused(ev: CsimEvidence, e: Error) -> bool {
-    if !csim_io(e) {
+    let Io(Other(code)) | Poisoned(Other(code)) = e else {
         return false
     }
     for r in ev.seen {
-        match r.outcome {
-            Refused => return true,
-            Barrier(_) => return true,
-            DamagedRead => return true,
-            std.sim.world.Acknowledged
-                | std.sim.world.Undelivered
-                | std.sim.world.Persisted
-                | std.sim.world.Torn(..)
-                | std.sim.world.Rotted => (),
+        if let Refused = r.outcome {
+            if (option.is_none(r.fault) && code == 28) || (option.is_some(r.fault) && code == 5) {
+                return true
+            }
+        } else if let Barrier(_) = r.outcome && code == 5 {
+            return true
         }
     }
     false
 }
 
-// Corrupt is excused only by a damaged read of the file it names (by leaf,
-// so damage a backup copied out of `s/` still names its source), and
-// Unsupported by any damaged read on this mount. A pack a published cut
-// repaired is no excuse until a later fault receipt names it again.
 fn csim_damage_excused(ev: CsimEvidence, e: Error) -> bool {
-    if let Corrupt(f) = e {
-        if map.contains(ev.repaired, f.file) {
-            return false
-        }
+    let Corrupt(f) = e else {
+        return false
     }
+    let leaf = csim_leaf(f.file)
+    if map.contains(ev.repaired, leaf) {
+        return false
+    }
+    // A backup may report just its source leaf. A qualified report binds
+    // the whole path, relative to the tapped root or absolute.
     for r in ev.seen {
-        if csim_damaged_read(r) {
-            match e {
-                Corrupt(f) => if csim_leaf(r.path) == f.file {
-                    return true
-                },
-                Unsupported(_) => return true,
-                store.Held
-                    | store.NotFound
-                    | store.Io(..)
-                    | store.Poisoned(..)
-                    | store.JournalStopped(..)
-                    | store.Full(..)
-                    | store.Limit(..)
-                    | store.Schema(..)
-                    | store.Stale(..)
-                    | store.Decode(..)
-                    | store.Exists(..)
-                    | store.Missing(..)
-                    | store.Changed(..)
-                    | store.Conflict(..)
-                    | store.Undeclared(..)
-                    | store.NoLevel(..)
-                    | store.Behind(..)
-                    | store.Gone(..)
-                    | store.Unseen(..)
-                    | store.Diverged(..)
-                    | store.Foreign
-                    | store.MigrationFault
-                    | store.BelowFloor
-                    | store.ExportDirectory
-                    | store.Fenced(..)
-                    | store.Lost
-                    | store.Superseded(..)
-                    | store.Undecided
-                    | store.Declared(..)
-                    | store.NotCurrent(..)
-                    | store.Endpoint(..)
-                    | store.HistoryMissing(..)
-                    | store.Reclaimed(..)
-                    | store.Retired
-                    | store.PlaceRemoved
-                    | store.Remote(..)
-                    | store.Missed
-                    | store.Tiered(..)
-                    | store.NotReady(..)
-                    | store.Drift(..)
-                    | store.LimitsDiffer(..)
-                    | store.Attached(..)
-                    | store.Stream(..)
-                    | store.Latched(..)
-                    | store.UnsupportedDescribeVersion(..)
-                    | store.PlanMismatch(..)
-                    | store.ValidationFailed(..)
-                    | store.NewStore(..)
-                    | store.WindowsBacked(..)
-                    | store.WindowOpen(..)
-                    | store.IndexRevision(..) => return false,
-            }
+        if csim_damaged_read(r)
+            && (
+                r.path == f.file
+                    || (leaf == f.file && csim_leaf(r.path) == leaf)
+                    || r.path == "/\(f.file)"
+            ) {
+            return true
         }
     }
     false
@@ -317,7 +271,9 @@ fn csim_end_lost(ev: CsimEvidence, w: std.sim.world.Receipt, open_seen: u64) -> 
     string.push(mut end_path, ".end")
     for j in 0 .. list.len(ev.journal_ends) {
         let we = ev.journal_ends[j]
-        if we.receipt.path != end_path {
+        if we.receipt.path != end_path
+            || we.receipt.mount != w.mount
+            || we.receipt.crashes != w.crashes {
             continue
         }
         let end_durable = if let Some(Rot) = we.receipt.fault {
@@ -432,7 +388,7 @@ fn csim_spend_writes(ws: List[CsimWrite], mark: u64) -> List[CsimWrite] {
     for i in mark .. list.len(ws) {
         list.push(
             mut kept,
-            CsimWrite(worlds: 0, crashes: ws[i].crashes, receipt: clone(ws[i].receipt)),
+            CsimWrite(worlds: 1, crashes: ws[i].crashes, receipt: clone(ws[i].receipt)),
         )
     }
     take kept
@@ -441,7 +397,7 @@ fn csim_spend_writes(ws: List[CsimWrite], mark: u64) -> List[CsimWrite] {
 // After an accepted recovery, drained `mark` journal and END receipts before
 // its open. Open rotated to a new segment, so a fault in an older one now
 // reads as Corrupt (below the successor's `prev_end`) and drops nothing; a
-// fault in open's own writes bounds nothing but the recovered world.
+// fault in open's own writes belongs to the new one-world history.
 fn csim_recovery_spends(mut ev: CsimEvidence, mark: CsimMark) {
     ev.journal = csim_spend_writes(ev.journal, mark.journal)
     ev.journal_ends = csim_spend_writes(ev.journal_ends, mark.ends)
@@ -492,7 +448,10 @@ fn csim_final_close(take reopened: Db, mut st: CsimState) -> Result[(), Error] w
             refused = Some(clone(e))
         }
     }
-    let checked = trust_directory(log_directory(db)?)
+    let checked = match log_directory(db) {
+        Ok(directory) => trust_directory(directory),
+        Error(take problem) => Error(take problem),
+    }
     csim_drain(mut st)
     let mut damage: Option[Error] = None
     if let Error(e) = checked {

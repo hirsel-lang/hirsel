@@ -734,10 +734,25 @@ fn reader_cache_buffered_pack(
     seq: u64,
     take buf: Arc[Bytes],
 ) {
+    if map.contains(indexed.packs, seq) {
+        return ()
+    }
     if let Ok(()) = map.try_reserve(mut indexed.packs, 1) {
         if let Ok(()) = list.try_reserve(mut indexed.dirty_packs, 1) {
             map.insert(mut indexed.packs, seq, BufferedPack(buf: take buf))
             list.push(mut indexed.dirty_packs, seq)
+        }
+    }
+}
+
+fn reader_discard_buffer(mut indexed: IndexedCheckpointReader, seq: u64) {
+    if let Some(BufferedPack(..)) = map.get(indexed.packs, seq) {
+        let _ = map.remove(mut indexed.packs, seq)
+        for i in 0 .. list.len(indexed.dirty_packs) {
+            if indexed.dirty_packs[i] == seq {
+                let _ = list.swap_remove(mut indexed.dirty_packs, i)
+                break
+            }
         }
     }
 }
@@ -843,16 +858,16 @@ fn reader_extent(
         None => reader_shared_pack_bytes(indexed, seq),
     }
     if let Some(whole) = view buffered {
-        return buffered_extent(name, seq, whole, offset, width, digest, index)
+        let copied = buffered_extent(name, seq, whole, offset, width, digest, index)
+        if let Error(Corrupt(_)) = view copied {
+            reader_discard_buffer(mut indexed, seq)
+        }
+        return take copied
     }
     let pack = reader_take_pack(d, mut indexed, seq, name, offset)?
     match take pack {
         BufferedPack(buf: take whole) => {
-            let copied = buffered_extent(name, seq, whole, offset, width, digest, index)
-            if let Ok(()) = map.try_reserve(mut indexed.packs, 1) {
-                map.insert(mut indexed.packs, seq, BufferedPack(buf: take whole))
-            }
-            take copied
+            buffered_extent(name, seq, whole, offset, width, digest, index)
         },
         OpenPack(file: mut opened, size, reads) => {
             if offset > size || width > size - offset {
@@ -951,6 +966,7 @@ fn read_unindexed_frame(
     path: String,
     place: page_layout.LocatedFrame,
     class: u8,
+    allow_direct: bool,
 ) -> Result[Bytes, store.Error] waits {
     let expected = CheckpointFrame(place, class, digest: [0; 32])
     let mut file = checkpoint_frame_file(d, expected, place, class)?
@@ -968,9 +984,14 @@ fn read_unindexed_frame(
             return Error(take e)
         },
     }
-    if header.class != format.pack_class_from_byte(class) {
+    if header.class != format.pack_class_from_byte(class)
+        && !(allow_direct && class == 1 && header.class == format.pack_class_from_byte(4)) {
         let _ = host.close(take file)
         return Error(format.disk_fault(path, 0, Header))
+    }
+    if header.class == Some(CheckpointBlobPack) && place.logical != place.wire {
+        let _ = host.close(take file)
+        return Error(format.disk_fault(path, place.offset, Flags))
     }
     let raw = match read_disk_bytes(mut file, path, place.offset, 16 + int.widen(place.wire)) {
         Ok(take r) => take r,
@@ -995,7 +1016,7 @@ fn recovery_frame(
     let d = source.d
     let id = source.id
     match source.mode {
-        UnindexedCheckpoint => read_unindexed_frame(d, id, path, place, class),
+        UnindexedCheckpoint => read_unindexed_frame(d, id, path, place, class, false),
         IndexedCheckpoint(mut indexed) => {
             let frame = indexed_frame_row(d, mut indexed, place)?
             check_frame_row(path, frame, place, class)?
@@ -1018,7 +1039,7 @@ fn recovery_page_image_named(
     let id = source.id
     match source.mode {
         UnindexedCheckpoint => {
-            let raw = read_unindexed_frame(d, id, path, place, 0)?
+            let raw = read_unindexed_frame(d, id, path, place, 0, false)?
             return decode_memory_page(path, id, ptr, take raw, domain)
         },
         IndexedCheckpoint(mut indexed) => {
@@ -1033,10 +1054,12 @@ fn recovery_page_image_named(
             if let Some(whole) = view buffered {
                 let size = list.len(whole)
                 if place.offset > size || 16 + width > size - place.offset {
+                    reader_discard_buffer(mut indexed, place.pack)
                     return Error(format.disk_fault(path, place.offset, Truncated))
                 }
                 let slice = list.slice(whole, place.offset, place.offset + 16 + width)
                 if !verify_checkpoint_frame_digest(place.pack, place.offset, slice, frame.digest) {
+                    reader_discard_buffer(mut indexed, place.pack)
                     return Error(format.disk_fault(path, place.offset, Checksum))
                 }
                 return decode_memory_page_from_frame(path, id, ptr, slice, domain)
@@ -1165,6 +1188,30 @@ fn recovery_page(
                             mut has_tiered,
                             mut graph,
                         )?
+                    } else if child.stamp != 0 {
+                        if child.stamp >= source.next_stamp || child.offset < 72 {
+                            return Error(format.disk_fault(
+                                paged_pack_path(child.pack)?,
+                                child.offset,
+                                Malformed,
+                            ))
+                        }
+                        if let Some(held) = inventory {
+                            let Some(pack) = map.get(held.packs, child.pack) else {
+                                return Error(format.disk_fault(
+                                    paged_pack_path(child.pack)?,
+                                    child.offset,
+                                    Dangling(child.stamp),
+                                ))
+                            }
+                            if pack.class != 0 {
+                                return Error(format.disk_fault(
+                                    paged_pack_path(child.pack)?,
+                                    child.offset,
+                                    Malformed,
+                                ))
+                            }
+                        }
                     }
                     list.push(mut kids, child.stamp)
                 } else {
@@ -1196,16 +1243,11 @@ fn recovery_page(
                             if listed.class != 1 && (listed.class != 4 || !held.allow_tiered) {
                                 return Error(format.disk_fault(name, body.offset, Malformed))
                             }
-                            listed.class
+                            Some(listed.class)
                         },
-                        None => 1u8,
+                        None => None,
                     }
-                    let wire = recovery_frame(
-                        mut source,
-                        name,
-                        page_layout.blob_frame(body),
-                        class,
-                    )?
+                    let wire = recovery_blob(mut source, name, body, class)?
                     let mut zstd = zstd_slot()
                     let frame = read_tiered_frame(
                         name,
@@ -1321,51 +1363,13 @@ pkg fn recover_indexed_with_reader(
             validate_deferred_target(inventory, queued.target)?
         }
         let descend = !allow_lazy || has_tiered
-        for tip in record.branches {
-            recovery_roots(
-                mut source,
-                Some(inventory),
-                tip.roots,
-                descend,
-                mut has_tiered,
-                mut graph,
-            )?
-        }
-        for held in record.pins {
-            recovery_roots(
-                mut source,
-                Some(inventory),
-                held.roots,
-                descend,
-                mut has_tiered,
-                mut graph,
-            )?
-        }
+        walk_holders(mut source, record, inventory, descend, mut has_tiered, mut graph)?
         // If a lazy candidate turned out to hold a Tiered collection, finish the
         // full resident walk cleanly in exact postorder using the cached index.
         if allow_lazy && !descend && has_tiered {
             graph = take initial
             let mut tiered_seen = false
-            for tip in record.branches {
-                recovery_roots(
-                    mut source,
-                    Some(inventory),
-                    tip.roots,
-                    true,
-                    mut tiered_seen,
-                    mut graph,
-                )?
-            }
-            for held in record.pins {
-                recovery_roots(
-                    mut source,
-                    Some(inventory),
-                    held.roots,
-                    true,
-                    mut tiered_seen,
-                    mut graph,
-                )?
-            }
+            walk_holders(mut source, record, inventory, true, mut tiered_seen, mut graph)?
         }
     }
     let lazy = allow_lazy && !has_tiered
@@ -1387,6 +1391,23 @@ pkg fn recover_indexed_with_reader(
             checkpoint_cache: take checkpoint_cache,
         ),
     ))
+}
+
+fn walk_holders(
+    mut source: CheckpointReader,
+    record: PageManifest,
+    inventory: RecoveryInventory,
+    descend: bool,
+    mut tiered: bool,
+    mut graph: PageGraph,
+) -> Result[(), store.Error] waits {
+    for tip in record.branches {
+        recovery_roots(mut source, Some(inventory), tip.roots, descend, mut tiered, mut graph)?
+    }
+    for held in record.pins {
+        recovery_roots(mut source, Some(inventory), held.roots, descend, mut tiered, mut graph)?
+    }
+    Ok(())
 }
 
 pkg fn checked_holder_graph(
@@ -1412,13 +1433,10 @@ pkg fn checked_holder_graph(
     )?
     let mut graph = clone(lists.live_graph)
     let mut tiered = false
-    for tip in record.branches {
-        recovery_roots(mut source, Some(inventory), tip.roots, false, mut tiered, mut graph)?
-    }
-    for held in record.pins {
-        recovery_roots(mut source, Some(inventory), held.roots, false, mut tiered, mut graph)?
-    }
-    close_checkpoint_reader(take source)?
+    let walked = walk_holders(mut source, record, inventory, false, mut tiered, mut graph)
+    let closed = close_checkpoint_reader(take source)
+    walked?
+    closed?
     Ok(take graph)
 }
 
@@ -1429,7 +1447,9 @@ pkg fn recover_indexed_holders_from_packs(
     packs: Map[u64, pages.PagePack],
     allow_tiered: bool,
 ) -> Result[PageGraph, store.Error] waits {
-    let root = option.unwrap(record.checkpoint)
+    let Some(root) = record.checkpoint else {
+        return Error(format.disk_fault("MANIFEST", 72, Malformed))
+    }
     let mut source = open_checkpoint_reader(d, id, root, record.next_stamp)?
     let mut graph = PageGraph(stamps: map.new(), frames: map.new(), postorder: list.new())
     let inventory = RecoveryInventory(
@@ -1437,14 +1457,11 @@ pkg fn recover_indexed_holders_from_packs(
         next_stamp: record.next_stamp,
         allow_tiered,
     )
-    let mut has_tiered = false
-    for tip in record.branches {
-        recovery_roots(mut source, Some(inventory), tip.roots, true, mut has_tiered, mut graph)?
-    }
-    for held in record.pins {
-        recovery_roots(mut source, Some(inventory), held.roots, true, mut has_tiered, mut graph)?
-    }
-    close_checkpoint_reader(take source)?
+    let mut tiered = false
+    let walked = walk_holders(mut source, record, inventory, true, mut tiered, mut graph)
+    let closed = close_checkpoint_reader(take source)
+    walked?
+    closed?
     Ok(take graph)
 }
 
@@ -1457,7 +1474,7 @@ pkg fn recover_indexed_collection_tree(
     let mut source = open_checkpoint_reader_for(d, tree)?
     let mut graph = PageGraph(stamps: map.new(), frames: map.new(), postorder: list.new())
     let mut has_tiered = false
-    recovery_page(
+    let walked = recovery_page(
         mut source,
         None,
         tree.root,
@@ -1466,8 +1483,10 @@ pkg fn recover_indexed_collection_tree(
         descend_collections,
         mut has_tiered,
         mut graph,
-    )?
-    close_checkpoint_reader(take source)?
+    )
+    let closed = close_checkpoint_reader(take source)
+    walked?
+    closed?
     let empty_collection = disk_allocation(
         fn() -> Result[Arc[page_layout.Page], store.Error] {
             Ok(page_layout.empty(0, 0, Collection))
@@ -1588,12 +1607,51 @@ pkg fn reader_load_collection_page(
     }
 }
 
+fn recovery_blob(
+    mut source: CheckpointReader,
+    name: String,
+    body: page_layout.BlobRef,
+    expected: Option[u8],
+) -> Result[Bytes, store.Error] waits {
+    if body.stamp >= source.next_stamp
+        || body.len > BLOB_LIMIT - 8
+        || !page_layout.valid_ref(body) {
+        return Error(format.disk_fault(name, body.offset, Malformed))
+    }
+    let place = page_layout.blob_frame(body)
+    let d = source.d
+    let id = source.id
+    match source.mode {
+        UnindexedCheckpoint => read_unindexed_frame(
+            d,
+            id,
+            name,
+            place,
+            option.unwrap_or(expected, 1),
+            option.is_none(expected),
+        ),
+        IndexedCheckpoint(mut indexed) => {
+            let frame = indexed_frame_row(d, mut indexed, place)?
+            if frame.class != 1 && frame.class != 4 {
+                return Error(format.disk_fault(name, body.offset, Malformed))
+            }
+            check_frame_row(name, frame, place, option.unwrap_or(expected, frame.class))?
+            if frame.class == 1 && body.wire != body.len {
+                return Error(format.disk_fault(name, body.offset, Flags))
+            }
+            reader_frame_bytes(d, mut indexed, name, frame)
+        },
+    }
+}
+
 pkg fn reader_load_blob(
     mut source: CheckpointReader,
     body: page_layout.BlobRef,
 ) -> Result[Arc[Bytes], store.Error] waits {
     let name = paged_pack_path(body.pack)?
-    if body.len > BLOB_LIMIT - 8 || body.wire != body.len {
+    if body.stamp >= source.next_stamp
+        || body.len > BLOB_LIMIT - 8
+        || !page_layout.valid_ref(body) {
         return Error(format.disk_fault(name, body.offset, Malformed))
     }
     if let Some(frame) = promotion_frame(source, format.tiered_frame_id(TieredBlob(body))) {
@@ -1601,7 +1659,7 @@ pkg fn reader_load_blob(
             return Ok(arc.share(raw))
         }
     }
-    let wire = recovery_frame(mut source, name, page_layout.blob_frame(body), 1)?
+    let wire = recovery_blob(mut source, name, body, None)?
     let mut zstd = zstd_slot()
     let frame = read_tiered_frame(
         name,
