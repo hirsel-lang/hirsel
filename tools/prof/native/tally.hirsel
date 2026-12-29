@@ -402,21 +402,78 @@ fn event_facts(out: u64, index: u64) -> u64 noalloc {
     out + bytes[TallyHeader] + index * bytes[EventFacts]
 }
 
+type UnreportedLoss {
+    cpu: u64,
+    count: u64,
+}
+
+type UnreportedBatch {
+    entries: Inline[UnreportedLoss, 32],
+}
+
+@private_kernel
+fn flush_unreported(fd: u64, buf: u64, held: u64, pos: u64) -> u64 noalloc {
+    if held == 0 {
+        0
+    } else if rt.syscall(18, fd, buf, held, pos) == held {
+        0
+    } else {
+        0 - 5
+    }
+}
+
 // The kernel's clock counts kernel time even when told not to. The exited
 // program's user time caps it. A running program has none.
+// Writes per-CPU unreported loss pairs at `offset + base + 8` and stores their count at
+// `out + base`. Returns `base + 8` on success or negative errno.
 @private_kernel
-fn tally_facts(root: u64, out: u64, end: u64) -> u64 noalloc {
+fn tally_facts(root: u64, out: u64, end: u64, fd: u64, offset: u64) -> u64 noalloc {
     let scratch = rt.borrow(PerfScratch, shared_scratch(root))
     let group = rt.borrow(PerfGroup, perf_group(root))
     let plan = rt.borrow(LinuxProfRing, root).plan
     let events = plan_events(plan)
     let failed = rt.stack_alloc(8, 8)
     rt.store64(failed, scratch.failed_reads)
-    let mut lost = scratch.unreported
+    let base = bytes[TallyHeader] + events * bytes[EventFacts]
+    let buf = rt.stack_alloc(bytes[UnreportedBatch], 8)
+    let mut pos = offset + base + 8
+    let mut held = 0
+    let mut pairs = 0
+    let mut lost = 0
+    let mut rc = 0
+    if scratch.unreported != 0 {
+        let entry = rt.borrow_mut(UnreportedLoss, buf)
+        entry.cpu = 0xffffffff
+        entry.count = scratch.unreported
+        held = bytes[UnreportedLoss]
+        pairs = 1
+        lost = scratch.unreported
+    }
     let mut i = 0
     while i <= group.count {
-        lost = lost + unreported(ring_at(root, group.slots, i), failed)
+        let ring = ring_at(root, group.slots, i)
+        let extra = unreported(ring, failed)
+        if extra != 0 {
+            lost = lost + extra
+            if rc == 0 {
+                if held == bytes[UnreportedBatch] {
+                    rc = flush_unreported(fd, buf, held, pos)
+                    pos = pos + held
+                    held = 0
+                }
+                if rc == 0 {
+                    let entry = rt.borrow_mut(UnreportedLoss, buf + held)
+                    entry.cpu = ring_cpu(rt.borrow(LinuxProfRing, ring).cpu)
+                    entry.count = extra
+                    held = held + bytes[UnreportedLoss]
+                    pairs = pairs + 1
+                }
+            }
+        }
         i = i + 1
+    }
+    if rc == 0 {
+        rc = flush_unreported(fd, buf, held, pos)
     }
     let header = rt.borrow_mut(TallyHeader, out)
     header.hz = plan_hz(plan)
@@ -454,5 +511,10 @@ fn tally_facts(root: u64, out: u64, end: u64) -> u64 noalloc {
         facts.throttle_ns = facts.throttle_ns + hirsel_core_prof_throttle_ns(ring, end)
         i = i + 1
     }
-    bytes[TallyHeader] + events * bytes[EventFacts]
+    rt.store64(out + base, pairs)
+    if rc != 0 {
+        rc
+    } else {
+        base + 8
+    }
 }

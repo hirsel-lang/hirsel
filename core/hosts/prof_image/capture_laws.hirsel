@@ -342,6 +342,7 @@ type SynLoss {
     ts: u64,
     worker: u64,
     count: u64,
+    cpu: Option[u32],
 }
 
 type Syn {
@@ -461,7 +462,7 @@ fn random_syn(seed: u64, runs: u64, take events: List[String]) -> Syn {
         if draw(mut r, 6) == 0 {
             let ts = tick(mut t, begin + 1 + draw(mut r, length - 200))
             let count = 1 + draw(mut r, 1000)
-            list.push(mut t.losses, SynLoss(ts, worker, count))
+            list.push(mut t.losses, SynLoss(ts, worker, count, cpu: Some(int.truncate(worker))))
         }
         let end = tick(mut t, begin + length)
         note(mut t, end, worker, run, 4, [ids[0], ids[1], worker])
@@ -670,7 +671,7 @@ fn put_library_load(mut out: Bytes, t: Syn) {
 
 fn perf_stream(t: Syn, shape: Shape) -> Bytes {
     let mut out: Bytes = list.with_capacity(1000 + list.len(t.samples) * (1000 + shape.padding))
-    list.append(mut out, b"HPERF001")
+    list.append(mut out, b"HPERF002")
     if shape.form == "run" || shape.form == "staged" {
         for m in syn_images() {
             let mut body: Bytes = []
@@ -698,6 +699,11 @@ fn perf_stream(t: Syn, shape: Shape) -> Bytes {
     for l in t.losses {
         let mut body: Bytes = []
         put_le(mut body, l.count, 8)
+        let raw_cpu = match l.cpu {
+            Some(c) => int.widen(c),
+            None => 0xffffffffu64,
+        }
+        put_le(mut body, raw_cpu, 4)
         put_perf_frame(mut out, l.ts, 100 + l.worker, 5, body)
     }
     out
@@ -904,7 +910,13 @@ fn raw_records(t: Syn, shape: Shape) -> List[RawRecord] {
     for l in t.losses {
         let mut body: Bytes = []
         put_all(mut body, 8, [1u64, l.count])
-        trailer(mut body, 100 + l.worker)
+        put_all(mut body, 4, [SYN_PID, 100 + l.worker])
+        put_le(mut body, l.ts, 8)
+        let raw_cpu = match l.cpu {
+            Some(c) => int.widen(c),
+            None => 0xffffffffu64,
+        }
+        put_all(mut body, 4, [raw_cpu, 0u64])
         list.push(mut out, RawRecord(ts: l.ts, kind: 2, misc: 0, lifetime: false, body))
     }
     out
@@ -963,7 +975,7 @@ fn staged_files(t: Syn, shape: Shape, take heap: Bytes) -> List[(String, Bytes)]
         heap = take mapped
     }
     let mut facts: Bytes = []
-    put_all(mut facts, 8, [0x100000006u64, SYN_PID, SYN_START, t.end, 2049, 11, 5, 0, 0])
+    put_all(mut facts, 8, [0x100000007u64, SYN_PID, SYN_START, t.end, 2049, 11, 5, 0, 0])
     put_all(mut facts, 8, [1u64 << 32, list.len(perf), list.len(heap), 0, 1])
     put_all(mut facts, 8, [1u64, 262144, 4096, 0, 0, 0, 997])
     // A rolling program is sampled by the clock alone.
@@ -982,6 +994,7 @@ fn staged_files(t: Syn, shape: Shape, take heap: Bytes) -> List[(String, Bytes)]
         }
         put_all(mut facts, 8, [sampled, 0, 0, sampled, ran, ran, 0, 0, 0, 0, 0])
     }
+    put_le(mut facts, 0, 8)
     let mut aux: Bytes = []
     put_all(mut aux, 8, [0u64, 8, 1, 12])
     put_name(mut aux, "/syn/lib")
@@ -2011,20 +2024,37 @@ fn a_killed_programs_rolling_window_is_kept_and_marked_incomplete(tasks: Tasks) 
     assert(hprof_format.meta_u64(p, "runtime_trace_complete") == Ok(Some(0)))
 }
 
+fn set_unreported_losses(mut facts: Bytes, entries: List[(Option[u32], u64)]) {
+    let mut total = 0u64
+    for (_, count) in entries {
+        total += count
+    }
+    put_at(mut facts, 168, 8, total)
+    let base = list.len(facts) - 8
+    put_at(mut facts, base, 8, list.len(entries))
+    for (cpu, count) in entries {
+        let raw_cpu = match cpu {
+            Some(c) => int.widen(c),
+            None => 0xffffffffu64,
+        }
+        put_all(mut facts, 8, [raw_cpu, count])
+    }
+}
+
 @test
 fn dropped_samples_are_counted_once_in_every_form(tasks: Tasks) waits {
     let mut t = random_syn(5, 12, ["cpu-clock"])
     t
         .losses = [
-        SynLoss(ts: SYN_START + 160, worker: 0, count: 3),
-        SynLoss(ts: SYN_START + 170, worker: 0, count: 4),
+        SynLoss(ts: SYN_START + 160, worker: 0, count: 3, cpu: Some(0)),
+        SynLoss(ts: SYN_START + 170, worker: 0, count: 4, cpu: Some(0)),
     ]
     for form in all_forms() {
         let shape = shape_of(form)
         let mut files = syn_files(t, shape)
         // The launcher's count of losses the kernel left no record of.
         let more = if files[4].0 == "facts" {
-            put_at(mut files[4].1, 168, 8, 5)
+            set_unreported_losses(mut files[4].1, [(Some(0), 5)])
             5u64
         } else {
             0
@@ -2032,6 +2062,119 @@ fn dropped_samples_are_counted_once_in_every_form(tasks: Tasks) waits {
         let p = result.unwrap(imported(tasks, take files, form, t.events))
         let lost = option.unwrap(result.unwrap(hprof_format.meta_u64(p, "samples_lost")))
         assert_same_lines(form, ["lost \(7 + more)"], ["lost \(lost)"])
+    }
+}
+
+@test
+fn perf_losses_are_attributed_per_cpu_and_unknown_for_per_thread_rings(tasks: Tasks) waits {
+    // 1. Per-CPU rings: CPU 5 loses 12 in-stream, CPU 2 loses 5 in-stream + 3 unreported tail.
+    let mut per_cpu = random_syn(17, 6, ["cpu-clock"])
+    per_cpu
+        .losses = [
+        SynLoss(ts: SYN_START + 150, worker: 0, count: 5, cpu: Some(2)),
+        SynLoss(ts: SYN_START + 200, worker: 1, count: 12, cpu: Some(5)),
+    ]
+    for form in ["staged", "exit"] {
+        let mut files = syn_files(per_cpu, shape_of(form))
+        set_unreported_losses(mut files[4].1, [(Some(2), 3)])
+        let p = result.unwrap(imported(tasks, take files, form, per_cpu.events))
+        // Round-trip through HPROF binary format (FORMAT_VERSION 8).
+        let encoded = hprof_format.encode(p)
+        let decoded = result.unwrap(hprof_format.decode(encoded))
+        assert(list.len(decoded.perf_losses) == 2)
+        assert(
+            decoded.perf_losses[0].cpu == Some(2)
+                && decoded.perf_losses[0].count == 8
+                && decoded.perf_losses[0].first_ns == Some(SYN_START + 150)
+                && decoded.perf_losses[0].last_ns == Some(SYN_START + 150),
+        )
+        assert(
+            decoded.perf_losses[1].cpu == Some(5)
+                && decoded.perf_losses[1].count == 12
+                && decoded.perf_losses[1].first_ns == Some(SYN_START + 200)
+                && decoded.perf_losses[1].last_ns == Some(SYN_START + 200),
+        )
+        // `hirsel prof losses` lists busiest CPU first.
+        let l = result.unwrap(prof_query_joins.query_losses(decoded, 10))
+        assert(list.len(l.perf.rows) == 2)
+        assert(l.perf.rows[0].cpu == Some(5) && l.perf.rows[0].count == 12)
+        assert(l.perf.rows[1].cpu == Some(2) && l.perf.rows[1].count == 8)
+        // Capture stderr report and text report both name each CPU.
+        let report_line = result.unwrap(prof_rolling.format_report_capture(decoded))
+        assert(
+            string.contains(
+                report_line,
+                "20 lost (cpu 5: 12, cpu 2: 8).",
+            ), "\(form): \(report_line)",
+        )
+        let text_report = result.unwrap(prof_query.report(decoded, "p.hprof", None, 5, false, true))
+        assert(
+            string.contains(
+                text_report,
+                "samples 20 (cpu 5: 12, cpu 2: 8)",
+            ), "\(form): \(text_report)",
+        )
+        let causes = result.unwrap(prof_query.query_causes(decoded, 5))
+        let causes_out = prof_query.causes_text(causes)
+        assert(
+            string.contains(
+                causes_out,
+                "Lost: 20 CPU samples (cpu 5: 12, cpu 2: 8)",
+            ), "\(form): \(causes_out)",
+        )
+        let mut cb = std.json.builder()
+        prof_query.write_causes(mut cb, causes)
+        let cjson = std.json.finish_builder(take cb)
+        region r {
+            let doc = result.unwrap(std.json.parse(r, cjson))
+            let by_cpu = result.unwrap(std.json.object_field(doc, "perf_losses_by_cpu"))
+            assert(result.unwrap(std.json.u64_field(by_cpu, "2")) == 8)
+            assert(result.unwrap(std.json.u64_field(by_cpu, "5")) == 12)
+        }
+        // Quality JSON exposes per-CPU map.
+        let q = result.unwrap(prof_query.compute_quality(decoded))
+        let mut jb = std.json.builder()
+        let _ = result.unwrap(prof_query.write_quality(mut jb, q))
+        let qjson = std.json.finish_builder(take jb)
+        region r {
+            let doc = result.unwrap(std.json.parse(r, qjson))
+            let by_cpu = result.unwrap(std.json.object_field(doc, "perf_losses_by_cpu"))
+            assert(result.unwrap(std.json.u64_field(by_cpu, "2")) == 8)
+            assert(result.unwrap(std.json.u64_field(by_cpu, "5")) == 12)
+        }
+    }
+
+    // 2. Per-thread rings (cpu = None): honest "unknown", never a guessed CPU.
+    let mut per_thread = random_syn(19, 6, ["cpu-clock"])
+    per_thread.losses = [SynLoss(ts: SYN_START + 180, worker: 1, count: 6, cpu: None)]
+    let mut files = syn_files(per_thread, shape_of("staged"))
+    set_unreported_losses(mut files[4].1, [(None, 4)])
+    let p = result.unwrap(imported(tasks, take files, "staged", per_thread.events))
+    assert(list.len(p.perf_losses) == 1)
+    assert(p.perf_losses[0].cpu == None && p.perf_losses[0].count == 10)
+    let report_line = result.unwrap(prof_rolling.format_report_capture(p))
+    assert(string.contains(report_line, "10 lost (cpu unknown: 10)."), report_line)
+    let text_report = result.unwrap(prof_query.report(p, "p.hprof", None, 5, false, true))
+    assert(string.contains(text_report, "samples 10 (cpu unknown: 10)"), text_report)
+    let causes = result.unwrap(prof_query.query_causes(p, 5))
+    let causes_out = prof_query.causes_text(causes)
+    assert(string.contains(causes_out, "Lost: 10 CPU samples (cpu unknown: 10)"), causes_out)
+    let mut cb = std.json.builder()
+    prof_query.write_causes(mut cb, causes)
+    let cjson = std.json.finish_builder(take cb)
+    region r {
+        let doc = result.unwrap(std.json.parse(r, cjson))
+        let by_cpu = result.unwrap(std.json.object_field(doc, "perf_losses_by_cpu"))
+        assert(result.unwrap(std.json.u64_field(by_cpu, "unknown")) == 10)
+    }
+    let q = result.unwrap(prof_query.compute_quality(p))
+    let mut jb = std.json.builder()
+    let _ = result.unwrap(prof_query.write_quality(mut jb, q))
+    let qjson = std.json.finish_builder(take jb)
+    region r {
+        let doc = result.unwrap(std.json.parse(r, qjson))
+        let by_cpu = result.unwrap(std.json.object_field(doc, "perf_losses_by_cpu"))
+        assert(result.unwrap(std.json.u64_field(by_cpu, "unknown")) == 10)
     }
 }
 
@@ -2082,10 +2225,15 @@ fn window_losses(d: Dir) waits {
         let mut t = random_syn(5, 12, ["cpu-clock"])
         t.losses = []
         for (at, count) in one.losses {
-            list.push(mut t.losses, SynLoss(ts: SYN_START + at, worker: 0, count: count))
+            list.push(
+                mut t.losses,
+                SynLoss(ts: SYN_START + at, worker: 0, count: count, cpu: Some(0)),
+            )
         }
         let mut files = staged_files(t, shape_of("staged"), [])
-        put_at(mut files[4].1, 168, 8, one.unreported)
+        if one.unreported != 0 {
+            set_unreported_losses(mut files[4].1, [(Some(0), one.unreported)])
+        }
         put_at(mut files[4].1, 256, 8, one.unread)
         write_all(d, take files)
         request.delay = one.delay
@@ -2128,7 +2276,7 @@ fn window_files(d: Dir) waits {
     // The target has already appended an invalid record beyond the pinned prefix.
     put_all(mut files[7].1, 8, [SYN_START, 77, 0, 256, 0])
     put_at(mut files[4].1, 72, 8, 0)
-    put_at(mut files[4].1, 168, 8, 37)
+    set_unreported_losses(mut files[4].1, [(Some(0), 37)])
     let mut cuts: Bytes = []
     put_all(mut cuts, 8, [at - 1, 1, at, 4])
     list.push(mut files, ("cuts", take cuts))

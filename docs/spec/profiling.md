@@ -66,13 +66,13 @@ The default path is `profile.hprof`.
 
 A `.hprof` is a self-contained, plain single-file binary archive framed in typed
 little-endian sections with an 8-byte magic header (`HPROF\0\0\1`), binary archive
-format version `7` (`FORMAT_VERSION` in `core/hosts/prof_image/hprof_format.hirsel`),
+format version `8` (`FORMAT_VERSION` in `core/hosts/prof_image/hprof_format.hirsel`),
 reserved flags (`0`), section count, framed sections (`u16` tag,
 `u16` flags, `u64` byte length, payload), and a trailing IEEE CRC-32 checksum
-covering the header and all sections. Readers accept only binary format version `7` and refuse
+covering the header and all sections. Readers accept only binary format version `8` and refuse
 unknown magic, unsupported versions, unknown section tags, cyclic callsite
 ancestry (`parent_id >= id`), trailing bytes and checksum mismatches. The binary
-archive format version (`7`) is distinct from `run_meta` and query JSON
+archive format version (`8`) is distinct from `run_meta` and query JSON
 `quality.hprof_version` (`1`), which versions the metadata and query JSON contract. The
 refusal of another version names both versions and asks for a new capture or
 the hirsel that wrote the file. A raw task recording, a memory report, compiler
@@ -298,11 +298,11 @@ When present, the `perf_buffers` JSON value in `run_meta` appears as an
 object in summary quality. It reports the data bytes per ring, peak
 simultaneous rings and mapped bytes, the highest pending byte count observed
 at a drain, and `limited_by`: what kept the rings smaller than planned, or
-null when they had their full size. A burst can fill a ring between observations. The `losses` list
-groups kernel-reported lost records by ring CPU and event. A migrating
-thread's ring has a null CPU because the reporting CPU can differ from
-the CPU that lost records. A ring may also carry metadata. Its event
-identifies the stream, not the contents of each missing record.
+null when they had their full size. A burst can fill a ring between observations. The `perf_loss`
+section and `prof losses` (`perf` table) group kernel-reported lost records by ring CPU, and
+`quality.perf_losses_by_cpu`, capture output, and `prof summary` report that per-CPU breakdown.
+A migrating thread's ring has a null (`unknown`) CPU because the reporting CPU can differ from
+the CPU that lost records. A ring may also carry metadata.
 `samples_lost` remains the sum. A window shorter than the run, as `--duration` and
 `--delay` make, counts the losses inside it. It is null if a loss may lie across an edge
 of the window. When there is loss, `perf_loss_advice`

@@ -1,6 +1,6 @@
 // Checked Hirsel builder for `hirsel prof run | attach | replay`. The
 // supervisor samples the process and stages what it saw: an HCAPT002 bundle
-// naming the capture, its images and settings, and an HPERF001 stream of
+// naming the capture, its images and settings, and an HPERF002 stream of
 // perf records, samples as the kernel wrote them. `build-capture` resolves, unwinds and interns them with
 // the runtime's observations into an HPROF profile and lists the source
 // lines its frames name; `add-sources` adds the snippets the supervisor read.
@@ -67,8 +67,8 @@ type AssemblyInput {
     slab: Option[SlabSpec],
     flight: Option[FlightData],
     perf: Option[PerfSource],
-    // Lost samples that no kernel record reports.
-    samples_unreported: u64,
+    // Lost samples that no kernel record reports, tagged by ring CPU (or None when per-thread).
+    samples_unreported: List[(Option[u32], u64)],
     aux: List[CaptureAux],
     runtime: Option[recording.Recording],
     heap: Option[DirectHeap],
@@ -108,7 +108,7 @@ fn assembly_input(
         slab: None,
         flight: None,
         perf: None,
-        samples_unreported: 0,
+        samples_unreported: [],
         aux: [],
         runtime: None,
         heap: None,
@@ -547,7 +547,14 @@ fn decode_perf_frame(frame: Bytes, events: u64, arch: object.Arch) -> Result[Ker
     } else if tag == 4 {
         record.ExitKind
     } else if tag == 5 {
-        record.LostKind(cap_u64(mut c)?)
+        let count = cap_u64(mut c)?
+        let raw_cpu = cap_u32(mut c)?
+        let cpu = if raw_cpu == 0xffffffffu32 {
+            None
+        } else {
+            Some(raw_cpu)
+        }
+        record.LostKind(count, cpu)
     } else {
         return Error("unknown perf record tag")
     }
@@ -562,7 +569,7 @@ fn decode_perf_frame(frame: Bytes, events: u64, arch: object.Arch) -> Result[Ker
     ))
 }
 
-// The next whole frames of an HPERF001 stream, as places in `buf`. It is read a chunk at a
+// The next whole frames of an HPERF002 stream, as places in `buf`. It is read a chunk at a
 // time so a long capture is never held in memory at once.
 fn next_perf_frames(
     mut f: HostFile,
@@ -582,8 +589,8 @@ fn next_perf_frames(
     let len = list.len(buf)
     let mut pos = 0u64
     if !st.started {
-        if len < 8 || !std.list.starts_with(buf, b"HPERF001") {
-            return Error("unsupported perf record stream header, expected HPERF001")
+        if len < 8 || !std.list.starts_with(buf, b"HPERF002") {
+            return Error("unsupported perf record stream header, expected HPERF002")
         }
         pos = 8
     }
@@ -724,7 +731,7 @@ type PerfImport {
     periods: PeriodTotals,
     lifetime_lost: u64,
     // Lost samples that no record reports, taken at any time since the last record.
-    unreported: u64,
+    unreported: List[(Option[u32], u64)],
     // Whether a loss record can count samples from both sides of an edge of the window.
     astride: bool,
     // What ran when the capture started, until a record is taken after it.
@@ -798,7 +805,7 @@ fn capture_record(
         }
     }
     if rec.time > scope.end {
-        if let record.LostKind(_) = rec.kind {
+        if let record.LostKind(_, _) = rec.kind {
             st.astride = true
         }
         return Ok(())
@@ -806,7 +813,7 @@ fn capture_record(
     if rec.time >= scope.start {
         open_snapshot(mut b, mut tr, imgs, mut st.snapshot, rec.time)?
     }
-    if let record.LostKind(n) = rec.kind {
+    if let record.LostKind(n, cpu) = rec.kind {
         if rec.time < scope.start {
             return Ok(())
         }
@@ -823,6 +830,7 @@ fn capture_record(
             return Error("profile loss exceeds u64")
         }
         b.samples_lost = sum
+        prof_import.record_perf_loss(mut b, cpu, n, Some(rec.time))?
         if scope.start > scope.opened {
             st.astride = true
         }
@@ -865,7 +873,7 @@ fn capture_record(
             let _ = open_or_update_thread(mut b, mut tr, tid, pname, time)
         },
         record.ExitKind => close_single_thread(mut b, mut tr, tid, time),
-        record.LostKind(_) => {},
+        record.LostKind(_, _) => {},
     }
     Ok(())
 }
@@ -2249,7 +2257,7 @@ fn assemble_profile(
     let mut st = PerfImport(
         periods: new_period_totals(list.len(input.events)),
         lifetime_lost: 0,
-        unreported: input.samples_unreported,
+        unreported: clone(input.samples_unreported),
         astride: false,
         snapshot: clone(input.snapshot),
     )
@@ -2296,8 +2304,13 @@ fn assemble_profile(
         }
         b.samples_lost = lost
     }
-    let Some(samples_lost) = int.checked_add(b.samples_lost, st.unreported) else {
-        return Error("profile loss exceeds u64")
+    let mut samples_lost = b.samples_lost
+    for (cpu, n) in st.unreported {
+        let Some(sum) = int.checked_add(samples_lost, n) else {
+            return Error("profile loss exceeds u64")
+        }
+        samples_lost = sum
+        prof_import.record_perf_loss(mut b, cpu, n, None)?
     }
     let mut fallback = clone(input.fallback)
     let mut last = input.end_ns
