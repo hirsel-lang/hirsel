@@ -603,3 +603,561 @@ fn room_forward(mut b: ir.Body, mut known: Known) -> bool {
     }
     changed
 }
+
+// What a value is to one list whose spare room a test has shown to be at least `room`. `len` is
+// the length that test read. A `Length` or `Spare` offset never passes `room`, so none wraps.
+type Stock: plain + key =
+    Unknown
+    | Number(u64)
+    | Header
+    | Elements
+    | Capacity
+    // `len` more this.
+    | Length(u64)
+    // The capacity less `len` less this.
+    | Spare(u64)
+
+type StockPlace: plain + key = HeaderWord(u64) | HeaderCell | InElements | Elsewhere
+
+// The test that shows room, at the end of `block`, with the first instruction whose reads still
+// stand there. `cell` is the word the header's address was read from.
+type RoomShown {
+    block: u64,
+    from: u64,
+    room: u64,
+    way: bool,
+    headers: (u64, u64),
+    cell: Option[(ir.AddressBase, u64)],
+}
+
+const STOCK_BLOCKS: u64 = 256
+
+fn stock_writes(inst: ir.Inst) -> bool {
+    match inst {
+        ir.Store(..) | ir.Drop(..) | ir.Tick(..) | ir.Call(..) => true,
+        ir.Const(..)
+            | ir.Literal(..)
+            | ir.Binary(..)
+            | ir.Compare(..)
+            | ir.Place(..)
+            | ir.Read(..)
+            | ir.Locate(..) => false,
+    }
+}
+
+// The base of an address and the word past it, or None for the word where a step is not a field.
+fn stock_root(b: ir.Body, defs: List[u64], a: ir.AddressId) -> (ir.AddressBase, Option[u64]) {
+    let mut at = a
+    let mut word: Option[u64] = Some(0)
+    let mut base = b.addresses[int.widen(a.id)].base
+    for _ in 0u64 .. 8 {
+        let row = b.addresses[int.widen(at.id)]
+        for i in int.widen(row.steps.start) .. ir.end(row.steps) {
+            let mut on: Option[u64] = None
+            if let Some(n) = word {
+                if let ir.Field(k) = b.steps[i] {
+                    on = Some(n + int.widen(k))
+                }
+            }
+            word = on
+        }
+        base = row.base
+        match base {
+            ir.BaseAddress(x) => {
+                at = x
+            }
+            ir.ValueBase(v) => {
+                let k = defs[ir.value_name(v)]
+                if k == PR_NONE {
+                    return (base, word)
+                }
+                let ir.Locate(address: x, ..) = b.insts[k] else {
+                    return (base, word)
+                }
+                at = x
+            }
+            ir.SlotBase(_)
+                | ir.FunctionBase(_)
+                | ir.DataBase(_)
+                | ir.StackBase
+                | ir.ContextBase => {
+                return (base, word)
+            }
+        }
+    }
+    (base, None)
+}
+
+// The base value and word a header field is read from.
+fn stock_field(b: ir.Body, a: ir.AddressId) -> Option[(u64, u64)] {
+    let row = b.addresses[int.widen(a.id)]
+    let ir.ValueBase(v) = row.base else {
+        return None
+    }
+    if row.steps.len != 1 {
+        return None
+    }
+    let ir.Field(n) = b.steps[int.widen(row.steps.start)] else {
+        return None
+    }
+    Some((ir.value_name(v), int.widen(n)))
+}
+
+fn stock_read(b: ir.Body, defs: List[u64], v: ir.ValueId, word: u64) -> Option[(u64, u64)] {
+    let k = defs[ir.value_name(v)]
+    if k == PR_NONE {
+        return None
+    }
+    let ir.Read(address: a, ..) = b.insts[k] else {
+        return None
+    }
+    let (header, n) = stock_field(b, a)?
+    if n == word {
+        Some((k, header))
+    } else {
+        None
+    }
+}
+
+// A branch at the end of `t` on whether a list's capacity less its length, which are checked to
+// be in order, reaches a constant.
+fn room_shown(b: ir.Body, defs: List[u64], t: u64) -> Option[RoomShown] {
+    let ir.Branch(condition: c, yes: yes, no: no) = b.blocks[t].term else {
+        return None
+    }
+    let test = defs[ir.value_name(c)]
+    if test == PR_NONE || !room_inside(b, t, test) {
+        return None
+    }
+    let ir.Compare(op: op, ty: ir.U64, left: l, right: r, ..) = b.insts[test] else {
+        return None
+    }
+    let (spare, bound, op) = if let Some(n) = bits_made(b, defs, ir.value_name(r)) {
+        (l, n, op)
+    } else {
+        let swapped = match op {
+            ir.Lt => ir.Gt,
+            ir.Le => ir.Ge,
+            ir.Gt => ir.Lt,
+            ir.Ge => ir.Le,
+            ir.Eq | ir.Ne => return None,
+        }
+        (r, bits_made(b, defs, ir.value_name(l))?, swapped)
+    }
+    let (room, way) = match op {
+        ir.Lt => (bound, false),
+        ir.Le if bound != int.U64_MAX => (bound + 1, false),
+        ir.Gt if bound != int.U64_MAX => (bound + 1, true),
+        ir.Ge => (bound, true),
+        ir.Le | ir.Gt | ir.Eq | ir.Ne => return None,
+    }
+    let made = defs[ir.value_name(spare)]
+    if room < 2 || yes == no || made == PR_NONE || !room_inside(b, t, made) {
+        return None
+    }
+    let ir.Binary(
+        op: ir.Sub,
+        ty: ir.U64,
+        left: cap,
+        right: len,
+        fail: Some(_),
+        ..,
+    ) = b.insts[made] else {
+        return None
+    }
+    let (cap_at, x) = stock_read(b, defs, cap, 2)?
+    let (len_at, y) = stock_read(b, defs, len, 1)?
+    let mut from: u64 = int.widen(b.blocks[t].insts.start)
+    for k in from .. ir.end(b.blocks[t].insts) {
+        if stock_writes(b.insts[k]) {
+            from = k + 1
+        }
+    }
+    if cap_at < from || len_at < from || !room_inside(b, t, cap_at) || !room_inside(b, t, len_at) {
+        return None
+    }
+    let mut cells: List[Option[(ir.AddressBase, u64)]] = []
+    for v in [x, y] {
+        let k = defs[v]
+        let cell = if k != PR_NONE && k >= from && room_inside(b, t, k) {
+            if let ir.Read(address: a, ..) = b.insts[k] {
+                match stock_root(b, defs, a) {
+                    (base, Some(n)) => Some((base, n)),
+                    (_, None) => None,
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+        ir.push(mut cells, cell)
+    }
+    if x != y && (cells[0] == None || cells[0] != cells[1]) {
+        return None
+    }
+    Some(RoomShown(block: t, from: from, room: room, way: way, headers: (x, y), cell: cells[0]))
+}
+
+type Stocks {
+    kinds: List[Stock],
+    named: List[u64],
+}
+
+fn stock_name(mut s: Stocks, v: ir.ValueId, k: Stock) {
+    let i = ir.value_name(v)
+    if s.kinds[i] == Unknown && k != Unknown {
+        ir.push(mut s.named, i)
+    }
+    s.kinds[i] = k
+}
+
+fn stock_place(
+    b: ir.Body,
+    defs: List[u64],
+    s: Stocks,
+    shown: RoomShown,
+    a: ir.AddressId,
+) -> StockPlace {
+    let (base, word) = stock_root(b, defs, a)
+    if let ir.ValueBase(v) = base {
+        match s.kinds[ir.value_name(v)] {
+            Elements => return InElements,
+            Header => {
+                if let Some(n) = word && n < 3 {
+                    return HeaderWord(n)
+                }
+                return Elsewhere
+            }
+            Unknown | Number(_) | Capacity | Length(_) | Spare(_) => {}
+        }
+    }
+    if let Some(n) = word {
+        if let Some((x, m)) = shown.cell {
+            if x == base && n == m {
+                return HeaderCell
+            }
+        }
+    }
+    Elsewhere
+}
+
+fn stock_order(a: u64, b: u64) -> u64 {
+    if a < b {
+        1
+    } else if a == b {
+        2
+    } else {
+        4
+    }
+}
+
+// The orders `x` and `y` may stand in: 1 for less, 2 for equal and 4 for greater.
+fn stock_orders(room: u64, x: Stock, y: Stock) -> u64 {
+    if let Number(a) = x {
+        if let Number(b) = y {
+            return stock_order(a, b)
+        }
+    }
+    if let Length(a) = x {
+        if let Length(b) = y {
+            return stock_order(a, b)
+        }
+        if y == Capacity {
+            return 3
+        }
+    }
+    if let Spare(a) = x {
+        if let Spare(b) = y {
+            return stock_order(b, a)
+        }
+        if let Number(n) = y && n <= room - a {
+            return if n < room - a {
+                4
+            } else {
+                6
+            }
+        }
+    }
+    if x == y && (x == Capacity || x == Header) {
+        2
+    } else {
+        7
+    }
+}
+
+fn stock_compared(room: u64, op: ir.CompareOp, x: Stock, y: Stock) -> Stock {
+    let mut may = stock_orders(room, x, y)
+    if may == 7 {
+        let back = stock_orders(room, y, x)
+        may = back & 2 | back >> 2 | (back & 1) << 2
+    }
+    let holds: u64 = match op {
+        ir.Eq => 2,
+        ir.Ne => 5,
+        ir.Lt => 1,
+        ir.Le => 3,
+        ir.Gt => 4,
+        ir.Ge => 6,
+    }
+    if may & ~holds == 0 {
+        Number(1)
+    } else if may & holds == 0 {
+        Number(0)
+    } else {
+        Unknown
+    }
+}
+
+fn stock_combined(room: u64, op: ir.BinaryOp, x: Stock, y: Stock) -> Stock {
+    if op == ir.Add && (x == Elements || y == Elements) {
+        return Elements
+    }
+    if op == ir.Sub && x == Capacity {
+        if let Length(a) = y {
+            return Spare(a)
+        }
+    }
+    if op == ir.Add {
+        if let Number(_) = x {
+            if let Length(_) = y {
+                return stock_combined(room, op, y, x)
+            }
+        }
+    }
+    let Number(n) = y else {
+        return Unknown
+    }
+    if let Length(a) = x {
+        if op == ir.Add && n <= room - a {
+            return Length(a + n)
+        }
+    }
+    if let Spare(a) = x {
+        if op == ir.Sub && n <= room - a {
+            return Spare(a + n)
+        }
+    }
+    if let Number(a) = x {
+        if op == ir.BitAnd {
+            return Number(a & n)
+        }
+        if op == ir.BitOr {
+            return Number(a | n)
+        }
+        if op == ir.BitXor {
+            return Number(a ^ n)
+        }
+    }
+    Unknown
+}
+
+// Follows one instruction. None once the list may have changed in a way not followed; else how
+// many elements were appended since the test.
+fn stock_step(
+    b: ir.Body,
+    defs: List[u64],
+    mut s: Stocks,
+    shown: RoomShown,
+    inst: ir.Inst,
+    used: u64,
+) -> Option[u64] {
+    match inst {
+        ir.Const(result: v, bits: n) => stock_name(mut s, v, Number(n)),
+        ir.Read(result: v, address: a) => {
+            let k = match stock_place(b, defs, s, shown, a) {
+                HeaderWord(0) => Elements,
+                HeaderWord(1) => Length(used),
+                HeaderWord(2) => Capacity,
+                HeaderCell => Header,
+                HeaderWord(_) | InElements | Elsewhere => Unknown,
+            }
+            stock_name(mut s, v, k)
+        }
+        ir.Locate(result: v, address: a) => if stock_place(b, defs, s, shown, a) == InElements {
+            stock_name(mut s, v, Elements)
+        },
+        ir.Compare(op: op, ty: ty, result: v, left: l, right: r) => {
+            let whole = ty == ir.U64 || ty == ir.I64 && (op == ir.Eq || op == ir.Ne)
+            if whole {
+                let (x, y) = (s.kinds[ir.value_name(l)], s.kinds[ir.value_name(r)])
+                stock_name(mut s, v, stock_compared(shown.room, op, x, y))
+            }
+        }
+        ir.Binary(op: op, ty: ir.U64 | ir.I64, result: v, left: l, right: r, ..) => {
+            let (x, y) = (s.kinds[ir.value_name(l)], s.kinds[ir.value_name(r)])
+            stock_name(mut s, v, stock_combined(shown.room, op, x, y))
+        }
+        ir.Binary(..) | ir.Literal(..) | ir.Place(..) => {}
+        // An element never holds the header of its own list or the word that header is held in.
+        ir.Store(address: a, value: v) => match stock_place(b, defs, s, shown, a) {
+            InElements => {}
+            HeaderWord(1) => {
+                let Length(n) = s.kinds[ir.value_name(v)] else {
+                    return None
+                }
+                return Some(n)
+            }
+            HeaderWord(_) | HeaderCell | Elsewhere => return None,
+        },
+        ir.Drop(..) | ir.Tick(..) | ir.Call(..) => return None,
+    }
+    Some(used)
+}
+
+// A program that asks once for the room several appends take still tests before each of them.
+// Follows the list from that test and decides the tests its room settles, which also drops the
+// calls that would grow the list.
+fn counted_room(b: ir.Body, mut known: Known) -> Option[ir.Body] {
+    if list.len(b.origins) != list.len(b.insts) || b.packed.len != 0 {
+        return None
+    }
+    let mut asks = false
+    for inst in b.insts {
+        if let ir.Binary(op: ir.Sub, ty: ir.U64, fail: Some(_), ..) = inst {
+            asks = true
+            break
+        }
+    }
+    if !asks {
+        return None
+    }
+    let mut defs = room_defs(b)
+    let mut tests: List[RoomShown] = []
+    for t in 0u64 .. list.len(b.blocks) {
+        if let Some(shown) = room_shown(b, defs, t) {
+            list.push(mut tests, shown)
+        }
+    }
+    if list.is_empty(tests) || !know_flow(b, mut known) {
+        return None
+    }
+    let Some(f) = view known.flow else {
+        return None
+    }
+    let Some(take single) = bound_defs(b, f) else {
+        return None
+    }
+    defs = take single
+    let dom = pr_idoms(f, list.len(b.blocks))
+    let mut s = Stocks(kinds: ir.empty_list(), named: ir.empty_list())
+    ir.fill(mut s.kinds, int.widen(b.values), Unknown)
+    let mut ways: List[(u64, bool)] = []
+    // The targets of the edges the decided tests never take.
+    let mut dead: List[u64] = []
+    let mut left = STOCK_BLOCKS
+    for shown in view tests {
+        if !f.reach[shown.block] {
+            continue
+        }
+        for v in s.named {
+            s.kinds[v] = Unknown
+        }
+        ir.clear(mut s.named)
+        stock_name(mut s, value_of(shown.headers.0), Header)
+        stock_name(mut s, value_of(shown.headers.1), Header)
+        for k in shown.from .. ir.end(b.blocks[shown.block].insts) {
+            let _ = stock_step(b, defs, mut s, shown, b.insts[k], 0)
+        }
+        let ir.Branch(yes: y, no: n, ..) = b.blocks[shown.block].term else {
+            continue
+        }
+        let first = if shown.way {
+            y
+        } else {
+            n
+        }
+        let mut open: List[(u64, u64, u64)] = [(shown.block, int.widen(first.id), 0)]
+        while let Some((from, e, had)) = ir.pop(mut open) {
+            let edge = b.edges[e]
+            let t: u64 = int.widen(edge.target.id)
+            if left == 0 || t == 0 || f.exc[t] || !stock_enters(b, f, dom, dead, from, e, t) {
+                continue
+            }
+            left -= 1
+            let block = b.blocks[t]
+            for i in 0u64 .. int.widen(block.params.len) {
+                let arg = b.pool[int.widen(edge.args.start) + i]
+                let kind = s.kinds[ir.value_name(arg)]
+                stock_name(mut s, b.pool[int.widen(block.params.start) + i], kind)
+            }
+            let mut used = Some(had)
+            for k in int.widen(block.insts.start) .. ir.end(block.insts) {
+                let Some(n) = used else {
+                    break
+                }
+                used = stock_step(b, defs, mut s, shown, b.insts[k], n)
+            }
+            let Some(n) = used else {
+                continue
+            }
+            match block.term {
+                ir.Jump(x) => ir.push(mut open, (t, int.widen(x.id), n)),
+                ir.Branch(condition: c, yes: y, no: z) => match s.kinds[ir.value_name(c)] {
+                    Number(bit) => {
+                        let (on, off) = if bit != 0 {
+                            (y, z)
+                        } else {
+                            (z, y)
+                        }
+                        let gone: u64 = int.widen(b.edges[int.widen(off.id)].target.id)
+                        if gone == int.widen::[u32, u64](b.edges[int.widen(on.id)].target.id) {
+                            continue
+                        }
+                        ir.push(mut ways, (t, bit != 0))
+                        if list.len(f.preds[gone]) == 1 && !f.exc[gone] {
+                            ir.push(mut dead, gone)
+                        }
+                        ir.push(mut open, (t, int.widen(on.id), n))
+                    }
+                    Unknown | Header | Elements | Capacity | Length(_) | Spare(_) => {
+                        ir.push(mut open, (t, int.widen(y.id), n))
+                        ir.push(mut open, (t, int.widen(z.id), n))
+                    }
+                },
+                ir.Switch(..) | ir.Raise(..) | ir.Return(_) | ir.Propagate | ir.Unreachable => {}
+            }
+        }
+    }
+    if list.is_empty(ways) {
+        return None
+    }
+    let mut w = ir.dup(b)
+    for (t, way) in ways {
+        rw_apply(mut w, Decide(block: t, taken: way))
+    }
+    let _ = drop_unused(mut w, f)
+    Some(take w)
+}
+
+// Whether every way into `t` but the edge `e` out of `from` starts at a test already decided.
+fn stock_enters(
+    b: ir.Body,
+    f: PrFlow,
+    dom: List[u64],
+    dead: List[u64],
+    from: u64,
+    e: u64,
+    t: u64,
+) -> bool {
+    let mut edges: List[u64] = []
+    for p in f.preds[t] {
+        if p == from {
+            rw_term_edges(b, p, mut edges)
+            continue
+        }
+        let mut gone = false
+        for d in dead {
+            gone = gone || pr_dominates(dom, d, p)
+        }
+        if !gone {
+            return false
+        }
+    }
+    for x in edges {
+        if x != e && int.widen::[u32, u64](b.edges[x].target.id) == t {
+            return false
+        }
+    }
+    true
+}
