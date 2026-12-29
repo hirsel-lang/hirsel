@@ -215,6 +215,11 @@ consumers. The rates are controlled inputs for comparing forms.
   exact and one-byte-short admission, maximum rows, growth from 128 to
   256, the refund on drop and an oversized reserve with unchanged contents.
   The caller checks every mutated value and the ordered effect digest.
+  Separate from the rows admitted under the 8 KiB Place cap, `admission.rss_delta`
+  and `admission.pss_delta` measure native memory growth from `small_rows`
+  (131,072) to `large_rows` (1,048,576), about 8.0, 1.0 and 16.0 bytes per
+  element for bare, wrapped and optional lists respectively, with native
+  width matching the charge in the observed `PhysicalAlso` cases.
   `admission` records LogicalOnly when capacity falls while both marginal
   RSS and PSS for both arms are within 5% of one byte per row. PhysicalAlso
   requires more than two bytes per row on both counters. Inconclusive
