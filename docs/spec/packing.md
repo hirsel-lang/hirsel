@@ -1366,7 +1366,10 @@ A native entry receives its Loader through the [launch grant binding](launch.md#
 In a native program or test, startup resolves each declared pool name in Loader parameter
 order. Repeated designations of the same pool share its host-issued handle. The caller
 holding the Loader grant loads a candidate by key and typed entry identity under that handle.
-Today `code.load` admits no key and always returns `Error(NotAdmitted)`.
+On Linux x86-64 and aarch64, `code.load` looks up the admitted key in that pool.
+It compares the entry identity, the signature derived from `F` and the waits flag
+before retaining the image. An unknown key returns `NotAdmitted` and a missing
+or differently typed entry returns `NoEntry`.
 `code.checked` runs the candidate check in an isolate and returns the checked code for
 `code.activate` only on success. A compile error, load refusal or failed check
 leaves the current generation serving. For a bounded call that updates guest Memory,

@@ -109,6 +109,56 @@ fn descriptor_values(
     if c.kind[at] == check.CODE_CALLABLE {
         return pair_result(one(descriptor), constant(mut l, 0))
     }
+    if let Call(args: args, ..) = source.syntax.expr(m, e) && l.program.tasks {
+        let t = type_at(c, check.arg(m, args, 0).value)
+        if let types.CodeOf(_) = c.tys[int.widen(t)] {
+            let code = one(descriptor)
+            let dynamic = loaded_code(mut l, code)
+            let loaded = block(mut l, 0)
+            let linked = block(mut l, 0)
+            let done = join_block(mut l, words(m, c, c.types[at]))
+            branch(mut l, dynamic, loaded, linked)
+            l.cur = Some(loaded)
+            let handle = code_handle(mut l, code)
+            let revision = c.kind[at] == check.CODE_REVISION
+            let buffer = code_operation(
+                mut l,
+                if revision {
+                    98
+                } else {
+                    97
+                },
+                handle,
+                handle,
+            )
+            if revision {
+                let length = read_word(mut l, buffer, 1)
+                let zero = constant(mut l, 0)
+                let present = compare(mut l, ir.Ne, types.U64, length, zero)
+                jump(mut l, done, [present, buffer])
+            } else {
+                jump(mut l, done, [buffer])
+            }
+            l.cur = Some(linked)
+            let Some(take data) = linked_descriptor(m, c, mut l, e, descriptor)? else {
+                return Error("missing linked descriptor")
+            }
+            jump(mut l, done, data)
+            l.cur = Some(done)
+            return Ok(Some(params_of(l, done)))
+        }
+    }
+    linked_descriptor(m, c, mut l, e, descriptor)
+}
+
+fn linked_descriptor(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    e: source.syntax.ExprId,
+    descriptor: List[ir.ValueId],
+) -> Result[Values, String] {
+    let at: u64 = int.widen(e.index)
     let revision = c.kind[at] == check.CODE_REVISION
     note_outside_flag(mut l.program, OUTSIDE_READS_POOL)
     if revision {
@@ -1185,6 +1235,115 @@ fn unpack(m: source.syntax.Module, c: check.Checked, mut l: Lower, k: u64, env: 
     }
 }
 
+fn dispatch_code(
+    m: source.syntax.Module,
+    c: check.Checked,
+    mut l: Lower,
+    ty: u32,
+    ft: u32,
+    code: ir.ValueId,
+    values: List[List[ir.ValueId]],
+    homes: List[Place],
+    indirect: List[bool],
+) -> Result[List[ir.ValueId], String] {
+    if !l.program.tasks || known_callee_literal(c, mut l, code) != None {
+        return dispatch_value(m, c, mut l, ty, ft, [code], values, homes, indirect)
+    }
+    let dynamic = loaded_code(mut l, code)
+    let loaded = block(mut l, 0)
+    let linked = block(mut l, 0)
+    let n = if ty == types.NEVER {
+        0u64
+    } else {
+        words(m, c, ty)
+    }
+    let done = join_block(mut l, n)
+    branch(mut l, dynamic, loaded, linked)
+    l.cur = Some(linked)
+    let local = dispatch_value(m, c, mut l, ty, ft, [code], values, homes, indirect)?
+    if l.cur != None {
+        jump(mut l, done, local)
+    }
+    l.cur = Some(loaded)
+    let handle = code_handle(mut l, code)
+    let Some((params, _)) = types.callable_parts(c.tys, ft) else {
+        return Error("missing loaded entry arguments")
+    }
+    let zero = constant(mut l, 0)
+    let sequence = ty == types.STRING || types.element(c.tys, ty) != None
+    let dst = if n == 0 {
+        zero
+    } else {
+        scratch_words(
+            mut l,
+            if sequence {
+                3
+            } else {
+                n
+            },
+        )
+    }
+    let mut passed: List[ir.ValueId] = [zero, dst]
+    for i in 0u64 .. list.len(params) {
+        let t = params[i]
+        if t == types.UNIT || t == types.NEVER {
+            continue
+        }
+        let arg = if indirect[i] {
+            place_address(mut l, homes[i])
+        } else if result.is_ok(pack_export.scalar(t))
+            || t == types.STRING
+            || types.element(c.tys, t) != None
+            || types.is_grant(t) {
+            values[i][0]
+        } else {
+            inline_base(mut l, values[i])
+        }
+        ir.push(mut passed, arg)
+    }
+    let count = list.len(passed) - 2
+    if count > 62 {
+        return Error("loaded entry exceeds the native shell argument limit")
+    }
+    passed[0] = constant(mut l, count)
+    let width = if count > 4 {
+        64u64
+    } else {
+        6u64
+    }
+    ir.fill(mut passed, width - list.len(passed), zero)
+    let request = inline_base(mut l, passed)
+    let _ = code_operation(mut l, 101, handle, request)
+    if ty == types.NEVER {
+        close(mut l, ir.Unreachable)
+    } else if sequence {
+        let header = one(runtime0(mut l, "list_new", 1, true))
+        let data = read_words(mut l, dst, 0, 3)
+        store_words(mut l, header, 0, data)
+        jump(mut l, done, [header])
+    } else if result.is_ok(pack_export.scalar(ty)) {
+        let lane = if ty == types.BOOL {
+            types.U8
+        } else if ty == types.CHAR || ty == types.F32 {
+            types.U32
+        } else {
+            ty
+        }
+        let raw = read_lane(mut l, dst, ir.narrow(types.width(lane) / 8))
+        let word = truncate(mut l, raw, lane)
+        jump(mut l, done, [word])
+    } else {
+        let data = read_words(mut l, dst, 0, n)
+        jump(mut l, done, data)
+    }
+    l.cur = Some(done)
+    if ty == types.NEVER {
+        close(mut l, ir.Unreachable)
+        return Ok([])
+    }
+    Ok(params_of(l, done))
+}
+
 fn apply_slot(
     m: source.syntax.Module,
     c: check.Checked,
@@ -1225,7 +1384,7 @@ fn apply_slot(
     let refused = variant_value(m, c, mut l, ty, 1, reason)
     jump(mut l, done, refused)
     l.cur = Some(active)
-    let out = dispatch_value(m, c, mut l, result, ft, [callee[3]], values, homes, indirect)?
+    let out = dispatch_code(m, c, mut l, result, ft, callee[3], values, homes, indirect)?
     if l.cur != None {
         if result == types.NEVER {
             close(mut l, ir.Unreachable)
@@ -1250,6 +1409,14 @@ fn apply_value(
     homes: List[Place],
     indirect: List[bool],
 ) -> Result[Values, String] {
+    if let types.CodeOf(_) = c.tys[int.widen(type_at(c, f))] && l.program.tasks {
+        let out = dispatch_code(m, c, mut l, ty, ft, callee[0], values, homes, indirect)?
+        return if l.cur == None {
+            Ok(None)
+        } else {
+            Ok(Some(take out))
+        }
+    }
     let bound = check.bound_callback(c, int.widen(f.index), l.callback_base, l.callback_args)
     let known_exact = if c.observe_laws {
         None
