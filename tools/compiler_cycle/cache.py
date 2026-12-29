@@ -319,6 +319,8 @@ def _receipt_detail(receipt: object) -> str:
     if not isinstance(receipt, dict):
         return ""
     parts: list[str] = []
+    if stage_mode := receipt.get("stage_mode"):
+        parts.append(f"mode={stage_mode}")
     if fixpoint := receipt.get("driver_fixpoint"):
         parts.append(f"fixpoint={fixpoint}")
     for key, label in (("c1_ms", "c1_s"), ("c2_ms", "c2_s"), ("c3_ms", "c3_s")):
@@ -337,9 +339,15 @@ def stage_hirsel(target: Path, *, root: Path, seed: Path, tasks_shell: bytes | N
                  launcher_shell: bytes | None = None, exec_runtime: tuple[bytes, bytes] | None = None,
                  recording_shell: bytes | None = None, memory_shell: bytes | None = None,
                  observing_shell: bytes | None = None, windows_session: bytes | None = None,
-                 remote_client: bytes | None = None) -> dict:
+                 remote_client: bytes | None = None, compiler_kit: bool = False) -> dict:
+    if compiler_kit and any(x is not None for x in (recording_shell, memory_shell, observing_shell,
+                                                    windows_session, remote_client)):
+        raise Refused("--compiler-kit does not accept variant shells, Windows session or remote client")
     out_rel = str(target.resolve().relative_to(root.resolve()))
-    cmd = [str(seed), "self-host", "stage", "--out", out_rel, "--no-refresh-units"]
+    cmd = [str(seed), "self-host", "stage"]
+    if compiler_kit:
+        cmd.append("--compiler-kit")
+    cmd.extend(["--out", out_rel, "--no-refresh-units"])
     with ExitStack() as staging:
         def local(data: bytes) -> str:
             # Native staging requires a checkout-relative regular file.
@@ -380,6 +388,10 @@ def stage_hirsel(target: Path, *, root: Path, seed: Path, tasks_shell: bytes | N
         receipt = json.loads(proc.stdout)
     except (TypeError, ValueError) as exc:
         raise Refused(f"hirsel self-host stage returned invalid JSON: {exc}") from exc
+    if compiler_kit and (target / "record.json").is_file():
+        record = json.loads(_read_regular_nofollow(target / "record.json"))
+        if record.get("stage_mode") != "compiler-kit":
+            raise Refused("staged compiler-kit record.json does not report stage_mode=compiler-kit")
     if memory_shell is not None and _variant_shell(target, "memory") != memory_shell:
         raise Refused("staged memory-shell digest mismatch")
     if observing_shell is not None and _variant_shell(target, "observing") != observing_shell:
@@ -548,10 +560,11 @@ def _tree_files(root: Path, trees: tuple[str, ...]) -> Iterator[tuple[bytes, byt
 
 # The keyword arguments of `stage_hirsel` that carry a kit's core shells.
 Shells = dict[str, bytes | tuple[bytes, bytes]]
+CORE_SHELL_KEYS = frozenset(("launcher_shell", "tasks_shell", "exec_runtime"))
 
 
-def _held_shells(kit: Path) -> Shells | None:
-    """The core shells `kit` holds, or None when it lacks one."""
+def _held_core_shells(kit: Path) -> Shells | None:
+    """The minimal compiler-kit shells (launcher, tasks, exec) that `kit` holds, or None."""
     def shell(name: str) -> bytes:
         return _read_regular_nofollow(kit / f"toolchain/{name}-shell", max_bytes=64 << 20)
 
@@ -559,8 +572,21 @@ def _held_shells(kit: Path) -> Shells | None:
         exec_runtime = _staged_exec_runtime(kit)
         if exec_runtime is None:
             return None
-        return {"launcher_shell": shell("launcher"), "tasks_shell": shell("tasks"), "exec_runtime": exec_runtime,
-                "recording_shell": shell("recording"), "memory_shell": shell("memory"),
+        return {"launcher_shell": shell("launcher"), "tasks_shell": shell("tasks"), "exec_runtime": exec_runtime}
+    except Refused:
+        return None
+
+
+def _held_shells(kit: Path) -> Shells | None:
+    """The full set of shells `kit` holds, or None when it lacks one."""
+    def shell(name: str) -> bytes:
+        return _read_regular_nofollow(kit / f"toolchain/{name}-shell", max_bytes=64 << 20)
+
+    core = _held_core_shells(kit)
+    if core is None:
+        return None
+    try:
+        return {**core, "recording_shell": shell("recording"), "memory_shell": shell("memory"),
                 "observing_shell": shell("observing"), **_held_windows_session(kit)}
     except Refused:
         return None
@@ -611,30 +637,43 @@ def _cli_files(cli: Path) -> Iterator[tuple[bytes, bytes]]:
                 yield os.fsencode(name), path.read_bytes()
 
 
-def link_shells(cli: Path, root: Path = ROOT) -> Shells:
-    """The core shells of this checkout, linked with `cli` side by side by one build of the linker's driver.
+def link_shells(cli: Path, root: Path = ROOT, *, compiler_kit: bool = False) -> Shells:
+    """The shells of this checkout, linked with `cli` side by side by one build of the linker's driver.
 
     `cli` compiles the linker that makes them, so a fault in its compiler can reach their bytes. Hosts other than
-    Linux x86-64 link the Tasks shell and keep the launcher of their seed. The local store keeps the shells under a
-    key of `cli`, its toolchain and SHELL_TREES."""
+    Linux x86-64 link the Tasks shell and keep the launcher of their seed. With `compiler_kit=True`, only the
+    minimal compiler-kit shells (launcher, tasks, exec) are linked. The local store keeps the shells under a
+    key of mode, `cli`, its toolchain and SHELL_TREES."""
     if not _links_every_shell():
         return {"tasks_shell": build_tasks_shell(cli, root)}
 
+    tag = "linked-compiler-shells" if compiler_kit else "linked-shells"
+
     def key() -> str:
-        return _key("linked-shells", _files_digest(_cli_files(cli)), _files_digest(_tree_files(root, SHELL_TREES)))
+        return _key(tag, _files_digest(_cli_files(cli)), _files_digest(_tree_files(root, SHELL_TREES)))
 
     asked = key()
     if (held := _recall("linked-shells", asked)) is not None:
         kept = {name: data for name, (_, data) in held.items()}
         exec_runtime = kept.pop("exec"), kept.pop("exec_helper")
         return {**kept, "exec_runtime": exec_runtime}
-    shells = _link_every_shell(cli, root)
+    shells = _link_core_shells(cli, root) if compiler_kit else _link_every_shell(cli, root)
     # An edit during the link could have reached only some of the shells.
     if key() == asked:
         files = {name: data for name, data in shells.items() if name != "exec_runtime"}
         files["exec"], files["exec_helper"] = shells["exec_runtime"]
         _keep("linked-shells", asked, {name: (0o400, data) for name, data in files.items()})
     return shells
+
+
+def _link_core_shells(cli: Path, root: Path) -> Shells:
+    """Link only the minimal compiler-kit shells (launcher, tasks, exec) with `cli`."""
+    with _linker_work(root, "shell-driver") as work, ThreadPoolExecutor(max(2, _cycle_jobs())) as pool:
+        runtime = _runtime_driver(root, cli, work)
+        launcher = pool.submit(build_launcher_shell, cli, root, runtime)
+        direct = pool.submit(build_direct_shells, cli, root, runtime)
+        tasks, exec_runtime = direct.result()
+        return {"launcher_shell": launcher.result(), "tasks_shell": tasks, "exec_runtime": exec_runtime}
 
 
 def _link_every_shell(cli: Path, root: Path) -> Shells:
@@ -651,13 +690,13 @@ def _link_every_shell(cli: Path, root: Path) -> Shells:
                 "windows_session": session.result()}
 
 
-def _link_shells_with_seed(seed: Path, root: Path) -> Shells:
-    """The core shells of this checkout, linked with a `seed` that may be older than the checkout's std.
+def _link_shells_with_seed(seed: Path, root: Path, *, compiler_kit: bool = False) -> Shells:
+    """The shells of this checkout, linked with a `seed` that may be older than the checkout's std.
 
     The seed checks the driver against its own std.app.Fact. The driver does not use the App archive codec, whose
     record layout belongs to the checkout's std, so a scratch copy leaves that module out."""
     if not _links_every_shell():
-        return link_shells(seed, root)
+        return link_shells(seed, root, compiler_kit=True) if compiler_kit else link_shells(seed, root)
     with _linker_work(root, "seed-shells") as work:
         tree = work / "tree"
         for name in ("compiler", "core", "runtime", "tools", "docs"):
@@ -665,7 +704,7 @@ def _link_shells_with_seed(seed: Path, root: Path) -> Shells:
         manifest = tree / "compiler/hirsel-source/hirsel.hdata"
         rows = manifest.read_text().splitlines(keepends=True)
         manifest.write_text("".join(row for row in rows if '("app_archive.hirsel", "app_archive"),' not in row))
-        return _link_every_shell(seed, tree)
+        return _link_core_shells(seed, tree) if compiler_kit else _link_every_shell(seed, tree)
 
 
 def _unlisted_inputs(root: Path) -> list[str]:
@@ -677,29 +716,60 @@ def _unlisted_inputs(root: Path) -> list[str]:
     return [each for each in named if not any(f"{each}/".startswith(f"{tree}/") for tree in KIT_TREES)]
 
 
-def stage_shell_kit(dest: Path, *, root: Path = ROOT, seed: Path, reuse: Path | None = None,
-                    remote_client: bytes | None = None) -> None:
-    """Stage `dest` with `seed`, then again with its own CLI, so its bytes depend on this checkout alone.
+def _driver_digest_of_record(kit: Path) -> str | None:
+    record_path = kit / "record.json"
+    if not record_path.is_file():
+        return None
+    try:
+        return json.loads(_read_regular_nofollow(record_path)).get("driver_digest")
+    except (Refused, ValueError):
+        return None
 
-    The first stage takes the shells of the `reuse`, `dest` or `seed` kit as a guess, and its compiler links them
-    all afresh. After a right guess the second stage finds everything built. After a wrong one it builds the CLI
-    again, whose compiler must then link the same shells once more."""
+
+def stage_shell_kit(dest: Path, *, root: Path = ROOT, seed: Path, reuse: Path | None = None,
+                    remote_client: bytes | None = None, compiler_kit: bool = False) -> None:
+    """Stage `dest` with `seed`, then verify/rebind with its linked shells.
+
+    With `compiler_kit=True`, stage only the minimal compiler kit (C1->C2, launcher/tasks/exec shells, std,
+    core-packages): no variant shells, Windows session, remote client, or C3 fixpoint. When the seed supports
+    `--compiler-kit` and shells changed, rebind in-place with `seed` so C2 and the cached launcher object hit.
+    When the seed predates `--compiler-kit`, bootstrap once and restage cleanly with the new CLI in `--compiler-kit`
+    mode. With `compiler_kit=False`, stage the full kit (C2==C3 fixpoint + all shells and helpers)."""
+    if compiler_kit and remote_client is not None:
+        raise Refused("--compiler-kit cannot be combined with --remote-client")
     if unlisted := _unlisted_inputs(root):
         raise Refused(f"kit-inputs.json lacks what the kit is staged from: {', '.join(unlisted)}")
     # runtime/tests/Makefile needs them, but only once the compiler is built.
     if missing := [tool for tool in ("make", "cc") if shutil.which(tool) is None]:
         raise Refused(f"staging a kit needs {' and '.join(missing)} on PATH")
     remote = {} if remote_client is None else {"remote_client": remote_client}
+    mode_kw = {"compiler_kit": True} if compiler_kit else {}
     cli = dest / "hirsel"
     guess = None
     if _links_every_shell():
-        guess = next(filter(None, (_held_shells(kit) for kit in (reuse, dest, seed.parent) if kit)), None)
+        if compiler_kit:
+            guess = next(filter(None, (_held_core_shells(kit) for kit in (reuse, dest, seed.parent) if kit)), None)
+        else:
+            guess = next(filter(None, (_held_shells(kit) for kit in (reuse, dest, seed.parent) if kit)), None)
+            if guess is None:
+                # Seeding a full kit from a minimal compiler-kit still gives launcher/tasks/exec shells so the
+                # first-stage CLI can link the full shell set without falling back to a bare stage.
+                guess = next(filter(None, (_held_core_shells(kit) for kit in (reuse, dest, seed.parent) if kit)), None)
+
+    def link(for_cli: Path) -> Shells:
+        return link_shells(for_cli, root, compiler_kit=True) if compiler_kit else link_shells(for_cli, root)
+
+    def stage_pins(for_seed: Path, shells: Shells) -> Shells:
+        known = _pins_known_to(for_seed, shells)
+        return {k: v for k, v in known.items() if k in CORE_SHELL_KEYS} if compiler_kit else known
+
     if guess is not None:
         try:
             t_phase = time.monotonic()
             _log_phase("seed_stage", "start")
             try:
-                seed_receipt = _stage_from_seed(dest, root=root, seed=seed, **_pins_known_to(seed, guess), **remote)
+                seed_receipt = _stage_from_seed(dest, root=root, seed=seed, **mode_kw,
+                                                **stage_pins(seed, guess), **remote)
             except BaseException:
                 _log_phase("seed_stage", "failed", wall_s=time.monotonic() - t_phase)
                 raise
@@ -707,7 +777,7 @@ def stage_shell_kit(dest: Path, *, root: Path = ROOT, seed: Path, reuse: Path | 
             t_phase = time.monotonic()
             _log_phase("shells", "start")
             try:
-                shells = link_shells(cli, root)
+                shells = link(cli)
             except BaseException:
                 _log_phase("shells", "failed", wall_s=time.monotonic() - t_phase)
                 raise
@@ -723,7 +793,7 @@ def stage_shell_kit(dest: Path, *, root: Path = ROOT, seed: Path, reuse: Path | 
             t_phase = time.monotonic()
             _log_phase("shells_seed", "start")
             try:
-                guess = _link_shells_with_seed(seed, root)
+                guess = _link_shells_with_seed(seed, root, **mode_kw)
             except BaseException:
                 _log_phase("shells_seed", "failed", wall_s=time.monotonic() - t_phase)
                 raise
@@ -731,7 +801,8 @@ def stage_shell_kit(dest: Path, *, root: Path = ROOT, seed: Path, reuse: Path | 
             t_phase = time.monotonic()
             _log_phase("seed_stage", "start", detail="mode=seed_shells")
             try:
-                seed_receipt = _stage_from_seed(dest, root=root, seed=seed, **_pins_known_to(seed, guess), **remote)
+                seed_receipt = _stage_from_seed(dest, root=root, seed=seed, **mode_kw,
+                                                **stage_pins(seed, guess), **remote)
             except BaseException:
                 _log_phase("seed_stage", "failed", wall_s=time.monotonic() - t_phase, detail="mode=seed_shells")
                 raise
@@ -739,7 +810,7 @@ def stage_shell_kit(dest: Path, *, root: Path = ROOT, seed: Path, reuse: Path | 
             t_phase = time.monotonic()
             _log_phase("shells", "start")
             try:
-                shells = link_shells(cli, root)
+                shells = link(cli)
             except BaseException:
                 _log_phase("shells", "failed", wall_s=time.monotonic() - t_phase)
                 raise
@@ -749,7 +820,7 @@ def stage_shell_kit(dest: Path, *, root: Path = ROOT, seed: Path, reuse: Path | 
         t_phase = time.monotonic()
         _log_phase("seed_stage", "start", detail="mode=bare")
         try:
-            seed_receipt = _stage_from_seed(dest, root=root, seed=seed)
+            seed_receipt = _stage_from_seed(dest, root=root, seed=seed, **mode_kw)
         except BaseException:
             _log_phase("seed_stage", "failed", wall_s=time.monotonic() - t_phase, detail="mode=bare")
             raise
@@ -757,11 +828,72 @@ def stage_shell_kit(dest: Path, *, root: Path = ROOT, seed: Path, reuse: Path | 
         t_phase = time.monotonic()
         _log_phase("shells", "start")
         try:
-            shells = link_shells(cli, root)
+            shells = link(cli)
         except BaseException:
             _log_phase("shells", "failed", wall_s=time.monotonic() - t_phase)
             raise
         _log_phase("shells", "done", wall_s=time.monotonic() - t_phase)
+
+    if compiler_kit:
+        seed_mode = seed_receipt.get("stage_mode") if isinstance(seed_receipt, dict) else None
+        via_reader = bool(isinstance(seed_receipt, dict) and seed_receipt.get("_via_reader"))
+        needs_clean_stage = seed_mode != "compiler-kit"
+        if needs_clean_stage:
+            # Bootstrap transition from a pre---compiler-kit seed: restage into a clean directory with the
+            # freshly built CLI so no full-kit helpers or variant shells linger in the minimal compiler-kit.
+            seed_driver = _driver_digest_of_record(dest)
+            t_phase = time.monotonic()
+            _log_phase("rebind_stage", "start", detail="mode=bootstrap_clean")
+            with tempfile.TemporaryDirectory(dir=dest.parent, prefix=".ck-clean-") as raw_clean:
+                clean_dest = Path(raw_clean) / "kit"
+                try:
+                    rebind_receipt = stage_hirsel(clean_dest, root=root, seed=cli, compiler_kit=True, **shells)
+                except BaseException:
+                    _log_phase("rebind_stage", "failed", wall_s=time.monotonic() - t_phase,
+                               detail="mode=bootstrap_clean")
+                    raise
+                _log_phase("rebind_stage", "done", wall_s=time.monotonic() - t_phase,
+                           detail=_receipt_detail(rebind_receipt))
+                shutil.rmtree(dest)
+                clean_dest.rename(dest)
+            if _driver_digest_of_record(dest) != seed_driver:
+                t_phase = time.monotonic()
+                _log_phase("shells_verify", "start")
+                try:
+                    verified_shells = link(cli)
+                except BaseException:
+                    _log_phase("shells_verify", "failed", wall_s=time.monotonic() - t_phase)
+                    raise
+                _log_phase("shells_verify", "done", wall_s=time.monotonic() - t_phase)
+                if verified_shells != shells:
+                    raise Refused("the staged compiler does not link the shells it was staged with")
+        elif shells != guess:
+            # Reuse `seed` when it ran seed_stage directly so hirsel-compiler-c2 and private-launcher-object
+            # both hit (~2s pin rebind via bind_launcher_elf).
+            seed_driver = _driver_digest_of_record(dest)
+            rebind_seed = cli if via_reader else seed
+            t_phase = time.monotonic()
+            _log_phase("rebind_stage", "start")
+            try:
+                rebind_receipt = stage_hirsel(dest, root=root, seed=rebind_seed, compiler_kit=True, **shells)
+            except BaseException:
+                _log_phase("rebind_stage", "failed", wall_s=time.monotonic() - t_phase)
+                raise
+            _log_phase("rebind_stage", "done", wall_s=time.monotonic() - t_phase,
+                       detail=_receipt_detail(rebind_receipt))
+            if _driver_digest_of_record(dest) != seed_driver:
+                t_phase = time.monotonic()
+                _log_phase("shells_verify", "start")
+                try:
+                    verified_shells = link(cli)
+                except BaseException:
+                    _log_phase("shells_verify", "failed", wall_s=time.monotonic() - t_phase)
+                    raise
+                _log_phase("shells_verify", "done", wall_s=time.monotonic() - t_phase)
+                if verified_shells != shells:
+                    raise Refused("the staged compiler does not link the shells it was staged with")
+        return
+
     first = sha256_bytes(cli.read_bytes())
     t_phase = time.monotonic()
     _log_phase("fixpoint_stage", "start")
@@ -775,17 +907,19 @@ def stage_shell_kit(dest: Path, *, root: Path = ROOT, seed: Path, reuse: Path | 
         t_phase = time.monotonic()
         _log_phase("shells_verify", "start")
         try:
-            verified_shells = link_shells(cli, root)
+            verified_shells = link(cli)
         except BaseException:
             _log_phase("shells_verify", "failed", wall_s=time.monotonic() - t_phase)
             raise
         _log_phase("shells_verify", "done", wall_s=time.monotonic() - t_phase)
         if verified_shells != shells:
             raise Refused("the staged compiler does not link the shells it was staged with")
-    for held in (dest / KIT_PROGRAMS).iterdir():
-        # An older seed also stages programs that a kit now gets on request.
-        if held.name not in STAGE_PROGRAMS:
-            held.unlink()
+    programs_dir = dest / KIT_PROGRAMS
+    if programs_dir.is_dir():
+        for held in programs_dir.iterdir():
+            # An older seed also stages programs that a kit now gets on request.
+            if held.name not in STAGE_PROGRAMS:
+                held.unlink()
 
 
 def _pins_known_to(seed: Path, shells: Shells) -> Shells:
@@ -808,15 +942,20 @@ PROGRAM_TREES = ("tools/hirsel-precompile", "tools/pack-host", "tools/prof", "to
 KIT_TREES = tuple(json.loads(Path(__file__).with_name("kit-inputs.json").read_text()))
 
 
-def kit_key(compiler: str, root: Path = ROOT, remote_client: bytes | None = None) -> str | None:
+def kit_key(compiler: str, root: Path = ROOT, remote_client: bytes | None = None, *,
+            compiler_kit: bool = False) -> str | None:
     """Names the kit a seed's `compiler` stages from the committed KIT_TREES, or None when the checkout edits them."""
     def git(*argv: str) -> bytes:
         return subprocess.run(["git", *argv, "--", *KIT_TREES], cwd=root, capture_output=True, check=True).stdout
 
-    if git("status", "--porcelain"):
+    if dirty := git("status", "--porcelain"):
+        lines = [os.fsdecode(line) for line in dirty.splitlines()]
+        sample = ", ".join(lines[:8]) + (f" (+{len(lines) - 8} more)" if len(lines) > 8 else "")
+        print(f"compiler-cycle: dirty KIT_TREES ({len(lines)} entries): {sample}", file=sys.stderr, flush=True)
         return None
-    h = hashlib.sha256(b"hirsel.kit.v3\0")
-    for field in (compiler.encode(), git("ls-tree", "-z", "HEAD"), sha256_bytes(remote_client or b"").encode()):
+    h = hashlib.sha256(b"hirsel.compiler-kit.v1\0" if compiler_kit else b"hirsel.kit.v3\0")
+    client = b"" if compiler_kit else (remote_client or b"")
+    for field in (compiler.encode(), git("ls-tree", "-z", "HEAD"), sha256_bytes(client).encode()):
         _hash_field(h, field)
     return h.hexdigest()
 
@@ -842,7 +981,8 @@ def _is_kit(path: Path) -> bool:
     return (path / "record.json").is_file() and (path / "hirsel").is_file()
 
 
-def _fetch_kit(kit: Path, key: str, *, root: Path, seed: Path, compiler: str, archive: Path) -> str | None:
+def _fetch_kit(kit: Path, key: str, *, root: Path, seed: Path, compiler: str, archive: Path,
+               compiler_kit: bool = False) -> str | None:
     """Unpack the published kit of `key` into the new directory `kit`, or say why there is none."""
     got = subprocess.run([str(seed), "self-host", "kit-fetch", key, compiler, _within(archive, root)],
                          cwd=root, capture_output=True, text=True)
@@ -852,11 +992,19 @@ def _fetch_kit(kit: Path, key: str, *, root: Path, seed: Path, compiler: str, ar
     with tarfile.open(archive) as packed:
         packed.extractall(kit, filter="tar")
     archive.unlink()
+    record = json.loads(_read_regular_nofollow(kit / "record.json"))
+    want_mode = "compiler-kit" if compiler_kit else "full"
+    if record.get("stage_mode", "full") != want_mode:
+        raise Refused(f"the published kit {key} has stage_mode={record.get('stage_mode', 'full')}, not {want_mode}")
     if _links_every_shell():
-        _variant_shell(kit, "recording")
-        _variant_shell(kit, "memory")
-        _variant_shell(kit, "observing")
-    recorded = json.loads(_read_regular_nofollow(kit / "record.json"))["driver_digest"]
+        if compiler_kit:
+            if _held_core_shells(kit) is None:
+                raise Refused(f"the published compiler-kit {key} lacks a core shell")
+        else:
+            _variant_shell(kit, "recording")
+            _variant_shell(kit, "memory")
+            _variant_shell(kit, "observing")
+    recorded = record["driver_digest"]
     if _compiler_digest(kit / "hirsel") != recorded:
         raise Refused(f"the published kit {key} does not match its record.json")
     return None
@@ -873,19 +1021,19 @@ def _publish_kit(kit: Path, key: str, *, root: Path, compiler: str, archive: Pat
     return sent.stderr.strip() or None if sent.returncode else None
 
 
-def _recall_kit(key: str, kit: Path, inputs: bytes) -> bool:
+def _recall_kit(key: str, kit: Path, inputs: bytes, *, compiler_kit: bool = False) -> bool:
     """Restore the kit stored under `key` to the new directory `kit` if it is whole and was staged from `inputs`."""
     tree = _recall("core-kits", key)
     if tree is None:
         return False
     _put_tree(tree, kit)
-    if _unlike(kit, inputs) is None:
+    if _unlike(kit, inputs, compiler_kit=compiler_kit) is None:
         return True
     shutil.rmtree(kit)
     return False
 
 
-def _unlike(kit: Path, inputs: bytes) -> str | None:
+def _unlike(kit: Path, inputs: bytes, *, compiler_kit: bool = False) -> str | None:
     """Why `kit` is not a whole kit staged from `inputs`, or None when it is one."""
     listed = _read_regular_nofollow(kit / KIT_INPUTS)
     if listed != _input_list(kit, inputs):
@@ -897,8 +1045,13 @@ def _unlike(kit: Path, inputs: bytes) -> str | None:
         more = f" and {len(changed) - 1} more" if len(changed) > 1 else ""
         return f"it was staged from another {os.fsdecode(changed[0])}{more}"
     record = json.loads(_read_regular_nofollow(kit / "record.json"))
+    want_mode = "compiler-kit" if compiler_kit else "full"
+    stage_mode = record.get("stage_mode", "full")
+    if stage_mode != want_mode:
+        return f"it is a {stage_mode} kit, not {want_mode}"
     pins = {"digest": sha256_bytes(_read_regular_nofollow(kit / "hirsel"))}
-    if (shells := _held_shells(kit)) is not None:
+    shells = _held_core_shells(kit) if compiler_kit else _held_shells(kit)
+    if shells is not None:
         pins |= {f"{name}_digest": sha256_bytes(data) for name, data in shells.items() if isinstance(data, bytes)}
     elif _links_every_shell():
         return "it lacks a shell"
@@ -906,11 +1059,12 @@ def _unlike(kit: Path, inputs: bytes) -> str | None:
     return f"its record.json has another {damaged[0]}" if damaged else None
 
 
-def _reuse_core(held: Path, kit: Path, inputs: bytes, remote: bytes | None, work: Path) -> str | None:
+def _reuse_core(held: Path, kit: Path, inputs: bytes, remote: bytes | None, work: Path, *,
+                compiler_kit: bool = False) -> str | None:
     """Put what the finished kit `held` was before it got its commit, programs and docs in the new directory `kit`,
-    or say why it is no kit of `inputs` and the client `remote`."""
+    or say why it is no kit of `inputs`, mode and the client `remote`."""
     try:
-        if (why := _unlike(held, inputs)) is not None:
+        if (why := _unlike(held, inputs, compiler_kit=compiler_kit)) is not None:
             return why
         client = held / KIT_PROGRAMS / "remote-client"
         if (_read_regular_nofollow(client, max_bytes=16 << 20) if client.exists() else None) != remote:
@@ -1322,20 +1476,24 @@ def _write_docs(kit: Path, root: Path, commit: str) -> None:
 
 
 def stage_kit(out: Path, *programs: str, remote_client: Path | None = None, reuse_core_kit: Path | None = None,
-              root: Path = ROOT, seed: Path | None = None) -> Path:
+              compiler_kit: bool = False, root: Path = ROOT, seed: Path | None = None) -> Path:
     """Put this checkout's kit at `out`: the one published for its commit and seed, else staged here and published.
 
-    The local store keeps what was staged under a key of the seed, KIT_TREES and the remote client, committed or not.
-    A kit at `out` or beside the seed that was staged from the same KIT_TREES gives its compiler, shells and helpers.
-    With `reuse_core_kit` that kit must give them, and nothing is staged. Then add `programs`, each of which has a key
-    of its own. `out` may hold an earlier kit, which it replaces. A checkout that edits KIT_TREES only stages."""
+    The local store keeps what was staged under a key of mode, the seed, KIT_TREES and the remote client, committed or
+    not. A kit at `out` or beside the seed that was staged from the same KIT_TREES and mode gives its compiler, shells
+    and helpers. With `reuse_core_kit` that kit must give them, and nothing is staged. With `compiler_kit=True`, stage
+    only the minimal compiler kit (no C3 fixpoint, variant shells, remote client or programs). Then add `programs`,
+    each of which has a key of its own. `out` may hold an earlier kit, which it replaces. A checkout that edits
+    KIT_TREES only stages."""
+    if compiler_kit and (remote_client is not None or programs):
+        raise Refused("--compiler-kit cannot be combined with --remote-client or extra programs")
     start = time.monotonic()
     seed = seed or find_hirsel_seed(root)
     if out.exists() and not _is_kit(out):
         raise Refused(f"{out} exists and is not a kit")
     remote = None if remote_client is None else _read_regular_nofollow(remote_client, max_bytes=16 << 20)
     compiler = _compiler_digest(seed)
-    key = kit_key(compiler, root, remote)
+    key = kit_key(compiler, root, remote, compiler_kit=compiler_kit)
     inputs = _kit_inputs(root)
     commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True, check=True).stdout.strip()
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -1346,25 +1504,30 @@ def stage_kit(out: Path, *programs: str, remote_client: Path | None = None, reus
         work = Path(held)
         kit, archive = work / "kit", work / "archive"
         held_kits = [each for each in (reuse_core_kit, out, seed.parent) if each and _is_kit(each)]
-        local = _key("core-kit", _files_digest(_cli_files(seed)), inputs, remote or b"")
+        local_tag = "compiler-core-kit" if compiler_kit else "core-kit"
+        local = _key(local_tag, _files_digest(_cli_files(seed)), inputs, remote or b"")
         t_cache = time.monotonic()
         if reuse_core_kit is not None:
-            if (why := _reuse_core(reuse_core_kit, kit, inputs, remote, work)) is not None:
+            if (why := _reuse_core(reuse_core_kit, kit, inputs, remote, work, compiler_kit=compiler_kit)) is not None:
                 _log_phase("cache_check", "failed", wall_s=time.monotonic() - t_cache, detail="result=reuse_failed")
                 raise Refused(f"cannot reuse the core of {reuse_core_kit}: {why}")
             kept = f"reused from {reuse_core_kit}"
-        elif _recall_kit(local, kit, inputs):
+        elif _recall_kit(local, kit, inputs, compiler_kit=compiler_kit):
             kept = "kept"
         else:
             kept = next((f"reused from {each}" for each in held_kits if _reads_local()
-                         and _reuse_core(each, kit, inputs, remote, work) is None), None)
+                         and _reuse_core(each, kit, inputs, remote, work, compiler_kit=compiler_kit) is None), None)
         missed = (None if kept else "the checkout edits its sources" if key is None else OFFLINE if _offline()
-                  else _fetch_kit(kit, key, root=root, seed=seed, compiler=compiler, archive=archive))
+                  else _fetch_kit(kit, key, root=root, seed=seed, compiler=compiler, archive=archive,
+                                  compiler_kit=compiler_kit))
         cache_result = "reused" if kept else ("fetched" if missed is None else "miss")
         _log_phase("cache_check", "done", wall_s=time.monotonic() - t_cache, detail=f"result={cache_result}")
         unsent = None
         if missed is not None:
-            stage_shell_kit(kit, root=root, seed=seed, reuse=out, remote_client=remote)
+            if compiler_kit:
+                stage_shell_kit(kit, root=root, seed=seed, reuse=out, compiler_kit=True)
+            else:
+                stage_shell_kit(kit, root=root, seed=seed, reuse=out, remote_client=remote)
             t_verify = time.monotonic()
             _log_phase("verify_library", "start")
             try:
@@ -1378,10 +1541,12 @@ def stage_kit(out: Path, *programs: str, remote_client: Path | None = None, reus
             t_pack = time.monotonic()
             atomic_write_bytes(kit / KIT_INPUTS, _input_list(kit, inputs), mode=0o400)
             _keep("core-kits", local, _tree_of(kit))
+            published = False
             if key is not None and not _offline():
                 unsent = _publish_kit(kit, key, root=root, compiler=compiler, archive=archive)
+                published = unsent is None
             _log_phase("pack", "done", wall_s=time.monotonic() - t_pack,
-                       detail="published=no" if unsent else "published=yes")
+                       detail="published=yes" if published else "published=no")
         elif (kit / KIT_INPUTS).exists() and _read_regular_nofollow(kit / KIT_INPUTS) != _input_list(kit, inputs):
             raise Refused(f"the published kit {key} was not staged from this checkout's sources")
         images = release_images(work, kit / "hirsel") if programs or key is not None else None
@@ -1507,13 +1672,21 @@ def _native_tasks_shell(root: Path, dest: Path) -> bytes | None:
     return data
 
 
-def _stage_from_seed(dest: Path, *, root: Path, seed: Path, **pins) -> dict:
+def _stage_from_seed(dest: Path, *, root: Path, seed: Path, compiler_kit: bool = False, **pins) -> dict:
     project = (seed.parent / "core-packages/git_core-1.hpkg").is_file()
     first_error: Refused | None = None
+    stage_kw = {"compiler_kit": True} if compiler_kit else {}
     if not project:
         try:
-            return stage_hirsel(dest, root=root, seed=seed, **pins)
+            return stage_hirsel(dest, root=root, seed=seed, **stage_kw, **pins)
         except Refused as err:
+            if compiler_kit and re.search(r"unknown option [`'\"]?--compiler-kit[`'\"]?", str(err)):
+                print(
+                    "compiler-cycle: seed predates --compiler-kit; staging bootstrap kit first",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                return stage_hirsel(dest, root=root, seed=seed, **pins)
             # A seed can read the store but still carry earlier toolchain pins.
             if not (seed.parent / "revision").is_file():
                 if not pins or not re.search(r"hirsel self-host: (unknown option |invalid --)", str(err)):
@@ -1526,7 +1699,7 @@ def _stage_from_seed(dest: Path, *, root: Path, seed: Path, **pins) -> dict:
                 )
                 # It may not take every pin. The bare kit it stages does.
                 stage_hirsel(dest, root=root, seed=seed)
-                return stage_hirsel(dest, root=root, seed=dest / "hirsel", **pins)
+                return stage_hirsel(dest, root=root, seed=dest / "hirsel", **stage_kw, **pins)
             if not isinstance(err, _SeedBuildFailed):
                 raise
             first_error = err
@@ -1558,9 +1731,11 @@ def _stage_from_seed(dest: Path, *, root: Path, seed: Path, **pins) -> dict:
         t_stage = time.monotonic()
         _log_phase("reader_stage", "start")
         try:
-            receipt = stage_hirsel(dest, root=root, seed=reader / "hirsel", **pins)
+            receipt = stage_hirsel(dest, root=root, seed=reader / "hirsel", **stage_kw, **pins)
         except BaseException:
             _log_phase("reader_stage", "failed", wall_s=time.monotonic() - t_stage)
             raise
         _log_phase("reader_stage", "done", wall_s=time.monotonic() - t_stage, detail=_receipt_detail(receipt))
+        if isinstance(receipt, dict):
+            receipt = {**receipt, "_via_reader": True}
         return receipt
