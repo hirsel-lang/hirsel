@@ -184,6 +184,7 @@ type Route {
 
 type Subscriptions {
     observer: Option[Box[HistoryObserver]],
+    view_work: Option[Box[DevViewWork]],
     by_session: SeatTable[u64, SeatTable[u32, Sub]],
     session_charges: Map[u64, u64],
     views: SeatTable[Arc[ViewKey], u64],
@@ -204,6 +205,7 @@ fn subscriptions() -> Subscriptions {
 fn subscriptions_with_cover_max(cover_max: u64) -> Subscriptions {
     Subscriptions(
         observer: None,
+        view_work: None,
         by_session: seat_table(),
         session_charges: map.new(),
         views: seat_table(),
@@ -1891,22 +1893,23 @@ fn advance_view[G: send, H: shareable + inert + send](
     newest: store.Snapshot,
     entry: Sub,
     image: Viewed,
-    read: bool,
+    cause: ViewCause,
 ) -> SubUpdate waits {
+    let is_rerun = view_cause_is_rerun(cause)
     let version = if prof.enabled() {
         store.version(newest)
     } else {
         0u64
     }
-    runner_mark_reactive_refill_begin(version, read)
+    runner_mark_reactive_refill_begin(version, cause)
     let rows = match row_log() {
         Ok(take x) => take x,
         Error(f) => {
-            runner_mark_reactive_refill_end(version, read, false, 0u64)
+            runner_mark_reactive_refill_end(version, cause, false, 0u64)
             return EndSub(Refused(Budget(capacity_room(f))))
         },
     }
-    if read || option.is_some(entry.permission) {
+    if is_rerun {
         let previous_spans = view image.covers
         return match run_query_with(
             b.r,
@@ -1930,7 +1933,7 @@ fn advance_view[G: send, H: shareable + inert + send](
                 if prof.enabled() {
                     runner_mark_reactive_refill_end(
                         version,
-                        true,
+                        cause,
                         option.is_some(group),
                         group_packed_bytes(group),
                     )
@@ -1938,15 +1941,15 @@ fn advance_view[G: send, H: shareable + inert + send](
                 Refreshed(take v, take group)
             },
             Stopped(take why) => {
-                runner_mark_reactive_refill_end(version, true, false, 0u64)
+                runner_mark_reactive_refill_end(version, cause, false, 0u64)
                 EndSub(take why)
             },
             Faulted(take why, take reads) => {
-                runner_mark_reactive_refill_end(version, true, false, 0u64)
+                runner_mark_reactive_refill_end(version, cause, false, 0u64)
                 EndRead(take why, take reads)
             },
             Lost(problem, _) => {
-                runner_mark_reactive_refill_end(version, true, false, 0u64)
+                runner_mark_reactive_refill_end(version, cause, false, 0u64)
                 ResetSubs(read_failed(problem))
             },
         }
@@ -1957,7 +1960,7 @@ fn advance_view[G: send, H: shareable + inert + send](
             if prof.enabled() {
                 runner_mark_reactive_refill_end(
                     version,
-                    false,
+                    cause,
                     option.is_some(group),
                     group_packed_bytes(group),
                 )
@@ -1965,15 +1968,15 @@ fn advance_view[G: send, H: shareable + inert + send](
             Rows(take group)
         },
         Error(Stopped(take why)) => {
-            runner_mark_reactive_refill_end(version, false, false, 0u64)
+            runner_mark_reactive_refill_end(version, cause, false, 0u64)
             EndSub(take why)
         },
         Error(Lost(problem, _)) => {
-            runner_mark_reactive_refill_end(version, false, false, 0u64)
+            runner_mark_reactive_refill_end(version, cause, false, 0u64)
             ResetSubs(read_failed(problem))
         },
         Error(runner.Imaged(..) | runner.Faulted(..)) => {
-            runner_mark_reactive_refill_end(version, false, false, 0u64)
+            runner_mark_reactive_refill_end(version, cause, false, 0u64)
             ResetSubs(false)
         },
     }
@@ -1999,6 +2002,7 @@ fn round[G: send, H: shareable + inert + send](
         }
         take x
     } else {
+        dev_view_work_record_full_reset(b.r, mut b.subs, version)
         reset_subscriptions(mut b.subs, mut owes, version)
         let failed = if let Ok(Error(problem)) = view resolved {
             read_failed(problem)
@@ -2026,9 +2030,11 @@ fn round[G: send, H: shareable + inert + send](
                 serial: view_serial,
                 key: take key,
                 members: take members,
+                cause,
                 update: take progress,
             ) = take planned
             apply_view_round(
+                b.r,
                 mut b.subs,
                 mut owes,
                 mut fenced,
@@ -2036,22 +2042,25 @@ fn round[G: send, H: shareable + inert + send](
                 take key,
                 members,
                 version,
+                cause,
                 take progress,
             )
         }
     }
-    reset_incarnation_sessions(mut b.subs, mut owes, mut fenced, hits.resets, version)
+    reset_incarnation_sessions(b.r, mut b.subs, mut owes, mut fenced, hits.resets, version)
     b.base = RowsAt(take newest)
     take owes
 }
 
-fn reset_incarnation_sessions(
+fn reset_incarnation_sessions[G: send, H: shareable + inert + send](
+    r: Registry[G, H],
     mut subs: Subscriptions,
     mut owes: Owes,
     mut fenced: Fenced,
     sessions: Map[u64, ()],
     version: u64,
 ) {
+    dev_view_work_record_session_resets(r, mut subs, sessions, version)
     for (who, _) in sessions {
         map.insert(mut fenced.sessions, who, ())
         reset_session(mut subs, mut owes, who, version)
@@ -2074,7 +2083,8 @@ fn live_instance(subs: Subscriptions, id: SubId) -> Option[(u64, bool, u64)] {
     }
 }
 
-fn apply_view_round(
+fn apply_view_round[G: send, H: shareable + inert + send](
+    r: Registry[G, H],
     mut subs: Subscriptions,
     mut owes: Owes,
     mut fenced: Fenced,
@@ -2082,15 +2092,35 @@ fn apply_view_round(
     take key: Arc[ViewKey],
     members: List[SubId],
     version: u64,
+    cause: ViewCause,
     take progress: SubUpdate,
 ) {
     runner_mark_reactive_fanout_begin(version, list.len(members))
+    let inspect = option.is_some(subs.view_work)
+    let track = prof.enabled() || inspect
+    let entry_name = if inspect {
+        view_entry_name(r, key.entry)
+    } else {
+        ""
+    }
     let mut delivered = 0u64
     let mut delivered_bytes = 0u64
     match take progress {
-        Rows(None) => (),
+        Rows(None) => if inspect {
+            dev_view_work_emit(
+                mut subs,
+                version,
+                serial,
+                take entry_name,
+                cause,
+                WorkUnchanged,
+                0u64,
+                0u64,
+                0u64,
+            )
+        },
         Rows(Some(take group)) => {
-            let group_size = if prof.enabled() {
+            let group_size = if track {
                 match group.packed {
                     Ok(body) => list.len(body),
                     Error(_) => 0u64,
@@ -2098,6 +2128,8 @@ fn apply_view_round(
             } else {
                 0u64
             }
+            let mut overflow_resets = 0u64
+            let mut budget_ended = 0u64
             for id in members {
                 let Some((generation, due, limit)) = live_instance(subs, id) else {
                     continue
@@ -2105,7 +2137,7 @@ fn apply_view_round(
                 if due {
                     continue
                 }
-                deliver_round_group(
+                match deliver_round_group(
                     mut subs,
                     mut owes,
                     id,
@@ -2114,19 +2146,70 @@ fn apply_view_round(
                     limit,
                     group.rows,
                     group.packed,
-                )
-                if prof.enabled() {
-                    delivered += 1u64
-                    delivered_bytes += group_size
+                ) {
+                    RoundDelivered => if track {
+                        delivered += 1u64
+                        delivered_bytes += group_size
+                    },
+                    RoundReset => if inspect {
+                        overflow_resets += 1u64
+                    },
+                    RoundEnded => if inspect {
+                        budget_ended += 1u64
+                    },
+                }
+            }
+            if inspect {
+                if delivered > 0u64 || (overflow_resets == 0u64 && budget_ended == 0u64) {
+                    dev_view_work_emit(
+                        mut subs,
+                        version,
+                        serial,
+                        clone(entry_name),
+                        cause,
+                        WorkCoverPatch,
+                        group_size,
+                        delivered_bytes,
+                        delivered,
+                    )
+                }
+                if overflow_resets > 0u64 {
+                    dev_view_work_emit(
+                        mut subs,
+                        version,
+                        serial,
+                        clone(entry_name),
+                        Reset,
+                        WorkReset,
+                        0u64,
+                        0u64,
+                        overflow_resets,
+                    )
+                }
+                if budget_ended > 0u64 {
+                    dev_view_work_emit(
+                        mut subs,
+                        version,
+                        serial,
+                        take entry_name,
+                        cause,
+                        WorkEnded,
+                        0u64,
+                        0u64,
+                        budget_ended,
+                    )
                 }
             }
         },
         Refreshed(take current, take packed) => {
-            let group_size = if prof.enabled() {
+            let has_group = option.is_some(packed)
+            let group_size = if track {
                 group_packed_bytes(packed)
             } else {
                 0u64
             }
+            let mut overflow_resets = 0u64
+            let mut budget_ended = 0u64
             let image = arc.new(take current)
             let size = view_charge(image)
             if let Some(
@@ -2135,7 +2218,7 @@ fn apply_view_round(
                 if let Some(encoded_group) = packed {
                     for member in in_place {
                         if !member.due {
-                            deliver_round_group(
+                            match deliver_round_group(
                                 mut subs,
                                 mut owes,
                                 member.id,
@@ -2144,10 +2227,17 @@ fn apply_view_round(
                                 member.limit,
                                 encoded_group.rows,
                                 encoded_group.packed,
-                            )
-                            if prof.enabled() {
-                                delivered += 1u64
-                                delivered_bytes += group_size
+                            ) {
+                                RoundDelivered => if track {
+                                    delivered += 1u64
+                                    delivered_bytes += group_size
+                                },
+                                RoundReset => if inspect {
+                                    overflow_resets += 1u64
+                                },
+                                RoundEnded => if inspect {
+                                    budget_ended += 1u64
+                                },
                             }
                         }
                     }
@@ -2163,7 +2253,7 @@ fn apply_view_round(
                             move_subscription(mut subs, id, next, charge, true)
                             if !due {
                                 if let Some(encoded_group) = packed {
-                                    deliver_round_group(
+                                    match deliver_round_group(
                                         mut subs,
                                         mut owes,
                                         id,
@@ -2172,10 +2262,17 @@ fn apply_view_round(
                                         limit,
                                         encoded_group.rows,
                                         encoded_group.packed,
-                                    )
-                                    if prof.enabled() {
-                                        delivered += 1u64
-                                        delivered_bytes += group_size
+                                    ) {
+                                        RoundDelivered => if track {
+                                            delivered += 1u64
+                                            delivered_bytes += group_size
+                                        },
+                                        RoundReset => if inspect {
+                                            overflow_resets += 1u64
+                                        },
+                                        RoundEnded => if inspect {
+                                            budget_ended += 1u64
+                                        },
                                     }
                                 }
                             }
@@ -2189,6 +2286,9 @@ fn apply_view_round(
                                 generation,
                                 Refused(Budget(capacity_room(f))),
                             )
+                            if inspect {
+                                budget_ended += 1u64
+                            }
                         },
                     }
                 }
@@ -2204,17 +2304,104 @@ fn apply_view_round(
                     }
                 }
             }
+            if inspect {
+                if !has_group {
+                    if budget_ended == 0u64 {
+                        dev_view_work_emit(
+                            mut subs,
+                            version,
+                            serial,
+                            take entry_name,
+                            cause,
+                            WorkUnchanged,
+                            0u64,
+                            0u64,
+                            0u64,
+                        )
+                    } else {
+                        dev_view_work_emit(
+                            mut subs,
+                            version,
+                            serial,
+                            take entry_name,
+                            cause,
+                            WorkEnded,
+                            0u64,
+                            0u64,
+                            budget_ended,
+                        )
+                    }
+                } else {
+                    if delivered > 0u64 || (overflow_resets == 0u64 && budget_ended == 0u64) {
+                        dev_view_work_emit(
+                            mut subs,
+                            version,
+                            serial,
+                            clone(entry_name),
+                            cause,
+                            WorkRerun,
+                            group_size,
+                            delivered_bytes,
+                            delivered,
+                        )
+                    }
+                    if overflow_resets > 0u64 {
+                        dev_view_work_emit(
+                            mut subs,
+                            version,
+                            serial,
+                            clone(entry_name),
+                            Reset,
+                            WorkReset,
+                            0u64,
+                            0u64,
+                            overflow_resets,
+                        )
+                    }
+                    if budget_ended > 0u64 {
+                        dev_view_work_emit(
+                            mut subs,
+                            version,
+                            serial,
+                            take entry_name,
+                            cause,
+                            WorkEnded,
+                            0u64,
+                            0u64,
+                            budget_ended,
+                        )
+                    }
+                }
+            }
         },
         EndSub(why) => {
+            let mut ended_members = 0u64
             for id in members {
                 let Some((generation, _, _)) = live_instance(subs, id) else {
                     continue
                 }
                 let k = owe(mut owes, id.who, version)
                 end_round_sub(mut subs, mut owes.rows[k], id, generation, clone(why))
+                if inspect {
+                    ended_members += 1u64
+                }
+            }
+            if inspect {
+                dev_view_work_emit(
+                    mut subs,
+                    version,
+                    serial,
+                    take entry_name,
+                    cause,
+                    WorkEnded,
+                    0u64,
+                    0u64,
+                    ended_members,
+                )
             }
         },
         EndRead(why, take reads) => {
+            let mut ended_members = 0u64
             let size = read_charge(reads)
             let new_routes = index_view(mut subs, None, take reads)
             for id in members {
@@ -2237,12 +2424,36 @@ fn apply_view_round(
                         Refused(Budget(capacity_room(problem))),
                     ),
                 }
+                if inspect {
+                    ended_members += 1u64
+                }
             }
             if let Ok(next) = new_routes {
                 let _ = drop_empty_view(mut subs, next)
             }
+            if inspect {
+                dev_view_work_emit(
+                    mut subs,
+                    version,
+                    serial,
+                    take entry_name,
+                    cause,
+                    WorkEnded,
+                    0u64,
+                    0u64,
+                    ended_members,
+                )
+            }
         },
         ResetSubs(failed) => {
+            let mut reset_members = 0u64
+            if inspect {
+                for id in members {
+                    if option.is_some(live_instance(subs, id)) {
+                        reset_members += 1u64
+                    }
+                }
+            }
             for id in members {
                 if failed {
                     map.insert(mut fenced.sessions, id.who, ())
@@ -2252,6 +2463,19 @@ fn apply_view_round(
                 if let Reset(mut reset) = owes.rows[k].body {
                     reset = reset_reasons(reset_gap(reset), failed)
                 }
+            }
+            if inspect {
+                dev_view_work_emit(
+                    mut subs,
+                    version,
+                    serial,
+                    take entry_name,
+                    Reset,
+                    WorkReset,
+                    0u64,
+                    0u64,
+                    reset_members,
+                )
             }
         },
     }

@@ -901,14 +901,417 @@ fn dev_call_record(mut history: DevQueries, record: DevCallRecord) {
     )
 }
 
+const DEV_VIEW_WORK_DEFAULT_CAPACITY: u64 = 64u64
+
+const DEV_VIEW_WORK_MAX_CAPACITY: u64 = 1024u64
+
+const DEV_VIEW_WORK_NAME_LIMIT: u64 = 256u64
+
+type ViewCause: key + shareable + send = ReadHit | CoverPatch | PermissionRecheck | Reset
+
+type ViewWork: key + shareable + send =
+    WorkRerun
+    | WorkCoverPatch
+    | WorkUnchanged
+    | WorkReset
+    | WorkEnded
+
+type DevViewEvent {
+    seq: u64,
+    version: u64,
+    view: u64,
+    entry: String,
+    cause: ViewCause,
+    work: ViewWork,
+    packed_bytes: u64,
+    emitted_bytes: u64,
+    fanout: u64,
+}
+
+type DevViewWork {
+    capacity: u64,
+    next_seq: u64,
+    evicted: u64,
+    read_hits: u64,
+    cover_patches: u64,
+    permission_rechecks: u64,
+    resets: u64,
+    unchanged: u64,
+    ended: u64,
+    total_bytes: u64,
+    total_emitted_bytes: u64,
+    total_fanout: u64,
+    events: Deque[DevViewEvent],
+}
+
+fn view_refill_cause(read: bool, has_permission: bool) -> ViewCause noalloc {
+    if read {
+        ReadHit
+    } else if has_permission {
+        PermissionRecheck
+    } else {
+        CoverPatch
+    }
+}
+
+fn view_cause_is_rerun(cause: ViewCause) -> bool noalloc {
+    match cause {
+        ReadHit | PermissionRecheck => true,
+        CoverPatch | Reset => false,
+    }
+}
+
+fn view_cause_name(cause: ViewCause) -> String {
+    match cause {
+        ReadHit => "read_hit",
+        CoverPatch => "cover_patch",
+        PermissionRecheck => "permission_recheck",
+        Reset => "reset",
+    }
+}
+
+fn view_work_name(work: ViewWork) -> String {
+    match work {
+        WorkRerun => "rerun",
+        WorkCoverPatch => "cover_patch",
+        WorkUnchanged => "unchanged",
+        WorkReset => "reset",
+        WorkEnded => "ended",
+    }
+}
+
+fn clip_view_name(take name: String) -> String {
+    if string.byte_len(name) <= DEV_VIEW_WORK_NAME_LIMIT {
+        return take name
+    }
+    let raw = string.as_bytes(name)
+    let mut end = DEV_VIEW_WORK_NAME_LIMIT
+    while end > 0u64 && (raw[end] & 192u8) == 128u8 {
+        end -= 1u64
+    }
+    match string.from_utf8(clone(list.slice(raw, 0u64, end))) {
+        Ok(take clipped) => take clipped,
+        Error(_) => "",
+    }
+}
+
+fn view_entry_name[G: send, H: shareable + inert + send](
+    r: Registry[G, H],
+    entry_key: Bytes,
+) -> String {
+    let Some(index) = registered_ordinal(r, entry_key) else {
+        return ""
+    }
+    let Some(exported) = slot_exported_index(r.t.rows[index]) else {
+        return ""
+    }
+    let identity = view r.t.exported[exported].described.identity
+    match string.from_utf8(triggers.identity_path(identity)) {
+        Ok(take name) => clip_view_name(take name),
+        Error(_) => "",
+    }
+}
+
+fn parse_dev_view_capacity(selector: String) -> Result[u64, String] {
+    if selector == "" || selector == "-" || selector == "last" {
+        return Ok(DEV_VIEW_WORK_DEFAULT_CAPACITY)
+    }
+    let raw = string.as_bytes(selector)
+    let n = list.len(raw)
+    if n == 0u64 {
+        return Ok(DEV_VIEW_WORK_DEFAULT_CAPACITY)
+    }
+    let mut value = 0u64
+    for i in 0u64 .. n {
+        let b = raw[i]
+        if b < b'0' || b > b'9' {
+            return Error("expected a view work capacity from 1 to \(DEV_VIEW_WORK_MAX_CAPACITY)")
+        }
+        let digit: u64 = int.widen(b - b'0')
+        if value > DEV_VIEW_WORK_MAX_CAPACITY {
+            return Error("view work capacity must be 1 to \(DEV_VIEW_WORK_MAX_CAPACITY)")
+        }
+        value = value * 10u64 + digit
+    }
+    if value == 0u64 || value > DEV_VIEW_WORK_MAX_CAPACITY {
+        return Error("view work capacity must be 1 to \(DEV_VIEW_WORK_MAX_CAPACITY)")
+    }
+    Ok(value)
+}
+
+fn dev_view_work_open(capacity: u64) -> DevViewWork {
+    let bounded = if capacity == 0u64 {
+        1u64
+    } else if capacity > DEV_VIEW_WORK_MAX_CAPACITY {
+        DEV_VIEW_WORK_MAX_CAPACITY
+    } else {
+        capacity
+    }
+    DevViewWork(
+        capacity: bounded,
+        next_seq: 1u64,
+        evicted: 0u64,
+        read_hits: 0u64,
+        cover_patches: 0u64,
+        permission_rechecks: 0u64,
+        resets: 0u64,
+        unchanged: 0u64,
+        ended: 0u64,
+        total_bytes: 0u64,
+        total_emitted_bytes: 0u64,
+        total_fanout: 0u64,
+        events: deque.new(),
+    )
+}
+
+fn dev_view_work_record(
+    mut ring: DevViewWork,
+    version: u64,
+    view_serial: u64,
+    take entry: String,
+    cause: ViewCause,
+    work: ViewWork,
+    packed_bytes: u64,
+    emitted_bytes: u64,
+    fanout: u64,
+) {
+    let seq = ring.next_seq
+    ring.next_seq += 1u64
+    match cause {
+        ReadHit => {
+            ring.read_hits += 1u64
+        },
+        CoverPatch => {
+            ring.cover_patches += 1u64
+        },
+        PermissionRecheck => {
+            ring.permission_rechecks += 1u64
+        },
+        Reset => {
+            ring.resets += 1u64
+        },
+    }
+    match work {
+        WorkUnchanged => {
+            ring.unchanged += 1u64
+        },
+        WorkEnded => {
+            ring.ended += 1u64
+        },
+        WorkRerun | WorkCoverPatch | WorkReset => (),
+    }
+    ring.total_bytes = int.saturating_add(ring.total_bytes, packed_bytes)
+    ring.total_emitted_bytes = int.saturating_add(ring.total_emitted_bytes, emitted_bytes)
+    ring.total_fanout = int.saturating_add(ring.total_fanout, fanout)
+    while deque.len(ring.events) >= ring.capacity {
+        let _ = deque.pop_front(mut ring.events)
+        ring.evicted += 1u64
+    }
+    deque.push_back(
+        mut ring.events,
+        DevViewEvent(
+            seq,
+            version,
+            view: view_serial,
+            entry: clip_view_name(take entry),
+            cause,
+            work,
+            packed_bytes,
+            emitted_bytes,
+            fanout,
+        ),
+    )
+}
+
+fn dev_view_work_emit(
+    mut subs: Subscriptions,
+    version: u64,
+    view_serial: u64,
+    take entry: String,
+    cause: ViewCause,
+    work: ViewWork,
+    packed_bytes: u64,
+    emitted_bytes: u64,
+    fanout: u64,
+) {
+    if let Some(mut sink) = subs.view_work {
+        dev_view_work_record(
+            mut sink,
+            version,
+            view_serial,
+            take entry,
+            cause,
+            work,
+            packed_bytes,
+            emitted_bytes,
+            fanout,
+        )
+    }
+}
+
+fn dev_view_work_record_full_reset[G: send, H: shareable + inert + send](
+    r: Registry[G, H],
+    mut subs: Subscriptions,
+    version: u64,
+) {
+    if option.is_none(subs.view_work) {
+        return
+    }
+    let mut targets: List[(u64, String, u64)] = list.new()
+    for row in subs.indexed.rows {
+        let serial = row.0
+        let shared = view row.1
+        if shared.live == 0u64 {
+            continue
+        }
+        let entry = match view shared.key {
+            Some(key) => view_entry_name(r, key.entry),
+            None => "",
+        }
+        list.push(mut targets, (serial, take entry, shared.live))
+    }
+    list.sort(
+        mut targets,
+        scoped fn(a: (u64, String, u64), right: (u64, String, u64)) -> Order {
+            if a.0 < right.0 {
+                Less
+            } else if a.0 > right.0 {
+                Greater
+            } else {
+                Equal
+            }
+        },
+    )
+    for take item in take targets {
+        let (serial, take entry, fanout) = take item
+        dev_view_work_emit(
+            mut subs,
+            version,
+            serial,
+            take entry,
+            Reset,
+            WorkReset,
+            0u64,
+            0u64,
+            fanout,
+        )
+    }
+}
+
+fn dev_view_work_record_session_resets[G: send, H: shareable + inert + send](
+    r: Registry[G, H],
+    mut subs: Subscriptions,
+    sessions: Map[u64, ()],
+    version: u64,
+) {
+    if option.is_none(subs.view_work) || map.len(sessions) == 0u64 {
+        return
+    }
+    let mut targets: List[(u64, String, u64)] = list.new()
+    for row in subs.indexed.rows {
+        let serial = row.0
+        let shared = view row.1
+        if shared.live == 0u64 {
+            continue
+        }
+        let mut count = 0u64
+        for sub_row in shared.subscribers.rows {
+            let id = sub_row.1
+            if map.contains(sessions, id.who) && option.is_some(live_instance(subs, id)) {
+                count += 1u64
+            }
+        }
+        if count == 0u64 {
+            continue
+        }
+        let entry = match view shared.key {
+            Some(key) => view_entry_name(r, key.entry),
+            None => "",
+        }
+        list.push(mut targets, (serial, take entry, count))
+    }
+    list.sort(
+        mut targets,
+        scoped fn(a: (u64, String, u64), right: (u64, String, u64)) -> Order {
+            if a.0 < right.0 {
+                Less
+            } else if a.0 > right.0 {
+                Greater
+            } else {
+                Equal
+            }
+        },
+    )
+    for take item in take targets {
+        let (serial, take entry, fanout) = take item
+        dev_view_work_emit(
+            mut subs,
+            version,
+            serial,
+            take entry,
+            Reset,
+            WorkReset,
+            0u64,
+            0u64,
+            fanout,
+        )
+    }
+}
+
+fn dev_views_json(session: u64, head: u64, work: DevViewWork) -> String {
+    let retained = deque.len(work.events)
+    let mut out = "{\"session\":\(session),\"head\":\(head),\"capacity\":\(work.capacity),\"retained\":\(retained),\"evicted\":\(work.evicted),\"next_seq\":\(work.next_seq),\"counts\":{\"read_hit\":\(work.read_hits),\"cover_patch\":\(work.cover_patches),\"permission_recheck\":\(work.permission_rechecks),\"reset\":\(work.resets),\"unchanged\":\(work.unchanged),\"ended\":\(work.ended)},\"bytes\":\(work.total_bytes),\"emitted_bytes\":\(work.total_emitted_bytes),\"fanout\":\(work.total_fanout),\"events\":["
+    for i in 0u64 .. retained {
+        let ev = option.unwrap(deque.get(work.events, i))
+        if i > 0u64 {
+            string.push(mut out, ",")
+        }
+        string.push(
+            mut out, "{\"seq\":\(ev.seq),\"version\":\(ev.version),\"view\":\(ev.view),\"entry\":\(std.json.quote(ev.entry)),\"cause\":\(std.json.quote(view_cause_name(ev.cause))),\"work\":\(std.json.quote(view_work_name(ev.work))),\"unchanged\":\(ev.work == WorkUnchanged),\"bytes\":\(ev.packed_bytes),\"emitted_bytes\":\(ev.emitted_bytes),\"fanout\":\(ev.fanout)}",
+        )
+    }
+    string.push(mut out, "]}")
+    take out
+}
+
+fn dev_views_text(session: u64, head: u64, work: DevViewWork) -> String {
+    let retained = deque.len(work.events)
+    let mut out = "views session=\(session) head=\(head) retained=\(retained) capacity=\(work.capacity) evicted=\(work.evicted) read_hit=\(work.read_hits) cover_patch=\(work.cover_patches) permission_recheck=\(work.permission_rechecks) reset=\(work.resets) unchanged=\(work.unchanged) ended=\(work.ended) bytes=\(work.total_bytes) emitted_bytes=\(work.total_emitted_bytes) fanout=\(work.total_fanout)\n"
+    for i in 0u64 .. retained {
+        let ev = option.unwrap(deque.get(work.events, i))
+        string.push(
+            mut out, "#\(ev.seq) version=\(ev.version) view=\(ev.view) \(ev.entry) cause=\(view_cause_name(ev.cause)) work=\(view_work_name(ev.work)) bytes=\(ev.packed_bytes) emitted_bytes=\(ev.emitted_bytes) fanout=\(ev.fanout)\n",
+        )
+    }
+    take out
+}
+
 fn dev_query_inspect[G: send, H: shareable + inert + send](
     mut capture: Option[Box[DevQueries]],
-    b: Board[G, H],
+    mut b: Board[G, H],
     request: DevQueryRequest,
 ) -> Result[String, String] waits {
+    if request.command == "dev trace" && request.selector == "off" {
+        if let Some(history) = view capture {
+            if history.ring.session != request.session {
+                return Error("dev session changed")
+            }
+        }
+        capture = None
+        b.subs.view_work = None
+        return Ok(
+            if request.json {
+                "{\"recording\":false}\n"
+            } else {
+                "Query capture stopped.\n"
+            },
+        )
+    }
     if request.command == "dev trace" && option.is_none(capture) {
+        let view_cap = parse_dev_view_capacity(request.selector)?
         let ring = dev_calls.open(request.session, 524288, 16, 524288) ?=> |why| clone(why.message)
         capture = Some(box.new(DevQueries(ring: take ring, snapshots: [])))
+        b.subs.view_work = Some(box.new(dev_view_work_open(view_cap)))
     }
     if let Some(mut active) = capture {
         active.ring.head = published_version(b.base)
@@ -920,7 +1323,7 @@ fn dev_query_inspect[G: send, H: shareable + inert + send](
         return Error("dev session changed")
     }
     if request.command == "dev trace" {
-        return Ok(dev_query_trace(history.ring, request.json))
+        return Ok(dev_query_trace(history.ring, b.subs.view_work, request.json))
     }
     if request.command == "dev calls" {
         return Ok(
@@ -931,8 +1334,20 @@ fn dev_query_inspect[G: send, H: shareable + inert + send](
             },
         )
     }
+    if request.command == "dev views" {
+        let Some(work) = view b.subs.view_work else {
+            return Error("run hirsel dev trace before making a query to start capture")
+        }
+        return Ok(
+            if request.json {
+                dev_views_json(history.ring.session, history.ring.head, work)
+            } else {
+                dev_views_text(history.ring.session, history.ring.head, work)
+            },
+        )
+    }
     if request.command != "dev replay" {
-        return Error("expected dev trace, calls or replay")
+        return Error("expected dev trace, calls, views or replay")
     }
     let Some(selector) = dev_calls.parse_selector(request.selector) else {
         return Error("expected a positive call sequence number or last")
@@ -951,9 +1366,13 @@ fn dev_query_inspect[G: send, H: shareable + inert + send](
     Error("query snapshot is no longer available")
 }
 
-fn dev_query_trace(ring: dev_calls.Ring, json: bool) -> String {
+fn dev_query_trace(ring: dev_calls.Ring, views: Option[Box[DevViewWork]], json: bool) -> String {
     let mut out = ""
-    if list.is_empty(ring.calls) && !json {
+    let view_events = match view views {
+        Some(work) => deque.len(work.events),
+        None => 0u64,
+    }
+    if list.is_empty(ring.calls) && view_events == 0u64 && !json {
         return "Recording queries. Run hirsel dev trace again after a call.\n"
     }
     for c in ring.calls {
@@ -979,6 +1398,20 @@ fn dev_query_trace(ring: dev_calls.Ring, json: bool) -> String {
                     "\n"
                 },
             )
+        }
+    }
+    if let Some(work) = view views {
+        for i in 0u64 .. view_events {
+            let ev = option.unwrap(deque.get(work.events, i))
+            if json {
+                string.push(
+                    mut out, "{\"v\":2,\"kind\":\"event\",\"subject\":{\"kind\":\"dev\"},\"payload\":{\"event\":\"view_work\",\"seq\":\(ev.seq),\"version\":\(ev.version),\"view\":\(ev.view),\"entry\":\(std.json.quote(ev.entry)),\"cause\":\(std.json.quote(view_cause_name(ev.cause))),\"work\":\(std.json.quote(view_work_name(ev.work))),\"unchanged\":\(ev.work == WorkUnchanged),\"bytes\":\(ev.packed_bytes),\"emitted_bytes\":\(ev.emitted_bytes),\"fanout\":\(ev.fanout)}}\n",
+                )
+            } else {
+                string.push(
+                    mut out, "#v\(ev.seq) view \(ev.entry) view=\(ev.view) version=\(ev.version) cause=\(view_cause_name(ev.cause)) work=\(view_work_name(ev.work)) bytes=\(ev.packed_bytes) emitted_bytes=\(ev.emitted_bytes) fanout=\(ev.fanout)\n",
+                )
+            }
         }
     }
     take out
