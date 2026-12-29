@@ -20,6 +20,8 @@ type HolderEntry = LiveHolder(PlaceHolder, u64, Sender[FrontEvent]) | NoHolder
 type PlaceEntry {
     holder: HolderEntry,
     holder_busy: bool,
+    // The holder may be about to sleep, so requests wait until it stays awake or has stopped.
+    holder_resting: bool,
     reader: Option[(u64, Sender[FrontEvent])],
     reader_busy: bool,
     published: Option[Box[PlacePublication]],
@@ -99,6 +101,8 @@ type DirectoryOrder: send =
     | StopPlace(Bytes, u64, RouteRole)
     // Its Front holds as many unsent refusals as it may, or has sent them all again.
     | BusyPlace(Bytes, u64, RouteRole, bool)
+    // Its Front has paused arrivals while the Place decides whether to sleep, or takes them again.
+    | RestPlace(Bytes, u64, RouteRole, bool)
     | ResolvePlace(Bytes, PlaceDoor, PlaceReply)
     | LinkPlace(Bytes, Sender[PlaceLink], Option[(u64, Sender[IngressEvent])])
     | CancelLink(Bytes, u64)
@@ -170,7 +174,7 @@ fn published_place(
         return Some(PlaceUnknown)
     }
     if let LiveHolder(LocalHolder(_, activation), _, port) = entry.holder {
-        if activation == published.activation {
+        if activation == published.activation && !entry.holder_resting {
             return Some(
                 if entry.holder_busy {
                     PlaceBusy
@@ -195,6 +199,7 @@ fn live_place(key: Bytes, entry: PlaceEntry, door: PlaceDoor) -> Option[PlaceAns
             return Some(PlaceStopped)
         }
         return match entry.holder {
+            LiveHolder(..) if entry.holder_resting => None,
             LiveHolder(
                 LocalHolder(..),
                 _,
@@ -217,6 +222,7 @@ fn live_place(key: Bytes, entry: PlaceEntry, door: PlaceDoor) -> Option[PlaceAns
         )
     }
     match entry.holder {
+        LiveHolder(..) if entry.holder_resting => None,
         LiveHolder(..) if entry.holder_busy => Some(PlaceBusy),
         LiveHolder(_, _, port) => Some(PlaceLive(channel.sender(port), None)),
         NoHolder => None,
@@ -333,6 +339,7 @@ fn no_place_entry() -> PlaceEntry {
     PlaceEntry(
         holder: NoHolder,
         holder_busy: false,
+        holder_resting: false,
         reader: None,
         reader_busy: false,
         published: None,
@@ -437,7 +444,8 @@ fn ask_place_host(seek: Option[PlaceSeek], key: Bytes) -> bool {
 }
 
 // A release that replaces a site also ends it, and only the host tells that from a
-// withdrawal. An ask already on its way is answered after the end.
+// withdrawal. An ask already on its way is answered after the end. Requests that waited on a
+// resting holder have not been asked for either.
 fn seek_ended_site(
     mut waiting: Map[Bytes, PlaceWaiters],
     take key: Bytes,
@@ -544,6 +552,7 @@ fn serve_front_directory(
                     entry.reader_busy = false
                 } else {
                     entry.holder_busy = false
+                    entry.holder_resting = false
                 }
                 serve_place_waiters(key, entry, mut waiting)
                 map.insert(mut places, take key, take entry)
@@ -562,21 +571,42 @@ fn serve_front_directory(
                 }
                 map.insert(mut places, take key, take entry)
             },
+            RestPlace(take key, origin, role, resting) => {
+                let Some(take held) = map.remove(mut places, key) else {
+                    continue
+                }
+                let mut entry = take held
+                let named = !role_reads(role) && place_registered(entry, origin, role)
+                if named {
+                    entry.holder_resting = resting
+                    serve_place_waiters(key, entry, mut waiting)
+                }
+                map.insert(mut places, clone(key), take entry)
+                if named && !resting {
+                    seek_ended_site(mut waiting, take key, seek)
+                }
+            },
             StopPlace(take key, origin, role) => {
                 let Some(take held) = map.remove(mut places, key) else {
                     continue
                 }
                 let mut entry = take held
+                let rested = entry.holder_resting
                 if place_registered(entry, origin, role) {
                     if role_reads(role) {
                         entry.reader = None
                     } else {
                         entry.holder = NoHolder
+                        entry.holder_resting = false
                     }
                 }
                 serve_place_waiters(key, entry, mut waiting)
+                let slept = rested && !entry.holder_resting
                 if !place_empty(entry) {
-                    map.insert(mut places, take key, take entry)
+                    map.insert(mut places, clone(key), take entry)
+                }
+                if slept {
+                    seek_ended_site(mut waiting, take key, seek)
                 }
             },
             HintPlace(take key, at) => {
@@ -677,29 +707,33 @@ fn serve_front_directory(
                     answer_place(reply, PlaceStopped)
                     continue
                 }
-                let live = match map.get(places, key) {
-                    Some(entry) => live_place(key, entry, door),
-                    None if reads => Some(PlaceStopped),
-                    None => None,
+                let (live, resting) = match map.get(places, key) {
+                    Some(entry) => (live_place(key, entry, door), entry.holder_resting),
+                    None if reads => (Some(PlaceStopped), false),
+                    None => (None, false),
                 }
                 if let Some(take answer) = live {
                     answer_place(reply, take answer)
                     continue
                 }
-                let Some(bound) = view seek else {
-                    answer_place(reply, PlaceUnknown)
-                    continue
+                let waiters = match view seek {
+                    Some(bound) => bound.waiters,
+                    None if resting => WAKE_WAITERS,
+                    None => {
+                        answer_place(reply, PlaceUnknown)
+                        continue
+                    },
                 }
                 let mut parked = match map.remove(mut waiting, key) {
                     Some(take held) => take held,
                     None => PlaceWaiters(asked: false, replies: list.new(), links: list.new()),
                 }
-                if list.len(parked.replies) + list.len(parked.links) >= bound.waiters {
+                if list.len(parked.replies) + list.len(parked.links) >= waiters {
                     answer_place(reply, PlaceStopped)
                 } else {
                     list.push(mut parked.replies, (door, take reply))
                 }
-                if !parked.asked {
+                if !parked.asked && !resting {
                     if ask_place_host(seek, key) {
                         parked.asked = true
                     } else if birth {
@@ -1203,6 +1237,17 @@ fn tell_front_busy(routing: Option[FrontRouting], busy: bool) -> bool {
         }
     }
     true
+}
+
+fn rest_front_place(routing: Option[FrontRouting], resting: bool) waits {
+    if let Some(held) = routing {
+        if let Some(key) = held.key {
+            let _ = channel.send(
+                held.orders,
+                RestPlace(clone(key), held.origin, held.role, resting),
+            )
+        }
+    }
 }
 
 fn stop_front_place(routing: Option[FrontRouting]) waits {
@@ -1821,6 +1866,19 @@ fn drain_routed_clients(
 }
 
 fn close_front_inbox(take inbox: Receiver[FrontEvent]) {}
+
+// A loop that relays a client here waits for an answer to a leg this one never opened.
+fn refuse_unopened_legs(mut group: EdgeTransportLoop, inbox: Receiver[FrontEvent]) {
+    while let Ok(take ev) = channel.try_receive(inbox) {
+        if let RelayOpen(_) | MuxLegOpen(_) = view ev {
+            let (RelayOpen(take leg) | MuxLegOpen(take leg)) = take ev else {
+                fail("unreachable")
+            }
+            let RouteLeg(id, writes: take writes, ..) = box.unbox(take leg)
+            front_refuse_leg(mut group, id, take writes, MuxLegStopped)
+        }
+    }
+}
 
 fn release_front_legs(take away: List[(LegId, Sender[FrontEvent])]) waits {
     for (leg, port) in away {
