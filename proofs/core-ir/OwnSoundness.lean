@@ -89,7 +89,7 @@ info: 'Hirsel.CoreIR.Own.pass_sound' depends on axioms: [propext, Classical.choi
 #print axioms pass_sound
 
 /--
-info: 'Hirsel.CoreIR.Own.refine_sound' depends on axioms: [propext, Quot.sound]
+info: 'Hirsel.CoreIR.Own.refine_sound' depends on axioms: [propext, Classical.choice, Quot.sound]
 -/
 #guard_msgs in
 #print axioms refine_sound
@@ -155,13 +155,13 @@ info: 'Hirsel.CoreIR.Own.no_dead_element' depends on axioms: [propext, Classical
 #print axioms no_dead_element
 
 /--
-info: 'Hirsel.CoreIR.Own.exec_steps' depends on axioms: [propext, Quot.sound]
+info: 'Hirsel.CoreIR.Own.exec_steps' depends on axioms: [propext, Classical.choice, Quot.sound]
 -/
 #guard_msgs in
 #print axioms exec_steps
 
 /--
-info: 'Hirsel.CoreIR.Own.reach_of_exec' depends on axioms: [propext, Quot.sound]
+info: 'Hirsel.CoreIR.Own.reach_of_exec' depends on axioms: [propext, Classical.choice, Quot.sound]
 -/
 #guard_msgs in
 #print axioms reach_of_exec
@@ -263,13 +263,13 @@ info: 'Hirsel.CoreIR.Own.FieldBorrow.ancestor_fault' depends on axioms: [propext
 #print axioms FieldBorrow.ancestor_fault
 
 /--
-info: 'Hirsel.CoreIR.Own.FieldBorrow.forwarding_trans' depends on axioms: [propext, Quot.sound]
+info: 'Hirsel.CoreIR.Own.FieldBorrow.forwarding_trans' depends on axioms: [propext, Classical.choice, Quot.sound]
 -/
 #guard_msgs in
 #print axioms FieldBorrow.forwarding_trans
 
 /--
-info: 'Hirsel.CoreIR.Own.FieldBorrow.parent_covers' depends on axioms: [propext, Quot.sound]
+info: 'Hirsel.CoreIR.Own.FieldBorrow.parent_covers' depends on axioms: [propext, Classical.choice, Quot.sound]
 -/
 #guard_msgs in
 #print axioms FieldBorrow.parent_covers

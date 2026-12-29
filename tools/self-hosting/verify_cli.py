@@ -94,7 +94,7 @@ def _find_lake() -> str:
     elan_lake = Path.home() / ".elan" / "bin" / "lake"
     if elan_lake.is_file() and os.access(elan_lake, os.X_OK):
         return str(elan_lake)
-    raise Refused("`lake` not found on PATH or in ~/.elan/bin; install Lean 4.35 via elan to run checked-IR verification")
+    raise Refused("`lake` not found on PATH or in ~/.elan/bin; install Lean 4.36 via elan to run checked-IR verification")
 
 
 def _strip_lean_comments_and_strings(text: str) -> str:

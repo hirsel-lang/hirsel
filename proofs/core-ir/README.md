@@ -27,7 +27,7 @@ The `proofs` job of `.github/workflows/linux-ci.yml` runs this build in every ti
 pull requests to `main`, on `main` when the `tools/ci/cli cadence` host timer dispatches it,
 and on manual dispatch. A push to `main` does not start a run.
 
-Lean `v4.35.0` (`lean-toolchain`), core library only. The build fails on any error or
+Lean `v4.36.0` (`lean-toolchain`), core library only. The build fails on any error or
 warning (`warningAsError` in `lakefile.toml`), `sorry`, or change in the axioms a theorem
 rests on (`#guard_msgs` over `#print axioms` in `OwnSoundness.lean`). It also fails if a
 theorem of "What is proved" is removed or its statement changes (`OwnSoundness/Statements.lean`). No file declares an axiom or uses `native_decide`.
