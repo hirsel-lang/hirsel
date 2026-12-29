@@ -330,7 +330,7 @@ returns `Denied` when one of them refuses it:
 - `dir` is `"."`, the working directory of the program that starts it. `path` names a directory
   beneath that one, as for any profile (EXEC-3).
 
-A direct start passes only the [entry rights](launch.md#secret-rights-for-bundled-helpers)
+A direct start passes only the [entry rights](launch.md#host-sealed-sources)
 the helper declares and its owner holds. They use a separate pipe, leaving standard input
 and the selected streams available to the program.
 
@@ -601,7 +601,7 @@ The child receives exactly:
 - **descriptors** 0, 1 and 2: `/dev/null` for `Discard`, or a new pipe for `Piped` and
   `Delivery`. For `Terminal`, all three refer to the slave of one fresh terminal at the requested size. No
   other descriptor survives exec, except descriptor 4 of a script (EXEC-4) and the
-  [entry rights](launch.md#secret-rights-for-bundled-helpers) of a bundled helper.
+  [entry rights](launch.md#host-sealed-sources) of a bundled helper.
 - **session** the child leads a fresh session and its initial process group. A stream launch
   inherits no controlling terminal. Terminal signals directed at the caller's foreground
   group leave the child running. The caller can signal the launch group through its `Proc`.
