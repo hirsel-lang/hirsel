@@ -2285,7 +2285,7 @@ the desk's served source, `group:NAME[@INCARNATION]`.
 
 ## 15. JWT bindings
 
-A place can bind sessions with the application package `jwtbind` (`core/programs/jwtbind`). It calls `std.jwt` to verify credentials under the authority boundary in rule 13. Section 3 defines the transport and expiry behavior.
+A place can bind sessions with Runner's `runner.jwtbind` module (`core/programs/runner/jwtbind.hirsel`). It calls `std.jwt` to verify credentials under the authority boundary in rule 13. Section 3 defines the transport and expiry behavior.
 
 ### 15.1 Binding grants
 
@@ -2298,7 +2298,7 @@ An Issuer specifies its expected issuer and audience strings, issuer byte, allow
 - `remote_verifier(issuer, source, clock, random, tasks)` takes a `RemoteSource`: its URL, the `Net` and TLS `Trust` it fetches with, and its refresh, staleness and fetch intervals. It also returns a `PublicVerifier`.
 - `mac_verifier(issuer, keys, clock)` takes named, sealed verify-only keys and returns a `MacVerifier`.
 
-Each key family has its own grant and bind: `public_grant`, `share_public`, `verify_public` and `bind_public` for a `PublicVerifier`, and `mac_grant`, `share_mac`, `verify_mac` and `bind_mac` for a `MacVerifier`. No entry point matches over every source, so a place's call graph reaches only what its own source reaches. A place with a static set reaches neither `Net` nor `Secret`, and a dependency row whose authority ceiling grants neither admits it. Only `remote_verifier` takes a `Net` and a `Trust`. Only the Mac family reaches `Secret`. See [jwtbind declarations](../jwtbind/jwtbind.hirsel) and Settings. The place mints a share of the verifier grant for each bind. A claim function can use the same binding.
+Each key family has its own grant and bind: `public_grant`, `share_public`, `verify_public` and `bind_public` for a `PublicVerifier`, and `mac_grant`, `share_mac`, `verify_mac` and `bind_mac` for a `MacVerifier`. No entry point matches over every source, so a place's call graph reaches only what its own source reaches. A place with a static set reaches neither `Net` nor `Secret`, and a `runner` dependency row whose authority ceiling grants neither admits it. Only `remote_verifier` takes a `Net` and a `Trust`. Only the Mac family reaches `Secret`. See [jwtbind declarations](jwtbind.hirsel) and Settings. The place mints a share of the verifier grant for each bind. A claim function can use the same binding.
 
 Each verifier refuses invalid configuration before serving:
 - Empty iss or aud, issuer byte 0, 1, or 2, leeway above MAX_LEEWAY_S, a token bound above `allow.max_token` (64 KiB by default), or `max_life_s` set to `Some(0)` (`MaxLife`). Positive durations beyond 24 h and `None` are allowed.
