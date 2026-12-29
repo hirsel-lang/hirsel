@@ -1158,3 +1158,114 @@ fn test_lix_unique_across_runs(c: Clock) -> Result[(), Error] waits {
     }
     Ok(())
 }
+
+@test
+fn maintenance_index_refusal_preserves_plan(c: Clock) -> Result[(), Error] waits {
+    let mut db = test_db(c, 2147483648)
+    let schema = index_build_schema(mut db, Migrate)?
+    for id in 0u64 .. 4 {
+        assert(typed_put(mut db, schema.rows, id, 20 + id))
+    }
+    for name in ["by_v", "by_sum"] {
+        let key = catalog.catalog_index_key(schema.rows.id, name)?
+        let record = catalog_entry_in(pages.holder_heads(db.holders)[0].roots.catalog, key)?
+        for room in [0u64, 125u64, 126u64, 127u64] {
+            let mut plan = schema_plan(db)
+            let live = plan.schema.live
+            let last = plan.schema.next_node
+            let table = plan.schema.next_table
+            let roots = maintenance.root_stamps(plan.schema.roots)
+            let before = maintenance.collection_rows(plan.schema.roots.collections, record.id)
+            assert(before > 0)
+            plan.schema.retained = true
+            plan.schema.ceiling = live + room
+            let Error(Full(Resident(_))) = maintenance.demote_index(mut plan.schema, key) else {
+                fail("demotion ignored resident ceiling")
+            }
+            assert(
+                plan.schema.live == live
+                    && plan.schema.next_node == last
+                    && plan.schema.next_table == table,
+            )
+            assert(!plan.schema.changed && list.is_empty(plan.schema.superseded))
+            let after = maintenance.root_stamps(plan.schema.roots)
+            assert(after.catalog == roots.catalog && after.collections == roots.collections)
+            assert(maintenance.collection_rows(plan.schema.roots.collections, record.id) == before)
+            let still = catalog_entry_in(plan.schema.roots.catalog, key)?
+            let Public = catalog_index(still)?.state else {
+                fail("failed demotion changed state")
+            }
+            plan.schema.ceiling = 2147483648
+            assert(maintenance.demote_index(mut plan.schema, key)?)
+            assert(!maintenance.demote_index(mut plan.schema, key)?)
+            assert(plan.schema.superseded == [record.id])
+            assert(maintenance.collection_rows(plan.schema.roots.collections, record.id) == 0)
+            let reset = catalog_entry_in(plan.schema.roots.catalog, key)?
+            let Backfilling(None) = catalog_index(reset)?.state else {
+                fail("demotion lost cursor reset")
+            }
+        }
+    }
+    Ok(())
+}
+
+@test
+fn maintenance_unique_conflict_matches_preview(c: Clock) -> Result[(), Error] waits {
+    let mut db = test_db(c, 2147483648)
+    let schema = index_build_schema_kind(mut db, Migrate, Unique)?
+    let key = view schema.by_v.catalog_key.key
+    let record = catalog_entry_in(pages.holder_heads(db.holders)[0].roots.catalog, key)?
+    let extractor = option.unwrap(indexes.bound_extractor(db.indexes, record))
+    let mut source_db = test_db(c, 2147483648)
+    let source = index_build_schema(mut source_db, Migrate)?
+    for (
+        id,
+        value,
+    ) in [
+        (1u64, 9u64),
+        (2u64, 1u64),
+        (3u64, 7u64),
+        (4u64, 9u64),
+        (5u64, 1u64),
+        (6u64, 1u64),
+        (7u64, 7u64),
+    ] {
+        assert(typed_put(mut source_db, source.rows, id, value))
+    }
+    let (
+        take rows,
+        done,
+    ) = maintenance.resident_rows_after(
+        pages.holder_heads(source_db.holders)[0].roots,
+        source.rows.id,
+        None,
+        100,
+        4096,
+    )?
+    assert(done)
+    for preview in [false, true] {
+        let mut plan = schema_plan(db)
+        let mut build = maintenance.begin_entries(plan.schema)
+        for (logical, raw) in rows {
+            maintenance.add_row_entries(mut build, plan.schema.ceiling, extractor, logical, raw)?
+        }
+        let (
+            Some((first, second)),
+            written,
+        ) = maintenance.finish_entries(mut plan.schema, take build, key, record, preview)? else {
+            fail("unique conflict lost")
+        }
+        assert(first == walk_entry(1, None) && second == walk_entry(4, None))
+        assert(plan.schema.changed == preview)
+        assert(
+            written
+                == if preview {
+                    3u64
+                } else {
+                    0u64
+                },
+        )
+        assert(maintenance.collection_rows(plan.schema.roots.collections, record.id) == written)
+    }
+    Ok(())
+}

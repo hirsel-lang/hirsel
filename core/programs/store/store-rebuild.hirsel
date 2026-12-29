@@ -42,16 +42,16 @@ type RebuiltHead {
     roots: pages.Roots
 }
 
-fn sha_put_u32(mut hasher: std.sha256.Sha256, value: u32) {
-    let mut raw: Bytes = list.with_capacity(4)
-    list.put_word_le(mut raw, value)
-    std.sha256.add(mut hasher, raw, 0, 4)
+fn sha_put_u32(mut hasher: std.sha256.Sha256, value: u32) noalloc {
+    let mut raw: Inline[u8, 4] = [0; 4]
+    inline.set_word_le(mut raw, 0, value)
+    std.sha256.add(mut hasher, inline.as_list(raw), 0, 4)
 }
 
-fn sha_put_u64(mut hasher: std.sha256.Sha256, value: u64) {
-    let mut raw: Bytes = list.with_capacity(8)
-    list.put_word_le(mut raw, value)
-    std.sha256.add(mut hasher, raw, 0, 8)
+fn sha_put_u64(mut hasher: std.sha256.Sha256, value: u64) noalloc {
+    let mut raw: Inline[u8, 8] = [0; 8]
+    inline.set_word_le(mut raw, 0, value)
+    std.sha256.add(mut hasher, inline.as_list(raw), 0, 8)
 }
 
 fn sha_put_bytes(mut hasher: std.sha256.Sha256, raw: Bytes) {
@@ -173,34 +173,19 @@ fn ensure_dir_exists(root: Dir, name: String) -> Result[Dir, Error] waits {
 }
 
 fn rebuild_clear_staging_dir(d: Dir) -> Result[(), Error] waits {
-    let mut names: List[String] = list.new()
-    let mut buf: Bytes = list.with_capacity(host.ENTRY_RECORD_BYTES)
-    let mut listing = manifest.disk_io(host.entries(d, None))?
-    loop forever {
-        list.clear(mut buf)
-        let read_entries = (manifest.disk_io(host.next_entries(mut listing, mut buf)))?
-        if read_entries == 0 {
-            break
-        }
-        let mut offset = 0u64
-        while offset < list.len(buf) limit list.len(buf) {
-            let kind = buf[offset]
-            let size: u16 = list.word_le(buf, offset + 1)
-            let from = offset + 3
-            offset = from + int.widen(size)
-            if kind == 1u8 {
-                continue
-            }
-            let slice = list.slice(buf, from, offset)
-            let copied = clone(slice)
-            if let Ok(take text) = string.from_utf8(take copied) {
-                list.push(mut names, take text)
-            }
-        }
+    let mut entries: List[std.dir.ByteEntry] = list.new()
+    match std.dir.list_raw(d, mut entries, None) {
+        Ok(()) => (),
+        Error(Io(e)) => return Error(Io(e)),
+        Error(NotUtf8)
+            | Error(WrongKind(_)) => return Error(format.disk_fault("GEN", 0, Malformed)),
     }
-    drop(take listing)
-    for name in names {
-        let _ = manifest.disk_remove_optional(d, name)?
+    for entry in entries {
+        if let Directory = entry.kind {
+            manifest.disk_io(host.remove_tree_raw(d, entry.name))?
+        } else {
+            manifest.disk_io(host.remove_raw(d, entry.name))?
+        }
     }
     manifest.disk_io(host.sync_dir(d))
 }
@@ -259,6 +244,48 @@ fn refuse_older_generation(root: Dir, name: String) -> Result[(), Error] waits {
     }
 }
 
+fn lock_generation_root(
+    root: Dir,
+    c: Clock,
+    input: Opening,
+) -> Result[(HostFile, manifest.GenerationHead), Error] waits {
+    let named = manifest.select_generation_head(root, input.expect)?
+    refuse_older_generation(root, manifest.generation_dir_name(named.generation)?)?
+    let lock = journal.disk_lock(
+        root,
+        c,
+        history.size_or(input.settings.lock_wait_ms, 0),
+        lock_poll(input.settings.journal),
+    )?
+    let current = manifest.select_generation_head(root, input.expect)?
+    if current.generation != named.generation {
+        refuse_older_generation(root, manifest.generation_dir_name(current.generation)?)?
+    }
+    Ok((take lock, current))
+}
+
+fn check_generation_receipt(head: manifest.GenerationHead, db: Db) -> Result[(), Error] {
+    if head.prior_generation == 0 {
+        return Ok(())
+    }
+    let Some(receipt) = swap_receipt(db) else {
+        return Error(format.disk_fault("MANIFEST", 72, Malformed))
+    }
+    if manifest.swap_receipt_digest(receipt)? != head.receipt_digest
+        || receipt.source_generation != head.prior_generation
+        || receipt.target_generation != head.generation
+        || receipt.fence_epoch != head.fence_epoch
+        || receipt.target_format != head.format_word
+        || receipt.waist_format != head.waist_format
+        || receipt.logical_digest != head.logical_digest
+        || receipt.branches_crossed != head.branch_count
+        || receipt.target_main_version != head.main_version
+        || list.len(receipt.retired_pins) != int.widen(head.retired_pin_count) {
+        return Error(format.disk_fault("MANIFEST", 72, Malformed))
+    }
+    Ok(())
+}
+
 /// Opens the active generation under `root` by selecting the highest valid
 /// canonical `GEN-<g>` marker (ignoring `GEN-*.tmp` crash leftovers), opening
 /// `gen-<g>/`, and verifying its `SWAP_RECEIPT` when `prior_generation > 0`.
@@ -269,35 +296,18 @@ pub fn open_generation_root(
     r: Random,
     input: Opening,
 ) -> Result[(manifest.GenerationHead, Db), Error] waits {
-    let head = manifest.select_generation_head(root, input.expect)?
+    let (take lock, head) = lock_generation_root(root, c, input)?
     let dir_name = manifest.generation_dir_name(head.generation)?
     let gen_dir = manifest.disk_io(host.open_dir(root, dir_name))?
     let mut open_input = clone(input)
     open_input.expect = Some(head.store)
     open_input.settings.create = Some(false)
     let db = open(tasks, gen_dir, c, r, open_input)?
-    if head.prior_generation != 0 {
-        let Some(receipt) = swap_receipt(db) else {
-            let _ = close(take db)
-            return Error(format.disk_fault("MANIFEST", 72, Malformed))
-        }
-        let digest = match manifest.swap_receipt_digest(receipt) {
-            Ok(d) => d,
-            Error(take err) => {
-                let _ = close(take db)
-                return Error(take err)
-            },
-        }
-        if digest != head.receipt_digest
-            || receipt.source_generation != head.prior_generation
-            || receipt.target_generation != head.generation
-            || receipt.fence_epoch != head.fence_epoch
-            || receipt.target_format != head.format_word
-            || receipt.waist_format != head.waist_format {
-            let _ = close(take db)
-            return Error(format.disk_fault("MANIFEST", 72, Malformed))
-        }
+    if let Error(take problem) = check_generation_receipt(head, db) {
+        let _ = close(take db)
+        return Error(take problem)
     }
+    drop(take lock)
     Ok((head, take db))
 }
 
@@ -320,15 +330,7 @@ pub fn rebuild_directory_generation(
     expected_fence: u64,
 ) -> Result[RebuildReport, Error] waits {
     require_writable_directory(root, "Store rebuild root")?
-    let named = manifest.select_generation_head(root, input.expect)?
-    refuse_older_generation(root, manifest.generation_dir_name(named.generation)?)?
-    let lock = journal.disk_lock(
-        root,
-        c,
-        history.size_or(input.settings.lock_wait_ms, 0),
-        lock_poll(input.settings.journal),
-    )?
-    let current = manifest.select_generation_head(root, input.expect)?
+    let (take lock, current) = lock_generation_root(root, c, input)?
     if current.generation != expected_generation || current.fence_epoch != expected_fence {
         drop(take lock)
         return Error(Fenced(current.fence_epoch))
@@ -349,6 +351,24 @@ pub fn rebuild_directory_generation(
         None,
         false,
     )?
+    let rebuilt = rebuild_locked_generation(tasks, root, c, r, input, current, mut old_db)
+    let closed = close(take old_db)
+    drop(take lock)
+    let report = rebuilt?
+    closed?
+    Ok(take report)
+}
+
+fn rebuild_locked_generation(
+    tasks: Tasks,
+    root: Dir,
+    c: Clock,
+    r: Random,
+    input: Opening,
+    current: manifest.GenerationHead,
+    mut old_db: Db,
+) -> Result[RebuildReport, Error] waits {
+    check_generation_receipt(current, old_db)?
     let old_waist = logical_waist_state(mut old_db)?
     let store_id = old_db.store
     let store_key = store_id
@@ -403,13 +423,10 @@ pub fn rebuild_directory_generation(
             ),
         )
     }
-    close(take old_db)?
     let Some(next_gen) = int.checked_add(current.generation, 1) else {
-        drop(take lock)
         return Error(Limit(Ids))
     }
     let Some(next_fence) = int.checked_add(current.fence_epoch, 1) else {
-        drop(take lock)
         return Error(Limit(Ids))
     }
     let receipt = manifest.SwapReceipt(
@@ -551,10 +568,12 @@ pub fn rebuild_directory_generation(
         None,
         false,
     )?
-    let new_waist = logical_waist_state(mut new_db)?
+    let verified_waist = logical_waist_state(mut new_db)
     let verified_pins = list.len(pages.holder_pins(new_db.holders))
     let verified_receipt = swap_receipt(new_db)
-    close(take new_db)?
+    let closed = close(take new_db)
+    let new_waist = verified_waist?
+    closed?
     let receipt_ok = match verified_receipt {
         Some(found) => match manifest.swap_receipt_digest(found) {
             Ok(d) => d == receipt_digest,
@@ -569,13 +588,11 @@ pub fn rebuild_directory_generation(
         || new_waist.branch_count != old_waist.branch_count
         || new_waist.reserved_collections != old_waist.reserved_collections
         || new_waist.main_version != old_waist.main_version {
-        drop(take lock)
         return Error(ValidationFailed("generation swap logical waist mismatch"))
     }
     // Re-check fence immediately before atomic Pebble marker publish.
     let rechecked = manifest.select_generation_head(root, Some(store_key))?
-    if rechecked.generation != expected_generation || rechecked.fence_epoch != expected_fence {
-        drop(take lock)
+    if rechecked.generation != current.generation || rechecked.fence_epoch != current.fence_epoch {
         return Error(Fenced(rechecked.fence_epoch))
     }
     let new_head = manifest.GenerationHead(
@@ -593,6 +610,80 @@ pub fn rebuild_directory_generation(
         receipt_digest,
     )
     manifest.publish_generation_head(root, new_head)?
-    drop(take lock)
     Ok(RebuildReport(head: new_head, receipt: take receipt))
+}
+
+@test
+fn rebuild_generation_writer_fences(
+    d: Dir,
+    c: Clock,
+    r: Random,
+    tasks: Tasks,
+) -> Result[(), Error] waits {
+    let mut path = string.with_capacity(64)
+    let root = manifest.disk_io(std.dir.create_temp(d, mut path))?
+    let input = writer_opening(Directory, 67108864u64, default_settings())
+    let (initial, take writer) = init_generation_root(tasks, root, c, r, input)?
+    let Error(Held) = rebuild_directory_generation(tasks, root, c, r, input, 1, 1) else {
+        fail("rebuild bypassed a generation writer")
+    }
+    close(take writer)?
+    let (take lock, head) = lock_generation_root(root, c, input)?
+    let Error(Held) = open_generation_root(tasks, root, c, r, input) else {
+        fail("opener bypassed the rebuild root lock")
+    }
+    let source = manifest.disk_io(host.open_dir(root, "gen-1"))?
+    let mut old = open(tasks, source, c, r, input)?
+    let staging = ensure_dir_exists(root, "gen-2")?
+    let nested = ensure_dir_exists(staging, "leftover")?
+    manifest.disk_write_synced(nested, "partial", b"bytes")?
+    let raw = result.unwrap(host.component(b"bad-\xff"))
+    manifest.disk_io(host.mkdir_raw(staging, raw))?
+    let published = rebuild_locked_generation(tasks, root, c, r, input, head, mut old)?
+    assert(published.head.prior_generation == initial.generation)
+    let Error(Held) = journal.disk_lock_existing(source, c, 0, 1) else {
+        fail("source unlocked before durable publication")
+    }
+    let Error(NotFound) = host.stat(staging, "leftover") else {
+        fail("staging retained a nested directory")
+    }
+    let Error(NotFound) = host.stat_raw(staging, raw) else {
+        fail("staging retained an undecodable name")
+    }
+    close(take old)?
+    let Error(Held) = open_generation_root(tasks, root, c, r, input) else {
+        fail("opener entered while the publisher still owned the root")
+    }
+    drop(take lock)
+    let (opened, take active) = open_generation_root(tasks, root, c, r, input)?
+    assert(opened.generation == published.head.generation)
+    close(take active)?
+    for field in 0u64 .. 4 {
+        let mut changed = opened
+        match field {
+            0 => {
+                changed.logical_digest[0] = changed.logical_digest[0] ^ 1
+            },
+            1 => {
+                changed.branch_count += 1
+            },
+            2 => {
+                changed.main_version += 1
+            },
+            _ => {
+                changed.retired_pin_count += 1
+            },
+        }
+        manifest.publish_generation_head(root, changed)?
+        let Error(
+            Corrupt(Fault(offset: 72, why: Malformed, ..)),
+        ) = open_generation_root(tasks, root, c, r, input) else {
+            fail("generation marker and manifest disagree")
+        }
+    }
+    manifest.publish_generation_head(root, opened)?
+    let (restored, take db) = open_generation_root(tasks, root, c, r, input)?
+    assert(restored.generation == opened.generation)
+    close(take db)?
+    manifest.disk_io(std.dir.remove_all(d, path))
 }

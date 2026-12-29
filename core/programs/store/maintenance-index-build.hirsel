@@ -104,7 +104,8 @@ pkg fn index_chunk(
     } else {
         None
     }
-    if let Grouped(encoding) = indexes.catalog_index(record)?.form {
+    let form = indexes.catalog_index(record)?.form
+    if let Grouped(encoding) = form {
         let mut parts: List[indexes.GroupPart] = list.new()
         for (logical, raw) in rows {
             if held >= INDEX_CHUNK_BYTES {
@@ -142,6 +143,7 @@ pkg fn index_chunk(
             mut chunk_steps,
         )?
     } else {
+        let unique = indexes.entry_kind(form)? == Unique
         for (logical, raw) in rows {
             if record_steps && held >= INDEX_CHUNK_BYTES {
                 break
@@ -157,7 +159,7 @@ pkg fn index_chunk(
                 let existing = pages.get_page_row(roots.collections, row)
                 let prior_width = format.stored_prior(existing)
                 if let Some(prior) = existing {
-                    if let Entry(Unique, _) = indexes.catalog_index(record)?.form {
+                    if unique {
                         let owner = list.slice(prior, 4, indexes.unique_owner_end(prior)?)
                         if owner != primary {
                             return Ok(Some((clone(owner), clone(primary))))
@@ -192,20 +194,17 @@ pkg fn index_chunk(
         }
     }
     pages.canonical_tree(mut roots.collections)?
-    plan.next_node = next_stamp - 1
     if done && taken == list.len(rows) {
         indexes.set_index_state(mut record, Public)?
     } else if let Some(take final_key) = take cursor {
         indexes.set_index_state(mut record, Backfilling(Some(take final_key)))?
     }
-    let raw = indexes.encode_catalog(record)?
-    live_bytes = txn.catalog_recharge(live_bytes, roots, key, raw, plan.retained)
-    roots = catalog.catalog_insert(mut plan.next_node, roots, key, raw)?
-    let next_table = plan.next_table
-    catalog.keep_schema(mut plan, take roots, live_bytes, next_table)?
+    if let Some(ops) = view chunk_steps {
+        types.capacity(list.try_reserve(mut steps, list.len(ops)))?
+    }
+    keep_index_plan(mut plan, take roots, live_bytes, next_stamp - 1, key, record, false)?
     if let Some(take ops) = take chunk_steps {
         for take op in take ops {
-            types.capacity(list.try_reserve(mut steps, 1))?
             list.push(mut steps, take op)
         }
     }
@@ -475,6 +474,17 @@ fn next_record(mut run: EntryRun, mut held: u64) -> bool {
     run.block < list.len(run.blocks)
 }
 
+fn note_duplicate(mut duplicate: Option[(Bytes, Bytes)], owner: Bytes, second: Bytes) {
+    if owner != second {
+        if let Some((_, met)) = view duplicate {
+            if second >= met {
+                return
+            }
+        }
+        duplicate = Some((clone(owner), clone(second)))
+    }
+}
+
 // Merges the runs into the collection, which replaces the one the record had
 // (AP13). It returns the two owners of a repeated Unique key and the entries
 // written; without `preview`, a repeat leaves the plan as it was.
@@ -508,7 +518,12 @@ pkg fn finish_entries(
     let mut roots = pages.share_roots(plan.roots)
     let mut live_bytes = plan.live
     let mut next_node = plan.next_node
+    let collection_key = catalog.prefix(current.id)?
+    let (residency, compress) = index_storage(roots.collections, collection_key)
     let former = catalog.remove_store_collection(mut roots.collections, current.id, mut next_node)?
+    if residency == ResidentTiered {
+        transfer.discard_replayed_collection(mut roots.collections, current.id)?
+    }
     if !plan.retained {
         live_bytes = int.saturating_sub(live_bytes, former)
     }
@@ -517,6 +532,8 @@ pkg fn finish_entries(
     let mut tree = pages
         .page_result(page_layout.bulk_tree(Collection, roots.collections.inline, first))?
     let mut duplicate: Option[(Bytes, Bytes)] = None
+    let mut last_key: Bytes = list.new()
+    let mut last_owner: Bytes = list.new()
     let mut written = 0u64
     while list.len(heap) > 0 forever {
         let slot = heap[0u64].2
@@ -525,30 +542,34 @@ pkg fn finish_entries(
             let block = view run.blocks[run.block]
             let entry_key = record_key(block, run.at)
             let value = record_value(block, run.at)
-            let repeated = match page_layout.bulk_last_key(tree) {
-                Some(before) => before == entry_key,
-                None => false,
-            }
-            if repeated {
-                // A key's first entry is kept. The pair reported is the one a
-                // scan in primary order meets first: the least repeating
-                // primary key.
+            let discarded = !preview && option.is_some(duplicate)
+            if discarded {
+                let primary = list.slice(value, 4, indexes.unique_owner_end(value)?)
+                if last_key == entry_key {
+                    note_duplicate(mut duplicate, last_owner, primary)
+                } else {
+                    list.clear(mut last_key)
+                    list.append(mut last_key, entry_key)
+                    list.clear(mut last_owner)
+                    list.append(mut last_owner, primary)
+                }
+            } else if let Some(before) = page_layout.bulk_last_key(tree) && before == entry_key {
                 if unique {
                     let kept = option.unwrap(page_layout.bulk_last_value(tree))
                     let owner = list.slice(kept, 4, indexes.unique_owner_end(kept)?)
                     let second = list.slice(value, 4, indexes.unique_owner_end(value)?)
-                    let earlier = match view duplicate {
-                        Some((_, met)) => second < met,
-                        None => true,
-                    }
-                    if owner != second && earlier {
-                        duplicate = Some((clone(owner), clone(second)))
+                    note_duplicate(mut duplicate, owner, second)
+                    if !preview && option.is_some(duplicate) {
+                        list.append(mut last_key, entry_key)
+                        list.append(mut last_owner, owner)
                     }
                 }
             } else {
                 let charge = txn.entry_len(4 + list.len(entry_key), list.len(value))
-                live_bytes = int.saturating_add(live_bytes, charge)
-                catalog.over_ceiling(live_bytes, plan.ceiling)?
+                if residency == ResidentMemory {
+                    live_bytes = int.saturating_add(live_bytes, charge)
+                    catalog.over_ceiling(live_bytes, plan.ceiling)?
+                }
                 keep_bytes(
                     mut held,
                     plan.ceiling,
@@ -574,27 +595,17 @@ pkg fn finish_entries(
     catalog.over_ceiling(live_bytes, plan.ceiling)?
     let mut next_stamp = first
     let root = pages.page_result(page_layout.finish_bulk(take tree, mut next_stamp))?
-    pages.put_collection(
+    install_index_collection(
         mut roots.collections,
-        catalog.prefix(current.id)?,
-        root,
-        2,
+        collection_key,
+        take root,
+        residency,
+        compress,
         first,
         mut next_stamp,
     )?
-    pages.canonical_tree(mut roots.collections)?
-    next_node = next_stamp - 1
-    // F4: mark the replaced collection id superseded so a non-empty bulk
-    // redefinition under an export lease is caught as Drift at the cut.
-    types.capacity(list.try_reserve(mut plan.superseded, 1))?
-    list.push(mut plan.superseded, current.id)
     indexes.set_index_state(mut current, Public)?
-    let raw = indexes.encode_catalog(current)?
-    live_bytes = txn.catalog_recharge(live_bytes, roots, key, raw, plan.retained)
-    roots = catalog.catalog_insert(mut next_node, roots, key, raw)?
-    let next_table = plan.next_table
-    catalog.keep_schema(mut plan, take roots, live_bytes, next_table)?
-    plan.next_node = next_node
+    keep_index_plan(mut plan, take roots, live_bytes, next_stamp - 1, key, current, true)?
     Ok((take duplicate, written))
 }
 
@@ -717,14 +728,10 @@ pkg fn finish_totals(
     pages.canonical_tree(mut open.roots.collections)?
     let mut published = copied_record(record)?
     indexes.set_index_state(mut published, Public)?
-    let raw = indexes.encode_catalog(published)?
-    let live_bytes = txn.catalog_recharge(open.live, open.roots, key, raw, plan.retained)
-    let mut next_node = open.next_stamp - 1
-    let roots = catalog.catalog_insert(mut next_node, open.roots, key, raw)?
-    let next_table = plan.next_table
-    catalog.keep_schema(mut plan, take roots, live_bytes, next_table)?
-    plan.next_node = next_node
-    Ok(())
+    let last = open.next_stamp - 1
+    let live_bytes = open.live
+    let TotalsBuild(roots: take roots, ..) = take open
+    keep_index_plan(mut plan, take roots, live_bytes, last, key, published, false)
 }
 
 pkg fn copied_record(record: indexes.Catalog) -> Result[indexes.Catalog, store.Error] {
@@ -775,6 +782,31 @@ pkg fn unready_index(catalog_tree: pages.PageTree) -> Result[Option[String], sto
     Ok(None)
 }
 
+fn keep_index_plan(
+    mut plan: catalog.SchemaPlan,
+    take roots: pages.Roots,
+    live_bytes: u64,
+    last: u64,
+    key: Bytes,
+    record: indexes.Catalog,
+    supersede: bool,
+) -> Result[(), store.Error] {
+    let raw = indexes.encode_catalog(record)?
+    let charged = txn.catalog_recharge(live_bytes, roots, key, raw, plan.retained)
+    let mut next_node = last
+    let updated = catalog.catalog_insert(mut next_node, roots, key, raw)?
+    if supersede {
+        types.capacity(list.try_reserve(mut plan.superseded, 1))?
+    }
+    let next_table = plan.next_table
+    catalog.keep_schema(mut plan, take updated, charged, next_table)?
+    plan.next_node = next_node
+    if supersede {
+        list.push(mut plan.superseded, record.id)
+    }
+    Ok(())
+}
+
 pkg fn put_index_record(
     mut plan: catalog.SchemaPlan,
     key: Bytes,
@@ -782,9 +814,12 @@ pkg fn put_index_record(
 ) -> Result[(), store.Error] {
     let raw = indexes.encode_catalog(record)?
     let live_bytes = txn.catalog_recharge(plan.live, plan.roots, key, raw, plan.retained)
-    let roots = catalog.catalog_insert(mut plan.next_node, plan.roots, key, raw)?
+    let mut next_node = plan.next_node
+    let roots = catalog.catalog_insert(mut next_node, plan.roots, key, raw)?
     let next_table = plan.next_table
-    catalog.keep_schema(mut plan, take roots, live_bytes, next_table)
+    catalog.keep_schema(mut plan, take roots, live_bytes, next_table)?
+    plan.next_node = next_node
+    Ok(())
 }
 
 // Bytes [at, at + 8) of `key` as a big-endian word, zero past its end: two
@@ -893,14 +928,15 @@ fn write_totals(
         let group = view groups[at]
         let added = counts[at]
         let total = added_sums[at]
-        let prior_width = format.stored_prior(pages.get_page_row(collections, group))
-        let (members, sum) = match pages.get_page_row(collections, group) {
+        let existing = pages.get_page_row(collections, group)
+        let prior_width = format.stored_prior(existing)
+        let (members, sum) = match existing {
             Some(prior) => {
-                let kept = if let Some(held) = pages.get_page_row(before, group) {
-                    retained && held == prior
-                } else {
-                    false
-                }
+                let kept = retained
+                    && match pages.get_page_row(before, group) {
+                        Some(held) => held == prior,
+                        None => false,
+                    }
                 if !kept {
                     live_bytes = int.saturating_sub(live_bytes, txn.entry(group, prior))
                 }
@@ -934,28 +970,71 @@ pkg fn demote_index(mut plan: catalog.SchemaPlan, key: Bytes) -> Result[bool, st
     }
     let mut roots = pages.share_roots(plan.roots)
     let id = record.id
-    let tiered = transfer.table_is_tiered(roots.collections, id)?
-    let compress = pages.kept_compress(roots.collections, catalog.prefix(id)?)
-    let charge = catalog.remove_store_collection(mut roots.collections, id, mut plan.next_node)?
-    if tiered {
+    let collection_key = catalog.prefix(id)?
+    let (residency, compress) = index_storage(roots.collections, collection_key)
+    let mut next_node = plan.next_node
+    let charge = catalog.remove_store_collection(mut roots.collections, id, mut next_node)?
+    if residency == ResidentTiered {
         transfer.discard_replayed_collection(mut roots.collections, id)?
-        define_empty_tiered_index(mut roots.collections, id, compress, mut plan.next_node)?
-    } else {
-        catalog.define_store_collection(mut roots.collections, id, 2, mut plan.next_node)?
     }
-    // D-CU-1: demotion supersedes the collection id for Memory and Tiered alike.
-    types.capacity(list.try_reserve(mut plan.superseded, 1))?
-    list.push(mut plan.superseded, id)
+    let first = catalog.stamp_after(next_node)?
+    let mut draw = first
+    install_index_collection(
+        mut roots.collections,
+        collection_key,
+        None,
+        residency,
+        compress,
+        first,
+        mut draw,
+    )?
     let mut live_bytes = plan.live
     if !plan.retained {
         live_bytes = int.saturating_sub(live_bytes, charge)
     }
     live_bytes = int.saturating_add(live_bytes, 126)
-    let next_table = plan.next_table
-    catalog.keep_schema(mut plan, take roots, live_bytes, next_table)?
     indexes.set_index_state(mut record, Backfilling(None))?
-    put_index_record(mut plan, key, record)?
+    keep_index_plan(mut plan, take roots, live_bytes, draw - 1, key, record, true)?
     Ok(true)
+}
+
+fn index_storage(tree: pages.PageTree, key: Bytes) -> (page_descriptor.Residency, bool) {
+    match pages.collection_by_key(tree, key) {
+        Some(found) => (found.residency, found.compress),
+        None => (ResidentMemory, true),
+    }
+}
+
+fn install_index_collection(
+    mut tree: pages.PageTree,
+    key: Bytes,
+    take built: Option[Arc[page_layout.Page]],
+    residency: page_descriptor.Residency,
+    compress: bool,
+    first: u64,
+    mut draw: u64,
+) -> Result[(), store.Error] {
+    let root = match take built {
+        Some(take ready) => take ready,
+        None => {
+            let Some(shared) = view tree.empty_collection else {
+                fail("store: missing empty collection page")
+            }
+            arc.share(shared)
+        },
+    }
+    let record = pages.rooted_collection_record(root, 2, residency, compress)?
+    pages
+        .page_result(page_layout.insert(
+        mut tree.root,
+        key,
+        record,
+        Some(take root),
+        tree.inline,
+        first,
+        mut draw,
+    ))?
+    pages.canonical_tree(mut tree)
 }
 
 pkg fn define_empty_tiered_index(
@@ -964,28 +1043,17 @@ pkg fn define_empty_tiered_index(
     compress: bool,
     mut final_item: u64,
 ) -> Result[(), store.Error] {
-    let (take record, take root) = {
-        let Some(empty_root) = view tree.empty_collection else {
-            fail("store: missing empty collection page")
-        }
-        (
-            pages.rooted_collection_record(empty_root, 2, ResidentTiered, compress)?,
-            arc.share(empty_root),
-        )
-    }
     let first = catalog.stamp_after(final_item)?
     let mut draw = first
-    pages
-        .page_result(page_layout.insert(
-        mut tree.root,
+    install_index_collection(
+        mut tree,
         catalog.prefix(id)?,
-        record,
-        Some(take root),
-        tree.inline,
+        None,
+        ResidentTiered,
+        compress,
         first,
         mut draw,
-    ))?
-    pages.canonical_tree(mut tree)?
+    )?
     final_item = draw - 1
     Ok(())
 }

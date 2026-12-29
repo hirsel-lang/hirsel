@@ -155,42 +155,60 @@ fn scrub_index_frame(
         frame.size,
         mut spent,
     )?
+    scrub_pack_index(mut reading.checked_pack, mut reading.named, reading.path, at, frame, payload)
+}
+
+fn scrub_pack_problem(path: String, at: u64, take problem: store.Error) -> store.Error {
+    if let Unsupported(kind) = view problem {
+        return format.disk_fault(path, at, Kind(kind))
+    }
+    take problem
+}
+
+fn scrub_pack_index(
+    mut checked_pack: PackScan,
+    mut named: ScrubNamed,
+    path: String,
+    at: u64,
+    frame: format.DiskFrameHead,
+    payload: Bytes,
+) -> Result[u64, store.Error] {
     let _ = scan_pack_frame(
-        mut reading.checked_pack,
-        reading.path,
+        mut checked_pack,
+        path,
         at,
         frame.kind,
         frame.flags,
         frame.size,
         payload,
-    )?
-    let row_kind: format.FrameKind = if reading.checked_pack.class == ColdPagePack {
+    )
+        ?=> |take problem| scrub_pack_problem(path, at, take problem)
+    let row_kind: format.FrameKind = if checked_pack.class == ColdPagePack {
         PageFrame
     } else {
         BlobFrame
     }
-    let (prev, take initial) = start_pack_index(reading.path, at, payload, reading.named.last_row)?
-    if prev != reading.named.prev_index {
-        return Error(format.disk_fault(reading.path, at, Order))
+    let (prev, take initial) = start_pack_index(path, at, payload, named.last_row)?
+    if prev != named.prev_index {
+        return Error(format.disk_fault(path, at, Order))
     }
     let mut cursor = take initial
-    while let Some(take row) = next_pack_index(reading.path, at, payload, mut cursor)? forever {
+    while let Some(take row) = next_pack_index(path, at, payload, mut cursor)? forever {
         if row.kind != row_kind {
-            return Error(format.disk_fault(reading.path, at, Malformed))
+            return Error(format.disk_fault(path, at, Malformed))
         }
-        reading
-            .named
+        named
             .rows = scrub_chain(
-            mut reading.named.scratch,
-            reading.named.rows,
+            mut named.scratch,
+            named.rows,
             row.offset,
             int.widen(row.len),
             row.stamp,
         )
-        reading.named.row_count += 1
-        reading.named.last_row = row.offset
+        named.row_count += 1
+        named.last_row = row.offset
     }
-    reading.named.prev_index = at
+    named.prev_index = at
     Ok(at + 16 + frame.size)
 }
 
@@ -225,7 +243,11 @@ pkg fn scrub_prefix(
     width: u64,
     mut spent: u64,
 ) -> Result[Bytes, store.Error] waits {
-    let available = order.min(width, format.journal_input_size(input) - offset)
+    let size = format.journal_input_size(input)
+    if offset > size {
+        return Error(format.disk_fault(path, offset, Truncated))
+    }
+    let available = order.min(width, size - offset)
     let raw = journal_read_prefix(mut input, path, offset, available, mut spent)?
     if available < width {
         return Error(format.disk_fault(path, offset, Truncated))
@@ -243,7 +265,11 @@ pkg fn scrub_frame(
     mut spent: u64,
 ) -> Result[Option[u64], store.Error] waits {
     let has_pointer = reading.slot < list.len(reading.expected)
-    if at >= format.journal_input_size(reading.input) {
+    let size = format.journal_input_size(reading.input)
+    if at > size {
+        return Error(format.disk_fault(reading.path, at, Truncated))
+    }
+    if at == size {
         if has_pointer {
             return Error(format.disk_fault(
                 reading.path,
@@ -280,7 +306,8 @@ pkg fn scrub_frame(
         check_pointer,
         mut reading.zstd,
         mut spent,
-    )?
+    )
+        ?=> |take problem| scrub_pack_problem(reading.path, at, take problem)
     if check_pointer {
         let pointer = reading.expected[reading.slot]
         let width: u64 = int.widen(pointer.wire)
@@ -490,7 +517,8 @@ fn scrub_payload(
     mut captured: Bytes,
     mut spent: u64,
 ) -> Result[u64, store.Error] waits {
-    if frame.size > format.journal_input_size(input) - offset - 16 {
+    let size = format.journal_input_size(input)
+    if size < offset || size - offset < 16 || frame.size > size - offset - 16 {
         return Error(format.disk_fault(path, offset, Truncated))
     }
     let keep = list.capacity(captured)
@@ -543,10 +571,31 @@ pkg fn scrub_save_prefix(reading: ScrubInput) -> ScrubPrefix {
 }
 
 pkg fn scrub_resume_prefix(mut reading: ScrubInput, prefix: ScrubPrefix, at: u64) -> bool {
-    if prefix.scan.class != reading.checked_pack.class
+    let cold = format.pack_class_is_cold(prefix.scan.class)
+    if at < 72
+        || at > format.journal_input_size(reading.input)
+        || prefix.scan.class != reading.checked_pack.class
         || prefix.scan.index != reading.checked_pack.index
         || prefix.scan.next_stamp > reading.checked_pack.next_stamp
         || prefix.scan.data_end > at
+        || (cold && prefix.scan.data_end != order.min(at, prefix.scan.index))
+        || (
+            prefix.scan.index_frames == 0
+                && (prefix.named.prev_index != 0 || prefix.named.row_count != 0)
+        )
+        || (
+            prefix.scan.index_frames != 0
+                && (
+                    !cold
+                        || prefix.named.prev_index < prefix.scan.index
+                        || prefix.named.prev_index >= at
+                )
+        )
+        || (prefix.named.row_count == 0 && prefix.named.last_row != 0)
+        || (
+            prefix.named.row_count != 0
+                && (prefix.named.last_row < 72 || prefix.named.last_row >= prefix.scan.index)
+        )
         || prefix.scan.frames > at / 16
         || prefix.scan.index_frames > at / 16
         || prefix.scan.payload_bytes > at
@@ -607,17 +656,20 @@ pkg fn pack_chain_record_verified(
     stamp: u64,
 ) -> Result[u64, store.Error] {
     let cold = format.pack_class_is_cold(state.checked_pack.class)
-    if cold && at >= state.checked_pack.index {
+    if stamp == 0
+        || stamp >= state.checked_pack.next_stamp
+        || at > 18446744073709551599u64
+        || wire > 18446744073709551599u64 - at {
+        return Error(format.disk_fault(state.path, at, Malformed))
+    }
+    let end = at + 16 + wire
+    if cold && (at != state.checked_pack.data_end || end > state.checked_pack.index) {
         return Error(format.disk_fault(state.path, at, Malformed))
     }
     state.checked_pack.frames += 1
     state.checked_pack.payload_bytes += wire
-    let end = at + 16 + wire
     if cold {
         state.checked_pack.data_end = end
-        if state.checked_pack.data_end > state.checked_pack.index {
-            return Error(format.disk_fault(state.path, at, Malformed))
-        }
         state
             .named
             .frames = scrub_chain(mut state.named.scratch, state.named.frames, at, wire, stamp)
@@ -646,52 +698,7 @@ fn pack_chain_scrub_index_frame(
     if types.capacity(format.disk_check(state.context, at, head, payload))? != frame.checksum {
         return Error(format.disk_fault(state.path, at, Checksum))
     }
-    match scan_pack_frame(
-        mut state.checked_pack,
-        state.path,
-        at,
-        frame.kind,
-        frame.flags,
-        frame.size,
-        payload,
-    ) {
-        Ok(_) => (),
-        Error(take problem) => {
-            if let Unsupported(kind) = view problem {
-                return Error(format.disk_fault(state.path, at, Kind(kind)))
-            } else {
-                return Error(take problem)
-            }
-        },
-    }
-    let row_kind: format.FrameKind = if state.checked_pack.class == ColdPagePack {
-        PageFrame
-    } else {
-        BlobFrame
-    }
-    let (prev, take initial) = start_pack_index(state.path, at, payload, state.named.last_row)?
-    if prev != state.named.prev_index {
-        return Error(format.disk_fault(state.path, at, Order))
-    }
-    let mut cursor = take initial
-    while let Some(take row) = next_pack_index(state.path, at, payload, mut cursor)? forever {
-        if row.kind != row_kind {
-            return Error(format.disk_fault(state.path, at, Malformed))
-        }
-        state
-            .named
-            .rows = scrub_chain(
-            mut state.named.scratch,
-            state.named.rows,
-            row.offset,
-            int.widen(row.len),
-            row.stamp,
-        )
-        state.named.row_count += 1
-        state.named.last_row = row.offset
-    }
-    state.named.prev_index = at
-    Ok(at + 16 + frame.size)
+    scrub_pack_index(mut state.checked_pack, mut state.named, state.path, at, frame, payload)
 }
 
 fn pack_chain_scrub_data_frame(
@@ -705,10 +712,16 @@ fn pack_chain_scrub_data_frame(
     if size < at || size - at < 16 {
         return Error(format.disk_fault(state.path, at, Truncated))
     }
-    let head = if at >= cached_base && at - cached_base + 16 <= list.len(cached_buf) {
-        clone(list.slice(cached_buf, at - cached_base, at - cached_base + 16))
+    let cached = at >= cached_base && at - cached_base + 16 <= list.len(cached_buf)
+    let raw = if cached {
+        list.new()
     } else {
         read_disk_bytes(mut file, state.path, at, 16)?
+    }
+    let head = if cached {
+        list.slice(cached_buf, at - cached_base, at - cached_base + 16)
+    } else {
+        view raw
     }
     let frame = disk_read_pack_frame_head(
         state.path,
@@ -720,79 +733,79 @@ fn pack_chain_scrub_data_frame(
         return Error(format.disk_fault(state.path, at, Truncated))
     }
     let stamp_at = pack_scan_stamp_at(state.checked_pack)
-    let stamp_bytes = if frame.flags & 2 != 0 {
-        let body = 8 - stamp_at
-        if frame.size > body + ZSTD1_WIRE_MAX {
-            return Error(format.disk_fault(state.path, at, Malformed))
-        }
-        let wire = if at + 16 >= cached_base
-            && at + 16 - cached_base + frame.size <= list.len(cached_buf) {
-            clone(list.slice(cached_buf, at + 16 - cached_base, at + 16 - cached_base + frame.size))
-        } else {
-            read_disk_bytes(mut file, state.path, at + 16, frame.size)?
-        }
-        if types.capacity(format.disk_check(state.context, at, head, wire))? != frame.checksum {
-            return Error(format.disk_fault(state.path, at, Checksum))
-        }
-        let logical = admit_pack_zstd1(state.path, at, frame.kind, wire)?
-        if stamp_at == 8 {
-            let mut decoded: Bytes = list.new()
-            decode_zstd1(
-                state.path,
-                at,
-                mut state.zstd,
-                list.slice(wire, body, list.len(wire)),
-                logical,
-                mut decoded,
-            )?
-            take decoded
-        } else {
-            take wire
-        }
+    let compressed = frame.flags & 2 != 0
+    if compressed && frame.size > 8 - stamp_at + ZSTD1_WIRE_MAX {
+        return Error(format.disk_fault(state.path, at, Malformed))
+    }
+    let start = at + 16
+    if start >= cached_base && start - cached_base + frame.size <= list.len(cached_buf) {
+        let wire = list.slice(cached_buf, start - cached_base, start - cached_base + frame.size)
+        return pack_chain_payload(mut state, at, head, frame, wire)
+    }
+    if compressed {
+        let wire = read_disk_bytes(mut file, state.path, start, frame.size)?
+        return pack_chain_payload(mut state, at, head, frame, wire)
+    }
+    let keep = if frame.kind == pack_scan_kind(state.checked_pack) {
+        order.min(stamp_at + 8, frame.size)
     } else {
-        let expected_kind = pack_scan_kind(state.checked_pack)
-        let keep = if frame.kind == expected_kind {
-            order.min(stamp_at + 8, frame.size)
-        } else {
-            0u64
+        0u64
+    }
+    let mut check = disk_allocation(
+        scoped fn() -> Result[std.check.Xxh3, store.Error] {
+            types.capacity(format.disk_check_start(state.context, at, head))
+        },
+    )?
+    let mut captured = disk_allocation(
+        scoped fn() -> Result[Bytes, store.Error] {
+            Ok(list.with_capacity(keep))
+        },
+    )?
+    let mut read = 0u64
+    while read < frame.size limit frame.size {
+        let part = order.min(65536u64, frame.size - read)
+        let chunk = read_disk_bytes(mut file, state.path, start + read, part)?
+        std.check.add(mut check, chunk, 0, part)
+        if list.len(captured) < keep {
+            let take_n = order.min(part, keep - list.len(captured))
+            list.append(mut captured, list.slice(chunk, 0, take_n))
         }
-        if at + 16 >= cached_base && at + 16 - cached_base + frame.size <= list.len(cached_buf) {
-            let start = at + 16 - cached_base
-            let payload = list.slice(cached_buf, start, start + frame.size)
-            if types.capacity(format.disk_check(state.context, at, head, payload))?
-                != frame.checksum {
-                return Error(format.disk_fault(state.path, at, Checksum))
-            }
-            clone(list.slice(cached_buf, start, start + keep))
-        } else {
-            let mut check = disk_allocation(
-                scoped fn() -> Result[std.check.Xxh3, store.Error] {
-                    types.capacity(format.disk_check_start(state.context, at, head))
-                },
-            )?
-            let mut captured = disk_allocation(
-                scoped fn() -> Result[Bytes, store.Error] {
-                    Ok(list.with_capacity(keep))
-                },
-            )?
-            let mut read = 0u64
-            while read < frame.size limit frame.size {
-                let part = order.min(65536u64, frame.size - read)
-                let raw = read_disk_bytes(mut file, state.path, at + 16 + read, part)?
-                std.check.add(mut check, raw, 0, part)
-                if list.len(captured) < keep {
-                    let take_n = order.min(part, keep - list.len(captured))
-                    list.append(mut captured, list.slice(raw, 0, take_n))
-                }
-                read += part
-            }
-            if std.check.finish(check) != frame.checksum {
-                return Error(format.disk_fault(state.path, at, Checksum))
-            }
-            take captured
+        read += part
+    }
+    if std.check.finish(check) != frame.checksum {
+        return Error(format.disk_fault(state.path, at, Checksum))
+    }
+    pack_chain_scan(mut state, at, frame, captured)
+}
+
+fn pack_chain_payload(
+    mut state: PackChainState,
+    at: u64,
+    head: Bytes,
+    frame: format.DiskFrameHead,
+    wire: Bytes,
+) -> Result[u64, store.Error] {
+    if types.capacity(format.disk_check(state.context, at, head, wire))? != frame.checksum {
+        return Error(format.disk_fault(state.path, at, Checksum))
+    }
+    if frame.flags & 2 != 0 {
+        let logical = admit_pack_zstd1(state.path, at, frame.kind, wire)?
+        if pack_scan_stamp_at(state.checked_pack) == 8 {
+            let mut decoded: Bytes = list.new()
+            decode_zstd1(state.path, at, mut state.zstd, wire, logical, mut decoded)?
+            return pack_chain_scan(mut state, at, frame, decoded)
         }
     }
-    let stamp = match scan_pack_frame(
+    pack_chain_scan(mut state, at, frame, wire)
+}
+
+fn pack_chain_scan(
+    mut state: PackChainState,
+    at: u64,
+    frame: format.DiskFrameHead,
+    stamp_bytes: Bytes,
+) -> Result[u64, store.Error] {
+    let stamp = scan_pack_frame(
         mut state.checked_pack,
         state.path,
         at,
@@ -800,16 +813,8 @@ fn pack_chain_scrub_data_frame(
         frame.flags,
         frame.size,
         stamp_bytes,
-    ) {
-        Ok(found) => found,
-        Error(take problem) => {
-            if let Unsupported(kind) = view problem {
-                return Error(format.disk_fault(state.path, at, Kind(kind)))
-            } else {
-                return Error(take problem)
-            }
-        },
-    }
+    )
+        ?=> |take problem| scrub_pack_problem(state.path, at, take problem)
     let end = at + 16 + frame.size
     if format.pack_class_is_cold(state.checked_pack.class) {
         if let Some(id) = stamp {
@@ -850,8 +855,9 @@ pkg fn pack_chain_scrub_range(
         } else {
             end_limit
         }
-        if limit_end > start {
-            read_disk_bytes(mut file, state.path, start, limit_end - start)?
+        let available_end = order.min(limit_end, size)
+        if available_end > start {
+            read_disk_bytes(mut file, state.path, start, available_end - start)?
         } else {
             list.new()
         }
@@ -881,5 +887,70 @@ pkg fn pack_chain_finish(
         && (state.named.row_count != frames || state.named.rows != state.named.frames) {
         return Error(format.disk_fault(state.path, state.checked_pack.index, Checksum))
     }
+    Ok(())
+}
+
+@test
+fn scrub_prefix_bounds_and_index_provenance() -> Result[(), store.Error] waits {
+    let context = format.DiskContext(store: store.StoreId(hi: 1, lo: 2), role: 3, seq: 1)
+    let mut reading = scrub_input(
+        format.open_borrowed_journal_input(256, None),
+        "pack",
+        context,
+        pack_scan_indexed(ColdBlobPack, 9, 120),
+        list.new(),
+    )?
+    let mut spent = 0u64
+    let mut scratch: Bytes = list.new()
+    let frame = format.DiskFrameHead(kind: 0x22, flags: 1, size: 8, checksum: 0)
+    for at in [234u64, 241u64, 256u64, 257u64, 18446744073709551615u64] {
+        let Error(
+            Corrupt(Fault(offset: found, why: Truncated, ..)),
+        ) = scrub_payload(
+            mut reading.input,
+            "pack",
+            context,
+            at,
+            b"",
+            frame,
+            0,
+            mut scratch,
+            mut spent,
+        ) else {
+            fail("short scrub payload escaped its extent")
+        }
+        assert(found == at)
+    }
+    let Error(
+        Corrupt(Fault(why: Truncated, ..)),
+    ) = scrub_prefix(mut reading.input, "pack", 257, 16, mut spent) else {
+        fail("scrub read past its extent")
+    }
+    assert(spent == 0)
+    let mut prefix = scrub_save_prefix(reading)
+    assert(scrub_resume_prefix(mut reading, prefix, 72))
+    prefix.named.prev_index = 1
+    assert(!scrub_resume_prefix(mut reading, prefix, 72))
+    prefix.named.prev_index = 0
+    prefix.named.last_row = 72
+    assert(!scrub_resume_prefix(mut reading, prefix, 72))
+    prefix.scan.data_end = 120
+    prefix.scan.frames = 2
+    prefix.scan.payload_bytes = 16
+    prefix.scan.index_frames = 1
+    prefix.named.prev_index = 120
+    prefix.named.row_count = 1
+    assert(scrub_resume_prefix(mut reading, prefix, 200))
+    let saved = scrub_save_prefix(reading)
+    for prior in [0u64, 119u64, 200u64, 201u64] {
+        prefix.named.prev_index = prior
+        assert(!scrub_resume_prefix(mut reading, prefix, 200))
+    }
+    prefix.named.prev_index = 120
+    for last in [0u64, 71u64, 120u64, 121u64] {
+        prefix.named.last_row = last
+        assert(!scrub_resume_prefix(mut reading, prefix, 200))
+    }
+    assert(scrub_save_prefix(reading) == saved)
     Ok(())
 }
