@@ -133,7 +133,6 @@ does not identify the file or directory found at that path, or an image's interp
 libraries, which are resolved at each exec (EXEC-4).
 
 Before any process runs with the grant, the launcher writes one line to stderr for each profile
-that does not start a [bundled helper](#bundled-helpers)
 (for `hirsel deploy`, to the deploy's output):
 `exec: NAME: image PATH, interpreter I, policy P`. `I` is the `PT_INTERP` path read
 from the checked image, or `none` for a static image. On macOS it is `dyld`. `P` is the
@@ -218,16 +217,11 @@ granted profiles in bytewise order of name. Each profile is encoded as its name,
 directories, sorted where they are sets. Every variable field carries a `u32` little-endian
 length, and every list carries a `u32` little-endian count. The count of granted profiles
 follows the domain string. Each form token starts with a byte
-(`0` for a literal, `1` for `Any`, `2` for `Rest`, `3` for a bundled helper's path, `4` for
-a prefix followed by its SHA-256). A literal carries a length and bytes, token 3 carries the
-helper's destination, and token 4 carries the prefix and then the destination. After the
-directories of each selected profile comes one byte of flags: 1 for a profile that allows a
-terminal, 2 for a bundled helper, whose fixed keys are the reserved name prefixes, 4 for
-`no_symlink`, 8 for `no_shebang`, 16 for `root_0755`, 32 for `pin_policy` and 64 for a profile with
-an `interpreter`, whose length and bytes follow the flags. A bundled helper has no other flag. On
-macOS the bytes that a program carries, but not the digest, end in the bundled images and
-their code hashes: a count, then each image path in bytewise order with 20 bytes. The
-approval line of a profile that allows a terminal ends in `, terminal`.
+(`0` for a literal, `1` for `Any`, `2` for `Rest`). A literal carries a length and bytes. After
+the directories of each selected profile comes one byte of flags: 1 for a profile that allows a
+terminal, 4 for `no_symlink`, 8 for `no_shebang`, 16 for `root_0755`, 32 for `pin_policy` and 64
+for a profile with an `interpreter`, whose length and bytes follow the flags. The approval line
+of a profile that allows a terminal ends in `, terminal`.
 
 A runtime refuses a record with any other domain string, so the child does not start. The
 retired `"hirsel.exec-policy.v4"` recorded confined profiles.
@@ -297,8 +291,12 @@ lines of the first:
 | A recorded file is missing, linked or changed, or the image is another native executable | ``not started: Exec[NAME] installed file `FILE` is missing, linked or changed`` |
 | A recorded file is writable | ``not started: Exec[NAME] installed file `FILE` is writable: run `chmod a-w PATH` in the program's directory`` |
 
-EXEC-4 checks the image again at each spawn, as for any profile. The launch verifies the rest
-of the installation once. A cwd label is opened by its resolved path at each spawn, so a label
+EXEC-4 checks the image again at each spawn, as for any profile. On Linux each spawn also hashes
+the opened image under a read lease and starts that same open file. `exec.spawn` returns
+`Other(74)` when the image differs from its record and `Other(26)` when something has it open for
+writing. A file owned by another user, or on a file system without leases, is hashed without a
+lease, so a process that may write it can still change it before it starts. The launch verifies the
+rest of the installation once. A cwd label is opened by its resolved path at each spawn, so a label
 directory replaced by a link after the launch is followed. Paths below it are still opened
 beneath it (EXEC-3).
 
@@ -307,114 +305,8 @@ installation keeps its digest and its approval. A host profile's paths are absol
 installed one's relative, so the written paths tell the two apart. When the policy has an
 install record, the digest continues after the profiles with the target and the count of
 files, then each destination with its recorded 32-byte SHA-256 in bytewise order of destination, each
-variable field and the count with the same `u32` encoding. A bundled helper's image is listed
-without its SHA-256, so a rebuilt helper keeps the digest. Every start still checks the
-recorded one. A policy without a record has
-the same digest as before. The approval line names the resolved image path.
-
-#### Bundled helpers
-
-An install record can also name helper programs under `bundled`, each with its image, the
-environment names that the helper's manifest declares and `any_env` for a manifest that
-declares `Env` without a name. On macOS each also has `code`, the 40 lowercase hex digits of
-the image's code directory hash. The build requires it there and refuses it elsewhere. A grant
-selects a helper by that name. The runtime applies these rules at every start, and `exec.spawn`
-returns `Denied` when one of them refuses it:
-
-- Every argument reaches the helper unchanged. A bundled helper has no program options of its own,
-  so an argument that starts with `--hirsel-`<!-- doc-ref: external --> is an ordinary one. What it may use and its rights
-  travel separately from its arguments.
-- Each variable is one that the helper declares, is given once, and does not start with
-  `HIRSEL_`, `LISTEN_`, `LD_` or `DYLD_`. The build refuses a declaration of such a name. The helper
-  receives nothing else, so it never inherits a variable.
-- `dir` is `"."`, the working directory of the program that starts it. `path` names a directory
-  beneath that one, as for any profile (EXEC-3).
-
-A direct start passes only the [entry rights](launch.md#host-sealed-sources)
-the helper declares and its owner holds. They use a separate pipe, leaving standard input
-and the selected streams available to the program.
-
-Every start of a bundled helper runs the recorded bytes or nothing. The program keeps running
-when a helper is refused, and `exec.spawn` returns one of these errors, none of which means
-that the file is missing:
-
-| Error | Meaning |
-|---|---|
-| `Other(74)` on Linux, `Other(94)` on macOS | The helper does not match its record. |
-| `Other(26)`, Linux only | Something has the helper open for writing. |
-| `Other(13)` | The helper's file is not executable or is not a regular file. This is checked before the file is hashed. |
-
-- On Linux the runtime hashes the opened file under a read lease and executes that same open
-  file. A process that opens the helper for writing meanwhile waits until the start is over, or
-  the start is refused.
-- On macOS the helper is created suspended. It runs only if the file then has the recorded
-  SHA-256 and the process has the recorded code hash, and is killed otherwise.
-- A start checks the helper, and on macOS also the recorded files that are not helpers, because
-  its libraries are opened by path. The program's own start checks every recorded file.
-- A Linux helper that Hirsel builds loads no shared library from the installation. It names only
-  host libraries, without a search path, and its foreign code cannot
-  [load one by name](foreign.md#ffi-3-archives-are-admitted-by-their-pin-before-linking).
-
-What this does not cover:
-
-- On Linux a file owned by a user other than the program's, or on a file system without leases,
-  is hashed without a lease. A process that may write that file can change it between the hash and
-  the start.
-- The lease on an overlay file system does not see a writer that has the file of a lower layer
-  open.
-- A network file system that supports leases but does not give one, such as NFSv4 without a
-  delegation or SMB without an oplock, refuses the start with `Other(26)`.
-- On macOS a file changed after the check is stopped by the kernel, which kills the helper at the
-  first changed page.
-
-A host profile in the same policy can start a helper through a launcher. In its `args`,
-`Bundled("name")` stands for the helper's absolute path and `BundledSha256("prefix", "name")`
-for the prefix followed by the 64 hex digits of its recorded SHA-256. The caller passes
-neither: its arguments are matched against the rest of the form, and the first form that
-matches supplies them. Such a profile also passes no variable with a reserved name. The launcher opens the helper by its path after the runtime has checked it,
-so a launcher that does not check the SHA-256 itself can start a file replaced in between.
-
-A program whose every `Exec` profile starts a bundled helper needs no approval on its command
-line, and one given anyway is an ordinary argument. A program that also has another profile
-needs the approval, and its start line names only that other profile.
-
-A program that starts a bundled helper holds no writable directory that is its installation
-root, holds that root or lies beneath it, and neither does the helper. The start compares
-each open directory with the installation, so a symbolic link to one is found:
-
-- The program's start checks the directories granted to it, then those that its helpers
-  declare, each resolved from the working directory. The helper's own start checks the
-  helper's directories again, from its own image.
-- An overlap ends the start with status 103 before `main`:
-  ``not started: writable directory `PATH` of NAME overlaps the installation``. `NAME` is the
-  entry function or the helper. When the two cannot be compared, for example because a parent
-  directory cannot be searched, the line ends `cannot be compared with the installation`.
-- A missing directory may be created before it is compared, so a refused start can leave an
-  empty directory behind.
-- The comparison follows parent directories. It does not find a directory of the installation,
-  or one that holds the installation, that is also mounted at another place. A helper behind a
-  launcher that shows it another file system checks what it sees there.
-- A read-only directory is not checked.
-
-On macOS a program that starts a bundled helper needs `Tasks` or a scoped grant.
-
-**Under `hirsel run` and `hirsel dev`.** A run puts the helpers and `exec.hdata` in a new directory
-that only the user can open, and the program's image names that directory. The rules above
-apply to it as to a built installation. It lies beneath the user's runtime directory, or beneath
-`/tmp/hirsel-UID` when programs cannot run from there. When neither works, or the directory
-would lie inside the workspace, the command says why and starts nothing. A directory of the
-workspace that is also mounted at another place is not recognised there.
-
-- The program opens the directory without following links. When it is gone, changed or behind a
-  link, the start ends with status 103 before `main`.
-- The directory stays for as long as the program lives, also when `hirsel` is killed first, which
-  on macOS leaves the program running. The command removes it at the end. The next App with helpers
-  that starts removes one that a killed command left behind.
-- A program or helper that may write there does not start, and the refusal names the directory
-  to narrow.
-- A second run of an unchanged App builds nothing and asks nothing.
-- `hirsel build` never writes the path of such a directory. `hirsel test` does not read
-  `app.hirsel`, so a tested program gets no helper.
+variable field and the count with the same `u32` encoding. The approval line names the resolved
+image path.
 
 #### Installed policies
 
@@ -446,6 +338,15 @@ file, or a link on its path, then refuses the start before `main` with one line 
 meaning. A start the launcher runs for a group and an in-process execution have no
 installation and refuse the grant, a release recipe refuses it, and the
 [law gate](launch.md#the-law-gate-and-the-settler) denies it.
+
+A program whose installed policy has an install record holds no writable directory that is the
+directory of its running image, holds that directory or lies beneath it. The start compares each
+open directory, so a symbolic link to one is found, and an overlap ends it with status 103 before
+`main`: ``not started: writable directory `PATH` of NAME overlaps the installation``. `NAME` is the
+entry function. When the two cannot be compared, for example because a parent directory cannot be
+searched, the line ends `cannot be compared with the installation`. A missing directory may be
+created before it is compared. The comparison follows parent directories, so it does not find one
+that is also mounted at another place.
 
 An install record grants nothing. Declaring a helper in the record, or as a profile that
 the grant does not name, neither starts it nor authorizes its execution. Only the grant names
@@ -600,8 +501,7 @@ The child receives exactly:
 - **cwd** the directory that resolution found.
 - **descriptors** 0, 1 and 2: `/dev/null` for `Discard`, or a new pipe for `Piped` and
   `Delivery`. For `Terminal`, all three refer to the slave of one fresh terminal at the requested size. No
-  other descriptor survives exec, except descriptor 4 of a script (EXEC-4) and the
-  [entry rights](launch.md#host-sealed-sources) of a bundled helper.
+  other descriptor survives exec, except descriptor 4 of a script (EXEC-4).
 - **session** the child leads a fresh session and its initial process group. A stream launch
   inherits no controlling terminal. Terminal signals directed at the caller's foreground
   group leave the child running. The caller can signal the launch group through its `Proc`.
@@ -727,8 +627,7 @@ for a file that is not regular or executable or that `root_0755` refuses, and 8 
 another format. Linux executes the open file through `/proc/self/fd`, or with `execveat` where
 `/proc` is not mounted. macOS has no call that starts an
 open file, so a start there uses the path that the kernel gives for the open file. Whoever may
-replace the file at that path can still do so before the kernel loads it. Only a bundled helper
-has a check of the started code there.
+replace the file at that path can still do so before the kernel loads it.
 
 **Scripts.** On Linux a profile whose image is a `#!` script names its interpreter in
 `interpreter`. The first line of the script must be `#!`, optional blanks, exactly that path and a
@@ -770,7 +669,7 @@ Laws:
 - a symbolic link that changes between the check and the start does not change what runs;
 - a script runs with the interpreter that the policy names and is refused when its first line names
   another;
-- a bundled helper whose file differs from its record, or is open for writing on Linux, does not
+- on Linux an installed image whose file differs from its record, or is open for writing, does not
   start, and the helper process survives a writer that arrives while it hashes.
 
 ## Owning a child
@@ -1348,12 +1247,8 @@ bytes of the name and then of the scope, and none repeats.
 
 Some scopes differ from the text of the grant:
 
-- `Exec`, `InstalledExec`, `BundledExec` and `LaunchExec` name their profiles. All but
-  `LaunchExec` add a space, `sha256:` and the hex identity of the policy, and leave out the
-  policy file's path. `BundledExec` is a grant whose every profile starts a bundled helper. For
-  each profile that starts one behind a host launcher, the scope goes on with
-  `; NAME: LAUNCHER starts bundled IMAGE`. `LAUNCHER` is the path of a host file, which the
-  installation does not check.
+- `Exec`, `InstalledExec` and `LaunchExec` name their profiles. All but `LaunchExec` add a
+  space, `sha256:` and the hex identity of the policy, and leave out the policy file's path.
 - `Secret:NAME` and `Cred:NAME` keep the scheme of the source and the allowed uses, and leave
   out the source's location. The scope of a `Secret` built without a source is
   `unbound`, and goes on with a space and the declared uses when
@@ -1368,7 +1263,7 @@ A disclosure rule ([SECRET-7](secret.md#secret-7-plaintext-delivery)) is a row w
 `Disclose` and the rule's text as its scope. Its origin is the root, or the recipe for an
 executable assembled from one, because the manifest alone declares it.
 
-`InstalledExec`, `BundledExec` and `LaunchExec` count as `Exec` grants for the process mode.
+`InstalledExec` and `LaunchExec` count as `Exec` grants for the process mode.
 
 **Rules only.** The record and the startup configuration hold no value of a builder's
 environment, no builder working directory or resolved path, no secret and no handle. A grant

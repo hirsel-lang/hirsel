@@ -1976,8 +1976,8 @@ The helper repeats these checks for itself.
 
 The launcher checks the exact `--hirsel-exec=FILE NAME[,NAME]` approval
 before enabling the grant. Bit 55 of the grant mask at offset 40 marks a
-grant that starts only bundled helpers. It needs no approval, and a leading
-`--hirsel-exec=` word ends the private options and reaches the program. At
+grant that needs no approval, which a packed Place sets. A leading
+`--hirsel-exec=` word then ends the private options and reaches the program. At
 offsets 176, 184 and 192 of `OsConfig` it sets the binding pointer, count 1
 and table pointer. The 64-byte entry contains two pointer/length pairs
 (request and base) and 32 raw SHA-256 bytes for the canonical policy. The
@@ -2002,9 +2002,7 @@ padding or terminators.
 4. The [canonical policy](../../compiler/hirsel-compiler/native_process.hirsel)
    starting with `hirsel.exec-policy.v3`, including the target and file
    table for an installed policy. The loader refuses any other domain, including the retired
-   `hirsel.exec-policy.v4`. It inserts the arguments of form tokens 3 and 4, and applies the
-   rules for [bundled helpers](../../docs/spec/exec.md#bundled-helpers) to a profile whose
-   last byte is 2.
+   `hirsel.exec-policy.v4`.
 
 * `prepare(binding, fields, mask, plan)` receives the binding pointer,
   five borrowed buffer headers by pointer (program, args, env, dir, path),

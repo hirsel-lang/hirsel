@@ -14,7 +14,7 @@ c: $(WORKLOAD)/peer.c
 	gcc $(CFLAGS) $< -o $@
 
 exec.hdata: load
-	printf 'exec_v1.Policy(install: Some(Install(target: "x86_64-unknown-linux-gnu", files: [("load", "%s")], bundled: [("load", Bundled(image: "load", env: []))])), profiles: [])\n' \
+	printf 'exec_v1.Policy(install: Some(Install(target: "x86_64-unknown-linux-gnu", files: [("load", "%s")])), profiles: [("load", Profile(image: "load", argv0: "load", args: [[Rest]], env: [], dirs: [(".", ".")], installed: true))])\n' \
 		"$$(sha256sum load | cut -d ' ' -f 1)" > $@
 
 hirsel: exec.hdata

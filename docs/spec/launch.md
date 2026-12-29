@@ -349,8 +349,7 @@ executable recognises the same private options, place or not: `--hirsel-describe
 `--hirsel-install-predecessor=<hex>`<!-- doc-ref: external -->, `--hirsel-install-child=<activation>`<!-- doc-ref: external --> and
 `--hirsel-dev-store`<!-- doc-ref: external --> (each of the last two ends the prefix), `--hirsel-set=<key>=<value>`<!-- doc-ref: external -->
 for the `host.foreign` settings ([FFI-13](foreign.md)) and the socket allowances `host.tcp.kernel_bytes` and `host.udp.kernel_bytes` ([NET-1](net.md)), and `--hirsel-exec=<approval>`<!-- doc-ref: external -->
-in an executable with an `Exec` binding that needs this approval, which one that starts only
-[bundled helpers](exec.md#bundled-helpers) does not have, and `--hirsel-secret=<parameter>=<source>`<!-- doc-ref: external -->
+in an executable with an `Exec` binding that needs this approval, and `--hirsel-secret=<parameter>=<source>`<!-- doc-ref: external -->
 in a program with a [`Secret`](tls.md#tls-5-secrets) parameter. The prefix is
 the leading run of arguments that are recognised private launch options: the first argument
 that is not one ends it, and that argument and every one after it become program arguments verbatim, so a
@@ -6444,8 +6443,7 @@ For `hirsel host run --state STATE`, each start reads the selected values from
 `hirsel secret rotate` takes effect at the next start, even when the host was already
 running. A Place cannot request `fleet_control_write`, `fleet_bucket` or a name
 beginning with `store_backup_` as an entry right. Application Dir mounts and ordinary Exec profiles receive no secret-bearing descriptors.
-A directly started bundled helper can receive its own entry bindings. An approved
-Exec profile runs with the OS user's authority over host files and services,
+An approved Exec profile runs with the OS user's authority over host files and services,
 including host-key files and any user-accessible TPM unwrap. [EXEC-1 trust boundary](exec.md#exec-1-an-exec-grant-confers-what-its-programs-can-do-and-hirsel-does-not-confine-them) and [EXEC-3 spawn](exec.md#exec-3-spawn).
 
 Each sealed store has a random 256-bit root. The host key lives separately under
