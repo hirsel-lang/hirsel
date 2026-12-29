@@ -1,0 +1,154 @@
+type Codec {
+    encoder: h3.qpack.Encoder,
+    decoder: h3.qpack.Decoder,
+    fields: h3.qpack.Fields,
+    instructions: Bytes,
+    section: Bytes,
+    ack: Bytes
+}
+
+fn codec(cap: u64) -> Codec {
+    Codec(
+        encoder: result.unwrap(h3.qpack.encoder(cap, cap, 1, 1)),
+        decoder: result.unwrap(h3.qpack.decoder(cap, 1)),
+        fields: result.unwrap(h3.qpack.fields(2048, 16)),
+        instructions: list.with_capacity(2048),
+        section: list.with_capacity(2048),
+        ack: list.with_capacity(64),
+    )
+}
+
+fn encode(mut c: Codec, id: u64, f: h3.qpack.Fields) {
+    list.clear(mut c.instructions)
+    list.clear(mut c.section)
+    assert(result.unwrap(h3.qpack.encode(mut c.encoder, id, f, mut c.instructions, mut c.section)))
+}
+
+fn decode(
+    mut d: h3.qpack.Decoder,
+    id: u64,
+    instructions: Bytes,
+    section: Bytes,
+    mut fields: h3.qpack.Fields,
+    mut ack: Bytes,
+) {
+    h3.qpack.clear(mut fields)
+    list.clear(mut ack)
+    if id % 32 == 0 {
+        let Ok(Waiting) = h3.qpack.decode(mut d, id, section, 2048, mut fields, mut ack) else {
+            fail("expected blocked stream")
+        }
+        assert(
+            h3.qpack.decoder_usage(d).2 == 1 && h3.qpack.count(fields) == 0 && list.is_empty(ack),
+        )
+    }
+    assert(result.unwrap(h3.qpack.receive_encoder(mut d, instructions)) == list.len(instructions))
+    let Ok(Decoded) = h3.qpack.decode(mut d, id, section, 2048, mut fields, mut ack) else {
+        fail("stream did not resume")
+    }
+    assert(h3.qpack.decoder_usage(d).2 == 0)
+}
+
+fn roundtrip(mut c: Codec, id: u64, f: h3.qpack.Fields) {
+    encode(mut c, id, f)
+    decode(mut c.decoder, id, c.instructions, c.section, mut c.fields, mut c.ack)
+    assert(result.unwrap(h3.qpack.receive_decoder(mut c.encoder, c.ack)) == list.len(c.ack))
+}
+
+fn check_state(c: Codec, cap: u64, index: u64) {
+    let (used, inserts, blocked) = h3.qpack.decoder_usage(c.decoder)
+    assert(used <= cap && blocked == 0)
+    assert(inserts == 3 * (index + 1) + 2 * (index / 8 + 1))
+    if index + 1 == DYNAMIC {
+        assert(inserts > 2 * (cap / 32) && inserts * 32 > used)
+    }
+}
+
+fn generate(d: Dir, sections: List[h3.qpack.Fields]) -> Result[(), String] waits {
+    std.file.write(d, "headers.bin", headers(sections)) ?=> |_| "writing headers"
+    let mut control: Bytes = list.new()
+    for v in vectors() {
+        blob(mut control, v)
+    }
+    std.file.write(d, "vectors.bin", control) ?=> |_| "writing vectors"
+    let mut wire: Bytes = list.new()
+    for cap in [0u64, 4096u64, 16384u64] {
+        let mut c = codec(cap)
+        let (start, count) = group(cap)
+        for i in 0u64 .. count {
+            let f = view sections[start + i]
+            if cap == 0 {
+                list.clear(mut c.section)
+                h3.qpack.encode_section(f, mut c.section)
+                h3.qpack.clear(mut c.fields)
+                result
+                    .unwrap(h3.qpack.decode_section(
+                    c.section,
+                    0,
+                    list.len(c.section),
+                    2048,
+                    mut c.fields,
+                ))
+            } else {
+                roundtrip(mut c, 4 * i, f)
+                check_state(c, cap, i)
+            }
+            assert(c.fields == f)
+            let (used, inserts, _) = h3.qpack.decoder_usage(c.decoder)
+            blob(mut wire, c.instructions)
+            blob(mut wire, c.section)
+            blob(mut wire, c.ack)
+            number(mut wire, inserts)
+            number(mut wire, used)
+        }
+    }
+    std.file.write(d, "hirsel.wire", wire) ?=> |_| "writing wire"
+    Ok(())
+}
+
+fn verify(
+    sections: List[h3.qpack.Fields],
+    frames: List[Frame],
+    out: Stdout,
+) -> Result[(), String] waits {
+    controls()
+    for cap in [0u64, 4096u64, 16384u64] {
+        let mut c = codec(cap)
+        let (start, count) = group(cap)
+        for i in 0u64 .. count {
+            let v = view frames[start + i]
+            if cap == 0 {
+                assert(list.is_empty(v.instructions) && list.is_empty(v.ack))
+                h3.qpack.clear(mut c.fields)
+                result
+                    .unwrap(h3.qpack.decode_section(
+                    v.section,
+                    0,
+                    list.len(v.section),
+                    2048,
+                    mut c.fields,
+                ))
+            } else {
+                decode(mut c.decoder, 4 * i, v.instructions, v.section, mut c.fields, mut c.ack)
+                check_state(c, cap, i)
+            }
+            assert(c.fields == sections[start + i])
+            assert(c.ack == v.ack && h3.qpack.decoder_usage(c.decoder) == (v.used, v.inserts, 0))
+        }
+        let (used, inserts, _) = h3.qpack.decoder_usage(c.decoder)
+        stdout.write(
+            out, "nghttp3 -> H3 cap=\(cap) sections=\(count) inserts=\(inserts) used=\(used)\n",
+        )
+            ?=> |_| "stdout"
+    }
+    Ok(())
+}
+
+fn group(cap: u64) -> (u64, u64) {
+    match cap {
+        0 => (0, STATIC),
+        4096 => (STATIC, DYNAMIC),
+        16384 => (STATIC + DYNAMIC, DYNAMIC),
+        _ => fail("unknown table capacity"),
+    }
+}
