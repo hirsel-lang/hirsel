@@ -34,9 +34,11 @@ Profiles cover the full process, including setup for each maintenance pass.
 
 The portable runner uses [its own workspace pin](package/workspace.hdata).
 It loads `package/vector.hpkg`, packed from `hirsel-lang/vector` 1.0.6 at
-`13d8ddd653f4848c75bb698abb09120eea9e486b`. The same consumer inherits the
+`3959c9a2de1023fe1e44ec2d953d9fa670bafd9d`. The same consumer inherits the
 vector root required by hybrid-search when built in the repository's
 [perf workspace](../../../hirsel.hdata).
+
+The current vector head reuses the rotation masks across each writer page, prunes centroid prefixes after an exact incumbent distance, and skips completed Hadamard runs. On the shared Intel P-core, compact measured 0.9401x cycles and build 0.9491x cycles against the old head. Against the previous pin, compact measured 0.9428x and build 0.9539x. Query rows stayed within measurement noise, and all six rows preserved the native hit counts, digests, units, and totals. The compiler comparison is recorded in the [alternating dword blend vein](../../../mine/veins/x64-alternating-dword-blend/main.hirsel), whose hot origin is `hadamard` line 206.
 
 The [peer build](../../ann/Makefile)
 uses the three upstream headers and Apache 2.0 license from
