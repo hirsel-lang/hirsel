@@ -674,8 +674,8 @@ Hirsel checks every ordinary function that the body reaches as a kernel, in any 
 function is `noalloc`, does not wait and only borrows its arguments. Private data may pass through bitwise operators,
 shifts and rotations by a public count, `int.widen`, `int.truncate`, `int.swap_bytes` and
 the wrapping operations. A local that receives private data is private from then on.
-`@private_kernel` marks a kernel of core, which cannot be taken as a callable or called from
-ordinary application code. One without a body names native code, which this check does not cover.
+`@private_kernel` marks a kernel of core, which cannot be taken as a callable. Ordinary
+application code can call only the public ones of `core.ct`. One without a body names native code, which this check does not cover.
 
 `core.ct.Mask` holds an opaque comparison result. `eq_fixed` requires equal
 public lengths and reads every byte. `lookup_u8` requires a 256-byte table.

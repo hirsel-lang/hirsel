@@ -2165,8 +2165,8 @@ multiplication, a byte swap and the barrier. It may not decide a branch, an inde
 address, a length, a division, a trap or the count of a loop. A copy has a fixed size.
 
 This code allocates nothing and does not wait, recurse, make an indirect call or call the
-runtime. The one exception is the barrier, runtime operation 147, which only this code may
-use. It reads constants only if the recipe holds their value. It stores no pointer in memory that outlives the call, and each of its loops takes a
+runtime. The one exception is the barrier, runtime operation 147, which code outside a secret
+body may use too. This code reads constants only if the recipe holds their value. It stores no pointer in memory that outlives the call, and each of its loops takes a
 step. A refusal gives the definition, the block and the reason.
 
 A secret body whose code is constant-time but needs more precision than this analysis has is

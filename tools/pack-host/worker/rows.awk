@@ -118,6 +118,7 @@ NR == FNR {
         sub(/^hirsel_core_/, "hirsel_core_pack_", name)
     if (name ~ /^(bzero|memmove|memcpy|memset|memcmp|bcmp)$/)
         name = "hirsel_core_pack_" name
+    if (name == "hs_ct_barrier") name = "hirsel_core_hs_ct_barrier"
     externs = externs "extern fn " name "() noalloc\n"
     rows[n++] = name
 }
