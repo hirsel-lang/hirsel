@@ -6,9 +6,10 @@ process. Each scan builds fresh counts.
 
 ## Code under test
 
-- [htools at 56a8c886](https://github.com/hirsel-lang/htools/tree/56a8c88634271b14dcbdb763565fdabba43bf228)
-  supplies `packages/loc` and `tools/hloc/main.hirsel`. The classifier is
-  unchanged. The CLI adds `--no-ignore` and a request loop around the original
+- [htools at 39ae5abe](https://github.com/hirsel-lang/htools/tree/39ae5abe34dfa477d1c285b92f19a0eb7de85a4f)
+  supplies `packages/loc` and `tools/hloc/main.hirsel`, including zero-allocation
+  extension dispatch, 2 KiB SIMD mask-block scanning, and single-buffer streaming
+  for `-j 1`. The CLI adds `--no-ignore` and a request loop around the original
   scan for `--repeat`. It grants one core. The walker comes from the
   [hfd workload](../hfd-walk-startup/README.md) with the current
   `std.dir.path_text` API. A separate lock and store pin the same regex and
@@ -112,6 +113,26 @@ All 4,640 timed replies, including the separate counter runs, matched.
 The startup comparison includes different JSON output volumes. The
 five warm round medians ranged from 13.07 to 15.34 ms for hloc and
 34.41 to 39.86 ms for tokei.
+
+### Current pinned results (`htools` `39ae5abe`)
+
+On 29 December 2026 on test host 5 (`taskset -c 10 setarch x86_64 -R`,
+one Intel Core i9-13900 P-core), with shared Hirsel kit `1af6fe6e6c1e`
+(`digest=505c439ecc2b`) and `rustc 1.99.0`, five paired rounds produced
+the following medians (`cpu_atom` `<not counted>` and `cpu_core` 100.00%
+across all 30 CSVs; exact SHA-256 parity across all timed replies):
+
+| Row | hloc median ns | hloc p95 ns | tokei median ns | tokei p95 ns | tokei / hloc median |
+|---|---:|---:|---:|---:|---:|
+| Startup | 2,243,058 | 2,525,716 | 6,246,371 | 7,420,981 | 2.78× |
+| Scan | 12,186,254 | 13,465,563 | 40,054,124 | 43,586,806 | 3.29× |
+
+| Row | Engine | Instructions per request | Cycles per request | hloc / tokei insns | hloc / tokei cycles |
+|---|---|---:|---:|---:|---:|
+| Startup | hloc | 2,992,511 | 2,488,187 | 0.162× | 0.256× |
+| Startup | tokei | 18,506,385 | 9,730,272 | | |
+| Scan | hloc | 86,277,090 | 32,617,930 | 0.158× | 0.216× |
+| Scan | tokei | 546,282,393 | 150,789,091 | | |
 
 ## Extracted compiler case
 
