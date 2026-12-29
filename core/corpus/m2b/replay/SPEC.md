@@ -1,7 +1,7 @@
 # M2b replay cases
 
 Program: `core/programs/m2b/replay/` (library module `m2b.journal` in `journal.hirsel`, cases
-in `main.hirsel`, package `app`). Runner: `core/tools/m2b.py`, which runs
+in `main.hirsel`, package `app`). Runs
 `main <name>` from a development and a release build with `Clock` granted. Every value is
 derived by hand below from the journal's rules; none was pasted from a run. `used` is 0: every case frees what it made.
 

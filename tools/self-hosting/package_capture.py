@@ -1,10 +1,8 @@
 """Native capture framing and the frozen toolchain inventory."""
 
-import hashlib
 from pathlib import Path
 import re
 import struct
-import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -46,58 +44,3 @@ def std_files(root):
 
 def std_kit(root):
     return capture(std_files(root))
-
-
-MAX_CAPTURE_BYTES = 128 << 20
-
-
-def workspace_member(command, workspace, member, store):
-    """Capture workspace `member` for a standalone build in the driver's two planning rounds
-    (manifests, then sources), taking `@store/<root>` keys from `store/<2>/<62>`. Returns the
-    capture and, when the plan asks for it, the std@1 kit."""
-    files = {}
-
-    def regular(path):
-        if path.is_symlink() or not path.is_file():
-            raise Refused(f"expected a regular file: {path}")
-        return path.read_bytes()
-
-    def plan(sources):
-        raw = capture(files)
-        if len(raw) > MAX_CAPTURE_BYTES:
-            raise Refused(f"{member} capture exceeds {MAX_CAPTURE_BYTES} bytes")
-        cmd = [*command, "capture-paths", "--package", member, hashlib.sha256(raw).hexdigest(), "--production",
-               *(("--sources",) if sources else ())]
-        proc = subprocess.run(cmd, input=raw, capture_output=True)
-        if proc.returncode or proc.stderr:
-            raise Refused(f"{member} capture-paths refused ({proc.returncode}): {proc.stderr[-300:]!r}")
-        head, *paths = proc.stdout.decode("utf-8").splitlines() or [""]
-        return head, paths
-
-    files["hirsel.hdata"] = regular(workspace / "hirsel.hdata")
-    head = ""
-    for sources, expected in ((False, ("manifests",)), (True, ("sources", "sources std@1"))):
-        head, paths = plan(sources)
-        if head not in expected:
-            raise Refused(f"{member} capture-paths returned unexpected header {head!r}")
-        if not sources and not paths and (workspace / "hirsel.lock").exists():
-            files["hirsel.lock"] = regular(workspace / "hirsel.lock")
-        for rel in paths:
-            if rel.startswith(("@archive/", "@toolchain/")):
-                raise Refused(f"{member} plans `{rel}`; verification captures only workspace and store inputs")
-            if re.fullmatch(r"@store/[0-9a-f]{64}", rel):
-                key = rel[len("@store/"):]
-                files[rel] = regular(store / key[:2] / key[2:])  # the compiler binds it by identity
-            elif rel.startswith("@") or ".." in rel.split("/") or rel.startswith("/"):
-                raise Refused(f"{member} plans a path outside its workspace: {rel}")
-            else:
-                files[rel] = regular(workspace / rel)
-    std = std_kit(ROOT) if head == "sources std@1" else b""
-    return capture(files), std
-
-
-def sources_sha256(member, std, capture):
-    """`package_sources_digest` of a package standalone request with evidence."""
-    encoded = member.encode("utf-8")
-    return hashlib.sha256(struct.pack("<I", len(encoded)) + encoded
-                          + hashlib.sha256(std).digest() + hashlib.sha256(capture).digest()).hexdigest()

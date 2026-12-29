@@ -1,8 +1,8 @@
 # M2b dispatch: two cooperating processes
 
 Program: `core/programs/m2b/dispatch/` (`server.hirsel`, `client.hirsel`, library
-`m2b.spool`, handlers `rpc.hirsel` and `rpc_changed.hirsel`). Runner: `core/tools/m2b.py
---host`, case kind `pair`: in a development and in a release build, it runs the case's
+`m2b.spool`, handlers `rpc.hirsel` and `rpc_changed.hirsel`). Case kind `pair`: in a
+development and in a release build, the harness runs the case's
 `server` and `client` against one empty spool directory: it starts the server with `serve` (it answers
 request 0 and prints 1), runs the client with the case's arguments (default: the case name),
 and passes when the client prints `value`, the server prints `server_value` and neither

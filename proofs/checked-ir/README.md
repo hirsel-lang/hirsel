@@ -41,19 +41,14 @@ Verify the static semantics, validator negative controls, and decoder tests unca
 cd proofs/checked-ir && lake --no-cache --wfail build
 ```
 
-Verify the compiled `compiler/hirsel-compiler` `liveness.bitmap` claim end to end:
+Build canonical evidence and image bundles for the compiler (`liveness.bitmap`) or
+a workspace package (`store.sequence_successor`):
 
 ```bash
-python3 -B tools/self-hosting/verify_cli.py compiler/hirsel-compiler --only liveness.bitmap --explain
+hirsel verify --build-compiler compiler/hirsel-compiler --out proof-compiler
+hirsel verify --build-package core/programs/store --out proof-store
 ```
 
-It accepts the claim only when the staged launcher's `hirsel verify --recheck`
-proves the exported `fileProof` offline with the pinned Doppio.
-
-See [docs/checked-ir-verification.md](../../docs/checked-ir-verification.md) for the full
-evidence schema, trusted base, and the workspace-package path Store's
-`store.sequence_successor` claim uses:
-
-```bash
-python3 -B tools/self-hosting/verify_cli.py core/programs/store --only store.sequence_successor --explain
-```
+See [docs/checked-ir-verification.md](../../docs/checked-ir-verification.md) and
+[proofs/gate/check/README.md](../gate/check/README.md) for the full evidence schema,
+Lean export step, and offline `hirsel verify --recheck` verification with the pinned Doppio checker.

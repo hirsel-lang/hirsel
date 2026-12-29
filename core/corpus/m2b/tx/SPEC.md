@@ -1,7 +1,7 @@
 # M2b transaction cases
 
 Program: `core/programs/m2b/tx/` (library module `m2b.tx`, cases in `main.hirsel`).
-Runner: `core/tools/m2b.py`, as for the table cases. Every value is
+Runs `main <name>` from a development and a release build, as for the table cases. Every value is
 derived by hand below; none was pasted from a run.
 
 Every case starts from the bank: accounts 1 = 10, 2 = 20, 3 = i64 max, 4 = 40, owners

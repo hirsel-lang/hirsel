@@ -1,8 +1,8 @@
 # M2b dispatch: the server role alone
 
 Program: `core/programs/m2b/dispatch/server.hirsel` (package `server`), with library module
-`m2b.spool` (`spool.hirsel`) and handlers `rpc.handlers` (`rpc.hirsel`). Runner:
-`core/tools/m2b.py --host`, which runs `main <name>` from a development and a release build
+`m2b.spool` (`spool.hirsel`) and handlers `rpc.handlers` (`rpc.hirsel`). Runs
+`main <name>` from a development and a release build
 with `--dir` on an empty spool directory and `Clock` granted. Each case
 publishes its own request 0, serves it with the server's registry, and reads reply 0 back, so
 no second process is involved. Values are derived by hand from the frame rules in

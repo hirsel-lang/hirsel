@@ -7,36 +7,32 @@ proof assistant.
 
 ## Usage
 
-Verify the compiler's `liveness.bitmap` claim (`liveness.words_for` and
-`liveness.tail_mask` composed over all `u64`):
+Export canonical evidence and the placed image for the compiler's `liveness.bitmap`
+claim (`liveness.words_for` and `liveness.tail_mask` composed over all `u64`), then
+recheck an exported proof bundle offline:
 
 ```bash
-python3 -B tools/self-hosting/verify_cli.py compiler/hirsel-compiler --only liveness.bitmap --explain
+hirsel verify --build-compiler compiler/hirsel-compiler --out proof
+hirsel verify --recheck proof --only liveness.bitmap --image proof/image --explain
 ```
 
 Useful options:
 
-- `--only <name>` — run one named claim from `<package-dir>/verify.json`.
+- `--build-compiler DIR --out DIR` — build a standalone compiler image and canonical
+  `hirsel.evidence.v2` bundle for pinned compiler claims into a new directory.
+- `--build-package DIR --out DIR` — build a standalone package image and canonical
+  `hirsel.evidence.v2` bundle for pinned workspace-package claims into a new directory.
+- `--only <name>` — run one named claim or claim ID from `<package-dir>/verify.json`.
 - `--explain` — print full provenance digests, subjects, obligations, assumptions,
-  permitted axioms, and any disproof witness.
-- `--json` — machine-readable report
-  (`hirsel.verify.report.v1`).
-- `--no-cache`<!-- doc-ref: external --> — force a fresh one-shot `C1 -> C2 -> C3` fixed point before the
-  resident standalone export (Lean verification is always uncached).
-- `--timeout <duration>`<!-- doc-ref: external --> — bound proof-consumer runtime, as in `500ms`, `90s`, `10m`,
-  `2h` or `none`. It replaces the package's `timeout`, which defaults to `180s`. A
-  timeout returns exit `3` and `inconclusive`; prior successes are never reused.
-- `--out <new-dir>` — publish the selected claim's proof bundle (`evidence.json`,
-  `proof.zst` and the build's executable as `image`). The bundle is written to a
-  sibling staging directory and renamed into place without replacing anything,
-  only after native recheck proves it. A failure, refusal or timeout publishes
-  nothing, and an existing `<new-dir>` is refused. Without `--out` the bundle
-  lives in temporary storage.
+  permitted axioms, proof outcomes, and any disproof witness.
+- `--json` — machine-readable report.
+- `--out <new-dir>` — write the generated bundle (`evidence.json` and `image`, or
+  a staged maintenance contract) to a new directory; an existing `<new-dir>` is refused.
 
-`verify_cli.py` exits `0` proved, `1` disproved/unsupported/failed, `2` usage or
-contract refusal, `3` inconclusive (e.g. timeout). `hirsel verify` has its own
-[exit codes](#offline-recheck-hirsel-verify---recheck): there an unsupported goal
-exits `3`, because nothing was judged.
+`hirsel verify` exit codes are documented in
+[Offline Recheck](#offline-recheck-hirsel-verify---recheck): `0` proved, `1` rejected
+or replayed counterexample, `2` usage or unreadable input, `3` refused or unsupported
+where nothing was judged.
 
 ## Comparing two source files
 
@@ -113,15 +109,16 @@ succeed:
 ## Offline Recheck (`hirsel verify --recheck`)
 
 ```bash
-python3 -B tools/self-hosting/verify_cli.py compiler/hirsel-compiler --only liveness.bitmap --no-cache --out proof
+hirsel verify --build-compiler compiler/hirsel-compiler --out proof
+# Build the pinned Lean contract against proof/evidence.json and write proof/proof.zst, then:
 mkdir offline && mv proof offline/ && mv offline/proof/image offline/compiler-elf && cd offline
 hirsel verify --recheck proof --only liveness.bitmap --image ./compiler-elf --json
 ```
 
 `--only` takes a claim name or ID. `hirsel verify --recheck DIR --only CLAIM --image FILE [--json]` reads
 `evidence.json` and `proof.zst` from `DIR`; `FILE` is the placed executable,
-read as data and never run. A native producer command (`hirsel verify
-<package-dir>`) is deferred; `verify_cli.py` produces bundles. The launcher's built-in verifier, with no Lean
+read as data and never run. `hirsel verify --build-compiler` and `hirsel verify --build-package` produce
+the evidence and image inputs, and `proofs/gate/check` drives the Lean build and export in CI. The launcher's built-in verifier, with no Lean
 installation:
 
 1. decompresses the installed base (`verify/checked-ir/base.zst`) and the proof
@@ -147,10 +144,8 @@ usage or unreadable input, `3` refused, where nothing was judged: the installed
 base or checker is missing or does not match its pin, the goal is unsupported, or
 Doppio declined the proof, ran out of room, gave no answer or was stopped. A
 checked theorem that leaves an obligation of the claim uncovered is also `3`. The
-`reason` says which. `verify_cli.py`
-accepts a claim only when this recheck proves it, and installs the base (cut
-from the pinned export prefix) and the pinned checker beside the staged
-development launcher first.
+`reason` says which. The proof gate accepts a claim only when this recheck proves it
+against the staged base and pinned Doppio checker.
 
 `hirsel self-host stage --proof-checker CHECKER BASE` stages both into a new kit. `CHECKER`
 is Doppio's Linux x86-64 binary and `BASE` the raw export of
@@ -311,18 +306,10 @@ Every suggestion is treated as untrusted:
   the environment to allow only `{propext, Classical.choice, Quot.sound}` (no
   `sorry`, `admit`, `native_decide`, `unsafe`, `partial`, `extern`, or custom
   axioms). Acceptance is the native recheck above, not the audit's output.
-- **Witness checker and compiled disproof replay**
-  (`CheckedIR/WitnessCheck.lean`, `verify_cli.replay_disproof_native`): when a
+- **Witness checker** (`CheckedIR/WitnessCheck.lean`): when a
   proof fails on a broken candidate, evaluates boundary points through
   `evalValid` with sound falsity bridges and emits a typed JSON witness
   (`selector`, `inputs`, `outcome`, full unsigned 64-bit `value`, `detail`).
-  The native replay harness builds a standalone binary from the same modified
-  sources, compiler, and shell kit, captures the full unsigned result, and
-  verifies `native == checked IR evaluation != independent specification`
-  (refusals, traps, timeouts, missing outputs, and unmodified-code substitutions
-  never count as agreement). Scope limit: the separately built replay harness
-  exercises the function on the witness inputs only; proving equivalence of
-  final relocated machine instructions remains separate work.
 - **Uncached CI**: `proofs/gate/check` (`lean checked-ir`) verifies the
   pinned contract digest, builds `proofs/checked-ir` uncached (`--no-cache
   --wfail`<!-- doc-ref: external -->) in a fresh temporary directory, and re-exports the typed-claim base
@@ -380,8 +367,8 @@ a meaning of its own. That theorem trusts:
 
 ## Workspace Packages
 
-`verify_cli.py` builds a member of a workspace other than the compiler (for
-example `core/programs/store`) with the verified producer from its native
+`hirsel verify --build-package` builds a member of a workspace other than the compiler (for
+example `core/programs/store`) from its native
 capture: the driver's two `capture-paths --production` rounds (manifests, then
 sources), `hirsel.lock` when the first round lists no paths, `@store/<root>`
 keys from `core/vendor/<2>/<62>` (the compiler binds each by identity), std@1 when the
