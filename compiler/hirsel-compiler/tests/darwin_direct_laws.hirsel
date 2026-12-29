@@ -891,6 +891,208 @@ fn darwin_shell_links_tasks_and_scoped_network_calls() -> Result[(), ()] {
     Ok(())
 }
 
+// Execute the linked C entry with the shell's input, empty, a, b, scratch and stage views.
+fn run_secret_entry(code: Bytes, entry: u64, copied: bool) {
+    let views = STACK_TOP - 65536
+    let stage = views + 144
+    let len = if copied {
+        2u64
+    } else {
+        1u64
+    }
+    let mut machine = cpu(code, [0x7a41], [], entry, [views], 100, STACK_WORDS)
+    let words: List[u64] = [HEAP, 2, 0, stage, 0, 0, 0, 0, 0, 0, 0, 0, stage, 0, 0, stage, len, len]
+    for i in 0u64 .. list.len(words) {
+        store_at(mut machine, views + 8 * i, 8, words[i])
+    }
+    store_at(mut machine, stage, 8, 0)
+    for _ in 0u64 .. FUEL {
+        if machine.pc == SENTINEL {
+            break
+        }
+        let word = word_at(machine.image, machine.pc / 4)
+        // move_bytes uses [Xn, Xm] for bytes. The executor knows its equivalent [Xn, Xm, LSL #0].
+        if word & 0xff20fc00 == 0x38206800 {
+            exec(mut machine, word | 0x1000)
+        } else {
+            exec(mut machine, word)
+        }
+    }
+    assert(machine.pc == SENTINEL)
+    let result = returned(execute_cpu(mut machine))
+    assert(result[0] == 0 && result[28] == 100)
+    assert(load_at(machine, views + 32, 8) > 0)
+    assert(
+        load_at(machine, stage, 8)
+            == if copied {
+                0x7a41
+            } else {
+                65
+            },
+    )
+}
+
+fn check_secret_rows(pool: Bytes, base: u64) -> u64 {
+    assert(st_u64(pool, 40) & (1u64 << 59) != 0)
+    let table = st_u64(pool, 248) - base
+    assert(st_u64(pool, table) == 2)
+    let first = st_u64(pool, table + 8) - base
+    assert(table == first + 2 * 184)
+    let rights = ["kernel(local/app@1/main.pick_first)", "kernel(local/app@1/main.duplicate)"]
+    for i in 0u64 .. 2 {
+        let row = first + i * 184
+        assert(st_u64(pool, row) == 3 && st_u64(pool, row + 8) == 1 + (i << 32))
+        assert(darwin_u32(pool, row + 16) == 0xffffffff && darwin_u32(pool, row + 20) != 0)
+        assert(st_u64(pool, row + 40) == 1 - i && st_u64(pool, row + 48) == 1 - i)
+        assert(st_u64(pool, row + 56) == 1)
+        let reserved: List[u64] = [24, 32, 64, 72, 96, 104, 168, 176]
+        for field in reserved {
+            assert(st_u64(pool, row + field) == 0)
+        }
+        let name = st_u64(pool, row + 80) - base
+        let n = st_u64(pool, row + 88)
+        assert(list.slice(pool, name, name + n) == string.as_bytes(rights[i]))
+        let mut zero: Bytes = []
+        list.fill(mut zero, 32, 0)
+        assert(list.slice(pool, row + 112, row + 144) != zero)
+        let input = st_u64(pool, row + 152) - base
+        assert(
+            list.slice(pool, input, input + 32) == zero && st_u64(pool, input + 32) == int.U64_MAX,
+        )
+        assert(list.slice(pool, input + 40, input + 64) == list.slice(zero, 0, 24))
+        let output = st_u64(pool, row + 160)
+        if i == 0 {
+            assert(output == 0)
+        } else {
+            let at = output - base
+            assert(list.slice(pool, at, at + 32) == zero)
+            assert(st_u64(pool, at + 32) == 0 && st_u64(pool, at + 40) == int.U64_MAX)
+            assert(st_u64(pool, at + 48) == 0 && st_u64(pool, at + 56) == 0)
+            assert(st_u64(pool, at + 64) == 1)
+        }
+    }
+    first
+}
+
+@test
+fn darwin_secret_entries_run_from_relocated_launch_descriptors() -> Result[(), String] {
+    let program =
+        #|secret fn pick_first(k: Secret[Bytes]) -> u8 { k[0] }
+        #|secret fn duplicate(k: Secret[Bytes], len: u64, uses: String) -> Secret[Bytes] { ct.sealed(k) }
+        #|pub fn main() -> Result[(), Exit] {
+        #|    let read = "kernel(local/app@1/main.pick_first)"
+        #|    let key = result.unwrap(secret.seal(b"Az", "kernel(local/app@1/main.duplicate) \(read)"))
+        #|    let copied = result.unwrap(duplicate(key, 2, read))
+        #|    if result.unwrap(pick_first(copied)) == 65 { Ok(()) } else { Error(Exit(status: 1)) }
+        #|}
+        #|
+    let mut m = scope_read(
+        [scope_package("local/app@1", "main", [])],
+        ["main"],
+        [(2, ["main"], program)],
+    )?
+    let c = check.check(mut m) ?=> |r| clone(r.message)
+    let raw = standalone.darwin_shell(darwin_inventory(false)) ?=> |e| standalone.fault_text(e)
+    let pin = standalone.Pin(
+        target: member.Aarch64Darwin,
+        shell_digest: Some(standalone.sha256_bytes(raw)),
+        image_digest: None,
+        abi_digest: None,
+        entry_origin: None,
+        output_limit: 16777216,
+    )
+    let mut session = native.session()
+    let obj = standalone.compile_standalone(mut session, m, c, [], raw, pin)
+        ?=> |e| standalone.fault_text(e)
+    let Some(link) = native.checked_link(session) else {
+        return Error("missing Darwin secret link")
+    }
+    let text = 104u64
+    let data = text + 80
+    assert(list.slice(obj, data, data + 7) == b"__data\x00")
+    assert(list.slice(obj, data + 16, data + 23) == b"__DATA\x00")
+    let code = component_u32(obj, text + 48)
+    let at = component_u32(obj, data + 48)
+    let start = 8 + native.static_bytes(session)
+    let size = st_u64(link.members[0].bytes, list.len(link.members[0].bytes) - 16)
+    let mut pool = clone(list.slice(obj, at + start, at + start + size))
+    // The pair at main must name the same symbol at the very start of __data.
+    assert(darwin_u32(obj, code) == 0x90000010 && darwin_u32(obj, code + 4) == 0x91000210)
+    let end = component_u32(obj, text + 56) + 8 * component_u32(obj, text + 60)
+    assert(darwin_u32(obj, end - 8) == 0 && darwin_u32(obj, end - 16) == 4)
+    let sym = darwin_u32(obj, end - 4) & 0x00ffffff
+    assert(darwin_u32(obj, end - 4) == (0x3d000000 | sym))
+    assert(darwin_u32(obj, end - 12) == (0x4c000000 | sym))
+    let mut cmd = 32u64
+    while darwin_u32(obj, cmd) != 2 {
+        cmd += component_u32(obj, cmd + 4)
+    }
+    let symbol = component_u32(obj, cmd + 8) + 16 * int.widen(sym)
+    assert(obj[symbol + 5] == 2 && st_u64(obj, symbol + 8) == st_u64(obj, data + 32))
+    let names = string.lossy_utf8(list.slice(obj, component_u32(obj, cmd + 16), list.len(obj)))
+    assert(string.contains(names, "_slot_hirsel_core_secret_seal\0"))
+    assert(string.contains(names, "_slot_hirsel_core_host_io\0"))
+
+    // Apply the scoped startup's rebases at a different address from both Mach-O sections.
+    let loaded = 0x500000000u64
+    let sites = at + start + size
+    let mut moved: List[u64] = []
+    for i in 0u64 .. st_u64(obj, sites) {
+        let site = st_u64(obj, sites + 8 + 8 * i)
+        assert(!list.contains(moved, site))
+        list.push(mut moved, site)
+        let value = st_u64(pool, site)
+        list.set_word_le(mut pool, site, loaded + (value - check.STATIC))
+    }
+    let first = check_secret_rows(pool, loaded)
+    let second = first + 184
+    let expected: List[
+        u64,
+    ] = [56u64, 248, first + 80, first + 152, second + 80, second + 152, second + 160, second + 192]
+    list.sort_ordered(mut moved)
+    assert(moved == expected)
+    let rel = component_u32(obj, data + 56)
+    assert(darwin_u32(obj, data + 60) == 2)
+    let image = list.slice(obj, code, code + st_u64(obj, text + 40))
+    let mut entries: List[u64] = []
+    for i in 0u64 .. 2 {
+        let row = first + 184 * i
+        let fixup = rel + (1 - i) * 8
+        assert(component_u32(obj, fixup) == start + row + 144)
+        assert(darwin_u32(obj, fixup + 4) == 0x06000001)
+        let entry = st_u64(pool, row + 144)
+        let id = direct.PROTECTED_FIRST + int.narrow::[u64, u32](i)
+        let mut found = false
+        for j in 0u64 .. list.len(link.members) {
+            if link.members[j].header.origin == member.Runtime(id) {
+                assert(link.members[j].header.target == member.Aarch64Darwin)
+                assert(entry != 0 && entry == link.starts[j])
+                found = true
+            }
+        }
+        assert(found)
+        list.push(mut entries, entry)
+        run_secret_entry(image, entry, i == 1)
+    }
+    assert(entries[0] != entries[1])
+
+    for target in [member.X86_64Linux, member.Aarch64Linux] {
+        let mut linux = native.session()
+        let mut body = native.standalone_target(mut linux, m, c, [], target)?
+        let offset = 8 + native.static_bytes(linux)
+        let qualified = native.qualify_protected(mut body, offset, m, c, linux)?
+        let rows = list.slice(body, offset, list.len(body))
+        let start = check_secret_rows(rows, check.STATIC)
+        assert(list.len(qualified.sites) == 2)
+        for i in 0u64 .. 2 {
+            let site = start + i * 184 + 144
+            assert(qualified.sites[i].0 == site && qualified.sites[i].1 != 0)
+            assert(st_u64(rows, site) == 0)
+        }
+    }
+    Ok(())
+}
+
 @test
 fn darwin_object_carries_the_host_command_policy() -> Result[(), ()] {
     let raw = standalone.darwin_shell(darwin_inventory(false)) ?=> |_| ()

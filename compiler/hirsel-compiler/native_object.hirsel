@@ -723,9 +723,7 @@ pub fn shell_target(
     }
     if network {
         disclosure_table(mut pool, c, mut pointers, room)?
-    }
-    if network && !darwin {
-        protected_table(mut pool, m, c, target, room)?
+        protected_table(mut pool, m, c, mut pointers, room)?
     }
     let moved = if darwin {
         moving_tables(c, mut pool, mut pointers, room)?
@@ -752,7 +750,14 @@ pub fn shell_target(
     let object = Some((size, target, live, views))
     if member.is_arm64(target) {
         let mut trace = walk()
-        let (take batch, take original) = linked_members(mut s, m, c, object, args, mut trace)?
+        // Darwin's ordinary root walk cannot see calls through the launch table.
+        let prior = list.len(s.roots)
+        if darwin && network && ir.word_le::[u64](pool, 40) & PROTECTED_PRESENT != 0 {
+            ir.extend(mut s.roots, check.protected_functions(m, c))
+        }
+        let linked = linked_members(mut s, m, c, object, args, mut trace)
+        ir.truncate(mut s.roots, prior)
+        let (take batch, take original) = linked?
         let mut members = direct_check.take_proved(take original)
         arm_static_start(mut members[0])?
         let proved = match direct_check.prove(take members, [], 0, None, []) {
@@ -764,6 +769,12 @@ pub fn shell_target(
         publish(mut s, take batch, take proved)?
     } else {
         linked(mut s, m, c, object, args)?
+    }
+    if darwin && network {
+        let qualified = qualify_protected(mut pool, 0, m, c, s)?
+        for (site, entry) in qualified.sites {
+            ir.set_word_le(mut pool, site, entry)
+        }
     }
     if s.recording {
         let objects = match checked_link(s) {
@@ -1338,24 +1349,11 @@ pkg fn darwin_object(
     while list.len(code) % 8 != 0 {
         ir.put_byte(mut code, 0)
     }
-    let rodata_off = list.len(code)
-    ir.put_bytes(mut code, data)
-    while list.len(code) % 4 != 0 {
-        ir.put_byte(mut code, 0)
-    }
     if list.len(code) < 8
         || ir.word_le::[u32](code, 0) != 0xD4200040u32
         || ir.word_le::[u32](code, 4) != 0x91000210u32 {
         return Error("missing Darwin entry rodata placeholder")
     }
-    let Ok(page_word) = aarch64.patch(aarch64.Page21, 0x90000010u32, 0, rodata_off) else {
-        return Error("Darwin rodata page out of range")
-    }
-    let Ok(lo_word) = aarch64.patch(aarch64.Low12, 0x91000210u32, 4, rodata_off) else {
-        return Error("Darwin rodata offset out of range")
-    }
-    ir.set_word_le(mut code, 0, page_word)
-    ir.set_word_le(mut code, 4, lo_word)
     let allowed = all_darwin_imports()
     let mut names: List[
         archive_object.Name,
@@ -1364,6 +1362,43 @@ pkg fn darwin_object(
         archive_object.Name(name: "__hirsel_region", location: archive_object.ZeroFill(0)),
     ]
     let region_sym = 1u64
+    let mut refs: List[archive_object.Fixup] = ir.empty_list()
+    let pointers = if tasks {
+        darwin_protected_entries(data, 8 + static_bytes(s))
+    } else {
+        []
+    }
+    let mut pool: Bytes = []
+    if list.is_empty(pointers) {
+        let rodata_off = list.len(code)
+        ir.put_bytes(mut code, data)
+        while list.len(code) % 4 != 0 {
+            ir.put_byte(mut code, 0)
+        }
+        let Ok(page_word) = aarch64.patch(aarch64.Page21, 0x90000010u32, 0, rodata_off) else {
+            return Error("Darwin rodata page out of range")
+        }
+        let Ok(lo_word) = aarch64.patch(aarch64.Low12, 0x91000210u32, 4, rodata_off) else {
+            return Error("Darwin rodata offset out of range")
+        }
+        ir.set_word_le(mut code, 0, page_word)
+        ir.set_word_le(mut code, 4, lo_word)
+    } else {
+        // dyld writes the entry pointers before startup copies the launch pool.
+        // Name the start of __data with zero immediates in both instructions.
+        pool = ir.dup(data)
+        let sym = list.len(names)
+        ir.push(
+            mut names,
+            archive_object.Name(
+                name: "__hirsel_launch",
+                location: archive_object.HiddenConstant(0),
+            ),
+        )
+        ir.set_word_le(mut code, 0, 0x90000010u32)
+        ir.push(mut refs, archive_object.Fixup(at: 0, kind: archive_object.Page21, symbol: sym))
+        ir.push(mut refs, archive_object.Fixup(at: 4, kind: archive_object.PageOff12, symbol: sym))
+    }
     let exec_sym = list.len(names)
     for m in link.members {
         if m.header.origin == member.Runtime(DARWIN_EXEC) {
@@ -1376,7 +1411,6 @@ pkg fn darwin_object(
             )
         }
     }
-    let mut refs: List[archive_object.Fixup] = ir.empty_list()
     for i in 0u64 .. list.len(link.members) {
         // The code that opens a memory report stands in for the entry function.
         let id = if let member.Runtime(id) = link.members[i].header.origin {
@@ -1488,15 +1522,16 @@ pkg fn darwin_object(
             },
         )
     }
-    match archive_object.object_framed(
+    match archive_object.object_linked(
         "aarch64-apple-darwin",
         code,
-        ir.empty_list(),
+        pool,
         DARWIN_REGION_BYTES,
         names,
         refs,
         14,
         frames,
+        pointers,
         record,
         debug,
     ) {
