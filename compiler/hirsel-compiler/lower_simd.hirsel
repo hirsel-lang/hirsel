@@ -844,50 +844,118 @@ fn byte_lookup(mut l: Lower, operands: List[List[ir.ValueId]]) -> List[ir.ValueI
     out
 }
 
-// The bits that any byte of `x` can have, all of them unless a known word masks it.
+// The bits that any byte of `x` can have.
 fn byte_bits(l: Lower, x: ir.ValueId) -> u64 {
-    let word = if let Some(k) = const_value(l, x) {
-        k
-    } else {
-        masked_bits(l, x)
-    }
+    let (word, subtracted) = masked_bits(l, x)
     let mut all = 0u64
     for i in 0u64 .. 8 {
         all = all | ((word >> (8 * i)) & 255)
     }
-    all
+    // Unsigned saturating subtraction cannot increase a byte, but a borrow can set lower bits.
+    if subtracted {
+        filled(all)
+    } else {
+        all
+    }
 }
 
-fn masked_bits(l: Lower, x: ir.ValueId) -> u64 {
-    let any = 18446744073709551615u64
+// Evaluating the next vector operand can spill the first to a slot. Only follow the
+// last store in this block, across other known slots and pure vector operations.
+fn stored_vector_word(
+    l: Lower,
+    insts: List[ir.Inst],
+    addr: ir.AddressId,
+    mut i: u64,
+) -> Option[ir.ValueId] {
+    let ptrs: Map[u32, u32] = map.new()
+    let slot = typed_slot_at(l, ptrs, addr)?
+    while i > 0 {
+        i -= 1
+        match insts[i] {
+            ir.Store(address: a, value: v) => {
+                if typed_slot_at(l, ptrs, a)? == slot {
+                    return Some(v)
+                }
+            }
+            ir.Call(call: id) => {
+                let ir.Runtime(r) = l.calls[int.widen(id.id)].callee else {
+                    return None
+                }
+                let name = ir.slice_text(l.spelling, int.widen(r.start), ir.end(r))
+                if !ir.starts_with(name, machine.PACK_PREFIX) {
+                    return None
+                }
+            }
+            ir.Drop(..) | ir.Tick(..) => return None,
+            ir.Const(..)
+                | ir.Literal(..)
+                | ir.Binary(..)
+                | ir.Compare(..)
+                | ir.Place(..)
+                | ir.Read(..)
+                | ir.Locate(..) => {}
+        }
+    }
+    None
+}
+
+fn masked_bits(l: Lower, x: ir.ValueId) -> (u64, bool) {
+    if let Some(k) = const_value(l, x) {
+        return (k, false)
+    }
+    let any = (int.U64_MAX, false)
     let Some(cur) = l.cur else {
         return any
     }
     let insts = view l.drafts[int.widen(cur)].insts
+    let mut source = x
+    let mut subtracted = false
     let mut i = list.len(insts)
     while i > 0 {
         i -= 1
+        if let ir.Read(result: v, address: a) = insts[i] && v == source {
+            let Some(stored) = stored_vector_word(l, insts, a, mut i) else {
+                return any
+            }
+            if let Some(k) = const_value(l, stored) {
+                return (k, subtracted)
+            }
+            source = stored
+            continue
+        }
         let ir.Call(call: id) = insts[i] else {
             continue
         }
         let row = l.calls[int.widen(id.id)]
         for j in 0u64 .. int.widen(row.results.len) {
-            if l.pool[int.widen(row.results.start) + j] != x {
+            if l.pool[int.widen(row.results.start) + j] != source {
                 continue
             }
             let ir.Runtime(r) = row.callee else {
                 return any
             }
-            if ir.slice_text(l.spelling, int.widen(r.start), ir.end(r)) != "v128_and" {
+            let name = ir.slice_text(l.spelling, int.widen(r.start), ir.end(r))
+            if name == "v128_usubs_i8" {
+                let ir.ByValue(left) = l.args[int.widen(row.args.start) + j] else {
+                    return any
+                }
+                if let Some(k) = const_value(l, left) {
+                    return (k, true)
+                }
+                source = left
+                subtracted = true
+                break
+            }
+            if name != "v128_and" {
                 return any
             }
-            let mut bits = any
+            let mut bits = int.U64_MAX
             for side in 0u64 .. 2 {
                 if let ir.ByValue(v) = l.args[int.widen(row.args.start) + 2 * side + j] {
                     bits = bits & mask_word(l, insts, v)
                 }
             }
-            return bits
+            return (bits, subtracted)
         }
     }
     any
