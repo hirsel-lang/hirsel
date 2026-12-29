@@ -640,10 +640,13 @@ fn find_loops(insns: List[Insn], arch: Arch) -> List[LoopSpan] {
         if prev.lo == span.lo
             && (span.hi - prev.hi) <= 128u64
             && !span_has_ret(insns, prev.lo, span.hi) {
-            // Check whether another loop starts inside (prev.lo, span.hi]
+            // Check whether another inner loop is strictly nested inside (prev.lo, span.hi].
+            // An outer loop whose header happens to fall inside (prev.lo, span.hi] but whose
+            // back-edge lies past `span.hi` (e.g. an enclosing `for i in 0..n` jumping into a
+            // rotated probe body) must NOT block merging multi-latch back-edges sharing `prev.lo`.
             let mut swallows_other = false
             for other in raw_loops {
-                if other.lo > prev.lo && other.lo <= span.hi {
+                if other.lo > prev.lo && other.hi <= span.hi {
                     swallows_other = true
                     break
                 }
@@ -1045,6 +1048,389 @@ fn count_simd_in(insns: List[Insn], arch: Arch) -> u64 {
     n
 }
 
+fn count_simd_compute_in(insns: List[Insn], arch: Arch) -> u64 {
+    let mut n = 0u64
+    for ins in insns {
+        let m = view ins.mnemonic
+        let ops = strip_comment(ins.operands, arch)
+        let is_sc = match arch {
+            X86_64 => is_x86_simd_compute(m, ops),
+            Aarch64 => is_arm64_simd_compute(m, ops),
+        }
+        if is_sc {
+            n += 1u64
+        }
+    }
+    n
+}
+
+fn count_nonstack_mem_in(insns: List[Insn], arch: Arch) -> (u64, u64) {
+    let mut loads = 0u64
+    let mut stores = 0u64
+    for ins in insns {
+        let m = view ins.mnemonic
+        let ops = strip_comment(ins.operands, arch)
+        let (ld, st) = match arch {
+            X86_64 => is_x86_nonstack_mem(m, ops),
+            Aarch64 => is_arm64_nonstack_mem(m, ops),
+        }
+        if ld {
+            loads += 1u64
+        }
+        if st {
+            stores += 1u64
+        }
+    }
+    (loads, stores)
+}
+
+/// Detects Hirsel's standard post-timing `* 31` polynomial checksum verification loop
+/// (`h = h * 31 + x`, compiled to `shlq $0x5; subq` / `imulq $0x1f` on x86-64 or
+/// `lsl ..., #5; sub` / `sub ..., lsl #5` on AArch64) when read-only and non-SIMD-compute.
+fn looks_like_checksum_loop(insns: List[Insn], arch: Arch) -> bool {
+    let n = list.len(insns)
+    if n < 4u64 {
+        return false
+    }
+    let mut hash31_hits = 0u64
+    for i in 0u64 .. n {
+        let m = view insns[i].mnemonic
+        let ops = strip_comment(insns[i].operands, arch)
+        match arch {
+            X86_64 => {
+                if (m == "imulq" || m == "imull")
+                    && (
+                        string.contains(ops, "$0x1f,")
+                            || string.contains(ops, "$31,")
+                            || string.ends_with(ops, "$0x1f")
+                            || string.ends_with(ops, "$31")
+                    ) {
+                    hash31_hits += 1u64
+                } else if (m == "shlq" || m == "shll")
+                    && (string.starts_with(ops, "$0x5,") || string.starts_with(ops, "$5,")) {
+                    let max_j = if i + 3u64 < n {
+                        i + 3u64
+                    } else {
+                        n
+                    }
+                    for j in (i + 1u64) .. max_j {
+                        let mj = view insns[j].mnemonic
+                        if mj == "subq" || mj == "subl" {
+                            hash31_hits += 1u64
+                            break
+                        }
+                    }
+                }
+            },
+            Aarch64 => {
+                if (m == "sub" || m == "subs")
+                    && (string.contains(ops, "lsl #5") || string.contains(ops, "lsl #0x5")) {
+                    hash31_hits += 1u64
+                } else if m == "lsl"
+                    && (string.ends_with(ops, "#5") || string.ends_with(ops, "#0x5")) {
+                    let max_j = if i + 3u64 < n {
+                        i + 3u64
+                    } else {
+                        n
+                    }
+                    for j in (i + 1u64) .. max_j {
+                        let mj = view insns[j].mnemonic
+                        if mj == "sub" || mj == "subs" {
+                            hash31_hits += 1u64
+                            break
+                        }
+                    }
+                }
+            },
+        }
+    }
+    hash31_hits >= 1u64
+}
+
+/// Computes Strongly Connected Components (Tarjan's iterative algorithm) over the instruction CFG
+/// of a function block. Returns `(scc_of, scc_sizes)` where `scc_of[idx]` is the SCC ID of
+/// `insns[idx]` and `scc_sizes[sid]` is the number of instructions in SCC `sid`.
+fn compute_cfg_sccs(insns: List[Insn], arch: Arch) -> (List[u64], List[u64]) {
+    let n = list.len(insns)
+    if n == 0u64 {
+        return (list.new(), list.new())
+    }
+    let last_idx = n - 1u64
+    let mut adj: List[List[u64]] = list.new()
+    for i in 0u64 .. n {
+        let mut edges: List[u64] = list.new()
+        let ins = insns[i]
+        let m = view ins.mnemonic
+        if !is_ret_insn(m) && m != "ud2" && m != "brk" && m != "udf" && m != "hlt" {
+            if is_uncond_branch(m, arch) {
+                if option.is_none(ins.reloc) {
+                    if let Some(t) = branch_target(ins, arch) {
+                        if let Some(ti) = find_insn_index_in(insns, 0u64, last_idx, t) {
+                            list.push(mut edges, ti)
+                        }
+                    }
+                }
+            } else {
+                if i + 1u64 < n {
+                    list.push(mut edges, i + 1u64)
+                }
+                if is_cond_branch(m, arch) && option.is_none(ins.reloc) {
+                    if let Some(t) = branch_target(ins, arch) {
+                        if let Some(ti) = find_insn_index_in(insns, 0u64, last_idx, t) {
+                            list.push(mut edges, ti)
+                        }
+                    }
+                }
+            }
+        }
+        list.push(mut adj, take edges)
+    }
+    let unvisited = n + 1u64
+    let mut indices: List[u64] = list.filled(n, unvisited)
+    let mut lowlink: List[u64] = list.filled(n, 0u64)
+    let mut on_stack: List[bool] = list.filled(n, false)
+    let mut tarjan_stack: List[u64] = list.new()
+    let mut scc_of: List[u64] = list.filled(n, 0u64)
+    let mut scc_sizes: List[u64] = list.new()
+    let mut next_index = 0u64
+    let mut call_nodes: List[u64] = list.new()
+    let mut call_edges: List[u64] = list.new()
+    for start in 0u64 .. n {
+        if indices[start] != unvisited {
+            continue
+        }
+        indices[start] = next_index
+        lowlink[start] = next_index
+        next_index += 1u64
+        list.push(mut tarjan_stack, start)
+        on_stack[start] = true
+        list.push(mut call_nodes, start)
+        list.push(mut call_edges, 0u64)
+        while !list.is_empty(call_nodes) {
+            let top = list.len(call_nodes) - 1u64
+            let v = call_nodes[top]
+            let ei = call_edges[top]
+            if ei < list.len(adj[v]) {
+                call_edges[top] = ei + 1u64
+                let w = adj[v][ei]
+                if indices[w] == unvisited {
+                    indices[w] = next_index
+                    lowlink[w] = next_index
+                    next_index += 1u64
+                    list.push(mut tarjan_stack, w)
+                    on_stack[w] = true
+                    list.push(mut call_nodes, w)
+                    list.push(mut call_edges, 0u64)
+                } else if on_stack[w] && indices[w] < lowlink[v] {
+                    lowlink[v] = indices[w]
+                }
+            } else {
+                let _ = list.pop(mut call_nodes)
+                let _ = list.pop(mut call_edges)
+                if !list.is_empty(call_nodes) {
+                    let parent = call_nodes[list.len(call_nodes) - 1u64]
+                    if lowlink[v] < lowlink[parent] {
+                        lowlink[parent] = lowlink[v]
+                    }
+                }
+                if lowlink[v] == indices[v] {
+                    let sid = list.len(scc_sizes)
+                    let mut sz = 0u64
+                    while let Some(w) = list.pop(mut tarjan_stack) {
+                        on_stack[w] = false
+                        scc_of[w] = sid
+                        sz += 1u64
+                        if w == v {
+                            break
+                        }
+                    }
+                    list.push(mut scc_sizes, sz)
+                }
+            }
+        }
+    }
+    (scc_of, scc_sizes)
+}
+
+/// Identifies top-level SCCs in `main` whose only 64-bit `cmp` exit leaving the SCC compares
+/// against a small constant init bound (`8..=4096`), e.g. `for i in 0..64 { map.insert(...); }`
+/// or `for i in 0..256 { ... }`. Nested timed loops (`for _ in 0..n { for j in 0..256 { ... } }`)
+/// have a dynamic outer exit leaving the SCC and are NEVER marked as const-init SCCs.
+fn find_const_init_sccs(
+    insns: List[Insn],
+    arch: Arch,
+    scc_of: List[u64],
+    scc_sizes: List[u64],
+) -> List[bool] {
+    let n = list.len(insns)
+    let num_sccs = list.len(scc_sizes)
+    let mut has_small_const_exit: List[bool] = list.filled(num_sccs, false)
+    let mut has_dynamic_cmp_exit: List[bool] = list.filled(num_sccs, false)
+    let mut has_countdown_sub: List[bool] = list.filled(num_sccs, false)
+    let mut small_const_max: List[u64] = list.filled(num_sccs, 0u64)
+    if n == 0u64 {
+        return list.filled(num_sccs, false)
+    }
+    let last_idx = n - 1u64
+    for i in 0u64 .. n {
+        let sid = scc_of[i]
+        if scc_sizes[sid] < 2u64 {
+            continue
+        }
+        let m = view insns[i].mnemonic
+        let ops = strip_comment(insns[i].operands, arch)
+        match arch {
+            X86_64 => {
+                if (m == "subq" || m == "subl") && string.contains(ops, "$") {
+                    has_countdown_sub[sid] = true
+                }
+            },
+            Aarch64 => {
+                if (m == "sub" || m == "subs") && string.contains(ops, "#") {
+                    has_countdown_sub[sid] = true
+                }
+            },
+        }
+        if !is_cond_branch(m, arch) || option.is_some(insns[i].reloc) {
+            continue
+        }
+        let mut exits_scc = i + 1u64 >= n || scc_of[i + 1u64] != sid
+        if let Some(t) = branch_target(insns[i], arch) {
+            match find_insn_index_in(insns, 0u64, last_idx, t) {
+                Some(ti) => {
+                    if scc_of[ti] != sid {
+                        exits_scc = true
+                    }
+                },
+                None => {
+                    exits_scc = true
+                },
+            }
+        }
+        if !exits_scc {
+            continue
+        }
+        // Inspect the preceding 1..2 instructions inside the same SCC for the driving 64-bit `cmp`
+        let lo_k = if i >= 2u64 {
+            i - 2u64
+        } else {
+            0u64
+        }
+        let mut k = i
+        while k > lo_k {
+            k -= 1u64
+            if scc_of[k] != sid {
+                break
+            }
+            let mk = view insns[k].mnemonic
+            let opk = strip_comment(insns[k].operands, arch)
+            let is_cmp = match arch {
+                X86_64 => mk == "cmpq",
+                Aarch64 => (mk == "cmp" || mk == "subs") && string.contains(opk, "x"),
+            }
+            if !is_cmp {
+                continue
+            }
+            let imm = match arch {
+                X86_64 => match string.split_once(opk, "$") {
+                    Some((_, after)) => parse_hex_prefix(string.from(after)),
+                    None => None,
+                },
+                Aarch64 => parse_arm64_cmp_imm(opk),
+            }
+            match imm {
+                Some(v) => {
+                    if v >= 8u64 && v <= 4096u64 {
+                        has_small_const_exit[sid] = true
+                        if v > small_const_max[sid] {
+                            small_const_max[sid] = v
+                        }
+                    } else if v > 4096u64 {
+                        has_dynamic_cmp_exit[sid] = true
+                    }
+                },
+                None => {
+                    has_dynamic_cmp_exit[sid] = true
+                },
+            }
+            break
+        }
+    }
+    let mut out: List[bool] = list.filled(num_sccs, false)
+    for sid in 0u64 .. num_sccs {
+        if has_small_const_exit[sid] && !has_dynamic_cmp_exit[sid] {
+            if scc_sizes[sid] <= 28u64 && has_countdown_sub[sid] && small_const_max[sid] <= 64u64 {
+                continue
+            }
+            out[sid] = true
+        }
+    }
+    out
+}
+
+fn insns_contain_addr(insns: List[Insn], addr: u64) -> bool {
+    if list.is_empty(insns) {
+        return false
+    }
+    option.is_some(find_insn_index_in(insns, 0u64, list.len(insns) - 1u64, addr))
+}
+
+/// Checks whether a candidate loop span `[span_lo, span_hi]` is strictly nested inside a larger
+/// enclosing CFG SCC: all of its instructions belong to a single SCC `sid` with strictly more
+/// instructions outside `[span_lo, span_hi]`, and ZERO conditional branches inside the span
+/// exit `sid` (every exit returns to the enclosing outer loop inside `sid`).
+fn span_strictly_nested_in_scc(
+    insns: List[Insn],
+    arch: Arch,
+    span_lo: u64,
+    span_hi: u64,
+    scc_of: List[u64],
+    scc_sizes: List[u64],
+) -> (Option[u64], bool) {
+    let n = list.len(insns)
+    if n == 0u64 {
+        return (None, false)
+    }
+    let last_idx = n - 1u64
+    let Some(lo_idx) = find_insn_index_in(insns, 0u64, last_idx, span_lo) else {
+        return (None, false)
+    }
+    let Some(hi_idx) = find_insn_index_in(insns, lo_idx, last_idx, span_hi) else {
+        return (None, false)
+    }
+    let sid = scc_of[lo_idx]
+    if scc_of[hi_idx] != sid || scc_sizes[sid] < 2u64 {
+        return (Some(sid), false)
+    }
+    let mut in_scc_count = 0u64
+    let mut exits_scc = false
+    for idx in lo_idx ..= hi_idx {
+        if scc_of[idx] != sid {
+            continue
+        }
+        in_scc_count += 1u64
+        let ins = insns[idx]
+        if is_cond_branch(ins.mnemonic, arch) && option.is_none(ins.reloc) {
+            if idx + 1u64 >= n || scc_of[idx + 1u64] != sid {
+                exits_scc = true
+            }
+            if let Some(t) = branch_target(ins, arch) {
+                match find_insn_index_in(insns, 0u64, last_idx, t) {
+                    Some(ti) => {
+                        if scc_of[ti] != sid {
+                            exits_scc = true
+                        }
+                    },
+                    None => {
+                        exits_scc = true
+                    },
+                }
+            }
+        }
+    }
+    (Some(sid), !exits_scc && scc_sizes[sid] > in_scc_count)
+}
+
 fn extract_hot_region(func: FuncBlock, arch: Arch, is_main_fn: bool) -> ExtractedKernel {
     let loops = find_loops(func.insns, arch)
     if list.is_empty(loops) {
@@ -1069,8 +1455,15 @@ fn extract_hot_region(func: FuncBlock, arch: Arch, is_main_fn: bool) -> Extracte
             filtered_cold_insns: dropped,
         )
     }
+    let (scc_of, scc_sizes) = compute_cfg_sccs(func.insns, arch)
+    let const_init_sccs = if is_main_fn {
+        find_const_init_sccs(func.insns, arch, scc_of, scc_sizes)
+    } else {
+        list.filled(list.len(scc_sizes), false)
+    }
     // Precompute filtered properties for each candidate loop
     let m = list.len(loops)
+    let mut kept_spans: List[List[Insn]] = list.new()
     let mut kept_lens: List[u64] = list.new()
     let mut has_rets: List[bool] = list.new()
     let mut is_inits: List[bool] = list.new()
@@ -1078,8 +1471,14 @@ fn extract_hot_region(func: FuncBlock, arch: Arch, is_main_fn: bool) -> Extracte
     let mut call_counts: List[u64] = list.new()
     let mut mem_libcall_counts: List[u64] = list.new()
     let mut simd_counts: List[u64] = list.new()
+    let mut simd_compute_counts: List[u64] = list.new()
+    let mut mem_load_counts: List[u64] = list.new()
+    let mut mem_store_counts: List[u64] = list.new()
+    let mut is_checksums: List[bool] = list.new()
     let mut has_cond_latch: List[bool] = list.new()
     let mut enclosed_by_outer: List[bool] = list.new()
+    let mut scc_ids: List[Option[u64]] = list.new()
+    let mut scc_inner_flags: List[bool] = list.new()
     for i in 0u64 .. m {
         let span = loops[i]
         let raw_body = slice_insns(func.insns, span.lo, span.hi)
@@ -1091,55 +1490,100 @@ fn extract_hot_region(func: FuncBlock, arch: Arch, is_main_fn: bool) -> Extracte
         list.push(mut call_counts, count_calls_in(kept, arch))
         list.push(mut mem_libcall_counts, count_mem_libcalls_in(kept, arch))
         list.push(mut simd_counts, count_simd_in(kept, arch))
+        list.push(mut simd_compute_counts, count_simd_compute_in(kept, arch))
+        let (ld_n, st_n) = count_nonstack_mem_in(kept, arch)
+        list.push(mut mem_load_counts, ld_n)
+        list.push(mut mem_store_counts, st_n)
+        list.push(mut is_checksums, false)
         list.push(
             mut has_cond_latch,
             span.cond_backedge || span_has_cond_exit(kept, arch, span.lo, span.hi),
         )
+        list.push(mut kept_spans, take kept)
         list.push(mut is_inits, false)
         list.push(mut enclosed_by_outer, false)
+        let (
+            sid_opt,
+            scc_inner,
+        ) = span_strictly_nested_in_scc(func.insns, arch, span.lo, span.hi, scc_of, scc_sizes)
+        list.push(mut scc_ids, sid_opt)
+        list.push(mut scc_inner_flags, scc_inner)
     }
     for i in 0u64 .. m {
         let span = loops[i]
-        for j in 0u64 .. m {
-            if i == j || has_rets[j] {
-                continue
-            }
-            // A real timed repeat harness (`for _ in 0..n { ... }`) is call-free (or a mem libcall);
-            // ignore outer `list.push` capacity-grow wrappers that call the allocator so top-level
-            // `for i in 0..4096 { list.push(...) }` init loops are still recognized as init loops.
-            let outer_is_clean_harness = call_counts[j] == 0u64
-                || call_counts[j] == mem_libcall_counts[j]
-            if !outer_is_clean_harness {
-                continue
-            }
-            let outer = loops[j]
-            // Standard strict enclosure (`outer` wraps `span`) OR bottom-tested nested loop
-            // where `outer`'s backedge jumps into `span`'s bottom test (`span.lo < outer.lo <= span.hi < outer.hi`).
-            let strictly_enclosed = outer.lo <= span.lo
-                && outer.hi >= span.hi
-                && !(outer.lo == span.lo && outer.hi == span.hi)
-                && is_valid_strict_outer_loop(
-                    func.insns,
-                    arch,
-                    span.lo,
-                    span.hi,
-                    outer.lo,
-                    outer.hi,
-                    outer.cond_backedge,
-                )
-            let bottom_tested_enclosed = span.lo < outer.lo
-                && outer.lo <= span.hi
-                && outer.hi > span.hi
-                && is_valid_bottom_tested_outer_tail(func.insns, arch, span.lo, span.hi, outer.hi)
-            if strictly_enclosed || bottom_tested_enclosed {
-                enclosed_by_outer[i] = true
-                break
+        let in_const_init_scc = match scc_ids[i] {
+            Some(sid) => const_init_sccs[sid],
+            None => false,
+        }
+        if is_main_fn && in_const_init_scc {
+            is_inits[i] = true
+            continue
+        }
+        if scc_inner_flags[i] {
+            enclosed_by_outer[i] = true
+        }
+        if !enclosed_by_outer[i] {
+            for j in 0u64 .. m {
+                if i == j || has_rets[j] {
+                    continue
+                }
+                let outer_in_const_init = match scc_ids[j] {
+                    Some(osid) => const_init_sccs[osid],
+                    None => false,
+                }
+                if is_main_fn && outer_in_const_init {
+                    continue
+                }
+                // A real timed repeat harness (`for _ in 0..n { ... }`) is call-free (or a mem libcall);
+                // ignore outer `list.push` capacity-grow wrappers that call the allocator so top-level
+                // `for i in 0..4096 { list.push(...) }` init loops are still recognized as init loops.
+                let outer_is_clean_harness = call_counts[j] == 0u64
+                    || call_counts[j] == mem_libcall_counts[j]
+                if !outer_is_clean_harness {
+                    continue
+                }
+                let outer = loops[j]
+                // Standard strict enclosure (`outer` wraps `span` and `span.lo` actually survives
+                // inside `outer`'s kept hot body rather than being skipped over as an unrelated
+                // code region) OR bottom-tested nested loop where `outer`'s backedge jumps into
+                // `span`'s bottom test (`span.lo < outer.lo <= span.hi < outer.hi`).
+                let strictly_enclosed = outer.lo <= span.lo
+                    && outer.hi >= span.hi
+                    && !(outer.lo == span.lo && outer.hi == span.hi)
+                    && insns_contain_addr(kept_spans[j], span.lo)
+                    && is_valid_strict_outer_loop(
+                        func.insns,
+                        arch,
+                        span.lo,
+                        span.hi,
+                        outer.lo,
+                        outer.hi,
+                        outer.cond_backedge,
+                    )
+                let bottom_tested_enclosed = span.lo < outer.lo
+                    && outer.lo <= span.hi
+                    && outer.hi > span.hi
+                    && is_valid_bottom_tested_outer_tail(
+                        func.insns,
+                        arch,
+                        span.lo,
+                        span.hi,
+                        outer.hi,
+                    )
+                if strictly_enclosed || bottom_tested_enclosed {
+                    enclosed_by_outer[i] = true
+                    break
+                }
             }
         }
         if is_main_fn && !enclosed_by_outer[i] {
-            let raw_body = slice_insns(func.insns, span.lo, span.hi)
-            let (kept, _) = filter_cold_stubs(raw_body, arch, span.lo, span.hi)
-            is_inits[i] = looks_like_small_const_init_loop(kept, arch, span.lo, span.hi)
+            is_inits[i] = looks_like_small_const_init_loop(kept_spans[i], arch, span.lo, span.hi)
+            if !is_inits[i]
+                && call_counts[i] == 0u64
+                && mem_store_counts[i] == 0u64
+                && simd_compute_counts[i] == 0u64 {
+                is_checksums[i] = looks_like_checksum_loop(kept_spans[i], arch)
+            }
         }
     }
     // Score candidate loops:
@@ -1148,9 +1592,11 @@ fn extract_hot_region(func: FuncBlock, arch: Arch, is_main_fn: bool) -> Extracte
     //    of another valid non-init compute loop).
     // 3. Strongly prefer compute loops over inlined CLI `int.parse_uint` loops in `main`.
     // 4. Strongly prefer nested timed loops (`for _ in 0..n { ... }`) over top-level setup/IO loops in `main`.
-    // 5. Strongly prefer dynamic-bound compute loops over small constant init loops in `main`.
+    // 5. Strongly prefer dynamic-bound compute loops over small constant init loops / const-init SCCs in `main`.
     // 6. Prefer conditional back-edges / rotated-header conditional exits and call-free/mem-libcall
     //    loops over wide IO wrappers.
+    // 7. Prefer real SIMD compute / read-modify-write kernels over post-timing read-only `* 31`
+    //    checksum loops and stack-spill vector moves.
     let mut best_idx = 0u64
     let mut best_score = 0u64
     for i in 0u64 .. m {
@@ -1180,8 +1626,10 @@ fn extract_hot_region(func: FuncBlock, arch: Arch, is_main_fn: bool) -> Extracte
                 break
             }
         }
-        let mut score = if kept_lens[i] > 120u64 {
-            120u64
+        // Cap length tie-breaker at 16 insns so bloated post-timing checksum loops cannot override
+        // compact hot compute kernels.
+        let mut score = if kept_lens[i] > 16u64 {
+            16u64
         } else {
             kept_lens[i]
         }
@@ -1194,8 +1642,11 @@ fn extract_hot_region(func: FuncBlock, arch: Arch, is_main_fn: bool) -> Extracte
         if !is_cli_parses[i] {
             score += 15000u64
         }
-        if is_main_fn && enclosed_by_outer[i] && !encloses_valid_inner {
+        if is_main_fn && enclosed_by_outer[i] && !encloses_valid_inner && !is_inits[i] {
             score += 12000u64
+            if scc_inner_flags[i] {
+                score += 500u64
+            }
         }
         if !is_inits[i] {
             score += 10000u64
@@ -1215,13 +1666,29 @@ fn extract_hot_region(func: FuncBlock, arch: Arch, is_main_fn: bool) -> Extracte
         if kept_lens[i] >= 4u64 {
             score += 1000u64
         }
-        // Prefer vectorized SIMD inner loops over scalar outer-shortcut loops when both are nested
-        if simd_counts[i] > 0u64 && !is_inits[i] && !is_cli_parses[i] && !encloses_valid_inner {
-            score += 200u64
+        if !is_checksums[i] {
+            score += 500u64
         }
-        // Slight preference for later loops (init/checked-fallback comes before BCE-hoisted fast loop)
+        // Prefer vectorized SIMD compute kernels strongly over plain vector-move/fill/checksum loops
         if !is_inits[i] && !is_cli_parses[i] && !encloses_valid_inner {
-            score += i * 5u64
+            if simd_compute_counts[i] > 0u64 {
+                score += 400u64
+            } else if simd_counts[i] > 0u64 {
+                score += 150u64
+            }
+            if is_main_fn
+                && !enclosed_by_outer[i]
+                && mem_load_counts[i] > 0u64
+                && mem_store_counts[i] > 0u64 {
+                score += 200u64
+            }
+            // Small bounded preference for later loops (checked fallback precedes BCE-hoisted fast loop)
+            let order_bonus = i * 5u64
+            score += if order_bonus > 50u64 {
+                50u64
+            } else {
+                order_bonus
+            }
         }
         if score >= best_score {
             best_score = score
@@ -1681,6 +2148,21 @@ fn is_arm64_spill_reload(m: String, ops: String) -> bool {
     is_mem && (string.contains(ops, "[sp") || string.contains(ops, "[x29"))
 }
 
+fn is_x86_plain_vec_move(m: String) -> bool {
+    m == "movups"
+        || m == "movaps"
+        || m == "movdqu"
+        || m == "movdqa"
+        || m == "vmovups"
+        || m == "vmovaps"
+        || m == "vmovdqu"
+        || m == "vmovdqa"
+        || m == "movq"
+        || m == "movd"
+        || m == "vmovq"
+        || m == "vmovd"
+}
+
 fn is_x86_simd(m: String, ops: String) -> bool {
     if string.contains(ops, "%xmm")
         || string.contains(ops, "%ymm")
@@ -1691,9 +2173,17 @@ fn is_x86_simd(m: String, ops: String) -> bool {
         if string.ends_with(m, "ss") || string.ends_with(m, "sd") {
             return false
         }
+        // Stack spills/reloads of vector registers are spill traffic, not SIMD operations.
+        if is_x86_spill_reload(m, ops) && is_x86_plain_vec_move(m) {
+            return false
+        }
         return true
     }
     false
+}
+
+fn is_x86_simd_compute(m: String, ops: String) -> bool {
+    is_x86_simd(m, ops) && !is_x86_plain_vec_move(m)
 }
 
 fn is_arm64_scalable_simd(m: String, ops: String) -> bool {
@@ -1750,9 +2240,8 @@ fn is_arm64_simd(m: String, ops: String) -> bool {
     if is_arm64_scalable_simd(m, ops) {
         return true
     }
-    let is_q_vec_mem = (
-        m == "ldr" || m == "str" || m == "ldp" || m == "stp" || m == "ldur" || m == "stur"
-    )
+    let is_q_vec_mem = !is_arm64_spill_reload(m, ops)
+        && (m == "ldr" || m == "str" || m == "ldp" || m == "stp" || m == "ldur" || m == "stur")
         && (string.starts_with(ops, "q") || string.contains(ops, ", q"))
     is_q_vec_mem
         || string.contains(ops, ".16b")
@@ -1779,6 +2268,24 @@ fn is_arm64_simd(m: String, ops: String) -> bool {
         || m == "sqxtun2"
         || m == "xtn"
         || m == "xtn2"
+}
+
+fn is_arm64_simd_compute(m: String, ops: String) -> bool {
+    if !is_arm64_simd(m, ops) {
+        return false
+    }
+    if m == "ldr"
+        || m == "str"
+        || m == "ldp"
+        || m == "stp"
+        || m == "ldur"
+        || m == "stur"
+        || m == "mov"
+        || string.starts_with(m, "ld1")
+        || string.starts_with(m, "st1") {
+        return false
+    }
+    true
 }
 
 fn split_last_top_level_comma(ops: String) -> Option[(String, String)] {
@@ -1816,6 +2323,9 @@ fn is_x86_nonstack_mem(m: String, ops: String) -> (bool, bool) {
         let src_mem = string.contains(src, "(")
         let dst_mem = string.contains(dst, "(")
         if dst_mem {
+            if string.starts_with(m, "cmp") || string.starts_with(m, "test") {
+                return (true, false)
+            }
             let is_pure_store = string.starts_with(m, "mov")
                 || string.starts_with(m, "vmov")
                 || string.starts_with(m, "set")

@@ -1046,3 +1046,320 @@ fn render_markdown_lists_all_above_threshold_gaps_without_top_8_truncation() {
     }
     assert(!string.contains(md, "| `parity-noise-kernel` |"))
 }
+
+@test
+fn narrow_pair_stride_rejects_cold_merge_stub_and_checksum_to_select_hot_kernel() {
+    // Regression law for Compiler Core Helium W4 audit (`narrow-pair-stride` on kit 243a7f4e4a1d):
+    // Hirsel emits a post-timing `* 31` checksum loop (`7240..7260`), a small const init loop
+    // (`748b..7499`), a CLI `int.parse` loop (`7580..75a0`), the real 12-insn BCE-hoisted hot
+    // read-modify-write kernel (`7660..768f`), and a cold acyclic error-tag merge stub
+    // (`778a..782b`). The extractor must reject the acyclic stub + checksum + init + CLI parse
+    // and select `[7660, 768f]` (12 insns, 0 spills, 1 branch, 2 loads, 2 stores).
+    let disasm =
+        #|0000000000005000 <.text.hirsel>:
+        #|    7240:      	movzwq	(%rdx,%r9,4), %rsi
+        #|    7245:      	movq	%r8, %r11
+        #|    7248:      	shlq	$0x5, %r8
+        #|    724c:      	subq	%r11, %r8
+        #|    724f:      	addq	%rsi, %r8
+        #|    7252:      	addq	$0x1, %r9
+        #|    7256:      	cmpq	%r12, %r9
+        #|    7259:      	jb	0x7240 <.text.hirsel+0x2240>
+        #|    748b:      	movl	%r9d, (%rdx,%r9,4)
+        #|    748f:      	addq	$0x1, %r9
+        #|    7493:      	cmpq	$0x100, %r9
+        #|    7499:      	jb	0x748b <.text.hirsel+0x248b>
+        #|    7580:      	movq	%r9, %rdx
+        #|    7583:      	mulxq	%r15, %rax, %rdx
+        #|    7588:      	addq	%rax, %rsi
+        #|    758b:      	movzbq	(%rbx,%rdi), %rsi
+        #|    7590:      	subq	$0x30, %rsi
+        #|    7594:      	cmpq	%r15, %rsi
+        #|    7597:      	jb	0x7580 <.text.hirsel+0x2580>
+        #|    7660:      	movzbl	%r9b, %r8d
+        #|    7664:      	shlq	$0x2, %r8
+        #|    7668:      	leaq	(%rdx,%r8), %r11
+        #|    766c:      	movzwq	(%rdx,%r8), %rsi
+        #|    7671:      	movzwq	0x2(%rdx,%r8), %r8
+        #|    7677:      	addq	$0x3, %r8
+        #|    767b:      	addq	$0x7, %rsi
+        #|    767f:      	movw	%r8w, (%r11)
+        #|    7683:      	movw	%si, 0x2(%r11)
+        #|    7688:      	addq	$0x1, %r9
+        #|    768c:      	cmpq	%rcx, %r9
+        #|    768f:      	jb	0x7660 <.text.hirsel+0x2660>
+        #|    7691:      	jmp	0x7550 <.text.hirsel+0x2550>
+        #|    778a:      	movq	%rdx, -0x60(%rbp)
+        #|    778e:      	cmpq	$0x100, %rdx
+        #|    7795:      	jae	0x779f <.text.hirsel+0x279f>
+        #|    7797:      	shlq	$0x8, %rax
+        #|    779b:      	orq	%rax, -0x60(%rbp)
+        #|    779f:      	jmp	0x7711 <.text.hirsel+0x2711>
+        #|    7824:      	leaq	0x83(%rip), %rax
+        #|    782b:      	jmp	0x778a <.text.hirsel+0x278a>
+        #|    7830:      	retq
+    let blocks = mca_extract.parse_objdump(disasm)
+    let dwarf: List[
+        (String, u64, u64),
+    ] = [(string.from("local/vein@1/main/main"), 0x7200u64, 0x700u64)]
+    let ext = result.unwrap(mca_extract.select_hirsel_x64_kernel(blocks, dwarf, false))
+    assert(ext.is_loop)
+    assert(ext.counts.insns == 12u64)
+    assert(ext.counts.spills_reloads == 0u64)
+    assert(ext.counts.branches == 1u64)
+    assert(ext.counts.mem_loads == 2u64)
+    assert(ext.counts.mem_stores == 2u64)
+    assert(string.contains(ext.asm, "movw\t%r8w, (%r11)"))
+    assert(string.contains(ext.asm, "movw\t%si, 0x2(%r11)"))
+    assert(!string.contains(ext.asm, "-0x60(%rbp)"))
+    assert(!string.contains(ext.asm, "shlq\t$0x5"))
+}
+
+@test
+fn x64_simd_canonical_store_ignores_stack_movups_and_checksum_to_select_hot_simd_kernel() {
+    // Regression law for Compiler Core Helium W4 audit (`x64-simd-canonical-store` on kit 243a7f4e4a1d):
+    // Post-timing checksum loop (`72a0..7306`) is longer (30 insns) and copies xmm regs through
+    // `-0x60(%rbp)` with stack `movups` plus 4x `* 31` (`shlq $0x5; subq`). The extractor must
+    // NOT count stack `movups` as compute SIMD, must detect the `* 31` checksum loop, and must
+    // select the real 14-insn hot SIMD kernel (`7240..7270`: 0 spills, 1 branch, 3 SIMD ops,
+    // 1 load, 1 store).
+    let disasm =
+        #|0000000000005000 <.text.hirsel>:
+        #|    7240:      	leaq	0x1(%rsi), %rdx
+        #|    7244:      	movq	%rdx, %r8
+        #|    7247:      	andq	$0x3f, %r8
+        #|    724b:      	shlq	$0x4, %r8
+        #|    724f:      	addq	%rcx, %r8
+        #|    7252:      	andq	$0x3f, %rsi
+        #|    7256:      	movq	%rsi, %r9
+        #|    7259:      	shlq	$0x4, %r9
+        #|    725d:      	movups	(%r9,%rcx), %xmm2
+        #|    7262:      	vaddps	%xmm3, %xmm2, %xmm2
+        #|    7266:      	movups	%xmm2, (%r8)
+        #|    726a:      	movq	%rdx, %rsi
+        #|    726d:      	cmpq	%rbx, %rsi
+        #|    7270:      	jb	0x7240 <.text.hirsel+0x2240>
+        #|    7272:      	xorl	%r8d, %r8d
+        #|    7275:      	xorl	%r9d, %r9d
+        #|    7278:      	vpxor	%xmm3, %xmm3, %xmm3
+        #|    727c:      	jmp	0x7303 <.text.hirsel+0x2303>
+        #|    72a0:      	movq	%r9, %rsi
+        #|    72a3:      	shlq	$0x4, %rsi
+        #|    72a7:      	addq	%rcx, %rsi
+        #|    72aa:      	movups	%xmm3, -0x60(%rbp)
+        #|    72ae:      	movups	(%rsi), %xmm2
+        #|    72b1:      	leaq	-0x60(%rbp), %rsi
+        #|    72b5:      	movq	%rsi, %rdx
+        #|    72b8:      	movups	%xmm2, -0x60(%rbp)
+        #|    72bc:      	movl	(%rsi), %esi
+        #|    72bf:      	movq	%r8, %r11
+        #|    72c2:      	shlq	$0x5, %r8
+        #|    72c6:      	subq	%r11, %r8
+        #|    72c9:      	addq	%r8, %rsi
+        #|    72cc:      	movl	0x4(%rdx), %r8d
+        #|    72d0:      	movq	%rsi, %r11
+        #|    72d3:      	shlq	$0x5, %rsi
+        #|    72d7:      	subq	%r11, %rsi
+        #|    72da:      	addq	%r8, %rsi
+        #|    72dd:      	movl	0x8(%rdx), %r8d
+        #|    72e1:      	movq	%rsi, %r11
+        #|    72e4:      	shlq	$0x5, %rsi
+        #|    72e8:      	subq	%r11, %rsi
+        #|    72eb:      	addq	%r8, %rsi
+        #|    72ee:      	movl	0xc(%rdx), %r8d
+        #|    72f2:      	movq	%rsi, %r11
+        #|    72f5:      	shlq	$0x5, %rsi
+        #|    72f9:      	subq	%r11, %rsi
+        #|    72fc:      	addl	%esi, %r8d
+        #|    72ff:      	addq	$0x1, %r9
+        #|    7303:      	cmpq	%r12, %r9
+        #|    7306:      	jb	0x72a0 <.text.hirsel+0x22a0>
+        #|    73a0:      	movups	%xmm2, (%rsi)
+        #|    73a4:      	addq	$0x10, %rsi
+        #|    73a8:      	cmpq	$0x400, %rsi
+        #|    73ab:      	jb	0x73a0 <.text.hirsel+0x23a0>
+        #|    73b0:      	retq
+    let blocks = mca_extract.parse_objdump(disasm)
+    let dwarf: List[
+        (String, u64, u64),
+    ] = [(string.from("local/vein@1/main/main"), 0x7200u64, 0x200u64)]
+    let ext = result.unwrap(mca_extract.select_hirsel_x64_kernel(blocks, dwarf, false))
+    assert(ext.is_loop)
+    assert(ext.counts.insns == 14u64)
+    assert(ext.counts.spills_reloads == 0u64)
+    assert(ext.counts.branches == 1u64)
+    assert(ext.counts.simd_ops == 3u64)
+    assert(ext.counts.mem_loads == 1u64)
+    assert(ext.counts.mem_stores == 1u64)
+    assert(string.contains(ext.asm, "vaddps\t%xmm3, %xmm2, %xmm2"))
+    assert(string.contains(ext.asm, "movups\t%xmm2, (%r8)"))
+    assert(!string.contains(ext.asm, "-0x60(%rbp)"))
+
+    // Direct check: stack vector spills are counted as spills, not SIMD ops, and `cmpq $0, mem`
+    // is a read-only load (not a store).
+    let spill_disasm =
+        #|0000000000000000 <kernel>:
+        #|       0:      	movups	%xmm2, -0x60(%rbp)
+        #|       4:      	movups	-0x60(%rbp), %xmm2
+        #|       8:      	cmpq	$0x0, 0x8(%rdi)
+        #|       c:      	jne	0x0 <kernel>
+    let sp_blocks = mca_extract.parse_objdump(spill_disasm)
+    let (sp_ext, _) = result.unwrap(mca_extract.select_c_kernel(sp_blocks, mca_extract.X86_64))
+    assert(sp_ext.counts.simd_ops == 0u64)
+    assert(sp_ext.counts.spills_reloads == 2u64)
+    assert(sp_ext.counts.mem_loads == 1u64)
+    assert(sp_ext.counts.mem_stores == 0u64)
+}
+
+@test
+fn x64_string_map_get_probe_skips_const_insert_scc_and_empty_shortcut_to_select_timed_get_probe() {
+    // Regression law for Compiler Core Helium W4 audit (`x64-string-map-get-probe` on kit 243a7f4e4a1d):
+    // `main` has:
+    //   1. A `for i in 0..64` const-init SCC (`7400..7640`, only SCC exit is `cmpq $0x40, %rax; jae`)
+    //      enclosing the `map.insert` probe (`7460..7488`) plus stack/index `subq $0x8, %rsp`.
+    //   2. A dynamic `for i in 0..n` timed SCC (`79e0..82c0`, exits via `cmpq -0x90(%rbp), %rax; jae`)
+    //      containing:
+    //        - the multi-latch timed `map.get` compact probe (`79e0..7a00`, `79e0..7a05`, `79e0..7a5d`,
+    //          30 insns, 7 spills, 6 branches, 5 loads, 0 stores, zero exits leaving the SCC);
+    //        - a wide-table probe tail (`7a5f..8002`) whose forward branch jumps over `7a80..7b30`;
+    //        - the dead `table.len == 0` empty-map shortcut (`7a80..7b30`, unconditional `jmp 0x7a80`,
+    //          contains the outer SCC exit `7ae0: jae 0x846f` and `cmpq $0x0, 0x8(%rdi)`).
+    // The extractor must mark the `0..64` SCC as const-init, merge all three latches of `79e0`,
+    // refuse to treat `7a80..7b30` as enclosed by `7a5f..8002` (which skips over `7a80`), and
+    // select `[79e0, 7a5d]` (30 insns, 7 spills, 6 branches, 5 loads, 0 stores).
+    let disasm =
+        #|0000000000005000 <.text.hirsel>:
+        #|    7400:      	subq	$0x8, %rsp
+        #|    7404:      	movq	%rax, %r8
+        #|    7407:      	shrq	$0x2, %r8
+        #|    740b:      	movq	%rax, %r10
+        #|    740e:      	andq	$0x3, %r10
+        #|    7412:      	movq	%r8, -0x40(%rbp)
+        #|    7416:      	movq	%r10, -0x48(%rbp)
+        #|    741a:      	leaq	(%rax,%rax,8), %r11
+        #|    741e:      	addq	%r11, %r11
+        #|    7421:      	subq	%rax, %r11
+        #|    7424:      	addq	$0x3, %r11
+        #|    7428:      	movq	%r11, -0x50(%rbp)
+        #|    742c:      	movq	%r8, %rdx
+        #|    742f:      	xorq	%r10, %rdx
+        #|    7432:      	movq	%rdx, -0x58(%rbp)
+        #|    7436:      	xorl	%r9d, %r9d
+        #|    7460:      	addq	$0x1, %r9
+        #|    7464:      	andq	%r12, %r9
+        #|    7467:      	movl	(%rbx,%r9,4), %edx
+        #|    746b:      	testq	%rdx, %rdx
+        #|    746e:      	je	0x7488 <.text.hirsel+0x2488>
+        #|    7470:      	movq	(%rcx,%rdx,8), %rax
+        #|    7474:      	cmpq	%r10, %rax
+        #|    7477:      	jne	0x7460 <.text.hirsel+0x2460>
+        #|    7479:      	movq	0x8(%rcx,%rdx,8), %rax
+        #|    747e:      	cmpq	%r11, %rax
+        #|    7481:      	jne	0x7460 <.text.hirsel+0x2460>
+        #|    7488:      	addq	$0x1, %rax
+        #|    748c:      	cmpq	$0x40, %rax
+        #|    7490:      	jae	0x79d0 <.text.hirsel+0x29d0>
+        #|    7496:      	jmp	0x7400 <.text.hirsel+0x2400>
+        #|    79d0:      	xorl	%r9d, %r9d
+        #|    79d3:      	jmp	0x7ad2 <.text.hirsel+0x2ad2>
+        #|    79e0:      	addq	%r15, %r9
+        #|    79e3:      	andq	%r12, %r9
+        #|    79e6:      	movl	(%rbx,%r9,4), %edx
+        #|    79ea:      	cmpq	%r13, %rdx
+        #|    79ed:      	je	0x7a80 <.text.hirsel+0x2a80>
+        #|    79f3:      	movq	%rdx, %rcx
+        #|    79f6:      	xorq	-0xe0(%rbp), %rcx
+        #|    79fd:      	cmpq	%r12, %rcx
+        #|    7a00:      	ja	0x79e0 <.text.hirsel+0x29e0>
+        #|    7a02:      	cmpq	%r12, %rdx
+        #|    7a05:      	je	0x79e0 <.text.hirsel+0x29e0>
+        #|    7a07:      	andq	%r12, %rdx
+        #|    7a0a:      	subq	%r15, %rdx
+        #|    7a0d:      	leaq	(%rdx,%rdx,2), %rdx
+        #|    7a11:      	shlq	$0x3, %rdx
+        #|    7a15:      	addq	-0xd8(%rbp), %rdx
+        #|    7a1c:      	movq	%rdx, %rcx
+        #|    7a1f:      	movq	%r13, -0xf8(%rbp)
+        #|    7a26:      	movq	0x10(%rcx), %rdx
+        #|    7a2a:      	cmpq	-0xd0(%rbp), %rdx
+        #|    7a31:      	jne	0x7a55 <.text.hirsel+0x2a55>
+        #|    7a33:      	movq	(%rcx), %rdx
+        #|    7a36:      	movq	0x8(%rdx), %r11
+        #|    7a3a:      	movq	-0xc0(%rbp), %r10
+        #|    7a41:      	movq	0x8(%r10), %rax
+        #|    7a45:      	movq	%rax, -0x248(%rbp)
+        #|    7a4c:      	cmpq	%rax, %r11
+        #|    7a4f:      	je	0x82b1 <.text.hirsel+0x32b1>
+        #|    7a55:      	cmpq	$0x0, -0xf8(%rbp)
+        #|    7a5d:      	je	0x79e0 <.text.hirsel+0x29e0>
+        #|    7a5f:      	addq	%r15, %r9
+        #|    7a68:      	andq	%r12, %r9
+        #|    7a6b:      	movq	(%rbx,%r9,8), %rcx
+        #|    7a6f:      	cmpq	%r13, %rcx
+        #|    7a72:      	jne	0x7ff5 <.text.hirsel+0x2ff5>
+        #|    7a80:      	xorl	%r9d, %r9d
+        #|    7a83:      	movq	%r9, %rcx
+        #|    7a86:      	movq	%r8, %r10
+        #|    7a89:      	movq	%rdi, %r8
+        #|    7a8c:      	movq	%r10, %rdi
+        #|    7a8f:      	testq	%r9, %r9
+        #|    7a92:      	je	0x7ab5 <.text.hirsel+0x2ab5>
+        #|    7a94:      	movq	%r8, %r11
+        #|    7a97:      	shlq	$0x5, %r8
+        #|    7a9b:      	subq	%r11, %r8
+        #|    7a9e:      	movq	-0x88(%rbp), %r9
+        #|    7aa5:      	andq	$0x7, %r9
+        #|    7aa9:      	addq	%r9, %rcx
+        #|    7ab2:      	addq	%rcx, %r8
+        #|    7ab5:      	movq	-0x88(%rbp), %r9
+        #|    7abc:      	addq	$0x1, %r9
+        #|    7ac0:      	movq	%r9, -0x88(%rbp)
+        #|    7ac7:      	movq	%r8, -0x1f0(%rbp)
+        #|    7ace:      	movq	%rsi, -0x68(%rbp)
+        #|    7ad2:      	movq	-0x88(%rbp), %rax
+        #|    7ad9:      	cmpq	-0x90(%rbp), %rax
+        #|    7ae0:      	jae	0x846f <.text.hirsel+0x346f>
+        #|    7ae6:      	movq	-0x1f0(%rbp), %rsi
+        #|    7aed:      	andq	$0x3f, %rsi
+        #|    7af1:      	xorq	%rax, %rsi
+        #|    7af4:      	andq	$0x3f, %rsi
+        #|    7af8:      	movq	-0x68(%rbp), %r10
+        #|    7afc:      	movq	0x8(%r10), %r8
+        #|    7b00:      	cmpq	%r8, %rsi
+        #|    7b03:      	jae	0x846f <.text.hirsel+0x346f>
+        #|    7b09:      	movq	(%r10), %r8
+        #|    7b0c:      	movq	(%r8,%rsi,8), %rax
+        #|    7b10:      	movq	%rax, -0xc0(%rbp)
+        #|    7b17:      	cmpq	$0x0, 0x8(%rdi)
+        #|    7b1c:      	jne	0x81eb <.text.hirsel+0x31eb>
+        #|    7b22:      	movq	-0x68(%rbp), %rsi
+        #|    7b26:      	movq	%rdi, %r8
+        #|    7b29:      	movq	-0x1f0(%rbp), %rdi
+        #|    7b30:      	jmp	0x7a80 <.text.hirsel+0x2a80>
+        #|    7ff5:      	movq	%rcx, %rdx
+        #|    7ff8:      	xorq	-0xe0(%rbp), %rdx
+        #|    7fff:      	cmpq	%r12, %rdx
+        #|    8002:      	ja	0x7a5f <.text.hirsel+0x2a5f>
+        #|    8004:      	jmp	0x7a80 <.text.hirsel+0x2a80>
+        #|    81eb:      	movq	(%rdi), %rbx
+        #|    81ee:      	jmp	0x79e0 <.text.hirsel+0x29e0>
+        #|    82b1:      	movq	0x10(%rcx), %rcx
+        #|    82b5:      	movl	$0x1, %r9d
+        #|    82bb:      	jmp	0x7a8f <.text.hirsel+0x2a8f>
+        #|    846f:      	retq
+    let blocks = mca_extract.parse_objdump(disasm)
+    let dwarf: List[
+        (String, u64, u64),
+    ] = [(string.from("local/vein@1/main/main"), 0x7400u64, 0x1100u64)]
+    let ext = result.unwrap(mca_extract.select_hirsel_x64_kernel(blocks, dwarf, false))
+    assert(ext.is_loop)
+    assert(ext.counts.insns == 30u64)
+    assert(ext.counts.spills_reloads == 7u64)
+    assert(ext.counts.branches == 6u64)
+    assert(ext.counts.mem_loads == 5u64)
+    assert(ext.counts.mem_stores == 0u64)
+    assert(string.contains(ext.asm, "movl\t(%rbx,%r9,4), %edx"))
+    assert(string.contains(ext.asm, "cmpq\t$0x0, -0xf8(%rbp)"))
+    assert(!string.contains(ext.asm, "cmpq\t$0x0, 0x8(%rdi)"))
+    assert(!string.contains(ext.asm, "movq\t(%rcx,%rdx,8), %rax"))
+}
