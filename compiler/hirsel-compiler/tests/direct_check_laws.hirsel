@@ -1,0 +1,164 @@
+@test
+fn direct_check_admits_punpckhwd_and_strict_vpermd_forms() {
+    for code in [
+        b"\x66\x0F\x69\xC1",
+        b"\x66\x45\x0F\x69\x44\x24\x20",
+        b"\xC5\xF1\x69\xC1",
+        b"\xC5\xF5\x69\x04\x24",
+        b"\xC4\xE1\x71\x69\xC1",
+        b"\xC4\xE1\x75\x69\x46\x10",
+        b"\xC4\xE2\x7D\x36\xC1",
+        b"\xC4\x42\x35\x36\x44\x24\x20",
+    ] {
+        let ops = decoded(code)
+        assert(list.len(ops) == 1 && ops[0].len == list.len(code))
+    }
+    for code in [
+        b"\x0F\x69\xC1",
+        b"\xF3\x0F\x69\xC1",
+        b"\xC5\xF0\x69\xC1",
+        b"\xC4\xE1\x70\x69\xC1",
+        b"\xC4\xE2\x75\x69\xC1",
+        b"\xC4\xE2\xFD\x36\xC1",
+        b"\xC4\xE2\x79\x36\xC1",
+        b"\xC4\xE2\x7C\x36\xC1",
+        b"\xC4\xE1\x7D\x36\xC1",
+        b"\x66\x0F\x69\x04",
+        b"\xC5\xF5\x69\x05\x00\x00\x00\x00",
+        b"\xC4\xE2\x7D\x36\x44\x24",
+    ] {
+        let Error(direct_check.Undecodable(..)) = direct_check.decode(code) else {
+            fail("accepted malformed packed operation")
+        }
+    }
+}
+
+fn checked_product_body(factor: u64, first: bool) -> ir.Body {
+    let inputs = if first {
+        "v1, v0"
+    } else {
+        "v0, v1"
+    }
+    load(
+        "graph v1\nvalues 3\nb0(v0):\n  v1 = const \(factor)\n  v2 = mul u64 \(inputs) fail b1\n  return v2\nb1:\n  propagate\n",
+    )
+}
+
+@test
+fn checked_u64_power_of_two_mul_uses_unsigned_traps() {
+    for first in [false, true] {
+        for shift in 0u64 .. 64 {
+            let factor = 1u64 << shift
+            let last = int.U64_MAX / factor
+            let b = checked_product_body(factor, first)
+            let plans = x86_selections(b)
+            for op in plans[0].blocks[plans[0].body[0]].ops {
+                if let machine.Wide(op: machine.UMul) = op {
+                    fail("wide multiply by \(factor)")
+                }
+            }
+            for p in plans {
+                for x in [
+                    0u64,
+                    1u64,
+                    last,
+                    int.wrapping_add(last, 1),
+                    1u64 << 62,
+                    1u64 << 63,
+                    int.U64_MAX,
+                ] {
+                    let (value, status) = x86_run(p, [x])
+                    match int.checked_mul(x, factor) {
+                        Some(n) => assert(status == 0 && value == n, "\(x) * \(factor)"),
+                        None => assert(status == OVER, "\(x) * \(factor)"),
+                    }
+                }
+            }
+        }
+        for factor in [0u64, 3u64] {
+            for p in x86_selections(checked_product_body(factor, first)) {
+                assert(x86_run(p, [5]) == (5 * factor, 0))
+                let (value, status) = x86_run(p, [1u64 << 63])
+                if factor == 0 {
+                    assert((value, status) == (0, 0))
+                } else {
+                    assert(status == OVER)
+                }
+            }
+        }
+    }
+}
+
+@test
+fn only_an_identity_product_can_omit_its_failure_transfer() {
+    let one = checked_product_body(1, false)
+    let identity = plan_of(one)
+    assert(direct_check.plan(one, identity) == Ok(()))
+    for op in identity.blocks[identity.body[0]].ops {
+        if let machine.Branch(..)
+            | machine.Arith(..)
+            | machine.ShiftImm(..)
+            | machine.Wide(..) = op {
+            fail("arithmetic or branch for an identity")
+        }
+    }
+    for factor in [2u64, 4u64] {
+        let b = checked_product_body(factor, false)
+        assert(direct_check.plan(b, identity) != Ok(()))
+        let mut p = plan_of(b)
+        assert(direct_check.plan(b, p) == Ok(()))
+        let body = p.body[0]
+        let mut branch = 0u64
+        for j in 0u64 .. list.len(p.blocks[body].ops) {
+            if let machine.Branch(cond: c, ..) = p.blocks[body].ops[j] {
+                branch = j
+                if factor == 2 {
+                    assert(c == machine.Below)
+                    let machine.Arith(
+                        op: machine.Add,
+                        dst: d,
+                        src: s,
+                    ) = p.blocks[body].ops[j - 1] else {
+                        fail("expected doubling before carry")
+                    }
+                    assert(d == s)
+                } else {
+                    assert(c == machine.NonZero)
+                    let machine.ShiftImm(
+                        op: machine.ShiftLeft,
+                        count: 2,
+                        ..,
+                    ) = p.blocks[body].ops[j + 1] else {
+                        fail("expected shift after the overflow check")
+                    }
+                }
+            }
+        }
+        assert(branch != 0)
+        p.blocks[body].ops = without(p.blocks[body].ops, branch)
+        assert(direct_check.plan(b, p) == Error(direct_check.FailEdge(inst: 1)))
+    }
+}
+
+@test
+fn contained_checked_power_of_two_selection_is_x86_only() {
+    for factor in [1u64, 2u64, 4u64] {
+        let b = checked_product_body(factor, false)
+        for arm in [false, true] {
+            let (p, _) = result.unwrap(direct.contained_selection(b, 0, arm))
+            let checked = if arm {
+                direct_check.contained_arm_plan(b, p)
+            } else {
+                direct_check.contained_plan(b, p)
+            }
+            assert(checked == Ok(()))
+            let mut wide = false
+            for op in p.blocks[p.body[0]].ops {
+                if let machine.Wide(op: machine.UMul) = op {
+                    wide = true
+                }
+            }
+            assert(wide == arm)
+        }
+    }
+}
