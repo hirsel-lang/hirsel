@@ -33,14 +33,15 @@ the same logical matrices in each engine's preferred order. Products and
 transpose reuse a destination. Each factorization restores A and its right
 hand side by cloning inside the window. faer allocates its permutation,
 reflector coefficients and scratch before the window. Hirsel owns its
-factor storage, allocating pivot indices for LU during factorization. QR
-allocates strengths and a work row, and from 48 columns on 72 cells per row
-and 1280 more to hold a block of 32 reflectors and a strip of eight columns.
-The solve overwrites the restored RHS.
+factor storage and allocates the rest inside the window: pivot indices and
+room for four columns for LU, strengths and a column for QR. From 48 columns
+on, QR takes 73 cells per row and 1280 more, for a block of 32 reflectors, a
+strip of eight columns and one column. Applying its reflectors takes four
+columns. The solve overwrites the restored RHS.
 The clock and perf FIFO surround only the repeated operations.
 
-Each unit represents a mathematical multiply-add, counting a separate
-multiply and addition as one unit. With k from 0 through n−1, LU counts
+Each unit represents a mathematical multiply-add. Both engines round its
+product and sum once. With k from 0 through n−1, LU counts
 Σ k² and Cholesky counts Σ k(k+1)/2, plus n(n−1)w for either solve.
 QR counts Σ (2(m−k)−1)(n−k−1+w) plus n(n−1)w/2. These counts exclude
 norms, divisions and square roots. Matrix-vector multiplication counts mn.
