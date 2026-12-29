@@ -1668,6 +1668,39 @@ fn arm_answer(
     Some((b, branch, Some(dest)))
 }
 
+// Shared liveness counts RDX as an input of every divide. A second single-word
+// ARM divide overwrites it without reading it, even across a quotient calculation.
+fn arm_remainder_replaced(ops: List[hcompiler.machine.Op], j: u64) -> bool {
+    let dx = hcompiler.machine.RDX
+    let mut at = j + 1
+    while let Some(k) = hcompiler.x86_64.next_op(ops, mut at) {
+        let op = view ops[k]
+        if let hcompiler.machine.Wide(
+            op: hcompiler.machine.SDiv
+                | hcompiler.machine.SDiv32
+                | hcompiler.machine.UDiv
+                | hcompiler.machine.UDiv32,
+        ) = op {
+            return true
+        }
+        if let hcompiler.machine.Move(src: s, ..) = op && s != hcompiler.machine.Reg(dx) {
+            continue
+        }
+        if let hcompiler.machine.Arith(dst: d, src: s, ..) = op && d != dx && s != dx {
+            continue
+        }
+        if let hcompiler.machine.Imm(..) = op {
+            continue
+        }
+        if let hcompiler.machine.ShiftImm(dst: d, ..)
+            | hcompiler.machine.ArithImm(dst: d, ..) = op && d != dx {
+            continue
+        }
+        return false
+    }
+    false
+}
+
 // The same test also arrives as bits & (1 << (index & 63)) compared
 // with zero. The variable shift masks the index, and its low bit alone
 // answers the comparison. Require the entire boolean to end in a branch.
@@ -1896,6 +1929,12 @@ fn arm_block(
                     }
                 }
                 if bits == 0 {
+                    // The single-word ARM dividend has no high half to clear.
+                    if let hcompiler.machine.Wide(
+                        op: hcompiler.machine.UDiv | hcompiler.machine.UDiv32,
+                    ) = ops[k] && d == hcompiler.machine.RDX {
+                        continue
+                    }
                     if let Some((end, cond, target)) = arm_answer(p, mut uses, i, k, d, flags) {
                         if let Some(to) = target {
                             hcompiler.aarch64.branch(mut a, hcompiler.aarch64.IfCond(cond), to)?
@@ -2005,28 +2044,61 @@ fn arm_block(
                 op: hcompiler.machine.F64ToInt,
             ) => arm_float_integer(mut a, true, None)?,
             hcompiler.machine.Wide(op: x) => {
+                let quotient = !hcompiler.x86_64.dead_after(
+                    p,
+                    mut uses,
+                    i,
+                    j,
+                    hcompiler.machine.RAX,
+                )
+                let remainder = !hcompiler.x86_64.dead_after(
+                    p,
+                    mut uses,
+                    i,
+                    j,
+                    hcompiler.machine.RDX,
+                )
+                    && !arm_remainder_replaced(ops, j)
+                if !quotient && !remainder {
+                    continue
+                }
+                let width = if x == hcompiler.machine.SDiv32 || x == hcompiler.machine.UDiv32 {
+                    hcompiler.aarch64.W32
+                } else {
+                    hcompiler.aarch64.X64
+                }
+                // Only msub still needs the dividend in x6.
+                let dst = if remainder {
+                    16u8
+                } else {
+                    6u8
+                }
                 hcompiler.aarch64.emit(
                     mut a,
                     hcompiler.aarch64.Divide(
                         signed: x == hcompiler.machine.SDiv || x == hcompiler.machine.SDiv32,
-                        width: hcompiler.aarch64.X64,
-                        rd: 16,
+                        width: width,
+                        rd: dst,
                         rn: 6,
                         rm: 10,
                     ),
                 )?
-                hcompiler.aarch64.emit(
-                    mut a,
-                    hcompiler.aarch64.MulAdd(
-                        sub: true,
-                        width: hcompiler.aarch64.X64,
-                        rd: 2,
-                        rn: 16,
-                        rm: 10,
-                        ra: 6,
-                    ),
-                )?
-                hcompiler.aarch64.emit(mut a, hcompiler.aarch64.mov(6, 16))?
+                if remainder {
+                    hcompiler.aarch64.emit(
+                        mut a,
+                        hcompiler.aarch64.MulAdd(
+                            sub: true,
+                            width: width,
+                            rd: 2,
+                            rn: dst,
+                            rm: 10,
+                            ra: 6,
+                        ),
+                    )?
+                    if quotient {
+                        hcompiler.aarch64.emit(mut a, hcompiler.aarch64.mov(6, dst))?
+                    }
+                }
             },
             hcompiler.machine.Shift(op: x, dst: d)
                 | hcompiler.machine.ShiftImm(op: x, dst: d, ..) => {
