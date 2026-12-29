@@ -143,7 +143,13 @@ fn file_key(id: u64, kind: u64) -> u64 noalloc {
 
 @private_kernel
 fn registry_record(cfg: u64, held: u64, kind: u64, rights: u64) -> Outcome noalloc {
-    record_with_tail(cfg, held, kind, rights, 0, 0)
+    if kind == 16 {
+        let map = rt.stack_alloc(bytes[FileMap], 8)
+        rt.zero(map, bytes[FileMap])
+        record_with_tail(cfg, held, kind, rights, map, bytes[FileMap])
+    } else {
+        record_with_tail(cfg, held, kind, rights, 0, 0)
+    }
 }
 
 @private_kernel
@@ -688,6 +694,16 @@ pub fn hirsel_core_host_dir_entry(
     data: u64,
     site: u64,
 ) -> Outcome noalloc {
+    if op >= 102u8 && op <= 104u8 {
+        // These slots carry a file offset and the length with a third operand.
+        mapped_operation(ctx, op, id, name, data, site)
+    } else {
+        dir_entry(ctx, op, id, name, data, site)
+    }
+}
+
+@private_kernel
+fn dir_entry(ctx: u64, op: u8, id: u64, name: u64, data: u64, site: u64) -> Outcome noalloc {
     let cfg = config_of(ctx)
     let path = rt.stack_alloc(4096, 8)
     let buf = rt.stack_alloc(4096, 8)
@@ -712,8 +728,11 @@ pub fn hirsel_core_host_dir_entry(
         let other = dir_ref(cfg, dest)
         if dir == 0 && other == 0 {
             answer = dir_request(ctx, op, id, name, data, 0u8, site)
-        } else if dir != 0 && other != 0 && ((dir_bits(dir, id) | dir_bits(other, dest)) & read_only()) == 0
-            && nested_name(name) && nested_name(to) {
+        } else if dir != 0
+            && other != 0
+            && ((dir_bits(dir, id) | dir_bits(other, dest)) & read_only()) == 0
+            && nested_name(name)
+            && nested_name(to) {
             answer = if c.hirsel_core_test_io_probe(ctx, 93, site) {
                 file_error(0 - 5)
             } else {
@@ -734,7 +753,13 @@ pub fn hirsel_core_host_dir_entry(
                     answer = directory_error(parent)
                 } else {
                     let rc = regular_leaf(cfg, parent, leaf, false)
-                    answer = io_done(if rc == 0 { c.hirsel_core_host_set_times(parent, leaf, data) } else { rc })
+                    answer = io_done(
+                        if rc == 0 {
+                            c.hirsel_core_host_set_times(parent, leaf, data)
+                        } else {
+                            rc
+                        },
+                    )
                     unpin(base, parent)
                 }
             }
@@ -825,7 +850,11 @@ pub fn hirsel_core_host_dir_entry(
         if valid && dir == 0 && !recording_process_view(ctx, id) {
             answer = dir_request(ctx, op, id, name, 0, 0u8, site)
         } else if valid && (dir == 0 || can_inspect(dir_bits(dir, id), read_host_processes())) {
-            let pid = if op == 101u8 { name } else { 0 }
+            let pid = if op == 101u8 {
+                name
+            } else {
+                0
+            }
             answer = c.hirsel_core_process_query(ctx, op, pid, buf, site)
             if op == 100u8 && answer.error == 0 && answer.value <= spare(name) {
                 rt.copy(tail_ptr(name), buf, answer.value)
@@ -942,6 +971,166 @@ pub fn hirsel_core_host_at(
         result(0, 2, 0)
     } else {
         positioned(ctx, op, id, offset, buf, site)
+    }
+}
+
+// The tail of a file record. `base` is 0 until map_file maps `span` bytes there,
+// from the last multiple of map_step() at or below the file offset `at`.
+type FileMap {
+    base: u64,
+    span: u64,
+    at: u64,
+    len: u64
+}
+
+// A multiple of every page size of a target.
+@private_kernel
+fn map_step() -> u64 noalloc {
+    65536
+}
+
+@private_kernel
+fn map_limit() -> u64 noalloc {
+    1 << 40
+}
+
+@private_kernel
+fn map_unavailable() -> Outcome noalloc {
+    result(0, 0x4000000500000005, 0)
+}
+
+@private_kernel
+fn forget_map(tail: u64) noalloc {
+    let map = rt.borrow_mut(FileMap, tail)
+    if map.base != 0 {
+        c_void.hirsel_core_unmap_file(map.base, map.span)
+        map.base = 0
+    }
+}
+
+@private_kernel
+fn mapped_operation(ctx: u64, op: u8, id: u64, at: u64, data: u64, site: u64) -> Outcome noalloc {
+    let cfg = config_of(ctx)
+    if c.hirsel_core_poll_cancel(ctx, site) != 0u8 {
+        cancelled()
+    } else {
+        // Only a provider knows a file without a record here.
+        let file = hold_file(cfg, id, 16)
+        if file == 0 || recording(ctx) {
+            if file != 0 {
+                drop_file(cfg, file)
+            }
+            map_unavailable()
+        } else {
+            let n = rt.load64(data)
+            let last = rt.load64(data + 8)
+            let answer = if op == 102u8 {
+                map_file(file, at, n)
+            } else {
+                let map = rt.borrow(FileMap, file + 16)
+                let from = at - map.at
+                if map.base == 0 {
+                    map_unavailable()
+                } else if from > map.len || n > map.len - from {
+                    file_error(0 - 22)
+                } else {
+                    let skipped = (map.at & (map_step() - 1)) + from
+                    if op == 103u8 {
+                        mapped_read(file, map.base, map.span, skipped, at + n, n, last)
+                    } else {
+                        let start = skipped & (0 - map_step())
+                        let advised = c.hirsel_core_advise_map(
+                            map.base + start,
+                            skipped - start + n,
+                            last,
+                        )
+                        result(0, 0, 0)
+                    }
+                }
+            }
+            drop_file(cfg, file)
+            answer
+        }
+    }
+}
+
+@private_kernel
+fn map_file(file: u64, at: u64, n: u64) -> Outcome noalloc {
+    let mode = file_mode(file)
+    let map = rt.borrow_mut(FileMap, file + 16)
+    if mode != 0 && mode != 4 {
+        result(0, 2, 0)
+    } else if map.base != 0 {
+        result(0, 3, 0)
+    } else if n == 0 || at + n < at || at + n > 0x7fffffffffffffff {
+        file_error(0 - 22)
+    } else if n > map_limit() {
+        file_error(0 - 12)
+    } else {
+        let skipped = at & (map_step() - 1)
+        let base = c.hirsel_core_map_file(rt.load64(file), at - skipped, skipped + n)
+        let failed = rt.sys_errno(base)
+        if failed == 19 {
+            map_unavailable()
+        } else if failed != 0 {
+            file_error(base)
+        } else {
+            map.base = base
+            map.span = skipped + n
+            map.at = at
+            map.len = n
+            result(0, 0, 0)
+        }
+    }
+}
+
+// A page that does not arrive is either past the end of the file now, or lost to a
+// disk error. A file cut and grown again in between succeeds the second time.
+@private_kernel
+fn mapped_read(
+    file: u64,
+    base: u64,
+    span: u64,
+    skipped: u64,
+    end: u64,
+    n: u64,
+    out: u64,
+) -> Outcome noalloc {
+    if n > spare(out) {
+        result(0, 6, 0)
+    } else {
+        let src = base + skipped
+        let mut answer = result(0, 0, 0)
+        if c.hirsel_core_mapped_copy(tail_ptr(out), src, n, base, span) {
+            advance(out, n)
+        } else {
+            answer = after_fault(file, base, span, src, end, n, out)
+        }
+        answer
+    }
+}
+
+@private_kernel
+fn after_fault(
+    file: u64,
+    base: u64,
+    span: u64,
+    src: u64,
+    end: u64,
+    n: u64,
+    out: u64,
+) -> Outcome noalloc {
+    let st = rt.stack_alloc(4096, 8)
+    let rc = c.hirsel_core_host_fstat(rt.load64(file), st)
+    if rc != 0 {
+        file_error(rc)
+    } else if stat_size(st) < end {
+        result(0, 0x4000000600000005, 0)
+    } else if c.hirsel_core_mapped_copy(tail_ptr(out), src, n, base, span) {
+        advance(out, n)
+        result(0, 0, 0)
+    } else {
+        file_error(0 - 5)
     }
 }
 

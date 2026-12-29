@@ -2228,6 +2228,28 @@ frames earns another credit. `0xffffffff` ends the input and earns none. A
 refused call closes this Socket.
 The [supervisor](../hirsel-serving-linux/compiler_service.hirsel) serves the other ends.
 
+## File maps
+
+`hirsel_core_host_dir_entry` ops 102 to 104 read an open file through a read-only private mapping.
+The name operand is a file offset. The data operand points to two words, a length and a third value.
+
+| Op | Operation | Third value | Error |
+|---|---|---|---|
+| 102 | map the range | 0 | `Exists` if the file has a map, `Other(12)` above 1 TiB, `Other(0x40000005)` where no map is possible |
+| 103 | append the bytes to a buffer | the buffer | `Other(0x40000006)` if the file no longer reaches the end of the read |
+| 104 | advise the kernel | 0 normal, 1 random, 2 sequential, 3 will need | none from the kernel |
+
+- One file has at most one map. Closing or dropping the file unmaps it.
+- No pointer into the mapping leaves the runtime, because another process can change the file at any time.
+- `rt.guarded_copy` makes the copy. `DirectContext.mapped_read` names the copy that is under way on the thread, with its
+  mapping and the address where it continues after a fault. Nothing in the copy can yield.
+- `receive_fault` continues the copy only for a fault that the kernel raised inside that mapping. Every other fault goes
+  to the contained guest or to the handler that was installed before.
+- A read of a page that is not in memory stops the thread until the disk answers.
+- Bytes past the end of the file in its last page read as zero, as the kernel defines it.
+- Served and simulated files, recorded runs and embedded runtimes answer `Other(0x40000005)`. Their caller reads with
+  op 37 instead.
+
 ## Contained modules
 
 A WebAssembly module of FFI-12 to FFI-15 is compiled into the image ahead of

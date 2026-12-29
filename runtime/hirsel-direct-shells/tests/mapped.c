@@ -1,0 +1,233 @@
+#define _GNU_SOURCE
+#include <assert.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+typedef uintptr_t Word;
+typedef uint8_t (*Entry)(Word, Word, Word);
+typedef uint8_t (*Body)(Word, Word *, Word *);
+typedef struct { Word value, error, written; uint8_t status, kind; } Outcome;
+typedef struct { char *data; Word len, cap; } Buffer;
+typedef struct { Word size, align, logical, clean; } Value;
+typedef struct { Value input, result; } Layout;
+typedef struct { Word task, requested, available; uint8_t status; } UnitSpawn;
+typedef struct { Body bridge; Word adapter; Layout layout; Word input[5], output[5]; } Unit;
+typedef struct { uint8_t kind; Word causes; uint8_t status; } Join;
+extern uint8_t hirsel_core_os_run(Word *, Word, Entry);
+extern Word hirsel_core_entry_grant(Word, uint8_t, Word);
+extern Outcome hirsel_core_host_op(Word, uint8_t, Word, Buffer *, uint8_t, Word);
+extern Outcome hirsel_core_host_dir_entry(Word, uint8_t, Word, Word, const Word *, Word);
+extern void hirsel_core_hostfile_drop(Word, Word);
+extern UnitSpawn hirsel_core_spawn_unit(Word, Word, Word, Word *, const Unit *, Word);
+extern Join hirsel_core_join(Word, Word, Word *, Word);
+
+enum { Step = 65536, Size = 16 * Step, Rounds = 20000 };
+static const Word Truncated = 5 | 0x40000006UL << 32, Invalid = 5 | 22UL << 32, NoMemory = 5 | 12UL << 32;
+static char want[Size], got[Size];
+static int cut_fd, whole_fd;
+
+static Word open_file(Word ctx, Word dir, char *path, uint8_t mode) {
+    Outcome r = hirsel_core_host_op(ctx, 0, dir, &(Buffer){path, strlen(path), 0}, mode, 0);
+    assert(!r.status && !r.error);
+    return r.value;
+}
+
+static Word map(Word ctx, Word file, Word at, Word n) {
+    Outcome r = hirsel_core_host_dir_entry(ctx, 102, file, at, (Word[]){n, 0}, 0);
+    assert(!r.status);
+    return r.error;
+}
+
+static Word fetch(Word ctx, Word file, Word at, Word n, Buffer *out) {
+    Word before = out->len;
+    Outcome r = hirsel_core_host_dir_entry(ctx, 103, file, at, (Word[]){n, (Word)out}, 0);
+    assert(!r.status && out->len == before + (r.error ? 0 : n));
+    return r.error;
+}
+
+static void same(Word ctx, Word file, Word at, Word n) {
+    Buffer out = {got, 0, Size};
+    assert(!fetch(ctx, file, at, n, &out) && !memcmp(got, want + at, n));
+}
+
+static void lost(Word ctx, Word file, Word at, Word n) {
+    Buffer out = {got, 0, Size};
+    assert(fetch(ctx, file, at, n, &out) == Truncated);
+}
+
+static void fill(int fd) {
+    assert(!ftruncate(fd, 0) && pwrite(fd, want, Size, 0) == Size);
+}
+
+static int mappings(const char *name) {
+    char line[4096];
+    int n = 0;
+    FILE *maps = fopen("/proc/self/maps", "r");
+    assert(maps);
+    while (fgets(line, sizeof line, maps)) n += strstr(line, name) != NULL;
+    fclose(maps);
+    return n;
+}
+
+static char *hole;
+static volatile sig_atomic_t segv, bus;
+
+// The program's own handler repairs the page, and the access runs again.
+static void prior(int sig) {
+    if (sig == SIGSEGV ? mprotect(hole, Step, PROT_READ) : ftruncate(cut_fd, Size)) abort();
+    if (sig == SIGSEGV) ++segv;
+    else ++bus;
+}
+
+static void truncation(Word ctx, Word dir) {
+    static const Word sizes[] = {1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 20, 31, 32, 33, 64, 255, 256, 257, 300, 4096, Step + 5};
+    Word file = open_file(ctx, dir, "mapped-cut", 0), whole = open_file(ctx, dir, "mapped-whole", 0);
+    assert(!map(ctx, file, 0, Size) && map(ctx, file, 0, Size) == 3 && !map(ctx, whole, 0, Size));
+    for (Word i = 0; i < sizeof sizes / sizeof *sizes; ++i)
+        for (Word at = 0; at < 20; ++at) same(ctx, file, 3 * Step - 9 + at, sizes[i]);
+    assert(!ftruncate(cut_fd, Step));
+    for (Word i = 0; i < sizeof sizes / sizeof *sizes; ++i) {
+        lost(ctx, file, 10 * Step + i, sizes[i]);
+        // The first bytes arrive and the last ones do not.
+        if (sizes[i] > 1) lost(ctx, file, Step - 1, sizes[i]);
+        same(ctx, file, 5, 4096);
+        same(ctx, whole, 10 * Step + i, sizes[i]);
+    }
+    hole = mmap(NULL, Step, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    char *past = mmap(NULL, 2 * Step, PROT_READ, MAP_PRIVATE, cut_fd, 0);
+    assert(hole != MAP_FAILED && past != MAP_FAILED && !segv && !bus);
+    assert(!*(volatile char *)hole && segv == 1 && !bus);
+    lost(ctx, file, 10 * Step, 20);
+    assert(!*(volatile char *)(past + Step) && segv == 1 && bus == 1);
+    fill(cut_fd);
+    same(ctx, file, 10 * Step, 20);
+    assert(mappings("mapped-cut") > 1);
+    assert(!munmap(past, 2 * Step) && !munmap(hole, Step));
+    assert(!hirsel_core_host_op(ctx, 3, file, NULL, 0, 0).error);
+    hirsel_core_hostfile_drop(ctx, whole);
+    assert(!mappings("mapped-cut") && !mappings("mapped-whole"));
+}
+
+static void ranges(Word ctx, Word dir) {
+    Word file = open_file(ctx, dir, "mapped-whole", 0);
+    Buffer out = {got, 0, Size}, tight = {got, 4, 8};
+    assert(!map(ctx, file, Step + 13, 50000));
+    same(ctx, file, Step + 13, 50000);
+    same(ctx, file, Step + 50012, 1);
+    assert(fetch(ctx, file, Step + 12, 1, &out) == Invalid && fetch(ctx, file, Step + 50012, 2, &out) == Invalid);
+    assert(fetch(ctx, file, Step + 14, UINTPTR_MAX, &out) == Invalid && fetch(ctx, file, Step + 13, 5, &tight) == 6);
+    for (Word advice = 0; advice < 4; ++advice)
+        assert(!hirsel_core_host_dir_entry(ctx, 104, file, Step + 5000, (Word[]){40000, advice}, 0).error);
+    same(ctx, file, Step + 13, 50000);
+    hirsel_core_hostfile_drop(ctx, file);
+
+    file = open_file(ctx, dir, "mapped-huge", 0);
+    assert(map(ctx, file, 0, 2UL << 40) == NoMemory && map(ctx, file, UINTPTR_MAX - 5, 10) == Invalid);
+    assert(!map(ctx, file, (2UL << 40) - 20, 20) && !fetch(ctx, file, (2UL << 40) - 20, 20, &out));
+    hirsel_core_hostfile_drop(ctx, file);
+    file = open_file(ctx, dir, "mapped-write", 2);
+    assert(map(ctx, file, 0, 1) == 2);
+    hirsel_core_hostfile_drop(ctx, file);
+}
+
+typedef struct { pthread_barrier_t ready; Word dir; } Race;
+
+static uint8_t faulting(Word ctx, Word *result, Word *input) {
+    Race *race = (Race *)*input;
+    char few[64];
+    Word file = open_file(ctx, race->dir, "mapped-cut", 0);
+    assert(!map(ctx, file, 0, Size));
+    pthread_barrier_wait(&race->ready);
+    pthread_barrier_wait(&race->ready);
+    for (int i = 0; i < Rounds; ++i)
+        assert(fetch(ctx, file, (Word)(2 + i % 14) * Step, 20, &(Buffer){few, 0, sizeof few}) == Truncated);
+    hirsel_core_hostfile_drop(ctx, file);
+    *result = Rounds;
+    return 0;
+}
+
+// Two threads copy at once, and every fault belongs to one of them.
+static void threads(Word ctx, Word dir) {
+    Race race = {.dir = dir};
+    Word input = (Word)&race, result = 0, file = open_file(ctx, dir, "mapped-whole", 0);
+    Value word = {8, 8, 8, 0};
+    Unit unit = {.bridge = faulting, .layout = {word, word}, .input = {8}, .output = {8}};
+    assert(!pthread_barrier_init(&race.ready, NULL, 2) && !map(ctx, file, 0, Size));
+    UnitSpawn child = hirsel_core_spawn_unit(ctx, 10, 65536, &input, &unit, 1);
+    assert(child.task && !child.status);
+    pthread_barrier_wait(&race.ready);
+    assert(!ftruncate(cut_fd, Step));
+    pthread_barrier_wait(&race.ready);
+    for (Word i = 0; i < Rounds; ++i) same(ctx, file, i * 4099 % (Size - 300), 1 + i % 300);
+    assert(!hirsel_core_join(ctx, child.task, &result, 0).status && result == Rounds);
+    hirsel_core_hostfile_drop(ctx, file);
+    pthread_barrier_destroy(&race.ready);
+}
+
+static uint8_t exercise(Word ctx, Word cfg, Word out) {
+    (void)out;
+    Word dir = hirsel_core_entry_grant(cfg, 0, 0);
+    truncation(ctx, dir);
+    ranges(ctx, dir);
+    threads(ctx, dir);
+    return 0;
+}
+
+enum { Hole, PastEnd, Destination };
+static int fatal;
+
+static uint8_t die(Word ctx, Word cfg, Word out) {
+    (void)out;
+    Word file = open_file(ctx, hirsel_core_entry_grant(cfg, 0, 0), "mapped-cut", 0);
+    hole = mmap(NULL, Step, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    char *past = mmap(NULL, 2 * Step, PROT_READ, MAP_PRIVATE, cut_fd, 0);
+    assert(hole != MAP_FAILED && past != MAP_FAILED && !map(ctx, file, 0, Size) && !ftruncate(cut_fd, Step));
+    lost(ctx, file, 10 * Step, 20);
+    if (fatal == Hole) (void)*(volatile char *)hole;
+    if (fatal == PastEnd) (void)*(volatile char *)(past + Step);
+    // The copy is active, but the bad address is not in its mapping.
+    if (fatal == Destination) fetch(ctx, file, 0, 20, &(Buffer){hole, 0, 20});
+    return 0;
+}
+
+static void launch(Entry entry) {
+    Word params[] = {0, 0}, root[] = {(Word)".", 1};
+    Word input[40] = {1048576, [3] = (Word)root, [4] = 1, [7] = (Word)params, [8] = 1};
+    assert(!hirsel_core_os_run(input, 0, entry));
+}
+
+int main(void) {
+    for (Word i = 0; i < Size; ++i) want[i] = (char)(i * 31 + i / 251 + i / Step);
+    cut_fd = open("mapped-cut", O_RDWR | O_CREAT | O_TRUNC, 0600);
+    whole_fd = open("mapped-whole", O_RDWR | O_CREAT | O_TRUNC, 0600);
+    int huge = open("mapped-huge", O_RDWR | O_CREAT | O_TRUNC, 0600);
+    assert(cut_fd >= 0 && whole_fd >= 0 && huge >= 0 && !ftruncate(huge, 2L << 40));
+    fill(whole_fd);
+    for (fatal = Hole; fatal <= Destination; ++fatal) {
+        int status;
+        fill(cut_fd);
+        pid_t child = fork();
+        assert(child >= 0);
+        if (!child) {
+            signal(SIGSEGV, SIG_DFL), signal(SIGBUS, SIG_DFL);
+            launch(die);
+            _exit(0);
+        }
+        assert(waitpid(child, &status, 0) == child && WIFSIGNALED(status));
+        assert(WTERMSIG(status) == (fatal == PastEnd ? SIGBUS : SIGSEGV));
+    }
+    fill(cut_fd);
+    struct sigaction action = {.sa_handler = prior};
+    assert(!sigaction(SIGSEGV, &action, 0) && !sigaction(SIGBUS, &action, 0));
+    launch(exercise);
+    unlink("mapped-cut"), unlink("mapped-whole"), unlink("mapped-huge"), unlink("mapped-write");
+    puts("Mapped reads of cut files, outside faults, ranges, limits, unmapping and concurrent faults passed");
+}

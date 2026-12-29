@@ -1,3 +1,4 @@
+| `rt.guarded_copy(dst, src, byte_count, resume)` | 1, or 0 if a fault handler continued at the address that the word at `resume` holds during the copy. The word is zero afterwards. |
 # Bare runtime objects
 
 `hirsel-runtime-build` compiles trusted runtime sources into an x86-64 ELF
