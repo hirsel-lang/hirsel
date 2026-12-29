@@ -76,7 +76,7 @@ pkg type FenceProbe: send {
 
 /// A lane that reads batches and takes no hold in the register.
 pkg fn stream_reader_lane(sid: Id, authority_kind: u8) -> Result[StreamLane, store.Error] {
-    stream_lane(sid, authority_kind, 2, store.HolderId(hi: 0, lo: 0))
+    stream_lane_init(sid, authority_kind, 2, store.HolderId(hi: 0, lo: 0), list.new(), list.new())
 }
 
 pkg fn stream_lane(
@@ -96,6 +96,17 @@ pkg fn stream_lane(
             list.with_capacity(room)
         },
     )?
+    stream_lane_init(sid, authority_kind, max_rows, holder, take body, take compare)
+}
+
+fn stream_lane_init(
+    sid: Id,
+    authority_kind: u8,
+    max_rows: u64,
+    holder: store.HolderId,
+    take body: Bytes,
+    take compare: Bytes,
+) -> Result[StreamLane, store.Error] {
     let empty = format.StreamRegister(
         rev: 0,
         sid: sid,
@@ -150,38 +161,52 @@ pkg fn stream_reg_fetch_once(
     max_rows: u64,
     deadline: u64,
 ) -> Result[format.StreamRegister, store.Error] waits {
+    let mut raw: Bytes = list.new()
+    let room = order.min(format.REG_LIMIT, format.stream_register_bytes(max_rows))
+        + 88
+        + format.BINDING_BYTES
+    let _ = stream_reg_fetch(mut client, dir, mut raw, room, deadline)?
+    manifest.stream_register_decode(raw, sid, 0)
+}
+
+fn stream_reg_fetch(
+    mut client: s3.Client,
+    dir: String,
+    mut raw: Bytes,
+    room: u64,
+    deadline: u64,
+) -> Result[s3.ETag, store.Error] waits {
     let key = types.capacity(
         bound bytes format.round8(string.byte_len(dir) + 3) {
             stream_key(dir, "reg")
         },
     )?
-    let room = order.min(format.REG_LIMIT, format.stream_register_bytes(max_rows))
-        + 88
-        + format.BINDING_BYTES
-    let mut raw: Bytes = types.capacity(
-        bound bytes (room + 64) {
-            list.with_capacity(room)
-        },
-    )?
+    list.clear(mut raw)
+    types.capacity(list.try_reserve(mut raw, room))?
     let (
         take outcome,
         take body,
     ) = s3.fetch(mut client, key, replace(mut raw, list.new()), deadline)
     raw = take body
     let meta = match take outcome {
-        Ok(found) => found,
+        Ok(take found) => take found,
         Error(take problem) => {
             if let NotFound = view problem {
                 return Error(format.disk_fault("reg", 0, Absent))
+            } else if let TooLarge = view problem {
+                return Error(format.disk_fault("reg", 0, Malformed))
             } else {
                 return Error(Remote(take problem))
             }
         },
     }
     if meta.size != list.len(raw) || meta.etag.len == 0 {
-        return Error(format.disk_fault("reg", 0, Truncated))
+        return Error(Remote(Fatal(Malformed)))
     }
-    manifest.stream_register_decode(raw, sid, 0)
+    if meta.size > room {
+        return Error(format.disk_fault("reg", 0, Malformed))
+    }
+    Ok(meta.etag)
 }
 
 fn stream_stalled(lane: StreamLane, store: store.StoreId, epoch: u64) -> bool {
@@ -200,34 +225,28 @@ pkg fn stream_reg_read(
     mut client: s3.Client,
     deadline: u64,
 ) -> Result[(), store.Error] waits {
-    let key = types.capacity(
-        bound bytes format.round8(string.byte_len(lane.dir) + 3) {
-            stream_key(lane.dir, "reg")
-        },
+    let tag = stream_reg_fetch(
+        mut client,
+        lane.dir,
+        mut lane.compare,
+        format.REG_LIMIT + 88 + format.BINDING_BYTES,
+        deadline,
     )?
-    list.clear(mut lane.compare)
-    let (
-        take outcome,
-        take buffer,
-    ) = s3.fetch(mut client, key, replace(mut lane.compare, list.new()), deadline)
-    lane.compare = take buffer
-    let meta = match take outcome {
-        Ok(take found) => take found,
-        Error(take problem) => {
-            if let NotFound = view problem {
-                return Error(format.disk_fault("reg", 0, Absent))
-            } else if let TooLarge = view problem {
-                return Error(format.disk_fault("reg", 0, Malformed))
-            } else {
-                return Error(Remote(take problem))
-            }
-        },
+    // Reuse a reader's cleared rows. Keep any live hold rows intact if the
+    // incoming register fails validation part way through decoding.
+    let mut rows = if list.len(lane.reg.rows) == 0 {
+        replace(mut lane.reg.rows, list.new())
+    } else {
+        list.new()
     }
-    if meta.size != list.len(lane.compare) || meta.etag.len == 0 {
-        return Error(Remote(Fatal(Malformed)))
-    }
-    lane.reg = manifest.stream_register_decode(lane.compare, lane.sid, lane.reg.rev)?
-    lane.tag = meta.etag
+    lane
+        .reg = manifest.stream_register_decode_reuse(
+        lane.compare,
+        lane.sid,
+        lane.reg.rev,
+        mut rows,
+    )?
+    lane.tag = tag
     Ok(())
 }
 
@@ -581,7 +600,13 @@ fn stream_fence_incarnation(
             },
             Some(gone) => probe.present + (gone - probe.present) / 2,
             None if probe.present < probe.start => probe.start,
-            None => 2 * probe.present + 1 - probe.start,
+            None => {
+                let at = int.saturating_add(probe.present, probe.present - probe.start + 1)
+                if at == probe.present {
+                    return Error(format.disk_fault("reg", 0, Malformed))
+                }
+                at
+            },
         }
         format.stream_batch_key(mut name, old_inc, at)
         let key = stream_key(dir, name)
@@ -631,7 +656,10 @@ fn stream_fence_incarnation(
                 match manifest.stream_batch_head(key, compare, sid, old_inc, term)? {
                     Term(_, _) => return Ok(term),
                     Rows(_) => {
-                        term += 1
+                        let Some(next) = int.checked_add(term, 1u64) else {
+                            return Error(format.disk_fault(key, 0, Malformed))
+                        }
+                        term = next
                     },
                 }
             },
@@ -660,6 +688,29 @@ fn stream_trigger_holds(trigger: Option[CollectingTrigger], reg: format.StreamRe
 
 type StreamElection = ElectionSkipped | Elected(Option[u64])
 
+// Validate the fence against the register we are about to replace. A
+// concurrent checkpoint can change its starting point between CAS attempts.
+fn stream_election_probe(reg: format.StreamRegister) -> Result[Option[FenceProbe], store.Error] {
+    let old_inc = reg.inc
+    if old_inc == 0 {
+        return Ok(None)
+    }
+    let start = match reg.index {
+        Some(x) if x.covers_inc == old_inc => {
+            let Some(next) = int.checked_add(x.covers_seq, 1u64) else {
+                return Error(format.disk_fault("reg", 0, Malformed))
+            }
+            next
+        },
+        None | Some(..) if reg.low_inc == old_inc => order.max(reg.low_seq, 1),
+        None | Some(..) => 1u64,
+    }
+    let Some(present) = int.checked_sub(start, 1u64) else {
+        return Error(format.disk_fault("reg", 0, Malformed))
+    }
+    Ok(Some(FenceProbe(old_inc, start, present, absent: None)))
+}
+
 // Election (§12.11.3 rule 7, §12.11.7 steps 1–4): reads `reg` (creating
 // `probe` and `reg` when absent), probes the endpoint's conditions on `probe`,
 // CASes `{rev + 1, inc + 1, holder, collecting, low, index, rows: []}` without
@@ -672,6 +723,7 @@ fn stream_elect_with_check(
     trigger: Option[CollectingTrigger],
     deadline: u64,
 ) -> Result[StreamElection, store.Error] waits {
+    stream_latched(lane)?
     if let Some(_) = lane.fence {
         return stream_elect_resume(mut lane, mut client, deadline)
     }
@@ -744,20 +796,29 @@ fn stream_elect_with_check(
     history.history_check_conditions(mut client, probe, mut lane.body, deadline)?
     let old_inc = lane.reg.inc
     let mut won = false
+    let mut fence: Option[FenceProbe] = None
     for attempt in 0 .. STREAM_REG_ATTEMPTS {
         if s3.deadline_after_ms(client, 0) >= deadline {
             break
         }
-        let mut elected = manifest.disk_allocation(
-            scoped fn() -> Result[format.StreamRegister, store.Error] {
-                Ok(clone(lane.reg))
-            },
-        )?
-        elected.rev = lane.reg.rev + 1
-        elected.inc = lane.reg.inc + 1
-        elected.holder = lane.holder
-        elected.collecting = collecting
-        list.clear(mut elected.rows)
+        fence = stream_election_probe(lane.reg)?
+        let Some(rev) = int.checked_add(lane.reg.rev, 1u64) else {
+            return Error(format.disk_fault("reg", 0, Malformed))
+        }
+        let Some(inc) = int.checked_add(old_inc, 1u64) else {
+            return Error(format.disk_fault("reg", 0, Malformed))
+        }
+        let elected = format.StreamRegister(
+            rev,
+            sid: lane.sid,
+            inc,
+            holder: lane.holder,
+            collecting,
+            low_inc: lane.reg.low_inc,
+            low_seq: lane.reg.low_seq,
+            index: lane.reg.index,
+            rows: list.new(),
+        )
         format.stream_register_encode(mut lane.body, elected, lane.authority_kind)?
         let (
             take outcome,
@@ -784,7 +845,7 @@ fn stream_elect_with_check(
                     break
                 }
                 if lane.reg.inc != old_inc {
-                    return Error(Latched(Superseded))
+                    return Error(stream_latch(mut lane, Superseded))
                 }
                 if !stream_trigger_holds(trigger, lane.reg) {
                     return Ok(ElectionSkipped)
@@ -801,18 +862,7 @@ fn stream_elect_with_check(
     }
     lane.inc = lane.reg.inc
     lane.seq = 1
-    if old_inc == 0 {
-        return Ok(Elected(None))
-    }
-    let start = match lane.reg.index {
-        Some(x) if x.covers_inc == old_inc => x.covers_seq + 1,
-        None | Some(..) => if lane.reg.low_inc == old_inc && lane.reg.low_seq > 1 {
-            lane.reg.low_seq
-        } else {
-            1u64
-        },
-    }
-    lane.fence = Some(FenceProbe(old_inc, start, present: start - 1, absent: None))
+    lane.fence = fence
     stream_elect_fence(mut lane, mut client, deadline)
 }
 
@@ -856,7 +906,7 @@ fn stream_elect_resume(
     stream_reg_read(mut lane, mut client, deadline)?
     if lane.reg.inc != lane.inc || lane.reg.holder != lane.holder {
         lane.fence = None
-        return Error(Latched(Superseded))
+        return Error(stream_latch(mut lane, Superseded))
     }
     stream_elect_fence(mut lane, mut client, deadline)
 }
@@ -933,6 +983,8 @@ fn stream_batch_put(
     deadline: u64,
 ) -> Result[(), store.Error] waits {
     let size = format.stream_batch_size(slices) + format.BINDING_BYTES
+    list.clear(mut lane.body)
+    list.clear(mut lane.compare)
     types.capacity(list.try_reserve(mut lane.body, size))?
     types.capacity(list.try_reserve(mut lane.compare, size))?
     format.stream_batch_encode(

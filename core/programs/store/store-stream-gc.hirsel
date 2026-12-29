@@ -519,6 +519,7 @@ type GcRebuild {
     old_inc: u64,
     term: u64,
     loaded: bool,
+    xindex_loaded: bool,
     scan_inc: u64,
     scan_seq: u64,
     starting_inc: bool,
@@ -530,6 +531,7 @@ fn stream_gc_rebuild_new(reg: format.StreamRegister, old_inc: u64, term: u64) ->
         old_inc,
         term,
         loaded: false,
+        xindex_loaded: false,
         scan_inc: order.max(reg.low_inc, 1),
         scan_seq: order.max(reg.low_seq, 1),
         starting_inc: true,
@@ -639,6 +641,42 @@ fn stream_holder_current(
     Ok(())
 }
 
+fn stream_gc_load_index(
+    mut gc: StreamGcState,
+    mut prefixes: Map[store.StoreId, String],
+    take loaded: format.XIndex,
+    now: u64,
+) -> Result[(), store.Error] {
+    let format.XIndex(entries: take entries, pins: take pins, ..) = take loaded
+    let mut names = 0u64
+    for pin in pins {
+        if string.byte_len(pin.prefix) != 0 {
+            names += 1
+        }
+    }
+    // Both service and collector start the rebuild with an empty map.
+    // Publish it with the pins only after every prefix copy has succeeded.
+    let mut restored_prefixes: Map[store.StoreId, String] = map.new()
+    types.capacity(map.try_reserve(mut restored_prefixes, names))?
+    types.capacity(list.try_reserve(mut gc.owed.settles, list.len(pins)))?
+    let mut restored = take pins
+    for i in 0 .. list.len(restored) {
+        restored[i].first_pinned_ns = now
+        if string.byte_len(restored[i].prefix) != 0 {
+            let prefix = types.capacity(
+                bound bytes format.round8(string.byte_len(restored[i].prefix)) {
+                    string.from(restored[i].prefix)
+                },
+            )?
+            map.insert(mut restored_prefixes, restored[i].store, take prefix)
+        }
+    }
+    prefixes = take restored_prefixes
+    gc.entries = take entries
+    gc.pins = take restored
+    Ok(())
+}
+
 // One rebuild step under `deadline`: loads `x-<k>` once, then reads the INDEX
 // of each later batch up to the terminal fence. `rebuild` passes a batch only
 // after its rows are recorded, and re-recording a row changes nothing.
@@ -653,43 +691,11 @@ fn stream_gc_rebuild_step(
 ) -> Result[(), store.Error] waits {
     if !rebuild.loaded {
         if let Some(meta) = lane.reg.index {
-            let Some(
+            if let Some(
                 take loaded,
-            ) = stream_xindex_fetch(mut client, lane.dir, lane.sid, meta, deadline)? else {
-                return Error(format.disk_fault(stream_key(lane.dir, "reg"), 0, Checksum))
-            }
-            let format.XIndex(
-                entries: take loaded_entries,
-                pins: take loaded_pins,
-                ..,
-            ) = take loaded
-            for take e in take loaded_entries {
-                types.capacity(list.try_reserve(mut gc.entries, 1))?
-                list.push(mut gc.entries, take e)
-            }
-            for take p in take loaded_pins {
-                let format.StreamPin(
-                    store: p_store,
-                    pin_inc,
-                    pin_seq,
-                    prefix: take p_prefix,
-                    ..,
-                ) = take p
-                if string.byte_len(p_prefix) != 0 {
-                    let _ = map.try_reserve(mut prefixes, 1)
-                    map.insert(mut prefixes, p_store, string.from(p_prefix))
-                }
-                stream_gc_reserve_pin(mut gc)?
-                list.push(
-                    mut gc.pins,
-                    format.StreamPin(
-                        store: p_store,
-                        pin_inc,
-                        pin_seq,
-                        prefix: take p_prefix,
-                        first_pinned_ns: now,
-                    ),
-                )
+            ) = stream_xindex_fetch(mut client, lane.dir, lane.sid, meta, deadline)? {
+                stream_gc_load_index(mut gc, mut prefixes, take loaded, now)?
+                rebuild.xindex_loaded = true
             }
         }
         rebuild.loaded = true
@@ -700,14 +706,20 @@ fn stream_gc_rebuild_step(
         // A checkpoint covers frame locations, including those for released Places.
         // Skip their INDEX rows but still locate every retained incarnation's TERM.
         if rebuild.starting_inc {
-            if let Some(meta) = lane.reg.index {
+            if let Some(meta) = lane.reg.index && rebuild.xindex_loaded {
                 if rebuild.scan_inc == meta.covers_inc {
-                    rebuild.scan_seq = order.max(rebuild.scan_seq, meta.covers_seq + 1)
+                    let Some(next) = int.checked_add(meta.covers_seq, 1u64) else {
+                        return Error(format.disk_fault("reg", 0, Malformed))
+                    }
+                    rebuild.scan_seq = order.max(rebuild.scan_seq, next)
                 } else if rebuild.scan_inc < meta.covers_inc {
                     for entry in gc.entries {
                         for (bi, bs) in entry.batches {
                             if bi == rebuild.scan_inc {
-                                rebuild.scan_seq = order.max(rebuild.scan_seq, bs + 1)
+                                let Some(next) = int.checked_add(bs, 1u64) else {
+                                    return Error(format.disk_fault("reg", 0, Malformed))
+                                }
+                                rebuild.scan_seq = order.max(rebuild.scan_seq, next)
                             }
                         }
                     }
@@ -992,10 +1004,10 @@ fn stream_publish_index(
         match take outcome {
             Ok(Applied(_)) => (),
             Ok(Mismatch) => {
-                let mut other: Bytes = list.new()
-                types.capacity(list.try_reserve(mut other, list.len(raw)))?
-                match history.history_fetch(mut client, key, mut other, deadline) {
-                    Ok(_) if other == raw => (),
+                list.clear(mut lane.compare)
+                types.capacity(list.try_reserve(mut lane.compare, list.len(raw)))?
+                match history.history_fetch(mut client, key, mut lane.compare, deadline) {
+                    Ok(_) if lane.compare == raw => (),
                     Ok(_) => continue,
                     Error(take why) => {
                         if let Remote(TooLarge) = view why {
@@ -1030,18 +1042,17 @@ fn stream_gc_poll_pins(mut s: StreamService, deadline: u64) -> Result[(), store.
         return Ok(())
     }
     let now = host.mono_ns(s.clock)
-    let mut targets: List[(store.StoreId, String)] = list.new()
-    for held_pin in s.gc.pins {
-        let mut served = false
-        for sl in s.slots {
-            if let Some(SlotPlace(store: slot_store, phase: Serving(_), ..)) = sl.place {
-                if types.same(slot_store.hi, slot_store.lo, held_pin.store.hi, held_pin.store.lo) {
-                    served = true
-                    break
-                }
-            }
+    let mut serving: Map[store.StoreId, ()] = map.new()
+    types.capacity(map.try_reserve(mut serving, list.len(s.slots)))?
+    for sl in s.slots {
+        if let Some(SlotPlace(store, phase: Serving(_), ..)) = sl.place {
+            map.insert(mut serving, store, ())
         }
-        if served {
+    }
+    let mut targets: List[(store.StoreId, String, u64)] = list.new()
+    types.capacity(list.try_reserve(mut targets, list.len(s.gc.pins)))?
+    for held_pin in s.gc.pins {
+        if map.contains(serving, held_pin.store) {
             continue
         }
         let pfx = if string.byte_len(held_pin.prefix) != 0 {
@@ -1052,10 +1063,9 @@ fn stream_gc_poll_pins(mut s: StreamService, deadline: u64) -> Result[(), store.
                 None => continue,
             }
         }
-        types.capacity(list.try_reserve(mut targets, 1))?
-        list.push(mut targets, (held_pin.store, take pfx))
+        list.push(mut targets, (held_pin.store, take pfx, held_pin.first_pinned_ns))
     }
-    for (store, place_prefix) in targets {
+    for (store, place_prefix, first_pinned_ns) in targets {
         let obs_inc = s.lane.inc
         let obs_seq = if s.lane.seq > 1 {
             s.lane.seq - 1
@@ -1111,23 +1121,145 @@ fn stream_gc_poll_pins(mut s: StreamService, deadline: u64) -> Result[(), store.
             let ttl_ns = int.saturating_mul(s.plan.limits.pin_ttl_s, 1000000000)
             let pins_limit: u64 = int.widen(s.plan.limits.max_pins)
             let at_cap = list.len(s.gc.pins) >= pins_limit - 1
-            let mut straggler = at_cap
-            if !straggler {
-                for hp in s.gc.pins {
-                    if types.same(hp.store.hi, hp.store.lo, store.hi, store.lo)
-                        && now >= int.saturating_add(hp.first_pinned_ns, ttl_ns) {
-                        straggler = true
-                        break
-                    }
-                }
-            }
-            if straggler {
+            if at_cap
+                || (
+                    now >= int.saturating_add(first_pinned_ns, ttl_ns)
+                        && option.is_some(stream_gc_pin_index(s.gc.pins, store))
+                ) {
                 if let Some(
                     take ask,
                 ) = janitor_observation(StragglerPin, capture, place_prefix, attach) {
                     stream_push_janitor_ask(mut s, take ask)
                 }
             }
+        }
+    }
+    Ok(())
+}
+
+@test
+fn stream_gc_rebuild_quarantines_xindex(
+    c: Clock,
+    tasks: Tasks,
+    r: Random,
+) -> Result[(), store.Error] waits {
+    let mut spec = s3.bucket.spec(3136)
+    spec.server_bytes = 4194304
+    let sim = s3.bucket.start(tasks, c, take spec)
+    let mut client = stream_law_client(sim, tasks, r, 1)?
+    let sid = Id(hi: 3136, lo: 1)
+    let mut lane = stream_lane(sid, 1, 8, store.HolderId(hi: 3136, lo: 2))?
+    let due = s3.deadline_after_ms(client, 10000)
+    stream_start_fresh(mut lane, mut client, due)?
+    let id = store.StoreId(hi: 3136, lo: 3)
+    let slices: List[
+        format.BatchSlice,
+    ] = [format.BatchSlice(store: id, epoch: 5, frames: 1, octets: clone(b"abc"))]
+    let body_room = list.capacity(lane.body)
+    let compare_room = list.capacity(lane.compare)
+    for seq in 1u64 .. 4 {
+        list.fill(mut lane.body, body_room - list.len(lane.body), 0u8)
+        list.fill(mut lane.compare, compare_room - list.len(lane.compare), 0u8)
+        let decided = stream_cycle(mut lane, mut client, slices, due)?
+        assert(list.len(decided) == 1 && decided[0].acked && decided[0].seq == seq)
+        assert(list.capacity(lane.body) == body_room && list.capacity(lane.compare) == compare_room)
+    }
+    let Some(term) = stream_start_elect(mut lane, mut client, 2000)? else {
+        fail("missing TERM")
+    }
+    assert(term == 4)
+    lane.reg.low_inc = 1
+    lane.reg.low_seq = 2
+    for k in 1u64 .. 5 {
+        let idx = format.XIndex(
+            k,
+            low_inc: 1,
+            low_seq: 2,
+            covers_inc: 1,
+            covers_seq: 2,
+            entries: [format.XIndexEntry(store: id, epoch: 5, batches: [(1u64, 2u64)])],
+            pins: [
+                format.StreamPin(
+                    store: id,
+                    pin_inc: 1,
+                    pin_seq: 2,
+                    prefix: "p/",
+                    first_pinned_ns: 0,
+                ),
+            ],
+        )
+        let mut raw: Bytes = list.new()
+        lane.reg.index = Some(format.stream_xindex_encode(mut raw, sid, 1, 1, idx)?)
+        if k != 4 {
+            if k == 2 {
+                raw[0] = 0xffu8
+            } else if k == 3 {
+                list.truncate(mut raw, 72)
+            }
+            let mut name = string.with_capacity(32)
+            stream_xindex_key(mut name, k)
+            let (take outcome, _) = s3.store(mut client, stream_key(lane.dir, name), take raw, due)
+            let _ = outcome ?=> Remote
+        }
+        let mut gc = stream_gc_new()
+        let mut prefixes: Map[store.StoreId, String] = map.new()
+        stream_gc_rebuild(mut gc, mut prefixes, mut client, mut lane, 1, term, 77, 2000)?
+        assert(list.len(gc.pins) == 1 && gc.pins[0].store == id)
+        assert(
+            gc.pins[0].pin_inc == 1 && gc.pins[0].pin_seq == 2 && gc.pins[0].first_pinned_ns == 77,
+        )
+        assert(list.len(gc.entries) == 1 && gc.entries[0].store == id && gc.entries[0].epoch == 5)
+        assert(gc.entries[0].batches == [(1u64, 2u64), (1u64, 3u64)] && gc.fences == [(1u64, 4u64)])
+        if k == 1 {
+            assert(option.unwrap(map.get(prefixes, id)) == "p/")
+        } else {
+            assert(map.len(prefixes) == 0)
+        }
+    }
+    drop(take client)
+    let _ = s3.bucket.finish(take sim)
+    Ok(())
+}
+
+@test
+fn stream_gc_rebuild_reserves_pin_prefixes() -> Result[(), store.Error] {
+    for count in [1u64, 8u64, 33u64] {
+        let mut pins: List[format.StreamPin] = list.with_capacity(count)
+        for i in 0 .. count {
+            list.push(
+                mut pins,
+                format.StreamPin(
+                    store: store.StoreId(hi: 1, lo: i),
+                    pin_inc: 1,
+                    pin_seq: 1,
+                    prefix: "known/",
+                    first_pinned_ns: 0,
+                ),
+            )
+        }
+        let idx = format.XIndex(
+            k: 1,
+            low_inc: 1,
+            low_seq: 1,
+            covers_inc: 1,
+            covers_seq: 1,
+            entries: list.new(),
+            pins: take pins,
+        )
+        let mut gc = stream_gc_new()
+        let mut prefixes: Map[store.StoreId, String] = map.new()
+        let denied = clone(idx)
+        let attempt = bound bytes 1 {
+            stream_gc_load_index(mut gc, mut prefixes, take denied, 10)
+        }
+        let Ok(Error(Full(Allocation(_)))) = attempt else {
+            fail("a refused prefix reservation escaped the Store error boundary")
+        }
+        assert(list.len(gc.pins) == 0 && map.len(prefixes) == 0)
+        stream_gc_load_index(mut gc, mut prefixes, take idx, 10)?
+        assert(map.len(prefixes) == count && list.len(gc.pins) == count)
+        for restored in gc.pins {
+            assert(option.unwrap(map.get(prefixes, restored.store)) == "known/")
         }
     }
     Ok(())

@@ -7,10 +7,9 @@ fn stream_follow_apply_sealed_range(
     domain: core.Cell[u64],
     mut client: s3.Client,
     mut buffers: host_stream.TailBuffers,
-    root: String,
     place_prefix: String,
     head_witness: Bytes,
-    authority_kind: u8,
+    mut seal_lane: host_stream.StreamLane,
     st: format.SealedTail,
     from_seq: u64,
     store: StoreId,
@@ -19,8 +18,9 @@ fn stream_follow_apply_sealed_range(
     ceiling: u64,
     deadline: u64,
 ) -> Result[bool, Error] waits {
-    let mut seal_lane = host_stream.stream_reader_lane(st.tail.sid, authority_kind)?
-    seal_lane.dir = host_stream.stream_key(root, host_stream.stream_dir(st.tail.sid))
+    // Start the sealed scan with the live lane's storage and a fresh revision.
+    seal_lane.reg.rev = 0
+    list.clear(mut seal_lane.reg.rows)
     host_stream.stream_at_root(
         mut client,
         scoped fn(mut c: s3.Client) -> Result[bool, Error] waits {
@@ -181,7 +181,9 @@ fn stream_follow_capture(
         Some(old_capture) => old_capture.resident,
         None => 0u64,
     }
-    let avail = ceiling - old_charge
+    let Some(avail) = int.checked_sub(ceiling, old_charge) else {
+        return Error(Full(Resident(Capacity(requested: old_charge, available: ceiling))))
+    }
     let mut buffers = host_stream.stream_tail_buffers()?
     let mut scratch = manifest.disk_allocation(
         fn() -> Result[Bytes, Error] {
@@ -419,13 +421,19 @@ fn stream_follow_capture(
         let store = cur_head.store
         let epoch = cur_head.pair.epoch
         let mut lane = match replace(mut cached_lane, None) {
-            Some(take held) if format.stream_same(held.sid, tail.sid) => take held,
-            Some(..) | None => {
+            Some(take held) => take held,
+            None => {
                 let mut fresh = host_stream.stream_reader_lane(tail.sid, source.authority_kind)?
-                fresh.dir = host_stream.stream_key(root, host_stream.stream_dir(tail.sid))
+                fresh.dir = host_stream.stream_key(root, fresh.dir)
                 take fresh
             },
         }
+        if !format.stream_same(lane.sid, tail.sid) {
+            lane.sid = tail.sid
+            lane.dir = host_stream.stream_key(root, host_stream.stream_dir(tail.sid))
+        }
+        lane.reg.rev = 0
+        list.clear(mut lane.reg.rows)
         let deadline = source.deadline
         let witness = match view previous {
             Some(prior) if !advanced_anything => {
@@ -544,10 +552,6 @@ fn stream_follow_capture(
                 )
             }
         }
-        // Reuse storage only. A new round starts with no observed register revision.
-        lane.reg.rev = 0
-        lane.reg.rows = list.new()
-        cached_lane = Some(take lane)
         // Head changed: check Case B (epoch > e with sealed containing (S, inc, ..., cutoff k)).
         let after_head = after_cap.head
         let mut case_b_idx: Option[u64] = None
@@ -593,10 +597,9 @@ fn stream_follow_capture(
                     source.direct_floor,
                     mut source.client,
                     mut buffers,
-                    root,
                     place_prefix,
                     scratch,
-                    source.authority_kind,
+                    mut lane,
                     st_j,
                     stop_seq,
                     store,
@@ -683,9 +686,11 @@ fn stream_follow_capture(
                 cur_bytes = clone(scratch)
                 scan_from = next_live_seq
                 advanced_anything = true
+                cached_lane = Some(take lane)
                 continue
             }
         }
+        cached_lane = Some(take lane)
         // Case C: re-follow from the new head in exact history order.
         let (
             h3,
