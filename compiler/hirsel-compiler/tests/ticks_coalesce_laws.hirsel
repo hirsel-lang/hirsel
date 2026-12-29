@@ -173,3 +173,285 @@ fn adjacent_lengths_refuse_at_distinct_sites_and_spend_exactly_two_steps() {
         assert(result.unwrap(adjacent_lengths(b"x", b"yz", 2 + extra)) == (3, extra))
     }
 }
+
+fn count_tick_insts(b: ir.Body) -> u64 {
+    let mut n = 0u64
+    for i in 0u64 .. list.len(b.insts) {
+        if machine.inline_task_guard(b, i) == Some(true) {
+            n += 1
+        }
+    }
+    n
+}
+
+fn count_plan_tick_guards(b: ir.Body) -> u64 {
+    let Ok(take xp) = direct.select(b) else {
+        fail("x86-64 direct.select refused")
+    }
+    let mut guards = 0u64
+    for blk in view xp.blocks {
+        for op in view blk.ops {
+            if let machine.TaskGuard(tick: true, ..) = op {
+                guards += 1
+            }
+        }
+    }
+    guards
+}
+
+@test
+fn coalesced_ticks_keep_one_task_guard_and_exact_slow_sites() {
+    for n in [5u64, 8u64] {
+        let straight = adjacent_task_ticks(n, "  v3 = bitxor v1, v2\n")
+        let done = auto_body(straight)
+        wf_verify_direct(done)
+        assert(count_tick_insts(done) == 1, "expected 1 tick inst for n=\(n)")
+        assert(count_plan_tick_guards(done) == 1, "expected 1 TaskGuard for n=\(n)")
+        for cancel in [false, true] {
+            let mut vm = rn_vm()
+            vm.cancel = cancel
+            let got = rn_exec(mut vm, [], done, [0, 40, 2])
+            let want: Option[List[u64]] = if cancel {
+                None
+            } else {
+                Some([42])
+            }
+            assert(got == want && !map.contains(vm.mem, RN_STEPS))
+        }
+        for window in [1u64, 2u64, 3u64, n, n + 1] {
+            for left in [1u64, 2u64, n - 1, n, n + 1] {
+                if left > window {
+                    continue
+                }
+                for refills in [0u64, 1u64, 3u64] {
+                    for cancel in [false, true] {
+                        let want = adjacent_outcome(straight, left, window, refills, 2, cancel)
+                        let got = adjacent_outcome(done, left, window, refills, 2, cancel)
+                        assert(
+                            got == want, "n=\(n) left=\(left) window=\(window) refills=\(refills)",
+                        )
+                    }
+                }
+            }
+        }
+        let trapped = adjacent_task_ticks(n, "  v3 = div u64 v2, v1 fail b1\n")
+        let done_trapped = auto_body(trapped)
+        wf_verify_direct(done_trapped)
+        assert(count_tick_insts(done_trapped) == 2, "expected 2 tick insts with trap for n=\(n)")
+        assert(count_plan_tick_guards(done_trapped) == 2)
+    }
+}
+
+fn chained_partial_forks(stages: u64) -> ir.Body {
+    let fail_blk = stages
+    let ret_blk = stages + 1
+    let mut text = "graph v1\nvalues \(2 + stages * 3)\nb0(v0, v1):\n"
+    for s in 0u64 .. stages {
+        let site = 2 + s * 3
+        let bit = site + 1
+        let cond = site + 2
+        if s != 0 {
+            string.push(mut text, "b\(s):\n")
+        }
+        let next_blk = if s + 1 == stages {
+            ret_blk
+        } else {
+            s + 1
+        }
+        string.push(
+            mut text, "  v\(site) = const \(201 + s)\n  call rt.task_tick (v\(site)) fail b\(fail_blk)\n  v\(bit) = const \(1u64 << s)\n  v\(cond) = bitand v0, v\(bit)\n  branch v\(cond), b\(next_blk), b\(ret_blk)\n",
+        )
+    }
+    string.push(mut text, "b\(fail_blk):\n  propagate\nb\(ret_blk):\n  return v1\n")
+    let mut b = load(text)
+    b.task_base = lower.task_base(0)
+    rv_finish(take b)
+}
+
+@test
+fn chained_partial_forks_do_not_multiply_task_guards() {
+    let raw = chained_partial_forks(6)
+    let done = auto_body(raw)
+    wf_verify_direct(done)
+    // Partial forks flush once before branching instead of cloning waiting ticks onto every arm.
+    assert(count_tick_insts(done) == 6, "got \(count_tick_insts(done)) ticks")
+    assert(count_plan_tick_guards(done) == 6)
+    for mask in [0u64, 1u64, 7u64, 63u64] {
+        for left in [1u64, 2u64, 4u64, 7u64] {
+            let mut vm_raw = stepped_vm()
+            rn_store(mut vm_raw, RN_STEPS, left)
+            let want = rn_exec(mut vm_raw, [], raw, [mask, 99])
+            let mut vm_done = stepped_vm()
+            rn_store(mut vm_done, RN_STEPS, left)
+            let got = rn_exec(mut vm_done, [], done, [mask, 99])
+            assert(got == want && rn_load(vm_done, RN_STEPS) == rn_load(vm_raw, RN_STEPS))
+        }
+    }
+}
+
+@test
+fn pending_ticks_coalesce_into_adjacent_task_work() {
+    let source =
+        #|fn compare_pair(a: Bytes, b: Bytes) -> Order {
+        #|    list.compare_bytes(a, b)
+        #|}
+        #|fn main(tasks: Tasks) -> u64 waits { 0 }
+        #|
+    let raw = lowered_first_body(source)
+    let bodies = led_loops([raw])
+    let done = view bodies[0]
+    wf_verify_direct(done)
+    // Entry tick is absorbed across the work_quanta diamond into task_work's single STEP_WORD
+    // debit: zero task_ticks remain in b0, and only ONE STEP_WORD Read exists across the body.
+    let mut entry_ticks = 0u64
+    for i in int.widen(done.blocks[0].insts.start) .. ir.end(done.blocks[0].insts) {
+        if machine.inline_task_guard(done, i) == Some(true) {
+            entry_ticks += 1
+        }
+    }
+    let mut step_reads = 0u64
+    for inst in view done.insts {
+        if let ir.Read(address: a, ..) = inst && ir.step_counter(done, a) {
+            step_reads += 1
+        }
+    }
+    assert(entry_ticks == 0 && step_reads == 1, graph.print(done))
+    let probe = fill_call_probe(done, "task_work_steps")
+    let tick_probe = fill_call_probe(done, "task_tick")
+    for left in [0u64, 1u64, 2u64, 3u64, 4u64, 10u64] {
+        let mut vm = rn_vm()
+        let a_data = rn_alloc(mut vm, 4)
+        let b_data = rn_alloc(mut vm, 4)
+        for k in 0u64 .. 4 {
+            rn_put_byte(mut vm, a_data + k, 65 + k)
+            rn_put_byte(mut vm, b_data + k, 65 + k)
+        }
+        let a_hdr = loop_list(mut vm, a_data, 4)
+        let b_hdr = loop_list(mut vm, b_data, 4)
+        if left == 0 {
+            // Unmetered task: neither fast debit writes STEP_WORD, and cancel is honored.
+            assert(rn_exec(mut vm, [], done, [a_hdr, b_hdr]) != None)
+            assert(!map.contains(vm.mem, RN_STEPS))
+            vm.cancel = true
+            assert(rn_exec(mut vm, [], done, [a_hdr, b_hdr]) == None)
+            continue
+        }
+        rn_store(mut vm, RN_WINDOW, left)
+        rn_store(mut vm, RN_STEPS, left)
+        if left == 1 {
+            // Budget exhausted at the entry tick before task_work_steps runs.
+            let hit = option.unwrap(rn_exec(mut vm, [], tick_probe, [a_hdr, b_hdr]))
+            assert(list.len(hit) == 1 && hit[0] != 0 && rn_load(vm, RN_STEPS) == 1)
+        } else if left <= 3 {
+            // Entry tick spends 1 step, then task_work_steps (cost 2 for 4+4=8 bytes) takes slow.
+            let slow = option.unwrap(rn_exec(mut vm, [], probe, [a_hdr, b_hdr]))
+            assert(list.len(slow) == 4 && slow[0] == 8 && slow[1] == 12 && slow[2] == 1)
+            assert(rn_load(vm, RN_STEPS) == left - 1)
+        } else {
+            // Fast path pays entry tick (1) + compare_bytes work (2) = 3 in one debit.
+            let out = option.unwrap(rn_exec(mut vm, [], probe, [a_hdr, b_hdr]))
+            assert(list.len(out) == 1 && rn_load(vm, RN_STEPS) == left - 3)
+        }
+    }
+}
+
+fn work_charge_fixture(slow_body: String, after_debit_body: String) -> ir.Body {
+    let prefix =
+        #|graph v1
+        #|values 10
+        #|addr a0 = context field 2
+        #|addr a1 = context field 2
+        #|b0(v0):
+        #|  v1 = const 101
+        #|  v2 = const 202
+        #|  v3 = const 0
+        #|  v4 = const 1
+        #|  call rt.task_tick (v1) fail b4
+        #|  address a0
+        #|  v5 = read a0
+        #|  v6 = lt u64 v0, v5
+        #|  branch v6, b1, b2
+        #|b1:
+        #|  v7 = sub v5, v0
+        #|  address a1
+        #|  store a1, v7
+        #|  jump b3
+        #|b2:
+        #|
+    let text = "\(prefix)\(slow_body)b3:\n\(after_debit_body)b4:\n  propagate\n"
+    let mut b = load(text)
+    b.task_base = lower.task_base(0)
+    rv_finish(take b)
+}
+
+@test
+fn work_charge_coalescing_visits_debit_continuation_and_guards_slow_and_fits() {
+    // 1. `b2` (slow) returns directly after `task_work_steps`, leaving `b3` (`after_debit`)
+    //    `one_way` with a tick whose site `Const` (`v2`) lived in `b0`. `wait_ticks` must push
+    //    `after_debit` onto `todo` so `v2` is rematerialized and IR stays valid.
+    let one_way_after = work_charge_fixture(
+        "  call rt.task_work_steps (v0, v3, v4, v1) fail b4\n  return v0\n",
+        "  call rt.task_tick (v2) fail b4\n  return v4\n",
+    )
+    let done_after = auto_body(one_way_after)
+    assert(ir.validate(done_after, ir.After) == Ok(()), graph.print(done_after))
+    wf_verify_direct(done_after)
+    let mut entry_ticks = 0u64
+    for i in int.widen(done_after.blocks[0].insts.start) .. ir.end(done_after.blocks[0].insts) {
+        if machine.inline_task_guard(done_after, i) == Some(true) {
+            entry_ticks += 1
+        }
+    }
+    assert(entry_ticks == 0, graph.print(done_after))
+    for left in [1u64, 2u64, 5u64, 8u64] {
+        let mut vm_raw = stepped_vm()
+        rn_store(mut vm_raw, RN_STEPS, left)
+        let want = rn_exec(mut vm_raw, [], one_way_after, [2])
+        let mut vm_done = stepped_vm()
+        rn_store(mut vm_done, RN_STEPS, left)
+        let got = rn_exec(mut vm_done, [], done_after, [2])
+        assert(got == want && rn_load(vm_done, RN_STEPS) == rn_load(vm_raw, RN_STEPS))
+    }
+
+    // 2. `fits` (`v6`) is also read in `b2` (`uses[fits] > 1`): must NOT coalesce/delete `v6`.
+    let multi_use_fits = work_charge_fixture(
+        "  call rt.task_work_steps (v0, v3, v4, v1) fail b4\n  return v6\n",
+        "  return v4\n",
+    )
+    let done_fits = auto_body(multi_use_fits)
+    assert(ir.validate(done_fits, ir.After) == Ok(()), graph.print(done_fits))
+    wf_verify_direct(done_fits)
+    for left in [1u64, 2u64, 5u64] {
+        let mut vm_raw = stepped_vm()
+        rn_store(mut vm_raw, RN_STEPS, left)
+        let want = rn_exec(mut vm_raw, [], multi_use_fits, [2])
+        let mut vm_done = stepped_vm()
+        rn_store(mut vm_done, RN_STEPS, left)
+        let got = rn_exec(mut vm_done, [], done_fits, [2])
+        assert(got == want && rn_load(vm_done, RN_STEPS) == rn_load(vm_raw, RN_STEPS))
+    }
+
+    // 3. `b2` does NOT call `task_work_steps`: must NOT coalesce the entry tick into `b0`'s
+    //    `STEP_WORD` compare or jump to `b2` after a slow refill.
+    let unrelated_slow = work_charge_fixture("  return v3\n", "  return v4\n")
+    let done_unrelated = auto_body(unrelated_slow)
+    assert(ir.validate(done_unrelated, ir.After) == Ok(()), graph.print(done_unrelated))
+    wf_verify_direct(done_unrelated)
+    let mut kept_entry_ticks = 0u64
+    for i in int.widen(done_unrelated.blocks[0].insts.start)
+        .. ir.end(done_unrelated.blocks[0].insts) {
+        if machine.inline_task_guard(done_unrelated, i) == Some(true) {
+            kept_entry_ticks += 1
+        }
+    }
+    assert(kept_entry_ticks == 1, graph.print(done_unrelated))
+    for left in [1u64, 2u64, 5u64] {
+        let mut vm_raw = stepped_vm()
+        rn_store(mut vm_raw, RN_STEPS, left)
+        let want = rn_exec(mut vm_raw, [], unrelated_slow, [2])
+        let mut vm_done = stepped_vm()
+        rn_store(mut vm_done, RN_STEPS, left)
+        let got = rn_exec(mut vm_done, [], done_unrelated, [2])
+        assert(got == want && rn_load(vm_done, RN_STEPS) == rn_load(vm_raw, RN_STEPS))
+    }
+}

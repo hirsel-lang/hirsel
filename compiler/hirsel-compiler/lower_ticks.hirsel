@@ -145,16 +145,47 @@ type Waiting {
     // The ways into each block, and whether a tick that waits at its start meets another.
     ways: List[u64],
     meets: List[Option[bool]],
+    diamond_join: List[bool],
+    uses: List[u64],
     // The blocks that take the ticks a way out left waiting: the ticks, where it goes, the block.
     left: List[(List[u64], u64, ir.BlockId)]
 }
 
+type WorkCharge {
+    cost: ir.ValueId,
+    fits: u64,
+    exact: Option[u64],
+    cond: u64,
+    debit_edge: u64,
+    slow_edge: u64,
+    debit: u64,
+    slow: u64,
+    sub_ty: ir.Int,
+    origin: ir.Origin,
+}
+
 fn waiting_ticks(b: ir.Body) -> Option[ir.Body] {
+    if !ticks(b, 0, list.len(b.insts)) {
+        return None
+    }
+    let uses = tick_uses(b)?
     let n = list.len(b.blocks)
-    let mut q = Waiting(ways: ir.empty_list(), meets: ir.empty_list(), left: ir.empty_list())
+    let mut q = Waiting(
+        ways: ir.empty_list(),
+        meets: ir.empty_list(),
+        diamond_join: ir.empty_list(),
+        uses: clone(uses),
+        left: ir.empty_list(),
+    )
     ir.fill(mut q.ways, n, 0)
     ir.fill(mut q.meets, n, None)
+    ir.fill(mut q.diamond_join, n, false)
     count_ways(b, mut q.ways)
+    for t in 0u64 .. n {
+        if let Some((_, _, join)) = pure_diamond_join(b, q, t) {
+            q.diamond_join[join] = true
+        }
+    }
     let mut found = false
     for t in 0u64 .. n {
         for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
@@ -164,7 +195,6 @@ fn waiting_ticks(b: ir.Body) -> Option[ir.Body] {
     if !found {
         return None
     }
-    let uses = tick_uses(b)?
     let mut w = ir.dup(b)
     let mut k = ticking(b, [])
     ir.fill(mut k.written, list.len(b.insts), false)
@@ -173,7 +203,7 @@ fn waiting_ticks(b: ir.Body) -> Option[ir.Body] {
     }
     let mut todo: List[(u64, List[u64])] = ir.empty_list()
     for t in 0u64 .. n {
-        if t != 0 && q.ways[t] == 1 {
+        if t != 0 && q.ways[t] == 1 || q.diamond_join[t] {
             continue
         }
         ir.push(mut todo, (t, ir.empty_list()))
@@ -208,32 +238,276 @@ fn one_way(q: Waiting, t: u64) -> bool {
     t != 0 && q.ways[t] == 1
 }
 
-// Whether a tick that waits from instruction `from` of block `t` meets another. At a fork at
-// least half the ways must, since each of the others takes a copy of what waits.
+// Whether block `t` is a pure, trap-free, tick-free arm jumping unconditionally to `join`.
+fn pure_diamond_arm(b: ir.Body, q: Waiting, t: u64) -> Option[u64] {
+    if !one_way(q, t) {
+        return None
+    }
+    let ir.Jump(e) = b.blocks[t].term else {
+        return None
+    }
+    for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+        let inst = b.insts[i]
+        if step_tick(b, i) || ir.fail_of(b, inst) != None || !waits_past(b, inst) {
+            return None
+        }
+    }
+    Some(int.widen(b.edges[int.widen(e.id)].target.id))
+}
+
+// Whether block `t` branches over two pure single-entry arms that reconverge exclusively at `join`.
+fn pure_diamond_join(b: ir.Body, q: Waiting, t: u64) -> Option[(u64, u64, u64)] {
+    let ir.Branch(yes: ey, no: en, ..) = b.blocks[t].term else {
+        return None
+    }
+    let y: u64 = int.widen(b.edges[int.widen(ey.id)].target.id)
+    let n: u64 = int.widen(b.edges[int.widen(en.id)].target.id)
+    if y == n {
+        return None
+    }
+    let jy = pure_diamond_arm(b, q, y)?
+    let jn = pure_diamond_arm(b, q, n)?
+    if jy != jn || jy == 0 || jy == t || jy == y || jy == n || q.ways[jy] != 2 {
+        return None
+    }
+    Some((y, n, jy))
+}
+
+// Whether block `t` from instruction `from` ends in a `task_work` inline fast-path debit
+// whose `STEP_WORD` check can absorb pending fixed ticks without altering slow-path sites.
+fn match_work_charge(b: ir.Body, q: Waiting, t: u64, from: u64) -> Option[WorkCharge] {
+    if b.task_base == 0 || list.is_empty(q.uses) {
+        return None
+    }
+    let ir.Branch(condition: cond_val, yes: yes_e, no: no_e) = b.blocks[t].term else {
+        return None
+    }
+    let cond = ir.value_name(cond_val)
+    let end = ir.end(b.blocks[t].insts)
+    let mut window = PR_NONE
+    let mut read_origin = b.origins[from]
+    let mut cost = value_of(0)
+    let mut fits = PR_NONE
+    let mut inverted = false
+    let mut exact: Option[u64] = None
+    let mut has_and = false
+    for i in from .. end {
+        let inst = b.insts[i]
+        if step_access(b, inst) {
+            if let ir.Place(fail: None, ..) = inst {
+                continue
+            }
+            if let ir.Read(result: r, ..) = inst && window == PR_NONE {
+                window = ir.value_name(r)
+                read_origin = b.origins[i]
+                if q.uses[window] != 2 {
+                    return None
+                }
+                continue
+            }
+            return None
+        }
+        if !only_words(inst) {
+            return None
+        }
+        if let ir.Compare(op: op, ty: ir.U64, result: r, left: l, right: x) = inst {
+            let ln = ir.value_name(l)
+            let xn = ir.value_name(x)
+            if window != PR_NONE && (ln == window || xn == window) {
+                if fits != PR_NONE {
+                    return None
+                }
+                if op == ir.Lt && xn == window && ln != window {
+                    cost = l
+                    inverted = false
+                } else if op == ir.Gt && ln == window && xn != window {
+                    cost = x
+                    inverted = false
+                } else if op == ir.Ge && xn == window && ln != window {
+                    cost = l
+                    inverted = true
+                } else if op == ir.Le && ln == window && xn != window {
+                    cost = x
+                    inverted = true
+                } else {
+                    return None
+                }
+                fits = ir.value_name(r)
+                continue
+            }
+        }
+        if let ir.Binary(op: ir.BitAnd, result: r, left: l, right: x, fail: None, ..) = inst {
+            let ln = ir.value_name(l)
+            let xn = ir.value_name(x)
+            if fits != PR_NONE && ir.value_name(r) == cond && !inverted {
+                if ln == fits && xn != window {
+                    exact = Some(xn)
+                    has_and = true
+                    continue
+                }
+                if xn == fits && ln != window {
+                    exact = Some(ln)
+                    has_and = true
+                    continue
+                }
+            }
+        }
+        // Any other pure word instruction in the tail must not read `window` or `fits`.
+        if inst_reads_name(inst, window) || (fits != PR_NONE && inst_reads_name(inst, fits)) {
+            return None
+        }
+    }
+    if window == PR_NONE || fits == PR_NONE || q.uses[fits] != 1 {
+        return None
+    }
+    if !has_and && cond != fits {
+        return None
+    }
+    if has_and && q.uses[cond] != 1 {
+        return None
+    }
+    let debit_edge: u64 = int.widen(
+        if inverted {
+            no_e.id
+        } else {
+            yes_e.id
+        },
+    )
+    let slow_edge: u64 = int.widen(
+        if inverted {
+            yes_e.id
+        } else {
+            no_e.id
+        },
+    )
+    if b.edges[debit_edge].args.len != 0 {
+        return None
+    }
+    let debit: u64 = int.widen(b.edges[debit_edge].target.id)
+    let slow: u64 = int.widen(b.edges[slow_edge].target.id)
+    if !one_way(q, debit) || b.blocks[debit].params.len != 0 || !has_work_steps_call(b, slow) {
+        return None
+    }
+    let ir.Jump(_) = b.blocks[debit].term else {
+        return None
+    }
+    let mut left_val = PR_NONE
+    let mut sub_ty = ir.I64
+    let mut stored = false
+    for i in int.widen(b.blocks[debit].insts.start) .. ir.end(b.blocks[debit].insts) {
+        let inst = b.insts[i]
+        if let ir.Place(fail: None, ..) = inst && step_access(b, inst) {
+            continue
+        }
+        if let ir.Binary(
+            op: ir.Sub,
+            ty: ty,
+            result: r,
+            left: l,
+            right: x,
+            fail: None,
+        ) = inst && left_val == PR_NONE && ir.value_name(l) == window && x == cost {
+            left_val = ir.value_name(r)
+            sub_ty = ty
+            if q.uses[left_val] != 1 {
+                return None
+            }
+            continue
+        }
+        if let ir.Store(
+            value: v,
+            ..,
+        ) = inst && step_access(b, inst)
+            && !stored
+            && left_val != PR_NONE
+            && ir.value_name(v) == left_val {
+            stored = true
+            continue
+        }
+        return None
+    }
+    if !stored {
+        return None
+    }
+    Some(WorkCharge(
+        cost: cost,
+        fits: fits,
+        exact: exact,
+        cond: cond,
+        debit_edge: debit_edge,
+        slow_edge: slow_edge,
+        debit: debit,
+        slow: slow,
+        sub_ty: sub_ty,
+        origin: read_origin,
+    ))
+}
+
+fn has_work_steps_call(b: ir.Body, slow: u64) -> bool {
+    for i in int.widen(b.blocks[slow].insts.start) .. ir.end(b.blocks[slow].insts) {
+        if let ir.Call(call: c) = b.insts[i] {
+            if let ir.Runtime(
+                name,
+            ) = b.calls[int.widen(c.id)].callee && ir.spelled(b, name, "task_work_steps") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+fn inst_reads_name(inst: ir.Inst, name: u64) -> bool {
+    if name == PR_NONE {
+        return false
+    }
+    match inst {
+        ir.Binary(left: l, right: r, ..) | ir.Compare(left: l, right: r, ..) => {
+            ir.value_name(l) == name || ir.value_name(r) == name
+        }
+        ir.Const(..)
+            | ir.Literal(..)
+            | ir.Place(..)
+            | ir.Read(..)
+            | ir.Locate(..)
+            | ir.Store(..)
+            | ir.Drop(..)
+            | ir.Tick(..)
+            | ir.Call(..) => false,
+    }
+}
+
+// Whether a tick that waits from instruction `from` of block `t` meets another tick or an inline
+// `task_work` debit. At a fork, all outgoing ways must meet one so waiting ticks are not copied
+// across non-meeting branch arms.
 fn meets_tick(b: ir.Body, mut q: Waiting, t: u64, from: u64) -> bool {
     for i in from .. ir.end(b.blocks[t].insts) {
         if step_tick(b, i) {
             return true
         }
+        if step_access(b, b.insts[i]) {
+            return option.is_some(match_work_charge(b, q, t, i))
+        }
         if !waits_past(b, b.insts[i]) {
             return false
         }
     }
+    if let Some((_, _, join)) = pure_diamond_join(b, q, t) {
+        return join_meets(b, mut q, join)
+    }
     let mut edges: List[u64] = ir.empty_list()
     rw_term_edges(b, t, mut edges)
-    let mut met = 0u64
-    for e in edges {
-        if block_meets(b, mut q, int.widen(b.edges[e].target.id)) {
-            met += 1
-        }
-    }
-    met != 0 && met * 2 >= list.len(edges)
-}
-
-fn block_meets(b: ir.Body, mut q: Waiting, t: u64) -> bool {
-    if !one_way(q, t) {
+    if list.is_empty(edges) {
         return false
     }
+    for e in edges {
+        if !block_meets(b, mut q, int.widen(b.edges[e].target.id)) {
+            return false
+        }
+    }
+    true
+}
+
+fn join_meets(b: ir.Body, mut q: Waiting, t: u64) -> bool {
     if let Some(met) = q.meets[t] {
         return met
     }
@@ -241,6 +515,13 @@ fn block_meets(b: ir.Body, mut q: Waiting, t: u64) -> bool {
     let met = meets_tick(b, mut q, t, int.widen(b.blocks[t].insts.start))
     q.meets[t] = Some(met)
     met
+}
+
+fn block_meets(b: ir.Body, mut q: Waiting, t: u64) -> bool {
+    if !one_way(q, t) {
+        return false
+    }
+    join_meets(b, mut q, t)
 }
 
 // A read can come before a slow tick, though other tasks run there: no task can write a word
@@ -273,7 +554,8 @@ fn wait_ticks(
     let mut at = t
     ir.clear(mut k.insts[t])
     ir.clear(mut k.origins[t])
-    for i in int.widen(b.blocks[t].insts.start) .. ir.end(b.blocks[t].insts) {
+    let end = ir.end(b.blocks[t].insts)
+    for i in int.widen(b.blocks[t].insts.start) .. end {
         if let ir.Const(result: r, ..) = b.insts[i] && map.contains(k.sites, ir.value_name(r)) {
             continue
         }
@@ -284,6 +566,21 @@ fn wait_ticks(
                 ir.clear(mut waits)
             }
             continue
+        }
+        if !list.is_empty(waits) && step_access(b, b.insts[i]) {
+            if let Some(wc) = match_work_charge(b, q, t, i) {
+                pay_work_waits(b, t, i, end, waits, wc, mut w, mut k, at)
+                if one_way(q, wc.slow) {
+                    ir.push(mut todo, (wc.slow, ir.empty_list()))
+                }
+                if let ir.Jump(after_e) = b.blocks[wc.debit].term {
+                    let after_debit: u64 = int.widen(b.edges[int.widen(after_e.id)].target.id)
+                    if one_way(q, after_debit) && after_debit != wc.slow {
+                        ir.push(mut todo, (after_debit, ir.empty_list()))
+                    }
+                }
+                return
+            }
         }
         let mut inst = b.insts[i]
         if let Some(to) = ir.fail_of(b, inst) {
@@ -298,6 +595,21 @@ fn wait_ticks(
         }
         ir.push(mut k.insts[at], inst)
         ir.push(mut k.origins[at], b.origins[i])
+    }
+    if let Some((y, n, join)) = pure_diamond_join(b, q, t) {
+        if !list.is_empty(waits) && !join_meets(b, mut q, join) {
+            at = pay_waits(b, waits, mut w, mut k, at)
+            ir.clear(mut waits)
+        }
+        if at != t {
+            w.blocks[at].term = b.blocks[t].term
+            w.raises[at] = b.raises[t]
+            w.raises[t] = 0
+        }
+        ir.push(mut todo, (y, ir.empty_list()))
+        ir.push(mut todo, (n, ir.empty_list()))
+        ir.push(mut todo, (join, take waits))
+        return
     }
     if at != t {
         w.blocks[at].term = b.blocks[t].term
@@ -327,6 +639,282 @@ fn wait_ticks(
     }
 }
 
+// Absorb waiting fixed ticks into an inline `task_work` debit so the fast path reads and writes
+// `STEP_WORD` once. The slow path pays the waiting ticks first, then runs `task_work_steps`.
+fn pay_work_waits(
+    b: ir.Body,
+    t: u64,
+    from: u64,
+    end: u64,
+    waits: List[u64],
+    wc: WorkCharge,
+    mut w: ir.Body,
+    mut k: Ticking,
+    at: u64,
+) {
+    // Keep any unrelated pure instructions in the tail (such as `exact` for overflow guards).
+    for i in from .. end {
+        let inst = b.insts[i]
+        if step_access(b, inst) {
+            continue
+        }
+        if let ir.Binary(result: r, ..) | ir.Compare(result: r, ..) = inst {
+            let name = ir.value_name(r)
+            if name == wc.fits || name == wc.cond {
+                continue
+            }
+        }
+        ir.push(mut k.insts[at], inst)
+        ir.push(mut k.origins[at], b.origins[i])
+    }
+    let count = list.len(waits)
+    let origin = wc.origin
+    let from_addr = step_place(mut w, mut k, at, origin)
+    let window = fresh_value(mut w)
+    let count_c = fresh_value(mut w)
+    let quiet = fresh_value(mut w)
+    let rem = fresh_value(mut w)
+    let fits = fresh_value(mut w)
+    let fast0 = fresh_value(mut w)
+    ir.push(mut k.insts[at], ir.Read(result: window, address: from_addr))
+    ir.push(mut k.insts[at], ir.Const(result: count_c, bits: count))
+    ir.push(
+        mut k.insts[at],
+        ir.Compare(op: ir.Gt, ty: ir.I64, result: quiet, left: window, right: count_c),
+    )
+    ir.push(
+        mut k.insts[at],
+        ir.Binary(op: ir.Sub, ty: ir.I64, result: rem, left: window, right: count_c, fail: None),
+    )
+    ir.push(
+        mut k.insts[at],
+        ir.Compare(op: ir.Lt, ty: ir.U64, result: fits, left: wc.cost, right: rem),
+    )
+    ir.push(
+        mut k.insts[at],
+        ir.Binary(op: ir.BitAnd, ty: ir.U64, result: fast0, left: quiet, right: fits, fail: None),
+    )
+    for _ in 0u64 .. 6 {
+        ir.push(mut k.origins[at], origin)
+    }
+    let cond = if let Some(ex) = wc.exact {
+        let both = fresh_value(mut w)
+        ir.push(
+            mut k.insts[at],
+            ir.Binary(
+                op: ir.BitAnd,
+                ty: ir.U64,
+                result: both,
+                left: fast0,
+                right: value_of(ex),
+                fail: None,
+            ),
+        )
+        ir.push(mut k.origins[at], origin)
+        both
+    } else {
+        fast0
+    }
+    let slow_pay = step_block(mut w, mut k)
+    let slow_last = pay_waits(b, waits, mut w, mut k, slow_pay)
+    w.blocks[slow_last].term = ir.Jump(ir.EdgeId(id: ir.narrow(wc.slow_edge)))
+    let to_slow = fresh_edge(mut w, slow_pay, [])
+    w.blocks[at]
+        .term = ir.Branch(
+        condition: cond,
+        yes: ir.EdgeId(id: ir.narrow(wc.debit_edge)),
+        no: to_slow,
+    )
+    if at != t {
+        w.raises[at] = b.raises[t]
+        w.raises[t] = 0
+    }
+    // Rewrite `debit` in place to subtract `wc.cost` from `rem` (`window - count`).
+    ir.clear(mut k.insts[wc.debit])
+    ir.clear(mut k.origins[wc.debit])
+    let left = fresh_value(mut w)
+    ir.push(
+        mut k.insts[wc.debit],
+        ir.Binary(op: ir.Sub, ty: wc.sub_ty, result: left, left: rem, right: wc.cost, fail: None),
+    )
+    ir.push(mut k.origins[wc.debit], origin)
+    store_steps(mut w, mut k, wc.debit, ir.value_name(left), origin)
+}
+
+fn same_callee(b: ir.Body, a: ir.Callee, c: ir.Callee) -> bool {
+    if let ir.Runtime(ra) = a {
+        if let ir.Runtime(rc) = c {
+            if ra.len != rc.len {
+                return false
+            }
+            let have = string.as_bytes(b.spelling)
+            for i in 0u64 .. int.widen(ra.len) {
+                if have[int.widen(ra.start) + i] != have[int.widen(rc.start) + i] {
+                    return false
+                }
+            }
+            return true
+        }
+    }
+    a == c
+}
+
+// Whether all waiting native task ticks share one call shape (callee, fail target, effects),
+// so a single slow-path loop can run them in order with one TaskGuard instead of `N`.
+fn same_tick_shape(b: ir.Body, waits: List[u64]) -> bool {
+    if b.task_base == 0 || list.len(waits) < 2 {
+        return false
+    }
+    let ir.Call(call: c0) = b.insts[waits[0]] else {
+        return false
+    }
+    let r0 = b.calls[int.widen(c0.id)]
+    if r0.results.len != 0 || r0.args.len != 1 {
+        return false
+    }
+    for j in 1u64 .. list.len(waits) {
+        let ir.Call(call: cj) = b.insts[waits[j]] else {
+            return false
+        }
+        let rj = b.calls[int.widen(cj.id)]
+        if !same_callee(b, r0.callee, rj.callee)
+            || rj.fail != r0.fail
+            || rj.results.len != 0
+            || rj.args.len != 1 {
+            return false
+        }
+    }
+    true
+}
+
+// Materialize the site value for waiting tick `i` inside `arm_blk`.
+fn tick_site_value(b: ir.Body, i: u64, mut w: ir.Body, mut k: Ticking, arm_blk: u64) -> ir.ValueId {
+    let site = tick_site(b, b.insts[i])
+    k.written[i] = true
+    if let Some(bits) = map.get(k.sites, site) {
+        let own = fresh_value(mut w)
+        ir.push(mut k.insts[arm_blk], ir.Const(result: own, bits: bits))
+        ir.push(mut k.origins[arm_blk], b.origins[i])
+        return own
+    }
+    value_of(site)
+}
+
+// Whether every waiting tick carries the same site word.
+fn all_same_tick_site(b: ir.Body, waits: List[u64], k: Ticking) -> bool {
+    let s0 = tick_site(b, b.insts[waits[0]])
+    let b0 = map.get(k.sites, s0)
+    for j in 1u64 .. list.len(waits) {
+        let sj = tick_site(b, b.insts[waits[j]])
+        let bj = map.get(k.sites, sj)
+        if b0 != None || bj != None {
+            if b0 != bj {
+                return false
+            }
+        } else if sj != s0 {
+            return false
+        }
+    }
+    true
+}
+
+// Emit a tiny slow-path loop `idx = start_idx .. count - 1` executing one shared `task_tick(site)`
+// per turn, preserving exact per-site exhaustion, refills, and cancellation in O(1) static guards.
+fn emit_tick_loop(
+    b: ir.Body,
+    waits: List[u64],
+    mut w: ir.Body,
+    mut k: Ticking,
+    loop_head: u64,
+    on: u64,
+) {
+    let count = list.len(waits)
+    let origin = b.origins[waits[0]]
+    let idx = fresh_value(mut w)
+    let head_params = pk_pool(mut w, [idx])
+    w.blocks[loop_head].params = head_params
+    let tick_blk = if all_same_tick_site(b, waits, k) {
+        loop_head
+    } else {
+        step_block(mut w, mut k)
+    }
+    let site_val = if tick_blk == loop_head {
+        for j in 1u64 .. count {
+            k.written[waits[j]] = true
+        }
+        tick_site_value(b, waits[0], mut w, mut k, loop_head)
+    } else {
+        let sp = fresh_value(mut w)
+        let tick_params = pk_pool(mut w, [sp])
+        w.blocks[tick_blk].params = tick_params
+        if count == 2 {
+            let zero = fresh_value(mut w)
+            let is0 = fresh_value(mut w)
+            ir.push(mut k.insts[loop_head], ir.Const(result: zero, bits: 0))
+            ir.push(
+                mut k.insts[loop_head],
+                ir.Compare(op: ir.Eq, ty: ir.I64, result: is0, left: idx, right: zero),
+            )
+            ir.push(mut k.origins[loop_head], origin)
+            ir.push(mut k.origins[loop_head], origin)
+            let arm0 = step_block(mut w, mut k)
+            let s0 = tick_site_value(b, waits[0], mut w, mut k, arm0)
+            let to0 = fresh_edge(mut w, tick_blk, [s0])
+            w.blocks[arm0].term = ir.Jump(to0)
+            let arm1 = step_block(mut w, mut k)
+            let s1 = tick_site_value(b, waits[1], mut w, mut k, arm1)
+            let to1 = fresh_edge(mut w, tick_blk, [s1])
+            w.blocks[arm1].term = ir.Jump(to1)
+            let yes0 = fresh_edge(mut w, arm0, [])
+            let no1 = fresh_edge(mut w, arm1, [])
+            w.blocks[loop_head].term = ir.Branch(condition: is0, yes: yes0, no: no1)
+        } else {
+            let start = list.len(w.arms)
+            for j in 0u64 .. count {
+                let arm = step_block(mut w, mut k)
+                let sj = tick_site_value(b, waits[j], mut w, mut k, arm)
+                let to_tick = fresh_edge(mut w, tick_blk, [sj])
+                w.blocks[arm].term = ir.Jump(to_tick)
+                let e = fresh_edge(mut w, arm, [])
+                if j + 1 == count {
+                    w.blocks[loop_head]
+                        .term = ir.Switch(
+                        value: idx,
+                        arms: pk_range(start, list.len(w.arms)),
+                        otherwise: e,
+                    )
+                } else {
+                    ir.push(mut w.arms, ir.Arm(key: j, edge: e))
+                }
+            }
+        }
+        sp
+    }
+    let ir.Call(call: c0) = b.insts[waits[0]] else {
+        fail("a tick is a call")
+    }
+    let mut row = b.calls[int.widen(c0.id)]
+    row.args = ir.Range(start: ir.narrow(list.len(w.args)), len: 1)
+    ir.push(mut w.args, ir.ByValue(site_val))
+    ir.push(mut w.calls, row)
+    let own = ir.CallId(id: ir.narrow(list.len(w.calls) - 1))
+    ir.push(mut k.insts[tick_blk], ir.Call(call: own))
+    ir.push(mut k.origins[tick_blk], origin)
+    let next_idx = add_steps(mut w, mut k, tick_blk, ir.Add, ir.value_name(idx), 1, origin)
+    let limit = fresh_value(mut w)
+    let more = fresh_value(mut w)
+    ir.push(mut k.insts[tick_blk], ir.Const(result: limit, bits: count))
+    ir.push(
+        mut k.insts[tick_blk],
+        ir.Compare(op: ir.Lt, ty: ir.I64, result: more, left: value_of(next_idx), right: limit),
+    )
+    ir.push(mut k.origins[tick_blk], origin)
+    ir.push(mut k.origins[tick_blk], origin)
+    let again = fresh_edge(mut w, loop_head, [value_of(next_idx)])
+    let done = fresh_edge(mut w, on, [])
+    w.blocks[tick_blk].term = ir.Branch(condition: more, yes: again, no: done)
+}
+
 // The block that takes the ticks that waited, then goes on to `to`. A trap is rare, so on its way
 // they are not paid at once.
 fn leave_waits(
@@ -350,6 +938,16 @@ fn leave_waits(
     let mut last = first
     if often {
         last = pay_waits(b, waits, mut w, mut k, first)
+    } else if same_tick_shape(b, waits) {
+        let loop_head = step_block(mut w, mut k)
+        let on = step_block(mut w, mut k)
+        let zero = fresh_value(mut w)
+        ir.push(mut k.insts[first], ir.Const(result: zero, bits: 0))
+        ir.push(mut k.origins[first], b.origins[waits[0]])
+        let enter_loop = fresh_edge(mut w, loop_head, [zero])
+        w.blocks[first].term = ir.Jump(enter_loop)
+        emit_tick_loop(b, waits, mut w, mut k, loop_head, on)
+        last = on
     } else {
         for i in waits {
             write_tick(b, i, mut w, mut k, first)
@@ -411,6 +1009,20 @@ fn pay_waits(b: ir.Body, waits: List[u64], mut w: ir.Body, mut k: Ticking, at: u
     let all = fresh_edge(mut w, first, [])
     let part = fresh_edge(mut w, skip, [])
     w.blocks[slow].term = ir.Branch(condition: early, yes: all, no: part)
+    if same_tick_shape(b, waits) {
+        let loop_head = step_block(mut w, mut k)
+        let zero = fresh_value(mut w)
+        ir.push(mut k.insts[first], ir.Const(result: zero, bits: 0))
+        ir.push(mut k.origins[first], origin)
+        let enter_loop = fresh_edge(mut w, loop_head, [zero])
+        w.blocks[first].term = ir.Jump(enter_loop)
+        store_steps(mut w, mut k, skip, ir.value_name(one), origin)
+        let start_idx = add_steps(mut w, mut k, skip, ir.Sub, ir.value_name(before), 1, origin)
+        let enter_skip = fresh_edge(mut w, loop_head, [value_of(start_idx)])
+        w.blocks[skip].term = ir.Jump(enter_skip)
+        emit_tick_loop(b, waits, mut w, mut k, loop_head, on)
+        return on
+    }
     write_tick(b, waits[0], mut w, mut k, first)
     store_steps(mut w, mut k, skip, ir.value_name(one), origin)
     let start = list.len(w.arms)
