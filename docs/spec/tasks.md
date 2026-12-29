@@ -13,6 +13,15 @@ sends plain values through its ports. Tasks can read immutable counted payloads 
 Whether tasks and stages run in parallel is the engine's choice
 ([SEM-8](semantics.md#sem-8-determinism)), except in a run that CONC-10 leaves unspecified.
 
+`task.parallelism(tasks)` returns a `u32` of at least one without waiting or reserving workers.
+A packed Place reports its worker seats. Otherwise an explicit pool width wins. With no width
+set, Linux counts CPUs in the calling thread's affinity mask, capped by the tightest readable
+CPU quota in its cgroup and visible ancestors, rounded up. macOS reports active processors.
+Recording saves the answer for replay. Tests can pass `provide.tasks(tasks, n)` to fix the
+answer at `max(1, n)` without changing the pool or the original capability.
+`Cores` is a configured allowance for dedicated workers, while `task.parallelism` reports
+available parallelism.
+
 ### CONC-2: The send bound
 
 `send` is the bound of values that may move to another task. Plain types are `send`. `Arc[T]`
