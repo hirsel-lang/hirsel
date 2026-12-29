@@ -1,9 +1,12 @@
 # JSON Schema 2020-12 validation
 
 Run `bash hirsel-perf/run --rows jsonschema-validate` with the portable bundle.
-The workload locks the public `hirsel.ai/jsonschema` package on its own, so the
-regex package it brings can differ from the one other workloads measure. The
-peer is the Rust `jsonschema` crate 0.68.0 (MIT) with its locked dependencies.
+The workload keeps `hirsel.ai/jsonschema`, `hirsel.ai/regex` and `hirsel.ai/unicode`
+in its own `vendor/` store so their version requirements stay independent of the
+toolchain distribution. To run the same package test as Linux CI from this directory, use
+`hirsel test hirsel --frozen --package-store vendor`.
+
+The peer is the Rust `jsonschema` crate 0.68.0 (MIT) with its locked dependencies.
 Both drivers target x86-64-v3 and run on one thread.
 
 [corpus.rs](peer/src/corpus.rs) generates four families from SplitMix64 seed
