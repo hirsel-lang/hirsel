@@ -1,0 +1,263 @@
+fn perf_ctl(d: Dir, dir: Option[String], command: String) -> Result[(), String] waits {
+    let Some(at) = dir else {
+        return Ok(())
+    }
+    let mut ctl = std.file.open(d, "\(at)/perf.ctl", Write) ?=> |_| "cannot open perf.ctl"
+    std.file.write_all(mut ctl, string.as_bytes(command)) ?=> |_| "cannot write perf.ctl"
+    std.file.close(take ctl) ?=> |_| "cannot close perf.ctl"
+    let mut ack = std.file.open(d, "\(at)/perf.ack", Read) ?=> |_| "cannot open perf.ack"
+    let mut got: Bytes = list.with_capacity(5u64)
+    while list.len(got) < 5u64 limit 5u64 {
+        let n = std.file.read_into(mut ack, mut got) ?=> |_| "cannot read perf.ack"
+        if n == 0u64 {
+            return Error("perf.ack closed")
+        }
+    }
+    std.file.close(take ack) ?=> |_| "cannot close perf.ack"
+    if got != b"ack\n\x00" {
+        return Error("perf did not acknowledge")
+    }
+    Ok(())
+}
+
+fn counted(d: Dir, argv: Args, at: u64) -> Option[String] waits {
+    let Some(dir) = args.get(argv, at) else {
+        return None
+    }
+    if result.is_ok(std.dir.stat(d, "\(dir)/perf.ctl")) {
+        Some(clone(dir))
+    } else {
+        None
+    }
+}
+
+fn word_at(argv: Args, at: u64) -> String {
+    match args.get(argv, at) {
+        Some(text) => clone(text),
+        None => "",
+    }
+}
+
+type Query {
+    name: String,
+    sql: String,
+    text: String,
+    keys: List[i64]
+}
+
+fn query(line: String) -> Result[Query, String] {
+    let parts = string.split(line, "\t")
+    let Some(name) = string.piece(parts, 0) else {
+        return Error("missing name")
+    }
+    let Some(sql) = string.piece(parts, 1) else {
+        return Error("missing SQL")
+    }
+    if string.starts_with(name, "bad-") && string.piece_count(parts) == 2 {
+        return Ok(Query(name: string.from(name), sql: string.from(sql), text: "", keys: []))
+    }
+    let Some(text) = string.piece(parts, 2) else {
+        return Error("missing text")
+    }
+    let Some(numbers) = string.piece(parts, 3) else {
+        return Error("missing keys")
+    }
+    if string.piece_count(parts) != 4 {
+        return Error("unexpected fields")
+    }
+    let mut keys: List[i64] = list.new()
+    let values = string.split(numbers, ",")
+    for i in 0u64 .. string.piece_count(values) {
+        let Some(value) = string.piece(values, i) else {
+            return Error("missing key")
+        }
+        let k = std.int.parse_int(value, 10) ?=> |_| "invalid key"
+        list.push(mut keys, k)
+    }
+    if list.is_empty(keys) {
+        return Error("empty keys")
+    }
+    Ok(Query(name: string.from(name), sql: string.from(sql), text: string.from(text), keys: keys))
+}
+
+fn extract(db: pure.engine.Database, s: pure.engine.Statement, width: u32, mut data: Bytes) {
+    list.push(mut data, 0)
+    for i in 0u32 .. width {
+        let kind = pure.engine.kind(s, i)
+        match kind {
+            Null => list.push(mut data, 5),
+            Integer => {
+                list.push(mut data, 1)
+                std.codec.put_i64(mut data, pure.engine.integer(s, i))
+            },
+            Real => {
+                list.push(mut data, 2)
+                std.codec.put_f64(mut data, pure.engine.real(s, i))
+            },
+            Text | Blob => {
+                list.push(
+                    mut data,
+                    if kind == Text {
+                        3
+                    } else {
+                        4
+                    },
+                )
+                let at = list.len(data)
+                list.put_word_le(mut data, 0u64)
+                pure.engine.append(db, s, i, mut data)
+                let n = list.len(data) - at - 8
+                list.set_word_le(mut data, at, n)
+            },
+        }
+    }
+}
+
+fn execute(
+    mut db: pure.engine.Database,
+    mut s: pure.engine.Statement,
+    q: Query,
+    key: i64,
+    columns: bool,
+    mut data: Bytes,
+) -> Result[u64, String] waits {
+    if !pure.engine.bind_integer(mut s, 1, key)
+        || (q.text != "-" && !pure.engine.bind_text(mut s, 2, string.as_bytes(q.text))) {
+        return Error("\(q.name): bind")
+    }
+    let width = if columns {
+        pure.engine.columns(s)
+    } else {
+        0u32
+    }
+    if columns {
+        list.push(mut data, 255)
+        list.put_word_le(mut data, width)
+    }
+    let mut rows = 0u64
+    while pure.engine.step(mut db, mut s) ?=> |_| "\(q.name): step" {
+        if columns {
+            extract(db, s, width, mut data)
+        }
+        rows += 1
+    }
+    Ok(rows)
+}
+
+fn batch(
+    mut db: pure.engine.Database,
+    mut s: pure.engine.Statement,
+    q: Query,
+    fresh: bool,
+    columns: bool,
+    mut data: Bytes,
+) -> Result[u64, String] waits {
+    if columns {
+        list.clear(mut data)
+    }
+    let mut rows = 0u64
+    for key in q.keys {
+        if fresh {
+            let mut each = pure.engine.prepare(db, string.as_bytes(q.sql))
+                ?=> |_| "\(q.name): prepare"
+            rows += execute(mut db, mut each, q, key, columns, mut data)?
+        } else {
+            rows += execute(mut db, mut s, q, key, columns, mut data)?
+            pure.engine.reset(mut db, mut s)
+        }
+    }
+    Ok(rows)
+}
+
+fn check_one(mut db: pure.engine.Database, q: Query, out: Stdout) -> Result[(), String] waits {
+    if list.is_empty(q.keys) {
+        if let Error(Syntax(..)) = pure.engine.prepare(db, string.as_bytes(q.sql)) {
+            stdout.write_line(out, "\(q.name) rejected") ?=> |_| "stdout"
+            return Ok(())
+        }
+        return Error("\(q.name): expected syntax error at prepare")
+    }
+    let mut s = pure.engine.prepare(db, string.as_bytes(q.sql)) ?=> |_| "\(q.name): prepare"
+    let mut data: Bytes = list.new()
+    let rows = batch(mut db, mut s, q, true, true, mut data)?
+    let digest = std.sha256.hex(data)
+    if batch(mut db, mut s, q, false, true, mut data)? != rows || std.sha256.hex(data) != digest {
+        return Error("\(q.name): reset changed results")
+    }
+    stdout.write_line(out, "\(q.name) \(list.len(q.keys)) \(rows) \(digest)") ?=> |_| "stdout"
+    Ok(())
+}
+
+fn measure(
+    mut db: pure.engine.Database,
+    q: Query,
+    d: Dir,
+    argv: Args,
+    clock: Clock,
+    out: Stdout,
+) -> Result[(), String] waits {
+    let fresh = word_at(argv, 0) == "prepare"
+    let rounds = std.int.parse_uint(word_at(argv, 2), 10) ?=> |_| "rounds"
+    if rounds == 0 || list.is_empty(q.keys) {
+        return Error("invalid run")
+    }
+    let dir = counted(d, argv, 3)
+    let mut s = pure.engine.prepare(db, string.as_bytes(q.sql)) ?=> |_| "\(q.name): prepare"
+    let mut data: Bytes = list.new()
+    let warm = batch(mut db, mut s, q, false, true, mut data)?
+    let mut rows = 0u64
+    perf_ctl(d, dir, "enable\n")?
+    let start = host.mono_ns(clock)
+    for _ in 0u64 .. rounds {
+        rows += batch(mut db, mut s, q, fresh, fresh, mut data)?
+    }
+    let ns = host.mono_ns(clock) - start
+    perf_ctl(d, dir, "disable\n")?
+    if rows != warm * rounds {
+        return Error("row count changed")
+    }
+    if !fresh && batch(mut db, mut s, q, false, true, mut data)? != warm {
+        return Error("replay changed")
+    }
+    let calls = rounds * list.len(q.keys)
+    let digest = std.sha256.hex(data)
+    stdout.write_line(
+        out, "{\"calls\":\(calls),\"rows\":\(rows),\"digest\":\"\(digest)\",\"kernel_ns\":\(ns)}",
+    )
+        ?=> |_| "stdout"
+    Ok(())
+}
+
+fn preload(d: Dir) -> Result[(), String] waits {
+    let mut raw: Bytes = list.new()
+    std.file.read(d, mut raw, "fixture.db") ?=> |_| "cannot preload fixture.db"
+    Ok(())
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let mode = word_at(argv, 0)
+    if mode != "check" && mode != "prepare" && mode != "reuse" {
+        return Error("mode")
+    }
+    let name = word_at(argv, 1)
+    let mut sql = string.new()
+    std.file.read_string(d, mut sql, "schedule.tsv") ?=> |_| "schedule"
+    preload(d)?
+    let mut db = pure.engine.open_at(d, "fixture.db", 16777216) ?=> |_| "open"
+    let lines = string.split_lines(sql)
+    for i in 0u64 .. string.piece_count(lines) {
+        let Some(line) = string.piece(lines, i) else {
+            return Error("line")
+        }
+        let q = query(line)?
+        if mode == "check" {
+            check_one(mut db, q, out)?
+        } else if name == q.name {
+            return measure(mut db, q, d, argv, clock, out)
+        }
+    }
+    if mode != "check" {
+        return Error("unknown query")
+    }
+    Ok(())
+}
