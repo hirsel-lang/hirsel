@@ -49,9 +49,12 @@ in four bytes.
 cgltf has no rigs, clips or document hash. Compare the last four rows
 only with themselves.
 
-In `reject` the peer does less. It validates before it unpacks anything, while
-`gltf.decode` checks each accessor as it converts it. A file whose fault comes
-late has cost us the arrays before it.
+In `reject` both sides check the whole file before they convert a vertex.
+`gltf.decode` then reports which object is wrong and why; `cgltf_validate`
+returns a code.
+
+`gltf.decoder` prepares the limits and the JSON format. The driver makes one
+for each pass over the 128 files, inside the timed part.
 
 ## What the check compares
 
@@ -80,55 +83,47 @@ These cases are in the checks and in no row.
 - **Sparse indices** must increase strictly. cgltf accepts a repeated one.
 - **Strides.** cgltf accepts a stride of 8 for vertices of 56 bytes. We refuse it.
 
-## First results
+## Results
 
-This is a smoke run, not a qualified measurement. The machine was a shared
-EPYC 7401P with other work on it. Five runs of each side alternated on one
-core. The values are medians for one scene or file.
+[measurements.tsv](measurements.tsv) has ten pairs from one P-core of an
+i9-13900 (Linux 7.0, gcc 15.2.0), after a discarded warm-up pair. In every pair
+Hirsel ran first, then the version this one replaces, then cgltf. The compiler was
+`1af6fe6e6c1e`. The peer is one C file, so link-time optimization would add nothing.
+The values are medians for one scene or file.
 
-| Row | Side | Instructions | Cycles | Time |
-| --- | --- | ---: | ---: | ---: |
-| decode | Hirsel | 2,546,636 | 1,441,704 | 574 µs |
-| decode | cgltf | 1,980,703 | 722,157 | 289 µs |
-| reject | Hirsel | 654,273 | 278,192 | 105 µs |
-| reject | cgltf | 195,314 | 90,219 | 35 µs |
+| Row | Side | Instructions | Cycles | Branches | Branch misses | Time |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| decode | Hirsel | 2,033,444 | 477,611 | 339,214 | 137 | 90.5 µs |
+| decode | cgltf | 1,989,460 | 452,609 | 563,744 | 267 | 85.9 µs |
+| reject | Hirsel | 236,900 | 62,376 | 41,282 | 40 | 11.8 µs |
+| reject | cgltf | 195,956 | 50,956 | 55,448 | 83 | 9.6 µs |
 
-One pass that keeps all documents peaked at 82,380 KiB for Hirsel and
-89,504 KiB for cgltf. One run of the other rows took 3.7 µs for `skin-rig`,
-1.5 µs for `node-rig`, 6.9 µs for `clip` and 1.75 ms for `hash`.
+Hirsel takes 1.06 times the cycles of cgltf in `decode` and 1.22 times in
+`reject`. The version before took 1.62 and 3.52 times, built by the same compiler.
 
-The compiler was built from `06c062bbe28`. It lacks the later changes
-to float registers in `55349fa4a9f`.
-The library was
-[gltf at `7fe1b25f3f8c`](https://github.com/hirsel-lang/gltf/tree/7fe1b25f3f8c757a6dd2ba57510704a54bc84c7b).
-The version packed here since then changes how JSON names are declared. It has
-not been timed.
+One pass that keeps all documents peaked at 82,836 KiB for Hirsel and
+89,908 KiB for cgltf. Medians of three runs of the other rows are 1.2 µs for
+`skin-rig`, 0.7 µs for `node-rig`, 2.0 µs for `clip` and 0.91 ms for `hash`.
 
 ## Where the time goes
 
-The first profile showed that the library chose the component type again for
-every value. [Its fix](https://github.com/hirsel-lang/gltf/commit/7fe1b25f3f8c757a6dd2ba57510704a54bc84c7b)
-chooses once for each accessor. Decode went from 3,117,000 to 2,547,000
-instructions and reject from 754,000 to 654,000.
+In `decode`:
 
-What is left in decode:
-
-- The loop over `f32` triples has 23% of the instructions, and those over pairs and
-  quadruples 12%. Each value goes to a float register and back before it is
-  stored ([x64-f32-bits-round-trip](../../../mine/veins/x64-f32-bits-round-trip/)),
-  and each push into a list with enough capacity tests the capacity
+- The loop over `f32` triples has 21% of the samples, and those over pairs and
+  quadruples 11%. Each push into a list with enough capacity tests the capacity
   ([reserved-push-loop](../../../mine/veins/reserved-push-loop/)).
-- Normalized weights are tested for NaN after a division that cannot give one
-  ([x64-float-div-finite-nan](../../../mine/veins/x64-float-div-finite-nan/)).
-- Every decode prepares the JSON format for the glTF schema again, about 7% of the
-  instructions. A constant cannot hold a `std.json.Format`, because the format
-  contains functions.
+- The table-driven JSON reader has about 10%.
+
+In `reject` that reader and its helpers have most of the samples,
+`std.json.read_structural` alone 35%. Until `059183ef52` the compiler generated a
+reader for each type instead. A build of nearly the same library from before that
+change took 0.91 times cgltf's cycles in `reject`.
 
 ## Sources
 
 [sources.sha256](sources.sha256) has the digests of everything setup builds.
 
-- `package/gltf.hpkg` is [gltf at `66b0af55b020`](https://github.com/hirsel-lang/gltf/tree/66b0af55b020514e1dbea2af35d9f107d55dcc4f),
+- `package/gltf.hpkg` is [gltf at `07a27ba733e4`](https://github.com/hirsel-lang/gltf/tree/07a27ba733e4b8c604895958498a9df0e67ff266),
   packed with `hirsel pack .`. `anim.hpkg` and `math3d.hpkg` are its
   dependencies. All are under the MIT licence, except the part of math3d that
   [LICENSE-MASKED-OCCLUSION](package/LICENSE-MASKED-OCCLUSION) covers.
