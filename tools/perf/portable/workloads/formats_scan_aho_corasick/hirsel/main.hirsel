@@ -1,0 +1,580 @@
+const MAX_PATTERNS_DEFAULT: u64 = 4096
+
+const MAX_PATTERN_BYTES_DEFAULT: u64 = 131072
+
+const MAX_INPUT_BYTES_DEFAULT: u64 = 67108864
+
+const MAX_HITS_DEFAULT: u64 = 4000000
+
+const DICT_HAYSTACKS_PER_TIER: u64 = 2
+
+type NegCase {
+    kind: u8,
+    from: u64,
+    max_patterns: u64,
+    max_pattern_bytes: u64,
+    max_input_bytes: u64,
+    max_hits: u64,
+    patterns: List[Bytes],
+    input: Bytes,
+}
+
+fn read_u32_le(raw: Bytes, mut at: u64) -> Result[u64, String] noalloc {
+    if list.len(raw) - at < 4 {
+        return Error("truncated u32")
+    }
+    let v: u64 = int.widen(list.word_le::[u32](raw, at))
+    at += 4
+    Ok(v)
+}
+
+fn read_u64_le(raw: Bytes, mut at: u64) -> Result[u64, String] noalloc {
+    if list.len(raw) - at < 8 {
+        return Error("truncated u64")
+    }
+    let v: u64 = list.word_le::[u64](raw, at)
+    at += 8
+    Ok(v)
+}
+
+fn load_pattern_sets(d: Dir, path: String) -> Result[List[List[Bytes]], String] waits {
+    let mut raw: Bytes = []
+    std.file.read_bounded(d, mut raw, path, 67108864) ?=> |_| "cannot read \(path)"
+    let mut at = 0u64
+    let nsets = read_u32_le(raw, mut at)?
+    let mut sets: List[List[Bytes]] = list.with_capacity(nsets)
+    for _ in 0u64 .. nsets {
+        let npats = read_u32_le(raw, mut at)?
+        let mut pats: List[Bytes] = list.with_capacity(npats)
+        for _ in 0u64 .. npats {
+            let plen = read_u32_le(raw, mut at)?
+            if list.len(raw) - at < plen {
+                return Error("truncated pattern in \(path)")
+            }
+            let pat = list.slice(raw, at, at + plen)
+            at += plen
+            list.push(mut pats, clone(pat))
+        }
+        list.push(mut sets, take pats)
+    }
+    if at != list.len(raw) {
+        return Error("trailing bytes in \(path)")
+    }
+    Ok(take sets)
+}
+
+fn load_haystacks(d: Dir, path: String) -> Result[List[Bytes], String] waits {
+    let mut raw: Bytes = []
+    std.file.read_bounded(d, mut raw, path, 67108864) ?=> |_| "cannot read \(path)"
+    let mut at = 0u64
+    let n = read_u32_le(raw, mut at)?
+    let mut hays: List[Bytes] = list.with_capacity(n)
+    for _ in 0u64 .. n {
+        let len = read_u32_le(raw, mut at)?
+        if list.len(raw) - at < len {
+            return Error("truncated haystack in \(path)")
+        }
+        let hay = list.slice(raw, at, at + len)
+        at += len
+        list.push(mut hays, clone(hay))
+    }
+    if at != list.len(raw) {
+        return Error("trailing bytes in \(path)")
+    }
+    Ok(take hays)
+}
+
+fn load_neg_cases(d: Dir, path: String) -> Result[List[NegCase], String] waits {
+    let mut raw: Bytes = []
+    std.file.read_bounded(d, mut raw, path, 16777216) ?=> |_| "cannot read \(path)"
+    let mut at = 0u64
+    let n = read_u32_le(raw, mut at)?
+    let mut cases: List[NegCase] = list.with_capacity(n)
+    for _ in 0u64 .. n {
+        if list.len(raw) - at < 1 {
+            return Error("truncated neg case kind")
+        }
+        let kind = raw[at]
+        at += 1
+        let from = read_u64_le(raw, mut at)?
+        let max_patterns = read_u64_le(raw, mut at)?
+        let max_pattern_bytes = read_u64_le(raw, mut at)?
+        let max_input_bytes = read_u64_le(raw, mut at)?
+        let max_hits = read_u64_le(raw, mut at)?
+        let npats = read_u32_le(raw, mut at)?
+        let mut pats: List[Bytes] = list.with_capacity(npats)
+        for _ in 0u64 .. npats {
+            let plen = read_u32_le(raw, mut at)?
+            if list.len(raw) - at < plen {
+                return Error("truncated neg pattern")
+            }
+            let pat = list.slice(raw, at, at + plen)
+            at += plen
+            list.push(mut pats, clone(pat))
+        }
+        let ilen = read_u32_le(raw, mut at)?
+        if list.len(raw) - at < ilen {
+            return Error("truncated neg input")
+        }
+        let input = clone(list.slice(raw, at, at + ilen))
+        at += ilen
+        list.push(
+            mut cases,
+            NegCase(
+                kind,
+                from,
+                max_patterns,
+                max_pattern_bytes,
+                max_input_bytes,
+                max_hits,
+                patterns: take pats,
+                input: take input,
+            ),
+        )
+    }
+    if at != list.len(raw) {
+        return Error("trailing bytes in \(path)")
+    }
+    Ok(take cases)
+}
+
+fn is_ident(b: u8) -> bool noalloc {
+    (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') || b == b'_'
+}
+
+fn word_boundary(input: Bytes, start: u64, end: u64) -> bool noalloc {
+    let left_ok = start == 0 || !is_ident(input[start - 1])
+    let right_ok = end >= list.len(input) || !is_ident(input[end])
+    left_ok && right_ok
+}
+
+fn scan_first_word(
+    set: scan.Literals,
+    input: Bytes,
+) -> Result[Option[scan.Hit], scan.Error] noalloc {
+    scan.first_where(
+        set,
+        input,
+        0,
+        MAX_INPUT_BYTES_DEFAULT,
+        scoped fn(hit: scan.Hit) -> bool noalloc {
+            word_boundary(input, hit.start, hit.end)
+        },
+    )
+}
+
+fn hash_u64(mut h: std.sha256.Sha256, v: u64, mut buf: Bytes) {
+    list.clear(mut buf)
+    list.put_word_le(mut buf, v)
+    std.sha256.add(mut h, buf, 0, 8)
+}
+
+fn hash_optional_hits(hits: List[Option[scan.Hit]]) -> String {
+    let mut h = std.sha256.start()
+    let mut buf: Bytes = list.with_capacity(8)
+    let mut tag: Bytes = [0u8]
+    hash_u64(mut h, list.len(hits), mut buf)
+    for opt in hits {
+        match opt {
+            None => {
+                tag[0] = 0u8
+                std.sha256.add(mut h, tag, 0, 1)
+            }
+            Some(hit) => {
+                tag[0] = 1u8
+                std.sha256.add(mut h, tag, 0, 1)
+                hash_u64(mut h, hit.pattern, mut buf)
+                hash_u64(mut h, hit.start, mut buf)
+                hash_u64(mut h, hit.end, mut buf)
+            }
+        }
+    }
+    std.sha256.hex_of(std.sha256.finish(h))
+}
+
+fn hash_hit_lists(lists: List[List[scan.Hit]]) -> String {
+    let mut h = std.sha256.start()
+    let mut buf: Bytes = list.with_capacity(8)
+    hash_u64(mut h, list.len(lists), mut buf)
+    for item in lists {
+        hash_u64(mut h, list.len(item), mut buf)
+        for hit in item {
+            hash_u64(mut h, hit.pattern, mut buf)
+            hash_u64(mut h, hit.start, mut buf)
+            hash_u64(mut h, hit.end, mut buf)
+        }
+    }
+    std.sha256.hex_of(std.sha256.finish(h))
+}
+
+fn error_code(err: scan.Error) -> u8 noalloc {
+    match err {
+        PatternLimit => 2u8,
+        PatternByteLimit => 3u8,
+        InputLimit => 4u8,
+        HitLimit => 5u8,
+    }
+}
+
+fn eval_neg_case(c: NegCase) -> (u8, List[scan.Hit]) {
+    let compiled = scan.compile(clone(c.patterns), c.max_patterns, c.max_pattern_bytes)
+    let set = match compiled {
+        Ok(take s) => take s,
+        Error(err) => return (error_code(err), []),
+    }
+    match scan.all(set, c.input, c.from, c.max_input_bytes, c.max_hits) {
+        Ok(take hits) => (0u8, take hits),
+        Error(err) => (error_code(err), []),
+    }
+}
+
+fn compile_all(sets: List[List[Bytes]]) -> Result[List[scan.Literals], String] {
+    let mut out: List[scan.Literals] = list.with_capacity(list.len(sets))
+    for s in sets {
+        let lit = scan.compile(clone(s), MAX_PATTERNS_DEFAULT, MAX_PATTERN_BYTES_DEFAULT)
+            ?=> |_| "scan.compile failed"
+        list.push(mut out, take lit)
+    }
+    Ok(take out)
+}
+
+fn verify_all(d: Dir, out: Stdout) -> Result[(), String] waits {
+    let small_sets = load_pattern_sets(d, "small_patterns.bin")?
+    let small_hays = load_haystacks(d, "small_haystacks.bin")?
+    let word_sets = load_pattern_sets(d, "word_patterns.bin")?
+    let word_hays = load_haystacks(d, "word_haystacks.bin")?
+    let dict_sets = load_pattern_sets(d, "dict_patterns.bin")?
+    let dict_hays = load_haystacks(d, "dict_haystacks.bin")?
+    let neg_cases = load_neg_cases(d, "negative_cases.bin")?
+
+    let small_lits = compile_all(small_sets)?
+    let word_lits = compile_all(word_sets)?
+    let dict_lits = compile_all(dict_sets)?
+
+    // 1. small-set first
+    let mut first_hits: List[Option[scan.Hit]] = list.with_capacity(list.len(small_hays))
+    for i in 0u64 .. list.len(small_hays) {
+        let hit = scan.first(small_lits[i], small_hays[i], 0, MAX_INPUT_BYTES_DEFAULT)
+            ?=> |_| "scan.first failed"
+        list.push(mut first_hits, hit)
+    }
+    let first_digest = hash_optional_hits(first_hits)
+
+    // 2. word-boundary first_where
+    let mut word_hits: List[Option[scan.Hit]] = list.with_capacity(list.len(word_hays))
+    for i in 0u64 .. list.len(word_hays) {
+        let hit = scan_first_word(word_lits[i], word_hays[i]) ?=> |_| "scan.first_where failed"
+        list.push(mut word_hits, hit)
+    }
+    let word_digest = hash_optional_hits(word_hits)
+
+    // 3. dict overlapping all
+    let mut all_lists: List[List[scan.Hit]] = list.with_capacity(list.len(dict_hays))
+    let mut total_all_hits = 0u64
+    for t in 0u64 .. list.len(dict_lits) {
+        for h in 0u64 .. DICT_HAYSTACKS_PER_TIER {
+            let idx = t * DICT_HAYSTACKS_PER_TIER + h
+            let hits = scan.all(
+                dict_lits[t],
+                dict_hays[idx],
+                0,
+                MAX_INPUT_BYTES_DEFAULT,
+                MAX_HITS_DEFAULT,
+            )
+                ?=> |_| "scan.all failed"
+            total_all_hits += list.len(hits)
+            list.push(mut all_lists, take hits)
+        }
+    }
+    let all_digest = hash_hit_lists(all_lists)
+
+    // 4. negative & boundary cases
+    let mut neg_h = std.sha256.start()
+    let mut buf: Bytes = list.with_capacity(8)
+    let mut tag: Bytes = [0u8]
+    hash_u64(mut neg_h, list.len(neg_cases), mut buf)
+    for c in neg_cases {
+        let (code, hits) = eval_neg_case(c)
+        let expected = if c.kind <= 1u8 {
+            0u8
+        } else {
+            c.kind
+        }
+        if code != expected {
+            return Error("unexpected negative case status: got \(code) expected \(expected)")
+        }
+        tag[0] = code
+        std.sha256.add(mut neg_h, tag, 0, 1)
+        hash_u64(mut neg_h, list.len(hits), mut buf)
+        for hit in hits {
+            hash_u64(mut neg_h, hit.pattern, mut buf)
+            hash_u64(mut neg_h, hit.start, mut buf)
+            hash_u64(mut neg_h, hit.end, mut buf)
+        }
+    }
+    let neg_digest = std.sha256.hex_of(std.sha256.finish(neg_h))
+
+    // Compile digest
+    let mut comp_h = std.sha256.start()
+    let total_sets = list.len(small_sets) + list.len(word_sets) + list.len(dict_sets)
+    hash_u64(mut comp_h, total_sets, mut buf)
+    for s in small_sets {
+        hash_u64(mut comp_h, list.len(s), mut buf)
+    }
+    for s in word_sets {
+        hash_u64(mut comp_h, list.len(s), mut buf)
+    }
+    for s in dict_sets {
+        hash_u64(mut comp_h, list.len(s), mut buf)
+    }
+    let compile_digest = std.sha256.hex_of(std.sha256.finish(comp_h))
+
+    stdout.write(out, "compile \(total_sets) \(compile_digest)\n") ?=> |_| "stdout"
+    stdout.write(out, "first \(list.len(first_hits)) \(first_digest)\n") ?=> |_| "stdout"
+    stdout.write(out, "first_where \(list.len(word_hits)) \(word_digest)\n") ?=> |_| "stdout"
+    stdout.write(out, "all \(total_all_hits) \(all_digest)\n") ?=> |_| "stdout"
+    stdout.write(out, "negative \(list.len(neg_cases)) \(neg_digest)\n") ?=> |_| "stdout"
+    Ok(())
+}
+
+fn run_compile(
+    d: Dir,
+    rounds: u64,
+    fifo: Option[String],
+    clock: Clock,
+    out: Stdout,
+) -> Result[(), String] waits {
+    let small_sets = load_pattern_sets(d, "small_patterns.bin")?
+    let word_sets = load_pattern_sets(d, "word_patterns.bin")?
+    let dict_sets = load_pattern_sets(d, "dict_patterns.bin")?
+    let total_sets = list.len(small_sets) + list.len(word_sets) + list.len(dict_sets)
+    let mut all_sets: List[List[Bytes]] = list.with_capacity(total_sets)
+    for s in small_sets {
+        list.push(mut all_sets, clone(s))
+    }
+    for s in word_sets {
+        list.push(mut all_sets, clone(s))
+    }
+    for s in dict_sets {
+        list.push(mut all_sets, clone(s))
+    }
+
+    let mut total_compiled = 0u64
+    let mut last_counts: List[u64] = list.with_capacity(total_sets)
+    let mut sink = 0u64
+
+    perf_ctl(d, fifo, "enable\n")?
+    let begin = host.mono_ns(clock)
+    for r in 0u64 .. rounds {
+        let keep = r + 1 == rounds
+        for s in all_sets {
+            let lit = scan.compile(clone(s), MAX_PATTERNS_DEFAULT, MAX_PATTERN_BYTES_DEFAULT)
+                ?=> |_| "scan.compile failed"
+            if let Ok(Some(hit)) = scan.first(lit, b"", 0, 1) {
+                sink ^= hit.pattern
+            }
+            if keep {
+                list.push(mut last_counts, list.len(s))
+            }
+            total_compiled += 1
+        }
+    }
+    let ns = host.mono_ns(clock) - begin
+    perf_ctl(d, fifo, "disable\n")?
+
+    let mut h = std.sha256.start()
+    let mut buf: Bytes = list.with_capacity(8)
+    hash_u64(mut h, list.len(last_counts) + sink - sink, mut buf)
+    for c in last_counts {
+        hash_u64(mut h, c, mut buf)
+    }
+    let digest = std.sha256.hex_of(std.sha256.finish(h))
+    stdout.write(
+        out, "{\"op\":\"compile\",\"units\":\(total_compiled),\"digest\":\"\(digest)\",\"kernel_ns\":\(ns)}\n",
+    )
+        ?=> |_| "stdout"
+    Ok(())
+}
+
+fn run_first(
+    d: Dir,
+    rounds: u64,
+    fifo: Option[String],
+    clock: Clock,
+    out: Stdout,
+) -> Result[(), String] waits {
+    let small_sets = load_pattern_sets(d, "small_patterns.bin")?
+    let small_hays = load_haystacks(d, "small_haystacks.bin")?
+    let lits = compile_all(small_sets)?
+    let n = list.len(small_hays)
+    let mut last_hits: List[Option[scan.Hit]] = list.with_capacity(n)
+    let mut total_bytes = 0u64
+
+    perf_ctl(d, fifo, "enable\n")?
+    let begin = host.mono_ns(clock)
+    for r in 0u64 .. rounds {
+        let keep = r + 1 == rounds
+        for i in 0u64 .. n {
+            let hit = scan.first(lits[i], small_hays[i], 0, MAX_INPUT_BYTES_DEFAULT)
+                ?=> |_| "scan.first failed"
+            total_bytes += list.len(small_hays[i])
+            if keep {
+                list.push(mut last_hits, hit)
+            }
+        }
+    }
+    let ns = host.mono_ns(clock) - begin
+    perf_ctl(d, fifo, "disable\n")?
+
+    let digest = hash_optional_hits(last_hits)
+    stdout.write(
+        out, "{\"op\":\"first\",\"units\":\(total_bytes),\"digest\":\"\(digest)\",\"kernel_ns\":\(ns)}\n",
+    )
+        ?=> |_| "stdout"
+    Ok(())
+}
+
+fn run_first_where(
+    d: Dir,
+    rounds: u64,
+    fifo: Option[String],
+    clock: Clock,
+    out: Stdout,
+) -> Result[(), String] waits {
+    let word_sets = load_pattern_sets(d, "word_patterns.bin")?
+    let word_hays = load_haystacks(d, "word_haystacks.bin")?
+    let lits = compile_all(word_sets)?
+    let n = list.len(word_hays)
+    let mut last_hits: List[Option[scan.Hit]] = list.with_capacity(n)
+    let mut total_bytes = 0u64
+
+    perf_ctl(d, fifo, "enable\n")?
+    let begin = host.mono_ns(clock)
+    for r in 0u64 .. rounds {
+        let keep = r + 1 == rounds
+        for i in 0u64 .. n {
+            let hit = scan_first_word(lits[i], word_hays[i]) ?=> |_| "scan.first_where failed"
+            total_bytes += list.len(word_hays[i])
+            if keep {
+                list.push(mut last_hits, hit)
+            }
+        }
+    }
+    let ns = host.mono_ns(clock) - begin
+    perf_ctl(d, fifo, "disable\n")?
+
+    let digest = hash_optional_hits(last_hits)
+    stdout.write(
+        out, "{\"op\":\"first_where\",\"units\":\(total_bytes),\"digest\":\"\(digest)\",\"kernel_ns\":\(ns)}\n",
+    )
+        ?=> |_| "stdout"
+    Ok(())
+}
+
+fn run_all(
+    d: Dir,
+    rounds: u64,
+    fifo: Option[String],
+    clock: Clock,
+    out: Stdout,
+) -> Result[(), String] waits {
+    let dict_sets = load_pattern_sets(d, "dict_patterns.bin")?
+    let dict_hays = load_haystacks(d, "dict_haystacks.bin")?
+    let lits = compile_all(dict_sets)?
+    let mut last_lists: List[List[scan.Hit]] = list.with_capacity(list.len(dict_hays))
+    let mut total_bytes = 0u64
+
+    perf_ctl(d, fifo, "enable\n")?
+    let begin = host.mono_ns(clock)
+    for r in 0u64 .. rounds {
+        let keep = r + 1 == rounds
+        for t in 0u64 .. list.len(lits) {
+            for h in 0u64 .. DICT_HAYSTACKS_PER_TIER {
+                let idx = t * DICT_HAYSTACKS_PER_TIER + h
+                let hits = scan.all(
+                    lits[t],
+                    dict_hays[idx],
+                    0,
+                    MAX_INPUT_BYTES_DEFAULT,
+                    MAX_HITS_DEFAULT,
+                )
+                    ?=> |_| "scan.all failed"
+                total_bytes += list.len(dict_hays[idx])
+                if keep {
+                    list.push(mut last_lists, take hits)
+                }
+            }
+        }
+    }
+    let ns = host.mono_ns(clock) - begin
+    perf_ctl(d, fifo, "disable\n")?
+
+    let digest = hash_hit_lists(last_lists)
+    stdout.write(
+        out, "{\"op\":\"all\",\"units\":\(total_bytes),\"digest\":\"\(digest)\",\"kernel_ns\":\(ns)}\n",
+    )
+        ?=> |_| "stdout"
+    Ok(())
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let op = word(argv, 0)
+    if op == "verify" {
+        return verify_all(d, out)
+    }
+    let profile = word(argv, 1) == "profile"
+    let fifo = counted(d, argv, 1)
+    if op == "compile" {
+        return run_compile(
+            d,
+            if profile {
+                120u64
+            } else {
+                60u64
+            },
+            fifo,
+            clock,
+            out,
+        )
+    }
+    if op == "first" {
+        return run_first(
+            d,
+            if profile {
+                64u64
+            } else {
+                32u64
+            },
+            fifo,
+            clock,
+            out,
+        )
+    }
+    if op == "first_where" {
+        return run_first_where(
+            d,
+            if profile {
+                40u64
+            } else {
+                20u64
+            },
+            fifo,
+            clock,
+            out,
+        )
+    }
+    if op == "all" {
+        return run_all(
+            d,
+            if profile {
+                8u64
+            } else {
+                4u64
+            },
+            fifo,
+            clock,
+            out,
+        )
+    }
+    Error("expected verify, compile, first, first_where or all")
+}

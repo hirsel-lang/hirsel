@@ -198,6 +198,7 @@ Workloads outside the catalog, such as your own, stay in `results/`.
 | [`public_crypto_xxhash64`](workloads/public_crypto_xxhash64/README.md) | XXH64 across short-key, medium-record, 4 KiB page and 1 MiB bulk tiers, plus fused TwoX128 and TwoX256, with `hirsel.ai/public_crypto` against Cyan4973/xxHash 0.8.4. |
 | [`proxy_protocol_v2_codec`](workloads/proxy_protocol_v2_codec/README.md) | PROXY Protocol v1/v2 parsing and encoding with nested SSL/TLV and CRC-32C headers against misalcedo/ppp 2.3.0. |
 | [`doc_json_patch_merge`](workloads/doc_json_patch_merge/README.md) | Store document RFC 6902 JSON Patch and RFC 7396 JSON Merge Patch over overlay trees with `hirsel.ai/doc` against idubrov/json-patch 5.0.0. |
+| [`formats_scan_aho_corasick`](workloads/formats_scan_aho_corasick/README.md) | Multi-literal Aho-Corasick compilation, SIMD prefiltered `first`, closure-predicated `first_where` and overlapping `all` scanning with `hirsel.ai/scan` against BurntSushi/aho-corasick 1.1.5. |
 | [`mime-multipart`](workloads/mime-multipart/README.md) | Flat multipart and streaming, nested messages and transfer decoding against mail-parser 0.11.1. |
 | [`unicode-grapheme-width-scan`](workloads/unicode-grapheme-width-scan/README.md) | Unicode 18 grapheme iteration, byte-offset recovery and terminal cell widths against Rust unicode-segmentation 1.14.0 and a UCD width oracle. |
 | [`semver-req-resolve`](workloads/semver-req-resolve/README.md) | Strict SemVer parsing, sorting and package resolution against dtolnay/semver 1.0.28. |
