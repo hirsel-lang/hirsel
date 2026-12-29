@@ -1,7 +1,7 @@
 # HTTP cookie and cookie-jar codec
 
 This workload measures the public `hirsel.ai/web` cookie API at commit
-`7ca58133b2edb864cb11c98a3f012a0fe802ea22` against `cookie` (cookie-rs)
+`a8a8b291361f19cbc707389cd77de0f146479902` against `cookie` (cookie-rs)
 0.18.4 at `583059dead6d14ccbc31ce4941047a7bb8c7601e` and the real
 `cookie_store` client store 0.22.1 at `f29b1cf2cce8bd906ce4acec93d48dc9040b2b6d`.
 The Rust peer is built with rustc edition 2021, `-C opt-level=3 -C lto=fat
@@ -54,4 +54,4 @@ Round 3 retained `cookie.hirsel` at 3,004 lines, one line below `1c2272d`. It ke
 
 ## Round 3 measurement receipt
 
-Eight interleaved repetitions on Intel i9-13900 P-core 0 used the same-repetition harness subtraction from `perf stat` process counters. The harness shares were 1.7--14.9% of Hirsel instructions and 14.2--102% of adjusted cycles. `jar-expiry` is dominated by fixed harness cost, so its adjusted cycle result is inconclusive. The final package root is `sha256:a30f55506674b4cc472b00620c230a3b80ba454969d0ad630a887eab516bed70`. The direct script is `/tmp/measure_cookie_r3.sh`; raw counters are held in the lane scratch area.
+Eight interleaved repetitions on Intel i9-13900 P-core 0 used the same-repetition harness subtraction from `perf stat` process counters. The harness shares were 1.7--14.9% of Hirsel instructions and 14.2--102% of adjusted cycles. `jar-expiry` is dominated by fixed harness cost, so its adjusted cycle result is inconclusive. The final package root is `sha256:40c06b3a22639a40f8f0373514034d8af049b0dd2fa4b327a43df78422ae3f7a`. The direct script is `/tmp/measure_cookie_r3.sh`; raw counters are held in the lane scratch area.
