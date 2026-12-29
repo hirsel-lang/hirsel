@@ -1,0 +1,255 @@
+fn load(d: Dir, name: String) -> Result[List[Bytes], String] waits {
+    let mut raw: Bytes = list.new()
+    std.file.read_bounded(d, mut raw, "\(name).bin", 67108864) ?=> |_| "cannot read \(name)"
+    let mut out: List[Bytes] = list.new()
+    let mut pos = 0u64
+    while pos < list.len(raw) {
+        if list.len(raw) - pos < 2 {
+            return Error("short frame")
+        }
+        let length: u64 = int.widen(list.word_be::[u16](raw, pos))
+        pos += 2
+        if length == 0 || length > list.len(raw) - pos {
+            return Error("bad frame")
+        }
+        list.push(mut out, clone(list.slice(raw, pos, pos + length)))
+        pos += length
+    }
+    if list.is_empty(out) {
+        return Error("empty file")
+    }
+    Ok(take out)
+}
+
+fn visit(
+    mut reader: dnswire.wire.Reader,
+    packet: Bytes,
+) -> Result[u64, dnswire.wire.Error] noalloc {
+    let p = dnswire.wire.read(mut reader, packet)?
+    let mut total: u64 = int.widen(dnswire.wire.header(p).id)
+    let mut questions = dnswire.wire.questions(p)
+    while let Some(q) = dnswire.wire.next_question(mut questions) {
+        total += int.widen(q.kind) + int.widen(q.class)
+    }
+    let mut records = dnswire.wire.records(p)
+    while let Some(rr) = dnswire.wire.next_record(mut records) {
+        total += int.widen(rr.kind) + int.widen(rr.ttl) + list.len(dnswire.wire.raw(rr.data))
+    }
+    Ok(total)
+}
+
+fn check(d: Dir) -> Result[(), String] waits {
+    let mut r = dnswire.wire.reader()
+    let mut w = dnswire.wire.writer()
+    let mut buf: Bytes = list.with_capacity(65535)
+    for shape in ["query", "answer", "large", "distinct"] {
+        let wire = load(d, shape)?
+        let peer = load(d, "peer-\(shape)")?
+        let expected = load(d, "plain-\(shape)")?
+        let mut batch: Bytes = list.new()
+        if list.len(wire) != list.len(peer) || list.len(wire) != list.len(expected) {
+            return Error("batch length")
+        }
+        for i in 0u64 .. list.len(wire) {
+            let m = dnswire.wire.decode(wire[i]) ?=> |_| "decode \(shape) \(i)"
+            if dnswire.wire.encode(m, false) != Ok(clone(expected[i])) {
+                return Error("projection \(shape) \(i)")
+            }
+            if dnswire.wire.decode(peer[i]) != Ok(clone(m)) {
+                return Error("Hickory to Hirsel \(shape) \(i)")
+            }
+            let mut sum: u64 = int.widen(m.id)
+            for q in m.questions {
+                sum += int.widen(q.kind) + int.widen(q.class)
+            }
+            let p = dnswire.wire.read(mut r, wire[i]) ?=> |_| "scan"
+            let mut records = dnswire.wire.records(p)
+            for section in [clone(m.answers), clone(m.authorities), clone(m.additional)] {
+                for rr in section {
+                    let Some(v) = dnswire.wire.next_record(mut records) else {
+                        return Error("missing record")
+                    }
+                    let mut owner: Bytes = list.new()
+                    dnswire.wire.copy_name(v.owner, mut owner)
+                    if owner != rr.owner.wire
+                        || v.kind != dnswire.wire.kind(rr.data)
+                        || v.ttl != rr.ttl
+                        || v.class != rr.class
+                        || dnswire.wire.materialize(v.data) != rr.data {
+                        return Error("cursor \(shape) \(i)")
+                    }
+                    sum += int.widen(v.kind) + int.widen(v.ttl) + list.len(dnswire.wire.raw(v.data))
+                }
+            }
+            if visit(mut r, wire[i]) != Ok(sum) {
+                return Error("scan \(shape) \(i)")
+            }
+            list.clear(mut buf)
+            dnswire.wire.append_message(mut w, mut buf, m, true) ?=> |_| "encode \(shape) \(i)"
+            list.put_word_be::[u16](mut batch, int.narrow(list.len(buf)))
+            list.append(mut batch, buf)
+        }
+        std.file.write(d, "hirsel-\(shape).bin", batch) ?=> |_| "write encoded"
+    }
+    let queries = load(d, "query")?
+    let get = load(d, "get")?
+    if list.len(get) != list.len(queries) {
+        return Error("DoH count")
+    }
+    for i in 0u64 .. list.len(get) {
+        let uri = string.from_utf8(clone(get[i])) ?=> |_| "URI"
+        let m = dnswire.doh.parse_get(uri) ?=> |_| "GET"
+        if dnswire.doh.parse_post(b"application/dns-message", queries[i]) != Ok(clone(m))
+            || dnswire.doh.post(m) != Ok(clone(queries[i]))
+            || dnswire.doh.get(m) != Ok(uri) {
+            return Error("DoH \(i)")
+        }
+    }
+    let bad = load(d, "bad")?
+    if list.len(bad) != 512 {
+        return Error("negative count")
+    }
+    for i in 0u64 .. list.len(bad) {
+        if result.is_ok(dnswire.wire.read(mut r, bad[i]))
+            || result.is_ok(dnswire.wire.decode(bad[i])) {
+            return Error("accepted bad packet \(i)")
+        }
+    }
+    Ok(())
+}
+
+type Operation = Decode | Encode | Scan | Reject | Drop | Get | Post
+
+fn run(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), String] waits {
+    let Some(row) = args.get(argv, 0) else {
+        return Error("missing row")
+    }
+    if row == "check" {
+        return check(d)
+    }
+    let Some(count) = args.get(argv, 1) else {
+        return Error("missing rounds")
+    }
+    let rounds: u64 = int.parse(count) ?=> |_| "invalid rounds"
+    let Some((action, shape)) = string.split_once(row, "-") else {
+        return Error("bad row")
+    }
+    let op: Operation = match action {
+        "decode" => Decode,
+        "encode" => Encode,
+        "scan" => Scan,
+        "drop" => Drop,
+        "get" => Get,
+        "post" => Post,
+        "reject" => Reject,
+        _ => return Error("unknown row"),
+    }
+    let packets = load(d, clone(shape))?
+    let units = list.len(packets) * rounds
+    let mut volume = 0u64
+    let mut digest = 0u64
+    let mut encoded = 0u64
+    let mut messages: List[dnswire.wire.Message] = list.new()
+    let mut uris: List[String] = list.new()
+    for b in packets {
+        volume += list.len(b) * rounds
+        if let Get = op {
+            list.push(mut uris, string.from_utf8(clone(b)) ?=> |_| "URI")
+        }
+    }
+    if let Encode = op {
+        for b in packets {
+            list.push(mut messages, dnswire.wire.decode(b) ?=> |_| "prepare")
+        }
+    }
+    if let Drop = op {
+        for n in 0u64 .. rounds {
+            for b in packets {
+                let m = dnswire.wire.decode(b) ?=> |_| "prepare"
+                digest += int.widen(m.id)
+                list.push(mut messages, take m)
+            }
+        }
+    }
+    let mut fifo: Option[(String, String)] = None
+    if let (
+        Some("--perf-fifo"),
+        Some(ctl),
+        Some(ack),
+    ) = (args.get(argv, 2), args.get(argv, 3), args.get(argv, 4)) {
+        fifo = perf_fifo_ready(d, Some((clone(ctl), clone(ack))))
+    }
+    let mut reader = dnswire.wire.reader()
+    let mut writer = dnswire.wire.writer()
+    let mut buf: Bytes = list.with_capacity(65535)
+    toggle(d, fifo, "enable\n")?
+    let start = host.mono_ns(clock)
+    for n in 0u64 .. rounds {
+        match op {
+            Decode => {
+                for b in packets {
+                    let Ok(m) = dnswire.wire.decode(b) else {
+                        return Error("decode")
+                    }
+                    digest += int.widen(m.id)
+                }
+            },
+            Encode => {
+                for m in messages {
+                    list.clear(mut buf)
+                    dnswire.wire.append_message(mut writer, mut buf, m, true) ?=> |_| "emit"
+                    encoded += list.len(buf)
+                    digest += int.widen(list.word_be::[u16](buf, 0))
+                }
+            },
+            Drop => {
+                list.clear(mut messages)
+                break
+            },
+            Reject => {
+                for b in packets {
+                    if result.is_ok(dnswire.wire.decode(b)) {
+                        return Error("expected refusal")
+                    }
+                    digest += 1
+                }
+            },
+            Scan => {
+                for b in packets {
+                    digest += visit(mut reader, b) ?=> |_| "scan"
+                }
+            },
+            Get => {
+                for uri in uris {
+                    let Ok(m) = dnswire.doh.parse_get(uri) else {
+                        return Error("GET")
+                    }
+                    digest += int.widen(m.id)
+                }
+            },
+            Post => {
+                for b in packets {
+                    let Ok(m) = dnswire.doh.parse_post(b"application/dns-message", b) else {
+                        return Error("POST")
+                    }
+                    digest += int.widen(m.id)
+                }
+            },
+        }
+    }
+    let ns = host.mono_ns(clock) - start
+    toggle(d, fifo, "disable\n")?
+    stdout.write(
+        out, "{\"units\":\(units),\"bytes\":\(volume),\"digest\":\(digest),\"encoded\":\(encoded),\"kernel_ns\":\(ns)}\n",
+    )
+        ?=> |_| "stdout"
+    Ok(())
+}
+
+pub fn main(argv: Args, d: Dir, clock: Clock, out: Stdout) -> Result[(), Exit] waits {
+    if let Error(why) = run(argv, d, clock, out) {
+        stdout.write(out, "\(why)\n") ?=> |_| Exit(status: 1)
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}
