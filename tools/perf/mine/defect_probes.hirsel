@@ -12,7 +12,11 @@ type Instruction {
     text: String,
 }
 
-type Probe = Sequence(bad: List[String], good: List[String]) | CacheLine | VectorWidth(String)
+type Probe =
+    Sequence(bad: List[String], good: List[String])
+    | CacheLine
+    | VectorWidth(String)
+    | TaskMultiplier
 
 fn pattern(bad: List[String], good: List[String]) -> Option[Probe] {
     Some(Sequence(bad: clone(bad), good: clone(good)))
@@ -448,6 +452,21 @@ fn probe(id: String) -> Option[Probe] {
         ),
         "x64-split-i32-to-f64" => pattern(["cvtdq2pd&,%xmm", "cvtdq2pd&,%xmm"], ["cvtdq2pd&,%ymm"]),
         "x64-loop-crosses-line" => Some(CacheLine),
+        "x64-task-wide-multiplier" => Some(TaskMultiplier),
+        "x64-qpack-low-word-store" => pattern(
+            [
+                "imul %",
+                "!movzwl %",
+                "!lea 0x2(",
+                "!cmp ",
+                "!ja ",
+                "!mov %&w,(%&,1)",
+                "!mov %",
+                "!shr $0x18,",
+                "!and $0x3,",
+            ],
+            ["imul %", "!mov %&,%", "!mov %&,(%&,1)", "!shr $0x18,", "!and $0x3,"],
+        ),
         "x64-multiply-load" => pattern(["mov&,%&8)", "imul %"], ["imul&("]),
         "x64-put-lanes-runtime-count" => pattern(
             ["movzb&(%r", "mov %&,&1)", "add $0x1,", "cmp "],
@@ -733,6 +752,84 @@ fn witness(rows: List[Instruction], terms: List[String]) -> Option[String] {
     None
 }
 
+fn multiplier_loop(rows: List[Instruction], end: u64) -> Option[(Verdict, String)] {
+    let (jump, addr) = string.split_once(rows[end].text, " ")?
+    if jump != "jb" && jump != "jne" && jump != "jns" {
+        return None
+    }
+    let head: u64 = result.ok(int.parse_uint(addr, 16))?
+    if head >= rows[end].pc {
+        return None
+    }
+    let mut start = end
+    while start > 0 && end - start < 7 && rows[start].pc > head {
+        start -= 1
+    }
+    if rows[start].pc != head {
+        return None
+    }
+    if jump == "jns" {
+        if end - start < 6
+            || !string.starts_with(rows[start].text, "cmp ")
+            || !string.starts_with(rows[start + 1].text, "jae ")
+            || !string.starts_with(rows[end - 1].text, "sub $0x1,") {
+            return None
+        }
+        start += 2
+    } else if end == start || !string.starts_with(rows[end - 1].text, "cmp ") {
+        return None
+    }
+    if end - start != 4 && end - start != 5 {
+        return None
+    }
+    let (counter, acc) = string.split_once(string.strip_prefix(rows[start].text, "xor ")?, ",")?
+    let increment = "add $0x1,\(counter)"
+    let early = rows[start + 1].text == increment
+    let mul = if early {
+        end - 2
+    } else {
+        end - 3
+    }
+    if !early && rows[end - 2].text != increment {
+        return None
+    }
+    let (reg, dest) = string.split_once(string.strip_prefix(rows[mul].text, "imul ")?, ",")?
+    if !string.starts_with(reg, "%") || acc != dest || reg == acc || reg == counter {
+        return None
+    }
+    let mut hot = false
+    for i in start .. end + 1 {
+        if rows[i].hits > 0 {
+            hot = true
+        }
+    }
+    if !hot {
+        return None
+    }
+    let trace = "\(rows[mul].text) → \(rows[end].text)"
+    if end - start == 4 {
+        return Some((Cleared, take trace))
+    }
+    let load = view rows[mul - 1]
+    if load.text != "movabs $0x9e3779b97f4a7c15,\(reg)" {
+        return None
+    }
+    Some((Present, "\(load.pc:x) \(load.text) → \(trace)"))
+}
+
+fn task_multiplier(rows: List[Instruction]) -> Option[(Verdict, String)] {
+    let mut clean: Option[(Verdict, String)] = None
+    for i in 0u64 .. list.len(rows) {
+        if let Some((verdict, trace)) = multiplier_loop(rows, i) {
+            if verdict == Present {
+                return Some((Present, take trace))
+            }
+            clean = Some((Cleared, take trace))
+        }
+    }
+    take clean
+}
+
 fn line_probe(rows: List[Instruction]) -> Option[(Verdict, String)] {
     for row in rows {
         let Some((op, addr)) = string.split_once(row.text, " ") else {
@@ -793,6 +890,10 @@ pub fn inspect(id: String, raw: String) -> Evidence {
     }
     match spec {
         VectorWidth(op) => if let Some((v, trace)) = vector_width(rows, op) {
+            out.verdict = v
+            out.witness = trace
+        },
+        TaskMultiplier => if let Some((v, trace)) = task_multiplier(rows) {
             out.verdict = v
             out.witness = trace
         },
