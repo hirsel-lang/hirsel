@@ -1,0 +1,421 @@
+pub const SLOW_PPM: u64 = 1300000
+
+pub type State: codec + key =
+    DefectLive
+    | DefectGoneButSlow
+    | DefectGoneAndFast
+    | InstructionOnly
+    | Unchecked
+
+pub type Row: codec {
+    id: String,
+    state: State,
+    evidence: defect_probes.Evidence,
+    cycle_ratio_ppm: u64,
+    cycle_low_ppm: u64,
+    insn_ratio_ppm: u64,
+    attribution: String,
+    diagnostic: String,
+}
+
+pub type Gap: codec {
+    id: String,
+    peer: String,
+    arch: String,
+    rthroughput_ratio: f64,
+}
+
+pub type Census: codec {
+    kit: String,
+    host: String,
+    cpu: u64,
+    rows: List[Row],
+    mca_gaps: List[Gap],
+}
+
+pub fn classify(verdict: defect_probes.Verdict, cycles: u64, instructions: u64) -> State {
+    if cycles == 0 {
+        return if instructions > 0 {
+            InstructionOnly
+        } else {
+            Unchecked
+        }
+    }
+    match verdict {
+        Present => DefectLive,
+        Cleared => if cycles >= SLOW_PPM {
+            DefectGoneButSlow
+        } else {
+            DefectGoneAndFast
+        },
+        Inconclusive => Unchecked,
+    }
+}
+
+pub fn unknown(id: String, why: String) -> Row {
+    Row(
+        id: clone(id),
+        state: Unchecked,
+        evidence: defect_probes.Evidence(verdict: Inconclusive, samples: 0, witness: ""),
+        cycle_ratio_ppm: 0,
+        cycle_low_ppm: 0,
+        insn_ratio_ppm: 0,
+        attribution: "unlocated",
+        diagnostic: clone(why),
+    )
+}
+
+fn read_arm(raw: String, mut at: u64, n: u64, side: String) -> Result[veins.Reading, String] {
+    let Some((header, start)) = string.next_line(raw, at) else {
+        return Error("missing reading")
+    }
+    if header != "@run \(n) \(side)" {
+        return Error("unexpected reading at \(n) \(side)")
+    }
+    let Some((line, begin)) = string.next_line(raw, start) else {
+        return Error("missing output")
+    }
+    let end = option.unwrap_or(string.find(raw, begin, "@"), string.byte_len(raw))
+    at = end
+    veins.captured_counters(string.slice(raw, begin, end), "\(line)\n")
+}
+
+fn observe(b: veins.Baseline, raw: String) -> Result[Row, String] {
+    let Some((hash, start)) = string.next_line(raw, 0) else {
+        return Error("missing geometry")
+    }
+    if hash != b.geometry_sha256 {
+        return Error("repro geometry changed")
+    }
+    let mut at = start
+    let mut complete_cycles = true
+    let mut points: List[veins.Point] = []
+    for n in [b.n1, b.n2, b.n3] {
+        list.push(mut points, veins.Point(iterations: n, runs: []))
+    }
+    for i in 0u64 .. veins.REPEATS {
+        for j in 0u64 .. 3 {
+            let n = points[j].iterations
+            let reverse = i % 2 == 1
+            let a = read_arm(
+                raw,
+                mut at,
+                n,
+                if reverse {
+                    "twin"
+                } else {
+                    "vein"
+                },
+            )?
+            let z = read_arm(
+                raw,
+                mut at,
+                n,
+                if reverse {
+                    "vein"
+                } else {
+                    "twin"
+                },
+            )?
+            complete_cycles = complete_cycles && a.cycles > 0 && z.cycles > 0
+            let pair = if reverse {
+                veins.Pair(hirsel: z, peer: a)
+            } else {
+                veins.Pair(hirsel: a, peer: z)
+            }
+            list.push(mut points[j].runs, take pair)
+        }
+    }
+    veins.validate_points(b, points, false)?
+    let mut row = unknown(b.id, "")
+    if let Some((_, code)) = string.split_once(raw, "@asm\n") {
+        if let Some((body, _)) = string.split_once(code, "@done\n") {
+            row.evidence = defect_probes.inspect(b.id, body)
+        }
+    }
+    if row.evidence.samples == 0 {
+        row.diagnostic = "missing sampled disassembly"
+    }
+    if b.id == "enum-field-widens-record" {
+        string.push(
+            mut row.diagnostic,
+            " Mixed Op record only. The packed single-field wrapper (1 B/element) does not establish packing for bare List[Enum] (8 B), inline enum arrays or List[Option[Enum]] (16 B).",
+        )
+    }
+    match veins.ratio(points, false) {
+        Ok((n, _, _)) => {
+            row.insn_ratio_ppm = n
+        },
+        Error(why) => string.push(mut row.diagnostic, " instructions: \(why)"),
+    }
+    let cycles = if complete_cycles {
+        veins.ratio(points, true)
+    } else {
+        Error("incomplete cycles:u")
+    }
+    match cycles {
+        Ok((n, low, _)) => {
+            row.cycle_ratio_ppm = n
+            row.cycle_low_ppm = low
+        },
+        Error(why) => string.push(mut row.diagnostic, " cycles: \(why)"),
+    }
+    row.state = classify(row.evidence.verdict, row.cycle_ratio_ppm, row.insn_ratio_ppm)
+    Ok(take row)
+}
+
+pub fn rank(mut rows: List[Row]) {
+    list.sort(
+        mut rows,
+        fn(a: Row, b: Row) -> Order {
+            if a.state == DefectLive && b.state != DefectLive {
+                return Less
+            }
+            if b.state == DefectLive && a.state != DefectLive {
+                return Greater
+            }
+            if a.state == DefectLive && a.cycle_ratio_ppm != b.cycle_ratio_ppm {
+                return order.compare(b.cycle_ratio_ppm, a.cycle_ratio_ppm)
+            }
+            order.compare(a.id, b.id)
+        },
+    )
+}
+
+pub fn mca_gaps(raw: String) -> List[Gap] {
+    let mut gaps: List[Gap] = []
+    region g {
+        let Ok(doc) = std.json.parse(g, raw) else {
+            return []
+        }
+        if std.json.u64_field(doc, "schema_version") != Ok(2u64) {
+            return []
+        }
+        let Ok(rows) = std.json.array_field(doc, "kernels") else {
+            return []
+        }
+        let threshold = result.unwrap_or(
+            std.json.f64_field(doc, "gap_threshold"),
+            mca.GAP_RATIO_THRESHOLD,
+        )
+        for i in 0u64 .. option.unwrap_or(std.json.array_len(rows), 0u64) {
+            let Some(k) = std.json.array_get(rows, i) else {
+                continue
+            }
+            let Ok(id) = std.json.text_field(k, "id") else {
+                continue
+            }
+            let Ok(arch) = std.json.text_field(k, "arch") else {
+                continue
+            }
+            if std.json.text_field(k, "status") != Ok(string.from("ok")) {
+                continue
+            }
+            if let Ok(
+                ratio,
+            ) = std.json.f64_field(
+                k,
+                "rthroughput_ratio",
+            ) && ratio > threshold
+                && float.is_finite(ratio)
+                && std.json.text_field(k, "verdict") == Ok(string.from("gap")) {
+                let peer = result.unwrap_or(std.json.text_field(k, "peer_cc"), "C")
+                list.push(
+                    mut gaps,
+                    Gap(id: clone(id), arch: clone(arch), peer, rthroughput_ratio: ratio),
+                )
+            }
+            if let Some(
+                clang,
+            ) = std.json.field(
+                k,
+                "clang_peer",
+            ) && std.json.text_field(clang, "verdict") == Ok(string.from("gap")) {
+                if let Ok(
+                    ratio,
+                ) = std.json.f64_field(
+                    clang,
+                    "rthroughput_ratio",
+                ) && ratio > threshold && float.is_finite(ratio) {
+                    list.push(mut gaps, Gap(id, arch, peer: "clang", rthroughput_ratio: ratio))
+                }
+            }
+        }
+        ()
+    }
+    list.sort(
+        mut gaps,
+        fn(a: Gap, b: Gap) -> Order {
+            if a.rthroughput_ratio > b.rthroughput_ratio {
+                return Less
+            }
+            if a.rthroughput_ratio < b.rthroughput_ratio {
+                return Greater
+            }
+            order.compare(a.id, b.id)
+        },
+    )
+    let shown = order.min(list.len(gaps), 10u64)
+    list.truncate(mut gaps, shown)
+    take gaps
+}
+
+fn header(raw: String) -> Option[(String, String, u64)] {
+    let (head, _) = string.next_line(raw, 0)?
+    let meta = string.strip_prefix(head, "@kit ")?
+    let (kit, rest) = string.split_once(meta, " ")?
+    let (box, cpu) = string.split_once(rest, " ")?
+    if !model.wire.is_commit(kit) || !string.ends_with(raw, "@end\n") {
+        return None
+    }
+    Some((string.from(kit), string.from(box), result.ok(int.parse_uint(cpu, 10))?))
+}
+
+pub fn census(baselines: List[veins.Baseline], raw: String, mca: String) -> Census {
+    let mut out = Census(kit: "", host: "", cpu: 0, rows: [], mca_gaps: mca_gaps(mca))
+    let mut blocks: Map[String, String] = map.new()
+    if let Some((kit, box, cpu)) = header(raw) {
+        out.kit = kit
+        out.host = box
+        out.cpu = cpu
+        let mut at = 0u64
+        while let Some((chunk, next)) = string.next_split(raw, at, "@vein ") {
+            at = next
+            if let Some((id, data)) = string.split_once(chunk, " ") {
+                if map.contains(blocks, id) {
+                    map.put(mut blocks, string.from(id), "")
+                } else {
+                    map.put(mut blocks, string.from(id), string.from(data))
+                }
+            }
+        }
+    }
+    for b in baselines {
+        if b.state != veins.Open {
+            continue
+        }
+        let row = if let Some(block) = map.get(blocks, b.id) {
+            match observe(b, block) {
+                Ok(take r) => take r,
+                Error(why) => unknown(b.id, why),
+            }
+        } else {
+            unknown(b.id, "no complete kit measurement")
+        }
+        list.push(mut out.rows, take row)
+    }
+    rank(mut out.rows)
+    take out
+}
+
+pub fn label(state: State) -> String {
+    match state {
+        DefectLive => "DefectLive",
+        DefectGoneButSlow => "DefectGoneButSlow",
+        DefectGoneAndFast => "DefectGoneAndFast",
+        InstructionOnly => "InstructionOnly",
+        Unchecked => "Unchecked",
+    }
+}
+
+fn display(ppm: u64) -> String {
+    if ppm == 0 {
+        return "—"
+    }
+    let mut text = ""
+    std.float.push_fixed64(mut text, float.from_int(ppm) / 1000000.0, 3)
+    "\(text)x"
+}
+
+pub fn markdown(c: Census, has_md: bool) -> String {
+    let mut page = "## Open vein liveness\n\nKit `\(c.kit)` · \(c.host) CPU \(c.cpu). Only confirmed live defects are ordered by measured cycles relative to C.\n"
+    if !list.is_empty(c.mca_gaps) || has_md {
+        string.push(mut page, "\n### MCA throughput gaps\n\n")
+        if has_md {
+            string.push(mut page, "[Full MCA report](mca_gaps.md)\n\n")
+        }
+        for g in c.mca_gaps {
+            string.push(mut page, "- \(g.id) · \(g.arch) · \(g.peer) · ")
+            std.float.push_fixed64(mut page, g.rthroughput_ratio, 2)
+            string.push(mut page, "x RThroughput\n")
+        }
+    }
+    for (
+        state,
+        title,
+    ) in [
+        (DefectLive, "Live defects by measured cycles"),
+        (DefectGoneButSlow, "Needs Re-Diagnosis · defect gone, cycles ≥1.30x C"),
+        (DefectGoneAndFast, "Closure candidates · verify before retirement"),
+        (InstructionOnly, "Instruction only · cycles withheld"),
+        (Unchecked, "Unchecked · no verdict"),
+    ] {
+        let mut count = 0u64
+        for r in c.rows {
+            if r.state == state {
+                count += 1
+            }
+        }
+        string.push(
+            mut page, "\n### \(title) (\(count))\n\n| Vein | Cycles/C | Instructions/C | Site | Hot code or refusal |\n|---|---:|---:|---|---|\n",
+        )
+        for r in c.rows {
+            if r.state == state {
+                string.push(
+                    mut page, "| \(r.id) | \(display(r.cycle_ratio_ppm)) | \(display(r.insn_ratio_ppm)) | \(r.attribution) | \(r.evidence.witness) \(r.diagnostic) |\n",
+                )
+            }
+        }
+    }
+    take page
+}
+
+pub fn controls(raw: String) -> List[mca.VerificationControl] {
+    let mut out: List[mca.VerificationControl] = []
+    region g {
+        let Ok(doc) = std.json.parse(g, raw) else {
+            return []
+        }
+        if std.json.u64_field(doc, "schema_version") != Ok(2u64) {
+            return []
+        }
+        let Ok(rows) = std.json.array_field(doc, "verification_controls") else {
+            return []
+        }
+        for i in 0u64 .. option.unwrap_or(std.json.array_len(rows), 0u64) {
+            let Some(k) = std.json.array_get(rows, i) else {
+                continue
+            }
+            let Ok(id) = std.json.text_field(k, "id") else {
+                continue
+            }
+            let Ok(role) = std.json.text_field(k, "role") else {
+                continue
+            }
+            list.push(
+                mut out,
+                mca.VerificationControl(
+                    id,
+                    role,
+                    arch: model.live.field(k, "arch"),
+                    mcpu: model.live.field(k, "mcpu"),
+                    peer_cc: model.live.field(k, "peer_cc"),
+                    status: model.live.field(k, "status"),
+                    verdict: model.live.field(k, "verdict"),
+                    unknown_reason: model.live.field(k, "unknown_reason"),
+                    cluster: model.live.field(k, "cluster"),
+                    uops_ratio: result.ok(std.json.f64_field(k, "uops_ratio")),
+                    rthroughput_ratio: result.ok(std.json.f64_field(k, "rthroughput_ratio")),
+                    evidence: model.live.field(k, "evidence"),
+                    clang_peer_verdict: model.live.field(k, "clang_peer_verdict"),
+                    clang_peer_uops_ratio: result
+                        .ok(std.json.f64_field(k, "clang_peer_uops_ratio")),
+                    clang_peer_rthroughput_ratio: result
+                        .ok(std.json.f64_field(k, "clang_peer_rthroughput_ratio")),
+                ),
+            )
+        }
+        ()
+    }
+    take out
+}

@@ -1,0 +1,263 @@
+pub type Site: codec + key + send {
+    case_name: String,
+    function: String,
+    line: u64,
+}
+
+pub fn valid(site: Site) -> bool {
+    string.trim(site.case_name) != ""
+        && string.trim(site.function) != ""
+        && !string.starts_with(site.function, "[")
+        && site.line != 0
+}
+
+pub type Body: key {
+    function: String,
+    file: String,
+    line: u64,
+}
+
+fn frame(doc: std.json.Json) -> Option[Body] {
+    let name = result.ok(std.json.text_field(doc, "function"))?
+    let line = result.ok(std.json.u64_field(doc, "line"))?
+    if line == 0 || name == "" {
+        return None
+    }
+    Some(Body(function: name, file: result.unwrap_or(std.json.text_field(doc, "file"), ""), line))
+}
+
+pub fn inline_body(row: std.json.Json) -> Option[Body] {
+    if let Some(stack) = std.json.field(row, "inline_stack") {
+        let n = std.json.array_len(stack)?
+        if n == 0 {
+            return None
+        }
+        let leaf = if std.json.text_field(row, "stack_order") == Ok(string.from("leaf_first")) {
+            0u64
+        } else {
+            n - 1
+        }
+        return frame(std.json.array_get(stack, leaf)?)
+    }
+    if let Some(body) = std.json.pointer(row, "/static/cost/body") {
+        let Some(name) = std.json.as_text(body) else {
+            return None
+        }
+        let line = result.ok(std.json.u64_field(row, "line"))?
+        if line != 0 && name != "" {
+            return Some(Body(
+                function: string.from(name),
+                file: result.unwrap_or(std.json.text_field(row, "file"), ""),
+                line,
+            ))
+        }
+    }
+    None
+}
+
+pub type Sample: codec {
+    workload: String,
+    kit: String,
+    site: Site,
+    reason: String,
+    peer_case: String,
+    peer_low: f64,
+    share: f64,
+    samples: u64,
+    code_bytes: u64,
+}
+
+pub type Target: codec {
+    id: String,
+    kit: String,
+    origins: List[veins.Origin],
+    cycle_low_ppm: u64,
+}
+
+pub fn canonical(workload: String) -> String {
+    let mut name = ""
+    string.push_replaced(mut name, workload, "_", "-")
+    take name
+}
+
+pub fn located(target: Target, sample: Sample) -> bool {
+    if !valid(sample.site) || sample.kit == "" || sample.kit != target.kit {
+        return false
+    }
+    for o in target.origins {
+        if let Some(
+            site,
+        ) = o
+            .site && site == sample.site && canonical(o.workload_id) == canonical(sample.workload) {
+            return true
+        }
+    }
+    canonical(sample.reason) == target.id
+        || target.id == "masked-slot-bounds-check" && sample.reason == "bounds_masked_no_proof"
+}
+
+pub fn runtime_site_share(target: Target, sample: Sample) -> Option[f64] {
+    if !located(target, sample)
+        || sample.site.case_name != sample.peer_case
+        || !float.is_finite(sample.peer_low)
+        || sample.peer_low <= 1.0
+        || !float.is_finite(sample.share)
+        || sample.share <= 0.0
+        || sample.share > 1.0
+        || target.cycle_low_ppm <= 1000000
+        || sample.samples == 0 {
+        return None
+    }
+    let floor: f64 = float.from_int(target.cycle_low_ppm) / 1000000.0
+    Some(sample.share * (1.0 - 1.0 / float.min(floor, sample.peer_low)))
+}
+
+type Claim {
+    id: String,
+    index: u64,
+    score: f64,
+    floor: f64,
+}
+
+pub fn runtime_sites(
+    targets: List[Target],
+    samples: List[Sample],
+) -> List[model.whole_stack.RuntimeSite] {
+    let mut best: Map[String, Claim] = map.new()
+    for target in targets {
+        for i in 0u64 .. list.len(samples) {
+            let s = view samples[i]
+            let Some(score) = runtime_site_share(target, s) else {
+                continue
+            }
+            if let Some(old) = map.get(best, s.site.function) {
+                let prior = view samples[old.index]
+                let admitted = s.samples >= model.whole_stack.SAMPLE_TARGET
+                let held = prior.samples >= model.whole_stack.SAMPLE_TARGET
+                if held && !admitted
+                    || held == admitted
+                        && (
+                            old.score > score || float.eq(old.score, score) && old.id <= target.id
+                        ) {
+                    continue
+                }
+            }
+            let floor: f64 = float.from_int(target.cycle_low_ppm) / 1000000.0
+            map.put(
+                mut best,
+                clone(s.site.function),
+                Claim(id: clone(target.id), index: i, score, floor: float.min(floor, s.peer_low)),
+            )
+        }
+    }
+    let mut out: List[model.whole_stack.RuntimeSite] = []
+    for (_, claim) in best {
+        let s = view samples[claim.index]
+        let ratio = model.whole_stack.BaselineRatio(
+            vein: clone(claim.id),
+            workload: clone(s.workload),
+            ratio_low_ci: claim.floor,
+            digests_matched: true,
+            executable: true,
+        )
+        list.push(
+            mut out,
+            model.whole_stack.join_baseline_ratio(
+                ratio,
+                s.workload, "\(s.site.case_name) · \(s.site.function):\(s.site.line)",
+                s.share,
+                s.samples,
+                s.code_bytes,
+            ),
+        )
+    }
+    take out
+}
+
+type Ref = (String, u64, u64, String, String)
+
+fn inlined(row: std.json.Json) -> bool {
+    if option.is_some(std.json.field(row, "inline_stack")) {
+        return true
+    }
+    for path in ["/sites/0/inlined_at", "/inlined_at"] {
+        if let Some(
+            frames,
+        ) = std.json.pointer(row, path) && option.unwrap_or(std.json.array_len(frames), 0u64) > 0 {
+            return true
+        }
+    }
+    false
+}
+
+fn inline_rows(raw: String) -> Map[Ref, Option[Body]] {
+    let mut by_site: Map[Ref, Option[Body]] = map.new()
+    region heap {
+        let Ok(doc) = std.json.parse(heap, raw) else {
+            return map.new()
+        }
+        let Some(rows) = std.json.pointer(doc, "/result/result/rows") else {
+            return map.new()
+        }
+        for i in 0u64 .. option.unwrap_or(std.json.array_len(rows), 0u64) {
+            let Some(r) = std.json.array_get(rows, i) else {
+                continue
+            }
+            let Some(place) = std.json.pointer(r, "/sites/0") else {
+                continue
+            }
+            let Ok(name) = std.json.text_field(place, "definition") else {
+                continue
+            }
+            let Ok(file) = std.json.text_field(r, "file") else {
+                continue
+            }
+            let Ok(line) = std.json.u64_field(r, "line") else {
+                continue
+            }
+            let Ok(col) = std.json.u64_field(r, "col") else {
+                continue
+            }
+            let Ok(kind) = std.json.text_field(r, "kind") else {
+                continue
+            }
+            let key = (file, line, col, kind, name)
+            let mut body = inline_body(r)
+            if option.is_none(body) && !inlined(r) {
+                continue
+            }
+            if let Some(old) = map.get(by_site, key) && old != body {
+                body = None
+            }
+            map.put(mut by_site, take key, take body)
+        }
+        ()
+    }
+    take by_site
+}
+
+pub fn attribute(mut run: runners.mine_census.Mining, costs: Bytes) {
+    let Some(raw) = string.view_utf8(costs) else {
+        return
+    }
+    let locations = inline_rows(raw)
+    for i in 0u64 .. list.len(run.profile.sites) {
+        let Some(mut row) = clone(run.profile.sites[i].row) else {
+            continue
+        }
+        let key = (clone(row.file), row.line, row.col, clone(row.kind), clone(row.definition))
+        if let Some(Some(body)) = map.get(locations, key) {
+            run.profile.sites[i].function = clone(body.function)
+            row.definition = clone(body.function)
+            row.line = body.line
+            if body.file != "" {
+                row.file = clone(body.file)
+            }
+            run.profile.sites[i].row = Some(take row)
+        } else if map.contains(locations, key)
+            || row.reason == Some(string.from("reload_too_short")) {
+            run.profile.sites[i].site_id = None
+            run.profile.sites[i].row = None
+        }
+    }
+}

@@ -15,10 +15,11 @@ $HIRSEL build tools/perf/cli --frozen --package-store core/vendor --release \
   --dir /path/to/briefs --grant Args --grant Stdout --grant Stderr \
   --grant Clock --grant Tasks --grant Process \
   --grant 'Env=HOME' \
-  --grant 'Exec=exec.policy git,systemctl,ssh,boat,tar,compiler-cycle,toolchain,elf-census,store-stage,rustc,make,pick-box' \
+  --grant 'Exec=exec.policy git,systemctl,ssh,boat,tar,compiler-cycle,toolchain,elf-census,store-stage,rustc,make,pick-box,hirsel-kit,clang,gcc,aarch64-gcc,llvm-objdump,llvm-mca' \
   -o "$STAGE/bin/hirsel-perf"
 ```
 
+Merge the six tool profiles from `cli/mca.policy` into the installed policy for recurring MCA sweeps.
 The build pins the digest of `exec.policy`, and the binary refuses any other
 policy, even one edited while a sweep runs. Install the two together. `$STAGE`
 is a copy of the installation directory with the new policy in it. Run one
@@ -36,14 +37,38 @@ prints `inactive`, move `exec.policy` and `bin/hirsel-perf` into `$INSTALL`.
 Start the miner from its installation directory with the approved policy.
 
 ```sh
-POLICY='--hirsel-exec=exec.policy git,systemctl,ssh,boat,tar,compiler-cycle,toolchain,elf-census,store-stage,rustc,make,pick-box'
+POLICY='--hirsel-exec=exec.policy git,systemctl,ssh,boat,tar,compiler-cycle,toolchain,elf-census,store-stage,rustc,make,pick-box,hirsel-kit,clang,gcc,aarch64-gcc,llvm-objdump,llvm-mca'
 cd "$INSTALL"
-bin/hirsel-perf '--hirsel-exec=exec.policy git,systemctl,ssh,boat,tar,compiler-cycle,toolchain,elf-census,store-stage,rustc,make,pick-box' mine
+bin/hirsel-perf '--hirsel-exec=exec.policy git,systemctl,ssh,boat,tar,compiler-cycle,toolchain,elf-census,store-stage,rustc,make,pick-box,hirsel-kit,clang,gcc,aarch64-gcc,llvm-objdump,llvm-mca' mine
 ```
 
 The `pick-box` profile runs `tools/pick-box --drain-reserve BOX MINUTES OWNER`
 or `tools/pick-box --release BOX`. Its image is `/usr/bin/bash`, and its `data` directory is the
 `/path/to/briefs` of the build.
+
+### Open veins and recurring opportunities
+
+Each sweep measures the open repros on the selected compiler kit. To refresh only
+these measurements, run `bin/hirsel-perf "$POLICY" mine veins ROOT --hosts HOST`.
+The capture in `ROOT/vein_capture.txt` contains the kit revision, machine, CPU,
+source hashes, ordered PMU pairs and sampled disassembly. Running
+`mine --render ROOT` replays this evidence without starting a measurement.
+
+`vein_liveness.md` and `vein_liveness.json` separate confirmed defects by
+measured cycles, cleared defects with residual costs, closure candidates,
+instruction-only rows and inconclusive probes. A microbenchmark score never
+supplies a workload location. Board B requires an exact case, function and
+line on the same kit, with a matching profiled peer. It charges shared functions once.
+
+`hirsel-perf-mine.json` includes the validated discovery ledger and witnesses,
+owner dispatch, peer opportunities, measured savings and optional MCA controls.
+Place the discovery inputs, `opportunities.json`, `peers.json` and `ablations.json`
+under `ROOT/discovery`, and the variant runner's `mining.json` and MCA reports
+under `ROOT`. Missing or stale evidence receives no credit. Runtime deltas,
+uncached build observations, code size, physical memory and logical reservations
+have separate columns.
+
+### Hosts and snapshots
 
 With explicit `--hosts`, `mine --dry-run` probes unreserved machines and prints the
 planned split. When none are idle it labels the split as a projection. A live sweep

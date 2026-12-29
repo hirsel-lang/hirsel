@@ -411,6 +411,9 @@ pub type MineReceipt: codec {
     timing: Option[InterleavedSummary],
     census: Option[model.mine.StructuralSummary],
     profile_samples: u64,
+    profile_case: Option[String],
+    peer_case: Option[String],
+    profile_lines: Option[List[(String, u64)]],
     findings: List[model.mine.JoinedFinding],
     observations: List[model.coverage.Observation]
 }
@@ -431,6 +434,9 @@ fn empty_receipt(id: String, box: String, now: u64) -> MineReceipt {
         timing: None,
         census: None,
         profile_samples: 0,
+        profile_case: None,
+        peer_case: None,
+        profile_lines: None,
         findings: [],
         observations: [],
     )
@@ -960,7 +966,14 @@ pub fn mine_markdown(
                 for f in r.findings {
                     if f.workload_id == r.id {
                         let mut site = clone(f)
-                        if t.cycles_qualification != Qualified {
+                        if let Some(
+                            remark,
+                        ) = site
+                            .remark && remark.key.reason == "reload_too_short"
+                            && option.is_none(r.profile_case) {
+                            continue
+                        }
+                        if t.cycles_qualification != Qualified || r.profile_case != r.peer_case {
                             site.paired = None
                         }
                         list.push(mut findings, take site)
@@ -1138,21 +1151,7 @@ pub fn nightly_churn(receipts: List[model.live.Receipt], kit: String, now: u64) 
     take out
 }
 
-fn publish_mine(
-    env: RuntimeEnv,
-    path: String,
-    d: Dir,
-    live: Option[Dir],
-    rows: List[MineReceipt],
-    publication: Option[Publication],
-) -> Result[Report, Fail] waits {
-    let portfolio = mine.manifest.load_portfolio(env.data)
-    let mut ids: List[String] = []
-    if let Ok(p) = portfolio {
-        for w in p.workloads {
-            list.push(mut ids, clone(w.id))
-        }
-    }
+fn snapshot_kit(rows: List[MineReceipt]) -> String {
     let mut kits: List[String] = []
     for row in rows {
         if let Some(receipt) = row.candidate {
@@ -1161,7 +1160,26 @@ fn publish_mine(
             }
         }
     }
-    let kit = coverage_kit(kits)
+    coverage_kit(kits)
+}
+
+fn publish_mine(
+    env: RuntimeEnv,
+    path: String,
+    d: Dir,
+    live: Option[Dir],
+    rows: List[MineReceipt],
+    publication: Option[Publication],
+    measured: bool,
+) -> Result[Report, Fail] waits {
+    let portfolio = mine.manifest.load_portfolio(env.data)
+    let mut ids: List[String] = []
+    if let Ok(p) = portfolio {
+        for w in p.workloads {
+            list.push(mut ids, clone(w.id))
+        }
+    }
+    let kit = snapshot_kit(rows)
     let mut receipts = live_receipts(live)
     for x in live_receipts(result.ok(std.dir.narrow(d, "live"))) {
         list.push(mut receipts, clone(x))
@@ -1173,9 +1191,9 @@ fn publish_mine(
     } else {
         ""
     }
-    let ranked = runtime_board(env, d, rows)
+    let (ranked, triage) = runtime_board(env, d, path, rows, measured)?
     let runtime_json = model.whole_stack.render_json(clone(ranked))
-    let runtime_md = model.whole_stack.render_markdown(ranked)
+    let runtime_md = "\(triage.markdown)\n\(model.whole_stack.render_markdown(ranked))"
     let (compile_json, compile_md) = compile_board(d)
     let products = string.contains(md, "## Durable Places")
     let (
@@ -1214,8 +1232,13 @@ fn publish_mine(
             coverage = model.coverage.encode_coverage_json(matrix)
         }
     }
+    let Some(prefix) = string.strip_suffix(string.trim(json), "}") else {
+        return Error(Invalid("malformed vein report"))
+    }
+    let owners = "\(prefix),\"recurring\":\(triage.dispatch)}"
     let bundle = SnapshotBundle(
-        veins_json: take json,
+        recurring: Some(take triage),
+        veins_json: take owners,
         whole_stack_json: take runtime_json,
         whole_stack_md: take runtime_md,
         compile_speed_json: take compile_json,
@@ -1371,16 +1394,6 @@ pub fn mirror_parent_dir(path: String) -> Option[String] {
     }
 }
 
-fn optional_board_text(d: Dir, names: List[String]) -> String waits {
-    for name in names {
-        match need_text(d, name, EVIDENCE_OUTPUT_MAX) {
-            Ok(text) => return text,
-            Error(_) => (),
-        }
-    }
-    ""
-}
-
 // Each saved row with the workload whose build made it, or None for a file that names none.
 fn sidecar_rows(d: Dir) -> List[(Option[String], model.whole_stack.SidecarRow)] waits {
     let mut entries: List[std.dir.Entry] = []
@@ -1443,303 +1456,6 @@ fn compile_reports(d: Dir) -> List[model.compile_speed.CompileReport] waits {
 
 fn same_workload(a: String, b: String) -> bool {
     a == b || portable_row_id(a) == portable_row_id(b)
-}
-
-fn receipt_digest_matches(rows: List[MineReceipt], workload: String) -> bool {
-    for row in rows {
-        if !same_workload(row.id, workload) {
-            continue
-        }
-        let (Some(candidate), Some(reference)) = (row.candidate, row.reference) else {
-            return false
-        }
-        return model.mine.pair_gate(candidate, reference) == model.mine.DigestMatched
-    }
-    false
-}
-
-fn runtime_site_share(rows: List[MineReceipt], workload: String, function: String) -> (f64, u64) {
-    let mut share: f64 = 0.0
-    let mut samples = 0u64
-    for row in rows {
-        if !same_workload(row.id, workload) {
-            continue
-        }
-        samples = order.max(samples, row.profile_samples)
-        for finding in row.findings {
-            if finding.function == function {
-                let candidate_share = option.unwrap_or(finding.cycle_share, 0.0)
-                if candidate_share > share {
-                    share = candidate_share
-                }
-                samples = order.max(samples, finding.samples)
-            }
-        }
-    }
-    (share, samples)
-}
-
-// The vein baselines, and each vein whose baseline cannot be used.
-fn baseline_ratios(
-    env: RuntimeEnv,
-) -> Result[
-    (List[model.whole_stack.BaselineRatio], List[model.whole_stack.NoEvidence]),
-    String,
-] waits {
-    let root = std.dir.narrow(env.data, "tools/perf/mine/veins")
-        ?=> |_| "tools/perf/mine/veins cannot be opened"
-    let ids = mine.veins.discover(root)?
-    let mut out: List[model.whole_stack.BaselineRatio] = list.new()
-    let mut unread: List[model.whole_stack.NoEvidence] = list.new()
-    for id in ids {
-        let repro = match mine.veins.load(root, id) {
-            Ok(take repro) => take repro,
-            Error(why) => {
-                list.push(
-                    mut unread,
-                    model.whole_stack.NoEvidence(
-                        vein: clone(id),
-                        workload: "",
-                        why: "its baseline was refused: \(why)",
-                    ),
-                )
-                continue
-            },
-        }
-        let b = view repro.baseline
-        if list.is_empty(b.origins) || b.cycle_ratio_ppm == 0u64 {
-            list.push(
-                mut unread,
-                model.whole_stack.NoEvidence(
-                    vein: clone(id),
-                    workload: "",
-                    why: "its baseline has no origin or no cycle ratio",
-                ),
-            )
-            continue
-        }
-        let origin = view b.origins[0]
-        list.push(
-            mut out,
-            model.whole_stack.BaselineRatio(
-                vein: clone(b.id),
-                workload: clone(origin.workload_id),
-                ratio_low_ci: float.from_int(b.cycle_ratio_ppm) / 1000000.0,
-                digests_matched: false,
-                executable: true,
-            ),
-        )
-    }
-    Ok((out, unread))
-}
-
-fn no_site(
-    rows: List[MineReceipt],
-    sidecars: List[(Option[String], model.whole_stack.SidecarRow)],
-    workload: String,
-) -> String {
-    for row in rows {
-        if !same_workload(row.id, workload) {
-            continue
-        }
-        if option.is_none(row.candidate) || list.is_empty(row.findings) {
-            return "\(workload): \(lost_profile(row))"
-        }
-        for (id, _) in sidecars {
-            let matches = match id {
-                None => true,
-                Some(sid) => same_workload(sid, workload),
-            }
-            if matches {
-                return "\(workload): no profiled function has a whole-stack row"
-            }
-        }
-        return "\(workload): it has no whole-stack rows"
-    }
-    "\(workload): not in this sweep"
-}
-
-/// Joins each vein's baseline to the profiled functions of its workload. A vein that joins none
-/// comes back with the reason.
-fn runtime_sites(
-    rows: List[MineReceipt],
-    sidecars: List[(Option[String], model.whole_stack.SidecarRow)],
-    baselines: List[model.whole_stack.BaselineRatio],
-) -> (List[model.whole_stack.RuntimeSite], List[model.whole_stack.NoEvidence]) {
-    let mut sites: List[model.whole_stack.RuntimeSite] = list.new()
-    let mut missing: List[model.whole_stack.NoEvidence] = list.new()
-    for baseline in baselines {
-        let mut found = false
-        for (workload, sidecar) in sidecars {
-            if let Some(id) = workload && !same_workload(id, baseline.workload) {
-                continue
-            }
-            let (share, samples) = runtime_site_share(rows, baseline.workload, sidecar.function)
-            if share <= 0.0 {
-                continue
-            }
-            found = true
-            let mut joined = model.whole_stack.join_baseline_ratio(
-                clone(baseline),
-                baseline.workload, "\(sidecar.function)#\(sidecar.body_digest)",
-                share,
-                samples,
-                sidecar.code_bytes,
-            )
-            joined.digests_matched = receipt_digest_matches(rows, baseline.workload)
-            list.push(mut sites, take joined)
-        }
-        if !found {
-            list.push(
-                mut missing,
-                model.whole_stack.NoEvidence(
-                    vein: clone(baseline.vein),
-                    workload: clone(baseline.workload),
-                    why: no_site(rows, sidecars, baseline.workload),
-                ),
-            )
-        }
-    }
-    (sites, missing)
-}
-
-// `driver.bracketed` may publish directly measured ablation rows. Their floor and digest gates
-// stay explicit, and a malformed row never ranks.
-fn ablation_sites(raw: String) -> Option[List[model.whole_stack.RuntimeSite]] {
-    region g {
-        let Ok(doc) = std.json.parse(g, raw) else {
-            return None
-        }
-        let Ok(values) = std.json.array_field(doc, "rows") else {
-            return None
-        }
-        let mut sites: List[model.whole_stack.RuntimeSite] = list.new()
-        for i in 0u64 .. option.unwrap_or(std.json.array_len(values), 0u64) {
-            let Some(value) = std.json.array_get(values, i) else {
-                continue
-            }
-            let Ok(vein) = std.json.text_field(value, "vein") else {
-                continue
-            }
-            let Ok(workload) = std.json.text_field(value, "workload") else {
-                continue
-            }
-            let Ok(site) = std.json.text_field(value, "site") else {
-                continue
-            }
-            let Ok(ratio) = std.json.f64_field(value, "ratio_low_ci") else {
-                continue
-            }
-            let samples = match std.json.opt_u64_field(value, "samples") {
-                Ok(Some(value)) => value,
-                Ok(None) | Error(..) => 0u64,
-            }
-            let code_size = match std.json.opt_u64_field(value, "code_bytes") {
-                Ok(Some(value)) => value,
-                Ok(None) | Error(..) => 0u64,
-            }
-            let digest = match std.json.opt_bool_field(value, "digests_matched") {
-                Ok(Some(value)) => value,
-                Ok(None) | Error(..) => false,
-            }
-            let base = model.whole_stack.BaselineRatio(
-                vein: clone(vein),
-                workload: clone(workload),
-                ratio_low_ci: ratio,
-                digests_matched: digest,
-                executable: true,
-            )
-            list.push(
-                mut sites,
-                model.whole_stack.join_baseline_ratio(
-                    base,
-                    workload,
-                    site,
-                    1.0,
-                    samples,
-                    code_size,
-                ),
-            )
-        }
-        Some(take sites)
-    }
-}
-
-fn runtime_board(
-    env: RuntimeEnv,
-    d: Dir,
-    rows: List[MineReceipt],
-) -> List[model.whole_stack.RuntimeRank] waits {
-    let previous = result.unwrap_or(
-        model.whole_stack.parse_board(optional_board_text(d, ["whole_stack.json"])),
-        [],
-    )
-    let ablation = optional_board_text(d, ["driver.bracketed.json", "ablation.json"])
-    rank_board(rows, sidecar_rows(d), baseline_ratios(env), ablation, previous)
-}
-
-/// Board B from what a sweep left behind. Whatever is lost, each vein keeps a row or a reason.
-pub fn rank_board(
-    rows: List[MineReceipt],
-    sidecars: List[(Option[String], model.whole_stack.SidecarRow)],
-    ratios: Result[
-        (List[model.whole_stack.BaselineRatio], List[model.whole_stack.NoEvidence]),
-        String,
-    ],
-    ablation: String,
-    previous: List[model.whole_stack.RuntimeRank],
-) -> List[model.whole_stack.RuntimeRank] {
-    let mut sites: List[model.whole_stack.RuntimeSite] = []
-    let mut missing: List[model.whole_stack.NoEvidence] = []
-    match ratios {
-        Ok((baselines, unread)) => {
-            let (joined, unjoined) = runtime_sites(rows, sidecars, baselines)
-            sites = clone(joined)
-            missing = clone(unread)
-            for m in unjoined {
-                list.push(mut missing, clone(m))
-            }
-        },
-        Error(why) => {
-            for old in previous {
-                list.push(
-                    mut missing,
-                    model.whole_stack.NoEvidence(
-                        vein: clone(old.vein),
-                        workload: clone(old.workload),
-                        why: "no vein baselines: \(why)",
-                    ),
-                )
-            }
-        },
-    }
-    if ablation != "" {
-        match ablation_sites(ablation) {
-            Some(measured) => for site in measured {
-                list.push(mut sites, clone(site))
-            },
-            None => list.push(
-                mut missing,
-                model.whole_stack.NoEvidence(
-                    vein: "ablation rows",
-                    workload: "",
-                    why: "the saved ablation report does not parse",
-                ),
-            ),
-        }
-    }
-    let mut kits: List[(String, String)] = []
-    for row in rows {
-        if let Some(receipt) = row.candidate {
-            list.push(mut kits, (clone(row.id), clone(receipt.kit_sha)))
-            for site in sites {
-                if site.workload != row.id && same_workload(row.id, site.workload) {
-                    list.push(mut kits, (clone(site.workload), clone(receipt.kit_sha)))
-                }
-            }
-        }
-    }
-    model.whole_stack.board(sites, kits, missing, previous)
 }
 
 fn compile_board(d: Dir) -> (String, String) waits {
@@ -4101,6 +3817,7 @@ type PortableMetric {
 
 type PortableProfileRow {
     function: String,
+    line: u64,
     samples: u64,
     period: u64
 }
@@ -4422,8 +4139,15 @@ fn portable_ranking[in r](doc: std.json.Json in r) -> Result[PortableRanking, St
         let Some(row) = std.json.array_get(rows, i) else {
             continue
         }
-        let function = std.json.text_field(row, "function")
+        let mut function = std.json.text_field(row, "function")
             ?=> |_| "portable profile row has no function"
+        let mut line = option.unwrap_or(json_u64(row, "line"), 0u64)
+        if let Some(body) = mine.origin_site.inline_body(row) {
+            function = clone(body.function)
+            line = body.line
+        } else if option.is_some(std.json.field(row, "inline_stack")) {
+            line = 0
+        }
         let own = json_u64(row, "self_total") ?=> |_| "portable profile row has no period"
         if own == 0u64 {
             continue
@@ -4437,6 +4161,7 @@ fn portable_ranking[in r](doc: std.json.Json in r) -> Result[PortableRanking, St
             mut out,
             PortableProfileRow(
                 function: function,
+                line: line,
                 samples: order.max(1u64, order.min(near, samples)),
                 period: own,
             ),
@@ -4613,7 +4338,7 @@ fn portable_findings(
             ranking.period,
             true,
         )
-        f.site_id = "\(profile_row) · \(row.function)"
+        f.site_id = "\(profile_row) · \(row.function):\(row.line)"
         f.paired = clone(paired)
         if event == Instructions {
             f.insn_share = f.cycle_share
@@ -5070,6 +4795,17 @@ pub fn portable_receipt(
         match parse_portable_profile(profile_raw) {
             Ok(profile) => {
                 r.profile_samples = profile.samples
+                r.profile_case = Some(clone(profile.row))
+                let mut lines: List[(String, u64)] = []
+                for entry in profile.cycles.rows {
+                    if entry.line != 0 {
+                        list.push(
+                            mut lines,
+                            ("\(profile.row) · \(entry.function):\(entry.line)", entry.line),
+                        )
+                    }
+                }
+                r.profile_lines = Some(take lines)
                 for seen in profile.launch {
                     list.push(mut r.observations, clone(seen))
                 }
@@ -5077,6 +4813,9 @@ pub fn portable_receipt(
                     return Error("portable candidate receipt disappeared")
                 }
                 let paired = map.remove(mut pairs, profile.row)
+                if option.is_some(paired) {
+                    r.peer_case = Some(clone(profile.row))
+                }
                 list.push(mut r.diagnostics, "profiled row \(profile.row)")
                 if option.is_none(paired) && !list.is_empty(profile.cycles.rows) {
                     list.push(
@@ -5427,10 +5166,10 @@ fn fetch_joined_costs(
 ) -> Result[runners.mine_census.Mining, String] waits {
     let costs = image_bytes(env, j, "costs.json")?
     let top = image_bytes(env, j, "top.json")?
-    Ok(
-        runners.mine_census.join_verified_costs(take verified, costs, Some(take top))
-            ?=> |e| runners.mine_census.error_text(e),
-    )
+    let mut run = runners.mine_census.join_verified_costs(take verified, costs, Some(take top))
+        ?=> |e| runners.mine_census.error_text(e)
+    mine.origin_site.attribute(mut run, costs)
+    Ok(take run)
 }
 
 /// The files the boards read for workload `id`, by name, made from `response`, what its marked
@@ -5609,6 +5348,8 @@ fn analyze_mine(
     }
     let joined = fetch_joined_costs(env, j, take verified)?
     let findings = runners.mine_census.findings(joined, comparison) ?=> |e| e
+    r.profile_case = Some(clone(r.case_name))
+    r.peer_case = Some(clone(r.case_name))
     for finding in findings {
         r.profile_samples = order.max(r.profile_samples, finding.samples)
         list.push(mut r.findings, clone(finding))

@@ -12,6 +12,11 @@ that only close a call do not count.
 - `baseline.hdata`: the measured ratios, the output at three sizes and the workloads. The
   `manifest_laws` tests fail for a vein without one.
 
+Each origin has a `site`. Use `Some(Site(case_name: ..., function: ..., line: ...))`
+only for a confirmed source location. Use `None` when the origin is known only at
+workload level. Register the named hot-code signature in `../defect_probes.hirsel`.
+An inconclusive signature stays unchecked. Peer parity alone never retires a vein.
+
 Both take the number of iterations as their only argument and print one line that depends on every
 iteration. The lines must be equal. Fold every byte of the final state in order, as in
 `sum = sum * 31 + byte`: a plain sum, a mask of sign bits or `a + b` can agree when lanes are swapped,

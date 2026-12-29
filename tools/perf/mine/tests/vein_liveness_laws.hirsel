@@ -1,0 +1,504 @@
+@test
+fn every_open_repro_has_a_probe(root: Dir) -> Result[(), String] waits {
+    let dir = std.dir.narrow(root, "tools/perf/mine/veins") ?=> |_| "no repros"
+    for id in veins.discover(dir)? {
+        let r = veins.load(dir, id) ?=> |why| "\(id): \(why)"
+        if r.baseline.state == veins.Open && !defect_probes.registered(id) {
+            return Error("missing probe for \(id)")
+        }
+    }
+    Ok(())
+}
+
+@test
+fn cleared_and_slow_is_visible_and_parity_does_not_clear_a_live_defect() {
+    let id = "masked-slot-bounds-check"
+    let good = defect_probes.inspect(id, "4 72 and %rcx,%rdi\n1 75 mov (%rax,%rdi,8),%rsi\n")
+    let bad = defect_probes.inspect(
+        id,
+        "0 72 and %rcx,%rdi\n0 75 cmp %rdx,%rdi\n0 78 jae 79a0\n5 7a mov (%rax,%rdi,8),%rsi\n",
+    )
+    assert(bad.verdict == defect_probes.Present && good.verdict == defect_probes.Cleared)
+    assert(vein_liveness.classify(bad.verdict, 980000, 900000) == vein_liveness.DefectLive)
+    assert(
+        vein_liveness.classify(good.verdict, 1299999, 4000000) == vein_liveness.DefectGoneAndFast,
+    )
+    let mut row = vein_liveness.unknown(id, "")
+    row.evidence = good
+    row.cycle_ratio_ppm = 1300000
+    row.state = vein_liveness.classify(row.evidence.verdict, row.cycle_ratio_ppm, 800000)
+    assert(row.state == vein_liveness.DefectGoneButSlow)
+    let c = vein_liveness.Census(kit: "kit", host: "box", cpu: 1, rows: [row], mca_gaps: [])
+    let report = vein_liveness.markdown(c, false)
+    assert(
+        string.contains(report, "Needs Re-Diagnosis")
+            && string.contains(report, "| masked-slot-bounds-check | 1.300x"),
+    )
+    assert(!string.contains(report, "MCA throughput"))
+}
+
+@test
+fn only_hot_instruction_sequences_count() {
+    let cold = "4 12 nop\n-\n0 72 and %rcx,%rdi\n0 75 mov (%rax,%rdi,8),%rsi\n"
+    assert(
+        defect_probes.inspect("masked-slot-bounds-check", cold).verdict
+            == defect_probes.Inconclusive,
+    )
+    let avx = "10 80 pxor %xmm1,%xmm1\n2 84 vpaddd %ymm1,%ymm0,%ymm0\n"
+    assert(defect_probes.inspect("x64-avx2-large-loop", avx).verdict == defect_probes.Cleared)
+    let narrow = "4 80 paddd %xmm1,%xmm0\n"
+    assert(defect_probes.inspect("x64-avx2-large-loop", narrow).verdict == defect_probes.Present)
+    assert(
+        defect_probes.inspect("x64-avx2-large-loop", "\(avx)\(narrow)").verdict
+            == defect_probes.Inconclusive,
+    )
+    let rolled =
+        "4 718d shl %cl,%rdx\n1 7190 or %rdx,%rdi\n0 7193 cmp $0x80,%esi\n0 7196 jae 7160\n"
+    assert(defect_probes.inspect("short-loop-early-exit", rolled).verdict == defect_probes.Present)
+    let control = "9 7b20 add %rdi,%r8\n0 7b23 jb 7b53\n4 7b28 add $0x1,%r9\n0 7b2c jb 7b68\n"
+    assert(
+        defect_probes.inspect("short-loop-early-exit", control).verdict
+            == defect_probes.Inconclusive,
+    )
+    assert(
+        defect_probes.inspect("loop-bounded-counter-overflow", control).verdict
+            == defect_probes.Present,
+    )
+    let sequence = "0 10 call 7600\n7 15 movups -0xc8(%rbp),%xmm3\n2 19 movups %xmm3,-0x68(%rbp)\n"
+    assert(
+        defect_probes.inspect("call-result-copied-into-enum", sequence).verdict
+            == defect_probes.Present,
+    )
+}
+
+fn sample() -> origin_site.Sample {
+    origin_site.Sample(
+        workload: "mesh_fetch",
+        kit: "now",
+        site: origin_site.Site(case_name: "large-dedup", function: "mesh/number_hashed", line: 385),
+        reason: "",
+        peer_case: "large-dedup",
+        peer_low: 1.51,
+        share: 0.6,
+        samples: 3200,
+        code_bytes: 4096,
+    )
+}
+
+fn target(id: String, site: Option[origin_site.Site]) -> origin_site.Target {
+    origin_site.Target(
+        id: clone(id),
+        kit: "now",
+        cycle_low_ppm: 2000000,
+        origins: [
+            veins.Origin(
+                workload_id: "mesh-fetch",
+                workload_entry: "entry",
+                reproduce: "run",
+                site: clone(site),
+            ),
+        ],
+    )
+}
+
+@test
+fn one_claim_per_shared_function_and_no_workload_or_wrong_case_credit() {
+    let mut s = sample()
+    let a = target("one", Some(clone(s.site)))
+    let b = target("two", Some(clone(s.site)))
+    let mut other = sample()
+    other.site.case_name = "small"
+    other.peer_case = "small"
+    let c = target("three", Some(clone(other.site)))
+    assert(list.len(origin_site.runtime_sites([clone(a), b, c], [clone(s), other])) == 1)
+    assert(!origin_site.located(target("none-writes-payload", None), s))
+    let floor = option.unwrap(origin_site.runtime_site_share(a, s))
+    assert(floor > 0.2 && floor < 0.21)
+    s.peer_case = "small"
+    assert(option.is_none(origin_site.runtime_site_share(a, s)))
+    s.peer_case = clone(s.site.case_name)
+    s.peer_low = 0.53
+    assert(option.is_none(origin_site.runtime_site_share(a, s)))
+    for i in 0u64 .. 5 {
+        let mut wrong = sample()
+        match i {
+            0 => {
+                wrong.site.case_name = "small"
+            },
+            1 => {
+                wrong.site.function = "other"
+            },
+            2 => {
+                wrong.site.line += 1
+            },
+            3 => {
+                wrong.kit = "yesterday"
+            },
+            _ => {
+                wrong.workload = "other"
+            },
+        }
+        assert(!origin_site.located(a, wrong))
+    }
+}
+
+@test
+fn inline_frames_charge_the_body_and_never_the_caller() {
+    region g {
+        for raw in [
+            #|{"inline_stack":[{"function":"decode_step_bounded","line":949},{"function":"reload","line":121}]}
+            ,
+            #|{"stack_order":"leaf_first","inline_stack":[{"function":"reload","line":121},{"function":"decode_step_bounded","line":949}]}
+            ,
+            #|{"static":{"cost":{"body":"reload"}},"line":121,"inlined_at":[{"file":"flate.hirsel","line":949}]}
+            ,
+        ] {
+            let frame = option
+                .unwrap(origin_site.inline_body(result.unwrap(std.json.parse(g, raw))))
+            assert(frame.function == "reload" && frame.line == 121)
+        }
+        let missing =
+            #|{"inline_stack":[{"function":"caller","line":949},{}]}
+        assert(origin_site.inline_body(result.unwrap(std.json.parse(g, missing))) == None)
+    }
+}
+
+@test
+fn instructions_never_raise_a_cycle_rank() {
+    let mut rows: List[vein_liveness.Row] = []
+    for (
+        name,
+        ticks,
+        insns,
+    ) in [
+        ("only", 0u64, 9000000u64),
+        ("low", 1400000u64, 7000000u64),
+        ("high", 1700000u64, 800000u64),
+    ] {
+        let mut r = vein_liveness.unknown(name, "")
+        r.state = vein_liveness.classify(defect_probes.Present, ticks, insns)
+        r.cycle_ratio_ppm = ticks
+        r.insn_ratio_ppm = insns
+        list.push(mut rows, take r)
+    }
+    vein_liveness.rank(mut rows)
+    assert(rows[0].id == "high" && rows[1].id == "low")
+    assert(rows[2].state == vein_liveness.InstructionOnly)
+    assert(
+        vein_liveness.classify(defect_probes.Inconclusive, 9000000, 1000000)
+            == vein_liveness.Unchecked,
+    )
+}
+
+@test
+fn mca_gaps_are_optional_sorted_and_do_not_change_defect_ranks() {
+    let raw =
+        #|{"schema_version":2,"gap_threshold":1.25,"kernels":[{"id":"a","arch":"x86_64","status":"ok","verdict":"gap","rthroughput_ratio":1.3},{"id":"refused","arch":"x86_64","status":"unavailable","rthroughput_ratio":99},{"id":"b","arch":"arm","status":"ok","verdict":"gap","rthroughput_ratio":3.0}]}
+    let c = vein_liveness.census([], "", raw)
+    assert(list.len(c.mca_gaps) == 2 && c.mca_gaps[0].id == "b")
+    assert(list.is_empty(vein_liveness.mca_gaps("")) && list.is_empty(vein_liveness.mca_gaps("{")))
+    assert(string.contains(vein_liveness.markdown(c, true), "mca_gaps.md"))
+    assert(list.is_empty(c.rows))
+}
+
+fn peer_receipt(p: model.ablation.PeerCase, kit: String) -> model.ablation.PeerReceipt {
+    let mut arms = model.ablation.peer_plan()
+    for i in 0u64 .. 4 {
+        arms[i].compiler = if i < 2 {
+            clone(arms[i].name)
+        } else {
+            "clang"
+        }
+        arms[i].binary_bytes = Some(8192 + i * 16)
+        arms[i].binary_sha256 = Some(std.sha256.hex(string.as_bytes(arms[i].name)))
+        arms[i].outcome = Some(clone(p.expected))
+        arms[i].exit_code = Some(0)
+        arms[i].runtime_ns = list.filled(
+            9,
+            if i == 3 {
+                18000000u64
+            } else {
+                12000000u64
+            },
+        )
+        arms[i].compile_ns = list.filled(
+            if i == 0 {
+                1u64
+            } else {
+                5u64
+            },
+            60000000u64 - i * 5000000,
+        )
+        if i >= 2 {
+            let yes = p.role == "target" && i == 2
+            let digest = std.sha256.hex(
+                if yes {
+                    b"unrolled"
+                } else {
+                    b"scalar"
+                },
+            )
+            arms[i]
+                .remarks = Some(model.ablation.Remarks(
+                sha256: clone(digest),
+                hot_records: 1,
+                fully_unrolled: yes,
+                other_passes: [],
+            ))
+            arms[i]
+                .hot = Some(model.ablation.Hot(
+                sha256: digest,
+                instructions: 42,
+                constant_shifts: yes,
+                variable_shift: !yes,
+            ))
+        }
+    }
+    model.ablation.peer_receipt(p, take arms, "run", kit)
+}
+
+@test
+fn matched_early_exit_control_and_reduced_cases_flow_to_owner_dispatch(
+    root: Dir,
+) -> Result[(), String] waits {
+    let mut plan = ""
+    std.file.read_string(root, mut plan, "tools/perf/variants/peers.json") ?=> |_| "no plan"
+    let cases: List[model.ablation.PeerCase] = model.measurement.decode(plan)?
+    let discovery_root = std.dir.narrow(root, "tools/perf/discovery") ?=> |_| "no discovery inputs"
+    let (mut ledger, _) = discovery.main.current_coverage(discovery_root, "")
+    let target_id = "llvm-mine/loop_vector/short-loop-early-exit"
+    let control_id = "llvm-mine/loop_vector/loop-bounded-counter-overflow"
+    let kit = "1234567890123456789012345678901234567890"
+    let mut receipts: List[model.ablation.PeerReceipt] = []
+    for p in cases {
+        if p.case_id == target_id || p.case_id == control_id {
+            list.push(mut receipts, peer_receipt(p, kit))
+        }
+    }
+    let raw = model.measurement.json(receipts)
+    let mut reduced = false
+    for i in 0u64 .. list.len(ledger) {
+        if ledger[i].case_id == "llvm-mine/fuzzer_diff/checked-add" {
+            reduced = option.is_some(ledger[i].reduced_witness_path)
+                && ledger[i].status == discovery.main.Unknown
+        }
+        if ledger[i].case_id == target_id {
+            ledger[i].status = discovery.main.MissingProfitable
+            ledger[i]
+                .peer = Some(discovery.main.Ablation(
+                receipt: discovery.main.PeerLink(
+                    path: "ablations.json",
+                    sha256: std.sha256.hex(string.as_bytes(raw)),
+                ),
+                function: "main",
+                line: 11,
+                pass: "loop-unroll",
+                disabled_flag: "-fno-unroll-loops",
+                opt_record_sha256: None,
+                parity: true,
+                hot_asm_changed: Some(true),
+                reason: "",
+                compile_resolved: true,
+                delta: Some(discovery.main.Delta(
+                    cycles: None,
+                    runtime_ns: 6000000,
+                    compile_ns: -5000000,
+                    code_bytes: 16,
+                )),
+            ))
+        }
+    }
+    assert(reduced)
+    let dir = std.dir.narrow(root, "tools/perf/mine/veins") ?=> |_| "missing veins"
+    let b = veins.load(dir, "short-loop-early-exit")?.baseline
+    let mut row = vein_liveness.unknown(b.id, "")
+    row
+        .evidence = defect_probes.inspect(
+        b.id,
+        "5 10 shl %cl,%rdx\n2 14 or %rdx,%r8\n0 17 cmp $0x80,%esi\n0 1a jae 10\n",
+    )
+    row.state = vein_liveness.classify(row.evidence.verdict, 2100000, 2000000)
+    let mut c = vein_liveness.Census(
+        kit: clone(kit),
+        host: "host",
+        cpu: 0,
+        rows: [row],
+        mca_gaps: [],
+    )
+    let mut claims: List[recurring.Claim] = []
+    let peers = recurring.ablations(plan, raw, ledger, [clone(b)], c, mut claims)
+    assert(list.len(claims) == 1 && claims[0].case_id == target_id && claims[0].line == 11)
+    assert(
+        claims[0].delta.runtime_ns == Some(6000000) && claims[0].delta.compile_ns == Some(-5000000),
+    )
+    let mut control = false
+    for peer in peers {
+        if peer.case_id == control_id {
+            control = peer.site == "unlocated" && peer.status == "Unknown" && peer.delta == None
+        }
+    }
+    assert(control)
+    let d = recurring.dispatch(take claims)
+    assert(d.mechanisms == 1 && d.verified_savings == recurring.empty_delta())
+    assert(d.owner_dispatch[0].regression && d.owner_dispatch[0].opportunity.code_bytes == Some(16))
+    assert(string.contains(recurring.markdown(d, peers), "regression"))
+    let mut rejected: List[recurring.Claim] = []
+    c.kit = "yesterday"
+    assert(!list.is_empty(recurring.ablations(plan, raw, ledger, [clone(b)], c, mut rejected)))
+    c.kit = kit
+    for i in 0u64 .. list.len(ledger) {
+        ledger[i].role = "control"
+    }
+    assert(!list.is_empty(recurring.ablations(plan, raw, ledger, [clone(b)], c, mut rejected)))
+    assert(list.is_empty(rejected))
+    Ok(())
+}
+
+@test
+fn verified_savings_count_distinct_functions_and_keep_regressions() {
+    let mut base = recurring.Claim(
+        case_id: "case-A",
+        mechanism: "larger",
+        role: "target",
+        consumer: "app-A",
+        function: "shared",
+        line: 42,
+        owner: "Core",
+        evidence: "measured",
+        actual: true,
+        delta: recurring.empty_delta(),
+    )
+    base.delta.cycles = Some(200)
+    let mut second = clone(base)
+    second.consumer = "app-B"
+    second.function = "other"
+    second.delta.compile_ns = Some(-10000)
+    let mut other = clone(base)
+    other.mechanism = "smaller"
+    other.function = "third"
+    other.delta.cycles = Some(350)
+    let mut control = clone(base)
+    control.role = "control"
+    control.delta.cycles = Some(999999)
+    let mut unlocated = clone(base)
+    unlocated.function = ""
+    let d = recurring.dispatch([clone(base), base, second, other, control, unlocated])
+    assert(d.mechanisms == 2 && d.owner_dispatch[0].mechanism == "larger")
+    assert(list.len(d.owner_dispatch[0].consumers) == 2 && d.owner_dispatch[0].regression)
+    assert(d.verified_savings.cycles == Some(750) && d.verified_savings.compile_ns == Some(-10000))
+}
+
+fn variant(form: String, stream: u64, speed: u64, footprint: u64, budget: u64) -> String {
+    let count = model.ablation.PAIRS
+    let mut lo: List[String] = []
+    let mut hi: List[String] = []
+    let sample = "{\"ns\":\(speed),\"rss_bytes\":1000,\"pss_bytes\":500,\"reservation_bytes\":40,\"digest\":17}"
+    let big = "{\"ns\":\(speed),\"rss_bytes\":\(1000 + footprint),\"pss_bytes\":\(500 + footprint / 2),\"reservation_bytes\":\(budget),\"digest\":18}"
+    for i in 0u64 .. count {
+        if i < 3 {
+            list.push(mut lo, clone(sample))
+        }
+        list.push(mut hi, clone(big))
+    }
+    let mut small = ""
+    let mut large = ""
+    string.join(mut small, lo, ",")
+    string.join(mut large, hi, ",")
+    let trial = model.ablation.paired_delta(
+        list.filled(count, 2000000u64),
+        list.filled(count, speed),
+    )
+    let check = model.ablation.paired_delta(list.filled(3, 2000000u64), list.filled(3, speed))
+    let digest = std.sha256.hex(string.as_bytes(form))
+    let mut row = "{\"family\":\"scan\",\"consumer\":\"decoder\",\"stream\":\(stream),\"baseline\":\"plain\",\"operations\":256,\"lead\":true,"
+    string.push(
+        mut row, "\"image\":{\"form\":\"\(form)\",\"build_ns\":1000,\"artifact_hit\":true,\"code_bytes\":80,\"static_bytes\":8,\"hot\":{\"instructions\":5,\"calls\":0,\"vector_compare\":true,\"sha256\":\"\(digest)\"}},",
+    )
+    string.push(
+        mut row, "\"small\":[\(small)],\"large\":[\(large)],\"rss_delta\":\(footprint),\"pss_delta\":\(footprint / 2),",
+    )
+    string.push(
+        mut row, "\"holdout\":\(model.measurement.json(check)),\"versus_first\":\(model.measurement.json(trial))}",
+    )
+    take row
+}
+
+@test
+fn variant_receipts_keep_physical_growth_separate_from_logical_reservations() {
+    let base = variant("plain", 0, 2000000, 1000, 100)
+    for stream in 0u64 .. 2 {
+        let v = variant("vector", stream, 1000000, 600, 300)
+        let raw = "{\"schema_version\":1,\"revision\":\"current\",\"small_rows\":4,\"large_rows\":16,\"measurements\":[\(base),\(v)]}"
+        let report = variant_impact.read(raw, "current")
+        assert(variant_impact.read(raw, "previous").status == "Unknown")
+        if stream == 0 {
+            assert(report.status == "Measured" && list.len(report.opportunities) == 1)
+            let o = view report.opportunities[0]
+            assert(o.lead && o.runtime_ns == Some(1000000) && o.holdout_ns == Some(1000000))
+            assert(o.operations == 256 && o.compile_ns_observed == None)
+            assert(o.rss_bytes == 400 && o.pss_bytes == 200 && o.logical_reservation_bytes == -200)
+            assert(o.regression && o.site == "unlocated")
+        } else {
+            assert(list.is_empty(report.opportunities))
+        }
+    }
+}
+
+@test
+fn replay_checks_each_arm_and_never_uses_an_incomplete_cycle_series(
+    root: Dir,
+) -> Result[(), String] waits {
+    let dir = std.dir.narrow(root, "tools/perf/mine/veins") ?=> |_| "no repros"
+    let b = veins.load(dir, "masked-slot-bounds-check")?.baseline
+    for omit in [true, false] {
+        let header = "@kit \(b.compiler_revision) box 4\n"
+        let mut block = "@vein \(b.id) \(b.geometry_sha256)\n"
+        for i in 0u64 .. veins.REPEATS {
+            let sizes = [b.n1, b.n2, b.n3]
+            for j in 0u64 .. 3 {
+                let n = sizes[j]
+                for k in 0u64 .. 2 {
+                    let native = (i + k) % 2 == 0
+                    let side = if native {
+                        "vein"
+                    } else {
+                        "twin"
+                    }
+                    let work = if native {
+                        2 * n
+                    } else {
+                        n
+                    }
+                    string.push(
+                        mut block, "@run \(n) \(side)\n\(b.ordered_stdout[j])\(work);;instructions:u;10;100.00;;\n",
+                    )
+                    if !omit || i + j + k != 0 {
+                        string.push(mut block, "\(work);;cycles:u;10;100.00;;\n")
+                    }
+                }
+            }
+        }
+        string.push(mut block, "@asm\n4 72 and %rcx,%rdi\n1 75 mov (%rax,%rdi,8),%rsi\n@done\n")
+        let current = vein_liveness.census([clone(b)], "\(header)\(block)@end\n", "")
+        let row = view current.rows[0]
+        assert(row.insn_ratio_ppm == 2000000 && row.evidence.verdict == defect_probes.Cleared)
+        if omit {
+            assert(row.state == vein_liveness.InstructionOnly && row.cycle_ratio_ppm == 0)
+        } else {
+            assert(row.state == vein_liveness.DefectGoneButSlow && row.cycle_ratio_ppm == 2000000)
+        }
+        let mut wrong = clone(b)
+        wrong.ordered_stdout[1] = "wrong\n"
+        assert(
+            vein_liveness.census([wrong], "\(header)\(block)@end\n", "").rows[0].state
+                == vein_liveness.Unchecked,
+        )
+        for incomplete in ["\(header)\(block)", "\(header)\(block)\(block)@end\n"] {
+            assert(
+                vein_liveness.census([clone(b)], incomplete, "").rows[0].state
+                    == vein_liveness.Unchecked,
+            )
+        }
+    }
+    Ok(())
+}

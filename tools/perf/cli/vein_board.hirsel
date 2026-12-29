@@ -1,0 +1,251 @@
+fn site_samples(
+    rows: List[MineReceipt],
+    sidecars: List[(Option[String], model.whole_stack.SidecarRow)],
+) -> List[mine.origin_site.Sample] {
+    let mut sizes: Map[(String, String), u64] = map.new()
+    for (workload, s) in sidecars {
+        if let Some(id) = workload {
+            map.put(mut sizes, (portable_row_id(id), clone(s.function)), s.code_bytes)
+        }
+    }
+    let mut samples: List[mine.origin_site.Sample] = []
+    for r in rows {
+        let (Some(a), Some(b)) = (r.candidate, r.reference) else {
+            continue
+        }
+        if model.mine.pair_gate(a, b) != model.mine.DigestMatched {
+            continue
+        }
+        for f in r.findings {
+            let Some(share) = f.cycle_share else {
+                continue
+            }
+            if share <= 0.0
+                || f.samples == 0
+                || f.omitted
+                || f.unmapped_sites != 0
+                || f.workload_id != r.id
+                || f.kit_sha != a.kit_sha
+                || f.lost_samples != 0 {
+                continue
+            }
+            let Some(code_bytes) = map.get(sizes, (portable_row_id(r.id), clone(f.function))) else {
+                continue
+            }
+            let mut reason = ""
+            let mut line = 0u64
+            let mut case_name = clone(r.case_name)
+            if let Some(rem) = f.remark {
+                if rem.key.function != f.function {
+                    continue
+                }
+                reason = clone(rem.key.reason)
+                line = int.widen(rem.key.line)
+            }
+            if let Some(profile) = r.profile_case {
+                case_name = clone(profile)
+                if let Some(lines) = r.profile_lines {
+                    for (id, location) in lines {
+                        if id == f.site_id {
+                            line = location
+                        }
+                    }
+                }
+            } else if string.starts_with(r.case_name, "portable/") || r.case_name == PORTABLE_CASE {
+                continue
+            }
+            if line == 0 {
+                continue
+            }
+            let site = mine.origin_site.Site(
+                case_name: clone(case_name),
+                function: clone(f.function),
+                line,
+            )
+            let low = match f.paired {
+                Some(p) if p.rounds >= MIN_INTERLEAVED_ROUNDS => p.cycles_low,
+                None | Some(..) => 0.0,
+            }
+            list.push(
+                mut samples,
+                mine.origin_site.Sample(
+                    workload: clone(r.id),
+                    kit: clone(a.kit_sha),
+                    site,
+                    reason,
+                    peer_case: option.unwrap_or(
+                        clone(r.peer_case),
+                        if option.is_none(r.profile_case) {
+                            clone(r.case_name)
+                        } else {
+                            ""
+                        },
+                    ),
+                    peer_low: low,
+                    share,
+                    samples: r.profile_samples,
+                    code_bytes,
+                ),
+            )
+        }
+    }
+    take samples
+}
+
+pub fn rank_board(
+    rows: List[MineReceipt],
+    sidecars: List[(Option[String], model.whole_stack.SidecarRow)],
+    baselines: List[mine.veins.Baseline],
+    mut c: mine.vein_liveness.Census,
+) -> List[model.whole_stack.RuntimeRank] {
+    let samples = site_samples(rows, sidecars)
+    let mut targets: List[mine.origin_site.Target] = []
+    let mut missing: List[model.whole_stack.NoEvidence] = []
+    for i in 0u64 .. list.len(c.rows) {
+        c.rows[i].attribution = "unlocated"
+        for b in baselines {
+            if b.id != c.rows[i].id {
+                continue
+            }
+            let target = mine.origin_site.Target(
+                id: clone(b.id),
+                kit: clone(c.kit),
+                origins: clone(b.origins),
+                cycle_low_ppm: c.rows[i].cycle_low_ppm,
+            )
+            let mut why = "unlocated"
+            let mut workload = ""
+            for s in samples {
+                if mine.origin_site.located(target, s) {
+                    c.rows[i]
+                        .attribution = "\(s.workload) · \(s.site.case_name) · \(s.site.function):\(s.site.line)"
+                    workload = clone(s.workload)
+                    why = if s.peer_case != s.site.case_name || s.peer_low <= 1.0 {
+                        "no positive same-case cycle gap"
+                    } else {
+                        "shared function or no confirmed cycle gap"
+                    }
+                    break
+                }
+            }
+            if workload == "" {
+                for o in b.origins {
+                    for row in rows {
+                        if same_workload(row.id, o.workload_id) && list.is_empty(row.findings) {
+                            why = "unlocated · \(lost_profile(row))"
+                        }
+                    }
+                }
+            }
+            if c.rows[i].state == mine.vein_liveness.DefectLive {
+                list.push(mut targets, take target)
+            }
+            list.push(
+                mut missing,
+                model.whole_stack.NoEvidence(
+                    vein: clone(b.id),
+                    workload,
+                    why: "\(mine.vein_liveness.label(c.rows[i].state)) · \(why)",
+                ),
+            )
+        }
+    }
+    let sites = mine.origin_site.runtime_sites(targets, samples)
+    let mut kits: List[(String, String)] = []
+    for site in sites {
+        list.push(mut kits, (clone(site.workload), clone(c.kit)))
+        for i in 0u64 .. list.len(c.rows) {
+            if c.rows[i].id == site.vein {
+                c.rows[i].attribution = "\(site.workload) · \(site.site)"
+            }
+        }
+    }
+    model.whole_stack.board(sites, kits, missing, [])
+}
+
+pub type RecurringFiles {
+    receipt: String,
+    liveness: String,
+    markdown: String,
+    dispatch: String,
+    measured: bool,
+}
+
+fn discovery_inputs(env: RuntimeEnv, d: Dir, path: String) -> Dir waits {
+    if let Ok(local) = std.dir.narrow(d, "discovery") {
+        return local
+    }
+    if read_optional_file(d, "opportunities.json", PORTABLE_OUTPUT_MAX) != ""
+        || result.is_ok(std.dir.narrow(d, "cases")) {
+        return d
+    }
+    if let Some(parent) = mirror_parent_dir(path) {
+        if let Ok(
+            root,
+        ) = std.dir.narrow(env.data, parent) && result.is_ok(std.dir.narrow(root, "cases")) {
+            return root
+        }
+    }
+    if let Ok(source) = std.dir.narrow(env.data, "tools/perf/discovery") {
+        return source
+    }
+    d
+}
+
+fn publish_recurring(target: Dir, files: RecurringFiles) -> Result[(), Fail] waits {
+    put(target, "vein_liveness.json", clone(files.liveness))?
+    put(target, "vein_liveness.md", clone(files.markdown))?
+    put(target, "hirsel-perf-mine.json", clone(files.receipt))
+}
+
+fn runtime_board(
+    env: RuntimeEnv,
+    d: Dir,
+    path: String,
+    rows: List[MineReceipt],
+    measured: bool,
+) -> Result[(List[model.whole_stack.RuntimeRank], RecurringFiles), Fail] waits {
+    let mut baselines: List[mine.veins.Baseline] = []
+    let (repros, invalid) = open_repros(vein_sources(env.data)?)?
+    for r in repros {
+        list.push(mut baselines, clone(r.baseline))
+    }
+    let raw = if measured {
+        read_optional_file(d, "vein_capture.txt", PORTABLE_OUTPUT_MAX)
+    } else {
+        ""
+    }
+    let mca = read_optional_file(d, "mca_gaps.json", PORTABLE_OUTPUT_MAX)
+    let mut c = mine.vein_liveness.census(baselines, raw, mca)
+    for row in invalid {
+        list.push(mut c.rows, clone(row))
+    }
+    let ranked = rank_board(rows, sidecar_rows(d), baselines, mut c)
+    let inputs = discovery_inputs(env, d, path)
+    let prior = read_optional_file(inputs, "opportunities.json", PORTABLE_OUTPUT_MAX)
+    let mut plan = read_optional_file(inputs, "peers.json", 1048576)
+    if plan == "" {
+        plan = read_optional_file(env.data, "tools/perf/variants/peers.json", 1048576)
+    }
+    let peer = read_optional_file(inputs, "ablations.json", PORTABLE_OUTPUT_MAX)
+    let mut variants = read_optional_file(d, "mining.json", PORTABLE_OUTPUT_MAX)
+    if variants == "" {
+        variants = read_optional_file(inputs, "mining.json", PORTABLE_OUTPUT_MAX)
+    }
+    let recurring = mine.recurring.receipt(inputs, prior, mca, variants, plan, peer, baselines, c)
+    let dispatch = mine.recurring.owner_report(recurring)
+    let live = mine.vein_liveness.markdown(
+        c,
+        read_optional_file(d, "mca_gaps.md", PORTABLE_OUTPUT_MAX) != "",
+    )
+    Ok((
+        ranked,
+        RecurringFiles(
+            receipt: model.measurement.json(recurring),
+            measured: c.kit != "",
+            dispatch: model.measurement.json(recurring.ranking),
+            liveness: model.measurement.json(c),
+            markdown: "\(dispatch)\n\(live)",
+        ),
+    ))
+}
